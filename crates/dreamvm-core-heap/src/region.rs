@@ -1520,6 +1520,54 @@ impl RegionOwner {
         self.fragment_words += words;
     }
 
+    /// Makes a BIF's result, the words it built on the heap from `from` and the
+    /// words it spilled into `overflow`, one heap fragment, where OTP's `HAlloc`
+    /// puts a result that does not fit below the heap limit (`erts_heap_alloc`,
+    /// erl_vm.h). The spill is copied to `young_top`. Each reference into it is
+    /// redirected to the fragment: within the spill, in the objects the BIF
+    /// allocated on the heap from `from`, and in `roots`. The next collection
+    /// counts the fragment as young usage, as OTP's counts `MBUF_SIZE`.
+    pub fn absorb_overflow(
+        &mut self,
+        overflow: OverflowScratch,
+        from: usize,
+        roots: &mut [RawWord],
+    ) {
+        // What the BIF built on the heap joins the fragment: OTP's single `HAlloc`
+        // of the whole result does not fit, so none of it is on the heap. The
+        // words stay where they are, below `young_top`.
+        self.reserve_fragment(self.young_top - from);
+        let base = self.young_top;
+        let words = overflow.words.len();
+        self.reserve_fragment(words);
+        self.young[base..base + words].copy_from_slice(&overflow.words);
+        self.young_top = base + words;
+        let redirect = |word: RawWord| match word.as_overflow_ref() {
+            Some((tag, idx)) => RawWord::direct(tag, SPACE_YOUNG, base + idx),
+            None => word,
+        };
+        let objects = &mut self.young[from..self.young_top];
+        let mut at = 0;
+        while at < objects.len() {
+            let first = objects[at];
+            if (first.0 & TAG_MASK) != TAG_HEADER {
+                objects[at] = redirect(objects[at]);
+                objects[at + 1] = redirect(objects[at + 1]);
+                at += 2;
+            } else {
+                let layout =
+                    decode_header_layout(first.0).expect("valid header at a BIF-allocated object");
+                for word in &mut objects[at + layout.traced_start..at + layout.traced_end] {
+                    *word = redirect(*word);
+                }
+                at += layout.total_words;
+            }
+        }
+        for root in roots {
+            *root = redirect(*root);
+        }
+    }
+
     /// Marks the current young allocation point.
     #[must_use]
     pub fn young_mark(&self) -> YoungMark {

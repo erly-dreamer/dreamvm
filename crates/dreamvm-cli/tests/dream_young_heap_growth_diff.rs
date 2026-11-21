@@ -11,14 +11,21 @@
 //! collection: `plain_erlang_allocation_collects_exactly_like_otp` compares
 //! the traced kind and young and old block sizes of every collection.
 //!
-//! BIF churn still differs. OTP builds a BIF's result in a heap fragment when the
-//! heap is full and collects after the call (`erts_gc_after_bif_call`), so the
-//! young usage it sizes the next heap from includes the fragment and the heap
-//! steps up the size table. DREAM's young usage at those collections never
-//! passes the block: its first old heap is 376 words, one size past 233, where
-//! OTP's is 610, and its young heap stays at 233 words. Which step of DREAM's
-//! BIF result path keeps the usage inside the block is not yet established. The
-//! BIF tests pin the tightest bounds that hold today.
+//! A BIF builds its result as OTP's `HAlloc` does: on the heap when it fits below
+//! the stack and redzone (`HEAP_LIMIT`), otherwise in one heap fragment, which
+//! the next collection counts as young usage, so the heap steps up the size
+//! table. DREAM used to let a BIF's result fill the stack's part of the block
+//! and never left a fragment, so its young heap stayed at 233 words. The
+//! untraced loop now peaks at OTP's 2586 words.
+//!
+//! The traced BIF churn still collects more often. Its first collections match
+//! OTP's, four 12-word `maps:next/1` results in fragments and a first old heap
+//! of 610 words, but at 376 words DREAM's heap tests run out of room exactly
+//! when the next result would have gone into a fragment, so no fragment pushes
+//! the usage past the block and the heap stays there. The stack DREAM counts at
+//! those tests is the word OTP's `[jit:ns]` return address takes smaller (see
+//! `otp-parity-gaps.md`), which moves that edge. The BIF rows pin the tightest
+//! bounds that hold today.
 
 mod support;
 
@@ -118,11 +125,10 @@ fn traced_runs(otp: &std::path::Path) -> (Vec<String>, Vec<String>) {
     (otp_out, dream_out)
 }
 
-/// DREAM may collect this many times per OTP collection. It makes 40 against
-/// OTP's 14 or 15; both are node-wide counts, so other processes move them by a
-/// few, and a factor of three would leave DREAM two collections of room. The
-/// bug it guards against made about thirteen times OTP's in the main process.
-const GC_FACTOR: u64 = 4;
+/// DREAM may collect this many times per OTP collection. It makes 18 against
+/// OTP's 14; both are node-wide counts, so other processes move them by a few.
+/// The bug it guards against made about thirteen times OTP's in the main process.
+const GC_FACTOR: u64 = 2;
 
 fn value(lines: &[String], tag: &str) -> u64 {
     lines
@@ -147,9 +153,10 @@ fn a_garbage_churning_process_grows_its_young_heap_and_collects_within_a_factor_
         otp_gcs > 0 && value(&otp_out, "heap") > 233,
         "the pinned OTP must collect and grow, otherwise the comparison is vacuous: {otp_out:?}"
     );
-    assert!(
-        value(&dream_out, "heap") > 233,
-        "DREAM's young heap stayed at its 233-word minimum: {dream_out:?} (OTP {otp_out:?})"
+    assert_eq!(
+        value(&dream_out, "heap"),
+        value(&otp_out, "heap"),
+        "DREAM's young heap peaked elsewhere than OTP's: {dream_out:?} (OTP {otp_out:?})"
     );
     assert!(
         dream_gcs <= otp_gcs * GC_FACTOR,
@@ -204,10 +211,10 @@ fn bif_churn_collects_within_the_bound_its_build_protocol_allows() {
     );
     assert!(otp_gcs >= 10, "the pinned OTP must collect: {otp_out:?}");
     // OTP makes 16 collections, its heap stepping 233, 376, ... 2586 and back;
-    // DREAM's stays at 233 and makes 63 (see the module comment). It must never
+    // DREAM's stops at 376 and makes 40 (see the module comment). It must never
     // collect less than OTP, whose heap only grows past DREAM's.
     assert!(
-        dream_gcs >= otp_gcs && dream_gcs <= otp_gcs * 4,
+        dream_gcs >= otp_gcs && dream_gcs <= otp_gcs * 3,
         "DREAM collected {dream_gcs} times against OTP's {otp_gcs}"
     );
 }

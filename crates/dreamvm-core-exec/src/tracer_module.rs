@@ -114,6 +114,7 @@ fn call(
     let argv = args(&mut scratch);
     match crate::beam_ops::try_eval_jit_core_bif_fast(
         &mut scratch,
+        0,
         tracee,
         atoms,
         Some(cs),
@@ -121,7 +122,7 @@ fn call(
         &argv,
     ) {
         crate::beam_ops::FastJitBifOutcome::Ok(word)
-        | crate::beam_ops::FastJitBifOutcome::Overflow(word, _) => Some(word),
+        | crate::beam_ops::FastJitBifOutcome::Collect(word) => Some(word),
         _ => None,
     }
 }

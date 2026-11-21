@@ -103,7 +103,10 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   otherwise in a new fragment (`HAlloc` falling back to `erts_heap_alloc`),
   and `reserve_message` places a message copy on the heap only when more than
   its size is free below the stack and `S_REDZONE` (`HEAP_LIMIT`,
-  `erts_try_alloc_message_on_heap`). A collection absorbs every fragment into
+  `erts_try_alloc_message_on_heap`). A BIF allocates through a `HeapMut` cut
+  off at that same limit; when its result spills, `absorb_overflow` makes the
+  whole result, the part on the heap and the spill, one fragment, as OTP's
+  single `HAlloc` of a result that does not fit. A collection absorbs every fragment into
   a block of exactly the size its caller picks; hibernation compacts to the live
   data plus the reserve and stack (`collect_hibernate`). `young_mark` /
   `rewind_young` discard scratch built on the heap, such as a reply OTP builds

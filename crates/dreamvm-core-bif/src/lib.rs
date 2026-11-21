@@ -266,13 +266,25 @@ pub trait RegionOwnerBifExt {
     fn with_bif_ctx<R>(
         &mut self,
         f: impl for<'call> FnOnce(&mut BifCtx<'call>) -> R,
+    ) -> Option<(R, Option<OverflowScratch>)> {
+        self.with_bif_ctx_below(0, f)
+    }
+
+    /// [`Self::with_bif_ctx`] whose heap allocations stay below the last
+    /// `reserved` words of the heap block, the stack and redzone in OTP's layout
+    /// (`HEAP_LIMIT`, erl_process.h); the rest spill.
+    fn with_bif_ctx_below<R>(
+        &mut self,
+        reserved: usize,
+        f: impl for<'call> FnOnce(&mut BifCtx<'call>) -> R,
     ) -> Option<(R, Option<OverflowScratch>)>;
 }
 
 impl RegionOwnerBifExt for RegionOwner {
     #[inline(always)]
-    fn with_bif_ctx<R>(
+    fn with_bif_ctx_below<R>(
         &mut self,
+        reserved: usize,
         f: impl for<'call> FnOnce(&mut BifCtx<'call>) -> R,
     ) -> Option<(R, Option<OverflowScratch>)> {
         let old = self.old.get_mut(..self.old_top)?;
@@ -280,9 +292,10 @@ impl RegionOwnerBifExt for RegionOwner {
         if young_top > self.young.len() {
             return None;
         }
+        let limit = self.young.len().saturating_sub(reserved).max(young_top);
         let mut ctx = BifCtx {
             heap: HeapMut {
-                young: self.young.as_mut_slice(),
+                young: &mut self.young[..limit],
                 young_top,
                 old,
                 lit: &self.lit,

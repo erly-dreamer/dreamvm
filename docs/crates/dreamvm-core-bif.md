@@ -25,6 +25,9 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   `bif_sub_binary_slice`, `bif_bs_get_u32_be`, `bif_ws_mask_xor4`). A BIF's
   heap carries the version of its literal snapshot (`HeapMut::lit_version`), so a
   lookup that hands out a newer literal asks the owner to adopt a newer snapshot.
+  `RegionOwnerBifExt::with_bif_ctx_below` opens the context with its heap cut
+  off above a process's stack and redzone, so a result that does not fit there
+  spills, as OTP's `HAlloc` sends it to a heap fragment.
 - **Static BIF dispatch registries and `BifIC` targets (`registry`, `stdlib_ext`).**
   `CoreBifRegistry`, `ExtStdlibBifRegistry`, `BifDeclaration`, and
   `Bif1Id`/`Bif2Id`/`Bif3Id` provide zero-`dyn` typed dispatch for `erlang`,

@@ -785,8 +785,11 @@ pub extern "C" fn rt_call_ext(
         {
             ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
             let arity_u = ext.arity as usize;
+            // The stack in OTP's layout, as compiled heap checks count it.
+            let stack_words = actor.y_top as usize + ctx.call_depth as usize + 1;
             match dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_fast(
                 &mut ctx.rust_env.exec.heap,
+                stack_words,
                 actor.pid,
                 atoms,
                 ctx.rust_env.code_server,
@@ -815,12 +818,12 @@ pub extern "C" fn rt_call_ext(
                     }
                     return 0;
                 }
-                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Overflow(val, ov) => {
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Collect(val) => {
                     actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
                     let relocated = with_synced_env(actor, ctx, |env, _| {
                         let mut w = val;
                         env.saved_words.push(w);
-                        dreamvm_core_exec::interp::gc_turn_roots(env, Some(&ov), 0);
+                        dreamvm_core_exec::interp::gc_turn_roots(env, None, 0);
                         w = env.saved_words.pop().unwrap_or(w);
                         *env.reductions_left = env.reductions_left.saturating_sub(
                             1 + dreamvm_core_exec::beam_ops::take_bif_extra_reductions(),
