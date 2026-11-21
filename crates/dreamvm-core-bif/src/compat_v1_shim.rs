@@ -3802,6 +3802,7 @@ fn with_compat_call_many_args<'call, R>(
         bin_vheap_limit: ctx.heap.bin_vheap_limit,
         needs_gc: *needs_gc_slot,
         overflow: overflow_slot.take(),
+        lit_upgrade: None,
     };
     let heap_args = build_heap_args_slow(args);
     let frame = CompatCallFrame::new(reborrowed, atoms, resources, self_pid, reductions_budget);
@@ -3868,6 +3869,7 @@ pub fn with_compat_call<'call, R>(
         bin_vheap_limit: ctx.heap.bin_vheap_limit,
         needs_gc: *needs_gc_slot,
         overflow: overflow_slot.take(),
+        lit_upgrade: None,
     };
     let mut stack_args = [BifVal::nil(); 16];
     let frame = CompatCallFrame::new(reborrowed, atoms, resources, self_pid, reductions_budget);
@@ -4490,6 +4492,7 @@ fn cross_frame_cmp_slow(a: CompatTermRef<'_>, b: CompatTermRef<'_>, exact: bool)
         bin_vheap_limit: scratch.bin_vheap_limit,
         needs_gc: false,
         overflow: None,
+        lit_upgrade: None,
     };
     if core::ptr::eq(st_a.atoms, st_b.atoms) {
         let Ok(ra) = copy_dag_between_heaps_ext(&st_a.heap, None, a.raw, &mut dst_heap, None, None)
@@ -4545,6 +4548,7 @@ fn cross_frame_eq_slow(a: CompatTermRef<'_>, b: CompatTermRef<'_>, exact: bool) 
         bin_vheap_limit: scratch.bin_vheap_limit,
         needs_gc: false,
         overflow: None,
+        lit_upgrade: None,
     };
     let (ra, rb) = if core::ptr::eq(st_a.atoms, st_b.atoms) {
         let Ok(ra) = copy_dag_between_heaps_ext(&st_a.heap, None, a.raw, &mut dst_heap, None, None)
@@ -5077,6 +5081,7 @@ impl RegionOwnerCompatExt for RegionOwner {
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: self.needs_gc,
             overflow: None,
+            lit_upgrade: None,
         };
         let frame = CompatCallFrame::new(heap, atoms, resources, self_pid, u32::MAX);
         let mut call = CompatNativeCall::new(&frame);

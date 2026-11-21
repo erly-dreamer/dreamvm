@@ -1,5 +1,7 @@
-//! Direct zero-alloc `CoreBifRegistration` entries for `persistent_term:*`
-//! backed by `CoreBifEnv::persistent_terms` (`CorePersistentTermTable`).
+//! Direct `CoreBifRegistration` entries for `persistent_term:*` backed by
+//! `CoreBifEnv::persistent_terms` (`CorePersistentTermTable`). Lookups return the
+//! stored literal itself; a caller whose literal snapshot does not yet resolve it
+//! adopts a covering one when the BIF's heap scope ends.
 
 use dreamvm_core_heap::persistent_term::PersistentPutNewResult;
 use dreamvm_core_word::{ATOM_FALSE, ATOM_OK, ATOM_TRUE, RawWord};
@@ -14,8 +16,10 @@ fn cbif_pt_get_0<'call>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
-    let list = env.persistent_terms.get_all(&mut env.ctx.heap);
-    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+    match env.persistent_terms.get_all(&mut env.ctx.heap) {
+        Ok(list) => BifRet::ok(BifVal::from_raw_unchecked_call(list)),
+        Err(_) => BifRet::err(BifErr::SystemLimit),
+    }
 }
 
 fn cbif_pt_get_1<'call>(
@@ -85,7 +89,7 @@ fn cbif_pt_erase_1<'call>(
     let [key] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let erased = env.persistent_terms.erase(&env.ctx.heap, key.raw());
+    let erased = env.persistent_terms.erase(&mut env.ctx.heap, key.raw());
     let atom = if erased { ATOM_TRUE } else { ATOM_FALSE };
     BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(atom)))
 }

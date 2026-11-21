@@ -6647,7 +6647,10 @@ impl SchedulerShard {
         args: &[DetachedTerm],
     ) -> Actor {
         let mut actor = Actor::new_beam(req.pid, module, req.young_cap, req.old_cap);
-        actor.exec.heap.lit = self.code_server.global_literals().clone();
+        actor
+            .exec
+            .heap
+            .adopt_literals(self.code_server.global_literals());
         if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
             beam.active_mod_id = active_mod_id;
         }
@@ -6801,7 +6804,10 @@ impl SchedulerShard {
                 {
                     let mut actor =
                         Actor::new_beam(req.pid, Arc::clone(mod_arc), req.young_cap, req.old_cap);
-                    actor.exec.heap.lit = self.code_server.global_literals().clone();
+                    actor
+                        .exec
+                        .heap
+                        .adopt_literals(self.code_server.global_literals());
                     if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
                         beam.active_mod_id = mod_id;
                     }
@@ -9602,7 +9608,10 @@ impl SimCluster {
             shard.default_young_cap,
             shard.default_old_cap,
         );
-        actor.exec.heap.lit = self.code_server.global_literals().clone();
+        actor
+            .exec
+            .heap
+            .adopt_literals(self.code_server.global_literals());
         if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
             beam.active_mod_id = pend_id;
         }

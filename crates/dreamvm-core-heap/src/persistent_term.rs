@@ -1,19 +1,40 @@
-//! Per-VM persistent-term table (`CorePersistentTermTable`) backed by immutable
-//! `SPACE_DETACHED` (`DetachedRow`) snapshots under `OriginAlloc<Ets>`.
+//! The per-VM `persistent_term` table (`CorePersistentTermTable`), stored in the VM's
+//! global literal pool (`LiteralPool`) as OTP stores it in literal areas
+//! (`erl_bif_persistent.c`).
 //!
-//! Readers clone an `Arc<PersistentTermSnapshot>` in `O(1)` and release the read lock
-//! before copying values into the calling actor's heap (`0` writer contention on reads).
-//! Writers serialize under a single `Mutex<()>`, check idempotence (`=:=`), and atomically
-//! publish a replacement `Arc<PersistentTermSnapshot>`.
+//! `put/2` copies the key and value into the pool once. Runtime subterms keep their
+//! sharing, while each module or persistent literal they reach is copied flat, as
+//! `copy_shared_perform` does with `copy_literals` set. Lookups return the stored
+//! `SPACE_LITERAL` pointers, so every read of a binding is the same object
+//! (`erts_debug:same/2`) and costs no heap. `get/0` builds a fresh list and pairs and
+//! flat-copies each key, but shares each value, as `do_get_all` does.
+//!
+//! The table publishes immutable snapshots: readers clone an `Arc` and drop the lock,
+//! writers serialize on one `Mutex<()>`. A snapshot records the pool length its entries
+//! need; a reader whose literal snapshot is shorter reads through a covering one and
+//! asks its heap's owner to adopt it ([`HeapMut::request_literals`]), so the pointer it
+//! is handed resolves for the rest of its turn.
+//!
+//! Replacing or erasing a binding leaves its words in the pool, because a process may
+//! still hold them; OTP's literal-area release, which copies them into each holder, is
+//! not implemented yet. A retired binding's cold handles stay alive for the same reason.
 
+use std::alloc::Allocator;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
-use dreamvm_core_word::{ATOM_OK, AtomTable, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
+use dreamvm_core_word::{
+    ATOM_OK, AtomTable, HDR_COLD_HANDLE, HDR_SUBTAG_MASK, RawWord, SPACE_DETACHED, SPACE_LITERAL,
+    TAG_CONS, TAG_HEADER, TAG_MASK,
+};
 
-use crate::ets_full::{DetachedRow, hash_term_exact, term_eq_exact_cross};
+use crate::cold_resources::{ColdRef, cold_handle_key};
+use crate::ets_full::{DetachedRow, EtsColdVec, EtsWordVec, hash_term_exact, term_eq_exact_cross};
 use crate::flatmap::alloc_flatmap_pairs_raw;
-use crate::region::{HeapErr, HeapMut};
+use crate::literal_pool::LiteralPool;
+use crate::origin_alloc::OriginAlloc;
+use crate::region::{HeapErr, HeapMut, decode_header_layout, pack_bytes_le_into_slice};
+use crate::term_size::{TermWords, otp_terms_words};
 
 /// Outcome of `CorePersistentTermTable::put_new`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,24 +45,85 @@ pub enum PersistentPutNewResult {
     Conflict,
 }
 
+/// `sizeof(HashTable)` in `erl_bif_persistent.c` on a 64-bit build, counting one bucket.
+const OTP_TABLE_BYTES: usize = 104;
+/// OTP's bucket count for an empty table (`INITIAL_SIZE`).
+const OTP_INITIAL_BUCKETS: usize = 8;
+/// `offsetof(ErtsLiteralArea, start)`: the area's `off_heap` and `end` pointers.
+const OTP_AREA_HEADER_BYTES: usize = 16;
+const WORD_BYTES: usize = core::mem::size_of::<RawWord>();
+
 struct PersistentEntry {
     hash: u64,
-    key: DetachedRow,
-    value: DetachedRow,
-    memory_bytes: usize,
+    /// The stored key and value: `SPACE_LITERAL` pointers or immediates.
+    key: RawWord,
+    value: RawWord,
+    /// `ERTS_LITERAL_AREA_SIZE` of OTP's area for `{Key, Value}`.
+    area_bytes: usize,
+    /// One carrier per cold handle in the stored words.
+    cold_refs: Vec<ColdRef>,
 }
 
-#[derive(Default)]
 struct PersistentTermSnapshot {
     entries: Vec<Arc<PersistentEntry>>,
     buckets: HashMap<u64, Vec<usize>>,
-    total_memory_bytes: usize,
+    /// OTP's bucket count (`allocated`), which `info/0` reports as table memory.
+    buckets_allocated: usize,
+    area_bytes: usize,
+    /// The literal pool length that resolves every entry.
+    lit_len: usize,
+}
+
+impl PersistentTermSnapshot {
+    fn empty(lit_len: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            buckets: HashMap::new(),
+            buckets_allocated: OTP_INITIAL_BUCKETS,
+            area_bytes: 0,
+            lit_len,
+        }
+    }
+
+    /// Hashes `key` and finds its entry. `heap` must resolve every entry.
+    fn find(&self, heap: &HeapMut<'_>, key: RawWord) -> (u64, Option<usize>) {
+        let hash = hash_term_exact(heap, key);
+        let pos = self.buckets.get(&hash).and_then(|indices| {
+            indices
+                .iter()
+                .copied()
+                .find(|&idx| term_eq_exact_cross(heap, self.entries[idx].key, heap, key))
+        });
+        (hash, pos)
+    }
+
+    fn reindexed(
+        entries: Vec<Arc<PersistentEntry>>,
+        buckets_allocated: usize,
+        lit_len: usize,
+    ) -> Self {
+        let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            buckets.entry(entry.hash).or_default().push(idx);
+        }
+        let area_bytes = entries.iter().map(|e| e.area_bytes).sum();
+        Self {
+            entries,
+            buckets,
+            buckets_allocated,
+            area_bytes,
+            lit_len,
+        }
+    }
 }
 
 /// Per-VM persistent-term store shared across all schedulers in a `CodeServer` / `CoreVm`.
 pub struct CorePersistentTermTable {
+    literals: Arc<LiteralPool>,
     write_lock: Mutex<()>,
     current: RwLock<Arc<PersistentTermSnapshot>>,
+    /// Replaced and erased bindings whose cold handles a reader may still name.
+    retired: Mutex<Vec<Arc<PersistentEntry>>>,
 }
 
 impl Default for CorePersistentTermTable {
@@ -51,13 +133,29 @@ impl Default for CorePersistentTermTable {
 }
 
 impl CorePersistentTermTable {
-    /// Creates an empty per-VM persistent-term table.
+    /// An empty table over a literal pool of its own.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_literals(Arc::new(LiteralPool::new()))
+    }
+
+    /// An empty table that stores its bindings in `literals`, the pool the heaps that
+    /// call it read their `SPACE_LITERAL` words from.
+    #[must_use]
+    pub fn with_literals(literals: Arc<LiteralPool>) -> Self {
+        let lit_len = literals.len();
         Self {
+            literals,
             write_lock: Mutex::new(()),
-            current: RwLock::new(Arc::new(PersistentTermSnapshot::default())),
+            current: RwLock::new(Arc::new(PersistentTermSnapshot::empty(lit_len))),
+            retired: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The literal pool the table stores its bindings in.
+    #[must_use]
+    pub fn literals(&self) -> &Arc<LiteralPool> {
+        &self.literals
     }
 
     #[inline]
@@ -65,40 +163,67 @@ impl CorePersistentTermTable {
         Arc::clone(&*self.current.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn row_memory_bytes(row: &DetachedRow) -> usize {
-        let word_bytes = row.words.len() * core::mem::size_of::<RawWord>();
-        let bin_bytes: usize = row.shared_bins.iter().map(|b| b.len()).sum();
-        word_bytes.saturating_add(bin_bytes)
+    fn publish(&self, next: PersistentTermSnapshot) {
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
     }
 
-    /// Looks up `key` (`=:=`) and copies its stored value into `heap` if present.
+    fn retire(&self, entry: Arc<PersistentEntry>) {
+        if !entry.cold_refs.is_empty() {
+            self.retired
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(entry);
+        }
+    }
+
+    /// Runs `f` over `heap` with a literal space that resolves the first `lit_len`
+    /// pool words. With `adopt`, the heap's owner keeps that space afterwards, so a
+    /// returned literal pointer stays readable.
+    fn with_covering<R>(
+        &self,
+        heap: &mut HeapMut<'_>,
+        lit_len: usize,
+        adopt: bool,
+        f: impl FnOnce(&mut HeapMut<'_>) -> R,
+    ) -> R {
+        if heap.lit.len() >= lit_len {
+            return f(heap);
+        }
+        let lits = self.literals.covering(lit_len);
+        if adopt {
+            heap.request_literals(&lits);
+        }
+        heap.with_literal_view(&lits, f)
+    }
+
+    /// Looks up `key` (`=:=`) and returns its stored value, the same object on every call.
     pub fn get(&self, heap: &mut HeapMut<'_>, key: RawWord) -> Option<RawWord> {
         let snap = self.snapshot();
         if snap.entries.is_empty() {
             return None;
         }
-        let h = hash_term_exact(&*heap, key);
-        let indices = snap.buckets.get(&h)?;
-        for &idx in indices {
-            let entry = snap.entries.get(idx)?;
-            if term_eq_exact_cross(&entry.key, entry.key.root, &*heap, key) {
-                return Some(entry.value.copy_to_heap(heap, entry.value.root));
-            }
-        }
-        None
+        self.with_covering(heap, snap.lit_len, true, |heap| {
+            let (_, pos) = snap.find(heap, key);
+            pos.map(|idx| snap.entries[idx].value)
+        })
     }
 
-    /// Materializes `[{Key, Value}, ...]` for `persistent_term:get/0` into `heap`.
-    pub fn get_all(&self, heap: &mut HeapMut<'_>) -> RawWord {
+    /// Materializes `[{Key, Value}, ...]` for `persistent_term:get/0`: a fresh list and
+    /// pairs, a flat copy of each key, and each stored value itself.
+    pub fn get_all(&self, heap: &mut HeapMut<'_>) -> Result<RawWord, HeapErr> {
         let snap = self.snapshot();
-        let mut list = RawWord::nil();
-        for entry in snap.entries.iter().rev() {
-            let k = entry.key.copy_to_heap(heap, entry.key.root);
-            let v = entry.value.copy_to_heap(heap, entry.value.root);
-            let tup = alloc_pair_tuple(heap, k, v);
-            list = alloc_cons(heap, tup, list);
+        if snap.entries.is_empty() {
+            return Ok(RawWord::nil());
         }
-        list
+        self.with_covering(heap, snap.lit_len, true, |heap| {
+            let mut list = RawWord::nil();
+            for entry in snap.entries.iter().rev() {
+                let key = copy_literal_to_heap(heap, entry.key, &entry.cold_refs)?;
+                let pair = heap.alloc_tuple2(key, entry.value);
+                list = heap.alloc_cons(pair, list);
+            }
+            Ok(list)
+        })
     }
 
     /// Publishes `(key, value)` (`persistent_term:put/2`). No-op if already `=:=` equal.
@@ -108,60 +233,7 @@ impl CorePersistentTermTable {
         key: RawWord,
         value: RawWord,
     ) -> Result<RawWord, HeapErr> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = self.snapshot();
-        let h = hash_term_exact(&*heap, key);
-
-        let mut existing_pos: Option<usize> = None;
-        if let Some(indices) = prev.buckets.get(&h) {
-            for &idx in indices {
-                if let Some(entry) = prev.entries.get(idx)
-                    && term_eq_exact_cross(&entry.key, entry.key.root, &*heap, key)
-                {
-                    if term_eq_exact_cross(&entry.value, entry.value.root, &*heap, value) {
-                        return Ok(RawWord::atom(ATOM_OK));
-                    }
-                    existing_pos = Some(idx);
-                    break;
-                }
-            }
-        }
-
-        let det_key = DetachedRow::from_heap_mut(heap, key)?;
-        let det_val = DetachedRow::from_heap_mut(heap, value)?;
-        let entry_bytes = 24usize
-            .saturating_add(Self::row_memory_bytes(&det_key))
-            .saturating_add(Self::row_memory_bytes(&det_val));
-        let new_entry = Arc::new(PersistentEntry {
-            hash: h,
-            key: det_key,
-            value: det_val,
-            memory_bytes: entry_bytes,
-        });
-
-        let mut entries = prev.entries.clone();
-        let mut buckets = prev.buckets.clone();
-        let mut total_memory_bytes = prev.total_memory_bytes;
-
-        if let Some(pos) = existing_pos {
-            total_memory_bytes = total_memory_bytes
-                .saturating_sub(entries[pos].memory_bytes)
-                .saturating_add(entry_bytes);
-            entries[pos] = new_entry;
-        } else {
-            let pos = entries.len();
-            entries.push(new_entry);
-            buckets.entry(h).or_default().push(pos);
-            total_memory_bytes = total_memory_bytes.saturating_add(entry_bytes);
-        }
-
-        let next = Arc::new(PersistentTermSnapshot {
-            entries,
-            buckets,
-            total_memory_bytes,
-        });
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = next;
-        drop(prev);
+        self.write(heap, key, value, false)?;
         Ok(RawWord::atom(ATOM_OK))
     }
 
@@ -172,109 +244,120 @@ impl CorePersistentTermTable {
         key: RawWord,
         value: RawWord,
     ) -> Result<PersistentPutNewResult, HeapErr> {
+        self.write(heap, key, value, true)
+    }
+
+    fn write(
+        &self,
+        heap: &mut HeapMut<'_>,
+        key: RawWord,
+        value: RawWord,
+        only_new: bool,
+    ) -> Result<PersistentPutNewResult, HeapErr> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.snapshot();
-        let h = hash_term_exact(&*heap, key);
-
-        if let Some(indices) = prev.buckets.get(&h) {
-            for &idx in indices {
-                if let Some(entry) = prev.entries.get(idx)
-                    && term_eq_exact_cross(&entry.key, entry.key.root, &*heap, key)
-                {
-                    if term_eq_exact_cross(&entry.value, entry.value.root, &*heap, value) {
-                        return Ok(PersistentPutNewResult::Ok);
-                    }
+        self.with_covering(heap, prev.lit_len, false, |heap| {
+            let (hash, existing) = prev.find(heap, key);
+            if let Some(pos) = existing {
+                // `put_common`: an `EQ` value changes nothing and keeps its identity.
+                if term_eq_exact_cross(&*heap, prev.entries[pos].value, &*heap, value) {
+                    return Ok(PersistentPutNewResult::Ok);
+                }
+                if only_new {
                     return Ok(PersistentPutNewResult::Conflict);
                 }
             }
-        }
 
-        let det_key = DetachedRow::from_heap_mut(heap, key)?;
-        let det_val = DetachedRow::from_heap_mut(heap, value)?;
-        let entry_bytes = 24usize
-            .saturating_add(Self::row_memory_bytes(&det_key))
-            .saturating_add(Self::row_memory_bytes(&det_val));
-        let new_entry = Arc::new(PersistentEntry {
-            hash: h,
-            key: det_key,
-            value: det_val,
-            memory_bytes: entry_bytes,
-        });
+            // The `{Key, Value}` tuple and what `copy_shared_calculate` adds for it.
+            let area_words =
+                3 + otp_terms_words(heap, &[key, value], TermWords::CopyLiterals, usize::MAX);
+            let mut cold_refs = Vec::new();
+            let (stored, lit_len) = self.literals.append(|words| {
+                let stored =
+                    copy_terms_into(heap, &[key, value], words, SPACE_LITERAL, &mut |cold| {
+                        push_unique(&mut cold_refs, cold)
+                    })?;
+                Ok::<_, HeapErr>((stored, words.len()))
+            })?;
+            let entry = Arc::new(PersistentEntry {
+                hash,
+                key: stored[0],
+                value: stored[1],
+                area_bytes: OTP_AREA_HEADER_BYTES + area_words * WORD_BYTES,
+                cold_refs,
+            });
 
-        let mut entries = prev.entries.clone();
-        let mut buckets = prev.buckets.clone();
-        let pos = entries.len();
-        entries.push(new_entry);
-        buckets.entry(h).or_default().push(pos);
-        let total_memory_bytes = prev.total_memory_bytes.saturating_add(entry_bytes);
-
-        let next = Arc::new(PersistentTermSnapshot {
-            entries,
-            buckets,
-            total_memory_bytes,
-        });
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = next;
-        drop(prev);
-        Ok(PersistentPutNewResult::Ok)
+            let mut entries = prev.entries.clone();
+            let mut buckets_allocated = prev.buckets_allocated;
+            let retired = if let Some(pos) = existing {
+                Some(core::mem::replace(&mut entries[pos], entry))
+            } else {
+                // `MUST_GROW` before the insert: the table doubles at half load.
+                if 100 * entries.len() >= 50 * buckets_allocated {
+                    buckets_allocated *= 2;
+                }
+                entries.push(entry);
+                None
+            };
+            self.publish(PersistentTermSnapshot::reindexed(
+                entries,
+                buckets_allocated,
+                lit_len,
+            ));
+            if let Some(old) = retired {
+                self.retire(old);
+            }
+            Ok(PersistentPutNewResult::Ok)
+        })
     }
 
     /// Removes `key` (`persistent_term:erase/1`), returning `true` when an entry was erased.
-    pub fn erase(&self, heap: &HeapMut<'_>, key: RawWord) -> bool {
+    pub fn erase(&self, heap: &mut HeapMut<'_>, key: RawWord) -> bool {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.snapshot();
         if prev.entries.is_empty() {
             return false;
         }
-        let h = hash_term_exact(heap, key);
-        let mut found_pos: Option<usize> = None;
-        if let Some(indices) = prev.buckets.get(&h) {
-            for &idx in indices {
-                if let Some(entry) = prev.entries.get(idx)
-                    && term_eq_exact_cross(&entry.key, entry.key.root, heap, key)
-                {
-                    found_pos = Some(idx);
-                    break;
-                }
-            }
-        }
-        let Some(pos) = found_pos else {
+        let (_, found) = self.with_covering(heap, prev.lit_len, false, |heap| prev.find(heap, key));
+        let Some(pos) = found else {
             return false;
         };
-
-        let mut entries = prev.entries.clone();
-        let removed = entries.swap_remove(pos);
-        let total_memory_bytes = prev.total_memory_bytes.saturating_sub(removed.memory_bytes);
-        let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(entries.len());
-        for (idx, entry) in entries.iter().enumerate() {
-            buckets.entry(entry.hash).or_default().push(idx);
+        // `MUST_SHRINK` on the table before the erase halves it.
+        let mut buckets_allocated = prev.buckets_allocated;
+        if 200 * prev.entries.len() <= 50 * buckets_allocated
+            && buckets_allocated > OTP_INITIAL_BUCKETS
+        {
+            buckets_allocated /= 2;
         }
-
-        let next = Arc::new(PersistentTermSnapshot {
+        let mut entries = prev.entries.clone();
+        let removed = entries.remove(pos);
+        self.publish(PersistentTermSnapshot::reindexed(
             entries,
-            buckets,
-            total_memory_bytes,
-        });
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = next;
-        drop(removed);
-        drop(prev);
+            buckets_allocated,
+            prev.lit_len,
+        ));
+        self.retire(removed);
         true
     }
 
     /// Clears all entries (`erts_internal:erase_persistent_terms/0`).
     pub fn erase_all(&self) -> usize {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = std::mem::replace(
-            &mut *self.current.write().unwrap_or_else(|e| e.into_inner()),
-            Arc::new(PersistentTermSnapshot::default()),
-        );
+        let prev = self.snapshot();
+        self.publish(PersistentTermSnapshot::empty(prev.lit_len));
+        for entry in &prev.entries {
+            self.retire(Arc::clone(entry));
+        }
         prev.entries.len()
     }
 
-    /// Returns `(count, memory_bytes)` for `persistent_term:info/0`.
+    /// Returns `(count, memory_bytes)` for `persistent_term:info/0`: OTP's table
+    /// (`sizeof(HashTable)` plus its buckets) and each binding's literal area.
     #[must_use]
     pub fn info(&self) -> (usize, usize) {
         let snap = self.snapshot();
-        (snap.entries.len(), snap.total_memory_bytes)
+        let table = OTP_TABLE_BYTES + (snap.buckets_allocated - 1) * WORD_BYTES;
+        (snap.entries.len(), table + snap.area_bytes)
     }
 
     /// Materializes `#{count => Count, memory => Bytes}` onto `heap`.
@@ -292,29 +375,244 @@ impl CorePersistentTermTable {
     }
 }
 
-#[inline]
-fn alloc_pair_tuple(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> RawWord {
-    let top = heap.young_top;
-    if let Some(dst) = heap.young.get_mut(top..top + 3) {
-        dst[0] = RawWord::tuple_header(2);
-        dst[1] = a;
-        dst[2] = b;
-        heap.young_top = top + 3;
-        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)
-    } else {
-        heap.overflow_mut().alloc_tuple(&[a, b])
+fn push_unique(carriers: &mut Vec<ColdRef>, cold: &ColdRef) {
+    if !carriers.iter().any(|c| c.same_custody(cold)) {
+        carriers.push(cold.clone());
     }
 }
 
+/// Copies `literal` (a stored key) into `heap` without sharing, as `copy_struct` does.
+fn copy_literal_to_heap(
+    heap: &mut HeapMut<'_>,
+    literal: RawWord,
+    cold_refs: &[ColdRef],
+) -> Result<RawWord, HeapErr> {
+    if !literal.is_direct_ptr() {
+        return Ok(literal);
+    }
+    let mut words: EtsWordVec = Vec::new_in(OriginAlloc::new());
+    let root = copy_terms_into(heap, &[literal], &mut words, SPACE_DETACHED, &mut |_| {})?[0];
+    let mut row_cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
+    row_cold.extend(cold_refs.iter().cloned());
+    let row = DetachedRow {
+        words,
+        shared_bins: Vec::new_in(OriginAlloc::new()),
+        cold_refs: row_cold,
+        root,
+    };
+    Ok(row.copy_to_heap(heap, root))
+}
+
+/// The pointer tag of a heap object reference, direct or in overflow scratch.
 #[inline]
-fn alloc_cons(heap: &mut HeapMut<'_>, head: RawWord, tail: RawWord) -> RawWord {
-    let top = heap.young_top;
-    if let Some(dst) = heap.young.get_mut(top..top + 2) {
-        dst[0] = head;
-        dst[1] = tail;
-        heap.young_top = top + 2;
-        RawWord::direct(TAG_CONS, SPACE_YOUNG, top)
+fn object_tag(w: RawWord) -> Option<u64> {
+    if w.is_direct_ptr() {
+        Some(w.0 & TAG_MASK)
     } else {
-        heap.overflow_mut().alloc_cons(head, tail)
+        w.as_overflow_ref().map(|(tag, _)| tag)
+    }
+}
+
+/// Appends a copy of each of `roots` to `out` and returns the copies, addressed as
+/// `space` pointers to their absolute index in `out`.
+///
+/// This is `copy_shared_perform` with `copy_literals` set: a runtime object reached
+/// twice is copied once, while every occurrence of a `SPACE_LITERAL` object is copied
+/// flat. Off-heap binaries become heap binaries, the layout module literals already
+/// use, and `on_cold` sees each cold handle's custody so the copy can keep it alive.
+/// The copy is a breadth-first scan of `out`, so deep terms use no recursion.
+fn copy_terms_into<A: Allocator>(
+    heap: &HeapMut<'_>,
+    roots: &[RawWord],
+    out: &mut Vec<RawWord, A>,
+    space: usize,
+    on_cold: &mut dyn FnMut(&ColdRef),
+) -> Result<Vec<RawWord>, HeapErr> {
+    let mut memo: HashMap<u64, RawWord> = HashMap::new();
+    let mut scan = out.len();
+    let mut copied = Vec::with_capacity(roots.len());
+    for &root in roots {
+        copied.push(place_object(heap, root, out, space, &mut memo, on_cold)?);
+    }
+    while scan < out.len() {
+        let w0 = out[scan];
+        let (start, end, total) = if (w0.0 & TAG_MASK) == TAG_HEADER {
+            let layout = decode_header_layout(w0.0).ok_or(HeapErr::BadArg)?;
+            (layout.traced_start, layout.traced_end, layout.total_words)
+        } else {
+            (0, 2, 2)
+        };
+        for off in start..end {
+            let field = out[scan + off];
+            out[scan + off] = place_object(heap, field, out, space, &mut memo, on_cold)?;
+        }
+        scan += total;
+    }
+    Ok(copied)
+}
+
+/// Appends the object `w` names to `out` with its fields still naming the source, or
+/// returns its earlier copy.
+fn place_object<A: Allocator>(
+    heap: &HeapMut<'_>,
+    w: RawWord,
+    out: &mut Vec<RawWord, A>,
+    space: usize,
+    memo: &mut HashMap<u64, RawWord>,
+    on_cold: &mut dyn FnMut(&ColdRef),
+) -> Result<RawWord, HeapErr> {
+    let Some(tag) = object_tag(w) else {
+        return Ok(w);
+    };
+    let literal = w.is_direct_ptr() && w.ptr_space() == SPACE_LITERAL;
+    if !literal && let Some(&done) = memo.get(&w.0) {
+        return Ok(done);
+    }
+    let idx = out.len();
+    if tag == TAG_CONS {
+        let pair = heap
+            .object_tail(w, TAG_CONS)
+            .and_then(|s| s.get(..2))
+            .ok_or(HeapErr::BadArg)?;
+        out.extend_from_slice(pair);
+    } else {
+        let tail = heap.object_tail(w, tag).ok_or(HeapErr::BadArg)?;
+        let hdr = *tail.first().ok_or(HeapErr::BadArg)?;
+        let layout = decode_header_layout(hdr.0).ok_or(HeapErr::BadArg)?;
+        if layout.marks_refc_bin {
+            let byte_len = RawWord::header_payload(hdr.0);
+            let bin_id = tail.get(1).ok_or(HeapErr::BadArg)?.0 as u32;
+            let bytes = heap
+                .bins
+                .get_slice(bin_id, byte_len)
+                .ok_or(HeapErr::BadArg)?;
+            out.push(RawWord::heap_bin_header(byte_len));
+            let data = out.len();
+            out.resize(data + byte_len.div_ceil(WORD_BYTES), RawWord(0));
+            pack_bytes_le_into_slice(&mut out[data..], bytes);
+        } else {
+            let obj = tail.get(..layout.total_words).ok_or(HeapErr::BadArg)?;
+            if (hdr.0 & HDR_SUBTAG_MASK) == HDR_COLD_HANDLE
+                && let Some((slot, generation)) = cold_handle_key(obj)
+            {
+                heap.cold.carriers(slot, generation).for_each(&mut *on_cold);
+            }
+            out.extend_from_slice(obj);
+        }
+    }
+    let copy = RawWord::direct(tag, space, idx);
+    if !literal {
+        memo.insert(w.0, copy);
+    }
+    Ok(copy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::region::RegionOwner;
+    use dreamvm_core_word::SPACE_YOUNG;
+
+    fn table_and_heap() -> (CorePersistentTermTable, RegionOwner) {
+        let table = CorePersistentTermTable::new();
+        let owner = RegionOwner::with_literals(64, 64, table.literals().snapshot());
+        (table, owner)
+    }
+
+    #[test]
+    fn lookups_return_the_stored_object_and_publish_coverage() {
+        let (table, mut owner) = table_and_heap();
+        let ((), _) = owner
+            .with_heap_mut(|heap| {
+                let inner = heap.alloc_tuple(&[RawWord::small(1), RawWord::small(2)]);
+                let value = heap.alloc_tuple(&[inner, inner]);
+                table.put(heap, RawWord::atom(7), value).unwrap();
+            })
+            .unwrap();
+        let top = owner.young_top;
+        let (first, _) = owner
+            .with_heap_mut(|heap| table.get(heap, RawWord::atom(7)).unwrap())
+            .unwrap();
+        // The owner adopted a snapshot that resolves the literal it was handed.
+        assert_eq!(first.ptr_space(), SPACE_LITERAL);
+        assert!(owner.lit.len() > first.ptr_index());
+        let (second, _) = owner
+            .with_heap_mut(|heap| table.get(heap, RawWord::atom(7)).unwrap())
+            .unwrap();
+        assert_eq!(first, second);
+        // Runtime sharing survives the copy: both elements are one object.
+        let idx = first.ptr_index();
+        assert_eq!(owner.lit[idx + 1], owner.lit[idx + 2]);
+        assert_eq!(owner.young_top, top, "a lookup allocates nothing");
+    }
+
+    #[test]
+    fn equal_puts_keep_identity_and_info_follows_otp_sizes() {
+        let (table, mut owner) = table_and_heap();
+        assert_eq!(table.info(), (0, 160));
+        let ((), _) = owner
+            .with_heap_mut(|heap| {
+                table.put(heap, RawWord::atom(1), RawWord::atom(2)).unwrap();
+            })
+            .unwrap();
+        // `{a, b}`: the area header and a 3-word tuple.
+        assert_eq!(table.info(), (1, 200));
+        let (first, _) = owner
+            .with_heap_mut(|heap| {
+                let v =
+                    heap.alloc_tuple(&[RawWord::small(1), RawWord::small(2), RawWord::small(3)]);
+                table.put(heap, RawWord::atom(3), v).unwrap();
+                table.get(heap, RawWord::atom(3)).unwrap()
+            })
+            .unwrap();
+        assert_eq!(table.info(), (2, 272));
+        let (again, _) = owner
+            .with_heap_mut(|heap| {
+                let v =
+                    heap.alloc_tuple(&[RawWord::small(1), RawWord::small(2), RawWord::small(3)]);
+                table.put(heap, RawWord::atom(3), v).unwrap();
+                assert_eq!(
+                    table
+                        .put_new(heap, RawWord::atom(3), RawWord::nil())
+                        .unwrap(),
+                    PersistentPutNewResult::Conflict
+                );
+                table.get(heap, RawWord::atom(3)).unwrap()
+            })
+            .unwrap();
+        assert_eq!(first, again);
+        assert_eq!(table.info(), (2, 272));
+        let ((), _) = owner
+            .with_heap_mut(|heap| {
+                assert!(table.erase(heap, RawWord::atom(3)));
+                assert!(!table.erase(heap, RawWord::atom(3)));
+            })
+            .unwrap();
+        assert_eq!(table.info(), (1, 200));
+    }
+
+    #[test]
+    fn snapshot_copies_keys_and_shares_values() {
+        let (table, mut owner) = table_and_heap();
+        let ((), _) = owner
+            .with_heap_mut(|heap| {
+                let key = heap.alloc_tuple(&[RawWord::atom(5)]);
+                let value = heap.alloc_tuple(&[RawWord::atom(6)]);
+                table.put(heap, key, value).unwrap();
+            })
+            .unwrap();
+        let (list, _) = owner
+            .with_heap_mut(|heap| table.get_all(heap).unwrap())
+            .unwrap();
+        let (pair, value) = owner
+            .with_turn_read(list, |read, l| {
+                let (pair, _) = read.as_cons(l).unwrap();
+                let key = read.tuple_element_1based(pair, 1).unwrap();
+                let value = read.tuple_element_1based(pair, 2).unwrap();
+                (key.raw(), value.raw())
+            })
+            .unwrap();
+        assert_eq!(pair.ptr_space(), SPACE_YOUNG, "keys are copied");
+        assert_eq!(value.ptr_space(), SPACE_LITERAL, "values are shared");
     }
 }

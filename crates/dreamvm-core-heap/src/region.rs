@@ -756,9 +756,56 @@ pub struct HeapMut<'a> {
     pub bin_vheap_limit: usize,
     pub needs_gc: bool,
     pub overflow: Option<OverflowScratch>,
+    /// A longer literal snapshot this heap's owner adopts when the scope ends, so the
+    /// process can read a literal pointer it was just handed (a `persistent_term`
+    /// lookup). See [`Self::request_literals`].
+    pub lit_upgrade: Option<Arc<[RawWord]>>,
 }
 
 impl<'a> HeapMut<'a> {
+    /// Asks the owner to adopt `lit` once this scope ends, if it is longer than both
+    /// the current snapshot and any earlier request. Literal snapshots are prefixes of
+    /// one append-only pool, so the longest one answers every index.
+    pub fn request_literals(&mut self, lit: &Arc<[RawWord]>) {
+        let current = self
+            .lit_upgrade
+            .as_ref()
+            .map_or(self.lit.len(), |l| l.len().max(self.lit.len()));
+        if lit.len() > current {
+            self.lit_upgrade = Some(Arc::clone(lit));
+        }
+    }
+
+    /// Runs `f` over this heap with `lit` as its literal space. `lit` must extend the
+    /// heap's own snapshot, so every literal pointer the heap holds still resolves.
+    pub fn with_literal_view<R>(
+        &mut self,
+        lit: &[RawWord],
+        f: impl FnOnce(&mut HeapMut<'_>) -> R,
+    ) -> R {
+        debug_assert!(lit.len() >= self.lit.len());
+        let mut view = HeapMut {
+            young: &mut *self.young,
+            young_top: self.young_top,
+            old: &mut *self.old,
+            lit,
+            bins: &mut *self.bins,
+            cold: &mut *self.cold,
+            bin_vheap_young: self.bin_vheap_young,
+            bin_vheap_limit: self.bin_vheap_limit,
+            needs_gc: self.needs_gc,
+            overflow: self.overflow.take(),
+            lit_upgrade: self.lit_upgrade.take(),
+        };
+        let out = f(&mut view);
+        self.young_top = view.young_top;
+        self.bin_vheap_young = view.bin_vheap_young;
+        self.needs_gc = view.needs_gc;
+        self.overflow = view.overflow;
+        self.lit_upgrade = view.lit_upgrade;
+        out
+    }
+
     #[inline(always)]
     pub fn has_overflow(&self) -> bool {
         self.overflow.is_some()
@@ -1094,6 +1141,16 @@ impl RegionOwner {
             || self.bin_vheap_young >= self.bin_vheap_limit
     }
 
+    /// Adopts `lit` if it is longer than the current literal snapshot. Snapshots of
+    /// one VM's pool are prefixes of each other, so this never loses an index a
+    /// literal pointer on this heap may name.
+    #[inline(always)]
+    pub fn adopt_literals(&mut self, lit: &Arc<[RawWord]>) {
+        if lit.len() > self.lit.len() {
+            self.lit = Arc::clone(lit);
+        }
+    }
+
     #[inline(always)]
     pub fn set_literals(&mut self, lit: Arc<[RawWord]>) {
         self.lit = if lit.is_empty() {
@@ -1136,12 +1193,17 @@ impl RegionOwner {
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: self.needs_gc,
             overflow: None,
+            lit_upgrade: None,
         };
         let out = f(&mut ctx);
         let overflow = ctx.overflow;
+        let lit_upgrade = ctx.lit_upgrade;
         self.young_top = ctx.young_top;
         self.bin_vheap_young = ctx.bin_vheap_young;
         self.needs_gc = ctx.needs_gc;
+        if let Some(lit) = lit_upgrade {
+            self.adopt_literals(&lit);
+        }
         Some((out, overflow))
     }
 

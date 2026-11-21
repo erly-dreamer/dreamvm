@@ -647,6 +647,7 @@ pub fn with_nif_env<'call, R>(
         bin_vheap_limit: ctx.heap.bin_vheap_limit,
         needs_gc: *needs_gc_slot,
         overflow: overflow_slot.take(),
+        lit_upgrade: None,
     };
     let frame = NifEnvFrame {
         state: RefCell::new(NifCallState {
@@ -2413,6 +2414,7 @@ impl DetachedArena {
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: *needs_gc_slot,
             overflow: overflow_slot.take(),
+            lit_upgrade: None,
         };
         let frame = NifEnvFrame {
             state: RefCell::new(NifCallState {
@@ -2472,6 +2474,7 @@ impl DetachedArena {
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: *needs_gc_slot,
             overflow: overflow_slot.take(),
+            lit_upgrade: None,
         };
         let mut guard = DropGuard::new(
             (

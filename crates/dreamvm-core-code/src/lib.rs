@@ -2024,8 +2024,10 @@ pub struct CodeServerShared {
     pub mod_gen_epochs: Box<[AtomicU64]>,
     pub ets: dreamvm_core_heap::ets::EtsRegistry,
     pub resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+    /// The VM's global literal pool: every module's literals and every persistent term.
+    pub literals: Arc<dreamvm_core_heap::literal_pool::LiteralPool>,
     pub persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
-    pub app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
+    pub app_env: dreamvm_core_heap::app_env::AppEnvTable,
     pub nodes: Arc<dreamvm_core_word::NodeIdentityTable>,
     pub local_vm_id: std::sync::RwLock<dreamvm_core_heap::etf_wire::VmIdentity>,
     pub real_application_controller: core::sync::atomic::AtomicBool,
@@ -2141,7 +2143,7 @@ pub struct CodeServer {
     /// The module each id was allocated for; it survives the id's purge.
     module_atoms_by_id: Vec<u32>,
     pending_on_load_count: usize,
-    global_lit_words: Vec<RawWord>,
+    /// The literal pool snapshot that resolves every module this version holds.
     global_lit_arc: Arc<[RawWord]>,
     pub shared: Arc<CodeServerShared>,
 }
@@ -2172,8 +2174,8 @@ impl CodeServer {
     }
 
     pub fn new() -> Self {
-        let global_lit_words = vec![RawWord::nil()];
-        let global_lit_arc: Arc<[RawWord]> = Arc::from(global_lit_words.as_slice());
+        let literals = Arc::new(dreamvm_core_heap::literal_pool::LiteralPool::new());
+        let global_lit_arc = literals.snapshot();
         let mod_gen_epochs: Box<[AtomicU64]> = (0..MAX_MODULE_GENERATIONS)
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
@@ -2185,15 +2187,17 @@ impl CodeServer {
             modules_by_id: Vec::new(),
             module_atoms_by_id: Vec::new(),
             pending_on_load_count: 0,
-            global_lit_words,
             global_lit_arc,
             shared: Arc::new(CodeServerShared {
                 mod_gen_epochs,
                 ets: dreamvm_core_heap::ets::EtsRegistry::new(),
                 resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable::new(),
-                persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(
-                ),
-                app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
+                persistent_terms:
+                    dreamvm_core_heap::persistent_term::CorePersistentTermTable::with_literals(
+                        Arc::clone(&literals),
+                    ),
+                literals,
+                app_env: dreamvm_core_heap::app_env::AppEnvTable::new(),
                 nodes: Arc::new(dreamvm_core_word::NodeIdentityTable::new()),
                 local_vm_id: std::sync::RwLock::new(dreamvm_core_heap::etf_wire::VmIdentity {
                     node_atom_id: 0,
@@ -3101,13 +3105,13 @@ impl CodeServer {
 
     /// Stages `module` into `pending`, runs `on_load_hook(&module)`, and promotes it to `curr`
     /// (`curr -> old`) ONLY on `Ok(())`. If `on_load_hook` returns `Err` or unwinds, Rust `1.100.0`
-    /// `std::mem::DropGuard` automatically rolls back `pending` and `global_lit_words`!
+    /// `std::mem::DropGuard` rolls back `pending`. The module's literals stay in the
+    /// append-only pool: `on_load` code may already have handed them to other processes.
     pub fn load_with_on_load<E>(
         &mut self,
         module: CodeModule,
         on_load_hook: impl FnOnce(&CodeModule) -> Result<(), E>,
     ) -> Result<Arc<CodeModule>, E> {
-        let saved_lit_len = self.global_lit_words.len();
         let name_atom = module.name_atom;
         if self
             .slots
@@ -3122,8 +3126,6 @@ impl CodeServer {
 
         let guard = DropGuard::new(self, move |srv| {
             let _ = srv.abort_on_load(name_atom);
-            srv.global_lit_words.truncate(saved_lit_len);
-            srv.global_lit_arc = Arc::from(srv.global_lit_words.as_slice());
         });
 
         on_load_hook(&arc_mod)?;
@@ -3287,71 +3289,24 @@ impl CodeServer {
         }
     }
 
+    /// Appends `module`'s literals to the global pool, rebasing its `SPACE_LITERAL`
+    /// pointers onto them, and publishes the pool so the module's code can run.
     fn relocate_module_literals(&mut self, module: &mut CodeModule, mod_id: u32) {
         if module.literal_pool.len() <= 1 {
+            self.global_lit_arc = self.shared.literals.publish();
             module.literal_pool = Arc::clone(&self.global_lit_arc);
             return;
         }
         // Module's literal pool reserves index `0` as `Nil` and places objects starting at `1`.
-        let delta = self.global_lit_words.len() - 1;
         let tail = &module.literal_pool[1..];
-        let mut cursor = 0usize;
-        while cursor < tail.len() {
-            let w0 = tail[cursor];
-            if (w0.0 & TAG_MASK) != TAG_HEADER {
-                // 2-word `Cons` cell in `SPACE_LITERAL`.
-                self.global_lit_words.push(shift_lit_ptr(w0, delta));
-                self.global_lit_words
-                    .push(shift_lit_ptr(tail[cursor + 1], delta));
-                cursor += 2;
-            } else if (w0.0 & HDR_SUBTAG_MASK) == HDR_CLOSURE
-                && (((w0.0 >> 7) & 0xFF) as u8 & dreamvm_core_word::CLOSURE_FLAG_EXT_FUN) == 0
-            {
-                let flags = ((w0.0 >> 7) & 0xFF) as u8;
-                let payload = RawWord::header_payload(w0.0);
-                let orig_packed = tail[cursor + 1].0;
-                let new_packed = (mod_id as u64) | (orig_packed & 0xFFFF_FFFF_0000_0000);
-                self.global_lit_words.push(RawWord::closure_header(
-                    payload,
-                    flags | CLOSURE_FLAG_HAS_MOD_ID,
-                ));
-                self.global_lit_words.push(RawWord(new_packed));
-                for off in 2..(2 + payload) {
-                    self.global_lit_words
-                        .push(shift_lit_ptr(tail[cursor + off], delta));
-                }
-                cursor += 2 + payload;
-            } else {
-                let payload = RawWord::header_payload(w0.0);
-                let (total, traced_start, traced_end) = match w0.0 & HDR_SUBTAG_MASK {
-                    HDR_TUPLE => (1 + payload, 1, 1 + payload),
-                    HDR_FLATMAP => (2 + payload, 1, 2 + payload),
-                    HDR_HEAP_BIN => (1 + payload.div_ceil(8), 0, 0),
-                    HDR_BIG_INT => (1 + payload, 0, 0),
-                    HDR_REFC_BIN
-                    | HDR_FLOAT
-                    | HDR_LOCAL_REF
-                    | dreamvm_core_word::HDR_COLD_HANDLE => (2, 0, 0),
-                    HDR_SUB_BIN => (4, 1, 2),
-                    HDR_HAMT_NODE => {
-                        let total = RawWord::hamt_node_words(w0.0);
-                        (total, 1, total)
-                    }
-                    HDR_CLOSURE => (2 + payload, 2, 2 + payload),
-                    HDR_NATIVE_REC => (3 + payload, 2, 3 + payload),
-                    _ => (1, 0, 0),
-                };
-                for off in 0..total {
-                    let w = tail[cursor + off];
-                    if off >= traced_start && off < traced_end {
-                        self.global_lit_words.push(shift_lit_ptr(w, delta));
-                    } else {
-                        self.global_lit_words.push(w);
-                    }
-                }
-                cursor += total;
-            }
-        }
+        let Ok(delta) = self
+            .shared
+            .literals
+            .append::<_, core::convert::Infallible>(|words| {
+                let delta = words.len() - 1;
+                relocate_literal_words(tail, words, delta, mod_id);
+                Ok(delta)
+            });
         for root in module.root_literals.iter_mut() {
             *root = shift_lit_ptr(*root, delta);
         }
@@ -3368,8 +3323,67 @@ impl CodeServer {
         for rec in module.record_defs.iter_mut() {
             rec.keys_lit_word = shift_lit_ptr(rec.keys_lit_word, delta);
         }
-        self.global_lit_arc = Arc::from(self.global_lit_words.as_slice());
+        self.global_lit_arc = self.shared.literals.publish();
         module.literal_pool = Arc::clone(&self.global_lit_arc);
+    }
+}
+
+/// Appends a module's literal objects (`tail`, its pool after the reserved `[]`) to
+/// `out`, shifting each literal pointer by `delta` and stamping local funs with `mod_id`.
+fn relocate_literal_words(tail: &[RawWord], out: &mut Vec<RawWord>, delta: usize, mod_id: u32) {
+    let mut cursor = 0usize;
+    while cursor < tail.len() {
+        let w0 = tail[cursor];
+        if (w0.0 & TAG_MASK) != TAG_HEADER {
+            // 2-word `Cons` cell in `SPACE_LITERAL`.
+            out.push(shift_lit_ptr(w0, delta));
+            out.push(shift_lit_ptr(tail[cursor + 1], delta));
+            cursor += 2;
+        } else if (w0.0 & HDR_SUBTAG_MASK) == HDR_CLOSURE
+            && (((w0.0 >> 7) & 0xFF) as u8 & dreamvm_core_word::CLOSURE_FLAG_EXT_FUN) == 0
+        {
+            let flags = ((w0.0 >> 7) & 0xFF) as u8;
+            let payload = RawWord::header_payload(w0.0);
+            let orig_packed = tail[cursor + 1].0;
+            let new_packed = (mod_id as u64) | (orig_packed & 0xFFFF_FFFF_0000_0000);
+            out.push(RawWord::closure_header(
+                payload,
+                flags | CLOSURE_FLAG_HAS_MOD_ID,
+            ));
+            out.push(RawWord(new_packed));
+            for off in 2..(2 + payload) {
+                out.push(shift_lit_ptr(tail[cursor + off], delta));
+            }
+            cursor += 2 + payload;
+        } else {
+            let payload = RawWord::header_payload(w0.0);
+            let (total, traced_start, traced_end) = match w0.0 & HDR_SUBTAG_MASK {
+                HDR_TUPLE => (1 + payload, 1, 1 + payload),
+                HDR_FLATMAP => (2 + payload, 1, 2 + payload),
+                HDR_HEAP_BIN => (1 + payload.div_ceil(8), 0, 0),
+                HDR_BIG_INT => (1 + payload, 0, 0),
+                HDR_REFC_BIN | HDR_FLOAT | HDR_LOCAL_REF | dreamvm_core_word::HDR_COLD_HANDLE => {
+                    (2, 0, 0)
+                }
+                HDR_SUB_BIN => (4, 1, 2),
+                HDR_HAMT_NODE => {
+                    let total = RawWord::hamt_node_words(w0.0);
+                    (total, 1, total)
+                }
+                HDR_CLOSURE => (2 + payload, 2, 2 + payload),
+                HDR_NATIVE_REC => (3 + payload, 2, 3 + payload),
+                _ => (1, 0, 0),
+            };
+            for off in 0..total {
+                let w = tail[cursor + off];
+                if off >= traced_start && off < traced_end {
+                    out.push(shift_lit_ptr(w, delta));
+                } else {
+                    out.push(w);
+                }
+            }
+            cursor += total;
+        }
     }
 }
 

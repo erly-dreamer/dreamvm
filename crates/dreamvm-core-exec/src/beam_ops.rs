@@ -6151,7 +6151,10 @@ pub fn execute_beam_mfa(
     let module_arc = code_server.get_arc_by_id(mod_id)?.clone();
 
     let mut actor = Actor::new_beam(RawWord::pid(1, 1), module_arc, young_cap, old_cap);
-    actor.exec.heap.lit = code_server.global_literals().clone();
+    actor
+        .exec
+        .heap
+        .adopt_literals(code_server.global_literals());
     if let dreamvm_core_actor::ExecutionHome::Beam(beam) = &mut actor.exec.home {
         beam.active_mod_id = mod_id;
     }

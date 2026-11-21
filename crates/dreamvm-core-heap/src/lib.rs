@@ -22,6 +22,8 @@
 pub mod origin_alloc;
 
 #[forbid(unsafe_code)]
+pub mod app_env;
+#[forbid(unsafe_code)]
 pub mod bigint;
 #[forbid(unsafe_code)]
 pub mod binary;
@@ -83,7 +85,11 @@ pub mod flatmap;
 #[forbid(unsafe_code)]
 pub mod hamt;
 #[forbid(unsafe_code)]
+pub mod literal_pool;
+#[forbid(unsafe_code)]
 pub mod match_spec;
+#[forbid(unsafe_code)]
+pub mod otp_size;
 #[forbid(unsafe_code)]
 pub mod persistent_term;
 #[forbid(unsafe_code)]

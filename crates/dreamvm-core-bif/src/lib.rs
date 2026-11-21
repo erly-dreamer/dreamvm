@@ -291,14 +291,20 @@ impl RegionOwnerBifExt for RegionOwner {
                 bin_vheap_limit: self.bin_vheap_limit,
                 needs_gc: self.needs_gc,
                 overflow: None,
+                lit_upgrade: None,
             },
             _brand: PhantomData,
         };
         let out = f(&mut ctx);
+        let lit_upgrade = ctx.heap.lit_upgrade;
+        let overflow = ctx.heap.overflow;
         self.young_top = ctx.heap.young_top;
         self.bin_vheap_young = ctx.heap.bin_vheap_young;
         self.needs_gc = ctx.heap.needs_gc;
-        Some((out, ctx.heap.overflow))
+        if let Some(lit) = lit_upgrade {
+            self.adopt_literals(&lit);
+        }
+        Some((out, overflow))
     }
 }
 

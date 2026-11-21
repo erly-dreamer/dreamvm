@@ -665,7 +665,10 @@ fn enter_same_pid_beam_apply(
         saved_words: Vec::new_in(OriginAlloc::new()),
     };
 
-    actor.exec.heap.lit = code_server.global_literals().clone();
+    actor
+        .exec
+        .heap
+        .adopt_literals(code_server.global_literals());
     actor.reserve_x_regs(args.len());
     for (i, &arg) in args.iter().enumerate() {
         actor.set_reg(i, arg);
