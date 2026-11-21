@@ -901,6 +901,13 @@ impl Desc {
 
     /// Readiness and timeouts from the reactor.
     fn on_event(&mut self, cx: &mut Ctx<'_>, ready: Ready, now: Instant) {
+        // The reactor polled without the descriptor: a mode deselected since
+        // then reports nothing, as `driver_select` drops its pending events.
+        let selected = |mode: u8| self.selections.iter().any(|s| s.mode & mode != 0);
+        let ready = Ready {
+            readable: ready.readable && selected(SEL_READ),
+            writable: ready.writable && selected(SEL_WRITE),
+        };
         match self.proto {
             InetProto::Tcp => self.tcp_event(cx, ready, now),
             InetProto::Udp => self.udp_event(cx, ready, now),
