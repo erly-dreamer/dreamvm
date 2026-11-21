@@ -6,11 +6,15 @@
 //! option lists in a fixed order, thresholds are clamped by `term_to_limit`, and a
 //! rejected option list leaves the previous settings untouched.
 
+use dreamvm_core_actor::kernel::PidSlotDirectory;
+use dreamvm_core_actor::system_monitor::{GcEvent, MsgqCrossing};
 use dreamvm_core_actor::trace_registry::{
     ProfileTimestamp, SessionTracer, ShardControl, SystemMonitorSpec, SystemProfileSpec,
     TraceDeliveredBarrier,
 };
-use dreamvm_core_actor::{DetachedTerm, TurnOutcome, alloc_kernel_ref_id, read_local_ref_id};
+use dreamvm_core_actor::{
+    DetachedTerm, MailboxQueue, SignalEnvelope, TurnOutcome, alloc_kernel_ref_id, read_local_ref_id,
+};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, RawWord,
@@ -21,6 +25,7 @@ use crate::beam_ops::{
     unpack_proper_list,
 };
 use crate::cluster::{KernelTurnCtx, alloc_local_ref_gc, tuple2_elements as tuple2};
+use crate::emulator_log::Scratch;
 use crate::interp::InterpTurnEnv;
 
 type BifResult = Result<RawWord, Result<usize, TurnOutcome>>;
@@ -358,7 +363,7 @@ fn store_monitor(kctx: &KernelTurnCtx<'_>, session: &MonitorSession, spec: Syste
             }
         }
     }
-    kctx.dir.monitor_flags.set(registry.monitor_flags());
+    kctx.dir.monitor_flags.publish(&registry);
 }
 
 /// One element of a system monitor option list. An atom `Opt` means `{Opt, true}`.
@@ -462,6 +467,190 @@ fn monitor_term(
     let list = env.saved_words[base];
     env.saved_words.truncate(base);
     alloc_tuple_gc(env, &[receiver, list])
+}
+
+// ---------------------------------------------------------------------------
+// System monitor events
+// ---------------------------------------------------------------------------
+
+/// Sends `message` to each `receiver` on behalf of `pid`. OTP's system message
+/// dispatcher drops an event a monitor would receive about itself
+/// (`sys_msg_dispatcher_func`, erl_trace.c).
+fn send_monitor_event(
+    dir: &PidSlotDirectory,
+    pid: RawWord,
+    receivers: Vec<RawWord>,
+    message: DetachedTerm,
+) {
+    for receiver in receivers.into_iter().filter(|&r| r != pid) {
+        let _ = dir.send_signal(
+            receiver,
+            SignalEnvelope::Message {
+                from: pid,
+                payload: message.clone(),
+            },
+        );
+    }
+}
+
+/// The receivers of every session whose monitor `wants` the event.
+fn monitor_receivers(
+    dir: &PidSlotDirectory,
+    wants: impl Fn(Option<i64>, &SystemMonitorSpec) -> bool,
+) -> Vec<RawWord> {
+    let registry = dir.trace_registry.lock().unwrap_or_else(|e| e.into_inner());
+    registry
+        .monitor_specs()
+        .filter(|&(session, spec)| wants(session, spec))
+        .filter_map(|(_, spec)| spec.receiver)
+        .collect()
+}
+
+/// `{monitor, Pid, Kind, Info}`, built on `scratch`.
+fn monitor_message(
+    scratch: Scratch,
+    atoms: &AtomTable,
+    pid: RawWord,
+    kind: &str,
+    info: RawWord,
+) -> DetachedTerm {
+    let mut scratch = scratch;
+    let message = scratch.tuple(&[
+        RawWord::atom(atoms.intern("monitor")),
+        pid,
+        RawWord::atom(atoms.intern(kind)),
+        info,
+    ]);
+    scratch.detach(message)
+}
+
+/// `[{Key, Value}, ...]` on `scratch`.
+fn property_list(scratch: &mut Scratch, atoms: &AtomTable, pairs: &[(&str, RawWord)]) -> RawWord {
+    let items: Vec<RawWord> = pairs
+        .iter()
+        .map(|&(key, value)| scratch.tuple(&[RawWord::atom(atoms.intern(key)), value]))
+        .collect();
+    scratch.list(&items)
+}
+
+/// Reports a collection past a system monitor limit to each session it passed:
+/// `long_gc` with its time first, then `large_heap` (`monitor_long_gc` and
+/// `monitor_large_heap`, erl_trace.c). A session's limit is passed by a time or
+/// size strictly above it.
+pub(crate) fn report_gc_event(dir: &PidSlotDirectory, atoms: &AtomTable, event: &GcEvent) {
+    const SIZE_KEYS: [&str; 6] = [
+        "old_heap_block_size",
+        "heap_block_size",
+        "mbuf_size",
+        "stack_size",
+        "old_heap_size",
+        "heap_size",
+    ];
+    let sizes = SIZE_KEYS.into_iter().zip(event.sizes.map(small));
+    if let Some(ms) = event.long_gc {
+        let receivers = monitor_receivers(dir, |_, m| m.long_gc != 0 && ms > m.long_gc);
+        if !receivers.is_empty() {
+            let mut scratch = Scratch::new();
+            let pairs: Vec<_> = core::iter::once(("timeout", small(ms)))
+                .chain(sizes.clone())
+                .collect();
+            let info = property_list(&mut scratch, atoms, &pairs);
+            let message = monitor_message(scratch, atoms, event.pid, "long_gc", info);
+            send_monitor_event(dir, event.pid, receivers, message);
+        }
+    }
+    if let Some(words) = event.large_heap {
+        let receivers = monitor_receivers(dir, |_, m| m.large_heap != 0 && words > m.large_heap);
+        if !receivers.is_empty() {
+            let mut scratch = Scratch::new();
+            let pairs: Vec<_> = sizes.collect();
+            let info = property_list(&mut scratch, atoms, &pairs);
+            let message = monitor_message(scratch, atoms, event.pid, "large_heap", info);
+            send_monitor_event(dir, event.pid, receivers, message);
+        }
+    }
+}
+
+/// A function's module and name atoms and its arity.
+pub(crate) type Mfa = (u32, u32, u32);
+
+/// Reports a turn of `ms` milliseconds to each session whose `long_schedule`
+/// limit it passed: `{monitor, Pid, long_schedule, [{timeout, Ms}, {in, In},
+/// {out, Out}]}`, where `In` and `Out` are the `{M, F, A}` the process was
+/// scheduled in and out at, or `undefined` (`monitor_long_schedule_proc`,
+/// erl_trace.c).
+pub(crate) fn report_long_schedule(
+    dir: &PidSlotDirectory,
+    atoms: &AtomTable,
+    pid: RawWord,
+    ms: u64,
+    mfas: [Option<Mfa>; 2],
+) {
+    let receivers = monitor_receivers(dir, |_, m| m.long_schedule != 0 && ms > m.long_schedule);
+    if receivers.is_empty() {
+        return;
+    }
+    let mut scratch = Scratch::new();
+    let [in_mfa, out_mfa] = mfas.map(|mfa| match mfa {
+        Some((m, f, a)) => scratch.tuple(&[
+            RawWord::atom(m),
+            RawWord::atom(f),
+            RawWord::small(i64::from(a)),
+        ]),
+        None => RawWord::atom(ATOM_UNDEFINED),
+    });
+    let info = property_list(
+        &mut scratch,
+        atoms,
+        &[("timeout", small(ms)), ("in", in_mfa), ("out", out_mfa)],
+    );
+    let message = monitor_message(scratch, atoms, pid, "long_schedule", info);
+    send_monitor_event(dir, pid, receivers, message);
+}
+
+/// Points `mailbox`'s `long_message_queue` watch at the current limits, as a
+/// process scheduled in re-reads them (`erts_schedule`, erl_process.c).
+pub(crate) fn watch_message_queue(dir: &PidSlotDirectory, mailbox: &mut MailboxQueue) {
+    let generation = dir.monitor_flags.generation();
+    if mailbox.msgq_watch_generation() == Some(generation) {
+        return;
+    }
+    let limits = dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .long_message_queue_limits();
+    mailbox
+        .msgq_watch()
+        .reread(generation, dir.monitor_flags.msgq_epoch(), &limits);
+}
+
+/// Reports `pid`'s `long_message_queue` crossings to the sessions they were for,
+/// `{monitor, Pid, long_message_queue, Long}` (`monitor_generic`, erl_trace.c).
+/// A crossing for a session that has stopped monitoring is dropped.
+pub(crate) fn report_msgq_crossings(
+    dir: &PidSlotDirectory,
+    atoms: &AtomTable,
+    pid: RawWord,
+    crossings: Vec<MsgqCrossing>,
+) {
+    for crossing in crossings {
+        let receivers = monitor_receivers(dir, |session, m| {
+            session == crossing.session && m.long_message_queue.is_some()
+        });
+        let long = RawWord::atom(if crossing.long { ATOM_TRUE } else { ATOM_FALSE });
+        let message = monitor_message(Scratch::new(), atoms, pid, "long_message_queue", long);
+        send_monitor_event(dir, pid, receivers, message);
+    }
+}
+
+/// An exiting process stops receiving system monitor events
+/// (`erts_trace_check_exiting`, erl_trace.c).
+pub(crate) fn forget_exiting_monitor(dir: &PidSlotDirectory, pid: RawWord) {
+    let mut registry = dir.trace_registry.lock().unwrap_or_else(|e| e.into_inner());
+    if registry.forget_monitor_receiver(pid) {
+        dir.monitor_flags.publish(&registry);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -679,7 +868,7 @@ fn session_destroy(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let destroyed = registry.destroy_session(name_atom, weak_id);
-    kctx.dir.monitor_flags.set(registry.monitor_flags());
+    kctx.dir.monitor_flags.publish(&registry);
     drop(registry);
     if destroyed {
         clear_session_on_all_processes(env, kctx, weak_id);

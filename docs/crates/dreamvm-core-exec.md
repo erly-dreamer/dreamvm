@@ -93,7 +93,16 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   `dreamvm-core-actor`. `erlang:trace_delivered/1` is an all-schedulers barrier.
   Profile changes and barriers reach each scheduler through its control queue.
   `runnable_procs` events come from the scheduler's own copy of the profile
-  settings, so unprofiled turns pay nothing.
+  settings, so unprofiled turns pay nothing. System monitor events are sent
+  after the turn or signal drain that caused them, one relaxed load deciding
+  whether a turn is watched: `long_gc` and `large_heap` from
+  `gc_turn_roots_impl` (hibernation excluded), `long_schedule` from the
+  scheduler's own timing of the turn with the functions it was scheduled in and
+  out at, and `long_message_queue` from the process's mailbox watch. Each
+  session's own limit is checked when the event is reported, an event about
+  the monitor process itself is dropped, and an exiting monitor stops
+  receiving them. `erts_debug:set_internal_state/2` accepts OTP's `sleep` and
+  `test_long_gc_sleep` test keys, which make these events deterministic.
 - **Process signals with options and suspension (`cluster`).** `link/1,2`
   (`priority` links), `exit/2,3` and `exit_signal/2,3` share one
   `send_exit_signal_bif` path. Self-sent exit signals fold at the next

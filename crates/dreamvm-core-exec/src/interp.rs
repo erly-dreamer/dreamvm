@@ -7,6 +7,7 @@ use core::cmp::Ordering;
 use core::hint::cold_path;
 
 use dreamvm_core_actor::MaxHeapReached;
+use dreamvm_core_actor::system_monitor::GcWatch;
 use dreamvm_core_actor::{
     ColdSuspendedState, ExecutionHome, LocalTimerWheel, MailboxQueue, OutboundMsg, TurnOutcome,
 };
@@ -2060,6 +2061,11 @@ fn gc_turn_roots_impl(
         env.heap.reserve_fragment(min_free_after);
         return;
     }
+    // A collection a system monitor watches is timed from here
+    // (`garbage_collect`, erl_gc.c); hibernation is not watched.
+    let monitor = dreamvm_core_actor::system_monitor::gc_watch();
+    let monitored = !shrink_to_live && monitor != GcWatch::default();
+    let gc_since = (monitored && monitor.long_gc != 0).then(std::time::Instant::now);
     // After `fullsweep_after` minor collections the next one is a full sweep
     // (`GEN_GCS(p) >= MAX_GEN_GCS(p)` in erl_gc.c). Without an old generation and
     // with no mature data, OTP's `minor_collection` allocates no old heap and
@@ -2195,6 +2201,44 @@ fn gc_turn_roots_impl(
     if !gc_tracers.is_empty() {
         crate::trace_ops::record_gc_trace(env, &gc_tracers, end_tag, reclaimed);
     }
+    if monitored {
+        record_monitored_gc(env, monitor, gc_since);
+    }
+}
+
+/// Checks a finished collection against the system monitor limits
+/// (`garbage_collect`, erl_gc.c): `long_gc` when it took more whole
+/// milliseconds than the limit, `large_heap` when the young and old heap blocks
+/// together reach it. Each session's own limit is checked when the event is
+/// reported.
+#[cold]
+fn record_monitored_gc(
+    env: &InterpTurnEnv<'_, '_>,
+    monitor: GcWatch,
+    since: Option<std::time::Instant>,
+) {
+    use dreamvm_core_actor::system_monitor::{GcEvent, record_gc};
+    let long_gc = since.and_then(|since| {
+        if monitor.test_sleep != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(monitor.test_sleep));
+        }
+        let ms = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+        (ms != 0 && ms > monitor.long_gc).then_some(ms)
+    });
+    let heap = &*env.heap;
+    let blocks = (heap.heap_block_words() + heap.old.len()) as u64;
+    let large_heap = (monitor.large_heap != 0 && blocks >= monitor.large_heap).then_some(blocks);
+    if long_gc.is_none() && large_heap.is_none() {
+        return;
+    }
+    let [old_block, block, mbuf, _recent, stack, old, young, ..] =
+        crate::emulator_log::gc_info_values(heap, env.stack_words()).map(|v| v as u64);
+    record_gc(GcEvent {
+        pid: env.self_pid,
+        long_gc,
+        large_heap,
+        sizes: [old_block, block, mbuf, stack, old, young],
+    });
 }
 
 /// A BEAM process's collection roots in one vector, in the order [`Self::scatter`]

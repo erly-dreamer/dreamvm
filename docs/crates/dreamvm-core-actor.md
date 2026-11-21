@@ -98,7 +98,18 @@ heap, and one causal message/monitor/link/alias contract.
 - **Trace registry (`trace_registry`).** The per-VM owner of the legacy and
   session system monitors, the system profile, and trace sessions. It also
   holds the per-shard control items, trace-delivered barriers and profile
-  changes, that ride the scheduler's existing spawn flag.
+  changes, that ride the scheduler's existing spawn flag. `MonitorFlags`
+  mirrors what emit sites test (which monitors have a receiver, and the lowest
+  `long_gc`, `long_schedule` and `large_heap` limits) in relaxed atomics that
+  stay zero while nothing is monitored.
+- **System monitor event sources (`system_monitor`).** A scheduler arms a
+  monitored turn's collections with the published limits through a
+  thread-local, and takes the `long_gc` and `large_heap` events they recorded
+  afterwards. A `MailboxQueue` keeps a `MsgqWatch` in its side table while some
+  session monitors `long_message_queue`: every push and removal checks the
+  queue length against each session's `On` and `Off` limits with OTP's
+  hysteresis and records the crossing for the scheduler to report. A queue
+  without a watch pays one branch.
 - **Rust home process effects (`homes::ProcessEffect`).** Async, thread, and
   scoped homes queue `Link`, `Unlink`, `Monitor`, `Demonitor`, and `Exit` as
   one `ProcessEffect` in the same channel as their sends, so signals from one

@@ -1244,6 +1244,26 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 - **Test:** `dream_preloaded_atom_keyed_maps_match_pinned_otp` in
   `crates/dreamvm-cli/tests/dream_preloaded_atom_order_diff.rs`.
 
+## System monitor limits are exclusive
+
+- **Audit:** does a `system_monitor` emitter fire when a collection's time or
+  heap size, or a turn's time, equals its limit?
+- **Mechanism:** the `erlang:system_monitor/2` documentation says an event is
+  sent when a collection or a schedule "takes at least" the limit, or a heap
+  "is at least" the limit. OTP 29.0.5 checks each session with
+  `time-1 > limit-1` and `size-1 > limit-1` (`monitor_long_gc`,
+  `monitor_large_heap`, `monitor_long_schedule_proc` in erl_trace.c), so a
+  value equal to the limit sends nothing: a process spawned with
+  `{min_heap_size, 17731}` reports `large_heap` under a limit of 17730 and not
+  under 17731. `long_message_queue` is inclusive at both ends: `true` when the
+  queue length reaches `On`, `false` when it falls to `Off`.
+- **Mitigation:** compare strictly above the limit, and keep a probe's sleep
+  or work clear of the limit, since a collection or turn that lands on it
+  passes on one run and not the next.
+- **Authority:** pinned `erts/emulator/beam/erl_trace.c` and `erl_gc.c`
+  (`garbage_collect`).
+- **Test:** `dream_system_monitor_events_diff`'s `limit` rows.
+
 ## rustix Unix-domain addresses that fill `sun_path`
 
 - **Audit:** does code turn a kernel-reported `AF_UNIX` address into a rustix

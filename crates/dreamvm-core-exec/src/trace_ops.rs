@@ -662,7 +662,8 @@ pub fn monitor_busy_port(kctx: &mut KernelTurnCtx<'_>, pid: RawWord, port: RawWo
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .busy_receivers(false);
-    for receiver in receivers {
+    // The dispatcher drops an event about the monitor itself (`sys_msg_dispatcher_func`).
+    for receiver in receivers.into_iter().filter(|&r| r != pid) {
         let payload = tuple_term(&[
             word(RawWord::atom(dreamvm_core_word::static_atom("monitor"))),
             word(pid),
@@ -3224,7 +3225,7 @@ fn eval_erlang_trace(
             if new_procs {
                 registry.change_new_procs(session, how, mask, default_tracer);
             }
-            kctx.dir.monitor_flags.set(registry.monitor_flags());
+            kctx.dir.monitor_flags.publish(&registry);
         }
         return Ok(RawWord::small(matches));
     }
@@ -5225,6 +5226,19 @@ pub(crate) fn try_eval_internal_state_bif(
         }
         (true, Some("debugger_support")) => RawWord::atom(ATOM_BADARG),
         (true, Some("ets_force_trap")) => RawWord::atom(atoms.intern("notsup")),
+        // Every collection a `long_gc` monitor times sleeps this long first.
+        (true, Some("test_long_gc_sleep")) if value.as_small().is_some_and(|ms| ms >= 0) => {
+            let ms = value.as_small().map_or(0, i64::unsigned_abs);
+            kctx.dir.monitor_flags.set_test_long_gc_sleep(ms);
+            RawWord::atom(ATOM_TRUE)
+        }
+        // Puts the scheduler thread to sleep, as the test feature means to: the
+        // turn runs that much longer without scheduling out.
+        (true, Some("sleep")) if value.as_small().is_some() => {
+            let ms = value.as_small().map_or(0, |ms| ms.max(0).unsigned_abs());
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            RawWord::atom(ATOM_TRUE)
+        }
         _ => return raise(env, ATOM_BADARG),
     };
     Some(Ok(answer))

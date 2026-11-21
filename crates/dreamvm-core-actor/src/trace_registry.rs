@@ -8,7 +8,7 @@
 //! mirrored in atomics that stay zero while nothing is monitored.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use dreamvm_core_word::RawWord;
 
@@ -404,6 +404,28 @@ impl TraceRegistry {
             .collect()
     }
 
+    /// The legacy session's monitor settings (keyed `None`), then each dynamic
+    /// session's (keyed by its weak id).
+    pub fn monitor_specs(&self) -> impl Iterator<Item = (Option<i64>, &SystemMonitorSpec)> {
+        core::iter::once((None, &self.legacy_monitor))
+            .chain(self.sessions.iter().map(|s| (Some(s.weak_id), &s.monitor)))
+    }
+
+    /// A monitor's receiver has exited: each session it received for keeps its
+    /// options but has no receiver (`exiting_reset`, erl_trace.c), so
+    /// `system_monitor/0` answers `undefined` and no event is built for it.
+    /// Returns whether any session changed.
+    pub fn forget_monitor_receiver(&mut self, exiting: RawWord) -> bool {
+        let mut changed = false;
+        let specs = core::iter::once(&mut self.legacy_monitor)
+            .chain(self.sessions.iter_mut().map(|s| &mut s.monitor));
+        for spec in specs.filter(|m| m.receiver == Some(exiting)) {
+            spec.receiver = None;
+            changed = true;
+        }
+        changed
+    }
+
     /// The flags hot paths consult, recomputed after every change.
     pub fn monitor_flags(&self) -> u32 {
         let new_ports = if self.new_ports.is_empty() {
@@ -416,19 +438,49 @@ impl TraceRegistry {
         } else {
             NEW_PROCS_TRACED
         };
+        let bit = |on: bool, flag: u32| if on { flag } else { 0 };
         new_ports
             | new_procs
-            | core::iter::once(&self.legacy_monitor)
-                .chain(self.sessions.iter().map(|s| &s.monitor))
-                .filter(|m| m.receiver.is_some())
-                .fold(0, |acc, m| {
-                    acc | if m.busy_port { MONITOR_BUSY_PORT } else { 0 }
-                        | if m.busy_dist_port {
-                            MONITOR_BUSY_DIST_PORT
-                        } else {
-                            0
-                        }
+            | self
+                .monitor_specs()
+                .filter(|(_, m)| m.receiver.is_some())
+                .fold(0, |acc, (_, m)| {
+                    acc | MONITOR_RECEIVER
+                        | bit(m.busy_port, MONITOR_BUSY_PORT)
+                        | bit(m.busy_dist_port, MONITOR_BUSY_DIST_PORT)
+                        | bit(m.long_gc != 0, MONITOR_LONG_GC)
+                        | bit(m.large_heap != 0, MONITOR_LARGE_HEAP)
+                        | bit(m.long_schedule != 0, MONITOR_LONG_SCHEDULE)
+                        | bit(m.long_message_queue.is_some(), MONITOR_LONG_MSGQ)
                 })
+    }
+
+    /// The lowest limit of each kind over the sessions with a receiver, `0`
+    /// where none sets one (`set_sysmon_global_limit`, erl_bif_trace.c): an
+    /// emit site compares against it before it looks at each session.
+    pub fn monitor_limits(&self) -> SystemMonitorLimits {
+        let lowest = |limit: fn(&SystemMonitorSpec) -> u64| {
+            self.monitor_specs()
+                .filter(|(_, m)| m.receiver.is_some())
+                .map(|(_, m)| limit(m))
+                .filter(|&l| l != 0)
+                .min()
+                .unwrap_or(0)
+        };
+        SystemMonitorLimits {
+            long_gc: lowest(|m| m.long_gc),
+            long_schedule: lowest(|m| m.long_schedule),
+            large_heap: lowest(|m| m.large_heap),
+        }
+    }
+
+    /// Each session's `{long_message_queue, {Off, On}}` with a receiver, as
+    /// `(session, Off, On)`.
+    pub fn long_message_queue_limits(&self) -> Vec<(Option<i64>, u64, u64)> {
+        self.monitor_specs()
+            .filter(|(_, m)| m.receiver.is_some())
+            .filter_map(|(session, m)| m.long_message_queue.map(|(off, on)| (session, off, on)))
+            .collect()
     }
 }
 
@@ -440,19 +492,97 @@ pub const MONITOR_BUSY_DIST_PORT: u32 = 1 << 1;
 pub const NEW_PORTS_TRACED: u32 = 1 << 2;
 /// [`TraceRegistry::monitor_flags`] bit: some session traces `new_processes`.
 pub const NEW_PROCS_TRACED: u32 = 1 << 3;
+/// [`TraceRegistry::monitor_flags`] bit: some session monitors `long_gc`.
+pub const MONITOR_LONG_GC: u32 = 1 << 4;
+/// [`TraceRegistry::monitor_flags`] bit: some session monitors `large_heap`.
+pub const MONITOR_LARGE_HEAP: u32 = 1 << 5;
+/// [`TraceRegistry::monitor_flags`] bit: some session monitors `long_schedule`.
+pub const MONITOR_LONG_SCHEDULE: u32 = 1 << 6;
+/// [`TraceRegistry::monitor_flags`] bit: some session monitors `long_message_queue`.
+pub const MONITOR_LONG_MSGQ: u32 = 1 << 7;
+/// [`TraceRegistry::monitor_flags`] bit: some session has a monitor receiver,
+/// whose exit ends its monitoring.
+pub const MONITOR_RECEIVER: u32 = 1 << 8;
+/// The [`TraceRegistry::monitor_flags`] bits a process turn acts on.
+pub const MONITOR_TURN_MASK: u32 =
+    MONITOR_LONG_GC | MONITOR_LARGE_HEAP | MONITOR_LONG_SCHEDULE | MONITOR_LONG_MSGQ;
 
-/// Relaxed mirror of [`TraceRegistry::monitor_flags`] for emit sites.
+/// The lowest `long_gc` and `long_schedule` milliseconds and `large_heap`
+/// words any session monitors, `0` for off (`erts_system_monitor_long_gc`,
+/// `erts_system_monitor_long_schedule`, `erts_system_monitor_large_heap`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemMonitorLimits {
+    pub long_gc: u64,
+    pub long_schedule: u64,
+    pub large_heap: u64,
+}
+
+/// Relaxed mirror of the registry's monitor settings for emit sites: its
+/// [`TraceRegistry::monitor_flags`] and [`TraceRegistry::monitor_limits`],
+/// republished after every change. Everything stays zero while nothing is
+/// monitored, so an emit site pays one load.
 #[derive(Debug, Default)]
-pub struct MonitorFlags(AtomicU32);
+pub struct MonitorFlags {
+    flags: AtomicU32,
+    long_gc: AtomicU64,
+    long_schedule: AtomicU64,
+    large_heap: AtomicU64,
+    /// Counts publications, so a process's `long_message_queue` watch knows
+    /// when to reread the sessions' limits.
+    generation: AtomicU64,
+    /// Counts the times `long_message_queue` monitoring stopped altogether,
+    /// which ends every process's long-queue state (`erts_schedule` clears
+    /// `ERTS_PSD_SYSMON_MSGQ_LEN_LOW` while nothing monitors queues).
+    msgq_epoch: AtomicU64,
+    /// `erts_debug:set_internal_state(test_long_gc_sleep, Ms)`: milliseconds
+    /// every monitored collection sleeps before it is timed as finished
+    /// (`erts_test_long_gc_sleep`, erl_gc.c).
+    test_long_gc_sleep: AtomicU64,
+}
 
 impl MonitorFlags {
     #[inline(always)]
     pub fn get(&self) -> u32 {
-        self.0.load(Ordering::Relaxed)
+        self.flags.load(Ordering::Relaxed)
     }
 
-    pub fn set(&self, flags: u32) {
-        self.0.store(flags, Ordering::Relaxed);
+    /// Republishes `registry`'s settings.
+    pub fn publish(&self, registry: &TraceRegistry) {
+        let limits = registry.monitor_limits();
+        self.long_gc.store(limits.long_gc, Ordering::Relaxed);
+        self.long_schedule
+            .store(limits.long_schedule, Ordering::Relaxed);
+        self.large_heap.store(limits.large_heap, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        let flags = registry.monitor_flags();
+        let before = self.flags.swap(flags, Ordering::Relaxed);
+        if before & MONITOR_LONG_MSGQ != 0 && flags & MONITOR_LONG_MSGQ == 0 {
+            self.msgq_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn limits(&self) -> SystemMonitorLimits {
+        SystemMonitorLimits {
+            long_gc: self.long_gc.load(Ordering::Relaxed),
+            long_schedule: self.long_schedule.load(Ordering::Relaxed),
+            large_heap: self.large_heap.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    pub fn msgq_epoch(&self) -> u64 {
+        self.msgq_epoch.load(Ordering::Relaxed)
+    }
+
+    pub fn test_long_gc_sleep(&self) -> u64 {
+        self.test_long_gc_sleep.load(Ordering::Relaxed)
+    }
+
+    pub fn set_test_long_gc_sleep(&self, ms: u64) {
+        self.test_long_gc_sleep.store(ms, Ordering::Relaxed);
     }
 }
 

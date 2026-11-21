@@ -124,6 +124,7 @@ pub mod io_port_driver;
 pub mod kernel;
 pub mod observability;
 pub mod port_trace;
+pub mod system_monitor;
 pub mod trace_registry;
 
 pub use homes::{
@@ -531,6 +532,9 @@ struct MailboxSide {
     /// for such a send (`erts_send_message`, erl_message.c). The collector roots them
     /// with the unread messages.
     self_sends: VecDeque<RawWord>,
+    /// `long_message_queue` monitoring of this queue's length, while some
+    /// session monitors it.
+    msgq: Option<system_monitor::MsgqWatch>,
 }
 
 impl Default for MailboxQueue {
@@ -567,11 +571,53 @@ impl MailboxQueue {
         self.side.as_mut()?.self_sends.pop_front()
     }
 
+    /// The generation of the `long_message_queue` limits this queue watches
+    /// for, if it watches.
+    pub fn msgq_watch_generation(&self) -> Option<u64> {
+        Some(self.side.as_ref()?.msgq.as_ref()?.generation)
+    }
+
+    /// This queue's `long_message_queue` watch, started if it had none.
+    pub fn msgq_watch(&mut self) -> &mut system_monitor::MsgqWatch {
+        self.side_mut().msgq.get_or_insert_with(Default::default)
+    }
+
+    /// The `long_message_queue` crossings not reported yet.
+    pub fn take_msgq_crossings(&mut self) -> Vec<system_monitor::MsgqCrossing> {
+        self.side
+            .as_mut()
+            .and_then(|side| side.msgq.as_mut())
+            .map_or_else(Vec::new, system_monitor::MsgqWatch::take_crossings)
+    }
+
+    /// Checks a grown queue against its `long_message_queue` limits
+    /// (`erts_chk_sys_mon_long_msgq_on`).
+    #[inline(always)]
+    fn note_grown(&mut self) {
+        if let Some(side) = self.side.as_deref_mut()
+            && let Some(watch) = side.msgq.as_mut()
+        {
+            watch.grew(self.unread_count);
+        }
+    }
+
+    /// Checks a shrunk queue against its `long_message_queue` limits
+    /// (`erts_chk_sys_mon_long_msgq_off`).
+    #[inline(always)]
+    fn note_shrunk(&mut self) {
+        if let Some(side) = self.side.as_deref_mut()
+            && let Some(watch) = side.msgq.as_mut()
+        {
+            watch.shrank(self.unread_count);
+        }
+    }
+
     #[inline(always)]
     pub fn push_back(&mut self, msg: RawWord) {
         self.entries.push(msg);
         if msg != MAILBOX_TOMBSTONE {
             self.unread_count = self.unread_count.saturating_add(1);
+            self.note_grown();
         }
     }
 
@@ -581,6 +627,7 @@ impl MailboxQueue {
         self.entries.push(msg);
         if msg != MAILBOX_TOMBSTONE {
             self.unread_count = self.unread_count.saturating_add(1);
+            self.note_grown();
         }
         if let Some(tok) = seq_tok {
             self.side_mut().seq_tokens.push((abs_idx, tok));
@@ -618,6 +665,7 @@ impl MailboxQueue {
         self.entries.insert(ins_abs, msg);
         if msg != MAILBOX_TOMBSTONE {
             self.unread_count = self.unread_count.saturating_add(1);
+            self.note_grown();
         }
         if let Some(vec) = self.seq_tokens_mut() {
             for (idx, _) in vec.iter_mut() {
@@ -669,6 +717,7 @@ impl MailboxQueue {
         self.entries.extend_from_slice(msgs);
         self.entries[ins_abs..].rotate_right(n);
         self.unread_count = self.unread_count.saturating_add(n as u32);
+        self.note_grown();
         if let Some(vec) = self.seq_tokens_mut() {
             for (idx, _) in vec.iter_mut() {
                 if (*idx as usize) >= ins_abs {
@@ -718,6 +767,7 @@ impl MailboxQueue {
             idx += 1;
             if w != MAILBOX_TOMBSTONE {
                 self.unread_count = self.unread_count.saturating_sub(1);
+                self.note_shrunk();
                 *prio_count = prio_count.saturating_sub(1);
                 *msg_head = idx as u32;
                 *save_cursor = 0;
@@ -860,6 +910,7 @@ impl MailboxQueue {
         {
             *slot = MAILBOX_TOMBSTONE;
             self.unread_count = self.unread_count.saturating_sub(1);
+            self.note_shrunk();
         }
         if *save_cursor == 0 {
             let mut h = (*msg_head as usize) + 1;

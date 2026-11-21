@@ -165,6 +165,106 @@ fn current_mfa(actor: &Actor, code_server: &CodeServer) -> Option<(u32, u32, u32
     }
 }
 
+/// Whether `actor` has not run yet: it waits at the entry of the function it was
+/// spawned in, with no frame and no reduction spent. OTP's process is then in
+/// no function (`beam_apply`); one that ran and waits in a `receive` at a
+/// function's entry is indistinguishable here while it has spent no reductions.
+fn never_ran(actor: &Actor, code_server: &CodeServer) -> bool {
+    match &actor.exec.home {
+        ExecutionHome::Beam(beam) => {
+            let module = code_server
+                .get_by_id(beam.active_mod_id)
+                .unwrap_or(&beam.module);
+            actor.hot.total_reds == 0
+                && beam.call_frames.is_empty()
+                && beam.saved_words.is_empty()
+                && module.find_function_by_entry_pc(actor.hot.pc).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// What a turn or a signal drain reports to the system monitors afterwards.
+#[derive(Default)]
+struct MonitorReport {
+    gc: Vec<dreamvm_core_actor::system_monitor::GcEvent>,
+    crossings: Vec<dreamvm_core_actor::system_monitor::MsgqCrossing>,
+    /// A `long_schedule` turn's milliseconds and its in and out functions.
+    long_schedule: Option<(u64, [Option<crate::system_trace::Mfa>; 2])>,
+}
+
+/// Starts watching a turn or signal drain for the system monitor events of
+/// `flags`: its collections, and its process's message queue length.
+#[cold]
+fn begin_monitored(
+    dir: &PidSlotDirectory,
+    flags: u32,
+    mailbox: &mut dreamvm_core_actor::MailboxQueue,
+) {
+    use dreamvm_core_actor::trace_registry::{
+        MONITOR_LARGE_HEAP, MONITOR_LONG_GC, MONITOR_LONG_MSGQ,
+    };
+    if flags & (MONITOR_LONG_GC | MONITOR_LARGE_HEAP) != 0 {
+        let limits = dir.monitor_flags.limits();
+        dreamvm_core_actor::system_monitor::arm_gc(dreamvm_core_actor::system_monitor::GcWatch {
+            long_gc: limits.long_gc,
+            large_heap: limits.large_heap,
+            test_sleep: dir.monitor_flags.test_long_gc_sleep(),
+        });
+    }
+    if flags & MONITOR_LONG_MSGQ != 0 {
+        crate::system_trace::watch_message_queue(dir, mailbox);
+    }
+}
+
+/// Ends what [`begin_monitored`] started, taking the events it recorded.
+#[cold]
+fn end_monitored(flags: u32, mailbox: &mut dreamvm_core_actor::MailboxQueue) -> MonitorReport {
+    use dreamvm_core_actor::trace_registry::{
+        MONITOR_LARGE_HEAP, MONITOR_LONG_GC, MONITOR_LONG_MSGQ,
+    };
+    MonitorReport {
+        gc: if flags & (MONITOR_LONG_GC | MONITOR_LARGE_HEAP) != 0 {
+            dreamvm_core_actor::system_monitor::disarm_gc()
+        } else {
+            Vec::new()
+        },
+        crossings: if flags & MONITOR_LONG_MSGQ != 0 {
+            mailbox.take_msgq_crossings()
+        } else {
+            Vec::new()
+        },
+        long_schedule: None,
+    }
+}
+
+/// Sends `pid`'s system monitor events.
+#[cold]
+fn send_monitor_report(
+    dir: &PidSlotDirectory,
+    atoms: &AtomTable,
+    pid: RawWord,
+    report: MonitorReport,
+) {
+    if let Some((ms, mfas)) = report.long_schedule {
+        crate::system_trace::report_long_schedule(dir, atoms, pid, ms, mfas);
+    }
+    for event in &report.gc {
+        crate::system_trace::report_gc_event(dir, atoms, event);
+    }
+    crate::system_trace::report_msgq_crossings(dir, atoms, pid, report.crossings);
+}
+
+/// The millisecond clock `long_schedule` measures with (`erts_timestamp_millis`).
+fn schedule_clock_ms() -> u64 {
+    u64::try_from(
+        dreamvm_core_heap::clock::core_monotonic_epoch()
+            .elapsed()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
 /// `trace_sched` (`erl_trace.c`): `{trace, Pid, What, Where}` for each session
 /// tracing the process for one of `bits`. `Where` is the `{M, F, A}` the
 /// process is in, or `0`, which is all an exiting process reports.
@@ -8487,6 +8587,11 @@ impl SchedulerShard {
                 core::mem::replace(&mut self.drain_signals, Vec::new_in(OriginAlloc::new()));
             batch.reverse();
             if let Some(Some(actor)) = self.slots.get_mut(idx) {
+                let monitored = self.dir.monitor_flags.get()
+                    & dreamvm_core_actor::trace_registry::MONITOR_TURN_MASK;
+                if monitored != 0 {
+                    begin_monitored(&self.dir, monitored, &mut actor.exec.mailbox);
+                }
                 let mut receive_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
                 while let Some(sig) = batch.pop() {
                     let changes_tracing = matches!(sig, SignalEnvelope::SetTrace { .. });
@@ -8634,6 +8739,10 @@ impl SchedulerShard {
                         }
                     }
                 }
+                if monitored != 0 {
+                    let report = end_monitored(monitored, &mut actor.exec.mailbox);
+                    send_monitor_report(&self.dir, &self.atoms, actor.hot.pid, report);
+                }
             }
             // Signals behind the one that ended the process are answered as
             // signals to an exited process (`erts_proc_sig_handle_exit`).
@@ -8736,7 +8845,7 @@ impl SchedulerShard {
         // the code server's reply to a load: the turn must see that code.
         self.refresh_code_view();
 
-        let (pid, outcome, self_term) = {
+        let (pid, outcome, self_term, monitor_report) = {
             let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) else {
                 return false;
             };
@@ -8800,6 +8909,22 @@ impl SchedulerShard {
             self.turn_events.clear();
             let mut self_term: Option<DetachedTerm> = None;
             let prev_gc_count = actor.exec.heap.gc_count;
+            // One relaxed load decides whether a system monitor watches this turn.
+            let monitored = self.dir.monitor_flags.get()
+                & dreamvm_core_actor::trace_registry::MONITOR_TURN_MASK;
+            let scheduled_in = if monitored != 0 {
+                begin_monitored(&self.dir, monitored, &mut actor.exec.mailbox);
+                (monitored & dreamvm_core_actor::trace_registry::MONITOR_LONG_SCHEDULE != 0).then(
+                    || {
+                        let in_mfa = (!never_ran(actor, &self.code_server))
+                            .then(|| current_mfa(actor, &self.code_server))
+                            .flatten();
+                        (schedule_clock_ms(), in_mfa)
+                    },
+                )
+            } else {
+                None
+            };
 
             // A snapshot that holds every module this turn's code view can run, published
             // here if one loaded since the last publication; otherwise the newest one, for
@@ -8946,6 +9071,25 @@ impl SchedulerShard {
                 }
             };
 
+            let monitor_report = (monitored != 0).then(|| {
+                let mut report = end_monitored(monitored, &mut actor.exec.mailbox);
+                report.long_schedule = scheduled_in.and_then(|(since, in_mfa)| {
+                    let ms = schedule_clock_ms().saturating_sub(since);
+                    let limit = self.dir.monitor_flags.limits().long_schedule;
+                    (limit != 0 && ms > limit).then(|| {
+                        // A process that exits schedules out of no function.
+                        let exited = matches!(
+                            outcome.view(),
+                            TurnOutcomeView::Completed(_) | TurnOutcomeView::Fault(_)
+                        );
+                        let out_mfa = (!exited)
+                            .then(|| current_mfa(actor, &self.code_server))
+                            .flatten();
+                        (ms, [in_mfa, out_mfa])
+                    })
+                });
+                report
+            });
             let consumed = reduction_budget.saturating_sub(actor.hot.reds);
             let consumed = consumed.saturating_add(
                 u32::try_from(actor.take_reductions_overdraft()).unwrap_or(u32::MAX),
@@ -8983,7 +9127,7 @@ impl SchedulerShard {
                     outcome.kind as u64,
                 );
             }
-            (pid, outcome, self_term)
+            (pid, outcome, self_term, monitor_report)
         };
 
         // Flush any legacy `outbox` messages emitted by `AsyncTurnCtx::send`.
@@ -9041,6 +9185,9 @@ impl SchedulerShard {
             self.dispatch_turn_event(slot_idx, pid, ev);
         }
         self.turn_events = events;
+        if let Some(report) = monitor_report {
+            send_monitor_report(&self.dir, &self.atoms, pid, report);
+        }
 
         if !matches!(
             outcome.view(),
@@ -9922,6 +10069,10 @@ impl SchedulerShard {
         let pid = actor.hot.pid;
         // The name is free before linked processes see the exit.
         self.dir.unregister_pid(pid);
+        if self.dir.monitor_flags.get() & dreamvm_core_actor::trace_registry::MONITOR_RECEIVER != 0
+        {
+            crate::system_trace::forget_exiting_monitor(&self.dir, pid);
+        }
         let total_reds = actor.hot.total_reds;
         dreamvm_core_actor::release_suspend_on_exit(&mut actor, &self.dir);
         let links = core::mem::replace(&mut actor.exec.links, Vec::new_in(OriginAlloc::new()));

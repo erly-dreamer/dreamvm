@@ -14,12 +14,12 @@ use dreamvm_core_word::{
 };
 
 /// Builds a term on a private heap.
-struct Scratch {
+pub(crate) struct Scratch {
     heap: RegionOwner,
 }
 
 impl Scratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             heap: RegionOwner::with_capacity(256, 0),
         }
@@ -33,13 +33,13 @@ impl Scratch {
         idx
     }
 
-    fn tuple(&mut self, elems: &[RawWord]) -> RawWord {
+    pub(crate) fn tuple(&mut self, elems: &[RawWord]) -> RawWord {
         let idx = self.push(&[RawWord::tuple_header(elems.len())]);
         self.push(elems);
         RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
     }
 
-    fn list(&mut self, items: &[RawWord]) -> RawWord {
+    pub(crate) fn list(&mut self, items: &[RawWord]) -> RawWord {
         items.iter().rev().fold(RawWord::nil(), |tail, &head| {
             RawWord::direct(TAG_CONS, SPACE_YOUNG, self.push(&[head, tail]))
         })
@@ -65,7 +65,7 @@ impl Scratch {
         }
     }
 
-    fn detach(mut self, term: RawWord) -> DetachedTerm {
+    pub(crate) fn detach(mut self, term: RawWord) -> DetachedTerm {
         DetachedTerm::from_owner(&mut self.heap, term)
     }
 }
