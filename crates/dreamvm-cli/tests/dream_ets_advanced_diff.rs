@@ -28,6 +28,7 @@
 //!   `ordered_set` + `bag` behaviour.
 //! - `select/3` + `match/3` + `match_object/3` continuation drain (paged to
 //!   exhaustion); `select_count/2`, `select_delete/2`, `match_delete/2`.
+//!   A continuation stays resumable after any number of later selects.
 //! - `ordered_set`: mixed-type term-compare iteration order, `first/last`,
 //!   `next/prev`, partially-bound keys, bound-range select, `select_reverse/2`.
 //! - `bag` / `duplicate_bag`: duplicate insert, `delete_object`, `member`.
@@ -385,6 +386,19 @@ continuations() ->
         Rest = element(5, C),
         {length(Page), lists:sort(drain({Page, C})),
          Rest =:= element(5, C)}
+    end),
+    %% A continuation's compiled match spec lives as long as a term names it:
+    %% neither later selects nor later compiles retire it.
+    p("sel3_cont_outlives_later_selects", fun() ->
+        T = ets:new(t, [ordered_set]),
+        ets:insert(T, [{N, row} || N <- lists:seq(1, 3)]),
+        MS = [{'_', [], ['$_']}],
+        {First, C} = ets:select(T, MS, 1),
+        Compiled = ets:match_spec_compile(MS),
+        [ets:select(T, MS, 1) || _ <- lists:seq(1, 20000)],
+        [ets:match_spec_compile(MS) || _ <- lists:seq(1, 20000)],
+        {First, drain(ets:select(C)), ets:is_compiled_ms(Compiled),
+         ets:is_compiled_ms(element(5, C)), ets:match_spec_run([{a}], Compiled)}
     end),
     p("sel3_eot", fun() ->
         T = ets:new(t, [set]), ets:insert(T, {a, 1}),

@@ -13,6 +13,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv};
 use dreamvm_core_heap::bigint::from_u64;
+use dreamvm_core_heap::cold_resources::{
+    SharedColdResourceTable, alloc_cold_handle_in_heap, read_cold_handle_in_heap,
+};
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::ets::ETS_TID_REF_FLAG;
 use dreamvm_core_heap::ets_full::{
@@ -31,20 +34,14 @@ pub use crate::types::{
     AccessMode, TableId, TableType, WriteConcurrency, effective_write_concurrency,
 };
 
-/// Reserved `HDR_LOCAL_REF` bit marking a compiled match-specification handle (`ets:match_spec_compile/1`).
-pub const ETS_CMS_REF_FLAG: u64 = 1_u64 << 60;
-
 /// Reserved `HDR_LOCAL_REF` bit marking an `ets:internal_request_all/0` reply tag reference.
 pub const ETS_REQ_REF_FLAG: u64 = 1_u64 << 59;
 
-const ETS_REF_KIND_MASK: u64 = ETS_TID_REF_FLAG | ETS_CMS_REF_FLAG | ETS_REQ_REF_FLAG;
+const ETS_REF_KIND_MASK: u64 = ETS_TID_REF_FLAG | ETS_REQ_REF_FLAG;
 const ETS_REF_ID_MASK: u64 = (1_u64 << 59) - 1;
 
 /// OTP default `+e` maximum table floor.
 pub const DEFAULT_MAX_TABLES: u32 = 8_192;
-
-/// Maximum retained pagination continuation entries per registry before oldest eviction.
-const MAX_LIVE_CONTINUATIONS: usize = 16_384;
 
 /// Maximum explicit lock count accepted by `{write_concurrency, {debug_hash_fixed_number_of_locks, N}}`.
 const MAX_EXPLICIT_LOCKS: i64 = 32_768;
@@ -1505,21 +1502,40 @@ struct OrderedCont {
     reverse: bool,
 }
 
+/// The payload of a compiled match specification's magic reference
+/// (`ets:match_spec_compile/1` and a select continuation's `MatchSpec`): a
+/// VM cold handle, so it lives exactly as long as some term names it.
 struct CompiledSpecs {
     table: Arc<CompiledMatchSpec>,
+    /// The `match_spec_run_r/3` form, compiled only by `match_spec_compile/1`.
     run: Option<Arc<CompiledMatchSpec>>,
+}
+
+/// The compiled specification the handle `w` names, while it is live.
+fn compiled_specs<R>(
+    heap: &HeapMut<'_>,
+    cold: &SharedColdResourceTable,
+    w: RawWord,
+    f: impl FnOnce(&CompiledSpecs) -> R,
+) -> Option<R> {
+    let id = read_cold_handle_in_heap(heap, w)?;
+    cold.with_resource::<CompiledSpecs, R>(id.slot_idx, id.generation, f)
+}
+
+/// A new magic reference to `specs` in `heap`.
+fn alloc_compiled_specs(
+    heap: &mut HeapMut<'_>,
+    cold: &SharedColdResourceTable,
+    specs: CompiledSpecs,
+) -> RawWord {
+    alloc_cold_handle_in_heap(heap, &cold.alloc_resource(specs))
 }
 
 struct CoreEtsRegistryInner {
     tables: HashMap<u64, Arc<CoreEtsTable>>,
     named: HashMap<u32, u64>,
     order: Vec<u64>,
-    /// Compiled-spec ids made by chunked selects, oldest first: a continuation
-    /// names one, and the oldest are dropped past `MAX_LIVE_CONTINUATIONS`.
-    select_specs: VecDeque<u64>,
-    compiled_specs: HashMap<u64, CompiledSpecs>,
     next_id: u64,
-    next_cms_id: u64,
     next_req_id: u64,
     max_tables: u32,
 }
@@ -1567,10 +1583,7 @@ impl CoreEtsRegistry {
                 tables: HashMap::new(),
                 named: HashMap::new(),
                 order: Vec::new(),
-                select_specs: VecDeque::new(),
-                compiled_specs: HashMap::new(),
                 next_id: 1,
-                next_cms_id: 1,
                 next_req_id: 1,
                 max_tables: DEFAULT_MAX_TABLES,
             }),
@@ -2322,44 +2335,28 @@ impl CoreEtsRegistry {
     }
 
     /// A reference naming `ms` for a select continuation (`MSRef`).
-    fn alloc_select_spec(&self, heap: &mut HeapMut<'_>, ms: &Arc<CompiledMatchSpec>) -> RawWord {
-        let id = {
-            let mut guard = self
-                .inner
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let id = guard.next_cms_id;
-            guard.next_cms_id = id.wrapping_add(1).max(1);
-            while guard.select_specs.len() >= MAX_LIVE_CONTINUATIONS {
-                if let Some(oldest) = guard.select_specs.pop_front() {
-                    guard.compiled_specs.remove(&oldest);
-                }
-            }
-            guard.select_specs.push_back(id);
-            guard.compiled_specs.insert(
-                id,
-                CompiledSpecs {
-                    table: Arc::clone(ms),
-                    run: None,
-                },
-            );
-            id
-        };
-        heap.alloc_local_ref(ETS_CMS_REF_FLAG | (id & ETS_REF_ID_MASK))
+    fn alloc_select_spec(
+        heap: &mut HeapMut<'_>,
+        cold: &SharedColdResourceTable,
+        ms: &Arc<CompiledMatchSpec>,
+    ) -> RawWord {
+        alloc_compiled_specs(
+            heap,
+            cold,
+            CompiledSpecs {
+                table: Arc::clone(ms),
+                run: None,
+            },
+        )
     }
 
     /// The table form of the compiled match specification `w` names.
-    fn select_spec(&self, heap: &HeapMut<'_>, w: RawWord) -> Option<Arc<CompiledMatchSpec>> {
-        let ref_id = read_local_ref_id(heap, w)?;
-        if (ref_id & ETS_REF_KIND_MASK) != ETS_CMS_REF_FLAG {
-            return None;
-        }
-        self.inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .compiled_specs
-            .get(&(ref_id & ETS_REF_ID_MASK))
-            .map(|c| Arc::clone(&c.table))
+    fn select_spec(
+        heap: &HeapMut<'_>,
+        cold: &SharedColdResourceTable,
+        w: RawWord,
+    ) -> Option<Arc<CompiledMatchSpec>> {
+        compiled_specs(heap, cold, w, |c| Arc::clone(&c.table))
     }
 
     /// Compiles a standalone match specification (`ets:match_spec_compile/1`) and returns
@@ -2371,6 +2368,7 @@ impl CoreEtsRegistry {
         &self,
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
+        cold: &SharedColdResourceTable,
         ms_word: RawWord,
     ) -> Result<RawWord, HeapErr> {
         self.sync_atoms(atoms);
@@ -2381,42 +2379,25 @@ impl CoreEtsRegistry {
             atoms,
             wrapped_ms_word,
         )?);
-
-        let cms_ref_id = {
-            let mut guard = self
-                .inner
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let id = guard.next_cms_id;
-            guard.next_cms_id = id.wrapping_add(1).max(1);
-            guard.compiled_specs.insert(
-                id,
-                CompiledSpecs {
-                    table: table_ms,
-                    run: Some(runner_ms),
-                },
-            );
-            ETS_CMS_REF_FLAG | (id & ETS_REF_ID_MASK)
-        };
-        Ok(heap.alloc_local_ref(cms_ref_id))
+        Ok(alloc_compiled_specs(
+            heap,
+            cold,
+            CompiledSpecs {
+                table: table_ms,
+                run: Some(runner_ms),
+            },
+        ))
     }
 
-    /// Checks whether `term` is a compiled match specification created in this registry (`ets:is_compiled_ms/1`).
+    /// Whether `term` is a live compiled match specification (`ets:is_compiled_ms/1`).
     #[inline]
     #[must_use]
-    pub fn is_compiled_ms_in_heap(&self, heap: &HeapMut<'_>, term: RawWord) -> bool {
-        let Some(ref_id) = read_local_ref_id(heap, term) else {
-            return false;
-        };
-        if (ref_id & ETS_REF_KIND_MASK) != ETS_CMS_REF_FLAG {
-            return false;
-        }
-        let cid = ref_id & ETS_REF_ID_MASK;
-        self.inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .compiled_specs
-            .contains_key(&cid)
+    pub fn is_compiled_ms_in_heap(
+        heap: &HeapMut<'_>,
+        cold: &SharedColdResourceTable,
+        term: RawWord,
+    ) -> bool {
+        compiled_specs(heap, cold, term, |_| ()).is_some()
     }
 
     /// Evaluates a compiled match specification across `list_word`, prepending matched results
@@ -2425,27 +2406,19 @@ impl CoreEtsRegistry {
     /// # Errors
     /// Returns `HeapErr::BadArg` if `cms_word` is not a valid compiled match specification or
     /// `list_word` is not a proper list.
+    #[allow(clippy::too_many_arguments)]
     pub fn match_spec_run_r_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
         caller: RawWord,
         atoms: &AtomTable,
+        cold: &SharedColdResourceTable,
         list_word: RawWord,
         cms_word: RawWord,
         mut acc_word: RawWord,
     ) -> Result<RawWord, HeapErr> {
-        let ref_id = read_local_ref_id(heap, cms_word).ok_or(HeapErr::BadArg)?;
-        if (ref_id & ETS_REF_KIND_MASK) != ETS_CMS_REF_FLAG {
-            return Err(HeapErr::BadArg);
-        }
-        let cid = ref_id & ETS_REF_ID_MASK;
-        let runner_ms = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .compiled_specs
-            .get(&cid)
-            .and_then(|c| c.run.clone())
+        let runner_ms = compiled_specs(heap, cold, cms_word, |c| c.run.clone())
+            .flatten()
             .ok_or(HeapErr::BadArg)?;
 
         if list_word.is_nil() {
@@ -2490,6 +2463,7 @@ impl CoreEtsRegistry {
         &self,
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
+        cold: &SharedColdResourceTable,
         caller: RawWord,
         tab: RawWord,
         ms: Arc<CompiledMatchSpec>,
@@ -2546,7 +2520,7 @@ impl CoreEtsRegistry {
                 Vec::new()
             };
             return self.hash_chunk_result(
-                heap, &table, tab, &ms, None, slot, chunk, &matches, &rest, eot,
+                heap, cold, &table, tab, &ms, None, slot, chunk, &matches, &rest, eot,
             );
         }
         let bounds = ordered_key_bounds(heap, atoms, heads, keypos);
@@ -2591,7 +2565,7 @@ impl CoreEtsRegistry {
             && let Some(last) = walk.last
         {
             // OTP traps here and goes on as `ets:select/1` with this state.
-            let ms_ref = self.alloc_select_spec(heap, &ms);
+            let ms_ref = Self::alloc_select_spec(heap, cold, &ms);
             let fixed = OrderedCont {
                 tid: tab,
                 end: end.unwrap_or(RawWord::nil()),
@@ -2610,7 +2584,7 @@ impl CoreEtsRegistry {
                 heap.alloc_tuple2(page, eot)
             });
         };
-        let ms_ref = self.alloc_select_spec(heap, &ms);
+        let ms_ref = Self::alloc_select_spec(heap, cold, &ms);
         let cont = heap.alloc_tuple(&[
             tab,
             last,
@@ -2708,6 +2682,7 @@ impl CoreEtsRegistry {
     fn hash_chunk_result(
         &self,
         heap: &mut HeapMut<'_>,
+        cold: &SharedColdResourceTable,
         table: &CoreEtsTable,
         tid: RawWord,
         ms: &Arc<CompiledMatchSpec>,
@@ -2734,7 +2709,7 @@ impl CoreEtsRegistry {
         };
         let ms_ref = match ms_ref {
             Some(r) => r,
-            None => self.alloc_select_spec(heap, ms),
+            None => Self::alloc_select_spec(heap, cold, ms),
         };
         let rest_w = list_from_slice(heap, rest);
         let slot_w = RawWord::small(slot.map_or(-1, |s| s as i64));
@@ -2760,6 +2735,7 @@ impl CoreEtsRegistry {
         &self,
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
+        cold: &SharedColdResourceTable,
         caller: RawWord,
         cont_term: RawWord,
     ) -> Result<RawWord, HeapErr> {
@@ -2806,7 +2782,7 @@ impl CoreEtsRegistry {
             };
             let got = usize::try_from(small(got_w)?).map_err(|_| HeapErr::BadArg)?;
             let accum = collect_proper_list(heap, accum_w)?;
-            let ms = self.select_spec(heap, ms_w).ok_or(HeapErr::BadArg)?;
+            let ms = Self::select_spec(heap, cold, ms_w).ok_or(HeapErr::BadArg)?;
             return self.ordered_resume(
                 heap, atoms, &table, &host, &ms, &fixed, last_key, accum, got,
             );
@@ -2819,7 +2795,7 @@ impl CoreEtsRegistry {
         };
         let slot = small(slot_w)?;
         let chunk = usize::try_from(small(chunk_w)?).map_err(|_| HeapErr::BadArg)?;
-        let ms = self.select_spec(heap, ms_w).ok_or(HeapErr::BadArg)?;
+        let ms = Self::select_spec(heap, cold, ms_w).ok_or(HeapErr::BadArg)?;
         let mut matches: VecDeque<RawWord> = collect_proper_list(heap, rest_w)?.into();
         let mut got = usize::try_from(small(got_w)?).map_err(|_| HeapErr::BadArg)?;
         let mut next = usize::try_from(slot).ok();
@@ -2851,6 +2827,7 @@ impl CoreEtsRegistry {
         }
         self.hash_chunk_result(
             heap,
+            cold,
             &table,
             tid,
             &ms,
@@ -3951,6 +3928,8 @@ pub struct CoreEtsBifEnv<'ctx, 'call, 'vm> {
     pub atoms: &'vm AtomTable,
     /// Shared VM re-hosted ETS registry.
     pub ets: &'vm CoreEtsRegistry,
+    /// The VM's cold-handle table, home of compiled match specifications.
+    pub cold: &'vm SharedColdResourceTable,
     /// Optional process-liveness oracle for `heir` and `give_away/3`.
     pub is_process_alive: Option<&'vm dyn Fn(RawWord) -> bool>,
     /// Optional `'ETS-TRANSFER'` delivery hook for `give_away/3`.
@@ -4332,6 +4311,7 @@ pub fn ets_bif_match_spec_compile<'call>(
     BifRet::from_heap_result(env.ets.compile_match_spec_in_heap(
         &mut env.ctx.heap,
         env.atoms,
+        env.cold,
         ms_arg.raw(),
     ))
 }
@@ -4344,9 +4324,7 @@ pub fn ets_bif_is_compiled_ms<'call>(
     let [term_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let ok = env
-        .ets
-        .is_compiled_ms_in_heap(&env.ctx.heap, term_arg.raw());
+    let ok = CoreEtsRegistry::is_compiled_ms_in_heap(&env.ctx.heap, env.cold, term_arg.raw());
     BifRet::ok(BifVal::atom(if ok { ATOM_TRUE } else { ATOM_FALSE }))
 }
 
@@ -4362,6 +4340,7 @@ pub fn ets_bif_match_spec_run_r<'call>(
         &mut env.ctx.heap,
         env.self_pid,
         env.atoms,
+        env.cold,
         list_arg.raw(),
         cms_arg.raw(),
         acc_arg.raw(),
@@ -4494,6 +4473,7 @@ pub fn ets_bif_select_1<'call>(
     BifRet::from_heap_result(env.ets.select_continue_in_heap(
         &mut env.ctx.heap,
         env.atoms,
+        env.cold,
         env.self_pid,
         cont_arg.raw(),
     ))
@@ -4554,6 +4534,7 @@ pub fn ets_bif_select_3<'call>(
     BifRet::from_heap_result(env.ets.select_chunk_in_heap(
         &mut env.ctx.heap,
         env.atoms,
+        env.cold,
         env.self_pid,
         tab_arg.raw(),
         ms,
@@ -4697,6 +4678,7 @@ pub fn ets_bif_select_reverse_3<'call>(
     BifRet::from_heap_result(env.ets.select_chunk_in_heap(
         &mut env.ctx.heap,
         env.atoms,
+        env.cold,
         env.self_pid,
         tab_arg.raw(),
         ms,
@@ -4754,6 +4736,7 @@ pub fn ets_bif_match_3<'call>(
     BifRet::from_heap_result(env.ets.select_chunk_in_heap(
         &mut env.ctx.heap,
         env.atoms,
+        env.cold,
         env.self_pid,
         tab_arg.raw(),
         ms,
@@ -4815,6 +4798,7 @@ pub fn ets_bif_match_object_3<'call>(
     BifRet::from_heap_result(env.ets.select_chunk_in_heap(
         &mut env.ctx.heap,
         env.atoms,
+        env.cold,
         env.self_pid,
         tab_arg.raw(),
         ms,
@@ -5326,6 +5310,7 @@ fn dispatch_via_core_bif_env<'call>(
         self_pid,
         atoms: env.atoms,
         ets: &core_ets,
+        cold: env.resources,
         is_process_alive: hooks
             .is_alive
             .as_ref()

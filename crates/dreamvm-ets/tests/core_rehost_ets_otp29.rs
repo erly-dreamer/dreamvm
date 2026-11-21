@@ -219,6 +219,7 @@ impl TestVm {
                     self_pid: caller,
                     atoms,
                     ets,
+                    cold: dreamvm_core_bif::registry::fallback_resource_table(),
                     is_process_alive: Some(&alive_oracle),
                     on_transfer: Some(&mut transfer_cb),
                     on_self_message: Some(&mut self_msg_cb),
@@ -1826,6 +1827,7 @@ fn guardrails_overflow_deep_terms_and_per_table_memory_isolation() {
                 self_pid: p,
                 atoms: &vm.atoms,
                 ets: &vm.ets,
+                cold: dreamvm_core_bif::registry::fallback_resource_table(),
                 is_process_alive: None,
                 on_transfer: None,
                 on_self_message: None,
@@ -1936,4 +1938,35 @@ fn guardrails_overflow_deep_terms_and_per_table_memory_isolation() {
     let last_k = vm.call(p, "last", 1, |_, _| vec![t_ranks]).unwrap();
     assert_eq!(first_k, RawWord::small(-5));
     assert_eq!(vm.decode(last_k), "[1]");
+}
+
+/// A compiled match specification is a cold handle held by term custody: its
+/// slot stays live while the heap names it and retires when the heap goes,
+/// with no registry entry left behind.
+#[test]
+fn compiled_match_spec_lives_exactly_as_long_as_its_terms() {
+    let atoms = AtomTable::with_bootstrap();
+    let ets = CoreEtsRegistry::new();
+    let cold = dreamvm_core_heap::cold_resources::SharedColdResourceTable::new();
+    let mut owner = RegionOwner::with_capacity(256, 0);
+    owner
+        .with_heap_mut(|h| {
+            let any = RawWord::atom(atoms.intern("_"));
+            let body = h.alloc_cons(RawWord::atom(atoms.intern("$_")), RawWord::nil());
+            let clause = h.alloc_tuple(&[any, RawWord::nil(), body]);
+            let ms = h.alloc_cons(clause, RawWord::nil());
+            let compiled = ets
+                .compile_match_spec_in_heap(h, &atoms, &cold, ms)
+                .unwrap();
+            assert!(CoreEtsRegistry::is_compiled_ms_in_heap(h, &cold, compiled));
+            assert_eq!(cold.live_count(), 1);
+        })
+        .unwrap();
+    assert_eq!(cold.live_count(), 1, "the heap still names the handle");
+    drop(owner);
+    assert_eq!(
+        cold.live_count(),
+        0,
+        "the last term's custody retires the slot"
+    );
 }

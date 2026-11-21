@@ -23,9 +23,12 @@ MatchSpec, Accum, Reverse, Got}` for an ordered set (`erl_db_tree.c`) and
 (`erl_db_hash.c`), so a continuation survives `term_to_binary/1`, can be
 edited or repaired, and resumes as OTP's does. The heads' key bounds choose
 the range or slots walked, and `ets:slot/2` numbers a hash table's buckets. The
-`MatchSpec` element is a reference to a compiled spec the registry keeps for
-its newest `MAX_LIVE_CONTINUATIONS` chunked selects; an older continuation
-fails with `badarg`, where OTP's magic reference lives as long as the term.
+`MatchSpec` element, like the result of `ets:match_spec_compile/1`, is a magic
+reference: a cold handle in the VM's `SharedColdResourceTable` whose payload is
+the compiled spec. Term custody keeps it alive exactly as long as some heap,
+message, row, or `persistent_term` value names it, so an old continuation
+resumes and `is_compiled_ms/1` stays true until the last such term is gone
+(see [cold handle lifetime](../design/term/cold-handle-lifetime.md)).
 
 ## Ownership and Table Lifecycle
 

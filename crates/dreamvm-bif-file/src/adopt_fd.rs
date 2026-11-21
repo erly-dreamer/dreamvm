@@ -30,9 +30,11 @@ pub(crate) fn adopt_descriptor(fd: i32) -> Result<File, Errno> {
     if rustix::fs::fcntl_getfl(borrowed) == Err(Errno::BADF) {
         return Err(Errno::BADF);
     }
-    // SAFETY: the descriptor is open, and as in OTP the caller hands it to the
-    // file handle, which closes it on `close/1` or owner exit. Every later use
-    // goes through the kernel, which validates the number, so a caller naming a
-    // descriptor something else also owns cannot cause memory unsafety.
+    // SAFETY: `fcntl` above validated that `fd` is open in this process, and
+    // ownership transfers exactly once: this `OwnedFd` becomes the file
+    // handle's descriptor, which closes it once on `close/1` or owner exit, as
+    // OTP's `efile_close` does. Every later use goes through the kernel, which
+    // validates the number, so a caller naming a descriptor something else also
+    // owns cannot cause memory unsafety.
     Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
