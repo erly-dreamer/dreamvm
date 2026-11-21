@@ -1487,6 +1487,12 @@ pub fn try_eval_kernel_bif<'code>(
         }
         ("is_process_alive", 1) => {
             let p = env.regs[0];
+            // A pid of this node's earlier incarnation is no live process.
+            if external_id_kind_of(env.heap, p) == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
+                && external_names_this_node(env, kctx, p)
+            {
+                return Some(Ok(RawWord::atom(ATOM_FALSE)));
+            }
             if p.as_pid().is_none() {
                 return Some(Err(raise_beam_error(
                     env,
@@ -1495,6 +1501,48 @@ pub fn try_eval_kernel_bif<'code>(
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
                 )));
+            }
+            // A re-run call takes the reply its ordered request produced.
+            if p != env.self_pid
+                && let Some(reply) = env
+                    .cold_suspended
+                    .as_mut()
+                    .and_then(|c| c.process_info_reply.take())
+            {
+                let reply_w = reply.materialize_into(env.heap);
+                return Some(Ok(bool_word(reply_w != RawWord::atom(ATOM_UNDEFINED))));
+            }
+            // `is_process_alive_1` answers after the signals this process already
+            // sent the target (an exit among them may end it), so a target this turn
+            // signalled is asked with a request ordered behind them.
+            let signalled = p != env.self_pid
+                && kctx.events.iter().any(|ev| ev.target() == Some(p))
+                && kctx.dir.is_alive(p)
+                && kctx
+                    .dir
+                    .slot_for_pid(p)
+                    .is_some_and(|slot| slot.native_state().is_none());
+            if signalled {
+                let cold = ensure_cold_state(env.cold_suspended);
+                if cold.process_info_wait.is_none() {
+                    cold.process_info_wait = Some(p);
+                    let registered_name = env.atoms.map_or(0, |a| a.intern("registered_name"));
+                    kctx.events.push(KernelTurnEvent::TargetRequest {
+                        target: p,
+                        signal: SignalEnvelope::ProcessInfoRequest {
+                            requester: env.self_pid,
+                            items: DetachedTerm::immediate(RawWord::atom(registered_name)),
+                            arity: 2,
+                        },
+                        dead_reply: None,
+                    });
+                }
+                *env.pc = pc as u32;
+                *env.reductions_left = *reds;
+                return Some(Err(Err(TurnOutcome {
+                    kind: dreamvm_core_actor::TurnKind::Trap,
+                    payload: PROCESS_INFO_WAIT_TRAP,
+                })));
             }
             Some(Ok(bool_word(kctx.dir.is_alive(p))))
         }
@@ -1880,6 +1928,34 @@ pub fn try_eval_kernel_bif<'code>(
             };
             let is_ext_pid = external_id_kind_of(env.heap, raw_target)
                 == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID);
+            // A pid of this node's earlier incarnation names no process (`noproc`);
+            // a remote one is `noconnection` while this node is not distributed.
+            let immediate_reason = if !is_ext_pid {
+                None
+            } else if external_names_this_node(env, kctx, raw_target) {
+                Some(kctx.dir.atom_noproc)
+            } else if kctx
+                .dir
+                .subsystems()
+                .is_none_or(|subs| !subs.dist_is_alive())
+            {
+                env.atoms.map(|a| a.intern("noconnection"))
+            } else {
+                None
+            };
+            if let Some(reason) = immediate_reason {
+                let mon_ref_id = alloc_mon_or_alias_ref_id(env.self_pid, env.cold_suspended, None);
+                let down_tag = tag_word.unwrap_or(RawWord::atom(dreamvm_core_word::ATOM_DOWN));
+                return Some(Ok(enqueue_immediate_down(
+                    env,
+                    mon_ref_id,
+                    down_tag,
+                    ATOM_PROCESS,
+                    raw_target,
+                    reason,
+                    alias_prio,
+                )));
+            }
             if is_ext_pid {
                 let mon_ref_id = alloc_mon_or_alias_ref_id(env.self_pid, env.cold_suspended, None);
                 if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
@@ -2060,7 +2136,11 @@ pub fn try_eval_kernel_bif<'code>(
             Some(Ok(ref_w))
         }
         ("demonitor", 1) | ("demonitor", 2) => {
-            let Some(mon_ref_id) = read_local_ref_id(env.heap, env.regs[0]) else {
+            let mon_ref = env.regs[0];
+            // Any reference of this node is accepted (`demonitor` in bif.c): a magic
+            // reference, or one of an earlier incarnation, names no monitor.
+            let mon_ref_id = read_local_ref_id(env.heap, mon_ref);
+            if mon_ref_id.is_none() && !is_unmonitored_local_ref(env, kctx, mon_ref) {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -2068,7 +2148,7 @@ pub fn try_eval_kernel_bif<'code>(
                     ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
                 )));
-            };
+            }
             let mut opt_flush = false;
             let mut opt_info = false;
             if arity == 2 {
@@ -2100,7 +2180,9 @@ pub fn try_eval_kernel_bif<'code>(
                     }
                 }
             }
-            let removed_target = env.cold_suspended.as_mut().and_then(|c| {
+            let removed_target = mon_ref_id
+                .and_then(|mon_ref_id| env.cold_suspended.as_mut().map(|c| (c, mon_ref_id)));
+            let removed_target = removed_target.and_then(|(c, mon_ref_id)| {
                 c.prio_monitors.retain(|&r| r != mon_ref_id);
                 c.active_aliases.retain(|&r| r != mon_ref_id);
                 c.monitor_reply_demonitor.retain(|&(r, _)| r != mon_ref_id);
@@ -2111,7 +2193,7 @@ pub fn try_eval_kernel_bif<'code>(
                     .position(|m| m.monitor_ref == mon_ref_id)?;
                 Some(c.outbound_monitors.swap_remove(pos).target)
             });
-            if let Some(target) = removed_target {
+            if let (Some(target), Some(mon_ref_id)) = (removed_target, mon_ref_id) {
                 if target.as_pid().is_some() {
                     kctx.events.push(KernelTurnEvent::Demonitor {
                         target,
@@ -2136,8 +2218,15 @@ pub fn try_eval_kernel_bif<'code>(
             // `MONITOR_DOWN` signal only while its origin monitor is still in the
             // table (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c), so one
             // still in flight is dropped when it folds.
-            let flushed_down = opt_flush && flush_down_in_turn_env(env, mon_ref_id);
-            if !flushed_down && removed_target.is_some() {
+            // The flush also sees what this turn sent itself (`erts_proc_sig_fetch`).
+            if opt_flush {
+                flush_self_turn_signals(env, kctx, false);
+            }
+            let flushed_down = opt_flush && flush_down_in_turn_env(env, env.regs[0]);
+            if !flushed_down
+                && removed_target.is_some()
+                && let Some(mon_ref_id) = mon_ref_id
+            {
                 let cold = ensure_cold_state(env.cold_suspended);
                 cold.flushed_monitors.insert(mon_ref_id);
             }
@@ -6483,6 +6572,24 @@ fn enqueue_named_noproc_down(
     // allocations.
     env.saved_words.push(down_tag);
     let name_obj = alloc_tuple_gc(env, &[RawWord::atom(name), RawWord::atom(node_atom)]);
+    let down_tag = env.saved_words.pop().unwrap_or(down_tag);
+    let noproc = kctx.dir.atom_noproc;
+    enqueue_immediate_down(env, mon_ref_id, down_tag, kind, name_obj, noproc, priority)
+}
+
+/// Queues `{Tag, Ref, Kind, Object, Reason}` for a monitor that fires as it is
+/// created, and returns `Ref`.
+fn enqueue_immediate_down(
+    env: &mut InterpTurnEnv<'_, '_>,
+    mon_ref_id: u64,
+    down_tag: RawWord,
+    kind: u32,
+    object: RawWord,
+    reason: u32,
+    priority: bool,
+) -> RawWord {
+    env.saved_words.push(down_tag);
+    let name_obj = object;
     env.saved_words.push(name_obj);
     if env.heap.young_top + 8 > env.heap.young.len() {
         gc_turn_roots(env, None, 8);
@@ -6498,7 +6605,7 @@ fn enqueue_named_noproc_down(
     env.heap.young[top + 4] = ref_w;
     env.heap.young[top + 5] = RawWord::atom(kind);
     env.heap.young[top + 6] = name_obj;
-    env.heap.young[top + 7] = RawWord::atom(kctx.dir.atom_noproc);
+    env.heap.young[top + 7] = RawWord::atom(reason);
     env.heap.young_top = top + 8;
     let down = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2);
     if priority {
@@ -6699,7 +6806,79 @@ fn is_callable_fun(heap: &RegionOwner, w: RawWord) -> bool {
     .unwrap_or(false)
 }
 
-fn flush_down_in_turn_env(env: &mut InterpTurnEnv<'_, '_>, mon_ref_id: u64) -> bool {
+/// Whether the external pid, port or reference `w` names this node: one of an
+/// earlier incarnation.
+fn external_names_this_node(
+    env: &InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    w: RawWord,
+) -> bool {
+    if w.tag() != TAG_BOXED {
+        return false;
+    }
+    let hdr = env
+        .heap
+        .with_turn_read(w, |read, _| {
+            read.space_slice(w.0).get(w.ptr_index()).map(|h| h.0)
+        })
+        .flatten();
+    let Some(hdr) = hdr.filter(|h| h & HDR_SUBTAG_MASK == dreamvm_core_word::HDR_EXTERNAL_ID)
+    else {
+        return false;
+    };
+    let payload = RawWord::header_payload(hdr) as u64;
+    let slot = if dreamvm_core_word::HeaderWord(hdr).flags() & 0b11
+        == dreamvm_core_heap::etf_wire::EXT_KIND_REF
+    {
+        payload & dreamvm_core_heap::etf_wire::EXT_REF_NODE_SLOT_MASK
+    } else {
+        payload
+    } as u32;
+    let (Some(cs), Some(atoms)) = (env.code_server, env.atoms) else {
+        return false;
+    };
+    let local = kctx.dir.local_node_atom();
+    let local_name = if local == 0 {
+        "nonode@nohost".to_owned()
+    } else {
+        atoms.resolve(local).unwrap_or_default()
+    };
+    cs.nodes
+        .resolve(dreamvm_core_word::NodeSlot(slot))
+        .is_some_and(|(name, _)| name == local_name)
+}
+
+/// Whether `w` is a reference of this node that `read_local_ref_id` does not read:
+/// a magic reference (a cold handle), or an external reference naming this node.
+fn is_unmonitored_local_ref(
+    env: &InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    w: RawWord,
+) -> bool {
+    if w.tag() != TAG_BOXED {
+        return false;
+    }
+    let hdr = env
+        .heap
+        .with_turn_read(w, |read, _| {
+            read.space_slice(w.0).get(w.ptr_index()).map(|h| h.0)
+        })
+        .flatten();
+    let Some(hdr) = hdr else {
+        return false;
+    };
+    match hdr & HDR_SUBTAG_MASK {
+        dreamvm_core_word::HDR_COLD_HANDLE => true,
+        dreamvm_core_word::HDR_EXTERNAL_ID => {
+            dreamvm_core_word::HeaderWord(hdr).flags() & 0b11
+                == dreamvm_core_heap::etf_wire::EXT_KIND_REF
+                && external_names_this_node(env, kctx, w)
+        }
+        _ => false,
+    }
+}
+
+fn flush_down_in_turn_env(env: &mut InterpTurnEnv<'_, '_>, mon_ref: RawWord) -> bool {
     if !env.mailbox.has_unread(*env.msg_head) {
         return false;
     }
@@ -6718,15 +6897,9 @@ fn flush_down_in_turn_env(env: &mut InterpTurnEnv<'_, '_>, mon_ref_id: u64) -> b
                     return Some(false);
                 }
                 let ref_w = read.tuple_element_1based(bw, 2)?.raw();
-                if ref_w.tag() != TAG_BOXED {
-                    return Some(false);
-                }
-                let rs = read.space_slice(ref_w.0);
-                let r_idx = ref_w.ptr_index();
-                if (rs.get(r_idx)?.0 & HDR_SUBTAG_MASK) != dreamvm_core_word::HDR_LOCAL_REF {
-                    return Some(false);
-                }
-                Some(rs.get(r_idx + 1)?.0 == mon_ref_id)
+                Some(dreamvm_core_heap::compare::beam_eq_exact(
+                    *read, ref_w, mon_ref,
+                ))
             })
             .flatten()
             .unwrap_or(false);
