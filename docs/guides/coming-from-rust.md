@@ -144,9 +144,11 @@ The host-facing API has four main pieces:
   process and atom limits, and shutdown policy. BEAM-capable builds also
   configure code paths, runtime contents, and the `erl`-style command line
   there. A VM starts two scheduler threads; `schedulers(n)` or
-  `scheduler_topology(SchedulerTopology::new(n)?)` changes that. The count
-  does not change the execution contract of native async, thread, or fiber
-  process homes.
+  `scheduler_topology(SchedulerTopology::new(n)?)` changes that.
+  `SchedulerTopology::with_online(total, online)` starts only `online` of them,
+  as `erl +S Total:Online` does, and `erlang:system_flag(schedulers_online, N)`
+  brings more online later. The count does not change the execution contract
+  of native async, thread, or fiber process homes.
 - `Node` is the cloneable handle host tasks and threads use to spawn, call,
   send, and evaluate within the VM.
 - `ProcessHandle` identifies a process together with the VM that created it.

@@ -349,7 +349,9 @@ start and stop and process exits to it and returns it from `dist_delegate`.
   removes it with the VM, and a process-exit cleanup registration removes it
   on a hard exit.
 - `src/scheduler_topology.rs`: `SchedulerTopology` validates
-  `1 <= online <= total <= MAX_SCHEDULERS` (1024).
+  `1 <= online <= total <= MAX_SCHEDULERS` (1024). `VmConfig::scheduler_topology`
+  starts the total and sets the online count on the process directory, as
+  `erl +S Total:Online` does.
 - `src/blocking.rs`: `blocking::run` panics on a DREAM scheduler thread or
   fiber, and uses `block_in_place` elsewhere.
 - `src/boot_error.rs`: `BootError` has the same shape in every feature mode;
@@ -402,8 +404,6 @@ stop.
   an isolation boundary.
 - Process effects from Rust contexts and service monitors reach local pids
   only.
-- `VmConfig::scheduler_topology` applies only the total; the online count is
-  not passed to the VM.
 - `compile_and_load` has no `epp` or file context: no includes and no source
   chunks.
 - Rust supervisors have no `simple_one_for_one` and no `{M, F, A}` children;

@@ -38,7 +38,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_liveview:render_dynamics/3` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:template/1` | `internal` | `dreamvm-liveview` |
 
-## The Rust SDK surface: `dreamvm-native` (215 items, 12 modules)
+## The Rust SDK surface: `dreamvm-native` (214 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -132,7 +132,7 @@ The named modules below remain the complete facade.
 | `bif_module` | `dreamvm-bif-macro` |
 | `register_nif_interception` | `dreamvm-core-code` |
 
-### `dreamvm_native::embed` (tier `experimental`, 31 items)
+### `dreamvm_native::embed` (tier `experimental`, 30 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -154,7 +154,6 @@ The named modules below remain the complete facade.
 | `EmbeddedFileType` | `dreamvm-host-runtime` |
 | `LimitError` | `dreamvm-host-runtime` |
 | `MAX_SCHEDULERS` | `dreamvm-host-runtime` |
-| `NativeImportTargets` | `dreamvm-host-runtime` |
 | `ProcessLimit` | `dreamvm-host-runtime` |
 | `RuntimeArchiveError` | `dreamvm-host-runtime` |
 | `RuntimeBundle` | `dreamvm-host-runtime` |

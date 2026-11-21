@@ -4214,6 +4214,7 @@ pub struct CoreVmConfig {
     node_name: String,
     creation: u32,
     num_schedulers: usize,
+    online_schedulers: Option<usize>,
     max_threads: usize,
     thread_acquire_timeout: Duration,
     reduction_budget: u32,
@@ -4247,6 +4248,7 @@ impl CoreVmConfig {
             // registration assigns the real one.
             creation: 0,
             num_schedulers: 2,
+            online_schedulers: None,
             max_threads: 16,
             thread_acquire_timeout: Duration::from_millis(200),
             reduction_budget: 2_000,
@@ -4283,6 +4285,15 @@ impl CoreVmConfig {
     #[must_use]
     pub fn schedulers(mut self, count: usize) -> Self {
         self.num_schedulers = count.max(1);
+        self
+    }
+
+    /// Sets how many schedulers are online at startup, as
+    /// `erlang:system_flag(schedulers_online, N)` would; the rest stay parked
+    /// until a later `system_flag` brings them online. Defaults to all of them.
+    #[must_use]
+    pub fn online_schedulers(mut self, count: usize) -> Self {
+        self.online_schedulers = Some(count);
         self
     }
 
@@ -5203,6 +5214,9 @@ impl CoreVm {
                 .set_local_node_atom(atoms.intern(node_atom.as_str()));
             pool.dir.enable_real_time_clock();
             pool.dir.set_process_limit(config.process_limit);
+            if let Some(online) = config.online_schedulers {
+                pool.dir.set_online_schedulers(online);
+            }
             let dir = Arc::clone(&pool.dir);
 
             // ETS host hooks (`give_away` / `heir` transfer messages).
@@ -5519,6 +5533,9 @@ impl CoreVm {
                 node_atom.as_str(),
             );
             pool.dir.set_process_limit(config.process_limit);
+            if let Some(online) = config.online_schedulers {
+                pool.dir.set_online_schedulers(online);
+            }
             let dir = Arc::clone(&pool.dir);
             (
                 dir,
@@ -5603,6 +5620,9 @@ impl CoreVm {
             node_atom.as_str(),
         );
         pool.dir.set_process_limit(config.process_limit);
+        if let Some(online) = config.online_schedulers {
+            pool.dir.set_online_schedulers(online);
+        }
         let dir = Arc::clone(&pool.dir);
         let creation_cell = Arc::new(AtomicU32::new(config.creation));
         let timers = HostTimerService::new(

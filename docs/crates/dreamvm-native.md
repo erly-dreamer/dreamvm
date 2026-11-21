@@ -88,8 +88,8 @@ home:
   `Node::core`: `CoreProcessSpec`, `CoreProcessHandle`, `CoreTypedService`,
   their contexts and replies, and `GenCallFrom`.
 - `embed`: `Vm`, `VmConfig`, `ShutdownOutcome`, `BootError` with its
-  `SchedulerRuntimeError`, `BeamBootError`, `BootExecError`, and
-  `NativeImportTargets` sources, scheduler topology, `ProcessLimit`,
+  `SchedulerRuntimeError`, `BeamBootError`, and `BootExecError` sources,
+  scheduler topology, `ProcessLimit`,
   `AtomLimit`, `LimitError`, `BeamEnvironment`,
   child-command policy, and (with `beam`) the runtime and application bundle
   types.

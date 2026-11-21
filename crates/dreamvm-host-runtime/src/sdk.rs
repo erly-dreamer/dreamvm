@@ -245,7 +245,8 @@ pub struct BeamEnvironmentError {
 // Introspection (`MemoryStats` & `ProcessSummary`)
 // ============================================================================
 
-/// Point-in-time `OriginAlloc` memory counters across runtime categories.
+/// Point-in-time `OriginAlloc` memory counters across runtime categories, for
+/// every VM in the host process.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryStats {
     /// Live bytes in process heaps, mailboxes, and signal queues.
@@ -816,11 +817,14 @@ impl AsyncCtx {
         self.inner.pdict_get(key).await
     }
 
-    /// Sends a typed fire-and-forget message to `target`.
+    /// Sends a typed fire-and-forget message to `target`. As with
+    /// `erlang:send/2`, a message to a pid that has exited is dropped.
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] if `target` is dead or encoding fails.
+    /// Returns [`SendError::NotRegistered`] for an unregistered name,
+    /// [`SendError::Destination`] for a pid on another node when this VM has
+    /// no distribution, and [`SendError::Encode`] for an unencodable message.
     pub async fn send<M: BeamEncode>(
         &self,
         target: impl Into<CoreDest>,
@@ -833,7 +837,9 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] if encoding fails or the caller is gone.
+    /// Returns [`SendError`] if the reply cannot be encoded or the VM stopped.
+    /// As with `gen_server:reply/2`, a reply to a caller that has exited is
+    /// dropped.
     pub fn reply<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), SendError> {
         self.node.reply(to, reply)
     }
@@ -1165,11 +1171,14 @@ impl ThreadCtx<'_, '_> {
         ))
     }
 
-    /// Sends a typed fire-and-forget message to `target`.
+    /// Sends a typed fire-and-forget message to `target`. As with
+    /// `erlang:send/2`, a message to a pid that has exited is dropped.
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] if `target` is dead or encoding fails.
+    /// Returns [`SendError::NotRegistered`] for an unregistered name,
+    /// [`SendError::Destination`] for a pid on another node when this VM has
+    /// no distribution, and [`SendError::Encode`] for an unencodable message.
     pub fn send<M: BeamEncode>(
         &mut self,
         target: impl Into<CoreDest>,
@@ -1182,7 +1191,9 @@ impl ThreadCtx<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] if encoding fails or the caller is gone.
+    /// Returns [`SendError`] if the reply cannot be encoded or the VM stopped.
+    /// As with `gen_server:reply/2`, a reply to a caller that has exited is
+    /// dropped.
     pub fn reply<R: BeamEncode>(&mut self, to: ReplyTo, reply: R) -> Result<(), SendError> {
         self.node.reply(to, reply)
     }
@@ -5331,7 +5342,10 @@ impl Node {
         })
     }
 
-    /// Reads VM-wide `OriginAlloc` [`MemoryStats`].
+    /// Reads the `OriginAlloc` [`MemoryStats`] of the whole host process.
+    ///
+    /// The counters are shared by every VM in the process, so they are not
+    /// one VM's usage, and they exclude memory owned by Rust code.
     ///
     /// # Errors
     ///
@@ -5456,7 +5470,9 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] if encoding fails or the caller is gone.
+    /// Returns [`SendError`] if the reply cannot be encoded or the VM stopped.
+    /// As with `gen_server:reply/2`, a reply to a caller that has exited is
+    /// dropped.
     pub fn reply<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), SendError> {
         let inner = &self.core.inner;
         if inner.stopped.load(Ordering::Acquire) {
@@ -5505,7 +5521,9 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] if encoding fails or the caller is gone.
+    /// Returns [`SendError`] if the reply cannot be encoded or the VM stopped.
+    /// As with `gen_server:reply/2`, a reply to a caller that has exited is
+    /// dropped.
     pub fn reply_blocking<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), SendError> {
         crate::blocking::run(|| self.reply(to, reply))
     }
@@ -6494,10 +6512,15 @@ impl VmConfig {
         self
     }
 
-    /// Configures scheduler worker count via [`SchedulerTopology`].
+    /// Starts `topology.total()` scheduler threads with `topology.online()` of
+    /// them online, as `erl +S Total:Online` does. The others stay parked until
+    /// `erlang:system_flag(schedulers_online, N)` brings them online.
     #[must_use]
     pub fn scheduler_topology(mut self, topology: SchedulerTopology) -> Self {
-        self.core = self.core.schedulers(topology.total());
+        self.core = self
+            .core
+            .schedulers(topology.total())
+            .online_schedulers(topology.online());
         self
     }
 
@@ -7002,7 +7025,18 @@ pub struct Vm {
 
 impl Vm {
     #[cfg_attr(not(feature = "beam"), allow(unused_mut))]
-    fn start_sync(mut config: VmConfig) -> Result<Self, BootError> {
+    /// The boot boundary: an aborting panic strategy cannot contain process panics, and a
+    /// panic while the VM is constructed becomes [`BootError::BootPanicked`] instead of
+    /// unwinding into the embedder.
+    fn start_sync(config: VmConfig) -> Result<Self, BootError> {
+        if cfg!(panic = "abort") {
+            return Err(BootError::PanicAbort);
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::construct(config)))
+            .unwrap_or(Err(BootError::BootPanicked))
+    }
+
+    fn construct(mut config: VmConfig) -> Result<Self, BootError> {
         let max_threads = config.core.max_threads_limit();
         let drain_timeout = config.core.drain_timeout_limit();
         let mut child_cleanup = None;

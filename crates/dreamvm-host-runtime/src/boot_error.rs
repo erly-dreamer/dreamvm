@@ -25,43 +25,6 @@ pub enum SchedulerRuntimeError {
     TokioRuntime(String),
 }
 
-/// Ordered collection of missing `#[beam_module]` import targets detected at boot.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NativeImportTargets {
-    targets: Vec<Mfa>,
-}
-
-impl NativeImportTargets {
-    /// Construct from a list of missing `Mfa` targets.
-    #[must_use]
-    pub fn new(targets: Vec<Mfa>) -> Self {
-        Self { targets }
-    }
-
-    /// Returns `true` when empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.targets.is_empty()
-    }
-
-    /// Number of missing import targets.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.targets.len()
-    }
-
-    /// Borrow as slice.
-    #[must_use]
-    pub fn as_slice(&self) -> &[Mfa] {
-        &self.targets
-    }
-
-    /// Iterate over missing [`Mfa`] targets.
-    pub fn iter(&self) -> std::slice::Iter<'_, Mfa> {
-        self.targets.iter()
-    }
-}
-
 /// Concrete failure while executing an OTP boot script or application start at VM boot.
 #[derive(Debug, thiserror::Error)]
 pub enum BootExecError {
@@ -162,8 +125,6 @@ pub enum BeamBootStage {
     KernelApplication,
     /// An application name could not be represented as a BEAM atom.
     InvalidApplicationName,
-    /// A declared native import was absent from the loaded BEAM code.
-    MissingNativeImports,
     /// The embedding executable's child-command shims could not be installed.
     ChildCommands,
     /// A VM-local runtime service could not acquire its boot resources.
@@ -175,7 +136,6 @@ pub enum BeamBootStage {
 pub struct BeamBootError {
     stage: BeamBootStage,
     detail: String,
-    missing_imports: Option<NativeImportTargets>,
     application_boot: Option<BootExecError>,
     #[cfg(feature = "beam")]
     kernel_app: Option<dreamvm_core_code::AppKeysLoadError>,
@@ -191,7 +151,6 @@ impl BeamBootError {
         Self {
             stage,
             detail: detail.into(),
-            missing_imports: None,
             application_boot: None,
             #[cfg(feature = "beam")]
             kernel_app: None,
@@ -211,7 +170,6 @@ impl BeamBootError {
         Self {
             stage: BeamBootStage::RuntimeService,
             detail,
-            missing_imports: None,
             application_boot: None,
             #[cfg(feature = "beam")]
             kernel_app: None,
@@ -236,7 +194,6 @@ impl BeamBootError {
         Self {
             stage: BeamBootStage::ApplicationBoot,
             detail,
-            missing_imports: None,
             application_boot: Some(err),
             #[cfg(feature = "beam")]
             kernel_app: None,
@@ -254,7 +211,6 @@ impl BeamBootError {
         Self {
             stage: BeamBootStage::KernelApplication,
             detail,
-            missing_imports: None,
             application_boot: None,
             kernel_app: Some(err),
             invalid_app_name: None,
@@ -271,32 +227,10 @@ impl BeamBootError {
         Self {
             stage: BeamBootStage::InvalidApplicationName,
             detail,
-            missing_imports: None,
             application_boot: None,
             #[cfg(feature = "beam")]
             kernel_app: None,
             invalid_app_name: Some((name_str, err)),
-            child_commands: None,
-            custom_source: None,
-        }
-    }
-
-    /// Construct a missing-imports boot error.
-    #[must_use]
-    pub fn missing_imports(targets: NativeImportTargets) -> Self {
-        let joined = targets
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        Self {
-            stage: BeamBootStage::MissingNativeImports,
-            detail: format!("missing declared BEAM imports: {joined}"),
-            missing_imports: Some(targets),
-            application_boot: None,
-            #[cfg(feature = "beam")]
-            kernel_app: None,
-            invalid_app_name: None,
             child_commands: None,
             custom_source: None,
         }
@@ -309,7 +243,6 @@ impl BeamBootError {
         Self {
             stage: BeamBootStage::ChildCommands,
             detail,
-            missing_imports: None,
             application_boot: None,
             #[cfg(feature = "beam")]
             kernel_app: None,
@@ -329,12 +262,6 @@ impl BeamBootError {
     #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
-    }
-
-    /// Declared native imports absent at startup, when `stage() == MissingNativeImports`.
-    #[must_use]
-    pub const fn missing_native_imports(&self) -> Option<&NativeImportTargets> {
-        self.missing_imports.as_ref()
     }
 
     /// Application boot source, when `stage() == ApplicationBoot`.

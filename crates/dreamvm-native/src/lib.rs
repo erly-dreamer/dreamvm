@@ -418,8 +418,7 @@ pub mod embed {
     //! feature-unified builds. [`BootError::Runtime`] carries a
     //! [`SchedulerRuntimeError`]; [`BootError::Beam`] carries an opaque
     //! [`BeamBootError`] whose [`BeamBootStage`] classifies the failure and
-    //! whose accessors return the typed source, such as a [`BootExecError`]
-    //! or the [`NativeImportTargets`] a loaded module is missing.
+    //! whose accessors return the typed source, such as a [`BootExecError`].
     //!
     //! With the `beam` feature, the `distribution` module runs a VM as a named
     //! node that other Erlang nodes connect to.
@@ -429,9 +428,7 @@ pub mod embed {
     /// [`BeamBootError::as_kernel_application_source`].
     #[cfg(feature = "beam")]
     pub use dreamvm_core_code::AppKeysLoadError;
-    pub use dreamvm_host_runtime::boot_error::{
-        BootExecError, NativeImportTargets, SchedulerRuntimeError,
-    };
+    pub use dreamvm_host_runtime::boot_error::{BootExecError, SchedulerRuntimeError};
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, EmbeddedApplication, EmbeddedArchive,
