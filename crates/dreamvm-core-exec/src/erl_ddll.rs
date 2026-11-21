@@ -147,7 +147,7 @@ fn tuple2(heap: &RegionOwner, w: RawWord) -> Option<[RawWord; 2]> {
     .flatten()
 }
 
-fn ok_or_error(env: &mut InterpTurnEnv<'_, '_>, tag: u32, value: RawWord) -> RawWord {
+fn tagged_pair(env: &mut InterpTurnEnv<'_, '_>, tag: u32, value: RawWord) -> RawWord {
     alloc_tuple_gc(env, &[RawWord::atom(tag), value])
 }
 
@@ -160,7 +160,7 @@ fn loaded_drivers(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
         list = env.saved_words.pop().unwrap_or(RawWord::nil());
         list = alloc_cons_gc(env, string, list);
     }
-    ok_or_error(env, ATOM_OK, list)
+    tagged_pair(env, ATOM_OK, list)
 }
 
 /// `info(Name, Item)` for a static driver: `linked_in_driver` for every item
@@ -229,7 +229,7 @@ fn try_load(env: &mut InterpTurnEnv<'_, '_>, call: &Call<'_>) -> BifResult {
     } else {
         load_error(env, &path, &name)
     };
-    Ok(ok_or_error(env, ATOM_ERROR, reason))
+    Ok(tagged_pair(env, ATOM_ERROR, reason))
 }
 
 /// What loading `<Path>/<Name>.so` reports: the `dlopen` message for a file
@@ -293,7 +293,7 @@ fn try_unload(env: &mut InterpTurnEnv<'_, '_>, call: &Call<'_>) -> BifResult {
     } else {
         atom(env, "not_loaded")
     };
-    Ok(ok_or_error(env, ATOM_ERROR, reason))
+    Ok(tagged_pair(env, ATOM_ERROR, reason))
 }
 
 /// `monitor(driver, {Name, loaded | unloaded | unloaded_only})`. No driver ever
