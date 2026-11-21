@@ -846,6 +846,8 @@ impl CoreModuleNifLoader {
         );
 
         let mut committed_tx: Option<CoreResourceStagingTx> = None;
+        // A panicking load callback is contained, so the daemon must not treat it as a crash.
+        let _caught = CaughtDispatch::new();
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             crate::init_resource_allocation::with_scope(|| {
                 dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
@@ -973,6 +975,8 @@ pub fn run_core_nif_with_exception<'call>(
                         }),
                     };
                     let env = Env(&frame);
+                    // A NIF panic becomes `nif_panicked`; OTP writes no crash dump for it.
+                    let _caught = CaughtDispatch::new();
                     let res = catch_unwind(AssertUnwindSafe(|| {
                         if args.len() <= 8 {
                             let mut stack = [Term {

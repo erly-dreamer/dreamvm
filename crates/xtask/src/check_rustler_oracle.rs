@@ -267,6 +267,16 @@ pub(crate) fn cmd_check_rustler_oracle(args: &[String]) -> Result<(), String> {
                 .args(["elixir", "-e", expression]);
             let actual = run_command_bounded(&mut command, std::time::Duration::from_secs(120))
                 .map_err(|error| format!("DREAM Rustler {name}: {error}"))?;
+            // The corpus panics inside NIFs on purpose. OTP contains each as `nif_panicked`
+            // and writes a crash dump only when the VM itself dies.
+            for dump in ["erl_crash.dump", "erl_crash.dump.cbor"] {
+                if run_dir.path().join(dump).exists() {
+                    return Err(format!(
+                        "DREAM Rustler {name} wrote {dump} although the VM kept running:\nstderr:\n{}",
+                        String::from_utf8_lossy(&actual.stderr)
+                    ));
+                }
+            }
             if !actual.status.success() || actual.stdout != expected {
                 return Err(format!(
                     "DREAM Rustler {name} differs from stock OTP (exit {}):\n(note: runs in an isolated tempdir with env_clear(), PATH, HOME=tempdir, and ERL_LIBS=\"\"; an inherited-env run may pass while this fails)\nexpected:\n{}\nstdout:\n{}\nstderr:\n{}",
