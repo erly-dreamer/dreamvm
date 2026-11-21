@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use dreamvm_core_bif::{Bif1Id, Bif2Id, Bif3Id};
-use dreamvm_core_code::{CodeModule, Insn, JumpTableDesc, WAIT_FOREVER_MS};
+use dreamvm_core_code::{CodeModule, Insn, JumpTableDesc, Opcode, WAIT_FOREVER_MS};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_word::{ATOM_OK, RawWord};
 
@@ -63,11 +63,18 @@ pub fn build_list_build_and_sum_module() -> Arc<CodeModule> {
 }
 
 /// Elixir `%State{__struct__: State, count: 0, status: :ok}` loop (`N` iterations in `x0`).
+///
+/// Each update leaves the previous struct as garbage while one struct stays live. A
+/// `test_heap` reserves the new struct first, as compiled BEAM code does before it
+/// builds terms, so a full young block is collected at its current size rather than
+/// grown around an allocation that already overflowed it.
 pub fn build_elixir_struct_loop_module() -> Arc<CodeModule> {
     pub const ATOM_STRUCT: u32 = 20;
     pub const ATOM_STATE_MOD: u32 = 21;
     pub const ATOM_COUNT: u32 = 22;
     pub const ATOM_STATUS: u32 = 23;
+    /// A three-key flatmap: header, key tuple, and three values.
+    const STRUCT_WORDS: u16 = 5;
 
     let mut builder = RegionOwner::with_capacity(16, 16);
     let keys_word = builder.intern_literal_key_tuple(&[
@@ -88,9 +95,10 @@ pub fn build_elixir_struct_loop_module() -> Arc<CodeModule> {
         Insn::load_literal(1, 0),
         Insn::load_small(2, 0),
         Insn::load_small(3, 1),
-        Insn::jump_if_eq(2, 0, 9),
+        Insn::jump_if_eq(2, 0, 10),
         Insn::map_get_atom_ic(4, 1, 0, ATOM_COUNT),
         Insn::add_small(4, 4, 3),
+        Insn::pack_rrr(Opcode::BTestHeap, 0, STRUCT_WORDS, 5, 0),
         Insn::map_update_exact_ic(1, 1, 4, 1, ATOM_COUNT),
         Insn::add_small(2, 2, 3),
         Insn::jump(3),
@@ -131,15 +139,22 @@ pub fn build_binary_frame_slicer_module() -> Arc<CodeModule> {
 }
 
 /// Multi-frame TLS/WebSocket binary stream parser (`<<Type:8, Len:16/big, Payload:Len/binary, Rest/binary>>`).
+///
+/// Each frame's payload `SubBin` is garbage once measured, while the match context
+/// stays live. A `test_heap` reserves the `SubBin` first, as OTP's binary-matching
+/// instructions do, so a full young block is collected at its current size rather
+/// than grown around an allocation that already overflowed it.
 pub fn build_multi_frame_protocol_parser_module() -> Arc<CodeModule> {
+    const SUB_BIN_WORDS: u16 = 4;
     let insns = [
         Insn::bs_start_match(1, 0),
         Insn::load_small(2, 0),
         Insn::load_small(3, 0),
         Insn::load_small(4, 1),
-        Insn::bs_jump_if_tail_zero(1, 13),
+        Insn::bs_jump_if_tail_zero(1, 14),
         Insn::bs_get_u8(5, 1),
         Insn::bs_get_u16_be(6, 1),
+        Insn::pack_rrr(Opcode::BTestHeap, 0, SUB_BIN_WORDS, 7, 0),
         Insn::bs_get_binary_reg(7, 1, 6),
         Insn::call_bif1(8, Bif1Id::ByteSize, 7),
         Insn::add_small(3, 3, 5),

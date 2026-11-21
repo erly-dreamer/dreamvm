@@ -350,9 +350,12 @@ trim_and_record_pipeline(N) ->
     S1 = S0#state{acc = S0#state.acc + C, meta = done},
     S1#state.count * 1000 + S1#state.acc.
 
-gc_list_sum(N) ->
-    L = build_list(N, []),
-    sum_list(L, 0).
+%% Each of N rounds builds and sums a short list and drops it, so garbage
+%% outpaces the bounded live set.
+gc_list_sum(N) -> gc_rounds(N, 0).
+
+gc_rounds(0, Acc) -> Acc;
+gc_rounds(K, Acc) -> gc_rounds(K - 1, Acc + K * sum_list(build_list(8, []), 0)).
 
 build_list(0, Acc) -> Acc;
 build_list(K, Acc) -> build_list(K - 1, [K | Acc]).
@@ -523,7 +526,8 @@ trigger_if_clause(X) ->
     ));
     assert_eq!(rec_pipe.as_small(), Some(oracle_nums[4]));
 
-    // Run 300-element cons list build + sum with tiny `young_cap = 16` to force repeated Minor GCs!
+    // 300 rounds of short cons-list build + sum keep a bounded live set while the garbage
+    // forces repeated minor collections of the tiny `young_cap = 16` heap.
     let (gc_actor, list_sum) = unwrap_ok_word(execute_beam_mfa(
         &server,
         &atoms,

@@ -79,12 +79,18 @@ fn multi_module_export_ic_closures_maps_floats_and_try_catch_differential_otp29(
 ring_hop(0, Acc) -> Acc;
 ring_hop(N, Acc) -> c8_beta:hop(N - 1, Acc + (N * 3)).
 
+%% The closures stay live across collections while each of N rounds maps a
+%% short fresh list through both and drops it, so garbage outpaces the bounded
+%% live set.
 closure_gc_pipeline(N) ->
     F1 = c8_beta:make_affine(5, 11),
     F0 = fun(X) -> X + 2 end,
-    List = build_range(N, []),
-    Mapped = map_f(F1, map_f(F0, List)),
-    sum_list(Mapped, 0).
+    closure_rounds(N, F0, F1, 0).
+
+closure_rounds(0, _F0, _F1, Acc) -> Acc;
+closure_rounds(K, F0, F1, Acc) ->
+    Mapped = map_f(F1, map_f(F0, build_range(8, []))),
+    closure_rounds(K - 1, F0, F1, Acc + K * sum_list(Mapped, 0)).
 
 build_range(0, Acc) -> Acc;
 build_range(K, Acc) -> build_range(K - 1, [K | Acc]).
