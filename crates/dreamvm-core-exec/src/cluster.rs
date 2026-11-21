@@ -2694,9 +2694,10 @@ fn halt_options(env: &InterpTurnEnv<'_, '_>, opts: RawWord) -> Option<(bool, Opt
         } else if key == RawWord::atom(flush) && value == RawWord::atom(ATOM_FALSE) {
             options.0 = false;
         } else if key == RawWord::atom(flush_timeout) {
-            // `term_to_Uint32` on a 64-bit emulator reads a `Uint` and truncates it.
-            let timeout = u64::try_from(value.as_small()?).ok()?;
-            options.1 = Some(timeout as u32);
+            // `term_to_Uint32` on a 64-bit emulator: any non-negative small,
+            // truncated to 32 bits.
+            let n = value.as_small().filter(|&n| n >= 0)?;
+            options.1 = Some(n as u32);
         } else {
             return None;
         }
