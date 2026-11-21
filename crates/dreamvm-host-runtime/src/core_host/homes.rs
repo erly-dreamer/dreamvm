@@ -3385,7 +3385,8 @@ pub(crate) fn link_at_spawn(dir: &PidSlotDirectory, parent: RawWord, child: RawW
 }
 
 impl CoreNode {
-    /// The BEAM code server as of its latest change, or `None` without BEAM execution.
+    /// The BEAM code server as of its latest change, or `None` before the pool starts.
+    #[cfg(feature = "beam")]
     pub(crate) fn current_code_server(&self) -> Option<Arc<CodeServer>> {
         let CorePoolBackend::Beam(pool) = &self.inner.backend else {
             return None;

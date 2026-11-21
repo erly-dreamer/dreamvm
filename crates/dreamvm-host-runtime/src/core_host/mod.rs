@@ -18,6 +18,8 @@ pub use gen_server::{
     CoreServiceInitCtx, CoreTypedService, classify_mailbox_etf_event,
 };
 #[cfg(feature = "beam")]
+pub(crate) use homes::lookup_atom_existing;
+#[cfg(feature = "beam")]
 pub use homes::{AttachedVm, CoreSimVm};
 pub use homes::{
     CoreAsyncCtx, CoreBootError, CoreBoundaryOutcome, CoreCallFuture, CoreDest, CoreFiberCoroutine,
@@ -25,7 +27,7 @@ pub use homes::{
     CoreRecvTimeoutError, CoreRegisterError, CoreScopeError, CoreShutdownOutcome, CoreSpawnError,
     CoreThreadCtx, CoreVm, CoreVmBuilder, CoreVmConfig, decode_from_detached, encode_to_detached,
 };
-pub(crate) use homes::{RemoteDest, SendRoute, lookup_atom_existing};
+pub(crate) use homes::{RemoteDest, SendRoute};
 pub use native_pool::{NativeActorPool, NativeCompletedRecord};
 #[cfg(feature = "beam")]
 pub use otp_hosts::{

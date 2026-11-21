@@ -26,6 +26,7 @@ use dreamvm_core_word::RawWord;
 
 use dreamvm_nif::imports::{BeamImportRegistration, registered_imports};
 
+#[cfg(feature = "beam")]
 use crate::core_host::lookup_atom_existing;
 use crate::native_children::NativeChildHost;
 
@@ -138,8 +139,15 @@ struct CodeDiagnostics {
     nif_interceptions: Vec<&'static str>,
 }
 
+/// Without BEAM execution no module is loaded, so nothing dangles or was intercepted.
+#[cfg(not(feature = "beam"))]
+fn code_diagnostics(_call: &CompatNativeCall<'_>) -> CodeDiagnostics {
+    CodeDiagnostics::default()
+}
+
 /// An import is dangling once its module is loaded without the function; an
 /// import of a module that is not loaded yet is still pending, not dangling.
+#[cfg(feature = "beam")]
 fn code_diagnostics(call: &CompatNativeCall<'_>) -> CodeDiagnostics {
     let Some(code) = call
         .with_atoms(NativeChildHost::for_vm)
