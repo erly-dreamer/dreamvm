@@ -269,6 +269,10 @@ fn signals_queued_before_a_dropped_body_are_sent_once() {
     let _ = vm.stop_blocking();
 }
 
+// The test reads the target's monitors with `erlang:process_info/2`, which needs
+// BEAM. A native-only VM has no way to name another process's monitors; its exit
+// path sends the same demonitors (`terminate_slot` in `native_pool.rs`).
+#[cfg(feature = "beam")]
 #[test]
 fn a_monitor_from_a_dropped_body_does_not_outlive_it() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
