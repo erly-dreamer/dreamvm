@@ -2244,18 +2244,28 @@ pub fn prepare_seq_spawn_request(
     })
 }
 
-/// Removes the matched message at `(msg_head, save_cursor)` and updates receiver `seq_trace` state.
+/// Removes the matched message at `(msg_head, save_cursor)` and updates receiver
+/// `seq_trace` state. `reds` is what is left of the running slice.
 pub fn exec_remove_message_traced(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: Option<&mut KernelTurnCtx<'_>>,
+    reds: &mut u32,
 ) {
     remove_message(env, kctx);
     crate::beam_ops::save_call(env, dreamvm_core_actor::SavedCall::Receive);
-    // A received message joins the heap fragments; when they outgrow the free heap OTP
-    // collects at the process's next schedule-in (`beam_jit_remove_message` and
-    // `ERTS_IS_GC_DESIRED_INTERNAL`). DREAM collects here.
+    // A received message joins the heap fragments. When they outgrow the free heap,
+    // OTP leaves the slice five reductions, uncounted beyond those, to give the
+    // message time to become garbage, and collects when it next schedules the
+    // process in (`beam_jit_remove_message` with `ERTS_VBUMP_LEAVE_REDS_INTERNAL`,
+    // then `ERTS_IS_GC_DESIRED` in `erts_schedule`).
     if env.gc_desired() {
-        gc_turn_roots(env, None, 0);
+        const LEFT_TO_COLLECT: u32 = 5;
+        let cold = crate::beam_ops::ensure_cold_state(env.cold_suspended);
+        cold.collect_when_scheduled = true;
+        if *reds > LEFT_TO_COLLECT {
+            cold.virtual_reds = cold.virtual_reds.saturating_add(*reds - LEFT_TO_COLLECT);
+            *reds = LEFT_TO_COLLECT;
+        }
     }
 }
 

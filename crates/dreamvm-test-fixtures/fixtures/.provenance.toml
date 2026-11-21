@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-21T15:32:49Z"
-git_commit       = "6c86eba2aa9429115e3274f8c47bc8f0eb05a586"
+generated_at     = "2026-11-21T17:32:54Z"
+git_commit       = "c98bfa3c0f26e34d84507807d1f296aafe804b84"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -209,6 +209,7 @@ r5_dist_app_sup = "5e48fa574d0a3438c7d83136efe5dcf8db8db2b57a86063b7313aa938bc80
 raise_reraise_test = "c1da304aafa7f9c6861bae76ef13a9de22011bccdc80256739689dfe53311dd6"
 raw_gen_server_contract = "09ff51f948d1ce448a2b353bb5320fc3524201a58b9f984d565a9b3fd682e622"
 rec_mutual = "8b05d5db3014b9ddd9a0b843e49e9dfd2cb7670d4c3100ca8e1e8e808828eff1"
+received_fragment_collection = "dedfe3517d45aa4140cb7bc93b662810e7508d73e2aedf509eba3a67295cf1f8"
 recv_marker_test = "e6e16362a03a981bc22b64cd2ba4f3b8adac1d4146d3cbf163aeca7b8224d4bc"
 ref_reply_match = "1a4c8260784a7fa35b14aa18c5a669f3f405b1f5e5f3f9d6e5b236448fa7a11e"
 remote_identity_probe = "37ae25691215cc020959f0aad74e54b53cf4c2ba0d93b462fa374fef7f5490e9"

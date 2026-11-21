@@ -1799,7 +1799,7 @@ pub fn run_turn_with_kernel(
                 pc = insn.imm_u32() as usize;
             }
             x if x == Opcode::BRemoveMessage as u8 => {
-                crate::trace_ops::exec_remove_message_traced(env, kctx.as_deref_mut());
+                crate::trace_ops::exec_remove_message_traced(env, kctx.as_deref_mut(), &mut reds);
                 pc += 1;
             }
             x if x == Opcode::BWait as u8 => {
@@ -2161,6 +2161,9 @@ fn gc_turn_roots_impl(
     {
         env.heap.reserve_fragment(min_free_after);
         return 0;
+    }
+    if let Some(cold) = env.cold_suspended.as_mut() {
+        cold.collect_when_scheduled = false;
     }
     // A collection a system monitor watches is timed from here
     // (`garbage_collect`, erl_gc.c); hibernation is not watched.

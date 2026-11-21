@@ -1658,7 +1658,8 @@ pub extern "C" fn rt_exec_complex(
                 Ok(insn.imm_u32() as usize)
             }
             x if x == Opcode::BRemoveMessage as u8 => {
-                dreamvm_core_exec::trace_ops::exec_remove_message_traced(env, kctx);
+                dreamvm_core_exec::trace_ops::exec_remove_message_traced(env, kctx, &mut reds);
+                *env.reductions_left = reds;
                 Ok(pc + 1)
             }
             x if x == Opcode::BWait as u8 => {

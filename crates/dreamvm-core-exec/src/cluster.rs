@@ -6780,11 +6780,15 @@ fn eval_one_process_info_item(
             "dictionary" => crate::beam_ops::pdict_get_all(env),
             "sequential_trace_token" => crate::trace_ops::own_seq_token_word(env, kctx),
             "reductions" => {
-                let overdraft = env
-                    .cold_suspended
-                    .as_ref()
-                    .map_or(0, |cold| cold.reductions_overdraft);
-                let spent = u64::from(kctx.turn_budget.saturating_sub(reds)) + overdraft;
+                let (overdraft, virtual_reds) =
+                    env.cold_suspended.as_ref().map_or((0, 0), |cold| {
+                        (cold.reductions_overdraft, cold.virtual_reds)
+                    });
+                let spent = u64::from(
+                    kctx.turn_budget
+                        .saturating_sub(reds)
+                        .saturating_sub(virtual_reds),
+                ) + overdraft;
                 RawWord::small(kctx.total_reds_base.saturating_add(spent) as i64)
             }
             "heap_size" => RawWord::small(env.heap.heap_block_words() as i64),
@@ -9339,7 +9343,9 @@ impl SchedulerShard {
                 report
             });
             actor.bill_unpaid_collections();
-            let consumed = reduction_budget.saturating_sub(actor.hot.reds);
+            let consumed = reduction_budget
+                .saturating_sub(actor.hot.reds)
+                .saturating_sub(actor.take_virtual_reds());
             let consumed = consumed.saturating_add(
                 u32::try_from(actor.take_reductions_overdraft()).unwrap_or(u32::MAX),
             );
@@ -13260,11 +13266,11 @@ fn detached_list(args: &[DetachedTerm], code_server: &CodeServer) -> DetachedTer
     DetachedTerm::from_owner_sharing_literals(&mut heap, list)
 }
 
-/// Whether this BEAM process collects as it is scheduled in, before it runs:
-/// its parked call gave up the turn to return through
-/// `erlang:bif_return_trap/2`, and its heap fragments exceed the heap block's
-/// free words or its binaries its virtual heap (`ERTS_IS_GC_DESIRED`,
-/// erl_gc.h).
+/// Whether this BEAM process collects as it is scheduled in, before it runs
+/// (`ERTS_IS_GC_DESIRED`, erl_gc.h): a receive since its last collection left
+/// its heap fragments larger than the free heap, or its parked call gave up the
+/// turn to return through `erlang:bif_return_trap/2` and its heap fragments
+/// exceed the heap block's free words or its binaries its virtual heap.
 ///
 /// OTP checks every process it schedules in. DREAM's other collections that
 /// OTP would run there happen at the process's next heap test instead: its
@@ -13275,7 +13281,13 @@ fn gc_desired_at_schedule_in(actor: &Actor) -> bool {
     else {
         return false;
     };
-    if cold.gc_delayed || !cold.parked_bif.as_ref().is_some_and(|p| p.collect_first) {
+    if cold.gc_delayed {
+        return false;
+    }
+    if cold.collect_when_scheduled {
+        return true;
+    }
+    if !cold.parked_bif.as_ref().is_some_and(|p| p.collect_first) {
         return false;
     }
     let heap = &actor.exec.heap;

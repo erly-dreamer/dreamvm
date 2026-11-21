@@ -1995,6 +1995,15 @@ pub struct ColdSuspendedState {
     /// negative under `BUMP_REDS`. The scheduler adds them to the process's
     /// reductions when the turn ends.
     pub reductions_overdraft: u64,
+    /// Reductions taken from the running slice without counting toward the
+    /// process's reductions (OTP's `virtual_reds`, which `ERTS_VBUMP_LEAVE_REDS`
+    /// adds to, bif.h). The scheduler leaves them out when the turn ends.
+    pub virtual_reds: u32,
+    /// A receive left the heap fragments larger than the free heap, so the process
+    /// collects when it is next scheduled in (`beam_jit_remove_message`, then
+    /// `ERTS_IS_GC_DESIRED` in `erts_schedule`, erl_process.c). Any collection
+    /// clears it.
+    pub collect_when_scheduled: bool,
     /// What the literal-copying collections run since the process last ran
     /// cost in reductions. OTP takes them from the next slice without bounding
     /// them by it (`erts_copy_literals_gc`, beam_bif_load.c), so what the slice
@@ -2126,6 +2135,8 @@ impl ColdSuspendedState {
                 last_fault_pc: 0,
                 fault_code: 0,
                 reductions_overdraft: 0,
+                virtual_reds: 0,
+                collect_when_scheduled: false,
                 literal_copy_reds: 0,
                 outbound_monitors: Vec::new_in(OriginAlloc::new()),
                 flushed_monitors: FlushedMonitorSet::new_in_proc(),
@@ -2921,6 +2932,15 @@ impl Actor {
             .cold_suspended
             .as_mut()
             .map_or(0, |cold| core::mem::take(&mut cold.reductions_overdraft))
+    }
+
+    /// Takes the turn's reductions that do not count toward the process's
+    /// ([`ColdSuspendedState::virtual_reds`]).
+    pub fn take_virtual_reds(&mut self) -> u32 {
+        self.exec
+            .cold_suspended
+            .as_mut()
+            .map_or(0, |cold| core::mem::take(&mut cold.virtual_reds))
     }
 
     #[inline]

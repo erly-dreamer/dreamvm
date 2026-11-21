@@ -204,6 +204,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // fixture (OTP 28+ process debugger). Source: sources/erl_debugger_attach_test.erl.
     "erl_debugger_attach_test",
     "debugger_inspection_probe",
+    // A received message whose fragment outgrows the free heap is collected at the
+    // receiver's next schedule-in. Source: sources/received_fragment_collection.erl.
+    "received_fragment_collection",
     // `erts_debug:breakpoint/2` differential: the probe (its own error handler)
     // and the module it marks, which `int:i/1` interprets (compiled with
     // `debug_info`). Sources: sources/erts_debug_breakpoint_{test,target}.erl.
