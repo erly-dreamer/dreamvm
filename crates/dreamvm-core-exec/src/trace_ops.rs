@@ -986,7 +986,7 @@ pub fn prepare_seq_send(
         flags: tok.flags,
         label: det_label,
         serial: tok.serial,
-        sender: tok.sender,
+        sender: DetachedTerm::immediate(tok.sender),
         lastcnt: tok.lastcnt,
         reset_epoch: cur_ep,
     })
@@ -1017,6 +1017,9 @@ pub fn exec_remove_message_traced(
     if let Some(det_tok) = arrived.filter(|t| t.reset_epoch >= cur_ep) {
         env.saved_words.push(msg_word);
         let label_w = det_tok.label.materialize_into(env.heap);
+        env.saved_words.push(label_w);
+        let sender_w = det_tok.sender.materialize_into(env.heap);
+        let label_w = env.saved_words.pop().unwrap_or(label_w);
         let msg_reloc = env.saved_words.pop().unwrap_or(msg_word);
         *kc.gates |= gate_bits::SEQ_CAUSAL;
         let cold = ensure_cold_state(env.cold_suspended);
@@ -1029,7 +1032,7 @@ pub fn exec_remove_message_traced(
             flags: det_tok.flags,
             label: label_w,
             serial: det_tok.serial,
-            sender: det_tok.sender,
+            sender: sender_w,
             lastcnt: det_tok.lastcnt,
         });
 
@@ -1047,7 +1050,7 @@ pub fn exec_remove_message_traced(
                 "receive",
                 det_tok.lastcnt,
                 det_tok.serial,
-                det_tok.sender,
+                sender_w,
                 env.self_pid,
                 msg_reloc,
             );
@@ -1162,7 +1165,7 @@ pub fn emit_spawn_seq_trace(
         flags: parent_tok.flags,
         label: det_label,
         serial: s2,
-        sender: child_pid,
+        sender: DetachedTerm::immediate(child_pid),
         lastcnt: s1,
         reset_epoch: cur_ep,
     };

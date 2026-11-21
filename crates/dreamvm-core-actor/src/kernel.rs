@@ -3631,6 +3631,7 @@ pub fn fold_signal_into_actor(
             let cur_ep = dir.seq_reset_epoch();
             if token.reset_epoch >= cur_ep {
                 let label_w = token.label.materialize_into(&mut actor.exec.heap);
+                let sender_w = token.sender.materialize_into(&mut actor.exec.heap);
                 actor.hot.young_top = actor.exec.heap.young_used() as u32;
                 actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
                 actor.hot.gates |= gate_bits::SEQ_CAUSAL;
@@ -3645,7 +3646,7 @@ pub fn fold_signal_into_actor(
                     flags: token.flags,
                     label: label_w,
                     serial: token.serial,
-                    sender: token.sender,
+                    sender: sender_w,
                     lastcnt: token.lastcnt,
                 });
             }

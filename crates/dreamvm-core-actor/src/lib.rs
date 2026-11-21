@@ -1051,7 +1051,9 @@ pub struct DetachedSeqTraceToken {
     pub flags: u8,
     pub label: DetachedTerm,
     pub serial: u64,
-    pub sender: RawWord,
+    /// The last sender: a local pid, or a remote one when the token arrived over
+    /// distribution.
+    pub sender: DetachedTerm,
     pub lastcnt: u64,
     pub reset_epoch: u64,
 }

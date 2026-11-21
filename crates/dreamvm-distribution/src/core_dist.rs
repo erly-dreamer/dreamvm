@@ -2425,9 +2425,11 @@ impl CoreDistPeer {
                 }))
             }
             DOP_SPAWN_REPLY | DOP_SPAWN_REPLY_TT => {
-                let (ref_w, to_pid, flags_w, result_w) = match (opcode, elems.as_slice()) {
-                    (DOP_SPAWN_REPLY, [_, r, to, fl, res])
-                    | (DOP_SPAWN_REPLY_TT, [_, r, to, fl, res, _]) => (*r, *to, *fl, *res),
+                let (ref_w, to_pid, flags_w, result_w, tok_w) = match (opcode, elems.as_slice()) {
+                    (DOP_SPAWN_REPLY, [_, r, to, fl, res]) => (*r, *to, *fl, *res, None),
+                    (DOP_SPAWN_REPLY_TT, [_, r, to, fl, res, tok]) => {
+                        (*r, *to, *fl, *res, Some(*tok))
+                    }
                     _ => {
                         return Err(CoreDistErr::InvalidControlTuple("DOP_SPAWN_REPLY arity"));
                     }
@@ -2482,6 +2484,9 @@ impl CoreDistPeer {
                     Some(OutboundSpawnReplyMode::SuccessOnly) => spawned_ok,
                 };
                 if should_deliver {
+                    // The reply carries the spawner's or the node's seq_trace token
+                    // (`erts_dsig_send_spawn_reply`), so receiving it is traced.
+                    let seq_token = tok_w.and_then(|t| parse_seq_token(&slab, t));
                     // Build OTP 29.0.5 4-tuple `{ReplyTag, ReqRef, ok | error, Result}` inside `slab`!
                     let mut reply_slab = slab;
                     let reply_tag_w = match policy.as_ref().and_then(|p| p.reply_tag.as_ref()) {
@@ -2510,13 +2515,16 @@ impl CoreDistPeer {
                         ],
                     );
                     let payload = detached_slab_to_term(reply_slab, reply_tup);
-                    let _ = dir.send_signal(
-                        to_pid,
-                        SignalEnvelope::Message {
-                            from: RawWord::nil(),
+                    let from = RawWord::nil();
+                    let signal = match seq_token {
+                        Some(seq_token) => SignalEnvelope::TracedMessage {
+                            from,
                             payload,
+                            seq_token,
                         },
-                    );
+                        None => SignalEnvelope::Message { from, payload },
+                    };
+                    let _ = dir.send_signal(to_pid, signal);
                 }
                 Ok(Some(CoreDistEvent::SpawnReply {
                     req_ref_id,
@@ -3308,11 +3316,14 @@ fn parse_seq_token(slab: &DetachedEtfSlab, tok_word: RawWord) -> Option<Detached
     }
     let flags = elems[0].as_small().and_then(|v| u8::try_from(v).ok())?;
     let serial = read_slab_u64(slab, elems[2])?;
-    let sender = elems[3];
     let lastcnt = read_slab_u64(slab, elems[4])?;
-    let mut label_slab = DetachedEtfSlab::new();
-    let label_copy = copy_word_into_slab(&slab.as_turn_read(), elems[1], &mut label_slab).ok()?;
-    let label = detached_slab_to_term(label_slab, label_copy);
+    let copy = |w: RawWord| {
+        let mut part = DetachedEtfSlab::new();
+        let copied = copy_word_into_slab(&slab.as_turn_read(), w, &mut part).ok()?;
+        Some(detached_slab_to_term(part, copied))
+    };
+    let label = copy(elems[1])?;
+    let sender = copy(elems[3])?;
     Some(DetachedSeqTraceToken {
         flags,
         label,
