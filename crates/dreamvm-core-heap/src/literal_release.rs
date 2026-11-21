@@ -115,9 +115,15 @@ pub enum CopyTarget {
 
 fn alloc_words(dst: &mut RegionOwner, target: CopyTarget, words: &[RawWord]) -> usize {
     let (space, top) = match target {
-        CopyTarget::Young { .. } | CopyTarget::MessageFragment => {
-            (&mut dst.young, &mut dst.young_top)
+        // A young copy takes the heap room, or a heap fragment, as any allocation does.
+        CopyTarget::Young { .. } => {
+            let at = dst.alloc_young(words.len());
+            dst.young[at..at + words.len()].copy_from_slice(words);
+            return at;
         }
+        // The caller makes these words a fragment of their own once it has placed them
+        // all ([`RegionOwner::copy_message_literals`]).
+        CopyTarget::MessageFragment => (&mut dst.young, &mut dst.young_top),
         CopyTarget::Old | CopyTarget::OldMessage => (&mut dst.old, &mut dst.old_top),
     };
     ensure_proc_vec_space(space, *top, words.len());
@@ -174,9 +180,8 @@ fn place_literal(
         let hdr = src.words[idx];
         let layout = decode_header_layout(hdr.0).expect("valid literal object header");
         let obj = &src.words[idx..idx + layout.total_words];
-        let subtag = hdr.0 & HDR_SUBTAG_MASK;
         let byte_len = RawWord::header_payload(hdr.0);
-        if subtag == HDR_HEAP_BIN && byte_len > ONHEAP_BINARY_LIMIT {
+        if copies_off_heap(hdr) {
             let bytes = heap_bin_bytes(&obj[1..], byte_len);
             let bin_id = dst
                 .bins
@@ -197,7 +202,7 @@ fn place_literal(
                 &[RawWord::refc_bin_header(byte_len), RawWord(bin_id as u64)],
             )
         } else {
-            if subtag == HDR_COLD_HANDLE
+            if hdr.0 & HDR_SUBTAG_MASK == HDR_COLD_HANDLE
                 && let Some((slot, generation)) = cold_handle_key(obj)
             {
                 for carrier in src.cold.iter().filter(|c| {
@@ -219,6 +224,42 @@ fn place_literal(
         memo.insert(idx, copy);
     }
     copy
+}
+
+/// Whether a copy of the literal object with header `hdr` is an off-heap binary: a
+/// binary too large for a process heap, which the pool keeps inline.
+fn copies_off_heap(hdr: RawWord) -> bool {
+    hdr.0 & HDR_SUBTAG_MASK == HDR_HEAP_BIN
+        && RawWord::header_payload(hdr.0) > ONHEAP_BINARY_LIMIT
+}
+
+/// The words [`copy_literal_term`] places for `root` out of `words`, under a memo that
+/// already holds a copy of each literal in `seen`. Adds the literals it places to
+/// `seen`, so the sizes of several roots copied under one memo add up to their copy.
+#[must_use]
+pub fn literal_copy_words(words: &[RawWord], root: RawWord, seen: &mut HashSet<usize>) -> usize {
+    let mut total = 0;
+    let mut stack = vec![root];
+    while let Some(w) = stack.pop() {
+        if !is_literal_ptr(w) || !seen.insert(w.ptr_index()) {
+            continue;
+        }
+        let idx = w.ptr_index();
+        if w.tag() == TAG_CONS {
+            total += 2;
+            stack.extend_from_slice(&words[idx..idx + 2]);
+            continue;
+        }
+        let hdr = words[idx];
+        if copies_off_heap(hdr) {
+            total += 2;
+            continue;
+        }
+        let layout = decode_header_layout(hdr.0).expect("valid literal object header");
+        total += layout.total_words;
+        stack.extend_from_slice(&words[idx + layout.traced_start..idx + layout.traced_end]);
+    }
+    total
 }
 
 fn heap_bin_bytes(data: &[RawWord], byte_len: usize) -> Vec<u8> {

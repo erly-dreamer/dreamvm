@@ -10,14 +10,16 @@
 //!   `Monitor`, `Demonitor`, `Down`, and `Exit` (`process_flag(trap_exit, bool)` conversion
 //!   to `{'EXIT', From, Reason}` and `kill -> killed` propagation).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_heap::cold_resources::{ColdRef, SharedColdResourceTable, cold_handle_key};
-use dreamvm_core_heap::literal_pool::{ActiveLiteralArea, LiteralSnapshot};
-use dreamvm_core_heap::literal_release::{CopyTarget, LiteralSource, copy_literal_term};
+use dreamvm_core_heap::literal_pool::{ActiveLiteralArea, LiteralBinCache, LiteralSnapshot};
+use dreamvm_core_heap::literal_release::{
+    CopyTarget, LiteralSource, copy_literal_term, literal_copy_words,
+};
 use dreamvm_core_heap::{
     OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
 };
@@ -432,7 +434,8 @@ impl DetachedTerm {
     }
 
     /// The words materializing `self` allocates on a heap at most: a slab can also
-    /// hold objects its root does not reach.
+    /// hold objects its root does not reach. Copies of literals out of an area being
+    /// released come on top ([`LiteralRescue`]).
     #[must_use]
     pub fn heap_words(&self) -> usize {
         match self {
@@ -446,13 +449,14 @@ impl DetachedTerm {
     /// words of stack and redzone: on its heap when the copy fits strictly, otherwise
     /// in a heap fragment (`erts_try_alloc_message_on_heap`, erl_message.c).
     pub fn materialize_message(self, dst: &mut RegionOwner, reserved: usize) -> RawWord {
-        let words = self.heap_words();
         let fragments = dst.fragment_words;
         let free_before = dst.heap_free_words(reserved);
-        dst.reserve_message(words, reserved);
-        let in_fragment = dst.fragment_words != fragments;
         let top = dst.young_top;
-        let (root, otp_surplus) = self.materialize_owned(dst);
+        let (mut words, mut in_fragment) = (0, false);
+        let (root, otp_surplus) = self.materialize_owned(dst, |dst, copy_words| {
+            dst.reserve_message(copy_words, reserved);
+            (words, in_fragment) = (copy_words, dst.fragment_words != fragments);
+        });
         // A slab can hold objects its root does not reach: a distribution message is
         // decoded with its control message, whose other terms stay behind. The copy is
         // what the message takes, and a fragment reserved for the whole slab gives the
@@ -466,14 +470,22 @@ impl DetachedTerm {
     }
 
     /// Delivers `self` onto `dst.young` like [`Self::materialize_into`], moving the slab's
-    /// cold-handle custody into `dst` instead of cloning it. Also returns the words
-    /// OTP's copy takes beyond this one, counted as it copies, or `None` when the copy
-    /// must be measured (`RegionOwner::otp_copy_words`).
-    fn materialize_owned(self, dst: &mut RegionOwner) -> (RawWord, Option<usize>) {
+    /// cold-handle custody into `dst` instead of cloning it. `reserve` first makes room
+    /// for the words the copy takes at most. Also returns the words OTP's copy takes
+    /// beyond this one, counted as it copies, or `None` when the copy must be measured
+    /// (`RegionOwner::otp_copy_words`).
+    fn materialize_owned(
+        self,
+        dst: &mut RegionOwner,
+        reserve: impl FnOnce(&mut RegionOwner, usize),
+    ) -> (RawWord, Option<usize>) {
         match self {
             Self::Slab(slab) => {
                 let (root, otp_surplus) = {
                     let mut cx = SlabCopy::new(&slab);
+                    // OTP copies the literals of an area being released at the send, so
+                    // they are part of the message (`in_literal_purge_area`, copy.c).
+                    reserve(dst, slab.words.len() + cx.rescued_words(&slab));
                     if let Some(lit) = slab.custody.literals() {
                         dst.adopt_literals(lit);
                     }
@@ -485,8 +497,14 @@ impl DetachedTerm {
                 }
                 (root, otp_surplus)
             }
-            Self::Immediate(word) => (word, Some(0)),
-            inline @ Self::InlineWords { .. } => (inline.materialize_into(dst), None),
+            Self::Immediate(word) => {
+                reserve(dst, 0);
+                (word, Some(0))
+            }
+            inline @ Self::InlineWords { .. } => {
+                reserve(dst, inline.heap_words());
+                (inline.materialize_into(dst), None)
+            }
         }
     }
 }
@@ -628,6 +646,42 @@ impl<'s> SlabCopy<'s> {
         });
     }
 
+    /// The words copying `slab`'s root rescues out of released literal areas
+    /// ([`LiteralRescue`]), deciding which literals it copies.
+    fn rescued_words(&mut self, slab: &ProcessSlab) -> usize {
+        let Some(rescue) = self.rescue.as_mut() else {
+            return 0;
+        };
+        let (mut reached, mut placed) = (HashSet::new(), HashSet::new());
+        let mut stack = vec![slab.root];
+        let mut words = 0;
+        while let Some(word) = stack.pop() {
+            if !word.is_direct_ptr() {
+                continue;
+            }
+            if word.ptr_space() == SPACE_LITERAL {
+                words += rescue.rescued_words(word, &mut placed);
+                continue;
+            }
+            if !reached.insert(word.0) {
+                continue;
+            }
+            let idx = word.ptr_index();
+            if word.tag() == TAG_CONS {
+                stack.extend_from_slice(&slab.words[idx..idx + 2]);
+                continue;
+            }
+            let layout =
+                decode_header_layout(slab.words[idx].0).expect("valid header in ProcessSlab");
+            if !layout.marks_refc_bin {
+                stack.extend_from_slice(
+                    &slab.words[idx + layout.traced_start..idx + layout.traced_end],
+                );
+            }
+        }
+        words
+    }
+
     fn new(slab: &'s ProcessSlab) -> Self {
         let rescue = slab
             .custody
@@ -635,6 +689,7 @@ impl<'s> SlabCopy<'s> {
             .filter(|lit| lit.needs_release_check())
             .map(|snapshot| LiteralRescue {
                 snapshot,
+                decided: HashMap::new(),
                 memo: HashMap::new(),
             });
         Self {
@@ -651,17 +706,39 @@ impl<'s> SlabCopy<'s> {
 /// such literals at the send instead (`in_literal_purge_area`, copy.c).
 struct LiteralRescue<'s> {
     snapshot: &'s LiteralSnapshot,
+    /// For each literal the slab names, by index, the sources of its copy, or `None`
+    /// when it stays shared. Decided once, so a copy takes exactly the words it was
+    /// sized for even while the pool starts releasing another area.
+    decided: HashMap<usize, Option<(Arc<[ColdRef]>, Arc<LiteralBinCache>)>>,
     memo: HashMap<usize, RawWord>,
 }
 
 impl LiteralRescue<'_> {
+    fn sources(&mut self, idx: usize) -> Option<&(Arc<[ColdRef]>, Arc<LiteralBinCache>)> {
+        let snapshot = self.snapshot;
+        self.decided
+            .entry(idx)
+            .or_insert_with(|| {
+                snapshot.release_hazards().and_then(|hazards| {
+                    hazards
+                        .must_copy(idx)
+                        .then(|| hazards.block_sources(idx))
+                })
+            })
+            .as_ref()
+    }
+
+    /// The words [`Self::rescue`] places for `word`, given the literals in `seen`
+    /// are already placed.
+    fn rescued_words(&mut self, word: RawWord, seen: &mut HashSet<usize>) -> usize {
+        if self.sources(word.ptr_index()).is_none() {
+            return 0;
+        }
+        literal_copy_words(self.snapshot, word, seen)
+    }
+
     fn rescue(&mut self, dst: &mut RegionOwner, word: RawWord) -> RawWord {
-        let idx = word.ptr_index();
-        let sources = self
-            .snapshot
-            .release_hazards()
-            .and_then(|hazards| hazards.must_copy(idx).then(|| hazards.block_sources(idx)));
-        let Some((cold, bins)) = sources else {
+        let Some((cold, bins)) = self.sources(word.ptr_index()).cloned() else {
             return word;
         };
         let src = LiteralSource {
@@ -5041,7 +5118,8 @@ pub fn install_seq_token(
 
 #[cfg(test)]
 mod message_copy_tests {
-    use dreamvm_core_word::{SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE};
+    use dreamvm_core_heap::literal_pool::LiteralPool;
+    use dreamvm_core_word::{SPACE_DETACHED, SPACE_LITERAL, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE};
 
     use super::*;
 
@@ -5065,7 +5143,7 @@ mod message_copy_tests {
     fn the_copy_counts_otp_surplus_without_measuring() {
         let (term, words) = detached_refs(10);
         let mut dst = RegionOwner::with_capacity(1024, 0);
-        let (_, surplus) = term.materialize_owned(&mut dst);
+        let (_, surplus) = term.materialize_owned(&mut dst, |_, _| {});
         assert_eq!(surplus, Some(10), "a reference is three words in OTP");
         assert_eq!(dst.young_top, words);
     }
@@ -5166,5 +5244,60 @@ mod message_copy_tests {
             12,
             "no surplus and no underflow"
         );
+    }
+
+    /// A message `{Lit}` sharing the literal tuple `Lit = {1, 2, 3}` of a block whose
+    /// area its sender's pool then starts to release, before the message is delivered.
+    fn message_naming_a_released_literal() -> (LiteralPool, DetachedTerm) {
+        let pool = LiteralPool::new();
+        let block = pool.insert(4, 4, Arc::from([]), |_, words| {
+            words[0] = RawWord::tuple_header(3);
+            for (i, word) in words[1..].iter_mut().enumerate() {
+                *word = RawWord::small(i as i64 + 1);
+            }
+        });
+        let mut sender = RegionOwner::with_literals(2, 0, pool.covering(block.version));
+        sender.young[0] = RawWord::tuple_header(1);
+        sender.young[1] = RawWord::direct(TAG_TUPLE, SPACE_LITERAL, block.base);
+        sender.young_top = 2;
+        let tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0);
+        let message = DetachedTerm::from_owner_sharing_literals(&mut sender, tuple);
+        pool.retire(block.base);
+        assert!(pool.switch_area());
+        (pool, message)
+    }
+
+    /// The literal copied out of a released area is part of the message, as OTP's
+    /// copy at the send makes it (`in_literal_purge_area`, copy.c): a fragment holds
+    /// both, and the heap block keeps its size.
+    #[test]
+    fn a_rescued_literal_is_part_of_the_message() {
+        let (_pool, message) = message_naming_a_released_literal();
+        assert_eq!(message.heap_words(), 2);
+        let mut receiver = RegionOwner::with_capacity(2, 0);
+        let root = message.materialize_message(&mut receiver, 0);
+        assert_eq!(receiver.young_top, 2 + 4);
+        assert_eq!((receiver.heap_block_words(), receiver.fragment_words), (2, 6));
+        assert_eq!(receiver.fragment_otp_words(), 6);
+        let field = receiver.young[root.ptr_index() + 1];
+        assert_eq!(field.ptr_space(), SPACE_YOUNG, "the literal was copied");
+
+        // With room for the copy and its literal, both go on the heap.
+        let (_pool, message) = message_naming_a_released_literal();
+        let mut receiver = RegionOwner::with_capacity(7, 0);
+        message.materialize_message(&mut receiver, 0);
+        assert_eq!((receiver.heap_block_words(), receiver.fragment_words), (7, 0));
+        assert_eq!(receiver.heap_top_otp_words(), 6);
+    }
+
+    /// A copy outside a message delivery that rescues a literal grows the young
+    /// generation by a fragment, never by a larger heap block.
+    #[test]
+    fn a_rescued_literal_never_grows_the_heap_block() {
+        let (_pool, message) = message_naming_a_released_literal();
+        let mut receiver = RegionOwner::with_capacity(2, 0);
+        message.materialize_into(&mut receiver);
+        assert_eq!(receiver.young_top, 2 + 4);
+        assert_eq!(receiver.heap_block_words(), 2);
     }
 }
