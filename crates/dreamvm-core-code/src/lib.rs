@@ -3159,6 +3159,50 @@ impl CodeServer {
             .and_then(|o| o.as_deref())
     }
 
+    /// The closure `(flags, packed)` of the local fun that `module`'s generation with MD5
+    /// `uniq` makes at lambda `index`, as ERTS finds a decoded fun's entry: the current
+    /// generation, the old one, or one a purge removed.
+    pub fn local_fun_closure(
+        &self,
+        module: u32,
+        index: u32,
+        arity: u8,
+        uniq: &[u8; 16],
+        num_free: usize,
+    ) -> Option<(u8, u64)> {
+        let slot = self.slots.get(&module);
+        let loaded = [
+            slot.and_then(|s| s.curr.as_ref().map(|&(id, _)| id)),
+            slot.and_then(|s| s.old.as_ref().map(|&(id, _)| id)),
+        ];
+        let retired = self
+            .shared
+            .retired_lambdas
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, r)| r.module == module && &r.md5 == uniq)
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
+        loaded
+            .into_iter()
+            .flatten()
+            .chain(retired)
+            .find_map(|mod_id| {
+                let code = self.fun_code(mod_id)?;
+                if &code.md5() != uniq {
+                    return None;
+                }
+                let at = code.lambdas().iter().position(|l| {
+                    l.index == index && l.arity == arity && usize::from(l.num_free) == num_free
+                })?;
+                Some((
+                    CLOSURE_FLAG_HAS_MOD_ID,
+                    ((at as u64) << 32) | u64::from(mod_id),
+                ))
+            })
+    }
+
     /// The code a fun of generation `mod_id` was made by, loaded or purged.
     pub fn fun_code(&self, mod_id: u32) -> Option<FunCode<'_>> {
         if let Some(module) = self.get_by_id(mod_id) {

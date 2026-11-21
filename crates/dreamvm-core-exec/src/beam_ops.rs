@@ -513,6 +513,18 @@ pub(crate) fn local_fun_code<'a>(
     }
 }
 
+/// A local fun's `name` item: its lambda's function, or `[]` once a purge has removed the
+/// generation that made it, as ERTS no longer has the code to name it.
+fn local_fun_name(
+    code: &dreamvm_core_code::FunCode<'_>,
+    lam: &dreamvm_core_code::LambdaDesc,
+) -> RawWord {
+    match code {
+        dreamvm_core_code::FunCode::Loaded(_) => RawWord::atom(lam.fun_atom),
+        dreamvm_core_code::FunCode::Retired(_) => RawWord::nil(),
+    }
+}
+
 pub fn tuple_arity_of(heap: &RegionOwner, val: RawWord) -> Option<u32> {
     if val.0 == EMPTY_TUPLE_RAW {
         return Some(0);
@@ -7471,6 +7483,25 @@ fn eval_term_to_binary_with_funs(
     Ok(val)
 }
 
+/// Decodes a fun of a known module generation as that generation's local fun, so
+/// `binary_to_term(term_to_binary(F)) =:= F`, as ERTS resolves the term to the same fun entry.
+struct CodeServerFuns<'a>(&'a CodeServer);
+
+impl dreamvm_core_heap::etf_wire::LocalFunDecoder for CodeServerFuns<'_> {
+    fn local_fun(
+        &self,
+        module: u32,
+        index: u32,
+        arity: u8,
+        uniq: &[u8; 16],
+        _old_uniq: u32,
+        num_free: usize,
+    ) -> Option<(u8, u64)> {
+        self.0
+            .local_fun_closure(module, index, arity, uniq, num_free)
+    }
+}
+
 fn eval_binary_to_term_core(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
@@ -7513,6 +7544,7 @@ fn eval_binary_to_term_core(
     let Some(bytes) = read_binary_bytes_turn(env.heap, bin_w) else {
         return Err((BifErr::BadArg, RawWord::nil()));
     };
+    let local_funs = env.code_server.map(CodeServerFuns);
     let (decoded_res, overflow) = env
         .heap
         .with_heap_mut(|h| {
@@ -7522,34 +7554,14 @@ fn eval_binary_to_term_core(
                 local_id: &local_vm_id,
                 cold_table: env.code_server.map(|cs| &cs.resources),
             };
-            // `safe` admits only an active export entry: loaded code's export, a BIF, or an
-            // activated stub (`erts_active_export_entry`). A trusted decode makes a stub
-            // for any other `M:F/A` (`erts_export_get_or_make_stub`).
-            let active_export = |m: u32, f: u32, arity: u32| {
-                u8::try_from(arity).is_ok_and(|arity| {
-                    env.code_server
-                        .is_some_and(|cs| cs.export_entry_active(m, f, arity))
-                        || CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_some()
-                })
-            };
-            let make_stub = |m: u32, f: u32, arity: u32| {
-                if let (Some(cs), Ok(arity)) = (env.code_server, u8::try_from(arity))
-                    && CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_none()
-                {
-                    cs.make_export_stub(m, f, arity);
-                }
-            };
-            let exports = if opts.safe {
-                dreamvm_core_heap::etf_wire::ExportEntries::Active(&active_export)
-            } else {
-                dreamvm_core_heap::etf_wire::ExportEntries::MakeStub(&make_stub)
-            };
-            dreamvm_etf::core_wire::binary_to_term_to_heap_with_opts(
+            dreamvm_etf::core_wire::binary_to_term_to_heap_with_local_funs(
                 &bytes,
                 h,
                 etf_ctx,
                 opts,
-                Some(exports),
+                local_funs
+                    .as_ref()
+                    .map(|funs| funs as &dyn dreamvm_core_heap::etf_wire::LocalFunDecoder),
             )
         })
         .ok_or((BifErr::BadArg, RawWord::nil()))?;
@@ -9187,7 +9199,7 @@ fn eval_fun_info_or_to_list(
             };
             (
                 RawWord::atom(tm.module()),
-                RawWord::atom(lam.fun_atom),
+                local_fun_name(&tm, &lam),
                 RawWord::small(i64::from(lam.arity)),
             )
         };
@@ -9372,7 +9384,7 @@ fn eval_fun_info_or_to_list(
                 }
                 "index" => RawWord::small(i64::from(lam.old_index)),
                 "uniq" => RawWord::small(i64::from(lam.old_uniq)),
-                "name" => RawWord::atom(lam.fun_atom),
+                "name" => local_fun_name(&tm, &lam),
                 "arity" => RawWord::small(i64::from(lam.arity)),
                 "type" => RawWord::atom(atoms.intern("local")),
                 "env" => {

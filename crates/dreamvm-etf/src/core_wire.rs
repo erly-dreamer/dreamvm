@@ -13,9 +13,9 @@ use std::io::Read;
 use dreamvm_core_heap::etf_wire::{
     DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
     EXT_REF_NODE_SLOT_MASK, EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts,
-    ExportEntries, IovecMark, LocalFunEncoder, LocalFunWireMeta, MAX_ATOM_CHARACTERS,
-    MAX_BIGINT_BYTES, MAX_ETF_BYTES, MAX_ETF_CONTAINERS, MAX_REF_IDS, RawWordSource,
-    ResolveLocalFunFn, ScalarPair, TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT,
+    ExportEntries, IovecMark, LocalFunDecoder, LocalFunEncoder, LocalFunWireMeta,
+    MAX_ATOM_CHARACTERS, MAX_BIGINT_BYTES, MAX_ETF_BYTES, MAX_ETF_CONTAINERS, MAX_REF_IDS,
+    RawWordSource, ResolveLocalFunFn, ScalarPair, TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT,
     TAG_BIT_BINARY_EXT, TAG_EXPORT_EXT, TAG_FLOAT_EXT, TAG_INTEGER_EXT, TAG_LARGE_BIG_EXT,
     TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT, TAG_MAP_EXT, TAG_NEW_FLOAT_EXT, TAG_NEW_FUN_EXT,
     TAG_NEW_PID_EXT, TAG_NEW_PORT_EXT, TAG_NEW_REFERENCE_EXT, TAG_NEWER_REFERENCE_EXT, TAG_NIL_EXT,
@@ -456,12 +456,21 @@ pub fn binary_to_term_to_heap(
     heap: &mut HeapMut<'_>,
     ctx: EtfContext<'_>,
 ) -> Result<CoreDecodedTerm, CoreEtfErr> {
-    binary_to_term_to_heap_with_opts(bytes, heap, ctx, CoreBinaryToTermOpts::default(), None)
+    binary_to_term_to_heap_with_opts(
+        bytes,
+        heap,
+        ctx,
+        CoreBinaryToTermOpts::default(),
+        None,
+        None,
+    )
 }
 
 /// Decodes ETF bytes directly into `heap` (`HeapMut`) under OTP `binary_to_term/2` options.
 ///
 /// When `opts.used` is `true`, wraps the decoded term as `{Term, BytesUsed}` on `heap`.
+/// Each fun `local_funs` resolves decodes as that local fun, so a fun read back equals the
+/// fun that was written.
 ///
 /// # Errors
 /// Returns [`CoreEtfErr`] if the ETF stream is malformed, violates `safe`/`used` rules, or exceeds decompression caps.
@@ -471,6 +480,7 @@ pub fn binary_to_term_to_heap_with_opts(
     ctx: EtfContext<'_>,
     opts: CoreBinaryToTermOpts,
     exports: Option<ExportEntries<'_>>,
+    local_funs: Option<&dyn LocalFunDecoder>,
 ) -> Result<CoreDecodedTerm, CoreEtfErr> {
     let decoded = decode_core_dispatch(bytes, ctx.atoms, opts, |v131_bytes, decode_opts| {
         let res = decode_etf_v131_to_heap_checked(
@@ -482,6 +492,7 @@ pub fn binary_to_term_to_heap_with_opts(
             ctx.cold_table,
             decode_opts,
             exports,
+            local_funs,
         )?;
         Ok(CoreDecodedTerm {
             root: res.root,

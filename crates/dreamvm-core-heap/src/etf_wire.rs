@@ -1623,6 +1623,23 @@ pub trait LocalFunEncoder {
 
 pub type ResolveLocalFunFn<'a> = &'a dyn LocalFunEncoder;
 
+/// Resolves a decoded `NEW_FUN_EXT` to this VM's own representation of that fun.
+pub trait LocalFunDecoder {
+    /// The closure `(flags, packed)` of the local fun whose code is `module`'s generation
+    /// with MD5 `uniq` and a lambda at `index` taking `arity` arguments over `num_free`
+    /// free variables, or `None` when no such generation is known, as ERTS finds the fun
+    /// entry the term names.
+    fn local_fun(
+        &self,
+        module: u32,
+        index: u32,
+        arity: u8,
+        uniq: &[u8; 16],
+        old_uniq: u32,
+        num_free: usize,
+    ) -> Option<(u8, u64)>;
+}
+
 /// A VM-wide [`LocalFunEncoder`] that distribution encoders keep per connection.
 pub type SharedLocalFunResolver = std::sync::Arc<dyn LocalFunEncoder + Send + Sync>;
 
@@ -2536,20 +2553,18 @@ pub fn decode_etf_v131_to_heap(
     cold_table: Option<&SharedColdResourceTable>,
     opts: EtfDecodeOpts,
 ) -> Result<EtfDecoded, EtfDecodeErr> {
-    decode_etf_v131_to_heap_checked(bytes, heap, atoms, nodes, local_id, cold_table, opts, None)
+    decode_etf_v131_to_heap_with_local_funs(bytes, heap, atoms, nodes, local_id, opts, None)
 }
 
-/// [`decode_etf_v131_to_heap`] that resolves each `EXPORT_EXT` through `exports`.
-#[allow(clippy::too_many_arguments)]
-pub fn decode_etf_v131_to_heap_checked(
+/// [`decode_etf_v131_to_heap`] that decodes each fun `local_funs` resolves as that local fun.
+pub fn decode_etf_v131_to_heap_with_local_funs(
     bytes: &[u8],
     heap: &mut HeapMut<'_>,
     atoms: &AtomTable,
     nodes: &NodeIdentityTable,
     local_id: &VmIdentity,
-    cold_table: Option<&SharedColdResourceTable>,
     opts: EtfDecodeOpts,
-    exports: Option<ExportEntries<'_>>,
+    local_funs: Option<&dyn LocalFunDecoder>,
 ) -> Result<EtfDecoded, EtfDecodeErr> {
     let Some((&ver, rest)) = bytes.split_first() else {
         return Err(EtfDecodeErr::Truncated);
@@ -2559,11 +2574,7 @@ pub fn decode_etf_v131_to_heap_checked(
     }
     let ckpt = HeapRollbackCheckpoint::capture(heap);
     let res = {
-        let mut arena = HeapMutArena {
-            heap,
-            cold_table,
-            exports,
-        };
+        let mut arena = HeapMutArena { heap, local_funs };
         decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)
     };
     match res {
@@ -2675,8 +2686,7 @@ pub fn decode_dist_body_to_heap(
     let res = (|| {
         let mut arena = HeapMutArena {
             heap,
-            cold_table: ctx.cold_table,
-            exports,
+            local_funs: None,
         };
         let (ctrl, used) = decode_term_body_with_arena(
             body,
@@ -2894,8 +2904,7 @@ trait DecodeArena: RawWordSource {
 
 struct HeapMutArena<'a, 'h> {
     heap: &'a mut HeapMut<'h>,
-    cold_table: Option<&'a SharedColdResourceTable>,
-    exports: Option<ExportEntries<'a>>,
+    local_funs: Option<&'a dyn LocalFunDecoder>,
 }
 
 /// OTP's canonical large-map trie over `pairs` (unique keys, in map-key order).
@@ -2903,8 +2912,7 @@ pub(crate) fn build_hamt_in_heap(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawW
     build_hamt_iter(
         &mut HeapMutArena {
             heap,
-            cold_table: None,
-            exports: None,
+            local_funs: None,
         },
         pairs,
     )
@@ -3078,6 +3086,12 @@ impl DecodeArena for HeapMutArena<'_, '_> {
         creator_pid: RawWord,
         free_vars: &[RawWord],
     ) -> RawWord {
+        if let Some(local) = self
+            .local_funs
+            .and_then(|funs| funs.local_fun(m_atom, index, arity, uniq, old_uniq, free_vars.len()))
+        {
+            return self.heap.alloc_closure(local.0, local.1, free_vars);
+        }
         let uniq_bin = self.alloc_heap_bin(uniq);
         let packed = (u64::from(index) << 32) | u64::from(m_atom);
         let meta0 = RawWord::small((i64::from(arity) << 32) | i64::from(old_index as u32));

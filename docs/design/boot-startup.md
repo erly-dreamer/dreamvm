@@ -68,22 +68,33 @@ Rust supplies what ERTS supplies around `init`:
 - **Arguments.** OTP's `erl` leading flags (`-root`, `-bindir`, `-progname`,
   `-home`), the parsed `vm.args` and command-line flags in order, then
   `-extra` plain arguments. DREAM's launch options become their OTP spellings
-  (`-boot`, `-boot_var`, `-config`, `-kernel logger_level`), and a daemon
-  without `--shell` adds `-noshell`.
+  (`-boot`, `-boot_var`, `-config`, `-kernel logger_level`), a configured node
+  name, cookie and EPMD port become `-name`/`-sname`, `-setcookie`,
+  `-epmd_port` and `-erl_epmd_port`, and a daemon without `--shell` boots as
+  `erl -noinput` (`-noshell -noinput`). `-bindir` is
+  `dreamvm_core_code::otp_bindir`: an installed root's `erts-<vsn>/bin`, or on
+  the embedded root a cache directory (`$XDG_CACHE_HOME/dreamvm/erts-bin/<digest>`,
+  else `$HOME/.cache`, else the temporary directory) holding the pinned
+  `inet_gethost` port program the build packs into the OTP archive, so
+  `inet_gethost_native` resolves hosts as it does under an installed OTP.
 - **DREAM extensions.** `-s dreamvm_boot start App...` precedes the command
   line's own start instructions. It adds the `dream_ring_buffer` logger
   handler and starts the `dream.toml [boot] start_apps` and `--start`
-  applications.
-- **Distribution.** The Rust node binds before boot and `net_sup`'s
-  `net_kernel` child adopts it.
+  applications. A watcher it spawns reports when `init` reaches `started`;
+  health readiness and `sd_notify` `READY=1` follow it.
+- **Distribution.** Rust prepares the node and its EPMD before boot; kernel's
+  `net_sup` and its `net_kernel` child bind, register and name it. Once `init`
+  reports `started`, a boot whose kernel started no `net_sup` brings the node
+  up natively, and the `dream.toml` cluster seeds are dialled.
 - **Host services.** The serve loop, readiness and `sd_notify`, the OS signal
   claim, native Rust children, the Elixir CLI entry and escript stay in Rust,
   around `init:boot/1`. `halt/1,2` and crash dumps stay VM services.
 
 The embedded host runtime keeps its scriptless `dreamvm_host_init` surrogate
 (see [`dreamvm-host-runtime`](../crates/dreamvm-host-runtime.md)); its
-convergence on this boot is tracked in the backlog. `dreamvm run` executes one
-function without booting `init`, over `dreamvm_user_io`'s stand-ins.
+convergence on this boot is tracked in the backlog. `dreamvm run` boots `init`
+the same way before it runs its function, and runs it over
+`dreamvm_user_io`'s stand-ins only when no OTP root is available.
 
 The maintained `cold_start_integrated` bench rows boot through `init:boot/1`
 to an `-eval` halt. The CLI process wall time before and after the cutover

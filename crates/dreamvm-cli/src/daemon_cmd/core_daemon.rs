@@ -198,6 +198,7 @@ fn run_core_node_inner(
         &args,
         effective_vm_args,
         &otp_root_str,
+        boot_bindir(&otp_root_str, &bundle),
         release_layout.as_ref(),
         daemon && !args.shell,
     )?;
@@ -685,6 +686,7 @@ fn assemble_core_init_args(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
     otp_root_str: &str,
+    bindir: PathBuf,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
     headless: bool,
 ) -> Result<CoreInitArgs, DaemonError> {
@@ -795,9 +797,6 @@ fn assemble_core_init_args(
         leading.push(("-root".to_owned(), vec![otp_root_str.to_owned()]));
     }
     if !has_flag(&pairs, "bindir") {
-        let bindir = Path::new(otp_root_str)
-            .join(format!("erts-{}", dreamvm_config::PINNED_ERTS_VERSION))
-            .join("bin");
         leading.push((
             "-bindir".to_owned(),
             vec![bindir.to_string_lossy().into_owned()],
@@ -852,6 +851,24 @@ fn assemble_core_init_args(
         peer_cookies,
         is_hidden,
     })
+}
+
+/// The `-bindir` `erl` passes: `erts-<vsn>/bin` under the OTP root, or for the embedded root
+/// the cache directory its `inet_gethost` port program is written to.
+fn boot_bindir(otp_root: &str, bundle: &RuntimeBundle) -> PathBuf {
+    #[cfg(unix)]
+    if otp_root == EMBEDDED_OTP_ROOT
+        && let Some(dir) = bundle
+            .otp_archive()
+            .and_then(super::embedded_bindir::embedded_bindir)
+    {
+        return dir;
+    }
+    #[cfg(not(unix))]
+    let _ = bundle;
+    Path::new(otp_root)
+        .join(format!("erts-{}", dreamvm_config::PINNED_ERTS_VERSION))
+        .join("bin")
 }
 
 /// Inserts `flag` before the first `-s`, `-run`, `-eval` or `-S` start instruction (or before

@@ -2503,7 +2503,8 @@ fn halt_slogan(env: &InterpTurnEnv<'_, '_>, list: RawWord) -> Option<String> {
 }
 
 /// ERTS `halt_2` options: a proper list of `{flush, boolean()}` and
-/// `{flush_timeout, 0..4294967295}`, read as `(flush, flush_timeout)`; later entries win.
+/// `{flush_timeout, Timeout}` with `Timeout` a non-negative integer truncated to 32 bits,
+/// read as `(flush, flush_timeout)`; later entries win.
 fn halt_options(env: &InterpTurnEnv<'_, '_>, opts: RawWord) -> Option<(bool, Option<u32>)> {
     let opts = unpack_proper_list(env.heap, opts)?;
     let mut options = (true, None);
@@ -2531,7 +2532,9 @@ fn halt_options(env: &InterpTurnEnv<'_, '_>, opts: RawWord) -> Option<(bool, Opt
         } else if key == RawWord::atom(flush) && value == RawWord::atom(ATOM_FALSE) {
             options.0 = false;
         } else if key == RawWord::atom(flush_timeout) {
-            options.1 = Some(u32::try_from(value.as_small()?).ok()?);
+            // `term_to_Uint32` on a 64-bit emulator reads a `Uint` and truncates it.
+            let timeout = u64::try_from(value.as_small()?).ok()?;
+            options.1 = Some(timeout as u32);
         } else {
             return None;
         }

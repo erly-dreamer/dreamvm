@@ -94,6 +94,8 @@ mod config;
 mod cookie;
 mod core_daemon;
 mod dist_bringup;
+#[cfg(unix)]
+mod embedded_bindir;
 pub(crate) use dist_bringup::DistBringup;
 mod erlexec;
 mod init_args;

@@ -400,3 +400,52 @@ fn local_fun_init_identity_survives_unregister_matching_otp() {
         "stable init identity",
     );
 }
+
+/// A fun keeps describing the generation that made it after a purge removes that
+/// generation's code: `fun_info/1`, `fun_to_list/1`, printing, the external term
+/// format and `is_function/2` answer as before, except that its `name` becomes `[]`
+/// with the code gone. Calling it once the same code is loaded again runs that
+/// code, as a reload re-binds the fun's entry; with different code loaded it is a
+/// `badfun`.
+#[test]
+fn purged_generation_fun_metadata_matches_pinned_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = fixtures_dir();
+    let expression = format!(
+        "M=convergence_fun_gen, \
+         Load=fun(P) -> {{ok,B}}=file:read_file(P), {{module,M}}=code:load_binary(M,\"convergence_fun_gen.beam\",B) end, \
+         Describe=fun(F) -> {{[I || I <- erlang:fun_info(F), element(1,I) =/= pid], \
+           erlang:fun_info_mfa(F), erlang:fun_to_list(F), \
+           lists:flatten(io_lib:format(\"~~p\",[F])), is_function(F,0)}} end, \
+         Call=fun(F) -> try F() catch C:R -> {{C, element(1, R)}} end end, \
+         Load(\"{v1}\"), F=M:make_local(), Before=Describe(F), Wire=term_to_binary(F), \
+         true=code:delete(M), _=code:purge(M), \
+         io:format(\"unchanged|~~w~~n\",[Describe(F) =:= Before]), \
+         io:format(\"describe|~~w~~n\",[Describe(F)]), \
+         io:format(\"wire|~~w~~n\",[term_to_binary(F) =:= Wire]), \
+         Load(\"{v1}\"), io:format(\"same_code|~~w~~n\",[Call(F)]), \
+         true=code:delete(M), _=code:purge(M), Load(\"{v2}\"), \
+         io:format(\"other_code|~~w~~n\",[Call(F)]), halt().",
+        v1 = dir.join("convergence_fun_gen_v1.beam").display(),
+        v2 = dir.join("convergence_fun_gen_v2.beam").display(),
+    );
+    let otp = eval_otp(&otp_root, &expression);
+    let dream = eval_dream(&otp_root, &expression);
+    assert_eq!(otp.status, Some(0), "OTP: {}", otp.stderr);
+    assert_eq!(
+        otp.rows.len(),
+        5,
+        "OTP rows: {:?}\n{}",
+        otp.rows,
+        otp.stderr
+    );
+    assert_eq!(dream.status, Some(0), "DREAM: {}", dream.stderr);
+    assert_result_lines_match(
+        &dream.rows,
+        &otp.rows,
+        &dream.stderr,
+        "purged generation fun",
+    );
+}
