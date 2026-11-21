@@ -2353,7 +2353,8 @@ fn parse_capture_spec(val: CompatTermRef<'_>) -> Option<CaptureSpec> {
     let keys = val
         .try_fold_list(Vec::new(), |mut acc, item| {
             if let Some(idx) = item.as_i64() {
-                if idx >= 0 {
+                // A group number is a C `int` (`term_to_int` in erl_bif_re.c).
+                if idx >= 0 && idx <= i64::from(i32::MAX) {
                     acc.push(CaptureKey::Index(idx as usize));
                     return Ok(acc);
                 }
@@ -2447,8 +2448,9 @@ fn parse_re_run_options(
                     ropts.capture_spec = parse_capture_spec(v).ok_or(WorkerFailure::Badopt)?;
                 }
                 "match_limit" | "match_limit_recursion" => {
+                    // `term_to_int`: a C `int`, and not negative.
                     let n = v.as_i64().ok_or(WorkerFailure::Badopt)?;
-                    if n < 0 {
+                    if n < 0 || n > i64::from(i32::MAX) {
                         return Err(WorkerFailure::Badopt);
                     }
                 }
