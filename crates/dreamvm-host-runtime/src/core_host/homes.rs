@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "beam")]
 use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, AsyncFutureHome, AsyncHandle, DetachedTerm, FiberCoroutine, FiberCtx,

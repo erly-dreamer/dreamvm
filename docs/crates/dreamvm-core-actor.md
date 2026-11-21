@@ -98,7 +98,9 @@ heap, and one causal message/monitor/link/alias contract.
   token registration and owner-targeted wakeups for nonblocking socket and file
   I/O traps. Each port carries its tracer per trace session (`port_trace`):
   the `ports`, `send`, and `'receive'` events of `erlang:trace(Port, ...)`,
-  built only for a traced port.
+  built only for a traced port. During a process's call into the port host,
+  those events go to the caller's `PortTraceSink` as the port reports them, so
+  the caller orders them against its own turn's signals.
 - **Same-scheduler fast paths and flight recording (`ActorTable`, `observability`).**
   Uses `[Option<Actor>]::get_disjoint_mut` for zero-slab same-scheduler sends
   and exposes lock-free `FlightRing` (`FlightKind`) event capture.
