@@ -471,8 +471,6 @@ stop.
   logger metadata names `'__dreamvm_host'` rather than `gen_server`, and a raw
   service logs only `proc_lib`'s crash report. `sys:get_status/1` still builds
   its `'$ancestors'` item from the link parent alone.
-- A `send` trace event for a message sent to a registered name names the
-  resolved pid, where OTP names the registered name.
 - `compile_and_load` has no `epp` or file context: no includes and no source
   chunks.
 - Rust supervisors have no `simple_one_for_one` and no `{M, F, A}` children;

@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, Context, EtfTerm, GenServer};
 use dreamvm_host_runtime::{
-    Delivery, EvalError, HandleCall, NoMessage, ProcessHandle, ProcessSpec, ServiceContext,
-    ServiceSpec, ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig, atom,
+    CoreDest, Delivery, Dest, EvalError, HandleCall, NoMessage, ProcessHandle, ProcessSpec,
+    ServiceContext, ServiceSpec, ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig,
+    atom,
 };
 use dreamvm_nif::core_codec::OwnedTerm;
 use dreamvm_nif::{Atom, BeamDecode as Decode, BeamEncode as Encode, Pid, Request};
@@ -22,18 +23,35 @@ use dreamvm_nif::{Atom, BeamDecode as Decode, BeamEncode as Encode, Pid, Request
 const MODULE: &str = "native_trace_contract";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `{trace_req, N, Caller}`: send `{before_reply, N}` to `Caller`, then reply `N`.
+/// `{trace_req, N, Caller}`: send `{before_reply, N}` to `Caller`, a pid or a
+/// registered name, then reply `N`.
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(i64)]
 struct TraceReq {
     sequence: i64,
-    caller: Pid,
+    caller: OwnedTerm,
 }
 
 impl TraceReq {
     fn before_reply(&self) -> (Atom, i64) {
         (atom("before_reply"), self.sequence)
+    }
+
+    /// Where `{before_reply, N}` goes.
+    fn caller(&self) -> CoreDest {
+        match self.caller.as_atom() {
+            Some(name) => CoreDest::from(name),
+            None => CoreDest::from(self.caller.decode::<Pid>().expect("a pid or a name")),
+        }
+    }
+
+    /// [`Self::caller`] for a fiber.
+    fn fiber_caller(&self) -> Dest {
+        match self.caller.as_atom() {
+            Some(name) => Dest::from(name.as_str()),
+            None => Dest::from(self.caller.decode::<Pid>().expect("a pid or a name")),
+        }
     }
 }
 
@@ -83,6 +101,7 @@ fn readable(vm: &Vm, term: OwnedTerm) -> EtfTerm {
 fn assert_traced_like_beam(vm: Vm, target: &ProcessHandle) {
     assert_contract(&vm, "receive_events", target);
     assert_contract(&vm, "send_events", target);
+    assert_contract(&vm, "named_send_events", target);
     assert!(target.exit("kill"));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
@@ -106,7 +125,7 @@ fn otp_reference_passes_the_trace_contract() {
         .expect("run the OTP reference");
     assert_eq!(
         String::from_utf8_lossy(&oracle.stdout),
-        "{ok,ok,ok}",
+        "{ok,ok,ok,ok}",
         "stderr: {}",
         String::from_utf8_lossy(&oracle.stderr)
     );
@@ -120,7 +139,7 @@ fn async_home_is_traced_like_a_beam_process() {
         .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
             while let Some(delivery) = ctx.recv::<TraceReq>().await {
                 if let Delivery::Call { msg, from } = delivery {
-                    ctx.send(&msg.caller, msg.before_reply()).await.ok();
+                    ctx.send(msg.caller(), msg.before_reply()).await.ok();
                     ctx.reply(from, msg.sequence).ok();
                 }
             }
@@ -138,7 +157,7 @@ fn thread_home_is_traced_like_a_beam_process() {
         .spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
             while let Some(delivery) = ctx.recv::<TraceReq>() {
                 if let Delivery::Call { msg, from } = delivery {
-                    ctx.send(&msg.caller, msg.before_reply()).ok();
+                    ctx.send(msg.caller(), msg.before_reply()).ok();
                     ctx.reply(from, msg.sequence).ok();
                 }
             }
@@ -156,7 +175,7 @@ fn fiber_home_is_traced_like_a_beam_process() {
         .spawn_process_blocking(ProcessSpec::fiber(|fiber| {
             loop {
                 if let Delivery::Call { msg, from } = fiber.recv::<TraceReq>() {
-                    fiber.send(&msg.caller, msg.before_reply()).ok();
+                    fiber.send(msg.fiber_caller(), msg.before_reply()).ok();
                     fiber.reply(from, msg.sequence).ok();
                 }
             }
@@ -179,7 +198,7 @@ impl HandleCall<TraceReq> for Echo {
         request: TraceReq,
         context: &mut ServiceContext<'_>,
     ) -> TypedCallReply<i64, Self> {
-        context.send(&request.caller, request.before_reply()).ok();
+        context.send(request.caller(), request.before_reply()).ok();
         TypedCallReply::Reply(request.sequence)
     }
 }

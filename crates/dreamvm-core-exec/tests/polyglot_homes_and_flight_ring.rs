@@ -13,7 +13,7 @@ use std::time::Duration;
 use dreamvm_core_actor::{
     ACTOR_HOT_BYTE_SIZE, AsyncHandle, BeamDecode, BeamEncode, BoundaryOutcome, CallAction,
     CastAction, DetachedTerm, FiberCoroutine, FiberCtx, FiberStep, FlatMapFieldCache, FlightEvent,
-    FlightKind, GenCallFrom, MigrationError, ServiceCtx, ThreadTierPool, TypedGenServer,
+    FlightKind, GenCallFrom, MigrationError, SentTo, ServiceCtx, ThreadTierPool, TypedGenServer,
     decode_from_owner, gate_bits,
 };
 use dreamvm_core_code::CodeServer;
@@ -342,7 +342,7 @@ crash_receiver_loop(Rem) ->
 
             // Trigger `slow_srv` to send its late reply to the now-retired one-shot alias!
             handle.send(
-                slow_srv,
+                SentTo::Process(slow_srv),
                 DetachedTerm::immediate(RawWord::atom(atom_release)),
             );
             handle.sleep_ms(2).await;
@@ -357,7 +357,10 @@ crash_receiver_loop(Rem) ->
             assert_eq!(ok_tag, RawWord::atom(ATOM_OK));
             assert_eq!(fast_val, 550);
 
-            handle.send(my_pid, DetachedTerm::immediate(RawWord::small(77)));
+            handle.send(
+                SentTo::Process(my_pid),
+                DetachedTerm::immediate(RawWord::small(77)),
+            );
             let clean_self_msg = match handle.recv().await {
                 DetachedTerm::Immediate(w) => w.as_small().unwrap(),
                 other => panic!("mailbox polluted by late alias reply: {other:?}"),
@@ -389,7 +392,10 @@ crash_receiver_loop(Rem) ->
             assert_eq!(err_class, RawWord::atom(ATOM_ERROR));
             assert_eq!(err_reason.as_atom(), Some(atom_zero_err));
 
-            handle.send(slow_srv, DetachedTerm::immediate(RawWord::atom(atom_stop)));
+            handle.send(
+                SentTo::Process(slow_srv),
+                DetachedTerm::immediate(RawWord::atom(atom_stop)),
+            );
             RawWord::small(fast_val + clean_self_msg + calc_val)
         });
 
@@ -401,7 +407,10 @@ crash_receiver_loop(Rem) ->
             &[DetachedTerm::immediate(RawWord::small(1))],
         );
         let sender_actor = sim.spawn_async_future(move |h| async move {
-            h.send(crash_target, DetachedTerm::immediate(RawWord::small(999)));
+            h.send(
+                SentTo::Process(crash_target),
+                DetachedTerm::immediate(RawWord::small(999)),
+            );
             RawWord::atom(ATOM_OK)
         });
 
@@ -501,7 +510,10 @@ crash_receiver_loop(Rem) ->
                     DetachedTerm::immediate(RawWord::small(6)),
                 ],
             );
-            handle.send(beam_echo, detached(&(RawWord::atom(atom_ping), 7_i64)));
+            handle.send(
+                SentTo::Process(beam_echo),
+                detached(&(RawWord::atom(atom_ping), 7_i64)),
+            );
 
             let mut heap = RegionOwner::with_capacity(64, 64);
             let reply = handle.recv().await;
@@ -530,7 +542,7 @@ crash_receiver_loop(Rem) ->
                 })
                 .expect("ThreadTierPool(1) must grant first permit");
 
-            handle.send(thread_pid, detached(&234_i64));
+            handle.send(SentTo::Process(thread_pid), detached(&234_i64));
             let thread_ans = handle.recv().await;
             let tw = thread_ans.materialize_into(&mut heap);
             let tv: i64 = decode_from_owner(&heap, tw).unwrap();

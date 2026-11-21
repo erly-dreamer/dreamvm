@@ -180,7 +180,7 @@ impl ReplyTo {
     fn deliver_to_pid(&self, from: RawWord, message: DetachedTerm) {
         let inner = &self.node.core.inner;
         let route = if self.client.as_pid().is_some() {
-            Ok(SendRoute::Local(self.client))
+            Ok(SendRoute::Local(SentTo::Process(self.client)))
         } else {
             inner.send_route(&CoreDest::Pid(self.client_pid.clone()))
         };
@@ -189,7 +189,7 @@ impl ReplyTo {
                 from,
                 route,
                 || Ok(message),
-                |target, message| inner.send_detached(target, message),
+                |to, message| inner.send_detached(crate::core_host::homes::local_pid(to), message),
             );
         }
     }
@@ -198,11 +198,16 @@ impl ReplyTo {
 /// The messages a service sends during its turn, handed to the scheduler as
 /// the process's own sends when the step returns.
 #[derive(Default)]
-pub(crate) struct TurnSends(Vec<(SentTo, DetachedTerm)>);
+pub(crate) struct TurnSends {
+    queued: Vec<(SentTo, DetachedTerm)>,
+    /// Sends of the last flush to a registered name, by index in its
+    /// `outbound`, with the name.
+    names: Vec<(usize, u32)>,
+}
 
 impl TurnSends {
     pub(crate) fn push(&mut self, to: SentTo, message: DetachedTerm) {
-        self.0.push((to, message));
+        self.queued.push((to, message));
     }
 
     /// Moves the queued messages into the step's send queues.
@@ -211,12 +216,21 @@ impl TurnSends {
         outbound: &mut Vec<(RawWord, DetachedTerm)>,
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) {
-        for (to, message) in self.0.drain(..) {
+        for (to, message) in self.queued.drain(..) {
             match to {
                 SentTo::Process(pid) => outbound.push((pid, message)),
+                SentTo::Name { name, pid } => {
+                    self.names.push((outbound.len(), name));
+                    outbound.push((pid, message));
+                }
                 SentTo::Alias(alias) => alias_outbound.push((alias, message)),
             }
         }
+    }
+
+    /// The registered-name sends of the flushes since the last call.
+    pub(crate) fn take_names(&mut self) -> Vec<(usize, u32)> {
+        core::mem::take(&mut self.names)
     }
 }
 
@@ -500,8 +514,8 @@ impl Context<'_> {
             self.raw_pid,
             route,
             || Ok(payload),
-            |target, payload| {
-                self.sent.push(SentTo::Process(target), payload);
+            |to, payload| {
+                self.sent.push(to, payload);
                 Ok(())
             },
         );
@@ -1416,6 +1430,10 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
 impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServerHome<G, H> {
     fn take_flushed_monitors(&mut self) -> Vec<u64> {
         core::mem::take(&mut self.flushed_monitors)
+    }
+
+    fn take_send_names(&mut self) -> Vec<(usize, u32)> {
+        self.sent.take_names()
     }
 
     fn step_message(

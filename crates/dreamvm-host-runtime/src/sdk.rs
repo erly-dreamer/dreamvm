@@ -1720,8 +1720,8 @@ impl ServiceContext<'_> {
             self.raw_pid,
             route,
             || inner.encode_detached(&msg).map_err(SendError::Encode),
-            |target, message| {
-                sent.push(SentTo::Process(target), message);
+            |to, message| {
+                sent.push(to, message);
                 Ok(())
             },
         )
@@ -3050,6 +3050,10 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
 impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
     fn take_flushed_monitors(&mut self) -> Vec<u64> {
         self.monitors.take_flushed()
+    }
+
+    fn take_send_names(&mut self) -> Vec<(usize, u32)> {
+        self.sent.take_names()
     }
 
     fn step_message(
@@ -5678,7 +5682,10 @@ impl Node {
                 RawWord::nil(),
                 route,
                 || Ok(message),
-                |target, message| self.core.send_raw_detached(target, message),
+                |to, message| {
+                    self.core
+                        .send_raw_detached(crate::core_host::homes::local_pid(to), message)
+                },
             ),
         }
     }

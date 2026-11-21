@@ -233,12 +233,21 @@ fn resolve_local_dest(
 
 /// Where a send goes.
 pub(crate) enum SendRoute {
-    /// A live process on this VM.
-    Local(RawWord),
+    /// A live process on this VM, by pid or by the registered name it has
+    /// (never an alias).
+    Local(SentTo),
     /// A dead pid: the message is dropped, as in OTP.
     Dropped,
     /// Another node, through distribution.
     Remote(RemoteDest),
+}
+
+/// The process a [`SendRoute::Local`] destination names.
+pub(crate) fn local_pid(to: SentTo) -> RawWord {
+    match to {
+        SentTo::Process(pid) | SentTo::Name { pid, .. } => pid,
+        SentTo::Alias(_) => unreachable!("a local send route names a process"),
+    }
 }
 
 /// Where a reply to a `gen_server` call goes.
@@ -948,7 +957,11 @@ impl CoreNodeInner {
             return self.remote_route(RemoteDest::Pid(pid.clone()));
         }
         Ok(match self.send_target(dst)? {
-            Some(target) => SendRoute::Local(target),
+            Some(pid) => SendRoute::Local(match dst {
+                CoreDest::Named(name) => lookup_atom_existing(&self.atoms, name)
+                    .map_or(SentTo::Process(pid), |name| SentTo::Name { name, pid }),
+                _ => SentTo::Process(pid),
+            }),
             None => SendRoute::Dropped,
         })
     }
@@ -977,11 +990,11 @@ impl CoreNodeInner {
         from: RawWord,
         route: SendRoute,
         encode: impl FnOnce() -> Result<DetachedTerm, SendError>,
-        local: impl FnOnce(RawWord, DetachedTerm) -> Result<(), SendError>,
+        local: impl FnOnce(SentTo, DetachedTerm) -> Result<(), SendError>,
     ) -> Result<(), SendError> {
         match route {
             SendRoute::Dropped => Ok(()),
-            SendRoute::Local(target) => local(target, encode()?),
+            SendRoute::Local(to) => local(to, encode()?),
             SendRoute::Remote(to) => {
                 self.send_remote(from, &to, &encode()?);
                 Ok(())
@@ -1012,9 +1025,9 @@ impl CoreNodeInner {
     pub(crate) fn reply_route(&self, to: &dreamvm_fiber::ReplyTo) -> Option<ReplyRoute> {
         match to.tag_ref_id {
             Some(alias) if alias & ALIAS_REF_FLAG != 0 => Some(ReplyRoute::Alias(alias)),
-            _ if to.raw_client.as_pid().is_some() => {
-                Some(ReplyRoute::Process(SendRoute::Local(to.raw_client)))
-            }
+            _ if to.raw_client.as_pid().is_some() => Some(ReplyRoute::Process(SendRoute::Local(
+                SentTo::Process(to.raw_client),
+            ))),
             _ => self
                 .send_route(&CoreDest::Pid(to.client_pid.clone()))
                 .ok()
@@ -1529,8 +1542,8 @@ impl CoreAsyncCtx {
             self.raw_pid(),
             route,
             || self.inner.encode_detached(msg).map_err(SendError::Encode),
-            |target, payload| {
-                self.handle.send(target, payload);
+            |to, payload| {
+                self.handle.send(to, payload);
                 Ok(())
             },
         )
@@ -1559,8 +1572,8 @@ impl CoreAsyncCtx {
                 self.raw_pid(),
                 route,
                 || Ok(message),
-                |target, message| {
-                    self.handle.send(target, message);
+                |to, message| {
+                    self.handle.send(to, message);
                     Ok(())
                 },
             ),
@@ -1845,8 +1858,8 @@ impl CoreThreadCtx<'_> {
             raw_ctx.self_pid(),
             route,
             || self.inner.encode_detached(msg).map_err(SendError::Encode),
-            |target, payload| {
-                raw_ctx.send(target, payload);
+            |to, payload| {
+                raw_ctx.send(to, payload);
                 Ok(())
             },
         )
@@ -1876,8 +1889,8 @@ impl CoreThreadCtx<'_> {
                 raw_ctx.self_pid(),
                 route,
                 || Ok(message),
-                |target, message| {
-                    raw_ctx.send(target, message);
+                |to, message| {
+                    raw_ctx.send(to, message);
                     Ok(())
                 },
             ),
@@ -1955,7 +1968,7 @@ impl CoreThreadCtx<'_> {
         self.raw_ctx.local_heap.young_top = call_idx + 4;
         let env_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, call_idx);
         let env_det = DetachedTerm::from_owner(&mut self.raw_ctx.local_heap, env_tup);
-        self.raw_ctx.send(target_raw, env_det);
+        self.raw_ctx.send(SentTo::Process(target_raw), env_det);
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -2448,11 +2461,11 @@ impl StackfulFiberDriver {
         };
         let from = raw_ctx.self_pid;
         self.inner
-            .deliver(from, route, encode, |target, payload| {
+            .deliver(from, route, encode, |to, payload| {
                 if let Some(traced) = raw_ctx.traced_sends.as_deref_mut() {
-                    traced.push((SentTo::Process(target), payload.clone()));
+                    traced.push((to, payload.clone()));
                 }
-                self.inner.send_detached(target, payload)
+                self.inner.send_detached(local_pid(to), payload)
             })
             .map_err(|err| match err {
                 SendError::Encode(err) => FiberSendError::Encode(err),
@@ -3717,7 +3730,7 @@ impl CoreNode {
             RawWord::nil(),
             route,
             || self.inner.encode_detached(msg).map_err(SendError::Encode),
-            |target, payload| self.inner.send_detached(target, payload),
+            |to, payload| self.inner.send_detached(local_pid(to), payload),
         )
     }
 
@@ -3757,8 +3770,8 @@ impl CoreNode {
             Ok(DetachedTerm::from_owner(&mut temp, tup))
         };
         self.inner
-            .deliver(RawWord::nil(), route, encode, |target, payload| {
-                self.inner.send_detached(target, payload)
+            .deliver(RawWord::nil(), route, encode, |to, payload| {
+                self.inner.send_detached(local_pid(to), payload)
             })
     }
 
@@ -4071,6 +4084,10 @@ impl CoreNode {
 
             fn take_flushed_monitors(&mut self) -> Vec<u64> {
                 self.inner.take_flushed_monitors()
+            }
+
+            fn take_send_names(&mut self) -> Vec<(usize, u32)> {
+                self.inner.take_send_names()
             }
 
             fn trap_exit(&self) -> bool {

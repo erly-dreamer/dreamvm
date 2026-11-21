@@ -52,6 +52,7 @@ pub fn poll_polyglot_home_turn(
     }
     let first_event = events.len();
     let mut direct_sends = Vec::new();
+    let mut named_sends = Vec::new();
     let send_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
     let turn = catch_unwind(AssertUnwindSafe(|| {
         let _caught = CaughtDispatch::new();
@@ -65,6 +66,7 @@ pub fn poll_polyglot_home_turn(
             flight_ring,
             self_term_out,
             send_traced.then_some(&mut direct_sends),
+            &mut named_sends,
         )
     }));
     let outcome = turn.unwrap_or_else(|payload| {
@@ -76,7 +78,15 @@ pub fn poll_polyglot_home_turn(
         TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)
     });
     if send_traced {
-        trace_home_sends(actor, atoms, dir, events, first_event, direct_sends);
+        trace_home_sends(
+            actor,
+            atoms,
+            dir,
+            events,
+            first_event,
+            direct_sends,
+            &named_sends,
+        );
     }
     outcome
 }
@@ -91,12 +101,16 @@ fn trace_home_sends(
     events: &mut Vec<KernelTurnEvent>,
     first_event: usize,
     direct_sends: Vec<(SentTo, DetachedTerm)>,
+    named_sends: &[(usize, u32)],
 ) {
     let mut heap = RegionOwner::with_capacity(64, 16);
     let mut trace = |to: SentTo, payload: &DetachedTerm, events: &mut Vec<KernelTurnEvent>| {
-        let to = match to {
-            SentTo::Process(word) => word,
-            SentTo::Alias(alias_ref) => alloc_local_ref_on_owner(&mut heap, alias_ref),
+        let to = match to.traced_as() {
+            Some(word) => word,
+            None => match to {
+                SentTo::Alias(alias_ref) => alloc_local_ref_on_owner(&mut heap, alias_ref),
+                _ => return,
+            },
         };
         let msg = payload.materialize_into(&mut heap);
         let traces = crate::trace_ops::build_send_trace(
@@ -115,10 +129,17 @@ fn trace_home_sends(
         );
     };
     let turn: Vec<KernelTurnEvent> = events.drain(first_event..).collect();
-    for event in turn {
+    for (offset, event) in turn.into_iter().enumerate() {
         match &event {
             KernelTurnEvent::Send { target, payload } => {
-                trace(SentTo::Process(*target), payload, events);
+                let to = named_sends
+                    .iter()
+                    .find(|&&(at, _)| at == first_event + offset)
+                    .map_or(SentTo::Process(*target), |&(_, name)| SentTo::Name {
+                        name,
+                        pid: *target,
+                    });
+                trace(to, payload, events);
             }
             KernelTurnEvent::AliasSend {
                 alias_ref, payload, ..
@@ -129,6 +150,39 @@ fn trace_home_sends(
     }
     for (to, payload) in &direct_sends {
         trace(*to, payload, events);
+    }
+}
+
+/// Queues a Rust home's send to `to` as its `Send` event, noting the event of
+/// a send to a registered name so its trace event can name it.
+fn push_home_send(
+    events: &mut Vec<KernelTurnEvent>,
+    named_sends: &mut Vec<(usize, u32)>,
+    to: SentTo,
+    payload: DetachedTerm,
+) {
+    let Some(target) = to.process() else {
+        return;
+    };
+    if let SentTo::Name { name, .. } = to {
+        named_sends.push((events.len(), name));
+    }
+    events.push(KernelTurnEvent::Send { target, payload });
+}
+
+/// Queues a service step's `outbound` sends as its `Send` events, noting those
+/// `names` says went to a registered name.
+fn push_service_sends(
+    events: &mut Vec<KernelTurnEvent>,
+    named_sends: &mut Vec<(usize, u32)>,
+    outbound: Vec<(RawWord, DetachedTerm)>,
+    names: &[(usize, u32)],
+) {
+    for (index, (target, payload)) in outbound.into_iter().enumerate() {
+        if let Some(&(_, name)) = names.iter().find(|&&(at, _)| at == index) {
+            named_sends.push((events.len(), name));
+        }
+        events.push(KernelTurnEvent::Send { target, payload });
     }
 }
 
@@ -154,6 +208,7 @@ fn drive_home_turn(
     flight_ring: &FlightRing,
     self_term_out: &mut Option<DetachedTerm>,
     traced_sends: Option<&mut Vec<(SentTo, DetachedTerm)>>,
+    named_sends: &mut Vec<(usize, u32)>,
 ) -> TurnOutcome {
     let pid = actor.hot.pid;
     let atom_gen_call = atoms.intern("$gen_call");
@@ -201,8 +256,8 @@ fn drive_home_turn(
             let mut pdict_answered = false;
             for cmd in cmds {
                 match cmd {
-                    AsyncDriverCommand::Send { target, payload } => {
-                        events.push(KernelTurnEvent::Send { target, payload });
+                    AsyncDriverCommand::Send { to, payload } => {
+                        push_home_send(events, named_sends, to, payload);
                     }
                     AsyncDriverCommand::AliasSend { alias_ref, payload } => {
                         events.push(KernelTurnEvent::AliasSend {
@@ -377,9 +432,7 @@ fn drive_home_turn(
                 &mut actor.exec.cold_suspended,
                 svc.take_flushed_monitors(),
             );
-            for (target, payload) in outbound {
-                events.push(KernelTurnEvent::Send { target, payload });
-            }
+            push_service_sends(events, named_sends, outbound, &svc.take_send_names());
             for (alias_ref, payload) in alias_outbound {
                 events.push(KernelTurnEvent::AliasSend {
                     alias_ref,
@@ -525,8 +578,8 @@ fn drive_home_turn(
             let effects = th.bridge.drain_from_thread();
             for eff in effects {
                 match eff {
-                    ThreadOutboundEffect::Send { target, payload } => {
-                        events.push(KernelTurnEvent::Send { target, payload });
+                    ThreadOutboundEffect::Send { to, payload } => {
+                        push_home_send(events, named_sends, to, payload);
                     }
                     ThreadOutboundEffect::AliasSend { alias_ref, payload } => {
                         events.push(KernelTurnEvent::AliasSend {
@@ -1010,6 +1063,8 @@ fn deliver_boundary_to_current_home(
                 &mut actor.exec.cold_suspended,
                 svc.take_flushed_monitors(),
             );
+            // These sends are not traced here; their names must not carry over.
+            let _ = svc.take_send_names();
             actor.cold_mut().pending_service_step = Some(step);
             for (target, payload) in outbound {
                 events.push(KernelTurnEvent::Send { target, payload });

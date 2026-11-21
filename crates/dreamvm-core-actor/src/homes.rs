@@ -548,8 +548,9 @@ pub enum ProcessEffect {
 }
 
 pub enum AsyncDriverCommand {
+    /// A message to `to`: a pid, or the process a registered name named.
     Send {
-        target: RawWord,
+        to: SentTo,
         payload: DetachedTerm,
     },
     /// A message to a process alias, such as a `gen_server` call's reply.
@@ -654,8 +655,8 @@ impl AsyncHandle {
         }
     }
 
-    pub fn send(&self, target: RawWord, payload: DetachedTerm) {
-        self.push_command(AsyncDriverCommand::Send { target, payload });
+    pub fn send(&self, to: SentTo, payload: DetachedTerm) {
+        self.push_command(AsyncDriverCommand::Send { to, payload });
     }
 
     pub fn alias_send(&self, alias_ref: u64, payload: DetachedTerm) {
@@ -1498,6 +1499,13 @@ pub trait ServiceHomeObj: Send {
         Vec::new()
     }
 
+    /// The sends of the last step to a registered name: each one's index in
+    /// that step's `outbound`, with the name, which its `send` trace event
+    /// names.
+    fn take_send_names(&mut self) -> Vec<(usize, u32)> {
+        Vec::new()
+    }
+
     /// Whether linked exit signals arrive as `{'EXIT', From, Reason}` messages.
     fn trap_exit(&self) -> bool {
         false
@@ -1689,10 +1697,34 @@ pub struct FiberCtx<'a> {
 /// Where a Rust home sent a message, as its `send` trace event names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SentTo {
-    /// A pid, or the registered name the message was sent to.
+    /// A pid.
     Process(RawWord),
+    /// A registered name (an atom id) and the process it named when sent.
+    Name { name: u32, pid: RawWord },
     /// A process alias.
     Alias(u64),
+}
+
+impl SentTo {
+    /// The process the message goes to, or `None` for an alias.
+    #[must_use]
+    pub const fn process(self) -> Option<RawWord> {
+        match self {
+            Self::Process(pid) | Self::Name { pid, .. } => Some(pid),
+            Self::Alias(_) => None,
+        }
+    }
+
+    /// What a `send` trace event names as the destination: the registered
+    /// name for a send to one, as OTP's names it.
+    #[must_use]
+    pub const fn traced_as(self) -> Option<RawWord> {
+        match self {
+            Self::Process(pid) => Some(pid),
+            Self::Name { name, .. } => Some(RawWord::atom(name)),
+            Self::Alias(_) => None,
+        }
+    }
 }
 
 impl<'a> FiberCtx<'a> {
@@ -1809,8 +1841,9 @@ impl Drop for ThreadPermit {
 }
 
 pub enum ThreadOutboundEffect {
+    /// A message to `to`: a pid, or the process a registered name named.
     Send {
-        target: RawWord,
+        to: SentTo,
         payload: DetachedTerm,
     },
     /// A message to a process alias, such as a `gen_server` call's reply.
@@ -1926,12 +1959,12 @@ impl ThreadCtx {
         self.pid
     }
 
-    pub fn send(&self, target: RawWord, payload: DetachedTerm) {
+    pub fn send(&self, to: SentTo, payload: DetachedTerm) {
         self.bridge
             .from_thread
             .lock()
             .unwrap()
-            .push_back(ThreadOutboundEffect::Send { target, payload });
+            .push_back(ThreadOutboundEffect::Send { to, payload });
         (self.wake_sched)();
     }
 
@@ -1947,7 +1980,7 @@ impl ThreadCtx {
     pub fn send_encoded<T: BeamEncode>(&mut self, target: RawWord, val: &T) {
         let raw = val.encode_to_owner(&mut self.local_heap);
         let det = DetachedTerm::from_owner(&mut self.local_heap, raw);
-        self.send(target, det);
+        self.send(SentTo::Process(target), det);
     }
 
     pub fn effect(&self, effect: ProcessEffect) {

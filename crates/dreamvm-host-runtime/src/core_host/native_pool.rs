@@ -657,7 +657,8 @@ fn drive_home_turn(
             let mut pdict_answered = false;
             for cmd in cmds {
                 match cmd {
-                    AsyncDriverCommand::Send { target, payload } => {
+                    AsyncDriverCommand::Send { to, payload } => {
+                        let target = crate::core_host::homes::local_pid(to);
                         events.push(LocalTurnEvent::Send { target, payload });
                     }
                     AsyncDriverCommand::AliasSend { alias_ref, payload } => {
@@ -806,6 +807,8 @@ fn drive_home_turn(
                 &mut actor.exec.cold_suspended,
                 svc.take_flushed_monitors(),
             );
+            // A native VM traces nothing, so the sends' names are dropped.
+            let _ = svc.take_send_names();
             for (target, payload) in outbound {
                 events.push(LocalTurnEvent::Send { target, payload });
             }
@@ -973,7 +976,8 @@ fn drive_home_turn(
             }
             for eff in th.bridge.drain_from_thread() {
                 match eff {
-                    ThreadOutboundEffect::Send { target, payload } => {
+                    ThreadOutboundEffect::Send { to, payload } => {
+                        let target = crate::core_host::homes::local_pid(to);
                         events.push(LocalTurnEvent::Send { target, payload });
                     }
                     ThreadOutboundEffect::AliasSend { alias_ref, payload } => {
