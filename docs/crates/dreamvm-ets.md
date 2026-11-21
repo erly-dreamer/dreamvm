@@ -8,13 +8,24 @@ Layer: 7
 lifecycle, access policies, match-specification runtime, and OTP `ets:*` BIF
 surface.
 
-[`CoreEtsRegistry`] and [`CoreEtsTable`] store table rows, heir payloads,
-compiled match specifications, and ordered-set pagination anchors in
-`SPACE_DETACHED` slabs backed by [`dreamvm-core-heap`](dreamvm-core-heap.md)
-(`ets_full::EtsTable`, `DetachedRow`, `CompiledMatchSpec`, and
-`SelectContinuation`) and [`dreamvm-core-word`](dreamvm-core-word.md). Table
-memory is accounted per table under `OriginAlloc<Ets>` and remains independent
-of individual process heaps.
+[`CoreEtsRegistry`] and [`CoreEtsTable`] store table rows, heir payloads, and
+compiled match specifications in `SPACE_DETACHED` slabs backed by
+[`dreamvm-core-heap`](dreamvm-core-heap.md) (`ets_full::EtsTable`,
+`DetachedRow`, and `CompiledMatchSpec`) and
+[`dreamvm-core-word`](dreamvm-core-word.md). Table memory is accounted per
+table under `OriginAlloc<Ets>` and remains independent of individual process
+heaps.
+
+Chunked `select/3`, `select_reverse/3`, `match/3`, and `match_object/3` return
+OTP's own continuation terms: `{Tid, LastKey, EndCondition, ChunkSize,
+MatchSpec, Accum, Reverse, Got}` for an ordered set (`erl_db_tree.c`) and
+`{Tid, Slot, ChunkSize, MatchSpec, Rest, RestCount}` for a hash table
+(`erl_db_hash.c`), so a continuation survives `term_to_binary/1`, can be
+edited or repaired, and resumes as OTP's does. The heads' key bounds choose
+the range or slots walked, and `ets:slot/2` numbers a hash table's buckets. The
+`MatchSpec` element is a reference to a compiled spec the registry keeps for
+its newest `MAX_LIVE_CONTINUATIONS` chunked selects; an older continuation
+fails with `badarg`, where OTP's magic reference lives as long as the term.
 
 ## Ownership and Table Lifecycle
 

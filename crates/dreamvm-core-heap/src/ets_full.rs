@@ -11,10 +11,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use dreamvm_core_word::{
-    AtomTable, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
-    HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
-    TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID,
+    HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN,
+    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::bigint::OwnedBigInt;
@@ -2363,10 +2363,15 @@ impl EtsTable {
                 let start_shard = (hash as usize) & ETS_SHARD_MASK;
                 let mut after_slot = {
                     let guard = shards[start_shard].read().unwrap();
-                    let slot_idx = guard
-                        .find_slot_index(&*heap, key, hash)
-                        .ok_or(HeapErr::BadArg)?;
-                    slot_idx + 1
+                    match guard.find_slot_index(&*heap, key, hash) {
+                        Some(slot_idx) => slot_idx + 1,
+                        // A key deleted under a fixation still has its place in
+                        // the walk, as OTP's pseudo-deleted object does.
+                        None if self.is_fixed() && !guard.slots.is_empty() => {
+                            ((hash >> 4) as usize) & (guard.slots.len() - 1)
+                        }
+                        None => return Err(HeapErr::BadArg),
+                    }
                 };
                 for s_idx in start_shard..ETS_SHARDS {
                     let guard = shards[s_idx].read().unwrap();
@@ -2384,10 +2389,15 @@ impl EtsTable {
                 let start_shard = (hash as usize) & ETS_SHARD_MASK;
                 let mut after_slot = {
                     let guard = shards[start_shard].read().unwrap();
-                    let slot_idx = guard
-                        .find_slot_index(&*heap, key, hash)
-                        .ok_or(HeapErr::BadArg)?;
-                    slot_idx + 1
+                    match guard.find_slot_index(&*heap, key, hash) {
+                        Some(slot_idx) => slot_idx + 1,
+                        // A key deleted under a fixation still has its place in
+                        // the walk, as OTP's pseudo-deleted object does.
+                        None if self.is_fixed() && !guard.slots.is_empty() => {
+                            ((hash >> 4) as usize) & (guard.slots.len() - 1)
+                        }
+                        None => return Err(HeapErr::BadArg),
+                    }
                 };
                 for s_idx in start_shard..ETS_SHARDS {
                     let guard = shards[s_idx].read().unwrap();
@@ -2427,6 +2437,18 @@ impl EtsTable {
         Ok(Some(e.row.copy_to_heap(heap, e.key_word)))
     }
 
+    /// The number of `ets:slot/2` slots: an ordered table's objects, a hash
+    /// table's buckets.
+    pub fn slot_count(&self) -> usize {
+        match &self.storage {
+            EtsStorage::OrderedSet(store) => store.read().unwrap().entries.len(),
+            EtsStorage::Set(shards) => shards.iter().map(|s| s.read().unwrap().slots.len()).sum(),
+            EtsStorage::Bag { shards, .. } => {
+                shards.iter().map(|s| s.read().unwrap().slots.len()).sum()
+            }
+        }
+    }
+
     pub fn slot_in_heap(&self, heap: &mut HeapMut<'_>, pos_0based: usize) -> Option<RawWord> {
         match &self.storage {
             EtsStorage::OrderedSet(store) => {
@@ -2435,23 +2457,20 @@ impl EtsTable {
                 let copied = e.row.copy_to_heap(heap, e.row.root);
                 Some(heap.alloc_cons(copied, RawWord::nil()))
             }
+            // A hash table's slot is a bucket, as in `db_slot_hash`: possibly
+            // empty, numbered across the shards as the chunked select walks them.
             EtsStorage::Set(shards) => {
                 let mut rem = pos_0based;
                 for s in shards.iter() {
                     let guard = s.read().unwrap();
-                    if rem < guard.len {
-                        for slot in guard.slots.iter() {
-                            if let SetSlot::Occupied(e) = slot {
-                                if rem == 0 {
-                                    let copied = e.row.copy_to_heap(heap, e.row.root);
-                                    return Some(heap.alloc_cons(copied, RawWord::nil()));
-                                }
-                                rem -= 1;
-                            }
-                        }
-                    } else {
-                        rem -= guard.len;
+                    if let Some(slot) = guard.slots.get(rem) {
+                        let SetSlot::Occupied(e) = slot else {
+                            return Some(RawWord::nil());
+                        };
+                        let copied = e.row.copy_to_heap(heap, e.row.root);
+                        return Some(heap.alloc_cons(copied, RawWord::nil()));
                     }
+                    rem -= guard.slots.len();
                 }
                 None
             }
@@ -2459,23 +2478,18 @@ impl EtsTable {
                 let mut rem = pos_0based;
                 for s in shards.iter() {
                     let guard = s.read().unwrap();
-                    if rem < guard.key_count {
-                        for slot in guard.slots.iter() {
-                            if let BagSlot::Occupied(e) = slot {
-                                if rem == 0 {
-                                    let mut acc = RawWord::nil();
-                                    for r in e.rows.iter().rev() {
-                                        let copied = r.copy_to_heap(heap, r.root);
-                                        acc = heap.alloc_cons(copied, acc);
-                                    }
-                                    return Some(acc);
-                                }
-                                rem -= 1;
-                            }
+                    if let Some(slot) = guard.slots.get(rem) {
+                        let BagSlot::Occupied(e) = slot else {
+                            return Some(RawWord::nil());
+                        };
+                        let mut acc = RawWord::nil();
+                        for r in e.rows.iter().rev() {
+                            let copied = r.copy_to_heap(heap, r.root);
+                            acc = heap.alloc_cons(copied, acc);
                         }
-                    } else {
-                        rem -= guard.key_count;
+                        return Some(acc);
                     }
+                    rem -= guard.slots.len();
                 }
                 None
             }
@@ -2637,142 +2651,274 @@ impl EtsTable {
         Ok(self.select_in_heap(heap, &ms, &host))
     }
 
-    /// Bounded `ets:select(Tab, MS, Limit)` returning `SelectStep::Batch(list, Continuation)`
-    /// or `SelectStep::EndOfTable`.
-    pub fn select_limit_in_heap(
+    /// One pass of `erl_db_tree.c`'s select over an ordered table, from the
+    /// object after key `after` (the table's first or last object when `None`),
+    /// forward or `backward`, appending each match to `found` in visit order. A
+    /// visited key beyond `end_condition` (a partly bound key) stops the pass,
+    /// as `doit_select` does, and with a `chunk` so does `got` reaching it
+    /// (`doit_select_chunk`). The pass visits at most `budget` objects, OTP's
+    /// `max` before a select traps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ordered_select_walk(
         &self,
         heap: &mut HeapMut<'_>,
-        ms: Arc<CompiledMatchSpec>,
-        limit: usize,
+        ms: &CompiledMatchSpec,
         host: &dyn Host,
-    ) -> Result<SelectStep, HeapErr> {
-        if limit == 0 {
+        after: Option<RawWord>,
+        backward: bool,
+        end_condition: Option<RawWord>,
+        chunk: usize,
+        budget: usize,
+        found: &mut Vec<RawWord>,
+        got: &mut usize,
+    ) -> Result<OrderedWalk, HeapErr> {
+        let EtsStorage::OrderedSet(store) = &self.storage else {
             return Err(HeapErr::BadArg);
-        }
-        let mut cont = SelectContinuation {
-            ms,
-            limit,
-            cursor: match self.table_type {
-                EtsTableType::OrderedSet => CursorPos::Ordered { last_key: None },
-                EtsTableType::Set => CursorPos::Set { shard: 0, slot: 0 },
-                EtsTableType::Bag | EtsTableType::DuplicateBag => CursorPos::Bag {
-                    shard: 0,
-                    slot: 0,
-                    row: 0,
-                },
-            },
-            exhausted: false,
         };
-        self.select_continue_in_heap(heap, &mut cont, host)
+        let atoms = self.atoms.as_deref();
+        let guard = store.read().unwrap();
+        let len = guard.entries.len() as isize;
+        let step: isize = if backward { -1 } else { 1 };
+        let mut idx = match after {
+            None if backward => len - 1,
+            None => 0,
+            Some(key) => match guard.binary_search_key(&*heap, key, atoms) {
+                Ok(i) => i as isize + step,
+                Err(ins) if backward => ins as isize - 1,
+                Err(ins) => ins as isize,
+            },
+        };
+        let mut scan = ScanState::new();
+        let mut last = None;
+        let mut visits = 0;
+        let mut exhausted = false;
+        while (0..len).contains(&idx) {
+            let entry = &guard.entries[idx as usize];
+            last = Some(idx as usize);
+            idx += step;
+            if let (Some(end), Some(atoms)) = (end_condition, atoms) {
+                let c = cmp_partly_bound(&*heap, end, &entry.row, entry.key_word, atoms);
+                if c == if backward {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                } {
+                    break;
+                }
+            }
+            if let Some(m) = ms.run_row(&entry.row, &mut scan, atoms, host) {
+                found.push(ms.value_to_heap(&entry.row, &scan, &m, heap));
+                *got += 1;
+            }
+            visits += 1;
+            if visits >= budget {
+                exhausted = true;
+                break;
+            }
+            if chunk > 0 && *got == chunk {
+                break;
+            }
+        }
+        let last = last.map(|i| {
+            let entry = &guard.entries[i];
+            entry.row.copy_to_heap(heap, entry.key_word)
+        });
+        Ok(OrderedWalk { last, exhausted })
     }
 
-    pub fn select_continue_in_heap(
+    /// The key just outside the range partly bound key `pb` can match in an
+    /// ordered table: the largest key below it (`below`, `find_prev_from_pb_key`)
+    /// or the smallest key above it (`find_next_from_pb_key`).
+    pub fn ordered_pb_neighbor(
         &self,
         heap: &mut HeapMut<'_>,
-        cont: &mut SelectContinuation,
+        pb: RawWord,
+        below: bool,
+    ) -> Option<RawWord> {
+        let EtsStorage::OrderedSet(store) = &self.storage else {
+            return None;
+        };
+        let atoms = self.atoms.as_deref()?;
+        let guard = store.read().unwrap();
+        let entry = if below {
+            let n = guard.entries.partition_point(|e| {
+                cmp_partly_bound(&*heap, pb, &e.row, e.key_word, atoms) == Ordering::Greater
+            });
+            n.checked_sub(1).and_then(|i| guard.entries.get(i))
+        } else {
+            let n = guard.entries.partition_point(|e| {
+                cmp_partly_bound(&*heap, pb, &e.row, e.key_word, atoms) != Ordering::Less
+            });
+            guard.entries.get(n)
+        }?;
+        Some(entry.row.copy_to_heap(heap, entry.key_word))
+    }
+
+    /// Matches the object of an ordered table whose key is `key`, if any.
+    pub fn ordered_select_key(
+        &self,
+        heap: &mut HeapMut<'_>,
+        ms: &CompiledMatchSpec,
         host: &dyn Host,
-    ) -> Result<SelectStep, HeapErr> {
-        if cont.exhausted {
-            return Ok(SelectStep::EndOfTable);
-        }
-        let mut scan = ScanState::new();
-        let mut collected: Vec<RawWord> = Vec::new();
+        key: RawWord,
+        found: &mut Vec<RawWord>,
+    ) -> Result<(), HeapErr> {
+        let EtsStorage::OrderedSet(store) = &self.storage else {
+            return Err(HeapErr::BadArg);
+        };
         let atoms = self.atoms.as_deref();
-        let limit = cont.limit;
-
-        match (&self.storage, &mut cont.cursor) {
-            (EtsStorage::OrderedSet(store), CursorPos::Ordered { last_key }) => {
-                let guard = store.read().unwrap();
-                let mut idx = match last_key.as_ref() {
-                    None => 0,
-                    Some(prev) => match guard.binary_search_key(prev, prev.root, atoms) {
-                        Ok(found) => found + 1,
-                        Err(ins) => ins,
-                    },
-                };
-                let mut last_visited: Option<(&DetachedRow, RawWord)> = None;
-                while idx < guard.entries.len() && collected.len() < limit {
-                    let entry = &guard.entries[idx];
-                    idx += 1;
-                    last_visited = Some((&entry.row, entry.key_word));
-                    if let Some(m) = cont.ms.run_row(&entry.row, &mut scan, atoms, host) {
-                        let val = cont.ms.value_to_heap(&entry.row, &scan, &m, heap);
-                        collected.push(val);
-                    }
-                }
-                if idx >= guard.entries.len() {
-                    cont.exhausted = true;
-                    *last_key = None;
-                } else if let Some((r, kw)) = last_visited {
-                    *last_key = Some(detach_key_row(r, kw));
-                }
+        let guard = store.read().unwrap();
+        if let Ok(i) = guard.binary_search_key(&*heap, key, atoms) {
+            let row = &guard.entries[i].row;
+            let mut scan = ScanState::new();
+            if let Some(m) = ms.run_row(row, &mut scan, atoms, host) {
+                found.push(ms.value_to_heap(row, &scan, &m, heap));
             }
-            (EtsStorage::Set(shards), CursorPos::Set { shard, slot }) => {
-                while *shard < ETS_SHARDS && collected.len() < limit {
-                    let guard = shards[*shard].read().unwrap();
-                    while *slot < guard.slots.len() && collected.len() < limit {
-                        let idx = *slot;
-                        *slot += 1;
-                        if let SetSlot::Occupied(e) = &guard.slots[idx]
-                            && let Some(m) = cont.ms.run_row(&e.row, &mut scan, atoms, host)
+        }
+        Ok(())
+    }
+
+    /// One pass of `erl_db_hash.c`'s select over a hash table, from slot
+    /// `slot_ix` of the table's slots numbered in order, pushing each match
+    /// onto the front of `match_list`. A slot is matched whole; with a `chunk`,
+    /// the pass stops between slots once `got` reaches it. Returns the slot to
+    /// resume from, or `None` at the end of the table.
+    ///
+    /// # Errors
+    /// `HeapErr::BadArg` for a slot past the end of the table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hash_select_walk(
+        &self,
+        heap: &mut HeapMut<'_>,
+        ms: &CompiledMatchSpec,
+        host: &dyn Host,
+        slot_ix: usize,
+        chunk: usize,
+        match_list: &mut std::collections::VecDeque<RawWord>,
+        got: &mut usize,
+    ) -> Result<Option<usize>, HeapErr> {
+        let atoms = self.atoms.as_deref();
+        let mut scan = ScanState::new();
+        let mut visit = |heap: &mut HeapMut<'_>, row: &DetachedRow, got: &mut usize| {
+            if let Some(m) = ms.run_row(row, &mut scan, atoms, host) {
+                match_list.push_front(ms.value_to_heap(row, &scan, &m, heap));
+                *got += 1;
+            }
+        };
+        macro_rules! walk_shards {
+            ($shards:expr, |$slot:ident, $heap:ident, $got:ident| $body:block) => {{
+                let lens: Vec<usize> = $shards
+                    .iter()
+                    .map(|s| s.read().unwrap().slots.len())
+                    .collect();
+                let total: usize = lens.iter().sum();
+                if total == 0 {
+                    return Ok(None);
+                }
+                if slot_ix >= total {
+                    return Err(HeapErr::BadArg);
+                }
+                let mut ix = slot_ix;
+                let (mut shard, mut local) = (0usize, slot_ix);
+                while local >= lens[shard] {
+                    local -= lens[shard];
+                    shard += 1;
+                }
+                while shard < lens.len() {
+                    let guard = $shards[shard].read().unwrap();
+                    while local < guard.slots.len() {
                         {
-                            let val = cont.ms.value_to_heap(&e.row, &scan, &m, heap);
-                            collected.push(val);
+                            let $slot = &guard.slots[local];
+                            let $heap = &mut *heap;
+                            let $got = &mut *got;
+                            $body
+                        }
+                        local += 1;
+                        ix += 1;
+                        if ix >= total {
+                            return Ok(None);
+                        }
+                        if chunk > 0 && *got >= chunk {
+                            return Ok(Some(ix));
                         }
                     }
-                    if *slot >= guard.slots.len() {
-                        *shard += 1;
-                        *slot = 0;
-                    }
+                    shard += 1;
+                    local = 0;
                 }
-                if *shard >= ETS_SHARDS {
-                    cont.exhausted = true;
-                }
-            }
-            (EtsStorage::Bag { shards, .. }, CursorPos::Bag { shard, slot, row }) => {
-                while *shard < ETS_SHARDS && collected.len() < limit {
-                    let guard = shards[*shard].read().unwrap();
-                    while *slot < guard.slots.len() && collected.len() < limit {
-                        if let BagSlot::Occupied(e) = &guard.slots[*slot] {
-                            while *row < e.rows.len() && collected.len() < limit {
-                                let r = &e.rows[*row];
-                                *row += 1;
-                                if let Some(m) = cont.ms.run_row(r, &mut scan, atoms, host) {
-                                    let val = cont.ms.value_to_heap(r, &scan, &m, heap);
-                                    collected.push(val);
-                                }
-                            }
-                            if *row >= e.rows.len() {
-                                *slot += 1;
-                                *row = 0;
-                            }
-                        } else {
-                            *slot += 1;
-                            *row = 0;
-                        }
-                    }
-                    if *slot >= guard.slots.len() {
-                        *shard += 1;
-                        *slot = 0;
-                        *row = 0;
-                    }
-                }
-                if *shard >= ETS_SHARDS {
-                    cont.exhausted = true;
-                }
-            }
-            _ => return Err(HeapErr::BadArg),
+                Ok(None)
+            }};
         }
+        match &self.storage {
+            EtsStorage::Set(shards) => walk_shards!(shards, |slot, h, g| {
+                if let SetSlot::Occupied(e) = slot {
+                    visit(h, &e.row, g);
+                }
+            }),
+            EtsStorage::Bag { shards, .. } => walk_shards!(shards, |slot, h, g| {
+                // OTP's bucket chain keeps a key's newest object first.
+                if let BagSlot::Occupied(e) = slot {
+                    for row in e.rows.iter().rev() {
+                        visit(h, row, g);
+                    }
+                }
+            }),
+            EtsStorage::OrderedSet(_) => Err(HeapErr::BadArg),
+        }
+    }
 
-        if collected.is_empty() {
-            cont.exhausted = true;
-            return Ok(SelectStep::EndOfTable);
+    /// Matches the objects of a hash table under each of `keys`, each key once,
+    /// pushing matches onto the front of `match_list` (`mpi.key_given`).
+    pub fn hash_select_keys(
+        &self,
+        heap: &mut HeapMut<'_>,
+        ms: &CompiledMatchSpec,
+        host: &dyn Host,
+        keys: &[RawWord],
+        match_list: &mut std::collections::VecDeque<RawWord>,
+        got: &mut usize,
+    ) -> Result<(), HeapErr> {
+        let atoms = self.atoms.as_deref();
+        let mut scan = ScanState::new();
+        for (i, &key) in keys.iter().enumerate() {
+            if keys[..i]
+                .iter()
+                .any(|&seen| term_eq_exact_cross(&*heap, seen, &*heap, key))
+            {
+                continue;
+            }
+            let hash = hash_term_exact(&*heap, key);
+            let shard = (hash as usize) & ETS_SHARD_MASK;
+            let rows: Vec<DetachedRow> = match &self.storage {
+                EtsStorage::Set(shards) => {
+                    let guard = shards[shard].read().unwrap();
+                    match guard
+                        .find_slot_index(&*heap, key, hash)
+                        .map(|i| &guard.slots[i])
+                    {
+                        Some(SetSlot::Occupied(e)) => vec![e.row.clone()],
+                        _ => Vec::new(),
+                    }
+                }
+                EtsStorage::Bag { shards, .. } => {
+                    let guard = shards[shard].read().unwrap();
+                    match guard
+                        .find_slot_index(&*heap, key, hash)
+                        .map(|i| &guard.slots[i])
+                    {
+                        Some(BagSlot::Occupied(e)) => e.rows.iter().rev().cloned().collect(),
+                        _ => Vec::new(),
+                    }
+                }
+                EtsStorage::OrderedSet(_) => return Err(HeapErr::BadArg),
+            };
+            for row in &rows {
+                if let Some(m) = ms.run_row(row, &mut scan, atoms, host) {
+                    match_list.push_front(ms.value_to_heap(row, &scan, &m, heap));
+                    *got += 1;
+                }
+            }
         }
-        let mut acc = RawWord::nil();
-        for w in collected.into_iter().rev() {
-            acc = heap.alloc_cons(w, acc);
-        }
-        Ok(SelectStep::Batch(acc, cont.clone()))
+        Ok(())
     }
 
     fn for_each_row_with_key_hint(&self, ms: &CompiledMatchSpec, mut f: impl FnMut(&DetachedRow)) {
@@ -2847,75 +2993,279 @@ impl EtsTable {
     }
 }
 
-#[derive(Clone)]
-enum CursorPos {
-    Ordered {
-        last_key: Option<DetachedRow>,
-    },
-    Set {
-        shard: usize,
-        slot: usize,
-    },
-    Bag {
-        shard: usize,
-        slot: usize,
-        row: usize,
-    },
-}
+// ============================================================================
+// Chunked select (`erl_db_tree.c`, `erl_db_hash.c`)
+// ============================================================================
 
-fn detach_key_row(src_row: &DetachedRow, key_word: RawWord) -> DetachedRow {
-    if !key_word.is_direct_ptr() {
-        let mut words: EtsWordVec = Vec::with_capacity_in(1, OriginAlloc::new());
-        words.push(RawWord::nil());
-        return DetachedRow {
-            words,
-            shared_bins: Vec::new_in(OriginAlloc::new()),
-            cold_refs: Vec::new_in(OriginAlloc::new()),
-            root: key_word,
-        };
+/// Whether `w` is `'_'` or a match variable `'$N'` (`db_is_variable`).
+pub fn is_ms_wildcard<'a, S: TermSource<'a>>(src: S, w: RawWord, atoms: &AtomTable) -> bool {
+    let _ = src;
+    let Some(id) = w.as_atom() else {
+        return false;
+    };
+    let Some(name) = atoms.resolve(id) else {
+        return false;
+    };
+    if name == "_" {
+        return true;
     }
-    let mut words: EtsWordVec = Vec::with_capacity_in(8, OriginAlloc::new());
-    words.push(RawWord::nil());
-    let mut shared_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
-    let mut cold_refs: EtsColdVec = Vec::new_in(OriginAlloc::new());
-    let mut memo: HashMap<u64, RawWord> = HashMap::new();
-    let root = copy_detached_subdag(
-        src_row,
-        key_word,
-        &mut words,
-        &mut shared_bins,
-        &mut cold_refs,
-        &mut memo,
-    );
-    words.shrink_to_fit();
-    shared_bins.shrink_to_fit();
-    DetachedRow {
-        words,
-        shared_bins,
-        cold_refs,
-        root,
+    let Some(digits) = name.strip_prefix('$') else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits == "0" || !digits.starts_with('0'))
+}
+
+/// `db_is_fully_bound`: no wildcard anywhere and no map, since a map in a
+/// pattern matches any superset.
+pub fn ms_is_fully_bound<'a, S: TermSource<'a>>(src: S, root: RawWord, atoms: &AtomTable) -> bool {
+    let mut stack = vec![root];
+    while let Some(w) = stack.pop() {
+        if is_ms_wildcard(src, w, atoms) {
+            return false;
+        }
+        match src.ptr_tag(w) {
+            Some(TAG_CONS) => {
+                if let Some(cell) = src.object_tail(w, TAG_CONS) {
+                    stack.extend(cell.iter().take(2).copied());
+                }
+            }
+            Some(TAG_TUPLE) => {
+                if let Some(t) = src.object_tail(w, TAG_TUPLE) {
+                    let n = RawWord::header_payload(t[0].0);
+                    stack.extend(t.iter().skip(1).take(n).copied());
+                }
+            }
+            Some(TAG_BOXED)
+                if src.object_tail(w, TAG_BOXED).is_some_and(|t| {
+                    matches!(t[0].0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE)
+                }) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// `db_has_map`.
+pub fn ms_has_map<'a, S: TermSource<'a>>(src: S, root: RawWord) -> bool {
+    let mut stack = vec![root];
+    while let Some(w) = stack.pop() {
+        match src.ptr_tag(w) {
+            Some(TAG_CONS) => {
+                if let Some(cell) = src.object_tail(w, TAG_CONS) {
+                    stack.extend(cell.iter().take(2).copied());
+                }
+            }
+            Some(TAG_TUPLE) => {
+                if let Some(t) = src.object_tail(w, TAG_TUPLE) {
+                    let n = RawWord::header_payload(t[0].0);
+                    stack.extend(t.iter().skip(1).take(n).copied());
+                }
+            }
+            Some(TAG_BOXED)
+                if src.object_tail(w, TAG_BOXED).is_some_and(|t| {
+                    matches!(t[0].0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE)
+                }) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn term_cmp_named<'a, 'b, SA: TermSource<'a>, SB: TermSource<'b>>(
+    sa: SA,
+    a: RawWord,
+    sb: SB,
+    b: RawWord,
+    atoms: &AtomTable,
+) -> Ordering {
+    atoms.with_read_slice(|slice| {
+        let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
+        term_cmp_cross(sa, a, sb, b, false, Some(&resolver))
+    })
+}
+
+/// `cmp_partly_bound`: compares a key pattern whose wildcards match anything
+/// against a ground key, element by element through tuples and lists.
+pub fn cmp_partly_bound<'a, 'b, SA: TermSource<'a>, SB: TermSource<'b>>(
+    pat_src: SA,
+    pat: RawWord,
+    key_src: SB,
+    key: RawWord,
+    atoms: &AtomTable,
+) -> Ordering {
+    if is_ms_wildcard(pat_src, pat, atoms) {
+        return Ordering::Equal;
+    }
+    match (pat_src.ptr_tag(pat), key_src.ptr_tag(key)) {
+        (Some(TAG_CONS), Some(TAG_CONS)) => {
+            let (mut a, mut b) = (pat, key);
+            loop {
+                let (Some(ca), Some(cb)) = (
+                    pat_src.object_tail(a, TAG_CONS),
+                    key_src.object_tail(b, TAG_CONS),
+                ) else {
+                    return term_cmp_named(pat_src, a, key_src, b, atoms);
+                };
+                let c = cmp_partly_bound(pat_src, ca[0], key_src, cb[0], atoms);
+                if c != Ordering::Equal {
+                    return c;
+                }
+                let (ta, tb) = (ca[1], cb[1]);
+                if pat_src.ptr_tag(ta) != Some(TAG_CONS) || key_src.ptr_tag(tb) != Some(TAG_CONS) {
+                    return cmp_partly_bound(pat_src, ta, key_src, tb, atoms);
+                }
+                a = ta;
+                b = tb;
+            }
+        }
+        (Some(TAG_TUPLE), Some(TAG_TUPLE)) => {
+            let (Some(ta), Some(tb)) = (
+                pat_src.object_tail(pat, TAG_TUPLE),
+                key_src.object_tail(key, TAG_TUPLE),
+            ) else {
+                return term_cmp_named(pat_src, pat, key_src, key, atoms);
+            };
+            let (na, nb) = (
+                RawWord::header_payload(ta[0].0),
+                RawWord::header_payload(tb[0].0),
+            );
+            if na != nb {
+                return na.cmp(&nb);
+            }
+            for i in 1..=na {
+                let c = cmp_partly_bound(pat_src, ta[i], key_src, tb[i], atoms);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            Ordering::Equal
+        }
+        _ => term_cmp_named(pat_src, pat, key_src, key, atoms),
     }
 }
 
-/// Cursor returned by `EtsTable::select_limit_in_heap` for incremental `select/1` continuation.
-#[derive(Clone)]
-pub struct SelectContinuation {
-    ms: Arc<CompiledMatchSpec>,
-    limit: usize,
-    cursor: CursorPos,
-    exhausted: bool,
-}
-
-impl SelectContinuation {
-    #[inline(always)]
-    pub fn is_exhausted(&self) -> bool {
-        self.exhausted
+/// OTP's `tag_val_def` class of a term, as far as `do_partly_bound_can_match_*`
+/// tells types apart.
+fn term_def<'a, S: TermSource<'a>>(src: S, w: RawWord) -> u64 {
+    if w.0 == EMPTY_TUPLE_RAW {
+        return 2;
+    }
+    match src.ptr_tag(w) {
+        Some(TAG_CONS) => 1,
+        Some(TAG_TUPLE) => 2,
+        Some(TAG_BOXED) => {
+            0x100
+                | src
+                    .object_tail(w, TAG_BOXED)
+                    .map_or(0, |t| t[0].0 & HDR_SUBTAG_MASK)
+        }
+        _ if w.as_small().is_some() => 3,
+        _ if w.is_atom() => 4,
+        _ if w.is_nil() => 5,
+        _ => 0x200 | (w.0 & 0xFF),
     }
 }
 
-pub enum SelectStep {
-    EndOfTable,
-    Batch(RawWord, SelectContinuation),
+/// `partly_bound_can_match_lesser` (`toward == Less`) and
+/// `partly_bound_can_match_greater` (`toward == Greater`): whether pattern `a`
+/// can match a key beyond any pattern `b` can, in that direction.
+pub fn partly_bound_can_match<'a, S: TermSource<'a>>(
+    src: S,
+    a: RawWord,
+    b: RawWord,
+    toward: Ordering,
+    atoms: &AtomTable,
+) -> bool {
+    can_match_step(src, a, b, toward, atoms).0
+}
+
+/// `do_partly_bound_can_match_*`: the answer and whether a ground difference
+/// decided it (`*done`).
+fn can_match_step<'a, S: TermSource<'a>>(
+    src: S,
+    a: RawWord,
+    b: RawWord,
+    toward: Ordering,
+    atoms: &AtomTable,
+) -> (bool, bool) {
+    let (wa, wb) = (is_ms_wildcard(src, a, atoms), is_ms_wildcard(src, b, atoms));
+    if wa {
+        return (!wb, true);
+    }
+    if wb {
+        return (false, true);
+    }
+    if a == b {
+        return (false, false);
+    }
+    if term_def(src, a) != term_def(src, b) {
+        return (term_cmp_named(src, a, src, b, atoms) == toward, true);
+    }
+    match src.ptr_tag(a) {
+        Some(TAG_TUPLE) => {
+            let (Some(ta), Some(tb)) =
+                (src.object_tail(a, TAG_TUPLE), src.object_tail(b, TAG_TUPLE))
+            else {
+                return (false, false);
+            };
+            let (na, nb) = (
+                RawWord::header_payload(ta[0].0),
+                RawWord::header_payload(tb[0].0),
+            );
+            if na != nb {
+                return (na.cmp(&nb) == toward, false);
+            }
+            for i in 1..=na {
+                let step = can_match_step(src, ta[i], tb[i], toward, atoms);
+                if step.0 || step.1 {
+                    return step;
+                }
+            }
+            (false, false)
+        }
+        Some(TAG_CONS) => {
+            let (mut x, mut y) = (a, b);
+            loop {
+                let (Some(cx), Some(cy)) =
+                    (src.object_tail(x, TAG_CONS), src.object_tail(y, TAG_CONS))
+                else {
+                    return (false, false);
+                };
+                let step = can_match_step(src, cx[0], cy[0], toward, atoms);
+                if step.0 || step.1 {
+                    return step;
+                }
+                if cx[1] == cy[1] {
+                    return (false, false);
+                }
+                if src.ptr_tag(cx[1]) != Some(TAG_CONS) || src.ptr_tag(cy[1]) != Some(TAG_CONS) {
+                    return can_match_step(src, cx[1], cy[1], toward, atoms);
+                }
+                x = cx[1];
+                y = cy[1];
+            }
+        }
+        _ => {
+            let c = term_cmp_named(src, a, src, b, atoms);
+            (c == toward, c != Ordering::Equal)
+        }
+    }
+}
+
+/// The end of one `EtsTable::ordered_select_walk` pass.
+pub struct OrderedWalk {
+    /// The key of the last object visited, in the caller's heap.
+    pub last: Option<RawWord>,
+    /// Whether the pass stopped on its visit budget.
+    pub exhausted: bool,
 }
 
 // ============================================================================

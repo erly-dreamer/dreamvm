@@ -14,7 +14,7 @@ use dreamvm_core_heap::cold_resources::{
     read_cold_handle, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_exact, beam_eq_exact_in_heap};
-use dreamvm_core_heap::ets_full::{CounterOp, EtsTable, EtsTableType, SelectStep, hash_term_exact};
+use dreamvm_core_heap::ets_full::{CounterOp, EtsTable, EtsTableType, hash_term_exact};
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
@@ -802,21 +802,15 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
                     CompiledMatchSpec::compile_from_heap(heap, &atoms, all_ms_word).unwrap(),
                 );
                 let mut seen = Vec::new();
-                let mut step = tab
-                    .select_limit_in_heap(heap, all_ms, 1, &NO_PROCESS)
-                    .unwrap();
-                loop {
-                    match step {
-                        SelectStep::EndOfTable => break,
-                        SelectStep::Batch(batch, mut cont) => {
-                            let ws = collect_list_words(heap, batch);
-                            assert_eq!(ws.len(), 1);
-                            seen.extend(ws);
-                            step = tab
-                                .select_continue_in_heap(heap, &mut cont, &NO_PROCESS)
-                                .unwrap();
-                        }
-                    }
+                let mut slot = Some(0);
+                while let Some(from) = slot {
+                    let mut page = std::collections::VecDeque::new();
+                    let mut got = 0;
+                    slot = tab
+                        .hash_select_walk(heap, &all_ms, &NO_PROCESS, from, 1, &mut page, &mut got)
+                        .unwrap();
+                    assert!(page.len() <= 1);
+                    seen.extend(page);
                 }
                 assert_eq!(seen.len(), 2);
 
@@ -1238,8 +1232,7 @@ fn ets_ordered_set_select_continuation_is_key_bound_under_concurrent_mutations()
                 let body = heap.alloc_cons(a("$1"), RawWord::nil());
                 let clause = heap.alloc_tuple(&[pat, RawWord::nil(), body]);
                 let ms_w = heap.alloc_cons(clause, RawWord::nil());
-                let ms =
-                    Arc::new(CompiledMatchSpec::compile_from_heap(heap, &atoms, ms_w).unwrap());
+                let ms = CompiledMatchSpec::compile_from_heap(heap, &atoms, ms_w).unwrap();
 
                 // Case 1: delete before cursor AND delete cursor key itself
                 let t1 =
@@ -1248,40 +1241,15 @@ fn ets_ordered_set_select_continuation_is_key_bound_under_concurrent_mutations()
                     let r = heap.alloc_tuple2(RawWord::small(k), RawWord::atom(ATOM_OK));
                     t1.insert_in_heap(heap, r).unwrap();
                 }
-                let SelectStep::Batch(b1_w, mut c1) = t1
-                    .select_limit_in_heap(heap, Arc::clone(&ms), 2, &NO_PROCESS)
-                    .unwrap()
-                else {
-                    panic!("expected batch 1");
-                };
-                assert_eq!(
-                    collect_list_words(heap, b1_w),
-                    vec![RawWord::small(10), RawWord::small(20)]
-                );
+                let (p1, k1) = ordered_page(&t1, heap, &ms, None);
+                assert_eq!(p1, vec![RawWord::small(10), RawWord::small(20)]);
                 assert!(t1.delete_key_in_heap(heap, RawWord::small(10)));
                 assert!(t1.delete_key_in_heap(heap, RawWord::small(20)));
-                let SelectStep::Batch(b2_w, mut c2) = t1
-                    .select_continue_in_heap(heap, &mut c1, &NO_PROCESS)
-                    .unwrap()
-                else {
-                    panic!("expected batch 2");
-                };
-                assert_eq!(
-                    collect_list_words(heap, b2_w),
-                    vec![RawWord::small(30), RawWord::small(40)]
-                );
-                let SelectStep::Batch(b3_w, mut c3) = t1
-                    .select_continue_in_heap(heap, &mut c2, &NO_PROCESS)
-                    .unwrap()
-                else {
-                    panic!("expected batch 3");
-                };
-                assert_eq!(collect_list_words(heap, b3_w), vec![RawWord::small(50)]);
-                assert!(matches!(
-                    t1.select_continue_in_heap(heap, &mut c3, &NO_PROCESS)
-                        .unwrap(),
-                    SelectStep::EndOfTable
-                ));
+                let (p2, k2) = ordered_page(&t1, heap, &ms, k1);
+                assert_eq!(p2, vec![RawWord::small(30), RawWord::small(40)]);
+                let (p3, k3) = ordered_page(&t1, heap, &ms, k2);
+                assert_eq!(p3, vec![RawWord::small(50)]);
+                assert!(ordered_page(&t1, heap, &ms, k3).0.is_empty());
 
                 // Case 2: insert before cursor AND insert after cursor (with compound tuple keys too)
                 let t2 =
@@ -1294,45 +1262,20 @@ fn ets_ordered_set_select_continuation_is_key_bound_under_concurrent_mutations()
                 let pat2 = heap.alloc_tuple2(a("_"), a("$1"));
                 let clause2 = heap.alloc_tuple(&[pat2, RawWord::nil(), body]);
                 let ms2_w = heap.alloc_cons(clause2, RawWord::nil());
-                let ms2 =
-                    Arc::new(CompiledMatchSpec::compile_from_heap(heap, &atoms, ms2_w).unwrap());
+                let ms2 = CompiledMatchSpec::compile_from_heap(heap, &atoms, ms2_w).unwrap();
 
-                let SelectStep::Batch(i1_w, mut ic1) =
-                    t2.select_limit_in_heap(heap, ms2, 2, &NO_PROCESS).unwrap()
-                else {
-                    panic!("expected batch i1");
-                };
-                assert_eq!(
-                    collect_list_words(heap, i1_w),
-                    vec![RawWord::small(10), RawWord::small(20)]
-                );
+                let (i1, ik1) = ordered_page(&t2, heap, &ms2, None);
+                assert_eq!(i1, vec![RawWord::small(10), RawWord::small(20)]);
                 for k in [5i64, 15, 25] {
                     let kt = heap.alloc_tuple2(a("k"), RawWord::small(k));
                     let r = heap.alloc_tuple2(kt, RawWord::small(k));
                     t2.insert_in_heap(heap, r).unwrap();
                 }
-                let SelectStep::Batch(i2_w, mut ic2) = t2
-                    .select_continue_in_heap(heap, &mut ic1, &NO_PROCESS)
-                    .unwrap()
-                else {
-                    panic!("expected batch i2");
-                };
-                assert_eq!(
-                    collect_list_words(heap, i2_w),
-                    vec![RawWord::small(25), RawWord::small(30)]
-                );
-                let SelectStep::Batch(i3_w, mut ic3) = t2
-                    .select_continue_in_heap(heap, &mut ic2, &NO_PROCESS)
-                    .unwrap()
-                else {
-                    panic!("expected batch i3");
-                };
-                assert_eq!(collect_list_words(heap, i3_w), vec![RawWord::small(40)]);
-                assert!(matches!(
-                    t2.select_continue_in_heap(heap, &mut ic3, &NO_PROCESS)
-                        .unwrap(),
-                    SelectStep::EndOfTable
-                ));
+                let (i2, ik2) = ordered_page(&t2, heap, &ms2, ik1);
+                assert_eq!(i2, vec![RawWord::small(25), RawWord::small(30)]);
+                let (i3, ik3) = ordered_page(&t2, heap, &ms2, ik2);
+                assert_eq!(i3, vec![RawWord::small(40)]);
+                assert!(ordered_page(&t2, heap, &ms2, ik3).0.is_empty());
             })
             .unwrap();
     }
@@ -1506,4 +1449,30 @@ fn ets_match_spec_guard_tuples_body_exit_leading_zero_vars_and_4limb_bigint_ops_
     }
 
     assert_eq!(Ets::live_bytes(), base_ets);
+}
+
+/// One forward page of two results from an ordered table, resuming after key
+/// `after`, and the last key the page visited.
+fn ordered_page(
+    t: &EtsTable,
+    heap: &mut dreamvm_core_heap::region::HeapMut<'_>,
+    ms: &CompiledMatchSpec,
+    after: Option<RawWord>,
+) -> (Vec<RawWord>, Option<RawWord>) {
+    let (mut found, mut got) = (Vec::new(), 0);
+    let walk = t
+        .ordered_select_walk(
+            heap,
+            ms,
+            &NO_PROCESS,
+            after,
+            false,
+            None,
+            2,
+            usize::MAX,
+            &mut found,
+            &mut got,
+        )
+        .unwrap();
+    (found, walk.last)
 }

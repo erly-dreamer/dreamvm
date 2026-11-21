@@ -90,8 +90,10 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
 - **ETS engines.** `ets` provides a 16-shard `ShardedEtsSet`, and `ets_full`
   implements all four OTP table modes (`Set`, `OrderedSet`, `Bag`,
   `DuplicateBag`) in `SPACE_DETACHED` `DetachedRow` slabs with `update_element`,
-  `update_counter`, key-bound `OrderedSet` continuations, and select scans
-  that run `match_spec` programs over rows without copying them.
+  `update_counter`, select scans that run `match_spec` programs over rows
+  without copying them, and the resumable walks behind chunked selects
+  (`ordered_select_walk` from a key toward a partly bound end condition with
+  OTP's per-trap visit budget, `hash_select_walk` over whole buckets).
 - **Match specifications (`match_spec`).** The one match-spec authority for
   ETS, tracing and `erlang:match_spec_test/3`. `lint` ports the compile-time
   checks in OTP's `erl_db_util.c` over the spec in the process heap, with

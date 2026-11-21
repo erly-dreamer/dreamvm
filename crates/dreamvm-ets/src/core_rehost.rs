@@ -16,7 +16,8 @@ use dreamvm_core_heap::bigint::from_u64;
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::ets::ETS_TID_REF_FLAG;
 use dreamvm_core_heap::ets_full::{
-    CounterOp, DetachedRow, EtsTable, EtsTableType, SelectContinuation, SelectStep,
+    CounterOp, DetachedRow, EtsTable, EtsTableType, cmp_partly_bound, is_ms_wildcard, ms_has_map,
+    ms_is_fully_bound, partly_bound_can_match, term_eq_exact_cross,
 };
 use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Ets};
@@ -30,17 +31,13 @@ pub use crate::types::{
     AccessMode, TableId, TableType, WriteConcurrency, effective_write_concurrency,
 };
 
-/// Reserved `HDR_LOCAL_REF` bit marking an ETS pagination continuation handle.
-pub const ETS_CONT_REF_FLAG: u64 = 1_u64 << 61;
-
 /// Reserved `HDR_LOCAL_REF` bit marking a compiled match-specification handle (`ets:match_spec_compile/1`).
 pub const ETS_CMS_REF_FLAG: u64 = 1_u64 << 60;
 
 /// Reserved `HDR_LOCAL_REF` bit marking an `ets:internal_request_all/0` reply tag reference.
 pub const ETS_REQ_REF_FLAG: u64 = 1_u64 << 59;
 
-const ETS_REF_KIND_MASK: u64 =
-    ETS_TID_REF_FLAG | ETS_CONT_REF_FLAG | ETS_CMS_REF_FLAG | ETS_REQ_REF_FLAG;
+const ETS_REF_KIND_MASK: u64 = ETS_TID_REF_FLAG | ETS_CMS_REF_FLAG | ETS_REQ_REF_FLAG;
 const ETS_REF_ID_MASK: u64 = (1_u64 << 59) - 1;
 
 /// OTP default `+e` maximum table floor.
@@ -1297,23 +1294,8 @@ impl CoreEtsTable {
         if let Some(rows) = self.table.slot_in_heap(heap, pos_0based) {
             return Ok(rows);
         }
-        if pos_0based == 0 {
-            return Ok(end_of_table_word(atoms));
-        }
-        if !self.table_type.is_bag() {
-            return if pos_0based == self.table.len() {
-                Ok(end_of_table_word(atoms))
-            } else {
-                Err(HeapErr::BadArg)
-            };
-        }
-        if pos_0based > self.table.len() {
-            return Err(HeapErr::BadArg);
-        }
-        let saved_top = heap.young_top;
-        let prev_exists = self.table.slot_in_heap(heap, pos_0based - 1).is_some();
-        heap.young_top = saved_top;
-        if prev_exists {
+        // `db_slot_hash` and `db_slot_tree`: the slot just past the last ends the table.
+        if pos_0based == self.table.slot_count() {
             Ok(end_of_table_word(atoms))
         } else {
             Err(HeapErr::BadArg)
@@ -1507,34 +1489,36 @@ impl CoreEtsTable {
 // CoreEtsRegistry
 // ============================================================================
 
-#[derive(Clone)]
-enum StoredContKind {
-    Forward {
-        cont: SelectContinuation,
-        limit: usize,
-    },
-    OrderedReverse {
-        ms: Arc<CompiledMatchSpec>,
-        last_key: Option<DetachedRow>,
-        limit: usize,
-        exhausted: bool,
-    },
+/// The compiled match specification behind an `ets:match_spec_compile/1` or a
+/// select continuation reference: the table form a select resumes with, and,
+/// for a `match_spec_compile/1` reference, the form `match_spec_run/2` runs.
+/// Objects an ordered select visits before OTP traps (`sc.max`).
+const SELECT_ROUND: usize = 1000;
+
+/// The fields an ordered select continuation carries unchanged from page to
+/// page: `{Tid, LastKey, EndCondition, ChunkSize, MatchSpec, Accum, Reverse, Got}`.
+struct OrderedCont {
+    tid: RawWord,
+    end: RawWord,
+    chunk: usize,
+    ms_ref: RawWord,
+    reverse: bool,
 }
 
-struct StoredContinuation {
-    table_id: TableId,
-    kind: StoredContKind,
+struct CompiledSpecs {
+    table: Arc<CompiledMatchSpec>,
+    run: Option<Arc<CompiledMatchSpec>>,
 }
 
 struct CoreEtsRegistryInner {
     tables: HashMap<u64, Arc<CoreEtsTable>>,
     named: HashMap<u32, u64>,
     order: Vec<u64>,
-    continuations: HashMap<u64, Arc<StoredContinuation>>,
-    cont_ring: VecDeque<u64>,
-    compiled_specs: HashMap<u64, Arc<CompiledMatchSpec>>,
+    /// Compiled-spec ids made by chunked selects, oldest first: a continuation
+    /// names one, and the oldest are dropped past `MAX_LIVE_CONTINUATIONS`.
+    select_specs: VecDeque<u64>,
+    compiled_specs: HashMap<u64, CompiledSpecs>,
     next_id: u64,
-    next_cont_id: u64,
     next_cms_id: u64,
     next_req_id: u64,
     max_tables: u32,
@@ -1583,11 +1567,9 @@ impl CoreEtsRegistry {
                 tables: HashMap::new(),
                 named: HashMap::new(),
                 order: Vec::new(),
-                continuations: HashMap::new(),
-                cont_ring: VecDeque::new(),
+                select_specs: VecDeque::new(),
                 compiled_specs: HashMap::new(),
                 next_id: 1,
-                next_cont_id: 1,
                 next_cms_id: 1,
                 next_req_id: 1,
                 max_tables: DEFAULT_MAX_TABLES,
@@ -2339,36 +2321,45 @@ impl CoreEtsRegistry {
         Some(ref_id & ETS_REF_ID_MASK)
     }
 
-    fn alloc_continuation(&self, table_id: TableId, kind: StoredContKind) -> u64 {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cid = guard.next_cont_id;
-        guard.next_cont_id = cid.wrapping_add(1).max(1);
-        while guard.cont_ring.len() >= MAX_LIVE_CONTINUATIONS {
-            if let Some(oldest) = guard.cont_ring.pop_front() {
-                guard.continuations.remove(&oldest);
+    /// A reference naming `ms` for a select continuation (`MSRef`).
+    fn alloc_select_spec(&self, heap: &mut HeapMut<'_>, ms: &Arc<CompiledMatchSpec>) -> RawWord {
+        let id = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = guard.next_cms_id;
+            guard.next_cms_id = id.wrapping_add(1).max(1);
+            while guard.select_specs.len() >= MAX_LIVE_CONTINUATIONS {
+                if let Some(oldest) = guard.select_specs.pop_front() {
+                    guard.compiled_specs.remove(&oldest);
+                }
             }
-        }
-        guard.cont_ring.push_back(cid);
-        guard
-            .continuations
-            .insert(cid, Arc::new(StoredContinuation { table_id, kind }));
-        ETS_CONT_REF_FLAG | (cid & ETS_REF_ID_MASK)
+            guard.select_specs.push_back(id);
+            guard.compiled_specs.insert(
+                id,
+                CompiledSpecs {
+                    table: Arc::clone(ms),
+                    run: None,
+                },
+            );
+            id
+        };
+        heap.alloc_local_ref(ETS_CMS_REF_FLAG | (id & ETS_REF_ID_MASK))
     }
 
-    fn get_continuation(&self, cont_ref_id: u64) -> Option<Arc<StoredContinuation>> {
-        if (cont_ref_id & ETS_REF_KIND_MASK) != ETS_CONT_REF_FLAG {
+    /// The table form of the compiled match specification `w` names.
+    fn select_spec(&self, heap: &HeapMut<'_>, w: RawWord) -> Option<Arc<CompiledMatchSpec>> {
+        let ref_id = read_local_ref_id(heap, w)?;
+        if (ref_id & ETS_REF_KIND_MASK) != ETS_CMS_REF_FLAG {
             return None;
         }
-        let cid = cont_ref_id & ETS_REF_ID_MASK;
         self.inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .continuations
-            .get(&cid)
-            .cloned()
+            .compiled_specs
+            .get(&(ref_id & ETS_REF_ID_MASK))
+            .map(|c| Arc::clone(&c.table))
     }
 
     /// Compiles a standalone match specification (`ets:match_spec_compile/1`) and returns
@@ -2383,7 +2374,7 @@ impl CoreEtsRegistry {
         ms_word: RawWord,
     ) -> Result<RawWord, HeapErr> {
         self.sync_atoms(atoms);
-        let _validated = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
+        let table_ms = Arc::new(CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?);
         let wrapped_ms_word = rewrite_ms_for_tuple1_eval(heap, atoms, ms_word)?;
         let runner_ms = Arc::new(CompiledMatchSpec::compile_from_heap(
             heap,
@@ -2398,7 +2389,13 @@ impl CoreEtsRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let id = guard.next_cms_id;
             guard.next_cms_id = id.wrapping_add(1).max(1);
-            guard.compiled_specs.insert(id, runner_ms);
+            guard.compiled_specs.insert(
+                id,
+                CompiledSpecs {
+                    table: table_ms,
+                    run: Some(runner_ms),
+                },
+            );
             ETS_CMS_REF_FLAG | (id & ETS_REF_ID_MASK)
         };
         Ok(heap.alloc_local_ref(cms_ref_id))
@@ -2448,7 +2445,7 @@ impl CoreEtsRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .compiled_specs
             .get(&cid)
-            .cloned()
+            .and_then(|c| c.run.clone())
             .ok_or(HeapErr::BadArg)?;
 
         if list_word.is_nil() {
@@ -2478,20 +2475,29 @@ impl CoreEtsRegistry {
         Ok(acc_word)
     }
 
-    /// Begins paginated `ets:select/3`, `ets:match/3`, or `ets:match_object/3`.
+    /// `ets:select/3`, `ets:select_reverse/3`, `ets:match/3`, and
+    /// `ets:match_object/3`: the first chunk of at most `chunk` results and an
+    /// OTP continuation, `{Tid, LastKey, EndCondition, ChunkSize, MSRef, [],
+    /// Reverse, 0}` for an ordered table (`db_select_chunk_tree_common`) and
+    /// `{Tid, Slot, ChunkSize, MSRef, Rest, RestCount}` for a hash table
+    /// (`db_select_chunk_hash`). `heads` are the match specification's match
+    /// heads, which bound the keys it can match.
     ///
     /// # Errors
-    /// Returns `HeapErr::BadArg` on denied read access or `limit == 0`.
-    pub fn select_limit_in_heap(
+    /// Returns `HeapErr::BadArg` on denied read access or `chunk == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_chunk_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
         caller: RawWord,
         tab: RawWord,
         ms: Arc<CompiledMatchSpec>,
-        limit: usize,
+        heads: &[RawWord],
+        chunk: usize,
+        reverse: bool,
     ) -> Result<RawWord, HeapErr> {
-        if limit == 0 {
+        if chunk == 0 {
             return Err(HeapErr::BadArg);
         }
         let table = self.resolve_table(heap, tab).ok_or(HeapErr::BadArg)?;
@@ -2499,60 +2505,257 @@ impl CoreEtsRegistry {
             return Err(HeapErr::BadArg);
         }
         self.sync_atoms(atoms);
-
-        match table
-            .table
-            .select_limit_in_heap(heap, ms, limit, &table.process(caller))?
-        {
-            SelectStep::EndOfTable => Ok(end_of_table_word(atoms)),
-            SelectStep::Batch(list_w, cont) => {
-                self.finish_forward_select_step(heap, atoms, &table, list_w, cont, limit)
-            }
+        let host = table.process(caller);
+        let eot = end_of_table_word(atoms);
+        let keypos = table.keypos_1based;
+        if table.table_type != TableType::OrderedSet {
+            let mut matches = VecDeque::new();
+            let mut got = 0usize;
+            let slot = match hash_key_plan(heap, atoms, heads, keypos) {
+                HashKeyPlan::NothingCanMatch => return Ok(eot),
+                HashKeyPlan::Keys(keys) => {
+                    table.table.hash_select_keys(
+                        heap,
+                        &ms,
+                        &host,
+                        &keys,
+                        &mut matches,
+                        &mut got,
+                    )?;
+                    None
+                }
+                HashKeyPlan::Scan => {
+                    if table.table.is_empty() {
+                        return Ok(eot);
+                    }
+                    table.table.hash_select_walk(
+                        heap,
+                        &ms,
+                        &host,
+                        0,
+                        chunk,
+                        &mut matches,
+                        &mut got,
+                    )?
+                }
+            };
+            // `select_chunk_on_loop_ended`: the newest surplus results are the rest.
+            let rest: Vec<RawWord> = if got > chunk {
+                matches.drain(..got - chunk).collect()
+            } else {
+                Vec::new()
+            };
+            return self.hash_chunk_result(
+                heap, &table, tab, &ms, None, slot, chunk, &matches, &rest, eot,
+            );
         }
+        let bounds = ordered_key_bounds(heap, atoms, heads, keypos);
+        let mut found = Vec::new();
+        let mut got = 0usize;
+        let (after, end) = match bounds {
+            KeyBounds::Impossible => return Ok(eot),
+            KeyBounds::Bound(key) => {
+                table
+                    .table
+                    .ordered_select_key(heap, &ms, &host, key, &mut found)?;
+                if found.is_empty() {
+                    return Ok(eot);
+                }
+                let list = list_from_slice(heap, &found);
+                return Ok(heap.alloc_tuple2(list, eot));
+            }
+            KeyBounds::Partly { least, most } if reverse => (
+                table.table.ordered_pb_neighbor(heap, most, false),
+                Some(least),
+            ),
+            KeyBounds::Partly { least, most } => (
+                table.table.ordered_pb_neighbor(heap, least, true),
+                Some(most),
+            ),
+            KeyBounds::Unbound => (None, None),
+        };
+        let walk = table.table.ordered_select_walk(
+            heap,
+            &ms,
+            &host,
+            after,
+            reverse,
+            end,
+            chunk,
+            SELECT_ROUND,
+            &mut found,
+            &mut got,
+        )?;
+        if walk.exhausted
+            && got < chunk
+            && let Some(last) = walk.last
+        {
+            // OTP traps here and goes on as `ets:select/1` with this state.
+            let ms_ref = self.alloc_select_spec(heap, &ms);
+            let fixed = OrderedCont {
+                tid: tab,
+                end: end.unwrap_or(RawWord::nil()),
+                chunk,
+                ms_ref,
+                reverse,
+            };
+            found.reverse();
+            return self.ordered_resume(heap, atoms, &table, &host, &ms, &fixed, last, found, got);
+        }
+        let page = list_from_slice(heap, &found);
+        let Some(last) = walk.last.filter(|_| got >= chunk) else {
+            return Ok(if got == 0 {
+                eot
+            } else {
+                heap.alloc_tuple2(page, eot)
+            });
+        };
+        let ms_ref = self.alloc_select_spec(heap, &ms);
+        let cont = heap.alloc_tuple(&[
+            tab,
+            last,
+            end.unwrap_or(RawWord::nil()),
+            RawWord::small(chunk as i64),
+            ms_ref,
+            RawWord::nil(),
+            RawWord::small(i64::from(reverse)),
+            RawWord::small(0),
+        ]);
+        Ok(heap.alloc_tuple2(page, cont))
     }
 
-    /// Begins reverse paginated `ets:select_reverse/3` using a live key-bound descending
-    /// cursor on `OrderedSet`.
-    ///
-    /// # Errors
-    /// Returns `HeapErr::BadArg` on denied read access or `limit == 0`.
-    pub fn select_reverse_limit_in_heap(
+    /// `db_select_continue_tree`: resumes an ordered select after `last_key` in
+    /// rounds of `SELECT_ROUND` objects. `accum` holds the matches so far, newest
+    /// first. The walk ignores the end condition; only a round that ends short
+    /// of a chunk compares its last key with it, and a key past it ends the
+    /// select. A zero chunk size walks the other way and returns every match.
+    #[allow(clippy::too_many_arguments)]
+    fn ordered_resume(
         &self,
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
-        caller: RawWord,
-        tab: RawWord,
-        ms: Arc<CompiledMatchSpec>,
-        limit: usize,
+        table: &CoreEtsTable,
+        host: &dyn dreamvm_core_heap::match_spec::Host,
+        ms: &CompiledMatchSpec,
+        fixed: &OrderedCont,
+        mut last_key: RawWord,
+        mut accum: Vec<RawWord>,
+        mut got: usize,
     ) -> Result<RawWord, HeapErr> {
-        if limit == 0 {
-            return Err(HeapErr::BadArg);
-        }
-        let table = self.resolve_table(heap, tab).ok_or(HeapErr::BadArg)?;
-        if !table.can_read(caller) {
-            return Err(HeapErr::BadArg);
-        }
-        self.sync_atoms(atoms);
-
-        if table.table_type == TableType::OrderedSet {
-            return self.step_ordered_reverse_in_heap(heap, atoms, &table, caller, ms, None, limit);
-        }
-
-        match table
-            .table
-            .select_limit_in_heap(heap, ms, limit, &table.process(caller))?
-        {
-            SelectStep::EndOfTable => Ok(end_of_table_word(atoms)),
-            SelectStep::Batch(list_w, cont) => {
-                self.finish_forward_select_step(heap, atoms, &table, list_w, cont, limit)
+        let eot = end_of_table_word(atoms);
+        let chunk = fixed.chunk;
+        let backward = fixed.reverse == (chunk > 0);
+        loop {
+            let mut found = Vec::new();
+            let walk = table.table.ordered_select_walk(
+                heap,
+                ms,
+                host,
+                Some(last_key),
+                backward,
+                None,
+                chunk,
+                SELECT_ROUND,
+                &mut found,
+                &mut got,
+            )?;
+            found.reverse();
+            found.append(&mut accum);
+            accum = found;
+            let past_end = |heap: &HeapMut<'_>, key: RawWord| {
+                !fixed.end.is_nil()
+                    && cmp_partly_bound(heap, fixed.end, heap, key, atoms)
+                        == if backward {
+                            core::cmp::Ordering::Greater
+                        } else {
+                            core::cmp::Ordering::Less
+                        }
+            };
+            let round_done = !walk.exhausted || (chunk > 0 && got == chunk);
+            match walk.last {
+                Some(key) if !round_done && !past_end(heap, key) => last_key = key,
+                _ if chunk == 0 => return Ok(list_from_slice(heap, &accum)),
+                last => {
+                    accum.reverse();
+                    let page = list_from_slice(heap, &accum);
+                    let Some(last) = last.filter(|_| round_done && got >= chunk) else {
+                        return Ok(if got == 0 {
+                            eot
+                        } else {
+                            heap.alloc_tuple2(page, eot)
+                        });
+                    };
+                    let cont = heap.alloc_tuple(&[
+                        fixed.tid,
+                        last,
+                        fixed.end,
+                        RawWord::small(chunk as i64),
+                        fixed.ms_ref,
+                        RawWord::nil(),
+                        RawWord::small(i64::from(fixed.reverse)),
+                        RawWord::small(0),
+                    ]);
+                    return Ok(heap.alloc_tuple2(page, cont));
+                }
             }
         }
     }
 
-    /// Resumes a pagination continuation (`ets:select/1`, `ets:match/1`, `ets:match_object/1`, `ets:select_reverse/1`).
+    /// A hash select's chunk: `{Page, Continuation}` while a rest or a slot
+    /// remains, `{Page, '$end_of_table'}` for a last page, and
+    /// `'$end_of_table'` once nothing is left.
+    #[allow(clippy::too_many_arguments)]
+    fn hash_chunk_result(
+        &self,
+        heap: &mut HeapMut<'_>,
+        table: &CoreEtsTable,
+        tid: RawWord,
+        ms: &Arc<CompiledMatchSpec>,
+        ms_ref: Option<RawWord>,
+        slot: Option<usize>,
+        chunk: usize,
+        page: &VecDeque<RawWord>,
+        rest: &[RawWord],
+        eot: RawWord,
+    ) -> Result<RawWord, HeapErr> {
+        let page_w = list_from_iter(heap, page.iter().copied());
+        if rest.is_empty() && slot.is_none() {
+            return Ok(if page.is_empty() {
+                eot
+            } else {
+                heap.alloc_tuple2(page_w, eot)
+            });
+        }
+        // `select_chunk_on_loop_ended` names the table by its identifier.
+        let tid = if tid.is_atom() {
+            heap.alloc_local_ref(table.tid_ref_id)
+        } else {
+            tid
+        };
+        let ms_ref = match ms_ref {
+            Some(r) => r,
+            None => self.alloc_select_spec(heap, ms),
+        };
+        let rest_w = list_from_slice(heap, rest);
+        let slot_w = RawWord::small(slot.map_or(-1, |s| s as i64));
+        let cont = heap.alloc_tuple(&[
+            tid,
+            slot_w,
+            RawWord::small(chunk as i64),
+            ms_ref,
+            rest_w,
+            RawWord::small(rest.len() as i64),
+        ]);
+        Ok(heap.alloc_tuple2(page_w, cont))
+    }
+
+    /// `ets:select/1` and its `select_reverse/1`, `match/1`, and
+    /// `match_object/1` aliases: resumes an OTP select continuation
+    /// (`db_select_continue_tree_common`, `db_select_continue_hash`).
     ///
     /// # Errors
-    /// Returns `HeapErr::BadArg` if `cont_term` is invalid, the table was deleted, or read access is denied.
+    /// Returns `HeapErr::BadArg` for a malformed continuation, a missing table,
+    /// or denied read access.
     pub fn select_continue_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -2560,175 +2763,104 @@ impl CoreEtsRegistry {
         caller: RawWord,
         cont_term: RawWord,
     ) -> Result<RawWord, HeapErr> {
-        if let Some(a_id) = cont_term.as_atom()
-            && atoms.resolve(a_id).as_deref() == Some("$end_of_table")
-        {
+        let eot = end_of_table_word(atoms);
+        if cont_term == eot {
             return Ok(cont_term);
         }
-        let cont_ref_id = parse_cont_tuple_ref_id(heap, cont_term).ok_or(HeapErr::BadArg)?;
-        let stored = self.get_continuation(cont_ref_id).ok_or(HeapErr::BadArg)?;
-        let table = self.resolve_by_id(stored.table_id).ok_or(HeapErr::BadArg)?;
+        let elems: Vec<RawWord> = heap
+            .object_tail(cont_term, TAG_TUPLE)
+            .and_then(|t| {
+                let n = RawWord::header_payload(t.first()?.0);
+                t.get(1..=n).map(<[RawWord]>::to_vec)
+            })
+            .ok_or(HeapErr::BadArg)?;
+        let table = self
+            .resolve_table(heap, *elems.first().ok_or(HeapErr::BadArg)?)
+            .ok_or(HeapErr::BadArg)?;
         if !table.can_read(caller) {
             return Err(HeapErr::BadArg);
         }
         self.sync_atoms(atoms);
-
-        match &stored.kind {
-            StoredContKind::Forward { cont, limit } => {
-                let mut next_cont = cont.clone();
-                if next_cont.is_exhausted() {
-                    return Ok(end_of_table_word(atoms));
-                }
-                let limit = *limit;
-                match table.table.select_continue_in_heap(
-                    heap,
-                    &mut next_cont,
-                    &table.process(caller),
-                )? {
-                    SelectStep::EndOfTable => Ok(end_of_table_word(atoms)),
-                    SelectStep::Batch(list_w, updated) => {
-                        let page_len = cons_list_len(heap, list_w);
-                        if page_len < limit {
-                            let eot = end_of_table_word(atoms);
-                            Ok(heap.alloc_tuple2(list_w, eot))
-                        } else {
-                            let new_cid = self.alloc_continuation(
-                                table.id,
-                                StoredContKind::Forward {
-                                    cont: updated,
-                                    limit,
-                                },
-                            );
-                            let cont_out = alloc_cont_tuple(heap, table.tid_ref_id, new_cid);
-                            Ok(heap.alloc_tuple2(list_w, cont_out))
-                        }
-                    }
-                }
-            }
-            StoredContKind::OrderedReverse {
-                ms,
+        let host = table.process(caller);
+        let small = |w: RawWord| w.as_small().ok_or(HeapErr::BadArg);
+        if table.table_type == TableType::OrderedSet {
+            let [
+                tid,
                 last_key,
-                limit,
-                exhausted,
-            } => {
-                if *exhausted {
-                    return Ok(end_of_table_word(atoms));
-                }
-                self.step_ordered_reverse_in_heap(
-                    heap,
-                    atoms,
-                    &table,
-                    caller,
-                    Arc::clone(ms),
-                    last_key.as_ref(),
-                    *limit,
-                )
-            }
+                end_w,
+                chunk_w,
+                ms_w,
+                accum_w,
+                reverse_w,
+                got_w,
+            ] = elems[..]
+            else {
+                return Err(HeapErr::BadArg);
+            };
+            let fixed = OrderedCont {
+                tid,
+                end: end_w,
+                chunk: usize::try_from(small(chunk_w)?).map_err(|_| HeapErr::BadArg)?,
+                ms_ref: ms_w,
+                reverse: small(reverse_w)? != 0,
+            };
+            let got = usize::try_from(small(got_w)?).map_err(|_| HeapErr::BadArg)?;
+            let accum = collect_proper_list(heap, accum_w)?;
+            let ms = self.select_spec(heap, ms_w).ok_or(HeapErr::BadArg)?;
+            return self.ordered_resume(
+                heap, atoms, &table, &host, &ms, &fixed, last_key, accum, got,
+            );
         }
-    }
-
-    fn finish_forward_select_step(
-        &self,
-        heap: &mut HeapMut<'_>,
-        atoms: &AtomTable,
-        table: &CoreEtsTable,
-        list_w: RawWord,
-        cont: SelectContinuation,
-        limit: usize,
-    ) -> Result<RawWord, HeapErr> {
-        let page_len = cons_list_len(heap, list_w);
-        if page_len < limit {
-            let eot = end_of_table_word(atoms);
-            return Ok(heap.alloc_tuple2(list_w, eot));
+        // OTP also accepts the 7-tuple its own select trap carries.
+        let (tid, slot_w, chunk_w, ms_w, rest_w, got_w) = match elems[..] {
+            [a, b, c, d, e, f] => (a, b, c, d, e, f),
+            [a, b, c, d, e, f, g] if g.as_small().is_some() => (a, b, c, d, e, f),
+            _ => return Err(HeapErr::BadArg),
+        };
+        let slot = small(slot_w)?;
+        let chunk = usize::try_from(small(chunk_w)?).map_err(|_| HeapErr::BadArg)?;
+        let ms = self.select_spec(heap, ms_w).ok_or(HeapErr::BadArg)?;
+        let mut matches: VecDeque<RawWord> = collect_proper_list(heap, rest_w)?.into();
+        let mut got = usize::try_from(small(got_w)?).map_err(|_| HeapErr::BadArg)?;
+        let mut next = usize::try_from(slot).ok();
+        if let Some(from) = next
+            && (chunk == 0 || got < chunk)
+        {
+            next = table.table.hash_select_walk(
+                heap,
+                &ms,
+                &host,
+                from,
+                chunk,
+                &mut matches,
+                &mut got,
+            )?;
         }
-        let cid = self.alloc_continuation(table.id, StoredContKind::Forward { cont, limit });
-        let cont_out = alloc_cont_tuple(heap, table.tid_ref_id, cid);
-        Ok(heap.alloc_tuple2(list_w, cont_out))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn step_ordered_reverse_in_heap(
-        &self,
-        heap: &mut HeapMut<'_>,
-        atoms: &AtomTable,
-        table: &CoreEtsTable,
-        caller: RawWord,
-        ms: Arc<CompiledMatchSpec>,
-        anchor: Option<&DetachedRow>,
-        limit: usize,
-    ) -> Result<RawWord, HeapErr> {
-        let mut cur_key = match anchor {
-            None => table.table.last_in_heap(heap),
-            Some(prev_row) => {
-                let prev_w = prev_row.copy_to_heap(heap, prev_row.root);
-                table.table.prev_in_heap(heap, prev_w)?
-            }
-        };
-        let Some(first_k) = cur_key else {
-            return Ok(end_of_table_word(atoms));
-        };
-        cur_key = Some(first_k);
-
-        let eval_tab = EtsTable::with_atoms(
-            EtsTableType::OrderedSet,
-            table.keypos_1based,
-            Arc::clone(&self.atoms),
-        )?;
-        let mut collected: Vec<RawWord> = Vec::with_capacity(limit.min(64));
-        let mut last_visited_key: Option<RawWord> = None;
-
-        while let Some(k) = cur_key {
-            if collected.len() >= limit {
+        if chunk == 0 {
+            return Ok(list_from_iter(heap, matches.iter().copied()));
+        }
+        // `select_chunk_continue_on_loop_ended`: the surplus is popped off the
+        // front of the matches into the rest, reversing it.
+        let mut rest = Vec::new();
+        while got > chunk {
+            let Some(w) = matches.pop_front() else {
                 break;
-            }
-            last_visited_key = Some(k);
-            let rows_list = table.table.lookup_in_heap(heap, k);
-            if let Some(pair) = heap.object_tail(rows_list, TAG_CONS)
-                && let Some(&row_w) = pair.first()
-            {
-                eval_tab.delete_all_objects();
-                eval_tab.insert_in_heap(heap, row_w)?;
-                let res_list = eval_tab.select_in_heap(heap, &ms, &table.process(caller));
-                if let Some(res_pair) = heap.object_tail(res_list, TAG_CONS)
-                    && let Some(&val_w) = res_pair.first()
-                {
-                    collected.push(val_w);
-                }
-            }
-            cur_key = table.table.prev_in_heap(heap, k)?;
+            };
+            rest.insert(0, w);
+            got -= 1;
         }
-
-        if collected.is_empty() {
-            return Ok(end_of_table_word(atoms));
-        }
-        let mut page_acc = RawWord::nil();
-        for &w in collected.iter().rev() {
-            page_acc = heap.alloc_cons(w, page_acc);
-        }
-        if collected.len() < limit {
-            let eot = end_of_table_word(atoms);
-            return Ok(heap.alloc_tuple2(page_acc, eot));
-        }
-
-        let exhausted = cur_key.is_none();
-        let next_anchor = if exhausted {
-            None
-        } else if let Some(lk) = last_visited_key {
-            Some(DetachedRow::from_heap_mut(heap, lk)?)
-        } else {
-            None
-        };
-        let cid = self.alloc_continuation(
-            table.id,
-            StoredContKind::OrderedReverse {
-                ms,
-                last_key: next_anchor,
-                limit,
-                exhausted,
-            },
-        );
-        let cont_out = alloc_cont_tuple(heap, table.tid_ref_id, cid);
-        Ok(heap.alloc_tuple2(page_acc, cont_out))
+        self.hash_chunk_result(
+            heap,
+            &table,
+            tid,
+            &ms,
+            Some(ms_w),
+            next,
+            chunk,
+            &matches,
+            &rest,
+            eot,
+        )
     }
 }
 
@@ -2740,26 +2872,132 @@ fn remove_table_indexes_locked(guard: &mut CoreEtsRegistryInner, removed: &CoreE
         }
     }
     guard.order.retain(|&oid| oid != removed.id.0);
-    guard.continuations.retain(|_, c| c.table_id != removed.id);
-    guard
-        .cont_ring
-        .retain(|cid| guard.continuations.contains_key(cid));
 }
 
-fn alloc_cont_tuple(heap: &mut HeapMut<'_>, tid_ref_id: u64, cont_ref_id: u64) -> RawWord {
-    let tid_r = heap.alloc_local_ref(tid_ref_id);
-    let cont_r = heap.alloc_local_ref(cont_ref_id);
-    heap.alloc_tuple2(tid_r, cont_r)
+fn list_from_slice(heap: &mut HeapMut<'_>, items: &[RawWord]) -> RawWord {
+    list_from_iter(heap, items.iter().copied())
 }
 
-fn parse_cont_tuple_ref_id(heap: &HeapMut<'_>, cont_term: RawWord) -> Option<u64> {
-    let tail = heap.object_tail(cont_term, TAG_TUPLE)?;
-    let hdr = tail.first()?.0;
-    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 2 {
-        return None;
+fn list_from_iter(
+    heap: &mut HeapMut<'_>,
+    items: impl DoubleEndedIterator<Item = RawWord>,
+) -> RawWord {
+    let mut acc = RawWord::nil();
+    for w in items.rev() {
+        acc = heap.alloc_cons(w, acc);
     }
-    let cont_ref = *tail.get(2)?;
-    read_local_ref_id(heap, cont_ref)
+    acc
+}
+
+/// The match heads of match specification `ms_word`, `{Head, Guards, Body}`
+/// clauses; empty for a term that is not such a list.
+fn ms_heads(heap: &HeapMut<'_>, ms_word: RawWord) -> Vec<RawWord> {
+    collect_proper_list(heap, ms_word)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|clause| {
+            let t = heap.object_tail(clause, TAG_TUPLE)?;
+            (RawWord::header_payload(t.first()?.0) == 3).then(|| t[1])
+        })
+        .collect()
+}
+
+/// The key element of match head `head` (`db_getkey`), `None` when no object
+/// can match it.
+fn head_key(heap: &HeapMut<'_>, head: RawWord, keypos: usize) -> Option<RawWord> {
+    let t = heap.object_tail(head, TAG_TUPLE)?;
+    let arity = RawWord::header_payload(t.first()?.0);
+    (keypos >= 1 && keypos <= arity).then(|| t[keypos])
+}
+
+/// How the heads of a match specification bound an ordered table's keys
+/// (`ms_key_boundness` and `analyze_pattern` in `erl_db_tree.c`).
+enum KeyBounds {
+    Unbound,
+    /// Partly bound keys: `least` can match the smallest key, `most` the largest.
+    Partly {
+        least: RawWord,
+        most: RawWord,
+    },
+    Bound(RawWord),
+    Impossible,
+}
+
+fn ordered_key_bounds(
+    heap: &HeapMut<'_>,
+    atoms: &AtomTable,
+    heads: &[RawWord],
+    keypos: usize,
+) -> KeyBounds {
+    // `ms_key_boundness` order: unbound < partly bound < bound < impossible.
+    let mut boundness = 3u8;
+    let mut least: Option<RawWord> = None;
+    let mut most: Option<RawWord> = None;
+    for &head in heads {
+        let (b, key) = if is_ms_wildcard(heap, head, atoms) {
+            (0, None)
+        } else {
+            match head_key(heap, head, keypos) {
+                None => (3, None),
+                Some(key) if ms_is_fully_bound(heap, key, atoms) => (2, Some(key)),
+                Some(key) if !is_ms_wildcard(heap, key, atoms) && !ms_has_map(heap, key) => {
+                    (1, Some(key))
+                }
+                Some(_) => (0, None),
+            }
+        };
+        if let Some(key) = key {
+            if least.is_none_or(|l| {
+                partly_bound_can_match(heap, key, l, core::cmp::Ordering::Less, atoms)
+            }) {
+                least = Some(key);
+            }
+            if most.is_none_or(|m| {
+                partly_bound_can_match(heap, key, m, core::cmp::Ordering::Greater, atoms)
+            }) {
+                most = Some(key);
+            }
+        }
+        boundness = boundness.min(b);
+    }
+    match (boundness, least, most) {
+        (3, ..) => KeyBounds::Impossible,
+        (2, Some(l), Some(m)) if term_eq_exact_cross(heap, l, heap, m) => KeyBounds::Bound(l),
+        (1 | 2, Some(least), Some(most)) => KeyBounds::Partly { least, most },
+        _ => KeyBounds::Unbound,
+    }
+}
+
+/// Which slots a hash select visits (`analyze_pattern` in `erl_db_hash.c`).
+enum HashKeyPlan {
+    NothingCanMatch,
+    /// Every head binds its key fully: only those keys' slots.
+    Keys(Vec<RawWord>),
+    Scan,
+}
+
+fn hash_key_plan(
+    heap: &HeapMut<'_>,
+    atoms: &AtomTable,
+    heads: &[RawWord],
+    keypos: usize,
+) -> HashKeyPlan {
+    let mut keys = Vec::new();
+    for &head in heads {
+        if is_ms_wildcard(heap, head, atoms) {
+            return HashKeyPlan::Scan;
+        }
+        match head_key(heap, head, keypos) {
+            Some(key) if ms_is_fully_bound(heap, key, atoms) => keys.push(key),
+            Some(_) => return HashKeyPlan::Scan,
+            None => {}
+        }
+    }
+    if keys.is_empty() {
+        HashKeyPlan::NothingCanMatch
+    } else {
+        HashKeyPlan::Keys(keys)
+    }
 }
 
 // ============================================================================
@@ -2869,21 +3107,6 @@ fn collect_validated_tuple_list(
         cur = next;
     }
     Ok(out)
-}
-
-fn cons_list_len(heap: &HeapMut<'_>, mut cur: RawWord) -> usize {
-    let mut n = 0usize;
-    while !cur.is_nil() {
-        let Some(tail) = heap.object_tail(cur, TAG_CONS) else {
-            break;
-        };
-        let Some(&next) = tail.get(1) else {
-            break;
-        };
-        n += 1;
-        cur = next;
-    }
-    n
 }
 
 fn reverse_cons_list(heap: &mut HeapMut<'_>, list: RawWord) -> Result<RawWord, HeapErr> {
@@ -4288,6 +4511,10 @@ pub fn ets_bif_select_2<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
+    // An empty match specification matches nothing (`analyze_pattern` with no heads).
+    if ms_arg.raw().is_nil() && table.can_read(env.self_pid) {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::nil()));
+    }
     BifRet::from_heap_result(table.select_in_heap(
         &mut env.ctx.heap,
         env.atoms,
@@ -4308,18 +4535,31 @@ pub fn ets_bif_select_3<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
+    if ms_arg.raw().is_nil()
+        && env
+            .ets
+            .resolve_table(&env.ctx.heap, tab_arg.raw())
+            .is_some_and(|t| t.can_read(env.self_pid))
+    {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(end_of_table_word(
+            env.atoms,
+        )));
+    }
     let ms = match CompiledMatchSpec::compile_from_heap(&mut env.ctx.heap, env.atoms, ms_arg.raw())
     {
         Ok(m) => Arc::new(m),
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    BifRet::from_heap_result(env.ets.select_limit_in_heap(
+    let heads = ms_heads(&env.ctx.heap, ms_arg.raw());
+    BifRet::from_heap_result(env.ets.select_chunk_in_heap(
         &mut env.ctx.heap,
         env.atoms,
         env.self_pid,
         tab_arg.raw(),
         ms,
+        &heads,
         limit_i64 as usize,
+        false,
     ))
 }
 
@@ -4335,6 +4575,10 @@ pub fn ets_bif_select_count<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
+    // An empty match specification matches nothing (`analyze_pattern` with no heads).
+    if ms_arg.raw().is_nil() && table.can_read(env.self_pid) {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(0)));
+    }
     match table.select_count_in_heap(&mut env.ctx.heap, env.atoms, env.self_pid, ms_arg.raw()) {
         Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(from_u64(
             &mut env.ctx.heap,
@@ -4356,6 +4600,10 @@ pub fn ets_bif_select_delete<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
+    // An empty match specification matches nothing (`analyze_pattern` with no heads).
+    if ms_arg.raw().is_nil() && table.can_read(env.self_pid) {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(0)));
+    }
     match table.select_delete_in_heap(&mut env.ctx.heap, env.atoms, env.self_pid, ms_arg.raw()) {
         Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(from_u64(
             &mut env.ctx.heap,
@@ -4406,6 +4654,10 @@ pub fn ets_bif_select_reverse_2<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
+    // An empty match specification matches nothing (`analyze_pattern` with no heads).
+    if ms_arg.raw().is_nil() && table.can_read(env.self_pid) {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::nil()));
+    }
     BifRet::from_heap_result(table.select_reverse_in_heap(
         &mut env.ctx.heap,
         env.atoms,
@@ -4426,18 +4678,31 @@ pub fn ets_bif_select_reverse_3<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
+    if ms_arg.raw().is_nil()
+        && env
+            .ets
+            .resolve_table(&env.ctx.heap, tab_arg.raw())
+            .is_some_and(|t| t.can_read(env.self_pid))
+    {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(end_of_table_word(
+            env.atoms,
+        )));
+    }
     let ms = match CompiledMatchSpec::compile_from_heap(&mut env.ctx.heap, env.atoms, ms_arg.raw())
     {
         Ok(m) => Arc::new(m),
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    BifRet::from_heap_result(env.ets.select_reverse_limit_in_heap(
+    let heads = ms_heads(&env.ctx.heap, ms_arg.raw());
+    BifRet::from_heap_result(env.ets.select_chunk_in_heap(
         &mut env.ctx.heap,
         env.atoms,
         env.self_pid,
         tab_arg.raw(),
         ms,
+        &heads,
         limit_i64 as usize,
+        true,
     ))
 }
 
@@ -4485,13 +4750,16 @@ pub fn ets_bif_match_3<'call>(
         Ok(m) => Arc::new(m),
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    BifRet::from_heap_result(env.ets.select_limit_in_heap(
+    let heads = [pat_arg.raw()];
+    BifRet::from_heap_result(env.ets.select_chunk_in_heap(
         &mut env.ctx.heap,
         env.atoms,
         env.self_pid,
         tab_arg.raw(),
         ms,
+        &heads,
         limit_i64 as usize,
+        false,
     ))
 }
 
@@ -4543,13 +4811,16 @@ pub fn ets_bif_match_object_3<'call>(
         Ok(m) => Arc::new(m),
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    BifRet::from_heap_result(env.ets.select_limit_in_heap(
+    let heads = [pat_arg.raw()];
+    BifRet::from_heap_result(env.ets.select_chunk_in_heap(
         &mut env.ctx.heap,
         env.atoms,
         env.self_pid,
         tab_arg.raw(),
         ms,
+        &heads,
         limit_i64 as usize,
+        false,
     ))
 }
 
