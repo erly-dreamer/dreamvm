@@ -8,11 +8,6 @@
 //! and pid identities are reduced to shapes so the two runtimes compare term
 //! for term. The `tcp_inet` driver performs no socket traffic.
 //!
-//! KNOWN-RED on the core runtime: `erlang:open_port({spawn, "tcp_inet"}, ..)`
-//! runs `tcp_inet` as an OS command (`/bin/sh: tcp_inet: command not found`)
-//! instead of opening OTP's driver of that name. Owner: the `tcp_inet` core
-//! port driver in `dreamvm-port`. Remove the `ignore` when it opens by name.
-//!
 //! `port_trace_events_match_pinned_otp` traces a `/bin/cat` port instead, so it
 //! runs without `tcp_inet`: every `ports`, `send` and `'receive'` event of a
 //! traced port (link, unlink, command, data, connect, close, exit), `new_ports`
@@ -83,7 +78,6 @@ main() ->
 "#;
 
 #[test]
-#[ignore = "KNOWN-RED: open_port({spawn, \"tcp_inet\"}, ..) runs an OS command instead of the tcp_inet driver"]
 fn port_tracer_lifecycle_matches_pinned_otp() {
     let Some(otp_root) = otp_root() else {
         return;

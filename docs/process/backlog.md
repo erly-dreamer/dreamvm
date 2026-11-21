@@ -78,10 +78,7 @@ instrumentation in the executors. The ignored `planned_*` tests in
 ### Close the remaining port link and backend gaps
 
 `process_info(Pid, monitored_by)` and `monitors` for another process are
-still empty lists. The `dream_inet_deliver_port_diff`,
-`dream_inet_reuseport_diff` and `dream_inet_controlling_process_flush_diff`
-probes open sockets through `gen_udp_socket` because DREAM seeds
-`inet_backend = socket`, where OTP defaults to the inet driver.
+still empty lists.
 
 ### Restore `tcp_inet` and `udp_inet` as core port drivers
 
@@ -123,14 +120,6 @@ What the work needs, found while reading `prim_inet.erl`:
   `dream_inet_deliver_port_diff`, `dream_inet_reuseport_diff`,
   `dream_inet_controlling_process_flush_diff` and the `gen_tcp`/`gen_udp`
   corpus pass against OTP.
-
-### Open spawn driver names
-
-`dream_port_trace_lifecycle_diff::port_tracer_lifecycle_matches_pinned_otp` is
-`#[ignore]`d as known-red: `open_port({spawn, "tcp_inet"}, ..)` runs the name
-as an OS command instead of opening OTP's driver. Port tracing itself matches
-OTP (`port_trace_events_match_pinned_otp`). Remove the `ignore` once the
-`tcp_inet` driver opens by name.
 
 <a id="1-the-interop-buildout"></a>
 
