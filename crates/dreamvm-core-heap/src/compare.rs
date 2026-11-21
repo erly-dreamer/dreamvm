@@ -1358,9 +1358,9 @@ pub(crate) fn collect_map_pairs<'a, S: CompareSource<'a>>(
                 if (nhdr.0 & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
                     continue;
                 }
-                let Some(children) = ns.get(
-                    RawWord::hamt_children_offset(nhdr.0)..RawWord::hamt_node_words(nhdr.0),
-                ) else {
+                let Some(children) =
+                    ns.get(RawWord::hamt_children_offset(nhdr.0)..RawWord::hamt_node_words(nhdr.0))
+                else {
                     continue;
                 };
                 for &c in children {

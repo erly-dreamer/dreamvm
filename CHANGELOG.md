@@ -24,6 +24,17 @@ process and the VM keeps running; it used to unwind the scheduler thread. A
 port's wire number is its id and generation only, as in OTP; the home
 scheduler used to occupy high bits an OTP peer never sees.
 
+A map of more than 32 keys now has OTP's exact layout: the 16-way hash trie
+over OTP's 64-bit `erts_internal_hash`, with OTP's head, inner and collision
+nodes. `maps:keys/1`, `maps:to_list/1`, `maps:iterator/1`, comprehensions, `~p`,
+`term_to_binary/1` bytes and `erts_debug:flat_size/1` therefore match OTP for keys
+whose hashes are portable (atoms OTP creates before user code, numbers, binaries,
+and compound terms of those). `erlang:map_size/1` reads the size in constant time.
+`erts_debug:size/1` works on maps again through `erts_internal:term_type/1`,
+`map_hashmap_children/1` and `map_to_tuple_keys/1`. `maps:to_list/1` accepts an
+iterator, and `maps:put/3`, `maps:update/3`, `maps:merge/2` and map update
+expressions return the original map when the result equals it, as OTP does.
+
 `file:read_file_info/1,2` reports a host file's access as OTP does, from
 `access(2)` rather than the mode's owner bits, so a file the caller cannot write
 reads `read`. Files inside an embedded application or OTP archive report

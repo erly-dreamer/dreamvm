@@ -95,7 +95,9 @@ line(Name, What, Value) ->
 fn result_lines(output: &str) -> Vec<&str> {
     output
         .lines()
-        .filter(|line| line.starts_with('{') || line.starts_with("mixed.") || line.starts_with("nested_"))
+        .filter(|line| {
+            line.starts_with('{') || line.starts_with("mixed.") || line.starts_with("nested_")
+        })
         .collect()
 }
 

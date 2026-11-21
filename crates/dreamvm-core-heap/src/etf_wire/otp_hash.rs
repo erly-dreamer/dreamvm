@@ -9,8 +9,8 @@
 //! deterministically but not as on OTP, which promises nothing across VMs either.
 
 use dreamvm_core_word::{
-    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_SUBTAG_MASK, NIL_RAW,
-    RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
+    HDR_SUBTAG_MASK, NIL_RAW, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
 use super::{
@@ -67,7 +67,8 @@ const OTP_MIN_SMALL: i64 = -(1 << 59);
 fn is_otp_immediate(w: RawWord) -> bool {
     is_immediate_word(w)
         && w.0 != EMPTY_TUPLE_RAW
-        && w.as_small().is_none_or(|v| (OTP_MIN_SMALL..=OTP_MAX_SMALL).contains(&v))
+        && w.as_small()
+            .is_none_or(|v| (OTP_MIN_SMALL..=OTP_MAX_SMALL).contains(&v))
 }
 
 /// The OTP `Eterm` of an immediate DREAM word.
@@ -224,7 +225,11 @@ impl InternalHash {
         }
         if let Some(v) = term.as_small() {
             // Outside OTP's small range: a one-digit bignum.
-            let kind = if v < 0 { TYPE_NEG_BIGNUM } else { TYPE_POS_BIGNUM };
+            let kind = if v < 0 {
+                TYPE_NEG_BIGNUM
+            } else {
+                TYPE_POS_BIGNUM
+            };
             self.mix_alpha_2f32(kind, 1);
             self.mix_beta(v.unsigned_abs());
             return None;
@@ -330,7 +335,7 @@ impl InternalHash {
             };
             value = (value << 8) | byte as u64;
             bytes += 1;
-            if bytes % 4 == 0 {
+            if bytes.is_multiple_of(4) {
                 self.mix_alpha_2f32(TYPE_STRING | (bytes << 8), value);
                 value = 0;
                 bytes = 0;

@@ -1959,8 +1959,11 @@ fn maps_iterator_to_list<'call>(
         if iter.as_atom() == Some(none_atom) {
             break;
         }
-        if let Some(&[hdr, k, v, next]) =
-            env.ctx.heap.object_tail(iter, TAG_TUPLE).and_then(|t| t.get(..4))
+        if let Some(&[hdr, k, v, next]) = env
+            .ctx
+            .heap
+            .object_tail(iter, TAG_TUPLE)
+            .and_then(|t| t.get(..4))
             && (hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
             && RawWord::header_payload(hdr.0) == 3
         {
@@ -1970,7 +1973,11 @@ fn maps_iterator_to_list<'call>(
             continue;
         }
         // `[Path | Map]`: one `erts_internal:map_next/3` step.
-        let Some(&[path, map]) = env.ctx.heap.object_tail(iter, TAG_CONS).and_then(|c| c.get(..2))
+        let Some(&[path, map]) = env
+            .ctx
+            .heap
+            .object_tail(iter, TAG_CONS)
+            .and_then(|c| c.get(..2))
         else {
             env.bad_culprit = iter_val.raw();
             return BifRet::err(BifErr::BadMap);

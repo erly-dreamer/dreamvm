@@ -816,7 +816,8 @@ pub fn collect_map_pairs_iter(
                 if (nhdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
                     return None;
                 }
-                let children = ntail.get(RawWord::hamt_children_offset(nhdr)..RawWord::hamt_node_words(nhdr))?;
+                let children = ntail
+                    .get(RawWord::hamt_children_offset(nhdr)..RawWord::hamt_node_words(nhdr))?;
                 stack.extend(children.iter().rev());
             }
             Some(out)
@@ -4209,10 +4210,7 @@ enum HamtBuildTask {
 /// recursion. Each leaf sits at the shallowest level where its hash nibble is unshared, as
 /// OTP's insert and delete keep it, so the trie and its iteration order depend only on the
 /// keys. Keys whose 64-bit hashes are equal share a collision node, in map-key order.
-fn build_hamt_iter(
-    arena: &mut impl DecodeArena,
-    pairs: &[(RawWord, RawWord)],
-) -> RawWord {
+fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -> RawWord {
     let mut entries: Vec<(u64, RawWord, RawWord)> = pairs
         .iter()
         .map(|&(k, v)| (otp_map_hash(arena, k), k, v))
@@ -4274,10 +4272,9 @@ fn build_hamt_iter(
                     bitmap |= 1 << bucket;
                     let run_start = cursor;
                     cursor += 1;
-                    while entries
-                        .get(cursor)
-                        .is_some_and(|&(hc, _, _)| cursor < end && hc.unbounded_shr(shift) & 0xF == bucket)
-                    {
+                    while entries.get(cursor).is_some_and(|&(hc, _, _)| {
+                        cursor < end && hc.unbounded_shr(shift) & 0xF == bucket
+                    }) {
                         cursor += 1;
                     }
                     runs.push((run_start, cursor));

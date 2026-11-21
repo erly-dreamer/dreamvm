@@ -242,7 +242,10 @@ pub fn hamt_insert_raw(
     val: RawWord,
 ) -> Result<RawWord, HeapErr> {
     let hash = crate::etf_wire::otp_map_hash(heap, key);
-    Ok(hamt_insert_rec(heap, root, key, val, hash, 0, None)?.map_or(root, |(new_root, _)| new_root))
+    Ok(
+        hamt_insert_rec(heap, root, key, val, hash, 0, None)?
+            .map_or(root, |(new_root, _)| new_root),
+    )
 }
 
 /// Insert entry allowing explicit `custom_hash` for deterministic collision-bucket testing.
@@ -455,7 +458,11 @@ fn hamt_insert_rec(
             words.extend_from_slice(&next_children);
             alloc_hamt_node(heap, RawWord::hamt_head_header(next_bitmap), &words)
         }
-        None => alloc_hamt_node(heap, RawWord::hamt_inner_header(next_bitmap), &next_children),
+        None => alloc_hamt_node(
+            heap,
+            RawWord::hamt_inner_header(next_bitmap),
+            &next_children,
+        ),
     };
     Ok(Some((new_node, inserted)))
 }

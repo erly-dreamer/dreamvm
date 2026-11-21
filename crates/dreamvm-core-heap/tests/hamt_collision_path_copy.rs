@@ -5,8 +5,8 @@ use std::sync::Mutex;
 
 use dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap;
 use dreamvm_core_heap::hamt::{
-    alloc_empty_hamt_raw, hamt_get, hamt_get_in_heap_with_hash,
-    hamt_insert_with_custom_hash_raw, map_put_raw,
+    alloc_empty_hamt_raw, hamt_get, hamt_get_in_heap_with_hash, hamt_insert_with_custom_hash_raw,
+    map_put_raw,
 };
 use dreamvm_core_heap::term_cmp::term_eq_exact;
 use dreamvm_core_heap::{AllocCategory, HeapErr, Processes, RegionOwner};
