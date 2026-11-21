@@ -88,7 +88,7 @@ impl Node {
         source: &str,
         timeout: Duration,
     ) -> Result<Atom, CompileError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let run = |stage, module: &str, function: &str, args: &[OwnedTerm]| {
             let left = deadline.saturating_duration_since(Instant::now());
             self.eval_blocking::<OwnedTerm, OwnedTerm>(module, function, args, left)

@@ -550,7 +550,8 @@ impl ReadyWait<'_, '_> {
                 stashed_exits,
                 ..
             } => {
-                let deadline = timeout.map(|timeout| Instant::now() + timeout);
+                // A timeout beyond the clock's range never expires, as `infinity`.
+                let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
                 loop {
                     match rx.try_recv() {
                         Ok(value) => return Ok(value),
@@ -5725,7 +5726,7 @@ impl Node {
         req: &R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let dest = to.resolve(self, timeout)?;
         let left = deadline.saturating_duration_since(Instant::now());
         self.core.call_blocking(dest, req, left)
@@ -5774,7 +5775,7 @@ impl Node {
             .into_iter()
             .map(IntoNodeDest::into_node_dest)
             .collect();
-        let deadline = Instant::now() + timeout;
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let results: Vec<_> = crate::blocking::run(|| {
             std::thread::scope(|scope| {
                 let calls: Vec<_> = dests
@@ -7400,7 +7401,8 @@ impl Vm {
 
         let mut sup_timed_out = false;
         if graceful {
-            let deadline = Instant::now() + self.node.shutdown_track.drain_timeout;
+            let deadline =
+                dreamvm_core_actor::instant_after(self.node.shutdown_track.drain_timeout);
             for sup in sups.into_iter().rev() {
                 if !sup.process.is_alive() {
                     continue;

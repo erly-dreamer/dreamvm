@@ -699,7 +699,7 @@ impl HostTimerService {
         )
         .expect("3-word ErlRef");
         let ms = duration_to_ms_ceil(delay);
-        let deadline = Instant::now() + Duration::from_millis(ms);
+        let deadline = dreamvm_core_actor::instant_after(Duration::from_millis(ms));
 
         self.ensure_worker();
         let mut g = self
@@ -766,7 +766,7 @@ impl FiberTimerProvider for HostTimerService {
         )
         .expect("3-word ErlRef");
         let ms = duration_to_ms_ceil(delay);
-        let deadline = Instant::now() + Duration::from_millis(ms);
+        let deadline = dreamvm_core_actor::instant_after(Duration::from_millis(ms));
         let mut g = self
             .state
             .lock()
@@ -1970,7 +1970,7 @@ impl CoreThreadCtx<'_> {
         let env_det = DetachedTerm::from_owner(&mut self.raw_ctx.local_heap, env_tup);
         self.raw_ctx.send(SentTo::Process(target_raw), env_det);
 
-        let deadline = Instant::now() + timeout;
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -3138,7 +3138,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         }
                         let _ = self.inner.send_detached(target_raw, env_det);
 
-                        let deadline = Instant::now() + timeout;
+                        let deadline = dreamvm_core_actor::instant_after(timeout);
                         self.inner
                             .wake_queue
                             .schedule(deadline, raw_ctx.self_pid, &self.inner.dir);
@@ -3274,7 +3274,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 CorePoolBackend::Native(_) => None,
                             };
                             if let Some(runner_pid) = spawned {
-                                let deadline = Instant::now() + timeout;
+                                let deadline = dreamvm_core_actor::instant_after(timeout);
                                 let next_poll =
                                     (Instant::now() + Duration::from_micros(250)).min(deadline);
                                 self.inner.wake_queue.schedule(
@@ -4214,7 +4214,7 @@ impl CoreNode {
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         let dst = target.into();
-        let deadline = Instant::now() + timeout;
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let call = self.with_process(async move |ctx| ctx.call_until(dst, req, deadline).await);
         match block_on_host_thread(call, Some(deadline)) {
             Ok(result) => result,
@@ -4232,7 +4232,8 @@ impl CoreNode {
         raw_pid: RawWord,
         timeout: Option<Duration>,
     ) -> Result<OwnedTerm, WaitError> {
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        // A timeout beyond the clock's range never expires, as `infinity`.
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let wait = self.with_process(async move |ctx| {
             let mon_ref = alloc_kernel_ref_id();
             ctx.effect(ProcessEffect::Monitor {
@@ -4296,7 +4297,7 @@ impl CoreNode {
             CorePoolBackend::Native(_) => return Err(EvalError::Unavailable),
         };
 
-        let deadline = Instant::now() + timeout;
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         loop {
             let rec = match &self.inner.backend {
                 CorePoolBackend::Beam(mtx) => {

@@ -2231,6 +2231,18 @@ impl ProcessEffect {
     }
 }
 
+/// The instant `timeout` from now. A timeout past what the clock can represent
+/// never expires, as `infinity` does: it gets a deadline a century ahead, which
+/// outlasts the process.
+#[must_use]
+pub fn instant_after(timeout: std::time::Duration) -> std::time::Instant {
+    const FOREVER: std::time::Duration = std::time::Duration::from_secs(100 * 365 * 24 * 60 * 60);
+    let now = std::time::Instant::now();
+    now.checked_add(timeout)
+        .or_else(|| now.checked_add(FOREVER))
+        .expect("the clock represents a century ahead")
+}
+
 /// Marks each of `monitors` flushed on the process whose cold state is `cold`:
 /// it was removed while active, so a `DOWN` still in flight for it is dropped
 /// when it folds, as OTP drops one whose monitor has left the observer's table.

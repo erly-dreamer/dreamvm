@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use corosensei::Yielder;
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
@@ -1126,7 +1126,7 @@ impl<'y> Fiber<'y> {
     ///
     /// Returns [`RecvTimeout`] if `timeout` elapses with no message.
     pub fn recv_timeout_raw(&mut self, timeout: Duration) -> Result<DetachedTermSlab, RecvTimeout> {
-        let deadline = Instant::now() + timeout;
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         match self.park_or_unwind(FiberDesire::Recv {
             deadline: Some(deadline),
         }) {
@@ -1190,7 +1190,7 @@ impl<'y> Fiber<'y> {
 
     /// Cooperatively parks the fiber for `duration` without blocking the scheduler OS thread.
     pub fn sleep(&mut self, duration: Duration) {
-        let deadline = Instant::now() + duration;
+        let deadline = dreamvm_core_actor::instant_after(duration);
         match self.park_or_unwind(FiberDesire::Sleep { deadline }) {
             FiberResume::Slept => {}
             _ => unwind_cancelled(),

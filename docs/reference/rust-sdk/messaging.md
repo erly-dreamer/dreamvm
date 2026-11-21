@@ -250,6 +250,10 @@ exit reason, `Timeout`, or `CallingSelf`, the same cases as `CallError`. A
 timeout removes the pending reply and monitor; the server
 keeps any work it already accepted.
 
+Every SDK timeout, for a call, an eval, a receive, a timer or a wait, is a
+`Duration`. One too long for the clock to represent, such as `Duration::MAX`,
+never expires, as Erlang's `infinity` does.
+
 ## Choose a destination
 
 `Node` operations accept any `IntoNodeDest`:

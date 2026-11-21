@@ -1360,7 +1360,7 @@ impl NativeActorPool {
 
     /// Waits until `live_actors == 0` and all pending spawns have drained.
     pub fn wait_until_idle(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         loop {
             let live = self.dir.live_actors.load(Ordering::Acquire);
             let any_spawns = self.dir.shards.iter().any(|s| s.has_pending_spawns());
