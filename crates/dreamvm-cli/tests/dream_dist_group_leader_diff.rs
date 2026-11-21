@@ -9,6 +9,9 @@
 //!   collects garbage.
 //! - `group_leader/2` from the requester onto a process of the node under test
 //!   (`DOP_GROUP_LEADER`) redirects that process's output the same way.
+//!   A `spawn_request/5` back to the requester from that process carries the
+//!   remote group leader out in its `DOP_SPAWN_REQUEST`, so the child prints on
+//!   the requester too.
 //! - A remotely spawned fun that closes over a tuple and dies of an uncaught error
 //!   leaves the node under test running, and its error report goes where OTP
 //!   sends it. The report carries the requester's group leader, a remote pid.
@@ -60,6 +63,11 @@ fn target_eval(name: &str, requester: &str) -> String {
          pong = net_adm:ping('{requester}'), \
          Main = self(), \
          Printer = spawn(fun() -> receive print_now -> io:format(\"GL_SET_OUTPUT~n\"), \
+             R = spawn_request('{requester}', io, format, [\"GL_OUTBOUND_SPAWN_OUTPUT~n\"], [monitor]), \
+             receive {{spawn_reply, R, ok, _}} -> \
+                         receive {{'DOWN', R, process, _, _}} -> ok after 8000 -> ok end; \
+                     {{spawn_reply, R, error, E}} -> io:format(\"GL_OUTBOUND_SPAWN_ERROR=~p~n\", [E]) \
+             after 8000 -> io:format(\"GL_OUTBOUND_SPAWN_TIMEOUT~n\") end, \
                                   {{relay, '{requester}'}} ! printed end end), \
          {{relay, '{requester}'}} ! {{go, node(), Printer, Main}}, \
          receive {{fill, From}} -> \

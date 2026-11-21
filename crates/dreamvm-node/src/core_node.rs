@@ -927,11 +927,13 @@ fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
             estimate_detached_term_bytes(payload).saturating_add(48)
         }
         CorePeerCmd::SpawnRequest {
+            group_leader,
             opts_list,
             arg_list,
             ..
         } => estimate_detached_term_bytes(opts_list)
             .saturating_add(estimate_detached_term_bytes(arg_list))
+            .saturating_add(estimate_detached_term_bytes(group_leader))
             .saturating_add(64),
         CorePeerCmd::Exit { reason, .. }
         | CorePeerCmd::Exit2 { reason, .. }
@@ -1004,7 +1006,7 @@ enum CorePeerCmd {
     SpawnRequest {
         req_ref_id: u64,
         from_local_pid: RawWord,
-        group_leader: RawWord,
+        group_leader: DetachedTerm,
         mod_atom: u32,
         fun_atom: u32,
         arity: u8,
@@ -2762,40 +2764,6 @@ impl CoreDreamNode {
         )
     }
 
-    /// Sends `DOP_SPAWN_REQUEST (29)`.
-    ///
-    /// # Errors
-    /// Returns [`CoreNodeError`] if `peer` is not connected or backpressured.
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_request(
-        &self,
-        peer: &NodeName,
-        req_ref_id: u64,
-        from_local_pid: RawWord,
-        group_leader: RawWord,
-        mod_atom: u32,
-        fun_atom: u32,
-        arity: u8,
-        opts_list: DetachedTerm,
-        arg_list: DetachedTerm,
-    ) -> Result<(), CoreNodeError> {
-        self.spawn_request_with_policy(
-            peer,
-            req_ref_id,
-            from_local_pid,
-            group_leader,
-            mod_atom,
-            fun_atom,
-            arity,
-            opts_list,
-            arg_list,
-            OutboundSpawnReplyMode::Yes,
-            None,
-            None,
-            None,
-        )
-    }
-
     /// Sends `DOP_SPAWN_REQUEST (29)` while recording caller-local `{reply, ...}`,
     /// `{reply_tag, ...}`, and `{monitor, [{tag, ...}]}` delivery policies.
     ///
@@ -2807,7 +2775,7 @@ impl CoreDreamNode {
         peer: &NodeName,
         req_ref_id: u64,
         from_local_pid: RawWord,
-        group_leader: RawWord,
+        group_leader: DetachedTerm,
         mod_atom: u32,
         fun_atom: u32,
         arity: u8,
@@ -4786,21 +4754,24 @@ fn apply_peer_cmd(
                 trace_token.as_ref(),
                 |opts_tr, opts_w, tok_w| {
                     with_detached_term_read(&arg_list, |args_tr, args_w| {
-                        core_peer.send_dop_spawn_request(
-                            req_ref_id,
-                            from_local_pid,
-                            group_leader,
-                            mod_atom,
-                            fun_atom,
-                            arity,
-                            opts_tr,
-                            opts_w,
-                            args_tr,
-                            args_w,
-                            tok_w,
-                            atoms,
-                            nodes,
-                        )
+                        with_detached_term_read(&group_leader, |gl_tr, gl_w| {
+                            core_peer.send_dop_spawn_request(
+                                req_ref_id,
+                                from_local_pid,
+                                gl_tr,
+                                gl_w,
+                                mod_atom,
+                                fun_atom,
+                                arity,
+                                opts_tr,
+                                opts_w,
+                                args_tr,
+                                args_w,
+                                tok_w,
+                                atoms,
+                                nodes,
+                            )
+                        })
                     })
                 },
             )

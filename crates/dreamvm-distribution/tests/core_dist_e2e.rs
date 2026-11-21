@@ -519,6 +519,7 @@ fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
         .send_dop_spawn_request(
             req_ref_id,
             pid_a,
+            &slab_empty.as_turn_read(),
             pid_a,
             atoms_a.intern("lists"),
             atoms_a.intern("reverse"),

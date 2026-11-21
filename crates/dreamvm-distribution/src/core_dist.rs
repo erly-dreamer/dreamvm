@@ -1332,6 +1332,7 @@ impl CoreDistPeer {
         &mut self,
         req_ref_id: u64,
         from_local_pid: RawWord,
+        gl_src: &impl RawWordSource,
         group_leader: RawWord,
         mod_atom: u32,
         fun_atom: u32,
@@ -1349,7 +1350,7 @@ impl CoreDistPeer {
         }
         let mut ctrl_slab = DetachedEtfSlab::new();
         let ref_w = alloc_local_ref_into_slab(&mut ctrl_slab, req_ref_id);
-        let gl_w = copy_word_into_slab(opts_src, group_leader, &mut ctrl_slab)?;
+        let gl_w = copy_word_into_slab(gl_src, group_leader, &mut ctrl_slab)?;
         let mfa_w = alloc_slab_tuple(
             &mut ctrl_slab,
             &[

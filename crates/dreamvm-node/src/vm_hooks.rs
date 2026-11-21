@@ -1883,7 +1883,8 @@ impl CoreSubsystemHooks for NodeVmHooks {
                     node: prepared.node,
                     runtime,
                 };
-                self.dist.install(&mut state, started, longnames, resolution);
+                self.dist
+                    .install(&mut state, started, longnames, resolution);
                 Ok(())
             }
             Err(error) => {
@@ -2056,6 +2057,8 @@ impl CoreSubsystemHooks for NodeVmHooks {
 
         let req_ref_id = alloc_kernel_ref_id();
         let args_det = DetachedTerm::from_owner(heap, arg_list_word);
+        // A group leader on another node is a boxed external pid on the caller's heap.
+        let group_leader = DetachedTerm::from_owner(heap, group_leader);
         let wire_opts_det = {
             let mut list_w = RawWord::nil();
             for &w in wire_opts_words.iter().rev() {
@@ -2079,13 +2082,14 @@ impl CoreSubsystemHooks for NodeVmHooks {
                         ],
                     );
                     let opts_w = wire_opts_det.materialize_into(owner);
+                    let gl_w = group_leader.materialize_into(owner);
                     alloc_tuple_on_owner(
                         owner,
                         &[
                             RawWord::atom(atoms.intern("spawn_request")),
                             ref_w,
                             caller_pid,
-                            group_leader,
+                            gl_w,
                             mfa,
                             opts_w,
                         ],
