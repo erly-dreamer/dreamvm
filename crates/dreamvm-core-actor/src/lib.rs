@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "beam")]
 use dreamvm_core_code::{CallFrame, CatchFrame, CodeModule, Opcode};
+use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
 use dreamvm_core_heap::{MinorGcStats, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
 
@@ -136,13 +137,14 @@ pub use homes::{
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CopyLiteralsPhase,
-    CopyLiteralsReplies, CoreSubsystemHooks, DetachedTerm, MaxHeapSize, MultiScheduling,
-    NativeKind, NativePending, NativeProcess, PROC_FLAG_NATIVE_KIND_MASK,
-    PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT,
-    PROC_FLAG_PRIORITY_MESSAGES, PROC_FLAG_SUSPENDED, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING,
-    PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell,
-    SchedulerShardDir, SignalEnvelope, SignalFoldResult, SlabCustody, SpawnMemOpts, SpawnTarget,
-    SuspendSignal, alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
+    CopyLiteralsReplies, CopyLiteralsRequest, CoreSubsystemHooks, DetachedTerm, MalformedTerm,
+    MaxHeapSize, MultiScheduling, NativeKind, NativePending, NativeProcess,
+    PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK,
+    PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_PRIORITY_MESSAGES, PROC_FLAG_SUSPENDED,
+    PROC_FLAG_SYSTEM, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot,
+    PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
+    SignalEnvelope, SignalFoldResult, SlabCustody, SpawnMemOpts, SpawnTarget, SuspendSignal,
+    alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
     enqueue_down_object_tuple_ext, enqueue_down_ref_tuple, enqueue_down_typed_tuple,
     enqueue_exit_tuple, enqueue_exit_tuple_ext, flush_monitor_down_from_mailbox,
     fold_signal_into_actor, monitor_node_when_not_alive, pack_alias_ref_id, pack_alias_ref_id_ext,
@@ -1121,8 +1123,9 @@ pub mod actor_trace_flags {
     pub const TF_EXITING: u32 = 1 << 15;
     /// `running_procs`: `in` and `out` events, as `running`.
     pub const TF_RUNNING_PROCS: u32 = 1 << 16;
-    /// `silent`: a match spec ran but the event is not sent (`F_TRACE_SILENT`). It is
-    /// not an active flag, so it alone does not keep a process traced.
+    /// `silent`: a process's trace messages are suppressed (`F_TRACE_SILENT`); a
+    /// match spec still runs and may clear it. It is not an active flag, so it alone
+    /// does not keep a process traced.
     pub const TF_SILENT: u32 = 1 << 17;
     /// The flags behind a process's `in` and `out` events.
     pub const TF_SCHED_MASK: u32 = TF_RUNNING | TF_RUNNING_PROCS;
@@ -2400,7 +2403,7 @@ impl Actor {
     /// Collects all live roots across `hot.x`, `exec.x_ext`, `mailbox`, `process_dict`, and `BeamHome` /
     /// `AsyncActorBody` and runs `RegionOwner::collect_minor`.
     pub fn collect_minor_all(&mut self, overflow: Option<&OverflowScratch>) -> MinorGcStats {
-        self.collect_roots_impl(overflow, false, false)
+        self.with_all_roots(|heap, roots| heap.collect_minor(roots, overflow))
     }
 
     /// Runs a full / major collection across `Young` + `Old`, optionally shrinking slab capacities
@@ -2410,14 +2413,34 @@ impl Actor {
         overflow: Option<&OverflowScratch>,
         shrink_to_live: bool,
     ) -> MinorGcStats {
-        self.collect_roots_impl(overflow, true, shrink_to_live)
+        self.with_all_roots(|heap, roots| heap.collect_full(roots, overflow, shrink_to_live))
     }
 
-    fn collect_roots_impl(
+    /// Copies what this process names in the literal area being released onto its old
+    /// heap after a full sweep, if anything it can reach names the area, as OTP's
+    /// copy-literals collection does (`erts_garbage_collect_literals`). This is the
+    /// whole answer for a process with no BEAM home; a BEAM process answers through
+    /// its scheduler, which follows OTP's request phases.
+    pub fn copy_literal_area_all(&mut self, area: &ActiveLiteralArea, old_block_words: usize) {
+        let mut referenced = false;
+        self.with_all_roots(|heap, roots| {
+            referenced = heap.references_literal_area(roots, area);
+            MinorGcStats::default()
+        });
+        if referenced {
+            self.with_all_roots(|heap, roots| {
+                let stats = heap.collect_full(roots, None, false);
+                heap.copy_literal_area(roots, area, old_block_words);
+                stats
+            });
+        }
+    }
+
+    /// Runs `collect` over this process's heap with every root the actor holds, and
+    /// writes the roots back.
+    fn with_all_roots(
         &mut self,
-        overflow: Option<&OverflowScratch>,
-        full_gc: bool,
-        shrink_to_live: bool,
+        collect: impl FnOnce(&mut RegionOwner, &mut [RawWord]) -> MinorGcStats,
     ) -> MinorGcStats {
         let window = self.x_window();
         let mut roots: Vec<RawWord> = Vec::with_capacity(window + 16);
@@ -2471,13 +2494,7 @@ impl Actor {
             }
         }
 
-        let stats = if full_gc {
-            self.exec
-                .heap
-                .collect_full(&mut roots, overflow, shrink_to_live)
-        } else {
-            self.exec.heap.collect_minor(&mut roots, overflow)
-        };
+        let stats = collect(&mut self.exec.heap, &mut roots);
 
         self.hot.x.copy_from_slice(&roots[..INLINE_X_REGS]);
         self.exec

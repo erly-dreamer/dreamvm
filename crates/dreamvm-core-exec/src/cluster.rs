@@ -13,14 +13,14 @@ use dreamvm_core_actor::io_port_driver::PortCmdResult;
 use dreamvm_core_actor::trace_registry::ShardControl;
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
-    AsyncHandle, AsyncPoll, AsyncTurnCtx, CopyLiteralsPhase, CopyLiteralsReplies, DetachedTerm,
-    ExecutionHome, FiberCoroutine, FlightKind, FlightRing, HomeTag, LocalTimerWheel, MaxHeapSize,
-    MigrationError, MonitorEntry, OriginMonitor, OutboundMsg, PendingSpawn, PidSlotDirectory,
-    ServiceHome, ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal,
-    SpawnTarget, SuspendSignal, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect,
-    ThreadTierPool, TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile,
-    alloc_kernel_ref_id, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
-    read_local_ref_id, send_tagged_reply,
+    AsyncHandle, AsyncPoll, AsyncTurnCtx, CopyLiteralsPhase, CopyLiteralsReplies,
+    CopyLiteralsRequest, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind, FlightRing,
+    HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OriginMonitor,
+    OutboundMsg, PendingSpawn, PidSlotDirectory, ServiceHome, ServiceHomeObj, SignalEnvelope,
+    SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal, ThreadBridge,
+    ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
+    TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id, fold_signal_into_actor,
+    gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -3502,20 +3502,28 @@ pub fn try_eval_literal_area_collector_bif(
         let tuple = alloc_tuple_gc(env, &[tag, req_id, result]);
         DetachedTerm::from_owner(env.heap, tuple)
     };
-    let replies = Box::new(CopyLiteralsReplies {
+    let replies = CopyLiteralsReplies {
         ok: reply(env, "ok"),
         need_gc: reply(env, "need_gc"),
         check_gc: reply(env, "check_gc"),
-    });
+    };
     env.saved_words.pop();
     let ok = replies.ok.clone();
+    let area = cs.literal_pool().active_area();
+    let old_block_words = area
+        .as_ref()
+        .map_or(0, |a| dreamvm_core_code::otp_next_heap_size(a.otp_words));
     let requester = env.self_pid;
     let sent = kctx.dir.send_signal(
         target,
         SignalEnvelope::CopyLiterals {
             requester,
             phase,
-            replies,
+            request: Box::new(CopyLiteralsRequest {
+                replies,
+                area,
+                old_block_words,
+            }),
         },
     );
     if !sent {
@@ -3688,10 +3696,16 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             Some(Ok(RawWord::atom(ATOM_OK)))
         }
         ("processes_next", 1) => {
-            // The first call returns the whole live snapshot and a positive cursor; any later
-            // cursor is exhausted, however many processes have exited since (init's
-            // `kill_all_pids/2` kills them while iterating).
-            let Some(cursor) = env.regs[0].as_small().filter(|&v| v >= 0) else {
+            let pids = kctx.dir.all_live_pids();
+            let limit = pids.len() as i64;
+            // The cursor is a process-table index (`erts_ptab_processes_next`): any
+            // index up to the table size is valid, however many processes have exited
+            // since the iterator was made.
+            let table_size = i64::from(kctx.dir.process_limit().table_size());
+            let Some(cursor) = env.regs[0]
+                .as_small()
+                .filter(|&v| v >= 0 && v <= table_size)
+            else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -8495,13 +8509,13 @@ impl SchedulerShard {
                         SignalEnvelope::CopyLiterals {
                             requester,
                             phase,
-                            replies,
+                            request,
                         } if matches!(actor.exec.home, ExecutionHome::Beam(_)) => {
                             let survived = answer_copy_literals(
                                 actor,
                                 requester,
                                 phase,
-                                *replies,
+                                *request,
                                 ProcessInfoScope {
                                     xregs: &mut self.xregs,
                                     fregs: &mut self.fregs,
@@ -9683,24 +9697,6 @@ impl SchedulerShard {
         self.route_signal(logger, SignalEnvelope::Message { from: pid, payload });
     }
 
-    /// The group leader of the process in `slot_idx` for an emulator report, copied out
-    /// of its heap: a remote group leader is a boxed pid on that heap, which a report
-    /// built on its own scratch heap cannot point at. `None` when it names no term.
-    fn detached_group_leader(&mut self, slot_idx: u32) -> Option<DetachedTerm> {
-        let user = self.dir.whereis_name(self.atoms.intern("user"));
-        let actor = self.slots.get_mut(slot_idx as usize)?.as_mut()?;
-        let word = actor
-            .exec
-            .cold_suspended
-            .as_deref()
-            .and_then(|c| c.group_leader)
-            .or(user)
-            .unwrap_or(actor.hot.pid);
-        DetachedTerm::try_from_owner(&mut actor.exec.heap, word).ok()
-    }
-
-    /// Logs OTP's `maximum heap size reached` report for a process its
-    /// `max_heap_size` kills, when the setting's `error_logger` asks for it.
     /// Sends the literal-area collector one `copy_literals` message for each literal
     /// area retired since the last call (`erts_queue_release_literals`). Retirements
     /// wait until the collector has started.
@@ -9724,6 +9720,8 @@ impl SchedulerShard {
         }
     }
 
+    /// Logs OTP's `maximum heap size reached` report for a process its
+    /// `max_heap_size` kills, when the setting's `error_logger` asks for it.
     fn report_max_heap_size_reached(&mut self, slot_idx: u32) {
         let Some(Some(actor)) = self.slots.get(slot_idx as usize) else {
             return;
@@ -12929,7 +12927,7 @@ fn answer_copy_literals(
     actor: &mut Actor,
     requester: RawWord,
     phase: CopyLiteralsPhase,
-    replies: CopyLiteralsReplies,
+    request: CopyLiteralsRequest,
     scope: ProcessInfoScope<'_>,
 ) -> bool {
     let pid = actor.hot.pid;
@@ -12940,7 +12938,8 @@ fn answer_copy_literals(
         .cold_suspended
         .as_ref()
         .is_some_and(|c| c.off_heap_message_queue);
-    let (reply, survived) = match pool.active_area() {
+    let CopyLiteralsRequest { replies, area, .. } = request;
+    let (reply, survived) = match area {
         None => (replies.ok, true),
         Some(area) => {
             let not_beam = replies.ok.clone();

@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_heap::cold_resources::{ColdRef, SharedColdResourceTable, cold_handle_key};
-use dreamvm_core_heap::literal_pool::{LiteralSnapshot, ReleaseHazards};
+use dreamvm_core_heap::literal_pool::{ActiveLiteralArea, LiteralSnapshot};
 use dreamvm_core_heap::literal_release::{CopyTarget, LiteralSource, copy_literal_term};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{
@@ -601,12 +601,9 @@ impl<'s> SlabCopy<'s> {
             .custody
             .literals()
             .filter(|lit| lit.needs_release_check())
-            .and_then(|lit| {
-                Some(LiteralRescue {
-                    hazards: lit.release_hazards()?,
-                    words: lit,
-                    memo: HashMap::new(),
-                })
+            .map(|snapshot| LiteralRescue {
+                snapshot,
+                memo: HashMap::new(),
             });
         Self {
             memo: HashMap::new(),
@@ -620,20 +617,22 @@ impl<'s> SlabCopy<'s> {
 /// being released or already freed ([`dreamvm_core_heap::literal_pool`]). OTP copies
 /// such literals at the send instead (`in_literal_purge_area`, copy.c).
 struct LiteralRescue<'s> {
-    hazards: ReleaseHazards<'s>,
-    words: &'s [RawWord],
+    snapshot: &'s LiteralSnapshot,
     memo: HashMap<usize, RawWord>,
 }
 
 impl LiteralRescue<'_> {
     fn rescue(&mut self, dst: &mut RegionOwner, word: RawWord) -> RawWord {
         let idx = word.ptr_index();
-        if !self.hazards.must_copy(idx) {
+        let sources = self
+            .snapshot
+            .release_hazards()
+            .and_then(|hazards| hazards.must_copy(idx).then(|| hazards.block_sources(idx)));
+        let Some((cold, bins)) = sources else {
             return word;
-        }
-        let (cold, bins) = self.hazards.block_sources(idx);
+        };
         let src = LiteralSource {
-            words: self.words,
+            words: self.snapshot,
             cold: &cold,
             bins: &bins,
         };
@@ -856,7 +855,7 @@ pub enum SignalEnvelope {
     CopyLiterals {
         requester: RawWord,
         phase: CopyLiteralsPhase,
-        replies: Box<CopyLiteralsReplies>,
+        request: Box<CopyLiteralsRequest>,
     },
     /// `erts_internal:request_system_task(_, _, {garbage_collect, ReqId, Type})` from
     /// another process (`ERTS_PSTT_GC_MAJOR` / `ERTS_PSTT_GC_MINOR`): the target collects
@@ -3437,13 +3436,13 @@ impl PidSlotDirectory {
                 }
                 // An exiting process copies nothing; ERTS answers `ok` (`handle_cla`).
                 SignalEnvelope::CopyLiterals {
-                    requester, replies, ..
+                    requester, request, ..
                 } => {
                     let _ = self.send_signal(
                         requester,
                         SignalEnvelope::Message {
                             from: pid,
-                            payload: replies.ok,
+                            payload: request.replies.ok,
                         },
                     );
                 }
@@ -4493,11 +4492,19 @@ pub fn fold_signal_into_actor(
             );
             SignalFoldResult::KeepRunning { woke: false }
         }
-        // A BEAM process answers between its turns, where its scheduler can reach every
-        // root; any other home holds no literal-area references to copy.
+        // A BEAM process answers between its turns, where its scheduler follows OTP's
+        // request phases; any other home copies what it holds at once and answers `ok`.
         SignalEnvelope::CopyLiterals {
-            requester, replies, ..
+            requester, request, ..
         } => {
+            let CopyLiteralsRequest {
+                replies,
+                area,
+                old_block_words,
+            } = *request;
+            if let Some(area) = area {
+                actor.copy_literal_area_all(&area, old_block_words);
+            }
             let _ = dir.send_signal(
                 requester,
                 SignalEnvelope::Message {
@@ -4521,6 +4528,17 @@ pub enum CopyLiteralsPhase {
     CheckGc,
     /// `need_gc`: run the copy-literals collection.
     NeedGc,
+}
+
+/// A copy-literals request: the area being released, the old heap OTP reserves for a
+/// copy of it, and the replies the target can send.
+#[derive(Clone, Debug)]
+pub struct CopyLiteralsRequest {
+    pub replies: CopyLiteralsReplies,
+    /// `None` when no area was active as the request was made.
+    pub area: Option<ActiveLiteralArea>,
+    /// OTP's next heap size for the whole area (`erts_next_heap_size(lit_size, 0)`).
+    pub old_block_words: usize,
 }
 
 /// The `{copy_literals, ReqId, Result}` replies a copy-literals request can send.

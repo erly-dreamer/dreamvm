@@ -65,17 +65,23 @@ heap, and one causal message/monitor/link/alias contract.
   released, or for a slab whose snapshot predates the last reclaim,
   materializing copies each shared literal that lies in the area, in a freed
   range, or in a block born after the snapshot out of the slab's own snapshot
-  (`LiteralRescue`), so a receiver never takes a pointer into an area its sender
-  shared just before copying its own references out. `DetachedTerm::from_owner`
+  (`LiteralRescue`, which consults the pool per pointer), so a receiver never takes
+  a pointer into an area its sender shared just before copying its own references
+  out. A literal copied this way after its area was freed has lost its cold-handle
+  carriers with the area, so a resource it names may already be gone; that needs a
+  sender sharing it in the short window of the release. `DetachedTerm::from_owner`
   still copies literals, for exit reasons and the other signals OTP copies with
   `copy_struct`. Both stay within the 64-byte `DetachedTerm`.
 - **System-task signals (`CopyLiterals`, `GarbageCollect`).** The literal-area
   collector's copy request (`CopyLiteralsPhase` `Init`, `CheckGc`, `NeedGc`, with
   the prebuilt `CopyLiteralsReplies`) and another process's `garbage_collect`
   request travel as signals, so the target handles them in order after the
-  requester's earlier signals. A BEAM target answers between its turns in
-  `dreamvm-core-exec`; another home answers `ok` or `true` from the fold, and an
-  exited one `ok` or `false`, as OTP answers for a process that is gone.
+  requester's earlier signals. The copy request carries the area and the old heap
+  OTP reserves for it (`CopyLiteralsRequest`). A BEAM target answers between its
+  turns in `dreamvm-core-exec`; another home copies what it reaches in the area at
+  once (`Actor::copy_literal_area_all`, over every root the actor holds) and
+  answers `ok`, or `true` for a collection; an exited one answers `ok` or `false`,
+  as OTP answers for a process that is gone.
 - **Cross-process `process_info` (`ProcessInfoRequest`, `ProcessInfoReply`).**
   A request for another BEAM process is a signal the target answers from its
   own state between turns, ordered after every signal the requester sent it

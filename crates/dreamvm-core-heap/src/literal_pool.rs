@@ -340,6 +340,16 @@ pub struct ActiveLiteralArea {
     pub bins: Arc<LiteralBinCache>,
 }
 
+impl core::fmt::Debug for ActiveLiteralArea {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ActiveLiteralArea")
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("otp_words", &self.otp_words)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ActiveLiteralArea {
     #[inline(always)]
     #[must_use]
