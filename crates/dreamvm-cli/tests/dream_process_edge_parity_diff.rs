@@ -282,3 +282,60 @@ fn group_leader_changes_are_acknowledged_across_scheduler_homes() {
     }
     std::fs::remove_dir_all(directory).expect("remove staged group-leader fixture");
 }
+
+/// A local `spawn_request/5` with `{monitor, [{tag, Tag}]}` delivers its monitor
+/// message under `Tag` in place of `'DOWN'`, as `erpc:multicall/5` with a timeout
+/// relies on for the local node's reply.
+const SPAWN_REQUEST_MONITOR_TAG_PROBE: &str = r##"#!/usr/bin/env escript
+%%! -noshell
+
+main([]) ->
+    Tag = make_ref(),
+    Shape = fun(ReqId, Expected) ->
+        receive
+            {Tag, ReqId, process, _, Reason} -> {tagged, Reason =:= Expected};
+            {'DOWN', ReqId, process, _, Reason} -> {down, Reason =:= Expected}
+        after 5000 -> timeout
+        end
+    end,
+    R1 = spawn_request(erlang, exit, [{Tag, x}],
+                       [{reply, error_only}, {reply_tag, Tag}, {monitor, [{tag, Tag}]}]),
+    io:format("spawn_request_tag_error_only|~0p~n", [Shape(R1, {Tag, x})]),
+    R2 = spawn_request(erlang, exit, [y], [{reply, error_only}, monitor]),
+    io:format("spawn_request_untagged|~0p~n", [Shape(R2, y)]),
+    R3 = spawn_request(node(), erlang, exit, [z], [{reply, no}, {monitor, [{tag, Tag}]}]),
+    io:format("spawn_request_node_tag|~0p~n", [Shape(R3, z)]),
+    io:format("erpc_multicall_local_timeout|~0p~n",
+              [erpc:multicall([node()], erlang, node, [], 5000) =:= [{ok, node()}]]).
+"##;
+
+#[test]
+fn local_spawn_request_monitor_tag_matches_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = support::executable_tempfile(
+        "spawn-request-monitor-tag",
+        ".escript",
+        SPAWN_REQUEST_MONITOR_TAG_PROBE,
+    );
+    let otp_out = run_otp_escript(&otp_root, &script, &[]);
+    let dream_out = run_dream_escript(&otp_root, &script, &[]);
+    let otp = result_lines(&otp_out);
+    assert_eq!(
+        otp,
+        vec![
+            "spawn_request_tag_error_only|{tagged,true}",
+            "spawn_request_untagged|{down,true}",
+            "spawn_request_node_tag|{tagged,true}",
+            "erpc_multicall_local_timeout|true",
+        ],
+        "the pinned oracle must deliver tagged monitor messages",
+    );
+    assert_result_lines_match(
+        &result_lines(&dream_out),
+        &otp,
+        &dream_out,
+        "local spawn_request monitor tag",
+    );
+}
