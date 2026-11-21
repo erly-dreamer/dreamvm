@@ -92,10 +92,13 @@ fn er_lines(out: &str) -> Vec<String> {
 }
 
 /// Each arm sets the resolver mode, pings the peer, and reports the ping result
-/// and the resolution calls it saw in order, with each caller reduced to whether
-/// it is a process other than `net_kernel` and each name printed as an atom.
-/// A successful OTP dial resolves twice: its setup-check process asks
-/// `select/1`, then its setup process resolves the address it connects to.
+/// and the resolution calls it saw, each caller's in the order it made them,
+/// with each caller reduced to whether it is a process other than `net_kernel`
+/// and each name printed as an atom. A successful OTP dial resolves twice: its
+/// setup-check process asks `select/1`, then its setup process resolves the
+/// address it connects to. The callers' reports reach the observer from
+/// different processes, which OTP orders only per sender, so the per-caller
+/// sequences are compared sorted.
 fn probe_eval_src(uname: &str, peer_short: &str, host: &str, cookie: &str, port: u16) -> String {
     format!(
         "Pr=fun(K,V) -> io:format(\"ER=~s|~w~n\",[K,V]) end, \
@@ -107,11 +110,15 @@ fn probe_eval_src(uname: &str, peer_short: &str, host: &str, cookie: &str, port:
          P='{peer_short}@{host}', \
          Calls=fun C(Acc) -> receive \
                    {{address_please,Pid,Name,Host,Family}} -> \
-                       C([{{address_please,Pid=/=whereis(net_kernel),list_to_atom(Name), \
-                            list_to_atom(Host),Family}}|Acc]); \
+                       C([{{Pid,{{address_please,Pid=/=whereis(net_kernel),list_to_atom(Name), \
+                            list_to_atom(Host),Family}}}}|Acc]); \
                    {{port_please,Pid,Name,Ip}} -> \
-                       C([{{port_please,Pid=/=whereis(net_kernel),list_to_atom(Name),Ip}}|Acc]) \
-                 after 300 -> lists:reverse(Acc) end end, \
+                       C([{{Pid,{{port_please,Pid=/=whereis(net_kernel),list_to_atom(Name),Ip}}}}|Acc]) \
+                 after 300 -> \
+                     ByCaller=lists:foldl(fun({{Pid,Call}},M) -> \
+                                  maps:update_with(Pid,fun(L) -> L++[Call] end,[Call],M) end, \
+                              #{{}},lists:reverse(Acc)), \
+                     lists:sort(maps:values(ByCaller)) end end, \
          Down=fun W(N) -> case lists:member(P,nodes()) of \
                   false -> ok; \
                   true when N > 0 -> receive after 10 -> W(N-1) end end end, \
@@ -185,11 +192,11 @@ fn custom_epmd_module_resolves_dials_like_otp() {
 
     let address = format!("{{address_please,true,{peer_short},{host},inet}}");
     let expected: Vec<String> = [
-        format!("full|{{pong,[{address},{address}]}}"),
+        format!("full|{{pong,[[{address}],[{address}]]}}"),
         format!(
-            "split|{{pong,[{address},{address},{{port_please,true,{peer_short},{{127,0,0,1}}}}]}}"
+            "split|{{pong,[[{address}],[{address},{{port_please,true,{peer_short},{{127,0,0,1}}}}]]}}"
         ),
-        format!("refuse|{{pang,[{address}]}}"),
+        format!("refuse|{{pang,[[{address}]]}}"),
     ]
     .into();
 
