@@ -9442,10 +9442,11 @@ fn eval_system_info(
             RawWord::small(kctx.map_or(2, |k| k.dir.dirty_cpu_schedulers_online() as i64))
         }
         "dirty_io_schedulers" => RawWord::small(10),
+        // The scheduler running the caller (`esdp->no`, erl_bif_info.c).
         "scheduler_id" => RawWord::small(
-            env.self_pid
-                .as_pid()
-                .map_or(1, |(sched, _, _)| i64::from(sched) + 1),
+            kctx.and_then(|k| k.dir.running_scheduler(env.self_pid))
+                .or_else(|| env.self_pid.as_pid().map(|(sched, _, _)| sched))
+                .map_or(1, |sched| i64::from(sched) + 1),
         ),
         "thread_pool_size" => RawWord::small(1),
         "creation" => RawWord::small(

@@ -1101,7 +1101,12 @@ pub const fn pack_proc_flags(
 pub struct PidSlot {
     state: AtomicU32,
     has_signals: AtomicBool,
-    dirty_queued: AtomicBool,
+    /// The scheduler whose dirty list holds this slot, plus one; `0` for none.
+    dirty_queued: AtomicU32,
+    /// Where the process runs: its scheduler and its index there, as
+    /// `(scheduler << 32) | index`. A pid keeps its numbers when
+    /// `process_flag(scheduler, N)` moves the process; signals follow this.
+    route: AtomicU64,
     inbox: Mutex<Vec<SignalEnvelope, OriginAlloc<Processes>>>,
     pub cur_mfa_packed: AtomicU64,
     pub total_heap_words: AtomicU64,
@@ -1123,7 +1128,8 @@ impl PidSlot {
         Self {
             state: AtomicU32::new(0),
             has_signals: AtomicBool::new(false),
-            dirty_queued: AtomicBool::new(false),
+            dirty_queued: AtomicU32::new(0),
+            route: AtomicU64::new(0),
             inbox: Mutex::new(Vec::new_in(OriginAlloc::new())),
             cur_mfa_packed: AtomicU64::new(0),
             total_heap_words: AtomicU64::new(0),
@@ -1198,7 +1204,7 @@ impl PidSlot {
             .store(MaxHeapSize::DEFAULT.pack(), Ordering::Relaxed);
         self.off_heap_message_queue.store(false, Ordering::Relaxed);
         self.has_signals.store(false, Ordering::Release);
-        self.dirty_queued.store(false, Ordering::Release);
+        self.dirty_queued.store(0, Ordering::Release);
         self.state.store(
             ((generation as u32) & SLOT_GEN_MASK) | SLOT_ALIVE_BIT,
             Ordering::Release,
@@ -1217,13 +1223,34 @@ impl PidSlot {
         self.state.store(prev & SLOT_GEN_MASK, Ordering::Release);
         let residual = core::mem::replace(&mut *q, Vec::new_in(OriginAlloc::new()));
         self.has_signals.store(false, Ordering::Release);
-        self.dirty_queued.store(false, Ordering::Release);
+        self.dirty_queued.store(0, Ordering::Release);
         residual
     }
 
+    /// The owner drains the slot: whichever dirty list held it, it is queued on
+    /// none now.
     #[inline(always)]
     pub fn clear_dirty_queued(&self) {
-        self.dirty_queued.store(false, Ordering::Release);
+        self.dirty_queued.store(0, Ordering::Release);
+    }
+
+    /// The scheduler the process runs on and its slot index there.
+    #[inline(always)]
+    pub fn route(&self) -> (u16, u32) {
+        let packed = self.route.load(Ordering::SeqCst);
+        ((packed >> 32) as u16, packed as u32)
+    }
+
+    /// Moves the process's route to `index` on scheduler `sched`. Its new owner
+    /// sets it before draining the slot; a sender reads it after queuing its
+    /// signal, so one of them sees the other's write.
+    #[inline(always)]
+    pub fn set_route(&self, sched: u16, index: u32) {
+        self.route.store(
+            (u64::from(sched) << 32) | u64::from(index),
+            Ordering::SeqCst,
+        );
+        core::sync::atomic::fence(Ordering::SeqCst);
     }
 
     #[inline(always)]
@@ -1282,7 +1309,9 @@ impl PidSlot {
             return false;
         }
         guard.push(sig);
-        self.has_signals.store(true, Ordering::Release);
+        self.has_signals.store(true, Ordering::SeqCst);
+        drop(guard);
+        core::sync::atomic::fence(Ordering::SeqCst);
         true
     }
 
@@ -1292,7 +1321,9 @@ impl PidSlot {
             return false;
         }
         guard.push(sig);
-        self.has_signals.store(true, Ordering::Release);
+        self.has_signals.store(true, Ordering::SeqCst);
+        drop(guard);
+        core::sync::atomic::fence(Ordering::SeqCst);
         true
     }
 
@@ -1366,6 +1397,9 @@ pub struct SchedulerShardDir {
     /// Trace-delivered barriers and profile changes. Posting one raises `has_spawns`, so
     /// a scheduler with no control work pays nothing new between turns.
     control: Mutex<Vec<crate::trace_registry::ShardControl>>,
+    /// Processes `process_flag(scheduler, N)` moves here. Posting one raises
+    /// `has_spawns`, as control work does.
+    immigrants: Mutex<Vec<Box<crate::Actor>>>,
     pub doorbell: SchedulerDoorbell,
     /// Counters `erlang:statistics/1` reads; only this shard's scheduler writes them.
     pub stats: ShardStatistics,
@@ -1697,14 +1731,20 @@ impl SchedulerShardDir {
             has_code_events: AtomicBool::new(false),
             code_events: Mutex::new(Vec::new()),
             control: Mutex::new(Vec::new()),
+            immigrants: Mutex::new(Vec::new()),
             doorbell: SchedulerDoorbell::new(),
             stats: ShardStatistics::default(),
         }
     }
 
     #[inline]
+    /// Queues `slot`, the process at `slot_idx` here, for this scheduler's next
+    /// signal drain, unless this scheduler's list already holds it. A mark left
+    /// on another scheduler's list by a sender that read the process's route
+    /// before a move does not stop it: that scheduler finds no process there.
     pub fn notify_slot_dirty(&self, slot: &PidSlot, slot_idx: u32) {
-        if !slot.dirty_queued.swap(true, Ordering::AcqRel) {
+        let mark = u32::from(self.sched_id) + 1;
+        if slot.dirty_queued.swap(mark, Ordering::AcqRel) != mark {
             let mut guard = self.dirty_slots.lock().unwrap();
             guard.push(slot_idx);
             self.has_dirty_signals.store(true, Ordering::Release);
@@ -1744,6 +1784,7 @@ impl SchedulerShardDir {
         if let Some((slot_idx, generation)) = popped {
             let slot_arc = Arc::clone(&self.slots.read().unwrap()[slot_idx as usize]);
             slot_arc.activate(generation);
+            slot_arc.set_route(self.sched_id, slot_idx);
             let pid = RawWord::local_pid(self.sched_id, generation, slot_idx);
             return (pid, slot_idx, slot_arc);
         }
@@ -1752,9 +1793,29 @@ impl SchedulerShardDir {
         let generation = 1u16;
         let slot_arc = Arc::new(PidSlot::new_empty());
         slot_arc.activate(generation);
+        slot_arc.set_route(self.sched_id, slot_idx);
         guard.push(Arc::clone(&slot_arc));
         let pid = RawWord::local_pid(self.sched_id, generation, slot_idx);
         (pid, slot_idx, slot_arc)
+    }
+
+    /// Reserves an index here for a process another scheduler's pid names, which
+    /// `process_flag(scheduler, N)` moved here. No pid of this scheduler names the
+    /// index while it is held; [`Self::release_guest_slot`] returns it.
+    pub fn reserve_guest_slot(&self) -> (u32, u16) {
+        if let Some(free) = self.free_slots.lock().unwrap().pop() {
+            return free;
+        }
+        let mut guard = self.slots.write().unwrap();
+        let slot_idx = guard.len() as u32;
+        guard.push(Arc::new(PidSlot::new_empty()));
+        (slot_idx, 1)
+    }
+
+    /// Returns a guest index [`Self::reserve_guest_slot`] reserved, with the
+    /// generation its next pid takes.
+    pub fn release_guest_slot(&self, slot_idx: u32, generation: u16) {
+        self.free_slots.lock().unwrap().push((slot_idx, generation));
     }
 
     /// Frees `pid`'s slot and returns the signals that reached it after its owner's
@@ -1810,6 +1871,22 @@ impl SchedulerShardDir {
     /// shared `has_spawns` flag raised.
     pub fn take_control(&self) -> Vec<crate::trace_registry::ShardControl> {
         core::mem::take(&mut *self.control.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Hands `immigrant`, a runnable process `process_flag(scheduler, N)` moves
+    /// here between its turns, to this scheduler and wakes it.
+    pub fn post_immigrant(&self, immigrant: Box<crate::Actor>) {
+        self.immigrants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(immigrant);
+        self.has_spawns.store(true, Ordering::Release);
+        self.doorbell.notify();
+    }
+
+    /// The processes moved here since the last call, in the order they came.
+    pub fn take_immigrants(&self) -> Vec<Box<crate::Actor>> {
+        core::mem::take(&mut *self.immigrants.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn drain_spawns(&self, out: &mut Vec<PendingSpawn, OriginAlloc<Processes>>) {
@@ -3646,6 +3723,13 @@ impl PidSlotDirectory {
         self.seq_reset_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    /// The scheduler `pid`'s process runs on, from 0: the one its pid names
+    /// unless `process_flag(scheduler, N)` moved it.
+    #[must_use]
+    pub fn running_scheduler(&self, pid: RawWord) -> Option<u16> {
+        self.slot_for_pid(pid).map(|slot| slot.route().0)
+    }
+
     #[inline]
     pub fn is_alive(&self, pid: RawWord) -> bool {
         let Some((sched, generation, slot_idx)) = pid.as_pid() else {
@@ -3680,6 +3764,24 @@ impl PidSlotDirectory {
 
     /// Enqueues a causal `SignalEnvelope` onto `target_pid`'s `PidSlot` and rings its
     /// home scheduler's `SchedulerDoorbell`. Returns `false` if `target_pid` is dead or stale.
+    /// Wakes the scheduler `slot`'s process runs on, after a signal reached its
+    /// inbox; the route is read after the signal was queued (see
+    /// [`PidSlot::set_route`]).
+    fn notify_owner(&self, slot: &PidSlot) {
+        let (owner, index) = slot.route();
+        let Some(shard) = self.shards.get(owner as usize) else {
+            return;
+        };
+        shard.notify_slot_dirty(slot, index);
+        shard.doorbell.notify();
+        if owner != 0
+            && self.use_real_time.load(Ordering::Relaxed)
+            && let Some(first) = self.shards.first()
+        {
+            first.doorbell.notify();
+        }
+    }
+
     pub fn send_signal(&self, target_pid: RawWord, sig: SignalEnvelope) -> bool {
         let Some((sched, generation, slot_idx)) = target_pid.as_pid() else {
             return false;
@@ -3698,14 +3800,7 @@ impl PidSlotDirectory {
             killed = slot.mark_direct_kill(generation);
         }
         if slot.push_signal(generation, sig) || killed {
-            shard.notify_slot_dirty(&slot, slot_idx);
-            shard.doorbell.notify();
-            if sched != 0
-                && self.use_real_time.load(Ordering::Relaxed)
-                && let Some(first) = self.shards.first()
-            {
-                first.doorbell.notify();
-            }
+            self.notify_owner(&slot);
             true
         } else {
             false
@@ -3775,14 +3870,7 @@ impl PidSlotDirectory {
             priority_send,
             seq_token,
         }) {
-            shard.notify_slot_dirty(&slot, slot_idx);
-            shard.doorbell.notify();
-            if sched != 0
-                && self.use_real_time.load(Ordering::Relaxed)
-                && let Some(first) = self.shards.first()
-            {
-                first.doorbell.notify();
-            }
+            self.notify_owner(&slot);
             true
         } else {
             false
@@ -3813,14 +3901,7 @@ impl PidSlotDirectory {
             reason,
             priority,
         }) {
-            shard.notify_slot_dirty(&slot, slot_idx);
-            shard.doorbell.notify();
-            if sched != 0
-                && self.use_real_time.load(Ordering::Relaxed)
-                && let Some(first) = self.shards.first()
-            {
-                first.doorbell.notify();
-            }
+            self.notify_owner(&slot);
             true
         } else {
             false

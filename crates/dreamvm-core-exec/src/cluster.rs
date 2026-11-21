@@ -1604,12 +1604,27 @@ pub fn try_eval_kernel_bif<'code>(
 ) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
     match (fname, arity) {
         ("process_flag", 2) => {
-            let sensitive = env.regs[0] == RawWord::atom(env.atoms?.intern("sensitive"));
+            let flag = env.regs[0];
+            let sensitive = flag == RawWord::atom(env.atoms?.intern("sensitive"));
+            let scheduler = flag == RawWord::atom(env.atoms?.intern("scheduler"));
             let result = eval_process_flag(env, kctx, pc, *reds);
             // Setting `sensitive` spends the slice, so the process is scheduled
             // out before it runs on (`BIF_RET2(old_value, CONTEXT_REDS)`, bif.c).
             if sensitive && result.is_ok() {
                 crate::beam_ops::charge_reductions(env, reds, CONTEXT_REDS as u64);
+            }
+            // A binding to another scheduler yields, and the process runs on from
+            // the call on that scheduler (`ERTS_BIF_YIELD_RETURN_X`, bif.c): the
+            // scheduler moves it when the turn ends.
+            if scheduler
+                && result.is_ok()
+                && env
+                    .cold_suspended
+                    .as_ref()
+                    .and_then(|cold| cold.bound_scheduler.checked_sub(1))
+                    .is_some_and(|dest| kctx.dir.running_scheduler(env.self_pid) != Some(dest))
+            {
+                *reds = 0;
             }
             Some(result)
         }
@@ -6048,8 +6063,7 @@ fn eval_process_flag(
             Ok(bool_word(prev))
         }
         // `process_flag(scheduler, N)` (`bif.c`): 0 unbinds; the reply is the previous
-        // binding. A process runs on the scheduler its pid names, so a binding to
-        // another scheduler is recorded without moving it.
+        // binding. The caller moves to scheduler `N` when its turn ends.
         "scheduler" => {
             let Some(n) = parse_bound_scheduler(val_w, kctx.dir.num_schedulers()) else {
                 return Err(raise_beam_error(
@@ -7712,6 +7726,10 @@ pub struct SchedulerShard {
     profile: Option<dreamvm_core_actor::trace_registry::SystemProfileSpec>,
     /// Runnable processes bound to this scheduler while it is offline.
     offline_bound: Vec<u32>,
+    /// Indices here held by processes another scheduler's pid names, which
+    /// `process_flag(scheduler, N)` moved here, with the generation each index's
+    /// next pid takes when it is free again.
+    guests: HashMap<u32, u16>,
     pub timer_wheel: LocalTimerWheel,
     pub default_young_cap: usize,
     pub default_old_cap: usize,
@@ -7787,6 +7805,7 @@ impl SchedulerShard {
             run_queue: VecDeque::with_capacity(64),
             profile: None,
             offline_bound: Vec::new(),
+            guests: HashMap::new(),
             timer_wheel: LocalTimerWheel::new(now_ms),
             default_young_cap: 233,
             default_old_cap: 0,
@@ -7875,6 +7894,80 @@ impl SchedulerShard {
         }
     }
 
+    /// The index here of `pid`'s process, if it runs on this scheduler.
+    fn local_index(&self, pid: RawWord) -> Option<u32> {
+        let (sched, _, idx) = pid.as_pid()?;
+        if sched == self.sched_id
+            && let Some(Some(actor)) = self.slots.get(idx as usize)
+            && actor.hot.pid == pid
+        {
+            return Some(idx);
+        }
+        let (owner, idx) = self.dir.slot_for_pid(pid)?.route();
+        (owner == self.sched_id).then_some(idx)
+    }
+
+    /// The scheduler the process at `slot_idx` is bound to, when that is not
+    /// this one and it can move there now: a BEAM process between turns, with
+    /// no timeout armed on this scheduler's timer wheel.
+    fn bound_elsewhere(&self, slot_idx: u32) -> Option<u16> {
+        let actor = self.slots.get(slot_idx as usize)?.as_ref()?;
+        let bound = actor.exec.cold_suspended.as_ref()?.bound_scheduler;
+        let dest = bound.checked_sub(1)?;
+        (dest != self.sched_id
+            && matches!(actor.exec.home, ExecutionHome::Beam(_))
+            && !actor.hot.active_timer.is_some())
+        .then_some(dest)
+    }
+
+    /// Hands the runnable process at `slot_idx` to scheduler `dest`, as OTP's
+    /// `process_flag(scheduler, N)` moves the caller to the bound scheduler's run
+    /// queue. Its pid keeps naming its first scheduler; signals follow the route
+    /// `dest` sets when it adopts the process.
+    fn emigrate(&mut self, slot_idx: u32, dest: u16) {
+        let Some(actor) = self.slots.get_mut(slot_idx as usize).and_then(Option::take) else {
+            return;
+        };
+        self.unregister_active_slot(slot_idx);
+        if let Some(generation) = self.guests.remove(&slot_idx) {
+            self.dir.shards[self.sched_id as usize].release_guest_slot(slot_idx, generation);
+        }
+        self.dir.shards[dest as usize].post_immigrant(Box::new(actor));
+    }
+
+    /// Takes in a process [`Self::emigrate`] moved here: at its pid's own index
+    /// when the pid names this scheduler, otherwise at a guest index. The route
+    /// is set before the slot's signals are drained, so a signal is either
+    /// drained here now or its sender sees the new route and notifies this
+    /// scheduler.
+    fn adopt_immigrant(&mut self, actor: Actor) {
+        let pid = actor.hot.pid;
+        let Some(pid_slot) = self.dir.slot_for_pid(pid) else {
+            return;
+        };
+        let idx = match pid.as_pid() {
+            Some((sched, _, idx)) if sched == self.sched_id => idx,
+            _ => {
+                let (idx, generation) =
+                    self.dir.shards[self.sched_id as usize].reserve_guest_slot();
+                self.guests.insert(idx, generation);
+                idx
+            }
+        };
+        self.ensure_slot_len(idx);
+        self.slot_arcs[idx as usize] = Some(Arc::clone(&pid_slot));
+        self.slots[idx as usize] = Some(actor);
+        self.register_active_slot(idx);
+        pid_slot.clear_dirty_queued();
+        pid_slot.set_route(self.sched_id, idx);
+        self.drain_signals_for_slot(idx);
+        if let Some(Some(actor)) = self.slots.get(idx as usize)
+            && actor.hot.status == ActorStatus::Runnable
+        {
+            self.run_queue.push_back(idx);
+        }
+    }
+
     fn drain_pending_spawns(&mut self) {
         let shard_dir = &self.dir.shards[self.sched_id as usize];
         if !shard_dir.has_pending_spawns() {
@@ -7889,6 +7982,9 @@ impl SchedulerShard {
                 }
                 ShardControl::Profile(spec) => self.profile = spec,
             }
+        }
+        for actor in shard_dir.take_immigrants() {
+            self.adopt_immigrant(*actor);
         }
         if self.drain_spawns.is_empty() {
             return;
@@ -9376,7 +9472,11 @@ impl SchedulerShard {
                 // queues ahead of the process that yields (`erlang:yield/0`, or a used-up
                 // reduction budget).
                 self.drain_pending_spawns();
-                self.run_queue.push_back(slot_idx);
+                if let Some(dest) = self.bound_elsewhere(slot_idx) {
+                    self.emigrate(slot_idx, dest);
+                } else {
+                    self.run_queue.push_back(slot_idx);
+                }
             }
             TurnOutcomeView::Trap => {
                 if let Some(halt_code) =
@@ -10314,6 +10414,9 @@ impl SchedulerShard {
         let ac_atom = self.atoms.intern("application_controller");
         let was_ac = self.dir.whereis_name(ac_atom) == Some(pid);
         self.dir.release_pid(pid);
+        if let Some(generation) = self.guests.remove(&slot_idx) {
+            self.dir.shards[self.sched_id as usize].release_guest_slot(slot_idx, generation);
+        }
         if was_ac {
             self.code_server
                 .real_application_controller
@@ -10339,8 +10442,7 @@ impl SchedulerShard {
             .advance_to(target_ms, &mut self.expired_pids);
         for i in 0..self.expired_pids.len() {
             let pid = self.expired_pids[i];
-            if let Some((sched, _, slot_idx)) = pid.as_pid()
-                && sched == self.sched_id
+            if let Some(slot_idx) = self.local_index(pid)
                 && let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
                 && actor.hot.pid == pid
             {
@@ -10705,7 +10807,8 @@ impl SimCluster {
         for shard in &mut self.shards {
             shard.drain_spawns_and_signals();
         }
-        let Some((src_sched, _, slot_idx)) = pid.as_pid() else {
+        let Some((src_sched, slot_idx)) = self.dir.slot_for_pid(pid).map(|slot| slot.route())
+        else {
             return Err(MigrationError::ActorNotFound);
         };
         let Some(actor) = self
@@ -11396,7 +11499,7 @@ impl SimCluster {
             shard.drain_spawns_and_signals();
         }
         let mod_atom = self.atoms.intern(mod_name);
-        let Some((sched_id, _, slot_idx)) = pid.as_pid() else {
+        let Some((sched_id, slot_idx)) = self.dir.slot_for_pid(pid).map(|slot| slot.route()) else {
             return false;
         };
         let Some(actor) = self
