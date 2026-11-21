@@ -423,7 +423,17 @@ pub(crate) fn extract_exec_module_guards(source: &str) -> Vec<String> {
             "mod_name == \"",
             "m == \"",
         ] {
-            if let Some(rest) = trimmed.find(op).map(|pos| &trimmed[pos + op.len()..])
+            // `op` must start an identifier: `item == "tracer"` is not `m == "tracer"`.
+            let at_word_start = |pos: usize| {
+                !trimmed[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            };
+            if let Some(rest) = trimmed
+                .match_indices(op)
+                .find(|&(pos, _)| at_word_start(pos))
+                .map(|(pos, _)| &trimmed[pos + op.len()..])
                 && let Some(end) = rest.find('"')
             {
                 let name = &rest[..end];
@@ -611,6 +621,15 @@ fn check_status_mismatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_guards_need_the_whole_variable_name() {
+        let source = "if m == \"lists\" {}\nif item == \"tracer\" {}\n";
+        assert_eq!(
+            extract_exec_module_guards(source),
+            vec!["lists".to_string()]
+        );
+    }
 
     #[test]
     fn extracts_bif_attr_default_and_core_table_modules() {

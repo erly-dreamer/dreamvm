@@ -996,6 +996,7 @@ fn eval_core_bif_slot(
                         return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                     };
                     match *cold {
+                        BifColdOutcome::NotHandled => return None,
                         BifColdOutcome::AwaitDirty => return Some(Err(CoreBifFailure::AwaitDirty)),
                         BifColdOutcome::Exception {
                             class,
@@ -1150,6 +1151,7 @@ pub fn try_eval_jit_core_bif_fast(
                     return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                 };
                 match *cold {
+                    BifColdOutcome::NotHandled => return None,
                     BifColdOutcome::AwaitDirty => {
                         unreachable!("a dirty NIF is reached only through its NIF stub")
                     }
