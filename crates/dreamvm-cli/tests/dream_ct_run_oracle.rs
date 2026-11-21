@@ -92,6 +92,9 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
     let mut command = std::process::Command::new(&bin);
     command
         .arg("ct_run")
+        // `ct_run` starts OTP's shell, which ends the node at end of input; hold standard
+        // input open, as a terminal does, so Common Test runs to its exit status.
+        .stdin(std::process::Stdio::piped())
         .arg("-sname")
         .arg(&node)
         .arg("-no_auto_compile")
@@ -211,6 +214,9 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
     let mut command = std::process::Command::new(&bin);
     command
         .arg("ct_run")
+        // `ct_run` starts OTP's shell, which ends the node at end of input; hold standard
+        // input open, as a terminal does, so Common Test runs to its exit status.
+        .stdin(std::process::Stdio::piped())
         .arg("-sname")
         .arg(&node)
         .arg("-no_auto_compile")
@@ -333,6 +339,9 @@ fn ct_run_discovery_suite_matches_c_beam_oracle() {
     let mut command = std::process::Command::new(&bin);
     command
         .arg("ct_run")
+        // `ct_run` starts OTP's shell, which ends the node at end of input; hold standard
+        // input open, as a terminal does, so Common Test runs to its exit status.
+        .stdin(std::process::Stdio::piped())
         .arg("-sname")
         .arg(&node)
         .arg("-no_auto_compile")
@@ -447,6 +456,9 @@ fn run_ct_suite(
     let mut command = std::process::Command::new(&bin);
     command
         .arg("ct_run")
+        // `ct_run` starts OTP's shell, which ends the node at end of input; hold standard
+        // input open, as a terminal does, so Common Test runs to its exit status.
+        .stdin(std::process::Stdio::piped())
         .arg("-sname")
         .arg(&node)
         .arg("-no_auto_compile")

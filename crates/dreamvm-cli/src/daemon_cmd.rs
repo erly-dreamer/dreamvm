@@ -415,13 +415,6 @@ pub(crate) fn prepare_erl_tool_daemon_args(
     args.boot_var.extend(extract_boot_var_flags(&erl_flags));
     let wants_shell = args.shell || erl_shim_wants_shell(&erl_flags);
     let startup_halts = erl_shim_halts_before_shell(&erl_flags);
-    if wants_shell && startup_halts {
-        println!(
-            "DREAM {} -- BEAM-compatible VM (OTP-{} compatible)\n",
-            env!("CARGO_PKG_VERSION"),
-            dreamvm_config::pinned_otp_version()
-        );
-    }
     args.shell = wants_shell && !startup_halts;
     args.erl_flags = erl_flags;
     let launch_state = DaemonLaunchState {
