@@ -1,13 +1,11 @@
 //! Native distribution bring-up shared by a `-sname`/`-name` boot and a later
 //! `net_kernel:start/1,2`.
 //!
-//! The boot path binds the listener and registers with EPMD (or uses
-//! `ERL_DIST_PORT`) through [`DistBringup::bind`] before any BEAM code, so
-//! `-master` can dial out, and starts accepting with [`BoundNode::accept`] only
-//! when kernel's `net_sup` starts its `net_kernel` child: as in OTP, no peer
-//! reaches the node before `net_kernel` exists. The dynamic path only prepares
-//! the node and its EPMD ([`DistBringup::prepare`]); `net_kernel`'s own listen
-//! sequence binds it and registers it through the `epmd_module`.
+//! Both a `-sname`/`-name` boot and `net_kernel:start/1,2` only prepare the node
+//! and its EPMD ([`DistBringup::prepare`]); `net_kernel`'s own listen sequence
+//! binds it and registers it through the `epmd_module`, so as in OTP no peer
+//! reaches the node before `net_kernel` exists. A boot whose kernel starts no
+//! `net_kernel` brings its node up natively instead (`NodeBringup::register`).
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -23,12 +21,13 @@ use dreamvm_node::core_node::{
     CoreDistributionRuntime, CoreDreamNode, CoreNodeError, CoreTlsConfig,
 };
 use dreamvm_node::{
-    BoundNode, EpmdLease, EpmdOwnership, NodeBringup, NodeStartError, NodeStartOptions,
-    PreparedNode, StartedNode,
+    EpmdLease, NodeBringup, NodeStartError, NodeStartOptions, PreparedNode, StartedNode,
 };
 use erly_symbols::NodeName;
 
-use super::{DaemonError, acquire_epmd, host_part_for_bare_name, resolve_configured_cookie};
+use super::{
+    DaemonError, acquire_epmd, host_part_for_bare_name, notes_quiet, resolve_configured_cookie,
+};
 
 /// The configuration a node is started from, captured once per VM.
 pub(crate) struct DistBringup {
@@ -143,18 +142,13 @@ impl DistBringup {
         })
     }
 
-    /// Binds the listener and registers the name, without accepting connections yet.
-    pub(crate) async fn bind(&self, opts: NodeStartOptions) -> Result<BoundNode, DistStartError> {
-        let (epmd_lease, epmd_addr) = self.acquire_epmd(true).await?;
-        let node = Arc::new(self.configure(&opts, epmd_addr)?);
-        let bound = self.listen(&node).await?;
-        Ok(BoundNode::new(node, epmd_lease, bound, epmd_addr))
-    }
-
-    /// Configures a `net_kernel:start` node that listens, and provides the EPMD
-    /// `erl_epmd` registers with (a custom `epmd_module` needs none). `net_kernel`
-    /// binds and registers it.
-    async fn prepare(&self, opts: &NodeStartOptions) -> Result<PreparedNode, DistStartError> {
+    /// Configures a node that listens, and provides the EPMD `erl_epmd` registers
+    /// with (a custom `epmd_module` needs none). `net_kernel` binds and registers
+    /// it, for a `-sname`/`-name` boot as for `net_kernel:start/1,2`.
+    pub(crate) async fn prepare(
+        &self,
+        opts: &NodeStartOptions,
+    ) -> Result<PreparedNode, DistStartError> {
         let (epmd_lease, epmd_addr) = self.acquire_epmd(opts.erl_epmd).await?;
         let node = Arc::new(self.configure(opts, epmd_addr)?);
         let dist = &self.config.dist;
@@ -285,30 +279,20 @@ impl DistBringup {
     }
 }
 
-/// The operator note printed once the node is bound.
-pub(crate) fn listening_note(bound: &BoundNode, config: &VmConfig) -> String {
-    let name = bound.node().local_name();
-    let addr = bound.listen_addr();
+/// The operator note printed once a node accepts connections.
+fn listening_note(node: &CoreDreamNode, addr: SocketAddr, config: &VmConfig) -> String {
+    let name = node.local_name();
     if let Some(fixed_port) = config.dist.erl_dist_port {
         return format!(
             "dreamvm daemon: {name} listening on dist port {addr} \
              (ERL_DIST_PORT={fixed_port}; EPMD bypassed -- peers connect directly)"
         );
     }
-    let epmd_kind = if bound.epmd_ownership() == Some(EpmdOwnership::Embedded) {
-        "embedded EPMD"
-    } else {
-        "external EPMD"
-    };
-    format!(
-        "dreamvm daemon: {name} listening on dist port {addr}, \
-         registered with {epmd_kind} at {}",
-        bound.epmd_addr()
-    )
+    format!("dreamvm daemon: {name} listening on dist port {addr}")
 }
 
-/// The reason `net_kernel:start` reports when the accept loop cannot start.
-pub(crate) fn accept_failure(error: CoreNodeError) -> String {
+/// The reason a node reports when its accept loop cannot start.
+fn accept_failure(error: CoreNodeError) -> String {
     format!("dist runtime startup failed: {error}")
 }
 
@@ -336,5 +320,34 @@ impl NodeBringup for DistBringup {
                 .await
                 .map_err(|error| NodeStartError(error.message()))
         })
+    }
+
+    fn register(
+        &self,
+        prepared: PreparedNode,
+    ) -> Pin<Box<dyn Future<Output = Result<StartedNode, NodeStartError>> + Send + '_>> {
+        Box::pin(async move {
+            let addr = self
+                .listen(&prepared.node)
+                .await
+                .map_err(|error| NodeStartError(error.message()))?;
+            let runtime =
+                CoreDistributionRuntime::start_arc(Arc::clone(&prepared.node), prepared.epmd_lease)
+                    .map_err(|error| NodeStartError(accept_failure(error)))?;
+            self.listening(&prepared.node, addr);
+            Ok(StartedNode {
+                node: prepared.node,
+                runtime,
+            })
+        })
+    }
+
+    fn listening(&self, node: &CoreDreamNode, listen_addr: SocketAddr) {
+        let note = listening_note(node, listen_addr, &self.config);
+        if self.config.node.as_deref() == Some(node.local_name().as_str()) {
+            daemon_note!("{note}");
+        } else {
+            tracing::info!("{note}");
+        }
     }
 }

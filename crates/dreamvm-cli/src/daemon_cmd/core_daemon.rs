@@ -17,7 +17,7 @@ use dreamvm_node::{NodeStartOptions, NodeVmHooks};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
 
-use super::dist_bringup::{DistBringup, DistStartError, accept_failure, listening_note};
+use super::dist_bringup::{DistBringup, DistStartError};
 use super::*;
 use crate::core_engine::{
     CoreDistAttachment, CoreEngineMode, CoreVmLimits, build_core_vm_configured,
@@ -223,30 +223,6 @@ fn run_core_node_inner(
 
     let mut epmd_port_override: Option<u16> = None;
 
-    if config.node.is_some()
-        && config.dist.erl_dist_port.is_none()
-        && config.dist.effective_epmd_module() != "erl_epmd"
-    {
-        let module = config.dist.effective_epmd_module();
-        let master = final_init_flags
-            .iter()
-            .find(|(k, _)| k == "master")
-            .and_then(|(_, groups)| groups.first())
-            .and_then(|g| g.first());
-        return Err(DaemonError::usage(match master {
-            // `-master` connects before the boot script, when no BEAM callback runs.
-            Some(master) => format!(
-                "erl -master {master} with custom BEAM epmd_module {module} is not \
-                 supported: the module callback is unavailable before the OTP \
-                 boot script starts file_server and user_sup; use erl_epmd or \
-                 ERL_DIST_PORT"
-            ),
-            None => format!(
-                "distribution startup with custom BEAM epmd_module {module} is not \
-                 supported by configured distribution; use erl_epmd or ERL_DIST_PORT"
-            ),
-        }));
-    }
     let bringup = DistBringup::new(
         config.clone(),
         args.listen_port,
@@ -258,25 +234,29 @@ fn run_core_node_inner(
     );
     let hooks = if let Some(ref qualified_name) = config.node {
         let (net_ticktime, tick_intensity) = kernel_tick_options(&env_tuples);
-        let bound = runtime
-            .block_on(bringup.bind(NodeStartOptions {
+        // As OTP's `net_kernel:init/1` decides, only `erl_epmd` registers with an
+        // EPMD; `-no_epmd` leaves it out of `net_sup`.
+        let erl_epmd = config.dist.effective_epmd_module() == "erl_epmd"
+            && !final_init_flags.iter().any(|(key, _)| key == "no_epmd");
+        let prepared = runtime
+            .block_on(bringup.prepare(&NodeStartOptions {
                 qualified_name: qualified_name.clone(),
                 hidden: is_hidden,
                 net_ticktime,
                 tick_intensity,
                 listen: true,
-                erl_epmd: true,
+                erl_epmd,
             }))
             .map_err(DistStartError::into_daemon_error)?;
-        if bound.epmd_addr().port() != 4369 {
-            epmd_port_override = Some(bound.epmd_addr().port());
+        if let Some(lease) = &prepared.epmd_lease
+            && lease.address().port() != 4369
+        {
+            epmd_port_override = Some(lease.address().port());
         }
-        daemon_note!("{}", listening_note(&bound, &config));
-        vm.set_local_node_identity(qualified_name, bound.node().creation());
         install_core_vm_subsystems(
             &vm,
             CoreDistAttachment::Boot {
-                bound,
+                prepared,
                 longnames: config.node_name_mode.is_long(),
                 bringup: Arc::new(bringup),
             },
@@ -357,26 +337,6 @@ fn run_core_node_inner(
 
     set_undelivered_sigterm(UndeliveredSigterm::CancelBoot);
 
-    // If `-master Node` was supplied, connect before running the boot script.
-    if let Some(master) = post_boot_flags
-        .iter()
-        .find(|(k, _)| k == "master")
-        .and_then(|(_, groups)| groups.first())
-        .and_then(|g| g.first())
-        .cloned()
-    {
-        let Some(node_ref) = hooks.node.node() else {
-            return Err(DaemonError::usage(format!(
-                "erl -master {master} requires -name or -sname"
-            )));
-        };
-        let master_name = NodeName::parse(&master)
-            .map_err(|e| DaemonError::usage(format!("invalid -master node {master:?}: {e}")))?;
-        runtime
-            .block_on(node_ref.connect_node(&master_name))
-            .map_err(|e| DaemonError::load(format!("cannot connect -master to {master}: {e}")))?;
-    }
-
     // 1. Primordial `init` relay & preloaded process sinks.
     vm.ensure_init_relay_before_boot()
         .map_err(|e| DaemonError::load(format!("init relay bring-up: {e}")))?;
@@ -417,21 +377,19 @@ fn run_core_node_inner(
 
     // 4. Start `dreamvm_net_kernel` surrogate + dial cluster seeds + deferred distributed apps.
     let mut seed_task: Option<tokio::task::JoinHandle<()>> = None;
-    if let Some(node) = hooks.node.node() {
-        // A boot whose `net_sup` never started the `net_kernel` child: register the
-        // surrogate and accept now, so the node is reachable at all.
+    if config.node.is_some() && hooks.node.node().is_none() {
+        // A boot whose kernel started no `net_sup`, so no `net_kernel` child named
+        // the node: register the surrogate and bring the node up natively, so it
+        // is reachable at all.
         let nk_atom = vm.atoms().intern("net_kernel");
         if vm.dir().whereis_name(nk_atom).is_none() {
             let _ = vm.run_scheduled_etf("dreamvm_net_kernel", "start_link", &[]);
         }
-        {
-            let _enter = tokio_handle.enter();
-            hooks
-                .node
-                .ensure_boot_accepting()
-                .map_err(|e| DaemonError::load(accept_failure(e)))?;
-        }
-
+        runtime
+            .block_on(hooks.node.start_unattached_boot_node())
+            .map_err(DaemonError::load)?;
+    }
+    if let Some(node) = hooks.node.node() {
         let seeds: Vec<NodeName> = config
             .cluster
             .seed_nodes

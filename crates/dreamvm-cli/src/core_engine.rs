@@ -11,7 +11,7 @@ use dreamvm_core_actor::{CoreSubsystemHooks, PidSlotDirectory};
 use dreamvm_core_code::{CodePath, CodeServer, RuntimeBundle};
 use dreamvm_core_heap::etf_wire::VmIdentity;
 use dreamvm_host_runtime::{AttachedVm, NativeChildAttachment, VmNativeChildren};
-use dreamvm_node::{BootNode, BoundNode, NodeBringup, NodeVmHooks, NodeVmIdentity, NodeVmParts};
+use dreamvm_node::{BootNode, NodeBringup, NodeVmHooks, NodeVmIdentity, NodeVmParts, PreparedNode};
 
 use crate::daemon_cmd::DistBringup;
 use crate::{EXIT_EXCEPTION, EXIT_INTERNAL, EXIT_LOAD_ERROR, EXIT_SUCCESS, RunTarget, daemon_cmd};
@@ -181,10 +181,10 @@ fn parse_schedulers_from_tokens_and_env(tokens: &[String], default_single: bool)
 pub(crate) enum CoreDistAttachment {
     /// Not distributed, and `net_kernel:start/1,2` cannot start a node (`dreamvm run`).
     Unavailable,
-    /// A `-sname`/`-name` boot node, fixed for the VM's lifetime. It is bound and
-    /// registered but accepts connections only once `net_sup` starts `net_kernel`.
+    /// A `-sname`/`-name` boot node, fixed for the VM's lifetime. Kernel's
+    /// `net_kernel` binds and registers it; until then the VM is `nonode@nohost`.
     Boot {
-        bound: BoundNode,
+        prepared: PreparedNode,
         longnames: bool,
         bringup: Arc<DistBringup>,
     },
@@ -229,19 +229,20 @@ pub(crate) fn install_core_vm_subsystems(
     let (boot, bringup) = match attachment {
         CoreDistAttachment::Unavailable => (None, None),
         CoreDistAttachment::Boot {
-            bound,
+            prepared,
             longnames,
             bringup,
-        } => (Some(BootNode { bound, longnames }), Some(bringup)),
+        } => (
+            Some(BootNode::Prepared {
+                prepared,
+                longnames,
+            }),
+            Some(bringup),
+        ),
         CoreDistAttachment::OnDemand(bringup) => (None, Some(bringup)),
     };
-    let (node_name, creation) = match &boot {
-        Some(boot) => (
-            boot.bound.node().local_name().as_str().to_owned(),
-            boot.bound.node().creation(),
-        ),
-        None => ("nonode@nohost".to_owned(), 0),
-    };
+    // The VM is not distributed until `net_kernel` names it.
+    let (node_name, creation) = ("nonode@nohost".to_owned(), 0);
     let nodes = Arc::clone(&vm.code_server().nodes);
     let node = Arc::new(NodeVmHooks::new(
         NodeVmParts {

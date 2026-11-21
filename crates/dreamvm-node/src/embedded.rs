@@ -322,7 +322,7 @@ async fn attach(
             nodes: parts.nodes,
             identity: Arc::new(HostIdentity(parts.identity)),
         },
-        Some(BootNode {
+        Some(BootNode::Bound {
             bound: BoundNode::new(Arc::clone(&node), Some(lease), listen_addr, epmd_addr),
             longnames: config.longnames(),
         }),

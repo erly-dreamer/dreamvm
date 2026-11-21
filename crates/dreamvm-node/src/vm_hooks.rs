@@ -134,6 +134,17 @@ pub trait NodeBringup: Send + Sync + 'static {
         &self,
         options: NodeStartOptions,
     ) -> Pin<Box<dyn Future<Output = Result<PreparedNode, NodeStartError>> + Send + '_>>;
+
+    /// Binds and registers `prepared` natively, and starts accepting on it, for a
+    /// boot whose `net_kernel` never ran. Runs on the Tokio runtime the hooks
+    /// were given.
+    fn register(
+        &self,
+        prepared: PreparedNode,
+    ) -> Pin<Box<dyn Future<Output = Result<StartedNode, NodeStartError>> + Send + '_>>;
+
+    /// Reports that `node` now accepts connections on `listen_addr`.
+    fn listening(&self, node: &CoreDreamNode, listen_addr: SocketAddr);
 }
 
 /// A node configured to listen, not yet bound or named.
@@ -252,12 +263,26 @@ pub struct StartedNode {
 }
 
 /// A node the VM boots as, fixed for the VM's life.
-pub struct BootNode {
-    /// The bound node. It accepts connections once `net_kernel` starts, or
-    /// when [`NodeVmHooks::ensure_boot_accepting`] is called.
-    pub bound: BoundNode,
-    /// Whether the node uses long names (`-name`) rather than short (`-sname`).
-    pub longnames: bool,
+pub enum BootNode {
+    /// A node already bound and registered natively. It accepts connections once
+    /// `net_kernel` starts, or when [`NodeVmHooks::ensure_boot_accepting`] is
+    /// called.
+    Bound {
+        /// The bound node.
+        bound: BoundNode,
+        /// Whether the node uses long names (`-name`) rather than short (`-sname`).
+        longnames: bool,
+    },
+    /// A node `kernel`'s `net_kernel` binds and registers through its
+    /// `epmd_module`, as an OTP boot does; until then the VM is `nonode@nohost`.
+    /// A boot that starts no `net_kernel` brings it up natively through
+    /// [`NodeVmHooks::start_unattached_boot_node`].
+    Prepared {
+        /// The configured node.
+        prepared: PreparedNode,
+        /// Whether the node uses long names (`-name`) rather than short (`-sname`).
+        longnames: bool,
+    },
 }
 
 /// The subsystem hooks of a VM that runs, or can start, a distribution node.
@@ -286,10 +311,17 @@ impl NodeVmHooks {
         tokio: Option<tokio::runtime::Handle>,
     ) -> Self {
         let state = match boot {
-            Some(BootNode { bound, longnames }) => DistState {
+            Some(BootNode::Bound { bound, longnames }) => DistState {
                 node: Some(Arc::clone(&bound.node)),
                 longnames: Some(longnames),
                 boot_bound: Some(bound),
+                ..DistState::default()
+            },
+            Some(BootNode::Prepared {
+                prepared,
+                longnames,
+            }) => DistState {
+                boot_prepared: Some((prepared, longnames)),
                 ..DistState::default()
             },
             None => DistState::default(),
@@ -449,6 +481,8 @@ struct DistState {
     runtime: Option<CoreDistributionRuntime>,
     /// A boot node not yet accepting connections.
     boot_bound: Option<BoundNode>,
+    /// A boot node kernel's `net_kernel` has not yet bound and registered.
+    boot_prepared: Option<(PreparedNode, bool)>,
     /// The accept loop and EPMD lease of the boot node.
     boot_runtime: Option<CoreDistributionRuntime>,
     /// The `net_kernel` process whose on-demand bring-up is in flight.
@@ -681,12 +715,39 @@ impl NodeVmHooks {
         Ok(())
     }
 
+    /// Brings up a boot node that no `net_kernel` bound (a boot without OTP's
+    /// `net_sup`): binds and registers it natively through the bring-up, and
+    /// starts accepting. Does nothing for any other boot.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the node could not be brought up.
+    pub async fn start_unattached_boot_node(&self) -> Result<(), String> {
+        let Some((prepared, longnames)) = lock_dist(&self.dist.state).boot_prepared.take() else {
+            return Ok(());
+        };
+        let Some(bringup) = &self.dist.bringup else {
+            return Err("no distribution bring-up is configured".to_owned());
+        };
+        let NodeStartError(text) = match bringup.register(prepared).await {
+            Ok(started) => {
+                let mut state = lock_dist(&self.dist.state);
+                self.dist.install(&mut state, started, longnames);
+                return Ok(());
+            }
+            Err(error) => error,
+        };
+        Err(text)
+    }
+
     /// Ends every distribution runtime still running when the VM exits. Returns
     /// whether one ran and whether it owned an embedded EPMD.
     pub async fn finish_shutdown(&self) -> Option<bool> {
         let runtimes: Vec<CoreDistributionRuntime> = {
             let mut state = lock_dist(&self.dist.state);
             state.boot_bound = None;
+            state.boot_prepared = None;
+            state.pending = None;
             [state.boot_runtime.take(), state.runtime.take()]
                 .into_iter()
                 .flatten()
@@ -1674,6 +1735,25 @@ impl CoreSubsystemHooks for NodeVmHooks {
         };
         {
             let mut state = lock_dist(&self.dist.state);
+            if let Some((prepared, longnames)) = state.boot_prepared.take() {
+                // A `-sname`/`-name` boot: `kernel_sup`'s own `net_sup` starts its
+                // `net_kernel` child, which binds and registers the configured node.
+                if prepared.node.local_name().as_str() != qualified_name || !request.listen {
+                    state.boot_prepared = Some((prepared, longnames));
+                    return Err(atoms.intern("already_started"));
+                }
+                let node_atom = atoms.intern(&qualified_name);
+                state.starting = Some(caller_pid);
+                state.pending = Some(PendingNode {
+                    prepared,
+                    listener: None,
+                    longnames,
+                });
+                drop(state);
+                self.dist
+                    .reply(caller_pid, reply_ref_id, DistReply::Listen(node_atom));
+                return Ok(());
+            }
             if let Some(node) = &state.node {
                 // A `-sname`/`-name` boot: `kernel_sup`'s own `net_sup` starts its
                 // `net_kernel` child for the node the daemon already brought up.
@@ -1788,6 +1868,11 @@ impl CoreSubsystemHooks for NodeVmHooks {
             });
         match started {
             Ok(runtime) => {
+                if let (Some(bringup), Some(addr)) =
+                    (&self.dist.bringup, prepared.node.listen_addr())
+                {
+                    bringup.listening(&prepared.node, addr);
+                }
                 let started = StartedNode {
                     node: prepared.node,
                     runtime,
