@@ -320,7 +320,9 @@ impl Desc {
     pub(super) fn after_setopts(&mut self, cx: &mut Ctx<'_>, tail: SetTail) {
         if self.opts.active != Active::Passive {
             self.read_closed = false;
-            if self.state == STATE_CLOSED {
+            // `stype` is unset until OPEN, so a port that never had a socket
+            // takes active options silently.
+            if self.state == STATE_CLOSED && self.family.is_some() {
                 if self.close.delayed_econnreset {
                     self.close.delayed_econnreset = false;
                     self.tcp_error_message(cx, Errno::CONNRESET);
