@@ -69,6 +69,17 @@ pub fn poll_polyglot_home_turn(
     })
 }
 
+/// A same-pid apply a Rust home asked for in this turn.
+struct SamePidApply {
+    mod_name: String,
+    fun_name: String,
+    args: Vec<RawWord>,
+    catch_exceptions: bool,
+    /// Mail the Rust home took but has not received, oldest first; the apply
+    /// receives it ahead of the rest of the mailbox.
+    unread: Vec<RawWord>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drive_home_turn(
     sched_id: u16,
@@ -87,9 +98,7 @@ fn drive_home_turn(
     // 1. Retire any `Drop`-cancelled `PendingRequest`s BEFORE inspecting `MailboxQueue`!
     drain_retired_pending_requests(actor, events);
 
-    // A same-pid apply: `M`, `F`, `Args`, whether it catches, and the mail the
-    // Rust home took but has not received, which the apply receives first.
-    let mut apply_req: Option<(String, String, Vec<RawWord>, bool, Vec<RawWord>)> = None;
+    let mut apply_req: Option<SamePidApply> = None;
 
     let mut outcome = match &mut actor.exec.home {
         ExecutionHome::RustFuture(fh) => {
@@ -212,7 +221,13 @@ fn drive_home_turn(
                             .iter()
                             .map(|m| m.materialize_into(&mut actor.exec.heap))
                             .collect();
-                        apply_req = Some((mod_name, fun_name, raw_args, catch_exceptions, unread));
+                        apply_req = Some(SamePidApply {
+                            mod_name,
+                            fun_name,
+                            args: raw_args,
+                            catch_exceptions,
+                            unread,
+                        });
                     }
                     AsyncDriverCommand::SleepMs(ms) => {
                         let tok = timer_wheel.schedule(ms, pid.0);
@@ -316,7 +331,13 @@ fn drive_home_turn(
                 } => {
                     // A service takes one message per step, so its mail is
                     // still in the mailbox.
-                    apply_req = Some((mod_name, fun_name, args, catch_exceptions, Vec::new()));
+                    apply_req = Some(SamePidApply {
+                        mod_name,
+                        fun_name,
+                        args,
+                        catch_exceptions,
+                        unread: Vec::new(),
+                    });
                     TurnOutcome::YIELD
                 }
                 ServiceTurnStep::Stop { reason } => {
@@ -376,7 +397,13 @@ fn drive_home_turn(
                     catch_exceptions,
                     unread,
                 } => {
-                    apply_req = Some((mod_name, fun_name, args, catch_exceptions, unread));
+                    apply_req = Some(SamePidApply {
+                        mod_name,
+                        fun_name,
+                        args,
+                        catch_exceptions,
+                        unread,
+                    });
                     TurnOutcome::YIELD
                 }
                 FiberStep::Done(val) => TurnOutcome::completed(val),
@@ -424,7 +451,13 @@ fn drive_home_turn(
                             .chain(th.bridge.take_messages())
                             .map(|m| m.materialize_into(&mut actor.exec.heap))
                             .collect();
-                        apply_req = Some((mod_name, fun_name, raw_args, catch_exceptions, unread));
+                        apply_req = Some(SamePidApply {
+                            mod_name,
+                            fun_name,
+                            args: raw_args,
+                            catch_exceptions,
+                            unread,
+                        });
                     }
                     ThreadOutboundEffect::FinishedOk(ret_det) => {
                         let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
@@ -464,7 +497,14 @@ fn drive_home_turn(
         collect_native_home_young(actor);
     }
 
-    if let Some((mod_name, fun_name, args, catch_exceptions, unread)) = apply_req {
+    if let Some(SamePidApply {
+        mod_name,
+        fun_name,
+        args,
+        catch_exceptions,
+        unread,
+    }) = apply_req
+    {
         actor.exec.mailbox.return_unread(
             actor.hot.msg_head,
             actor.hot.prio_save_cursor,
