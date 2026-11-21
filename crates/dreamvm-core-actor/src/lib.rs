@@ -2045,6 +2045,11 @@ pub struct ColdSuspendedState {
     /// Garbage-collection trace events recorded during this turn's collections,
     /// sent with the turn's other signals.
     pub pending_gc_traces: Vec<PendingGcTrace, OriginAlloc<Processes>>,
+    /// Messages this process received, with their senders, while it was not
+    /// scheduled, to trace as `receive` once it is: OTP handles a traced
+    /// process's incoming signals after scheduling it in (`trace_schedule_in`,
+    /// then `erts_proc_sig_handle_incoming`).
+    pub pending_receive_traces: Vec<(RawWord, DetachedTerm), OriginAlloc<Processes>>,
     /// Collections are delayed: a heap check that would collect gets a heap fragment
     /// for its need instead (`F_DISABLE_GC`, `delay_garbage_collection` in erl_gc.c).
     pub gc_delayed: bool,
@@ -2138,6 +2143,7 @@ impl ColdSuspendedState {
                 sensitive: false,
                 legacy_tracer_made: 0,
                 pending_gc_traces: Vec::new_in(OriginAlloc::new()),
+                pending_receive_traces: Vec::new_in(OriginAlloc::new()),
                 gc_delayed: false,
                 max_heap_reached: None,
                 process_info_wait: None,

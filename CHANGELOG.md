@@ -350,6 +350,12 @@ sends it, and so is anything the tracee does next, even while it runs on another
 scheduler. Before, the change reached the tracee only after the caller's turn
 ended, so an event in between could go untraced.
 
+A `receive`-traced process now reports a message once it is scheduled in to
+handle it, as on OTP, so with `running` traced too `{trace, Pid, in, _}` comes
+before the message's `{trace, Pid, 'receive', Msg}`. A message that reaches a
+suspended process is reported when it resumes, or after its `in` when it is
+killed.
+
 `erlang:trace_pattern(on_load, How, FlagList)` now covers the modules loaded
 after it, instead of being accepted and ignored. It is the only mechanism BEAM
 offers for reaching code that is not loaded yet (an ordinary pattern covers the

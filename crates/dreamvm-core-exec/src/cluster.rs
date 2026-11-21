@@ -8869,13 +8869,7 @@ impl SchedulerShard {
                         other => other,
                     };
                     if receive_traced {
-                        trace_received_signal(
-                            actor,
-                            &sig,
-                            &self.dir,
-                            &self.code_server,
-                            &self.atoms,
-                        );
+                        queue_receive_trace(actor, &sig);
                     }
                     if (actor.hot.gates & gate_bits::TRACE_PROCS) != 0 {
                         trace_link_signal(actor, &sig, &self.dir, &self.code_server, &self.atoms);
@@ -9073,6 +9067,7 @@ impl SchedulerShard {
                     );
                 }
             }
+            flush_receive_traces(actor, &self.dir, &self.code_server, &self.atoms);
             // `call_time` excludes the time a call-traced process is not running
             // (`erts_schedule_time_break`, erl_process.c).
             if (actor_gates & gate_bits::TRACE_CALLS) != 0
@@ -10228,6 +10223,7 @@ impl SchedulerShard {
                 );
             }
         }
+        flush_receive_traces(&mut actor, &self.dir, &self.code_server, &self.atoms);
         self.terminated_count = self.terminated_count.wrapping_add(1);
         self.unregister_active_slot(slot_idx);
         self.dir.release_multi_scheduling_blocks(actor.hot.pid);
@@ -13101,13 +13097,9 @@ fn trace_link_signal(
     }
 }
 
-fn trace_received_signal(
-    actor: &mut Actor,
-    sig: &SignalEnvelope,
-    dir: &PidSlotDirectory,
-    code_server: &CodeServer,
-    atoms: &AtomTable,
-) {
+/// Queues the `receive` trace of a message `sig` delivers, for
+/// [`flush_receive_traces`] to send once the process is scheduled in.
+fn queue_receive_trace(actor: &mut Actor, sig: &SignalEnvelope) {
     let (sender, payload) = match sig {
         SignalEnvelope::Message { from, payload }
         | SignalEnvelope::TracedMessage { from, payload, .. } => (*from, payload),
@@ -13126,21 +13118,46 @@ fn trace_received_signal(
         }
         _ => return,
     };
-    let msg_w = payload.clone().materialize_into(&mut actor.exec.heap);
-    let pid = actor.hot.pid;
-    let event = crate::trace_ops::build_receive_trace(
-        &mut actor.exec.heap,
-        actor.exec.cold_suspended.as_deref(),
-        atoms,
-        dir,
-        pid,
-        sender,
-        msg_w,
-    );
-    actor.hot.young_top = actor.exec.heap.young_used() as u32;
-    for (tracer, det) in event {
-        send_trace(dir, code_server, atoms, tracer, pid, det);
+    ensure_cold_state(&mut actor.exec.cold_suspended)
+        .pending_receive_traces
+        .push((sender, payload.clone()));
+}
+
+/// Sends the `receive` traces of the messages queued while the process was not
+/// scheduled, now that it is (`handle_msg_tracing`, erl_proc_sig_queue.c).
+fn flush_receive_traces(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    code_server: &CodeServer,
+    atoms: &AtomTable,
+) {
+    let Some(cold) = actor.exec.cold_suspended.as_deref_mut() else {
+        return;
+    };
+    if cold.pending_receive_traces.is_empty() {
+        return;
     }
+    let pending = core::mem::replace(
+        &mut cold.pending_receive_traces,
+        Vec::new_in(OriginAlloc::new()),
+    );
+    let pid = actor.hot.pid;
+    for (sender, payload) in pending {
+        let msg_w = payload.materialize_into(&mut actor.exec.heap);
+        let event = crate::trace_ops::build_receive_trace(
+            &mut actor.exec.heap,
+            actor.exec.cold_suspended.as_deref(),
+            atoms,
+            dir,
+            pid,
+            sender,
+            msg_w,
+        );
+        for (tracer, det) in event {
+            send_trace(dir, code_server, atoms, tracer, pid, det);
+        }
+    }
+    actor.hot.young_top = actor.exec.heap.young_used() as u32;
 }
 
 /// Builds the proper list of `elems` on `heap`'s young generation.

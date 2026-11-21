@@ -8,7 +8,9 @@
 //! 0}` last (`erts_continue_exit_process`). A process killed while it waits is
 //! scheduled in to exit, so it reports `in` first. The probe covers a normal
 //! exit, a receive in between, an abnormal exit, kills and exit signals while
-//! waiting, and an exit that signals links.
+//! waiting, and an exit that signals links. With `receive` traced too, a message
+//! is traced once its process is scheduled in to handle it, after `in`: also
+//! when it arrived while the process was suspended, or just before a kill.
 
 mod support;
 
@@ -92,6 +94,44 @@ main() ->
         K3 ! go,
         receive {'DOWN', R3, _, _, _} -> ok end,
         collect(K3) end),
+    %% A message is traced as received once its process is scheduled in to
+    %% handle it: `in` first (`trace_schedule_in`, then
+    %% `erts_proc_sig_handle_incoming`).
+    line("receive_after_in", run([running, 'receive'], wait)),
+    line("receive_while_suspended", begin
+        S = spawn(?MODULE, worker, [wait]),
+        waiting(S),
+        1 = erlang:trace(S, true, [running, exiting, 'receive', {tracer, self()}]),
+        erlang:suspend_process(S),
+        S ! early,
+        S ! go,
+        timer:sleep(20),
+        RS = monitor(process, S),
+        true = erlang:resume_process(S),
+        timer:sleep(20),
+        S ! stop,
+        receive {'DOWN', RS, _, _, _} -> ok end,
+        collect(S) end),
+    line("receive_then_killed_suspended", begin
+        KS = spawn(fun() -> receive never -> ok end end),
+        waiting(KS),
+        1 = erlang:trace(KS, true, [running, exiting, 'receive', {tracer, self()}]),
+        erlang:suspend_process(KS),
+        KS ! early,
+        timer:sleep(20),
+        RKS = monitor(process, KS),
+        exit(KS, kill),
+        receive {'DOWN', RKS, _, _, _} -> ok end,
+        collect(KS) end),
+    line("receive_then_killed_waiting", begin
+        KW = spawn(fun() -> receive never -> ok end end),
+        waiting(KW),
+        1 = erlang:trace(KW, true, [running, exiting, 'receive', {tracer, self()}]),
+        RKW = monitor(process, KW),
+        KW ! early,
+        exit(KW, kill),
+        receive {'DOWN', RKW, _, _, _} -> ok end,
+        collect(KW) end),
     halt(0).
 "#;
 
@@ -113,6 +153,6 @@ fn running_and_exiting_events_match_pinned_otp() {
         &[],
         "dream_running_probe:main().",
         &[],
-        8,
+        12,
     );
 }
