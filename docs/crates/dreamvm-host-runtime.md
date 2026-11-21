@@ -161,8 +161,10 @@ other child requests keep their order.
 
 The crate owns integration rather than protocol semantics. Process state stays
 in `dreamvm-sched`; codecs and message types stay in `dreamvm-nif` and
-`dreamvm-messaging`; gen_server, supervisor, file, I/O, global, pg, and erpc
-behavior stays in the corresponding erly core crates.
+`dreamvm-messaging`; gen_server, supervisor, file, I/O, global, and erpc
+behavior stays in the corresponding erly core crates. There is no Rust `pg`
+host: OTP's own `pg.beam` serves every scope, and a Rust process joins it like
+a BEAM process does (`tests/pg_beam_membership.rs`).
 
 Rust child startup preserves the public terminal boundary. A constructor panic
 before it returns the body is `FactoryPanicked`. Once a body is seated, a panic
@@ -178,44 +180,6 @@ Application authors should depend on [`dreamvm-native`](dreamvm-native.md).
 That facade curates this crate's author-facing API and hides most runtime
 plumbing. Direct dependencies on `dreamvm-host-runtime` are for VM assembly,
 host adapters, and focused integration tests.
-
-### Process-group host identity
-
-The optional `PgHostHandle` is bound to one exact active distribution
-incarnation. Runtime assembly first activates the `VmIdentityDomain`, then
-calls `PgHostHandle::spawn_in_domain` with that same domain and the scheduler
-lanes (`PgSchedulerWiring`) the host gives each scope a resident process from.
-The host's pids, monitors, and registered scope state therefore carry the real
-node name and creation rather than a guessed creation or a second identity
-authority.
-
-Each scope is a real resident in that scheduler's `ResidentStore`, and each
-owns its own `DreamSubstrateTx` bound to that pid. Both halves are correctness
-requirements rather than conveniences: a monitor, a name registration, or an
-outbound send from an identity the resident owner does not know is dropped or
-refused, and a substrate shared across scopes would stamp the first scope's pid
-on every scope's protocol traffic, collapsing two scopes into one peer identity
-on the far side.
-
-A dormant or terminal domain is rejected with a typed error. Every later host
-command atomically verifies that the domain is still in the captured
-incarnation. Distribution restart does not rebind an existing host: teardown
-shuts it down, and assembly creates a fresh host after the new incarnation is
-active. This explicit recreation rule prevents stale local identities from
-being accepted after a node restart.
-
-The managed scope also serves the local `'$gen_call'` subscription and
-unsubscription forms (`{subscribe, scope}`, `{subscribe, {group, Group}}`, and
-`{unsubscribe, Ref}`) used by `Fiber::pg_monitor` and OTP `pg`. It admits only a
-live resident subscriber in this VM, monitors the subscriber process directly in
-the scope registry, replies with the subscription `Ref` and membership snapshot,
-and removes the subscription automatically on subscriber DOWN. Outbound host
-membership notifications maintain a shared atomic count probe (`PgHostEventsProbe`)
-conserved across enqueue and drain so idle scheduler polls avoid locking the
-notification queue. Foreign, dead, or
-malformed subscription requests are refused with `{error, {pg_error, host}}` when
-the original gen-call route can still deliver it; this managed-host error is not
-OTP's lexical `pg:monitor/2` error.
 
 ## Compile-time capabilities
 
@@ -1231,7 +1195,6 @@ The `beam` feature adds adapters for runtime-owned OTP services:
 | `install_global_host` | Local global-name registration and lookup |
 | `install_net_kernel_host` | Node state, connect requests, tick synchronization, and node event forwarding |
 | `install_erpc_host` | Supervised host endpoint for erpc spawn requests |
-| `PgHostHandle` | Optional pg compatibility host and peer-event bridge |
 
 The two `net_kernel` installers take the tick time in different units, and the
 split is deliberate. `install_net_kernel_host` takes whole seconds, the unit
@@ -1279,15 +1242,6 @@ The I/O host keeps OTP's formatter/device separation. In particular,
 validates the resulting chardata before dispatching it to the sink. A negative
 integer, surrogate, or value above U+10FFFF produces `{error, format}` without
 partial sink output, which `io:format/2` exposes as a device-cause `badarg`.
-
-`PgHostHandle` query methods synchronously admit commands to the host's ordered
-lane and return futures for their replies. The BIF adapter converts those
-futures to native traps, parking only the calling process. Dropping a reply
-future does not cancel an admitted operation. Subscription references and
-their `(owner, scope)` provenance live in the host task so a later ordered
-owner-exit command can clean up a monitor even when its reply was abandoned.
-The cleanup mechanism is complete, but the current scheduler assembly does not
-yet invoke the pg-specific process-exit hook automatically.
 
 The global host monitors every pid it registers a name for, and its drive loop
 routes the resulting `{'DOWN', ...}` back into the registry so a holder that
@@ -1543,9 +1497,7 @@ runtime remains the embedder's responsibility.
   cannot honor.
 - The daemon does not boot an erpc host: inbound erpc continues through the
   BEAM distribution path, and `install_erpc_host` stays available until a
-  scheduler-side forward exists. The pg host is an
-  optional compatibility path rather than the interpreter's live `pg:*`
-  implementation.
+  scheduler-side forward exists.
 
 Durable product work belongs in the [backlog](../process/backlog.md) or the
 [Rust interop issue register](../process/rust-interop-known-issues.md), not in a

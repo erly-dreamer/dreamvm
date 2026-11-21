@@ -931,7 +931,6 @@ dependencies = [
  "erly-global-host-core",
  "erly-io-host-core",
  "erly-node-substrate",
- "erly-pg-host-core",
  "erly-supervisor-host-core",
  "erly-symbols",
  "futures-util",
@@ -2010,16 +2009,6 @@ version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-pg-host-core"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
  "erly-symbols",
  "thiserror",
 ]

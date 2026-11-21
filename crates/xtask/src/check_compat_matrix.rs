@@ -255,9 +255,6 @@ fn collect_hosted_modules(workspace_root: &Path) -> Result<HashSet<String>, Stri
             if text.contains("CoreNetKernelHost") || text.contains("\"net_kernel\"") {
                 modules.insert("net_kernel".to_string());
             }
-            if text.contains("CorePgHost") {
-                modules.insert("pg".to_string());
-            }
             if text.contains("CoreCodeHost") {
                 modules.insert("code_server".to_string());
             }

@@ -137,7 +137,7 @@ accept queue.
 
 | Module | Status | Notes |
 | ------ | ------ | ----- |
-| `pg` | faithful | OTP's own `pg.beam` serves every scope, including the kernel's default scope and distributed groups. Join, leave, reads, monitoring (including `monitor/3` `{tag, UserTag}`), demonitor flush, process-exit cleanup, and cross-node synchronization are covered by OTP differential and Phoenix.PubSub evidence. |
+| `pg` | auto-loaded | Real OTP `pg.beam` auto-loaded and the only `pg` authority: it serves every scope, including the kernel's default scope, distributed groups, and Rust processes as members. Join, leave, reads, monitoring (including `monitor/3` `{tag, UserTag}`), demonitor flush, process-exit cleanup, and cross-node synchronization are covered by OTP differential and Phoenix.PubSub evidence. |
 | `global` | auto-loaded | Real OTP `global.beam` auto-loaded. Used by `global_group`. Cross-node `register_name`/`sync`/`whereis_name`/`registered_names` converge on a multi-node cluster and match C BEAM on the name-conflict path (first register wins, a racing register is rejected, the registry settles to one owner). Covered by the `global_converge` and `global_conflict_diff` acceptance differentials. The cluster-wide lock protocol behind `set_lock/1,2,3`, `del_lock/1,2`, and `trans/2,3,4` works across nodes: a granted lock replicates to every node named in the call, a different `LockRequesterId` is refused while it is held, the holder's own requester id is granted, and a lock whose holder's node dies is released on the survivors. Verified against a real C BEAM node in the same cluster by the `global_trans_lock_diff` differential, in both directions. |
 | `global_group` | auto-loaded | Real OTP `global_group.beam`. |
 

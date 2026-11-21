@@ -29,7 +29,6 @@ beam = [
     "dep:erly-file-host-core",
     "dep:erly-global-host-core",
     "dep:erly-io-host-core",
-    "dep:erly-pg-host-core",
     "dep:inventory",
     "dreamvm-core-actor/beam",
 ]
@@ -55,7 +54,6 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-fiber = { path = "../dreamvm-fiber" }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim", optional = true }
-erly-pg-host-core = { workspace = true, optional = true }
 erly-node-substrate = { workspace = true }
 erly-genserver-core = { workspace = true }
 erly-supervisor-host-core = { workspace = true }

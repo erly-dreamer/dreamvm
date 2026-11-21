@@ -1,22 +1,23 @@
-//! All 7 `erly-*-host-core` OTP runtime hosts wired directly onto
+//! The six `erly-*-host-core` OTP runtime hosts wired directly onto
 //! `dreamvm_core_actor::substrate::{ActorKernelHandle, DirectNodeSubstrate, QueuedNodeSubstrate}`:
 //!
 //! 1. [`CoreSupervisorHost`] (`erly-supervisor-host-core`, available in both
 //!    `native-processes` and `beam`): `one_for_one`, `one_for_all`, `rest_for_one`,
 //!    restart intensity, `auto_shutdown`, and dynamic child management.
-//! 2. `CorePgHost` (`erly-pg-host-core`, `beam`): per-scope process-group
-//!    registries with automatic member and subscriber cleanup on `DOWN`.
-//! 3. `CoreGlobalHost` (`erly-global-host-core`, `beam`): `global_name_server`
+//! 2. `CoreGlobalHost` (`erly-global-host-core`, `beam`): `global_name_server`
 //!    with lock-free `is_process_alive` dead-holder release.
-//! 4. `CoreCodeHost` (`erly-code-host-core`, `beam`): `code_server` serving
+//! 3. `CoreCodeHost` (`erly-code-host-core`, `beam`): `code_server` serving
 //!    `get_object_code` and `all_loaded` over `$gen_call` and `{code_call, ...}`.
-//! 5. `CoreIoHost` (`erly-io-host-core`, `beam`): `group_leader`
+//! 4. `CoreIoHost` (`erly-io-host-core`, `beam`): `group_leader`
 //!    `{io_request, From, ReplyAs, Req} -> {io_reply, ReplyAs, Reply}`.
-//! 6. `CoreFileHost` (`erly-file-host-core`, `beam`): sandboxed `file_server_2`
+//! 5. `CoreFileHost` (`erly-file-host-core`, `beam`): sandboxed `file_server_2`
 //!    and streaming file device PIDs driven over `QueuedNodeSubstrate`.
-//! 7. `CoreErpcHost` (`erly-erpc-host-tokio`, `beam`): async `SpawnRequest`
+//! 6. `CoreErpcHost` (`erly-erpc-host-tokio`, `beam`): async `SpawnRequest`
 //!    `erpc:execute_call/4` execution + `SpawnReply` + monitor-down result delivery
 //!    over `QueuedNodeSubstrate`.
+//!
+//! There is no `pg` host: OTP's own `pg.beam` is the only `pg` authority, for
+//! Rust processes as for BEAM ones.
 
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "beam")]
@@ -45,8 +46,6 @@ use erly_node_substrate::{
     GenCallEnvelope, LinkTarget, SendTarget, SpawnRequest, SpawnResponse, TimerError,
 };
 use erly_node_substrate::{NodeSubstrate, SpawnOptions, SubstrateEvent};
-#[cfg(feature = "beam")]
-use erly_pg_host_core::{PgHost, PgHostError};
 use erly_supervisor_host_core::{
     AutoShutdown, ChildCounts, ChildSpec, ChildStatus, ChildType, Modules, RestartStrategy,
     RestartType, Shutdown, SupervisorHost, SupervisorHostError, WhichChild,
@@ -438,136 +437,7 @@ impl CoreSupervisorHost {
 }
 
 // ============================================================================
-// 2. `CorePgHost` (`erly-pg-host-core` over `DirectNodeSubstrate` — `beam`)
-// ============================================================================
-
-/// Snapshot of `(Group, Members)` entries returned by [`CorePgHost::monitor_scope`].
-#[cfg(feature = "beam")]
-pub type CorePgScopeSnapshot = Vec<(EtfTerm, Vec<ErlPid>)>;
-
-/// Per-scope `pg` process-group host driven synchronously over [`DirectNodeSubstrate`].
-#[cfg(feature = "beam")]
-pub struct CorePgHost {
-    kernel: ActorKernelHandle,
-    substrate: DirectNodeSubstrate,
-    pg: PgHost<CoreMailbox>,
-}
-
-#[cfg(feature = "beam")]
-impl CorePgHost {
-    /// Spawns and registers a `pg` scope under `scope_name` on `kernel`.
-    pub fn new(
-        kernel: &ActorKernelHandle,
-        scope_name: &str,
-    ) -> Result<Self, PgHostError<CoreSubstrateError>> {
-        let scope = Atom::from_utf8(scope_name.as_bytes()).map_err(|e| {
-            PgHostError::Substrate(CoreSubstrateError::TermConversion(e.to_string()))
-        })?;
-        let mut substrate = kernel.direct_substrate();
-        let mut pg = PgHost::with_substrate(&mut substrate, scope)?;
-        pg.enable_peer_broadcast(&mut substrate, &[])?;
-        Ok(Self {
-            kernel: kernel.clone(),
-            substrate,
-            pg,
-        })
-    }
-
-    /// Returns the registered scope process PID.
-    #[inline(always)]
-    #[must_use]
-    pub fn pid(&self) -> &ErlPid {
-        self.pg.self_pid()
-    }
-
-    /// Joins `pids` to `group` (`pg:join/3`).
-    pub fn join_many(
-        &mut self,
-        group: EtfTerm,
-        pids: &[ErlPid],
-    ) -> Result<(), PgHostError<CoreSubstrateError>> {
-        self.pg
-            .join_many(&mut self.substrate, group, pids.to_vec())?;
-        self.kernel.service();
-        Ok(())
-    }
-
-    /// Removes `pids` from `group` (`pg:leave/3`).
-    pub fn leave_many(
-        &mut self,
-        group: &EtfTerm,
-        pids: &[ErlPid],
-    ) -> Result<(), PgHostError<CoreSubstrateError>> {
-        self.pg.leave_many(&mut self.substrate, group, pids)?;
-        self.kernel.service();
-        Ok(())
-    }
-
-    /// Returns local members of `group` (`pg:get_local_members/2`).
-    #[must_use]
-    pub fn get_local_members(&self, group: &EtfTerm) -> Vec<ErlPid> {
-        self.pg.get_local_members(group)
-    }
-
-    /// Returns all members of `group` (`pg:get_members/2`).
-    #[must_use]
-    pub fn get_members(&self, group: &EtfTerm) -> Vec<ErlPid> {
-        self.pg.get_members(group)
-    }
-
-    /// Lists all non-empty groups (`pg:which_groups/1`).
-    #[must_use]
-    pub fn which_groups(&self) -> Vec<EtfTerm> {
-        self.pg.which_groups()
-    }
-
-    /// Subscribes `subscriber` to scope-wide membership updates (`pg:monitor_scope/1`).
-    pub fn monitor_scope(
-        &mut self,
-        subscriber: ErlPid,
-    ) -> Result<(ErlRef, CorePgScopeSnapshot), PgHostError<CoreSubstrateError>> {
-        let out = self.pg.monitor_scope(&mut self.substrate, subscriber)?;
-        self.kernel.service();
-        Ok(out)
-    }
-
-    /// Subscribes `subscriber` to a single `group` (`pg:monitor/2`).
-    pub fn monitor_group(
-        &mut self,
-        group: EtfTerm,
-        subscriber: ErlPid,
-    ) -> Result<(ErlRef, Vec<ErlPid>), PgHostError<CoreSubstrateError>> {
-        let out = self.pg.monitor(&mut self.substrate, group, subscriber)?;
-        self.kernel.service();
-        Ok(out)
-    }
-
-    /// Removes an active subscription (`pg:demonitor/2`).
-    pub fn demonitor(&mut self, ref_: &ErlRef) -> bool {
-        let removed = self.pg.demonitor(&mut self.substrate, ref_.clone());
-        self.kernel.service();
-        removed
-    }
-
-    /// Drains pending `'DOWN'` monitor notifications in the scope mailbox so exited
-    /// members and subscribers are evicted automatically!
-    pub fn step_events(&mut self) -> Result<usize, PgHostError<CoreSubstrateError>> {
-        self.kernel.service();
-        let mut count = 0usize;
-        while let Some(raw_etf) = self.pg.mailbox().try_recv() {
-            let ev = classify_mailbox_etf_event(raw_etf, false);
-            if matches!(ev, SubstrateEvent::MonitorDown { .. }) {
-                count += 1;
-                self.pg.handle_event(&mut self.substrate, ev)?;
-            }
-        }
-        self.kernel.service();
-        Ok(count)
-    }
-}
-
-// ============================================================================
-// 3. `CoreGlobalHost` (`erly-global-host-core` over `DirectNodeSubstrate` — `beam`)
+// 2. `CoreGlobalHost` (`erly-global-host-core` over `DirectNodeSubstrate` — `beam`)
 // ============================================================================
 
 /// Local-node `global_name_server` host driven over [`DirectNodeSubstrate`] with
@@ -705,7 +575,7 @@ fn serve_global_call(
 }
 
 // ============================================================================
-// 4. `CoreCodeHost` (`erly-code-host-core` over `DirectNodeSubstrate` — `beam`)
+// 3. `CoreCodeHost` (`erly-code-host-core` over `DirectNodeSubstrate` — `beam`)
 // ============================================================================
 
 /// Read-only `code_server` query host (`get_object_code` / `all_loaded`) driven
@@ -758,7 +628,7 @@ impl CoreCodeHost {
 }
 
 // ============================================================================
-// 5. `CoreIoHost` (`erly-io-host-core` over `DirectNodeSubstrate` — `beam`)
+// 4. `CoreIoHost` (`erly-io-host-core` over `DirectNodeSubstrate` — `beam`)
 // ============================================================================
 
 /// Thread-safe capturing [`IoSink`] collecting rendered output text for tests
@@ -868,7 +738,7 @@ impl<S: IoSink> CoreIoHost<S> {
 }
 
 // ============================================================================
-// 6. `CoreFileHost` (`erly-file-host-core` over `QueuedNodeSubstrate` — `beam`)
+// 5. `CoreFileHost` (`erly-file-host-core` over `QueuedNodeSubstrate` — `beam`)
 // ============================================================================
 
 #[cfg(feature = "beam")]
@@ -1105,7 +975,7 @@ impl CoreFileHost {
 }
 
 // ============================================================================
-// 7. `CoreErpcHost` (`erly-erpc-host-tokio` over `QueuedNodeSubstrate` — `beam`)
+// 6. `CoreErpcHost` (`erly-erpc-host-tokio` over `QueuedNodeSubstrate` — `beam`)
 // ============================================================================
 
 #[cfg(feature = "beam")]

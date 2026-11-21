@@ -30,7 +30,6 @@ pub use native_pool::{NativeActorPool, NativeCompletedRecord};
 #[cfg(feature = "beam")]
 pub use otp_hosts::{
     CoreCapturingIoSink, CoreCodeHost, CoreErpcHost, CoreFileHost, CoreGlobalHost, CoreIoHost,
-    CorePgHost, CorePgScopeSnapshot,
 };
 pub use otp_hosts::{CoreChildStarter, CoreSupervisedChild, CoreSupervisorHost};
 

@@ -248,12 +248,6 @@ that require measurement before adoption:
   instead of `Pin<Box<dyn Future<...>>>` removes one erasure box per child
   spawn while enlarging the caller future. Measure spawn CPU, enclosing future
   byte size, and net allocations across async, thread, and fiber spawns.
-- **Scalar local-occurrence query for PG member death (`task.rs`):** explicit
-  `PgHostHandle::member_down` cleanup calls `get_local_members(&group)` (which
-  clones the group's `Vec<Pid>` in `erly-pg-host-core`) only to count matching
-  occurrences before calling `leave` once per occurrence. Adding a borrowed or
-  scalar occurrence-count query to `erly-pg-host-core` removes the per-group
-  member vector clone.
 
 ## Classic listener accept queue container (`Vec` vs `VecDeque`)
 

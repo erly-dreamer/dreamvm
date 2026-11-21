@@ -255,7 +255,6 @@ erly-node-substrate-conformance = { path = "../erly/crates/erly-node-substrate-c
 # v0.5 C6: host-side pg scope registry (dreamvm-host-runtime). The sans-io core,
 # driven over DreamSubstrateTx -- DREAM brings its own substrate, so it does not
 # consume the tokio bridge.
-erly-pg-host-core = { path = "../erly/crates/erly-pg-host-core" }
 # ADR 0015 C9: erpc spawn-request host (dreamvm-host-runtime). Drives erly's
 # ErpcHost over DreamSubstrateTx; replies route through HostOp::SpawnReply.
 erly-erpc-host-tokio = { path = "../erly/crates/erly-erpc-host-tokio" }

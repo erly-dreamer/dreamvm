@@ -185,6 +185,23 @@ pg:join(my_workers, self()).
 Pids = pg:get_members(my_workers).
 ```
 
+A Rust process is a member like any other. Its pid joins through OTP's own
+`pg`, here from a [`Node`](../reference/rust-sdk/embedding.md) handle:
+
+```rust,ignore
+let pid = OwnedTerm::encode(&worker.pid())?;
+let ok: Atom = node.eval_blocking(
+    "pg",
+    "join",
+    &[OwnedTerm::from_atom(atom("my_workers")), pid],
+    Duration::from_secs(5),
+)?;
+```
+
+The scope monitors the Rust process and drops it when it exits. A Rust process
+that monitors a group receives `{Ref, join | leave, Group, Pids}` as
+`Delivery::PgJoin` and `Delivery::PgLeave`.
+
 `pg` is eventually consistent: during a partition each side sees its own
 members, and the views merge on reconnect. Treat a member list as a recent
 snapshot.
