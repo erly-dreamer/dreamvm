@@ -444,14 +444,9 @@ mod tests {
         assert_eq!(roots[0], roots[1]);
         assert_eq!(roots[0].ptr_space(), SPACE_OLD);
         assert_eq!(heap.old.len(), 38);
-        // A tuple and an off-heap binary reference (two words here), padded to OTP's
-        // size for them: three words and an eight-word off-heap binary.
-        assert_eq!(heap.old_top, 3 + 8);
-        assert_eq!(
-            heap.old[5],
-            RawWord::tuple_header(5),
-            "one dead filler tuple"
-        );
+        assert_eq!(heap.old_top, 3 + 2, "a tuple and an off-heap binary reference");
+        // OTP's copies take three words and an eight-word off-heap binary.
+        assert_eq!(heap.old_heap_words(), 3 + 8);
         let bin = heap.old[2];
         assert_eq!(bin.tag(), TAG_BOXED);
         assert!(heap.bins.slots[0].in_old);
