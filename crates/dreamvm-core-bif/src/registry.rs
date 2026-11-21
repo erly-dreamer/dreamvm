@@ -3495,16 +3495,19 @@ fn cbif_erlang_list_to_pid_1<'call>(
     if node != 0 {
         return BifRet::err(BifErr::BadArg);
     }
-    let (Ok(id), Ok(ser)) = (u32::try_from(id), u16::try_from(ser)) else {
+    // `<0.Number.Serial>` names the local pid with those wire numbers. OTP takes a
+    // number below 2^28 and any 32-bit serial; a DREAM pid word holds a serial below
+    // 2^24 (its scheduler home and generation), so a larger one is `badarg`.
+    if id > (1 << 28) - 1 {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let (Ok(id), Ok(ser)) = (u32::try_from(id), u32::try_from(ser)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let sched = ((id >> 16) & 0x3FFF) as u16;
-    let slot = id & 0xFFFF;
-    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::local_pid(
-        sched,
-        ser & 0x3FFF,
-        slot,
-    )))
+    let Some(pid) = RawWord::local_pid_from_numbers(id, ser) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    BifRet::ok(BifVal::from_raw_unchecked_call(pid))
 }
 
 fn cbif_erlang_ref_to_list_1<'call>(

@@ -1380,11 +1380,9 @@ fn encode_term_body_core(
                     encode_atom_core_id(atom_id, ctx.atoms, minor_version, out)?;
                     continue;
                 }
-                if let Some((sched_home, generation, local_pid_id)) = w.as_pid() {
+                if let Some((local_pid_id, serial)) = w.local_pid_numbers() {
                     out.push(TAG_NEW_PID_EXT);
                     let creation = encode_local_node_core(ctx, opts.local, minor_version, out)?;
-                    let serial =
-                        ((u32::from(sched_home) & 0x3FF) << 14) | (u32::from(generation) & 0x3FFF);
                     out.extend_from_slice(&local_pid_id.to_be_bytes());
                     out.extend_from_slice(&serial.to_be_bytes());
                     out.extend_from_slice(&creation.to_be_bytes());

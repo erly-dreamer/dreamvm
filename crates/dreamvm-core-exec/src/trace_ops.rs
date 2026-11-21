@@ -4748,15 +4748,8 @@ pub(crate) fn try_eval_internal_state_bif(
             .available_internal_state
             .swap(on, core::sync::atomic::Ordering::AcqRel);
         if on {
-            let pid = env
-                .self_pid
-                .as_pid()
-                .map_or_else(String::new, |(sched, serial, slot)| {
-                    format!(
-                        "<0.{}.{serial}>",
-                        (u32::from(sched) << 16) | (slot & 0xFFFF)
-                    )
-                });
+            let pid =
+                dreamvm_core_heap::term_printer::local_pid_text(env.self_pid).unwrap_or_default();
             let node = kctx
                 .dir
                 .subsystems()

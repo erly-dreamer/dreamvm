@@ -83,9 +83,8 @@ pub fn render_term<'a, S: TermSource<'a>>(
 
 /// `pid_to_list/1` spelling of a local pid.
 pub fn local_pid_text(word: RawWord) -> Option<String> {
-    let (sched, serial, slot) = word.as_pid()?;
-    let id = (u32::from(sched) << 16) | (slot & 0xFFFF);
-    Some(format!("<0.{id}.{serial}>"))
+    let (number, serial) = word.local_pid_numbers()?;
+    Some(format!("<0.{number}.{serial}>"))
 }
 
 /// `port_to_list/1` spelling of a local port.

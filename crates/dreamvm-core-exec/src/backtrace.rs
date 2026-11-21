@@ -92,9 +92,8 @@ fn render_word(heap: &RegionOwner, atoms: &AtomTable, word: RawWord) -> String {
     if word.is_nil() {
         return "[]".to_owned();
     }
-    if let Some((sched, serial, slot)) = word.as_pid() {
-        let id = (u32::from(sched) << 16) | (slot & 0xFFFF);
-        return format!("<0.{id}.{serial}>");
+    if let Some(text) = dreamvm_core_heap::term_printer::local_pid_text(word) {
+        return text;
     }
     if word.as_port().is_some() {
         return "#Port<...>".to_owned();

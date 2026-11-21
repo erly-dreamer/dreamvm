@@ -330,6 +330,33 @@ impl RawWord {
         }
     }
 
+    /// The `(Number, Serial)` a local pid has on the wire (`NEW_PID_EXT`) and in
+    /// `pid_to_list/1`: its slot, and its scheduler home above its generation.
+    #[inline]
+    pub const fn local_pid_numbers(self) -> Option<(u32, u32)> {
+        match self.as_pid() {
+            Some((sched_home, generation, slot)) => Some((
+                slot,
+                ((sched_home as u32 & 0x3FF) << 14) | (generation as u32 & 0x3FFF),
+            )),
+            None => None,
+        }
+    }
+
+    /// The local pid with these wire numbers, if a pid word can hold them: the
+    /// serial must fit a scheduler home and a generation (24 bits).
+    #[inline]
+    pub const fn local_pid_from_numbers(number: u32, serial: u32) -> Option<Self> {
+        if serial >> 24 != 0 {
+            return None;
+        }
+        Some(Self::local_pid(
+            ((serial >> 14) & 0x3FF) as u16,
+            (serial & 0x3FFF) as u16,
+            number,
+        ))
+    }
+
     #[inline(always)]
     pub const fn port(local_id: u32, generation: u16) -> Self {
         Self((((generation as u64) & 0x3FFF) << 40) | ((local_id as u64) << 8) | IMM_PORT_TAG)

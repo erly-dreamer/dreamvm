@@ -14,9 +14,9 @@ buffers, scheduler, I/O, or bytecode decoder.
 
 ## Scope
 
-- **64-bit tagged words (`RawWord`, `PrimaryTag`, `SpaceId`).** Encodes signed
-  61-bit small integers (`TAG_SMALL = 0b000`, `SMALL_MIN..=SMALL_MAX`),
-  immediates (`TAG_IMM = 0b001`: `NIL_RAW`, `EMPTY_TUPLE_RAW`,
+- **64-bit tagged words (`RawWord`, `PrimaryTag`, `SpaceId`).** Encodes small
+  integers in OTP's 60-bit range (`TAG_SMALL = 0b000`, `SMALL_MIN..=SMALL_MAX`,
+  `-2^59..2^59`), immediates (`TAG_IMM = 0b001`: `NIL_RAW`, `EMPTY_TUPLE_RAW`,
   `NON_VALUE_RAW`, `CATCH_VAL_RAW`, atoms, local PIDs, and local ports),
   direct pointers carrying a 2-bit `SpaceId` (`Young`, `Old`, `Literal`,
   `Detached`) for `Cons` (`0b010`), `Tuple` (`0b011`), and `Boxed` (`0b100`),
@@ -72,6 +72,9 @@ buffers, scheduler, I/O, or bytecode decoder.
   `NodeIdentityTable` and `erly_symbols::{Atom, Pid, Port, Ref, NodeName, Mfa}`:
   - Enforces OTP's `MAX_ATOM_CHARACTERS = 255` Unicode scalar-value cap via
     `intern_atom_checked`, `intern_erly_atom`, and `resolve_erly_atom`.
+  - A local pid's `(Number, Serial)` (`local_pid_numbers`,
+    `local_pid_from_numbers`) is its slot and its scheduler home above its
+    generation; `NEW_PID_EXT`, `pid_to_list/1` and `list_to_pid/1` all use it.
   - Provides zero-allocation register-passed local immediate helpers
     (`LocalPidParts`, `LocalPortParts`, `atom_index_to_raw_word`,
     `local_pid_to_raw_word`, `local_port_to_raw_word`,

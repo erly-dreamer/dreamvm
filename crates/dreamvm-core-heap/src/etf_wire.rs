@@ -1815,7 +1815,7 @@ fn encode_term_body_with_cache(
                     encode_atom_id(atom_id, atoms, dist_cache.as_deref_mut(), out)?;
                     continue;
                 }
-                if let Some((sched_home, generation, local_pid_id)) = w.as_pid() {
+                if let Some((local_pid_id, serial)) = w.local_pid_numbers() {
                     out.push(TAG_NEW_PID_EXT);
                     let creation = encode_local_node(
                         local_id,
@@ -1824,8 +1824,6 @@ fn encode_term_body_with_cache(
                         dist_cache.as_deref_mut(),
                         out,
                     )?;
-                    let serial =
-                        ((u32::from(sched_home) & 0x3FF) << 14) | (u32::from(generation) & 0x3FFF);
                     out.extend_from_slice(&local_pid_id.to_be_bytes());
                     out.extend_from_slice(&serial.to_be_bytes());
                     out.extend_from_slice(&creation.to_be_bytes());
@@ -3891,10 +3889,8 @@ fn decode_term_body_with_arena(
                 } else if id > MAX_INTERNAL_PID_NUMBER {
                     // `dec_pid`: this node's pid number must fit an internal pid.
                     return Err(EtfDecodeErr::BadArg);
-                } else if (serial >> 24) == 0 {
-                    let generation = (serial & 0x3FFF) as u16;
-                    let sched_home = ((serial >> 14) & 0x3FF) as u16;
-                    Some(RawWord::local_pid(sched_home, generation, id))
+                } else if let Some(pid) = RawWord::local_pid_from_numbers(id, serial) {
+                    Some(pid)
                 } else {
                     let slot = if opts.safe {
                         lookup_node_readonly(nodes, &node_name, creation)
