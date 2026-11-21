@@ -276,6 +276,7 @@ pub(super) fn parse_loaded_sys_config(
             DaemonError::usage(message)
         }
     })?;
+    let configfd = descriptor.map(|fd| (fd, sys_config_to_etf(&config)));
     let config = config
         .resolved_with(|path| read_sys_config_include(path, include_dir, embedded))
         .map_err(|error| {
@@ -286,7 +287,44 @@ pub(super) fn parse_loaded_sys_config(
                 DaemonError::usage(message)
             }
         })?;
-    Ok(LoadedSysConfig { display, config })
+    Ok(LoadedSysConfig {
+        display,
+        config,
+        configfd,
+    })
+}
+
+/// The configuration term `application_controller` parses from a source,
+/// with include paths still as strings.
+fn sys_config_to_etf(config: &erly_config::SysConfig) -> erly_etf::Term {
+    use erly_config::SysConfigEntry;
+    use erly_etf::Term;
+
+    let proper = |elements: Vec<Term>| Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    };
+    proper(
+        config
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                SysConfigEntry::App { name, env } => Term::Tuple(vec![
+                    Term::Atom(name.clone()),
+                    proper(
+                        env.iter()
+                            .map(|(key, value)| {
+                                Term::Tuple(vec![Term::Atom(key.clone()), value.clone()])
+                            })
+                            .collect(),
+                    ),
+                ]),
+                SysConfigEntry::Include { path } => {
+                    proper(path.chars().map(|ch| Term::Integer(ch as i32)).collect())
+                }
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn configfd_boot_context(

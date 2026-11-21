@@ -2027,7 +2027,11 @@ pub struct CodeServerShared {
     /// The VM's global literal pool: every module's literals and every persistent term.
     pub literals: Arc<dreamvm_core_heap::literal_pool::LiteralPool>,
     pub persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
-    pub app_env: dreamvm_core_heap::app_env::AppEnvTable,
+    pub app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
+    /// `init`'s configuration-descriptor map (`init:get_configfd/1`,
+    /// `init:set_configfd/2`): the configuration read from each `-configfd`
+    /// descriptor, so it is never read twice, and any term a caller stores.
+    pub config_descriptors: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
     pub nodes: Arc<dreamvm_core_word::NodeIdentityTable>,
     pub local_vm_id: std::sync::RwLock<dreamvm_core_heap::etf_wire::VmIdentity>,
     pub real_application_controller: core::sync::atomic::AtomicBool,
@@ -2192,12 +2196,11 @@ impl CodeServer {
                 mod_gen_epochs,
                 ets: dreamvm_core_heap::ets::EtsRegistry::new(),
                 resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable::new(),
-                persistent_terms:
-                    dreamvm_core_heap::persistent_term::CorePersistentTermTable::with_literals(
-                        Arc::clone(&literals),
-                    ),
-                literals,
-                app_env: dreamvm_core_heap::app_env::AppEnvTable::new(),
+                persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(
+                ),
+                app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
+                config_descriptors:
+                    dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
                 nodes: Arc::new(dreamvm_core_word::NodeIdentityTable::new()),
                 local_vm_id: std::sync::RwLock::new(dreamvm_core_heap::etf_wire::VmIdentity {
                     node_atom_id: 0,

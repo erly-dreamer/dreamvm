@@ -317,6 +317,13 @@ fn run_core_node_inner(
         append_init_flag_group(&mut post_boot_flags, key, vec![node.clone()]);
     }
     vm.set_init_args(boot_flags, plain_args.clone());
+    vm.set_config_descriptors(
+        launch_state
+            .loaded_sys_config
+            .iter()
+            .flatten()
+            .filter_map(|loaded| loaded.configfd.clone()),
+    );
 
     let health_ready = ReadyFlag::new();
     if config.health.enabled

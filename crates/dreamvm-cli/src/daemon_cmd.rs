@@ -117,6 +117,9 @@ pub enum BeamEnvMode {
 pub(crate) struct LoadedSysConfig {
     pub(crate) display: String,
     pub(crate) config: erly_config::SysConfig,
+    /// For a `-configfd` source, its descriptor and the term read from it
+    /// before include resolution, which `init:get_configfd/1` answers.
+    pub(crate) configfd: Option<(i32, erly_etf::Term)>,
 }
 
 /// Internal launch scratchpad mutated during boot, separated from the operator-facing

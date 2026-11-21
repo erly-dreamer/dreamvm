@@ -10863,10 +10863,35 @@ fn try_eval_host_boot_bif(
             Some(Ok(alloc_tuple_gc(env, &[nw, vsn_w])))
         }
         ("init", "script_name", 0) => Some(Ok(RawWord::nil())),
-        ("init", "get_configfd", 1) => Some(Ok(RawWord::atom(atoms.intern("none")))),
-        ("init", "set_configfd", 2) | ("init", "make_permanent", 2) => {
+        // `init`'s `configfdid_to_config` map: `maps:get(Id, Map, none)`.
+        ("init", "get_configfd", 1) => {
+            let key = env.regs[0];
+            match env
+                .heap
+                .with_heap_mut(|h| cs.config_descriptors.get(h, key))
+            {
+                Some((Some(mut value), ov)) => {
+                    if let Some(ov_ref) = ov {
+                        env.saved_words.push(value);
+                        gc_turn_roots(env, Some(&ov_ref), 0);
+                        value = env.saved_words.pop().unwrap_or(value);
+                    }
+                    Some(Ok(value))
+                }
+                _ => Some(Ok(RawWord::atom(atoms.intern("none")))),
+            }
+        }
+        ("init", "set_configfd", 2) => {
+            let (key, value) = (env.regs[0], env.regs[1]);
+            if let Some((_, Some(ov_ref))) = env
+                .heap
+                .with_heap_mut(|h| cs.config_descriptors.put(h, key, value))
+            {
+                gc_turn_roots(env, Some(&ov_ref), 0);
+            }
             Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
         }
+        ("init", "make_permanent", 2) => Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK))),
         ("net_kernel", "dflag_unicode_io", 1) => {
             if !eval_type_test(env.heap, TypeTestKind::Pid, env.regs[0]) {
                 return Some(Err(raise_beam_error(

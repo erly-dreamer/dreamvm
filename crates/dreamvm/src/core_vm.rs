@@ -636,6 +636,19 @@ impl CoreVm {
         self.shared_cs.set_init_args(flags, plain_args);
     }
 
+    /// Seeds `init:get_configfd/1` with the configuration already read from
+    /// each `-configfd` descriptor, as OTP's `application_controller` stores it
+    /// with `init:set_configfd/2`, so boot does not read a descriptor twice.
+    pub fn set_config_descriptors(&self, configs: impl IntoIterator<Item = (i32, EtfTerm)>) {
+        let mut owner =
+            RegionOwner::with_literals(128, 32, Arc::clone(self.shared_cs.global_literals()));
+        for (descriptor, config) in configs {
+            let value = etf_to_raw_word_on_owner(&mut owner, &self.atoms, &config);
+            let key = RawWord::small(i64::from(descriptor));
+            let _ = owner.with_heap_mut(|h| self.shared_cs.config_descriptors.put(h, key, value));
+        }
+    }
+
     /// Replaces the [`CodePath`] used for lazy `.beam` autoloading and virtual archive reads.
     pub fn configure_code_path(&mut self, path: CodePath) {
         let initial_dirs: Vec<String> = path
