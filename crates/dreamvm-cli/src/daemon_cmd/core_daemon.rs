@@ -222,11 +222,25 @@ fn run_core_node_inner(
         && config.dist.erl_dist_port.is_none()
         && config.dist.effective_epmd_module() != "erl_epmd"
     {
-        return Err(DaemonError::usage(format!(
-            "distribution startup with custom BEAM epmd_module {} is not \
-             supported by configured distribution; use erl_epmd or ERL_DIST_PORT",
-            config.dist.effective_epmd_module()
-        )));
+        let module = config.dist.effective_epmd_module();
+        let master = final_init_flags
+            .iter()
+            .find(|(k, _)| k == "master")
+            .and_then(|(_, groups)| groups.first())
+            .and_then(|g| g.first());
+        return Err(DaemonError::usage(match master {
+            // `-master` connects before the boot script, when no BEAM callback runs.
+            Some(master) => format!(
+                "erl -master {master} with custom BEAM epmd_module {module} is not \
+                 supported: the module callback is unavailable before the OTP \
+                 boot script starts file_server and user_sup; use erl_epmd or \
+                 ERL_DIST_PORT"
+            ),
+            None => format!(
+                "distribution startup with custom BEAM epmd_module {module} is not \
+                 supported by configured distribution; use erl_epmd or ERL_DIST_PORT"
+            ),
+        }));
     }
     let bringup = DistBringup::new(
         config.clone(),

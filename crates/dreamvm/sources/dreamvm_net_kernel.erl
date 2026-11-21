@@ -67,7 +67,20 @@ start_link(Opts) when is_map(Opts) ->
 %% With `dist_listen` false the node only dials out; one named `undefined`
 %% takes its name from the first peer it connects to (`start_protos_no_listen/4`,
 %% `net_kernel.erl:2600`).
-start_native(#{name := Name,
+start_native(Opts) ->
+    case no_epmd_registrar() of
+        true -> {error, nodistribution};
+        false -> start_native_transport(Opts)
+    end.
+
+%% `erl -no_epmd` leaves out OTP's EPMD client, so the default `erl_epmd`
+%% registrar has nowhere to register: OTP's listen fails, and the native
+%% transport must not register with EPMD in its place.
+no_epmd_registrar() ->
+    init:get_argument(no_epmd) =/= error
+        andalso net_kernel:epmd_module() =:= erl_epmd.
+
+start_native_transport(#{name := Name,
                name_domain := NameDomain,
                net_ticktime := NetTicktime,
                net_tickintensity := NetTickIntensity,
