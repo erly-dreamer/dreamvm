@@ -124,8 +124,6 @@ pub struct CorePortAtoms {
     pub disabled: u32,
     /// `"ebadf"`
     pub ebadf: u32,
-    /// `"einval"`
-    pub einval: u32,
     /// `"hide"`
     pub hide: u32,
     /// `"overlapped_io"`
@@ -174,7 +172,6 @@ impl CorePortAtoms {
             busy_limits_msgq: atoms.intern("busy_limits_msgq"),
             disabled: atoms.intern("disabled"),
             ebadf: atoms.intern("ebadf"),
-            einval: atoms.intern("einval"),
             hide: atoms.intern("hide"),
             overlapped_io: atoms.intern("overlapped_io"),
             parallelism: atoms.intern("parallelism"),
@@ -286,8 +283,9 @@ pub enum CorePortOpenName {
     /// Linked-in `runtime_tools` trace port (`trace_ip_drv`), backing `dbg:trace_port(ip, _)`.
     /// Carries the full open command (`"trace_ip_drv <Port> <QueueSize> <Flags>"`).
     TraceIp(String),
-    /// Linked-in classic socket driver (`tcp_inet` / `udp_inet`), backing `prim_inet`.
-    Inet(InetProto),
+    /// Linked-in classic socket driver (`tcp_inet` / `udp_inet`), backing `prim_inet`,
+    /// with the full open command.
+    Inet(InetProto, String),
 }
 
 impl CorePortOpenName {
@@ -296,9 +294,11 @@ impl CorePortOpenName {
     #[must_use]
     pub fn command(&self) -> String {
         match self {
-            Self::Spawn(c) | Self::SpawnExecutable(c) | Self::RamFile(c) | Self::TraceIp(c) => {
-                c.clone()
-            }
+            Self::Spawn(c)
+            | Self::SpawnExecutable(c)
+            | Self::RamFile(c)
+            | Self::TraceIp(c)
+            | Self::Inet(_, c) => c.clone(),
             Self::Fd { input, output } => format!("{input}/{output}"),
         }
     }
@@ -341,6 +341,8 @@ pub struct CorePortOpenOpts {
     pub packet_format: PortPacketFormat,
     /// Emit `{inet_reply, Port, ok}` on synchronous/queued `port_command`.
     pub emit_inet_reply: bool,
+    /// `{parallelism, Bool}`, which `port_info(Port, parallelism)` reports.
+    pub parallelism: bool,
 }
 
 impl Default for CorePortOpenOpts {
@@ -363,6 +365,7 @@ impl Default for CorePortOpenOpts {
             active_mode: ActiveMode::True,
             packet_format: PortPacketFormat::PortData,
             emit_inet_reply: false,
+            parallelism: false,
         }
     }
 }
@@ -373,17 +376,6 @@ impl Default for CorePortOpenOpts {
 
 /// Zero-`sret`, zero-bounds-panic probe checking whether `buf` holds a complete `{packet, 1|2|4}` frame.
 ///
-/// The `{packet, 1 | 2 | 4}` length header for `len` bytes, `None` when it does not
-/// fit (`spawn` driver `outputv`). A 4-byte header truncates, as there.
-fn packet_header(width: u8, len: usize) -> Option<Vec<u8>> {
-    match width {
-        1 => u8::try_from(len).ok().map(|n| vec![n]),
-        2 => u16::try_from(len).ok().map(|n| n.to_be_bytes().to_vec()),
-        4 => Some((len as u32).to_be_bytes().to_vec()),
-        _ => None,
-    }
-}
-
 /// Returns `ScalarPair { lo: payload_len, hi: header_len }` (`hi == 0` if incomplete/invalid).
 #[inline(never)]
 pub fn core_port_packet_header_probe(buf: &[u8], packet_width: u8) -> ScalarPair {
@@ -830,6 +822,7 @@ struct PortRuntimeMeta {
     binary_mode: bool,
     exit_status: bool,
     eof: bool,
+    parallelism: bool,
     extra_input_bytes: u64,
     extra_input_msgs: u64,
 }
@@ -1054,11 +1047,11 @@ impl CorePortHost {
                 lock_poisoned(&self.ram_files).insert(port.0, Arc::downgrade(&state));
                 Ok(port)
             }
-            CorePortOpenName::Inet(proto) => {
+            CorePortOpenName::Inet(proto, command) => {
                 let port =
                     self.inet
                         .open(proto, sched_home, owner_pid, opts.binary_mode, table_cfg)?;
-                self.record_meta(port, proto.driver_name().to_owned(), None, &opts);
+                self.record_meta(port, command, None, &opts);
                 Ok(port)
             }
             CorePortOpenName::TraceIp(command) => {
@@ -1129,6 +1122,7 @@ impl CorePortHost {
                 binary_mode: opts.binary_mode,
                 exit_status: opts.exit_status,
                 eof: opts.eof,
+                parallelism: opts.parallelism,
                 extra_input_bytes: 0,
                 extra_input_msgs: 0,
             },
@@ -1209,6 +1203,7 @@ impl CorePortHost {
             binary_mode: opts.binary_mode,
             exit_status: false,
             eof: opts.eof,
+            parallelism: opts.parallelism,
             extra_input_bytes: 0,
             extra_input_msgs: 0,
         };
@@ -1409,6 +1404,7 @@ impl CorePortHost {
             binary_mode: opts.binary_mode,
             exit_status: opts.exit_status,
             eof: opts.eof,
+            parallelism: opts.parallelism,
             extra_input_bytes: 0,
             extra_input_msgs: 0,
         };
@@ -1494,56 +1490,6 @@ impl CorePortHost {
         }
     }
 
-    /// Applies `{packet, 1|2|4}` outbound framing, then writes through the driver.
-    fn port_command_framed(
-        &self,
-        port: RawWord,
-        caller_pid: RawWord,
-        data: &[u8],
-        flags: u32,
-    ) -> Result<PortCmdResult, CorePortErr> {
-        let framing = {
-            let g = match self.metas.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            g.get(&port.0).map(|m| m.framing).unwrap_or_default()
-        };
-        match framing {
-            CorePortFraming::Packet(width) => {
-                // The spawn driver fails the port with `einval` for data its header
-                // cannot count, once a busy port takes the command; the command
-                // itself was delivered.
-                let Some(header) = packet_header(width, data.len()) else {
-                    if let Some(parked) = self.table.busy_admission(port, caller_pid, flags)? {
-                        return Ok(parked);
-                    }
-                    let reason = DetachedTerm::immediate(RawWord::atom(self.atoms.einval));
-                    self.table
-                        .close_port_now(port, &reason, self.trap_host.as_ref())?;
-                    return Ok(PortCmdResult::SyncOk);
-                };
-                let mut framed = Vec::with_capacity(header.len() + data.len());
-                framed.extend_from_slice(&header);
-                framed.extend_from_slice(data);
-                Ok(self.table.port_command(
-                    port,
-                    caller_pid,
-                    &framed,
-                    flags,
-                    self.trap_host.as_ref(),
-                )?)
-            }
-            CorePortFraming::Stream | CorePortFraming::Line(_) => Ok(self.table.port_command(
-                port,
-                caller_pid,
-                data,
-                flags,
-                self.trap_host.as_ref(),
-            )?),
-        }
-    }
-
     /// Drains queued outbound writes when the port descriptor becomes writable.
     ///
     /// # Errors
@@ -1556,18 +1502,24 @@ impl CorePortHost {
     ///
     /// # Errors
     /// Returns [`CorePortErr`] if `port` is invalid or already closed.
-    pub fn exit_port(&self, port: RawWord, reason: &DetachedTerm) -> Result<(), CorePortErr> {
+    pub fn exit_port(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        reason: &DetachedTerm,
+        traces: &mut dyn PortTraceSink,
+    ) -> Result<(), CorePortErr> {
         // `erts_deliver_port_exit`: `kill` ends the port at once as `killed`; any other
         // reason lets its driver flush queued output first.
         let dir = &self.trap_host.dir;
-        if reason.as_atom() == Some(dir.atom_kill) {
-            let killed = DetachedTerm::immediate(RawWord::atom(dir.atom_killed));
-            self.table
-                .close_port_now(port, &killed, self.trap_host.as_ref())?;
-        } else {
-            self.table
-                .close_port_with_reason(port, reason, self.trap_host.as_ref())?;
-        }
+        self.in_call(traces, |host| {
+            if reason.as_atom() == Some(dir.atom_kill) {
+                let killed = DetachedTerm::immediate(RawWord::atom(dir.atom_killed));
+                self.table.close_port_now(port, &killed, host)
+            } else {
+                self.table.exit_port(port, caller_pid, reason, host)
+            }
+        })?;
         if let Ok(mut g) = self.metas.lock() {
             g.remove(&port.0);
         }
@@ -1640,12 +1592,15 @@ impl CorePortHost {
     pub fn port_control(
         &self,
         port: RawWord,
-        caller: RawWord,
+        caller_pid: RawWord,
         command: u32,
         data: &[u8],
         traces: &mut dyn PortTraceSink,
     ) -> Result<Vec<u8>, CorePortErr> {
-        Ok(self.table.port_control(port, caller, command, data)?)
+        Ok(self.in_call(traces, |host| {
+            self.table
+                .port_control(port, caller_pid, command, data, host)
+        })?)
     }
 
     /// Whether `erlang:port_control/3` on `port` answers a binary instead of a byte list.
@@ -1676,6 +1631,16 @@ impl CorePortHost {
     /// Returns all currently open local port handles (`erlang:ports/0`).
     pub fn live_ports(&self) -> Vec<RawWord> {
         self.table.live_ports()
+    }
+
+    /// The `{parallelism, Bool}` the port was opened with.
+    #[must_use]
+    pub fn port_parallelism(&self, port: RawWord) -> bool {
+        self.metas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&port.0)
+            .is_some_and(|m| m.parallelism)
     }
 
     /// Returns `(name_label, os_pid)` metadata for a live port (`port_info(Port, name | os_pid)`).
@@ -1737,10 +1702,17 @@ impl CorePortHost {
     ///
     /// # Errors
     /// Returns [`CorePortErr`] if `port` is closed or the target pid is invalid.
-    pub fn connect_owner(&self, port: RawWord, new_owner_pid: RawWord) -> Result<(), CorePortErr> {
-        Ok(self
-            .table
-            .connect_owner(port, new_owner_pid, self.trap_host.as_ref())?)
+    pub fn connect_owner(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        new_owner_pid: RawWord,
+        traces: &mut dyn PortTraceSink,
+    ) -> Result<(), CorePortErr> {
+        Ok(self.in_call(traces, |host| {
+            self.table
+                .connect_owner(port, caller_pid, new_owner_pid, host)
+        })?)
     }
 
     /// Links `pid` and `port` (`erlang:link/1`).
@@ -2512,9 +2484,11 @@ pub fn parse_core_open_port_args(
                     }
                 }
             } else if key == port_atoms.parallelism {
-                if val.as_atom() != Some(ATOM_TRUE) && val.as_atom() != Some(ATOM_FALSE) {
-                    return Err(CorePortErr::BadOpt);
-                }
+                opts.parallelism = match val.as_atom() {
+                    Some(ATOM_TRUE) => true,
+                    Some(ATOM_FALSE) => false,
+                    _ => return Err(CorePortErr::BadOpt),
+                };
             } else {
                 return Err(CorePortErr::BadOpt);
             }
@@ -2590,8 +2564,8 @@ fn resolve_linked_in_driver(command: &str) -> Option<CorePortOpenName> {
     match command.split(' ').next()? {
         "ram_file_drv" => Some(CorePortOpenName::RamFile(command.to_owned())),
         "trace_ip_drv" => Some(CorePortOpenName::TraceIp(command.to_owned())),
-        "tcp_inet" => Some(CorePortOpenName::Inet(InetProto::Tcp)),
-        "udp_inet" => Some(CorePortOpenName::Inet(InetProto::Udp)),
+        "tcp_inet" => Some(CorePortOpenName::Inet(InetProto::Tcp, command.to_owned())),
+        "udp_inet" => Some(CorePortOpenName::Inet(InetProto::Udp, command.to_owned())),
         _ => None,
     }
 }

@@ -4771,25 +4771,26 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
     fn port_connect(
         &self,
         port: RawWord,
-        _caller_pid: RawWord,
+        caller_pid: RawWord,
         new_owner: RawWord,
         _via_msg: bool,
         traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
         self.port_host
-            .connect_owner(port, new_owner)
+            .connect_owner(port, caller_pid, new_owner, traces)
             .map_err(|e| self.map_port_err(e))
     }
 
     fn port_control(
         &self,
         port: RawWord,
-        caller: RawWord,
+        caller_pid: RawWord,
         cmd: u32,
         data: &[u8],
+        traces: &mut dyn PortTraceSink,
     ) -> Result<Vec<u8>, u32> {
         self.port_host
-            .port_control(port, caller, cmd, data)
+            .port_control(port, caller_pid, cmd, data, traces)
             .map_err(|e| self.map_port_err(e))
     }
 
@@ -4907,7 +4908,11 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
                 "parallelism" => Ok(tup2(
                     heap,
                     "parallelism",
-                    RawWord::atom(dreamvm_core_word::ATOM_FALSE),
+                    RawWord::atom(if self.port_host.port_parallelism(port) {
+                        dreamvm_core_word::ATOM_TRUE
+                    } else {
+                        dreamvm_core_word::ATOM_FALSE
+                    }),
                 )),
                 "locking" => Ok(tup2(heap, "locking", RawWord::atom(ATOM_FALSE))),
                 _ => Err(dreamvm_core_word::ATOM_BADARG),
