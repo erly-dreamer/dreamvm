@@ -15,7 +15,7 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_code::CallCountOp;
 use dreamvm_core_heap::RegionOwner;
-use dreamvm_core_heap::ets_full::CompiledTraceMatchSpec;
+use dreamvm_core_heap::ets_full::{CompiledTraceMatchSpec, DetachedRow};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable,
@@ -2396,25 +2396,31 @@ fn eval_trace_pattern(
         None
     };
 
-    let spec_opt: Option<Arc<CompiledTraceMatchSpec>> =
+    // The pattern keeps its source for `trace_info(MFA, match_spec)`; `true` and
+    // `[]` keep none and read back as `[]` (`trace_info_func_epilogue`).
+    let (spec_opt, source): (Option<Arc<CompiledTraceMatchSpec>>, Option<DetachedRow>) =
         if !call_trace || ms_w == RawWord::atom(ATOM_FALSE) {
-            None
+            (None, None)
         } else if ms_w == RawWord::atom(ATOM_TRUE) || ms_w == RawWord::nil() {
-            Some(Arc::new(CompiledTraceMatchSpec::compile_all_true()))
+            (
+                Some(Arc::new(CompiledTraceMatchSpec::compile_all_true())),
+                None,
+            )
         } else if ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("restart")
             || ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("pause")
         {
             return Ok(RawWord::small(0));
         } else {
-            let compiled = env
-                .heap
-                .with_heap_mut(|h| CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w));
+            let compiled = env.heap.with_heap_mut(|h| {
+                let spec = CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w)?;
+                Ok::<_, dreamvm_core_heap::HeapErr>((spec, DetachedRow::from_heap_mut(h, ms_w)?))
+            });
             match compiled {
-                Some((Ok(spec), ov)) => {
+                Some((Ok((spec, source)), ov)) => {
                     if let Some(ov_ref) = ov {
                         gc_turn_roots(env, Some(&ov_ref), 0);
                     }
-                    Some(Arc::new(spec))
+                    (Some(Arc::new(spec)), Some(source))
                 }
                 _ => {
                     return Err(raise_bif_cause(
@@ -2479,7 +2485,15 @@ fn eval_trace_pattern(
         }
     }
 
-    let matched = cs.set_trace_pattern(session, mod_pat, fun_pat, arity_pat, local_scope, spec_opt);
+    let matched = cs.set_trace_pattern(
+        session,
+        mod_pat,
+        fun_pat,
+        arity_pat,
+        local_scope,
+        spec_opt,
+        source,
+    );
     Ok(RawWord::small(matched as i64))
 }
 
@@ -2552,6 +2566,54 @@ pub(crate) fn answer_trace_info(env: &mut InterpTurnEnv<'_, '_>, ask: RawWord) -
     let item_name = atoms.resolve(item.as_atom()?)?;
     let session = session_w.as_small();
     Some(own_trace_info(env, atoms, session, &item_name))
+}
+
+/// The list `[{Key, Value}, ...]` of `rows` in order, keeping every value
+/// rooted while it is built.
+fn alloc_keyed_list(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    rows: &[(&str, RawWord)],
+) -> RawWord {
+    let base = env.saved_words.len();
+    env.saved_words.extend(rows.iter().map(|&(_, value)| value));
+    let mut list = RawWord::nil();
+    for (i, &(key, _)) in rows.iter().enumerate().rev() {
+        env.saved_words.push(list);
+        let value = env.saved_words[base + i];
+        let row = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern(key)), value]);
+        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, row, tail);
+    }
+    env.saved_words.truncate(base);
+    list
+}
+
+/// `trace_info(MFA, match_spec)` of a call-trace pattern: `false` without one,
+/// else the source match specification, or `[]` for `true`
+/// (`trace_info_func_epilogue`, erl_bif_trace.c:2203-2209).
+fn pattern_match_spec(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pattern: Option<&dreamvm_core_code::TracePatternEntry>,
+) -> RawWord {
+    let Some(pattern) = pattern else {
+        return RawWord::atom(ATOM_FALSE);
+    };
+    let Some(source) = pattern.source.as_deref() else {
+        return RawWord::nil();
+    };
+    let Some((word, ov)) = env
+        .heap
+        .with_heap_mut(|h| source.copy_to_heap(h, source.root))
+    else {
+        return RawWord::nil();
+    };
+    let Some(ov_ref) = ov else {
+        return word;
+    };
+    env.saved_words.push(word);
+    gc_turn_roots(env, Some(&ov_ref), 8);
+    env.saved_words.pop().unwrap_or(RawWord::nil())
 }
 
 /// `erts_internal:trace_info/3` for `session` (the legacy session for `None`):
@@ -2771,9 +2833,10 @@ fn eval_trace_info(
                 RawWord::atom(ATOM_BADARG),
             ));
         }
-        let Some((traced_opt, has_ms)) = cs.trace_pattern_info(session, m, f, a) else {
+        let Some(pattern) = cs.trace_pattern_info(session, m, f, a) else {
             return Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_UNDEFINED)]));
         };
+        let traced_opt = pattern.as_ref().map(|p| p.local_scope);
         return match item_name.as_str() {
             "traced" => {
                 let v = match traced_opt {
@@ -2784,11 +2847,7 @@ fn eval_trace_info(
                 Ok(alloc_tuple_gc(env, &[item, v]))
             }
             "match_spec" => {
-                let v = if has_ms {
-                    RawWord::nil()
-                } else {
-                    RawWord::atom(ATOM_FALSE)
-                };
+                let v = pattern_match_spec(env, pattern.as_ref());
                 Ok(alloc_tuple_gc(env, &[item, v]))
             }
             "call_count" => {
@@ -2809,28 +2868,21 @@ fn eval_trace_info(
                     Some(false) => RawWord::atom(atoms.intern("global")),
                     None => RawWord::atom(ATOM_FALSE),
                 };
-                let match_spec = if has_ms {
-                    RawWord::nil()
-                } else {
-                    RawWord::atom(ATOM_FALSE)
-                };
                 let count = count.map_or(RawWord::atom(ATOM_FALSE), |n| RawWord::small(n as i64));
-                let rows = [
-                    ("traced", traced),
-                    ("match_spec", match_spec),
-                    ("meta", RawWord::atom(ATOM_FALSE)),
-                    ("meta_match_spec", RawWord::atom(ATOM_FALSE)),
-                    ("call_memory", RawWord::atom(ATOM_FALSE)),
-                    ("call_time", RawWord::atom(ATOM_FALSE)),
-                    ("call_count", count),
-                ];
-                let mut list = RawWord::nil();
-                for (key, value) in rows.into_iter().rev() {
-                    env.saved_words.push(list);
-                    let row = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern(key)), value]);
-                    let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
-                    list = alloc_cons_gc(env, row, tail);
-                }
+                let match_spec = pattern_match_spec(env, pattern.as_ref());
+                let list = alloc_keyed_list(
+                    env,
+                    atoms,
+                    &[
+                        ("traced", traced),
+                        ("match_spec", match_spec),
+                        ("meta", RawWord::atom(ATOM_FALSE)),
+                        ("meta_match_spec", RawWord::atom(ATOM_FALSE)),
+                        ("call_memory", RawWord::atom(ATOM_FALSE)),
+                        ("call_time", RawWord::atom(ATOM_FALSE)),
+                        ("call_count", count),
+                    ],
+                );
                 Ok(alloc_tuple_gc(env, &[item, list]))
             }
             _ => Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_FALSE)])),

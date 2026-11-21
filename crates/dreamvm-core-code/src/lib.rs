@@ -1962,6 +1962,10 @@ impl CodeModule {
 pub struct TracePatternEntry {
     pub session: Option<i64>,
     pub spec: Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>,
+    /// The match specification as given, which `trace_info(MFA, match_spec)`
+    /// reads back (`MatchSetGetSource`, erl_bif_trace.c); `None` for `true` and
+    /// `[]`, which read back as `[]`.
+    pub source: Option<Arc<dreamvm_core_heap::ets_full::DetachedRow>>,
     pub local_scope: bool,
 }
 
@@ -2724,7 +2728,8 @@ impl CodeServer {
 
     /// Installs or removes `session`'s call-trace pattern across all loaded `curr`
     /// modules matching `(mod_pat, fun_pat, arity_pat)`, returning the number of
-    /// matched functions.
+    /// matched functions. `source` is the match specification `spec` was
+    /// compiled from, or `None` for `true`.
     #[allow(clippy::too_many_arguments)]
     pub fn set_trace_pattern(
         &self,
@@ -2734,7 +2739,9 @@ impl CodeServer {
         arity_pat: Option<u8>,
         local_scope: bool,
         spec: Option<Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>>,
+        source: Option<dreamvm_core_heap::ets_full::DetachedRow>,
     ) -> usize {
+        let source = source.map(Arc::new);
         let mut guard = self.trace_patterns.write().unwrap();
         let mut matched = 0usize;
         for (&m_atom, slot) in &self.slots {
@@ -2762,6 +2769,7 @@ impl CodeServer {
                     entries.push(TracePatternEntry {
                         session,
                         spec: Arc::clone(s),
+                        source: source.clone(),
                         local_scope,
                     });
                 }
@@ -2947,25 +2955,26 @@ impl CodeServer {
             .collect()
     }
 
-    /// Queries `(mod_atom, fun_atom, arity)` for `erlang:trace_info/2`:
-    /// returns `None` if the function does not exist in any loaded `curr` module,
-    /// or `Some((traced_kind: Option<bool>, has_match_spec: bool))` (`Some(true)` = `local`,
-    /// `Some(false)` = `global`, `None` = `false`).
+    /// `session`'s call-trace pattern on `(mod_atom, fun_atom, arity)` for
+    /// `erlang:trace_info/2`: `None` if the function does not exist in any loaded
+    /// `curr` module, else `Some(None)` for an untraced function or the pattern.
     pub fn trace_pattern_info(
         &self,
         session: Option<i64>,
         mod_atom: u32,
         fun_atom: u32,
         arity: u8,
-    ) -> Option<(Option<bool>, bool)> {
+    ) -> Option<Option<TracePatternEntry>> {
         let slot = self.slots.get(&mod_atom)?;
         let (_, curr_mod) = slot.curr.as_ref()?;
         curr_mod.find_function(fun_atom, arity)?;
         let guard = self.trace_patterns.read().unwrap();
-        let entry = guard
-            .get(&(mod_atom, fun_atom, arity))
-            .and_then(|entries| entries.iter().find(|e| e.session == session));
-        Some(entry.map_or((None, false), |e| (Some(e.local_scope), true)))
+        Some(
+            guard
+                .get(&(mod_atom, fun_atom, arity))
+                .and_then(|entries| entries.iter().find(|e| e.session == session))
+                .cloned(),
+        )
     }
 
     /// Per-module `ModuleEpoch` value (`0` if `curr` is `None`, e.g. uninstalled or `delete_module`).

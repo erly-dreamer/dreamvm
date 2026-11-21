@@ -288,6 +288,7 @@ fn replay_matchspec_dual(ms_term: Term) -> Vec<String> {
         Some(1),
         true,
         Some(spec),
+        None,
     );
     assert_eq!(matched, 1, "trace_matchspec:classify/1 must match");
 
@@ -536,7 +537,8 @@ fn exception_trace_caught_and_uncaught_match_otp29() {
             Some(f_atom),
             Some(1),
             true,
-            Some(spec)
+            Some(spec),
+            None
         ),
         1
     );
