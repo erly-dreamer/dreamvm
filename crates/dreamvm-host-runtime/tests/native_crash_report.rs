@@ -251,6 +251,11 @@ fn normal_and_shutdown_exits_are_not_reported() {
 }
 
 #[test]
+fn a_stopped_policy_logs_the_gen_server_terminate_report_first() {
+    assert_reported_like_otp("terminate_report");
+}
+
+#[test]
 fn another_process_sees_the_policy_as_it_sees_itself() {
     assert_like_otp("foreign_view");
 }

@@ -133,8 +133,9 @@ pub use homes::{
     FiberCoroutine, FiberCtx, FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute,
     MigrationError, PendingRequest, ProcessEffect, RequestCancelCell, RetiredRequest, SentTo,
     ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep, Sleep, SpawnRefusal,
-    SuspendedContinuation, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect,
-    ThreadPermit, ThreadTierPool, TypedGenServer, decode_from_owner, rust_panic_exit_reason,
+    SuspendedContinuation, TerminateReport, ThreadBridge, ThreadCtx, ThreadHomeHandle,
+    ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer, decode_from_owner,
+    rust_panic_exit_reason,
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CopyLiteralsPhase,

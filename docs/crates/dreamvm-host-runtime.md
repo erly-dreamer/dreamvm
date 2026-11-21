@@ -326,11 +326,16 @@ and prepares same-pid imports; `Hibernate` adds dormant state.
   `'$ancestors'` and `'$initial_call'` (`{dreamvm_native_service, init, 1}`)
   in its dictionary (`PendingSpawn::dictionary`). A service whose dictionary
   holds `'$initial_call'` and that stops with a reason other than `normal`
-  ends through `proc_lib:wake_up(erlang, raise, [exit, Reason, []])` when
-  `proc_lib` is loaded (`polyglot.rs`, `proc_lib_exit`): OTP's own frame logs
-  `proc_lib:crash_report/4`, with the process's links, neighbours and
-  dictionary, for any reason but `shutdown` and `{shutdown, _}`, and the
-  process exits with `Reason`. A `kill` is a signal and is not reported.
+  ends inside `proc_lib:wake_up/3` when `proc_lib` is loaded (`polyglot.rs`):
+  OTP's own frame logs `proc_lib:crash_report/4`, with the process's links,
+  neighbours and dictionary and the stack the exit was raised from, for any
+  reason but `shutdown` and `{shutdown, _}`, and the process exits with
+  `Reason`. A typed service exits through `'__dreamvm_host':stop_service/5`,
+  which first logs `gen_server`'s `{gen_server, terminate}` report: its name,
+  the call request or message it was handling, `'$opaque'` as its state, the
+  reason, and the calling client's stacktrace (`gen_server_exit`); other
+  services exit through `'__dreamvm_host':raise_exit/1` (`proc_lib_exit`). A
+  `kill` is a signal and is not reported.
   The BIF answers at once for a registered name (`{error, {already_started,
   Pid}}`), a VM-provided type (`VmNativeChildren`, started directly), or an
   unknown type (raised as `{unknown_native_type, Type, KnownTypes}`). For a
@@ -461,10 +466,11 @@ stop.
   values, but not a sequence of its own. This is not an isolation boundary.
 - Timers from Rust contexts (`send_after`, `start_timer`) take local
   destinations only.
-- A Rust service that stops abnormally logs `proc_lib`'s crash report but not
-  `gen_server`'s `{gen_server, terminate}` error report, and the report's
-  `error_info` stack is `[]`. `sys:get_status/1` still builds its
-  `'$ancestors'` item from the link parent alone.
+- A typed service's `{gen_server, terminate}` report goes out after the reply
+  of a call that stops with one, where OTP replies after logging. The report's
+  logger metadata names `'__dreamvm_host'` rather than `gen_server`, and a raw
+  service logs only `proc_lib`'s crash report. `sys:get_status/1` still builds
+  its `'$ancestors'` item from the link parent alone.
 - A `send` trace event for a message sent to a registered name names the
   resolved pid, where OTP names the registered name.
 - `compile_and_load` has no `epp` or file context: no includes and no source

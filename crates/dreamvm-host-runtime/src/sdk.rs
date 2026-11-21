@@ -20,8 +20,8 @@ use dreamvm_core_code::{
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, Code, Ets, Processes};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
-    ATOM_NORMAL, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_TUPLE, erly_bridge::erly_pid_to_local_raw_word,
+    ATOM_NORMAL, ATOM_UNDEFINED, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG,
+    TAG_BOXED, TAG_TUPLE, erly_bridge::erly_pid_to_local_raw_word,
 };
 pub use dreamvm_fiber::{
     DEFAULT_STACK_BYTES, Delivery, DownObject, Fiber, FiberApplyError, FiberCallError,
@@ -2253,6 +2253,8 @@ struct TypedGenServerHome<S: TypedGenServer> {
     deferred: VecDeque<DetachedTerm>,
     /// The callback continuation waiting on a same-pid import.
     pending_import: Option<PendingTypedImport<S>>,
+    /// The message that callback handles, for a stop's report.
+    import_handled: Option<[DetachedTerm; 2]>,
     /// Replies this step sent, which the scheduler delivers as this process's sends.
     sent: crate::raw_gen_server::TurnSends,
 }
@@ -2261,6 +2263,58 @@ struct TypedGenServerHome<S: TypedGenServer> {
 struct PendingTypedImport<S> {
     registration: &'static BeamImportRegistration,
     resume: PendingResume<S>,
+}
+
+/// The message a turn handles and its caller, as a stopped `gen_server`
+/// reports them: a call's request and calling pid, or a whole cast or info
+/// message and `undefined`.
+enum Handled {
+    /// Words of this turn's heap.
+    Words([RawWord; 2]),
+    /// Kept while an import runs.
+    Detached([DetachedTerm; 2]),
+}
+
+impl Handled {
+    fn detach(&self, heap: &mut RegionOwner) -> [DetachedTerm; 2] {
+        match self {
+            Self::Words([message, client]) => [
+                DetachedTerm::from_owner(heap, *message),
+                DetachedTerm::from_owner(heap, *client),
+            ],
+            Self::Detached([message, client]) => [message.clone(), client.clone()],
+        }
+    }
+}
+
+/// [`Handled`] for `msg`: a `$gen_call`'s request and client pid, or `msg`
+/// itself with no client.
+fn handled_message(heap: &RegionOwner, msg: RawWord, atom_gen_call: u32) -> Handled {
+    let undefined = RawWord::atom(ATOM_UNDEFINED);
+    let call = (msg.tag() == TAG_TUPLE)
+        .then(|| {
+            heap.with_turn_read(msg, |read, bw| {
+                if read.tuple_arity(bw)? != 3
+                    || read.tuple_element_1based(bw, 1)?.raw() != RawWord::atom(atom_gen_call)
+                {
+                    return None;
+                }
+                let from = read.tuple_element_1based(bw, 2)?;
+                let client = read.tuple_element_1based(from, 1)?.raw();
+                let request = read.tuple_element_1based(bw, 3)?.raw();
+                Some([
+                    request,
+                    if client.as_pid().is_some() {
+                        client
+                    } else {
+                        undefined
+                    },
+                ])
+            })
+        })
+        .flatten()
+        .flatten();
+    Handled::Words(call.unwrap_or([msg, undefined]))
 }
 
 enum PendingResume<S> {
@@ -2681,6 +2735,15 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             Some(true) => true,
             None => false,
         };
+        let handled = if timed_out {
+            // OTP delivers the receive timeout as the message `timeout`.
+            Handled::Words([
+                RawWord::atom(self.node.core.inner.atoms.intern("timeout")),
+                RawWord::atom(ATOM_UNDEFINED),
+            ])
+        } else {
+            handled_message(heap, msg, atom_gen_call)
+        };
         let mut service = match self.take_service() {
             Ok(Some(service)) => service,
             Ok(None) => return ServiceTurnStep::stop_atom(ATOM_NORMAL),
@@ -2862,7 +2925,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             }
             TurnEvent::Unhandled => {}
         }
-        self.finish_turn(service, result, heap, self_pid)
+        self.finish_turn(service, result, heap, self_pid, &handled)
     }
 }
 
@@ -2884,6 +2947,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         result: TurnResult<S>,
         heap: &mut RegionOwner,
         self_pid: RawWord,
+        handled: &Handled,
     ) -> ServiceTurnStep {
         let n = Arc::clone(&self.node.core.inner);
         let TurnResult {
@@ -2902,6 +2966,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 }
             }
             let (mod_name, fun_name) = (pending.registration.module, pending.registration.function);
+            self.import_handled = Some(handled.detach(heap));
             self.pending_import = Some(pending);
             self.park(service, false);
             return ServiceTurnStep::ApplyBeam {
@@ -2950,7 +3015,24 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 ServiceTurnStep::stop_atom(ATOM_NORMAL)
             } else {
                 match n.encode_detached(&reason) {
-                    Ok(reason) => ServiceTurnStep::Stop { reason },
+                    Ok(reason) => {
+                        let [last_message, client] = handled.detach(heap);
+                        let name = n
+                            .dir
+                            .registered_name_of(self_pid)
+                            .map_or(self_pid, RawWord::atom);
+                        ServiceTurnStep::StopReported {
+                            reason,
+                            report: Box::new(dreamvm_core_actor::TerminateReport {
+                                name: DetachedTerm::immediate(name),
+                                last_message,
+                                state: DetachedTerm::immediate(RawWord::atom(
+                                    n.atoms.intern(OPAQUE_STATE),
+                                )),
+                                client,
+                            }),
+                        }
+                    }
                     Err(_) => ServiceTurnStep::stop_atom(n.atoms.intern("system_limit")),
                 }
             }
@@ -3063,7 +3145,11 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 result.absorb(resume(&mut service, reply, &mut ctx));
             }
         }
-        let step = self.finish_turn(service, result, heap, self_pid);
+        let handled = self.import_handled.take().map_or(
+            Handled::Words([RawWord::atom(ATOM_UNDEFINED), RawWord::atom(ATOM_UNDEFINED)]),
+            Handled::Detached,
+        );
+        let step = self.finish_turn(service, result, heap, self_pid, &handled);
         self.sent.flush(outbound, alias_outbound);
         step
     }
@@ -3489,6 +3575,7 @@ where
             monitors: crate::process_effects::ServiceMonitors::default(),
             timeout_generation: 0,
             pending_import: None,
+            import_handled: None,
             timeout_after: None,
             parent,
             suspended: false,

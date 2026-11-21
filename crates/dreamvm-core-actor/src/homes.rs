@@ -1393,6 +1393,26 @@ pub enum ServiceTurnStep {
     Stop {
         reason: DetachedTerm,
     },
+    /// Exit with `reason` as a `gen_server` that stopped does: unless `reason`
+    /// is `normal`, `shutdown` or `{shutdown, _}`, log the `{gen_server,
+    /// terminate}` report first (`gen_server:error_info/7`).
+    StopReported {
+        reason: DetachedTerm,
+        report: Box<TerminateReport>,
+    },
+}
+
+/// What a stopped `gen_server`'s `{gen_server, terminate}` report names.
+pub struct TerminateReport {
+    /// The registered name, or the pid.
+    pub name: DetachedTerm,
+    /// The request of the call being handled, or the whole cast or info
+    /// message.
+    pub last_message: DetachedTerm,
+    /// The server's state as `sys:get_state/1` shows it.
+    pub state: DetachedTerm,
+    /// The calling process of the call being handled, or `undefined`.
+    pub client: DetachedTerm,
 }
 
 impl ServiceTurnStep {

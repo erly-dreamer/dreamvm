@@ -832,7 +832,8 @@ fn drive_home_turn(
                         TurnOutcome::fault(FAULT_EXIT)
                     }
                 }
-                ServiceTurnStep::Stop { reason } => {
+                // A native VM has no logger to report to.
+                ServiceTurnStep::Stop { reason } | ServiceTurnStep::StopReported { reason, .. } => {
                     if matches!(reason, DetachedTerm::Immediate(w) if w == RawWord::atom(ATOM_NORMAL))
                     {
                         TurnOutcome::completed(RawWord::atom(ATOM_OK))

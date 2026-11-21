@@ -11,15 +11,15 @@ use dreamvm_core_actor::{
     ActivePendingCall, Actor, AsyncDriverCommand, BeamHome, BoundaryOutcome, ColdSuspendedState,
     DetachedTerm, ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag,
     LocalTimerWheel, OriginMonitor, PidSlotDirectory, ProcessEffect, SentTo, ServiceTurnStep,
-    SuspendedContinuation, ThreadOutboundEffect, TurnOutcome, alloc_local_ref_on_owner,
-    flush_monitor_down_from_mailbox, gate_bits, rust_panic_exit_reason,
+    SuspendedContinuation, TerminateReport, ThreadOutboundEffect, TurnOutcome,
+    alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, gate_bits, rust_panic_exit_reason,
 };
 use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
-    ATOM_DOWN, ATOM_ERROR, ATOM_EXIT, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE,
-    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    ATOM_DOWN, ATOM_ERROR, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use dreamvm_resources::native_panic::CaughtDispatch;
 
@@ -432,6 +432,26 @@ fn drive_home_turn(
                         TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)
                     }
                 }
+                ServiceTurnStep::StopReported { reason, report } => {
+                    if matches!(reason, DetachedTerm::Immediate(w)
+                        if w == RawWord::atom(dreamvm_core_word::ATOM_NORMAL))
+                    {
+                        TurnOutcome::completed(RawWord::atom(dreamvm_core_word::ATOM_OK))
+                    } else if let Some(exit) = gen_server_exit(
+                        &mut actor.exec.heap,
+                        actor.exec.cold_suspended.as_deref(),
+                        code_server,
+                        atoms,
+                        &reason,
+                        &report,
+                    ) {
+                        apply_req = Some(exit);
+                        TurnOutcome::YIELD
+                    } else {
+                        *self_term_out = Some(reason);
+                        TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)
+                    }
+                }
             }
         }
         ExecutionHome::RustFiber(fib) => {
@@ -688,11 +708,12 @@ fn push_process_effect(
 }
 
 /// How a service that `proc_lib` started ends with `reason`: as the
-/// `proc_lib:init_p/5` frame ends a process, through `proc_lib:wake_up(erlang,
-/// raise, [exit, Reason, []])`. That frame catches the exit, logs
+/// `proc_lib:init_p/5` frame ends a process, through `proc_lib:wake_up(
+/// '__dreamvm_host', raise_exit, [Reason])`. That frame catches the exit, logs
 /// `proc_lib:crash_report/4` for any reason but `normal`, `shutdown` and
-/// `{shutdown, _}`, and raises it again as the process's exit. `None` when the
-/// process has no `'$initial_call'` or `proc_lib` is not loaded.
+/// `{shutdown, _}` with the stack the exit was raised from, and raises it again
+/// as the process's exit. `None` when the process has no `'$initial_call'` or
+/// `proc_lib` is not loaded.
 fn proc_lib_exit(
     heap: &mut RegionOwner,
     cold: Option<&ColdSuspendedState>,
@@ -710,24 +731,73 @@ fn proc_lib_exit(
     }
     code_server.get_active(atoms.intern("proc_lib"))?;
     let reason = reason.materialize_into(heap);
-    let mut raise_args = RawWord::nil();
-    for &arg in [RawWord::atom(ATOM_EXIT), reason, RawWord::nil()]
-        .iter()
-        .rev()
-    {
-        let idx = heap.alloc_young(2);
-        heap.young[idx] = arg;
-        heap.young[idx + 1] = raise_args;
-        raise_args = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
-    }
+    let idx = heap.alloc_young(2);
+    heap.young[idx] = reason;
+    heap.young[idx + 1] = RawWord::nil();
+    let exit_args = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
     Some(SamePidApply {
         mod_name: "proc_lib".to_owned(),
         fun_name: "wake_up".to_owned(),
         args: vec![
-            RawWord::atom(atoms.intern("erlang")),
-            RawWord::atom(atoms.intern("raise")),
-            raise_args,
+            RawWord::atom(atoms.intern("__dreamvm_host")),
+            RawWord::atom(atoms.intern("raise_exit")),
+            exit_args,
         ],
+        catch_exceptions: false,
+        unread: Vec::new(),
+    })
+}
+
+/// How a Rust service that stops as a `gen_server` does ends: through
+/// `'__dreamvm_host':stop_service/5`, which logs the `{gen_server, terminate}`
+/// report (`gen_server:error_info/7`) and exits with the reason, run inside
+/// `proc_lib:wake_up/3` when the process is a `proc_lib` child so the crash
+/// report follows, as `gen_server:terminate/10` ends inside `proc_lib:init_p/5`.
+/// `None` when `logger` is not loaded.
+fn gen_server_exit(
+    heap: &mut RegionOwner,
+    cold: Option<&ColdSuspendedState>,
+    code_server: &CodeServer,
+    atoms: &AtomTable,
+    reason: &DetachedTerm,
+    report: &TerminateReport,
+) -> Option<SamePidApply> {
+    code_server.get_active(atoms.intern("logger"))?;
+    let args: Vec<RawWord> = [
+        &report.name,
+        &report.last_message,
+        &report.state,
+        &report.client,
+        reason,
+    ]
+    .into_iter()
+    .map(|term| term.materialize_into(heap))
+    .collect();
+    let (host, stop) = (atoms.intern("__dreamvm_host"), atoms.intern("stop_service"));
+    let initial_call = RawWord::atom(atoms.intern("$initial_call"));
+    let proc_lib_child = cold
+        .is_some_and(|c| c.process_dict.iter().any(|&(k, _)| k == initial_call))
+        && code_server.get_active(atoms.intern("proc_lib")).is_some();
+    if !proc_lib_child {
+        return Some(SamePidApply {
+            mod_name: "__dreamvm_host".to_owned(),
+            fun_name: "stop_service".to_owned(),
+            args,
+            catch_exceptions: false,
+            unread: Vec::new(),
+        });
+    }
+    let mut arg_list = RawWord::nil();
+    for &arg in args.iter().rev() {
+        let idx = heap.alloc_young(2);
+        heap.young[idx] = arg;
+        heap.young[idx + 1] = arg_list;
+        arg_list = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
+    }
+    Some(SamePidApply {
+        mod_name: "proc_lib".to_owned(),
+        fun_name: "wake_up".to_owned(),
+        args: vec![RawWord::atom(host), RawWord::atom(stop), arg_list],
         catch_exceptions: false,
         unread: Vec::new(),
     })

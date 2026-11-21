@@ -13,7 +13,7 @@
 -export([start/2, stop/1, init/1, start_policy/0]).
 -export([handle_call/3, handle_cast/2]).
 -export([identity/0, self_view/1, spawn_neighbour/0, neighbour_wait/1, wait/0]).
--export([foreign_view/0]).
+-export([foreign_view/0, terminate_report/0]).
 -export([crash_report/0, neighbour_report/0, quiet_exits/0, killed_quietly/0]).
 -export([adding_handler/1, removing_handler/1, log/2]).
 
@@ -120,6 +120,43 @@ foreign_view() ->
             {monitored_by_checker, lists:member(self(), MonitoredBy)},
             {application, application:get_application(Policy) =:= {ok, ?MODULE}}]).
 
+%% A policy that stops with a reason logs gen_server's {gen_server, terminate}
+%% report, naming the request it handled and its caller, before proc_lib's
+%% crash report.
+terminate_report() ->
+    with_handler(fun() ->
+        {Policy, _, _, _} = identity_of(crash_report_policy),
+        Reason = {policy_crashed, terminate_report},
+        stop_policy(Policy, Reason),
+        Reports = take_reports(Policy),
+        _ = replacement(Policy),
+        Labels = [maps:get(label, R) || R <- Reports],
+        Terminate = case Reports of
+            [#{label := {gen_server, terminate}} = T | _] -> T;
+            _ -> #{}
+        end,
+        Self = self(),
+        checks([{order, Labels =:= [{gen_server, terminate}, {proc_lib, crash}]},
+                {name, maps:get(name, Terminate, missing) =:= crash_report_policy},
+                {last_message, maps:get(last_message, Terminate, missing) =:= {stop, Reason}},
+                {reason, maps:get(reason, Terminate, missing) =:= Reason},
+                {log, maps:get(log, Terminate, missing) =:= []},
+                {state, maps:is_key(state, Terminate)},
+                {client_info, case maps:get(client_info, Terminate, missing) of
+                                  {Self, {Self, Stack}} -> is_list(Stack);
+                                  Other -> Other
+                              end},
+                {process_label, maps:get(process_label, Terminate, missing) =:= undefined}])
+    end).
+
+%% Every report logged for `Policy`, in order.
+take_reports(Policy) ->
+    receive
+        {native_crash_report, #{msg := {report, Report}, meta := #{pid := Policy}}} ->
+            [Report | take_reports(Policy)]
+    after 0 -> []
+    end.
+
 %% proc_lib reports no exit with reason normal, shutdown or {shutdown, _}.
 quiet_exits() ->
     with_handler(fun() ->
@@ -190,8 +227,10 @@ report_checks({report, #{report := [Info, _]}, Meta}, {Policy, GL, Ancestors, {M
                         Other -> Other
                     end},
      {ancestors, lists:keyfind(ancestors, 1, Info) =:= {ancestors, Ancestors}},
+     %% The stack the exit was raised from, ending in proc_lib's frame.
      {error_info, case lists:keyfind(error_info, 1, Info) of
-                      {error_info, {exit, Reason, Stack}} -> is_list(Stack);
+                      {error_info, {exit, Reason, [_ | _] = Stack}} ->
+                          element(1, lists:last(Stack)) =:= proc_lib;
                       Other -> Other
                   end},
      {links, case lists:keyfind(links, 1, Info) of
