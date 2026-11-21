@@ -15,7 +15,6 @@ pub mod bundle;
 pub mod cpu_topology;
 pub mod debug_info;
 pub mod nif_interception;
-mod prim_socket_load_atoms;
 #[doc(hidden)]
 pub use inventory;
 

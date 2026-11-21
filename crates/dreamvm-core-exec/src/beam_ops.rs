@@ -7231,11 +7231,8 @@ fn eval_load_nif(
         .as_deref()
         .is_some_and(CoreBifRegistry::has_module_nifs);
     if intercepted {
-        if let Some(interception) = dreamvm_core_code::nif_interception::by_basename(basename) {
-            for name in interception.load_atoms {
-                atoms.intern(name);
-            }
-        }
+        // The atoms a static NIF library creates as it loads are already in the boot atom
+        // table, at OTP's indices.
         return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
     }
     let detail = alloc_ascii_charlist_gc(env, "Failed to load NIF library: file not found");

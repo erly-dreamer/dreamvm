@@ -1,79 +1,75 @@
 #!/usr/bin/env escript
 %% Regenerates crates/dreamvm-core-word/src/otp_atoms.rs: the atoms OTP has created by the
-%% time its preloaded modules are loaded, in OTP's atom-index order.
+%% end of emulator initialisation, in OTP's atom-index order.
 %%
 %% Usage, with the mise-pinned OTP active:
 %%   escript scripts/gen-otp-atoms.escript PATH/TO/erl_atom_table.c OUT.rs
 %% erl_atom_table.c is generated in the pinned OTP build tree
-%% (erts/emulator/<target>/opt/jit/); it lists the static atoms in index order. Its
-%% sibling driver_tab.c names the static NIF libraries, whose module atoms the emulator
-%% creates as it starts them.
+%% (erts/emulator/<target>/opt/jit/); it lists the emulator's static atoms in index order
+%% and is used here only to check the result.
 %%
-%% The emulator creates its static atoms, then loads the preloaded modules, each of which
-%% creates the atoms its atom and literal chunks name, and starts its static NIF
-%% libraries, creating their module atoms. Every one of those atoms exists in
-%% this node too, and a small map lists atom keys by atom index, so sorting that set with
-%% the map order reproduces OTP's table up to the end of preloading.
+%% The order is read from OTP itself: the script boots the pinned `erl`, halts it with a
+%% crash dump, and reads the dump's `=atoms` section, which lists the whole atom table
+%% newest first. Emulator initialisation creates the static atoms, the atoms the runtime
+%% makes at start-up, the preloaded modules' atoms and the atoms the static NIF libraries
+%% create as they load. The init process then creates its first atom, `progname`, from the
+%% flags erlexec always passes; everything from there on depends on the boot path, so the
+%% table stops before it.
 -mode(compile).
 
 main([AtomTableC, Out]) ->
     Static = static_atoms(AtomTableC),
-    StaticNifs = static_nif_modules(filename:join(filename:dirname(AtomTableC), "driver_tab.c")),
-    Ebin = filename:join(code:lib_dir(erts), "ebin"),
-    Preloaded = [list_to_atom(filename:basename(F, ".beam"))
-                 || F <- filelib:wildcard(filename:join(Ebin, "*.beam"))],
-    true = lists:sort(Preloaded) =:= lists:sort(erlang:pre_loaded()),
-    Loaded = lists:append([module_atoms(filename:join(Ebin, atom_to_list(M) ++ ".beam"))
-                           || M <- Preloaded]),
-    Ordered = lists:sort(fun before/2, lists:usort(Static ++ StaticNifs ++ Loaded)),
-    {Static, _} = lists:split(length(Static), Ordered),
-    ok = file:write_file(Out, render(length(Static), Ordered)),
-    io:format("~s: ~b atoms (~b static)~n", [Out, length(Ordered), length(Static)]).
+    Created = dumped_atoms(),
+    Boot = lists:takewhile(fun(A) -> A =/= progname end, Created),
+    true = length(Boot) < length(Created),
+    {Static, _} = lists:split(length(Static), Boot),
+    ok = file:write_file(Out, render(length(Static), Boot)),
+    io:format("~s: ~b atoms (~b static)~n", [Out, length(Boot), length(Static)]).
 
-before(A, B) -> maps:keys(#{A => 1, B => 1}) =:= [A, B].
+%% The pinned node's atom table in creation (index) order.
+dumped_atoms() ->
+    Dump = filename:join(tmp_dir(), "gen-otp-atoms-" ++ os:getpid() ++ ".dump"),
+    Erl = filename:join([code:root_dir(), "bin", "erl"]),
+    os:cmd(lists:flatten(io_lib:format(
+        "ERL_CRASH_DUMP='~s' '~s' -noshell -eval 'erlang:halt(\"otp_atoms\")' >/dev/null 2>&1",
+        [Dump, Erl]))),
+    {ok, Bin} = file:read_file(Dump),
+    ok = file:delete(Dump),
+    [_, AfterHeader] = binary:split(Bin, <<"\n=atoms\n">>),
+    [Section | _] = binary:split(AfterHeader, <<"\n=">>),
+    lists:reverse([parse_atom(Line) || Line <- binary:split(Section, <<"\n">>, [global]),
+                                       Line =/= <<>>]).
+
+%% A dump line is the atom as Erlang source would write it, quoted where it must be; a
+%% reserved word such as `of` appears bare.
+parse_atom(Line) ->
+    case erl_scan:string(unicode:characters_to_list(Line)) of
+        {ok, [{atom, _, Atom}], _} -> Atom;
+        _ -> binary_to_atom(Line)
+    end.
+
+tmp_dir() ->
+    case os:getenv("TMPDIR") of
+        false -> "/tmp";
+        Dir -> Dir
+    end.
 
 static_atoms(Path) ->
     {ok, Bin} = file:read_file(Path),
     {match, Names} = re:run(Bin, "^  \"(.*)\",$", [multiline, global, {capture, all_but_first, binary}]),
     [binary_to_atom(N) || [N] <- Names].
 
-static_nif_modules(Path) ->
-    {ok, Bin} = file:read_file(Path),
-    {match, Names} = re:run(Bin, "^    \\{&([a-z_]+)_nif_init,", [multiline, global, {capture, all_but_first, binary}]),
-    [binary_to_atom(N) || [N] <- Names].
-
-module_atoms(File) ->
-    {ok, {_, [{atoms, Atoms}]}} = beam_lib:chunks(File, [atoms]),
-    [A || {_, A} <- lists:keysort(1, Atoms)] ++ literal_atoms(File).
-
-literal_atoms(File) ->
-    case beam_lib:chunks(File, ["LitT"]) of
-        {ok, {_, [{"LitT", <<Size:32, Data/binary>>}]}} ->
-            %% A zero size marks an uncompressed table (`beam_asm` since OTP 27).
-            Table = case Size of 0 -> Data; _ -> zlib:uncompress(Data) end,
-            <<_Count:32, Entries/binary>> = Table,
-            lists:append([term_atoms(binary_to_term(Ext))
-                          || <<Sz:32, Ext:Sz/binary>> <= Entries]);
-        _ ->
-            []
-    end.
-
-term_atoms(T) when is_atom(T) -> [T];
-term_atoms(T) when is_tuple(T) -> term_atoms(tuple_to_list(T));
-term_atoms(T) when is_map(T) -> term_atoms(maps:to_list(T));
-term_atoms([H | T]) -> term_atoms(H) ++ term_atoms(T);
-term_atoms(_) -> [].
-
 render(StaticCount, Atoms) ->
     Release = erlang:system_info(otp_release),
-    ["//! The atoms OTP ", Release, " has created when its preloaded modules are loaded, in\n"
+    ["//! The atoms OTP ", Release, " has created by the end of emulator initialisation, in\n"
      "//! OTP's atom-index order: `OTP_BOOT_ATOMS[i]` has OTP atom index `i`.\n"
      "//!\n",
      io_lib:format("//! The first ~b are the emulator's static atoms (`erl_atom_table.c`, generated~n"
-                   "//! from `atom.names` and the BIF tables); the rest name the static NIF libraries~n"
-                   "//! and the atoms in the preloaded modules' atom and literal chunks. Generated by~n"
-                   "//! `scripts/gen-otp-atoms.escript` from the `mise.toml`-pinned OTP; regenerate it~n"
-                   "//! when that changes.~n~n", [StaticCount]),
+                   "//! from `atom.names` and the BIF tables); the rest are the atoms the runtime~n"
+                   "//! creates at start-up, the preloaded modules' atoms, and the atoms the static~n"
+                   "//! NIF libraries create as they load, read from a pinned node's crash dump.~n"
+                   "//! Generated by `scripts/gen-otp-atoms.escript` from the `mise.toml`-pinned OTP;~n"
+                   "//! regenerate it when that changes.~n~n", [StaticCount]),
      io_lib:format("pub(crate) static OTP_BOOT_ATOMS: [&str; ~b] = [~n", [length(Atoms)]),
      [["    \"", escape(atom_to_list(A)), "\",\n"] || A <- Atoms],
      "];\n"].

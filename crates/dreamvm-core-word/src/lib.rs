@@ -805,9 +805,9 @@ pub struct AtomTableFull {
     pub limit: u32,
 }
 
-/// Append-only VM-global atom interner. It starts with the atoms OTP has created once its
-/// preloaded modules are loaded, in OTP's index order (ids `1..=OTP_BOOT_ATOMS.len()`), so
-/// atom-keyed small maps, which order their keys by atom index, list those keys as OTP does.
+/// Append-only VM-global atom interner. It starts with the atoms OTP has created by the end
+/// of emulator initialisation, in OTP's index order (ids `1..=OTP_BOOT_ATOMS.len()`), so
+/// atom-keyed maps, which order or hash their keys by atom index, iterate as on OTP.
 ///
 /// [`Self::try_intern`] creates atoms named by BEAM code or external input and enforces
 /// the [`AtomLimit`]. [`Self::intern`] is for names the VM itself defines; OTP creates
