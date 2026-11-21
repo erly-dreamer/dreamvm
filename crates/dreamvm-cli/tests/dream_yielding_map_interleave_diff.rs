@@ -54,7 +54,6 @@ fn a_sibling_runs_and_collects_while_a_large_map_bif_is_parked_like_otp() {
         "the pinned OTP must yield inside every call: {expected}"
     );
     let actual = run(Command::new(support::dream_bin())
-        .env("DREAM_OTP_ROOT", otp.root())
         .arg("erl")
         .args(["-noshell", "-pa"])
         .arg(&*dir)

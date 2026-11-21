@@ -48,8 +48,6 @@ fn whole_byte_binaries_at_a_bit_offset_are_iodata_like_otp() {
         10,
         "OTP oracle output: {expected}"
     );
-    let actual = run(Command::new(support::dream_bin())
-        .env("DREAM_OTP_ROOT", otp.root())
-        .args(["erl", "-noshell", "-eval", EVAL]));
+    let actual = run(Command::new(support::dream_bin()).args(["erl", "-noshell", "-eval", EVAL]));
     assert_eq!(actual, expected);
 }

@@ -50,7 +50,6 @@ fn every_map_listing_follows_otp_order() {
         "the pinned OTP lists a map one way: {expected}"
     );
     let actual = run(Command::new(support::dream_bin())
-        .env("DREAM_OTP_ROOT", otp.root())
         .arg("erl")
         .args(["-noshell", "-pa"])
         .arg(&*dir)

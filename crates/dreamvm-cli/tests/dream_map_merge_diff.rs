@@ -48,7 +48,6 @@ fn maps_merge_of_tries_matches_otp_including_reductions() {
         "the pinned OTP merges every case: {expected}"
     );
     let actual = run(Command::new(support::dream_bin())
-        .env("DREAM_OTP_ROOT", otp.root())
         .arg("erl")
         .args(["-noshell", "-pa"])
         .arg(&*dir)
