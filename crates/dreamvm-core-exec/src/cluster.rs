@@ -87,6 +87,8 @@ pub enum KernelTurnEvent {
         how: bool,
         mask: u32,
         explicit_tracer: Option<RawWord>,
+        /// The caller waits for the target to apply the change.
+        acknowledge: bool,
     },
     Link {
         target: RawWord,
@@ -1405,6 +1407,7 @@ fn eval_link_bif(
                     how: true,
                     mask: t.flags,
                     explicit_tracer: Some(t.tracer),
+                    acknowledge: false,
                 });
             }
         }
@@ -9763,8 +9766,9 @@ impl SchedulerShard {
                 how,
                 mask,
                 explicit_tracer,
+                acknowledge,
             } => {
-                self.route_signal(
+                let routed = self.route_signal(
                     target,
                     SignalEnvelope::SetTrace {
                         caller: from_pid,
@@ -9772,8 +9776,13 @@ impl SchedulerShard {
                         how,
                         mask,
                         explicit_tracer,
+                        acknowledge,
                     },
                 );
+                // A target gone since the call checked it has nothing left to change.
+                if !routed && acknowledge {
+                    let _ = self.dir.send_signal(from_pid, SignalEnvelope::TraceChanged);
+                }
             }
             KernelTurnEvent::Link { target } => {
                 if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
@@ -13168,6 +13177,8 @@ fn otp_signal_count(actor: &Actor, sig: &SignalEnvelope) -> Option<u32> {
         SignalEnvelope::Message { .. }
         | SignalEnvelope::TracedMessage { .. }
         | SignalEnvelope::ProcessInfoReply { .. }
+        // OTP's caller changes the tracee under its lock; no signal answers it.
+        | SignalEnvelope::TraceChanged
         | SignalEnvelope::GarbageCollect { .. }
         | SignalEnvelope::CheckProcessCode { .. }
         | SignalEnvelope::CopyLiterals { .. }

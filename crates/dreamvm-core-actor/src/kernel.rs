@@ -754,7 +754,14 @@ pub enum SignalEnvelope {
         how: bool,
         mask: u32,
         explicit_tracer: Option<RawWord>,
+        /// `trace/3` on another process waits for the change: OTP makes it under
+        /// the tracee's lock before returning (`erts_internal_trace_4`,
+        /// erl_bif_trace.c), so the tracee answers `caller` with
+        /// [`Self::TraceChanged`] once it applies it, or once it is gone.
+        acknowledge: bool,
     },
+    /// A tracee applied a [`Self::SetTrace`] this process asked it to acknowledge.
+    TraceChanged,
     /// `erts_trace_cleaner:send_trace_clean_signal/1` (`handle_trace_clean_rpc`,
     /// erl_bif_trace.c): drop this process's entries for the sessions of the
     /// cleaner's current round, then send the cleaner this pid as the ack.
@@ -3535,6 +3542,15 @@ impl PidSlotDirectory {
                 // An exiting process still answers the cleaner, which counts the
                 // acks of its round; it has no trace entries left to drop.
                 SignalEnvelope::TraceClean { cleaner } => send_trace_clean_ack(self, cleaner, pid),
+                // A tracer waiting for this process to apply its change is not left
+                // waiting by its exit.
+                SignalEnvelope::SetTrace {
+                    caller,
+                    acknowledge: true,
+                    ..
+                } => {
+                    let _ = self.send_signal(caller, SignalEnvelope::TraceChanged);
+                }
                 // `process_info` on a process that is gone answers `undefined`.
                 SignalEnvelope::ProcessInfoRequest { requester, .. } => {
                     let _ = self.send_signal(
@@ -3553,6 +3569,7 @@ impl PidSlotDirectory {
                 | SignalEnvelope::TracedMessage { .. }
                 | SignalEnvelope::AliasReply { .. }
                 | SignalEnvelope::SetTrace { .. }
+                | SignalEnvelope::TraceChanged
                 | SignalEnvelope::InitSeqToken { .. }
                 | SignalEnvelope::Unlink { .. }
                 | SignalEnvelope::Demonitor { .. }
@@ -4351,6 +4368,7 @@ pub fn fold_signal_into_actor(
             how,
             mask,
             explicit_tracer,
+            acknowledge,
         } => {
             let cold = actor
                 .exec
@@ -4365,7 +4383,34 @@ pub fn fold_signal_into_actor(
                 explicit_tracer,
                 caller,
             );
+            if acknowledge {
+                let _ = dir.send_signal(caller, SignalEnvelope::TraceChanged);
+            }
             SignalFoldResult::KeepRunning { woke: false }
+        }
+        SignalEnvelope::TraceChanged => {
+            let Some(cold) = actor.exec.cold_suspended.as_mut() else {
+                return SignalFoldResult::KeepRunning { woke: false };
+            };
+            let Some(wait) = cold.trace_change_wait.as_mut() else {
+                return SignalFoldResult::KeepRunning { woke: false };
+            };
+            wait.pending -= 1;
+            if wait.pending > 0 {
+                return SignalFoldResult::KeepRunning { woke: false };
+            }
+            // The parked `trace/3` re-runs and answers its count.
+            let matches = wait.matches;
+            cold.trace_change_wait = None;
+            cold.process_info_reply = Some(DetachedTerm::immediate(RawWord::small(matches)));
+            let woke = matches!(
+                actor.hot.status,
+                ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
+            );
+            if woke {
+                actor.hot.status = ActorStatus::Runnable;
+            }
+            SignalFoldResult::KeepRunning { woke }
         }
         SignalEnvelope::TraceClean { cleaner } => {
             let sessions = dir

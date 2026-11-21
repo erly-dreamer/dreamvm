@@ -329,6 +329,7 @@ fn replay_matchspec_dual(ms_term: Term) -> Vec<String> {
                 how: true,
                 mask: actor_trace_flags::TF_CALL,
                 explicit_tracer: Some(tracer),
+                acknowledge: false,
             },
         ));
         step_cluster_until_exit(&mut cluster, jit_opt, tracee, "trace_matchspec");
@@ -390,6 +391,7 @@ fn replay_procs_dual(extra_ts_flags: u32) -> Vec<String> {
                 how: true,
                 mask: actor_trace_flags::TF_PROCS | extra_ts_flags,
                 explicit_tracer: Some(tracer),
+                acknowledge: false,
             },
         ));
         step_cluster_until_exit(&mut cluster, jit_opt, tracee, "trace_o2_events");
@@ -592,6 +594,7 @@ fn exception_trace_caught_and_uncaught_match_otp29() {
                 how: true,
                 mask: actor_trace_flags::TF_CALL,
                 explicit_tracer: Some(tracer),
+                acknowledge: false,
             },
         ));
         for _ in 0..5_000 {

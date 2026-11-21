@@ -1864,6 +1864,7 @@ impl EventTraceHost<'_> {
             how,
             mask,
             explicit_tracer,
+            acknowledge: false,
         });
     }
 
@@ -2912,6 +2913,15 @@ fn eval_erlang_trace(
     reds: u32,
     session_arg: TraceSessionArg,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    // A call parked in `await_tracees` re-runs once its tracees have all applied
+    // the change, and answers the count it computed then.
+    if let Some(reply) = env
+        .cold_suspended
+        .as_mut()
+        .and_then(|c| c.process_info_reply.take())
+    {
+        return Ok(reply.materialize_into(env.heap));
+    }
     let base = usize::from(session_arg.is_some());
     let target_w = env.regs[base];
     let how_w = env.regs[base + 1];
@@ -3129,6 +3139,7 @@ fn eval_erlang_trace(
                 how,
                 mask,
                 explicit_tracer,
+                acknowledge: true,
             });
         }
         true
@@ -3189,7 +3200,8 @@ fn eval_erlang_trace(
                 RawWord::atom(ATOM_BADARG),
             ));
         }
-        return Ok(RawWord::small(1));
+        let pending = u32::from(target_w != env.self_pid);
+        return await_tracees(env, pc, reds, pending, 1);
     }
 
     if let Some(spec_name) = target_w.as_atom().and_then(|id| atoms.resolve(id)) {
@@ -3227,11 +3239,13 @@ fn eval_erlang_trace(
             ));
         }
         let mut matches = 0i64;
+        let mut pending = 0u32;
         if existing && procs {
             let pids = kctx.dir.all_live_pids();
             for &pid in &pids {
                 if set_trace(env, kctx, pid) {
                     matches += 1;
+                    pending += u32::from(pid != env.self_pid);
                 }
             }
         }
@@ -3268,7 +3282,7 @@ fn eval_erlang_trace(
             }
             kctx.dir.monitor_flags.publish(&registry);
         }
-        return Ok(RawWord::small(matches));
+        return await_tracees(env, pc, reds, pending, matches);
     }
 
     Err(raise_beam_error(
@@ -3278,6 +3292,32 @@ fn eval_erlang_trace(
         ATOM_ERROR,
         RawWord::atom(ATOM_BADARG),
     ))
+}
+
+/// Answers `matches` once the `pending` other processes this `trace/3` changed
+/// have applied the change. OTP changes each tracee under its lock, or with the
+/// other schedulers blocked for a bulk spec, before the call returns
+/// (`erts_internal_trace_4`, erl_bif_trace.c): whatever reaches a tracee after
+/// the return, from any sender, sees its new flags. Until then the caller parks,
+/// and each tracee acknowledges after every signal the caller sent it earlier.
+fn await_tracees(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    pending: u32,
+    matches: i64,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    if pending == 0 {
+        return Ok(RawWord::small(matches));
+    }
+    ensure_cold_state(env.cold_suspended).trace_change_wait =
+        Some(dreamvm_core_actor::TraceChangeWait { pending, matches });
+    *env.pc = pc as u32;
+    *env.reductions_left = reds;
+    Err(Err(TurnOutcome {
+        kind: dreamvm_core_actor::TurnKind::Trap,
+        payload: crate::cluster::PROCESS_INFO_WAIT_TRAP,
+    }))
 }
 
 /// A trace match-spec clause head (`db_match_set_compile` with `DCOMP_TRACE`): `'_'`,

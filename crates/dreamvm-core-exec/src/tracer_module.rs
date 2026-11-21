@@ -376,6 +376,7 @@ fn remove(dir: &PidSlotDirectory, tracer: &ModuleTracer, handle: RawWord, tracee
             how: false,
             mask: actor_trace_flags::TF_ACTIVE_MASK | actor_trace_flags::TF_INHERIT_MASK,
             explicit_tracer: None,
+            acknowledge: false,
         },
     );
 }

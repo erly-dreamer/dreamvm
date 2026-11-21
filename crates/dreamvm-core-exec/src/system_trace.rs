@@ -1032,6 +1032,7 @@ fn clear_session_on_all_processes(
                 how: false,
                 mask: all,
                 explicit_tracer: None,
+                acknowledge: false,
             });
         }
     }

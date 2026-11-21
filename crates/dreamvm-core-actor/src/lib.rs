@@ -1953,6 +1953,15 @@ pub enum SavedCall {
     Timeout,
 }
 
+/// A `trace/3` on other processes waiting for each of them to apply its change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceChangeWait {
+    /// Tracees that have not acknowledged yet.
+    pub pending: u32,
+    /// The call's answer once they all have.
+    pub matches: i64,
+}
+
 pub struct ColdSuspendedState {
     /// `process_flag(scheduler, N)` / `{scheduler, N}` binding, `0` when unbound.
     pub bound_scheduler: u16,
@@ -2046,6 +2055,8 @@ pub struct ColdSuspendedState {
     pub process_info_wait: Option<RawWord>,
     /// That reply, once it arrives, for the re-run call to take.
     pub process_info_reply: Option<DetachedTerm>,
+    /// A `trace/3` parked until the tracees it changed acknowledge the change.
+    pub trace_change_wait: Option<TraceChangeWait>,
     /// A dirty NIF job finished before this process parked on it.
     pub dirty_nif_done: bool,
     /// Suspender side of `suspend_process/1,2`: each suspendee and this process's
@@ -2131,6 +2142,7 @@ impl ColdSuspendedState {
                 max_heap_reached: None,
                 process_info_wait: None,
                 process_info_reply: None,
+                trace_change_wait: None,
                 dirty_nif_done: false,
                 suspendees: Vec::new_in(OriginAlloc::new()),
                 suspended_by: Vec::new_in(OriginAlloc::new()),
@@ -2995,7 +3007,7 @@ impl Actor {
             if let Some(cold) = self.exec.cold_suspended.as_ref() {
                 // A caller parked on another process's `process_info` reply waits for
                 // that reply only.
-                if cold.process_info_wait.is_some() {
+                if cold.process_info_wait.is_some() || cold.trace_change_wait.is_some() {
                     return true;
                 }
                 if cold.hibernated {
