@@ -18,7 +18,9 @@ pub mod local_ref;
 mod otp_atoms;
 
 pub use float_fmt::{format_float, format_float_scientific};
-pub use local_ref::{REF_ID_LIMIT, alloc_ref_id};
+pub use local_ref::{
+    MAX_REFERENCE, REF_ID_LIMIT, alloc_ref_id, local_ref_from_numbers, local_ref_numbers,
+};
 use otp_atoms::OTP_BOOT_ATOMS;
 
 // ============================================================================

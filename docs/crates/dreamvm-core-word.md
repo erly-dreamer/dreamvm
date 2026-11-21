@@ -56,6 +56,13 @@ buffers, scheduler, I/O, or bytecode decoder.
   sit above that range. The counter is process-global by design: OTP only
   promises uniqueness per node, and a shared space keeps references unique
   across co-resident VMs without threading a VM handle into every producer.
+  `local_ref_numbers` and `local_ref_from_numbers` are the one mapping between
+  a local reference's header payload and body word and the three OTP
+  reference numbers that the external format, `ref_to_list/1`, term order, and
+  the erly bridge use: the low 18 bits of the body word, its next 32, and its
+  top 14 with the payload above them. The first number stays below OTP's
+  `MAX_REFERENCE` (`2^18`); a reference of this node with a larger one is
+  rejected, as OTP's decoder and `list_to_ref/1` reject it.
   Work that snapshots, restores, or isolates a VM must not assume reference
   ids restart or stay dense per VM.
   `NodeIdentityTable` maps remote `(node_name, creation)` pairs to compact

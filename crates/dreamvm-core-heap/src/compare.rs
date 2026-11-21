@@ -977,8 +977,7 @@ pub(crate) fn pid_cmp_key(
 
 /// `(node, number)` of a port, the number as its `V4_PORT_EXT` wire form carries it.
 pub(crate) fn port_cmp_key(word: RawWord, tail: Option<&[RawWord]>) -> Option<(IdentityNode, u64)> {
-    if let Some((local_id, generation)) = word.as_port() {
-        let number = crate::etf_wire::local_port_number(generation, local_id);
+    if let Some(number) = word.as_port_number() {
         return Some((IdentityNode::Local, number));
     }
     let tail = tail?;
@@ -996,17 +995,9 @@ pub(crate) fn ref_cmp_key(tail: &[RawWord]) -> Option<(IdentityNode, [u32; 5])> 
     let hdr = tail.first()?.0;
     let w1 = tail.get(1)?.0;
     match hdr & HDR_SUBTAG_MASK {
-        HDR_LOCAL_REF => {
-            let id2 = RawWord::header_payload(hdr) as u32;
-            Some((
-                IdentityNode::Local,
-                [0, 0, id2, (w1 >> 32) as u32, w1 as u32],
-            ))
-        }
-        HDR_COLD_HANDLE => {
-            let id1 = u32::from(HeaderWord(hdr).flags());
-            let id2 = 0x8000_0000 | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF);
-            Some((IdentityNode::Local, [0, 0, id2, id1, w1 as u32]))
+        HDR_LOCAL_REF | HDR_COLD_HANDLE => {
+            let [id0, id1, id2] = crate::etf_wire::local_ref_wire_numbers(hdr, w1);
+            Some((IdentityNode::Local, [0, 0, id2, id1, id0]))
         }
         HDR_EXTERNAL_ID => {
             let (slot, ids, _) = dreamvm_core_word::erly_bridge::external_ref_parts(tail)?;
@@ -1033,32 +1024,7 @@ fn cmp_references<'a, 'b, SA: CompareSource<'a>, SB: CompareSource<'b>>(
     let (Some((node_a, ids_a)), Some((node_b, ids_b))) = (key_a, key_b) else {
         return a.0.cmp(&b.0);
     };
-    let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
-        return a.0.cmp(&b.0);
-    };
-    let sub_a = ha.0 & HDR_SUBTAG_MASK;
-    let sub_b = hb.0 & HDR_SUBTAG_MASK;
-    match (sub_a, sub_b) {
-        (HDR_LOCAL_REF, HDR_LOCAL_REF) => {
-            let id_a = ta.get(1).map_or(0, |w| w.0);
-            let id_b = tb.get(1).map_or(0, |w| w.0);
-            id_a.cmp(&id_b)
-        }
-        (HDR_LOCAL_REF, _) => Ordering::Less,
-        (_, HDR_LOCAL_REF) => Ordering::Greater,
-        _ if crate::etf_wire::external_ids_equal(ta, tb) => Ordering::Equal,
-        _ => ha.0.cmp(&hb.0).then_with(|| {
-            ta.get(1)
-                .map_or(0, |w| w.0)
-                .cmp(&tb.get(1).map_or(0, |w| w.0))
-        }),
-    }
-}
-
-/// Sort key of a local port: its number, as OTP orders ports.
-#[inline]
-fn local_port_key(word: RawWord) -> Option<u64> {
-    word.as_port_number()
+    cmp_identity_nodes(nodes, node_a, node_b).then_with(|| ids_a.cmp(&ids_b))
 }
 
 /// OTP's pid and port order (`erts/emulator/beam/utils.c` `erts_cmp`). Pids compare serial,

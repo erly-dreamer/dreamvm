@@ -33,14 +33,14 @@ AST.
   ports as in OTP; the port's home scheduler is slot state in the port table,
   not part of the word, so a decoded port is the port it came from. A pid or
   port of this node above OTP's internal number limits is `badarg`, as in
-  `dec_pid` and `dec_term`.
+  `dec_pid` and `dec_term`. A local reference travels as its OTP reference
+  numbers (`dreamvm_core_word::local_ref_numbers`), and one of this node whose
+  first number is `2^18` or more is `badarg`. A cold handle travels as its
+  kind, slot, and bit-31-marked generation.
 - `binary_to_term_to_heap` and `binary_to_term_to_heap_with_opts`: decode
   version-131 ETF bytes directly onto a destination `HeapMut`, returning
   `CoreDecodedTerm { root, bytes_consumed }` for both plain `binary_to_term/1`
-  and `{used}` offset reporting in `binary_to_term/2`. The caller's
-  `LoadedCode` names the active exports `safe` admits and turns a
-  `NEW_FUN_EXT` of a loaded module instance into that module's local closure,
-  so it equals the fun `make_fun` creates, as OTP's shared fun entry does.
+  and `{used}` offset reporting in `binary_to_term/2`.
 - `CoreBinaryToTermOpts` and `CoreEtfErr`: enforce `safe` atom and node-table
   admission, `max_decompressed_bytes` zip-bomb protection during streaming zlib
   inflation, `LOCAL_EXT` digest verification against the receiving VM's seed,

@@ -178,25 +178,6 @@ pub enum ExportEntries<'a> {
     MakeStub(&'a dyn Fn(u32, u32, u32)),
 }
 
-/// The local closure a `NEW_FUN_EXT` becomes in the decoding VM, as its header
-/// flags and target word: given the module atom, fun index, module md5, fun arity
-/// and free-variable count, `Some` when that module instance is loaded with that
-/// lambda.
-pub type LocalFunTarget<'a> = &'a dyn Fn(u32, u32, &[u8; 16], u8, usize) -> Option<(u8, u64)>;
-
-/// What `binary_to_term/1,2` consults of the decoding VM's loaded code.
-#[derive(Clone, Copy, Default)]
-pub struct LoadedCode<'a> {
-    /// `safe` decoding admits only an `EXPORT_EXT` this names
-    /// (`erts_active_export_entry`). `None` admits every export.
-    pub active_export: Option<ActiveExport<'a>>,
-    /// OTP's decoder looks up the fun entry of the named module, md5 and index
-    /// (`erts_put_fun_entry2`), so a decoded fun of loaded code is the fun
-    /// `make_fun` creates there and compares equal to it. `None`, or a module
-    /// instance that is not loaded, keeps the received fun as a wire fun.
-    pub local_fun: Option<LocalFunTarget<'a>>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EtfDecodeOpts {
     pub safe: bool,
@@ -1182,19 +1163,8 @@ fn read_port_cmp_tuple(
     w: RawWord,
     ctx: Option<EtfContext<'_>>,
 ) -> Option<(NodeCmpKey, u64)> {
-    if let Some(number) = w.as_port_number() {
-        return Some((resolve_node_cmp_key_local(ctx), number));
-    }
-    let tail = src.read_tail(w, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    let w1 = tail.get(1)?.0;
-    if (hdr & HDR_SUBTAG_MASK) == HDR_EXTERNAL_ID
-        && (HeaderWord(hdr).flags() & 0b11) == EXT_KIND_PORT
-    {
-        let slot = NodeSlot(RawWord::header_payload(hdr) as u32);
-        return Some((resolve_node_cmp_key_slot(ctx, slot), w1));
-    }
-    None
+    let (node, number) = crate::compare::port_cmp_key(w, src.read_tail(w, TAG_BOXED))?;
+    Some((identity_node_cmp_key(ctx, node), number))
 }
 
 fn read_pid_cmp_tuple(
@@ -1991,11 +1961,9 @@ fn encode_term_body_with_cache(
                                 stack.push(EncodeWork::MapPairs { pairs, next: 0 });
                             }
                         }
-                        HDR_LOCAL_REF => {
+                        HDR_LOCAL_REF | HDR_COLD_HANDLE => {
                             let word1 = tail.get(1).ok_or(EtfEncodeErr::BadTerm)?.0;
-                            let id0 = word1 as u32;
-                            let id1 = (word1 >> 32) as u32;
-                            let id2 = RawWord::header_payload(hdr) as u32;
+                            let numbers = local_ref_wire_numbers(hdr, word1);
                             out.push(TAG_NEWER_REFERENCE_EXT);
                             out.extend_from_slice(&3u16.to_be_bytes());
                             let creation = encode_local_node(
@@ -2006,29 +1974,9 @@ fn encode_term_body_with_cache(
                                 out,
                             )?;
                             out.extend_from_slice(&creation.to_be_bytes());
-                            out.extend_from_slice(&id0.to_be_bytes());
-                            out.extend_from_slice(&id1.to_be_bytes());
-                            out.extend_from_slice(&id2.to_be_bytes());
-                        }
-                        HDR_COLD_HANDLE => {
-                            let word1 = tail.get(1).ok_or(EtfEncodeErr::BadTerm)?.0;
-                            let id0 = word1 as u32;
-                            let id1 = u32::from(HeaderWord(hdr).flags());
-                            let id2 =
-                                0x8000_0000 | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF);
-                            out.push(TAG_NEWER_REFERENCE_EXT);
-                            out.extend_from_slice(&3u16.to_be_bytes());
-                            let creation = encode_local_node(
-                                local_id,
-                                opts.local,
-                                atoms,
-                                dist_cache.as_deref_mut(),
-                                out,
-                            )?;
-                            out.extend_from_slice(&creation.to_be_bytes());
-                            out.extend_from_slice(&id0.to_be_bytes());
-                            out.extend_from_slice(&id1.to_be_bytes());
-                            out.extend_from_slice(&id2.to_be_bytes());
+                            for number in numbers {
+                                out.extend_from_slice(&number.to_be_bytes());
+                            }
                         }
                         HDR_EXTERNAL_ID => {
                             let kind = HeaderWord(hdr).flags() & 0b11;
@@ -2423,14 +2371,6 @@ pub fn note_iovec_payload(src: &impl RawWordSource, word: RawWord, start: usize,
     });
 }
 
-/// OTP's `ERTS_MAX_INTERNAL_PORT_NUMBER` on a 64-bit emulator: the largest
-/// number `dec_term` and `list_to_port/1` accept for a port of this node.
-pub const MAX_INTERNAL_PORT_NUMBER: u64 = (1 << 60) - 1;
-
-/// OTP's `ERTS_MAX_INTERNAL_PID_NUMBER`: `dec_pid` rejects a larger number in a
-/// pid of this node.
-const MAX_INTERNAL_PID_NUMBER: u32 = (1 << 28) - 1;
-
 /// Writes this VM's node for a local pid, port or reference and returns the
 /// creation to follow it. A `local` encoding names the node `NIL` with creation
 /// 0 (`external.c` `INTERNAL_LOCAL_SYSNAME`).
@@ -2589,21 +2529,12 @@ pub fn decode_etf_v131_to_heap(
     opts: EtfDecodeOpts,
 ) -> Result<EtfDecoded, EtfDecodeErr> {
     decode_etf_v131_to_heap_checked(
-        bytes,
-        heap,
-        atoms,
-        nodes,
-        local_id,
-        cold_table,
-        opts,
-        LoadedCode::default(),
+        bytes, heap, atoms, nodes, local_id, cold_table, opts, None, None,
     )
 }
 
-/// [`decode_etf_v131_to_heap`] that consults the decoding VM's loaded `code`:
-/// safe decoding (`opts.safe`) also rejects an `EXPORT_EXT` that is not an
-/// active export entry (`dec_term`, `erts_active_export_entry`), and a fun of
-/// loaded code decodes as that code's local closure.
+/// [`decode_etf_v131_to_heap`] that resolves each `EXPORT_EXT` through `exports` and
+/// decodes each fun `local_funs` resolves as that local fun.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_etf_v131_to_heap_checked(
     bytes: &[u8],
@@ -2613,7 +2544,8 @@ pub fn decode_etf_v131_to_heap_checked(
     local_id: &VmIdentity,
     cold_table: Option<&SharedColdResourceTable>,
     opts: EtfDecodeOpts,
-    code: LoadedCode<'_>,
+    exports: Option<ExportEntries<'_>>,
+    local_funs: Option<&dyn LocalFunDecoder>,
 ) -> Result<EtfDecoded, EtfDecodeErr> {
     let Some((&ver, rest)) = bytes.split_first() else {
         return Err(EtfDecodeErr::Truncated);
@@ -2626,7 +2558,8 @@ pub fn decode_etf_v131_to_heap_checked(
         let mut arena = HeapMutArena {
             heap,
             cold_table,
-            code,
+            exports,
+            local_funs,
         };
         decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)
     };
@@ -2741,7 +2674,7 @@ pub fn decode_dist_body_to_heap(
             heap,
             local_funs: None,
             cold_table: ctx.cold_table,
-            code: LoadedCode::default(),
+            exports,
         };
         let (ctrl, used) = decode_term_body_with_arena(
             body,
@@ -2862,45 +2795,64 @@ fn float_ext_value(text: &[u8]) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-/// The boxed words of a local reference read from the wire, with the custody that keeps the
-/// handle alive when they name one.
+/// The OTP reference numbers, lowest first, that a local reference or cold
+/// handle with header `hdr` and body word `word1` travels and prints as.
 ///
-/// A cold handle (a resource or magic reference) encodes as a local
-/// `NEWER_REFERENCE_EXT` with bit 31 of `id2` set, its generation in the rest
-/// of `id2`, its kind in `id1`, and its slot in `id0`. It decodes back to that
-/// handle only while `cold_table` still holds that slot generation alive, as
-/// OTP's decoder finds a magic reference's binary again by its number and makes
-/// an ordinary reference when the lookup fails (`erts_magic_ref_lookup_bin`
-/// in `dec_term`, `external.c`). A released or reused slot, or a decode without
-/// a table, yields a plain local reference from the same three numbers, so it
-/// still prints, compares, and re-encodes as before. References this VM creates
-/// leave bit 31 of `id2` clear.
+/// A local reference's are [`dreamvm_core_word::local_ref_numbers`]. A cold
+/// handle (a resource or magic reference) is its kind, its slot, and its
+/// generation with bit 31 set, so its first number stays below `MAX_REFERENCE`
+/// as every reference of this node's does.
+pub fn local_ref_wire_numbers(hdr: u64, word1: u64) -> [u32; 3] {
+    if hdr & HDR_SUBTAG_MASK == HDR_COLD_HANDLE {
+        [
+            u32::from(HeaderWord(hdr).flags()),
+            word1 as u32,
+            0x8000_0000 | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF),
+        ]
+    } else {
+        dreamvm_core_word::local_ref_numbers(RawWord::header_payload(hdr) as u64, word1)
+    }
+}
+
+/// The boxed words of a local reference with OTP reference `numbers` read from
+/// the wire, with the custody that keeps the handle alive when they name one.
+/// `None` when the first number is not below `MAX_REFERENCE`, which OTP's
+/// decoder rejects in a reference of its own node (`dec_term`, `external.c`).
+///
+/// Numbers in a cold handle's form ([`local_ref_wire_numbers`]) decode back to
+/// that handle only while `cold_table` still holds that slot generation alive,
+/// as OTP's decoder finds a magic reference's binary again by its number and
+/// makes an ordinary reference when the lookup fails (`erts_magic_ref_lookup_bin`
+/// in `dec_term`). A released or reused slot, or a decode without a table,
+/// yields a plain local reference from the same three numbers, so it still
+/// prints, compares, and re-encodes as before. References this VM creates leave
+/// bit 31 of the third number clear.
 fn local_ref_words(
-    id0: u32,
-    id1: u32,
-    id2: u32,
+    numbers: [u32; 3],
     cold_table: Option<&SharedColdResourceTable>,
-) -> (RawWord, RawWord, Option<ColdRef>) {
-    if id2 & 0x8000_0000 != 0
-        && let Some(kind) = u8::try_from(id1).ok().and_then(ColdKind::from_u8)
+) -> Option<(RawWord, RawWord, Option<ColdRef>)> {
+    let [n0, n1, n2] = numbers;
+    let (payload, word1) = dreamvm_core_word::local_ref_from_numbers(numbers)?;
+    if n2 & 0x8000_0000 != 0
+        && let Some(kind) = u8::try_from(n0).ok().and_then(ColdKind::from_u8)
         && let Some(table) = cold_table
         && let Some(cold) = table.custody(ColdHandleId {
-            slot_idx: id0,
-            generation: id2 & 0x7FFF_FFFF,
+            slot_idx: n1,
+            generation: n2 & 0x7FFF_FFFF,
             kind,
         })
     {
-        return (
-            cold_handle_header(kind, id2 & 0x7FFF_FFFF),
-            RawWord(u64::from(id0)),
+        return Some((
+            cold_handle_header(kind, n2 & 0x7FFF_FFFF),
+            RawWord(u64::from(n1)),
             Some(cold),
-        );
+        ));
     }
-    (
-        RawWord(HeaderWord::new(HeaderSubtag::LocalRef, 0, u64::from(id2)).0),
-        RawWord((u64::from(id1) << 32) | u64::from(id0)),
+    Some((
+        RawWord(HeaderWord::new(HeaderSubtag::LocalRef, 0, payload).0),
+        RawWord(word1),
         None,
-    )
+    ))
 }
 
 fn resolve_export_entry(exports: Option<ExportEntries<'_>>, m: u32, f: u32, arity: u32) -> bool {
@@ -2922,7 +2874,9 @@ trait DecodeArena: RawWordSource {
     fn alloc_heap_bin(&mut self, bytes: &[u8]) -> RawWord;
     fn alloc_refc_bin(&mut self, bytes: &[u8]) -> RawWord;
     fn alloc_sub_bin_bits(&mut self, orig: RawWord, byte_len: usize, tail_bits: u8) -> RawWord;
-    fn alloc_local_ref(&mut self, id0: u32, id1: u32, id2: u32) -> RawWord;
+    /// A local reference with OTP reference `numbers`, or `None` when their first
+    /// is not below `MAX_REFERENCE` ([`local_ref_words`]).
+    fn alloc_local_ref(&mut self, numbers: [u32; 3]) -> Option<RawWord>;
     fn alloc_external_id(&mut self, kind: u8, payload: u64, word1: u64) -> RawWord;
     /// Allocates a boxed object whose header and body are `words`.
     fn alloc_boxed_words(&mut self, words: &[RawWord]) -> RawWord;
@@ -2955,26 +2909,13 @@ trait DecodeArena: RawWordSource {
     fn export_entry(&self, _m_atom: u32, _f_atom: u32, _arity: u32) -> bool {
         true
     }
-    /// The local closure flags and target word of a loaded lambda ([`LocalFunTarget`]).
-    fn local_fun_target(
-        &self,
-        _m_atom: u32,
-        _index: u32,
-        _uniq: &[u8; 16],
-        _arity: u8,
-        _num_free: usize,
-    ) -> Option<(u8, u64)> {
-        None
-    }
-    /// Allocates the local closure [`Self::local_fun_target`] named.
-    fn alloc_local_closure(&mut self, flags: u8, packed: u64, free_vars: &[RawWord]) -> RawWord;
 }
 
 struct HeapMutArena<'a, 'h> {
     heap: &'a mut HeapMut<'h>,
     local_funs: Option<&'a dyn LocalFunDecoder>,
     cold_table: Option<&'a SharedColdResourceTable>,
-    code: LoadedCode<'a>,
+    exports: Option<ExportEntries<'a>>,
 }
 
 /// OTP's canonical large-map trie over `pairs` (unique keys, in map-key order).
@@ -2984,7 +2925,7 @@ pub(crate) fn build_hamt_in_heap(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawW
             heap,
             local_funs: None,
             cold_table: None,
-            code: LoadedCode::default(),
+            exports: None,
         },
         pairs,
     )
@@ -3003,27 +2944,8 @@ impl RawWordSource for HeapMutArena<'_, '_> {
 }
 
 impl DecodeArena for HeapMutArena<'_, '_> {
-    fn export_active(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool {
-        self.code
-            .active_export
-            .is_none_or(|active| active(m_atom, f_atom, arity))
-    }
-
-    fn local_fun_target(
-        &self,
-        m_atom: u32,
-        index: u32,
-        uniq: &[u8; 16],
-        arity: u8,
-        num_free: usize,
-    ) -> Option<(u8, u64)> {
-        self.code
-            .local_fun
-            .and_then(|target| target(m_atom, index, uniq, arity, num_free))
-    }
-
-    fn alloc_local_closure(&mut self, flags: u8, packed: u64, free_vars: &[RawWord]) -> RawWord {
-        self.heap.alloc_closure(flags, packed, free_vars)
+    fn export_entry(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool {
+        resolve_export_entry(self.exports, m_atom, f_atom, arity)
     }
 
     fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
@@ -3102,13 +3024,9 @@ impl DecodeArena for HeapMutArena<'_, '_> {
         alloc_sub_bin_raw(self.heap, tail_bits, 0, orig, 0, byte_len).unwrap_or(orig)
     }
 
-    fn alloc_local_ref(&mut self, id0: u32, id1: u32, id2: u32) -> RawWord {
-        let (hdr, word1, cold) = local_ref_words(id0, id1, id2, self.cold_table);
+    fn alloc_local_ref(&mut self, numbers: [u32; 3]) -> Option<RawWord> {
+        let (hdr, word1, cold) = local_ref_words(numbers, self.cold_table)?;
         if let Some(cold) = cold {
-            // A recovered magic reference charges its binary as at birth (`dec_term`).
-            if cold.orig_size() != 0 {
-                self.heap.note_refc_bin_young(cold.orig_size());
-            }
             self.heap.cold.insert(cold);
         }
         let top = self.heap.young_top;
@@ -3118,13 +3036,13 @@ impl DecodeArena for HeapMutArena<'_, '_> {
             dst[0] = hdr;
             dst[1] = word1;
             self.heap.young_top = end;
-            return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+            return Some(RawWord::direct(TAG_BOXED, SPACE_YOUNG, top));
         }
         let ov = self.heap.overflow_mut();
         let idx = ov.words.len();
         ov.words.push(hdr);
         ov.words.push(word1);
-        RawWord::overflow_ref(TAG_BOXED, idx)
+        Some(RawWord::overflow_ref(TAG_BOXED, idx))
     }
 
     fn alloc_external_id(&mut self, kind: u8, payload: u64, word1: u64) -> RawWord {
@@ -3316,16 +3234,6 @@ impl DecodeArena for DetachedSlabArena<'_> {
         resolve_export_entry(self.exports, m_atom, f_atom, arity)
     }
 
-    fn alloc_local_closure(&mut self, flags: u8, packed: u64, free_vars: &[RawWord]) -> RawWord {
-        let idx = self.slab.words.len();
-        self.slab
-            .words
-            .push(RawWord::closure_header(free_vars.len(), flags));
-        self.slab.words.push(RawWord(packed));
-        self.slab.words.extend_from_slice(free_vars);
-        RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
-    }
-
     fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
         self.slab.alloc_obj(TAG_CONS, &[head, tail])
     }
@@ -3386,14 +3294,14 @@ impl DecodeArena for DetachedSlabArena<'_> {
         )
     }
 
-    fn alloc_local_ref(&mut self, id0: u32, id1: u32, id2: u32) -> RawWord {
-        let (hdr, w1, cold) = local_ref_words(id0, id1, id2, self.cold_table);
+    fn alloc_local_ref(&mut self, numbers: [u32; 3]) -> Option<RawWord> {
+        let (hdr, w1, cold) = local_ref_words(numbers, self.cold_table)?;
         if let Some(cold) = cold
             && !self.slab.cold_refs.iter().any(|c| c.same_custody(&cold))
         {
             self.slab.cold_refs.push(cold);
         }
-        self.slab.alloc_obj(TAG_BOXED, &[hdr, w1])
+        Some(self.slab.alloc_obj(TAG_BOXED, &[hdr, w1]))
     }
 
     fn alloc_external_id(&mut self, kind: u8, payload: u64, word1: u64) -> RawWord {
@@ -3985,6 +3893,7 @@ fn decode_term_body_with_arena(
                     let packed = (u64::from(serial) << 32) | u64::from(id);
                     Some(arena.alloc_external_id(EXT_KIND_PID, u64::from(slot.0), packed))
                 } else if id > MAX_INTERNAL_PID_NUMBER {
+                    // `dec_pid`: this node's pid number must fit an internal pid.
                     return Err(EtfDecodeErr::BadArg);
                 } else if (serial >> 24) == 0 {
                     let generation = (serial & 0x3FFF) as u16;
@@ -4025,6 +3934,7 @@ fn decode_term_body_with_arena(
                 )? {
                     Some(arena.alloc_external_id(EXT_KIND_PORT, u64::from(slot.0), port_id))
                 } else if port_id > MAX_INTERNAL_PORT_NUMBER {
+                    // This node's port number must fit an internal port.
                     return Err(EtfDecodeErr::BadArg);
                 } else if let Some(port) = RawWord::port_from_number(port_id) {
                     Some(port)
@@ -4078,7 +3988,8 @@ fn decode_term_body_with_arena(
                     // OTP also bounds this node's first word by `MAX_REFERENCE`, but DREAM's
                     // own alias refs still carry their flags above it (see the backlog's
                     // reference wire layout item).
-                    Some(arena.alloc_local_ref(ids[0], ids[1], ids[2]))
+                    let ref_w = arena.alloc_local_ref([ids[0], ids[1], ids[2]]);
+                    Some(ref_w.ok_or(EtfDecodeErr::BadArg)?)
                 }
             }
             TAG_REFERENCE_EXT => {
@@ -4101,7 +4012,8 @@ fn decode_term_body_with_arena(
                     }
                     Some(arena.alloc_external_id(EXT_KIND_REF, u64::from(slot.0), u64::from(id0)))
                 } else {
-                    Some(arena.alloc_local_ref(id0, 0, 0))
+                    let ref_w = arena.alloc_local_ref([id0, 0, 0]);
+                    Some(ref_w.ok_or(EtfDecodeErr::BadArg)?)
                 }
             }
             TAG_NEW_FUN_EXT => {
@@ -4376,14 +4288,9 @@ fn decode_term_body_with_arena(
                     };
                     let cpid = creator_pid.ok_or(EtfDecodeErr::BadArg)?;
                     pending_containers = pending_containers.saturating_sub(num_free + 1);
-                    val = match arena.local_fun_target(m_atom, index, &uniq, arity, num_free) {
-                        Some((flags, packed)) => {
-                            arena.alloc_local_closure(flags, packed, &free_vars)
-                        }
-                        None => arena.alloc_wire_fun(
-                            m_atom, index, arity, old_index, old_uniq, &uniq, cpid, &free_vars,
-                        ),
-                    };
+                    val = arena.alloc_wire_fun(
+                        m_atom, index, arity, old_index, old_uniq, &uniq, cpid, &free_vars,
+                    );
                 }
                 DecodeFrame::NativeRec { vals, arity, .. } => {
                     vals.push(val);
@@ -5279,14 +5186,20 @@ mod wire_decode_tests {
         let table = SharedColdResourceTable::new();
         let cold = table.alloc_resource(7u64);
         let id = cold.id();
-        let (hdr, slot, decoded) = local_ref_words(
-            id.slot_idx,
-            ColdKind::Resource as u32,
-            0x8000_0000 | id.generation,
-            Some(&table),
+        let hdr = cold_handle_header(ColdKind::Resource, id.generation);
+        let word1 = RawWord(u64::from(id.slot_idx));
+        let numbers = local_ref_wire_numbers(hdr.0, word1.0);
+        assert_eq!(
+            numbers,
+            [
+                ColdKind::Resource as u32,
+                id.slot_idx,
+                0x8000_0000 | id.generation
+            ]
         );
-        assert_eq!(hdr, cold_handle_header(ColdKind::Resource, id.generation));
-        assert_eq!(slot, RawWord(u64::from(id.slot_idx)));
+        let (decoded_hdr, slot, decoded) = local_ref_words(numbers, Some(&table)).unwrap();
+        assert_eq!(decoded_hdr, hdr);
+        assert_eq!(slot, word1);
         assert!(decoded.is_some_and(|d| d.same_custody(&cold)));
     }
 
@@ -5299,25 +5212,26 @@ mod wire_decode_tests {
             0,
             "the last custody drop retires the slot"
         );
-        let id2 = 0x8000_0000 | id.generation;
+        let numbers = [
+            ColdKind::Resource as u32,
+            id.slot_idx,
+            0x8000_0000 | id.generation,
+        ];
         for cold_table in [Some(&table), None] {
-            let (hdr, word1, decoded) =
-                local_ref_words(id.slot_idx, ColdKind::Resource as u32, id2, cold_table);
+            let (hdr, word1, decoded) = local_ref_words(numbers, cold_table).unwrap();
             assert!(decoded.is_none());
             assert_eq!(hdr.0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
-            assert_eq!(RawWord::header_payload(hdr.0), id2 as usize);
-            assert_eq!(
-                word1,
-                RawWord(((ColdKind::Resource as u64) << 32) | u64::from(id.slot_idx))
-            );
+            // The same three numbers print, compare and re-encode as before.
+            assert_eq!(local_ref_wire_numbers(hdr.0, word1.0), numbers);
         }
-        // An ordinary local reference keeps its three id words.
-        let (hdr, word1, _) = local_ref_words(1, 2, 3, Some(&table));
+        // An ordinary local reference keeps its three numbers.
+        let (hdr, word1, _) = local_ref_words([1, 2, 3], Some(&table)).unwrap();
         assert_eq!(hdr.0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
-        assert_eq!(RawWord::header_payload(hdr.0), 3);
-        assert_eq!(word1, RawWord((2 << 32) | 1));
+        assert_eq!(local_ref_wire_numbers(hdr.0, word1.0), [1, 2, 3]);
         // Bit 31 with an unknown kind is not a cold handle.
-        let (hdr, _, _) = local_ref_words(1, 7, 0x8000_0003, Some(&table));
+        let (hdr, _, _) = local_ref_words([7, 1, 0x8000_0003], Some(&table)).unwrap();
         assert_eq!(hdr.0 & HDR_SUBTAG_MASK, HDR_LOCAL_REF);
+        // OTP rejects a first number of 2^18 or more in its own node's reference.
+        assert!(local_ref_words([1 << 18, 0, 0], Some(&table)).is_none());
     }
 }

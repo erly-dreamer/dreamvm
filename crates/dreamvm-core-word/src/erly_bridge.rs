@@ -148,6 +148,9 @@ pub enum BridgeError {
     ExpectedSmallArity = 12,
     /// Boxed identity word slice is shorter than its header requires.
     TruncatedIdentity = 13,
+    /// A reference of this node has a first number of `2^18` or more, which OTP
+    /// never creates and its decoder rejects ([`crate::MAX_REFERENCE`]).
+    LocalRefOutOfRange = 14,
 }
 
 impl fmt::Display for BridgeError {
@@ -164,6 +167,9 @@ impl fmt::Display for BridgeError {
             Self::UnknownNodeSlot => f.write_str("NodeSlot is not present in NodeIdentityTable"),
             Self::InvalidNodeName => f.write_str("invalid OTP name@host node name"),
             Self::InvalidRefLen => f.write_str("reference word count must be in 1..=5"),
+            Self::LocalRefOutOfRange => {
+                f.write_str("a local reference's first number must be below 2^18")
+            }
             Self::ExpectedSmallArity => f.write_str("MFA arity must be a u32 small integer"),
             Self::TruncatedIdentity => f.write_str("boxed identity word slice is truncated"),
         }
@@ -755,11 +761,15 @@ pub fn erly_ref_to_identity(
         return Err(BridgeError::InvalidRefLen);
     }
     if reference.node().as_str() == local_node && reference.creation() == local_creation {
-        let id0 = ids.first().copied().unwrap_or(0);
-        let id1 = ids.get(1).copied().unwrap_or(0);
-        let id2 = ids.get(2).copied().unwrap_or(0);
-        let hdr = RawWord(HeaderWord::new(HeaderSubtag::LocalRef, id_len as u8, u64::from(id2)).0);
-        let w1 = RawWord((u64::from(id1) << 32) | u64::from(id0));
+        let numbers = [
+            ids.first().copied().unwrap_or(0),
+            ids.get(1).copied().unwrap_or(0),
+            ids.get(2).copied().unwrap_or(0),
+        ];
+        let (payload, word1) =
+            crate::local_ref_from_numbers(numbers).ok_or(BridgeError::LocalRefOutOfRange)?;
+        let hdr = RawWord(HeaderWord::new(HeaderSubtag::LocalRef, id_len as u8, payload).0);
+        let w1 = RawWord(word1);
         if id_len <= 3 {
             return Ok(EncodedIdentity::boxed2(hdr, w1));
         }
@@ -830,9 +840,7 @@ pub fn identity_to_erly_ref(
         HDR_LOCAL_REF => {
             let flags = hdr.flags();
             let w1 = words.get(1).ok_or(BridgeError::TruncatedIdentity)?.0;
-            let id0 = w1 as u32;
-            let id1 = (w1 >> 32) as u32;
-            let id2 = hdr.payload() as u32;
+            let [id0, id1, id2] = crate::local_ref_numbers(hdr.payload() as u64, w1);
             match flags {
                 0 => {
                     if id2 != 0 {

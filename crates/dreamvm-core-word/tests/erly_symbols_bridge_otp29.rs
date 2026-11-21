@@ -226,11 +226,12 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
     let local_node = Atom::known("dream@localhost");
     let local_creation = 9;
 
-    // 1. Full 96-bit local OTP reference [id0, id1, id2] fits in canonical 2-word GC layout!
+    // 1. A local OTP reference's three numbers (the first below 2^18, as OTP
+    // creates them) fit in the canonical 2-word GC layout.
     let local_ref96 = Ref::new(
         local_node.clone(),
         local_creation,
-        &[0x1111_2222, 0x3333_4444, 0x5555_6666],
+        &[0x2_2222, 0x3333_4444, 0x5555_6666],
     )
     .unwrap();
     let enc_local96 =
@@ -238,11 +239,27 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
     assert_eq!(enc_local96.as_words().len(), 2);
     let local_hdr = HeaderWord(enc_local96.as_words()[0].0);
     assert_eq!(local_hdr.subtag_raw(), HDR_LOCAL_REF);
-    assert_eq!(local_hdr.payload() as u32, 0x5555_6666);
+    assert_eq!(
+        (local_hdr.payload() as u64, enc_local96.as_words()[1].0),
+        dreamvm_core_word::local_ref_from_numbers([0x2_2222, 0x3333_4444, 0x5555_6666]).unwrap()
+    );
     let dec_local96 =
         identity_to_erly_ref(&nodes, &local_node, local_creation, enc_local96.as_words()).unwrap();
     assert_eq!(dec_local96, local_ref96);
-    assert_eq!(dec_local96.ids(), &[0x1111_2222, 0x3333_4444, 0x5555_6666]);
+    assert_eq!(dec_local96.ids(), &[0x2_2222, 0x3333_4444, 0x5555_6666]);
+
+    // OTP never creates, and its decoder rejects, a reference of its own node whose
+    // first number is 2^18 or more.
+    let out_of_range = Ref::new(
+        local_node.clone(),
+        local_creation,
+        &[0x1111_2222, 0x3333_4444, 0x5555_6666],
+    )
+    .unwrap();
+    assert!(matches!(
+        erly_ref_to_identity(&nodes, local_node.as_str(), local_creation, &out_of_range),
+        Err(dreamvm_core_word::erly_bridge::BridgeError::LocalRefOutOfRange)
+    ));
 
     // Trailing-zero 3-word local ref `[42, 0, 0]` preserves exact 3-word length in 2 RawWords.
     let local_trailing_zero = Ref::new(local_node.clone(), local_creation, &[42, 0, 0]).unwrap();
@@ -317,18 +334,18 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
     assert_eq!(dec_alias, remote_alias_ref);
     assert_eq!(dec_alias.ids(), &[0x10, 0x20, 0x30, 0x40, 0]);
 
-    // 4. `etf_wire` 2-word `HDR_LOCAL_REF` (`flags == 0`, `payload == id2`) & `HDR_EXTERNAL_ID`
-    // (`flags == EXT_ID_KIND_REF`, `payload == (id2 << 17) | slot`) never truncate 96-bit refs!
+    // 4. `etf_wire` 2-word `HDR_LOCAL_REF` (`flags == 0`, OTP numbers in payload and body
+    // word) & `HDR_EXTERNAL_ID` (`flags == EXT_ID_KIND_REF`, `payload == (id2 << 17) | slot`)
+    // never truncate 96-bit refs!
+    let numbers = [0x3_FFEE, 0x5544_3322, 0x9988_7766];
+    let (payload, word1) = dreamvm_core_word::local_ref_from_numbers(numbers).unwrap();
     let etf_local_96 = [
-        RawWord(HeaderWord::new(HeaderSubtag::LocalRef, 0, 0x9988_7766).0),
-        RawWord(0x5544_3322_1100_FFEE_u64),
+        RawWord(HeaderWord::new(HeaderSubtag::LocalRef, 0, payload).0),
+        RawWord(word1),
     ];
     let dec_etf_local =
         identity_to_erly_ref(&nodes, &local_node, local_creation, &etf_local_96).unwrap();
-    assert_eq!(
-        dec_etf_local.ids(),
-        &[0x1100_FFEE, 0x5544_3322, 0x9988_7766]
-    );
+    assert_eq!(dec_etf_local.ids(), &numbers);
 
     let etf_slot = intern_erly_node(&nodes, &remote_node, 77);
     let etf_remote_96 = [
@@ -348,11 +365,9 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
     assert_eq!(dec_etf_remote.creation(), 77);
     assert_eq!(dec_etf_remote.ids(), &[3, 4, 0xDEAD_BEEF]);
 
-    // 5. Legacy 2-word `RawWord::local_ref_header()` (`flags == 0`, `payload == 0`) interoperability.
-    let legacy_words = [
-        RawWord::local_ref_header(),
-        RawWord(0x0000_0002_0000_0001_u64),
-    ];
+    // 5. Legacy 2-word `RawWord::local_ref_header()` (`flags == 0`, `payload == 0`) interoperability:
+    // a `make_ref` id whose low 18 bits are its first number and next 32 its second.
+    let legacy_words = [RawWord::local_ref_header(), RawWord((2 << 18) | 1)];
     let dec_legacy =
         identity_to_erly_ref(&nodes, &local_node, local_creation, &legacy_words).unwrap();
     assert_eq!(dec_legacy.ids(), &[1, 2]);

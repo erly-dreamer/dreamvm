@@ -3530,12 +3530,9 @@ fn cbif_erlang_ref_to_list_1<'call>(
     }
     let sub = tail[0].0 & HDR_SUBTAG_MASK;
     let formatted = if sub == HDR_LOCAL_REF || sub == dreamvm_core_word::HDR_COLD_HANDLE {
-        dreamvm_core_heap::term_printer::local_ref_text(tail[1].0)
-    } else if sub == dreamvm_core_word::HDR_EXTERNAL_ID
-        && dreamvm_core_word::HeaderWord(tail[0].0).flags()
-            == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF
-    {
-        dreamvm_core_heap::term_printer::local_ref_text(tail.get(2).map_or(tail[1].0, |x| x.0))
+        dreamvm_core_heap::term_printer::local_ref_text(tail[0].0, tail[1].0)
+    } else if let Some((_, ids, _)) = dreamvm_core_word::erly_bridge::external_ref_parts(tail) {
+        format!("#Ref<0.{}.{}.{}>", ids[2], ids[1], ids[0])
     } else {
         return BifRet::err(BifErr::BadArg);
     };

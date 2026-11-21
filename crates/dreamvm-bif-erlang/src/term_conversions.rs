@@ -193,16 +193,13 @@ fn impl_erlang_subtract_2<'call>(
     })
 }
 
-/// Widths of the three parts a printed local reference carries, most significant
-/// first.
+/// Parses `#Ref<0.A.B.C>` into the id of the local reference that prints that
+/// way.
 ///
-/// `ref_to_list/1` prints `#Ref<0.A.B.C>`: `C` and `B` are the low two 18-bit
-/// groups of the reference's 64-bit id and `A` is the remaining 28 bits, so every
-/// local reference, aliases included, reads back to itself.
-const REF_PART_BITS: [u32; 3] = [28, 18, 18];
-
-/// Parses `#Ref<0.A.B.C>` into the id that prints that way.
-///
+/// `A.B.C` are the reference's OTP numbers, highest first. As in OTP, `C` of a
+/// reference of this node is below `2^18` (`MAX_REFERENCE` in `list_to_ref_1`).
+/// Every reference this VM creates, aliases included, has an `A` below `2^14`
+/// and so reads back to itself; a larger `A` names no reference it can create.
 /// The leading `0` is the local node's channel number; any other channel names
 /// a connected node, which `ref_to_list/1` never prints.
 fn parse_local_ref(text: &str) -> Option<u64> {
@@ -211,20 +208,22 @@ fn parse_local_ref(text: &str) -> Option<u64> {
     if parts.next()? != "0" {
         return None;
     }
-    let mut id = 0u64;
-    for bits in REF_PART_BITS {
+    let mut highest_first = [0u32; 3];
+    for number in &mut highest_first {
         let part = parts.next()?;
         if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
-        // Each number accumulates in a wrapping 64-bit word (`list_to_ref_1`).
-        let value = part.bytes().fold(0_u64, |acc, b| {
-            acc.wrapping_mul(10).wrapping_add(u64::from(b - b'0'))
-        });
-        let value = Some(value).filter(|v| *v < 1 << bits)?;
-        id = (id << bits) | value;
+        *number = part.parse().ok()?;
     }
-    parts.next().is_none().then_some(id)
+    if parts.next().is_some() {
+        return None;
+    }
+    let [n2, n1, n0] = highest_first;
+    match dreamvm_core_word::local_ref_from_numbers([n0, n1, n2])? {
+        (0, id) => Some(id),
+        _ => None,
+    }
 }
 
 /// `erlang:list_to_ref(String) -> reference()` (`bif.c` `list_to_ref_1`).
@@ -321,11 +320,11 @@ mod tests {
 
     #[test]
     fn printed_refs_parse_back_to_their_id() {
-        let id = (7u64 << 36) | (5 << 18) | 3;
+        let id = (7u64 << 50) | (5 << 18) | 3;
         assert_eq!(parse_local_ref("#Ref<0.7.5.3>"), Some(id));
         assert_eq!(parse_local_ref("#Ref<0.0.0.0>"), Some(0));
         assert_eq!(
-            parse_local_ref("#Ref<0.268435455.262143.262143>"),
+            parse_local_ref("#Ref<0.16383.4294967295.262143>"),
             Some(u64::MAX)
         );
     }
@@ -342,8 +341,8 @@ mod tests {
             "#Ref<0.+1.2.3>",
             "#Ref<0..2.3>",
             "#Ref<0.1.2.262144>",
-            "#Ref<0.1.262144.2>",
-            "#Ref<0.268435456.0.0>",
+            "#Ref<0.1.4294967296.2>",
+            "#Ref<0.16384.0.0>",
         ] {
             assert_eq!(parse_local_ref(text), None, "{text:?}");
         }

@@ -28,7 +28,13 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   `cmd`), `re`, `zlib`, `atomics`, and `prim_buffer`. `counters` is OTP's own
   `counters.erl` over `atomics` and the `erts_internal:counters_*` BIFs of its
   `write_concurrency` backend (`erl_bif_counters.c`): signed 64-bit cells that
-  wrap, with each thread adding into its own stripe and `get` summing them.
+  wrap, with each thread adding into its own stripe and `get` summing them. An
+  `atomics` or `write_concurrency` counters array carries its OTP magic
+  binary's `orig_size` (`erts_create_magic_binary_x`), which its references
+  charge to the binary virtual heap and `info/1` reports as `memory`. A
+  `write_concurrency` array's size follows the VM's scheduler count
+  (`ATOMICS_PER_COUNTER` in `erl_bif_counters.c`), so
+  `erts_internal:counters_new/1` is a raw BIF reading it from `CoreBifEnv`.
 - **`src/stateless.rs`**: the `stateless_bif!` macro that registers a compat
   stateless function as a `CoreBifRegistration` and declares the entry point a
   link anchor retains. The three modules below use it.
@@ -49,8 +55,11 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
 - **`src/term_conversions.rs`**: pure `erlang` term operations that need only
   the caller's heap: `append_element/2`, `insert_element/3`,
   `delete_element/2`, `append/2`, `subtract/2` and `list_to_ref/1`.
-  `list_to_ref/1` accepts the `#Ref<0.A.B.C>` strings `ref_to_list/1` prints
-  (three parts below 2^18); other strings raise `badarg`.
+  `list_to_ref/1` accepts the `#Ref<0.A.B.C>` strings `ref_to_list/1` prints:
+  the reference's OTP numbers, `C` below 2^18 as in OTP, and `A` below 2^14,
+  which every reference DREAM creates satisfies. Other strings raise `badarg`.
+  OTP's further check of the scheduler id it encodes in its own numbers has no
+  DREAM counterpart, so a `C` and `B` OTP would refuse can still be accepted.
 - **`canonical_bifs`** (lives in `dreamvm-core-bif` so the executor can consult it): re-exports `CANONICAL_BIFS` and `is_canonical_bif`,
   the sorted OTP 29 `bif.tab` membership table used to distinguish C-implemented
   built-ins (`erlang:is_builtin/3`) from Erlang-implemented stdlib functions.

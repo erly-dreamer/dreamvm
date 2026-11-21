@@ -89,19 +89,16 @@ pub fn local_pid_text(word: RawWord) -> Option<String> {
 }
 
 /// `port_to_list/1` spelling of a local port.
-pub(crate) fn local_port_text(word: RawWord) -> Option<String> {
+pub fn local_port_text(word: RawWord) -> Option<String> {
     let number = word.as_port_number()?;
     Some(format!("#Port<0.{number}>"))
 }
 
-/// `ref_to_list/1` spelling of a local reference id word.
-pub fn local_ref_text(ref_id: u64) -> String {
-    format!(
-        "#Ref<0.{}.{}.{}>",
-        ref_id >> 36,
-        (ref_id >> 18) & 0x3FFFF,
-        ref_id & 0x3FFFF
-    )
+/// `ref_to_list/1` spelling of a local reference or cold handle with header
+/// `hdr` and body word `word1`: its OTP reference numbers, highest first.
+pub fn local_ref_text(hdr: u64, word1: u64) -> String {
+    let [n0, n1, n2] = crate::etf_wire::local_ref_wire_numbers(hdr, word1);
+    format!("#Ref<0.{n2}.{n1}.{n0}>")
 }
 
 enum Work {
@@ -310,8 +307,10 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
                     .extend_from_slice(format_float_e6(value).as_bytes());
             }
             HDR_LOCAL_REF | HDR_COLD_HANDLE => {
-                let id = self.word_at(term, 1)?.0;
-                self.out.extend_from_slice(local_ref_text(id).as_bytes());
+                let hdr = self.word_at(term, 0)?.0;
+                let word1 = self.word_at(term, 1)?.0;
+                self.out
+                    .extend_from_slice(local_ref_text(hdr, word1).as_bytes());
             }
             HDR_EXTERNAL_ID => match self.host {
                 Some(host) => {
