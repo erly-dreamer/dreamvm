@@ -229,8 +229,7 @@ fn place_literal(
 /// Whether a copy of the literal object with header `hdr` is an off-heap binary: a
 /// binary too large for a process heap, which the pool keeps inline.
 fn copies_off_heap(hdr: RawWord) -> bool {
-    hdr.0 & HDR_SUBTAG_MASK == HDR_HEAP_BIN
-        && RawWord::header_payload(hdr.0) > ONHEAP_BINARY_LIMIT
+    hdr.0 & HDR_SUBTAG_MASK == HDR_HEAP_BIN && RawWord::header_payload(hdr.0) > ONHEAP_BINARY_LIMIT
 }
 
 /// The words [`copy_literal_term`] places for `root` out of `words`, under a memo that

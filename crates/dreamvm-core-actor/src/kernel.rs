@@ -700,6 +700,9 @@ impl<'s> SlabCopy<'s> {
     }
 }
 
+/// The cold-handle carriers and binary payloads a literal's copy takes from its block.
+type LiteralSources = (Arc<[ColdRef]>, Arc<LiteralBinCache>);
+
 /// Copies the shared literals of a slab that were retired since its sender shared them
 /// out of the slab's own snapshot, so the receiver never holds a pointer into an area
 /// being released or already freed ([`dreamvm_core_heap::literal_pool`]). OTP copies
@@ -709,21 +712,19 @@ struct LiteralRescue<'s> {
     /// For each literal the slab names, by index, the sources of its copy, or `None`
     /// when it stays shared. Decided once, so a copy takes exactly the words it was
     /// sized for even while the pool starts releasing another area.
-    decided: HashMap<usize, Option<(Arc<[ColdRef]>, Arc<LiteralBinCache>)>>,
+    decided: HashMap<usize, Option<LiteralSources>>,
     memo: HashMap<usize, RawWord>,
 }
 
 impl LiteralRescue<'_> {
-    fn sources(&mut self, idx: usize) -> Option<&(Arc<[ColdRef]>, Arc<LiteralBinCache>)> {
+    fn sources(&mut self, idx: usize) -> Option<&LiteralSources> {
         let snapshot = self.snapshot;
         self.decided
             .entry(idx)
             .or_insert_with(|| {
-                snapshot.release_hazards().and_then(|hazards| {
-                    hazards
-                        .must_copy(idx)
-                        .then(|| hazards.block_sources(idx))
-                })
+                snapshot
+                    .release_hazards()
+                    .and_then(|hazards| hazards.must_copy(idx).then(|| hazards.block_sources(idx)))
             })
             .as_ref()
     }
@@ -5301,7 +5302,10 @@ mod message_copy_tests {
         let mut receiver = RegionOwner::with_capacity(2, 0);
         let root = message.materialize_message(&mut receiver, 0);
         assert_eq!(receiver.young_top, 2 + 4);
-        assert_eq!((receiver.heap_block_words(), receiver.fragment_words), (2, 6));
+        assert_eq!(
+            (receiver.heap_block_words(), receiver.fragment_words),
+            (2, 6)
+        );
         assert_eq!(receiver.fragment_otp_words(), 6);
         let field = receiver.young[root.ptr_index() + 1];
         assert_eq!(field.ptr_space(), SPACE_YOUNG, "the literal was copied");
@@ -5310,7 +5314,10 @@ mod message_copy_tests {
         let (_pool, message) = message_naming_a_released_literal();
         let mut receiver = RegionOwner::with_capacity(7, 0);
         message.materialize_message(&mut receiver, 0);
-        assert_eq!((receiver.heap_block_words(), receiver.fragment_words), (7, 0));
+        assert_eq!(
+            (receiver.heap_block_words(), receiver.fragment_words),
+            (7, 0)
+        );
         assert_eq!(receiver.heap_top_otp_words(), 6);
     }
 
