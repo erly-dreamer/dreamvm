@@ -5,16 +5,27 @@
 //! unless debugger support is on (`BIF_UNDEF_IF_NO_DEBUGGER_SUPPORT`). The flags
 //! and the registered debugger live on the code server
 //! ([`dreamvm_core_code::debugger::DebuggerSupport`]).
+//!
+//! The inspection BIFs read another process only while it is suspended. The
+//! target answers them between its turns, like `process_info` from another
+//! process ([`answer_inspection`]), and reports its stop as OTP describes it:
+//! the live argument registers (`rp->arity`) and one frame per activation,
+//! oldest first from OTP's `<terminate process normally>` return address.
 
-use dreamvm_core_code::TypeTestKind;
-use dreamvm_core_word::{ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, RawWord, TAG_TUPLE};
+use core::ops::Range;
+
+use dreamvm_core_actor::{DetachedTerm, TurnOutcome};
+use dreamvm_core_code::{CodeModule, Insn, Opcode, TypeTestKind};
+use dreamvm_core_word::{
+    ATOM_ERLANG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, RawWord, TAG_TUPLE,
+};
 
 use crate::beam_ops::{
-    alloc_tuple_gc, eval_is_function2, eval_type_test, raise_bif_error_with_frame,
+    alloc_cons_gc, alloc_flatmap_gc, alloc_tuple_gc, eval_is_function2, eval_type_test,
+    raise_bif_error_with_frame,
 };
 use crate::cluster::{KernelTurnCtx, emit_beam_send};
 use crate::interp::InterpTurnEnv;
-use dreamvm_core_actor::TurnOutcome;
 
 type BifResult = Result<RawWord, Result<usize, TurnOutcome>>;
 
@@ -39,6 +50,10 @@ pub fn try_eval_erl_debugger_bif(
                 | ("whereis", 0)
                 | ("breakpoint", 3)
                 | ("breakpoints", 1 | 3)
+                | ("xregs_count", 1)
+                | ("peek_xreg", 3)
+                | ("stack_frames", 2)
+                | ("peek_stack_frame_slot", 4)
         ),
         "erts_internal" => (fname, arity) == ("notify_breakpoint_hit", 3),
         _ => false,
@@ -77,6 +92,10 @@ pub fn try_eval_erl_debugger_bif(
         ("breakpoint", 3) => breakpoint(env, &call),
         ("breakpoints", 1) => breakpoints_of_module(env, &call),
         ("breakpoints", 3) => breakpoints_of_function(env, &call),
+        ("xregs_count", 1)
+        | ("peek_xreg", 3)
+        | ("stack_frames", 2)
+        | ("peek_stack_frame_slot", 4) => inspect(env, kctx, &call),
         _ => notify_breakpoint_hit(env, kctx, &call),
     })
 }
@@ -446,4 +465,574 @@ fn tuple3_elements(
         ])
     })
     .flatten()
+}
+
+/// One inspection of another process's suspended state.
+#[derive(Clone, Copy)]
+enum Inspection {
+    XregsCount,
+    PeekXreg {
+        index: usize,
+        max_size: usize,
+    },
+    StackFrames {
+        max_size: usize,
+    },
+    PeekSlot {
+        frame: usize,
+        slot: usize,
+        max_size: usize,
+    },
+}
+
+impl Inspection {
+    /// The query `call` makes with `args` (its registers), or `None` for an index or
+    /// size OTP rejects with `badarg`.
+    fn parse(call: &Call<'_>, args: &[RawWord]) -> Option<Self> {
+        let arg = |i: usize| args.get(i).copied().and_then(c_int);
+        Some(match call.fname {
+            "xregs_count" => Self::XregsCount,
+            "peek_xreg" => Self::PeekXreg {
+                index: arg(1)?,
+                max_size: arg(2)?,
+            },
+            "stack_frames" => Self::StackFrames { max_size: arg(1)? },
+            _ => Self::PeekSlot {
+                frame: arg(1)?,
+                slot: arg(2)?,
+                max_size: arg(3)?,
+            },
+        })
+    }
+
+    /// The query as the `{Kind, A, B, C}` term its request carries.
+    fn to_term(self, env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
+        let (kind, a, b, c) = match self {
+            Self::XregsCount => (0, 0, 0, 0),
+            Self::PeekXreg { index, max_size } => (1, index, max_size, 0),
+            Self::StackFrames { max_size } => (2, max_size, 0, 0),
+            Self::PeekSlot {
+                frame,
+                slot,
+                max_size,
+            } => (3, frame, slot, max_size),
+        };
+        let small = |n: usize| RawWord::small(n as i64);
+        alloc_tuple_gc(env, &[small(kind), small(a), small(b), small(c)])
+    }
+
+    fn from_term(heap: &dreamvm_core_heap::region::RegionOwner, w: RawWord) -> Option<Self> {
+        let [kind, a, b, c] = heap
+            .with_turn_read(w, |read, bw| {
+                if read.tuple_arity(bw)? != 4 {
+                    return None;
+                }
+                let n = |i: usize| {
+                    let v = read.tuple_element_1based(bw, i)?.raw().as_small()?;
+                    usize::try_from(v).ok()
+                };
+                Some([n(1)?, n(2)?, n(3)?, n(4)?])
+            })
+            .flatten()?;
+        Some(match kind {
+            0 => Self::XregsCount,
+            1 => Self::PeekXreg {
+                index: a,
+                max_size: b,
+            },
+            2 => Self::StackFrames { max_size: a },
+            _ => Self::PeekSlot {
+                frame: a,
+                slot: b,
+                max_size: c,
+            },
+        })
+    }
+}
+
+/// An index or size argument as the inspection BIFs read it: a small integer
+/// (60 bits in OTP) narrowed to a C `int`, which must not be negative.
+fn c_int(w: RawWord) -> Option<usize> {
+    let n = w
+        .as_small()
+        .filter(|n| (-(1_i64 << 59)..(1_i64 << 59)).contains(n))?;
+    usize::try_from(n as i32).ok()
+}
+
+/// `xregs_count/1`, `peek_xreg/3`, `stack_frames/2` and `peek_stack_frame_slot/4`:
+/// `badarg` unless the first argument is another local process and every index and
+/// size is valid, `running` unless that process is suspended, otherwise its answer.
+fn inspect(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    call: &Call<'_>,
+) -> BifResult {
+    let target = env.regs[0];
+    let args = &env.regs[..usize::from(call.arity)];
+    let query = (target.as_pid().is_some() && target != env.self_pid)
+        .then(|| Inspection::parse(call, args))
+        .flatten();
+    let Some(query) = query else {
+        return call.badarg(env);
+    };
+    let running = RawWord::atom(
+        env.atoms
+            .expect("a BIF call has an atom table")
+            .intern("running"),
+    );
+    // The re-run call takes the reply its request produced.
+    if let Some(reply) = env
+        .cold_suspended
+        .as_mut()
+        .and_then(|c| c.process_info_reply.take())
+    {
+        let reply = reply.materialize_into(env.heap);
+        return Ok(match crate::cluster::tuple2_elements(env.heap, reply) {
+            Some([_, answer]) => answer,
+            // The target exited first.
+            None => running,
+        });
+    }
+    let beam_target = kctx.dir.is_alive(target)
+        && kctx
+            .dir
+            .slot_for_pid(target)
+            .is_some_and(|slot| slot.native_state().is_none());
+    if !beam_target {
+        return Ok(running);
+    }
+    let ask = query.to_term(env);
+    let items = DetachedTerm::from_owner(env.heap, ask);
+    Err(crate::cluster::park_on_target_answer(
+        env,
+        kctx,
+        call.pc,
+        call.reds,
+        target,
+        items,
+        crate::cluster::DEBUGGER_INSPECT_ASK,
+    ))
+}
+
+/// Answers an inspection request `items` in the target, between its turns:
+/// `running` unless it is `suspended`, otherwise the query read from its own
+/// registers and stack. Values are built in the target's heap; the reply copies
+/// them to the requester.
+pub(crate) fn answer_inspection(
+    env: &mut InterpTurnEnv<'_, '_>,
+    items: RawWord,
+    suspended: bool,
+) -> Option<RawWord> {
+    let query = Inspection::from_term(env.heap, items)?;
+    let atoms = env.atoms?;
+    if !suspended {
+        return Some(RawWord::atom(atoms.intern("running")));
+    }
+    let stop = Stop::of(env);
+    let undefined = RawWord::atom(ATOM_UNDEFINED);
+    Some(match query {
+        Inspection::XregsCount => RawWord::small(stop.registers.count() as i64),
+        Inspection::PeekXreg { index, max_size } => {
+            if index < stop.registers.count() {
+                let value = stop.registers.get(env, index);
+                value_or_too_large(env, value, max_size)
+            } else {
+                undefined
+            }
+        }
+        Inspection::StackFrames { max_size } => stack_frames(env, &stop, max_size),
+        Inspection::PeekSlot {
+            frame,
+            slot,
+            max_size,
+        } => match stop.frames.get(frame) {
+            Some(f) if slot < f.slots.len() => {
+                slot_term(env, &stop, f.slots.end - 1 - slot, max_size)
+            }
+            _ => undefined,
+        },
+    })
+}
+
+/// The BIF another process stopped before entering, which OTP reports as its
+/// current function: a light BIF call whose reduction ended the slice, or a call
+/// re-run after a trap. A stop at a function's entry is in that function.
+pub(crate) fn stopped_before_bif(env: &InterpTurnEnv<'_, '_>) -> Option<(u32, u32, u8)> {
+    let pc = *env.pc;
+    if env.module.find_function_by_entry_pc(pc).is_some() {
+        return None;
+    }
+    crate::beam_ops::bif_call_at(env.module, pc, env.atoms, env.code_server)
+}
+
+/// Where a suspended BEAM process stopped, as OTP holds it.
+struct Stop {
+    registers: Registers,
+    /// Every activation, oldest first, from the `<terminate process normally>`
+    /// return address at the bottom of OTP's stack to the current code.
+    frames: Vec<Frame>,
+    /// The `saved_words` index of each active catch's tag slot, with the module and
+    /// handler it names.
+    catches: Vec<(usize, u32, u32)>,
+}
+
+/// The argument registers OTP holds for a stopped process (`rp->arg_reg`).
+enum Registers {
+    /// `x0..` of the live window, as the process holds them.
+    Live(usize),
+    /// A process hibernated in `erlang:hibernate/3` that wakes in `M:F/Arity`: OTP
+    /// keeps `M`, `F` and the argument list, where DREAM has already spread them.
+    Hibernated {
+        module: u32,
+        function: u32,
+        arity: usize,
+    },
+}
+
+impl Registers {
+    fn count(&self) -> usize {
+        match *self {
+            Self::Live(n) => n,
+            Self::Hibernated { .. } => 3,
+        }
+    }
+
+    fn get(&self, env: &mut InterpTurnEnv<'_, '_>, index: usize) -> RawWord {
+        match *self {
+            Self::Live(_) => env.regs[index],
+            Self::Hibernated { module, .. } if index == 0 => RawWord::atom(module),
+            Self::Hibernated { function, .. } if index == 1 => RawWord::atom(function),
+            Self::Hibernated { arity, .. } => {
+                let mut args = RawWord::nil();
+                for i in (0..arity).rev() {
+                    args = alloc_cons_gc(env, env.regs[i], args);
+                }
+                args
+            }
+        }
+    }
+}
+
+/// One activation: where its code is and the `saved_words` its `y` registers
+/// occupy, `y0` last.
+struct Frame {
+    site: Site,
+    slots: Range<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum Site {
+    /// The return address every process starts with (`beam_normal_exit`).
+    NormalExit,
+    /// A process hibernated in `erlang:hibernate/3` (`beam_run_process`).
+    Hibernate,
+    /// Code at `pc` of module `mod_id`; a return address names its call.
+    Code {
+        mod_id: u32,
+        pc: u32,
+        return_address: bool,
+    },
+}
+
+impl Stop {
+    fn of(env: &InterpTurnEnv<'_, '_>) -> Self {
+        let pc = *env.pc;
+        let entered = env.module.find_function_by_entry_pc(pc);
+        // `hibernate/3` empties the stack and leaves the process at the entry it wakes in.
+        let hibernated = env.cold_suspended.as_ref().is_some_and(|c| c.hibernated)
+            && env.call_frames.is_empty()
+            && entered.is_some();
+        let mut frames = vec![Frame {
+            site: Site::NormalExit,
+            slots: 0..0,
+        }];
+        if let Some(f) = entered.filter(|_| hibernated) {
+            frames.push(Frame {
+                site: Site::Hibernate,
+                slots: 0..0,
+            });
+            // Waking in `erlang:apply/3` (a BIF or missing function) keeps `M, F, Args`.
+            let applies = env.module.name_atom == ATOM_ERLANG
+                && f.arity == 3
+                && env.atoms.is_some_and(|a| a.eq_str(f.fun_atom, "apply"));
+            let registers = if applies {
+                Registers::Live(3)
+            } else {
+                Registers::Hibernated {
+                    module: env.module.name_atom,
+                    function: f.fun_atom,
+                    arity: usize::from(f.arity),
+                }
+            };
+            return Self {
+                registers,
+                frames,
+                catches: Vec::new(),
+            };
+        }
+        let top = env.saved_words.len();
+        let mut base = 0;
+        for cf in env.call_frames.iter() {
+            let end = (cf.saved_base as usize).clamp(base, top);
+            frames.push(Frame {
+                site: Site::Code {
+                    mod_id: cf.caller_mod_id,
+                    pc: cf.ret_pc,
+                    return_address: true,
+                },
+                slots: base..end,
+            });
+            base = end;
+        }
+        frames.push(Frame {
+            site: Site::Code {
+                mod_id: *env.active_mod_id,
+                pc,
+                return_address: false,
+            },
+            slots: base..top,
+        });
+        Self {
+            registers: Registers::Live(live_registers(env.module, pc)),
+            frames,
+            catches: catch_slots(env),
+        }
+    }
+}
+
+/// How many argument registers a process stopped at `pc` holds live (`rp->arity`).
+fn live_registers(module: &CodeModule, pc: u32) -> usize {
+    if let Some(f) = module.find_function_by_entry_pc(pc) {
+        return usize::from(f.arity);
+    }
+    let insn_at = |at: usize| module.insns.get(at).copied();
+    let Some(insn) = insn_at(pc as usize) else {
+        return 0;
+    };
+    let op = insn.op_byte();
+    if op == Opcode::BLoopRec as u8 || op == Opcode::BWait as u8 || op == Opcode::BWaitTimeout as u8
+    {
+        // Waiting in a receive.
+        return 0;
+    }
+    if let Some(n) = call_arguments(module, insn) {
+        // About to run this call, or re-run it.
+        return n;
+    }
+    // Returned to after a call: its result.
+    let returned = (pc as usize)
+        .checked_sub(1)
+        .and_then(insn_at)
+        .is_some_and(|prev| call_arguments(module, prev).is_some());
+    usize::from(returned)
+}
+
+/// The registers a call instruction (or `send`) passes, or `None` for any other
+/// instruction.
+fn call_arguments(module: &CodeModule, insn: Insn) -> Option<usize> {
+    let op = insn.op_byte();
+    let arity = usize::from(insn.flags_u8());
+    if op == Opcode::BCall as u8 || op == Opcode::BCallOnly as u8 {
+        Some(arity)
+    } else if op == Opcode::BCallExt as u8 || op == Opcode::BCallExtOnly as u8 {
+        let ext = module.ext_calls.get(insn.imm_u32() as usize)?;
+        Some(usize::from(ext.arity))
+    } else if op == Opcode::BCallFun as u8 {
+        Some(arity + 1)
+    } else if op == Opcode::BApply as u8 {
+        Some(arity + 2)
+    } else if op == Opcode::BBeamSend as u8 {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// The `saved_words` slot each active catch's tag occupies. DREAM keeps the catch
+/// in a frame record; its slot is the `y` register its handler's `catch_end` or
+/// `try_case` names, in the frame that was on top when the catch began.
+fn catch_slots(env: &InterpTurnEnv<'_, '_>) -> Vec<(usize, u32, u32)> {
+    let mut slots = Vec::new();
+    for cf in env.catch_frames.iter() {
+        let Some(insn) =
+            module_by_id(env, cf.mod_id).and_then(|m| m.insns.get(cf.handler_pc as usize).copied())
+        else {
+            continue;
+        };
+        let op = insn.op_byte();
+        if op != Opcode::BCatchEnd as u8 && op != Opcode::BTryCase as u8 {
+            continue;
+        }
+        let y = usize::from(insn.a16());
+        if let Some(slot) = (cf.y_stack_depth as usize).checked_sub(1 + y) {
+            slots.push((slot, cf.mod_id, cf.handler_pc));
+        }
+    }
+    slots
+}
+
+fn module_by_id<'code>(env: &InterpTurnEnv<'_, 'code>, mod_id: u32) -> Option<&'code CodeModule> {
+    if mod_id == *env.active_mod_id {
+        return Some(env.module);
+    }
+    env.code_server.and_then(|cs| cs.get_by_id(mod_id))
+}
+
+/// `[{FrameNo, FunInfo, #{code => Address, slots => [Slot]}}]`, the newest frame
+/// first (`erl_debugger_stack_frames_2`).
+fn stack_frames(env: &mut InterpTurnEnv<'_, '_>, stop: &Stop, max_size: usize) -> RawWord {
+    let atoms = env.atoms.expect("an inspection has an atom table");
+    let (code_key, slots_key) = (
+        RawWord::atom(atoms.intern("code")),
+        RawWord::atom(atoms.intern("slots")),
+    );
+    // The list, then each frame's parts, stay on `saved_words`, where a collection
+    // moves them.
+    let base = env.saved_words.len();
+    env.saved_words.push(RawWord::nil());
+    for (no, frame) in stop.frames.iter().enumerate() {
+        let slots = slot_list(env, stop, frame.slots.clone(), max_size);
+        env.saved_words.push(slots);
+        let info = fun_info(env, frame.site);
+        env.saved_words.push(info);
+        let code = RawWord::small(code_address(frame.site));
+        let slots = env.saved_words[base + 1];
+        let map = alloc_flatmap_gc(env, &[(code_key, code), (slots_key, slots)]);
+        let info = env.saved_words[base + 2];
+        let entry = alloc_tuple_gc(env, &[RawWord::small(no as i64), info, map]);
+        env.saved_words.truncate(base + 1);
+        let tail = env.saved_words[base];
+        env.saved_words[base] = alloc_cons_gc(env, entry, tail);
+    }
+    let list = env.saved_words[base];
+    env.saved_words.truncate(base);
+    list
+}
+
+/// A frame's slots, `y0` first.
+fn slot_list(
+    env: &mut InterpTurnEnv<'_, '_>,
+    stop: &Stop,
+    slots: Range<usize>,
+    max_size: usize,
+) -> RawWord {
+    let base = env.saved_words.len();
+    env.saved_words.push(RawWord::nil());
+    for slot in slots {
+        let term = slot_term(env, stop, slot, max_size);
+        let tail = env.saved_words[base];
+        env.saved_words[base] = alloc_cons_gc(env, term, tail);
+    }
+    let list = env.saved_words[base];
+    env.saved_words.truncate(base);
+    list
+}
+
+/// `{catch, FunInfo}` for a catch tag, otherwise the slot's value or its size.
+fn slot_term(
+    env: &mut InterpTurnEnv<'_, '_>,
+    stop: &Stop,
+    slot: usize,
+    max_size: usize,
+) -> RawWord {
+    let atoms = env.atoms.expect("an inspection has an atom table");
+    if let Some(&(_, mod_id, handler_pc)) = stop.catches.iter().find(|c| c.0 == slot) {
+        let info = fun_info(
+            env,
+            Site::Code {
+                mod_id,
+                pc: handler_pc,
+                return_address: false,
+            },
+        );
+        return alloc_tuple_gc(env, &[RawWord::atom(atoms.intern("catch")), info]);
+    }
+    let value = env.saved_words[slot];
+    value_or_too_large(env, value, max_size)
+}
+
+/// `{value, Term}`, or `{too_large, Size}` when `Term` is larger than `max_size`
+/// words as OTP lays it out (`make_value_or_too_large_tuple`).
+fn value_or_too_large(env: &mut InterpTurnEnv<'_, '_>, value: RawWord, max_size: usize) -> RawWord {
+    let atoms = env.atoms.expect("an inspection has an atom table");
+    let size = env
+        .heap
+        .with_heap_mut(|h| {
+            dreamvm_core_heap::term_size::otp_term_words(
+                h,
+                value,
+                dreamvm_core_heap::term_size::TermWords::Flat,
+                usize::MAX,
+            )
+        })
+        .map_or(0, |(words, _)| words);
+    if size <= max_size {
+        alloc_tuple_gc(env, &[RawWord::atom(atoms.intern("value")), value])
+    } else {
+        alloc_tuple_gc(
+            env,
+            &[
+                RawWord::atom(atoms.intern("too_large")),
+                RawWord::small(size as i64),
+            ],
+        )
+    }
+}
+
+/// `#{function => {M, F, A}, line => Line | undefined}`, or a description of code
+/// outside any function (`stack_frame_fun_info`). A return address names its call.
+fn fun_info(env: &mut InterpTurnEnv<'_, '_>, site: Site) -> RawWord {
+    let atoms = env.atoms.expect("an inspection has an atom table");
+    let (module, function, arity, line) = match site {
+        Site::NormalExit => return RawWord::atom(atoms.intern("<terminate process normally>")),
+        Site::Hibernate => (ATOM_ERLANG, atoms.intern("hibernate"), 3, None),
+        Site::Code {
+            mod_id,
+            pc,
+            return_address,
+        } => {
+            let at = if return_address {
+                pc.saturating_sub(1)
+            } else {
+                pc
+            };
+            let Some(code) = module_by_id(env, mod_id) else {
+                return RawWord::atom(atoms.intern("unknown function"));
+            };
+            let Some(f) = code.function_containing_pc(at) else {
+                return RawWord::atom(atoms.intern("unknown function"));
+            };
+            let line = crate::beam_ops::frame_location(Some(atoms), code, at, f.func_info_pc)
+                .map(|(_, line)| line);
+            (code.name_atom, f.fun_atom, f.arity, line)
+        }
+    };
+    let mfa = alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(module),
+            RawWord::atom(function),
+            RawWord::small(i64::from(arity)),
+        ],
+    );
+    let line = line.map_or(RawWord::atom(ATOM_UNDEFINED), |l| {
+        RawWord::small(i64::from(l))
+    });
+    alloc_flatmap_gc(
+        env,
+        &[
+            (RawWord::atom(atoms.intern("function")), mfa),
+            (RawWord::atom(atoms.intern("line")), line),
+        ],
+    )
+}
+
+/// A frame's `code`: an opaque positive coordinate for its code, distinct for
+/// distinct code, where OTP reports the machine address.
+fn code_address(site: Site) -> i64 {
+    match site {
+        Site::NormalExit => 1,
+        Site::Hibernate => 2,
+        Site::Code { mod_id, pc, .. } => ((i64::from(mod_id) + 1) << 32) | i64::from(pc),
+    }
 }

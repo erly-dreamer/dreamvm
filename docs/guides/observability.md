@@ -204,22 +204,24 @@ after
 end.
 ```
 
-`peek_xreg/3` reads a visible X register, and `peek_stack_frame_slot/4`
-reads a saved frame slot. Their final argument limits the returned value's
-logical flat-copy size in words. A value beyond that limit returns
-`{too_large, Words}`; a register or slot outside its extent returns
-`undefined`. Frame code coordinates are opaque values for comparison.
+`peek_xreg/3` reads one of the registers the process holds live, and
+`peek_stack_frame_slot/4` reads one saved slot of a frame. Their final
+argument limits the returned value's size in words, counted as
+`erts_debug:flat_size/1` counts it: a larger value returns
+`{too_large, Words}`, and a register or slot outside its extent returns
+`undefined`. A frame's `code` is an opaque positive integer for comparison,
+not a machine address.
 
-Inspection supports receive and hibernate waits, admitted BEAM calls,
-supported native call boundaries, dynamic `apply` dispatch, trapped and
-awaiting process BIFs, yielding BIF origins, post-body settlement, and
-stops before an external BIF body starts. A BIF can be the current function
-while its stack still describes the original caller and saved slots. The
-visible register prefix follows the saved execution context, rather than
-the register bank's capacity.
+The answer describes the process where it stopped, as OTP does. A process
+waiting in a receive holds no live registers; one stopped at a function's
+entry holds its arguments, one stopped after a return holds the result, and
+one stopped before the body of a BIF it calls holds that BIF's arguments and
+reports the BIF as its `current_function`. A process in `erlang:hibernate/3`
+holds the module, function, and argument list it wakes with. Frames run from
+the current code back to `'<terminate process normally>'`, and a slot that
+holds an active `catch` or `try` reads as `{catch, FunInfo}`, naming its
+handler.
 
-A query at an unauthored execution stop raises `error:system_limit`.
-The target stays alive and suspended, and can still be resumed or terminated.
 A running or absent target returns `running`.
 
 Native processes answer `process_info/2` like any other:

@@ -71,6 +71,14 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   `resume_process/1` drive the core-actor suspend protocol.
   `erts_internal:process_display/2` renders stack dumps (`backtrace`) for the
   caller, or for a target scheduled on this pool.
+- **Debugger BIFs (`erl_debugger`).** `erl_debugger:*` and
+  `erts_internal:notify_breakpoint_hit/3` over the code server's
+  `DebuggerSupport`. The inspection BIFs ask a suspended target, which answers
+  between its turns as it answers `process_info` from another process, mapping
+  `call_frames`, `catch_frames`, and `saved_words` onto OTP's stack layout. An
+  ordinary BIF call or `send` charges its reduction before the body and
+  schedules out there when that ends the slice, as OTP's `call_light_bif` does,
+  so a slice ends before a BIF body rather than after it.
 - **Codegen probes (`lib.rs::asm_probe_*`).** Exports non-generic
   `#[inline(never)]` functions across immediate tagging, `TurnRead`, `BifCtx`,
   `FlatMap`/`HAMT`, `bs_get_u32_be`, `EtsShard`, `MailboxQueue`,

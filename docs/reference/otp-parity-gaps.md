@@ -135,6 +135,14 @@ flagged inside a row is tracked in `backlog.md`.
   Unbound processes on an offline scheduler likewise keep running there, where OTP
   migrates them; bound ones wait as on OTP.
 
+- **Signal handling charges no reductions.** OTP spends part of a process's
+  next slice on the signals it handles when it is scheduled in (`erts_schedule`
+  subtracts their reductions, `erl_process.c`), so where that slice ends moves
+  with the signals the process received. DREAM handles signals between turns
+  and starts every slice with its full budget. A process suspended and resumed
+  repeatedly in a loop therefore keeps stopping at the same point, where OTP's
+  stops shift; `dream_debugger_inspection_diff` waits for such a shift.
+
 - **`max_heap_size` accounting and kill points.** The settings, the `killed`
   exit, and the logged report's shape match OTP
   (`dream_max_heap_size_flag_diff`), but the size charged differs from

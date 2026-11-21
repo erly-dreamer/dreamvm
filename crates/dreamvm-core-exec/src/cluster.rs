@@ -5627,6 +5627,44 @@ pub(crate) const PROCESS_INFO_WAIT_TRAP: u64 = u64::from_be_bytes(*b"PINFWAIT");
 /// `trace_info(Pid, Item)` rather than `process_info/1,2`.
 pub(crate) const TRACE_INFO_ASK: u8 = 0;
 
+/// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks for an
+/// `erl_debugger` inspection of a suspended process.
+pub(crate) const DEBUGGER_INSPECT_ASK: u8 = u8::MAX;
+
+/// Asks the BEAM process `target` to answer `items` between its turns, after every
+/// signal this process sent it earlier, and parks this process as a trap until the
+/// reply arrives. The parked call re-runs (a dynamic `apply` restoring its own
+/// registers first) and takes the reply from `process_info_reply`.
+pub(crate) fn park_on_target_answer(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    target: RawWord,
+    items: DetachedTerm,
+    arity: u8,
+) -> Result<usize, TurnOutcome> {
+    let cold = ensure_cold_state(env.cold_suspended);
+    if cold.process_info_wait.is_none() {
+        cold.process_info_wait = Some(target);
+        kctx.events.push(KernelTurnEvent::TargetRequest {
+            target,
+            signal: SignalEnvelope::ProcessInfoRequest {
+                requester: env.self_pid,
+                items,
+                arity,
+            },
+            dead_reply: None,
+        });
+    }
+    *env.pc = pc as u32;
+    *env.reductions_left = reds;
+    Err(TurnOutcome {
+        kind: dreamvm_core_actor::TurnKind::Trap,
+        payload: PROCESS_INFO_WAIT_TRAP,
+    })
+}
+
 fn eval_process_info(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -5682,32 +5720,14 @@ fn eval_process_info(
             // (`erts_proc_sig_send_process_info_request`): the target answers after
             // every signal this process sent it earlier. Native processes have no
             // BEAM state to evaluate and answer from their published telemetry.
-            let cold = ensure_cold_state(env.cold_suspended);
-            if cold.process_info_wait.is_none() {
-                cold.process_info_wait = Some(target);
-                let items = if arity == 2 {
-                    DetachedTerm::from_owner(env.heap, env.regs[1])
-                } else {
-                    DetachedTerm::immediate(RawWord::nil())
-                };
-                kctx.events.push(KernelTurnEvent::TargetRequest {
-                    target,
-                    signal: SignalEnvelope::ProcessInfoRequest {
-                        requester: env.self_pid,
-                        items,
-                        arity,
-                    },
-                    dead_reply: None,
-                });
-            }
-            // Park as a trap so a dynamic `apply` restores its own registers and the
-            // call re-runs to take the reply.
-            *env.pc = pc as u32;
-            *env.reductions_left = reds;
-            return Err(Err(TurnOutcome {
-                kind: dreamvm_core_actor::TurnKind::Trap,
-                payload: PROCESS_INFO_WAIT_TRAP,
-            }));
+            let items = if arity == 2 {
+                DetachedTerm::from_owner(env.heap, env.regs[1])
+            } else {
+                DetachedTerm::immediate(RawWord::nil())
+            };
+            return Err(park_on_target_answer(
+                env, kctx, pc, reds, target, items, arity,
+            ));
         }
     }
     let item_w = env.regs[1];
@@ -6021,6 +6041,10 @@ fn eval_one_process_info_item(
                 // A hibernated process sits in `erlang:hibernate/3` until it wakes; its pc
                 // already names the function it will resume in.
                 let hibernated = env.cold_suspended.as_ref().is_some_and(|c| c.hibernated);
+                // Another process stopped before a BIF's body is in that BIF.
+                let stopped_bif = (self_status != "running")
+                    .then(|| crate::erl_debugger::stopped_before_bif(env))
+                    .flatten();
                 if hibernated {
                     alloc_tuple_gc(
                         env,
@@ -6028,6 +6052,15 @@ fn eval_one_process_info_item(
                             RawWord::atom(dreamvm_core_word::ATOM_ERLANG),
                             RawWord::atom(atoms.intern("hibernate")),
                             RawWord::small(3),
+                        ],
+                    )
+                } else if let Some((m, f, a)) = stopped_bif {
+                    alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(m),
+                            RawWord::atom(f),
+                            RawWord::small(i64::from(a)),
                         ],
                     )
                 } else if let Some(f) = env.module.function_containing_pc(pc as u32) {
@@ -11562,6 +11595,8 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: ProcessInf
         };
         let result = if ask.arity == TRACE_INFO_ASK {
             crate::trace_ops::answer_trace_info(&mut env, items_w)
+        } else if ask.arity == DEBUGGER_INSPECT_ASK {
+            crate::erl_debugger::answer_inspection(&mut env, items_w, self_status == "suspended")
         } else {
             compute_process_info(
                 &mut env,

@@ -170,6 +170,10 @@ fn classify_host_intercept(
                     | ("whereis", 0)
                     | ("breakpoint", 3)
                     | ("breakpoints", 1 | 3)
+                    | ("xregs_count", 1)
+                    | ("peek_xreg", 3)
+                    | ("stack_frames", 2)
+                    | ("peek_stack_frame_slot", 4)
             )),
             "net_kernel" => Some(matches!(
                 (fname, arity),
@@ -2762,7 +2766,7 @@ fn build_raw_trace_tuple(env: &mut InterpTurnEnv<'_, '_>, pc: usize, class_atom:
 /// The `{file, ...}, {line, ...}` source of a stack frame. OTP embeds its preloaded
 /// modules without their `Line` chunk (`beam_strip` in `erts/emulator/utils/make_preload`),
 /// so frames in them carry no location.
-fn frame_location(
+pub(crate) fn frame_location(
     atoms: Option<&AtomTable>,
     module: &CodeModule,
     pc: u32,
@@ -3559,6 +3563,51 @@ fn pays_no_indirect_entry(
                 && !NOT_ORDINARY.contains(&(m, f, arity))
         })
         .unwrap_or(false)
+}
+
+/// Whether a `call_ext` of `ext` enters its BIF as OTP's `call_light_bif` does,
+/// charging the BIF's reduction and scheduling out before its body when that ends
+/// the slice. OTP's loader gives `yield/0` and `hibernate/0` their own instructions,
+/// and a process recording its calls enters every BIF through its export.
+pub(crate) fn stops_before_bif_body(
+    env: &InterpTurnEnv<'_, '_>,
+    ext: &dreamvm_core_code::ExtCallDesc,
+) -> bool {
+    !records_calls(env) && is_light_bif(env.atoms, ext.mod_atom, ext.fun_atom, ext.arity)
+}
+
+fn is_light_bif(atoms: Option<&AtomTable>, mod_atom: u32, fun_atom: u32, arity: u8) -> bool {
+    pays_no_indirect_entry(atoms, mod_atom, fun_atom, arity)
+        && atoms
+            .and_then(|a| {
+                a.with_pair_str(mod_atom, fun_atom, |m, f| {
+                    !matches!((m, f, arity), ("erlang", "yield" | "hibernate", 0))
+                })
+            })
+            .unwrap_or(false)
+}
+
+/// The BIF a process stopped at `pc` is about to enter: a light BIF call or
+/// `send` that scheduled out before the body, or whose call is re-run after a
+/// trap. OTP reports that BIF as the process's current function (`rp->current`).
+pub(crate) fn bif_call_at(
+    module: &CodeModule,
+    pc: u32,
+    atoms: Option<&AtomTable>,
+    code_server: Option<&CodeServer>,
+) -> Option<(u32, u32, u8)> {
+    let insn = module.insns.get(pc as usize)?;
+    let op = insn.op_byte();
+    if op == Opcode::BBeamSend as u8 {
+        return Some((ATOM_ERLANG, atoms?.intern("send"), 2));
+    }
+    if op != Opcode::BCallExt as u8 && op != Opcode::BCallExtOnly as u8 {
+        return None;
+    }
+    let ext = module.ext_calls.get(insn.imm_u32() as usize)?;
+    (is_ext_call_native_bif(module, ext, atoms, code_server)
+        && is_light_bif(atoms, ext.mod_atom, ext.fun_atom, ext.arity))
+    .then_some((ext.mod_atom, ext.fun_atom, ext.arity))
 }
 
 /// Dispatches an external `M:F/A` call with optional `16 B` `BifIC` inline cache.

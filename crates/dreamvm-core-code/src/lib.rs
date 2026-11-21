@@ -1453,6 +1453,10 @@ pub fn is_kernel_bif_stub(module: &str, function: &str, arity: u8) -> bool {
             | ("erl_debugger", "whereis", 0)
             | ("erl_debugger", "breakpoint", 3)
             | ("erl_debugger", "breakpoints", 1 | 3)
+            | ("erl_debugger", "xregs_count", 1)
+            | ("erl_debugger", "peek_xreg", 3)
+            | ("erl_debugger", "stack_frames", 2)
+            | ("erl_debugger", "peek_stack_frame_slot", 4)
     )
 }
 

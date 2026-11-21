@@ -3514,28 +3514,18 @@ fn eval_trace_info(
             };
             return Ok(alloc_tuple_gc(env, &[item, value]));
         }
-        let cold = ensure_cold_state(env.cold_suspended);
-        if cold.process_info_wait.is_none() {
-            cold.process_info_wait = Some(subj);
-            let session_w = session.map_or(RawWord::atom(ATOM_UNDEFINED), RawWord::small);
-            let ask = alloc_tuple_gc(env, &[item, session_w]);
-            let items = DetachedTerm::from_owner(env.heap, ask);
-            kctx.events.push(KernelTurnEvent::TargetRequest {
-                target: subj,
-                signal: dreamvm_core_actor::kernel::SignalEnvelope::ProcessInfoRequest {
-                    requester: env.self_pid,
-                    items,
-                    arity: crate::cluster::TRACE_INFO_ASK,
-                },
-                dead_reply: None,
-            });
-        }
-        *env.pc = pc as u32;
-        *env.reductions_left = reds;
-        return Err(Err(TurnOutcome {
-            kind: dreamvm_core_actor::TurnKind::Trap,
-            payload: crate::cluster::PROCESS_INFO_WAIT_TRAP,
-        }));
+        let session_w = session.map_or(RawWord::atom(ATOM_UNDEFINED), RawWord::small);
+        let ask = alloc_tuple_gc(env, &[item, session_w]);
+        let items = DetachedTerm::from_owner(env.heap, ask);
+        return Err(crate::cluster::park_on_target_answer(
+            env,
+            kctx,
+            pc,
+            reds,
+            subj,
+            items,
+            crate::cluster::TRACE_INFO_ASK,
+        ));
     }
 
     if let Some(cs) = env.code_server

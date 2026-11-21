@@ -57,10 +57,9 @@ Debugger attachment, breakpoints, suspension, resume, breakpoint enumeration
 `{unsupported, Module}` snapshots via `toggle_instrumentations/1`), and
 suspended-process register and stack inspection (`stack_frames/2`,
 `peek_stack_frame_slot/4`, `xregs_count/1`, and `peek_xreg/3`) are available
-when booted with `+D`. Receive, hibernate, breakpoint, admitted BEAM-call, and
-BIF-prebody stops expose their original registers and logical frames; other
-intercepted, trapped, or internal-pressure suspension points raise
-`error:system_limit` while preserving the suspended target.
+when booted with `+D`. A process stopped before the body of a BIF it calls in
+tail position has already released its frame, where OTP still shows that
+frame's slots.
 
 ### Default regular-expression backend
 

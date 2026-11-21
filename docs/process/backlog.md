@@ -60,14 +60,16 @@ instrumentation and is differential-tested. Native `function`,
 counters in `dreamvm-core-exec` and `dreamvm-core-jit`. `planned_native_coverage_matches_pinned_otp`
 in `dream_code_coverage_diff` is the ignored acceptance test.
 
-### Implement debugger support (`+D`) as an optional capability
+### Finish debugger support (`+D`)
 
-DREAM reports `erl_debugger:supported() == false`, as OTP does without `+D`.
-Attach, line breakpoints, enumeration, suspended-process inspection, and
-run-time enabling need debugger flags, the `DbgB` table, and breakpoint
-instrumentation in the executors. The ignored `planned_*` tests in
-`dream_erl_debugger_diff`, `dream_code_get_debug_info_diff`, and
-`dream_debugger_inspection_diff` are the acceptance tests.
+Under `+D`, attach, line breakpoints, enumeration, and suspended-process
+inspection follow `erl_debugger.c`. The ignored tests in
+`dream_code_get_debug_info_diff` cover what remains. Six
+`dream_debugger_inspection_diff` cases stay ignored on scheduler behaviour
+outside the debugger, both listed in `docs/reference/otp-parity-gaps.md`: five
+assert that `process_flag(scheduler, 1)` moves the caller to scheduler 1, and
+one waits for the slice-end shift that OTP's signal-handling reductions
+produce.
 
 ### Record off-heap message queue data
 

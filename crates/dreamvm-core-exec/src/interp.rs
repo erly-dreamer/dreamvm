@@ -923,6 +923,17 @@ pub fn run_turn_with_kernel(
                     reds = reds.saturating_sub(1);
                     pc = entry_pc as usize;
                 } else {
+                    // OTP's `call_light_bif` charges the BIF's reduction before its
+                    // body and schedules out at the call when that ends the slice
+                    // (`dec FCALLS; jle yield`); the call re-runs when it resumes.
+                    if reds <= 1
+                        && is_native_bif
+                        && crate::beam_ops::stops_before_bif_body(env, &ext)
+                    {
+                        *env.pc = pc as u32;
+                        *env.reductions_left = 0;
+                        return TurnOutcome::YIELD;
+                    }
                     let bif_ic = env.module.bif_ics.get(ext.bif_ic_idx as usize);
                     match dispatch_mfa_with_ic_kernel(
                         env,
@@ -1591,6 +1602,12 @@ pub fn run_turn_with_kernel(
                 pc += 1;
             }
             x if x == Opcode::BBeamSend as u8 => {
+                // `send` is a `call_light_bif` of `erlang:send/2` in OTP's JIT.
+                if reds <= 1 && !crate::beam_ops::records_calls(env) {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = 0;
+                    return TurnOutcome::YIELD;
+                }
                 let dst_pid = env.regs[0];
                 let msg = env.regs[1];
                 match emit_beam_send(env, kctx.as_deref_mut(), dst_pid, msg) {

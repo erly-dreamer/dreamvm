@@ -750,7 +750,9 @@ pub enum SignalEnvelope {
     },
     /// `process_info/1,2` from another process (`erts_proc_sig_send_process_info_request`):
     /// the target answers between its turns, in order after the requester's earlier
-    /// signals. `items` is the second argument (unused for arity 1).
+    /// signals. `items` is the second argument (unused for arity 1). Another `arity`
+    /// names a query the target answers from its own state the same way:
+    /// `trace_info/2`, or an `erl_debugger` inspection of a suspended process.
     ProcessInfoRequest {
         requester: RawWord,
         items: DetachedTerm,
