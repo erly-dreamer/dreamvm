@@ -28,7 +28,11 @@ run() ->
     1 = erlang:trace(Worker, true, [send, {tracer, Parent}]),
     {tracer, Parent} = erlang:trace_info(Worker, tracer),
     1 = erlang:trace(Worker, false, [send]),
+    %% A stopped process exits asynchronously; the process counts in
+    %% process_domain_conflicts/0 must not race its exit.
+    WorkerRef = erlang:monitor(process, Worker),
     Worker ! stop,
+    receive {'DOWN', WorkerRef, process, Worker, normal} -> ok end,
     receive {custom_trace, _, _, _, _, _} -> error(duplicate_callback)
     after 0 -> ok
     end,
