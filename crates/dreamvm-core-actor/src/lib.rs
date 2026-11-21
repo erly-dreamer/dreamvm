@@ -2103,6 +2103,7 @@ pub struct MaxHeapReached {
 /// its heap block in OTP's layout: the saved `Y` registers, one continuation pointer
 /// per frame, and the `beam_normal_exit` pointer every process starts with
 /// (`erl_create_process`, erl_process.c).
+#[cfg(feature = "beam")]
 #[inline(always)]
 #[must_use]
 pub fn stack_words(saved_words: &[RawWord], call_frames: &[CallFrame]) -> usize {
@@ -2360,6 +2361,7 @@ impl Actor {
     #[must_use]
     pub fn stack_words(&self) -> usize {
         match &self.exec.home {
+            #[cfg(feature = "beam")]
             ExecutionHome::Beam(beam) => stack_words(&beam.saved_words, &beam.call_frames),
             _ => 0,
         }
