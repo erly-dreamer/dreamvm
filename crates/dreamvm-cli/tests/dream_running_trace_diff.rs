@@ -22,6 +22,14 @@ const PROBE_SRC: &str = r#"-module(dream_running_probe).
 
 line(Label, Value) -> io:format("~s -> ~0p~n", [Label, Value]).
 
+%% A spawned process may run on another scheduler: `erlang:yield/0` does not
+%% make it reach its receive, and a first turn after `trace/3` is traced.
+waiting(Pid) ->
+    case process_info(Pid, status) of
+        {status, waiting} -> ok;
+        _ -> erlang:yield(), waiting(Pid)
+    end.
+
 collect(Pid) ->
     Ref = erlang:trace_delivered(Pid),
     receive {trace_delivered, Pid, Ref} -> ok end,
@@ -43,7 +51,7 @@ worker(Mode) ->
 run(Flags, Mode) ->
     Me = self(),
     Pid = spawn(?MODULE, worker, [Mode]),
-    erlang:yield(),
+    waiting(Pid),
     1 = erlang:trace(Pid, true, [{tracer, Me} | Flags]),
     Ref = monitor(process, Pid),
     Pid ! go,
@@ -60,7 +68,7 @@ main() ->
     line("killed_waiting", begin
         Me = self(),
         K = spawn(fun() -> receive _ -> ok end end),
-        erlang:yield(),
+        waiting(K),
         1 = erlang:trace(K, true, [running, exiting, {tracer, Me}]),
         R = monitor(process, K),
         exit(K, kill),
@@ -69,7 +77,7 @@ main() ->
     line("exit_signal_waiting", begin
         Me2 = self(),
         K2 = spawn(fun() -> receive _ -> ok end end),
-        erlang:yield(),
+        waiting(K2),
         1 = erlang:trace(K2, true, [running, exiting, {tracer, Me2}]),
         R2 = monitor(process, K2),
         exit(K2, bye),
@@ -78,7 +86,7 @@ main() ->
     line("linked_exit", begin
         Me3 = self(),
         K3 = spawn(fun() -> receive go -> [spawn_link(fun() -> receive _ -> ok end end) || _ <- lists:seq(1, 3)], exit(down) end end),
-        erlang:yield(),
+        waiting(K3),
         1 = erlang:trace(K3, true, [running, exiting, {tracer, Me3}]),
         R3 = monitor(process, K3),
         K3 ! go,

@@ -343,6 +343,13 @@ OTP's rule that `dist_listen => false` implies `hidden => true`. Options the
 caller omits leave the node's boot-derived flags in force, matching OTP's
 fallback to `-dist_listen` and `-hidden`.
 
+`erlang:trace/3` and `trace:process/4` on another process, or on
+`existing_processes`, now return only after each tracee has applied the change,
+as on OTP. Whatever reaches a tracee after the call returns is traced, whoever
+sends it, and so is anything the tracee does next, even while it runs on another
+scheduler. Before, the change reached the tracee only after the caller's turn
+ended, so an event in between could go untraced.
+
 `erlang:trace_pattern(on_load, How, FlagList)` now covers the modules loaded
 after it, instead of being accepted and ignored. It is the only mechanism BEAM
 offers for reaching code that is not loaded yet (an ordinary pattern covers the
