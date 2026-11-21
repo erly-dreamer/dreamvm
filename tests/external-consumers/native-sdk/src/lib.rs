@@ -1547,11 +1547,22 @@ mod tests {
         std::fs::create_dir_all(elixir.join("lib/elixir/ebin"))
             .expect("create explicit Elixir root");
 
+        // Selecting roots only configures module resolution.
         let vm = dreamvm_test::Vm::with_elixir_roots(&otp, &elixir)
             .expect("explicit roots form a test code path");
-        let live = dreamvm_test::LiveVm::with_elixir_roots(&otp, &elixir)
-            .expect("explicit roots start a persistent test VM");
-        drop((vm, live));
+        drop(vm);
+
+        // Starting a VM boots kernel and the elixir application, so it needs
+        // real installations, passed explicitly.
+        let installed_otp = dreamvm_test::otp_root().expect("pinned OTP installation");
+        let installed_elixir = dreamvm_test::elixir_root().expect("pinned Elixir installation");
+        let live = dreamvm_test::LiveVm::with_elixir_roots(&installed_otp, &installed_elixir)
+            .expect("explicit installed roots start a persistent test VM");
+        let sum = live
+            .eval_ex("Enum.sum([20, 22])", Duration::from_secs(10))
+            .expect("the explicitly selected Elixir evaluates");
+        assert_eq!(sum.as_portable_small(), Some(42));
+        drop(live);
 
         let missing = workspace.join("missing-elixir");
         let error = match dreamvm_test::Vm::with_elixir_roots(&otp, &missing) {

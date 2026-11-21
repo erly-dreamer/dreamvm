@@ -117,7 +117,8 @@ scenario twice per seed and fails when any two runs disagree.
 `with_otp` discovers an OTP root from `DREAM_OTP_ROOT`, then from `erl` on
 `PATH`. `with_elixir` also discovers Elixir from `DREAM_ELIXIR_ROOT`, then from
 `elixir` on `PATH`. `otp_root` and `otp_app_ebin` expose the same OTP discovery
-rule to tests that need an installed application resource.
+rule to tests that need an installed application resource, and `elixir_root`
+exposes the Elixir rule.
 
 OTP discovery itself lives in the dependency-free `dreamvm-test-toolchain`
 crate. Low-level workspace tests use that leaf directly when depending on this

@@ -436,10 +436,7 @@ impl Vm {
     /// [`TestVmError::NoElixirRoot`] when Elixir discovery fails, or the errors
     /// of [`Vm::with_elixir_roots`].
     pub fn with_elixir() -> Result<Self, TestVmError> {
-        let otp = otp_root()?;
-        let elixir = dreamvm_test_toolchain::ElixirInstallation::discover()
-            .map_err(|_| TestVmError::NoElixirRoot)?;
-        Self::with_elixir_roots(otp, elixir.root())
+        Self::with_elixir_roots(otp_root()?, elixir_root()?)
     }
 
     /// Create a VM using explicit OTP and Elixir installation roots.
@@ -880,6 +877,24 @@ pub fn otp_root() -> Result<PathBuf, TestVmError> {
     dreamvm_test_toolchain::OtpInstallation::discover()
         .map(|installation| installation.root().to_path_buf())
         .map_err(|_| TestVmError::NoOtpRoot)
+}
+
+/// Find the Elixir installation used by the test facade.
+///
+/// Discovery checks `DREAM_ELIXIR_ROOT` (an Elixir install root containing
+/// `lib/elixir/ebin`) first, then asks the `elixir` on `PATH` for
+/// `:code.lib_dir(:elixir)`. Pass the result, with [`otp_root`], to
+/// [`Vm::with_elixir_roots`] or [`LiveVm::with_elixir_roots`] to pin both
+/// installations once and reuse them.
+///
+/// # Errors
+///
+/// Returns [`TestVmError::NoElixirRoot`] when neither source identifies a
+/// usable Elixir installation.
+pub fn elixir_root() -> Result<PathBuf, TestVmError> {
+    dreamvm_test_toolchain::ElixirInstallation::discover()
+        .map(|installation| installation.root().to_path_buf())
+        .map_err(|_| TestVmError::NoElixirRoot)
 }
 
 /// Find an OTP application's `ebin` directory.
