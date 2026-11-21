@@ -88,11 +88,9 @@ pub fn local_pid_text(word: RawWord) -> Option<String> {
     Some(format!("<0.{id}.{serial}>"))
 }
 
-/// `port_to_list/1` spelling of a local port: the number `V4_PORT_EXT` carries, so
-/// another node prints the same port the same way.
+/// `port_to_list/1` spelling of a local port.
 pub fn local_port_text(word: RawWord) -> Option<String> {
-    let (id, generation) = word.as_port()?;
-    let number = crate::etf_wire::local_port_number(generation, id);
+    let number = word.as_port_number()?;
     Some(format!("#Port<0.{number}>"))
 }
 

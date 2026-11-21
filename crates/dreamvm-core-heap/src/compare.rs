@@ -1024,34 +1024,7 @@ fn cmp_references<'a, 'b, SA: CompareSource<'a>, SB: CompareSource<'b>>(
     let (Some((node_a, ids_a)), Some((node_b, ids_b))) = (key_a, key_b) else {
         return a.0.cmp(&b.0);
     };
-    let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
-        return a.0.cmp(&b.0);
-    };
-    let sub_a = ha.0 & HDR_SUBTAG_MASK;
-    let sub_b = hb.0 & HDR_SUBTAG_MASK;
-    match (sub_a, sub_b) {
-        (HDR_LOCAL_REF, HDR_LOCAL_REF) => {
-            let id_a = ta.get(1).map_or(0, |w| w.0);
-            let id_b = tb.get(1).map_or(0, |w| w.0);
-            id_a.cmp(&id_b)
-        }
-        (HDR_LOCAL_REF, _) => Ordering::Less,
-        (_, HDR_LOCAL_REF) => Ordering::Greater,
-        _ if crate::etf_wire::external_ids_equal(ta, tb) => Ordering::Equal,
-        _ => ha.0.cmp(&hb.0).then_with(|| {
-            ta.get(1)
-                .map_or(0, |w| w.0)
-                .cmp(&tb.get(1).map_or(0, |w| w.0))
-        }),
-    }
-}
-
-/// Sort key of a local port: the number `port_to_list/1` prints, as OTP orders
-/// ports by number.
-#[inline]
-fn local_port_key(word: RawWord) -> Option<u64> {
-    word.as_port()
-        .map(|(id, generation)| crate::etf_wire::local_port_number(generation, id))
+    cmp_identity_nodes(nodes, node_a, node_b).then_with(|| ids_a.cmp(&ids_b))
 }
 
 /// OTP's pid and port order (`erts/emulator/beam/utils.c` `erts_cmp`). Pids compare serial,

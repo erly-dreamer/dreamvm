@@ -1489,7 +1489,20 @@ pub fn try_eval_kernel_bif<'code>(
         }
         ("hibernate", 3) => Some(eval_hibernate(env, pc, *reds)),
         ("list_to_port", 1) => {
-            let port = parse_port_text(env.heap, env.regs[0]);
+            // A port word is its number and a generation that tells reuses of the
+            // number apart, and `#Port<0.N>` prints only the number. A live port
+            // numbered `N` is that port; a number no live port holds names the
+            // generation-0 port, which no live port ever has.
+            let port = parse_port_text(env.heap, env.regs[0]).map(|id| {
+                kctx.dir
+                    .subsystems()
+                    .and_then(|subs| {
+                        subs.live_ports()
+                            .into_iter()
+                            .find(|port| port.as_port().is_some_and(|(live, _)| live == id))
+                    })
+                    .unwrap_or_else(|| RawWord::port(id, 0))
+            });
             Some(match port {
                 Some(port) => Ok(port),
                 None => Err(raise_beam_error(
@@ -5527,14 +5540,12 @@ fn read_dhandle(heap: &RegionOwner, handle: RawWord) -> Option<(u32, u64)> {
     Some((conn_id, read_local_ref_id(heap, entry)?))
 }
 
-/// The local port a `#Port<0.N>` character list names, as `erlang:list_to_port/1`
-/// reads it (`bif.c` `list_to_port_1`): `N` is the number `port_to_list/1` prints,
-/// a port's generation above its 32-bit slot.
+/// The local port number named by a `#Port<0.N>` character list, as
+/// `erlang:list_to_port/1` reads it (`bif.c` `list_to_port_1`).
 ///
-/// The `0` is the local node's channel number, and no other channel is known. OTP
-/// accepts numbers to `2^60 - 1`; a local port word holds 46 bits, so a larger
-/// number raises `badarg` here.
-fn parse_port_text(heap: &RegionOwner, text: RawWord) -> Option<RawWord> {
+/// The `0` is the local node's channel number. A port is numbered below `2^32`
+/// here, so a larger number raises `badarg`, and no other channel is known.
+fn parse_port_text(heap: &RegionOwner, text: RawWord) -> Option<u32> {
     // OTP copies at most 38 bytes into its parse buffer.
     const MAX_BYTES: usize = 38;
     let items = unpack_proper_list(heap, text)?;
@@ -5565,10 +5576,10 @@ fn parse_port_text(heap: &RegionOwner, text: RawWord) -> Option<RawWord> {
     let number = rest[..n].iter().fold(0_u64, |acc, &b| {
         acc.wrapping_mul(10).wrapping_add(u64::from(b - b'0'))
     });
-    if &rest[n..] != b">" || channel != 0 || number >> 46 != 0 {
+    if &rest[n..] != b">" || channel != 0 {
         return None;
     }
-    Some(RawWord::port(number as u32, (number >> 32) as u16))
+    u32::try_from(number).ok()
 }
 
 pub(crate) fn alloc_local_ref_gc(env: &mut InterpTurnEnv<'_, '_>, ref_id: u64) -> RawWord {
