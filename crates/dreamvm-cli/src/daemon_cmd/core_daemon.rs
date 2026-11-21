@@ -344,16 +344,18 @@ fn run_core_node_inner(
     // `-s`, `-run` and `-eval` instructions: `dreamvm_boot` starts the `dream.toml [boot]
     // start_apps` and `--start` applications, and for `dreamvm daemon` adds the
     // `dream_ring_buffer` logger handler. An `erl`-family tool's log output stays OTP's.
+    let mut start_apps: Vec<String> = Vec::new();
+    for app in config.boot.start_apps.iter().chain(&args.start) {
+        if !start_apps.contains(app) {
+            start_apps.push(app.clone());
+        }
+    }
     let mut flag = vec![
         "-s".to_owned(),
         "dreamvm_boot".to_owned(),
         if daemon { "daemon" } else { "start" }.to_owned(),
     ];
-    for app in config.boot.start_apps.iter().chain(&args.start) {
-        if !flag[3..].contains(app) {
-            flag.push(app.clone());
-        }
-    }
+    flag.extend(start_apps.iter().cloned());
     insert_before_start_flags(&mut boot_args, &flag);
     // OTP's `auth` reads the cookie from `-setcookie` (`auth:init_cookie/0`), so a
     // cookie configured another way (`DREAM_COOKIE`, `ERL_COOKIE`, `dream.toml`)
@@ -424,13 +426,18 @@ fn run_core_node_inner(
     } else {
         UndeliveredSigterm::Drop
     };
-    // Readiness follows OTP's boot: `dreamvm_boot` records when `init` reports `started`.
-    // Boot lasts until then, kernel's `erl_signal_server` included.
+    // Readiness follows OTP's boot: `dreamvm_boot` records when its applications run and
+    // `init` reports `started`. Boot lasts until then, kernel's `erl_signal_server` included.
     let boot_code_server = vm.code_server();
     let node_hooks = Arc::clone(&hooks.node);
     let readiness = tokio_handle.spawn(async move {
         while !boot_code_server.boot_started() {
             tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if daemon {
+            for app in &start_apps {
+                daemon_note!("dreamvm daemon: started application {app}");
+            }
         }
         // Kernel's `net_sup` starts the `net_kernel` that binds and registers the node, or,
         // for a boot whose kernel started none, `dreamvm_boot` starts the bare one.

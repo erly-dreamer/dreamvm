@@ -6,21 +6,25 @@
 %% after the boot script (`init:start_em/1`), exactly as it runs any `-s`:
 %% a failure here is a boot failure, reported by `init` itself.
 %%
-%% Both first spawn a watcher that tells the runtime when `init` reports
-%% `started`, after the remaining start instructions, so the launcher's
-%% readiness follows OTP's boot. A `-sname`/`-name` boot whose kernel started
-%% no `net_sup` gets the bare `net_kernel`, which binds and registers the node
-%% through the `epmd_module` as `net_sup` would have. They then start the
-%% `dream.toml [boot] start_apps` and `--start` applications in order with
-%% their dependencies. `daemon` also adds the `dream_ring_buffer` logger
+%% A `-sname`/`-name` boot whose kernel started no `net_sup` gets the bare
+%% `net_kernel`, which binds and registers the node through the `epmd_module`
+%% as `net_sup` would have. `daemon` adds the `dream_ring_buffer` logger
 %% handler when `logger` runs, which routes every event into the Rust ring
 %% buffer and `tracing` bridge alongside OTP's own `default` handler. An
-%% `erl`-family tool leaves it out, so its log output is OTP's alone.
+%% `erl`-family tool leaves it out, so its log output is OTP's alone. Both then
+%% start the `dream.toml [boot] start_apps` and `--start` applications in order
+%% with their dependencies.
+%%
+%% Once those applications run, a watcher tells the runtime when `init` reports
+%% `started`, and the launcher's readiness follows. `init` reports `started`
+%% at the boot script's `{progress, started}`, before it runs any `-s`
+%% instruction (`init:boot_loop/2`, `init:do_boot/3`), so a watcher spawned
+%% earlier would report readiness before the applications had started.
 %%
 %% `dreamvm run` ends the start instructions with `-s dreamvm_boot run_entry`, so
 %% its entry function runs where `init` runs `-run` and `-eval`: in init's boot
-%% process, after the instructions before it and before `init` reports
-%% `started`. The runtime starts `call_entry/3`, which hands the entry to that
+%% process, after the instructions before it and before the boot process
+%% exits, which `init:get_status/0` reports as `started`. The runtime starts `call_entry/3`, which hands the entry to that
 %% process and returns its result.
 -module(dreamvm_boot).
 -export([start/0, start/1, daemon/0, daemon/1, await_started/0, run_entry/0, call_entry/3]).
@@ -39,7 +43,6 @@ daemon(Applications) ->
     boot(Applications, true).
 
 boot(Applications, RingBuffer) ->
-    _ = spawn(fun announce_started/0),
     case whereis(net_kernel) =:= undefined andalso named_boot() of
         true -> _ = dreamvm_net_kernel:start_link();
         false -> ok
@@ -49,7 +52,9 @@ boot(Applications, RingBuffer) ->
         true -> ok = logger:add_handler(dream_ring_buffer, dreamvm_log_handler, #{});
         false -> ok
     end,
-    lists:foreach(fun ensure_started/1, Applications).
+    lists:foreach(fun ensure_started/1, Applications),
+    _ = spawn(fun announce_started/0),
+    ok.
 
 named_boot() ->
     init:get_argument(sname) =/= error orelse init:get_argument(name) =/= error.
