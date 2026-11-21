@@ -791,6 +791,10 @@ fn cbif_erlang_list_to_binary_1<'call>(
     if (root.0 & TAG_MASK) != TAG_CONS {
         return BifRet::err(BifErr::BadArg);
     }
+    // A list of one binary is that binary, not a copy.
+    if let Some((bin, _)) = sole_binary(&env.ctx.heap, root) {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(bin));
+    }
     let Some(bytes) = flatten_iolist_in_heap(&env.ctx.heap, root) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -1746,11 +1750,15 @@ fn extract_patterns(heap: &HeapMut<'_>, atoms: &AtomTable, pat_w: RawWord) -> Op
         if (ts.first()?.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(ts[0].0) != 2 {
             return None;
         }
+        // `compile_pattern` mints `bm` for one pattern and `ac` for several; a
+        // compiled pattern used under the other tag is `badarg`.
         let tag_str = atoms.resolve(ts[1].as_atom()?)?;
-        if !matches!(tag_str.as_str(), "bm" | "ac") {
-            return None;
-        }
-        return extract_pattern_list(heap, ts[2]);
+        let pats = extract_pattern_list(heap, ts[2])?;
+        return match (tag_str.as_str(), pats.len()) {
+            ("bm", 1) => Some(pats),
+            ("ac", n) if n > 1 => Some(pats),
+            _ => None,
+        };
     }
     extract_pattern_list(heap, pat_w)
 }
@@ -2784,12 +2792,34 @@ fn encode_chars_to_bytes(chars: &[char], out_enc: UniEnc) -> Result<Vec<u8>, usi
     Ok(out)
 }
 
+/// The binary of whole bytes that `w` is, or that `[Binary]` holds, with its bytes.
+fn sole_binary(heap: &HeapMut<'_>, w: RawWord) -> Option<(RawWord, Vec<u8>)> {
+    let bin = if (w.0 & TAG_MASK) == TAG_CONS {
+        let cell = heap.object_tail(w, TAG_CONS)?;
+        if !cell.get(1)?.is_nil() {
+            return None;
+        }
+        cell[0]
+    } else {
+        w
+    };
+    read_whole_binary_bytes(heap, bin).map(|bytes| (bin, bytes))
+}
+
 fn characters_to_binary_impl<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     data_w: RawWord,
     in_enc: UniEnc,
     out_enc: UniEnc,
 ) -> BifRet<'call> {
+    // Valid UTF-8 that stays UTF-8 comes back as the input binary itself.
+    if matches!(in_enc, UniEnc::Utf8)
+        && matches!(out_enc, UniEnc::Utf8)
+        && let Some((bin, bytes)) = sole_binary(&env.ctx.heap, data_w)
+        && core::str::from_utf8(&bytes).is_ok()
+    {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(bin));
+    }
     match collect_chardata(&env.ctx.heap, data_w, in_enc) {
         UniOutcome::BadArg => BifRet::err(BifErr::BadArg),
         UniOutcome::Ok(chars) => match encode_chars_to_bytes(&chars, out_enc) {

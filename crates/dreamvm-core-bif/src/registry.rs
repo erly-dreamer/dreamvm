@@ -1872,19 +1872,19 @@ fn cbif_binary_copy_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(n) = args[1].as_small() else {
+    // `term_to_Uint`: any count that is not a word-sized unsigned integer is `badarg`.
+    let count = dreamvm_core_heap::bigint::to_i128_in_heap(&env.ctx.heap, args[1].raw())
+        .and_then(|n| u64::try_from(n).ok());
+    let Some(count) = count else {
         return BifRet::err(BifErr::BadArg);
     };
-    if n < 0 {
-        return BifRet::err(BifErr::BadArg);
-    }
-    binary_copy_impl(env, args[0].raw(), n as usize)
+    binary_copy_impl(env, args[0].raw(), count)
 }
 
 fn binary_copy_impl<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     subject: RawWord,
-    count: usize,
+    count: u64,
 ) -> BifRet<'call> {
     let src_bytes: Option<Vec<u8>> = {
         let read = env.turn_read();
@@ -1897,10 +1897,17 @@ fn binary_copy_impl<'call>(
         let empty = alloc_binary_raw(&mut env.ctx.heap, &[]);
         return BifRet::ok(BifVal::from_raw_unchecked_call(empty));
     }
-    let Some(total_len) = unit.len().checked_mul(count) else {
+    // `binary_copy`: a result of `UINT_MAX` bits or more is a system limit.
+    let bits = unit.len() as u64 * 8;
+    if count >= u64::MAX / bits {
         return BifRet::err(BifErr::SystemLimit);
-    };
-    let mut out = Vec::with_capacity(total_len);
+    }
+    let total_len = usize::try_from(count * (unit.len() as u64));
+    let mut out = Vec::new();
+    // A copy this host cannot allocate is refused rather than aborting the VM.
+    if total_len.map_or(true, |n| out.try_reserve_exact(n).is_err()) {
+        return BifRet::err(BifErr::SystemLimit);
+    }
     for _ in 0..count {
         out.extend_from_slice(&unit);
     }
