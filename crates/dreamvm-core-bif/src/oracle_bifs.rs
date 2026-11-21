@@ -598,7 +598,7 @@ fn cbif_unicode_bin_is_7bit_1<'call>(
 
 /// Reads whole-byte binary bytes (`bit_len % 8 == 0`) from any `HeapBin`, `RefcBin`, `SubBin`
 /// (including bit-unaligned `SubBin` with `bit_len_rem == 0`), or `HDR_MATCH_CTX`!
-fn read_whole_binary_bytes(heap: &HeapMut<'_>, raw: RawWord) -> Option<Vec<u8>> {
+pub(crate) fn read_whole_binary_bytes(heap: &HeapMut<'_>, raw: RawWord) -> Option<Vec<u8>> {
     {
         let read = turn_read(heap);
         if let Some(bv) = read_binary(&read, read.brand(raw)) {

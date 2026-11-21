@@ -32,10 +32,10 @@ use dreamvm_core_heap::term_cmp::{
     collect_map_pairs, flatmap_key_cmp, map_get_general, term_eq_arith, term_eq_exact,
 };
 use dreamvm_core_word::{
-    ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
-    CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
+    ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, CLOSURE_FLAG_EXT_FUN,
+    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
 };
 use erly_term_hash::{
     BigInteger, BitString, HashError, RecordField, RecordValueOrder, TermSource, TermView,
@@ -1208,28 +1208,14 @@ fn cbif_erlang_iolist_to_binary<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let root = args[0].raw();
-    {
-        // OTP returns a binary argument itself.
-        let read = env.turn_read();
-        if read_binary(&read, BrandWord::from_raw_unchecked_call_raw(&read, root)).is_some() {
-            return BifRet::ok(args[0]);
-        }
+    // OTP returns a bitstring of whole bytes itself, at any bit offset.
+    if crate::yielding_iodata::is_whole_byte_bitstring(&env.ctx.heap, root) {
+        return BifRet::ok(args[0]);
     }
     if !root.is_nil() && root.tag() != TAG_CONS {
         return BifRet::err(BifErr::BadArg);
     }
     crate::yielding_iodata::list_to_binary(env.ctx, root)
-}
-
-trait BrandHelper<'turn> {
-    fn from_raw_unchecked_call_raw(read: &TurnRead<'_, 'turn>, raw: RawWord) -> BrandWord<'turn>;
-}
-
-impl<'turn> BrandHelper<'turn> for BrandWord<'turn> {
-    #[inline(always)]
-    fn from_raw_unchecked_call_raw(read: &TurnRead<'_, 'turn>, raw: RawWord) -> BrandWord<'turn> {
-        read.brand(raw)
-    }
 }
 
 // ============================================================================

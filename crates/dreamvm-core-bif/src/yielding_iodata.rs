@@ -9,7 +9,7 @@
 //! and bills OTP's reductions. The walk's position lives in the call's
 //! rooted words.
 
-use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{BinView, alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::region::{HeapMut, TurnRead};
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
@@ -60,6 +60,28 @@ fn is_bitstring(heap: &HeapMut<'_>, w: RawWord) -> bool {
                 HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN
             )
         })
+}
+
+/// The bytes of the bitstring `w` when it is a whole number of bytes, at any
+/// bit offset, as OTP reads iodata (`ERTS_GET_BITSTRING`); `Err` otherwise.
+fn bitstring_bytes<'r>(
+    r: &'r TurnRead<'r, '_>,
+    heap: &HeapMut<'_>,
+    w: RawWord,
+) -> Result<BinView<'r>, ()> {
+    if let Some(view) = read_binary(r, r.brand(w)) {
+        return Ok(view);
+    }
+    crate::oracle_bifs::read_whole_binary_bytes(heap, w)
+        .map(BinView::Owned)
+        .ok_or(())
+}
+
+/// Whether `w` is a bitstring of whole bytes, at any bit offset, which
+/// `iolist_to_binary/1` returns as it is.
+#[must_use]
+pub fn is_whole_byte_bitstring(heap: &HeapMut<'_>, w: RawWord) -> bool {
+    is_bitstring(heap, w) && bitstring_bytes(&read(heap), heap, w).is_ok()
 }
 
 /// A resumable walk over an iolist rooted at `roots[base]`; the lists still
@@ -166,7 +188,7 @@ impl IoWalk {
         if !is_bitstring(heap, w) {
             return Err(());
         }
-        let view = read_binary(r, r.brand(w)).ok_or(())?;
+        let view = bitstring_bytes(r, heap, w)?;
         let bytes = view.as_slice();
         let from = self.partial.take().unwrap_or(0).min(bytes.len());
         let rest = &bytes[from..];
@@ -262,10 +284,7 @@ impl IoWalk {
         if !is_bitstring(heap, w) {
             return Err(());
         }
-        let Some(view) = read_binary(r, r.brand(w)) else {
-            // A bitstring that is not a whole number of bytes.
-            return Err(());
-        };
+        let view = bitstring_bytes(r, heap, w)?;
         let bytes = view.as_slice();
         if !self.copying {
             sink(Item::Bytes(bytes));
@@ -393,7 +412,7 @@ pub fn list_to_binary<'call>(ctx: &mut BifCtx<'call>, list: RawWord) -> BifRet<'
         && is_bitstring(&ctx.heap, head)
     {
         let r = read(&ctx.heap);
-        if read_binary(&r, r.brand(head)).is_some() {
+        if bitstring_bytes(&r, &ctx.heap, head).is_ok() {
             return BifRet::ok(crate::BifVal::from_raw_unchecked_call(head));
         }
     }
