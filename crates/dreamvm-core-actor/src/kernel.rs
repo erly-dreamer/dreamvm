@@ -142,49 +142,82 @@ pub fn alloc_local_ref_on_owner(owner: &mut RegionOwner, ref_id: u64) -> RawWord
 // ============================================================================
 
 pub type ProcBinVec = Vec<Arc<TrackedBinBox>, OriginAlloc<Processes>>;
-/// Custody of the cold handles a message slab carries, one per distinct handle.
+/// What a message slab keeps alive outside its own words: one carrier per distinct
+/// cold handle it names, and the literal snapshot that resolves the `SPACE_LITERAL`
+/// pointers it shares with its sender.
 ///
-/// Most messages carry no handle, so the list lives behind one pointer that stays
-/// empty for them and keeps [`ProcessSlab`] small.
+/// Most messages need neither, so both live behind one pointer that stays empty for
+/// them and keeps [`ProcessSlab`] small.
 #[derive(Clone, Default)]
-#[expect(
-    clippy::box_collection,
-    reason = "one pointer instead of an inline Vec in every message"
-)]
-pub struct ColdCarriers(Option<Box<Vec<ColdRef, OriginAlloc<Processes>>>>);
+pub struct SlabCustody(Option<Box<Custody>>);
 
-impl ColdCarriers {
+#[derive(Clone)]
+struct Custody {
+    cold: Vec<ColdRef, OriginAlloc<Processes>>,
+    literals: Option<Arc<[RawWord]>>,
+}
+
+impl SlabCustody {
+    fn custody_mut(&mut self) -> &mut Custody {
+        self.0.get_or_insert_with(|| {
+            Box::new(Custody {
+                cold: Vec::new_in(OriginAlloc::new()),
+                literals: None,
+            })
+        })
+    }
+
     /// Adds a carrier for `cold` unless the list already holds one for its handle.
     pub fn push_unique(&mut self, cold: &ColdRef) {
-        let list = self
-            .0
-            .get_or_insert_with(|| Box::new(Vec::new_in(OriginAlloc::new())));
+        let list = &mut self.custody_mut().cold;
         if !list.iter().any(|c| c.same_custody(cold)) {
             list.push(cold.clone());
         }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &ColdRef> {
-        self.0.iter().flat_map(|list| list.iter())
+        self.0.iter().flat_map(|custody| custody.cold.iter())
+    }
+
+    /// The literal snapshot the slab's `SPACE_LITERAL` pointers index, if it has any.
+    #[must_use]
+    pub fn literals(&self) -> Option<&Arc<[RawWord]>> {
+        self.0.as_ref()?.literals.as_ref()
+    }
+
+    /// The slab's literal space for a read view: its snapshot, or nothing.
+    #[must_use]
+    pub fn literal_words(&self) -> &[RawWord] {
+        self.literals().map_or(&[], |lit| lit)
+    }
+
+    fn set_literals(&mut self, literals: &Arc<[RawWord]>) {
+        self.custody_mut().literals = Some(Arc::clone(literals));
     }
 }
 
-impl IntoIterator for ColdCarriers {
+impl IntoIterator for SlabCustody {
     type Item = ColdRef;
     type IntoIter =
         core::iter::Flatten<core::option::IntoIter<Vec<ColdRef, OriginAlloc<Processes>>>>;
 
+    /// The cold-handle carriers, for a receiver to take over.
     fn into_iter(self) -> Self::IntoIter {
-        self.0.map(|list| *list).into_iter().flatten()
+        self.0.map(|custody| custody.cold).into_iter().flatten()
     }
 }
 
 /// Collects carriers that are already one per distinct handle.
-impl FromIterator<ColdRef> for ColdCarriers {
+impl FromIterator<ColdRef> for SlabCustody {
     fn from_iter<I: IntoIterator<Item = ColdRef>>(iter: I) -> Self {
-        let mut list = Vec::new_in(OriginAlloc::new());
-        list.extend(iter);
-        Self((!list.is_empty()).then(|| Box::new(list)))
+        let mut cold = Vec::new_in(OriginAlloc::new());
+        cold.extend(iter);
+        Self((!cold.is_empty()).then(|| {
+            Box::new(Custody {
+                cold,
+                literals: None,
+            })
+        }))
     }
 }
 
@@ -192,8 +225,9 @@ impl FromIterator<ColdRef> for ColdCarriers {
 pub struct ProcessSlab {
     pub words: ProcWordVec,
     pub shared_bins: ProcBinVec,
-    /// Keeps the slab's cold handles alive in flight; delivery moves them into the receiver.
-    pub cold_refs: ColdCarriers,
+    /// Keeps the slab's cold handles alive in flight (delivery moves them into the
+    /// receiver) and holds the literal snapshot its shared literals resolve in.
+    pub custody: SlabCustody,
     pub root: RawWord,
 }
 
@@ -209,7 +243,7 @@ impl Clone for ProcessSlab {
         Self {
             words,
             shared_bins,
-            cold_refs: self.cold_refs.clone(),
+            custody: self.custody.clone(),
             root: self.root,
         }
     }
@@ -258,11 +292,34 @@ impl DetachedTerm {
         }
     }
 
-    /// Deep-copies `word` out of `src` into a self-contained `DetachedTerm`.
+    /// Deep-copies `word` out of `src` into a self-contained `DetachedTerm`, literals
+    /// included, as OTP's `copy_struct` does for signals such as exit reasons.
     pub fn from_owner(src: &mut RegionOwner, word: RawWord) -> Self {
+        Self::detach(src, word, false)
+    }
+
+    /// Copies `word` out of `src` for a message or a spawn's arguments, which share
+    /// literals with the sender instead of copying them (`copy_shared_perform` without
+    /// `copy_literals`, erl_message.c and erl_process.c). The slab keeps `src`'s literal
+    /// snapshot, and materializing it makes the receiver adopt that snapshot.
+    pub fn from_owner_sharing_literals(src: &mut RegionOwner, word: RawWord) -> Self {
+        Self::detach(src, word, true)
+    }
+
+    fn detach(src: &mut RegionOwner, word: RawWord, share_literals: bool) -> Self {
         let tag = word.tag();
         if !word.is_direct_ptr() && tag != TAG_OVERFLOW {
             return Self::Immediate(word);
+        }
+        if share_literals && word.is_direct_ptr() && word.ptr_space() == SPACE_LITERAL {
+            let mut custody = SlabCustody::default();
+            custody.set_literals(&src.lit);
+            return Self::Slab(ProcessSlab {
+                words: Vec::new_in(OriginAlloc::new()),
+                shared_bins: Vec::new_in(OriginAlloc::new()),
+                custody,
+                root: word,
+            });
         }
 
         // Fast inline `<= 4`-word probe (`0` heap allocations!).
@@ -311,22 +368,22 @@ impl DetachedTerm {
             }
         }
 
-        let mut words: ProcWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
-        let mut shared_bins: ProcBinVec = Vec::new_in(OriginAlloc::new());
-        let mut cold_refs = ColdCarriers::default();
-        let mut memo: HashMap<u64, RawWord> = HashMap::new();
-        let root = copy_owner_to_slab_rec(
-            src,
-            word,
-            &mut words,
-            &mut shared_bins,
-            &mut cold_refs,
-            &mut memo,
-        );
+        let mut out = SlabBuilder {
+            words: Vec::with_capacity_in(16, OriginAlloc::new()),
+            shared_bins: Vec::new_in(OriginAlloc::new()),
+            custody: SlabCustody::default(),
+            memo: HashMap::new(),
+            share_literals,
+            shares_literal: false,
+        };
+        let root = copy_owner_to_slab_rec(src, word, &mut out);
+        if out.shares_literal {
+            out.custody.set_literals(&src.lit);
+        }
         Self::Slab(ProcessSlab {
-            words,
-            shared_bins,
-            cold_refs,
+            words: out.words,
+            shared_bins: out.shared_bins,
+            custody: out.custody,
             root,
         })
     }
@@ -346,8 +403,11 @@ impl DetachedTerm {
             }
             Self::Slab(slab) => {
                 let mut memo: HashMap<u64, RawWord> = HashMap::new();
-                for cold in slab.cold_refs.iter() {
+                for cold in slab.custody.iter() {
                     dst.cold.insert_clone(cold);
+                }
+                if let Some(lit) = slab.custody.literals() {
+                    dst.adopt_literals(lit);
                 }
                 copy_slab_to_owner_rec(dst, slab, slab.root, &mut memo)
             }
@@ -360,8 +420,11 @@ impl DetachedTerm {
         match self {
             Self::Slab(slab) => {
                 let mut memo: HashMap<u64, RawWord> = HashMap::new();
+                if let Some(lit) = slab.custody.literals() {
+                    dst.adopt_literals(lit);
+                }
                 let root = copy_slab_to_owner_rec(dst, &slab, slab.root, &mut memo);
-                for cold in slab.cold_refs {
+                for cold in slab.custody {
                     dst.cold.insert(cold);
                 }
                 root
@@ -391,38 +454,58 @@ fn read_owner_word(src: &RegionOwner, ptr: RawWord, off: usize) -> RawWord {
     }
 }
 
-fn copy_owner_to_slab_rec(
-    src: &mut RegionOwner,
-    word: RawWord,
-    words: &mut ProcWordVec,
-    shared_bins: &mut ProcBinVec,
-    cold_refs: &mut ColdCarriers,
-    memo: &mut HashMap<u64, RawWord>,
-) -> RawWord {
+/// The slab [`copy_owner_to_slab_rec`] builds, and how it treats literals.
+struct SlabBuilder {
+    words: ProcWordVec,
+    shared_bins: ProcBinVec,
+    custody: SlabCustody,
+    memo: HashMap<u64, RawWord>,
+    /// Keep `SPACE_LITERAL` pointers instead of copying what they name.
+    share_literals: bool,
+    /// The slab holds at least one shared literal pointer.
+    shares_literal: bool,
+}
+
+impl SlabBuilder {
+    #[inline]
+    fn shares(&self, word: RawWord) -> bool {
+        self.share_literals && word.ptr_space() == SPACE_LITERAL
+    }
+}
+
+fn copy_owner_to_slab_rec(src: &mut RegionOwner, word: RawWord, out: &mut SlabBuilder) -> RawWord {
     if !word.is_direct_ptr() {
         return word;
     }
-    if let Some(&cached) = memo.get(&word.0) {
+    if out.shares(word) {
+        out.shares_literal = true;
+        return word;
+    }
+    if let Some(&cached) = out.memo.get(&word.0) {
         return cached;
     }
     let ptr_tag = word.tag();
     if ptr_tag == TAG_CONS {
         let mut spine: Vec<(RawWord, RawWord)> = Vec::new();
         let mut cur = word;
-        while cur.is_direct_ptr() && cur.tag() == TAG_CONS && !memo.contains_key(&cur.0) {
+        while cur.is_direct_ptr()
+            && cur.tag() == TAG_CONS
+            && !out.shares(cur)
+            && !out.memo.contains_key(&cur.0)
+        {
             let h = read_owner_word(src, cur, 0);
             let t = read_owner_word(src, cur, 1);
-            let h2 = copy_owner_to_slab_rec(src, h, words, shared_bins, cold_refs, memo);
+            let h2 = copy_owner_to_slab_rec(src, h, out);
             spine.push((cur, h2));
             cur = t;
         }
-        let mut acc = copy_owner_to_slab_rec(src, cur, words, shared_bins, cold_refs, memo);
+        let mut acc = copy_owner_to_slab_rec(src, cur, out);
         for (orig_w, h2) in spine.into_iter().rev() {
-            let dst_idx = words.len();
-            words.push(h2);
-            words.push(acc);
+            let dst_idx = out.words.len();
+            out.words.push(h2);
+            out.words.push(acc);
             acc = RawWord::direct(TAG_CONS, SPACE_DETACHED, dst_idx);
-            memo.insert(orig_w.0, acc);
+            out.memo.insert(orig_w.0, acc);
         }
         return acc;
     }
@@ -436,44 +519,37 @@ fn copy_owner_to_slab_rec(
             .bins
             .freeze_to_shared(src_bin_id, byte_len)
             .expect("valid off-heap binary in DetachedTerm::from_owner");
-        let slab_bin_id = shared_bins.len() as u32;
-        shared_bins.push(arc);
-        let dst_idx = words.len();
-        words.push(RawWord::refc_bin_header(byte_len));
-        words.push(RawWord(slab_bin_id as u64));
-        let out = RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
-        memo.insert(word.0, out);
-        return out;
+        let slab_bin_id = out.shared_bins.len() as u32;
+        out.shared_bins.push(arc);
+        let dst_idx = out.words.len();
+        out.words.push(RawWord::refc_bin_header(byte_len));
+        out.words.push(RawWord(slab_bin_id as u64));
+        let copy = RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
+        out.memo.insert(word.0, copy);
+        return copy;
     }
 
     if layout.total_words == 2
         && let Some((slot, generation)) = cold_handle_key(&[hdr, read_owner_word(src, word, 1)])
     {
         for cold in src.cold.carriers(slot, generation) {
-            cold_refs.push_unique(cold);
+            out.custody.push_unique(cold);
         }
     }
     let mut staged: ProcWordVec = Vec::with_capacity_in(layout.total_words, OriginAlloc::new());
     for off in 0..layout.total_words {
         let w = read_owner_word(src, word, off);
         if off >= layout.traced_start && off < layout.traced_end {
-            staged.push(copy_owner_to_slab_rec(
-                src,
-                w,
-                words,
-                shared_bins,
-                cold_refs,
-                memo,
-            ));
+            staged.push(copy_owner_to_slab_rec(src, w, out));
         } else {
             staged.push(w);
         }
     }
-    let dst_idx = words.len();
-    words.extend_from_slice(&staged);
-    let out = RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
-    memo.insert(word.0, out);
-    out
+    let dst_idx = out.words.len();
+    out.words.extend_from_slice(&staged);
+    let copy = RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
+    out.memo.insert(word.0, copy);
+    copy
 }
 
 fn copy_slab_to_owner_rec(
@@ -482,7 +558,8 @@ fn copy_slab_to_owner_rec(
     word: RawWord,
     memo: &mut HashMap<u64, RawWord>,
 ) -> RawWord {
-    if !word.is_direct_ptr() {
+    // A shared literal stays a pointer; the receiver has adopted its snapshot.
+    if !word.is_direct_ptr() || word.ptr_space() == SPACE_LITERAL {
         return word;
     }
     if let Some(&cached) = memo.get(&word.0) {
@@ -494,7 +571,11 @@ fn copy_slab_to_owner_rec(
     if ptr_tag == TAG_CONS {
         let mut spine: Vec<(RawWord, RawWord)> = Vec::new();
         let mut cur = word;
-        while cur.is_direct_ptr() && cur.tag() == TAG_CONS && !memo.contains_key(&cur.0) {
+        while cur.is_direct_ptr()
+            && cur.tag() == TAG_CONS
+            && cur.ptr_space() != SPACE_LITERAL
+            && !memo.contains_key(&cur.0)
+        {
             let c_idx = cur.ptr_index();
             let h = copy_slab_to_owner_rec(dst, slab, slab.words[c_idx], memo);
             spine.push((cur, h));

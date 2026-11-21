@@ -128,7 +128,7 @@ pub(crate) fn detach(term: &Term) -> DetachedTerm {
     DetachedTerm::Slab(ProcessSlab {
         words: slab.words,
         shared_bins: slab.bins,
-        cold_refs: dreamvm_core_actor::kernel::ColdCarriers::default(),
+        custody: dreamvm_core_actor::kernel::SlabCustody::default(),
         root,
     })
 }

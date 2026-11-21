@@ -1325,7 +1325,7 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
                     words,
                     shared_bins: bins,
                     root: RawWord::direct(TAG_BOXED, dreamvm_core_word::SPACE_DETACHED, 0),
-                    cold_refs: dreamvm_core_actor::ColdCarriers::default(),
+                    custody: dreamvm_core_actor::SlabCustody::default(),
                 },
             )
         })

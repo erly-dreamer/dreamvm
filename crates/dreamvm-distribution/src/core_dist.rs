@@ -3042,11 +3042,11 @@ pub fn detached_slab_to_term(slab: DetachedEtfSlab, root: RawWord) -> DetachedTe
             None => {}
         }
     }
-    let cold_refs = slab.cold_refs.into_iter().collect();
+    let custody = slab.cold_refs.into_iter().collect();
     DetachedTerm::Slab(ProcessSlab {
         words: slab.words,
         shared_bins,
-        cold_refs,
+        custody,
         root,
     })
 }

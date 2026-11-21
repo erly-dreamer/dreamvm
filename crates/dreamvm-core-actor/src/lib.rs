@@ -135,19 +135,18 @@ pub use homes::{
     TypedGenServer, decode_from_owner, rust_panic_exit_reason,
 };
 pub use kernel::{
-    ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, ColdCarriers,
-    CoreSubsystemHooks, DetachedTerm, MaxHeapSize, MultiScheduling, NativeKind, NativePending,
-    NativeProcess, PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT,
-    PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_PRIORITY_MESSAGES,
-    PROC_FLAG_SUSPENDED, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot,
-    PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
-    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
-    alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
-    enqueue_down_object_tuple_ext, enqueue_down_ref_tuple, enqueue_down_typed_tuple,
-    enqueue_exit_tuple, enqueue_exit_tuple_ext, flush_monitor_down_from_mailbox,
-    fold_signal_into_actor, monitor_node_when_not_alive, pack_alias_ref_id, pack_alias_ref_id_ext,
-    pack_proc_flags, read_local_ref_id, release_suspend_on_exit, send_tagged_reply,
-    unpack_alias_ref_id,
+    ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CoreSubsystemHooks,
+    DetachedTerm, MaxHeapSize, MultiScheduling, NativeKind, NativePending, NativeProcess,
+    PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK,
+    PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_PRIORITY_MESSAGES, PROC_FLAG_SUSPENDED,
+    PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot, PidSlotDirectory, ProcessLimit,
+    ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope, SignalFoldResult,
+    SlabCustody, SpawnMemOpts, SpawnTarget, SuspendSignal, alloc_kernel_ref_id,
+    alloc_local_ref_on_owner, enqueue_down_object_tuple, enqueue_down_object_tuple_ext,
+    enqueue_down_ref_tuple, enqueue_down_typed_tuple, enqueue_exit_tuple, enqueue_exit_tuple_ext,
+    flush_monitor_down_from_mailbox, fold_signal_into_actor, monitor_node_when_not_alive,
+    pack_alias_ref_id, pack_alias_ref_id_ext, pack_proc_flags, read_local_ref_id,
+    release_suspend_on_exit, send_tagged_reply, unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
 
@@ -435,17 +434,21 @@ const _: () = assert!(core::mem::size_of::<RecvMarkerSlot>() == 8);
 pub struct MailboxQueue {
     pub entries: Vec<RawWord, OriginAlloc<Processes>>,
     pub markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
-    pub seq_tokens: Option<Box<Vec<(u32, DetachedSeqTraceToken)>>>,
     unread_count: u32,
+    /// The rarely used side tables, behind one pointer so the actor's cold half
+    /// stays within its 512-byte budget.
+    side: Option<Box<MailboxSide>>,
+}
+
+#[derive(Default)]
+struct MailboxSide {
+    /// Sequential trace tokens of queued messages, by absolute entry index.
+    seq_tokens: Vec<(u32, DetachedSeqTraceToken)>,
     /// Messages the process sent itself while its queue is on the heap, kept on that
     /// heap uncopied until their sends are handled, oldest first. OTP copies nothing
     /// for such a send (`erts_send_message`, erl_message.c). The collector roots them
     /// with the unread messages.
-    #[expect(
-        clippy::box_collection,
-        reason = "one pointer keeps the actor's cold half within its 512-byte budget"
-    )]
-    self_sends: Option<Box<VecDeque<RawWord>>>,
+    self_sends: VecDeque<RawWord>,
 }
 
 impl Default for MailboxQueue {
@@ -459,22 +462,27 @@ impl MailboxQueue {
         Self {
             entries: Vec::with_capacity_in(cap, OriginAlloc::new()),
             markers: [RecvMarkerSlot::default(); RECV_MARKER_SLOTS],
-            seq_tokens: None,
             unread_count: 0,
-            self_sends: None,
+            side: None,
         }
+    }
+
+    fn side_mut(&mut self) -> &mut MailboxSide {
+        self.side.get_or_insert_with(Default::default)
+    }
+
+    fn seq_tokens_mut(&mut self) -> Option<&mut Vec<(u32, DetachedSeqTraceToken)>> {
+        self.side.as_mut().map(|side| &mut side.seq_tokens)
     }
 
     /// Holds a message the process sent itself until its send is handled.
     pub fn hold_self_send(&mut self, msg: RawWord) {
-        self.self_sends
-            .get_or_insert_with(Default::default)
-            .push_back(msg);
+        self.side_mut().self_sends.push_back(msg);
     }
 
     /// The oldest held self-sent message, as its send is handled.
     pub fn take_self_send(&mut self) -> Option<RawWord> {
-        self.self_sends.as_mut()?.pop_front()
+        self.side.as_mut()?.self_sends.pop_front()
     }
 
     #[inline(always)]
@@ -493,9 +501,7 @@ impl MailboxQueue {
             self.unread_count = self.unread_count.saturating_add(1);
         }
         if let Some(tok) = seq_tok {
-            self.seq_tokens
-                .get_or_insert_with(Default::default)
-                .push((abs_idx, tok));
+            self.side_mut().seq_tokens.push((abs_idx, tok));
         }
     }
 
@@ -531,7 +537,7 @@ impl MailboxQueue {
         if msg != MAILBOX_TOMBSTONE {
             self.unread_count = self.unread_count.saturating_add(1);
         }
-        if let Some(vec) = self.seq_tokens.as_mut() {
+        if let Some(vec) = self.seq_tokens_mut() {
             for (idx, _) in vec.iter_mut() {
                 if (*idx as usize) >= ins_abs {
                     *idx = idx.saturating_add(1);
@@ -539,9 +545,7 @@ impl MailboxQueue {
             }
         }
         if let Some(tok) = seq_tok {
-            self.seq_tokens
-                .get_or_insert_with(Default::default)
-                .push((ins_abs as u32, tok));
+            self.side_mut().seq_tokens.push((ins_abs as u32, tok));
         }
         *prio_count = prio_count.saturating_add(1);
         for m in &mut self.markers {
@@ -583,7 +587,7 @@ impl MailboxQueue {
         self.entries.extend_from_slice(msgs);
         self.entries[ins_abs..].rotate_right(n);
         self.unread_count = self.unread_count.saturating_add(n as u32);
-        if let Some(vec) = self.seq_tokens.as_mut() {
+        if let Some(vec) = self.seq_tokens_mut() {
             for (idx, _) in vec.iter_mut() {
                 if (*idx as usize) >= ins_abs {
                     *idx = idx.saturating_add(n as u32);
@@ -801,7 +805,7 @@ impl MailboxQueue {
 
     #[inline]
     fn take_seq_token_at(&mut self, abs_idx: u32) -> Option<DetachedSeqTraceToken> {
-        let vec = self.seq_tokens.as_mut()?;
+        let vec = self.seq_tokens_mut()?;
         let pos = vec.iter().position(|(idx, _)| *idx == abs_idx)?;
         Some(vec.swap_remove(pos).1)
     }
@@ -813,7 +817,7 @@ impl MailboxQueue {
             && self.markers.iter().all(|m| !m.active)
         {
             self.entries.clear();
-            if let Some(vec) = self.seq_tokens.as_mut() {
+            if let Some(vec) = self.seq_tokens_mut() {
                 vec.clear();
             }
             *msg_head = 0;
@@ -828,7 +832,7 @@ impl MailboxQueue {
                     m.abs_idx = m.abs_idx.saturating_sub(drained);
                 }
             }
-            if let Some(vec) = self.seq_tokens.as_mut() {
+            if let Some(vec) = self.seq_tokens_mut() {
                 for (idx, _) in vec.iter_mut() {
                     *idx = idx.saturating_sub(drained);
                 }
@@ -845,8 +849,8 @@ impl MailboxQueue {
                 }
             }
         }
-        if let Some(held) = self.self_sends.as_deref() {
-            out.extend(held.iter().copied());
+        if let Some(side) = self.side.as_deref() {
+            out.extend(side.self_sends.iter().copied());
         }
     }
 
@@ -860,7 +864,11 @@ impl MailboxQueue {
                 }
             }
         }
-        for slot in self.self_sends.iter_mut().flat_map(|held| held.iter_mut()) {
+        for slot in self
+            .side
+            .iter_mut()
+            .flat_map(|side| side.self_sends.iter_mut())
+        {
             *slot = relocated[r_idx];
             r_idx += 1;
         }

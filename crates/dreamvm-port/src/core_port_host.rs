@@ -29,7 +29,7 @@ use dreamvm_core_actor::io_port_driver::{
     PortSyncProbeResult, PortTable, SyncWriteOutcome, deliver_port_notices,
 };
 use dreamvm_core_actor::kernel::{
-    ColdCarriers, DetachedTerm, PidSlotDirectory, ProcessSlab, SignalEnvelope,
+    DetachedTerm, PidSlotDirectory, ProcessSlab, SignalEnvelope, SlabCustody,
 };
 use dreamvm_core_actor::port_trace::{
     self, AlreadyTraced, PortTraceEvent, PortTraceSink, PortTracer, TraceCollector,
@@ -2107,7 +2107,7 @@ fn deliver_exit_status(
         words,
         shared_bins: Vec::new_in(OriginAlloc::new()),
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
-        cold_refs: ColdCarriers::default(),
+        custody: SlabCustody::default(),
     });
     send_from_port(table, trap_host, owner, port, msg);
 }
@@ -2210,7 +2210,7 @@ fn deliver_ram_file_reply(
         words,
         shared_bins,
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
-        cold_refs: ColdCarriers::default(),
+        custody: SlabCustody::default(),
     });
     let _ = dir.send_signal(
         owner,
@@ -2244,7 +2244,7 @@ fn deliver_port_data_list(
         words,
         shared_bins: Vec::new_in(OriginAlloc::new()),
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
-        cold_refs: ColdCarriers::default(),
+        custody: SlabCustody::default(),
     });
     send_from_port(table, host, owner, port, payload);
 }
@@ -2300,7 +2300,7 @@ fn deliver_port_line_data(
         words,
         shared_bins,
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
-        cold_refs: ColdCarriers::default(),
+        custody: SlabCustody::default(),
     });
     send_from_port(table, host, owner, port, payload);
 }

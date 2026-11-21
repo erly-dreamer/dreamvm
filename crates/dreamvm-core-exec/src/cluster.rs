@@ -380,7 +380,7 @@ fn send_local_message(
         kctx.events.push(KernelTurnEvent::HeldSelfSend { target });
         return 0;
     }
-    let payload = DetachedTerm::from_owner(env.heap, msg);
+    let payload = DetachedTerm::from_owner_sharing_literals(env.heap, msg);
     let charge = if priority {
         altact_copy_reductions(env, msg, false, seq_token.is_some(), to_self)
     } else if matches!(payload, DetachedTerm::Slab(_)) {
@@ -671,7 +671,7 @@ pub fn emit_beam_send_with_opts(
             return Ok(SentMessage::uncharged("ok"));
         }
         let seq_token = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
-        let det = DetachedTerm::from_owner(env.heap, msg);
+        let det = DetachedTerm::from_owner_sharing_literals(env.heap, msg);
         let prio = priority && (ref_id & ALIAS_PRIORITY_FLAG) != 0;
         let self_slot = env.self_pid.as_pid().map(|(sc, _, sl)| (sc, sl));
         let to_self = dreamvm_core_actor::unpack_alias_ref_id(ref_id)
@@ -3275,7 +3275,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
                 Vec::with_capacity_in(raw_args.len(), OriginAlloc::new());
             for a in raw_args {
-                det_args.push(DetachedTerm::from_owner(env.heap, a));
+                det_args.push(DetachedTerm::from_owner_sharing_literals(env.heap, a));
             }
             kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
                 pid: child_pid,
@@ -3906,7 +3906,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
                 Vec::with_capacity_in(raw_args.len(), OriginAlloc::new());
             for a in raw_args {
-                det_args.push(DetachedTerm::from_owner(env.heap, a));
+                det_args.push(DetachedTerm::from_owner_sharing_literals(env.heap, a));
             }
             let initial_monitor = if do_mon {
                 ensure_cold_state(env.cold_suspended)
@@ -5061,7 +5061,7 @@ fn spawn_closure_with_opts(
     else {
         return Err(raise_process_table_full(env, kctx, pc, reds));
     };
-    let det_fun = DetachedTerm::from_owner(env.heap, fun_w);
+    let det_fun = DetachedTerm::from_owner_sharing_literals(env.heap, fun_w);
     let initial_link = if do_link {
         if !kctx.links.contains(&child_pid) {
             kctx.links.push(child_pid);
@@ -5270,7 +5270,7 @@ fn spawn_mfa_with_opts(
     let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
         Vec::with_capacity_in(raw_args.len(), OriginAlloc::new());
     for a in raw_args {
-        det_args.push(DetachedTerm::from_owner(env.heap, a));
+        det_args.push(DetachedTerm::from_owner_sharing_literals(env.heap, a));
     }
     let mut args_reloc = args_w;
     let (initial_monitor, ret_word) = if do_mon {
@@ -8281,7 +8281,7 @@ impl SchedulerShard {
                 let Some(msg) = actor.exec.mailbox.take_self_send() else {
                     return;
                 };
-                let payload = DetachedTerm::from_owner(&mut actor.exec.heap, msg);
+                let payload = DetachedTerm::from_owner_sharing_literals(&mut actor.exec.heap, msg);
                 self.dispatch_turn_event(
                     sender_slot,
                     from_pid,
