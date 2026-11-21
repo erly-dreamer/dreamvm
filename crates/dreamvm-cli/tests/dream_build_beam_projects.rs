@@ -21,7 +21,7 @@ fn application_fixture_root() -> PathBuf {
 }
 
 fn native_fixture_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/supervised-counter/native/counter")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native_counter")
 }
 
 fn mise_output(args: &[&str]) -> String {
