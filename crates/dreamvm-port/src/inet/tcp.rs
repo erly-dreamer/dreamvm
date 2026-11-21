@@ -12,7 +12,7 @@ use dreamvm_core_word::RawWord;
 use rustix::io::Errno;
 use rustix::net::{RecvFlags, SendFlags, Shutdown, SocketFlags};
 
-use super::opts::{SetTail, pb};
+use super::opts::{Opts, SetTail, pb};
 use super::{
     AsyncOp, Caller, Ctx, Desc, F_ACC, F_BUSY, F_CON, F_MULTI_CLIENT, InetProto, SEL_READ,
     SEL_WRITE, STATE_ACCEPTING, STATE_CLOSED, STATE_CONNECTED, STATE_CONNECTING, STATE_LISTENING,
@@ -37,14 +37,45 @@ const PB_SSL_TLS: i32 = 12;
 const PB_HTTP_BIN: i32 = 13;
 const PB_HTTPH_BIN: i32 = 14;
 
+/// What the head of the input buffer holds (`tcp_remain`).
+#[derive(Debug, PartialEq)]
+enum Framed {
+    /// A whole packet.
+    Packet(Packet),
+    /// A packet this many bytes long, header included, of which only part has
+    /// arrived.
+    Partial(usize),
+    /// Too little has arrived to tell how long the packet is.
+    Unknown,
+    /// A malformed packet, or one longer than `packet_size` allows (`emsgsize`).
+    Invalid,
+}
+
 /// One framed packet at the head of the input buffer.
+#[derive(Debug, PartialEq)]
 struct Packet {
     /// Bytes it occupies, header included.
     len: usize,
     /// The bytes delivered as data (`packet_get_body`).
     body: Vec<u8>,
-    /// The parsed term for `http*` and `ssl_tls` packets.
-    parsed: Option<Term>,
+    /// The `decode_packet` value of an `http*` or `ssl_tls` packet. Its input
+    /// ranges index the buffer the packet was framed from.
+    parsed: Option<PacketValue>,
+}
+
+impl Packet {
+    /// `http_state` after this packet: a request or status line starts the
+    /// headers and `http_eoh` ends them.
+    fn http_state(&self, before: bool) -> bool {
+        match &self.parsed {
+            Some(PacketValue::Tuple(items)) => {
+                let starts = |tag: &str| matches!(items.first(), Some(PacketValue::Atom(a)) if a.as_str() == tag);
+                before || starts("http_request") || starts("http_response")
+            }
+            Some(PacketValue::Atom(a)) if a.as_str() == "http_eoh" => false,
+            _ => before,
+        }
+    }
 }
 
 /// `SENDFILE_CHUNK_SIZE`: the most one `sendfile(2)` call is asked to send.
@@ -639,33 +670,64 @@ impl Desc {
         self.opts.is_active() || self.op.is_some()
     }
 
-    fn read_size(&self) -> usize {
+    /// How much one read asks for: what the receive buffer has room for. A
+    /// buffer the port starts (`alloc_buffer`) is a receive's length or `buffer`
+    /// bytes, and a receive's length grows it.
+    fn read_size(&mut self) -> usize {
         let request = self.op.map_or(0, |op| op.len);
-        let missing = request.saturating_sub(self.input.len());
-        self.opts.bufsz.max(missing).max(1)
+        if self.input.is_empty() {
+            self.input_cap = if request > 0 {
+                request
+            } else {
+                self.opts.bufsz
+            };
+        }
+        self.input_cap = self.input_cap.max(request);
+        self.input_cap.saturating_sub(self.input.len()).max(1)
     }
 
     /// `tcp_deliver`: delivers complete packets, one at a time while passive.
     /// `None` when a packet is malformed.
     fn tcp_deliver(&mut self, cx: &mut Ctx<'_>) -> Option<usize> {
         let mut count = 0;
-        while self.wants_input() {
+        while self.wants_input() && !self.input.is_empty() {
             let request = if !self.opts.is_active() {
                 self.op.map_or(0, |op| op.len)
             } else {
                 0
             };
-            let packet = match self.next_packet(cx, request) {
-                Ok(Some(packet)) => packet,
-                Ok(None) => break,
-                Err(()) => {
+            let packet = match frame(
+                &self.input,
+                &self.opts,
+                self.input_cap,
+                self.http_state,
+                request,
+            ) {
+                Framed::Packet(packet) => packet,
+                // `tcp_expand_buffer`: the buffer grows to fit the packet.
+                Framed::Partial(total) => {
+                    self.input_cap = self.input_cap.max(total);
+                    break;
+                }
+                Framed::Unknown if self.input.len() < self.input_cap => break,
+                // One packet of unknown length fills the buffer: it grows to
+                // `packet_size` once, or the packet fails.
+                Framed::Unknown if self.opts.psize as usize > self.input.len() => {
+                    self.input_cap = self.opts.psize as usize;
+                    break;
+                }
+                Framed::Unknown | Framed::Invalid => {
                     self.recv_error(cx, Errno::MSGSIZE);
                     return None;
                 }
             };
+            self.http_state = packet.http_state(self.http_state);
+            let parsed = packet
+                .parsed
+                .map(|value| packet_term(cx, &self.input, value));
             self.input.drain(..packet.len);
             self.stats.input(packet.len);
-            self.reply_data(cx, packet);
+            self.reply_data(cx, packet.body, parsed);
             count += 1;
             if !self.opts.is_active() {
                 self.sock_select(SEL_READ, false);
@@ -675,108 +737,11 @@ impl Desc {
         Some(count)
     }
 
-    /// The packet at the head of the buffer, `None` if it is incomplete.
-    fn next_packet(&mut self, cx: &Ctx<'_>, request: usize) -> Result<Option<Packet>, ()> {
-        if self.input.is_empty() {
-            return Ok(None);
-        }
-        let htype = self.opts.htype;
-        if request > 0 || htype == pb::RAW {
-            let len = if request > 0 {
-                request
-            } else {
-                self.input.len()
-            };
-            if self.input.len() < len {
-                return Ok(None);
-            }
-            let body = self.input[..len].to_vec();
-            return Ok(Some(Packet {
-                len,
-                body,
-                parsed: None,
-            }));
-        }
-        let ptype = match (htype, self.http_state) {
-            (pb::ONE, _) => PacketType::Sized1,
-            (pb::TWO, _) => PacketType::Sized2,
-            (pb::FOUR, _) => PacketType::Sized4,
-            (PB_ASN1, _) => PacketType::Asn1,
-            (PB_RM, _) => PacketType::SunRm,
-            (PB_CDR, _) => PacketType::Cdr,
-            (PB_FCGI, _) => PacketType::Fcgi,
-            (PB_LINE, _) => PacketType::Line,
-            (PB_TPKT, _) => PacketType::Tpkt,
-            (PB_SSL_TLS, _) => PacketType::SslTls,
-            (PB_HTTP, false) => PacketType::Http,
-            (PB_HTTP | PB_HTTPH, _) => PacketType::Httph,
-            (PB_HTTP_BIN, false) => PacketType::HttpBin,
-            (PB_HTTP_BIN | PB_HTTPH_BIN, _) => PacketType::HttphBin,
-            _ => return Err(()),
-        };
-        let opts = Options {
-            packet_size: (self.opts.psize != 0).then_some(self.opts.psize as usize),
-            line_length: (htype == PB_LINE).then_some(self.opts.bufsz),
-            delimiter: self.opts.delimiter,
-        };
-        let input = &self.input;
-        let PacketValue::Tuple(parts) = parse_packet(ptype, input, &opts) else {
-            return Err(());
-        };
-        let mut parts = parts.into_iter();
-        let tag = parts.next();
-        let is = |v: &Option<PacketValue>, name: &str| matches!(v, Some(PacketValue::Atom(a)) if a.as_str() == name);
-        if is(&tag, "more") {
-            let cap = self.opts.bufsz.max(self.opts.psize as usize);
-            let unknown = !matches!(parts.next(), Some(PacketValue::Integer(_)));
-            return if unknown && self.input.len() >= cap {
-                Err(())
-            } else {
-                Ok(None)
-            };
-        }
-        if !is(&tag, "ok") {
-            return Err(());
-        }
-        let (Some(value), Some(rest)) = (parts.next(), parts.next()) else {
-            return Err(());
-        };
-        let rest_len = match rest {
-            PacketValue::InputRange { len, .. } => len,
-            PacketValue::Binary(b) => b.len(),
-            _ => return Err(()),
-        };
-        let len = input.len() - rest_len;
-        let head = &input[..len];
-        let body = match htype {
-            pb::ONE => head[1..].to_vec(),
-            pb::TWO => head[2..].to_vec(),
-            pb::FOUR => head[4..].to_vec(),
-            PB_FCGI => head[..len - usize::from(head[6])].to_vec(),
-            _ => head.to_vec(),
-        };
-        let parsed = match htype {
-            PB_HTTP | PB_HTTPH | PB_HTTP_BIN | PB_HTTPH_BIN | PB_SSL_TLS => {
-                Some(packet_term(cx, input, value))
-            }
-            _ => None,
-        };
-        if let Some(Term::Tuple(items)) = &parsed
-            && matches!(items.first(), Some(Term::Atom(a)) if *a == cx.atom("http_request") || *a == cx.atom("http_response"))
-        {
-            self.http_state = true;
-        }
-        if parsed == Some(Term::Atom(cx.atom("http_eoh"))) {
-            self.http_state = false;
-        }
-        Ok(Some(Packet { len, body, parsed }))
-    }
-
     /// `tcp_reply_data`: one packet to the owner or the receive caller.
-    fn reply_data(&mut self, cx: &mut Ctx<'_>, packet: Packet) {
+    fn reply_data(&mut self, cx: &mut Ctx<'_>, body: Vec<u8>, parsed: Option<Term>) {
         if self.opts.deliver_port() {
-            self.port_data(cx, &packet.body);
-        } else if let Some(parsed) = packet.parsed {
+            self.port_data(cx, &body);
+        } else if let Some(parsed) = parsed {
             let value = self.with_socket(cx, parsed);
             if !self.opts.is_active() {
                 if let Some(op) = self.op.take() {
@@ -790,12 +755,12 @@ impl Desc {
             }
         } else if !self.opts.is_active() {
             if let Some(op) = self.op.take() {
-                let data = self.data_term(&packet.body);
+                let data = self.data_term(&body);
                 cx.async_ok(op, data);
             }
             return;
         } else {
-            let data = self.data_term(&packet.body);
+            let data = self.data_term(&body);
             cx.tagged(cx.atoms().tcp, vec![data]);
         }
         self.check_active_to_passive(cx);
@@ -822,13 +787,13 @@ impl Desc {
             return;
         };
         if !self.is_connected() {
-            let reason = if self.close.delayed_close_send && self.close.delayed_econnreset {
-                "econnreset"
-            } else if self.close.delayed_close_send {
-                self.close.delayed_close_send = false;
-                "closed"
-            } else {
+            // The reset flag stays for the next receive.
+            let reason = if !std::mem::take(&mut self.close.delayed_close_send) {
                 "enotconn"
+            } else if self.close.delayed_econnreset {
+                "econnreset"
+            } else {
+                "closed"
             };
             cx.inet_reply_error(caller, cx.atom(reason));
             return;
@@ -1267,6 +1232,87 @@ pub(super) fn split_reply_tag<'d>(cx: &Ctx<'_>, data: &'d [u8]) -> Option<(Calle
     ))
 }
 
+/// Frames the packet at the head of `input` (`tcp_remain`). `buffer` is the
+/// receive buffer's size, which OTP passes as the truncation length: it ends an
+/// over-long line, and limits an HTTP line when `packet_size` is unset. A
+/// passive receive of `request` bytes takes exactly that many, whatever the
+/// packet type.
+fn frame(input: &[u8], opts: &Opts, buffer: usize, http_state: bool, request: usize) -> Framed {
+    let htype = opts.htype;
+    if request > 0 || htype == pb::RAW {
+        let len = if request > 0 { request } else { input.len() };
+        return match input.get(..len) {
+            Some(body) if len > 0 => Framed::Packet(Packet {
+                len,
+                body: body.to_vec(),
+                parsed: None,
+            }),
+            Some(_) => Framed::Unknown,
+            None => Framed::Partial(len),
+        };
+    }
+    let ptype = match (htype, http_state) {
+        (pb::ONE, _) => PacketType::Sized1,
+        (pb::TWO, _) => PacketType::Sized2,
+        (pb::FOUR, _) => PacketType::Sized4,
+        (PB_ASN1, _) => PacketType::Asn1,
+        (PB_RM, _) => PacketType::SunRm,
+        (PB_CDR, _) => PacketType::Cdr,
+        (PB_FCGI, _) => PacketType::Fcgi,
+        (PB_LINE, _) => PacketType::Line,
+        (PB_TPKT, _) => PacketType::Tpkt,
+        (PB_SSL_TLS, _) => PacketType::SslTls,
+        (PB_HTTP, false) => PacketType::Http,
+        (PB_HTTP | PB_HTTPH, _) => PacketType::Httph,
+        (PB_HTTP_BIN, false) => PacketType::HttpBin,
+        (PB_HTTP_BIN | PB_HTTPH_BIN, _) => PacketType::HttphBin,
+        _ => return Framed::Invalid,
+    };
+    let options = Options {
+        packet_size: (opts.psize != 0).then_some(opts.psize as usize),
+        line_length: Some(buffer),
+        delimiter: opts.delimiter,
+    };
+    let PacketValue::Tuple(parts) = parse_packet(ptype, input, &options) else {
+        return Framed::Invalid;
+    };
+    let is = |v: &PacketValue, name: &str| matches!(v, PacketValue::Atom(a) if a.as_str() == name);
+    let mut parts = parts.into_iter();
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(more), Some(PacketValue::Integer(total)), None) if is(&more, "more") => {
+            Framed::Partial(total as usize)
+        }
+        (Some(more), Some(_), None) if is(&more, "more") => Framed::Unknown,
+        (Some(ok), Some(value), Some(rest)) if is(&ok, "ok") => {
+            let rest_len = match rest {
+                PacketValue::InputRange { len, .. } => len,
+                PacketValue::Binary(b) => b.len(),
+                _ => return Framed::Invalid,
+            };
+            let len = input.len() - rest_len;
+            let head = &input[..len];
+            let body = match htype {
+                pb::ONE => &head[1..],
+                pb::TWO => &head[2..],
+                pb::FOUR => &head[4..],
+                PB_FCGI => &head[..len - usize::from(head[6])],
+                _ => head,
+            };
+            let parsed = matches!(
+                htype,
+                PB_HTTP | PB_HTTPH | PB_HTTP_BIN | PB_HTTPH_BIN | PB_SSL_TLS
+            )
+            .then_some(value);
+            Framed::Packet(Packet {
+                len,
+                body: body.to_vec(),
+                parsed,
+            })
+        }
+        _ => Framed::Invalid,
+    }
+}
+
 /// A `decode_packet` value as a message term; ranges index `input`.
 fn packet_term(cx: &Ctx<'_>, input: &[u8], value: PacketValue) -> Term {
     match value {
@@ -1284,5 +1330,465 @@ fn packet_term(cx: &Ctx<'_>, input: &[u8], value: PacketValue) -> Term {
                 .collect(),
         ),
         PacketValue::Nil => Term::Nil,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::OwnedFd;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::inet::Ignored;
+    use crate::inet::opts::active;
+    use crate::inet::testing::{CALLER, Harness, command, connected};
+
+    const OK_REPLY: &str = "Caller ! {inet_reply,Port,ok,7}";
+    const TIMEOUT_REPLY: &str = "Caller ! {inet_reply,Port,{error,timeout},7}";
+
+    fn opts(htype: i32) -> Opts {
+        Opts {
+            htype,
+            ..Opts::new(InetProto::Tcp)
+        }
+    }
+
+    /// The head of `input` with the default 9216-byte buffer, outside HTTP headers.
+    fn head(input: &[u8], opts: &Opts) -> Framed {
+        frame(input, opts, 9216, false, 0)
+    }
+
+    fn whole(len: usize, body: &[u8]) -> Framed {
+        Framed::Packet(Packet {
+            len,
+            body: body.to_vec(),
+            parsed: None,
+        })
+    }
+
+    /// The tag of a parsed `http*` packet: the atom, or a tuple's first element.
+    fn http_tag(framed: &Framed) -> String {
+        let Framed::Packet(Packet {
+            parsed: Some(value),
+            ..
+        }) = framed
+        else {
+            panic!("no parsed packet: {framed:?}");
+        };
+        match value {
+            PacketValue::Atom(a) => a.as_str().to_owned(),
+            PacketValue::Tuple(items) => match items.first() {
+                Some(PacketValue::Atom(a)) => a.as_str().to_owned(),
+                other => panic!("untagged tuple: {other:?}"),
+            },
+            other => panic!("not an HTTP packet: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn raw_delivers_what_has_arrived_and_a_receive_takes_its_length() {
+        assert_eq!(head(b"", &opts(pb::RAW)), Framed::Unknown);
+        assert_eq!(head(b"abc", &opts(pb::RAW)), whole(3, b"abc"));
+        // A receive's length frames raw bytes in every packet mode.
+        assert_eq!(
+            frame(b"a", &opts(PB_LINE), 9216, false, 2),
+            Framed::Partial(2)
+        );
+        assert_eq!(
+            frame(b"abc", &opts(PB_LINE), 9216, false, 2),
+            whole(2, b"ab")
+        );
+    }
+
+    #[test]
+    fn length_headers_frame_split_and_coalesced_input() {
+        let two = opts(pb::TWO);
+        assert_eq!(head(b"\x00", &two), Framed::Unknown);
+        assert_eq!(head(b"\x00\x03ab", &two), Framed::Partial(5));
+        let both = b"\x00\x03abc\x00\x01z";
+        assert_eq!(head(both, &two), whole(5, b"abc"));
+        assert_eq!(head(&both[5..], &two), whole(3, b"z"));
+        assert_eq!(head(b"\x02hi", &opts(pb::ONE)), whole(3, b"hi"));
+        assert_eq!(head(b"\x00\x00\x00\x00", &opts(pb::FOUR)), whole(4, b""));
+    }
+
+    #[test]
+    fn packet_size_rejects_a_declared_length_before_the_body_arrives() {
+        let two = Opts {
+            psize: 2,
+            ..opts(pb::TWO)
+        };
+        assert_eq!(head(b"\x00\x02ab", &two), whole(4, b"ab"));
+        assert_eq!(head(b"\x00\x03", &two), Framed::Invalid);
+    }
+
+    #[test]
+    fn header_formats_deliver_the_whole_packet_and_fcgi_drops_its_padding() {
+        let asn1 = b"\x30\x02hi";
+        assert_eq!(head(asn1, &opts(PB_ASN1)), whole(4, asn1));
+        let sunrm = b"\x80\x00\x00\x02hi";
+        assert_eq!(head(sunrm, &opts(PB_RM)), whole(6, sunrm));
+        let cdr = b"GIOP\x01\x02\x01\x00\x02\x00\x00\x00hi";
+        assert_eq!(head(&cdr[..13], &opts(PB_CDR)), Framed::Partial(14));
+        assert_eq!(head(cdr, &opts(PB_CDR)), whole(14, cdr));
+        let tpkt = b"\x03\x00\x00\x06hi";
+        assert_eq!(head(tpkt, &opts(PB_TPKT)), whole(6, tpkt));
+        let fcgi = b"\x01\x01\x00\x01\x00\x02\x03\x00hippp";
+        assert_eq!(head(fcgi, &opts(PB_FCGI)), whole(13, &fcgi[..10]));
+        assert_eq!(
+            head(b"GIOX\x01\x02\x01\x00\x02\x00\x00\x00hi", &opts(PB_CDR)),
+            Framed::Invalid
+        );
+    }
+
+    #[test]
+    fn a_line_longer_than_the_buffer_is_cut_at_the_buffer() {
+        let line = opts(PB_LINE);
+        assert_eq!(head(b"ab\ncd", &line), whole(3, b"ab\n"));
+        assert_eq!(head(b"abc", &line), Framed::Unknown);
+        assert_eq!(frame(b"abcdef\n", &line, 4, false, 0), whole(4, b"abcd"));
+        assert_eq!(frame(b"abcd", &line, 4, false, 0), whole(4, b"abcd"));
+        let pipe = Opts {
+            delimiter: b'|',
+            ..line
+        };
+        assert_eq!(head(b"a|b\n", &pipe), whole(2, b"a|"));
+    }
+
+    #[test]
+    fn http_packets_move_between_the_request_line_and_the_headers() {
+        let http = opts(PB_HTTP_BIN);
+        let input = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        let request = head(input, &http);
+        assert_eq!(http_tag(&request), "http_request");
+        let Framed::Packet(request) = request else {
+            unreachable!()
+        };
+        assert!(request.http_state(false));
+        let rest = &input[request.len..];
+        let header = frame(rest, &http, 9216, true, 0);
+        assert_eq!(http_tag(&header), "http_header");
+        let Framed::Packet(header) = header else {
+            unreachable!()
+        };
+        assert!(header.http_state(true));
+        let eoh = frame(&rest[header.len..], &http, 9216, true, 0);
+        assert_eq!(http_tag(&eoh), "http_eoh");
+        let Framed::Packet(eoh) = eoh else {
+            unreachable!()
+        };
+        assert!(!eoh.http_state(true));
+        // An `http_error` leaves the state as it was.
+        let error = head(b"\x01\r\n", &http);
+        assert_eq!(http_tag(&error), "http_error");
+        let Framed::Packet(error) = error else {
+            unreachable!()
+        };
+        assert!(!error.http_state(false));
+    }
+
+    #[test]
+    fn an_http_line_must_fit_the_buffer_unless_packet_size_allows_more() {
+        let line = [&b"X-Long: "[..], &[b'v'; 90], b"\r\n\r\n"].concat();
+        let httph = opts(PB_HTTPH_BIN);
+        assert_eq!(frame(&line, &httph, 64, true, 0), Framed::Invalid);
+        assert_eq!(frame(&line, &httph, 128, true, 0).len(), Some(100));
+        let sized = Opts {
+            psize: 200,
+            ..httph
+        };
+        assert_eq!(frame(&line, &sized, 64, true, 0).len(), Some(100));
+    }
+
+    #[test]
+    fn an_unknown_packet_type_is_invalid() {
+        assert_eq!(head(b"abc", &opts(99)), Framed::Invalid);
+    }
+
+    impl Framed {
+        fn len(&self) -> Option<usize> {
+            match self {
+                Self::Packet(packet) => Some(packet.len),
+                _ => None,
+            }
+        }
+    }
+
+    /// A passive descriptor in `htype` with a receive waiting.
+    fn receiving(htype: i32) -> Desc {
+        let mut desc = Desc::new(InetProto::Tcp);
+        desc.state = STATE_CONNECTED;
+        desc.opts.htype = htype;
+        desc.op = Some(AsyncOp {
+            id: 1,
+            caller: CALLER,
+            deadline: None,
+            len: 0,
+        });
+        desc
+    }
+
+    #[test]
+    fn a_full_buffer_of_unknown_length_grows_to_packet_size_or_fails() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let start = [&b"GET /"[..], &[b'a'; 59]].concat();
+
+        let mut desc = receiving(PB_HTTP_BIN);
+        desc.input = start.clone();
+        desc.input_cap = 64;
+        desc.opts.psize = 200;
+        assert_eq!(desc.tcp_deliver(&mut cx), Some(0));
+        assert_eq!(desc.input_cap, 200);
+        assert_eq!(desc.read_size(), 136);
+        assert!(harness.take_messages(&mut cx).is_empty());
+
+        let mut desc = receiving(PB_HTTP_BIN);
+        desc.input = start;
+        desc.input_cap = 64;
+        assert_eq!(desc.tcp_deliver(&mut cx), None);
+        assert_eq!(
+            harness.take_messages(&mut cx),
+            ["Caller ! {inet_async,Port,1,{error,emsgsize}}"]
+        );
+    }
+
+    #[test]
+    fn the_buffer_grows_to_a_known_length_and_starts_over_when_empty() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = receiving(pb::FOUR);
+        desc.opts.bufsz = 64;
+        assert_eq!(desc.read_size(), 64);
+        desc.input = [&[0, 0, 0, 100][..], &[b'x'; 10]].concat();
+        assert_eq!(desc.tcp_deliver(&mut cx), Some(0));
+        assert_eq!(desc.input_cap, 104);
+        assert_eq!(desc.read_size(), 90);
+        desc.input.clear();
+        assert_eq!(desc.read_size(), 64);
+        // A raw receive of a length starts the buffer at that length.
+        let mut desc = receiving(pb::RAW);
+        desc.op = desc.op.map(|op| AsyncOp { len: 5, ..op });
+        assert_eq!(desc.read_size(), 5);
+    }
+
+    fn read_available(peer: &OwnedFd, into: &mut Vec<u8>) {
+        let mut buf = [0u8; 65_536];
+        while let Ok(n) = rustix::io::read(peer, &mut buf) {
+            if n == 0 {
+                break;
+            }
+            into.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    #[test]
+    fn output_the_socket_cannot_take_is_queued_and_written_in_order() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, peer) = connected();
+        let ours = desc.socket.clone().expect("socket");
+        rustix::net::sockopt::set_socket_send_buffer_size(&ours, 4096).expect("sndbuf");
+        let first: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+
+        // The socket takes part of the first send; the caller is answered at
+        // once and the rest waits for the socket to become writable.
+        desc.tcp_command(&mut cx, &command(&first));
+        assert_eq!(harness.take_messages(&mut cx), [OK_REPLY]);
+        assert!(desc.output_len > 0 && desc.output_len < first.len());
+        assert_ne!(desc.event_mask & SEL_WRITE, 0);
+
+        // A send onto a queue past the high watermark blocks its caller.
+        desc.tcp_command(&mut cx, &command(b"tail"));
+        assert!(harness.take_messages(&mut cx).is_empty());
+        assert!(desc.busy && desc.state & F_BUSY != 0);
+
+        let mut received = Vec::new();
+        let mut answered_at = None;
+        for _ in 0..1_000_000 {
+            if desc.output_len == 0 {
+                break;
+            }
+            read_available(&peer, &mut received);
+            desc.tcp_output(&mut cx);
+            let replies = harness.take_messages(&mut cx);
+            if answered_at.is_none() && !replies.is_empty() {
+                assert_eq!(replies, [OK_REPLY]);
+                answered_at = Some(desc.output_len);
+            } else {
+                assert!(replies.is_empty());
+            }
+            // Busy exactly until the queue first drains to the low watermark.
+            assert_eq!(desc.busy, answered_at.is_none());
+        }
+        assert_eq!(desc.output_len, 0);
+        assert!(answered_at.is_some_and(|left| left <= desc.opts.low));
+        assert!(cx.unbusy);
+        assert_eq!(desc.event_mask & SEL_WRITE, 0);
+        read_available(&peer, &mut received);
+        assert_eq!(received.len(), first.len() + 4);
+        assert!(received[..first.len()] == first[..] && received.ends_with(b"tail"));
+    }
+
+    #[test]
+    fn length_headers_are_written_before_the_data() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, peer) = connected();
+        desc.opts.htype = pb::TWO;
+        desc.tcp_command(&mut cx, &command(b"abc"));
+        assert_eq!(harness.take_messages(&mut cx), [OK_REPLY]);
+        let mut received = Vec::new();
+        read_available(&peer, &mut received);
+        assert_eq!(received, b"\x00\x03abc");
+        // An empty raw send writes nothing and is answered.
+        desc.opts.htype = pb::RAW;
+        desc.tcp_command(&mut cx, &command(b""));
+        assert_eq!(harness.take_messages(&mut cx), [OK_REPLY]);
+        assert_eq!(desc.output_len, 0);
+    }
+
+    /// A connected descriptor whose sends only queue (`IGNOREFD`), with the
+    /// watermarks at 10 and 4 bytes.
+    fn queueing() -> (Desc, OwnedFd) {
+        let (mut desc, peer) = connected();
+        desc.ignored = Some(Ignored::default());
+        desc.opts.high = 10;
+        desc.opts.low = 4;
+        (desc, peer)
+    }
+
+    #[test]
+    fn a_send_that_brings_the_queue_to_the_high_watermark_blocks() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, _peer) = queueing();
+        desc.tcp_command(&mut cx, &command(b"1234"));
+        desc.tcp_command(&mut cx, &command(b"56789"));
+        assert_eq!(harness.take_messages(&mut cx), [OK_REPLY, OK_REPLY]);
+        assert!(!desc.busy);
+        desc.tcp_command(&mut cx, &command(b"0"));
+        assert!(harness.take_messages(&mut cx).is_empty());
+        assert_eq!(desc.output_len, 10);
+        assert!(desc.busy && desc.state & F_BUSY != 0);
+        // With the default infinite send_timeout no timer runs.
+        assert_eq!(desc.send_deadline, None);
+    }
+
+    #[test]
+    fn a_zero_send_timeout_answers_timeout_and_keeps_the_data() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, _peer) = queueing();
+        desc.opts.send_timeout = Some(0);
+        desc.tcp_command(&mut cx, &command(b"1234"));
+        desc.tcp_command(&mut cx, &command(b"567890"));
+        assert_eq!(harness.take_messages(&mut cx), [OK_REPLY, TIMEOUT_REPLY]);
+        assert!(!desc.busy);
+        assert_eq!(desc.output_len, 10);
+    }
+
+    /// Blocks a send behind a 50 ms `send_timeout`, then lets the timer fire.
+    fn time_out(desc: &mut Desc, cx: &mut Ctx<'_>) {
+        desc.opts.send_timeout = Some(50);
+        desc.tcp_command(cx, &command(b"1234"));
+        desc.tcp_command(cx, &command(b"567890"));
+        let deadline = desc.send_deadline.expect("a send timer");
+        // The timer has not fired just before its deadline.
+        desc.tcp_timeouts(cx, deadline - Duration::from_millis(1));
+        assert!(desc.busy);
+        desc.tcp_timeouts(cx, deadline);
+    }
+
+    #[test]
+    fn a_send_timeout_answers_the_blocked_sender_and_keeps_the_queue() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, _peer) = queueing();
+        time_out(&mut desc, &mut cx);
+        assert_eq!(harness.take_messages(&mut cx), [OK_REPLY, TIMEOUT_REPLY]);
+        assert!(!desc.busy && desc.state & F_BUSY == 0 && cx.unbusy);
+        assert_eq!(desc.send_deadline, None);
+        assert!(desc.is_connected());
+        assert_eq!(desc.output_len, 10);
+    }
+
+    #[test]
+    fn send_timeout_close_closes_a_passive_socket_quietly() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, _peer) = queueing();
+        desc.opts.send_timeout_close = 1;
+        time_out(&mut desc, &mut cx);
+        assert_eq!(harness.take_messages(&mut cx), [OK_REPLY, TIMEOUT_REPLY]);
+        assert_eq!(desc.state, STATE_CLOSED);
+        assert_eq!(desc.output_len, 0);
+        assert!(cx.exit.is_none());
+    }
+
+    #[test]
+    fn send_timeout_close_tells_an_active_owner_and_exits_the_port() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, _peer) = queueing();
+        desc.opts.send_timeout_close = 1;
+        desc.opts.active = active::ONCE;
+        time_out(&mut desc, &mut cx);
+        assert_eq!(
+            harness.take_messages(&mut cx),
+            [OK_REPLY, TIMEOUT_REPLY, "owner ! {tcp_closed,Port}"]
+        );
+        assert!(cx.exit.as_ref().is_some_and(|exit| exit.unlink_owner));
+
+        // With exit_on_close false the port stays, its socket closed.
+        let mut cx = harness.ctx();
+        let (mut desc, _peer) = queueing();
+        desc.opts.send_timeout_close = 1;
+        desc.opts.active = active::ONCE;
+        desc.opts.exitf = 0;
+        time_out(&mut desc, &mut cx);
+        assert_eq!(harness.take_messages(&mut cx).len(), 3);
+        assert!(cx.exit.is_none());
+        assert_eq!(desc.state, STATE_CLOSED);
+    }
+
+    #[test]
+    fn a_reset_reported_to_one_send_leaves_later_sends_not_connected() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        // What a passive socket keeps after a write failed with a reset that
+        // `show_econnreset` reports, while no send was blocked.
+        let mut desc = Desc::new(InetProto::Tcp);
+        desc.close.delayed_close_send = true;
+        desc.close.delayed_close_recv = true;
+        desc.close.delayed_econnreset = true;
+        desc.tcp_command(&mut cx, &command(b"x"));
+        desc.tcp_command(&mut cx, &command(b"x"));
+        assert_eq!(
+            harness.take_messages(&mut cx),
+            [
+                "Caller ! {inet_reply,Port,{error,econnreset},7}",
+                "Caller ! {inet_reply,Port,{error,enotconn},7}",
+            ]
+        );
+        // The next receive still reports the reset.
+        assert_eq!(desc.recv_request(&mut cx, &[0; 8]), error("econnreset"));
+    }
+
+    #[test]
+    fn a_closed_send_is_reported_once() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = Desc::new(InetProto::Tcp);
+        desc.close.delayed_close_send = true;
+        desc.tcp_command(&mut cx, &command(b"x"));
+        desc.tcp_command(&mut cx, &command(b"x"));
+        assert_eq!(
+            harness.take_messages(&mut cx),
+            [
+                "Caller ! {inet_reply,Port,{error,closed},7}",
+                "Caller ! {inet_reply,Port,{error,enotconn},7}",
+            ]
+        );
     }
 }

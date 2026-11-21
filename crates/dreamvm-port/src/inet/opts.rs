@@ -781,3 +781,209 @@ impl Desc {
         cx.send_owner(msg);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inet::STATE_CONNECTED;
+    use crate::inet::testing::Harness;
+
+    /// A SETOPTS or GETOPTS record: `<<Opt:8, Value:32>>`.
+    fn rec(code: u8, value: i32) -> Vec<u8> {
+        let mut out = vec![code];
+        out.extend_from_slice(&value.to_be_bytes());
+        out
+    }
+
+    /// GETOPTS for `codes`, without the leading `REP_OK`.
+    fn get_all(desc: &Desc, codes: &[u8]) -> Option<Vec<u8>> {
+        get(desc, codes).map(|reply| reply[1..].to_vec())
+    }
+
+    fn active_n(n: i16) -> Vec<u8> {
+        let mut out = rec(ACTIVE, active::MULTI);
+        out.extend_from_slice(&n.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn descriptor_words_are_kept_as_sent() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = Desc::new(InetProto::Tcp);
+        let words = [
+            (MODE, 7),
+            (DELIVER, 5),
+            (PACKET, 13),
+            (HEADER, 2),
+            (EXITONCLOSE, 0),
+        ];
+        let data: Vec<u8> = words.iter().flat_map(|&(c, v)| rec(c, v)).collect();
+        assert_eq!(set(&mut desc, &mut cx, &data), Some(SetTail::Nothing));
+        let codes: Vec<u8> = words.iter().map(|&(c, _)| c).collect();
+        assert_eq!(get_all(&desc, &codes), Some(data));
+        assert!(desc.opts.binary() && !desc.opts.deliver_port() && !desc.opts.exit_on_close());
+    }
+
+    #[test]
+    fn a_short_trailing_record_is_ignored_and_an_unknown_one_is_einval() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = Desc::new(InetProto::Tcp);
+        let mut data = rec(PACKET, 2);
+        data.extend_from_slice(&[MODE, 0, 0]);
+        assert_eq!(set(&mut desc, &mut cx, &data), Some(SetTail::Nothing));
+        assert_eq!(desc.opts.htype, 2);
+        assert_eq!(set(&mut desc, &mut cx, &rec(200, 1)), None);
+        assert_eq!(get(&desc, &[200]), None);
+    }
+
+    #[test]
+    fn active_n_adds_to_the_count_and_turns_passive_at_zero() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = Desc::new(InetProto::Tcp);
+        set(&mut desc, &mut cx, &active_n(5));
+        set(&mut desc, &mut cx, &active_n(-2));
+        assert_eq!(get_all(&desc, &[ACTIVE]), Some(active_n(3)));
+        assert!(harness.take_messages(&mut cx).is_empty());
+        // The count does not go below zero; reaching it sends `{tcp_passive, S}`.
+        set(&mut desc, &mut cx, &active_n(-10));
+        assert_eq!(
+            harness.take_messages(&mut cx),
+            ["owner ! {tcp_passive,Port}"]
+        );
+        assert_eq!(
+            get_all(&desc, &[ACTIVE]),
+            Some(rec(ACTIVE, active::PASSIVE))
+        );
+        // A sum past `INT16_MAX` is refused after the word was taken.
+        set(&mut desc, &mut cx, &active_n(i16::MAX));
+        assert_eq!(set(&mut desc, &mut cx, &active_n(1)), None);
+        assert_eq!(get_all(&desc, &[ACTIVE]), Some(active_n(i16::MAX)));
+        // Any other word resets the count.
+        set(&mut desc, &mut cx, &rec(ACTIVE, active::ONCE));
+        assert_eq!(desc.opts.active_count, 0);
+        // A word with no meaning of its own counts as active.
+        set(&mut desc, &mut cx, &rec(ACTIVE, -7));
+        assert!(desc.opts.is_active());
+        assert_eq!(get_all(&desc, &[ACTIVE]), Some(rec(ACTIVE, -7)));
+    }
+
+    #[test]
+    fn each_watermark_pushes_the_other_and_udp_has_none() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = Desc::new(InetProto::Tcp);
+        set(&mut desc, &mut cx, &rec(HIWTRMRK, 100));
+        assert_eq!((desc.opts.high, desc.opts.low), (100, 100));
+        set(&mut desc, &mut cx, &rec(LOWTRMRK, 200));
+        assert_eq!((desc.opts.high, desc.opts.low), (200, 200));
+        set(&mut desc, &mut cx, &rec(LOWTRMRK, 50));
+        assert_eq!((desc.opts.high, desc.opts.low), (200, 50));
+        set(&mut desc, &mut cx, &rec(HIWTRMRK, -1));
+        assert_eq!((desc.opts.high, desc.opts.low), (0, 0));
+        let both = [rec(HIWTRMRK, 0), rec(LOWTRMRK, 0)].concat();
+        assert_eq!(get_all(&desc, &[HIWTRMRK, LOWTRMRK]), Some(both));
+
+        let mut udp = Desc::new(InetProto::Udp);
+        set(&mut udp, &mut cx, &rec(HIWTRMRK, 1));
+        assert_eq!(udp.opts.high, 8192);
+        assert_eq!(
+            get_all(&udp, &[HIWTRMRK, LOWTRMRK, SEND_TIMEOUT]),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn message_queue_watermarks_are_c_sizes() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = Desc::new(InetProto::Tcp);
+        assert_eq!(set(&mut desc, &mut cx, &rec(MSGQ_HIWTRMRK, 0)), None);
+        assert_eq!(set(&mut desc, &mut cx, &rec(MSGQ_HIWTRMRK, -1)), None);
+        // -2 converts to `ERL_DRV_BUSY_MSGQ_LIM_MAX`; GETOPTS reports it as an int.
+        set(&mut desc, &mut cx, &rec(MSGQ_HIWTRMRK, -2));
+        assert_eq!(desc.opts.msgq_high, BUSY_MSGQ_LIM_MAX);
+        assert_eq!(
+            get_all(&desc, &[MSGQ_HIWTRMRK]),
+            Some(rec(MSGQ_HIWTRMRK, i32::MAX))
+        );
+        set(&mut desc, &mut cx, &rec(MSGQ_LOWTRMRK, 10));
+        set(&mut desc, &mut cx, &rec(MSGQ_HIWTRMRK, 5));
+        assert_eq!((desc.opts.msgq_high, desc.opts.msgq_low), (5, 5));
+    }
+
+    #[test]
+    fn buffer_and_rcvbuf_sizes() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = Desc::new(InetProto::Tcp);
+        // Without `buffer`, `recbuf` raises the buffer to match.
+        set(&mut desc, &mut cx, &rec(RCVBUF, 100_000));
+        assert_eq!(desc.opts.bufsz, 100_000);
+        set(&mut desc, &mut cx, &rec(BUFFER, 0));
+        assert_eq!(desc.opts.bufsz, 1);
+        set(&mut desc, &mut cx, &rec(RCVBUF, 200_000));
+        assert_eq!(desc.opts.bufsz, 1);
+        // UDP stops at the largest datagram.
+        let mut udp = Desc::new(InetProto::Udp);
+        set(&mut udp, &mut cx, &rec(RCVBUF, 100_000));
+        assert_eq!(udp.opts.bufsz, 65_536);
+    }
+
+    #[test]
+    fn send_timeout_minus_one_is_infinity() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = Desc::new(InetProto::Tcp);
+        set(&mut desc, &mut cx, &rec(SEND_TIMEOUT, 250));
+        assert_eq!(desc.opts.send_timeout, Some(250));
+        set(&mut desc, &mut cx, &rec(SEND_TIMEOUT, -1));
+        assert_eq!(desc.opts.send_timeout, None);
+        assert_eq!(get_all(&desc, &[SEND_TIMEOUT]), Some(rec(SEND_TIMEOUT, -1)));
+    }
+
+    #[test]
+    fn going_active_on_a_connected_socket_reads_or_delivers() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let connected = || {
+            let mut desc = Desc::new(InetProto::Tcp);
+            desc.state = STATE_CONNECTED;
+            desc
+        };
+        // Passive to once or N reads at once, unless the packet type changed too.
+        let mut desc = connected();
+        assert_eq!(
+            set(&mut desc, &mut cx, &rec(ACTIVE, active::ONCE)),
+            Some(SetTail::Recv)
+        );
+        let mut desc = connected();
+        assert_eq!(set(&mut desc, &mut cx, &active_n(2)), Some(SetTail::Recv));
+        let mut desc = connected();
+        let both = [rec(ACTIVE, active::ONCE), rec(PACKET, 2)].concat();
+        assert_eq!(set(&mut desc, &mut cx, &both), Some(SetTail::Deliver));
+        // Passive to `true` delivers what is buffered.
+        let mut desc = connected();
+        assert_eq!(
+            set(&mut desc, &mut cx, &rec(ACTIVE, 1)),
+            Some(SetTail::Deliver)
+        );
+        // An active socket that changes its packet type delivers again.
+        assert_eq!(
+            set(&mut desc, &mut cx, &rec(PACKET, 4)),
+            Some(SetTail::Deliver)
+        );
+        assert_eq!(
+            set(&mut desc, &mut cx, &rec(PACKET, 4)),
+            Some(SetTail::Nothing)
+        );
+        // A socket that is not connected does nothing more.
+        let mut desc = Desc::new(InetProto::Tcp);
+        assert_eq!(
+            set(&mut desc, &mut cx, &rec(ACTIVE, active::ONCE)),
+            Some(SetTail::Nothing)
+        );
+    }
+}

@@ -22,6 +22,8 @@ mod opts;
 mod reactor;
 mod tcp;
 mod term;
+#[cfg(test)]
+mod testing;
 mod udp;
 
 use std::collections::{HashMap, VecDeque};
@@ -415,6 +417,11 @@ struct Desc {
     accepts: VecDeque<AsyncOp>,
     /// TCP bytes read and not yet delivered.
     input: Vec<u8>,
+    /// `i_bufsz`: how much input the receive buffer holds. It starts at `buffer`
+    /// (or a receive's length) when the buffer is empty, grows to fit a packet
+    /// whose length is known, and grows to `packet_size` once when one packet
+    /// of unknown length fills it.
+    input_cap: usize,
     /// `http_state`: inside an HTTP header block.
     http_state: bool,
     /// TCP output not yet written; the front chunk may be partly written.
@@ -477,6 +484,7 @@ impl Desc {
             op: None,
             accepts: VecDeque::new(),
             input: Vec::new(),
+            input_cap: 0,
             http_state: false,
             output: VecDeque::new(),
             output_offset: 0,

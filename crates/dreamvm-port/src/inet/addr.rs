@@ -7,6 +7,9 @@ use rustix::net::{AddressFamily, SocketAddrAny, SocketAddrUnix};
 
 use super::term::Term;
 
+/// `sizeof(sun_path)`.
+const SUN_PATH_LEN: usize = 108;
+
 /// The address families `prim_inet` names (`INET_AF_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Family {
@@ -99,6 +102,11 @@ pub(crate) fn decode(
         5 => {
             let (&len, path) = rest.split_first().ok_or("einval")?;
             let path = path.get(..usize::from(len)).ok_or("einval")?;
+            // A path needs one byte of `sun_path` for its NUL; an abstract
+            // name does not.
+            if path.len() + usize::from(path.first() != Some(&0)) > SUN_PATH_LEN {
+                return Err("einval");
+            }
             // An empty path is the bare family, which `bind` autobinds.
             let addr = match path.split_first() {
                 None => Ok(SocketAddrUnix::new_unnamed()),
@@ -182,7 +190,11 @@ fn local_path(addr: &SocketAddrAny) -> Option<Vec<u8>> {
         path.extend_from_slice(name);
         return Some(path);
     }
-    Some(unix.path_bytes().map(<[u8]>::to_vec).unwrap_or_default())
+    // A path ends at its first NUL (`my_strnlen`). rustix reports the NUL of a
+    // path that fills `sun_path` but one byte as part of the path.
+    let path = unix.path_bytes().unwrap_or_default();
+    let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+    Some(path[..end].to_vec())
 }
 
 /// `{IP, Port}` as message terms: a 4- or 8-tuple, or `{local, Path}` with port 0.
@@ -238,6 +250,127 @@ mod tests {
         out.clear();
         encode(&v6, &mut out).unwrap();
         assert_eq!(out, req[..19]);
+    }
+
+    fn encoded(addr: &SocketAddrAny) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode(addr, &mut out).expect("an address prim_inet names");
+        out
+    }
+
+    #[test]
+    fn local_paths_abstract_names_and_the_unnamed_address_round_trip() {
+        for request in [&b"\x05\x04/tmp"[..], b"\x05\x03\x00ab", b"\x05\x00"] {
+            let (addr, used) = decode(Some(Family::Local), request).unwrap();
+            assert_eq!(used, request.len());
+            assert_eq!(encoded(&addr), request);
+        }
+        let (abstract_name, _) = decode(None, b"\x05\x03\x00ab").unwrap();
+        let unix = SocketAddrUnix::try_from(abstract_name).unwrap();
+        assert_eq!(unix.abstract_name(), Some(&b"ab"[..]));
+    }
+
+    #[test]
+    fn a_local_path_must_leave_room_for_its_nul() {
+        let request = |path: &[u8]| [&[5, path.len() as u8][..], path].concat();
+        let longest = [b'a'; SUN_PATH_LEN - 1];
+        let (addr, _) = decode(None, &request(&longest)).unwrap();
+        // The path comes back without the NUL that fills `sun_path`.
+        assert_eq!(encoded(&addr), request(&longest));
+        assert_eq!(
+            decode(None, &request(&[b'a'; SUN_PATH_LEN])).unwrap_err(),
+            "einval"
+        );
+        // An abstract name may fill it.
+        let mut name = [b'b'; SUN_PATH_LEN];
+        name[0] = 0;
+        let (addr, _) = decode(None, &request(&name)).unwrap();
+        assert_eq!(encoded(&addr), request(&name));
+        let mut name = [b'b'; SUN_PATH_LEN + 1];
+        name[0] = 0;
+        assert_eq!(decode(None, &request(&name)).unwrap_err(), "einval");
+        // The length byte promises more than the request holds.
+        assert_eq!(decode(None, b"\x05\x04/tm").unwrap_err(), "einval");
+        assert_eq!(decode(None, b"\x05").unwrap_err(), "einval");
+    }
+
+    #[test]
+    fn inet6_carries_flow_info_and_scope_id() {
+        let mut req = vec![2, 0, 80];
+        req.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        req.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2]);
+        let (addr, used) = decode(None, &req).unwrap();
+        assert_eq!(used, 27);
+        let v6 = SocketAddrV6::try_from(addr).unwrap();
+        assert_eq!((v6.port(), v6.flowinfo(), v6.scope_id()), (80, 1, 2));
+        // Both words may be missing.
+        let (addr, _) = decode(None, &req[..19]).unwrap();
+        assert_eq!(SocketAddrV6::try_from(addr).unwrap().scope_id(), 0);
+        assert_eq!(decode(None, &req[..18]).unwrap_err(), "einval");
+    }
+
+    #[test]
+    fn loopback_takes_the_socket_family() {
+        let (v4, used) = decode(Some(Family::Inet), &[4, 0, 7]).unwrap();
+        assert_eq!(used, 3);
+        assert_eq!(encoded(&v4), [1, 0, 7, 127, 0, 0, 1]);
+        let (v6, _) = decode(Some(Family::Inet6), &[4, 0, 7]).unwrap();
+        let mut reply = vec![2, 0, 7];
+        reply.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        assert_eq!(encoded(&v6), reply);
+        assert_eq!(
+            decode(Some(Family::Local), &[4, 0, 7]).unwrap_err(),
+            "eafnosupport"
+        );
+    }
+
+    /// A kernel `sockaddr` of `family` followed by `rest`.
+    fn sockaddr(family: i32, rest: &[u8]) -> Vec<u8> {
+        [&(family as u16).to_ne_bytes()[..], rest].concat()
+    }
+
+    #[test]
+    fn kernel_addresses_decode_by_family() {
+        let v4 = from_sockaddr(&sockaddr(libc::AF_INET, &[0, 80, 10, 0, 0, 1, 0, 0])).unwrap();
+        assert_eq!(encoded(&v4), [1, 0, 80, 10, 0, 0, 1]);
+
+        let mut rest = vec![0x1f, 0x90, 0, 0, 0, 5];
+        rest.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        rest.extend_from_slice(&3u32.to_ne_bytes());
+        let v6 = SocketAddrV6::try_from(from_sockaddr(&sockaddr(libc::AF_INET6, &rest)).unwrap())
+            .unwrap();
+        assert_eq!((v6.port(), v6.flowinfo(), v6.scope_id()), (8080, 5, 3));
+
+        // A path ends at its first NUL; an abstract name keeps every byte.
+        let path = from_sockaddr(&sockaddr(libc::AF_UNIX, b"/s\0\0")).unwrap();
+        assert_eq!(encoded(&path), b"\x05\x02/s");
+        let name = from_sockaddr(&sockaddr(libc::AF_UNIX, b"\0a\0b")).unwrap();
+        assert_eq!(encoded(&name), b"\x05\x04\0a\0b");
+        let unnamed = from_sockaddr(&sockaddr(libc::AF_UNIX, b"")).unwrap();
+        assert_eq!(encoded(&unnamed), b"\x05\x00");
+
+        assert!(from_sockaddr(&sockaddr(libc::AF_INET, &[0, 80, 10])).is_none());
+        assert!(from_sockaddr(&sockaddr(libc::AF_PACKET, &[0; 12])).is_none());
+        assert!(from_sockaddr(&[2]).is_none());
+    }
+
+    #[test]
+    fn message_terms_name_a_local_address_with_port_zero() {
+        let local_atom = 42;
+        let (v4, _) = decode(None, &[1, 0, 9, 1, 2, 3, 4]).unwrap();
+        let ip = (1..=4).map(Term::Int).collect();
+        assert_eq!(
+            terms(&v4, local_atom),
+            Some((Term::Tuple(ip), Term::Int(9)))
+        );
+        let (path, _) = decode(None, b"\x05\x02/s").unwrap();
+        assert_eq!(
+            terms(&path, local_atom),
+            Some((
+                Term::Tuple(vec![Term::Atom(local_atom), Term::Bin(b"/s".to_vec())]),
+                Term::Int(0)
+            ))
+        );
     }
 
     #[test]
