@@ -79,7 +79,11 @@ fn run(dream: bool, otp: &Path, ebin: &Path, expr: &str) -> Output {
     } else {
         Command::new(otp.join("bin/erl"))
     };
-    let cwd = tempdir(if dream { "printer-dream" } else { "printer-otp" });
+    let cwd = tempdir(if dream {
+        "printer-dream"
+    } else {
+        "printer-otp"
+    });
     command
         .args(["-noshell", "-boot", "no_dot_erlang", "-pa"])
         .arg(ebin)
@@ -175,9 +179,16 @@ fn display_prints_every_term_like_otp() {
     let [stock, dream] = [false, true].map(|dream| run(dream, &otp, &ebin, expr));
     // Pins the CR LF line ending and a few spellings, so a shifted oracle fails here.
     let oracle = String::from_utf8_lossy(&stock.stdout);
-    for line in ["atom", "'Atom'", "{'EXIT',foo,[bar]}", "1.000000e-01", "<<5:3>>"] {
+    for line in [
+        "atom",
+        "'Atom'",
+        "{'EXIT',foo,[bar]}",
+        "1.000000e-01",
+        "<<5:3>>",
+    ] {
         assert!(
-            oracle.contains(&format!("\r\n{line}\r\n")) || oracle.starts_with(&format!("{line}\r\n")),
+            oracle.contains(&format!("\r\n{line}\r\n"))
+                || oracle.starts_with(&format!("{line}\r\n")),
             "OTP oracle lacks {line}: {oracle}"
         );
     }

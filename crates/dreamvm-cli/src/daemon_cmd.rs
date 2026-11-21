@@ -24,8 +24,8 @@ use config::{
 use cookie::start_custom_epmd;
 use cookie::{acquire_epmd, print_banner, resolve_configured_cookie};
 use core_daemon::{
-    OtpSource, discover_otp_root_auto, otp_lib_ebins_on_disk, resolve_otp_source, resolve_otp_source_opt,
-    resolved_async_threads, validate_preboot_vm_flags,
+    OtpSource, discover_otp_root_auto, otp_lib_ebins_on_disk, resolve_otp_source,
+    resolve_otp_source_opt, resolved_async_threads, validate_preboot_vm_flags,
 };
 pub(crate) use core_daemon::{
     augment_run_code_path_with_otp_libs, halt_code_for_exit, path_candidates,
@@ -38,10 +38,8 @@ use erlexec::{
 pub(crate) use erlexec::{
     erl_shim_wants_shell, normalize_erlexec_mode_flags, prepare_erlexec_args,
 };
-use init_args::{
-    host_part_for_bare_name, invoked_program_name, resolve_boot_value,
-};
 pub(crate) use init_args::{extract_boot_flag, extract_boot_var_flags};
+use init_args::{host_part_for_bare_name, invoked_program_name, resolve_boot_value};
 #[cfg(feature = "oom-hook")]
 use signals::oom_hook_fn;
 use signals::{

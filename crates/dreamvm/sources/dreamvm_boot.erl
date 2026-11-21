@@ -1,0 +1,31 @@
+%% DREAM's boot-time extensions to an OTP boot.
+%%
+%% The launcher passes `-s dreamvm_boot start App...` ahead of the command
+%% line's own `-s`, `-run` and `-eval` instructions, so OTP's `init` runs it
+%% after the boot script (`init:start_em/1`), exactly as it runs any `-s`:
+%% a failure here is a boot failure, reported by `init` itself.
+%%
+%% `start/1` adds the `dream_ring_buffer` logger handler when `logger` runs, which routes every
+%% event into the Rust ring buffer and `tracing` bridge alongside OTP's own
+%% `default` handler, then starts the `dream.toml [boot] start_apps` and
+%% `--start` applications in order with their dependencies.
+-module(dreamvm_boot).
+-export([start/0, start/1]).
+
+%% `init` calls `start/0` for `-s dreamvm_boot start` with no applications.
+start() ->
+    start([]).
+
+start(Applications) ->
+    %% A boot script without `kernel` (`-boot` of a custom script) has no logger.
+    case whereis(logger) of
+        undefined -> ok;
+        _ -> ok = logger:add_handler(dream_ring_buffer, dreamvm_log_handler, #{})
+    end,
+    lists:foreach(fun ensure_started/1, Applications).
+
+ensure_started(Application) ->
+    case application:ensure_all_started(Application) of
+        {ok, _Started} -> ok;
+        {error, Reason} -> erlang:error(Reason)
+    end.

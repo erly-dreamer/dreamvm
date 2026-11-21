@@ -8,8 +8,7 @@ use std::time::Duration;
 use dreamvm::CoreVm;
 use dreamvm_config::VmConfig;
 use dreamvm_core_code::{
-    CodePath, CodePathSources, EMBEDDED_OTP_ROOT, EmbeddedArchive, RuntimeBundle,
-    vm_args_code_dirs,
+    CodePath, CodePathSources, EMBEDDED_OTP_ROOT, EmbeddedArchive, RuntimeBundle, vm_args_code_dirs,
 };
 use dreamvm_node::NodeStartOptions;
 use erly_etf::Term as EtfTerm;
@@ -301,19 +300,21 @@ fn run_core_node_inner(
             ],
         );
     }
-    // `dream.toml [boot] start_apps` and `--start` applications start after OTP's boot
-    // script, before the command line's own `-s`, `-run` and `-eval` instructions.
-    let mut start_apps: Vec<String> = Vec::new();
+    // DREAM's boot extensions run after OTP's boot script, before the command line's own
+    // `-s`, `-run` and `-eval` instructions: `dreamvm_boot:start/1` adds the
+    // `dream_ring_buffer` logger handler and starts the `dream.toml [boot] start_apps` and
+    // `--start` applications.
+    let mut flag = vec![
+        "-s".to_owned(),
+        "dreamvm_boot".to_owned(),
+        "start".to_owned(),
+    ];
     for app in config.boot.start_apps.iter().chain(&args.start) {
-        if !start_apps.contains(app) {
-            start_apps.push(app.clone());
+        if !flag[3..].contains(app) {
+            flag.push(app.clone());
         }
     }
-    if !start_apps.is_empty() {
-        let mut flag = vec!["-s".to_owned(), "dreamvm_boot".to_owned(), "start".to_owned()];
-        flag.extend(start_apps);
-        insert_before_start_flags(&mut boot_args, &flag);
-    }
+    insert_before_start_flags(&mut boot_args, &flag);
 
     let health_ready = ReadyFlag::new();
     if config.health.enabled
@@ -723,7 +724,12 @@ fn assemble_core_init_args(
             .collect::<Vec<_>>(),
     );
     for pair in args.boot_var.as_chunks::<2>().0 {
-        if !given_boot_vars.as_chunks::<2>().0.iter().any(|given| given[0] == pair[0]) {
+        if !given_boot_vars
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|given| given[0] == pair[0])
+        {
             pairs.push(("-boot_var".to_owned(), pair.to_vec()));
         }
     }

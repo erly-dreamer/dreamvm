@@ -36,6 +36,7 @@ use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort, Ref as EtfRef};
 
 const DREAMVM_USER_IO_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_user_io.beam");
 const DREAMVM_BOOT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_boot_driver.beam");
+const DREAMVM_BOOT_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_boot.beam");
 const DREAMVM_DIST_AC_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_dist_ac.beam");
 const DREAMVM_NET_KERNEL_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_net_kernel.beam");
 
@@ -780,6 +781,7 @@ impl CoreVm {
                 DREAMVM_BOOT_DRIVER_BEAM,
                 "dreamvm_boot_driver.beam",
             ),
+            ("dreamvm_boot", DREAMVM_BOOT_BEAM, "dreamvm_boot.beam"),
             (
                 "dreamvm_log_handler",
                 dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM,
