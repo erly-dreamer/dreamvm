@@ -36,6 +36,7 @@ erly-symbols = { workspace = true }
 fancy-regex = { workspace = true }
 flate2 = { workspace = true }
 inventory = { workspace = true }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # Raw C `z_stream` access for stateful zlib streams, isolated in
 # `zlib_deflate_ffi.rs` and `zlib_inflate_ffi.rs` (ADR 0021).
 libz-sys = { version = "1", default-features = false }

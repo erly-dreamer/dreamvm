@@ -304,6 +304,23 @@ const PROBE_BODY: &str = r##"
                  [{cpu,-1,0,-1,0,0,1}, {cpu,-1,0,-1,0,0,2}],
                  [{cpu,0,0,0,0,0,0}], [{cpu,-1,0,-1,0,0,0}, {cpu,0,0,-1,0,1,1}],
                  [{cpu,-1,0,-1,0,0,0} | tail]]]),
+    %% lists:seq/2,3: small integers take the native path; bignum endpoints, invalid ranges
+    %% and very long ranges run lists.erl, so every exception is OTP's own
+    Pr("lists_seq_ok",
+       Try(fun() ->
+           B = 1 bsl 60,
+           [lists:seq(1, 5), lists:seq(5, 4), lists:seq(1, 10, 3), lists:seq(10, 1, -4),
+            lists:seq(5, 5, 0), lists:seq(7, 6, 5), lists:seq(B - 3, B + 2),
+            lists:seq(B - 150, B + 149) =:= [X || X <- lists:seq(B - 150, B + 149)],
+            length(lists:seq(B - 150, B + 149)), lists:seq(-B - 2, -B + 1),
+            lists:seq(B, B + 10, 5), lists:seq(B + 10, B, -5), lists:seq(1, 0, 1),
+            lists:sum(lists:seq(1, 100000))]
+       end)),
+    Pr("lists_seq_bad",
+       [Try(fun() -> apply(lists, seq, A) end)
+        || A <- [[5, 3], [a, 1], [1, a], [1.0, 2], [1, 2.0], [(1 bsl 70), 1], [1, (1 bsl 70)],
+                 [5, 3, 2], [5, 2, 2], [5, 8, -2], [5, 6, 0], [1, 2, a], [1, 2, 1.0],
+                 [1, 2, 0], [(1 bsl 60), 1, 1], [1, 5, (1 bsl 62)], [1, 5, -(1 bsl 62)]]]),
     Pr("system_flag_negative", Try(fun() -> erlang:system_flag(backtrace_depth, -1) end)),
     %% call_on_load_function/1: a direct call is badarg on a JIT emulator
     Pr("call_on_load_loaded", Try(fun() -> erlang:call_on_load_function(lists) end)),

@@ -13,14 +13,15 @@
 //! A VM that no host runtime serves has no `Thread` homes, so nothing is in
 //! flight, and no pool declares a ceiling: `pool_size` is `unknown`.
 
-use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatNativeCall, CompatOutcome, CompatV1BifKind, dispatch_v1_as_core_bif,
-};
-use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_core_bif::{BifRet, BifVal};
+use dreamvm_bif_macro::bif;
+use dreamvm_core_bif::compat_v1_shim::{CompatBifArgs, CompatNativeCall, CompatOutcome};
 
 use crate::native_children::NativeChildHost;
 
+/// `dreamvm:blocking_pool_info/0`: thread-home permits in use and the pool ceiling.
+///
+/// stability: experimental
+#[bif(module = "dreamvm", name = "blocking_pool_info", arity = 0, cost = 2)]
 fn blocking_pool_info<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
@@ -45,38 +46,8 @@ fn blocking_pool_info<'call>(
     })
 }
 
-/// `dreamvm:blocking_pool_info/0`: thread-home permits in use and the pool ceiling.
-///
-/// stability: experimental
-fn cbif_blocking_pool_info_0<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    dispatch_v1_as_core_bif(
-        env,
-        args,
-        CompatV1BifKind::Stateless(blocking_pool_info),
-        None,
-    )
-}
-
-inventory::submit! {
-    CoreBifRegistration {
-        module: "dreamvm",
-        function: "blocking_pool_info",
-        arity: 0,
-        base_cost: 2,
-        capability: None,
-        is_public: true,
-        wants_process: false,
-        func: cbif_blocking_pool_info_0,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: concat!(module_path!(), "::cbif_blocking_pool_info_0"),
-    }
-}
-
 /// Keeps the `dreamvm:blocking_pool_info/0` registration linked into every VM
 /// that uses this crate.
 pub(crate) fn link_anchor() -> usize {
-    core::hint::black_box([cbif_blocking_pool_info_0 as *const ()]).len()
+    core::hint::black_box([blocking_pool_info_shim as *const ()]).len()
 }

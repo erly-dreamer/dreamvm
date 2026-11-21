@@ -3997,6 +3997,16 @@ pub fn raise_cold_raw<'call>(class: ExcClass, reason_raw: RawWord) -> BifRet<'ca
     CompatOutcome::cold_bif_ret()
 }
 
+/// Declines the call: the interpreter then runs the function's Erlang definition, so a
+/// native fast path can handle the common arguments and leave every other case, and
+/// its exact exceptions, to OTP's own module.
+#[cold]
+#[inline(never)]
+pub fn decline_call<'call>() -> BifRet<'call> {
+    stash_pending_cold_outcome(Box::new(BifColdOutcome::NotHandled));
+    CompatOutcome::cold_bif_ret()
+}
+
 /// Uniform `CoreBifFn` adapter dispatching a [`CompatV1BifKind`] over [`CoreBifEnv`].
 #[inline(always)]
 pub fn dispatch_v1_as_core_bif<'ctx, 'call, 'vm>(
@@ -4237,8 +4247,59 @@ fn extract_unaligned_whole_bytes(
     Some(out)
 }
 
-fn collect_map_pairs_in_heap(heap: &HeapMut<'_>, map: RawWord) -> Option<Vec<(RawWord, RawWord)>> {
-    dreamvm_core_heap::etf_wire::collect_map_pairs_iter(heap, map)
+pub(crate) fn collect_map_pairs_in_heap(heap: &HeapMut<'_>, map: RawWord) -> Option<Vec<(RawWord, RawWord)>> {
+    let tail = heap.object_tail(map, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_FLATMAP => {
+            let arity = RawWord::header_payload(hdr);
+            if arity == 0 {
+                return Some(Vec::new());
+            }
+            if arity > MAX_FLATMAP_ARITY {
+                return None;
+            }
+            let kt_word = *tail.get(1)?;
+            let kt_tail = heap.object_tail(kt_word, TAG_BOXED)?;
+            let kt_hdr = kt_tail.first()?.0;
+            if (kt_hdr & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
+                return None;
+            }
+            let keys = kt_tail.get(1..1 + arity)?;
+            let vals = tail.get(2..2 + arity)?;
+            let mut out = Vec::with_capacity(arity);
+            for (&k, &v) in keys.iter().zip(vals.iter()) {
+                out.push((k, v));
+            }
+            Some(out)
+        }
+        HDR_HAMT_NODE => {
+            let mut out = Vec::new();
+            let mut stack = vec![map];
+            while let Some(node) = stack.pop() {
+                let ns = heap.object_tail(node, TAG_BOXED)?;
+                let nhdr = ns.first()?.0;
+                if (nhdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
+                    return None;
+                }
+                let len = RawWord::hamt_child_len(nhdr);
+                let children = ns.get(1..1 + len)?;
+                for &c in children {
+                    if is_cons_word(c) {
+                        let kv = heap.object_tail(c, TAG_CONS)?.get(..2)?;
+                        let &[k, v] = kv else {
+                            return None;
+                        };
+                        out.push((k, v));
+                    } else {
+                        stack.push(c);
+                    }
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 fn map_lookup_in_heap(heap: &HeapMut<'_>, map: RawWord, key: RawWord) -> Option<Option<RawWord>> {

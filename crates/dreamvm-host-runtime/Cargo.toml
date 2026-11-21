@@ -28,6 +28,7 @@ beam = [
     "dep:erly-erpc-host-tokio",
     "dep:erly-file-host-core",
     "dep:erly-io-host-core",
+    "dep:dreamvm-bif-macro",
     "dep:inventory",
     "dreamvm-core-actor/beam",
 ]
@@ -49,6 +50,7 @@ dreamvm-bif-maps = { path = "../dreamvm-bif-maps", optional = true }
 dreamvm-ets = { path = "../dreamvm-ets", optional = true }
 dreamvm-logging = { path = "../dreamvm-logging", optional = true }
 dreamvm-port = { path = "../dreamvm-port", optional = true }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-fiber = { path = "../dreamvm-fiber" }
@@ -70,7 +72,6 @@ dreamvm-os-signal = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 sha2 = { workspace = true }

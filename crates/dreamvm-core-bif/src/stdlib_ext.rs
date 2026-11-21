@@ -1884,7 +1884,12 @@ fn cbif_lists_seq_2<'call>(
     let &[a0, a1, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    bif_lists_seq2(env.ctx, a0, a1)
+    // Bignum endpoints, invalid ranges and over-long ranges run `lists.erl`.
+    let ret = bif_lists_seq2(env.ctx, a0, a1);
+    if ret.is_err() {
+        return crate::compat_v1_shim::decline_call();
+    }
+    ret
 }
 
 fn cbif_lists_seq_3<'call>(
@@ -1894,7 +1899,11 @@ fn cbif_lists_seq_3<'call>(
     let &[a0, a1, a2, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    bif_lists_seq3(env.ctx, a0, a1, a2)
+    let ret = bif_lists_seq3(env.ctx, a0, a1, a2);
+    if ret.is_err() {
+        return crate::compat_v1_shim::decline_call();
+    }
+    ret
 }
 
 fn cbif_maps_keys_1<'call>(

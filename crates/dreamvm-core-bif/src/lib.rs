@@ -15,6 +15,7 @@ use core::marker::PhantomData;
 pub mod canonical_bifs;
 pub mod declaration;
 pub mod dist_entries;
+pub mod match_spec;
 pub mod oracle_bifs;
 pub mod persistent_term_bifs;
 pub mod registry;

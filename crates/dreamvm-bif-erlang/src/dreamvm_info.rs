@@ -15,6 +15,7 @@
 //! `dreamvm:native_info/0,1` and `dreamvm:blocking_pool_info/0` need VM state
 //! and are owned by the runtime crates.
 
+use dreamvm_bif_macro::bif;
 use dreamvm_core_bif::compat_v1_shim::{
     CompatBifArgs, CompatBuildErr, CompatBuilt, CompatExceptionSpec, CompatNativeBuild,
     CompatNativeCall, CompatOutcome,
@@ -76,7 +77,8 @@ fn native_entries<'call>(
 /// `dreamvm:build_info/0`: the provenance a `dreamvm build` executable stamped.
 ///
 /// stability: experimental
-fn impl_dreamvm_build_info_0<'call>(
+#[bif(module = "dreamvm", name = "build_info", arity = 0)]
+fn dreamvm_build_info<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
@@ -142,7 +144,8 @@ fn impl_dreamvm_build_info_0<'call>(
 /// `dreamvm:resource_info/0`: live counts per registered resource label.
 ///
 /// stability: candidate
-fn impl_dreamvm_resource_info_0<'call>(
+#[bif(module = "dreamvm", name = "resource_info", arity = 0)]
+fn dreamvm_resource_info_all<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
@@ -159,7 +162,8 @@ fn impl_dreamvm_resource_info_0<'call>(
 /// `dreamvm:resource_info/1`: one label's live count, or `undefined`.
 ///
 /// stability: candidate
-fn impl_dreamvm_resource_info_1<'call>(
+#[bif(module = "dreamvm", name = "resource_info", arity = 1)]
+fn dreamvm_resource_info_one<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
@@ -172,34 +176,12 @@ fn impl_dreamvm_resource_info_1<'call>(
     }
 }
 
-stateless_bif!(
-    cbif_build_info_0,
-    impl_dreamvm_build_info_0,
-    "dreamvm",
-    "build_info",
-    0
-);
-stateless_bif!(
-    cbif_resource_info_0,
-    impl_dreamvm_resource_info_0,
-    "dreamvm",
-    "resource_info",
-    0
-);
-stateless_bif!(
-    cbif_resource_info_1,
-    impl_dreamvm_resource_info_1,
-    "dreamvm",
-    "resource_info",
-    1
-);
-
 /// Link anchor retaining the `dreamvm:*` registrations in the assembled VM.
 pub(crate) fn link_anchor() -> usize {
     let entries = [
-        cbif_build_info_0 as *const (),
-        cbif_resource_info_0 as *const (),
-        cbif_resource_info_1 as *const (),
+        dreamvm_build_info_shim as *const (),
+        dreamvm_resource_info_all_shim as *const (),
+        dreamvm_resource_info_one_shim as *const (),
     ];
     core::hint::black_box(entries).len()
 }

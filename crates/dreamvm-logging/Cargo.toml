@@ -18,6 +18,7 @@ erly-etf = { workspace = true }
 erly-io-lib = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 log = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

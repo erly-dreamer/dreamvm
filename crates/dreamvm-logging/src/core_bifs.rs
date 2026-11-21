@@ -1,5 +1,6 @@
 //! Micro-Core `CoreBifRegistration` entries for OTP logger forwarding and `error_logger:warning_map/0`.
 
+use dreamvm_bif_macro::bif;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::binary::read_binary;
@@ -10,7 +11,13 @@ use crate::{WarningMapMode, backend, event};
 /// `dreamvm_internal:emit_log_event/1`: forwards an ETF-encoded log event.
 ///
 /// stability: internal
-fn cbif_emit_log_event<'call>(
+#[bif(
+    module = "dreamvm_internal",
+    name = "emit_log_event",
+    arity = 1,
+    cost = 2
+)]
+fn emit_log_event<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
@@ -45,21 +52,6 @@ fn cbif_warning_map<'call>(
 
 inventory::submit! {
     CoreBifRegistration {
-        module: "dreamvm_internal",
-        function: "emit_log_event",
-        arity: 1,
-        base_cost: 2,
-        capability: None,
-        is_public: true,
-        wants_process: false,
-        func: cbif_emit_log_event,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: concat!(module_path!(), "::cbif_emit_log_event"),
-    }
-}
-
-inventory::submit! {
-    CoreBifRegistration {
         module: "error_logger",
         function: "warning_map",
         arity: 0,
@@ -78,7 +70,7 @@ inventory::submit! {
 #[must_use]
 pub fn core_bif_link_anchor() -> usize {
     let fns = [
-        cbif_emit_log_event as *const (),
+        emit_log_event_shim as *const (),
         cbif_warning_map as *const (),
     ];
     core::hint::black_box(fns).len()
