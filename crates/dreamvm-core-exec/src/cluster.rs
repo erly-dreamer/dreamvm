@@ -35,8 +35,8 @@ use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADFUN, ATOM_ERROR, ATOM_EXIT, ATOM_FALSE, ATOM_NORMAL, ATOM_OK, ATOM_PORT,
     ATOM_PROCESS, ATOM_THROW, ATOM_TIMEOUT, ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable,
-    BrandWord, CLOSURE_FLAG_EXT_FUN, HDR_CLOSURE, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_CONS, TAG_TUPLE,
+    BrandWord, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, HDR_CLOSURE, HDR_SUBTAG_MASK, RawWord,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
 use crate::beam_ops::{
@@ -8524,6 +8524,28 @@ impl SchedulerShard {
                 beam.active_mod_id = mod_id;
             }
             actor.hot.pc = entry_pc;
+            actor.hot.young_top = actor.exec.heap.young_used() as u32;
+            actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
+            return Ok(actor);
+        }
+
+        // A decoded fun that no loaded code matched names its module and uniq. The child
+        // runs `erlang:apply(Fun, [])`, as every OTP spawn does, so the call finds that
+        // code, or the error handler loads it, or the child exits as OTP's does.
+        if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
+            let apply = Arc::new(CodeModule::new_ext_call_trampoline(
+                dreamvm_core_word::ATOM_ERLANG,
+                self.atoms.intern("apply"),
+                2,
+            ));
+            let mut actor = Actor::new_beam(pid, apply, young_cap, old_cap);
+            actor.exec.heap = temp_heap;
+            if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+                beam.active_mod_id = u32::MAX;
+            }
+            actor.hot.pc = 0;
+            actor.set_reg(0, fun_w);
+            actor.set_reg(1, RawWord::nil());
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
             return Ok(actor);

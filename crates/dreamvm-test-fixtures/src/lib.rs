@@ -437,6 +437,14 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // block on top, so a parked receiver dies once roughly twice its queued
     // words exceed the limit. An off-heap mailbox stays outside the limit.
     "max_heap_size_mailbox_accounting",
+    // Calling a fun whose module has no current code goes to
+    // `error_handler:undefined_lambda/3`, which autoloads the module or raises
+    // `undef`; loaded code without the fun gives `badfun`. Sources:
+    // sources/undefined_lambda_probe.erl, sources/undefined_lambda_target.erl and
+    // sources/undefined_lambda_loaded.erl.
+    "undefined_lambda_probe",
+    "undefined_lambda_target",
+    "undefined_lambda_loaded",
     // Messages holding pids and references arrive at OTP's flat size and heap
     // placement in both queue modes. Source: sources/send_identity_message_sizes.erl.
     "send_identity_message_sizes",

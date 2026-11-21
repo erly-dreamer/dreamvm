@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-21T14:55:15Z"
-git_commit       = "2d1f0cd16363ced04cc56c48beb45c9a31ec8686"
+generated_at     = "2026-11-21T15:09:47Z"
+git_commit       = "2cf7f0689679c1216991bc33a696fdbcd8a688c7"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -258,6 +258,9 @@ trivial_SUITE = "b2275937436fa98545f1792079244aaaadf9691dba06b18cd430735cf646888
 try_after_reraise_class = "a2fda2bf5addbcafbea081d421d35176be68a0f851a3da4a882431e63fc4bf9d"
 try_catch_test = "896530565da4ceed5c8897029f12ceea19753bc3eae9ee0e23924b0eb7bd19a5"
 typed_stop_contract = "94f0f03097fb6cbb502282c97066bd8e278cccc80f21cc63393151298d0d66de"
+undefined_lambda_loaded = "53ed682098a10e1a924cb1834a8140bb9aefb89646c978025e82a16ca30625af"
+undefined_lambda_probe = "530f5185aeefdf6d9d89ef97583eab049cf345cac4e7faacf65b040e3bbe87d1"
+undefined_lambda_target = "949218c74cfe31515a3d7195f4d87a5652ceb9f7640065135529e8d05e43d57a"
 update_record_test = "54890b969909c6bf55bc99c88dd069b06275e38814877cfa1e5fd06a6547db38"
 uri_string_differential = "29114280f1a3163d8b782ed09ff23d8f05159a21d2f0d2d3f21c38cb5c4474ea"
 wait_timeout_test = "b6f134d3a675ca8567c936ad015219d6fa20a1d20db1cb46aa79974cf78908d9"

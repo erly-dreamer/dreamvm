@@ -3699,8 +3699,28 @@ fn exec_call_fun_impl<'code>(
             None
         };
         let Some((target_mod_id, target_mod)) = resolved_mod else {
-            return raise_beam_error(env, pc, *reds, ATOM_ERROR, RawWord::atom(ATOM_UNDEF))
-                .map(Some);
+            // Current code that is not the fun's own gives `badfun`; no current code goes
+            // to the error handler, which loads the module (`call_fun` in beam_common.c).
+            let loaded = env
+                .code_server
+                .map_or(def_mod_atom == env.module.name_atom, |cs| {
+                    cs.active_id_of(def_mod_atom).is_some()
+                });
+            if loaded {
+                let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
+                return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+            }
+            return call_undefined_lambda(
+                env,
+                pc,
+                reds,
+                def_mod_atom,
+                fun_word,
+                call_arity,
+                is_tail,
+                tail_dealloc,
+                kctx,
+            );
         };
         let Some(lam) = target_mod
             .lambdas
@@ -3708,8 +3728,8 @@ fn exec_call_fun_impl<'code>(
             .rev()
             .find(|l| l.index == index && l.arity == call_arity)
         else {
-            return raise_beam_error(env, pc, *reds, ATOM_ERROR, RawWord::atom(ATOM_UNDEF))
-                .map(Some);
+            let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
+            return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
         };
         if lam.num_free as usize != free_vars.len() {
             return raise_beam_error(env, pc, *reds, ATOM_ERROR, RawWord::atom(ATOM_UNDEF))
@@ -3754,50 +3774,25 @@ fn exec_call_fun_impl<'code>(
         let mod_id = packed as u32;
         let generation = env.code_server.and_then(|cs| cs.fun_generation(mod_id));
         let Some((mod_id, target_mod)) = generation else {
-            // ERTS sends a call into purged fun code to `error_handler:undefined_lambda/3`,
-            // which reloads the module or raises `undef`. A module that has current code
-            // gives `badfun`: `apply/2` does not call the handler again for a missing fun.
+            // ERTS sends a call into purged fun code to the error handler, which reloads
+            // the module or raises `undef`. A module that has current code gives
+            // `badfun`: `apply/2` does not call the handler again for a missing fun.
             let unloaded = env.code_server.and_then(|cs| {
                 cs.module_atom_of_id(mod_id)
                     .filter(|&m| cs.active_id_of(m).is_none())
             });
-            if let (Some(mod_atom), Some(atoms)) = (unloaded, env.atoms) {
-                // The process's `error_handler` flag names the module, as in ERTS.
-                let handler = env
-                    .cold_suspended
-                    .as_ref()
-                    .and_then(|c| c.error_handler)
-                    .unwrap_or_else(|| atoms.intern("error_handler"));
-                let lambda = atoms.intern("undefined_lambda");
-                let saved_n = (call_arity as usize).max(4);
-                let prev_regs = ArgRegs::copy_of(&env.regs[..saved_n]);
-                env.saved_words.push(fun_word);
-                let args_list = build_args_list(env, call_arity as usize);
-                let fun_word = env.saved_words.pop().unwrap_or(fun_word);
-                env.reserve_x_regs(3);
-                env.regs[0] = RawWord::atom(mod_atom);
-                env.regs[1] = fun_word;
-                env.regs[2] = args_list;
-                let saved_tail = tail_dealloc.map(|drop_w| {
-                    let keep = env.saved_words.len().saturating_sub(drop_w);
-                    let tail = env.saved_words[keep..].to_vec();
-                    env.saved_words.truncate(keep);
-                    is_tail = true;
-                    tail
-                });
-                let res = dispatch_mfa_dynamic_with_kernel(
-                    env, pc, reds, handler, lambda, 3, is_tail, kctx,
+            if let Some(mod_atom) = unloaded {
+                return call_undefined_lambda(
+                    env,
+                    pc,
+                    reds,
+                    mod_atom,
+                    fun_word,
+                    call_arity,
+                    is_tail,
+                    tail_dealloc,
+                    kctx,
                 );
-                if let Err(out) = &res
-                    && out.kind == dreamvm_core_actor::TurnKind::Trap
-                    && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
-                {
-                    if let Some(tail) = saved_tail {
-                        env.saved_words.extend_from_slice(&tail);
-                    }
-                    env.regs[..saved_n].copy_from_slice(prev_regs.as_slice());
-                }
-                return res;
             }
             let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
             return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
@@ -4208,6 +4203,66 @@ pub fn dispatch_mfa_dynamic<'code>(
     is_tail: bool,
 ) -> Result<Option<usize>, TurnOutcome> {
     dispatch_mfa_dynamic_with_kernel(env, pc, reds, mod_atom, fun_atom, arity, is_tail, None)
+}
+
+/// Calls `Handler:undefined_lambda(Module, Fun, Args)` for a fun whose module has no
+/// current code, `Handler` being the process's `error_handler` flag, as `call_fun` in
+/// beam_common.c does. The handler loads `Module` and applies the fun, or raises
+/// `undef`. Without an exported `undefined_lambda/3` (ERTS looks it up without loading
+/// the handler) the call itself fails with `undef`.
+#[allow(clippy::too_many_arguments)]
+fn call_undefined_lambda<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    pc: usize,
+    reds: &mut u32,
+    mod_atom: u32,
+    fun_word: RawWord,
+    call_arity: u8,
+    mut is_tail: bool,
+    tail_dealloc: Option<usize>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<Option<usize>, TurnOutcome> {
+    let handler = env.atoms.and_then(|atoms| {
+        let handler = env
+            .cold_suspended
+            .as_ref()
+            .and_then(|c| c.error_handler)
+            .unwrap_or_else(|| atoms.intern("error_handler"));
+        let lambda = atoms.intern("undefined_lambda");
+        env.code_server?
+            .resolve_export(handler, lambda, 3)
+            .map(|_| (handler, lambda))
+    });
+    let Some((handler, lambda)) = handler else {
+        return raise_beam_error(env, pc, *reds, ATOM_ERROR, RawWord::atom(ATOM_UNDEF)).map(Some);
+    };
+    let saved_n = (call_arity as usize).max(4);
+    let prev_regs = ArgRegs::copy_of(&env.regs[..saved_n]);
+    env.saved_words.push(fun_word);
+    let args_list = build_args_list(env, call_arity as usize);
+    let fun_word = env.saved_words.pop().unwrap_or(fun_word);
+    env.reserve_x_regs(3);
+    env.regs[0] = RawWord::atom(mod_atom);
+    env.regs[1] = fun_word;
+    env.regs[2] = args_list;
+    let saved_tail = tail_dealloc.map(|drop_w| {
+        let keep = env.saved_words.len().saturating_sub(drop_w);
+        let tail = env.saved_words[keep..].to_vec();
+        env.saved_words.truncate(keep);
+        is_tail = true;
+        tail
+    });
+    let res = dispatch_mfa_dynamic_with_kernel(env, pc, reds, handler, lambda, 3, is_tail, kctx);
+    if let Err(out) = &res
+        && out.kind == dreamvm_core_actor::TurnKind::Trap
+        && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
+    {
+        if let Some(tail) = saved_tail {
+            env.saved_words.extend_from_slice(&tail);
+        }
+        env.regs[..saved_n].copy_from_slice(prev_regs.as_slice());
+    }
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
