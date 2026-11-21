@@ -34,7 +34,7 @@ const PROBE: &str = "\
     halt().";
 
 fn run(cmd: &mut Command) -> String {
-    let out = output_bounded(cmd, Duration::from_secs(60));
+    let out = output_bounded(cmd, Duration::from_secs(20));
     assert!(out.status.success(), "probe failed: {out:?}");
     String::from_utf8_lossy(&out.stdout).into_owned()
 }

@@ -117,7 +117,7 @@ hwm() ->
 "#;
 
 fn run(cmd: &mut Command) -> String {
-    let out = output_bounded(cmd, Duration::from_secs(120));
+    let out = output_bounded(cmd, Duration::from_secs(60));
     assert!(out.status.success(), "probe failed: {out:?}");
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
