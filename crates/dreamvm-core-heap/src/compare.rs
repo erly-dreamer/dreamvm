@@ -1310,6 +1310,15 @@ pub(crate) fn extract_bitstring<'a, S: CompareSource<'a>>(
 // Iterative Map Pair Collection (`FlatMap` and large-map trie)
 // ============================================================================
 
+/// The `(key, value)` pairs of the map at `map` in iteration order, read from any
+/// [`TermSource`](crate::ets_full::TermSource), including overflow-region terms.
+pub fn map_pairs_in_source<'a, S: crate::ets_full::TermSource<'a>>(
+    src: S,
+    map: RawWord,
+) -> Vec<(RawWord, RawWord)> {
+    collect_map_pairs(crate::ets_full::CmpSrc(src), map)
+}
+
 pub(crate) fn collect_map_pairs<'a, S: CompareSource<'a>>(
     src: S,
     map: RawWord,

@@ -663,6 +663,11 @@ fn decode_impl<'call>(
     let mut parser = Parser::new_arena(opts.dedupe_keys);
     let mut arena = Vec::new();
     let mut stack: Vec<RawWord> = Vec::new();
+    // jiffy's NIF returns an out-of-range number as `{bigdbl, Text}` and finishes the
+    // document; its Erlang `finish_decode/1` then converts each one and raises
+    // `{range, Text}`. A syntax error anywhere therefore wins, and a value
+    // `dedupe_keys` dropped never raises. Each placeholder is a distinct tuple.
+    let mut out_of_range: Vec<(RawWord, Vec<u8>)> = Vec::new();
 
     loop {
         match parser.step_arena(&bytes, &mut arena) {
@@ -685,10 +690,9 @@ fn decode_impl<'call>(
                             bw
                         }
                         ArenaScalar::OutOfRange(sl) => {
-                            let tag = RawWord::atom(env.atoms.intern("range"));
-                            let txt = alloc_binary_raw(&mut env.ctx.heap, sl.as_bytes(&arena));
-                            let reason = alloc_tuple(env, &[tag, txt]);
-                            return raise_cold_raw(ExcClass::Error, reason);
+                            let placeholder = alloc_tuple(env, &[RawWord::nil()]);
+                            out_of_range.push((placeholder, sl.as_bytes(&arena).to_vec()));
+                            placeholder
                         }
                     };
                     stack.push(w);
@@ -765,6 +769,14 @@ fn decode_impl<'call>(
     let Some(res_w) = stack.pop() else {
         return BifRet::err(BifErr::BadArg);
     };
+    if !out_of_range.is_empty()
+        && let Some(text) = first_out_of_range(env, res_w, &out_of_range)
+    {
+        let tag = RawWord::atom(env.atoms.intern("range"));
+        let txt = alloc_binary_raw(&mut env.ctx.heap, &text);
+        let reason = alloc_tuple(env, &[tag, txt]);
+        return raise_cold_raw(ExcClass::Error, reason);
+    }
     if let Some(pos) = trailer_pos {
         let tag = RawWord::atom(env.atoms.intern("has_trailer"));
         let tr = alloc_binary_raw(&mut env.ctx.heap, &bytes[pos..]);
@@ -773,6 +785,62 @@ fn decode_impl<'call>(
     } else {
         BifRet::ok(BifVal::from_raw_unchecked_call(res_w))
     }
+}
+
+/// The text of the first out-of-range placeholder `jiffy:finish_decode/1` would reach:
+/// arrays left to right, a `{Pairs}` object's values in order, and a map's values in
+/// `maps:map/2` iteration order.
+fn first_out_of_range(
+    env: &CoreBifEnv<'_, '_, '_>,
+    root: RawWord,
+    placeholders: &[(RawWord, Vec<u8>)],
+) -> Option<Vec<u8>> {
+    use dreamvm_core_heap::ets_full::TermSource as _;
+    // The heap view also reads terms this decode spilled to the overflow region.
+    let heap = &env.ctx.heap;
+    let cell = |w: RawWord| match heap.object_tail(w, TAG_CONS) {
+        Some([head, tail, ..]) => Some((*head, *tail)),
+        _ => None,
+    };
+    let mut stack = vec![root];
+    while let Some(term) = stack.pop() {
+        if let Some((_, text)) = placeholders.iter().find(|(word, _)| *word == term) {
+            return Some(text.clone());
+        }
+        let mut children = Vec::new();
+        match heap.ptr_tag(term) {
+            Some(TAG_CONS) => {
+                let mut cur = term;
+                while let Some((head, tail)) = cell(cur) {
+                    children.push(head);
+                    cur = tail;
+                }
+            }
+            Some(TAG_TUPLE) => {
+                // `{Pairs}`: each `{Key, Value}`'s value.
+                if let Some([_, pairs]) = heap.object_tail(term, TAG_TUPLE).and_then(|t| t.get(..2))
+                {
+                    let mut cur = *pairs;
+                    while let Some((pair, tail)) = cell(cur) {
+                        if let Some([_, _, value]) =
+                            heap.object_tail(pair, TAG_TUPLE).and_then(|t| t.get(..3))
+                        {
+                            children.push(*value);
+                        }
+                        cur = tail;
+                    }
+                }
+            }
+            Some(TAG_BOXED) => children.extend(
+                dreamvm_core_heap::compare::map_pairs_in_source(heap, term)
+                    .into_iter()
+                    .map(|(_, value)| value),
+            ),
+            _ => {}
+        }
+        stack.extend(children.into_iter().rev());
+    }
+    None
 }
 
 fn cbif_jiffy_encode_1<'call>(

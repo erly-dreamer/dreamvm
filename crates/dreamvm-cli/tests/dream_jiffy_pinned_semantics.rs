@@ -117,6 +117,12 @@ main(_) ->
     show("range", catch_error(<<"[1, 1e400]">>)),
     show("bad_literal", catch_error(<<"[1, tru]">>)),
     show("syntax_beats_range", catch_error(<<"[1e400, ]">>)),
+    %% Range errors come from jiffy:finish_decode/1, after the whole document parsed:
+    %% the first failing value in its traversal order, never a value dedupe_keys dropped.
+    show("first_range", catch_error(<<"[1, 1e400, 2e400]">>)),
+    show("deduped_range", jiffy:decode(<<"{\"a\":1e400,\"a\":1}">>, [dedupe_keys])),
+    show("map_order_range", catch_error(<<"{\"b\":1e500,\"a\":1e400}">>, [return_maps])),
+    show("trailer_range", catch_error(<<"[1e400] x">>, [return_trailer])),
     show("trailing", catch_error(<<"[1]x">>)),
     show("truncated", catch_error(<<"[1,2">>)),
     show("bad_number", catch_error(<<"[01]">>)),
@@ -127,7 +133,10 @@ main(_) ->
     ok.
 
 catch_error(Bin) ->
-    try jiffy:decode(Bin) catch error:Reason -> {error, Reason} end.
+    catch_error(Bin, []).
+
+catch_error(Bin, Opts) ->
+    try jiffy:decode(Bin, Opts) catch error:Reason -> {error, Reason} end.
 
 show(Tag, Value) -> io:format("~s|~0p~n", [Tag, Value]).
 "##;
@@ -176,6 +185,10 @@ fn decode_follows_jiffy_for_options_errors_and_depth() {
         "range|{error,{range,<<\"1e400\">>}}",
         "bad_literal|{error,{5,invalid_literal}}",
         "syntax_beats_range|{error,{9,invalid_json}}",
+        "first_range|{error,{range,<<\"1e400\">>}}",
+        "deduped_range|{[{<<\"a\">>,1}]}",
+        "map_order_range|{error,{range,<<\"1e400\">>}}",
+        "trailer_range|{error,{range,<<\"1e400\">>}}",
         "trailing|{error,{4,invalid_trailing_data}}",
         "truncated|{error,{5,truncated_json}}",
         "bad_number|{error,{2,invalid_number}}",
