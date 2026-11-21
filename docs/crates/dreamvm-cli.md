@@ -148,7 +148,7 @@ drive all CLI execution paths over `CoreVm`:
   boot dispositions: SIGTERM, SIGUSR1, and SIGQUIT handled through
   `erl_signal_server`, SIGCHLD ignored, everything else at its default
   action. A SIGINT trap stops the serve loop in order, and a second SIGINT
-  exits at once. Until the serve loop starts, a SIGTERM that no
+  exits at once. Until `init` reports `started`, a SIGTERM that no
   `erl_signal_server` receives cancels the boot. `dreamvm daemon` adds its
   operator signals as traps that act only while the signal is still at
   `default`: SIGUSR1 writes a live crashdump, SIGUSR2 is logged and ignored,
