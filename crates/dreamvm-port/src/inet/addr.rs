@@ -137,6 +137,38 @@ pub(crate) fn encode(addr: &SocketAddrAny, out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
+/// A `struct sockaddr` as the kernel reported it (`recvmsg(2)`'s source), or
+/// `None` for a family the drivers do not speak.
+pub(crate) fn from_sockaddr(bytes: &[u8]) -> Option<SocketAddrAny> {
+    let family = i32::from(u16::from_ne_bytes(*bytes.first_chunk::<2>()?));
+    let port = || bytes.get(2..4).map(|p| u16::from_be_bytes([p[0], p[1]]));
+    match family {
+        libc::AF_INET => {
+            let ip: [u8; 4] = bytes.get(4..8)?.try_into().ok()?;
+            Some(SocketAddrV4::new(Ipv4Addr::from(ip), port()?).into())
+        }
+        libc::AF_INET6 => {
+            let flow = u32::from_be_bytes(bytes.get(4..8)?.try_into().ok()?);
+            let ip: [u8; 16] = bytes.get(8..24)?.try_into().ok()?;
+            let scope = u32::from_ne_bytes(bytes.get(24..28)?.try_into().ok()?);
+            Some(SocketAddrV6::new(Ipv6Addr::from(ip), port()?, flow, scope).into())
+        }
+        libc::AF_UNIX => {
+            let path = &bytes[2..];
+            // A path ends at its first NUL; an abstract name keeps every byte.
+            let end = path.iter().position(|&b| b == 0).filter(|&n| n > 0);
+            let path = &path[..end.unwrap_or(path.len())];
+            let unix = match path.split_first() {
+                None => SocketAddrUnix::new_unnamed(),
+                Some((0, name)) => SocketAddrUnix::new_abstract_name(name).ok()?,
+                Some(_) => SocketAddrUnix::new(path).ok()?,
+            };
+            Some(unix.into())
+        }
+        _ => None,
+    }
+}
+
 fn local_path(addr: &SocketAddrAny) -> Option<Vec<u8>> {
     let unix = SocketAddrUnix::try_from(addr.clone()).ok()?;
     // An unnamed socket (the kernel reports only the family) has an empty path;

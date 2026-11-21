@@ -6,10 +6,11 @@
 use std::sync::Arc;
 
 use dreamvm_core_actor::kernel::{DetachedTerm, PidSlotDirectory, ProcessSlab, SignalEnvelope};
-use dreamvm_core_heap::etf_wire::local_ref_words;
 use dreamvm_core_heap::origin_alloc::{OriginAlloc, Processes};
 use dreamvm_core_heap::region::{alloc_tracked_bin_box, pack_bytes_le_into_proc_vec};
-use dreamvm_core_word::{RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE};
+use dreamvm_core_word::{
+    HeaderSubtag, HeaderWord, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+};
 
 /// Heap binaries up to this size are copied into the message; larger ones are shared.
 const HEAP_BIN_LIMIT: usize = 64;
@@ -29,6 +30,8 @@ pub(crate) enum Term {
     Bytes(Vec<u8>, Box<Term>),
     /// A tuple.
     Tuple(Vec<Term>),
+    /// A proper list.
+    List(Vec<Term>),
     /// A local reference by its three wire ids.
     Ref([u32; 3]),
     /// `[]`.
@@ -76,6 +79,13 @@ impl Slab {
                 }
                 list
             }
+            Term::List(items) => {
+                let elems: Vec<RawWord> = items.iter().map(|t| self.build(t)).collect();
+                elems
+                    .into_iter()
+                    .rev()
+                    .fold(RawWord::NIL, |tail, head| self.cons(head, tail))
+            }
             Term::Tuple(items) => {
                 let elems: Vec<RawWord> = items.iter().map(|t| self.build(t)).collect();
                 let idx = self.words.len();
@@ -83,11 +93,15 @@ impl Slab {
                 self.words.extend(elems);
                 RawWord::direct(TAG_TUPLE, SPACE_DETACHED, idx)
             }
+            // `prim_inet` tags its sends with `make_ref()`, an ordinary local
+            // reference: `id2` in the header, `id1` and `id0` in the body.
             Term::Ref([id0, id1, id2]) => {
-                let (header, word) = local_ref_words(*id0, *id1, *id2);
                 let idx = self.words.len();
-                self.words.push(header);
-                self.words.push(word);
+                self.words.push(RawWord(
+                    HeaderWord::new(HeaderSubtag::LocalRef, 0, u64::from(*id2)).0,
+                ));
+                self.words
+                    .push(RawWord((u64::from(*id1) << 32) | u64::from(*id0)));
                 RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
             }
         }
@@ -114,6 +128,7 @@ pub(crate) fn detach(term: &Term) -> DetachedTerm {
     DetachedTerm::Slab(ProcessSlab {
         words: slab.words,
         shared_bins: slab.bins,
+        cold_refs: dreamvm_core_actor::kernel::ColdCarriers::default(),
         root,
     })
 }

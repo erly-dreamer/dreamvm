@@ -6,7 +6,7 @@ use std::time::Instant;
 use rustix::io::Errno;
 use rustix::net::{RecvFlags, SendFlags};
 
-use super::opts::Active;
+use super::opts::{self, Active};
 use super::reactor::Ready;
 use super::tcp::split_reply_tag;
 use super::{
@@ -135,17 +135,25 @@ impl Desc {
             cx.inet_reply_error(caller, einval);
             return;
         };
-        if !anc.is_empty() {
-            // Ancillary send data (`tos`, `ttl`, `tclass` cmsgs) has no safe
-            // `sendmsg` encoding here yet.
-            cx.inet_reply_error(caller, cx.atom("enotsup"));
-            return;
-        }
-        self.stats.output(payload.len());
-        let sent = if self.state & F_ACTIVE != 0 {
-            rustix::net::send(fd.as_ref(), payload, SendFlags::empty())
+        let connected = self.state & F_ACTIVE != 0;
+        let sent = if anc.is_empty() {
+            self.stats.output(payload.len());
+            if connected {
+                rustix::net::send(fd.as_ref(), payload, SendFlags::empty())
+            } else {
+                rustix::net::sendto(fd.as_ref(), payload, SendFlags::empty(), &target)
+            }
         } else {
-            rustix::net::sendto(fd.as_ref(), payload, SendFlags::empty(), &target)
+            // `compile_ancillary_data`: the data goes out with `sendmsg`.
+            let dest = std::net::SocketAddr::try_from(target).ok();
+            let (Some(controls), true) = (send_controls(anc), connected || dest.is_some()) else {
+                cx.inet_reply_error(caller, einval);
+                return;
+            };
+            self.stats.output(payload.len());
+            let dest = if connected { None } else { dest };
+            dreamvm_bif_inet::send_datagram_with_controls(fd.as_ref(), payload, dest, &controls)
+                .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))
         };
         match sent {
             Ok(_) => cx.inet_reply_ok(caller),
@@ -165,14 +173,23 @@ impl Desc {
         let mut count = 0;
         for _ in 0..self.opts.read_packets.max(1) {
             let mut buf = vec![0u8; self.opts.bufsz];
+            // Ancillary data comes with `recvmsg`, which the driver uses only
+            // when it was asked for and the socket is not connected.
             let received = if self.state & F_ACTIVE != 0 {
                 rustix::net::recv(fd.as_ref(), &mut buf, RecvFlags::empty())
-                    .map(|(n, _)| (n, self.remote.clone()))
+                    .map(|(n, _)| (n, self.remote.clone(), None))
+            } else if self.opts.recv_cmsgflags != 0 {
+                dreamvm_bif_inet::recv_datagram_with_controls(fd.as_ref(), &mut buf, ANC_BUFF_SIZE)
+                    .map(|d| {
+                        let anc = ancillary_terms(cx, &d.controls);
+                        (d.len, addr::from_sockaddr(&d.source), Some(anc))
+                    })
+                    .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))
             } else {
                 rustix::net::recvfrom(fd.as_ref(), &mut buf, RecvFlags::empty())
-                    .map(|(n, _, from)| (n, from))
+                    .map(|(n, _, from)| (n, from, None))
             };
-            let (n, from) = match received {
+            let (n, from, anc) = match received {
                 Ok(got) => got,
                 Err(Errno::AGAIN | Errno::INTR) => {
                     if self.opts.active == Active::Passive {
@@ -203,7 +220,7 @@ impl Desc {
             if addr_bytes.is_empty() {
                 addr_bytes.push(0);
             }
-            self.deliver_datagram(cx, from.as_ref(), &addr_bytes, &buf);
+            self.deliver_datagram(cx, from.as_ref(), &addr_bytes, &buf, anc);
             count += 1;
             if self.opts.active == Active::Passive {
                 self.timer = None;
@@ -220,6 +237,7 @@ impl Desc {
         from: Option<&rustix::net::SocketAddrAny>,
         addr_bytes: &[u8],
         payload: &[u8],
+        anc: Option<Term>,
     ) {
         if self.opts.active == Active::Passive {
             let Some(op) = self.op.take() else {
@@ -233,6 +251,11 @@ impl Desc {
             } else {
                 head.extend_from_slice(&payload[..hsz]);
                 Term::Bytes(head, Box::new(Term::Bin(payload[hsz..].to_vec())))
+            };
+            // `{[F | AddrData], AncData}` when ancillary data was asked for.
+            let data = match anc {
+                Some(anc) => Term::Tuple(vec![data, anc]),
+                None => data,
             };
             cx.async_ok(op, data);
             return;
@@ -248,7 +271,11 @@ impl Desc {
                     )
                 });
             let data = self.data_term(payload);
-            cx.tagged(cx.atoms().udp, vec![ip, port, data]);
+            let fields = match anc {
+                Some(anc) => vec![ip, port, anc, data],
+                None => vec![ip, port, data],
+            };
+            cx.tagged(cx.atoms().udp, fields);
         } else {
             let mut bytes = addr_bytes.to_vec();
             bytes.extend_from_slice(payload);
@@ -256,4 +283,53 @@ impl Desc {
         }
         self.check_active_to_passive(cx);
     }
+}
+
+/// `ANC_BUFF_SIZE`: room for received ancillary data.
+const ANC_BUFF_SIZE: usize = 1024;
+
+/// `udp_parse_ancillary_data`: `[{tos | tclass | ttl, N}]` from the controls the
+/// driver knows; others are skipped. The value is read at its own width.
+fn ancillary_terms(cx: &Ctx<'_>, controls: &[(i32, i32, Vec<u8>)]) -> Term {
+    let items = controls
+        .iter()
+        .filter_map(|(level, kind, data)| {
+            let name = match (*level, *kind) {
+                (libc::IPPROTO_IP, libc::IP_TOS | libc::IP_RECVTOS) => "tos",
+                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS | libc::IPV6_RECVTCLASS) => "tclass",
+                (libc::IPPROTO_IP, libc::IP_TTL | libc::IP_RECVTTL) => "ttl",
+                _ => return None,
+            };
+            let value = match data.len() {
+                1 => i64::from(data[0]),
+                2 => i64::from(u16::from_ne_bytes([data[0], data[1]])),
+                4 => i64::from(u32::from_ne_bytes(data[..4].try_into().ok()?)),
+                8 => i64::try_from(u64::from_ne_bytes(data[..8].try_into().ok()?)).ok()?,
+                _ => 0,
+            };
+            Some(Term::Tuple(vec![
+                Term::Atom(cx.atom(name)),
+                Term::Int(value),
+            ]))
+        })
+        .collect();
+    Term::List(items)
+}
+
+/// `compile_ancillary_data`: `<<Opt:8, Value:32>>` items as `(level, type, value)`
+/// controls, `None` for an unknown option or a short item.
+fn send_controls(mut anc: &[u8]) -> Option<Vec<(i32, i32, i32)>> {
+    let mut controls = Vec::new();
+    while let Some((&opt, rest)) = anc.split_first() {
+        let (value, rest) = rest.split_first_chunk::<4>()?;
+        let (level, kind) = match opt {
+            opts::TOS => (libc::IPPROTO_IP, libc::IP_TOS),
+            opts::TTL => (libc::IPPROTO_IP, libc::IP_TTL),
+            opts::TCLASS => (libc::IPPROTO_IPV6, libc::IPV6_TCLASS),
+            _ => return None,
+        };
+        controls.push((level, kind, i32::from_be_bytes(*value)));
+        anc = rest;
+    }
+    Some(controls)
 }

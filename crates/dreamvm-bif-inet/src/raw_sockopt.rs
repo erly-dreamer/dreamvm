@@ -318,6 +318,78 @@ pub(crate) fn recvmsg_ordinal(
     ))
 }
 
+/// A datagram read with its ancillary data (`recvmsg(2)`).
+pub struct ControlledDatagram {
+    /// The bytes read into the buffer.
+    pub len: usize,
+    /// The source `struct sockaddr`, cut to its reported length.
+    pub source: Vec<u8>,
+    /// Each complete control message as `(level, type, data)`.
+    pub controls: Vec<(i32, i32, Vec<u8>)>,
+}
+
+/// Reads one datagram into `buf` with up to `control_capacity` bytes of
+/// ancillary data.
+///
+/// # Errors
+/// The `recvmsg(2)` error.
+pub fn recv_datagram_with_controls(
+    fd: impl AsFd,
+    buf: &mut [u8],
+    control_capacity: usize,
+) -> io::Result<ControlledDatagram> {
+    let message = recvmsg_ordinal(fd.as_fd().as_raw_fd(), buf, control_capacity, 0)?;
+    let mut controls = Vec::new();
+    let mut offset = 0;
+    while let Some(Ok(header)) = received_control_header(&message.control, offset) {
+        controls.push((
+            header.level,
+            header.kind,
+            message.control[header.data].to_vec(),
+        ));
+        offset = header.next;
+    }
+    Ok(ControlledDatagram {
+        len: message.count,
+        source: message.address,
+        controls,
+    })
+}
+
+/// Sends one datagram with integer control messages `(level, type, value)`,
+/// to `dest` or to the connected peer (`sendmsg(2)`). At most two controls fit,
+/// the room `inet_drv.c` gives them.
+///
+/// # Errors
+/// `EINVAL` when the controls do not fit, otherwise the `sendmsg(2)` error.
+pub fn send_datagram_with_controls(
+    fd: impl AsFd,
+    data: &[u8],
+    dest: Option<std::net::SocketAddr>,
+    controls: &[(i32, i32, i32)],
+) -> io::Result<usize> {
+    // SAFETY: a pure layout computation.
+    let capacity = 2 * unsafe { libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) } as usize;
+    let controls: Vec<SendControl> = controls
+        .iter()
+        .map(|&(level, kind, value)| SendControl {
+            level,
+            kind,
+            data: value.to_ne_bytes().to_vec(),
+        })
+        .collect();
+    let control = sendmsg_control(&controls, capacity)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let dest = dest.map(socket2::SockAddr::from);
+    sendmsg_ordinal(
+        fd.as_fd().as_raw_fd(),
+        &[data.to_vec()],
+        0,
+        dest.as_ref(),
+        &control,
+    )
+}
+
 /// One received message of a `recvmmsg(2)` batch and its data bytes.
 pub(crate) struct ReceivedBatchMessage {
     pub bytes: Vec<u8>,
