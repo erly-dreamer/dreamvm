@@ -2197,6 +2197,15 @@ pub trait CoreSubsystemHooks: Send + Sync {
         }
     }
 
+    /// The `net_kernel` process's answer to address request `req_id`, which a dial
+    /// sent it (`dreamvm_internal:address_reply/2`): the peer's distribution
+    /// address, or `None` when its `epmd_module` could not resolve it.
+    fn dist_address_reply(&self, req_id: u64, address: Option<std::net::SocketAddr>) {
+        if let Some(delegate) = self.dist_delegate() {
+            delegate.dist_address_reply(req_id, address);
+        }
+    }
+
     /// Starts distribution for `net_kernel:start/1,2` without blocking the caller's scheduler.
     ///
     /// On `Ok(())` the owner later sends `{Ref, Result}` to `caller_pid`, where `Ref` is

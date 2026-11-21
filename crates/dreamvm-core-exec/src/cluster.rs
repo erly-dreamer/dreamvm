@@ -2969,6 +2969,65 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
             }
             Some(Ok(RawWord::atom(ATOM_OK)))
         }
+        // `dreamvm_net_kernel`'s answer to a dial's address request: `{ok, Ip, Port}`
+        // with an IPv4 or IPv6 address tuple, or `error`.
+        ("dreamvm_internal", "address_reply", 2) => {
+            let Some(req_id) = env.regs[0].as_small().and_then(|i| u64::try_from(i).ok()) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let reply_w = env.regs[1];
+            let address = env
+                .heap
+                .with_turn_read(reply_w, |read, bw| {
+                    if read.tuple_arity(bw)? != 3
+                        || read.tuple_element_1based(bw, 1)?.raw() != RawWord::atom(ATOM_OK)
+                    {
+                        return None;
+                    }
+                    let ip_w = read.tuple_element_1based(bw, 2)?;
+                    let port =
+                        u16::try_from(read.tuple_element_1based(bw, 3)?.raw().as_small()?).ok()?;
+                    let part = |i: usize| read.tuple_element_1based(ip_w, i)?.raw().as_small();
+                    let ip = match read.tuple_arity(ip_w)? {
+                        4 => {
+                            let mut octets = [0u8; 4];
+                            for (i, o) in octets.iter_mut().enumerate() {
+                                *o = u8::try_from(part(i + 1)?).ok()?;
+                            }
+                            std::net::IpAddr::from(octets)
+                        }
+                        8 => {
+                            let mut segments = [0u16; 8];
+                            for (i, g) in segments.iter_mut().enumerate() {
+                                *g = u16::try_from(part(i + 1)?).ok()?;
+                            }
+                            std::net::IpAddr::from(segments)
+                        }
+                        _ => return None,
+                    };
+                    Some(std::net::SocketAddr::new(ip, port))
+                })
+                .flatten();
+            if address.is_none() && reply_w.as_atom() != Some(ATOM_ERROR) {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            if let Some(subs) = kctx.dir.subsystems() {
+                subs.dist_address_reply(req_id, address);
+            }
+            Some(Ok(RawWord::atom(ATOM_OK)))
+        }
         ("dreamvm_internal", "stop_distribution", 0) => {
             let stopped = kctx.dir.subsystems().is_some_and(|s| s.dist_stop());
             Some(Ok(RawWord::atom(if stopped {

@@ -27,7 +27,9 @@ and `sync_nodes_optional` peers can connect while kernel waits for them.
 `inet_tcp_dist` listen sequence, so a custom `epmd_module` chooses the listen
 port (`listen_port_please/2`) and registers the name (`register_node/3`) from
 the `net_kernel` process, and its creation names the node, as under OTP. OTP's
-`erl_epmd` holds the EPMD registration for a default node. `ERL_EPMD_PORT` now
+`erl_epmd` holds the EPMD registration for a default node. Its dials resolve
+peers through the same module (`address_please/3`, then `port_please/2`), so a
+node started this way can run without EPMD. `ERL_EPMD_PORT` now
 reaches `erl` as the `-epmd_port` init flag, as erlexec passes it.
 
 An exit signal from another node now names the remote process. A process that

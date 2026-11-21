@@ -412,6 +412,16 @@ pub trait CoreCookieResolver: Send + Sync {
     fn cookie_for(&self, peer: &NodeName) -> erly_erldist::AcceptCookieFuture;
 }
 
+/// Where a dial to a peer connects, as the node's `epmd_module` answers it
+/// (`address_please/3`, then `port_please/2` when only an address came back).
+pub trait CorePeerResolver: Send + Sync {
+    /// The peer's distribution address, or `None` when it cannot be resolved.
+    fn address_of(
+        &self,
+        peer: &NodeName,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<SocketAddr>> + Send>>;
+}
+
 /// Direction in which a peer connection was established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorePeerDirection {
@@ -1116,6 +1126,8 @@ struct CoreSharedState {
     /// The VM's local-closure resolver, handed to every connection's encoder.
     local_funs: std::sync::RwLock<Option<dreamvm_core_heap::etf_wire::SharedLocalFunResolver>>,
     cookie_resolver: RwLock<Option<Arc<dyn CoreCookieResolver>>>,
+    /// Resolves a dial's peer address in place of this node's own EPMD lookup.
+    peer_resolver: RwLock<Option<Arc<dyn CorePeerResolver>>>,
     /// Resolves the VM's system logger (`erlang:system_logger/1`) for emulator reports.
     system_logger: std::sync::RwLock<Option<SystemLoggerFn>>,
     has_link_faults: AtomicBool,
@@ -1399,6 +1411,7 @@ impl CoreDreamNode {
             auto_spawn_beam_actors: AtomicBool::new(false),
             local_funs: std::sync::RwLock::new(None),
             cookie_resolver: RwLock::new(None),
+            peer_resolver: RwLock::new(None),
             system_logger: std::sync::RwLock::new(None),
             has_link_faults: AtomicBool::new(false),
             link_faults: Mutex::new(crate::link_fault::LinkFaultController::default()),
@@ -1672,6 +1685,16 @@ impl CoreDreamNode {
         *self
             .shared
             .cookie_resolver
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
+    }
+
+    /// Resolves every later dial's peer address through `resolver`, as OTP's
+    /// `inet_tcp_dist` setup asks the `epmd_module`, instead of this node's EPMD.
+    pub fn set_peer_resolver(&self, resolver: Arc<dyn CorePeerResolver>) {
+        *self
+            .shared
+            .peer_resolver
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
     }
@@ -2019,12 +2042,47 @@ impl CoreDreamNode {
         .await
     }
 
+    /// Where a dial to `peer` connects: the peer resolver's answer when one is
+    /// installed, otherwise `ERL_DIST_PORT` or this node's EPMD lookup.
+    async fn peer_address(&self, peer: &NodeName) -> Result<SocketAddr, CoreNodeError> {
+        let resolver = self
+            .shared
+            .peer_resolver
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(resolver) = resolver {
+            return time::timeout(self.connect_timeout, resolver.address_of(peer))
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| CoreNodeError::PeerNotRegistered { peer: peer.clone() });
+        }
+        let peer_port = if let Some(fixed_port) = self.erl_dist_port {
+            fixed_port
+        } else {
+            let epmd = EpmdClient::new(self.epmd_addr);
+            let resp = time::timeout(self.connect_timeout, epmd.port_please(peer.name()))
+                .await
+                .map_err(|_| EpmdTokioError::Timeout {
+                    stage: erly_epmd_tokio::TimeoutStage::Read,
+                })??;
+            match resp {
+                PortResponse::Found(reg) => reg.port,
+                PortResponse::NotFound { .. } => {
+                    return Err(CoreNodeError::PeerNotRegistered { peer: peer.clone() });
+                }
+            }
+        };
+        resolve_peer_socket_addr(peer.host(), peer_port, self.connect_timeout).await
+    }
+
     /// Connects to `peer` (OTP `net_kernel:connect_node/1`).
     ///
     /// Returns `Ok(true)` when connected (or connecting to self), or `Err` on failure.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if EPMD resolution, TCP/TLS connect, or handshake fails.
+    /// Returns [`CoreNodeError`] if address resolution, TCP/TLS connect, or handshake fails.
     pub async fn connect_node(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
         if *peer == self.shared.local_name() || self.is_connected(peer) {
             return Ok(true);
@@ -2055,25 +2113,7 @@ impl CoreDreamNode {
             known.insert(peer.clone());
         }
 
-        let peer_port = if let Some(fixed_port) = self.erl_dist_port {
-            fixed_port
-        } else {
-            let epmd = EpmdClient::new(self.epmd_addr);
-            let resp = time::timeout(self.connect_timeout, epmd.port_please(peer.name()))
-                .await
-                .map_err(|_| EpmdTokioError::Timeout {
-                    stage: erly_epmd_tokio::TimeoutStage::Read,
-                })??;
-            match resp {
-                PortResponse::Found(reg) => reg.port,
-                PortResponse::NotFound { .. } => {
-                    return Err(CoreNodeError::PeerNotRegistered { peer: peer.clone() });
-                }
-            }
-        };
-
-        let peer_addr =
-            resolve_peer_socket_addr(peer.host(), peer_port, self.connect_timeout).await?;
+        let peer_addr = self.peer_address(peer).await?;
 
         let dial_token = self.shared.next_dial_id.fetch_add(1, Ordering::Relaxed);
         {

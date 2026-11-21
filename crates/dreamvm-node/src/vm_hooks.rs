@@ -81,7 +81,7 @@ use erly_symbols::NodeName;
 
 use crate::core_node::{
     CoreCookieResolver, CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts,
-    CoreNodeError, CoreNodeTypeOpt, CoreNodesKind, TxAdmission,
+    CoreNodeError, CoreNodeTypeOpt, CoreNodesKind, CorePeerResolver, TxAdmission,
 };
 use crate::{EpmdLease, EpmdOwnership};
 
@@ -294,14 +294,17 @@ impl NodeVmHooks {
             },
             None => DistState::default(),
         };
-        let auth_cookies = Arc::new(AuthCookies {
-            pending: Mutex::new(HashMap::new()),
+        let net_kernel_requests = Arc::new(NetKernelRequests {
+            cookies: Mutex::new(HashMap::new()),
+            addresses: Mutex::new(HashMap::new()),
             next_request: AtomicU64::new(1),
             dir: Arc::clone(&parts.dir),
             atoms: Arc::clone(&parts.atoms),
         });
         if let Some(node) = &state.node {
-            node.set_cookie_resolver(Arc::clone(&auth_cookies) as Arc<dyn CoreCookieResolver>);
+            node.set_cookie_resolver(
+                Arc::clone(&net_kernel_requests) as Arc<dyn CoreCookieResolver>
+            );
         }
         Self {
             dir: Arc::clone(&parts.dir),
@@ -311,7 +314,7 @@ impl NodeVmHooks {
                 dir: parts.dir,
                 identity: parts.identity,
                 atoms: parts.atoms,
-                auth_cookies,
+                net_kernel_requests,
             }),
             tokio_handle: tokio,
             nodes_table: parts.nodes,
@@ -333,46 +336,57 @@ struct DistSlot {
     dir: Arc<PidSlotDirectory>,
     identity: Arc<dyn NodeVmIdentity>,
     atoms: Arc<AtomTable>,
-    auth_cookies: Arc<AuthCookies>,
+    net_kernel_requests: Arc<NetKernelRequests>,
 }
 
-/// Handshake cookies from this VM's `auth` process. Each handshake sends the
-/// `net_kernel` process `{dreamvm_cookie_request, Id, Node}`; it runs
-/// `auth:get_cookie(Node)` and answers through `dreamvm_internal:cookie_reply/2`.
+/// The questions native distribution asks this VM's `net_kernel` process, each a
+/// `{Tag, Id, Node}` message it answers through a `dreamvm_internal` BIF:
+///
+/// - a handshake's cookie (`dreamvm_cookie_request`, `cookie_reply/2`), which
+///   `auth:get_cookie(Node)` decides;
+/// - a dial's peer address (`dreamvm_address_request`, `address_reply/2`), which
+///   the `epmd_module`'s `address_please/3` and `port_please/2` decide, as
+///   `inet_tcp_dist`'s setup asks them.
+///
 /// A VM without a `net_kernel` process keeps its node's own cookie table.
-struct AuthCookies {
-    pending: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<CoreCookieReply>>>,
+struct NetKernelRequests {
+    cookies: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<CoreCookieReply>>>,
+    addresses: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Option<SocketAddr>>>>,
     next_request: AtomicU64,
     dir: Arc<PidSlotDirectory>,
     atoms: Arc<AtomTable>,
 }
 
-impl AuthCookies {
-    fn answer(&self, req_id: u64, reply: CoreCookieReply) {
-        let waiter = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&req_id);
+impl NetKernelRequests {
+    fn answer_cookie(&self, req_id: u64, reply: CoreCookieReply) {
+        let waiter = lock_dist(&self.cookies).remove(&req_id);
         if let Some(waiter) = waiter {
             let _ = waiter.send(reply);
         }
     }
-}
 
-impl CoreCookieResolver for AuthCookies {
-    fn cookie_for(&self, peer: &NodeName) -> erly_erldist::AcceptCookieFuture {
-        use erly_erldist::CookieResolverError;
+    fn answer_address(&self, req_id: u64, address: Option<SocketAddr>) {
+        let waiter = lock_dist(&self.addresses).remove(&req_id);
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(address);
+        }
+    }
+
+    /// Sends `{tag, Id, Peer}` to `net_kernel`, registering `waiter` under `Id`
+    /// first. Returns `false`, registering nothing, when no `net_kernel` runs.
+    fn ask<T>(
+        &self,
+        tag: &str,
+        peer: &NodeName,
+        waiters: &Mutex<HashMap<u64, tokio::sync::oneshot::Sender<T>>>,
+        waiter: tokio::sync::oneshot::Sender<T>,
+    ) -> bool {
         let Some(net_kernel) = self.dir.whereis_name(self.atoms.intern("net_kernel")) else {
-            return Box::pin(std::future::ready(Ok(None)));
+            return false;
         };
         let req_id = self.next_request.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(req_id, tx);
-        let request = self.atoms.intern("dreamvm_cookie_request");
+        lock_dist(waiters).insert(req_id, waiter);
+        let request = self.atoms.intern(tag);
         let peer_atom = self.atoms.intern(peer.as_str());
         let payload = build_detached_tuple_on_fresh_owner(|owner| {
             alloc_tuple_on_owner(
@@ -391,6 +405,30 @@ impl CoreCookieResolver for AuthCookies {
                 payload,
             },
         );
+        true
+    }
+}
+
+impl CorePeerResolver for NetKernelRequests {
+    fn address_of(
+        &self,
+        peer: &NodeName,
+    ) -> Pin<Box<dyn Future<Output = Option<SocketAddr>> + Send>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if !self.ask("dreamvm_address_request", peer, &self.addresses, tx) {
+            return Box::pin(std::future::ready(None));
+        }
+        Box::pin(async move { rx.await.ok().flatten() })
+    }
+}
+
+impl CoreCookieResolver for NetKernelRequests {
+    fn cookie_for(&self, peer: &NodeName) -> erly_erldist::AcceptCookieFuture {
+        use erly_erldist::CookieResolverError;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if !self.ask("dreamvm_cookie_request", peer, &self.cookies, tx) {
+            return Box::pin(std::future::ready(Ok(None)));
+        }
         Box::pin(async move {
             match rx.await {
                 Ok(CoreCookieReply::Cookie(cookie)) => Ok(Some(cookie)),
@@ -413,8 +451,8 @@ struct DistState {
     boot_bound: Option<BoundNode>,
     /// The accept loop and EPMD lease of the boot node.
     boot_runtime: Option<CoreDistributionRuntime>,
-    /// An on-demand bring-up is in flight.
-    starting: bool,
+    /// The `net_kernel` process whose on-demand bring-up is in flight.
+    starting: Option<RawWord>,
     /// The listening node an on-demand bring-up is binding and registering.
     pending: Option<PendingNode>,
     /// The identity an on-demand node replaced, restored when it stops.
@@ -502,7 +540,7 @@ impl DistSlot {
         started: Result<StartedNode, NodeStartError>,
     ) {
         let mut state = lock_dist(&self.state);
-        state.starting = false;
+        state.starting = None;
         let started = match started {
             Ok(started) => started,
             Err(error) => {
@@ -541,9 +579,12 @@ impl DistSlot {
             self.identity
                 .adopt(VmIdentity::new(&self.atoms, &name, started.node.creation()));
         }
+        started.node.set_cookie_resolver(
+            Arc::clone(&self.net_kernel_requests) as Arc<dyn CoreCookieResolver>
+        );
         started
             .node
-            .set_cookie_resolver(Arc::clone(&self.auth_cookies) as Arc<dyn CoreCookieResolver>);
+            .set_peer_resolver(Arc::clone(&self.net_kernel_requests) as Arc<dyn CorePeerResolver>);
         for &(pid, opts) in &state.node_monitors {
             let _ = started.node.monitor_nodes(pid, true, opts);
         }
@@ -574,7 +615,7 @@ impl DistSlot {
                 DistReply::Listen(node_atom)
             }
             Err(error) => {
-                state.starting = false;
+                state.starting = None;
                 Self::start_error_reply(error)
             }
         };
@@ -608,7 +649,7 @@ fn lock_any<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn lock_dist(state: &Mutex<DistState>) -> std::sync::MutexGuard<'_, DistState> {
+fn lock_dist<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1602,7 +1643,13 @@ impl CoreSubsystemHooks for NodeVmHooks {
     }
 
     fn dist_cookie_reply(&self, req_id: u64, reply: CoreCookieReply) {
-        self.dist.auth_cookies.answer(req_id, reply);
+        self.dist.net_kernel_requests.answer_cookie(req_id, reply);
+    }
+
+    fn dist_address_reply(&self, req_id: u64, address: Option<SocketAddr>) {
+        self.dist
+            .net_kernel_requests
+            .answer_address(req_id, address);
     }
 
     fn dist_start(
@@ -1656,13 +1703,18 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 self.dist.reply(caller_pid, reply_ref_id, DistReply::Ok);
                 return Ok(());
             }
-            if state.starting {
-                return Err(atoms.intern("already_started"));
+            if let Some(owner) = state.starting {
+                if self.dir.is_alive(owner) {
+                    return Err(atoms.intern("already_started"));
+                }
+                // Its `net_kernel` died mid-start: nothing will publish or release
+                // the node it was binding, so this start replaces it.
+                state.pending = None;
             }
             if self.dist.bringup.is_none() || self.tokio_handle.is_none() {
                 return Err(atoms.intern("not_supported"));
             }
-            state.starting = true;
+            state.starting = Some(caller_pid);
         }
         let (Some(bringup), Some(rt)) = (&self.dist.bringup, &self.tokio_handle) else {
             return Err(atoms.intern("not_supported"));
@@ -1726,7 +1778,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         else {
             return Err(ATOM_BADARG);
         };
-        state.starting = false;
+        state.starting = None;
         let _enter = rt.enter();
         let started = prepared
             .node
@@ -1765,7 +1817,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
             if state.pending.take().is_some() {
                 // Abandoned between bring-up and publication: the listener and
                 // EPMD lease close with it, and the VM was never renamed.
-                state.starting = false;
+                state.starting = None;
                 return true;
             }
             let Some(runtime) = state.runtime.take() else {

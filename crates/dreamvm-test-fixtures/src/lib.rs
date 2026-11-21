@@ -624,6 +624,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "Elixir.PortedNif.Native",
     "elixir_uri_path_override",
     "on_demand_registrar_probe",
+    // Custom epmd_module resolving dial addresses without EPMD.
+    // Source: sources/address_resolver_probe.erl. OTP 29.0.5.
+    "address_resolver_probe",
     // Internal integer-parser protocol through a real call_ext to the OTP BIF.
     "erts_internal_integer_oracle",
     // crypto:supports(ciphers) and the absent generic aes_ofb alias.
