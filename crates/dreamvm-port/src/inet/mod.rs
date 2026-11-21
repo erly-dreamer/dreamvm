@@ -29,7 +29,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use dreamvm_bif_inet::inet_drv_ctl;
+use dreamvm_bif_inet::{in_network_namespace, inet_drv_ctl};
 use dreamvm_core_actor::io_port_driver::{
     DirectoryIoTrapHost, PortConfig, PortDriver, PortDriverKind, PortError, PortTable,
     SyncWriteOutcome,
@@ -633,7 +633,7 @@ impl Desc {
                 let fd = fd.as_fd();
                 match cmd {
                     req::GETIFLIST => reply(inet_drv_ctl::getiflist(fd)),
-                    req::GETIFADDRS => reply(inet_drv_ctl::getifaddrs()),
+                    req::GETIFADDRS => reply(self.in_netns(inet_drv_ctl::getifaddrs)),
                     req::IFGET => reply(inet_drv_ctl::ifget(fd, data)),
                     _ => reply(inet_drv_ctl::ifset(fd, data).map(|()| Vec::new())),
                 }
@@ -829,7 +829,15 @@ impl Desc {
             .into(),
         };
         let flags = rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC;
-        match rustix::net::socket_with(family.os(), sock_type, flags, protocol) {
+        let created = self.in_netns(|| {
+            Ok(rustix::net::socket_with(
+                family.os(),
+                sock_type,
+                flags,
+                protocol,
+            )?)
+        });
+        match created {
             Ok(fd) => {
                 self.socket = Some(Arc::new(fd));
                 self.family = Some(family);
@@ -837,7 +845,15 @@ impl Desc {
                 self.select_active_datagrams();
                 ok(&[])
             }
-            Err(e) => errno_reply(e),
+            Err(e) => io_error_reply(&e),
+        }
+    }
+
+    /// Runs `f` in the `netns` option's network namespace, if one is set.
+    fn in_netns<T>(&self, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+        match &self.opts.netns {
+            Some(path) => in_network_namespace(path, f),
+            None => f(),
         }
     }
 
@@ -1258,11 +1274,12 @@ fn ok(payload: &[u8]) -> Vec<u8> {
 fn reply(result: std::io::Result<impl AsRef<[u8]>>) -> Vec<u8> {
     match result {
         Ok(payload) => ok(payload.as_ref()),
-        Err(e) => {
-            let errno = rustix::io::Errno::from_io_error(&e).unwrap_or(rustix::io::Errno::IO);
-            error(&errno_str(errno))
-        }
+        Err(e) => io_error_reply(&e),
     }
+}
+
+fn io_error_reply(e: &std::io::Error) -> Vec<u8> {
+    errno_reply(rustix::io::Errno::from_io_error(e).unwrap_or(rustix::io::Errno::IO))
 }
 
 fn error(name: &str) -> Vec<u8> {

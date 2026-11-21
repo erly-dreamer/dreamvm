@@ -1,4 +1,5 @@
-//! Raw `setsockopt(2)`, `getsockopt(2)`, `SO_LINGER`, and Unix `sendto` address helpers.
+//! Raw `setsockopt(2)`, `getsockopt(2)`, `SO_LINGER`, Unix `sendto` address and
+//! network namespace helpers.
 #![allow(unsafe_code)]
 
 use std::io;
@@ -94,6 +95,34 @@ pub(crate) fn local_sun_path(address: &socket2::SockAddr) -> &[u8] {
     // SAFETY: the storage behind `as_ptr` is a full `sockaddr_un` for an
     // `AF_UNIX` address, and `length` is clamped to its `sun_path` field.
     unsafe { std::slice::from_raw_parts(address.as_ptr().cast::<u8>().add(offset), length) }
+}
+
+/// Runs `f` on the calling thread inside the network namespace the file at `path`
+/// names, then moves the thread back to the namespace of `/proc/self/ns/net`.
+/// This is how `inet_drv.c` brackets a socket's creation and `getifaddrs(3)`
+/// (`setns(2)` with `CLONE_NEWNET`). Only the calling thread changes namespace,
+/// and only `f` runs on it meanwhile.
+///
+/// # Errors
+/// The error opening either namespace file or entering `path`'s, otherwise
+/// `f`'s. When the thread cannot move back, a value `f` produced is dropped and
+/// that failure is returned instead.
+pub fn in_network_namespace<T>(path: &[u8], f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    use std::os::unix::ffi::OsStrExt;
+
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
+
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+    let current = open("/proc/self/ns/net", flags, Mode::empty())?;
+    let target = open(std::ffi::OsStr::from_bytes(path), flags, Mode::empty())?;
+    move_into_link_name_space(target.as_fd(), Some(LinkNameSpaceType::Network))?;
+    drop(target);
+    let result = f();
+    match move_into_link_name_space(current.as_fd(), Some(LinkNameSpaceType::Network)) {
+        Ok(()) => result,
+        Err(e) => result.and(Err(e.into())),
+    }
 }
 
 /// Apply an arbitrary byte payload via `setsockopt(2)`.

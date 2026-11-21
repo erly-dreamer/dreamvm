@@ -49,6 +49,7 @@ const RAW: u8 = 34;
 const SEND_TIMEOUT_CLOSE: u8 = 35;
 const MSGQ_HIWTRMRK: u8 = 36;
 const MSGQ_LOWTRMRK: u8 = 37;
+const NETNS: u8 = 38;
 const SHOW_ECONNRESET: u8 = 39;
 const LINE_DELIM: u8 = 40;
 pub(super) const TCLASS: u8 = 41;
@@ -127,6 +128,8 @@ pub(super) struct Opts {
     pub(super) read_packets: u32,
     pub(super) recv_cmsgflags: u8,
     pub(super) debug: bool,
+    /// The network namespace file `OPEN` creates the socket in.
+    pub(super) netns: Option<Vec<u8>>,
 }
 
 impl Opts {
@@ -156,6 +159,7 @@ impl Opts {
             read_packets: if proto == InetProto::Udp { 5 } else { 0 },
             recv_cmsgflags: 0,
             debug: false,
+            netns: None,
         }
     }
 
@@ -169,6 +173,7 @@ impl Opts {
             buffer_set: false,
             recv_cmsgflags: 0,
             debug: false,
+            netns: None,
             ..self.clone()
         }
     }
@@ -361,6 +366,12 @@ pub(super) fn set(desc: &mut Desc, cx: &mut Ctx<'_>, data: &[u8]) -> Option<SetT
                     o.msgq_low = v;
                     o.msgq_high = o.msgq_high.max(v);
                 }
+            }
+            NETNS => {
+                // The driver keeps the path as a C string.
+                let path = r.take(usize::try_from(ival).ok()?)?;
+                let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+                o.netns = Some(path[..end].to_vec());
             }
             SEND_TIMEOUT if stream => o.send_timeout = u32::try_from(ival).ok(),
             SEND_TIMEOUT_CLOSE if stream => o.send_timeout_close = ival,
@@ -603,6 +614,13 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
             DELAY_SEND => i32::from(o.delay_send),
             MSGQ_HIWTRMRK => o.msgq_high.min(i32::MAX as usize) as i32,
             MSGQ_LOWTRMRK => o.msgq_low.min(i32::MAX as usize) as i32,
+            NETNS => {
+                let Some(path) = &o.netns else { continue };
+                out.push(code);
+                out.extend_from_slice(&(path.len() as u32).to_be_bytes());
+                out.extend_from_slice(path);
+                continue;
+            }
             SHOW_ECONNRESET | READ_AHEAD if !stream => continue,
             SHOW_ECONNRESET => i32::from(o.show_econnreset),
             READ_AHEAD => i32::from(o.read_ahead),
