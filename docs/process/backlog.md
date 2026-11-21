@@ -250,10 +250,21 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   local references onto OTP's layout on encode and back on decode; the decoder
   can then reject this node's oversized first word as `dec_term` does
   (`dream_identity_provenance_lifecycle_diff`'s oversized reference row).
-- **Funs decoded outside `binary_to_term`.** Distribution receive and a NIF's
-  `enif_binary_to_term` keep a fun of loaded code as a wire fun, which runs
-  but is not `=:=` the local fun; `binary_to_term/1,2` resolves it as OTP's
-  `dec_term` does. Give those decoders the code server's `DecodeCode`.
+- **Pid order across nodes.** `compare.rs`'s `cmp_port_or_pid` orders every
+  local pid before every external one, and two external pids by node slot
+  first. OTP orders pids by serial, then number, then node (`pid_common` in
+  `utils.c`). `global`'s lockers each sort `[self(), HisLocker]` into the lock
+  id, so a DREAM node and its peer build different ids, neither lock is set,
+  and `global:sync/0` waits forever with the peer `pending`. This blocks every
+  corpus case that starts a peer through `kernel_test_lib:start_node/3`.
+- **Remote spawn of a fun with a boxed free variable.** A `DOP_SPAWN_REQUEST`
+  to a DREAM node whose fun closes over a tuple (`spawn(Node, fun() -> T end)`)
+  kills the child, and the uncaught-exception report then panics the VM in
+  `copy_owner_to_slab_rec` ("valid header in DetachedTerm::from_owner").
+  The same fun sent as a message runs correctly.
+- **Local fun equality after `binary_to_term`.** For a local fun `F`, even one
+  with no free variables, `binary_to_term(term_to_binary(F)) =:= F` is `false`
+  where OTP answers `true`.
 - **Trace-session handle parity.** Validate `trace_session_create/3` name,
   tracer, and options, use monotonic weak identity and true Erlang reference
   semantics for strong handles, and scope handles explicitly per VM.

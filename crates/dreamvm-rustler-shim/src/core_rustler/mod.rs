@@ -25,7 +25,7 @@ use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, ResourceArc as ColdResourceArc,
 };
 use dreamvm_core_heap::etf_wire::{
-    ActiveExport, DecodeCode, DetachedEtfSlab, EtfDecodeOpts, EtfEncodeOpts, VmIdentity,
+    DetachedEtfSlab, EtfDecodeOpts, EtfEncodeOpts, ExportEntries, VmIdentity,
     decode_etf_v131_to_detached_checked, encode_etf_v131,
 };
 use dreamvm_core_heap::origin_alloc::{Binary as BinaryOrigin, OriginAlloc};
@@ -777,11 +777,9 @@ impl<'a> Env<'a> {
         };
         let domain = self.0.ctx.borrow().domain;
         let cold_table = domain.map(|d| d.table.as_ref());
-        // Safe decoding names only active exports of the VM this env belongs to.
-        let active_export = domain
-            .filter(|_| safe)
-            .and_then(crate::__private::vm_active_export);
-        let active_export = active_export.as_deref().map(ActiveExports);
+        // A safe decode names only active export entries of the VM this env belongs to;
+        // a trusted one makes a stub entry there for any other export.
+        let vm_exports = domain.and_then(crate::__private::vm_export_entries);
         let mut etf_slab = DetachedEtfSlab::new();
         let consumed = decode_etf_v131_to_detached_checked(
             data,
@@ -791,7 +789,13 @@ impl<'a> Env<'a> {
             &vm_id,
             cold_table,
             opts,
-            active_export.as_ref().map(|code| code as ActiveExport<'_>),
+            vm_exports.as_ref().map(|(active, make_stub)| {
+                if safe {
+                    ExportEntries::Active(active.as_ref())
+                } else {
+                    ExportEntries::MakeStub(make_stub.as_ref())
+                }
+            }),
         )
         .ok()?
         .bytes_consumed;
@@ -3727,19 +3731,5 @@ pub mod types {
     /// Elixir truthiness module.
     pub mod truthy {
         pub use super::super::Truthy;
-    }
-}
-
-/// The VM's active exports for a NIF's safe `binary_to_term`. A fun it decodes stays a
-/// wire fun, which resolves when called.
-struct ActiveExports<'a>(&'a (dyn Fn(u32, u32, u32) -> bool + Send + Sync));
-
-impl DecodeCode for ActiveExports<'_> {
-    fn active_export(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool {
-        (self.0)(m_atom, f_atom, arity)
-    }
-
-    fn local_fun(&self, _: u32, _: u32, _: u8, _: &[u8; 16]) -> Option<(u8, u64)> {
-        None
     }
 }

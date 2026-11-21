@@ -522,11 +522,9 @@ pub fn eval_is_function2(
         } else {
             let packed = s.get(idx + 1).map(|w| w.0).unwrap_or(0);
             let lam_idx = (packed >> 32) as usize;
-            let arity = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-                // A fun keeps its arity after its code is purged.
-                code_server
-                    .and_then(|cs| cs.fun_lambda(packed as u32, lam_idx))
-                    .map(|fl| fl.lambda.arity)
+            let def_mod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+                let mod_id = packed as u32;
+                code_server.and_then(|cs| cs.get_by_id(mod_id))
             } else {
                 let def_mod_atom = packed as u32;
                 if def_mod_atom == module.name_atom {
@@ -536,10 +534,10 @@ pub fn eval_is_function2(
                         .and_then(|cs| cs.get_active(def_mod_atom))
                         .map(|a| a.as_ref())
                 }
-                .and_then(|m| m.lambdas.get(lam_idx))
-                .map(|l| l.arity)
             };
-            arity.is_some_and(|a| i64::from(a) == expected_arity)
+            def_mod
+                .and_then(|m| m.lambdas.get(lam_idx))
+                .is_some_and(|l| (l.arity as i64) == expected_arity)
         }
     })
     .unwrap_or(false)
@@ -7535,27 +7533,24 @@ fn encode_term_bytes(
 
     let lambda = |flags: u8, packed: u64| -> Option<LocalFunWireMeta> {
         let lam_idx = (packed >> 32) as usize;
-        let fun = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            cs_opt?.fun_lambda(packed as u32, lam_idx)?
+        let target_mod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+            let mod_id = packed as u32;
+            cs_opt?.get_by_id(mod_id)?
         } else {
             let def_mod_atom = packed as u32;
             if def_mod_atom == cur_mod.name_atom {
-                dreamvm_core_code::FunLambda {
-                    module: def_mod_atom,
-                    md5: cur_mod.md5,
-                    lambda: *cur_mod.lambdas.get(lam_idx)?,
-                    has_code: true,
-                }
+                cur_mod
             } else {
                 let cs = cs_opt?;
-                cs.fun_lambda(cs.active_id_of(def_mod_atom)?, lam_idx)?
+                let mid = cs.active_id_of(def_mod_atom)?;
+                cs.get_by_id(mid)?
             }
         };
-        let lam = fun.lambda;
+        let lam = target_mod.lambdas.get(lam_idx)?;
         Some(LocalFunWireMeta {
-            mod_atom: fun.module,
+            mod_atom: target_mod.name_atom,
             arity: lam.arity,
-            uniq: fun.md5,
+            uniq: target_mod.md5,
             index: lam.index,
             old_index: lam.old_index as i32,
             old_uniq: lam.old_uniq as i32,
@@ -7808,9 +7803,14 @@ fn eval_binary_to_term_core(
                 local_id: &local_vm_id,
                 cold_table: env.code_server.map(|cs| &cs.resources),
             };
-            let code = TurnDecodeCode {
-                atoms,
-                code_server: env.code_server,
+            // `safe` admits only an export of loaded code or a BIF
+            // (`erts_active_export_entry`).
+            let active_export = |m: u32, f: u32, arity: u32| {
+                u8::try_from(arity).is_ok_and(|arity| {
+                    env.code_server
+                        .is_some_and(|cs| cs.resolve_export(m, f, arity).is_some())
+                        || CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_some()
+                })
             };
             let make_stub = |m: u32, f: u32, arity: u32| {
                 if let (Some(cs), Ok(arity)) = (env.code_server, u8::try_from(arity))
@@ -7829,7 +7829,7 @@ fn eval_binary_to_term_core(
                 h,
                 etf_ctx,
                 opts,
-                Some(&code),
+                Some(&active_export),
             )
         })
         .ok_or((BifErr::BadArg, RawWord::nil()))?;
@@ -7855,55 +7855,6 @@ fn eval_binary_to_term_core(
             }
         }
     }
-}
-
-/// The code `binary_to_term` consults while decoding.
-struct TurnDecodeCode<'a> {
-    atoms: &'a AtomTable,
-    code_server: Option<&'a CodeServer>,
-}
-
-impl dreamvm_core_heap::etf_wire::DecodeCode for TurnDecodeCode<'_> {
-    /// `safe` admits only an export of loaded code or a BIF (`erts_active_export_entry`).
-    fn active_export(&self, m: u32, f: u32, arity: u32) -> bool {
-        u8::try_from(arity).is_ok_and(|arity| {
-            self.code_server
-                .is_some_and(|cs| cs.resolve_export(m, f, arity).is_some())
-                || CoreBifRegistry::resolve_atoms(self.atoms, m, f, arity).is_some()
-        })
-    }
-
-    /// A decoded fun of loaded code is the local fun `make_fun` built.
-    fn local_fun(&self, m: u32, index: u32, arity: u8, uniq: &[u8; 16]) -> Option<(u8, u64)> {
-        let (mod_id, lam_idx) = self.code_server?.find_fun(m, index, arity, uniq)?;
-        Some((
-            CLOSURE_FLAG_HAS_MOD_ID,
-            u64::from(mod_id) | (u64::from(lam_idx) << 32),
-        ))
-    }
-}
-
-/// The lambda a local fun names, whether or not its module instance still has code.
-fn local_fun_lambda(
-    env: &InterpTurnEnv<'_, '_>,
-    flags: u8,
-    packed: u64,
-) -> Option<dreamvm_core_code::FunLambda> {
-    let lam_idx = (packed >> 32) as usize;
-    if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-        return env.code_server?.fun_lambda(packed as u32, lam_idx);
-    }
-    let mod_atom = packed as u32;
-    if mod_atom == env.module.name_atom {
-        return Some(dreamvm_core_code::FunLambda {
-            module: mod_atom,
-            md5: env.module.md5,
-            lambda: *env.module.lambdas.get(lam_idx)?,
-            has_code: true,
-        });
-    }
-    let cs = env.code_server?;
-    cs.fun_lambda(cs.active_id_of(mod_atom)?, lam_idx)
 }
 
 fn alloc_ascii_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -> RawWord {
@@ -9470,7 +9421,20 @@ fn eval_fun_info_or_to_list(
             let old_uniq = words.get(1).and_then(|w| w.as_small()).unwrap_or(0) as u32;
             format!("#Fun<{m}.{old_idx}.{old_uniq}>")
         } else {
-            let Some(fl) = local_fun_lambda(env, flags, packed) else {
+            let lam_idx = (packed >> 32) as usize;
+            let tmod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+                env.code_server.and_then(|cs| cs.get_by_id(packed as u32))
+            } else {
+                let ma = packed as u32;
+                if ma == env.module.name_atom {
+                    Some(env.module)
+                } else {
+                    env.code_server
+                        .and_then(|cs| cs.active_id_of(ma))
+                        .and_then(|id| env.code_server?.get_by_id(id))
+                }
+            };
+            let Some(tm) = tmod else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -9479,8 +9443,12 @@ fn eval_fun_info_or_to_list(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
-            let m = atoms.resolve(fl.module).unwrap_or_default();
-            format!("#Fun<{m}.{}.{}>", fl.lambda.old_index, fl.lambda.old_uniq)
+            let m = atoms.resolve(tm.name_atom).unwrap_or_default();
+            let (old_idx, old_uniq) = tm
+                .lambdas
+                .get(lam_idx)
+                .map_or((0, 0), |l| (l.old_index, l.old_uniq));
+            format!("#Fun<{m}.{old_idx}.{old_uniq}>")
         };
         return Ok(alloc_byte_list_gc(env, &text));
     }
@@ -9518,7 +9486,20 @@ fn eval_fun_info_or_to_list(
                 RawWord::small(ar),
             )
         } else {
-            let Some(fl) = local_fun_lambda(env, flags, packed) else {
+            let lam_idx = (packed >> 32) as usize;
+            let tmod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+                env.code_server.and_then(|cs| cs.get_by_id(packed as u32))
+            } else {
+                let ma = packed as u32;
+                if ma == env.module.name_atom {
+                    Some(env.module)
+                } else {
+                    env.code_server
+                        .and_then(|cs| cs.active_id_of(ma))
+                        .and_then(|id| env.code_server?.get_by_id(id))
+                }
+            };
+            let Some(tm) = tmod else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -9527,16 +9508,18 @@ fn eval_fun_info_or_to_list(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
-            let lam = fl.lambda;
-            // A fun whose code is gone has no name (`fun_info/2` gives `[]`).
-            let name_w = if fl.has_code {
-                RawWord::atom(lam.fun_atom)
-            } else {
-                RawWord::nil()
+            let Some(&lam) = tm.lambdas.get(lam_idx) else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
             };
             (
-                RawWord::atom(fl.module),
-                name_w,
+                RawWord::atom(tm.name_atom),
+                RawWord::atom(lam.fun_atom),
                 RawWord::small(i64::from(lam.arity)),
             )
         };
@@ -9674,7 +9657,20 @@ fn eval_fun_info_or_to_list(
                 }
             }
         } else {
-            let Some(fl) = local_fun_lambda(env, flags, packed) else {
+            let lam_idx = (packed >> 32) as usize;
+            let tmod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+                env.code_server.and_then(|cs| cs.get_by_id(packed as u32))
+            } else {
+                let ma = packed as u32;
+                if ma == env.module.name_atom {
+                    Some(env.module)
+                } else {
+                    env.code_server
+                        .and_then(|cs| cs.active_id_of(ma))
+                        .and_then(|id| env.code_server?.get_by_id(id))
+                }
+            };
+            let Some(tm) = tmod else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -9683,19 +9679,21 @@ fn eval_fun_info_or_to_list(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
-            let lam = fl.lambda;
-            // A fun whose code is gone has no name (`fun_info/2` gives `[]`).
-            let name_w = if fl.has_code {
-                RawWord::atom(lam.fun_atom)
-            } else {
-                RawWord::nil()
+            let Some(&lam) = tm.lambdas.get(lam_idx) else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
             };
             match ks.as_str() {
                 "pid" => fun_info_init_pid(env),
-                "module" => RawWord::atom(fl.module),
+                "module" => RawWord::atom(tm.name_atom),
                 "new_index" => RawWord::small(i64::from(lam.index)),
                 "new_uniq" => {
-                    let md5 = fl.md5;
+                    let md5 = tm.md5;
                     let base = env.saved_words.len();
                     env.saved_words.extend_from_slice(&pairs_built);
                     let Some((bw, ov)) = env
@@ -9717,7 +9715,7 @@ fn eval_fun_info_or_to_list(
                 }
                 "index" => RawWord::small(i64::from(lam.old_index)),
                 "uniq" => RawWord::small(i64::from(lam.old_uniq)),
-                "name" => name_w,
+                "name" => RawWord::atom(lam.fun_atom),
                 "arity" => RawWord::small(i64::from(lam.arity)),
                 "type" => RawWord::atom(atoms.intern("local")),
                 "env" => {
@@ -10102,7 +10100,7 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
             | ("dreamvm_user_io", "project_init_argument", 1)
             | ("dreamvm_user_io", "project_init_arguments", 0)
             | ("dreamvm_user_io", "project_plain_init_arguments", 0)
-            | ("dreamvm_user_io", "request_stop", 1)
+            | ("dreamvm_user_io", "request_stop", 2)
             | ("dreamvm_user_io", "request_reboot", 0)
             | ("init", "fetch_loaded", 0)
             | ("net_kernel", "dflag_unicode_io", 1)
@@ -11201,7 +11199,7 @@ fn try_eval_host_boot_bif(
             }
             Some(Ok(list))
         }
-        ("dreamvm_user_io", "request_stop", 1) => {
+        ("dreamvm_user_io", "request_stop", 2) => {
             let status = if let Some(n) = env.regs[0].as_small() {
                 n.clamp(0, 255) as i32
             } else if let Some(s) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) {
