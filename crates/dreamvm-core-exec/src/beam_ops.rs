@@ -5115,8 +5115,11 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
-        if let Some(kc) = kctx.as_deref_mut()
-            && let Some(kres) = crate::trace_ops::try_eval_trace_or_reg_bif(
+        // Its errors carry `erl_erts_errors` info and a cause, which erlang.erl's
+        // wrappers re-raise for the caller (`error_with_inherited_info`).
+        env.raising_bif = Some((mod_atom, fun_atom, arity));
+        let trace_res = match kctx.as_deref_mut() {
+            Some(kc) => crate::trace_ops::try_eval_trace_or_reg_bif(
                 env,
                 kc,
                 pc,
@@ -5124,8 +5127,11 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 "erts_internal",
                 fname.as_str(),
                 arity,
-            )
-        {
+            ),
+            None => None,
+        };
+        env.raising_bif = None;
+        if let Some(kres) = trace_res {
             *reds = reds.saturating_sub(1);
             return match kres {
                 Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),

@@ -2366,18 +2366,12 @@ pub fn try_eval_trace_or_reg_bif<'code>(
         ("erlang", "unregister", 1) => Some(eval_unregister(env, kctx, pc, *reds)),
         ("erlang", "whereis", 1) => Some(eval_whereis(env, kctx, pc, *reds)),
         ("erlang", "registered", 0) => Some(eval_registered(env, kctx)),
-        ("erlang" | "erts_internal", "trace", 3) => {
-            Some(eval_erlang_trace(env, kctx, pc, *reds, None))
-        }
+        // `erlang:trace/3` and `erlang:trace_pattern/2,3` run erlang.erl's own
+        // wrappers, which load a `{tracer | meta, Module, State}` module first
+        // (`ensure_tracer_module_loaded`) and then call these.
+        ("erts_internal", "trace", 3) => Some(eval_erlang_trace(env, kctx, pc, *reds, None)),
         ("erts_internal", "trace", 4) => Some(eval_session_trace(env, kctx, pc, *reds)),
-        ("erlang", "trace_pattern", 2) | ("erlang" | "erts_internal", "trace_pattern", 3)
-            if is_event_atom(env, env.regs[0]) =>
-        {
-            let flags = if arity == 3 {
-                env.regs[2]
-            } else {
-                RawWord::nil()
-            };
+        ("erts_internal", "trace_pattern", 3) if is_event_atom(env, env.regs[0]) => {
             Some(eval_event_pattern(
                 env,
                 kctx,
@@ -2386,7 +2380,7 @@ pub fn try_eval_trace_or_reg_bif<'code>(
                 None,
                 env.regs[0],
                 env.regs[1],
-                flags,
+                env.regs[2],
             ))
         }
         ("erts_internal", "trace_pattern", 4) if is_event_atom(env, env.regs[1]) => {
@@ -2411,17 +2405,9 @@ pub fn try_eval_trace_or_reg_bif<'code>(
                 env.regs[3],
             ))
         }
-        ("erlang", "trace_pattern", 2) => {
-            let args = [env.regs[0], env.regs[1], RawWord::nil()];
-            Some(eval_trace_pattern(
-                env, kctx.dir, pc, *reds, false, None, args,
-            ))
-        }
-        ("erlang" | "erts_internal", "trace_pattern", 3) => {
+        ("erts_internal", "trace_pattern", 3) => {
             let args = [env.regs[0], env.regs[1], env.regs[2]];
-            Some(eval_trace_pattern(
-                env, kctx.dir, pc, *reds, true, None, args,
-            ))
+            Some(eval_trace_pattern(env, kctx.dir, pc, *reds, None, args))
         }
         ("erts_internal", "trace_pattern", 4) => {
             let Some((weak_id, tracer)) =
@@ -2441,7 +2427,6 @@ pub fn try_eval_trace_or_reg_bif<'code>(
                 kctx.dir,
                 pc,
                 *reds,
-                true,
                 Some((weak_id, tracer)),
                 args,
             ))
@@ -2735,26 +2720,15 @@ fn eval_erlang_trace(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    let how = if how_w == RawWord::atom(ATOM_TRUE) {
-        true
-    } else if how_w == RawWord::atom(ATOM_FALSE) {
-        false
-    } else {
-        return Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        ));
-    };
+    // `erts_trace_flags` checks the flag list before `How`; a bad list is a
+    // `badopt` (`trace`, erl_bif_trace.c).
     let Some(flag_items) = unpack_proper_list(env.heap, flags_w) else {
-        return Err(raise_beam_error(
+        return Err(raise_bif_cause(
             env,
             pc,
             reds,
-            ATOM_ERROR,
             RawWord::atom(ATOM_BADARG),
+            Some("badopt"),
         ));
     };
 
@@ -2765,21 +2739,21 @@ fn eval_erlang_trace(
     for item in flag_items {
         if let Some(a_id) = item.as_atom() {
             let Some(name) = atoms.resolve(a_id) else {
-                return Err(raise_beam_error(
+                return Err(raise_bif_cause(
                     env,
                     pc,
                     reds,
-                    ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
+                    Some("badopt"),
                 ));
             };
             let Some(bit) = flags::flag_from_atom(name.as_str()) else {
-                return Err(raise_beam_error(
+                return Err(raise_bif_cause(
                     env,
                     pc,
                     reds,
-                    ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
+                    Some("badopt"),
                 ));
             };
             otp_mask |= bit;
@@ -2805,23 +2779,23 @@ fn eval_erlang_trace(
             })
             .flatten();
         let Some((ar, k_atom, v_word)) = kv else {
-            return Err(raise_beam_error(
+            return Err(raise_bif_cause(
                 env,
                 pc,
                 reds,
-                ATOM_ERROR,
                 RawWord::atom(ATOM_BADARG),
+                Some("badopt"),
             ));
         };
         match (atoms.resolve(k_atom).as_deref(), ar) {
             (Some("tracer"), 2) => {
                 if v_word.as_pid().is_none() && v_word.as_port().is_none() {
-                    return Err(raise_beam_error(
+                    return Err(raise_bif_cause(
                         env,
                         pc,
                         reds,
-                        ATOM_ERROR,
                         RawWord::atom(ATOM_BADARG),
+                        Some("badopt"),
                     ));
                 }
                 explicit_tracer = Some(v_word);
@@ -2849,27 +2823,40 @@ fn eval_erlang_trace(
                         kctx.dir, session, false, module, state,
                     ));
                 } else {
-                    return Err(raise_beam_error(
+                    return Err(raise_bif_cause(
                         env,
                         pc,
                         reds,
-                        ATOM_ERROR,
                         RawWord::atom(ATOM_BADARG),
+                        Some("badopt"),
                     ));
                 }
             }
             _ => {
-                return Err(raise_beam_error(
+                return Err(raise_bif_cause(
                     env,
                     pc,
                     reds,
-                    ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
+                    Some("badopt"),
                 ));
             }
         }
     }
 
+    let how = if how_w == RawWord::atom(ATOM_TRUE) {
+        true
+    } else if how_w == RawWord::atom(ATOM_FALSE) {
+        false
+    } else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
     if let Some(tr) = explicit_tracer
         && tr.as_pid().is_some()
         && tr != env.self_pid
@@ -3345,7 +3332,6 @@ fn eval_trace_pattern(
     dir: &dreamvm_core_actor::PidSlotDirectory,
     pc: usize,
     reds: u32,
-    has_flag_list: bool,
     session: Option<(i64, Option<RawWord>)>,
     args: [RawWord; 3],
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
@@ -3364,12 +3350,7 @@ fn eval_trace_pattern(
     let mut classes = BreakClasses::default();
     let mut is_global = false;
     let mut meta_tracer = RawWord::nil();
-    let flags = if has_flag_list {
-        unpack_proper_list(env.heap, flags_w)
-    } else {
-        Some(Vec::new())
-    };
-    let Some(flags) = flags else {
+    let Some(flags) = unpack_proper_list(env.heap, flags_w) else {
         return Err(raise_bif_cause(
             env,
             pc,
@@ -3531,12 +3512,13 @@ fn eval_trace_pattern(
         .flatten();
     // `send` and `'receive'` take their own path; any other atom is no event.
     let Some((mod_pat, fun_pat, arity_pat)) = parsed_mfa else {
-        return Err(raise_beam_error(
+        // Past the match specification OTP's cause is `none`.
+        return Err(raise_bif_cause(
             env,
             pc,
             reds,
-            ATOM_ERROR,
             RawWord::atom(ATOM_BADARG),
+            Some("none"),
         ));
     };
     let arity_pat = match arity_pat.map(u8::try_from) {
