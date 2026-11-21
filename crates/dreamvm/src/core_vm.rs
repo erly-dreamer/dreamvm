@@ -1816,24 +1816,24 @@ fn raw_word_to_etf_with_code(
                 let packed = s[idx + 1].0;
                 let lam_idx = (packed >> 32) as usize;
                 let has_mod_id = (flags & dreamvm_core_code::CLOSURE_FLAG_HAS_MOD_ID) != 0;
-                let tmod = if has_mod_id {
-                    cs.and_then(|c| c.fun_code(packed as u32))
-                } else {
-                    cs.and_then(|c| c.active_id_of(packed as u32))
-                        .and_then(|id| cs?.get_by_id(id))
-                        .map(dreamvm_core_code::FunCode::Loaded)
-                };
-                if let Some(tm) = tmod
-                    && let Some(lam) = tm.lambdas().get(lam_idx).copied()
-                {
-                    let m_str = atoms.resolve(tm.module()).unwrap_or_default();
+                let fun_lambda = cs.and_then(|c| {
+                    let mod_id = if has_mod_id {
+                        packed as u32
+                    } else {
+                        c.active_id_of(packed as u32)?
+                    };
+                    c.fun_lambda(mod_id, lam_idx)
+                });
+                if let Some(fl) = fun_lambda {
+                    let lam = fl.lambda;
+                    let m_str = atoms.resolve(fl.module).unwrap_or_default();
                     let free_vars = (0..payload)
                         .map(|i| raw_word_to_etf_with_code(read, atoms, cs, s[idx + 2 + i]))
                         .collect();
                     return EtfTerm::new_fun(NewFun {
                         size: 0,
                         arity: lam.arity,
-                        uniq: tm.md5(),
+                        uniq: fl.md5,
                         index: lam.index,
                         module: Atom::from_utf8(m_str.as_bytes())
                             .unwrap_or_else(|_| Atom::known("erlang")),

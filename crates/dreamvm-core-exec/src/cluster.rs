@@ -3558,10 +3558,12 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             Some(Ok(RawWord::atom(ATOM_OK)))
         }
         ("processes_next", 1) => {
-            // The first call returns the whole live snapshot and a positive cursor; any later
-            // cursor is exhausted, however many processes have exited since (init's
-            // `kill_all_pids/2` kills them while iterating).
-            let Some(cursor) = env.regs[0].as_small().filter(|&v| v >= 0) else {
+            // The cursor indexes the process table, as in `erts_ptab_processes_next`: any
+            // index up to the table size is valid, whichever processes have exited since.
+            // The first call returns every live process and the table's end.
+            let pids = kctx.dir.all_live_pids();
+            let limit = i64::from(kctx.dir.process_limit().reported());
+            let Some(cursor) = env.regs[0].as_small().filter(|&v| v >= 0 && v <= limit) else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -3585,7 +3587,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             let list_restored = env.saved_words.pop().unwrap_or(RawWord::nil());
             Some(Ok(alloc_tuple_gc(
                 env,
-                &[RawWord::small(limit.max(1)), list_restored],
+                &[RawWord::small(limit), list_restored],
             )))
         }
         ("check_process_code", 1) => {
@@ -7937,13 +7939,15 @@ impl SchedulerShard {
         if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
             return None;
         }
-        let module = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            self.code_server.get_arc_by_id(packed as u32)?
+        let mod_id = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+            packed as u32
         } else {
-            let id = self.code_server.active_id_of(packed as u32)?;
-            self.code_server.get_arc_by_id(id)?
+            self.code_server.active_id_of(packed as u32)?
         };
-        let lam = module.lambdas.get((packed >> 32) as usize)?;
+        let lam = self
+            .code_server
+            .fun_lambda(mod_id, (packed >> 32) as usize)?
+            .lambda;
         if usize::from(lam.arity) == args_det.len() {
             return None;
         }

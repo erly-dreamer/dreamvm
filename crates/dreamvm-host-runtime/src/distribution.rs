@@ -95,16 +95,17 @@ impl LocalFunEncoder for VmLocalFuns {
     fn lambda(&self, flags: u8, packed: u64) -> Option<LocalFunWireMeta> {
         let code_server = self.0.current();
         let lam_idx = (packed >> 32) as usize;
-        let code = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            code_server.fun_code(packed as u32)?
+        let mod_id = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+            packed as u32
         } else {
-            FunCode::Loaded(code_server.get_by_id(code_server.active_id_of(packed as u32)?)?)
+            code_server.active_id_of(packed as u32)?
         };
-        let lam = code.lambdas().get(lam_idx).copied()?;
+        let fun = code_server.fun_lambda(mod_id, lam_idx)?;
+        let lam = fun.lambda;
         Some(LocalFunWireMeta {
-            mod_atom: code.module(),
+            mod_atom: fun.module,
             arity: lam.arity,
-            uniq: code.md5(),
+            uniq: fun.md5,
             index: lam.index,
             old_index: lam.old_index as i32,
             old_uniq: lam.old_uniq as i32,

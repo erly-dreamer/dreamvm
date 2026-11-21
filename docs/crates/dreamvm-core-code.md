@@ -51,50 +51,9 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   failure or unwind (a failed module's literals stay in the append-only pool,
   since its `on_load` code may have handed them out), shifts replaced modules from `curr` to `old` on hot
   reload, and exposes `check_process_code` and lingering-process `purge_module`
-  reclamation.
-- **Shared literal pool.** Module literals are appended to the VM's
-  `LiteralPool` (`CodeServerShared::literals`), which it shares with the
-  `persistent_term` table; copy-on-write `CodeServer` versions keep only the
-  snapshot that resolves their modules (`global_literals`), so cloning a version
-  copies no literal words.
-- **Export entries and stubs.** `export_entry_active` is OTP's
-  `erts_active_export_entry` for loaded code: an export of a `curr` module, or
-  an active stub. `make_export_stub` is `erts_export_get_or_make_stub`: a stub
-  for an `M:F/A` nothing exports is staged, as OTP places it in the staging
-  export table, and the next code change (a load, `on_load` commit, delete, or
-  purge) makes it active. Loading stages a stub for each import. Trusted
-  `binary_to_term` decodes, including a Rustler NIF's, `erlang:make_fun/3`, and
-  a distribution message carrying the fun make stubs, and a `safe`
-  decode admits only an active entry or a public BIF, so a fresh `safe` decode
-  of a private NIF's export is `badarg` until code that names it has loaded.
-- **Function breakpoints (`breakpoints`).** One record per trace session on
-  each loaded function, as OTP's `GenericBp`: the `global` and `local` call
-  traces with their match specifications, a `meta` trace with its tracer, and
-  the `call_count`, `call_time` and `call_memory` profiles. The legacy
-  session's record also carries `erts_debug:breakpoint/2`'s debug mark, which
-  matching skips for BIFs and a global `trace_pattern` clears. `CodeServer`
-  applies each `trace_pattern` change or debug mark to the matched functions
-  and publishes whether any breakpoint exists and whether one acts on every
-  process.
-- **Retained lambda tables of purged generations.** A purge or an aborted
-  `on_load` drops a generation's code but keeps its module name, `uniq` (MD5)
-  and lambda descriptors in `RetiredLambdas`, by `mod_id`, because a fun keeps
-  naming its generation after the code is gone. `CodeServer::fun_code` answers
-  from the loaded generation or this table, so `fun_info/1,2`, fun printing,
-  the external term format and `is_function/2` still describe such a fun, and
-  `call_fun` runs the current code when it has the same `uniq`, as ERTS
-  re-binds its fun entries on a reload. The table only grows: one entry per
-  purged generation that defines funs, a few words per lambda, held for the
-  VM's lifetime. Pruning an entry once no fun names it needs cold-handle
-  custody of fun references; the backlog tracks it.
-- **Debugger support (`debugger`, `line_breakpoints`).** The
-  `erl_debugger` flags of `erl_debugger.c` (`+D` support and `+Dibpl` line
-  instrumentation) and the registered debugger live on the code server. A
-  module loaded while both are on records each `debug_line` marker as a
-  `BDebugLine` site followed by an `erts_internal:breakpoint/4` call and a
-  `BDebugLineRestore`, as OTP's loader instruments `i_debug_line`; armed
-  `(module, line)` breakpoints sit beside the function breakpoints and are
-  forgotten with them when the module is reloaded or deleted.
+  reclamation. A purged instance keeps its module name, MD5 and lambda table, so
+  a fun that outlives its code still answers `fun_info/1,2`, `fun_to_list/1`
+  and `term_to_binary/1` as OTP's retained fun entry does (`fun_lambda`).
 - **Category attribution.** Module instruction slices and metadata tables are
   allocated via `OriginAlloc<Code>`.
 

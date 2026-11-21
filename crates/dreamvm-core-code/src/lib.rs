@@ -1072,6 +1072,46 @@ pub struct UpdateRecordDesc {
     pub updates: Box<[(u32, Op16)], OriginAlloc<Code>>,
 }
 
+/// A fun's lambda as [`CodeServer::fun_lambda`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FunLambda {
+    pub module: u32,
+    /// The instance's MD5, which a fun carries as its `new_uniq`.
+    pub md5: [u8; 16],
+    pub lambda: LambdaDesc,
+    /// Whether the instance's code is still loaded.
+    pub has_code: bool,
+}
+
+/// What a dropped instance's funs still name.
+#[derive(Debug)]
+struct RetiredFuns {
+    name_atom: u32,
+    md5: [u8; 16],
+    lambdas: Box<[LambdaDesc]>,
+}
+
+/// Drops the code of instance `id`, keeping the identity its funs refer to.
+fn retire_code(
+    modules_by_id: &mut [Option<Arc<CodeModule>>],
+    retired_funs: &mut HashMap<u32, Arc<RetiredFuns>>,
+    id: u32,
+) {
+    let Some(module) = modules_by_id.get_mut(id as usize).and_then(Option::take) else {
+        return;
+    };
+    if !module.lambdas.is_empty() {
+        retired_funs.insert(
+            id,
+            Arc::new(RetiredFuns {
+                name_atom: module.name_atom,
+                md5: module.md5,
+                lambdas: module.lambdas.iter().copied().collect(),
+            }),
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LambdaDesc {
     pub fun_atom: u32,
@@ -2304,6 +2344,10 @@ pub struct CodeServer {
     modules_by_id: Vec<Option<Arc<CodeModule>>>,
     /// The module each id was allocated for; it survives the id's purge.
     module_atoms_by_id: Vec<u32>,
+    /// The fun identity of each id whose code was dropped, as OTP keeps a fun's
+    /// `ErlFunEntry` alive after its code is purged. Like `module_atoms_by_id` it is
+    /// never released, as DREAM does not count the funs that refer to an id.
+    retired_funs: HashMap<u32, Arc<RetiredFuns>>,
     pending_on_load_count: usize,
     /// The literal pool snapshot that resolves every module this version holds.
     global_lit_arc: Arc<[RawWord]>,
@@ -2406,6 +2450,7 @@ impl CodeServer {
             slots: HashMap::new(),
             modules_by_id: Vec::new(),
             module_atoms_by_id: Vec::new(),
+            retired_funs: HashMap::new(),
             pending_on_load_count: 0,
             active_export_stubs: Arc::default(),
             global_lit_arc,
@@ -3194,6 +3239,25 @@ impl CodeServer {
         self.module_atoms_by_id.get(mod_id as usize).copied()
     }
 
+    /// Lambda `lam_idx` of instance `mod_id`, whether or not that instance still has code.
+    pub fn fun_lambda(&self, mod_id: u32, lam_idx: usize) -> Option<FunLambda> {
+        if let Some(module) = self.get_by_id(mod_id) {
+            return Some(FunLambda {
+                module: module.name_atom,
+                md5: module.md5,
+                lambda: *module.lambdas.get(lam_idx)?,
+                has_code: true,
+            });
+        }
+        let retired = self.retired_funs.get(&mod_id)?;
+        Some(FunLambda {
+            module: retired.name_atom,
+            md5: retired.md5,
+            lambda: *retired.lambdas.get(lam_idx)?,
+            has_code: false,
+        })
+    }
+
     pub fn get_old(&self, name_atom: u32) -> Option<&Arc<CodeModule>> {
         self.slots
             .get(&name_atom)
@@ -3521,7 +3585,7 @@ impl CodeServer {
         };
         slot.on_load_owner_pid = None;
         self.pending_on_load_count = self.pending_on_load_count.saturating_sub(1);
-        retire_generation(&mut self.modules_by_id, &self.shared, pend_id);
+        retire_code(&mut self.modules_by_id, &mut self.retired_funs, pend_id);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(pend_id as usize) {
             ge.store(0, Ordering::Release);
@@ -3674,7 +3738,7 @@ impl CodeServer {
             return false;
         }
         slot.old = None;
-        retire_generation(&mut self.modules_by_id, &self.shared, old_id);
+        retire_code(&mut self.modules_by_id, &mut self.retired_funs, old_id);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
             ge.store(0, Ordering::Release);
@@ -3696,7 +3760,7 @@ impl CodeServer {
             return false;
         };
         let killed = kill_lingering(old_id);
-        retire_generation(&mut self.modules_by_id, &self.shared, old_id);
+        retire_code(&mut self.modules_by_id, &mut self.retired_funs, old_id);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
             ge.store(0, Ordering::Release);
