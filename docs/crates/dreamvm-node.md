@@ -62,9 +62,11 @@ runs on any VM that supplies `NodeVmParts` (pid directory, atom table, node
 table, and a `NodeVmIdentity` for the name and creation it runs under), so the
 `dreamvm` CLI and an embedded host-runtime VM share one implementation:
 
-- **Boot node**: a `BootNode` holds a `BoundNode` (listener bound and name
-  registered) that starts accepting when `net_sup` starts `net_kernel`, or on
-  `ensure_boot_accepting` for a boot without `net_sup`.
+- **Boot node**: a `BootNode::Prepared` node is bound and registered by kernel's
+  `net_kernel` through the `epmd_module`, exactly as an on-demand node below, or
+  natively by `start_unattached_boot_node` for a boot without `net_sup`. A
+  `BootNode::Bound` node (an embedded `NamedVm`) is bound and registered natively
+  and starts accepting when `net_kernel` starts or on `ensure_boot_accepting`.
 - **On-demand node**: a `NodeBringup` qualifies `net_kernel:start` names and
   prepares a `PreparedNode` on Tokio from the host's cookie, EPMD, and TLS
   configuration. `net_kernel` then runs OTP's `inet_tcp_dist` listen sequence:

@@ -125,8 +125,13 @@ fn namespaced_erl_start_epmd_false_requires_an_external_daemon() {
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .timeout(std::time::Duration::from_secs(30))
         .assert()
-        .code(3)
-        .stderr(predicate::str::contains("EPMD registration failed"));
+        // Pinned OTP 29.0.5: the boot's `net_kernel` (`clean_halt`) prints the
+        // registrar's failure to stdout and halts with status 1
+        // (`net_kernel:register_error/3`, `start_protos/4`).
+        .code(1)
+        .stdout(predicate::str::contains(
+            "Protocol 'inet_tcp': register/listen error: econnrefused",
+        ));
     assert_failed_named_boot_report(&assertion.get_output().stdout, "dream_start_epmd_false");
 }
 

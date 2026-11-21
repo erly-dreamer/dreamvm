@@ -29,7 +29,11 @@ port (`listen_port_please/2`) and registers the name (`register_node/3`) from
 the `net_kernel` process, and its creation names the node, as under OTP. OTP's
 `erl_epmd` holds the EPMD registration for a default node. Its dials resolve
 peers through the same module (`address_please/3`, then `port_please/2`), so a
-node started this way can run without EPMD. `ERL_EPMD_PORT` now
+node started this way can run without EPMD. A `-sname`/`-name` boot takes the
+same path: kernel's own `net_sup` binds and registers the node, so a custom
+`epmd_module` (also with `-master`) is supported at boot, `node()` stays
+`nonode@nohost` until `net_kernel` names it, and a registration failure prints
+OTP's `register/listen error` and halts with status 1. `ERL_EPMD_PORT` now
 reaches `erl` as the `-epmd_port` init flag, as erlexec passes it.
 
 An exit signal from another node now names the remote process. A process that

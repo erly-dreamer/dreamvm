@@ -57,6 +57,7 @@ init(#{name := Name,
        name_domain := NameDomain,
        net_ticktime := NetTicktime,
        net_tickintensity := NetTickIntensity,
+       clean_halt := CleanHalt,
        supervisor := Supervisor,
        dist_listen := DistListen,
        hidden := Hidden}) ->
@@ -81,8 +82,13 @@ init(#{name := Name,
                 _ -> {ok, static}
             end;
         {error, Reason} ->
-            report_start_error(Reason),
-            {stop, Reason}
+            %% A boot's `net_sup` halts the node when no protocol starts
+            %% (`net_kernel:start_protos/4`, `net_kernel.erl:2589`).
+            report_start_error(CleanHalt, Reason),
+            case CleanHalt of
+                true -> halt(1);
+                false -> {stop, Reason}
+            end
     end;
 init(bare) ->
     {ok, bare}.
@@ -164,16 +170,25 @@ wrap_creation(Cr) when Cr >= 4 andalso Cr < (1 bsl 32) ->
 wrap_creation(Cr) ->
     wrap_creation((Cr + 4) band ((1 bsl 32) - 1)).
 
-%% `net_kernel`'s failure reports with `CleanHalt = false` (`net_kernel.erl:2659-2712`).
-report_start_error({duplicate_name, Node}) ->
-    error_logger:info_msg(proto_text("the name " ++ atom_to_list(Node) ++
-                                         " seems to be in use by another Erlang node\n"));
-report_start_error({info_msg, Text}) ->
+%% `net_kernel`'s failure reports (`net_kernel.erl:2659-2712`): logged when the
+%% start may fail cleanly, printed to the console by a boot's `net_sup`.
+report_start_error(CleanHalt, {duplicate_name, Node}) ->
+    proto_error(CleanHalt, "the name " ++ atom_to_list(Node) ++
+                    " seems to be in use by another Erlang node\n");
+report_start_error(_CleanHalt, {info_msg, Text}) ->
     %% `create_name/3` (`net_kernel.erl:2404`) for a name it cannot build.
     error_logger:info_msg(Text);
-report_start_error(Reason) ->
-    error_logger:info_msg(
-      proto_text(lists:flatten(io_lib:format("register/listen error: ~p", [Reason])) ++ "\n")).
+report_start_error(false, Reason) ->
+    proto_error(false,
+                lists:flatten(io_lib:format("register/listen error: ~p", [Reason])) ++ "\n");
+report_start_error(true, Reason) ->
+    erlang:display_string(stdout, proto_text("register/listen error: ")),
+    erlang:display(Reason).
+
+proto_error(false, Text) ->
+    error_logger:info_msg(proto_text(Text));
+proto_error(true, Text) ->
+    erlang:display_string(proto_text(Text)).
 
 %% `net_kernel:proto_error/3` text for the first `-proto_dist` protocol
 %% (`net_kernel:proto_dist_argument/0`).

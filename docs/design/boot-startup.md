@@ -64,7 +64,7 @@ wrappers. The registered `init` process is DREAM's `dreamvm_user_io` relay.
 
 | Step | DREAM today | OTP `init` equivalent |
 | --- | --- | --- |
-| 0 | Rust parses flags, assembles init flags and withholds `-name`/`-sname` during kernel start; Rust starts distribution before boot. | `erl_init:start/2` hands the raw arguments to `init:boot/1`; `erl_distribution` starts under `net_sup`. |
+| 0 | Rust parses flags and assembles init flags; Rust prepares the node and its EPMD before boot, and kernel's `net_kernel` binds and registers it. | `erl_init:start/2` hands the raw arguments to `init:boot/1`; `erl_distribution` starts under `net_sup`. |
 | 1 | `dreamvm_user_io:ensure_init_relay/0`: relay `init` plus `erl_prim_loader` and `erts_code_purger` sinks. | `init:boot/1` and `start_prim_loader/3`. |
 | 2 | Rust parses the `.boot` file, splices DREAM's `sys.config` seeds after `application_controller` and the logger ring-buffer handler, then `dreamvm_boot_driver:run/1` evaluates it. | `init:do_boot/3` and `eval_script/2`; `application_controller` reads `-config` itself. |
 | 3 | `dream.toml` / `--start` applications. | No equivalent: a DREAM extension. |
@@ -99,8 +99,8 @@ same reason. These cannot be fixed in the driver without copying `init.erl`.
   boot-script or `-s` form that runs after `init`'s own steps, not a splice
   into OTP's script. `sys.config` can go back to `application_controller` as
   `-config`.
-- **Distribution.** The Rust node can keep starting before boot, provided
-  `net_sup` is OTP's own and its `net_kernel` child acknowledges that node.
+- **Distribution.** The Rust node is prepared before boot; OTP's own `net_sup`
+  and its `net_kernel` child bind, register and name it.
 - **Host services.** The daemon serve loop, readiness and `sd_notify`, the
   OS signal claim, native Rust children, the Elixir CLI entry and escript
   stay in Rust, around `init:boot/1` rather than in place of it.

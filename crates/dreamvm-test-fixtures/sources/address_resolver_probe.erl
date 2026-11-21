@@ -1,6 +1,6 @@
 %% A custom epmd_module that never contacts EPMD: it registers nothing and
 %% resolves every peer from the kernel environment, reporting each resolution
-%% call and the process that made it to `resolver_observer`.
+%% call and the process that made it to `resolver_observer`, when one is set.
 %%
 %% `resolver_mode` selects the `address_please/3` answer: `full` names the
 %% address and port, `split` names only the address so `port_please/2` must
@@ -35,5 +35,7 @@ peer_port() ->
     Port.
 
 notify(Message) ->
-    {ok, Observer} = application:get_env(kernel, resolver_observer),
-    Observer ! Message.
+    case application:get_env(kernel, resolver_observer) of
+        {ok, Observer} -> Observer ! Message;
+        undefined -> ok
+    end.

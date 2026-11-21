@@ -300,45 +300,90 @@ fn erl_master_relays_work_for_the_dream_to_dream_pair() {
     assert_master_relay_result("DREAM master -> DREAM child", child, master_guard);
 }
 
+/// A master child whose `-epmd_module` never contacts EPMD still relays its
+/// file server and `user` through the master, because kernel starts `net_sup`
+/// (and with it the registrar and `net_kernel`) before `file_server` and
+/// `user_sup` call the master. The registrar resolves the master from the
+/// kernel environment, so the child reaches it on a known port.
 #[test]
-fn erl_master_rejects_a_custom_beam_epmd_module_before_boot() {
+fn erl_master_relays_work_through_a_custom_epmd_module_like_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
-    let vm_args = std::env::temp_dir().join(format!(
-        "dream-master-custom-epmd-{}.args",
-        std::process::id()
-    ));
-    std::fs::write(&vm_args, "-epmd_module custom_epmd\n").expect("write vm.args");
-    let output = Command::new(support::dream_bin())
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("RUST_LOG", "off")
-        .arg("daemon")
-        .arg("--vm-args")
-        .arg(&vm_args)
-        .arg("--")
-        .args([
-            "-noshell",
-            "-sname",
-            "master_epmd_reject",
-            "-master",
-            "master@host",
-            "-eval",
-            "halt().",
-        ])
-        .output()
-        .expect("run DREAM master child with custom epmd_module");
-    let _ = std::fs::remove_file(vm_args);
+    let epmd_port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private epmd");
+    let host = local_hostname();
+    let cookie = format!("dream_master_epmd_{}", std::process::id());
+    let directory = support::tempdir("master-custom-epmd");
+    std::fs::write(
+        directory.join("address_resolver_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("address_resolver_probe"),
+    )
+    .expect("write resolver probe");
 
-    assert!(
-        !output.status.success(),
-        "custom epmd_module must stop master boot"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("with custom BEAM epmd_module custom_epmd is not supported")
-            && stderr.contains("before the OTP boot script starts file_server and user_sup"),
-        "rejection must explain the early-boot callback boundary, stderr:\n{stderr}"
-    );
+    for (direction, child_bin, prefix) in [
+        (
+            "OTP master -> OTP custom-epmd child",
+            otp_root.join("bin/erl"),
+            &[][..],
+        ),
+        (
+            "OTP master -> DREAM custom-epmd child",
+            support::dream_bin(),
+            &["erl"][..],
+        ),
+    ] {
+        let master_port = free_port().to_string();
+        let master_short = format!("epmd_master_{}_{}", std::process::id(), prefix.len());
+        let master = format!("{master_short}@{host}");
+        let mut master_cmd = Command::new(otp_root.join("bin/erl"));
+        master_cmd
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-sname",
+                &master_short,
+                "-setcookie",
+                &cookie,
+                "-kernel",
+                "inet_dist_listen_min",
+                &master_port,
+                "inet_dist_listen_max",
+                &master_port,
+                "-eval",
+                master_eval(),
+            ]);
+        let master_guard = MasterGuard::start(&mut master_cmd).expect("start OTP master");
+        let child_short = format!("epmd_child_{}_{}", std::process::id(), prefix.len());
+        let child = Command::new(child_bin)
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .current_dir(&directory)
+            .args(prefix)
+            .args([
+                "-noshell",
+                "-sname",
+                &child_short,
+                "-setcookie",
+                &cookie,
+                "-pa",
+                ".",
+                "-epmd_module",
+                "address_resolver_probe",
+                "-kernel",
+                "resolver_mode",
+                "full",
+                "resolver_peer_port",
+                &master_port,
+                "-master",
+                &master,
+                "-eval",
+                &child_eval(&master),
+            ])
+            .output()
+            .expect("run custom-epmd master child");
+        assert_master_relay_result(direction, child, master_guard);
+    }
 }

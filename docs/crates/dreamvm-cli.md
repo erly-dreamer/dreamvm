@@ -112,18 +112,20 @@ drive all CLI execution paths over `CoreVm`:
   without binding sockets).
 - When a node name (`--name`, `-name`, or `-sname`) is configured,
   `core_daemon` qualifies bare hostnames via `dreamvm_bif_inet::resolver_identity`,
-  acquires an embedded or external `EpmdLease` (unless `ERL_DIST_PORT` bypasses
-  EPMD), binds `CoreDreamNode` (TCP or mutual/server TLS) and
-  `CoreDistributionRuntime`, dials configured cluster seed nodes, and executes
+  acquires an embedded or external `EpmdLease` when the registrar is `erl_epmd`
+  (unless `ERL_DIST_PORT` bypasses EPMD), prepares `CoreDreamNode` (TCP or
+  mutual/server TLS), dials configured cluster seed nodes, and executes
   `.boot` scripts, `start_apps`, `.erlang`, and `-eval`/`-s`/`-run`/`-S` boot
   actions before entering the steady-state serve loop. The kernel environment's
   `net_ticktime` and `net_tickintensity` are completed as
   `net_kernel:make_init_opts/1` does. The name stays visible to `kernel_sup`, so
-  OTP's `erl_distribution` builds the real `net_sup` (`erl_epmd`, `auth`,
-  `net_kernel`); its `net_kernel` child is the `dreamvm_net_kernel` surrogate,
-  which attaches to the node bound before boot. The node binds and registers
-  early (so `-master` can dial out) but accepts connections only once that
-  child attaches: as in OTP, no peer reaches it before `net_kernel` exists.
+  OTP's `erl_distribution` builds the real `net_sup` (the registrar, `auth`,
+  `net_kernel`), and its `net_kernel` binds and registers the node through the
+  `epmd_module` during kernel start, as the on-demand path below does. Until
+  then the VM is `nonode@nohost`, and no peer reaches it before `net_kernel`
+  exists. `-master` relays connect then, from `file_server` and `user_sup`. A
+  boot whose kernel starts no `net_sup` binds and registers the node natively
+  after boot (`NodeBringup::register`), beside the bare surrogate.
 - Without a node name, `net_kernel:start/1,2` runs OTP's own
   `erl_distribution:start/1` and `net_kernel:start_link/1`; the server's
   `gen_server` callbacks are `dreamvm_net_kernel`'s (see
