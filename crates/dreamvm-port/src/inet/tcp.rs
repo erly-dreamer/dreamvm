@@ -13,7 +13,7 @@ use rustix::net::{RecvFlags, SendFlags, Shutdown, SocketFlags};
 
 use super::opts::{Active, SetTail, pb};
 use super::{
-    AsyncOp, Caller, Ctx, Desc, F_ACC, F_BUSY, F_CON, InetProto, STATE_ACCEPTING, STATE_CLOSED,
+    AsyncOp, Caller, Ctx, Desc, F_ACC, F_BUSY, F_CON, F_MULTI_CLIENT, InetProto, STATE_ACCEPTING, STATE_CLOSED,
     STATE_CONNECTED, STATE_CONNECTING, STATE_LISTENING, STATE_MULTI_ACCEPTING, STATE_OPEN, Term,
     addr, be32, deadline_after, error, errno_reply, ok, req,
 };
@@ -135,9 +135,10 @@ impl Desc {
                 self.op = Some(AsyncOp {
                     id,
                     caller: cx.caller,
-                    deadline: deadline_after(tmo),
+                    deadline: None,
                     len: 0,
                 });
+                self.timer = deadline_after(tmo);
                 ok(&id.to_be_bytes())
             }
             Err(e) => errno_reply(e),
@@ -174,13 +175,29 @@ impl Desc {
                     ok(&id.to_be_bytes())
                 }
                 Err(Errno::AGAIN) => {
-                    let id = self.queue_accept(caller, tmo);
+                    // One waiting accept takes the operation seat a receive uses.
+                    let id = self.next_id();
+                    self.op = Some(AsyncOp {
+                        id,
+                        caller,
+                        deadline: None,
+                        len: 0,
+                    });
+                    self.timer = deadline_after(tmo);
                     self.state = STATE_ACCEPTING;
                     ok(&id.to_be_bytes())
                 }
                 Err(e) => errno_reply(e),
             }
         } else {
+            // The first accept's port timer becomes its own timer (at least 1 ms).
+            if self.state == STATE_ACCEPTING
+                && let Some(mut first) = self.op.take()
+            {
+                let soon = Instant::now() + std::time::Duration::from_millis(1);
+                first.deadline = self.timer.take().map(|t| t.max(soon));
+                self.accepts.push_back(first);
+            }
             let id = self.queue_accept(caller, tmo);
             self.state = STATE_MULTI_ACCEPTING;
             ok(&id.to_be_bytes())
@@ -335,7 +352,7 @@ impl Desc {
             return (false, true);
         }
         if self.state & F_ACC != 0 {
-            return (!self.accepts.is_empty(), false);
+            return (self.op.is_some() || !self.accepts.is_empty(), false);
         }
         if !self.is_connected() {
             return (false, false);
@@ -351,15 +368,9 @@ impl Desc {
         if self.state == STATE_CONNECTING {
             if ready.writable {
                 self.connect_done(cx);
-            } else if self.op.is_some_and(|op| op.deadline.is_some_and(|d| d <= now)) {
-                let op = self.op.take();
-                self.tcp_desc_close();
-                if let Some(op) = op {
-                    cx.async_error(op, cx.atoms().timeout);
-                }
             }
         } else if self.state & F_ACC != 0 {
-            self.accept_event(cx, ready, now);
+            self.accept_event(cx, ready);
         } else if self.is_connected() {
             if ready.writable && self.output_len > 0 {
                 self.tcp_output(cx);
@@ -367,15 +378,68 @@ impl Desc {
             if ready.readable && self.is_connected() {
                 self.tcp_recv(cx);
             }
+        }
+        self.tcp_timeouts(cx, now);
+    }
+
+    /// The port timer fired (`tcp_inet_timeout`). Its meaning depends on the state:
+    /// connected and multi-accepting descriptors run their expired per-operation
+    /// timers (receive, accept, send); a connecting one takes it as the connect
+    /// timeout and an accepting one as the accept timeout, whichever timer it was.
+    fn tcp_timeouts(&mut self, cx: &mut Ctx<'_>, now: Instant) {
+        let expired = |deadline: Option<Instant>| deadline.is_some_and(|d| d <= now);
+        let any_expired = expired(self.timer)
+            || expired(self.op.and_then(|op| op.deadline))
+            || self.accepts.iter().any(|op| expired(op.deadline))
+            || expired(self.send_deadline);
+        if !any_expired {
+            return;
+        }
+        if self.state & F_MULTI_CLIENT != 0 || self.is_connected() {
             if let Some(op) = self.op
-                && op.deadline.is_some_and(|d| d <= now)
+                && expired(op.deadline)
             {
                 self.op = None;
                 cx.async_error(op, cx.atoms().timeout);
             }
+            if self.accepts.iter().any(|op| expired(op.deadline)) {
+                let (gone, kept) = std::mem::take(&mut self.accepts)
+                    .into_iter()
+                    .partition(|op| expired(op.deadline));
+                self.accepts = kept;
+                for op in gone {
+                    cx.async_error(op, cx.atoms().timeout);
+                }
+                if self.accepts.is_empty() {
+                    self.state = STATE_LISTENING;
+                }
+            }
+            if expired(self.send_deadline) {
+                self.send_timeout(cx);
+            }
+        } else if self.state == STATE_CONNECTING {
+            let op = self.op.take();
+            self.tcp_desc_close();
+            if let Some(op) = op {
+                cx.async_error(op, cx.atoms().timeout);
+            }
+        } else if self.state == STATE_ACCEPTING {
+            self.state = STATE_LISTENING;
+            if let Some(op) = self.op.take() {
+                cx.async_error(op, cx.atoms().timeout);
+            }
         }
-        if self.send_deadline.is_some_and(|d| d <= now) {
-            self.send_timeout(cx);
+        // A timer that found nothing to act on is spent.
+        if expired(self.timer) {
+            self.timer = None;
+        }
+        if let Some(op) = self.op.as_mut()
+            && expired(op.deadline)
+        {
+            op.deadline = None;
+        }
+        if expired(self.send_deadline) {
+            self.send_deadline = None;
         }
     }
 
@@ -383,6 +447,7 @@ impl Desc {
         let Some(op) = self.op.take() else {
             return;
         };
+        self.timer = None;
         let result = self
             .socket
             .as_ref()
@@ -400,27 +465,34 @@ impl Desc {
         }
     }
 
-    fn accept_event(&mut self, cx: &mut Ctx<'_>, ready: Ready, now: Instant) {
+    fn accept_event(&mut self, cx: &mut Ctx<'_>, ready: Ready) {
         // A waiter whose process died is dropped silently (`tcp_inet_process_exit`).
+        if self.op.is_some_and(|op| !cx.is_alive(op.caller)) {
+            self.op = None;
+            self.timer = None;
+        }
         self.accepts.retain(|op| cx.is_alive(op.caller));
-        if ready.readable
-            && let Some(fd) = self.socket.clone()
-        {
-            while let Some(&op) = self.accepts.front() {
-                match rustix::net::accept_with(
-                    fd.as_ref(),
-                    SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-                ) {
-                    Ok(conn) => {
-                        self.accepts.pop_front();
-                        match self.spawn_accepted(cx, conn, op.caller) {
-                            Some(port) => cx.async_ok(op, Term::Word(port)),
-                            None => cx.async_error(op, cx.atom("system_limit")),
-                        }
-                    }
+        if let (true, Some(fd)) = (ready.readable, self.socket.clone()) {
+            loop {
+                let Some(op) = self.op.or_else(|| self.accepts.front().copied()) else {
+                    break;
+                };
+                let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
+                let result = match rustix::net::accept_with(fd.as_ref(), flags) {
                     Err(Errno::AGAIN | Errno::INTR) => break,
+                    result => result,
+                };
+                if self.op.take().is_some() {
+                    self.timer = None;
+                } else {
+                    self.accepts.pop_front();
+                }
+                match result {
+                    Ok(conn) => match self.spawn_accepted(cx, conn, op.caller) {
+                        Some(port) => cx.async_ok(op, Term::Word(port)),
+                        None => cx.async_error(op, cx.atom("system_limit")),
+                    },
                     Err(e) => {
-                        self.accepts.pop_front();
                         let reason = cx.errno_atom(e);
                         cx.async_error(op, reason);
                         break;
@@ -428,18 +500,7 @@ impl Desc {
                 }
             }
         }
-        let expired: Vec<AsyncOp> = self
-            .accepts
-            .iter()
-            .filter(|op| op.deadline.is_some_and(|d| d <= now))
-            .copied()
-            .collect();
-        self.accepts
-            .retain(|op| !op.deadline.is_some_and(|d| d <= now));
-        for op in expired {
-            cx.async_error(op, cx.atoms().timeout);
-        }
-        if self.accepts.is_empty() {
+        if self.op.is_none() && self.accepts.is_empty() {
             self.state = STATE_LISTENING;
         }
     }
@@ -942,7 +1003,8 @@ impl Desc {
             for op in std::mem::take(&mut self.accepts) {
                 cx.async_error(op, closed);
             }
-        } else if let Some(op) = self.op.take() {
+        }
+        if let Some(op) = self.op.take() {
             cx.async_error(op, closed);
         }
     }

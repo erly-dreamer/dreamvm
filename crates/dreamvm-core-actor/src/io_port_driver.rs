@@ -1939,8 +1939,9 @@ impl PortTable {
         self.terminate(port, reason, true, host)
     }
 
-    /// `exit(Port, kill)`: closes `port` at once with `reason`, discarding queued output.
-    pub fn kill_port(
+    /// Closes `port` at once with `reason`, discarding queued output: `exit(Port, kill)`
+    /// and a driver ending its own port (`driver_exit`).
+    pub fn close_port_now(
         &self,
         port: RawWord,
         reason: &DetachedTerm,

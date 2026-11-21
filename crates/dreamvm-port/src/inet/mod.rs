@@ -993,7 +993,7 @@ impl InetPort {
             let reason = term::detach(&exit.reason);
             let _ = host
                 .table
-                .close_port_with_reason(port, &reason, host.trap.as_ref());
+                .close_port_now(port, &reason, host.trap.as_ref());
         }
     }
 

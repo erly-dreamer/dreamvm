@@ -1497,7 +1497,7 @@ impl CorePortHost {
         if reason.as_atom() == Some(dir.atom_kill) {
             let killed = DetachedTerm::immediate(RawWord::atom(dir.atom_killed));
             self.table
-                .kill_port(port, &killed, self.trap_host.as_ref())?;
+                .close_port_now(port, &killed, self.trap_host.as_ref())?;
         } else {
             self.table
                 .close_port_with_reason(port, reason, self.trap_host.as_ref())?;
