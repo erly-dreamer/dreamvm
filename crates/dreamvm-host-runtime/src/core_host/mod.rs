@@ -4,7 +4,6 @@
 //! `dreamvm-core-{word,heap,bif,actor}`, `dreamvm-core-{code,exec}`
 //! (`feature = "beam"`), and `dreamvm_nif::core_codec`.
 
-#[cfg(feature = "beam")]
 pub mod gen_server;
 pub mod homes;
 pub mod native_pool;

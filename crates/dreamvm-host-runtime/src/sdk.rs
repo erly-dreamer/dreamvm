@@ -7103,7 +7103,10 @@ impl Vm {
             .unwrap_or(Err(BootError::BootPanicked))
     }
 
-    fn construct(mut config: VmConfig) -> Result<Self, BootError> {
+    fn construct(config: VmConfig) -> Result<Self, BootError> {
+        // Only the BEAM build takes the runtime bundle out of the config.
+        #[cfg(feature = "beam")]
+        let mut config = config;
         let max_threads = config.core.max_threads_limit();
         let drain_timeout = config.core.drain_timeout_limit();
         let mut child_cleanup = None;
