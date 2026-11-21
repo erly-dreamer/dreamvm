@@ -664,7 +664,8 @@ pub trait IoTrapHost: Send + Sync {
             self.deliver_port_exit(linked_pid, port_word, reason_atom);
         }
     }
-    fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord);
+    /// Sends the port's half of a link; `false` when no such process exists.
+    fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord) -> bool;
     fn deliver_port_unlink(&self, linked_pid: RawWord, port_word: RawWord);
     fn deliver_port_status(&self, target_pid: RawWord, port_word: RawWord, status_atom: u32);
     fn resume_busy_waiter(&self, waiter_pid: RawWord, port_word: RawWord);
@@ -941,8 +942,8 @@ impl IoTrapHost for DirectoryIoTrapHost {
         );
     }
 
-    fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord) {
-        let _ = self.send_signal_counted(linked_pid, SignalEnvelope::Link { from: port_word });
+    fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord) -> bool {
+        self.send_signal_counted(linked_pid, SignalEnvelope::Link { from: port_word })
     }
 
     fn deliver_port_unlink(&self, linked_pid: RawWord, port_word: RawWord) {
@@ -1147,8 +1148,8 @@ impl IoTrapHost for DeferredIoTrapHost<'_> {
             reason: reason.clone(),
         });
     }
-    fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord) {
-        self.inner.deliver_port_link(linked_pid, port_word);
+    fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord) -> bool {
+        self.inner.deliver_port_link(linked_pid, port_word)
     }
     fn deliver_port_unlink(&self, linked_pid: RawWord, port_word: RawWord) {
         self.inner.deliver_port_unlink(linked_pid, port_word);
@@ -1355,7 +1356,7 @@ impl IoTrapHost for LocalIoTrapHost {
         }
     }
 
-    fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord) {
+    fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord) -> bool {
         lock_mutex(&self.events).push(LocalPortEvent::PortLink {
             linked_pid,
             port_word,
@@ -1363,6 +1364,7 @@ impl IoTrapHost for LocalIoTrapHost {
         if let Some((sched_home, _, _)) = linked_pid.as_pid() {
             self.wake_home(sched_home);
         }
+        true
     }
 
     fn deliver_port_unlink(&self, linked_pid: RawWord, port_word: RawWord) {
@@ -1904,7 +1906,7 @@ impl PortTable {
             slot_arc.sync_probe(&inner);
         }
 
-        host.deliver_port_link(owner_pid, port);
+        let _ = host.deliver_port_link(owner_pid, port);
         Ok(port)
     }
 
@@ -1992,6 +1994,7 @@ impl PortTable {
             }
             inner.alive = false;
             inner.closing = flush && inner.driver.as_ref().is_some_and(|d| d.flush());
+            let tracers = core::mem::take(&mut inner.tracers);
             let next_gen = if inner.closing {
                 inner.generation
             } else {
@@ -2179,55 +2182,6 @@ impl PortTable {
         closed_count
     }
 
-    /// A busy port answers a command before its driver sees the data: `BusyFalse`
-    /// with `nosuspend`, otherwise the caller waits (`BusySuspend`) unless `force`.
-    /// `None` lets the command through.
-    ///
-    /// # Errors
-    /// Returns [`PortError::BadArg`] if `port` is invalid or closed.
-    pub fn busy_admission(
-        &self,
-        port: RawWord,
-        caller_pid: RawWord,
-        flags: u32,
-    ) -> Result<Option<PortCmdResult>, PortError> {
-        let Some((generation, local_id)) = unpack_local_port(port) else {
-            return Err(PortError::BadArg);
-        };
-        let Some(slot) = self.slot_arc(local_id) else {
-            return Err(PortError::BadArg);
-        };
-        let mut inner = lock_mutex(&slot.inner);
-        if !inner.alive || inner.generation != generation {
-            return Err(PortError::BadArg);
-        }
-        Ok(Self::busy_admission_locked(
-            &slot, &mut inner, caller_pid, flags,
-        ))
-    }
-
-    fn busy_admission_locked(
-        slot: &PortSlot,
-        inner: &mut PortSlotInner,
-        caller_pid: RawWord,
-        flags: u32,
-    ) -> Option<PortCmdResult> {
-        if !inner.busy {
-            return None;
-        }
-        if (flags & PORT_CMD_FLAG_NOSUSPEND) != 0 {
-            return Some(PortCmdResult::BusyFalse);
-        }
-        if (flags & PORT_CMD_FLAG_FORCE) != 0 {
-            return None;
-        }
-        if !inner.busy_waiters.contains(&caller_pid.0) {
-            inner.busy_waiters.push_back(caller_pid.0);
-        }
-        slot.sync_probe(inner);
-        Some(PortCmdResult::BusySuspend)
-    }
-
     /// Synchronous nonblocking `port_command(Port, Data, Flags)`:
     /// - Fast path (`pending_output_bytes == 0` and `Completed`) executes inline with `0` trap tickets
     ///   and delivers immediate `{inet_reply, Port, ok}` when configured.
@@ -2306,10 +2260,6 @@ impl PortTable {
             }
             let wants_inet_reply = inner.emit_inet_reply || (flags & PORT_CMD_FLAG_INET_REPLY) != 0;
 
-            if let Some(parked) = Self::busy_admission_locked(&slot, &mut inner, caller_pid, flags)
-            {
-                return Ok(parked);
-            }
             if inner.busy {
                 // `FORCE` bypasses busy suspension while preserving strict FIFO output order!
                 if !inner.pending_queue.is_empty() {
@@ -2629,6 +2579,7 @@ impl PortTable {
     pub fn connect_owner(
         &self,
         port: RawWord,
+        caller_pid: RawWord,
         new_owner_pid: RawWord,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
@@ -2642,32 +2593,33 @@ impl PortTable {
             return Err(PortError::BadArg);
         };
 
-        let (newly_linked, staged_packets, format, had_active, tracers) = {
+        let newly_linked = {
+            let inner = lock_mutex(&slot.inner);
+            if !inner.alive || inner.generation != generation {
+                return Err(PortError::BadArg);
+            }
+            !inner.links.contains(&new_owner_pid.0)
+        };
+        // `set_port_connected`: the new owner is linked first, and a link nobody
+        // receives leaves the port as it was.
+        if newly_linked && !host.deliver_port_link(new_owner_pid, port) {
+            return Err(PortError::BadArg);
+        }
+        let (staged_packets, format, had_active, tracers) = {
             let mut inner = lock_mutex(&slot.inner);
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
             inner.connected_owner = new_owner_pid.0;
-            let newly_linked = if !inner.links.contains(&new_owner_pid.0) {
+            if !inner.links.contains(&new_owner_pid.0) {
                 inner.links.push(new_owner_pid.0);
-                true
-            } else {
-                false
-            };
+            }
             let (staged_packets, format, had_active) =
                 Self::collect_active_inbound_locked(&mut inner);
             slot.sync_probe(&inner);
-            (
-                newly_linked,
-                staged_packets,
-                format,
-                had_active,
-                inner.tracers.clone(),
-            )
+            (staged_packets, format, had_active, inner.tracers.clone())
         };
-
         if newly_linked {
-            host.deliver_port_link(new_owner_pid, port);
             trace(
                 host,
                 port,
@@ -2970,7 +2922,7 @@ impl PortTable {
                 inner.tracers.clone()
             }
         };
-        host.deliver_port_link(pid, port);
+        let _ = host.deliver_port_link(pid, port);
         // `port_link`: only a new link is reported.
         trace(
             host,
@@ -3261,6 +3213,22 @@ impl PortTable {
         caller: RawWord,
         cmd: u32,
         data: &[u8],
+        host: &dyn IoTrapHost,
+    ) -> Result<Vec<u8>, PortError> {
+        self.driver_control(port, caller, cmd, data, host)
+    }
+
+    /// `erts_port_control` (`io.c`): a traced port reports the request as
+    /// `'receive'` `{Caller, {control, {Cmd, Data}}}` and its reply as `send`
+    /// `{Port, {control, Reply}}` to the caller. (No driver DREAM implements has
+    /// OTP's `call` callback, so `port_call/3` reports nothing.)
+    fn driver_control(
+        &self,
+        port: RawWord,
+        caller: RawWord,
+        cmd: u32,
+        data: &[u8],
+        host: &dyn IoTrapHost,
     ) -> Result<Vec<u8>, PortError> {
         let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
@@ -3278,8 +3246,28 @@ impl PortTable {
             };
             (drv, inner.tracers.clone())
         };
-        drv.control_from(caller, cmd, data)
-            .map_err(|_| PortError::BadArg)
+        trace_receive(host, port, &tracers, caller, || {
+            port_trace::tuple_term(&[
+                port_trace::word(RawWord::atom(ATOM_CONTROL)),
+                port_trace::tuple_term(&[
+                    port_trace::word(RawWord::small(i64::from(cmd))),
+                    port_trace::binary_term(data),
+                ]),
+            ])
+        });
+        let reply = drv
+            .control_from(caller, cmd, data)
+            .map_err(|_| PortError::BadArg)?;
+        trace_send(host, port, &tracers, caller, || {
+            port_trace::tuple_term(&[
+                port_trace::word(port),
+                port_trace::tuple_term(&[
+                    port_trace::word(RawWord::atom(ATOM_CONTROL)),
+                    port_trace::binary_term(&reply),
+                ]),
+            ])
+        });
+        Ok(reply)
     }
 
     /// Sets or clears `port`'s busy state for a driver that queues its own output
