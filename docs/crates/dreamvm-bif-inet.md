@@ -72,6 +72,9 @@ via `dreamvm_bif_inet::core_bif_link_anchor()`.
   `sendmmsg` with control-message headers, interface `ioctl` requests, and
   POSIX `getnameinfo`,
   `getservbyname`, `getservbyport`, and `getifaddrs` queries.
+  `raw_sockopt::in_network_namespace` also runs a closure on the calling thread
+  inside a network namespace file and moves the thread back, through rustix's
+  safe `setns(2)` wrapper, for the classic driver's `{netns, Path}` option.
 
 ## Compatibility notes
 

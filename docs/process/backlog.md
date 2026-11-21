@@ -99,13 +99,9 @@ is no longer seeded. Open items:
   and `gen_tcp_api_SUITE:t_connect_bad` and `t_implicit_inet6` in the corpus,
   which runs on the embedded root. With a root that has a bindir
   (`DREAM_OTP_ROOT`), `t_implicit_inet6` passes.
-- `dream_inet_socket_opts_diff`: raw SETOPTS words are stored validated rather
-  than verbatim (`mode`, `deliver`, `active`, `packet`, `exit_on_close`,
-  `send_timeout_close` keep the raw integer in `inet_drv.c`, and the message
-  queue watermarks compare as unsigned); a `prim_inet:send` reply tag that is
-  not a local reference is not echoed (`ERL_DRV_EXT2TERM` takes any term).
-- `dream_inet_option_sweep_diff`: `{netns, Path}` answers `einval` where OTP
-  enters the namespace and answers `eperm` or `enoent`.
+- A caller tag holding a float, bignum, map, fun, bit string, port or remote
+  identifier gets no `inet_reply`, where OTP echoes it; the driver's term
+  builder lacks those shapes.
 - `gen_udp_SUITE:read_packets` and `t_kernel_options` abort;
   `gen_tcp_socket_SUITE` overruns its budget on a loaded host, its `socket`
   group (the NIF backend) being the slow part.

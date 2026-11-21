@@ -64,6 +64,17 @@ execution and in-VM linked-in drivers over
     `{deliver, term | port}`, the output queue with its watermarks, busy-send
     timeouts, and `inet_reply` / `inet_async` replies. SCTP (`sctp_inet`) is not
     provided.
+  - SETOPTS keeps `mode`, `deliver`, `active`, `packet`, `exit_on_close` and
+    `send_timeout_close` as the words it was sent and GETOPTS reports them back,
+    as `inet_drv.c` does; behaviour reads them as the C driver tests them.
+  - A command's caller tag is any external term and is echoed in
+    `{inet_reply, S, Status, Tag}`. The driver rebuilds atoms, integers that fit
+    a small, tuples, lists, binaries and this node's pids and references; a tag
+    it cannot rebuild or decode gets no reply. The host knows the node's name
+    but not its creation, so a pid or reference naming this node is taken as
+    local whatever its creation.
+  - `{netns, Path}` creates the socket (and answers `GETIFADDRS`) on the calling
+    thread inside that namespace, through `dreamvm_bif_inet::in_network_namespace`.
   - The service and interface requests (`GETSERVBYNAME`, `GETSERVBYPORT`,
     `GETIFLIST`, `IFGET`, `IFSET`, `GETIFADDRS`) back OTP's own `inet.erl`
     lookups. Their reply bytes come from `dreamvm_bif_inet::inet_drv_ctl`, which
