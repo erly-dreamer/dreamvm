@@ -1545,20 +1545,31 @@ pub fn bif_maps_from_list<'call>(
     }
 
     let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(raw_pairs.len());
-    for (k, v) in raw_pairs {
-        let existing = if is_immediate_word(k) {
-            unique.iter().position(|(uk, _)| *uk == k)
-        } else {
-            unique
-                .iter()
-                .position(|(uk, _)| heap_term_eq_exact(&ctx.heap, *uk, k))
-        };
-        if let Some(pos) = existing {
-            if let Some(slot) = unique.get_mut(pos) {
-                slot.1 = v;
+    if raw_pairs.len() > MAX_FLATMAP_ARITY {
+        // A stable sort brings equal keys together in list order; the last one wins.
+        raw_pairs.sort_by(|(ka, _), (kb, _)| heap_flatmap_key_cmp(&ctx.heap, atoms, *ka, *kb));
+        for (k, v) in raw_pairs {
+            match unique.last_mut() {
+                Some(last) if heap_term_eq_exact(&ctx.heap, last.0, k) => last.1 = v,
+                _ => unique.push((k, v)),
             }
-        } else {
-            unique.push((k, v));
+        }
+    } else {
+        for (k, v) in raw_pairs {
+            let existing = if is_immediate_word(k) {
+                unique.iter().position(|(uk, _)| *uk == k)
+            } else {
+                unique
+                    .iter()
+                    .position(|(uk, _)| heap_term_eq_exact(&ctx.heap, *uk, k))
+            };
+            if let Some(pos) = existing {
+                if let Some(slot) = unique.get_mut(pos) {
+                    slot.1 = v;
+                }
+            } else {
+                unique.push((k, v));
+            }
         }
     }
 

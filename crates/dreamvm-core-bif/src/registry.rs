@@ -1614,6 +1614,25 @@ fn cbif_maps_remove<'call>(
         env.bad_culprit = map;
         return BifRet::err(BifErr::BadMap);
     }
+    // A trie that stays above 32 keys loses one leaf by path copying; one that would
+    // shrink to a flatmap is rebuilt from its sorted pairs, as `hashmap_delete` does.
+    let trie_size = env
+        .ctx
+        .heap
+        .object_tail(map, TAG_BOXED)
+        .filter(|t| {
+            t.first()
+                .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_HAMT_NODE)
+        })
+        .and_then(|t| t.get(1))
+        .and_then(|w| w.as_small());
+    if trie_size.is_some_and(|size| size > 33) {
+        return match dreamvm_core_heap::hamt::hamt_remove_raw(&mut env.ctx.heap, map, key) {
+            Ok(Some(new_map)) => BifRet::ok(BifVal::from_raw_unchecked_call(new_map)),
+            Ok(None) => BifRet::ok(args[1]),
+            Err(e) => BifRet::from_heap_result(Err(e)),
+        };
+    }
     let removed = {
         let read = env.turn_read();
         let mut pairs = collect_map_pairs(&read, map);
@@ -1665,6 +1684,38 @@ fn cbif_maps_merge<'call>(
     }
     if n1 == 0 {
         return BifRet::ok(args[1]);
+    }
+    // Into a trie, put the smaller map's pairs one by one: `O(small * log_16 large)`.
+    let larger_is_trie = {
+        let larger = if n1 >= n2 { m1 } else { m2 };
+        env.ctx
+            .heap
+            .object_tail(larger, TAG_BOXED)
+            .and_then(|t| t.first())
+            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_HAMT_NODE)
+    };
+    if larger_is_trie {
+        let (mut acc, smaller, right_wins) = if n1 >= n2 {
+            (m1, m2, true)
+        } else {
+            (m2, m1, false)
+        };
+        let pairs = {
+            let read = env.turn_read();
+            collect_map_pairs(&read, smaller)
+        };
+        for (k, v) in pairs {
+            if !right_wins
+                && dreamvm_core_heap::hamt::hamt_get_in_heap(&env.ctx.heap, acc, k).is_ok()
+            {
+                continue;
+            }
+            match map_put_raw(&mut env.ctx.heap, acc, k, v) {
+                Ok(next) => acc = next,
+                Err(e) => return BifRet::from_heap_result(Err(e)),
+            }
+        }
+        return BifRet::ok(BifVal::from_raw_unchecked_call(acc));
     }
     let merged = {
         let read = env.turn_read();

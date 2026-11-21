@@ -439,6 +439,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "dream_socket_sockaddr_ctype_probe",
     // Scalar socket-option codecs, kernel results, and rejection-shape oracle.
     "dream_socket_option_table_probe",
+    // Large maps with compound keys changed one key at a time: a scaling oracle.
+    "dream_map_scaling_probe",
     // Classic socket-option live reads, raw encoding, and error-prefix oracle.
     "dream_inet_socket_opts_probe",
     // Structured IP socket-option codecs and kernel-result oracle.

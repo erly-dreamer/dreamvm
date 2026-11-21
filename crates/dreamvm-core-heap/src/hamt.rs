@@ -473,6 +473,141 @@ fn hamt_insert_rec(
     Ok(Some((new_node, inserted)))
 }
 
+/// Path-copying persistent removal from a trie whose size stays above 32 (`O(log_16 N)`
+/// copied nodes); `None` when `key` is absent. A map of at most 32 keys is a flatmap, so a
+/// caller that would shrink the trie to that size builds the flatmap instead.
+///
+/// The result is the canonical trie `hashmap_delete` leaves: an inner node left holding a
+/// single leaf collapses into that leaf, and a collision node left with one leaf becomes it.
+pub fn hamt_remove_raw(
+    heap: &mut HeapMut<'_>,
+    root: RawWord,
+    key: RawWord,
+) -> Result<Option<RawWord>, HeapErr> {
+    let hash = crate::etf_wire::otp_map_hash(heap, key);
+    Ok(match hamt_remove_rec(heap, root, key, hash, 0)? {
+        Removal::Absent => None,
+        Removal::Replaced(node) => Some(node),
+        // A head node is rebuilt even when emptied, so this cannot reach the root.
+        Removal::Emptied => return Err(HeapErr::BadMap),
+    })
+}
+
+enum Removal {
+    Absent,
+    /// The subtrie lost its last key.
+    Emptied,
+    Replaced(RawWord),
+}
+
+fn is_leaf_word(w: RawWord) -> bool {
+    (w.0 & TAG_MASK) == TAG_CONS || w.as_overflow_ref().map(|(t, _)| t) == Some(TAG_CONS)
+}
+
+fn hamt_remove_rec(
+    heap: &mut HeapMut<'_>,
+    node: RawWord,
+    key: RawWord,
+    hash: u64,
+    shift: u32,
+) -> Result<Removal, HeapErr> {
+    let (hdr, size, mut children) = {
+        let Some(tail) = heap.object_tail(node, TAG_BOXED) else {
+            return Err(HeapErr::BadMap);
+        };
+        let Some(&hdr_w) = tail.first() else {
+            return Err(HeapErr::BadMap);
+        };
+        let hdr = hdr_w.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
+            return Err(HeapErr::BadMap);
+        }
+        let size = if RawWord::is_hamt_head(hdr) {
+            let Some(size) = tail.get(1).and_then(|w| w.as_small()) else {
+                return Err(HeapErr::BadMap);
+            };
+            Some(size)
+        } else {
+            None
+        };
+        let Some(slice) =
+            tail.get(RawWord::hamt_children_offset(hdr)..RawWord::hamt_node_words(hdr))
+        else {
+            return Err(HeapErr::BadMap);
+        };
+        (hdr, size, slice.to_vec())
+    };
+
+    if RawWord::is_hamt_collision(hdr) {
+        let mut found = None;
+        for (i, &leaf) in children.iter().enumerate() {
+            if hamt_keys_eq_in_heap(heap, read_leaf_kv(heap, leaf)?.0, key) {
+                found = Some(i);
+                break;
+            }
+        }
+        let Some(at) = found else {
+            return Ok(Removal::Absent);
+        };
+        children.remove(at);
+        return Ok(Removal::Replaced(if let [leaf] = children[..] {
+            leaf
+        } else {
+            alloc_hamt_node(
+                heap,
+                RawWord::hamt_collision_header(children.len()),
+                &children,
+            )
+        }));
+    }
+
+    let mut bitmap = RawWord::hamt_bitmap(hdr);
+    let bit = 1u32 << (hash.unbounded_shr(shift) & 0xF);
+    if (bitmap & bit) == 0 {
+        return Ok(Removal::Absent);
+    }
+    let slot = (bitmap & (bit - 1)).count_ones() as usize;
+    let existing = children[slot];
+    let child = if is_leaf_word(existing) {
+        if !hamt_keys_eq_in_heap(heap, read_leaf_kv(heap, existing)?.0, key) {
+            return Ok(Removal::Absent);
+        }
+        Removal::Emptied
+    } else {
+        hamt_remove_rec(heap, existing, key, hash, shift + 4)?
+    };
+    match child {
+        Removal::Absent => return Ok(Removal::Absent),
+        Removal::Emptied => {
+            children.remove(slot);
+            bitmap &= !bit;
+        }
+        Removal::Replaced(child) => children[slot] = child,
+    }
+    let bitmap = bitmap as u16;
+    Ok(match size {
+        Some(size) => {
+            let mut words = Vec::with_capacity(1 + children.len());
+            words.push(RawWord::small(size - 1));
+            words.extend_from_slice(&children);
+            Removal::Replaced(alloc_hamt_node(
+                heap,
+                RawWord::hamt_head_header(bitmap),
+                &words,
+            ))
+        }
+        None => match children[..] {
+            [] => Removal::Emptied,
+            [only] if is_leaf_word(only) => Removal::Replaced(only),
+            _ => Removal::Replaced(alloc_hamt_node(
+                heap,
+                RawWord::hamt_inner_header(bitmap),
+                &children,
+            )),
+        },
+    })
+}
+
 /// The subtrie holding two leaves whose hashes agree below `shift`: single-child nodes down
 /// to the first level where their nibbles differ, or a collision node past the last level.
 #[allow(clippy::too_many_arguments)]
