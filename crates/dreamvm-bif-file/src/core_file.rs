@@ -39,8 +39,9 @@ use dreamvm_core_heap::cold_resources::{
 };
 use dreamvm_core_heap::region::HeapMut;
 use dreamvm_core_word::{
-    ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, HDR_BIG_INT, HDR_SUBTAG_MASK, HDR_TUPLE, NIL_RAW,
-    RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_MASK, TAG_OVERFLOW, TAG_SMALL, TAG_TUPLE,
+    ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, HDR_BIG_INT, HDR_FLOAT, HDR_SUBTAG_MASK, HDR_TUPLE,
+    NIL_RAW, RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_MASK, TAG_OVERFLOW, TAG_SMALL,
+    TAG_TUPLE,
 };
 use erly_file::{Access, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
 use erly_file_host_core::fs_ops;
@@ -558,6 +559,29 @@ fn read_bool(w: RawWord) -> Option<bool> {
     }
 }
 
+/// A size or offset as an OTP file NIF reads it: badarg for a term that is not a
+/// number, and `{error, einval}` for one `enif_get_int64` refuses (a float or a
+/// bignum) or a negative one (`read_nif_impl`, `pread_nif_impl`).
+fn nif_nonneg_int64<'call>(
+    ctx: &mut BifCtx<'call>,
+    atoms: &AtomTable,
+    w: RawWord,
+) -> Result<u64, BifRet<'call>> {
+    if let Some(v) = read_int_i64(&ctx.heap, w) {
+        return u64::try_from(v).map_err(|_| alloc_error_atom(ctx, atoms, "einval"));
+    }
+    let is_number = ctx
+        .heap
+        .object_tail(w, TAG_BOXED)
+        .and_then(|t| t.first())
+        .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_FLOAT | HDR_BIG_INT));
+    Err(if is_number {
+        alloc_error_atom(ctx, atoms, "einval")
+    } else {
+        BifRet::err(BifErr::BadArg)
+    })
+}
+
 fn read_int_i64(heap: &HeapMut<'_>, w: RawWord) -> Option<i64> {
     if is_immediate_word(w) {
         return w.as_small();
@@ -991,15 +1015,19 @@ fn extract_handle_word(
     Err(BifErr::BadArg)
 }
 
-fn resolve_file_resource(
-    ctx: &BifCtx<'_>,
+/// The open file `w` names. A term that is not a file handle is badarg; a handle
+/// whose file was closed answers `{error, einval}`, as OTP's `file_handle_wrapper`
+/// does for a closed file.
+fn resolve_file_resource<'call>(
+    ctx: &mut BifCtx<'call>,
     atoms: &AtomTable,
     w: RawWord,
-) -> Result<(ColdHandleId, Arc<CoreFileResource>), BifErr> {
-    let id = extract_handle_word(ctx, atoms, w)?;
-    let reg = current_core_file_registry();
-    let res = reg.get_file(id).ok_or(BifErr::BadArg)?;
-    Ok((id, res))
+) -> Result<(ColdHandleId, Arc<CoreFileResource>), BifRet<'call>> {
+    let id = extract_handle_word(ctx, atoms, w).map_err(BifRet::err)?;
+    match current_core_file_registry().get_file(id) {
+        Some(res) => Ok((id, res)),
+        None => Err(alloc_error_atom(ctx, atoms, "einval")),
+    }
 }
 
 fn parse_open_modes(
@@ -1242,14 +1270,19 @@ fn open_os_file_direct(path: &Path, modes: CoreOpenModes) -> Result<File, PosixE
     }
     let mut opts = OpenOptions::new();
     opts.read(modes.read);
+    // `get_flags` in OTP's `unix_prim_file.c`: writing creates the file, and only a
+    // write-only, non-append open truncates it.
     if modes.write {
         opts.write(true);
+        if modes.append {
+            opts.append(true);
+        } else if !modes.read {
+            opts.truncate(true);
+        }
         if modes.exclusive {
             opts.create_new(true);
-        } else if modes.append {
-            opts.create(true).append(true);
         } else {
-            opts.create(true).truncate(true);
+            opts.create(true);
         }
     }
     #[cfg(unix)]
@@ -1440,9 +1473,11 @@ fn do_read_handle(
     let Some(file) = guard.as_mut() else {
         return Err(PosixError::Einval);
     };
+    // `read_nif_impl` and `pread_nif_impl` answer `eof` when no byte was read,
+    // whatever the size; `prim_file.erl` serves a zero-size read itself.
     if size == 0 {
         res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
-        return Ok(Some(Vec::new()));
+        return Ok(None);
     }
     let cap = size.min(64 * 1024);
     let mut buf = Vec::with_capacity(cap);
@@ -1542,9 +1577,11 @@ fn do_pread_handle(
     let Some(file) = guard.as_ref() else {
         return Err(PosixError::Einval);
     };
+    // `read_nif_impl` and `pread_nif_impl` answer `eof` when no byte was read,
+    // whatever the size; `prim_file.erl` serves a zero-size read itself.
     if size == 0 {
         res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
-        return Ok(Some(Vec::new()));
+        return Ok(None);
     }
     let mut buf = vec![0u8; size];
     let mut total = 0usize;
@@ -1717,6 +1754,10 @@ pub fn cbif_prim_file_close_1<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArg);
     };
     let reg = current_core_file_registry();
+    // `close_nif` answers `{error, einval}` for a file that is already closed.
+    if reg.get_file(id).is_none() {
+        return alloc_error_atom(env.ctx, env.atoms, "einval");
+    }
     let _ = reg.retire_file(id);
     BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
 }
@@ -1739,11 +1780,14 @@ pub fn cbif_prim_file_read_2<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
-    let size = match read_int_usize_nonneg(&env.ctx.heap, size_v.raw(), MAX_FILE_IO_BYTES) {
-        Ok(s) => s,
-        Err(e) => return BifRet::err(e),
+    let size = match nif_nonneg_int64(env.ctx, env.atoms, size_v.raw()) {
+        Ok(s) if s > MAX_FILE_IO_BYTES as u64 => {
+            return alloc_error_atom(env.ctx, env.atoms, "enomem");
+        }
+        Ok(s) => s as usize,
+        Err(ret) => return ret,
     };
     match do_read_handle(&res, id, size) {
         Ok(Some(bytes)) => {
@@ -1766,7 +1810,7 @@ pub fn cbif_prim_file_read_line_1<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let mut guard = res
         .inner
@@ -1815,7 +1859,7 @@ pub fn cbif_prim_file_write_2<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let data = match read_iodata(env.ctx, data_v.raw(), MAX_FILE_IO_BYTES) {
         Ok(d) => d,
@@ -1838,19 +1882,22 @@ pub fn cbif_prim_file_pread_3<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
-    let Some(off) = read_int_i64(&env.ctx.heap, off_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
+    let (off, size) = match (
+        nif_nonneg_int64(env.ctx, env.atoms, off_v.raw()),
+        nif_nonneg_int64(env.ctx, env.atoms, size_v.raw()),
+    ) {
+        (Ok(off), Ok(size)) if size > MAX_FILE_IO_BYTES as u64 => {
+            let _ = off;
+            return alloc_error_atom(env.ctx, env.atoms, "enomem");
+        }
+        (Ok(off), Ok(size)) => (off, size as usize),
+        // `pread_nif_impl` checks that both are numbers before either's range.
+        (Err(a), Err(b)) => return if b.is_err() { b } else { a },
+        (Err(ret), _) | (_, Err(ret)) => return ret,
     };
-    if off < 0 {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
-    }
-    let size = match read_int_usize_nonneg(&env.ctx.heap, size_v.raw(), MAX_FILE_IO_BYTES) {
-        Ok(s) => s,
-        Err(e) => return BifRet::err(e),
-    };
-    match do_pread_handle(&res, id, off as u64, size) {
+    match do_pread_handle(&res, id, off, size) {
         Ok(Some(bytes)) => {
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
@@ -1871,7 +1918,7 @@ pub fn cbif_prim_file_pread_2<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let mut specs = Vec::new();
     let mut cur = list_v.raw();
@@ -1927,7 +1974,7 @@ pub fn cbif_prim_file_pwrite_3<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let Some(off) = read_int_i64(&env.ctx.heap, off_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
@@ -1956,7 +2003,7 @@ pub fn cbif_prim_file_pwrite_2<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let mut specs = Vec::new();
     let mut cur = list_v.raw();
@@ -2020,7 +2067,7 @@ pub fn cbif_prim_file_seek_nif_3<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let Some(off) = read_int_i64(&env.ctx.heap, off_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
@@ -2058,7 +2105,7 @@ pub fn cbif_prim_file_position_2<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let seek = if let Some(off) = read_int_i64(&env.ctx.heap, pos_v.raw()) {
         if off < 0 {
@@ -2111,7 +2158,7 @@ pub fn cbif_prim_file_sync_nif_2<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let Some(data_only) = read_int_i64(&env.ctx.heap, data_only_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
@@ -2168,7 +2215,7 @@ pub fn cbif_prim_file_truncate_1<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     if !res.write_access {
         return alloc_error_atom(env.ctx, env.atoms, "eacces");
@@ -2203,7 +2250,7 @@ pub fn cbif_prim_file_allocate_3<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let Some(off) = read_int_i64(&env.ctx.heap, off_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
@@ -2253,7 +2300,7 @@ pub fn cbif_prim_file_advise_4<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let Some(off) = read_int_i64(&env.ctx.heap, off_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
@@ -2316,7 +2363,7 @@ pub fn cbif_prim_file_read_handle_info_nif_1<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let guard = res
         .inner
@@ -2344,7 +2391,7 @@ pub fn cbif_prim_file_get_handle_1<'ctx, 'call, 'vm>(
     };
     let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let guard = res
         .inner
@@ -2356,10 +2403,11 @@ pub fn cbif_prim_file_get_handle_1<'ctx, 'call, 'vm>(
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
+        // `efile_get_handle` answers the descriptor's bytes, unwrapped.
         let fd_num = file.as_raw_fd();
         let bytes = fd_num.to_ne_bytes();
         let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-        alloc_ok_tuple(env.ctx, bin)
+        BifRet::ok(env.ctx.brand_raw(bin))
     }
     #[cfg(not(unix))]
     {
@@ -2394,17 +2442,24 @@ pub fn cbif_prim_file_ipread_s32bu_p32bu_nif_3<'ctx, 'call, 'vm>(
     };
     let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
-    let Some(off) = read_int_i64(&env.ctx.heap, off_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
+    // `ipread_s32bu_p32bu_nif_impl`: both numbers, then an offset that is a
+    // non-negative int64 and a maximum below 2^31; a negative maximum admits no
+    // payload, so it reads as `eof`.
+    let (off, max_sz) = match (
+        nif_nonneg_int64(env.ctx, env.atoms, off_v.raw()),
+        nif_nonneg_int64(env.ctx, env.atoms, max_v.raw()),
+    ) {
+        (Ok(off), Ok(max)) if max < (1 << 31) => (off as i64, max as i64),
+        (Ok(_), Ok(_)) => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+        (Err(a), Err(b)) => return if b.is_err() { b } else { a },
+        (Err(ret), Ok(_)) => return ret,
+        (Ok(off), Err(ret)) => match read_int_i64(&env.ctx.heap, max_v.raw()) {
+            Some(max) if max < 0 => (off as i64, max),
+            _ => return ret,
+        },
     };
-    let Some(max_sz) = read_int_i64(&env.ctx.heap, max_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    if off < 0 || !(0..(1_i64 << 31)).contains(&max_sz) {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
-    }
     let header_bytes = match do_pread_handle(&res, id, off as u64, 8) {
         Ok(Some(b)) if b.len() == 8 => b,
         Ok(_) => return BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("eof")))),
@@ -2419,14 +2474,11 @@ pub fn cbif_prim_file_ipread_s32bu_p32bu_nif_3<'ctx, 'call, 'vm>(
         return BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("eof"))));
     }
     let eof_w = RawWord::atom(env.atoms.intern("eof"));
-    let data_w = if size == 0 {
-        alloc_binary_raw(&mut env.ctx.heap, &[])
-    } else {
-        match do_pread_handle(&res, id, u64::from(ptr), size as usize) {
-            Ok(Some(payload)) => alloc_binary_raw(&mut env.ctx.heap, &payload),
-            Ok(None) => eof_w,
-            Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
-        }
+    // No payload byte read, even for an empty payload, is `eof` in the result.
+    let data_w = match do_pread_handle(&res, id, u64::from(ptr), size as usize) {
+        Ok(Some(payload)) => alloc_binary_raw(&mut env.ctx.heap, &payload),
+        Ok(None) => eof_w,
+        Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
     };
     let sz_w = alloc_u64_word(&mut env.ctx.heap, u64::from(size));
     let ptr_w = alloc_u64_word(&mut env.ctx.heap, u64::from(ptr));
@@ -3927,28 +3979,28 @@ declare_core_file_bifs!(
         cbif_prim_file_is_translatable_1
     ),
     // Public prim_file wrappers
-    ("prim_file", "open", 2, 5, true, cbif_prim_file_open_2),
-    ("prim_file", "close", 1, 2, true, cbif_prim_file_close_1),
-    ("prim_file", "read", 2, 5, true, cbif_prim_file_read_2),
+    ("prim_file", "open", 2, 5, false, cbif_prim_file_open_2),
+    ("prim_file", "close", 1, 2, false, cbif_prim_file_close_1),
+    ("prim_file", "read", 2, 5, false, cbif_prim_file_read_2),
     (
         "prim_file",
         "read_line",
         1,
         3,
-        true,
+        false,
         cbif_prim_file_read_line_1
     ),
-    ("prim_file", "write", 2, 5, true, cbif_prim_file_write_2),
-    ("prim_file", "pread", 2, 5, true, cbif_prim_file_pread_2),
-    ("prim_file", "pread", 3, 5, true, cbif_prim_file_pread_3),
-    ("prim_file", "pwrite", 2, 5, true, cbif_prim_file_pwrite_2),
-    ("prim_file", "pwrite", 3, 5, true, cbif_prim_file_pwrite_3),
+    ("prim_file", "write", 2, 5, false, cbif_prim_file_write_2),
+    ("prim_file", "pread", 2, 5, false, cbif_prim_file_pread_2),
+    ("prim_file", "pread", 3, 5, false, cbif_prim_file_pread_3),
+    ("prim_file", "pwrite", 2, 5, false, cbif_prim_file_pwrite_2),
+    ("prim_file", "pwrite", 3, 5, false, cbif_prim_file_pwrite_3),
     (
         "prim_file",
         "position",
         2,
         2,
-        true,
+        false,
         cbif_prim_file_position_2
     ),
     (
@@ -3956,16 +4008,16 @@ declare_core_file_bifs!(
         "truncate",
         1,
         3,
-        true,
+        false,
         cbif_prim_file_truncate_1
     ),
-    ("prim_file", "sync", 1, 5, true, cbif_prim_file_sync_1),
+    ("prim_file", "sync", 1, 5, false, cbif_prim_file_sync_1),
     (
         "prim_file",
         "datasync",
         1,
         5,
-        true,
+        false,
         cbif_prim_file_datasync_1
     ),
     (
@@ -3973,16 +4025,16 @@ declare_core_file_bifs!(
         "get_handle",
         1,
         2,
-        true,
+        false,
         cbif_prim_file_get_handle_1
     ),
-    ("prim_file", "advise", 4, 2, true, cbif_prim_file_advise_4),
+    ("prim_file", "advise", 4, 2, false, cbif_prim_file_advise_4),
     (
         "prim_file",
         "allocate",
         3,
         5,
-        true,
+        false,
         cbif_prim_file_allocate_3
     ),
     (
