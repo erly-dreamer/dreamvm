@@ -1557,6 +1557,8 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-core-word",
  "dreamvm-test-toolchain",
+ "num-bigint",
+ "num-traits",
 ]
 
 [[package]]

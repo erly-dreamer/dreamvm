@@ -125,6 +125,8 @@ dependencies = [
  "flate2",
  "inventory",
  "libm",
+ "num-bigint",
+ "num-traits",
 ]
 
 [[package]]
@@ -132,6 +134,8 @@ name = "dreamvm-core-heap"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-core-word",
+ "num-bigint",
+ "num-traits",
 ]
 
 [[package]]

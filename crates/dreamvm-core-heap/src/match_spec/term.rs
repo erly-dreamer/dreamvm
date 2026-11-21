@@ -1,7 +1,7 @@
 //! Owned Erlang term model for match specifications, with OTP's `%T` printer and
 //! the term order the match-spec comparison BIFs use.
 //!
-//! A spec is read out of the process heap once ([`super::heap`]), linted and run
+//! A spec is read out of the process heap once ([`super::codec`]), linted and run
 //! over this tree, and the result is written back. Terms with no structure a match
 //! spec can look inside (pids, ports, references, funs, and bitstrings that are not
 //! whole bytes) stay as heap words in [`Term::Opaque`].

@@ -674,6 +674,7 @@ dependencies = [
  "adler",
  "chrono",
  "crc32fast",
+ "dreamvm-bif-macro",
  "dreamvm-core-bif",
  "dreamvm-core-code",
  "dreamvm-core-heap",
@@ -790,6 +791,8 @@ dependencies = [
  "flate2",
  "inventory",
  "libm",
+ "num-bigint",
+ "num-traits",
 ]
 
 [[package]]
@@ -835,6 +838,8 @@ name = "dreamvm-core-heap"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-core-word",
+ "num-bigint",
+ "num-traits",
 ]
 
 [[package]]
@@ -919,6 +924,7 @@ dependencies = [
  "dreamvm-bif-file",
  "dreamvm-bif-inet",
  "dreamvm-bif-lists",
+ "dreamvm-bif-macro",
  "dreamvm-bif-maps",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
@@ -956,6 +962,7 @@ version = "0.8.0-dev"
 dependencies = [
  "arc-swap",
  "ciborium",
+ "dreamvm-bif-macro",
  "dreamvm-core-bif",
  "dreamvm-core-code",
  "dreamvm-core-heap",
