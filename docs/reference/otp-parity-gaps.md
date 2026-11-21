@@ -322,6 +322,11 @@ Not parity gaps, but durable ownership boundaries:
 - `erl_interface` / `jinterface`: C/Java client libs for external programs,
   never loaded in-VM.
 - `erl_ddll`: arbitrary `.so` loading (safe-Rust posture, ADR 0025).
+  `try_load/3` of a shared object that exists answers
+  `{error, no_ddll_available}` where OTP loads it; every answer for the static
+  drivers and for missing files matches OTP (`dream_erl_ddll_static_drivers_diff`).
+  `runtime_tools`' `trace_ip_drv` is linked in rather than loaded, so `dbg`'s
+  failed load is ignored and the driver opens anyway.
 - General C-NIF ABI: ADR 0025 non-goal (the reason wx needs a dedicated
   exception).
 - Hostile-tenant isolation: needs an OS/process boundary.

@@ -92,6 +92,13 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   ordinary BIF call or `send` charges its reduction before the body and
   schedules out there when that ends the slice, as OTP's `call_light_bif` does,
   so a slice ends before a BIF body rather than after it.
+- **Driver loading BIFs (`erl_ddll`).** The seven `erl_ddll` BIFs answer as
+  `erl_bif_ddll.c` does for a driver list of the pinned OTP build's static
+  drivers. No driver changes state, so `monitor/2` sends its `'UP'` or
+  `'DOWN'` message to the caller at once and `demonitor/1` has nothing to
+  remove. A load from a missing file reports `dlopen`'s message under the
+  process-wide `{open_error, Code}` numbering; a shared object that exists is
+  `no_ddll_available`.
 - **Debug breakpoints (`erts_debug:breakpoint/2`).** A call entering a marked
   function hits its other breakpoints first and then goes to the process's
   error handler as `breakpoint(M, F, Args)`, in the caller's place, as

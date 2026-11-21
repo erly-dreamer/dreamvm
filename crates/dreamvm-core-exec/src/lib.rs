@@ -21,6 +21,7 @@ pub mod backtrace;
 pub mod beam_ops;
 pub mod cluster;
 mod emulator_log;
+mod erl_ddll;
 mod erl_debugger;
 mod erl_tracer;
 mod erts_debug;

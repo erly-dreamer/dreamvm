@@ -10,8 +10,9 @@
 //! bounded queue's drop frame, a second client being refused, and `port_info`
 //! names.
 //!
-//! The pinned OTP loads the driver with `erl_ddll`; DREAM links it in, so the
-//! probe ignores a failed `erl_ddll:load_driver/2` exactly as `dbg` does.
+//! The pinned OTP loads the driver with `erl_ddll`; DREAM links it in and
+//! refuses the load, so the probe ignores a failed `erl_ddll:load_driver/2`
+//! exactly as `dbg` does.
 //!
 //! The last two tests send real trace messages through the driver, with
 //! `erlang:trace/3` and with `dbg:tracer(port, dbg:trace_port(ip, 0))`, and
@@ -114,7 +115,7 @@ guarded(Fun) ->
     try Fun() catch Class:Reason -> {Class, Reason} end.
 
 %% `dbg:trace_port(ip, _)` loads the driver this way; a runtime that links the
-%% driver in has no `erl_ddll`, and the failure is ignored.
+%% driver in refuses the load, and the failure is ignored.
 load() ->
     Dir1 = filename:join(code:priv_dir(runtime_tools), "lib"),
     case catch erl_ddll:load_driver(Dir1, "trace_ip_drv") of

@@ -1514,6 +1514,13 @@ pub fn is_kernel_bif_stub(module: &str, function: &str, arity: u8) -> bool {
             | ("erl_debugger", "peek_xreg", 3)
             | ("erl_debugger", "stack_frames", 2)
             | ("erl_debugger", "peek_stack_frame_slot", 4)
+            | ("erl_ddll", "loaded_drivers", 0)
+            | ("erl_ddll", "info", 2)
+            | ("erl_ddll", "try_load", 3)
+            | ("erl_ddll", "try_unload", 2)
+            | ("erl_ddll", "monitor", 2)
+            | ("erl_ddll", "demonitor", 1)
+            | ("erl_ddll", "format_error_int", 1)
     )
 }
 

@@ -117,27 +117,9 @@ execution and in-VM linked-in drivers over
     `port_control(Port, $p, [])` returns `<<0, ListenPort:16>>` as a binary.
   - Invalid arguments, a flag above 3, a negative port or queue size, or a listen
     port another `trace_ip_drv` port holds make `open_port` raise `error:einval`.
-  - The pinned OTP loads this driver through `erl_ddll`; DREAM links it in, so a
-    failed `erl_ddll:load_driver/2` is ignored as `dbg` already does.
-- **`TraceFileDriver` (`trace_file`)**:
-  - Implements `runtime_tools`' `trace_file_drv` (`dbg:trace_port(file, _)`),
-    linked in like `trace_ip_drv`. The start command is
-    `"trace_file_drv n <Filename>"`, or `"trace_file_drv w <Size> <Cnt> <Time>
-    <Tail> n <Filename>"` for a wrapping log, scanned as the C driver's
-    `sscanf` does. Each message is written as `<<0, Size:32, Term/binary>>`
-    through the C driver's 64 KiB buffer, which is written out when it fills,
-    on `port_control(Port, $f, [])` (answering `[0]`), on a move to the next
-    file, and on close.
-  - A wrapping log counts its files through `0..=Cnt` at byte `Tail` of the
-    name, moves on when the file reaches `Size` bytes or every `Time`
-    milliseconds (a timer thread), and from the `Cnt`th move deletes the oldest
-    file each time, as `wrap_file` does.
-  - A failed write ends the port with the POSIX error. A failed timed move or
-    flush ends it from another thread, since the table may hold the port's
-    lock while it calls the driver.
-  - An existing special file is refused with `einval`, where OTP opens it:
-    the open runs in the calling process's turn, and a FIFO would block a
-    scheduler thread.
+  - The pinned OTP loads this driver through `erl_ddll`; DREAM links it in and
+    `erl_ddll:load_driver/2` answers `{error, no_ddll_available}`, which `dbg`
+    ignores before opening the port.
 - **`OsReadFraming` (`read_framing`)**:
   - Fallibly prepares raw, 1/2/4-byte big-endian packet, and CRLF-aware
     `{eol | noeol, Line}` framed chunks from incremental OS reads.
