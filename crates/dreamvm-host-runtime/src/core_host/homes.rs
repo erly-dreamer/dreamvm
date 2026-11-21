@@ -2506,8 +2506,14 @@ impl StackfulFiberDriver {
         ))
     }
 
-    /// `demonitor(Ref)` from the fiber process `me`.
-    fn fiber_demonitor(&mut self, me: RawWord, monitor: &dreamvm_fiber::ProcessMonitor) {
+    /// `demonitor(Ref)` from the fiber process. As `erlang:demonitor/1`, a `DOWN`
+    /// already in the mailbox stays and one still in flight never arrives.
+    fn fiber_demonitor(
+        &mut self,
+        raw_ctx: &mut FiberCtx<'_>,
+        monitor: &dreamvm_fiber::ProcessMonitor,
+    ) {
+        let me = raw_ctx.self_pid;
         match self.monitored_targets.remove(&monitor.id()) {
             Some(RawWord::NIL) => {
                 if let Some(hooks) = self.inner.dir.subsystems() {
@@ -2515,6 +2521,7 @@ impl StackfulFiberDriver {
                 }
             }
             Some(target_raw) => {
+                raw_ctx.flush_monitor(monitor.id());
                 let _ = self.inner.dir.send_signal(
                     target_raw,
                     dreamvm_core_actor::SignalEnvelope::Demonitor {
@@ -3016,7 +3023,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                             FiberResume::Monitored(self.fiber_monitor(raw_ctx.self_pid, target));
                     }
                     FiberDesire::Demonitor { monitor } => {
-                        self.fiber_demonitor(raw_ctx.self_pid, &monitor);
+                        self.fiber_demonitor(raw_ctx, &monitor);
                         next_resume = FiberResume::EffectResult(Ok(()));
                     }
                     FiberDesire::Exit { target, reason } => {
@@ -3932,6 +3939,10 @@ impl CoreNode {
             ) -> dreamvm_core_actor::ServiceTurnStep {
                 self.inner
                     .resume_after_apply(self_pid, outcome, heap, outbound, alias_outbound)
+            }
+
+            fn take_flushed_monitors(&mut self) -> Vec<u64> {
+                self.inner.take_flushed_monitors()
             }
 
             fn trap_exit(&self) -> bool {

@@ -386,6 +386,7 @@ pub struct Context<'a> {
     owner: &'a CoreResourceOwner,
     node: &'a Node,
     monitors: &'a mut HashMap<u64, RawWord>,
+    flushed_monitors: &'a mut Vec<u64>,
 }
 
 impl Context<'_> {
@@ -590,6 +591,8 @@ impl Context<'_> {
         let monitor_ref = u64::from(ids.first().copied().unwrap_or(0))
             | (u64::from(ids.get(1).copied().unwrap_or(0)) << 32);
         if let Some(target) = self.monitors.remove(&monitor_ref) {
+            // A `DOWN` still in flight never arrives, as in OTP.
+            self.flushed_monitors.push(monitor_ref);
             let _ = inner.dir.send_signal(
                 target,
                 dreamvm_core_actor::SignalEnvelope::Demonitor {
@@ -813,6 +816,8 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     hibernate_after: HibernateAfter,
     last_activity: Instant,
     monitors: HashMap<u64, RawWord>,
+    /// Monitors removed while active since the scheduler last took them.
+    flushed_monitors: Vec<u64>,
     pending_apply: Option<PendingApply<G::State>>,
     /// Arguments of the apply the last step requested.
     apply_arguments: Vec<DetachedTermSlab>,
@@ -850,6 +855,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             hibernate_after,
             last_activity: Instant::now(),
             monitors: HashMap::new(),
+            flushed_monitors: Vec::new(),
             pending_apply: None,
             apply_arguments: Vec::new(),
             init_continue,
@@ -941,6 +947,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             owner: &self.owner,
             node: &self.node,
             monitors: &mut self.monitors,
+            flushed_monitors: &mut self.flushed_monitors,
         };
         catch_unwind(AssertUnwindSafe(|| f(&mut ctx))).map_err(|incident| {
             let reason = EtfTerm::Tuple(vec![
@@ -1341,6 +1348,10 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
 }
 
 impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServerHome<G, H> {
+    fn take_flushed_monitors(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.flushed_monitors)
+    }
+
     fn step_message(
         &mut self,
         _self_pid: RawWord,

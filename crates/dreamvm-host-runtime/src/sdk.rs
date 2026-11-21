@@ -1759,7 +1759,8 @@ impl ServiceContext<'_> {
         crate::process_effects::monitor(self, pid)
     }
 
-    /// `demonitor(Ref)`: removes the monitor. A `DOWN` already in the mailbox stays.
+    /// `demonitor(Ref)`: removes the monitor, as `erlang:demonitor/1` does. A
+    /// `DOWN` already in the mailbox stays; one still in flight never arrives.
     ///
     /// # Errors
     ///
@@ -2941,6 +2942,10 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
 }
 
 impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
+    fn take_flushed_monitors(&mut self) -> Vec<u64> {
+        self.monitors.take_flushed()
+    }
+
     fn step_message(
         &mut self,
         self_pid: RawWord,

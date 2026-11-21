@@ -1341,7 +1341,8 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// `demonitor(Ref)`: removes the monitor. A `DOWN` already in the mailbox stays.
+    /// `demonitor(Ref)`: removes the monitor, as `erlang:demonitor/1` does. A
+    /// `DOWN` already in the mailbox stays; one still in flight never arrives.
     ///
     /// # Errors
     ///

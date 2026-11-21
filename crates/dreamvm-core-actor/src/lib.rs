@@ -2066,6 +2066,25 @@ impl ProcessEffect {
     }
 }
 
+/// Marks each of `monitors` flushed on the process whose cold state is `cold`:
+/// it was removed while active, so a `DOWN` still in flight for it is dropped
+/// when it folds, as OTP drops one whose monitor has left the observer's table.
+pub fn flush_monitors(
+    cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
+    monitors: impl IntoIterator<Item = u64>,
+) {
+    let mut monitors = monitors.into_iter().peekable();
+    if monitors.peek().is_none() {
+        return;
+    }
+    let flushed = &mut cold
+        .get_or_insert_with(ColdSuspendedState::new_empty)
+        .flushed_monitors;
+    for mon_ref in monitors {
+        flushed.insert(mon_ref);
+    }
+}
+
 /// What a refused collection measured when the heap reached `max_heap_size`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaxHeapReached {

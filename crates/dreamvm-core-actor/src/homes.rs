@@ -1275,6 +1275,13 @@ pub trait ServiceHomeObj: Send {
         ServiceTurnStep::YieldMore
     }
 
+    /// Local monitors the last step removed while they were active. The
+    /// scheduler marks each flushed, so a `DOWN` still in flight for it is
+    /// dropped, as OTP drops one whose monitor has left the observer's table.
+    fn take_flushed_monitors(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
+
     /// Whether linked exit signals arrive as `{'EXIT', From, Reason}` messages.
     fn trap_exit(&self) -> bool {
         false
@@ -1457,12 +1464,20 @@ pub struct FiberCtx<'a> {
     pub next_message: Option<RawWord>,
     pub apply_outcome: Option<BoundaryOutcome>,
     pub outbound: &'a mut Vec<(RawWord, DetachedTerm)>,
+    pub cold: &'a mut Option<Box<crate::ColdSuspendedState, crate::OriginAlloc<crate::Processes>>>,
 }
 
 impl<'a> FiberCtx<'a> {
     pub fn send(&mut self, target_pid: RawWord, word: RawWord) {
         let det = DetachedTerm::from_owner(self.heap, word);
         self.outbound.push((target_pid, det));
+    }
+
+    /// Drops the `DOWN` of monitor `mon_ref`, which the fiber removed while it
+    /// was active, should that `DOWN` still be in flight: OTP turns a `DOWN`
+    /// signal into a message only while its monitor is in the observer's table.
+    pub fn flush_monitor(&mut self, mon_ref: u64) {
+        crate::flush_monitors(self.cold, [mon_ref]);
     }
 }
 

@@ -393,8 +393,8 @@ ways, a monitor's `DOWN` arrives from that node, and a node that cannot be
 reached answers a link with a `noconnection` exit and a monitor with a
 `noconnection` `DOWN`.
 These methods queue the effect in the same order as the process's messages and
-return at once. On an async or thread context, `demonitor` follows
-`erlang:demonitor/1`: a `DOWN` the process has already received stays in its
+return at once. On every context, `demonitor` follows `erlang:demonitor/1`: a
+`DOWN` of a local process the caller has already received stays in its
 mailbox, and one still in flight never arrives.
 
 The usual shape monitors, waits for the matching `DOWN`, and demonitors on the

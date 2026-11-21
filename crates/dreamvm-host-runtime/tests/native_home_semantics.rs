@@ -1271,3 +1271,105 @@ fn a_down_in_flight_at_demonitor_never_arrives() {
     assert!(nothing_after, "no DOWN follows a demonitor");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// A fiber's demonitor drops a `DOWN` still in flight, as the other contexts' does:
+/// it monitors, kills, and demonitors in one turn, before the victim's `DOWN` folds.
+#[test]
+fn a_fiber_never_receives_a_down_in_flight_at_demonitor() {
+    let vm = boot();
+    let node = vm.node();
+    let victim = node
+        .spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
+            ctx.ready();
+            let _ = ctx.recv::<OwnedTerm>();
+            Ok(())
+        }))
+        .expect("victim starts");
+    let victim_pid = victim.pid();
+    let (tx, rx) = mpsc::channel();
+    node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        let monitor = fiber.monitor(&victim_pid).expect("monitor");
+        fiber.exit(&victim_pid, atom("kill")).expect("exit");
+        fiber.demonitor(&monitor).expect("demonitor");
+        let me = fiber.self_pid();
+        fiber.send(me, atom("marker")).expect("send to self");
+        let first = fiber.recv::<Atom>();
+        let later = fiber.recv_timeout::<Atom>(Duration::from_millis(300));
+        let _ = tx.send((
+            matches!(first, Delivery::Info(m) if m == atom("marker")),
+            later.is_err(),
+        ));
+        Ok(())
+    }))
+    .expect("fiber starts");
+    let (marker_first, nothing_after) = rx.recv_timeout(TIMEOUT).expect("fiber reports");
+    assert!(marker_first, "the marker arrives, not a DOWN");
+    assert!(nothing_after, "no DOWN follows a demonitor");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// Monitors, kills, and demonitors its victim in one callback, then reports
+/// every `DOWN` it receives.
+struct InFlightWatcher {
+    victim: ProcessHandle,
+    downs: mpsc::Sender<OwnedTerm>,
+    handled: mpsc::Sender<()>,
+}
+
+impl TypedGenServer for InFlightWatcher {
+    type Calls = NoMessage;
+    type Cast = Atom;
+    type Info = (Atom, Ref, Atom, Pid, OwnedTerm);
+
+    fn handle_cast(
+        &mut self,
+        _go: Atom,
+        context: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        let monitor = context.monitor(&self.victim.pid()).expect("monitor");
+        assert!(self.victim.exit("kill"), "the victim is alive");
+        context.demonitor(&monitor).expect("demonitor");
+        let _ = self.handled.send(());
+        dreamvm_host_runtime::TypedAction::Continue
+    }
+
+    fn handle_info(
+        &mut self,
+        (_down, _reference, _process, _pid, reason): (Atom, Ref, Atom, Pid, OwnedTerm),
+        _context: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        let _ = self.downs.send(reason);
+        dreamvm_host_runtime::TypedAction::Continue
+    }
+}
+
+/// A typed service's demonitor drops a `DOWN` still in flight, as the other
+/// contexts' does.
+#[test]
+fn a_typed_service_never_receives_a_down_in_flight_at_demonitor() {
+    let vm = boot();
+    let node = vm.node();
+    let victim = node
+        .spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
+            ctx.ready();
+            let _ = ctx.recv::<OwnedTerm>();
+            Ok(())
+        }))
+        .expect("victim starts");
+    let (tx, rx) = mpsc::channel();
+    let (handled_tx, handled) = mpsc::channel();
+    let watcher = node
+        .spawn_service_blocking(ServiceSpec::typed(move || InFlightWatcher {
+            victim: victim.clone(),
+            downs: tx.clone(),
+            handled: handled_tx.clone(),
+        }))
+        .expect("watcher starts");
+    watcher.cast_blocking(atom("go")).expect("cast");
+    handled.recv_timeout(TIMEOUT).expect("cast handled");
+    assert!(
+        rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "no DOWN follows a demonitor"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

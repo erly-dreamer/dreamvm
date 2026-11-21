@@ -797,6 +797,10 @@ fn drive_home_turn(
                 &mut outbound,
                 &mut alias_outbound,
             );
+            dreamvm_core_actor::flush_monitors(
+                &mut actor.exec.cold_suspended,
+                svc.take_flushed_monitors(),
+            );
             for (target, payload) in outbound {
                 events.push(LocalTurnEvent::Send { target, payload });
             }
@@ -844,6 +848,7 @@ fn drive_home_turn(
                 let mut fctx = FiberCtx {
                     self_pid: pid,
                     heap: &mut actor.exec.heap,
+                    cold: &mut actor.exec.cold_suspended,
                     next_message: next_msg,
                     apply_outcome: None,
                     outbound: &mut outbound,
@@ -893,6 +898,7 @@ fn drive_home_turn(
                             let mut fctx2 = FiberCtx {
                                 self_pid: pid,
                                 heap: &mut actor.exec.heap,
+                                cold: &mut actor.exec.cold_suspended,
                                 next_message: None,
                                 apply_outcome: Some(dreamvm_core_actor::BoundaryOutcome::Returned(
                                     prev_w,
@@ -923,6 +929,7 @@ fn drive_home_turn(
                         let mut fctx2 = FiberCtx {
                             self_pid: pid,
                             heap: &mut actor.exec.heap,
+                            cold: &mut actor.exec.cold_suspended,
                             next_message: None,
                             apply_outcome: Some(dreamvm_core_actor::BoundaryOutcome::Caught {
                                 class: RawWord::atom(err_atom),

@@ -299,6 +299,10 @@ fn drive_home_turn(
                     &mut alias_outbound,
                 )
             };
+            dreamvm_core_actor::flush_monitors(
+                &mut actor.exec.cold_suspended,
+                svc.take_flushed_monitors(),
+            );
             for (target, payload) in outbound {
                 events.push(KernelTurnEvent::Send { target, payload });
             }
@@ -367,6 +371,7 @@ fn drive_home_turn(
                 let mut fctx = FiberCtx {
                     self_pid: pid,
                     heap: &mut actor.exec.heap,
+                    cold: &mut actor.exec.cold_suspended,
                     next_message: next_msg,
                     apply_outcome,
                     outbound: &mut outbound,
@@ -801,6 +806,10 @@ fn deliver_boundary_to_current_home(
                 &mut actor.exec.heap,
                 &mut outbound,
                 &mut alias_outbound,
+            );
+            dreamvm_core_actor::flush_monitors(
+                &mut actor.exec.cold_suspended,
+                svc.take_flushed_monitors(),
             );
             actor.cold_mut().pending_service_step = Some(step);
             for (target, payload) in outbound {

@@ -331,7 +331,12 @@ pub(crate) fn read_timer<H: EffectHost>(
 /// its `DOWN` arrives and to demonitor the rest when the service exits, as an
 /// exiting OTP process removes its monitors.
 #[derive(Default)]
-pub(crate) struct ServiceMonitors(std::cell::RefCell<std::collections::HashMap<u64, RawWord>>);
+pub(crate) struct ServiceMonitors {
+    active: std::cell::RefCell<std::collections::HashMap<u64, RawWord>>,
+    /// Local monitors removed while active since the scheduler last took them;
+    /// the scheduler marks each flushed on the service's process.
+    flushed: std::cell::RefCell<Vec<u64>>,
+}
 
 impl ServiceMonitors {
     /// Sends `effect` from service `observer` and tracks its monitor.
@@ -342,7 +347,7 @@ impl ServiceMonitors {
                 target: RawWord::NIL,
                 monitor_ref,
             } => {
-                self.0.borrow_mut().insert(monitor_ref, RawWord::NIL);
+                self.active.borrow_mut().insert(monitor_ref, RawWord::NIL);
             }
             ProcessEffect::Monitor {
                 target,
@@ -357,7 +362,7 @@ impl ServiceMonitors {
                     },
                 );
                 if sent {
-                    self.0.borrow_mut().insert(monitor_ref, target);
+                    self.active.borrow_mut().insert(monitor_ref, target);
                 } else {
                     // OTP delivers an immediate `noproc` DOWN for a dead target.
                     let _ = inner.dir.send_signal(
@@ -377,7 +382,8 @@ impl ServiceMonitors {
                 target,
                 monitor_ref,
             } => {
-                if self.0.borrow_mut().remove(&monitor_ref).is_some() {
+                if self.active.borrow_mut().remove(&monitor_ref).is_some() {
+                    self.flushed.borrow_mut().push(monitor_ref);
                     let _ = inner.dir.send_signal(
                         target,
                         SignalEnvelope::Demonitor {
@@ -406,9 +412,14 @@ impl ServiceMonitors {
         }
     }
 
+    /// Takes the monitors removed while active since the last call.
+    pub(crate) fn take_flushed(&self) -> Vec<u64> {
+        core::mem::take(&mut *self.flushed.borrow_mut())
+    }
+
     /// Forgets the monitor whose `{'DOWN', Ref, process, _, _}` is `msg`.
     pub(crate) fn forget_down(&self, heap: &dreamvm_core_heap::RegionOwner, msg: RawWord) {
-        if self.0.borrow().is_empty() || msg.tag() != dreamvm_core_word::TAG_TUPLE {
+        if self.active.borrow().is_empty() || msg.tag() != dreamvm_core_word::TAG_TUPLE {
             return;
         }
         let reference = heap
@@ -421,13 +432,13 @@ impl ServiceMonitors {
             })
             .flatten();
         if let Some(id) = reference.and_then(|r| dreamvm_core_actor::read_local_ref_id(heap, r)) {
-            self.0.borrow_mut().remove(&id);
+            self.active.borrow_mut().remove(&id);
         }
     }
 
     /// Demonitors everything still held by exiting service `observer`.
     pub(crate) fn release(&self, inner: &CoreNodeInner, observer: RawWord) {
-        for (monitor_ref, target) in self.0.borrow_mut().drain() {
+        for (monitor_ref, target) in self.active.borrow_mut().drain() {
             let _ = inner.dir.send_signal(
                 target,
                 dreamvm_core_actor::SignalEnvelope::Demonitor {
