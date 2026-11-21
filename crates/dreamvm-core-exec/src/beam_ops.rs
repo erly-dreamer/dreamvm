@@ -904,6 +904,11 @@ fn materialize_cold_exception_in_heap(
             .copied()
             .unwrap_or(RawWord::atom(ATOM_BADARG)),
         CompatExceptionReason::None => match spec {
+            // `badarg` with `cause => badopt` in the call's error_info.
+            Some(CompatExceptionSpec::BadOption) => {
+                dreamvm_core_bif::registry::set_error_cause("badopt");
+                RawWord::atom(ATOM_BADARG)
+            }
             Some(CompatExceptionSpec::Badarith) => RawWord::atom(ATOM_BADARITH),
             Some(CompatExceptionSpec::FunctionClause) => {
                 RawWord::atom(atoms.intern("function_clause"))
@@ -3562,13 +3567,14 @@ fn raise_core_bif_failure(
             reason,
             is_nif_error,
         } => {
+            let cause = dreamvm_core_bif::registry::take_error_cause();
             if class_atom == ATOM_ERROR {
                 let em = if is_nif_error {
                     None
                 } else {
                     error_info_module_for(env.atoms, mod_atom, reason)
                 };
-                raise_bif_error_with_frame(
+                raise_bif_error_with_info(
                     env,
                     pc,
                     reds,
@@ -3577,6 +3583,7 @@ fn raise_core_bif_failure(
                     fun_atom,
                     &args_copy[..arity_u],
                     em,
+                    cause.filter(|_| em.is_some()),
                 )
                 .map(Some)
             } else {

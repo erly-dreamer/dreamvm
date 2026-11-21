@@ -2503,7 +2503,8 @@ fn impl_re_compile_common<'call>(
             .ok()
             .flatten()
         else {
-            return call.raise(CompatExceptionSpec::Badarg);
+            // Options that are not a proper list are invalid options too.
+            return call.raise(CompatExceptionSpec::BadOption);
         };
         for elem in elems {
             if !matches!(parse_re_compile_opt(elem, &mut flags), Ok(true)) {
@@ -2713,8 +2714,8 @@ fn run_single_or_global<'call>(
         };
         match parse_re_run_options(opts_t) {
             Ok(pair) => pair,
-            Err(WorkerFailure::Badopt) => return call.raise(CompatExceptionSpec::BadOption),
-            Err(_) => return call.raise(CompatExceptionSpec::Badarg),
+            // Any options `re:run` cannot parse, a non-list included, are `badopt`.
+            Err(_) => return call.raise(CompatExceptionSpec::BadOption),
         }
     } else {
         (CompileFlags::default(), RunOptions::default())
@@ -4102,7 +4103,9 @@ fn impl_erlang_decode_packet_3<'call>(
     } else {
         to_i64_in_heap(&env.ctx.heap, type_v.raw()).and_then(PacketType::from_int)
     };
+    // `decode_packet_3` checks the packet type first, as `badopt`.
     let Some(ptype) = ptype else {
+        dreamvm_core_bif::registry::set_error_cause("badopt");
         return BifRet::err(BifErr::BadArg);
     };
 
