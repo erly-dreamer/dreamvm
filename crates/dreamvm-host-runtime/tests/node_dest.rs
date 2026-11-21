@@ -100,21 +100,40 @@ fn destinations_follow_otp_naming() {
         error,
         SendError::Destination(NodeDestError::RemoteUnsupported { .. })
     ));
+    // The sender waits for `go` so a watcher can monitor it first: a monitor
+    // armed after the exit would see `noproc` instead of the exit reason.
     let remote_pid = erly_symbols::Pid::new(atom("elsewhere@nohost"), 1, 0, 1);
-    let sent = node
-        .spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::thread(
-            move |mut ctx| match ctx.send(&remote_pid, atom("hi")) {
+    let sender = node
+        .spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::thread(move |mut ctx| {
+            ctx.ready();
+            let _ = ctx.recv::<OwnedTerm>();
+            match ctx.send(&remote_pid, atom("hi")) {
                 Err(SendError::Destination(NodeDestError::RemotePidUnsupported { pid }))
                     if pid == remote_pid =>
                 {
                     Ok(())
                 }
                 other => Err(dreamvm_host_runtime::FiberExit::stop(format!("{other:?}"))),
-            },
-        ))
-        .expect("thread starts")
-        .wait_blocking()
-        .expect("exit reason");
+            }
+        }))
+        .expect("sender starts");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sender_pid = sender.pid();
+    node.spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::thread(move |mut ctx| {
+        let _monitor = ctx.monitor(&sender_pid).expect("sender is alive");
+        ctx.ready();
+        ctx.send(sender_pid.clone(), atom("go"))
+            .expect("sender is alive");
+        while let Some(delivery) = ctx.recv::<OwnedTerm>() {
+            if let dreamvm_host_runtime::Delivery::Down { reason, .. } = delivery {
+                let _ = tx.send(reason);
+                break;
+            }
+        }
+        Ok(())
+    }))
+    .expect("watcher starts");
+    let sent = rx.recv_timeout(timeout).expect("sender exits");
     assert_eq!(sent.as_atom(), Some(atom("normal")), "{sent:?}");
 
     // A send to an unregistered name fails like `Name ! Msg`; a dead pid drops it.
