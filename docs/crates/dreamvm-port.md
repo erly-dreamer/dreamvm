@@ -38,6 +38,13 @@ execution and in-VM linked-in drivers over
   - Closing a spawned port, by `port_close/1`, its owner's exit, or a driver
     failure, closes the pipes and leaves the child running, as the OTP spawn
     driver's `stop` does; a reaper thread collects it when it exits.
+  - A child whose stdin pipe is full gets the rest of its output from a drain
+    thread that waits for the pipe to become writable, the spawn driver's
+    `ready_output`. The thread runs only while output is queued. Busy senders
+    resume as the queue drains below the low watermark.
+  - A command too long for its `{packet, N}` header fails the port with
+    `einval`, after the busy check and the `'receive'` trace, as the spawn
+    driver's `outputv` does.
   - Enforces `+Q` port ceilings, `busy_limits_port` hysteresis watermarks
     (`nosuspend` vs caller suspension/resumption), `port_command/2,3`,
     `port_control/3`, `port_close/1`, `port_connect/2`, `port_info/1,2`,

@@ -199,6 +199,35 @@ pub fn push_port_traces(
         }));
 }
 
+/// `monitor_busy_port` (`erl_trace.c`), called from `erts_suspend` once a busy
+/// port has saved `pid` among its suspended senders: each session monitoring
+/// `busy_port` receives `{monitor, Pid, busy_port, Port}`.
+pub fn monitor_busy_port(kctx: &mut KernelTurnCtx<'_>, pid: RawWord, port: RawWord) {
+    use dreamvm_core_actor::port_trace::{tuple_term, word};
+    use dreamvm_core_actor::trace_registry::MONITOR_BUSY_PORT;
+    if kctx.dir.monitor_flags.get() & MONITOR_BUSY_PORT == 0 {
+        return;
+    }
+    let receivers = kctx
+        .dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .busy_receivers(false);
+    for receiver in receivers {
+        let payload = tuple_term(&[
+            word(RawWord::atom(dreamvm_core_word::static_atom("monitor"))),
+            word(pid),
+            word(RawWord::atom(dreamvm_core_word::static_atom("busy_port"))),
+            word(port),
+        ]);
+        kctx.events.push(KernelTurnEvent::TraceDeliver {
+            tracer: receiver,
+            payload,
+        });
+    }
+}
+
 /// Runs `gc_fn(env)`, an explicit collection, and queues the GC trace events it
 /// recorded with this turn's other events.
 pub fn run_gc_with_trace(

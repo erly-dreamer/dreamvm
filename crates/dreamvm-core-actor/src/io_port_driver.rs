@@ -1330,6 +1330,22 @@ impl IoTrapHost for LocalIoTrapHost {
     }
 }
 
+const ATOM_EINVAL: u32 = dreamvm_core_word::static_atom("einval");
+
+/// `data` behind its `{packet, N}` header (`packet` is `0` for none), or `None`
+/// when `data` is too long for the header.
+fn frame_packet(packet: u8, data: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    let header = match packet {
+        0 => return Some(std::borrow::Cow::Borrowed(data)),
+        1 => u8::try_from(data.len()).ok()?.to_be_bytes().to_vec(),
+        2 => u16::try_from(data.len()).ok()?.to_be_bytes().to_vec(),
+        _ => u32::try_from(data.len()).ok()?.to_be_bytes().to_vec(),
+    };
+    let mut framed = header;
+    framed.extend_from_slice(data);
+    Some(std::borrow::Cow::Owned(framed))
+}
+
 /// Reports `{trace, Port, What, Args...}` to the sessions among `tracers` that trace `flag`.
 fn trace(
     host: &dyn IoTrapHost,
@@ -2020,11 +2036,19 @@ impl PortTable {
     ///   registers an `IoTrapTicket`, and wakes only `owner_home` on drain completion.
     /// - `PORT_CMD_FLAG_NOSUSPEND` returns `BusyFalse` when busy; `PORT_CMD_FLAG_FORCE` enqueues in
     ///   FIFO order without suspending.
+    ///
+    /// `data` is `None` for iodata the caller could not flatten. `packet` is the
+    /// `{packet, N}` header width, or `0`. OTP's `erts_port_output` (`io.c`) checks
+    /// for an exiting or busy port first, then the iodata (`badarg`). The driver then
+    /// receives the command (the `'receive'` trace). A command too long for its
+    /// packet header fails the port with `einval` (`sys_drivers.c` `outputv`).
+    #[allow(clippy::too_many_arguments)]
     pub fn port_command(
         &self,
         port: RawWord,
         caller_pid: RawWord,
-        data: &[u8],
+        data: Option<&[u8]>,
+        packet: u8,
         flags: u32,
         host: &dyn IoTrapHost,
     ) -> Result<PortCmdResult, PortError> {
@@ -2038,28 +2062,52 @@ impl PortTable {
         let mut close_reason: Option<u32> = None;
         let mut staged_trap: Option<IoTrapTicket> = None;
         let mut send_sync_inet_reply = false;
-        let outcome = {
+        let received;
+        let outcome = 'out: {
             let mut inner = lock_mutex(&slot.inner);
             let sched_home = inner.sched_home;
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
+            if inner.busy && (flags & PORT_CMD_FLAG_FORCE) == 0 {
+                if (flags & PORT_CMD_FLAG_NOSUSPEND) != 0 {
+                    return Ok(PortCmdResult::BusyFalse);
+                }
+                if !inner.busy_waiters.contains(&caller_pid.0) {
+                    inner.busy_waiters.push_back(caller_pid.0);
+                }
+                slot.sync_probe(&inner);
+                return Ok(PortCmdResult::BusySuspend);
+            }
+            let Some(data) = data else {
+                return Err(PortError::BadArg);
+            };
+            received = PortTraceEvent::new(
+                port,
+                &inner.tracers,
+                port_trace::flags::RECEIVE,
+                port_trace::ATOM_RECEIVE,
+                || {
+                    vec![port_trace::tuple_term(&[
+                        port_trace::word(caller_pid),
+                        port_trace::tuple_term(&[
+                            port_trace::word(RawWord::atom(port_trace::ATOM_COMMAND)),
+                            port_trace::binary_term(data),
+                        ]),
+                    ])]
+                },
+            );
+            let Some(data) = frame_packet(packet, data) else {
+                close_reason = Some(ATOM_EINVAL);
+                break 'out Ok(PortCmdResult::SyncOk);
+            };
+            let data = &*data;
             if inner.pending_output_bytes.saturating_add(data.len()) > self.max_buffer_bytes {
                 return Err(PortError::SystemLimit);
             }
             let wants_inet_reply = inner.emit_inet_reply || (flags & PORT_CMD_FLAG_INET_REPLY) != 0;
 
             if inner.busy {
-                if (flags & PORT_CMD_FLAG_NOSUSPEND) != 0 {
-                    return Ok(PortCmdResult::BusyFalse);
-                }
-                if (flags & PORT_CMD_FLAG_FORCE) == 0 {
-                    if !inner.busy_waiters.contains(&caller_pid.0) {
-                        inner.busy_waiters.push_back(caller_pid.0);
-                    }
-                    slot.sync_probe(&inner);
-                    return Ok(PortCmdResult::BusySuspend);
-                }
                 // `FORCE` bypasses busy suspension while preserving strict FIFO output order!
                 if !inner.pending_queue.is_empty() {
                     let ticket_id = match inner.active_write_ticket {
@@ -2160,6 +2208,9 @@ impl PortTable {
             }
         };
 
+        if let Some(event) = received {
+            host.deliver_port_trace(event);
+        }
         if let Some(reason) = close_reason {
             let _ = self.close_port(port, reason, host);
         }

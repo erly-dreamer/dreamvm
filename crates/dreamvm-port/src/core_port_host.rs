@@ -565,8 +565,26 @@ pub struct OsSpawnPortDriver {
     closed: AtomicBool,
     writable: bool,
     ebadf_atom: u32,
-    stdin: Mutex<Option<std::fs::File>>,
+    /// Shared with a running [`WriteDrain`] thread while it waits for the pipe.
+    stdin: Mutex<Option<Arc<std::fs::File>>>,
     child: Mutex<Option<Child>>,
+    /// Set once the port is in the table: what the drain thread retries.
+    drain: std::sync::OnceLock<WriteDrain>,
+    /// A drain thread is running.
+    draining: AtomicBool,
+    /// A write would have blocked since the drain thread last retried.
+    drain_wanted: AtomicBool,
+}
+
+/// The port an [`OsSpawnPortDriver`] belongs to. When the child's stdin pipe
+/// is full, the table queues the output and a drain thread retries it once the
+/// pipe is writable, as OTP's `ready_output` callback does
+/// (`sys_drivers.c`). This resumes the senders a busy port suspended.
+/// The handles are weak: the table owns the driver.
+struct WriteDrain {
+    port: RawWord,
+    table: Weak<PortTable>,
+    host: Weak<DirectoryIoTrapHost>,
 }
 
 impl OsSpawnPortDriver {
@@ -584,8 +602,66 @@ impl OsSpawnPortDriver {
             closed: AtomicBool::new(false),
             writable,
             ebadf_atom,
-            stdin: Mutex::new(stdin),
+            stdin: Mutex::new(stdin.map(Arc::new)),
             child: Mutex::new(Some(child)),
+            drain: std::sync::OnceLock::new(),
+            draining: AtomicBool::new(false),
+            drain_wanted: AtomicBool::new(false),
+        }
+    }
+
+    /// Asks for queued output to be retried once stdin is writable, starting
+    /// the drain thread if none is running.
+    fn request_drain(self: &Arc<Self>) {
+        self.drain_wanted.store(true, Ordering::Release);
+        if self.drain.get().is_none() || self.draining.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let driver = Arc::clone(self);
+        std::thread::spawn(move || driver.run_drain());
+    }
+
+    fn run_drain(&self) {
+        let Some(drain) = self.drain.get() else {
+            return;
+        };
+        loop {
+            if !self.drain_wanted.swap(false, Ordering::AcqRel) {
+                self.draining.store(false, Ordering::Release);
+                // A write that blocked after the swap above and saw this thread
+                // still running is retried here.
+                if self.drain_wanted.load(Ordering::Acquire)
+                    && !self.draining.swap(true, Ordering::AcqRel)
+                {
+                    continue;
+                }
+                return;
+            }
+            if !self.wait_writable() {
+                self.draining.store(false, Ordering::Release);
+                return;
+            }
+            let (Some(table), Some(host)) = (drain.table.upgrade(), drain.host.upgrade()) else {
+                self.draining.store(false, Ordering::Release);
+                return;
+            };
+            let _ = table.on_io_writable(drain.port, host.as_ref());
+        }
+    }
+
+    /// Waits until stdin can take more bytes; `false` once the port is closed.
+    fn wait_writable(&self) -> bool {
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            let Some(stdin) = lock_poisoned(&self.stdin).clone() else {
+                return false;
+            };
+            // A short timeout keeps a closed port's pipe from staying open.
+            if poll_writable(&stdin, std::time::Duration::from_millis(10)) {
+                return true;
+            }
         }
     }
 
@@ -658,13 +734,11 @@ impl PortDriver for OsSpawnPortDriver {
         if !self.writable {
             return SyncWriteOutcome::Closed(self.ebadf_atom);
         }
-        let mut guard = match self.stdin.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let Some(file) = guard.as_mut() else {
+        let guard = lock_poisoned(&self.stdin);
+        let Some(file) = guard.as_deref() else {
             return SyncWriteOutcome::Closed(0);
         };
+        let mut file = file;
         match file.write(data) {
             Ok(0) if !data.is_empty() => SyncWriteOutcome::Closed(0),
             Ok(n) if n == data.len() => SyncWriteOutcome::Completed,
@@ -1157,6 +1231,11 @@ impl CorePortHost {
                 return Err(err.into());
             }
         };
+        let _ = drv_handle.drain.set(WriteDrain {
+            port,
+            table: Arc::downgrade(&self.table),
+            host: Arc::downgrade(&self.trap_host),
+        });
         self.record_meta(port, name_label.clone(), Some(os_pid), opts);
 
         let table = Arc::clone(&self.table);
@@ -1194,34 +1273,27 @@ impl CorePortHost {
     }
 
     /// Synchronous nonblocking `port_command(Port, Data, Flags)` applying `{packet, 1|2|4}`
-    /// outbound length-prefix framing when configured.
+    /// outbound length-prefix framing when configured. `data` is `None` for iodata the
+    /// caller could not flatten, which a busy port reports only once it is no longer busy.
     ///
     /// # Errors
-    /// Returns [`CorePortErr`] if `port` is invalid/closed or payload exceeds configured packet width.
+    /// Returns [`CorePortErr`] if `port` is invalid or closed, or `data` is `None`.
     pub fn port_command(
         &self,
         port: RawWord,
         caller_pid: RawWord,
-        data: &[u8],
+        data: Option<&[u8]>,
         flags: u32,
         traces: &mut Vec<PortTrace>,
     ) -> Result<PortCmdResult, CorePortErr> {
-        // `call_driver_output` reports the command as the caller gave it, before
-        // the driver adds any packet header.
-        self.in_call(traces, |host| {
-            self.table.trace_receive(
-                port,
-                caller_pid,
-                || {
-                    port_trace::tuple_term(&[
-                        port_trace::word(RawWord::atom(port_trace::ATOM_COMMAND)),
-                        port_trace::binary_term(data),
-                    ])
-                },
-                host,
-            );
-        });
-        let result = self.port_command_framed(port, caller_pid, data, flags)?;
+        let packet = match lock_poisoned(&self.metas).get(&port.0).map(|m| m.framing) {
+            Some(CorePortFraming::Packet(width)) => width,
+            _ => 0,
+        };
+        let result = self.in_call(traces, |host| {
+            self.table
+                .port_command(port, caller_pid, data, packet, flags, host)
+        })?;
         self.deliver_ram_file_replies(port);
         Ok(result)
     }
@@ -1260,58 +1332,6 @@ impl CorePortHost {
                 binary_mode,
                 self.atoms.data,
             );
-        }
-    }
-
-    /// Applies `{packet, 1|2|4}` outbound framing, then writes through the driver.
-    fn port_command_framed(
-        &self,
-        port: RawWord,
-        caller_pid: RawWord,
-        data: &[u8],
-        flags: u32,
-    ) -> Result<PortCmdResult, CorePortErr> {
-        let framing = {
-            let g = match self.metas.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            g.get(&port.0).map(|m| m.framing).unwrap_or_default()
-        };
-        match framing {
-            CorePortFraming::Packet(width) => {
-                let mut framed = Vec::with_capacity(usize::from(width) + data.len());
-                match width {
-                    1 => {
-                        let len8 = u8::try_from(data.len()).map_err(|_| CorePortErr::BadArg)?;
-                        framed.push(len8);
-                    }
-                    2 => {
-                        let len16 = u16::try_from(data.len()).map_err(|_| CorePortErr::BadArg)?;
-                        framed.extend_from_slice(&len16.to_be_bytes());
-                    }
-                    4 => {
-                        let len32 = u32::try_from(data.len()).map_err(|_| CorePortErr::BadArg)?;
-                        framed.extend_from_slice(&len32.to_be_bytes());
-                    }
-                    _ => return Err(CorePortErr::BadArg),
-                }
-                framed.extend_from_slice(data);
-                Ok(self.table.port_command(
-                    port,
-                    caller_pid,
-                    &framed,
-                    flags,
-                    self.trap_host.as_ref(),
-                )?)
-            }
-            CorePortFraming::Stream | CorePortFraming::Line(_) => Ok(self.table.port_command(
-                port,
-                caller_pid,
-                data,
-                flags,
-                self.trap_host.as_ref(),
-            )?),
         }
     }
 
@@ -1608,7 +1628,14 @@ impl PortDriver for OsSpawnDriverRef {
     }
 
     fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
-        self.0.try_write_now(data)
+        let outcome = self.0.try_write_now(data);
+        if matches!(
+            outcome,
+            SyncWriteOutcome::WouldBlock | SyncWriteOutcome::Partial { .. }
+        ) {
+            self.0.request_drain();
+        }
+        outcome
     }
 
     fn control(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
@@ -1633,6 +1660,24 @@ fn set_nonblocking_fd(file: &std::fs::File) {
 
 #[cfg(not(unix))]
 fn set_nonblocking_fd(_file: &std::fs::File) {}
+
+/// Whether `file` became writable (or reports an error) within `timeout`.
+#[cfg(unix)]
+fn poll_writable(file: &std::fs::File, timeout: std::time::Duration) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: i64::from(timeout.subsec_nanos()),
+    };
+    let mut fds = [PollFd::new(file, PollFlags::OUT)];
+    poll(&mut fds, Some(&timeout)).is_ok_and(|n| n > 0)
+}
+
+#[cfg(not(unix))]
+fn poll_writable(_file: &std::fs::File, timeout: std::time::Duration) -> bool {
+    std::thread::sleep(timeout);
+    true
+}
 
 fn exit_status_code(status: ExitStatus) -> i32 {
     if let Some(code) = status.code() {

@@ -277,24 +277,32 @@ fn send_to_port_or_badsig(
         {
             match atoms.resolve(tag_a).as_deref() {
                 Some("command") => {
-                    if let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, arg_w) {
-                        let flags = if nosuspend {
-                            dreamvm_core_actor::io_port_driver::PORT_CMD_FLAG_NOSUSPEND
-                        } else {
-                            0
-                        };
-                        let mut traces = Vec::new();
-                        let res = subs.port_command(port, env.self_pid, &bytes, flags, &mut traces);
-                        crate::trace_ops::push_port_traces(kctx, traces);
-                        match res {
-                            Ok(PortCmdResult::BusySuspend) => return PortSend::Suspend,
-                            Ok(PortCmdResult::BusyFalse) => return PortSend::NoSuspend,
-                            Ok(_) => {
-                                kctx.dir.statistics.record_io_output(bytes.len());
-                                handled_valid = true;
-                            }
-                            Err(_) => {}
+                    // A busy port suspends the sender before it looks at the
+                    // iodata (`erts_port_output`); bad iodata is a `badsig` once
+                    // the port takes the command.
+                    let bytes = crate::beam_ops::collect_iodata_turn(env.heap, arg_w);
+                    let flags = if nosuspend {
+                        dreamvm_core_actor::io_port_driver::PORT_CMD_FLAG_NOSUSPEND
+                    } else {
+                        0
+                    };
+                    let mut traces = Vec::new();
+                    let res =
+                        subs.port_command(port, env.self_pid, bytes.as_deref(), flags, &mut traces);
+                    crate::trace_ops::push_port_traces(kctx, traces);
+                    match res {
+                        Ok(PortCmdResult::BusySuspend) => {
+                            crate::trace_ops::monitor_busy_port(kctx, env.self_pid, port);
+                            return PortSend::Suspend;
                         }
+                        Ok(PortCmdResult::BusyFalse) => return PortSend::NoSuspend,
+                        Ok(_) => {
+                            kctx.dir
+                                .statistics
+                                .record_io_output(bytes.as_ref().map_or(0, Vec::len));
+                            handled_valid = true;
+                        }
+                        Err(_) => {}
                     }
                 }
                 Some("connect") => {
@@ -3803,19 +3811,23 @@ pub fn try_eval_port_bif<'code>(
                     return Some(port_err(env, atoms.intern("notsup")));
                 }
             }
-            let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[1]) else {
-                return Some(port_err(env, ATOM_BADARG));
-            };
+            // A busy port suspends the caller before the iodata is checked.
+            let bytes = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[1]);
             let mut traces = Vec::new();
-            let res = subs.port_command(port_w, env.self_pid, &bytes, flags, &mut traces);
+            let res = subs.port_command(port_w, env.self_pid, bytes.as_deref(), flags, &mut traces);
             crate::trace_ops::push_port_traces(kctx, traces);
             match res {
                 // Nothing was written: the caller waits on the port and runs the command
                 // again when the port resumes it (`erts_internal_port_command_3`).
-                Ok(PortCmdResult::BusySuspend) => Some(Err(Err(park_on_busy_port(env, pc, reds)))),
+                Ok(PortCmdResult::BusySuspend) => {
+                    crate::trace_ops::monitor_busy_port(kctx, env.self_pid, port_w);
+                    Some(Err(Err(park_on_busy_port(env, pc, reds))))
+                }
                 Ok(PortCmdResult::BusyFalse) => Some(Ok(bool_word(false))),
                 Ok(_) => {
-                    kctx.dir.statistics.record_io_output(bytes.len());
+                    kctx.dir
+                        .statistics
+                        .record_io_output(bytes.as_ref().map_or(0, Vec::len));
                     Some(Ok(bool_word(true)))
                 }
                 Err(err_a) => Some(port_err(env, err_a)),
@@ -7745,7 +7757,7 @@ impl SchedulerShard {
         });
         if let Some(Ok(bytes)) = encoded {
             // A tracer port's own trace events would trace the tracing itself.
-            let _ = subs.port_command(port, tracee, &bytes, 0, &mut Vec::new());
+            let _ = subs.port_command(port, tracee, Some(&bytes), 0, &mut Vec::new());
         }
     }
 

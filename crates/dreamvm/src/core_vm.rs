@@ -2457,7 +2457,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         &self,
         port: RawWord,
         caller_pid: RawWord,
-        data: &[u8],
+        data: Option<&[u8]>,
         flags: u32,
         traces: &mut Vec<PortTrace>,
     ) -> Result<dreamvm_core_actor::io_port_driver::PortCmdResult, u32> {

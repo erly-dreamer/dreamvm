@@ -233,7 +233,7 @@ fn cr5_rapid_spawn_exit_reuse_isolates_stale_pid_and_port_generations() {
         if let Some(stale) = prev_port {
             assert!(!table.lookup_probe(stale).is_alive());
             assert_eq!(
-                table.port_command(stale, owner, b"stale", 0, &host),
+                table.port_command(stale, owner, Some(b"stale"), 0, 0, &host),
                 Err(PortError::BadArg),
                 "stale port command must fail at cycle {cycle}"
             );
@@ -293,7 +293,7 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
     // 1. Uncontended sync fast path (`PENDING_OUTPUT == 0`, `Completed`) -> 0 trap tickets +
     //    auto-`Link` from `open_port` + `{inet_reply, Port, ok}`!
     let res = table
-        .port_command(port, owner_pid, b"hello", 0, &host)
+        .port_command(port, owner_pid, Some(b"hello"), 0, 0, &host)
         .unwrap();
     assert_eq!(res, PortCmdResult::SyncOk);
     assert_eq!(host.active_trap_count(), 0);
@@ -318,7 +318,7 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
     // 2. Partial write -> `Partial { written: 4 }` on 10 bytes => `pending_output_bytes == 6` (zero double-counting!)
     drv.set_write_cap(4);
     let res2 = table
-        .port_command(port, owner_pid, b"0123456789", 0, &host)
+        .port_command(port, owner_pid, Some(b"0123456789"), 0, 0, &host)
         .unwrap();
     assert!(matches!(
         res2,
@@ -336,7 +336,7 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
     // 3. Push past `high_watermark = 16` via `WouldBlock` (12 more bytes -> pending = 18 >= 16 -> busy!)
     drv.set_would_block(true);
     let res3 = table
-        .port_command(port, owner_pid, b"ABCDEFGHIJKL", 0, &host)
+        .port_command(port, owner_pid, Some(b"ABCDEFGHIJKL"), 0, 0, &host)
         .unwrap();
     assert!(matches!(
         res3,
@@ -350,7 +350,14 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
     // 4. `PORT_CMD_FLAG_NOSUSPEND` returns `BusyFalse` immediately without suspending caller!
     assert_eq!(
         table
-            .port_command(port, waiter_pid, b"drop_me", PORT_CMD_FLAG_NOSUSPEND, &host)
+            .port_command(
+                port,
+                waiter_pid,
+                Some(b"drop_me"),
+                0,
+                PORT_CMD_FLAG_NOSUSPEND,
+                &host
+            )
             .unwrap(),
         PortCmdResult::BusyFalse
     );
@@ -359,7 +366,7 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
     // 5. Normal `port_command` on busy port suspends `waiter_pid` in FIFO `busy_waiters`.
     assert_eq!(
         table
-            .port_command(port, waiter_pid, b"retry_later", 0, &host)
+            .port_command(port, waiter_pid, Some(b"retry_later"), 0, 0, &host)
             .unwrap(),
         PortCmdResult::BusySuspend
     );
@@ -370,7 +377,8 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
         .port_command(
             port,
             owner_pid,
-            b"XYZ",
+            Some(b"XYZ"),
+            0,
             PORT_CMD_FLAG_FORCE | PORT_CMD_FLAG_INET_REPLY,
             &host,
         )
@@ -385,7 +393,14 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
 
     // 7. SystemLimit on buffer bytes (> 1024) & SystemLimit on MAX_PORTS (> 4)
     assert_eq!(
-        table.port_command(port, owner_pid, &[0u8; 2048], PORT_CMD_FLAG_FORCE, &host),
+        table.port_command(
+            port,
+            owner_pid,
+            Some(&[0u8; 2048]),
+            0,
+            PORT_CMD_FLAG_FORCE,
+            &host
+        ),
         Err(PortError::SystemLimit)
     );
     let mut extra_ports = Vec::new();
@@ -786,7 +801,7 @@ fn io_port_driver_differential_otp29_port_monitor_connect_close_nosuspend() {
         reason_atom: atoms.noproc,
     }));
     assert_eq!(
-        table.port_command(port, p2, b"abc", PORT_CMD_FLAG_NOSUSPEND, &host),
+        table.port_command(port, p2, Some(b"abc"), 0, PORT_CMD_FLAG_NOSUSPEND, &host),
         Err(PortError::BadArg)
     );
 
@@ -807,11 +822,18 @@ fn io_port_driver_differential_otp29_port_monitor_connect_close_nosuspend() {
         )
         .unwrap();
     let _ = table
-        .port_command(busy_port, me, &[b'x'; 2048], 0, &host)
+        .port_command(busy_port, me, Some(&[b'x'; 2048]), 0, 0, &host)
         .unwrap();
     assert_eq!(
         table
-            .port_command(busy_port, me, &[b'x'; 64], PORT_CMD_FLAG_NOSUSPEND, &host)
+            .port_command(
+                busy_port,
+                me,
+                Some(&[b'x'; 64]),
+                0,
+                PORT_CMD_FLAG_NOSUSPEND,
+                &host
+            )
             .unwrap(),
         PortCmdResult::BusyFalse
     );
@@ -1230,12 +1252,12 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
         )
         .unwrap();
     let _ = table
-        .port_command(p_zero, owner_pid, &[b'z'; 16], 0, &host)
+        .port_command(p_zero, owner_pid, Some(&[b'z'; 16]), 0, 0, &host)
         .unwrap();
     assert!(table.port_info(p_zero).unwrap().busy);
     assert_eq!(
         table
-            .port_command(p_zero, watcher_pid, b"w", 0, &host)
+            .port_command(p_zero, watcher_pid, Some(b"w"), 0, 0, &host)
             .unwrap(),
         PortCmdResult::BusySuspend
     );

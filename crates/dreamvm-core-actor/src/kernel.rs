@@ -1521,12 +1521,14 @@ pub trait CoreSubsystemHooks: Send + Sync {
     /// `erlang:port_command/2,3` / `erts_internal:port_command/2,3`.
     ///
     /// The port operations a process calls leave the trace messages the port
-    /// reports in `traces`, which the caller delivers after its own.
+    /// reports in `traces`, which the caller delivers after its own. `data` is
+    /// `None` for iodata the caller could not flatten: a busy port suspends the
+    /// caller before that is reported as `badarg`.
     fn port_command(
         &self,
         port: RawWord,
         caller_pid: RawWord,
-        data: &[u8],
+        data: Option<&[u8]>,
         flags: u32,
         traces: &mut Vec<PortTrace>,
     ) -> Result<PortCmdResult, u32> {
