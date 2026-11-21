@@ -185,27 +185,126 @@ pub fn port_traces<'k>(kctx: &'k mut KernelTurnCtx<'_>) -> TurnPortTraces<'k> {
     }
 }
 
-impl dreamvm_core_actor::port_trace::PortTraceSink for TurnPortTraces<'_> {
-    fn port_trace(&mut self, trace: dreamvm_core_actor::port_trace::PortTrace) {
-        let queued = trace.tracer.as_pid().is_none()
+impl TurnPortTraces<'_> {
+    /// Sends `payload` from `from` to a process tracer at once, or queues it
+    /// behind the turn's earlier signals to that tracer.
+    fn deliver(&mut self, from: RawWord, tracer: RawWord, payload: DetachedTerm) {
+        let queued = tracer.as_pid().is_none()
             || self
                 .events
                 .iter()
-                .any(|e| e.target().is_none_or(|to| to == trace.tracer));
+                .any(|e| e.target().is_none_or(|to| to == tracer));
         if queued {
-            self.events.push(KernelTurnEvent::TraceDeliver {
-                tracer: trace.tracer,
-                payload: trace.payload,
-            });
+            self.events
+                .push(KernelTurnEvent::TraceDeliver { tracer, payload });
         } else {
             let _ = self.dir.send_signal(
-                trace.tracer,
-                dreamvm_core_actor::kernel::SignalEnvelope::Message {
-                    from: trace.port,
-                    payload: trace.payload,
-                },
+                tracer,
+                dreamvm_core_actor::kernel::SignalEnvelope::Message { from, payload },
             );
         }
+    }
+}
+
+impl dreamvm_core_actor::port_trace::PortTraceSink for TurnPortTraces<'_> {
+    fn port_trace(&mut self, trace: dreamvm_core_actor::port_trace::PortTrace) {
+        self.deliver(trace.port, trace.tracer, trace.payload);
+    }
+}
+
+/// What a spawned process runs, as its spawn trace events name it.
+#[derive(Clone, Copy)]
+pub enum SpawnedCode {
+    /// `{M, F, Args}`, with `Args` on the parent's heap.
+    Mfa(u32, u32, RawWord),
+    /// A fun, named `{erlang, apply, [Fun, []]}`.
+    Fun(RawWord),
+}
+
+/// The trace events of a spawn (`erl_create_process`, erl_process.c). A parent
+/// traced with `procs` reports `{trace, Parent, spawn, Child, Mfa}`, then `link`
+/// for a linked spawn; a child that starts traced with `procs` reports
+/// `{trace, Child, spawned, Parent, Mfa}`, then `getting_linked`. They reach the
+/// tracers before anything the child does.
+pub fn emit_spawn_traces(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    child: RawWord,
+    code: SpawnedCode,
+    linked: bool,
+    child_trace: &[dreamvm_core_actor::InheritedTracer],
+) {
+    let parent_traced = (*kctx.gates & gate_bits::TRACE_PROCS) != 0;
+    let child_tracers: Vec<_> = child_trace
+        .iter()
+        .filter(|t| t.flags & actor_trace_flags::TF_PROCS != 0 && t.tracer != child)
+        .copied()
+        .collect();
+    if !parent_traced && child_tracers.is_empty() {
+        return;
+    }
+    let Some(atoms) = env.atoms else {
+        return;
+    };
+    let mfa = match code {
+        SpawnedCode::Mfa(m, f, args) => {
+            alloc_tuple_gc(env, &[RawWord::atom(m), RawWord::atom(f), args])
+        }
+        SpawnedCode::Fun(fun) => {
+            env.saved_words.push(fun);
+            let tail = alloc_cons_gc(env, RawWord::nil(), RawWord::nil());
+            let fun = env.saved_words.pop().unwrap_or(fun);
+            let args = alloc_cons_gc(env, fun, tail);
+            alloc_tuple_gc(
+                env,
+                &[
+                    RawWord::atom(atoms.intern("erlang")),
+                    RawWord::atom(atoms.intern("apply")),
+                    args,
+                ],
+            )
+        }
+    };
+    let atom = |name| RawWord::atom(atoms.intern(name));
+    let parent = env.self_pid;
+    let mut traces = Vec::new();
+    if parent_traced {
+        for (_, flags, tracer) in own_tracers(env, actor_trace_flags::TF_PROCS) {
+            let spawn = &[atom("spawn"), child, mfa];
+            traces.push((
+                parent,
+                tracer,
+                build_trace_detached_on_owner(env.heap, atoms, parent, flags, spawn),
+            ));
+            if linked {
+                let link = &[atom("link"), child];
+                traces.push((
+                    parent,
+                    tracer,
+                    build_trace_detached_on_owner(env.heap, atoms, parent, flags, link),
+                ));
+            }
+        }
+    }
+    for t in child_tracers {
+        let spawned = &[atom("spawned"), parent, mfa];
+        traces.push((
+            child,
+            t.tracer,
+            build_trace_detached_on_owner(env.heap, atoms, child, t.flags, spawned),
+        ));
+        if linked {
+            let linked_ev = &[atom("getting_linked"), parent];
+            traces.push((
+                child,
+                t.tracer,
+                build_trace_detached_on_owner(env.heap, atoms, child, t.flags, linked_ev),
+            ));
+        }
+    }
+    let mut sink = port_traces(kctx);
+    for (from, tracer, payload) in traces {
+        sink.deliver(from, tracer, payload);
     }
 }
 
@@ -1785,6 +1884,9 @@ fn eval_erlang_trace(
         ));
     }
 
+    // `{tracer, _}` as given: `trace/3` turned off with none leaves the new
+    // process and port defaults without a tracer (`erts_change_new_p_tracing`).
+    let given_tracer = explicit_tracer;
     // `trace()`: without `{tracer, _}`, a session traces to its own tracer, and a
     // tracer-less session (or the legacy one) to the caller.
     let explicit_tracer = explicit_tracer.or(session_arg.and_then(|(_, tr)| tr));
@@ -1908,18 +2010,26 @@ fn eval_erlang_trace(
                 }
             }
         }
-        if new && otp_mask & flags::PORT_TRACEE_FLAGS != 0 && !names_procs {
+        let new_ports = new && otp_mask & flags::PORT_TRACEE_FLAGS != 0 && !names_procs;
+        let new_procs = new && mask != 0 && !names_ports;
+        if new_ports || new_procs {
             let mut registry = kctx
                 .dir
                 .trace_registry
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            registry.change_new_ports(
-                session,
-                how,
-                otp_mask & flags::PORT_TRACEE_FLAGS,
-                port_tracer,
-            );
+            let default_tracer = if how { Some(port_tracer) } else { given_tracer };
+            if new_ports {
+                registry.change_new_ports(
+                    session,
+                    how,
+                    otp_mask & flags::PORT_TRACEE_FLAGS,
+                    default_tracer,
+                );
+            }
+            if new_procs {
+                registry.change_new_procs(session, how, mask, default_tracer);
+            }
             kctx.dir.monitor_flags.set(registry.monitor_flags());
         }
         return Ok(RawWord::small(matches));
@@ -2389,6 +2499,11 @@ pub(crate) fn own_trace_info(
     if item == "tracer" {
         return tracer;
     }
+    trace_flag_list(env, atoms, tflags)
+}
+
+/// `tflags` as the list `trace_info(_, flags)` returns.
+fn trace_flag_list(env: &mut InterpTurnEnv<'_, '_>, atoms: &AtomTable, tflags: u32) -> RawWord {
     // `trace_info_pid` conses `ERTS_TFLAG__` in `erl_bif_trace.c` order, so the
     // list reads back in the reverse of that order.
     let pairs = [
@@ -2484,11 +2599,28 @@ fn eval_trace_info(
     if subj_name.as_deref() == Some("on_load") {
         return Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_FALSE)]));
     }
-    // The tracing new processes start with: none is kept, so no flags and no
-    // tracer (`trace_info_pid`).
+    // The tracing new processes start with (`trace_info_pid`); a default
+    // tracer that has exited traces nothing (`get_new_p_tracing`).
     if matches!(subj_name.as_deref(), Some("new" | "new_processes")) {
+        let entry = kctx
+            .dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .new_procs
+            .iter()
+            .find(|t| t.session == session)
+            .copied()
+            .filter(|t| kctx.dir.is_alive_or_open(t.tracer));
         return match item_name.as_str() {
-            "flags" | "tracer" => Ok(alloc_tuple_gc(env, &[item, RawWord::nil()])),
+            "flags" => {
+                let list = trace_flag_list(env, atoms, entry.map_or(0, |t| t.flags));
+                Ok(alloc_tuple_gc(env, &[item, list]))
+            }
+            "tracer" => {
+                let tracer = entry.map_or(RawWord::nil(), |t| t.tracer);
+                Ok(alloc_tuple_gc(env, &[item, tracer]))
+            }
             _ => Err(raise_bif_cause(
                 env,
                 pc,

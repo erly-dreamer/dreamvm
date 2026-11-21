@@ -1061,6 +1061,20 @@ fn eval_link_bif(
     set_prio(env);
     if !kctx.links.contains(&target) {
         kctx.links.push(target);
+        // A `set_on_link` tracer reaches the target just ahead of the link.
+        if target.as_pid().is_some()
+            && let Some(cold) = env.cold_suspended.as_deref_mut()
+        {
+            for t in dreamvm_core_actor::take_link_trace(cold) {
+                kctx.events.push(KernelTurnEvent::SetTrace {
+                    target,
+                    session: t.session,
+                    how: true,
+                    mask: t.flags,
+                    explicit_tracer: Some(t.tracer),
+                });
+            }
+        }
         kctx.events.push(KernelTurnEvent::Link { target });
     }
     Ok(RawWord::atom(ATOM_TRUE))
@@ -1441,6 +1455,8 @@ pub fn try_eval_kernel_bif<'code>(
             // `monitor_3` parses the options before `monitor` looks at the type (bif.c).
             let mut alias_mode: u8 = 0; // 0 = none, 1 = explicit_unalias, 2 = demonitor, 3 = reply_demonitor
             let mut alias_prio = false;
+            // `{tag, Tag}`: the term that replaces `'DOWN'` in the down message.
+            let mut tag_word: Option<RawWord> = None;
             if arity == 3 {
                 let Some(opts) = unpack_proper_list(env.heap, env.regs[2]) else {
                     return Some(Err(crate::beam_ops::raise_bif_cause(
@@ -1509,7 +1525,7 @@ pub fn try_eval_kernel_bif<'code>(
                                 }
                             };
                         }
-                        Some("tag") => {}
+                        Some("tag") => tag_word = Some(v_word),
                         _ => {
                             return Some(Err(crate::beam_ops::raise_bif_cause(
                                 env,
@@ -3001,7 +3017,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 old_cap: kctx.default_old_cap,
                 mem_opts: SpawnMemOpts::default(),
                 group_leader: parent_group_leader(env),
-                trace: spawn_trace(env, false),
+                trace: spawn_trace(env, kctx.dir, false),
                 seq_token: None,
             });
             Some(Ok(child_pid))
@@ -3614,6 +3630,17 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             } else {
                 None
             };
+            let trace = spawn_trace(env, kctx.dir, initial_link.is_some());
+            env.saved_words.push(reply_tag);
+            crate::trace_ops::emit_spawn_traces(
+                env,
+                kctx,
+                child_pid,
+                crate::trace_ops::SpawnedCode::Mfa(m_atom, f_atom, env.regs[2]),
+                initial_link.is_some(),
+                &trace,
+            );
+            let reply_tag = env.saved_words.pop().unwrap_or(reply_tag);
             kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
                 pid: child_pid,
                 slot_idx,
@@ -3628,7 +3655,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 old_cap: kctx.default_old_cap,
                 mem_opts,
                 group_leader: parent_group_leader(env),
-                trace: spawn_trace(env, initial_link.is_some()),
+                trace,
                 seq_token: None,
             });
             env.saved_words.push(reply_tag);
@@ -4747,6 +4774,19 @@ fn spawn_closure_with_opts(
     } else {
         (None, child_pid)
     };
+    let trace = spawn_trace(env, kctx.dir, initial_link.is_some());
+    env.saved_words.push(ret_word);
+    env.saved_words.push(fun_reloc);
+    crate::trace_ops::emit_spawn_traces(
+        env,
+        kctx,
+        child_pid,
+        crate::trace_ops::SpawnedCode::Fun(fun_reloc),
+        initial_link.is_some(),
+        &trace,
+    );
+    fun_reloc = env.saved_words.pop().unwrap_or(fun_reloc);
+    let ret_word = env.saved_words.pop().unwrap_or(ret_word);
     kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
         pid: child_pid,
         slot_idx,
@@ -4760,7 +4800,7 @@ fn spawn_closure_with_opts(
         old_cap: kctx.default_old_cap,
         mem_opts,
         group_leader: parent_group_leader(env),
-        trace: spawn_trace(env, initial_link.is_some()),
+        trace,
         seq_token: None,
     });
     if let Some(atoms) = env.atoms
@@ -4936,6 +4976,19 @@ fn spawn_mfa_with_opts(
     } else {
         (None, child_pid)
     };
+    let trace = spawn_trace(env, kctx.dir, initial_link.is_some());
+    env.saved_words.push(ret_word);
+    env.saved_words.push(args_reloc);
+    crate::trace_ops::emit_spawn_traces(
+        env,
+        kctx,
+        child_pid,
+        crate::trace_ops::SpawnedCode::Mfa(m_atom, f_atom, args_reloc),
+        initial_link.is_some(),
+        &trace,
+    );
+    args_reloc = env.saved_words.pop().unwrap_or(args_reloc);
+    let ret_word = env.saved_words.pop().unwrap_or(ret_word);
     kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
         pid: child_pid,
         slot_idx,
@@ -4950,7 +5003,7 @@ fn spawn_mfa_with_opts(
         old_cap: kctx.default_old_cap,
         mem_opts,
         group_leader: parent_group_leader(env),
-        trace: spawn_trace(env, initial_link.is_some()),
+        trace,
         seq_token: None,
     });
     if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
@@ -5828,16 +5881,36 @@ fn eval_one_process_info_item(
     Some(alloc_tuple_gc(env, &[RawWord::atom(key_atom), val_w]))
 }
 
-/// The tracers a child the running process spawns now starts with.
+/// The tracers a child the running process spawns now starts with: each
+/// session's `new_processes` default, replaced by what the parent passes on for
+/// that session (`erl_create_process`).
 fn spawn_trace(
     env: &mut InterpTurnEnv<'_, '_>,
+    dir: &PidSlotDirectory,
     linked: bool,
 ) -> Vec<dreamvm_core_actor::InheritedTracer> {
-    env.cold_suspended
-        .as_deref_mut()
-        .map_or_else(Vec::new, |cold| {
-            dreamvm_core_actor::take_spawn_trace(cold, linked)
-        })
+    let mut trace =
+        if dir.monitor_flags.get() & dreamvm_core_actor::trace_registry::NEW_PROCS_TRACED != 0 {
+            let defaults = dir
+                .trace_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .new_procs
+                .clone();
+            defaults
+                .into_iter()
+                .filter(|t| dir.is_alive_or_open(t.tracer))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    if let Some(cold) = env.cold_suspended.as_deref_mut() {
+        for t in dreamvm_core_actor::take_spawn_trace(cold, linked) {
+            trace.retain(|d| d.session != t.session);
+            trace.push(t);
+        }
+    }
+    trace
 }
 
 /// Queues `{'DOWN', Ref, Kind, {Name, Node}, noproc}` for a monitor whose name
@@ -7111,6 +7184,9 @@ impl SchedulerShard {
                     };
                     if receive_traced {
                         trace_received_signal(actor, &sig, &self.dir, &self.atoms);
+                    }
+                    if (actor.hot.gates & gate_bits::TRACE_PROCS) != 0 {
+                        trace_link_signal(actor, &sig, &self.dir, &self.atoms);
                     }
                     let folded =
                         fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel);
@@ -10797,6 +10873,51 @@ pub(crate) fn tuple2_elements(heap: &RegionOwner, w: RawWord) -> Option<[RawWord
 /// Emits the `'receive'` trace event for a message signal about to enter the queue
 /// of a receive-traced process. An alias reply is traced only when its alias is
 /// still active, since an inactive one never reaches the queue.
+/// `getting_linked` and `getting_unlinked` (`erl_proc_sig_queue.c`): a process
+/// traced with `procs` reports a link signal that makes a new link, and an
+/// unlink or a linked exit it survives that removes one.
+fn trace_link_signal(
+    actor: &mut Actor,
+    sig: &SignalEnvelope,
+    dir: &PidSlotDirectory,
+    atoms: &AtomTable,
+) {
+    let linked = |from: &RawWord| actor.exec.links.contains(from);
+    let (what, other) = match sig {
+        SignalEnvelope::Link { from } if !linked(from) => ("getting_linked", *from),
+        SignalEnvelope::Unlink { from, .. } if linked(from) => ("getting_unlinked", *from),
+        SignalEnvelope::Exit {
+            from,
+            reason,
+            linked: true,
+            direct_kill: false,
+        } if linked(from) && (actor.hot.trap_exit || reason.as_atom() == Some(ATOM_NORMAL)) => {
+            ("getting_unlinked", *from)
+        }
+        _ => return,
+    };
+    let Some(cold) = actor.exec.cold_suspended.as_ref() else {
+        return;
+    };
+    let pid = actor.hot.pid;
+    let tracers: Vec<_> =
+        dreamvm_core_actor::tracers_with(cold, dreamvm_core_actor::actor_trace_flags::TF_PROCS)
+            .filter(|&(_, _, tracer)| tracer != pid)
+            .collect();
+    let what_w = RawWord::atom(atoms.intern(what));
+    let mut owner = RegionOwner::with_capacity(8, 0);
+    for (_, tflags, tracer) in tracers {
+        let payload = crate::trace_ops::build_trace_detached_on_owner(
+            &mut owner,
+            atoms,
+            pid,
+            tflags,
+            &[what_w, other],
+        );
+        let _ = dir.send_signal(tracer, SignalEnvelope::Message { from: pid, payload });
+    }
+}
+
 fn trace_received_signal(
     actor: &mut Actor,
     sig: &SignalEnvelope,

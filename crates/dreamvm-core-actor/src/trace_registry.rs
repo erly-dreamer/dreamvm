@@ -120,6 +120,9 @@ pub struct TraceRegistry {
     pub sessions: Vec<TraceSession>,
     /// The tracing each session gives a new port (`trace(new_ports, ...)`).
     pub new_ports: Vec<PortTracer>,
+    /// The tracing each session gives a new process (`trace(new_processes, ...)`),
+    /// in process trace flag bits.
+    pub new_procs: Vec<crate::InheritedTracer>,
     next_weak_id: i64,
 }
 
@@ -185,30 +188,78 @@ impl TraceRegistry {
         self.sessions
             .retain(|s| !(s.name_atom == name_atom && s.weak_id == weak_id));
         self.new_ports.retain(|t| t.session != Some(weak_id));
+        self.new_procs.retain(|t| t.session != Some(weak_id));
         self.sessions.len() != before
     }
 
-    /// `trace(new_ports, How, Flags)` for one session (`erts_change_new_ports_tracing`).
-    /// Turning flags off also clears the default tracer, and with it every default flag.
-    pub fn change_new_ports(&mut self, session: Option<i64>, on: bool, mask: u32, tracer: RawWord) {
-        let pos = self.new_ports.iter().position(|t| t.session == session);
-        match (on, pos) {
-            (true, Some(i)) => {
-                let entry = &mut self.new_ports[i];
-                entry.flags |= mask;
-                entry.tracer = tracer;
+    /// `trace(new_ports, How, Flags)` for one session (`erts_change_new_ports_tracing`):
+    /// the flags are set or cleared and the tracer replaced. Without a tracer
+    /// (`false` with no `{tracer, _}`), or with no flags left, the session keeps
+    /// no default (`erts_change_new_p_tracing`).
+    pub fn change_new_ports(
+        &mut self,
+        session: Option<i64>,
+        on: bool,
+        mask: u32,
+        tracer: Option<RawWord>,
+    ) {
+        match self.new_ports.iter_mut().find(|t| t.session == session) {
+            Some(entry) => {
+                entry.flags = if on {
+                    entry.flags | mask
+                } else {
+                    entry.flags & !mask
+                };
+                match tracer {
+                    Some(tracer) => entry.tracer = tracer,
+                    None => entry.flags = 0,
+                }
             }
-            (true, None) => self.new_ports.push(PortTracer {
-                session,
-                flags: mask,
-                tracer,
-            }),
-            (false, Some(i)) => {
-                self.new_ports.remove(i);
+            None => {
+                if let (true, Some(tracer)) = (on, tracer) {
+                    self.new_ports.push(PortTracer {
+                        session,
+                        flags: mask,
+                        tracer,
+                    });
+                }
             }
-            (false, None) => {}
         }
         self.new_ports.retain(|t| t.flags != 0);
+    }
+
+    /// `trace(new_processes, How, Flags)` for one session
+    /// (`erts_change_new_procs_tracing`), as [`Self::change_new_ports`].
+    pub fn change_new_procs(
+        &mut self,
+        session: Option<i64>,
+        on: bool,
+        mask: u32,
+        tracer: Option<RawWord>,
+    ) {
+        match self.new_procs.iter_mut().find(|t| t.session == session) {
+            Some(entry) => {
+                entry.flags = if on {
+                    entry.flags | mask
+                } else {
+                    entry.flags & !mask
+                };
+                match tracer {
+                    Some(tracer) => entry.tracer = tracer,
+                    None => entry.flags = 0,
+                }
+            }
+            None => {
+                if let (true, Some(tracer)) = (on, tracer) {
+                    self.new_procs.push(crate::InheritedTracer {
+                        session,
+                        flags: mask,
+                        tracer,
+                    });
+                }
+            }
+        }
+        self.new_procs.retain(|t| t.flags != 0);
     }
 
     /// The tracing a session gives a new port, if any.
@@ -235,7 +286,13 @@ impl TraceRegistry {
         } else {
             NEW_PORTS_TRACED
         };
+        let new_procs = if self.new_procs.is_empty() {
+            0
+        } else {
+            NEW_PROCS_TRACED
+        };
         new_ports
+            | new_procs
             | core::iter::once(&self.legacy_monitor)
                 .chain(self.sessions.iter().map(|s| &s.monitor))
                 .filter(|m| m.receiver.is_some())
@@ -256,6 +313,8 @@ pub const MONITOR_BUSY_PORT: u32 = 1 << 0;
 pub const MONITOR_BUSY_DIST_PORT: u32 = 1 << 1;
 /// [`TraceRegistry::monitor_flags`] bit: some session traces `new_ports`.
 pub const NEW_PORTS_TRACED: u32 = 1 << 2;
+/// [`TraceRegistry::monitor_flags`] bit: some session traces `new_processes`.
+pub const NEW_PROCS_TRACED: u32 = 1 << 3;
 
 /// Relaxed mirror of [`TraceRegistry::monitor_flags`] for emit sites.
 #[derive(Debug, Default)]

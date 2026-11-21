@@ -895,6 +895,45 @@ pub fn take_spawn_trace(cold: &mut ColdSuspendedState, linked: bool) -> Vec<Inhe
     out
 }
 
+/// The tracers a process inherits when this one links to it with `link/1`
+/// (`sig_enqueue_trace`, erl_proc_sig_queue.c): every session whose flags
+/// include `set_on_link` or `set_on_first_link` passes on all its flags. A
+/// `set_on_first_link` is spent: neither process keeps that pair of flags.
+pub fn take_link_trace(cold: &mut ColdSuspendedState) -> Vec<InheritedTracer> {
+    use actor_trace_flags::{TF_SET_ON_FIRST_LINK, TF_SET_ON_LINK};
+    let inherit = |flags: &mut u32| -> Option<u32> {
+        if *flags & (TF_SET_ON_LINK | TF_SET_ON_FIRST_LINK) == 0 {
+            return None;
+        }
+        let mut passed = *flags;
+        if *flags & TF_SET_ON_FIRST_LINK != 0 {
+            passed &= !(TF_SET_ON_FIRST_LINK | TF_SET_ON_LINK);
+            *flags &= !(TF_SET_ON_FIRST_LINK | TF_SET_ON_LINK);
+        }
+        Some(passed)
+    };
+    let mut out = Vec::new();
+    if let Some(tracer) = cold.tracer_pid
+        && let Some(flags) = inherit(&mut cold.trace_flags)
+    {
+        out.push(InheritedTracer {
+            session: None,
+            flags,
+            tracer,
+        });
+    }
+    for t in cold.session_tracers.iter_mut() {
+        if let Some(flags) = inherit(&mut t.flags) {
+            out.push(InheritedTracer {
+                session: Some(t.session),
+                flags,
+                tracer: t.tracer,
+            });
+        }
+    }
+    out
+}
+
 /// Starts a freshly spawned process with the tracers it inherited.
 pub fn apply_inherited_trace(
     gates: &mut u32,
