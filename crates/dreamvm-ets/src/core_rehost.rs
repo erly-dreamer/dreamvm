@@ -5023,6 +5023,7 @@ fn dispatch_via_core_bif_env<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
     f: CoreEtsBifFn,
+    mfa: (&str, usize),
 ) -> BifRet<'call> {
     let core_ets = resolve_core_ets_for_env(env.ets);
     let hooks = core_ets
@@ -5060,8 +5061,192 @@ fn dispatch_via_core_bif_env<'call>(
         bad_culprit: env.bad_culprit,
     };
     let ret = f(&mut ets_env, args);
+    if ret.is_err()
+        && let Some(cause) = ets_error_cause(&mut ets_env, mfa, args)
+    {
+        dreamvm_core_bif::registry::set_error_cause(cause);
+    }
     env.bad_culprit = ets_env.bad_culprit;
     ret
+}
+
+/// The `error_info` cause OTP reports for a failed `ets` call (`EXI_*` in
+/// `erl_db.c`). The table argument is checked first, as `db_get_table` does:
+/// not a table identifier (`type`), no such table (`id`), or not readable or
+/// writable by the caller (`access`). Then each operation names its own
+/// failures, in the order `erl_db.c` checks them.
+fn ets_error_cause(
+    env: &mut CoreEtsBifEnv<'_, '_, '_>,
+    (name, arity): (&str, usize),
+    args: &[BifVal<'_>],
+) -> Option<&'static str> {
+    let table_first = !matches!(
+        (name, arity),
+        (
+            "new" | "match_spec_compile" | "is_compiled_ms" | "match_spec_run_r",
+            _
+        ) | ("internal_request_all" | "all" | "whereis", _)
+            | ("select" | "select_reverse" | "match" | "match_object", 1)
+    );
+    if !table_first {
+        return match (name, arity) {
+            ("new", 2) => {
+                let named =
+                    list_contains_atom(&env.ctx.heap, args[1].raw(), "named_table", env.atoms);
+                (named
+                    && env
+                        .ets
+                        .resolve_table(&env.ctx.heap, args[0].raw())
+                        .is_some())
+                .then_some("already_exists")
+            }
+            // A continuation names its table first.
+            ("select" | "select_reverse" | "match" | "match_object", 1) => {
+                let tail = env.ctx.heap.object_tail(args[0].raw(), TAG_TUPLE)?;
+                let tab = *tail.get(1)?;
+                (is_ets_tab_handle(&env.ctx.heap, tab)
+                    && env.ets.resolve_table(&env.ctx.heap, tab).is_none())
+                .then_some("id")
+            }
+            _ => None,
+        };
+    }
+    let tab = args.first()?.raw();
+    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab) else {
+        return Some(if is_ets_tab_handle(&env.ctx.heap, tab) {
+            "id"
+        } else {
+            "type"
+        });
+    };
+    let writes = matches!(
+        name,
+        "insert"
+            | "insert_new"
+            | "delete"
+            | "delete_object"
+            | "delete_all_objects"
+            | "internal_delete_all"
+            | "internal_select_delete"
+            | "take"
+            | "update_counter"
+            | "update_element"
+            | "select_delete"
+            | "select_replace"
+            | "match_delete"
+            | "give_away"
+            | "setopts"
+            | "rename"
+    );
+    let caller = env.self_pid;
+    if !table.can_read(caller) || (writes && !table.can_write(caller)) {
+        return Some("access");
+    }
+    let heap = &mut env.ctx.heap;
+    match (name, arity) {
+        ("update_counter" | "update_element", _) => {
+            let default = args.get(3).map(|d| d.raw());
+            if let Some(d) = default
+                && tuple_arity_in_heap(heap, d).map_or(true, |n| n < table.keypos_1based)
+            {
+                return Some("default");
+            }
+            // `do_update_element` fails a bag without extended information.
+            if table.table_type.is_bag() {
+                return (name == "update_counter").then_some("table_type");
+            }
+            let found = table.table.lookup_in_heap(heap, args[1].raw());
+            let object = match heap
+                .object_tail(found, TAG_CONS)
+                .and_then(|c| c.first().copied())
+            {
+                Some(object) => object,
+                None if name == "update_counter" && default.is_none() => return Some("badkey"),
+                None => default?,
+            };
+            let object_arity = tuple_arity_in_heap(heap, object).ok()?;
+            update_position_cause(heap, name, args[2].raw(), table.keypos_1based, object_arity)
+        }
+        ("lookup_element", 3) => {
+            (!table.table.member_in_heap(heap, args[1].raw())).then_some("badkey")
+        }
+        ("select_replace", 2) => table.table_type.is_bag().then_some("table_type"),
+        ("give_away", 3) => {
+            if table.owner_pid() != caller {
+                Some("not_owner")
+            } else {
+                (args[1].raw() == caller).then_some("owner")
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `keypos` or `position` for the first update operation that names the key
+/// or lies outside an object of `object_arity`, checking each operation in
+/// turn as `do_update_counter` and `do_update_element` do: an operation that
+/// does not decode ends the check with no cause.
+fn update_position_cause(
+    heap: &HeapMut<'_>,
+    name: &str,
+    op_arg: RawWord,
+    keypos: usize,
+    object_arity: usize,
+) -> Option<&'static str> {
+    let counter = name == "update_counter";
+    let single = if counter && op_arg.as_small().is_some() {
+        return (keypos + 1 > object_arity).then_some("position");
+    } else if heap.object_tail(op_arg, TAG_TUPLE).is_some() {
+        Some(op_arg)
+    } else {
+        None
+    };
+    let mut ops = Vec::new();
+    match single {
+        Some(op) => ops.push(op),
+        None => {
+            let mut cur = op_arg;
+            while let Some(cell) = heap.object_tail(cur, TAG_CONS) {
+                ops.push(*cell.first()?);
+                cur = *cell.get(1)?;
+            }
+        }
+    }
+    for op in ops {
+        let elems = heap.object_tail(op, TAG_TUPLE)?;
+        let arity = RawWord::header_payload(elems.first()?.0);
+        let decodes = if counter {
+            matches!(arity, 2 | 4)
+        } else {
+            arity == 2
+        };
+        let position = elems.get(1).and_then(|w| w.as_small());
+        let (true, Some(position)) = (decodes, position) else {
+            return None;
+        };
+        if usize::try_from(position).ok() == Some(keypos) {
+            return Some("keypos");
+        }
+        if position < 1 || usize::try_from(position).map_or(true, |p| p > object_arity) {
+            return Some("position");
+        }
+    }
+    None
+}
+
+fn list_contains_atom(heap: &HeapMut<'_>, list: RawWord, name: &str, atoms: &AtomTable) -> bool {
+    let want = atoms.intern(name);
+    let mut cur = list;
+    while let Some(cell) = heap.object_tail(cur, TAG_CONS) {
+        if cell.first().and_then(|w| w.as_atom()) == Some(want) {
+            return true;
+        }
+        let Some(&next) = cell.get(1) else {
+            return false;
+        };
+        cur = next;
+    }
+    false
 }
 
 /// Retains `dreamvm-ets`'s `CoreBifRegistration` inventory slice across static linking.
@@ -5072,12 +5257,12 @@ pub const fn core_bif_link_anchor() -> usize {
 }
 
 macro_rules! declare_core_ets_bifs {
-    ($(($bif_name:tt, $arity:tt, $direct_fn:ident, $compat_fn:ident, $shim_fn:ident)),* $(,)?) => {
+    ($(($module:tt, $bif_name:tt, $arity:tt, $direct_fn:ident, $compat_fn:ident, $shim_fn:ident)),* $(,)?) => {
         /// Complete direct `ets:*` BIF table for `dreamvm-core-exec` and `dreamvm-cli`.
         pub static CORE_ETS_BIF_TABLE: &[CoreEtsBifEntry] = &[
             $(
                 CoreEtsBifEntry {
-                    module: "ets",
+                    module: $module,
                     name: $bif_name,
                     arity: $arity,
                     func: $direct_fn,
@@ -5086,12 +5271,12 @@ macro_rules! declare_core_ets_bifs {
         ];
 
         $(
-            #[dreamvm_bif_macro::bif(module = "ets", name = $bif_name, arity = $arity)]
+            #[dreamvm_bif_macro::bif(module = $module, name = $bif_name, arity = $arity)]
             fn $compat_fn<'ctx, 'call, 'vm>(
                 env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
                 args: &[BifVal<'call>],
             ) -> BifRet<'call> {
-                dispatch_via_core_bif_env(env, args, $direct_fn)
+                dispatch_via_core_bif_env(env, args, $direct_fn, ($bif_name, $arity))
             }
         )*
 
@@ -5099,7 +5284,7 @@ macro_rules! declare_core_ets_bifs {
         pub static CORE_ETS_COMPAT_BIF_TABLE: &[CoreBifEntry] = &[
             $(
                 CoreBifEntry {
-                    module: "ets",
+                    module: $module,
                     name: $bif_name,
                     arity: $arity,
                     func: $shim_fn,
@@ -5110,60 +5295,64 @@ macro_rules! declare_core_ets_bifs {
 }
 
 declare_core_ets_bifs! {
-    ("new", 2, ets_bif_new, cbif_rehost_ets_new_2, cbif_rehost_ets_new_2_shim),
-    ("insert", 2, ets_bif_insert, cbif_rehost_ets_insert_2, cbif_rehost_ets_insert_2_shim),
-    ("insert_new", 2, ets_bif_insert_new, cbif_rehost_ets_insert_new_2, cbif_rehost_ets_insert_new_2_shim),
-    ("lookup", 2, ets_bif_lookup, cbif_rehost_ets_lookup_2, cbif_rehost_ets_lookup_2_shim),
-    ("lookup_element", 3, ets_bif_lookup_element_3, cbif_rehost_ets_lookup_element_3, cbif_rehost_ets_lookup_element_3_shim),
-    ("lookup_element", 4, ets_bif_lookup_element_4, cbif_rehost_ets_lookup_element_4, cbif_rehost_ets_lookup_element_4_shim),
-    ("member", 2, ets_bif_member, cbif_rehost_ets_member_2, cbif_rehost_ets_member_2_shim),
-    ("delete", 1, ets_bif_delete_1, cbif_rehost_ets_delete_1, cbif_rehost_ets_delete_1_shim),
-    ("delete", 2, ets_bif_delete_2, cbif_rehost_ets_delete_2, cbif_rehost_ets_delete_2_shim),
-    ("delete_object", 2, ets_bif_delete_object, cbif_rehost_ets_delete_object_2, cbif_rehost_ets_delete_object_2_shim),
-    ("delete_all_objects", 1, ets_bif_delete_all_objects, cbif_rehost_ets_delete_all_objects_1, cbif_rehost_ets_delete_all_objects_1_shim),
-    ("internal_delete_all", 2, ets_bif_internal_delete_all, cbif_rehost_ets_internal_delete_all_2, cbif_rehost_ets_internal_delete_all_2_shim),
-    ("internal_select_delete", 2, ets_bif_internal_select_delete, cbif_rehost_ets_internal_select_delete_2, cbif_rehost_ets_internal_select_delete_2_shim),
-    ("internal_request_all", 0, ets_bif_internal_request_all, cbif_rehost_ets_internal_request_all_0, cbif_rehost_ets_internal_request_all_0_shim),
-    ("match_spec_compile", 1, ets_bif_match_spec_compile, cbif_rehost_ets_match_spec_compile_1, cbif_rehost_ets_match_spec_compile_1_shim),
-    ("is_compiled_ms", 1, ets_bif_is_compiled_ms, cbif_rehost_ets_is_compiled_ms_1, cbif_rehost_ets_is_compiled_ms_1_shim),
-    ("match_spec_run_r", 3, ets_bif_match_spec_run_r, cbif_rehost_ets_match_spec_run_r_3, cbif_rehost_ets_match_spec_run_r_3_shim),
-    ("take", 2, ets_bif_take, cbif_rehost_ets_take_2, cbif_rehost_ets_take_2_shim),
-    ("update_counter", 3, ets_bif_update_counter_3, cbif_rehost_ets_update_counter_3, cbif_rehost_ets_update_counter_3_shim),
-    ("update_counter", 4, ets_bif_update_counter_4, cbif_rehost_ets_update_counter_4, cbif_rehost_ets_update_counter_4_shim),
-    ("update_element", 3, ets_bif_update_element_3, cbif_rehost_ets_update_element_3, cbif_rehost_ets_update_element_3_shim),
-    ("update_element", 4, ets_bif_update_element_4, cbif_rehost_ets_update_element_4, cbif_rehost_ets_update_element_4_shim),
-    ("select", 1, ets_bif_select_1, cbif_rehost_ets_select_1, cbif_rehost_ets_select_1_shim),
-    ("select", 2, ets_bif_select_2, cbif_rehost_ets_select_2, cbif_rehost_ets_select_2_shim),
-    ("select", 3, ets_bif_select_3, cbif_rehost_ets_select_3, cbif_rehost_ets_select_3_shim),
-    ("select_count", 2, ets_bif_select_count, cbif_rehost_ets_select_count_2, cbif_rehost_ets_select_count_2_shim),
-    ("select_delete", 2, ets_bif_select_delete, cbif_rehost_ets_select_delete_2, cbif_rehost_ets_select_delete_2_shim),
-    ("select_replace", 2, ets_bif_select_replace, cbif_rehost_ets_select_replace_2, cbif_rehost_ets_select_replace_2_shim),
-    ("select_reverse", 1, ets_bif_select_reverse_1, cbif_rehost_ets_select_reverse_1, cbif_rehost_ets_select_reverse_1_shim),
-    ("select_reverse", 2, ets_bif_select_reverse_2, cbif_rehost_ets_select_reverse_2, cbif_rehost_ets_select_reverse_2_shim),
-    ("select_reverse", 3, ets_bif_select_reverse_3, cbif_rehost_ets_select_reverse_3, cbif_rehost_ets_select_reverse_3_shim),
-    ("match", 1, ets_bif_match_1, cbif_rehost_ets_match_1, cbif_rehost_ets_match_1_shim),
-    ("match", 2, ets_bif_match_2, cbif_rehost_ets_match_2, cbif_rehost_ets_match_2_shim),
-    ("match", 3, ets_bif_match_3, cbif_rehost_ets_match_3, cbif_rehost_ets_match_3_shim),
-    ("match_object", 1, ets_bif_match_object_1, cbif_rehost_ets_match_object_1, cbif_rehost_ets_match_object_1_shim),
-    ("match_object", 2, ets_bif_match_object_2, cbif_rehost_ets_match_object_2, cbif_rehost_ets_match_object_2_shim),
-    ("match_object", 3, ets_bif_match_object_3, cbif_rehost_ets_match_object_3, cbif_rehost_ets_match_object_3_shim),
-    ("match_delete", 2, ets_bif_match_delete, cbif_rehost_ets_match_delete_2, cbif_rehost_ets_match_delete_2_shim),
-    ("first", 1, ets_bif_first, cbif_rehost_ets_first_1, cbif_rehost_ets_first_1_shim),
-    ("last", 1, ets_bif_last, cbif_rehost_ets_last_1, cbif_rehost_ets_last_1_shim),
-    ("next", 2, ets_bif_next, cbif_rehost_ets_next_2, cbif_rehost_ets_next_2_shim),
-    ("prev", 2, ets_bif_prev, cbif_rehost_ets_prev_2, cbif_rehost_ets_prev_2_shim),
-    ("first_lookup", 1, ets_bif_first_lookup, cbif_rehost_ets_first_lookup_1, cbif_rehost_ets_first_lookup_1_shim),
-    ("last_lookup", 1, ets_bif_last_lookup, cbif_rehost_ets_last_lookup_1, cbif_rehost_ets_last_lookup_1_shim),
-    ("next_lookup", 2, ets_bif_next_lookup, cbif_rehost_ets_next_lookup_2, cbif_rehost_ets_next_lookup_2_shim),
-    ("prev_lookup", 2, ets_bif_prev_lookup, cbif_rehost_ets_prev_lookup_2, cbif_rehost_ets_prev_lookup_2_shim),
-    ("slot", 2, ets_bif_slot, cbif_rehost_ets_slot_2, cbif_rehost_ets_slot_2_shim),
-    ("info", 1, ets_bif_info_1, cbif_rehost_ets_info_1, cbif_rehost_ets_info_1_shim),
-    ("info", 2, ets_bif_info_2, cbif_rehost_ets_info_2, cbif_rehost_ets_info_2_shim),
-    ("safe_fixtable", 2, ets_bif_safe_fixtable, cbif_rehost_ets_safe_fixtable_2, cbif_rehost_ets_safe_fixtable_2_shim),
-    ("give_away", 3, ets_bif_give_away, cbif_rehost_ets_give_away_3, cbif_rehost_ets_give_away_3_shim),
-    ("rename", 2, ets_bif_rename, cbif_rehost_ets_rename_2, cbif_rehost_ets_rename_2_shim),
-    ("setopts", 2, ets_bif_setopts, cbif_rehost_ets_setopts_2, cbif_rehost_ets_setopts_2_shim),
-    ("tab2list", 1, ets_bif_tab2list, cbif_rehost_ets_tab2list_1, cbif_rehost_ets_tab2list_1_shim),
-    ("whereis", 1, ets_bif_whereis, cbif_rehost_ets_whereis_1, cbif_rehost_ets_whereis_1_shim),
-    ("all", 0, ets_bif_all, cbif_rehost_ets_all_0, cbif_rehost_ets_all_0_shim),
+    ("ets", "new", 2, ets_bif_new, cbif_rehost_ets_new_2, cbif_rehost_ets_new_2_shim),
+    ("ets", "insert", 2, ets_bif_insert, cbif_rehost_ets_insert_2, cbif_rehost_ets_insert_2_shim),
+    ("ets", "insert_new", 2, ets_bif_insert_new, cbif_rehost_ets_insert_new_2, cbif_rehost_ets_insert_new_2_shim),
+    ("ets", "lookup", 2, ets_bif_lookup, cbif_rehost_ets_lookup_2, cbif_rehost_ets_lookup_2_shim),
+    ("ets", "lookup_element", 3, ets_bif_lookup_element_3, cbif_rehost_ets_lookup_element_3, cbif_rehost_ets_lookup_element_3_shim),
+    ("ets", "lookup_element", 4, ets_bif_lookup_element_4, cbif_rehost_ets_lookup_element_4, cbif_rehost_ets_lookup_element_4_shim),
+    ("ets", "member", 2, ets_bif_member, cbif_rehost_ets_member_2, cbif_rehost_ets_member_2_shim),
+    ("ets", "delete", 1, ets_bif_delete_1, cbif_rehost_ets_delete_1, cbif_rehost_ets_delete_1_shim),
+    ("ets", "delete", 2, ets_bif_delete_2, cbif_rehost_ets_delete_2, cbif_rehost_ets_delete_2_shim),
+    ("ets", "delete_object", 2, ets_bif_delete_object, cbif_rehost_ets_delete_object_2, cbif_rehost_ets_delete_object_2_shim),
+    ("ets", "delete_all_objects", 1, ets_bif_delete_all_objects, cbif_rehost_ets_delete_all_objects_1, cbif_rehost_ets_delete_all_objects_1_shim),
+    ("ets", "internal_delete_all", 2, ets_bif_internal_delete_all, cbif_rehost_ets_internal_delete_all_2, cbif_rehost_ets_internal_delete_all_2_shim),
+    ("ets", "internal_select_delete", 2, ets_bif_internal_select_delete, cbif_rehost_ets_internal_select_delete_2, cbif_rehost_ets_internal_select_delete_2_shim),
+    ("ets", "internal_request_all", 0, ets_bif_internal_request_all, cbif_rehost_ets_internal_request_all_0, cbif_rehost_ets_internal_request_all_0_shim),
+    ("ets", "match_spec_compile", 1, ets_bif_match_spec_compile, cbif_rehost_ets_match_spec_compile_1, cbif_rehost_ets_match_spec_compile_1_shim),
+    ("ets", "is_compiled_ms", 1, ets_bif_is_compiled_ms, cbif_rehost_ets_is_compiled_ms_1, cbif_rehost_ets_is_compiled_ms_1_shim),
+    ("ets", "match_spec_run_r", 3, ets_bif_match_spec_run_r, cbif_rehost_ets_match_spec_run_r_3, cbif_rehost_ets_match_spec_run_r_3_shim),
+    ("ets", "take", 2, ets_bif_take, cbif_rehost_ets_take_2, cbif_rehost_ets_take_2_shim),
+    ("ets", "update_counter", 3, ets_bif_update_counter_3, cbif_rehost_ets_update_counter_3, cbif_rehost_ets_update_counter_3_shim),
+    ("ets", "update_counter", 4, ets_bif_update_counter_4, cbif_rehost_ets_update_counter_4, cbif_rehost_ets_update_counter_4_shim),
+    ("ets", "update_element", 3, ets_bif_update_element_3, cbif_rehost_ets_update_element_3, cbif_rehost_ets_update_element_3_shim),
+    ("ets", "update_element", 4, ets_bif_update_element_4, cbif_rehost_ets_update_element_4, cbif_rehost_ets_update_element_4_shim),
+    ("ets", "select", 1, ets_bif_select_1, cbif_rehost_ets_select_1, cbif_rehost_ets_select_1_shim),
+    ("ets", "select", 2, ets_bif_select_2, cbif_rehost_ets_select_2, cbif_rehost_ets_select_2_shim),
+    ("ets", "select", 3, ets_bif_select_3, cbif_rehost_ets_select_3, cbif_rehost_ets_select_3_shim),
+    ("ets", "select_count", 2, ets_bif_select_count, cbif_rehost_ets_select_count_2, cbif_rehost_ets_select_count_2_shim),
+    ("ets", "select_delete", 2, ets_bif_select_delete, cbif_rehost_ets_select_delete_2, cbif_rehost_ets_select_delete_2_shim),
+    ("ets", "select_replace", 2, ets_bif_select_replace, cbif_rehost_ets_select_replace_2, cbif_rehost_ets_select_replace_2_shim),
+    ("ets", "select_reverse", 1, ets_bif_select_reverse_1, cbif_rehost_ets_select_reverse_1, cbif_rehost_ets_select_reverse_1_shim),
+    ("ets", "select_reverse", 2, ets_bif_select_reverse_2, cbif_rehost_ets_select_reverse_2, cbif_rehost_ets_select_reverse_2_shim),
+    ("ets", "select_reverse", 3, ets_bif_select_reverse_3, cbif_rehost_ets_select_reverse_3, cbif_rehost_ets_select_reverse_3_shim),
+    ("ets", "match", 1, ets_bif_match_1, cbif_rehost_ets_match_1, cbif_rehost_ets_match_1_shim),
+    ("ets", "match", 2, ets_bif_match_2, cbif_rehost_ets_match_2, cbif_rehost_ets_match_2_shim),
+    ("ets", "match", 3, ets_bif_match_3, cbif_rehost_ets_match_3, cbif_rehost_ets_match_3_shim),
+    ("ets", "match_object", 1, ets_bif_match_object_1, cbif_rehost_ets_match_object_1, cbif_rehost_ets_match_object_1_shim),
+    ("ets", "match_object", 2, ets_bif_match_object_2, cbif_rehost_ets_match_object_2, cbif_rehost_ets_match_object_2_shim),
+    ("ets", "match_object", 3, ets_bif_match_object_3, cbif_rehost_ets_match_object_3, cbif_rehost_ets_match_object_3_shim),
+    ("ets", "match_delete", 2, ets_bif_match_delete, cbif_rehost_ets_match_delete_2, cbif_rehost_ets_match_delete_2_shim),
+    ("ets", "first", 1, ets_bif_first, cbif_rehost_ets_first_1, cbif_rehost_ets_first_1_shim),
+    // `erts_internal:ets_raw_first/1` and `ets_raw_next/2` (`erl_db.c`): first
+    // and next without fixation; every table type answers as `first`/`next` do.
+    ("erts_internal", "ets_raw_first", 1, ets_bif_first, cbif_rehost_erts_internal_ets_raw_first_1, cbif_rehost_erts_internal_ets_raw_first_1_shim),
+    ("erts_internal", "ets_raw_next", 2, ets_bif_next, cbif_rehost_erts_internal_ets_raw_next_2, cbif_rehost_erts_internal_ets_raw_next_2_shim),
+    ("ets", "last", 1, ets_bif_last, cbif_rehost_ets_last_1, cbif_rehost_ets_last_1_shim),
+    ("ets", "next", 2, ets_bif_next, cbif_rehost_ets_next_2, cbif_rehost_ets_next_2_shim),
+    ("ets", "prev", 2, ets_bif_prev, cbif_rehost_ets_prev_2, cbif_rehost_ets_prev_2_shim),
+    ("ets", "first_lookup", 1, ets_bif_first_lookup, cbif_rehost_ets_first_lookup_1, cbif_rehost_ets_first_lookup_1_shim),
+    ("ets", "last_lookup", 1, ets_bif_last_lookup, cbif_rehost_ets_last_lookup_1, cbif_rehost_ets_last_lookup_1_shim),
+    ("ets", "next_lookup", 2, ets_bif_next_lookup, cbif_rehost_ets_next_lookup_2, cbif_rehost_ets_next_lookup_2_shim),
+    ("ets", "prev_lookup", 2, ets_bif_prev_lookup, cbif_rehost_ets_prev_lookup_2, cbif_rehost_ets_prev_lookup_2_shim),
+    ("ets", "slot", 2, ets_bif_slot, cbif_rehost_ets_slot_2, cbif_rehost_ets_slot_2_shim),
+    ("ets", "info", 1, ets_bif_info_1, cbif_rehost_ets_info_1, cbif_rehost_ets_info_1_shim),
+    ("ets", "info", 2, ets_bif_info_2, cbif_rehost_ets_info_2, cbif_rehost_ets_info_2_shim),
+    ("ets", "safe_fixtable", 2, ets_bif_safe_fixtable, cbif_rehost_ets_safe_fixtable_2, cbif_rehost_ets_safe_fixtable_2_shim),
+    ("ets", "give_away", 3, ets_bif_give_away, cbif_rehost_ets_give_away_3, cbif_rehost_ets_give_away_3_shim),
+    ("ets", "rename", 2, ets_bif_rename, cbif_rehost_ets_rename_2, cbif_rehost_ets_rename_2_shim),
+    ("ets", "setopts", 2, ets_bif_setopts, cbif_rehost_ets_setopts_2, cbif_rehost_ets_setopts_2_shim),
+    ("ets", "tab2list", 1, ets_bif_tab2list, cbif_rehost_ets_tab2list_1, cbif_rehost_ets_tab2list_1_shim),
+    ("ets", "whereis", 1, ets_bif_whereis, cbif_rehost_ets_whereis_1, cbif_rehost_ets_whereis_1_shim),
+    ("ets", "all", 0, ets_bif_all, cbif_rehost_ets_all_0, cbif_rehost_ets_all_0_shim),
 }

@@ -2245,38 +2245,15 @@ impl EtsTable {
         }
     }
 
+    /// `ets:last/1`. A hash table's last key is its first (`db_last_hash` is
+    /// `db_first_hash` in `erl_db_hash.c`).
     pub fn last_in_heap(&self, heap: &mut HeapMut<'_>) -> Option<RawWord> {
-        match &self.storage {
-            EtsStorage::OrderedSet(store) => {
-                let guard = store.read().unwrap();
-                let last = guard.entries.last()?;
-                Some(last.row.copy_to_heap(heap, last.key_word))
-            }
-            EtsStorage::Set(shards) => {
-                for s in shards.iter().rev() {
-                    let guard = s.read().unwrap();
-                    for slot in guard.slots.iter().rev() {
-                        if let SetSlot::Occupied(e) = slot {
-                            return Some(e.row.copy_to_heap(heap, e.key_word));
-                        }
-                    }
-                }
-                None
-            }
-            EtsStorage::Bag { shards, .. } => {
-                for s in shards.iter().rev() {
-                    let guard = s.read().unwrap();
-                    for slot in guard.slots.iter().rev() {
-                        if let BagSlot::Occupied(e) = slot
-                            && let Some(row) = e.rows.first()
-                        {
-                            return Some(row.copy_to_heap(heap, e.key_word));
-                        }
-                    }
-                }
-                None
-            }
-        }
+        let EtsStorage::OrderedSet(store) = &self.storage else {
+            return self.first_in_heap(heap);
+        };
+        let guard = store.read().unwrap();
+        let last = guard.entries.last()?;
+        Some(last.row.copy_to_heap(heap, last.key_word))
     }
 
     pub fn next_in_heap(
@@ -2343,76 +2320,26 @@ impl EtsTable {
         }
     }
 
+    /// `ets:prev/2`. A hash table's previous key is its next one
+    /// (`db_prev_hash` is `db_next_hash` in `erl_db_hash.c`).
     pub fn prev_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
         key: RawWord,
     ) -> Result<Option<RawWord>, HeapErr> {
-        match &self.storage {
-            EtsStorage::OrderedSet(store) => {
-                let guard = store.read().unwrap();
-                let pos = match guard.binary_search_key(&*heap, key, self.atoms.as_deref()) {
-                    Ok(i) => i,
-                    Err(ins) => ins,
-                };
-                if pos == 0 {
-                    return Ok(None);
-                }
-                let e = &guard.entries[pos - 1];
-                Ok(Some(e.row.copy_to_heap(heap, e.key_word)))
-            }
-            EtsStorage::Set(shards) => {
-                let hash = hash_term_exact(&*heap, key);
-                let start_shard = (hash as usize) & ETS_SHARD_MASK;
-                let mut before_slot = {
-                    let guard = shards[start_shard].read().unwrap();
-                    guard
-                        .find_slot_index(&*heap, key, hash)
-                        .ok_or(HeapErr::BadArg)?
-                };
-                for s_idx in (0..=start_shard).rev() {
-                    let guard = shards[s_idx].read().unwrap();
-                    let slice = if s_idx == start_shard {
-                        guard.slots.get(..before_slot).unwrap_or(&[])
-                    } else {
-                        &guard.slots
-                    };
-                    for slot in slice.iter().rev() {
-                        if let SetSlot::Occupied(e) = slot {
-                            return Ok(Some(e.row.copy_to_heap(heap, e.key_word)));
-                        }
-                    }
-                    before_slot = 0;
-                }
-                Ok(None)
-            }
-            EtsStorage::Bag { shards, .. } => {
-                let hash = hash_term_exact(&*heap, key);
-                let start_shard = (hash as usize) & ETS_SHARD_MASK;
-                let before_slot = {
-                    let guard = shards[start_shard].read().unwrap();
-                    guard
-                        .find_slot_index(&*heap, key, hash)
-                        .ok_or(HeapErr::BadArg)?
-                };
-                for s_idx in (0..=start_shard).rev() {
-                    let guard = shards[s_idx].read().unwrap();
-                    let slice = if s_idx == start_shard {
-                        guard.slots.get(..before_slot).unwrap_or(&[])
-                    } else {
-                        &guard.slots
-                    };
-                    for slot in slice.iter().rev() {
-                        if let BagSlot::Occupied(e) = slot
-                            && let Some(r) = e.rows.first()
-                        {
-                            return Ok(Some(r.copy_to_heap(heap, e.key_word)));
-                        }
-                    }
-                }
-                Ok(None)
-            }
+        let EtsStorage::OrderedSet(store) = &self.storage else {
+            return self.next_in_heap(heap, key);
+        };
+        let guard = store.read().unwrap();
+        let pos = match guard.binary_search_key(&*heap, key, self.atoms.as_deref()) {
+            Ok(i) => i,
+            Err(ins) => ins,
+        };
+        if pos == 0 {
+            return Ok(None);
         }
+        let e = &guard.entries[pos - 1];
+        Ok(Some(e.row.copy_to_heap(heap, e.key_word)))
     }
 
     pub fn slot_in_heap(&self, heap: &mut HeapMut<'_>, pos_0based: usize) -> Option<RawWord> {

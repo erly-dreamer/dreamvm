@@ -3506,13 +3506,14 @@ fn raise_core_bif_failure(
             unreachable!("a dirty NIF is reached only through its NIF stub")
         }
         CoreBifFailure::Fast(err, culprit) => {
+            let cause = dreamvm_core_bif::registry::take_error_cause();
             let base = env.saved_words.len();
             env.saved_words.extend_from_slice(&args_copy[..arity_u]);
             let reason = bif_err_to_reason_word(env, err, culprit);
             args_copy[..arity_u].copy_from_slice(&env.saved_words[base..]);
             env.saved_words.truncate(base);
             let em = error_info_module_for(env.atoms, mod_atom, reason);
-            raise_bif_error_with_frame(
+            raise_bif_error_with_info(
                 env,
                 pc,
                 reds,
@@ -3521,6 +3522,7 @@ fn raise_core_bif_failure(
                 fun_atom,
                 &args_copy[..arity_u],
                 em,
+                cause.filter(|_| em.is_some()),
             )
             .map(Some)
         }

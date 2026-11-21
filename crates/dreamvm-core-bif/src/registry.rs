@@ -818,6 +818,7 @@ impl CoreBifRegistry {
         args: &[BifVal<'call>],
     ) -> BifRet<'call> {
         EXTRA_REDUCTIONS.set(0);
+        ERROR_CAUSE.set(None);
         if slot >= EXT_PROVIDER_BASE {
             let Some(ext) = EXTERNAL_BIF_PROVIDER.get() else {
                 return BifRet::err(BifErr::BadArg);
@@ -848,6 +849,23 @@ impl CoreBifRegistry {
 thread_local! {
     /// Reductions the BIF call in flight charges beyond the one every call costs.
     static EXTRA_REDUCTIONS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    /// The `error_info` cause of the failing BIF call in flight.
+    static ERROR_CAUSE: core::cell::Cell<Option<&'static str>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// Sets the `cause` the BIF call in flight reports in its `error_info` when it
+/// fails, as an ERTS BIF sets `fvalue` with `EXF_HAS_EXT_INFO` (for example
+/// `EXI_ID` in `erl_db.c`).
+#[inline]
+pub fn set_error_cause(cause: &'static str) {
+    ERROR_CAUSE.set(Some(cause));
+}
+
+/// Returns, and clears, the cause the failing BIF call just set.
+#[inline]
+pub fn take_error_cause() -> Option<&'static str> {
+    ERROR_CAUSE.take()
 }
 
 /// Sets the total reductions the BIF call in flight charges its caller, as OTP's
