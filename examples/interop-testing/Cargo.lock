@@ -2731,6 +2731,7 @@ dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-etf",
  "dreamvm-resources",
  "dreamvm-rustler-macros",
  "erly-symbols",
