@@ -9873,7 +9873,10 @@ pub fn is_native_bif_mfa_with_cs(
         || (m == "dreamvm_internal"
             && matches!(
                 (f.as_str(), arity),
-                ("connect_node", 1) | ("get_net_ticktime", 0) | ("set_net_ticktime", 2)
+                ("connect_node", 1)
+                    | ("get_net_ticktime", 0)
+                    | ("set_net_ticktime", 2)
+                    | ("boot_started", 0)
             ))
         || (m == "records"
             && matches!(

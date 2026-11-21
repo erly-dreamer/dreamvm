@@ -2199,6 +2199,8 @@ pub struct CodeServerShared {
     init_args: std::sync::RwLock<Vec<(String, Vec<Vec<String>>)>>,
     plain_args: std::sync::RwLock<Vec<String>>,
     halt_slogan: std::sync::Mutex<Option<String>>,
+    /// Set when OTP's `init` reports `started` (see [`CodeServer::set_boot_started`]).
+    boot_started: core::sync::atomic::AtomicBool,
     host_writer: std::sync::RwLock<Option<HostWriteFn>>,
     virtual_reader: std::sync::RwLock<Option<VirtualReadFn>>,
     virtual_stat: std::sync::RwLock<Option<VirtualStatFn>>,
@@ -2434,6 +2436,7 @@ impl CodeServer {
                 init_args: std::sync::RwLock::new(Vec::new()),
                 plain_args: std::sync::RwLock::new(Vec::new()),
                 halt_slogan: std::sync::Mutex::new(None),
+                boot_started: core::sync::atomic::AtomicBool::new(false),
                 host_writer: std::sync::RwLock::new(None),
                 virtual_reader: std::sync::RwLock::new(None),
                 virtual_stat: std::sync::RwLock::new(None),
@@ -2732,6 +2735,20 @@ impl CodeServer {
 
     /// Records the crash-dump slogan of an `erlang:halt(Slogan)` before its halt trap. The
     /// embedder that stops the VM prints it and writes the crash dump, as ERTS does.
+    /// Records that OTP's `init` has finished booting: the boot script and the start
+    /// instructions ran and `init:get_status/0` reports `started`. The launcher publishes
+    /// readiness from it.
+    pub fn set_boot_started(&self) {
+        self.boot_started
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether [`Self::set_boot_started`] has run.
+    pub fn boot_started(&self) -> bool {
+        self.boot_started
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn set_halt_slogan(&self, slogan: String) {
         *self.halt_slogan.lock().unwrap_or_else(|e| e.into_inner()) = Some(slogan);
     }

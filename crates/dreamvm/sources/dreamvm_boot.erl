@@ -5,7 +5,10 @@
 %% after the boot script (`init:start_em/1`), exactly as it runs any `-s`:
 %% a failure here is a boot failure, reported by `init` itself.
 %%
-%% `start/1` adds the `dream_ring_buffer` logger handler when `logger` runs, which routes every
+%% `start/1` first spawns a watcher that tells the runtime when `init` reports
+%% `started`, after the remaining start instructions, so the launcher's
+%% readiness follows OTP's boot. It then adds the `dream_ring_buffer` logger
+%% handler when `logger` runs, which routes every
 %% event into the Rust ring buffer and `tracing` bridge alongside OTP's own
 %% `default` handler, then starts the `dream.toml [boot] start_apps` and
 %% `--start` applications in order with their dependencies.
@@ -17,12 +20,20 @@ start() ->
     start([]).
 
 start(Applications) ->
+    _ = spawn(fun announce_started/0),
     %% A boot script without `kernel` (`-boot` of a custom script) has no logger.
     case whereis(logger) of
         undefined -> ok;
         _ -> ok = logger:add_handler(dream_ring_buffer, dreamvm_log_handler, #{})
     end,
     lists:foreach(fun ensure_started/1, Applications).
+
+announce_started() ->
+    case init:notify_when_started(self()) of
+        started -> ok;
+        ok -> receive {init, started} -> ok end
+    end,
+    ok = dreamvm_internal:boot_started().
 
 ensure_started(Application) ->
     case application:ensure_all_started(Application) of

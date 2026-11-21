@@ -422,12 +422,20 @@ fn run_core_node_inner(
     } else {
         UndeliveredSigterm::Drop
     });
-    health_ready.set_ready();
-    sd_notify_ready();
+    // Readiness follows OTP's boot: `dreamvm_boot` records when `init` reports `started`.
+    let boot_code_server = vm.code_server();
+    let readiness = tokio_handle.spawn(async move {
+        while !boot_code_server.boot_started() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        health_ready.set_ready();
+        sd_notify_ready();
+    });
 
     let halt_res = vm
         .park_daemon_until_halt_or_stop(&stop_flag)
         .map_err(|e| DaemonError::load(e.to_string()))?;
+    readiness.abort();
     sd_notify_stopping();
     drop(interrupt);
     if let Some(t) = seed_task.take() {
@@ -697,12 +705,17 @@ fn assemble_core_init_args(
         if flag.name == "-extra" {
             plain_args.extend(flag.args.iter().cloned());
         } else if flag.name != "-heart" || cfg!(unix) {
-            let name = if flag.name == "++S" {
-                "-S".to_owned()
-            } else {
-                flag.name.clone()
-            };
-            pairs.push((name, flag.args.clone()));
+            // A command-line `-S` (`++S`) ends the arguments. A `-S` from an environment
+            // source is an ordinary flag, which erlexec marks with a later `--` boundary
+            // (`init:check/2` reads `-S` as a flag when one follows).
+            match flag.name.as_str() {
+                "++S" => pairs.push(("-S".to_owned(), flag.args.clone())),
+                "-S" => {
+                    pairs.push(("-S".to_owned(), flag.args.clone()));
+                    pairs.push(("--".to_owned(), Vec::new()));
+                }
+                _ => pairs.push((flag.name.clone(), flag.args.clone())),
+            }
         }
     }
 
