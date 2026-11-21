@@ -161,10 +161,11 @@ other child requests keep their order.
 
 The crate owns integration rather than protocol semantics. Process state stays
 in `dreamvm-sched`; codecs and message types stay in `dreamvm-nif` and
-`dreamvm-messaging`; gen_server, supervisor, file, I/O, global, and erpc
-behavior stays in the corresponding erly core crates. There is no Rust `pg`
-host: OTP's own `pg.beam` serves every scope, and a Rust process joins it like
-a BEAM process does (`tests/pg_beam_membership.rs`).
+`dreamvm-messaging`; gen_server, supervisor, file, I/O, and erpc behavior
+stays in the corresponding erly core crates. There is no Rust `pg` or `global`
+host: OTP's own `pg.beam` and `global.beam` serve them, and a Rust process
+joins a group or holds a name like a BEAM process does
+(`tests/pg_beam_membership.rs`, `tests/global_beam_names.rs`).
 
 Rust child startup preserves the public terminal boundary. A constructor panic
 before it returns the body is `FactoryPanicked`. Once a body is seated, a panic
@@ -1192,7 +1193,6 @@ The `beam` feature adds adapters for runtime-owned OTP services:
 | `install_file_server_2` | File server and per-open file device processes |
 | `install_code_host` | Snapshot object-code queries and live canonical loaded-module queries |
 | `install_io_host` | Group-leader I/O protocol device |
-| `install_global_host` | Local global-name registration and lookup |
 | `install_net_kernel_host` | Node state, connect requests, tick synchronization, and node event forwarding |
 | `install_erpc_host` | Supervised host endpoint for erpc spawn requests |
 
@@ -1205,7 +1205,7 @@ rounded up to a whole multiple of the tick intensity and need not be a whole
 number of seconds. Seconds would silently truncate it.
 
 The root adapters use one typed scheduler admission instead of publishing a
-bare process and installing its host later. The file, code, I/O, global,
+bare process and installing its host later. The file, code, I/O,
 net-kernel, and erpc adapters admit an unnamed resident and prepared Active
 attachment before guarded task start. Root gen_server admission also applies
 its trap-exit policy and optional name before user init. Name collision remains
@@ -1242,15 +1242,6 @@ The I/O host keeps OTP's formatter/device separation. In particular,
 validates the resulting chardata before dispatching it to the sink. A negative
 integer, surrogate, or value above U+10FFFF produces `{error, format}` without
 partial sink output, which `io:format/2` exposes as a device-cause `badarg`.
-
-The global host monitors every pid it registers a name for, and its drive loop
-routes the resulting `{'DOWN', ...}` back into the registry so a holder that
-dies without unregistering releases its name. Lookup was already correct
-without that route (`whereis_name` gates on authoritative liveness and
-reports a dead holder's name as free), but the registry itself would
-otherwise retain the entry for the node's lifetime. The host binds its
-registry identity to the supervisor process's pid, so those monitors deliver
-into a mailbox the drive loop reads.
 
 The `Supervised*Host`, `*Inbound`, `SubstrateWiring`, and raw installer types
 are assembly seams. Normal services should use the facade's `Node`, service,
@@ -1492,7 +1483,7 @@ runtime remains the embedder's responsibility.
 - Rust-authored supervisors do not expose OTP's retired `simple_one_for_one`
   strategy or BEAM `{M, F, A}` child starts. Use named dynamic children in
   Rust, or put BEAM children under an Erlang or Elixir supervisor.
-- The global host is local-node only. The net-kernel host implements a bounded
+- The net-kernel host implements a bounded
   subset and returns `{error, not_supported}` for mutation and control calls it
   cannot honor.
 - The daemon does not boot an erpc host: inbound erpc continues through the
@@ -1567,7 +1558,7 @@ The integration tests are grouped by responsibility:
   `native_receive_trace.rs`;
 - BEAM registration and host adapters: `native_spawn_seam.rs`,
   `file_server_2_*`, `file_open_device_read_line.rs`,
-  `code_server_roundtrip.rs`, `io_*`, `global_name_server_roundtrip.rs`,
+  `code_server_roundtrip.rs`, `io_*`, `global_beam_names.rs`,
   `net_kernel_roundtrip.rs`, and `erpc_*`.
 
 The Node call, eval, import, typed gen_server, and code-server query tests load

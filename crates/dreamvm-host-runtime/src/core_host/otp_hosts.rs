@@ -1,23 +1,21 @@
-//! The six `erly-*-host-core` OTP runtime hosts wired directly onto
+//! The five `erly-*-host-core` OTP runtime hosts wired directly onto
 //! `dreamvm_core_actor::substrate::{ActorKernelHandle, DirectNodeSubstrate, QueuedNodeSubstrate}`:
 //!
 //! 1. [`CoreSupervisorHost`] (`erly-supervisor-host-core`, available in both
 //!    `native-processes` and `beam`): `one_for_one`, `one_for_all`, `rest_for_one`,
 //!    restart intensity, `auto_shutdown`, and dynamic child management.
-//! 2. `CoreGlobalHost` (`erly-global-host-core`, `beam`): `global_name_server`
-//!    with lock-free `is_process_alive` dead-holder release.
-//! 3. `CoreCodeHost` (`erly-code-host-core`, `beam`): `code_server` serving
+//! 2. `CoreCodeHost` (`erly-code-host-core`, `beam`): `code_server` serving
 //!    `get_object_code` and `all_loaded` over `$gen_call` and `{code_call, ...}`.
-//! 4. `CoreIoHost` (`erly-io-host-core`, `beam`): `group_leader`
+//! 3. `CoreIoHost` (`erly-io-host-core`, `beam`): `group_leader`
 //!    `{io_request, From, ReplyAs, Req} -> {io_reply, ReplyAs, Reply}`.
-//! 5. `CoreFileHost` (`erly-file-host-core`, `beam`): sandboxed `file_server_2`
+//! 4. `CoreFileHost` (`erly-file-host-core`, `beam`): sandboxed `file_server_2`
 //!    and streaming file device PIDs driven over `QueuedNodeSubstrate`.
-//! 6. `CoreErpcHost` (`erly-erpc-host-tokio`, `beam`): async `SpawnRequest`
+//! 5. `CoreErpcHost` (`erly-erpc-host-tokio`, `beam`): async `SpawnRequest`
 //!    `erpc:execute_call/4` execution + `SpawnReply` + monitor-down result delivery
 //!    over `QueuedNodeSubstrate`.
 //!
-//! There is no `pg` host: OTP's own `pg.beam` is the only `pg` authority, for
-//! Rust processes as for BEAM ones.
+//! There is no `pg` or `global` host: OTP's own `pg.beam` and `global.beam` are
+//! the only authorities, for Rust processes as for BEAM ones.
 
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "beam")]
@@ -37,8 +35,6 @@ use erly_erpc_host_tokio::{ErpcCall, ErpcHost};
 use erly_etf::Term as EtfTerm;
 #[cfg(feature = "beam")]
 use erly_file_host_core::{FileHost, FileHostConfig, FileHostError, FileRoot};
-#[cfg(feature = "beam")]
-use erly_global_host_core::GlobalHost;
 #[cfg(feature = "beam")]
 use erly_io_host_core::{IoHost, IoHostError, IoRequest, IoSink};
 #[cfg(feature = "beam")]
@@ -437,145 +433,7 @@ impl CoreSupervisorHost {
 }
 
 // ============================================================================
-// 2. `CoreGlobalHost` (`erly-global-host-core` over `DirectNodeSubstrate` — `beam`)
-// ============================================================================
-
-/// Local-node `global_name_server` host driven over [`DirectNodeSubstrate`] with
-/// lock-free `is_process_alive` dead-holder release.
-#[cfg(feature = "beam")]
-pub struct CoreGlobalHost {
-    kernel: ActorKernelHandle,
-    substrate: DirectNodeSubstrate,
-    host: GlobalHost<CoreMailbox>,
-}
-
-#[cfg(feature = "beam")]
-impl CoreGlobalHost {
-    /// Spawns and registers `global_name_server` on `kernel`.
-    pub fn new(kernel: &ActorKernelHandle) -> Result<Self, CoreSubstrateError> {
-        let mut substrate = kernel.direct_substrate();
-        let (pid, mailbox) = substrate.spawn_local_named(
-            Atom::known("global_name_server"),
-            SpawnOptions { trap_exit: false },
-        )?;
-        let host = GlobalHost::with_pid(pid, mailbox);
-        Ok(Self {
-            kernel: kernel.clone(),
-            substrate,
-            host,
-        })
-    }
-
-    /// Returns the registered `global_name_server` PID.
-    #[inline(always)]
-    #[must_use]
-    pub fn pid(&self) -> &ErlPid {
-        self.host.self_pid()
-    }
-
-    /// Registers `name -> pid` (`yes` on success, `no` on conflict).
-    pub fn register_name(&mut self, name: EtfTerm, pid: ErlPid) -> bool {
-        let ok = self
-            .host
-            .register_name(&mut self.substrate, name, pid)
-            .is_ok();
-        self.kernel.service();
-        ok
-    }
-
-    /// Unregisters `name`.
-    pub fn unregister_name(&mut self, name: &EtfTerm) {
-        self.host.unregister_name(&mut self.substrate, name);
-        self.kernel.service();
-    }
-
-    /// Looks up `name`, checking authoritative process liveness via `DirectNodeSubstrate`.
-    #[must_use]
-    pub fn whereis_name(&self, name: &EtfTerm) -> Option<ErlPid> {
-        self.host.whereis_name(&self.substrate, name)
-    }
-
-    /// Drains `$gen_call` requests (`{register, ...}`, `{unregister, ...}`,
-    /// `{whereis_name, ...}`, `{send, ...}`) and `'DOWN'` holder-exit signals!
-    pub fn step_events(&mut self) -> usize {
-        self.kernel.service();
-        let mut count = 0usize;
-        while let Some(raw_etf) = self.host.mailbox().try_recv() {
-            match classify_mailbox_etf_event(raw_etf, false) {
-                SubstrateEvent::GenCall { envelope } => {
-                    count += 1;
-                    let reply = serve_global_call(&mut self.host, &mut self.substrate, &envelope);
-                    let _ = self.substrate.reply_gen_call(&envelope, reply);
-                }
-                ev @ SubstrateEvent::MonitorDown { .. } => {
-                    count += 1;
-                    self.host.handle_event(ev);
-                }
-                _ => {}
-            }
-        }
-        self.kernel.service();
-        count
-    }
-}
-
-#[cfg(feature = "beam")]
-fn serve_global_call(
-    host: &mut GlobalHost<CoreMailbox>,
-    substrate: &mut DirectNodeSubstrate,
-    envelope: &GenCallEnvelope,
-) -> EtfTerm {
-    let EtfTerm::Tuple(elems) = &envelope.request else {
-        return EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::known("error")),
-            EtfTerm::Atom(Atom::known("not_supported")),
-        ]);
-    };
-    let Some(EtfTerm::Atom(tag)) = elems.first() else {
-        return EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::known("error")),
-            EtfTerm::Atom(Atom::known("not_supported")),
-        ]);
-    };
-    match (tag.as_str(), elems.len()) {
-        ("register", 3) | ("register", 4) => {
-            if let EtfTerm::Pid(pid) = &elems[2] {
-                if host
-                    .register_name(substrate, elems[1].clone(), pid.clone())
-                    .is_ok()
-                {
-                    EtfTerm::Atom(Atom::known("yes"))
-                } else {
-                    EtfTerm::Atom(Atom::known("no"))
-                }
-            } else {
-                EtfTerm::Tuple(vec![
-                    EtfTerm::Atom(Atom::known("error")),
-                    EtfTerm::Atom(Atom::known("not_supported")),
-                ])
-            }
-        }
-        ("unregister", 2) => {
-            host.unregister_name(substrate, &elems[1]);
-            EtfTerm::Atom(Atom::known("ok"))
-        }
-        ("whereis_name", 2) => match host.whereis_name(substrate, &elems[1]) {
-            Some(pid) => EtfTerm::Pid(pid),
-            None => EtfTerm::Atom(Atom::known("undefined")),
-        },
-        ("send", 3) => match host.send(substrate, &elems[1], elems[2].clone()) {
-            Ok(pid) => EtfTerm::Pid(pid),
-            Err(_) => EtfTerm::Atom(Atom::known("undefined")),
-        },
-        _ => EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::known("error")),
-            EtfTerm::Atom(Atom::known("not_supported")),
-        ]),
-    }
-}
-
-// ============================================================================
-// 3. `CoreCodeHost` (`erly-code-host-core` over `DirectNodeSubstrate` — `beam`)
+// 2. `CoreCodeHost` (`erly-code-host-core` over `DirectNodeSubstrate` — `beam`)
 // ============================================================================
 
 /// Read-only `code_server` query host (`get_object_code` / `all_loaded`) driven
@@ -628,7 +486,7 @@ impl CoreCodeHost {
 }
 
 // ============================================================================
-// 4. `CoreIoHost` (`erly-io-host-core` over `DirectNodeSubstrate` — `beam`)
+// 3. `CoreIoHost` (`erly-io-host-core` over `DirectNodeSubstrate` — `beam`)
 // ============================================================================
 
 /// Thread-safe capturing [`IoSink`] collecting rendered output text for tests
@@ -738,7 +596,7 @@ impl<S: IoSink> CoreIoHost<S> {
 }
 
 // ============================================================================
-// 5. `CoreFileHost` (`erly-file-host-core` over `QueuedNodeSubstrate` — `beam`)
+// 4. `CoreFileHost` (`erly-file-host-core` over `QueuedNodeSubstrate` — `beam`)
 // ============================================================================
 
 #[cfg(feature = "beam")]
@@ -975,7 +833,7 @@ impl CoreFileHost {
 }
 
 // ============================================================================
-// 6. `CoreErpcHost` (`erly-erpc-host-tokio` over `QueuedNodeSubstrate` — `beam`)
+// 5. `CoreErpcHost` (`erly-erpc-host-tokio` over `QueuedNodeSubstrate` — `beam`)
 // ============================================================================
 
 #[cfg(feature = "beam")]

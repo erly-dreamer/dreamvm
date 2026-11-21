@@ -27,7 +27,6 @@ beam = [
     "dep:erly-code-host-core",
     "dep:erly-erpc-host-tokio",
     "dep:erly-file-host-core",
-    "dep:erly-global-host-core",
     "dep:erly-io-host-core",
     "dep:inventory",
     "dreamvm-core-actor/beam",
@@ -60,7 +59,6 @@ erly-supervisor-host-core = { workspace = true }
 erly-file-host-core = { workspace = true, optional = true }
 erly-code-host-core = { workspace = true, optional = true }
 erly-io-host-core = { workspace = true, optional = true }
-erly-global-host-core = { workspace = true, optional = true }
 erly-erpc-host-tokio = { workspace = true, optional = true }
 inventory = { workspace = true, optional = true }
 erly-etf = { workspace = true }

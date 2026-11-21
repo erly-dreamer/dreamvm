@@ -11,7 +11,7 @@
 //!    and `max_restarts` intensity shutdown),
 //! 8. `#[cfg(feature = "beam")]` Same-PID Rust <-> `.beam` `apply` / `apply_caught` across homes
 //!    using committed `.beam` fixtures (`arith`, `bif0_dispatch_perf`),
-//! 9. `#[cfg(feature = "beam")]` OTP hosts (`CoreGlobalHost`, `CoreCodeHost`,
+//! 9. `#[cfg(feature = "beam")]` OTP hosts (`CoreCodeHost`,
 //!    `CoreIoHost`, `CoreFileHost`, and `CoreErpcHost`).
 
 #![forbid(unsafe_code)]
@@ -52,8 +52,8 @@ use erly_symbols::{Atom, Pid as ErlPid};
 use dreamvm_core_actor::substrate::CoreOutboundEffect;
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::core_host::{
-    CoreBoundaryOutcome, CoreCapturingIoSink, CoreCodeHost, CoreErpcHost, CoreFileHost,
-    CoreGlobalHost, CoreIoHost, decode_from_detached, encode_to_detached,
+    CoreBoundaryOutcome, CoreCapturingIoSink, CoreCodeHost, CoreErpcHost, CoreFileHost, CoreIoHost,
+    decode_from_detached, encode_to_detached,
 };
 
 fn boot_native_and_default_vms(cfg_fn: impl Fn() -> CoreVmConfig) -> Vec<CoreVm> {
@@ -1222,7 +1222,7 @@ fn core_same_pid_rust_to_beam_apply_across_homes() {
 
 #[cfg(feature = "beam")]
 #[test]
-fn core_otp_hosts_global_code_io_file_and_erpc() {
+fn core_otp_hosts_code_io_file_and_erpc() {
     use erly_code_host_core::ModuleEntry;
     use erly_node_substrate::{MonitorTarget, SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
     use erly_symbols::NodeName;
@@ -1234,25 +1234,8 @@ fn core_otp_hosts_global_code_io_file_and_erpc() {
     let (client_pid, client_mb) = direct
         .spawn_local(SpawnOptions { trap_exit: false })
         .expect("spawn client");
-    let (member_pid, _member_mb) = direct
-        .spawn_local(SpawnOptions { trap_exit: false })
-        .expect("spawn member");
 
-    // 1. `CoreGlobalHost`: `register_name` conflict + dead-holder automatic release!
-    let mut global = CoreGlobalHost::new(&kernel).expect("start global_name_server");
-    let gname = EtfTerm::Atom(Atom::known("singleton_leader"));
-    assert!(global.register_name(gname.clone(), member_pid.clone()));
-    assert!(!global.register_name(gname.clone(), client_pid.clone()));
-    assert_eq!(global.whereis_name(&gname), Some(member_pid.clone()));
-
-    // Kill `member_pid` -> `global` evicts `member_pid`.
-    direct
-        .exit(member_pid, EtfTerm::Atom(Atom::known("kill")))
-        .expect("kill member_pid");
-    global.step_events();
-    assert_eq!(global.whereis_name(&gname), None);
-
-    // 2. `CoreCodeHost`: serves real `arith.beam` bytes via `{code_call, Caller, {get_object_code, arith}}`!
+    // 1. `CoreCodeHost`: serves real `arith.beam` bytes via `{code_call, Caller, {get_object_code, arith}}`!
     let arith_bytes = dreamvm_test_fixtures::fixture_bytes("arith").to_vec();
     let mut code_host = CoreCodeHost::new(
         &kernel,
@@ -1294,7 +1277,7 @@ fn core_otp_hosts_global_code_io_file_and_erpc() {
         other => panic!("expected code_server reply tuple, got {other:?}"),
     }
 
-    // 3. `CoreIoHost` + `CoreCapturingIoSink`: `{io_request, From, ReplyAs, {put_chars, unicode, ...}}`!
+    // 2. `CoreIoHost` + `CoreCapturingIoSink`: `{io_request, From, ReplyAs, {put_chars, unicode, ...}}`!
     let sink = CoreCapturingIoSink::new();
     let mut io_host = CoreIoHost::new(&kernel, sink.clone()).expect("start group_leader");
     let reply_as = EtfTerm::Reference(direct.local_ref());
@@ -1324,7 +1307,7 @@ fn core_otp_hosts_global_code_io_file_and_erpc() {
         ])
     );
 
-    // 4. `CoreFileHost` over `QueuedNodeSubstrate` against a real `tempfile::TempDir`!
+    // 3. `CoreFileHost` over `QueuedNodeSubstrate` against a real `tempfile::TempDir`!
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let mut file_host =
         CoreFileHost::new_read_write(kernel.queued_substrate(), temp_dir.path().to_path_buf())
@@ -1389,7 +1372,7 @@ fn core_otp_hosts_global_code_io_file_and_erpc() {
         ])
     );
 
-    // 5. `CoreErpcHost` over `QueuedNodeSubstrate` inside Tokio runtime!
+    // 4. `CoreErpcHost` over `QueuedNodeSubstrate` inside Tokio runtime!
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

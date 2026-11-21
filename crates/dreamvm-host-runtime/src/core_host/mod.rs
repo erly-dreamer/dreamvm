@@ -30,9 +30,7 @@ pub use homes::{
 pub(crate) use homes::{RemoteDest, SendRoute};
 pub use native_pool::{NativeActorPool, NativeCompletedRecord};
 #[cfg(feature = "beam")]
-pub use otp_hosts::{
-    CoreCapturingIoSink, CoreCodeHost, CoreErpcHost, CoreFileHost, CoreGlobalHost, CoreIoHost,
-};
+pub use otp_hosts::{CoreCapturingIoSink, CoreCodeHost, CoreErpcHost, CoreFileHost, CoreIoHost};
 pub use otp_hosts::{CoreChildStarter, CoreSupervisedChild, CoreSupervisorHost};
 
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
