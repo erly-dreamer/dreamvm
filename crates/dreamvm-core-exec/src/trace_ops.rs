@@ -379,6 +379,30 @@ impl PortCallProfile {
     }
 }
 
+/// A traced call's argument as the tracer and the match spec see it. The
+/// compiler's match-context reuse can leave a live match context in an
+/// argument register; OTP publishes the bitstring of its unconsumed bits
+/// (`copy_struct`'s `SUB_BITS_SUBTAG` arm, copy.c), and so does this.
+fn published_arg(env: &mut InterpTurnEnv<'_, '_>, arg: RawWord) -> RawWord {
+    let Some((orig, bit_off, bit_lim)) = crate::beam_ops::read_mctx_fields(env.heap, arg) else {
+        return arg;
+    };
+    let bits = bit_lim.saturating_sub(bit_off) as usize;
+    match env.heap.with_heap_mut(|h| {
+        dreamvm_core_heap::binary::extract_otp_bitstring_raw(h, orig, bit_off as usize, bits)
+    }) {
+        Some((Ok(tail), ov)) => {
+            if ov.is_none() {
+                return tail;
+            }
+            env.saved_words.push(tail);
+            crate::interp::gc_turn_roots(env, ov.as_ref(), 0);
+            env.saved_words.pop().unwrap_or(tail)
+        }
+        _ => arg,
+    }
+}
+
 /// What a spawned process runs, as its spawn trace events name it.
 #[derive(Clone, Copy)]
 pub enum SpawnedCode {
@@ -1031,8 +1055,8 @@ fn trace_call_for_session(
     let mut args_list = RawWord::nil();
     for i in (0..arity_u).rev() {
         env.saved_words.push(args_list);
+        let arg_w = published_arg(env, env.regs[i]);
         let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-        let arg_w = env.regs[i];
         args_list = alloc_cons_gc(env, arg_w, prev);
     }
     env.saved_words.push(args_list);
