@@ -13,8 +13,8 @@ use dreamvm_core_heap::etf_wire::DetachedEtfSlab;
 use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_word::{AtomTable, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE};
 use dreamvm_port::core_port_host::{
-    CORE_PORT_CTRL_CLOSE_STDIN, CORE_PORT_CTRL_OS_PID, CorePortFraming, CorePortHost,
-    CorePortOpenName, CorePortOpenOpts, core_port_packet_header_probe,
+    CorePortErr, CorePortFraming, CorePortHost, CorePortOpenName, CorePortOpenOpts,
+    core_port_packet_header_probe,
 };
 use dreamvm_test_toolchain::OtpInstallation;
 
@@ -100,7 +100,9 @@ fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
     owner.hot.trap_exit = true;
     let mut wheel = LocalTimerWheel::new(1);
 
-    // Spawn `{spawn_executable, "/bin/sh"}` with `args: ["-c", "cat; exit 7"]`,
+    // Spawn `{spawn_executable, "/bin/sh"}` running `head -c 30; head -c 1; exit 7`:
+    // the child echoes both framed packets (2 x 15 bytes), then exits 7 once a
+    // third command arrives,
     // `packet: 2`, `binary: true`, `exit_status: true`.
     let port = host
         .open_port(
@@ -108,7 +110,10 @@ fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
             owner_pid,
             CorePortOpenName::SpawnExecutable("/bin/sh".to_owned()),
             CorePortOpenOpts {
-                args: vec!["-c".to_owned(), "cat; exit 7".to_owned()],
+                args: vec![
+                    "-c".to_owned(),
+                    "head -c 30; head -c 1 >/dev/null; exit 7".to_owned(),
+                ],
                 framing: CorePortFraming::Packet(2),
                 binary_mode: true,
                 exit_status: true,
@@ -118,11 +123,13 @@ fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
         .expect("spawn /bin/sh packet:2 port");
 
     assert!(host.lookup_probe(port).is_alive());
-    let os_pid_bytes = host
-        .port_control(port, owner_pid, CORE_PORT_CTRL_OS_PID, &[], &mut Vec::new())
-        .expect("query os_pid via port_control");
-    assert_eq!(os_pid_bytes.len(), 4);
-    assert!(u32::from_be_bytes(os_pid_bytes.try_into().unwrap()) > 0);
+    let (_, os_pid) = host.port_name_and_os_pid(port).expect("port_info");
+    assert!(os_pid.is_some_and(|pid| pid > 0));
+    // OTP's spawn driver has no control callback.
+    assert!(matches!(
+        host.port_control(port, owner_pid, 1, &[], &mut Vec::new()),
+        Err(CorePortErr::BadArg)
+    ));
 
     // Send two packets synchronously via `port_command` (`packet: 2` frames outbound!).
     let res1 = host
@@ -180,15 +187,9 @@ fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
     assert_eq!(info.input_bytes, 26);
     assert_eq!(info.output_bytes, 30);
 
-    // Close stdin via `port_control(CORE_PORT_CTRL_CLOSE_STDIN)` so `cat` sees EOF and exits 7!
-    host.port_control(
-        port,
-        owner_pid,
-        CORE_PORT_CTRL_CLOSE_STDIN,
-        &[],
-        &mut Vec::new(),
-    )
-    .expect("close stdin");
+    // The third command lets the child exit.
+    host.port_command(port, owner_pid, Some(b"x"), 0, &mut Vec::new())
+        .expect("port_command 3");
 
     let tail_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 2, Duration::from_secs(3));
     assert!(
@@ -706,12 +707,12 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
         .unwrap();
 
     // 2. `[out]`-only port (`read: false, write: true`): stays alive on spawn, accepts `port_command`,
-    // and delivers `{Port, {exit_status, 0}}` after stdin EOF!
+    // and delivers `{Port, {exit_status, 0}}` once `head` has read the payload and exits!
     let out_port = host
         .open_port(
             0,
             owner_pid,
-            CorePortOpenName::Spawn("cat >/dev/null".to_owned()),
+            CorePortOpenName::Spawn("head -c 12 >/dev/null".to_owned()),
             CorePortOpenOpts {
                 read: false,
                 write: true,
@@ -735,14 +736,6 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
         .unwrap(),
         PortCmdResult::SyncOk
     );
-    host.port_control(
-        out_port,
-        owner_pid,
-        CORE_PORT_CTRL_CLOSE_STDIN,
-        &[],
-        &mut Vec::new(),
-    )
-    .unwrap();
     let out_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 2, Duration::from_secs(2));
     assert_eq!(out_msgs.len(), 2); // {Port, {exit_status, 0}} + {'EXIT', Port, normal}
 
@@ -761,16 +754,10 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
                 },
             )
             .expect("spawn /bin/sleep 60");
-        let pid_bytes = host
-            .port_control(
-                sleep_port,
-                owner_pid,
-                CORE_PORT_CTRL_OS_PID,
-                &[],
-                &mut Vec::new(),
-            )
-            .unwrap();
-        let os_pid = u32::from_be_bytes(pid_bytes.try_into().unwrap());
+        let os_pid = host
+            .port_name_and_os_pid(sleep_port)
+            .and_then(|(_, pid)| pid)
+            .expect("spawned child's os_pid");
         #[cfg(target_os = "linux")]
         assert!(
             std::path::Path::new(&format!("/proc/{os_pid}")).exists(),

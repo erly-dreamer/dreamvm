@@ -580,11 +580,6 @@ impl CorePortFramer {
 // `#![forbid(unsafe_code)]` Nonblocking OS Spawn `PortDriver`
 // ============================================================================
 
-/// Control command `1`: query child OS PID as `u32` big-endian.
-pub const CORE_PORT_CTRL_OS_PID: u32 = 1;
-/// Control command `2`: close child stdin pipe (send EOF to child stdin).
-pub const CORE_PORT_CTRL_CLOSE_STDIN: u32 = 2;
-
 /// Synchronous nonblocking OS child-process [`PortDriver`] (`#![forbid(unsafe_code)]`).
 pub struct OsSpawnPortDriver {
     driver_name: &'static str,
@@ -775,26 +770,14 @@ impl PortDriver for OsSpawnPortDriver {
         }
     }
 
-    fn control(&self, command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(1);
-        }
-        match command {
-            CORE_PORT_CTRL_OS_PID => Ok(self.os_pid.load(Ordering::Acquire).to_be_bytes().to_vec()),
-            CORE_PORT_CTRL_CLOSE_STDIN => {
-                let mut guard = match self.stdin.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                *guard = None;
-                Ok(Vec::new())
-            }
-            _ => Err(22),
-        }
+    /// The spawn driver has no `control` callback: `port_control/3` is `badarg`.
+    fn control(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+        Err(dreamvm_core_word::ATOM_BADARG)
     }
 
-    fn call(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
-        self.control(command, data)
+    /// Nor a `call` callback.
+    fn call(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+        Err(dreamvm_core_word::ATOM_BADARG)
     }
 
     fn close(&self) {
