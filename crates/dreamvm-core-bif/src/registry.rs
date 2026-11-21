@@ -328,12 +328,6 @@ pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[
     CoreBifEntry {
         module: "lists",
         name: "reverse",
-        arity: 1,
-        func: cbif_lists_reverse_1,
-    },
-    CoreBifEntry {
-        module: "lists",
-        name: "reverse",
         arity: 2,
         func: cbif_lists_reverse_2,
     },
@@ -1312,13 +1306,6 @@ fn cbif_erlang_plusplus<'call>(
     BifRet::ok(BifVal::from_raw_unchecked_call(acc))
 }
 
-fn cbif_lists_reverse_1<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    reverse_with_tail(env, args[0].raw(), RawWord::nil())
-}
-
 fn cbif_lists_reverse_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -1328,29 +1315,10 @@ fn cbif_lists_reverse_2<'call>(
 
 fn reverse_with_tail<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
-    mut cur: RawWord,
-    mut acc: RawWord,
+    list: RawWord,
+    tail: RawWord,
 ) -> BifRet<'call> {
-    let mut heads = Vec::new();
-    while cur.tag() == TAG_CONS {
-        let Some(pair) = env
-            .ctx
-            .heap
-            .object_tail(cur, TAG_CONS)
-            .and_then(|s| s.get(..2))
-        else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        heads.push(pair[0]);
-        cur = pair[1];
-    }
-    if !cur.is_nil() {
-        return BifRet::err(BifErr::BadArg);
-    }
-    for h in heads {
-        acc = env.ctx.heap.alloc_cons(h, acc);
-    }
-    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+    crate::yielding_lists::reverse(env.ctx, list, tail)
 }
 
 fn cbif_lists_member<'call>(

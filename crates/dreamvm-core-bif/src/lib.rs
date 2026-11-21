@@ -25,6 +25,7 @@ pub mod scheduler_thread;
 pub mod stdlib_ext;
 pub mod yielding_binary;
 pub mod yielding_iodata;
+pub mod yielding_lists;
 pub mod yielding_maps;
 pub use declaration::BifDeclaration;
 pub use registry::{
