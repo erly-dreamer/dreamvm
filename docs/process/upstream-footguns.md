@@ -1243,3 +1243,22 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `preload.c` and `driver_tab.c`.
 - **Test:** `dream_preloaded_atom_keyed_maps_match_pinned_otp` in
   `crates/dreamvm-cli/tests/dream_preloaded_atom_order_diff.rs`.
+
+## rustix Unix-domain addresses that fill `sun_path`
+
+- **Audit:** does code turn a kernel-reported `AF_UNIX` address into a rustix
+  `SocketAddrUnix` (`getsockname`, `getpeername`, `SocketAddrUnix::try_from`)?
+- **Mechanism:** rustix 1.1.4's `read_sockaddr_unix` expects a NUL inside
+  `sun_path`. For a 108-byte path, which has none, Linux reports an address
+  length one past `sockaddr_un`, and rustix indexes past `sun_path` and
+  panics. For a 107-byte path, `SocketAddrUnix::path_bytes` returns the
+  terminating NUL as part of the path.
+- **Mitigation:** the inet driver refuses to bind or connect a 108-byte path,
+  as `inet_set_address` does, so its own sockets never carry one, and it ends
+  every path it reports at the first NUL. A peer bound to such a path by a
+  non-BEAM program can still reach the panic through `getpeername`; a fix
+  needs an address reader that does not go through rustix's conversion.
+- **Authority:** pinned `inet_drv.c`'s `inet_set_address` and
+  `inet_get_address`; rustix `backend/linux_raw/net/read_sockaddr.rs`.
+- **Test:** `inet::addr::tests::a_local_path_must_leave_room_for_its_nul` in
+  `dreamvm-port`.

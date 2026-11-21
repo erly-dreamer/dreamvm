@@ -67,6 +67,18 @@ execution and in-VM linked-in drivers over
   - SETOPTS keeps `mode`, `deliver`, `active`, `packet`, `exit_on_close` and
     `send_timeout_close` as the words it was sent and GETOPTS reports them back,
     as `inet_drv.c` does; behaviour reads them as the C driver tests them.
+  - Received TCP bytes are held up to the size of OTP's receive buffer
+    (`i_bufsz`): `buffer` bytes, or a passive receive's length, when the buffer
+    starts empty; the length of a packet whose header has arrived; and
+    `packet_size` once when one packet of unknown length fills the buffer. That
+    size is the truncation length `packet_get_length` is given, so a line is cut
+    at it and an HTTP line longer than it fails with `emsgsize` unless
+    `packet_size` allows more. Every packet type is framed by
+    `dreamvm_bif_erlang::decode_packet`, the parser behind
+    `erlang:decode_packet/3`.
+  - A local address request follows `inet_set_address`: a path must leave a
+    byte of `sun_path` for its NUL, while an abstract name may fill it. A local
+    address in a reply ends at its first NUL, as `inet_get_address` reads it.
   - A command's caller tag is any external term and is echoed in
     `{inet_reply, S, Status, Tag}`. As `inet_drv.c` does, the port keeps the
     tag's bytes and decodes them when it replies (`ERL_DRV_EXT2TERM`), through
@@ -151,7 +163,17 @@ decode against) and `dreamvm-core-actor`.
   framing, `exit_status`, `nouse_stdio` fd `3`/`4`, backpressure watermarks,
   owner-exit link/monitor teardown, and differential parity against the
   `mise.toml`-pinned OTP `erl`, alongside `tests/oracles/port_oracle.toml`.
+- Unit tests in `src/inet` cover packet framing over a byte buffer, the
+  receive buffer bound, the output queue over a real nonblocking socket pair
+  (partial writes, watermarks, busy and unbusy, `send_timeout` and
+  `send_timeout_close`), the delayed close flags, the SETOPTS / GETOPTS codecs
+  and the address codecs. `src/inet/testing.rs` gives them a host and context
+  without a VM and prints the messages a call queued.
 - The classic inet drivers are compared with the pinned OTP by
+  `dream_inet_header_packet_diff` (`cdr`, `fcgi`, `sunrm` and `tpkt` through
+  `decode_packet/3` and sockets, and the receive buffer bound),
+  `dream_inet_send_queue_diff` (blocked sends, `send_timeout`, ordered
+  delivery through partial writes),
   `dream_classic_driver_diff`, `dream_inet_socket_opts_diff` (its
   `udp_raw_caller_tags` case sends atom, tuple, float, bignum, map, bit string
   and fun tags), `dream_inet_close_recv_diff`, `dream_inet_udp_ancillary_diff`,
