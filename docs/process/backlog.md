@@ -187,6 +187,15 @@ known limitations live in
   resolver at the port-spawn boundary so embedders can allow, deny, redirect,
   or delegate named commands while preserving ordinary OS child behavior by
   default.
+- **Optional distribution TLS in `dreamvm-node`.** Every `dreamvm-native` and
+  `dreamvm-test` consumer builds `aws-lc-sys`, so it needs CMake and a C
+  toolchain even when it never starts TLS distribution. `rustls` default
+  features select `aws-lc-rs` through `dreamvm-node`, `dreamvm-distribution`,
+  `tokio-rustls`, and erly's `erly-erldist-tls-tokio`, while the workspace pin
+  asks only for `ring`. Put TLS distribution behind a `dreamvm-node` feature
+  with one selected crypto provider. Disable default features on each `rustls`
+  edge, then prove that a native-only consumer's graph has no `aws-lc-sys` in
+  `check-sdk-consumer`.
 - **Testing capabilities.** Cluster wrappers, connection fault injection, and
   virtual time (`SimDriver`) have landed their foundations; the
   [testing design](../design/testing/testing-experience.md) owns remaining
