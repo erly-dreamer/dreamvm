@@ -2861,6 +2861,67 @@ fn run_single_or_global<'call>(
         let mut any_match = false;
         let mut cur_offset = ropts.offset;
         let mut first_iter = true;
+        // One `re:internal_run` of the global loop (`loopexec` in re.erl).
+        let run_once = |opts: &RunOptions| {
+            compiled_program.with_variant(opts.notbol, opts.noteol, false, opts.anchored, |eng| {
+                let Some(engine) = eng else {
+                    return Ok(RunResult::Nomatch);
+                };
+                if opts.notempty || opts.notempty_atstart {
+                    compiled_program.with_variant(
+                        opts.notbol,
+                        opts.noteol,
+                        true,
+                        opts.anchored || (opts.notempty_atstart && !opts.notempty),
+                        |ne| {
+                            run_engine(
+                                engine,
+                                ne,
+                                &subject,
+                                subject_str,
+                                unicode_mode,
+                                opts,
+                                count_cap,
+                            )
+                        },
+                    )?
+                } else {
+                    run_engine(
+                        engine,
+                        None,
+                        &subject,
+                        subject_str,
+                        unicode_mode,
+                        opts,
+                        count_cap,
+                    )
+                }
+            })
+        };
+        // The whole match's span, for the loop's own bookkeeping.
+        let span_of = |opts: &RunOptions| -> Result<Option<(usize, usize)>, ()> {
+            let mut probe = opts.clone();
+            probe.capture_spec = CaptureSpec::First;
+            probe.capture_type = CaptureType::Index;
+            match run_once(&probe) {
+                Ok(Ok(RunResult::Captures { matches, .. })) => {
+                    Ok(matches.first().and_then(|v| v.first()).and_then(|c| c.span))
+                }
+                Ok(Ok(RunResult::Nomatch)) => Ok(None),
+                _ => Err(()),
+            }
+        };
+        // `forward/5`: one character on, or two for a CRLF when that is the newline.
+        let crlf = compiled_program.engine.crlf(compiled_program.flags.newline);
+        let forward = |at: usize| -> usize {
+            if crlf && subject.get(at..at + 2) == Some(b"\r\n") {
+                return at + 2;
+            }
+            at + subject_str
+                .and_then(|s| s.get(at..))
+                .and_then(|tail| tail.chars().next())
+                .map_or(1, char::len_utf8)
+        };
         loop {
             if cur_offset > subject.len() {
                 break;
@@ -2871,104 +2932,14 @@ fn run_single_or_global<'call>(
             if !first_iter {
                 step_opts.notbol = true;
             }
-            // Capture group 0 span too by running a probe with First when user asked for custom spec,
-            // OR extract full span via First first so we always advance exact OTP global offset!
-            let mut probe_opts = step_opts.clone();
-            probe_opts.capture_spec = CaptureSpec::First;
-            probe_opts.capture_type = CaptureType::Index;
-            let probe_res = compiled_program.with_variant(
-                probe_opts.notbol,
-                probe_opts.noteol,
-                false,
-                probe_opts.anchored,
-                |eng| {
-                    let Some(engine) = eng else {
-                        return Ok(RunResult::Nomatch);
-                    };
-                    if probe_opts.notempty || probe_opts.notempty_atstart {
-                        compiled_program.with_variant(
-                            probe_opts.notbol,
-                            probe_opts.noteol,
-                            true,
-                            probe_opts.anchored
-                                || (probe_opts.notempty_atstart && !probe_opts.notempty),
-                            |ne| {
-                                run_engine(
-                                    engine,
-                                    ne,
-                                    &subject,
-                                    subject_str,
-                                    unicode_mode,
-                                    &probe_opts,
-                                    count_cap,
-                                )
-                            },
-                        )?
-                    } else {
-                        run_engine(
-                            engine,
-                            None,
-                            &subject,
-                            subject_str,
-                            unicode_mode,
-                            &probe_opts,
-                            count_cap,
-                        )
-                    }
-                },
-            );
-            let full_span = match probe_res {
-                Ok(Ok(RunResult::Captures { matches, .. })) => {
-                    matches.first().and_then(|v| v.first()).and_then(|c| c.span)
-                }
-                Ok(Ok(RunResult::Nomatch)) => break,
-                _ => return call.raise(CompatExceptionSpec::Badarg),
+            let Ok(full_span) = span_of(&step_opts) else {
+                return call.raise(CompatExceptionSpec::Badarg);
             };
             let Some((m_start, m_end)) = full_span else {
                 break;
             };
             any_match = true;
-            let step_res = compiled_program.with_variant(
-                step_opts.notbol,
-                step_opts.noteol,
-                false,
-                step_opts.anchored,
-                |eng| {
-                    let Some(engine) = eng else {
-                        return Ok(RunResult::Nomatch);
-                    };
-                    if step_opts.notempty || step_opts.notempty_atstart {
-                        compiled_program.with_variant(
-                            step_opts.notbol,
-                            step_opts.noteol,
-                            true,
-                            step_opts.anchored
-                                || (step_opts.notempty_atstart && !step_opts.notempty),
-                            |ne| {
-                                run_engine(
-                                    engine,
-                                    ne,
-                                    &subject,
-                                    subject_str,
-                                    unicode_mode,
-                                    &step_opts,
-                                    count_cap,
-                                )
-                            },
-                        )?
-                    } else {
-                        run_engine(
-                            engine,
-                            None,
-                            &subject,
-                            subject_str,
-                            unicode_mode,
-                            &step_opts,
-                            count_cap,
-                        )
-                    }
-                },
-            );
+            let step_res = run_once(&step_opts);
             match step_res {
                 Ok(Ok(mut run_res)) => {
                     annotate_list_conversion(&mut run_res, &subject, unicode_mode);
@@ -2985,21 +2956,38 @@ fn run_single_or_global<'call>(
                 if ropts.anchored {
                     break;
                 }
-                // OTP PCRE2 empty-match global step: retry nonempty+anchored at m_end, else advance 1 char!
-                let mut retry_opts = step_opts;
-                retry_opts.offset = m_end;
+                // `loopexec`: an empty match is retried from the same start, anchored
+                // and not empty there; a retry equal to the first match adds nothing.
+                let mut retry_opts = step_opts.clone();
                 retry_opts.notempty_atstart = true;
-                let step_len = if let Some(s) = subject_str {
-                    s.get(m_end..)
-                        .and_then(|tail| tail.chars().next())
-                        .map_or(1, char::len_utf8)
-                } else {
-                    1
+                retry_opts.anchored = true;
+                let Ok(retry_span) = span_of(&retry_opts) else {
+                    return call.raise(CompatExceptionSpec::Badarg);
                 };
-                if m_end == subject.len() {
-                    break;
-                }
-                cur_offset = m_end + step_len;
+                let retry_step = match retry_span {
+                    Some((r_start, r_end)) if (r_start, r_end) != (m_start, m_end) => {
+                        match run_once(&retry_opts) {
+                            Ok(Ok(mut run_res)) => {
+                                annotate_list_conversion(&mut run_res, &subject, unicode_mode);
+                                if let RunResult::Captures { mut matches, .. } = run_res
+                                    && let Some(row) = matches.pop()
+                                {
+                                    all_matches.push(row);
+                                }
+                            }
+                            _ => return call.raise(CompatExceptionSpec::Badarg),
+                        }
+                        r_end - r_start
+                    }
+                    _ => 0,
+                };
+                cur_offset = if retry_step > 0 {
+                    m_start + retry_step
+                } else if cur_offset == m_end || m_start == subject.len() {
+                    forward(m_start)
+                } else {
+                    m_start
+                };
             } else {
                 cur_offset = m_end;
             }
