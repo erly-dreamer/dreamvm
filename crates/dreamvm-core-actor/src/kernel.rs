@@ -875,6 +875,9 @@ pub struct PendingSpawn {
     pub slot_idx: u32,
     pub target: SpawnTarget,
     pub initial_link: Option<RawWord>,
+    /// A link the child starts with to a process on another node (a remote
+    /// `spawn_request` with `link`).
+    pub initial_remote_link: Option<crate::RemoteLink>,
     pub initial_monitor: Option<MonitorEntry>,
     pub young_cap: usize,
     pub old_cap: usize,

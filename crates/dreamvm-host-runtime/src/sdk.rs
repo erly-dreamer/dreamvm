@@ -3544,6 +3544,7 @@ where
         slot_idx,
         target: dreamvm_core_actor::SpawnTarget::RustService(home),
         initial_link,
+        initial_remote_link: None,
         initial_monitor: None,
         young_cap: 256,
         old_cap: 256,

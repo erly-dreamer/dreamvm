@@ -4297,6 +4297,10 @@ fn handle_inbound_beam_spawn_request(
             args: det_args,
         },
         initial_link: None,
+        initial_remote_link: opts.link.then_some(dreamvm_core_actor::RemoteLink {
+            slot: from_slot,
+            id_serial: from_id_serial,
+        }),
         initial_monitor,
         young_cap: 233,
         old_cap: 0,
@@ -4310,19 +4314,6 @@ fn handle_inbound_beam_spawn_request(
         trace: Vec::new(),
         seq_token: child_seq.map(|(_, init)| init),
     });
-    if opts.link {
-        // Drained before the child's first turn, so the link to its remote
-        // requester exists from the start, as `spawn_request`'s `link` makes it.
-        let _ = shared.dir.send_signal(
-            child_pid,
-            SignalEnvelope::RemoteLinked {
-                link: dreamvm_core_actor::RemoteLink {
-                    slot: from_slot,
-                    id_serial: from_id_serial,
-                },
-            },
-        );
-    }
 }
 
 /// The traced reception of a spawn request (`erl_create_process`, `dist.c`). The

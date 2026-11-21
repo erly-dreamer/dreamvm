@@ -434,6 +434,7 @@ fn start_native_child<'call>(
             slot_idx,
             target: SpawnTarget::RustService(home),
             initial_link: Some(caller),
+            initial_remote_link: None,
             initial_monitor: None,
             young_cap: 256,
             old_cap: 256,
