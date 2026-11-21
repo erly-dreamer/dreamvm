@@ -321,20 +321,20 @@ mod tests {
              [<<\"prefix\">>, <<\"prefixleft\">>, <<\"prefixright\">>]) end, [{}]), halt().",
             names.join(",")
         );
-        let output = Command::new("timeout")
-            .args(["--signal=TERM", "--kill-after=5s", "25s"])
-            .arg(otp.executable("erl").unwrap())
-            .args([
-                "+S",
-                "1",
-                "-noshell",
-                "-boot",
-                "no_dot_erlang",
-                "-eval",
-                &eval,
-            ])
-            .output()
-            .unwrap();
+        let mut command = Command::new(otp.executable("erl").unwrap());
+        command.args([
+            "+S",
+            "1",
+            "-noshell",
+            "-boot",
+            "no_dot_erlang",
+            "-eval",
+            &eval,
+        ]);
+        let output = dreamvm_test_toolchain::output_bounded(
+            &mut command,
+            std::time::Duration::from_secs(25),
+        );
         assert!(
             output.status.success(),
             "{}",
