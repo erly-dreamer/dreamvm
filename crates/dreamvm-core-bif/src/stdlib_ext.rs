@@ -27,10 +27,6 @@ use crate::{BifCtx, BifErr, BifRet, BifVal};
 const MAP_NEXT_CHUNK_SIZE: usize = 32;
 const INLINE_TRAVERSAL_STACK: usize = 16;
 
-/// Hard upper bound on `lists:seq/2,3` length (`16,777,216` elements) returning `SystemLimit`
-/// cleanly rather than hanging/OOM-aborting on `lists:seq(1, 1 bsl 50)`.
-pub const MAX_SEQ_LEN: usize = 1 << 24;
-
 /// Hard upper bound on parsed `HDR_BIG_INT` magnitude limbs (`4096` limbs = `262,144` bits).
 const MAX_PARSED_BIGINT_LIMBS: usize = 4096;
 
@@ -148,18 +144,6 @@ pub static EXT_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
         name: "flatten",
         arity: 1,
         func: cbif_lists_flatten_1,
-    },
-    CoreBifEntry {
-        module: "lists",
-        name: "seq",
-        arity: 2,
-        func: cbif_lists_seq_2,
-    },
-    CoreBifEntry {
-        module: "lists",
-        name: "seq",
-        arity: 3,
-        func: cbif_lists_seq_3,
     },
     CoreBifEntry {
         module: "maps",
@@ -1291,102 +1275,6 @@ pub fn bif_lists_flatten<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>
     BifRet::ok(BifVal::from_raw_unchecked_call(out))
 }
 
-/// `lists:seq/2` (`From..To`, step `1`, OTP empty range `To == From - 1 -> []`).
-#[inline]
-pub fn bif_lists_seq2<'call>(
-    ctx: &mut BifCtx<'call>,
-    from_val: BifVal<'call>,
-    to_val: BifVal<'call>,
-) -> BifRet<'call> {
-    bif_lists_seq3(ctx, from_val, to_val, BifVal::small(1))
-}
-
-/// `lists:seq/3` (`From..To` by `Incr`, exact OTP empty-range rules + `MAX_SEQ_LEN` guard).
-pub fn bif_lists_seq3<'call>(
-    ctx: &mut BifCtx<'call>,
-    from_val: BifVal<'call>,
-    to_val: BifVal<'call>,
-    incr_val: BifVal<'call>,
-) -> BifRet<'call> {
-    let (Some(from_i), Some(to_i), Some(incr_i)) =
-        (from_val.as_small(), to_val.as_small(), incr_val.as_small())
-    else {
-        return BifRet::err(BifErr::BadArg);
-    };
-
-    let from = from_i as i128;
-    let to = to_i as i128;
-    let incr = incr_i as i128;
-
-    let count: usize = if incr == 0 {
-        if from == to {
-            1
-        } else {
-            return BifRet::err(BifErr::BadArg);
-        }
-    } else if incr > 0 {
-        if to < from - incr {
-            return BifRet::err(BifErr::BadArg);
-        }
-        if to < from {
-            return BifRet::ok(BifVal::nil());
-        }
-        match usize::try_from(((to - from) / incr) + 1)
-            .ok()
-            .filter(|&n| n > 0 && n <= MAX_SEQ_LEN)
-        {
-            Some(n) => n,
-            None => return BifRet::err(BifErr::SystemLimit),
-        }
-    } else {
-        if to > from - incr {
-            return BifRet::err(BifErr::BadArg);
-        }
-        if to > from {
-            return BifRet::ok(BifVal::nil());
-        }
-        match usize::try_from(((from - to) / (-incr)) + 1)
-            .ok()
-            .filter(|&n| n > 0 && n <= MAX_SEQ_LEN)
-        {
-            Some(n) => n,
-            None => return BifRet::err(BifErr::SystemLimit),
-        }
-    };
-
-    if let Some((_, young_free, top)) = ctx.split_young_for_write()
-        && let Some(need) = count.checked_mul(2)
-        && let Some(dst) = young_free.get_mut(..need)
-    {
-        let mut cur = from;
-        for (i, cell) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            cell[0] = RawWord::small(cur as i64);
-            cell[1] = if i + 1 < count {
-                RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
-            } else {
-                RawWord::nil()
-            };
-            cur += incr;
-        }
-        ctx.advance_young_top(top + need);
-        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
-            TAG_CONS,
-            SPACE_YOUNG,
-            top,
-        )));
-    }
-
-    cold_path();
-    let mut acc = RawWord::nil();
-    let last = from + ((count as i128 - 1) * incr);
-    let mut cur = last;
-    for _ in 0..count {
-        acc = ctx.heap.alloc_cons(RawWord::small(cur as i64), acc);
-        cur -= incr;
-    }
-    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
-}
-
 // ============================================================================
 // `maps:*` & `erts_internal:map_next/3`
 // ============================================================================
@@ -1875,35 +1763,6 @@ fn cbif_lists_flatten_1<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     bif_lists_flatten(env.ctx, a0)
-}
-
-fn cbif_lists_seq_2<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let &[a0, a1, ..] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    // Bignum endpoints, invalid ranges and over-long ranges run `lists.erl`.
-    let ret = bif_lists_seq2(env.ctx, a0, a1);
-    if ret.is_err() {
-        return crate::compat_v1_shim::decline_call();
-    }
-    ret
-}
-
-fn cbif_lists_seq_3<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let &[a0, a1, a2, ..] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let ret = bif_lists_seq3(env.ctx, a0, a1, a2);
-    if ret.is_err() {
-        return crate::compat_v1_shim::decline_call();
-    }
-    ret
 }
 
 fn cbif_maps_keys_1<'call>(

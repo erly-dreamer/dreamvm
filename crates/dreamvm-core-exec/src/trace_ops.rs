@@ -15,7 +15,9 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_code::breakpoints::{BreakClasses, BreakOp, BreakpointChange, TraceMatch};
 use dreamvm_core_heap::RegionOwner;
-use dreamvm_core_heap::ets_full::{CompiledTraceMatchSpec, DetachedRow};
+use dreamvm_core_heap::ets_full::DetachedRow;
+use dreamvm_core_heap::match_spec::{CompiledTraceMatchSpec, Host, LocalProcess, Permissions};
+use dreamvm_core_heap::region::HeapErr;
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable,
     RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
@@ -374,16 +376,25 @@ pub(crate) fn record_gc_trace(
     tag: &str,
     word_size: usize,
 ) {
+    let values = crate::emulator_log::gc_info_values(env.heap, env.stack_words());
+    record_gc_trace_info(env, tracers, tag, word_size, values);
+}
+
+/// Records `tag` with `values` as its `garbage_collection_info`. A
+/// `gc_max_heap_size` event carries no word size (`reached_max_heap_size`).
+pub(crate) fn record_gc_trace_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    tracers: &[(u32, RawWord)],
+    tag: &str,
+    word_size: usize,
+    values: [usize; 11],
+) {
     let Some(atoms) = env.atoms else {
         return;
     };
-    let stack_words = env.stack_words();
     let mut info = [0u64; 12];
     info[0] = word_size as u64;
-    for (slot, value) in info[1..]
-        .iter_mut()
-        .zip(crate::emulator_log::gc_info_values(env.heap, stack_words))
-    {
+    for (slot, value) in info[1..].iter_mut().zip(values) {
         *slot = value as u64;
     }
     let tag = atoms.intern(tag);
@@ -412,9 +423,15 @@ pub fn take_gc_traces(
     let mut out = Vec::with_capacity(cold.pending_gc_traces.len());
     let pending = cold.pending_gc_traces.to_vec();
     cold.pending_gc_traces.clear();
+    let max_heap_tag = atoms.intern("gc_max_heap_size");
     for ev in pending {
         let keys = core::iter::once("wordsize").chain(crate::emulator_log::GC_INFO_KEYS);
-        let pairs: Vec<(u32, u64)> = keys.map(|k| atoms.intern(k)).zip(ev.info).collect();
+        let skip = usize::from(ev.tag == max_heap_tag);
+        let pairs: Vec<(u32, u64)> = keys
+            .map(|k| atoms.intern(k))
+            .zip(ev.info)
+            .skip(skip)
+            .collect();
         scratch.reserve_young(pairs.len() * 5);
         let mut list = RawWord::nil();
         for &(key, value) in pairs.iter().rev() {

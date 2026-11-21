@@ -7,13 +7,12 @@
 //! running when the scheduler builds them, so the terms are built on a scratch
 //! heap and sent detached.
 
-use dreamvm_core_actor::{Actor, DetachedTerm, MaxHeapSize};
+use dreamvm_core_actor::{Actor, DetachedTerm, MaxHeapReached, MaxHeapSize};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, AtomTable, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
 };
 
-use crate::interp::max_heap_total_words;
 
 /// Builds a term on a private heap.
 struct Scratch {
@@ -124,11 +123,23 @@ pub(crate) fn max_heap_size_report(
     atoms: &AtomTable,
 ) -> DetachedTerm {
     let heap = &actor.exec.heap;
-    let stack_words = actor.stack_words();
-    let total = max_heap_total_words(heap, stack_words);
-    let gc_info = GC_INFO_KEYS
-        .into_iter()
-        .zip(gc_info_values(heap, stack_words));
+    let reached = actor
+        .exec
+        .cold_suspended
+        .as_ref()
+        .and_then(|cold| cold.max_heap_reached)
+        .unwrap_or(MaxHeapReached {
+            total_words: heap.young.len() + heap.old.len(),
+            new_heap_words: 0,
+            new_old_heap_words: 0,
+        });
+    let total = reached.total_words;
+    // The GC info counts the blocks the refused collection would have allocated
+    // (`erts_process_gc_info` with its extra block sizes).
+    let mut values = gc_info_values(heap, actor.stack_words());
+    values[0] += reached.new_old_heap_words;
+    values[1] += reached.new_heap_words;
+    let gc_info = GC_INFO_KEYS.into_iter().zip(values);
     let small = |n: usize| RawWord::small(i64::try_from(n).unwrap_or(i64::MAX));
     let flag = |b: bool| RawWord::atom(if b { ATOM_TRUE } else { ATOM_FALSE });
 

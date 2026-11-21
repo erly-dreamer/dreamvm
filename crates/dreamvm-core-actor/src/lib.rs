@@ -1700,6 +1700,9 @@ pub struct ColdSuspendedState {
     /// Collections are delayed: a heap check that would collect gets a heap fragment
     /// for its need instead (`F_DISABLE_GC`, `delay_garbage_collection` in erl_gc.c).
     pub gc_delayed: bool,
+    /// A collection found the heap past `max_heap_size` with `kill` set and did not
+    /// run; the process dies `killed` (`reached_max_heap_size`, erl_gc.c).
+    pub max_heap_reached: Option<MaxHeapReached>,
     /// The process whose `process_info` reply this process is parked on.
     pub process_info_wait: Option<RawWord>,
     /// That reply, once it arrives, for the re-run call to take.
@@ -1762,6 +1765,7 @@ impl ColdSuspendedState {
                 pending_gc_traces: Vec::new_in(OriginAlloc::new()),
                 gc_traces_after_event: 0,
                 gc_delayed: false,
+                max_heap_reached: None,
                 process_info_wait: None,
                 process_info_reply: None,
                 dirty_nif_done: false,
@@ -1961,6 +1965,17 @@ impl ProcessEffect {
             Self::Exit { .. } => {}
         }
     }
+}
+
+/// What a refused collection measured when the heap reached `max_heap_size`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxHeapReached {
+    /// The total heap size the collection would have reached, in words.
+    pub total_words: usize,
+    /// The young block the collection would have allocated.
+    pub new_heap_words: usize,
+    /// The old heap block it would have allocated.
+    pub new_old_heap_words: usize,
 }
 
 /// The words a BEAM stack of `saved_words` and `call_frames` occupies at the end of

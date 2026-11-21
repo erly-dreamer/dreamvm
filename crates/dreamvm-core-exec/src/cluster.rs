@@ -7618,6 +7618,10 @@ impl SchedulerShard {
         let mut unfolded: Vec<SignalEnvelope, OriginAlloc<Processes>> =
             Vec::new_in(OriginAlloc::new());
         let mut any_woke = false;
+        // Trace events of collections other processes requested, and whether one of
+        // them reached `max_heap_size` with `kill`.
+        let mut gc_request_events: Vec<KernelTurnEvent> = Vec::new();
+        let mut max_heap_killed = false;
         if has_sigs {
             let mut batch =
                 core::mem::replace(&mut self.drain_signals, Vec::new_in(OriginAlloc::new()));
@@ -7642,7 +7646,7 @@ impl SchedulerShard {
                                     items,
                                     arity,
                                 },
-                                ProcessInfoScope {
+                                SignalScope {
                                     xregs: &mut self.xregs,
                                     fregs: &mut self.fregs,
                                     code_server: &self.code_server,
@@ -7654,6 +7658,45 @@ impl SchedulerShard {
                                     old_cap: self.default_old_cap,
                                 },
                             );
+                            continue;
+                        }
+                        SignalEnvelope::GarbageCollect {
+                            requester,
+                            major,
+                            reply_true,
+                            reply_false,
+                        } if matches!(actor.exec.home, ExecutionHome::Beam(_)) => {
+                            let scope = SignalScope {
+                                xregs: &mut self.xregs,
+                                fregs: &mut self.fregs,
+                                code_server: &self.code_server,
+                                atoms: &self.atoms,
+                                dir: &self.dir,
+                                timer_wheel: &mut self.timer_wheel,
+                                outbox: &mut self.outbox,
+                                young_cap: self.default_young_cap,
+                                old_cap: self.default_old_cap,
+                            };
+                            let (_, killed, events) =
+                                collect_on_request(actor, major, scope).unwrap_or_default();
+                            gc_request_events.extend(events);
+                            // A process `max_heap_size` kills answers as a process that is
+                            // gone (`noproc_res`).
+                            let reply = if killed { reply_false } else { reply_true };
+                            let _ = self.dir.send_signal(
+                                requester,
+                                SignalEnvelope::Message {
+                                    from: actor.hot.pid,
+                                    payload: reply,
+                                },
+                            );
+                            if killed {
+                                max_heap_killed = true;
+                                term_reason = Some(DetachedTerm::immediate(RawWord::atom(
+                                    self.dir.atom_killed,
+                                )));
+                                break;
+                            }
                             continue;
                         }
                         SignalEnvelope::GarbageCollect {
@@ -7704,6 +7747,14 @@ impl SchedulerShard {
             if self.drain_signals.capacity() < batch.capacity() {
                 self.drain_signals = batch;
             }
+        }
+        if let Some(pid) = self.slots.get(idx).and_then(Option::as_ref).map(|a| a.hot.pid) {
+            for ev in gc_request_events {
+                self.dispatch_turn_event(slot_idx, pid, ev);
+            }
+        }
+        if max_heap_killed {
+            self.report_max_heap_size_reached(slot_idx);
         }
         let post_killed = self
             .slot_arcs
@@ -11505,8 +11556,8 @@ struct ProcessInfoAsk {
     arity: u8,
 }
 
-/// The scheduler state a target borrows to evaluate a `process_info` request.
-struct ProcessInfoScope<'s> {
+/// The scheduler state a process borrows to handle a signal between its turns.
+struct SignalScope<'s> {
     xregs: &'s mut XRegFile,
     fregs: &'s mut [f64; NUM_F_REGS],
     code_server: &'s CodeServer,
@@ -11518,38 +11569,17 @@ struct ProcessInfoScope<'s> {
     old_cap: usize,
 }
 
-/// Evaluates another process's `process_info` request against this BEAM process's
-/// own state, as its signal handler does in OTP, and replies `{ok, Result}` or
-/// `badarg`. The process's registers, stack, and position are left as they were.
-fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: ProcessInfoScope<'_>) {
+/// Runs `f` over a BEAM process's own state between its turns, as OTP's signal
+/// handler runs on the process. Its registers, stack, and position are left as they
+/// were; the kernel events `f` produces are returned with its result.
+fn with_signal_env<R>(
+    actor: &mut Actor,
+    scope: &mut SignalScope<'_>,
+    f: impl FnOnce(&mut InterpTurnEnv<'_, '_>, &mut KernelTurnCtx<'_>) -> R,
+) -> Option<(R, Vec<KernelTurnEvent>)> {
     let pid = actor.hot.pid;
-    // Between turns the process is not running: report what OTP's signal handler sees. A
-    // sender parked on a busy port is suspended, as OTP suspends it until the port drains.
-    let parked_on_port = actor
-        .exec
-        .cold_suspended
-        .as_ref()
-        .is_some_and(|c| c.parked_on_busy_port);
-    let self_status = match actor.hot.status {
-        ActorStatus::Suspended => "suspended",
-        _ if parked_on_port => "suspended",
-        ActorStatus::WaitingRecv | ActorStatus::WaitingTimer => "waiting",
-        _ => "runnable",
-    };
-    // OTP builds the reply off the target's heap (`handle_process_info`,
-    // erl_proc_sig_queue.c), so the request and reply terms are discarded once the
-    // reply is detached.
-    if !matches!(actor.exec.home, ExecutionHome::Beam(_)) {
-        return;
-    }
-    // Building the reply must not collect the target: its allocations go to heap
-    // fragments, discarded once the reply is detached.
-    let mark = actor.exec.heap.young_mark();
-    let had_cold = actor.exec.cold_suspended.is_some();
-    ensure_cold_state(&mut actor.exec.cold_suspended).gc_delayed = true;
-    let items_w = ask.items.materialize_into(&mut actor.exec.heap);
     let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
-        return;
+        return None;
     };
     let x_window = scope.xregs.load(&actor.hot.x, &actor.exec.x_ext);
     let active_mod: &CodeModule = scope
@@ -11558,8 +11588,7 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: ProcessInf
         .unwrap_or(&beam.module);
     let mut active_id = beam.active_mod_id;
     let mut events = Vec::new();
-    let pc = actor.hot.pc as usize;
-    let (reply, x_window) = {
+    let (out, x_window) = {
         let mut env = InterpTurnEnv {
             raising_bif: None,
             self_pid: pid,
@@ -11598,34 +11627,59 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: ProcessInf
             total_reds_base: actor.hot.total_reds,
             turn_budget: 0,
         };
-        let result = if ask.arity == TRACE_INFO_ASK {
-            crate::trace_ops::answer_trace_info(&mut env, items_w)
-        } else if ask.arity == DEBUGGER_INSPECT_ASK {
-            crate::erl_debugger::answer_inspection(&mut env, items_w, self_status == "suspended")
-        } else {
-            compute_process_info(
-                &mut env,
-                &mut kctx,
-                pc,
-                0,
-                pid,
-                ask.arity,
-                items_w,
-                self_status,
-            )
-        };
-        let reply = match result {
-            Some(r) => {
-                let tup = alloc_tuple_gc(&mut env, &[RawWord::atom(ATOM_OK), r]);
-                DetachedTerm::from_owner(env.heap, tup)
-            }
-            None => DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
-        };
-        (reply, env.x_window)
+        let out = f(&mut env, &mut kctx);
+        (out, env.x_window)
     };
     scope
         .xregs
         .save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
+    Some((out, events))
+}
+
+/// Evaluates another process's `process_info` request against this BEAM process's
+/// own state, as its signal handler does in OTP, and replies `{ok, Result}` or
+/// `badarg`.
+fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, mut scope: SignalScope<'_>) {
+    // Between turns the process is not running: report what OTP's signal handler sees. A
+    // sender parked on a busy port is suspended, as OTP suspends it until the port drains.
+    let parked_on_port = actor
+        .exec
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|c| c.parked_on_busy_port);
+    let self_status = match actor.hot.status {
+        ActorStatus::Suspended => "suspended",
+        _ if parked_on_port => "suspended",
+        ActorStatus::WaitingRecv | ActorStatus::WaitingTimer => "waiting",
+        _ => "runnable",
+    };
+    if !matches!(actor.exec.home, ExecutionHome::Beam(_)) {
+        return;
+    }
+    // OTP builds the reply off the target's heap (`handle_process_info`,
+    // erl_proc_sig_queue.c): here building it must not collect the target, so its
+    // allocations go to heap fragments, discarded once the reply is detached.
+    let pid = actor.hot.pid;
+    let pc = actor.hot.pc as usize;
+    let mark = actor.exec.heap.young_mark();
+    let had_cold = actor.exec.cold_suspended.is_some();
+    ensure_cold_state(&mut actor.exec.cold_suspended).gc_delayed = true;
+    let items_w = ask.items.materialize_into(&mut actor.exec.heap);
+    let reply = with_signal_env(actor, &mut scope, |env, kctx| {
+        let result = if ask.arity == TRACE_INFO_ASK {
+            crate::trace_ops::answer_trace_info(env, items_w)
+        } else {
+            compute_process_info(env, kctx, pc, 0, pid, ask.arity, items_w, self_status)
+        };
+        match result {
+            Some(r) => {
+                let tup = alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), r]);
+                DetachedTerm::from_owner(env.heap, tup)
+            }
+            None => DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
+        }
+    })
+    .map_or(DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)), |(reply, _)| reply);
     if had_cold {
         if let Some(cold) = actor.exec.cold_suspended.as_mut() {
             cold.gc_delayed = false;
@@ -11638,6 +11692,35 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: ProcessInf
         ask.requester,
         SignalEnvelope::ProcessInfoReply { result: reply },
     );
+}
+
+/// Runs another process's `garbage_collect` request on this BEAM process between its
+/// turns, as OTP's system task does (`erts_proc_sys_task`, erl_process.c), with the
+/// collection sizing, trace events and `max_heap_size` check of its own collections.
+/// Returns the words reclaimed, whether `max_heap_size` killed the process, and the
+/// trace events to deliver.
+fn collect_on_request(
+    actor: &mut Actor,
+    major: bool,
+    mut scope: SignalScope<'_>,
+) -> Option<(usize, bool, Vec<KernelTurnEvent>)> {
+    let ((reclaimed, killed), events) = with_signal_env(actor, &mut scope, |env, kctx| {
+        let before = env.heap.young_top + env.heap.old_top;
+        crate::trace_ops::run_gc_with_trace(env, Some(kctx), |e| {
+            if major {
+                gc_turn_roots_full(e, 0, false);
+            } else {
+                gc_turn_roots(e, None, 0);
+            }
+        });
+        let after = env.heap.young_top + env.heap.old_top;
+        (before.saturating_sub(after), exceeds_max_heap_kill(env))
+    })?;
+    // The events go out now, not at the process's next turn.
+    if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+        cold.gc_traces_after_event = 0;
+    }
+    Some((reclaimed, killed, events))
 }
 
 /// `process_info(_, total_heap_size)`: the heap block and its fragments plus the old

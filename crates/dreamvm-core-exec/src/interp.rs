@@ -23,6 +23,7 @@ use dreamvm_core_code::{
 };
 use dreamvm_core_heap::flatmap::map_get_atom;
 use dreamvm_core_heap::region::{S_RESERVED, next_vheap_size};
+use dreamvm_core_actor::MaxHeapReached;
 use dreamvm_core_heap::{MaxHeapSize, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR,
@@ -1981,40 +1982,13 @@ pub fn next_otp_heap_size(needed: usize) -> usize {
     cur
 }
 
+/// Whether a collection refused to pass this process's `max_heap_size` with `kill`
+/// set, so the process dies `killed`.
 #[inline]
 pub fn exceeds_max_heap_kill(env: &InterpTurnEnv<'_, '_>) -> bool {
-    let Some(cold) = env.cold_suspended.as_ref() else {
-        return false;
-    };
-    if cold.max_heap.size == 0 || !cold.max_heap.kill {
-        return false;
-    }
-    let stack_words = env.stack_words();
-    max_heap_charged_words(env.heap, stack_words, cold.max_heap) > cold.max_heap.size
-}
-
-/// The total heap size a collection would reach, in words, as the `max_heap_size`
-/// check counts it: the young block (at least the next heap size holding live
-/// young data and the stack) plus the old generation (`erl_gc.c`).
-pub fn max_heap_total_words(heap: &RegionOwner, stack_words: usize) -> usize {
-    heap.young
-        .len()
-        .max(next_otp_heap_size(
-            heap.young_top.saturating_add(stack_words),
-        ))
-        .saturating_add(heap.old_top)
-}
-
-/// [`max_heap_total_words`] plus, with `include_shared_binaries`, the off-heap
-/// binary sizes in words (`has_reached_max_heap_size`, `erl_gc.c`). The heap
-/// tracks those sizes in bytes.
-pub fn max_heap_charged_words(heap: &RegionOwner, stack_words: usize, setting: MaxHeapSize) -> u64 {
-    let mut used = max_heap_total_words(heap, stack_words);
-    if setting.include_shared_binaries {
-        let bin_bytes = heap.bin_vheap_old.saturating_add(heap.bin_vheap_young);
-        used = used.saturating_add(bin_bytes / core::mem::size_of::<RawWord>());
-    }
-    used as u64
+    env.cold_suspended
+        .as_ref()
+        .is_some_and(|cold| cold.max_heap_reached.is_some())
 }
 
 #[inline(never)]
@@ -2055,29 +2029,64 @@ fn gc_turn_roots_impl(
     // (`GEN_GCS(p) >= MAX_GEN_GCS(p)` in erl_gc.c). Without an old generation and
     // with no mature data, OTP's `minor_collection` allocates no old heap and
     // falls back to a full sweep too.
-    let full_gc = full_gc || env.heap.minor_gc_count as usize >= fullsweep_after(env);
+    let full_requested = full_gc || env.heap.minor_gc_count as usize >= fullsweep_after(env);
     let usage = env.heap.young_top + overflow.map_or(0, |ov| ov.words.len());
-    let minor_fallback = !full_gc && !old_generation_takes_mature(env.heap, usage);
-    let full_gc = full_gc || minor_fallback;
     let stack_words = env.stack_words();
     let min_heap = process_min_heap_size(env);
     let gc_tracers = crate::trace_ops::gc_tracers(env);
-    let (start_tag, end_tag) = if full_gc {
-        ("gc_major_start", "gc_major_end")
-    } else {
-        ("gc_minor_start", "gc_minor_end")
-    };
     let words_before = env.heap.young_top + env.heap.old_top;
     let bin_vheap_before = env.heap.bin_vheap_young;
-    if !gc_tracers.is_empty() {
-        if minor_fallback {
-            // The minor collection that found no room reports its start and an
-            // empty end before the full sweep (`garbage_collect`, erl_gc.c).
+    let max_heap = env
+        .cold_suspended
+        .as_ref()
+        .map_or(MaxHeapSize::DEFAULT, |cold| cold.max_heap);
+    let check_max_heap = max_heap.size != 0 && !shrink_to_live;
+
+    let mut minor_fallback = false;
+    if !full_requested {
+        if !gc_tracers.is_empty() {
             crate::trace_ops::record_gc_trace(env, &gc_tracers, "gc_minor_start", min_free_after);
+        }
+        if check_max_heap {
+            let reached = minor_max_heap_reach(env.heap, usage, min_free_after, min_heap);
+            if refuse_at_max_heap(env, &gc_tracers, max_heap, reached, min_free_after) {
+                return;
+            }
+        }
+        minor_fallback = !old_generation_takes_mature(env.heap, usage);
+        if minor_fallback && !gc_tracers.is_empty() {
+            // The minor collection that found no room reports an empty end before
+            // the full sweep (`garbage_collect`, erl_gc.c).
             crate::trace_ops::record_gc_trace(env, &gc_tracers, "gc_minor_end", 0);
         }
-        crate::trace_ops::record_gc_trace(env, &gc_tracers, start_tag, min_free_after);
     }
+    let full_gc = full_requested || minor_fallback;
+    let full_block = (full_gc && !shrink_to_live)
+        .then(|| full_sweep_young_words(env.heap, usage, stack_words, min_heap));
+    if full_gc {
+        if !gc_tracers.is_empty() {
+            crate::trace_ops::record_gc_trace(env, &gc_tracers, "gc_major_start", min_free_after);
+        }
+        if check_max_heap && let Some(new_sz) = full_block {
+            let heap = &*env.heap;
+            // The live data, the unused old heap, the stack and unused young heap,
+            // and the new block (`major_collection`).
+            let total = usage
+                + heap.old_top
+                + (heap.old.len() - heap.old_top)
+                + (heap.heap_block_words() - heap.heap_top_words())
+                + new_sz;
+            let reached = MaxHeapReached {
+                total_words: total,
+                new_heap_words: new_sz,
+                new_old_heap_words: 0,
+            };
+            if refuse_at_max_heap(env, &gc_tracers, max_heap, reached, min_free_after) {
+                return;
+            }
+        }
+    }
+    let end_tag = if full_gc { "gc_major_end" } else { "gc_minor_end" };
 
     // Microstate accounting counts the collection as `gc` time of this turn.
     let msacc_since = dreamvm_core_actor::kernel::msacc_turn::armed().then(std::time::Instant::now);
@@ -2122,8 +2131,7 @@ fn gc_turn_roots_impl(
         env.heap
             .collect_hibernate(&mut roots, overflow, S_RESERVED + stack_words);
         env.ic_table.fill(0);
-    } else if full_gc {
-        let young_words = full_sweep_young_words(env.heap, usage, stack_words, min_heap);
+    } else if let Some(young_words) = full_block {
         env.heap
             .collect_full_sized(&mut roots, overflow, young_words);
         env.ic_table.fill(0);
@@ -2196,6 +2204,65 @@ fn gc_turn_roots_impl(
     }
 }
 
+
+/// What a minor collection would bring the heap to, as `minor_collection` (erl_gc.c)
+/// measures it for `max_heap_size`: the young usage, the old heap (one it would
+/// allocate for mature data included), and the next young block for the stack, the
+/// unused young heap and the larger of the usage and the need.
+fn minor_max_heap_reach(
+    heap: &RegionOwner,
+    usage: usize,
+    need: usize,
+    min_heap: usize,
+) -> MaxHeapReached {
+    let new_old_heap_words = if heap.old.is_empty() && heap.young_mature_limit != 0 {
+        heap_size_step_after(usage)
+    } else {
+        0
+    };
+    let stack_and_free = heap.heap_block_words() - heap.heap_top_words();
+    let new_heap_words =
+        heap_size_at_least(stack_and_free + usage.max(need + S_RESERVED), min_heap);
+    MaxHeapReached {
+        total_words: usage + heap.old.len() + new_old_heap_words + new_heap_words,
+        new_heap_words,
+        new_old_heap_words,
+    }
+}
+
+/// Applies `max_heap_size` to a collection about to reach `reached`
+/// (`has_reached_max_heap_size` and `reached_max_heap_size`, erl_gc.c): past the
+/// limit it reports `gc_max_heap_size` to GC tracers, and with `kill` it refuses
+/// the collection, satisfying the need in a heap fragment as the dying process's
+/// delayed collection does, and returns `true`.
+fn refuse_at_max_heap(
+    env: &mut InterpTurnEnv<'_, '_>,
+    gc_tracers: &[(u32, RawWord)],
+    setting: MaxHeapSize,
+    reached: MaxHeapReached,
+    need: usize,
+) -> bool {
+    let mut used = reached.total_words;
+    if setting.include_shared_binaries {
+        let bin_bytes = env.heap.bin_vheap_old + env.heap.bin_vheap_young;
+        used += bin_bytes / core::mem::size_of::<RawWord>();
+    }
+    if used as u64 <= setting.size {
+        return false;
+    }
+    if !gc_tracers.is_empty() {
+        let mut info = crate::emulator_log::gc_info_values(env.heap, env.stack_words());
+        info[0] += reached.new_old_heap_words;
+        info[1] += reached.new_heap_words;
+        crate::trace_ops::record_gc_trace_info(env, gc_tracers, "gc_max_heap_size", 0, info);
+    }
+    if !setting.kill {
+        return false;
+    }
+    crate::beam_ops::ensure_cold_state(env.cold_suspended).max_heap_reached = Some(reached);
+    env.heap.reserve_fragment(need);
+    true
+}
 
 /// The heap size table's size for `words`, but at least `min_heap`
 /// (`next_heap_size`, erl_gc.c).

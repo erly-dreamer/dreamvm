@@ -11,7 +11,7 @@ use dreamvm_core_bif::{
     bif_binary_to_list_range, bif_erts_internal_map_next, bif_integer_to_binary,
     bif_integer_to_binary_10, bif_integer_to_list, bif_integer_to_list_10, bif_iolist_size,
     bif_list_to_integer, bif_list_to_integer_base, bif_list_to_tuple, bif_lists_append,
-    bif_lists_flatten, bif_lists_seq2, bif_lists_seq3, bif_maps_from_list, bif_maps_keys,
+    bif_lists_flatten, bif_maps_from_list, bif_maps_keys,
     bif_maps_to_list, bif_maps_values, bif_tuple_to_list,
 };
 use dreamvm_core_heap::binary::{
@@ -1060,57 +1060,12 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
                 Err(BifErr::BadArg)
             );
 
-            // lists:seq/2,3 empty ranges & errors
-            assert!(
-                bif_lists_seq2(ctx, BifVal::small(5), BifVal::small(4))
-                    .into_result()
-                    .unwrap()
-                    .raw()
-                    .is_nil()
-            );
-            assert_eq!(
-                bif_lists_seq2(ctx, BifVal::small(5), BifVal::small(3)).into_result(),
-                Err(BifErr::BadArg)
-            );
-            assert!(
-                bif_lists_seq3(ctx, BifVal::small(5), BifVal::small(3), BifVal::small(2))
-                    .into_result()
-                    .unwrap()
-                    .raw()
-                    .is_nil()
-            );
-            assert_eq!(
-                bif_lists_seq3(ctx, BifVal::small(5), BifVal::small(2), BifVal::small(2))
-                    .into_result(),
-                Err(BifErr::BadArg)
-            );
-            assert!(
-                bif_lists_seq3(ctx, BifVal::small(5), BifVal::small(7), BifVal::small(-2))
-                    .into_result()
-                    .unwrap()
-                    .raw()
-                    .is_nil()
-            );
-            assert_eq!(
-                bif_lists_seq3(ctx, BifVal::small(5), BifVal::small(8), BifVal::small(-2))
-                    .into_result(),
-                Err(BifErr::BadArg)
-            );
-            assert_eq!(
-                bif_lists_seq3(ctx, BifVal::small(5), BifVal::small(6), BifVal::small(0))
-                    .into_result(),
-                Err(BifErr::BadArg)
-            );
         })
         .unwrap();
 
-    // Verify lists:seq/3 step, lists:flatten/1, binary_to_list/3 contents via TurnRead!
-    let (seq_l, flat_l, b2l_l) = owner
+    // Verify lists:flatten/1, binary_to_list/3 contents via TurnRead!
+    let (flat_l, b2l_l) = owner
         .with_bif_ctx(|ctx| {
-            let seq_l = bif_lists_seq3(ctx, BifVal::small(10), BifVal::small(2), BifVal::small(-3))
-                .into_result()
-                .unwrap()
-                .raw();
             let l34 = {
                 let c4 = ctx.cons(BifVal::small(4), BifVal::nil());
                 ctx.cons(BifVal::small(3), c4)
@@ -1134,16 +1089,10 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
                 .into_result()
                 .unwrap()
                 .raw();
-            (seq_l, flat_l, b2l_l)
+            (flat_l, b2l_l)
         })
         .unwrap()
         .0;
-
-    let seq_vals: Vec<i64> = read_proper_list(&owner, seq_l)
-        .into_iter()
-        .map(|w| w.as_small().unwrap())
-        .collect();
-    assert_eq!(seq_vals, vec![10, 7, 4]);
 
     let flat_vals: Vec<i64> = read_proper_list(&owner, flat_l)
         .into_iter()
@@ -1318,8 +1267,8 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
         assert_eq!(drained[&i], i * 100);
     }
 
-    // Verify all 25 extended BIFs resolve & dispatch cleanly via `ExtStdlibBifRegistry`!
-    assert_eq!(EXT_STDLIB_BIF_TABLE.len(), 25);
+    // Verify all 23 extended BIFs resolve & dispatch cleanly via `ExtStdlibBifRegistry`!
+    assert_eq!(EXT_STDLIB_BIF_TABLE.len(), 23);
     for entry in EXT_STDLIB_BIF_TABLE {
         let m_atom = atoms.intern(entry.module);
         let f_atom = atoms.intern(entry.name);
@@ -1330,18 +1279,21 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
         let _ = CoreBifRegistry::resolve_atoms(&atoms, m_atom, f_atom, entry.arity);
     }
 
-    let slot_seq = ExtStdlibBifRegistry::resolve_by_names("lists", "seq", 2).unwrap();
-    let seq_res = owner
+    let slot_append = ExtStdlibBifRegistry::resolve_by_names("lists", "append", 2).unwrap();
+    let append_res = owner
         .with_bif_ctx(|ctx| {
+            let c2 = ctx.cons(BifVal::small(2), BifVal::nil());
+            let lhs = ctx.cons(BifVal::small(1), c2);
+            let rhs = ctx.cons(BifVal::small(3), BifVal::nil());
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            ExtStdlibBifRegistry::call(slot_seq, &mut env, &[BifVal::small(1), BifVal::small(3)])
+            ExtStdlibBifRegistry::call(slot_append, &mut env, &[lhs, rhs])
                 .into_result()
                 .unwrap()
                 .raw()
         })
         .unwrap()
         .0;
-    let seq_nums: Vec<i64> = read_proper_list(&owner, seq_res)
+    let seq_nums: Vec<i64> = read_proper_list(&owner, append_res)
         .into_iter()
         .map(|w| w.as_small().unwrap())
         .collect();
@@ -1763,9 +1715,9 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
 fn remediation_h2_d2_huge_size_system_limit_without_oom() {
     let mut owner = RegionOwner::with_capacity(256, 64);
 
-    let (bs_err, seq_up_err, seq_down_err) = owner
+    let bs_err = owner
         .with_bif_ctx(|ctx| {
-            let bs = bs_create_bin_raw(
+            bs_create_bin_raw(
                 &mut ctx.heap,
                 &[BsCreateSeg::Integer {
                     seg: 1,
@@ -1774,19 +1726,7 @@ fn remediation_h2_d2_huge_size_system_limit_without_oom() {
                     size: RawWord::small(1i64 << 50),
                     value: RawWord::small(0),
                 }],
-            );
-            let s1 = bif_lists_seq2(ctx, BifVal::small(1), BifVal::small(1i64 << 50))
-                .into_result()
-                .map(BifVal::raw);
-            let s2 = bif_lists_seq3(
-                ctx,
-                BifVal::small(1i64 << 50),
-                BifVal::small(1),
-                BifVal::small(-1),
             )
-            .into_result()
-            .map(BifVal::raw);
-            (bs, s1, s2)
         })
         .unwrap()
         .0;
@@ -1798,8 +1738,6 @@ fn remediation_h2_d2_huge_size_system_limit_without_oom() {
             kind: BsCreateErrKind::SystemLimit,
         })
     );
-    assert_eq!(seq_up_err, Err(BifErr::SystemLimit));
-    assert_eq!(seq_down_err, Err(BifErr::SystemLimit));
 }
 
 #[test]
