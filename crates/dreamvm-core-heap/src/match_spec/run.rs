@@ -517,9 +517,9 @@ impl State<'_, '_> {
         match self.run.atoms {
             Some(tbl) => tbl.with_read_slice(|slice| {
                 let res = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-                term_cmp_cross(src, a, src, b, false, Some(&res))
+                term_cmp_cross(src, a, src, b, false, Some(&res), tbl.node_table())
             }),
-            None => term_cmp_cross(src, a, src, b, false, None),
+            None => term_cmp_cross(src, a, src, b, false, None, None),
         }
     }
 
