@@ -9732,6 +9732,30 @@ fn eval_records_bif(
             let _ = env.saved_words.pop();
             Some(Ok(res_tup))
         }
+        // The record's module, name and field names; anything else is `{badrecord, Term}`.
+        ("get_module" | "get_name", 1) => {
+            let Some((module, name, _, _)) = read_native_rec_meta(env.heap, env.regs[0]) else {
+                let r = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADRECORD), env.regs[0]]);
+                return Some(Err(raise_beam_error(env, pc, reds, ATOM_ERROR, r)));
+            };
+            Some(Ok(RawWord::atom(if fname == "get_module" {
+                module
+            } else {
+                name
+            })))
+        }
+        ("get_field_names", 1) => {
+            let Some((_, _, _, _, field_atoms, _)) = read_native_rec_full(env.heap, env.regs[0])
+            else {
+                let r = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADRECORD), env.regs[0]]);
+                return Some(Err(raise_beam_error(env, pc, reds, ATOM_ERROR, r)));
+            };
+            let mut list = RawWord::nil();
+            for &f in field_atoms.iter().rev() {
+                list = alloc_cons_gc(env, RawWord::atom(f), list);
+            }
+            Some(Ok(list))
+        }
         ("is_exported", 1) => {
             let rec_w = env.regs[0];
             let Some((_, _, is_exp, _)) = read_native_rec_meta(env.heap, rec_w) else {
@@ -10101,6 +10125,9 @@ pub fn is_native_bif_mfa_with_cs(
             && matches!(
                 (f.as_str(), arity),
                 ("get_definition", 2)
+                    | ("get_module", 1)
+                    | ("get_name", 1)
+                    | ("get_field_names", 1)
                     | ("is_exported", 1)
                     | ("get", 2)
                     | ("create", 4)
