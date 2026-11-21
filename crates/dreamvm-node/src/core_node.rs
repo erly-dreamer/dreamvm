@@ -455,6 +455,9 @@ pub enum CoreNodeDownCause {
 /// Resolves the process `erlang:system_logger/1` names, if one is running.
 pub type SystemLoggerFn = Arc<dyn Fn() -> Option<RawWord> + Send + Sync>;
 
+/// Told the node name and creation a peer assigned to a dynamic node.
+pub type NameAssignedFn = Arc<dyn Fn(&NodeName, u32) + Send + Sync>;
+
 /// The `connection_id` OTP reports for the local node's own `nodeup`/`nodedown`
 /// (`~((Uint32) 0)`, rendered `undefined`; `erts/emulator/beam/dist.c:5039`).
 const LOCAL_NODE_CONNECTION_ID: u64 = u64::MAX;
@@ -1020,7 +1023,13 @@ impl CoreWriteHalf {
 }
 
 struct CoreSharedState {
-    local_name: NodeName,
+    /// This node's name. A dynamic node (`DFLAG_NAME_ME`) holds `undefined@Host`
+    /// until its first peer names it.
+    local_name: RwLock<NodeName>,
+    /// Whether the node still waits for a peer to assign its name.
+    awaiting_name: AtomicBool,
+    /// Told the name and creation a peer assigned to this dynamic node.
+    name_assigned: std::sync::RwLock<Option<NameAssignedFn>>,
     creation: AtomicU64,
     visible: AtomicBool,
     shutting_down: AtomicBool,
@@ -1053,6 +1062,13 @@ struct CoreSharedState {
 }
 
 impl CoreSharedState {
+    fn local_name(&self) -> NodeName {
+        self.local_name
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn local_creation(&self) -> u32 {
         self.creation.load(Ordering::Acquire) as u32
     }
@@ -1062,16 +1078,15 @@ impl CoreSharedState {
     }
 
     fn vm_identity(&self) -> VmIdentity {
-        VmIdentity::new(&self.atoms, self.local_name.as_str(), self.local_creation())
+        VmIdentity::new(&self.atoms, self.local_name().as_str(), self.local_creation())
     }
 
     fn handshake_identity(&self, role: HandshakeRole) -> HandshakeIdentity {
-        HandshakeIdentity::new(
-            self.local_name.clone(),
-            self.local_creation(),
-            role,
-            core_default_dflags(self.is_visible()),
-        )
+        let mut dflags = core_default_dflags(self.is_visible());
+        if self.awaiting_name.load(Ordering::Acquire) {
+            dflags = dflags.set(DFlag::NameMe);
+        }
+        HandshakeIdentity::new(self.local_name(), self.local_creation(), role, dflags)
     }
 
     fn push_node_event(&self, event: CoreNodeEvent) {
@@ -1113,7 +1128,7 @@ impl CoreSharedState {
         peer_node: &NodeName,
         incoming: CorePeerDirection,
     ) -> bool {
-        let i_am_greater = self.local_name > *peer_node;
+        let i_am_greater = self.local_name() > *peer_node;
         match incoming {
             CorePeerDirection::Outbound => i_am_greater,
             CorePeerDirection::Inbound => !i_am_greater,
@@ -1293,7 +1308,9 @@ impl CoreDreamNode {
             ));
         }
         let shared = Arc::new(CoreSharedState {
-            local_name,
+            local_name: RwLock::new(local_name),
+            awaiting_name: AtomicBool::new(false),
+            name_assigned: std::sync::RwLock::new(None),
             creation: AtomicU64::new(u64::from(DEFAULT_STATIC_CREATION)),
             visible: AtomicBool::new(true),
             shutting_down: AtomicBool::new(false),
@@ -1406,8 +1423,35 @@ impl CoreDreamNode {
 
     /// Local node name.
     #[must_use]
-    pub fn local_name(&self) -> &NodeName {
-        &self.shared.local_name
+    pub fn local_name(&self) -> NodeName {
+        self.shared.local_name()
+    }
+
+    /// Makes this a dynamic node, as OTP's `net_kernel:start([undefined, ...])`
+    /// does: hidden, with creation 0 and its node name `undefined@Host` until the
+    /// first peer it connects to names it (`DFLAG_NAME_ME`). The host is the one
+    /// this node was created with.
+    #[must_use]
+    pub fn with_dynamic_name(self) -> Self {
+        self.shared.awaiting_name.store(true, Ordering::Release);
+        self.shared.creation.store(0, Ordering::Release);
+        self.with_visibility(false)
+    }
+
+    /// Whether this dynamic node still waits for a peer to name it.
+    #[must_use]
+    pub fn awaits_dynamic_name(&self) -> bool {
+        self.shared.awaiting_name.load(Ordering::Acquire)
+    }
+
+    /// Tells `listener` the name and creation a peer assigns to this dynamic
+    /// node, before the naming connection carries any signal.
+    pub fn set_name_assigned_listener(&self, listener: NameAssignedFn) {
+        *self
+            .shared
+            .name_assigned
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(listener);
     }
 
     /// Current node incarnation `creation`.
@@ -1505,14 +1549,14 @@ impl CoreDreamNode {
     /// (`send_nodes_mon_msgs` in `erts/emulator/beam/dist.c:5039`).
     pub fn notify_local_nodeup(&self) {
         self.shared
-            .notify_nodeup(&self.shared.local_name, true, LOCAL_NODE_CONNECTION_ID);
+            .notify_nodeup(&self.shared.local_name(), true, LOCAL_NODE_CONNECTION_ID);
     }
 
     /// Tells `monitor_nodes` subscribers that this node stopped being distributed,
     /// with reason `net_kernel_terminated` (`set_node_not_alive`, `dist.c:864`).
     pub fn notify_local_nodedown(&self) {
         self.shared.notify_nodedown(
-            &self.shared.local_name,
+            &self.shared.local_name(),
             true,
             LOCAL_NODE_CONNECTION_ID,
             CoreNodeDownCause::NetKernelTerminated,
@@ -1675,7 +1719,7 @@ impl CoreDreamNode {
             for n in &connected_visible {
                 known_set.remove(n);
             }
-            known_set.remove(&self.shared.local_name);
+            known_set.remove(&self.shared.local_name());
             out.extend(known_set);
         }
         if want_hidden {
@@ -1685,7 +1729,7 @@ impl CoreDreamNode {
             out.extend(connected_visible);
         }
         if want_this {
-            out.push(self.shared.local_name.clone());
+            out.push(self.shared.local_name().clone());
         }
         out
     }
@@ -1813,7 +1857,7 @@ impl CoreDreamNode {
         if self.erl_dist_port.is_none() {
             let epmd = EpmdClient::new(self.epmd_addr);
             let req = RegisterRequest {
-                name: self.shared.local_name.name().to_owned(),
+                name: self.shared.local_name().name().to_owned(),
                 port: local_addr.port(),
                 node_type: if self.shared.is_visible() {
                     NodeType::Normal
@@ -1866,7 +1910,7 @@ impl CoreDreamNode {
     /// # Errors
     /// Returns [`CoreNodeError`] if EPMD resolution, TCP/TLS connect, or handshake fails.
     pub async fn connect_node(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
-        if *peer == self.shared.local_name || self.is_connected(peer) {
+        if *peer == self.shared.local_name() || self.is_connected(peer) {
             return Ok(true);
         }
         let attempt = Arc::clone(
@@ -2144,7 +2188,7 @@ impl CoreDreamNode {
     /// the attempt failed, the subscriber receives one `{nodedown, Node}` per
     /// watch. Dropping a watch neither connects nor sends anything.
     pub fn monitor_node(&self, subscriber_pid: RawWord, node: &NodeName, flag: bool) -> bool {
-        if *node == self.shared.local_name {
+        if *node == self.shared.local_name() {
             return true;
         }
         {
@@ -2197,7 +2241,7 @@ impl CoreDreamNode {
     /// first, as `erlang:dmonitor_node/3` does, then arms the watch on the
     /// connection, or answers `{nodedown, Node}` at once when there is none.
     pub async fn monitor_node_passive_connect(&self, subscriber_pid: RawWord, node: &NodeName) {
-        if *node != self.shared.local_name
+        if *node != self.shared.local_name()
             && !self.is_connected(node)
             && !self.connect_node(node).await.unwrap_or(false)
         {
@@ -2678,6 +2722,18 @@ impl CoreDistributionRuntime {
         })
     }
 
+    /// Runs `node` without accepting connections, as OTP's `dist_listen false`
+    /// does: it only dials out.
+    pub fn outbound_only(node: Arc<CoreDreamNode>, epmd_lease: Option<EpmdLease>) -> Self {
+        let (accept_stop, _) = watch::channel(false);
+        Self {
+            node,
+            epmd_lease,
+            accept_stop,
+            accept_task: None,
+        }
+    }
+
     /// Binds `node` to `listen_addr`, registers with `epmd_lease`, and spawns the accept loop.
     ///
     /// # Errors
@@ -2957,7 +3013,7 @@ async fn run_initiator_handshake(
                 HandshakeEvent::Closed { reason } => {
                     if let CloseReason::ProtocolError(ref err) = reason
                         && matches!(**err, DistError::PeerStatusNok)
-                        && shared.local_name < peer
+                        && shared.local_name() < peer
                     {
                         return Ok(InitiatorDialOutcome::SimultaneousHandover);
                     }
@@ -2967,6 +3023,31 @@ async fn run_initiator_handshake(
                     return Err(CoreNodeError::HandshakeFailed(format!(
                         "unsupported distribution version {peer_supports:?}"
                     )));
+                }
+                HandshakeEvent::DynamicNameProposed { name, creation } => {
+                    // The first peer names a dynamic node, as `dist_util:recv_status`
+                    // adopts the `named:` name and creation before the challenge.
+                    // A dial that raced it to the naming loses.
+                    let accept = shared.awaiting_name.swap(false, Ordering::AcqRel);
+                    if accept {
+                        *shared.local_name.write().unwrap_or_else(|e| e.into_inner()) =
+                            name.clone();
+                        shared.creation.store(u64::from(creation), Ordering::Release);
+                        let listener = shared
+                            .name_assigned
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(listener) = listener {
+                            listener(&name, creation);
+                        }
+                    }
+                    events.extend(handshake.resolve_dynamic_name(accept));
+                    if !accept {
+                        return Err(CoreNodeError::HandshakeFailed(
+                            "this node was already named by another peer".to_owned(),
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -3060,7 +3141,7 @@ async fn run_acceptor_handshake(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if pending_dials.contains_key(peer) {
-                    if shared.local_name > *peer {
+                    if shared.local_name() > *peer {
                         true
                     } else {
                         pending_dials.remove(peer);

@@ -398,7 +398,7 @@ fn run_core_node_inner(
             let node_dial = Arc::clone(&node);
             runtime.block_on(async {
                 for seed in &seeds {
-                    if seed != node_dial.local_name() {
+                    if *seed != node_dial.local_name() {
                         let _ = node_dial.connect_node(seed).await;
                     }
                 }
@@ -409,7 +409,7 @@ fn run_core_node_inner(
                 loop {
                     interval.tick().await;
                     for seed in &seeds {
-                        if seed != node_bg.local_name() && !node_bg.is_connected(seed) {
+                        if *seed != node_bg.local_name() && !node_bg.is_connected(seed) {
                             let _ = node_bg.connect_node(seed).await;
                         }
                     }

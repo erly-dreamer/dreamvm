@@ -636,7 +636,7 @@ impl NodeVmHooks {
             queued.push(Box::new(op));
             return;
         }
-        if node.is_connected(peer) || peer == node.local_name() {
+        if node.is_connected(peer) || *peer == node.local_name() {
             drop(awaiting);
             return op(Some(&node));
         }
@@ -970,7 +970,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 // Arming a watch on a node that is not connected starts the
                 // auto-connect it waits on (`erts_dsig_prepare`'s PENDING arm);
                 // its failure is the watch's `nodedown`.
-                if flag && !node.is_connected(&peer) && peer != *node.local_name() {
+                if flag && !node.is_connected(&peer) && peer != node.local_name() {
                     rt.spawn(async move {
                         if !node.connect_node(&peer).await.unwrap_or(false) {
                             node.fail_node_watches(&peer);
@@ -1273,7 +1273,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         };
         // A pid of this node's earlier incarnation names no live process: OTP
         // answers `noproc` without touching distribution.
-        if peer == *node.local_name() {
+        if peer == node.local_name() {
             send_down(atoms.intern("noproc"), RawWord::nil());
             return Ok(());
         }

@@ -146,7 +146,7 @@ pub struct NamedVm {
 impl std::fmt::Debug for NamedVm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NamedVm")
-            .field("name", self.name())
+            .field("name", &self.name())
             .field("listen_addr", &self.listen_addr)
             .finish_non_exhaustive()
     }
@@ -220,7 +220,7 @@ impl NamedVm {
 
     /// The distributed node name.
     #[must_use]
-    pub fn name(&self) -> &NodeName {
+    pub fn name(&self) -> NodeName {
         self.node.local_name()
     }
 
@@ -454,10 +454,10 @@ impl VmCluster {
         for (i, from) in self.members.iter().enumerate() {
             for to in &self.members[i + 1..] {
                 let mesh = || VmClusterError::Mesh {
-                    from: from.name().clone(),
-                    to: to.name().clone(),
+                    from: from.name(),
+                    to: to.name(),
                 };
-                if !from.connect(to.name()).await.map_err(|_| mesh())? {
+                if !from.connect(&to.name()).await.map_err(|_| mesh())? {
                     return Err(mesh());
                 }
             }
@@ -468,11 +468,11 @@ impl VmCluster {
                 if from.name() == to.name() {
                     continue;
                 }
-                while !from.connected_nodes().contains(to.name()) {
+                while !from.connected_nodes().contains(&to.name()) {
                     if Instant::now() >= deadline {
                         return Err(VmClusterError::Mesh {
-                            from: from.name().clone(),
-                            to: to.name().clone(),
+                            from: from.name(),
+                            to: to.name(),
                         });
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -491,7 +491,7 @@ impl VmCluster {
     /// The member named `name`.
     #[must_use]
     pub fn member(&self, name: &NodeName) -> Option<&NamedVm> {
-        self.members.iter().find(|member| member.name() == name)
+        self.members.iter().find(|member| member.name() == *name)
     }
 
     /// The address of the cluster's private EPMD.
