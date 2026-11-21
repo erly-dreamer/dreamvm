@@ -169,7 +169,6 @@ pub const NATIVE_REC_FLAG_EXPORTED: u8 = 1 << 0;
 
 pub const HDR_SUBTAG_MASK: u64 = 0x7F;
 pub const HDR_TUPLE: u64 = TAG_HEADER; // (0x0 << 3) | TAG_HEADER = 0x05
-pub const HDR_KEY_TUPLE: u64 = (0x1 << 3) | TAG_HEADER; // 0x0D
 pub const HDR_FLATMAP: u64 = (0x2 << 3) | TAG_HEADER; // 0x15
 pub const HDR_HAMT_NODE: u64 = (0x3 << 3) | TAG_HEADER; // 0x1D
 /// `HDR_HAMT_NODE` bit 7: a collision node (leaf count in bits `9..32`).
@@ -192,15 +191,15 @@ pub const HDR_EXTERNAL_ID: u64 = (0xE << 3) | TAG_HEADER; // 0x75
 /// Never stored in heap slots; tested via a single `cmp al, 0x7d`.
 pub const ERR_SENTINEL_TAG: u64 = (0xF << 3) | TAG_HEADER; // 0x7D
 
-// KeyTuple / FlatMap flags (`bits 7..15` of `HeaderWord`).
-pub const KEY_TUPLE_FLAG_ALL_ATOMS: u8 = 1 << 0;
-pub const KEY_TUPLE_FLAG_SORTED_CANON: u8 = 1 << 1;
+// FlatMap header flags (`bits 7..15` of `HeaderWord`), describing the map's keys
+// tuple. A flatmap's keys are an ordinary `HDR_TUPLE`, so the flags live here.
+pub const FLATMAP_FLAG_ALL_ATOMS: u8 = 1 << 0;
+pub const FLATMAP_FLAG_SORTED_CANON: u8 = 1 << 1;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HeaderSubtag {
     Tuple = 0x0,
-    KeyTuple = 0x1,
     FlatMap = 0x2,
     HamtNode = 0x3,
     BigInt = 0x4,
@@ -439,11 +438,6 @@ impl RawWord {
     #[inline(always)]
     pub const fn tuple_header(arity: usize) -> Self {
         Self(HeaderWord::new(HeaderSubtag::Tuple, 0, arity as u64).0)
-    }
-
-    #[inline(always)]
-    pub const fn key_tuple_header(arity: usize, flags: u8) -> Self {
-        Self(HeaderWord::new(HeaderSubtag::KeyTuple, flags, arity as u64).0)
     }
 
     #[inline(always)]
@@ -1027,9 +1021,9 @@ mod tests {
         let ov = RawWord::overflow_ref(TAG_CONS, 77);
         assert_eq!(ov.as_overflow_ref(), Some((TAG_CONS, 77)));
 
-        let hdr = HeaderWord::new(HeaderSubtag::KeyTuple, KEY_TUPLE_FLAG_ALL_ATOMS, 12);
-        assert_eq!(hdr.subtag_raw(), HDR_KEY_TUPLE);
-        assert_eq!(hdr.flags(), KEY_TUPLE_FLAG_ALL_ATOMS);
+        let hdr = HeaderWord::new(HeaderSubtag::FlatMap, FLATMAP_FLAG_ALL_ATOMS, 12);
+        assert_eq!(hdr.subtag_raw(), HDR_FLATMAP);
+        assert_eq!(hdr.flags(), FLATMAP_FLAG_ALL_ATOMS);
         assert_eq!(hdr.payload(), 12);
 
         let bh_pos = RawWord::big_int_header(false, 3);

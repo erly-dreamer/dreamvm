@@ -287,7 +287,7 @@ impl InternalHash {
                     return None;
                 }
                 let kt = *tail.get(1)?;
-                let keys = src.read_tail(kt, TAG_BOXED)?.get(1..1 + size)?;
+                let keys = src.read_tail(kt, TAG_TUPLE)?.get(1..1 + size)?;
                 let vals = tail.get(2..2 + size)?;
                 for i in 0..size - 1 {
                     self.push_term(stack, vals[i]);

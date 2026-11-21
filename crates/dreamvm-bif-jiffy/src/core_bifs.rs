@@ -9,9 +9,11 @@ use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::{from_i64, from_sign_and_limbs, read_bigint_limbs};
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
-use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
+use dreamvm_core_heap::flatmap::{
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw,
+};
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
-use dreamvm_core_heap::region::{TurnRead, compute_key_tuple_flags};
+use dreamvm_core_heap::region::{TurnRead, compute_flatmap_flags};
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, flatmap_key_cmp, term_eq_exact};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, HDR_BIG_INT, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_SUBTAG_MASK,
@@ -116,21 +118,8 @@ fn build_map_from_pairs(
     if pairs.len() <= MAX_FLATMAP_ARITY {
         let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-        let flags = compute_key_tuple_flags(&keys);
-        let kt_w = if keys.is_empty() {
-            RawWord::EMPTY_TUPLE
-        } else {
-            let top = heap.young_top;
-            let need = 1 + keys.len();
-            if let Some(dst) = heap.young.get_mut(top..top + need) {
-                dst[0] = RawWord::key_tuple_header(keys.len(), flags);
-                dst[1..].copy_from_slice(&keys);
-                heap.young_top = top + need;
-                RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-            } else {
-                heap.overflow_mut().alloc_key_tuple(flags, &keys)
-            }
-        };
+        let flags = compute_flatmap_flags(&keys);
+        let kt_w = alloc_flatmap_keys(heap, &keys);
         alloc_flatmap_with_descriptor_raw(heap, flags, kt_w, &vals).ok()
     } else {
         let mut acc = alloc_empty_hamt_raw(heap);

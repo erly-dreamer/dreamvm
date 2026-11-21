@@ -1662,7 +1662,7 @@ fn encode_term_body_core(
                                 Vec::new()
                             } else {
                                 let kt_tail =
-                                    src.read_tail(kt_w, TAG_BOXED).ok_or(CoreEtfErr::BadArg)?;
+                                    src.read_tail(kt_w, TAG_TUPLE).ok_or(CoreEtfErr::BadArg)?;
                                 let raw_keys = kt_tail.get(1..1 + len).ok_or(CoreEtfErr::BadArg)?;
                                 let mut atoms_out = Vec::with_capacity(len);
                                 for kw in raw_keys {

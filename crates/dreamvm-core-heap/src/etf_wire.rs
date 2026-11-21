@@ -12,24 +12,24 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT,
-    HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
-    HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG,
-    IMM_PORT_TAG, KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, NIL_RAW,
-    NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG,
-    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW,
+    FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
+    HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
+    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag,
+    HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NodeIdentityTable,
+    NodeSlot, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
+    TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_sub_bin_raw};
 use crate::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, SharedColdResourceTable, cold_handle_header,
 };
-use crate::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
+use crate::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw};
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{
-    HeapMut, OffHeapBinTable, ProcWordVec, TurnRead, alloc_tracked_bin_box,
-    compute_key_tuple_flags, pack_bytes_le_into_proc_vec, pack_bytes_le_into_slice,
+    HeapMut, OffHeapBinTable, ProcWordVec, TurnRead, alloc_tracked_bin_box, compute_flatmap_flags,
+    pack_bytes_le_into_proc_vec, pack_bytes_le_into_slice,
 };
 
 // ============================================================================
@@ -797,11 +797,9 @@ pub fn collect_map_pairs_iter(
             }
             let map_words = tail.get(..2 + arity)?;
             let keys_word = map_words[1];
-            let kt_tail = src.read_tail(keys_word, TAG_BOXED)?;
+            let kt_tail = src.read_tail(keys_word, TAG_TUPLE)?;
             let kt_hdr = kt_tail.first()?.0;
-            if (kt_hdr & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE
-                || RawWord::header_payload(kt_hdr) != arity
-            {
+            if (kt_hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(kt_hdr) != arity {
                 return None;
             }
             let keys = kt_tail.get(1..1 + arity)?;
@@ -2169,7 +2167,7 @@ fn encode_term_body_with_cache(
                                 Vec::new()
                             } else {
                                 let kt_tail = src
-                                    .read_tail(kt_w, TAG_BOXED)
+                                    .read_tail(kt_w, TAG_TUPLE)
                                     .ok_or(EtfEncodeErr::BadTerm)?;
                                 let raw_keys =
                                     kt_tail.get(1..1 + len).ok_or(EtfEncodeErr::BadTerm)?;
@@ -3097,26 +3095,8 @@ impl DecodeArena for HeapMutArena<'_, '_> {
         field_atoms: &[u32],
         vals: &[RawWord],
     ) -> RawWord {
-        let kt_word = if field_atoms.is_empty() {
-            RawWord::EMPTY_TUPLE
-        } else {
-            let keys: Vec<RawWord> = field_atoms.iter().map(|&a| RawWord::atom(a)).collect();
-            let flags = compute_key_tuple_flags(&keys);
-            let kt_total = 1 + keys.len();
-            let top = self.heap.young_top;
-            if let Some(end) = top.checked_add(kt_total)
-                && let Some(dst) = self.heap.young.get_mut(top..end)
-            {
-                dst[0] = RawWord::key_tuple_header(keys.len(), flags);
-                if let Some(p) = dst.get_mut(1..) {
-                    p.copy_from_slice(&keys);
-                }
-                self.heap.young_top = end;
-                RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-            } else {
-                self.heap.overflow_mut().alloc_key_tuple(flags, &keys)
-            }
-        };
+        let keys: Vec<RawWord> = field_atoms.iter().map(|&a| RawWord::atom(a)).collect();
+        let kt_word = alloc_flatmap_keys(self.heap, &keys);
         let packed = (u64::from(m_atom) << 32) | u64::from(n_atom);
         let any_ov = (kt_word.0 & TAG_MASK) == TAG_OVERFLOW
             || vals.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
@@ -3150,13 +3130,13 @@ impl DecodeArena for HeapMutArena<'_, '_> {
         if pairs.is_empty() {
             return alloc_flatmap_with_descriptor_raw(
                 self.heap,
-                KEY_TUPLE_FLAG_ALL_ATOMS | KEY_TUPLE_FLAG_SORTED_CANON,
+                FLATMAP_FLAG_ALL_ATOMS | FLATMAP_FLAG_SORTED_CANON,
                 RawWord::EMPTY_TUPLE,
                 &[],
             )
             .map_err(|_| EtfDecodeErr::SystemLimit);
         }
-        // Co-sort `(key, val)` pairs in flat-map key order so `KeyTuple` and `FlatMap` value
+        // Co-sort `(key, val)` pairs in flat-map key order so the keys tuple and `FlatMap` value
         // slots stay in 1-to-1 lockstep (without invoking `slice::sort_by` bounds panics).
         let mut sorted_pairs = pairs.to_vec();
         for i in 1..sorted_pairs.len() {
@@ -3171,23 +3151,8 @@ impl DecodeArena for HeapMutArena<'_, '_> {
         }
         let keys: Vec<RawWord> = sorted_pairs.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = sorted_pairs.iter().map(|(_, v)| *v).collect();
-        let flags = compute_key_tuple_flags(&keys);
-        let any_overflow = keys.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
-        let kt_total = 1 + keys.len();
-        let top = self.heap.young_top;
-        let kt_word = if !any_overflow
-            && let Some(end) = top.checked_add(kt_total)
-            && let Some(dst) = self.heap.young.get_mut(top..end)
-        {
-            dst[0] = RawWord::key_tuple_header(keys.len(), flags);
-            if let Some(payload) = dst.get_mut(1..) {
-                payload.copy_from_slice(&keys);
-            }
-            self.heap.young_top = end;
-            RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-        } else {
-            self.heap.overflow_mut().alloc_key_tuple(flags, &keys)
-        };
+        let flags = compute_flatmap_flags(&keys);
+        let kt_word = alloc_flatmap_keys(self.heap, &keys);
         alloc_flatmap_with_descriptor_raw(self.heap, flags, kt_word, &vals)
             .map_err(|_| EtfDecodeErr::SystemLimit)
     }
@@ -3370,13 +3335,10 @@ impl DecodeArena for DetachedSlabArena<'_> {
             RawWord::EMPTY_TUPLE
         } else {
             let keys: Vec<RawWord> = field_atoms.iter().map(|&a| RawWord::atom(a)).collect();
-            let flags = compute_key_tuple_flags(&keys);
             let kt_idx = self.slab.words.len();
-            self.slab
-                .words
-                .push(RawWord::key_tuple_header(keys.len(), flags));
+            self.slab.words.push(RawWord::tuple_header(keys.len()));
             self.slab.words.extend_from_slice(&keys);
-            RawWord::direct(TAG_BOXED, SPACE_DETACHED, kt_idx)
+            RawWord::direct(TAG_TUPLE, SPACE_DETACHED, kt_idx)
         };
         let packed = (u64::from(m_atom) << 32) | u64::from(n_atom);
         let idx = self.slab.words.len();
@@ -3394,10 +3356,7 @@ impl DecodeArena for DetachedSlabArena<'_> {
             return Ok(self.slab.alloc_obj(
                 TAG_BOXED,
                 &[
-                    RawWord::flatmap_header(
-                        0,
-                        KEY_TUPLE_FLAG_ALL_ATOMS | KEY_TUPLE_FLAG_SORTED_CANON,
-                    ),
+                    RawWord::flatmap_header(0, FLATMAP_FLAG_ALL_ATOMS | FLATMAP_FLAG_SORTED_CANON),
                     RawWord::EMPTY_TUPLE,
                 ],
             ));
@@ -3414,13 +3373,11 @@ impl DecodeArena for DetachedSlabArena<'_> {
             }
         }
         let keys: Vec<RawWord> = sorted_pairs.iter().map(|(k, _)| *k).collect();
-        let flags = compute_key_tuple_flags(&keys);
+        let flags = compute_flatmap_flags(&keys);
         let kt_idx = self.slab.words.len();
-        self.slab
-            .words
-            .push(RawWord::key_tuple_header(keys.len(), flags));
+        self.slab.words.push(RawWord::tuple_header(keys.len()));
         self.slab.words.extend_from_slice(&keys);
-        let kt_word = RawWord::direct(TAG_BOXED, SPACE_DETACHED, kt_idx);
+        let kt_word = RawWord::direct(TAG_TUPLE, SPACE_DETACHED, kt_idx);
 
         let fm_idx = self.slab.words.len();
         self.slab

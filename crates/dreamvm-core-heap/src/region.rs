@@ -10,11 +10,11 @@ use std::mem::DropGuard;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
-    BrandWord, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_NATIVE_REC,
-    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, KEY_TUPLE_FLAG_ALL_ATOMS,
-    KEY_TUPLE_FLAG_SORTED_CANON, RawWord, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED,
-    TAG_CONS, TAG_HEADER, TAG_MASK, TAG_TUPLE,
+    BrandWord, FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, HDR_BIG_INT, HDR_CLOSURE,
+    HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_TUPLE, RawWord, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER,
+    TAG_MASK, TAG_TUPLE,
 };
 
 use crate::cold_resources::{ColdCustodyTable, ColdRef, cold_handle_key};
@@ -334,17 +334,6 @@ impl OverflowScratch {
 
     #[inline(never)]
     #[cold]
-    pub fn alloc_key_tuple(&mut self, flags: u8, sorted_keys: &[RawWord]) -> RawWord {
-        cold_path();
-        let idx = self.words.len();
-        self.words
-            .push(RawWord::key_tuple_header(sorted_keys.len(), flags));
-        self.words.extend_from_slice(sorted_keys);
-        RawWord::overflow_ref(TAG_BOXED, idx)
-    }
-
-    #[inline(never)]
-    #[cold]
     pub fn alloc_flatmap(&mut self, flags: u8, keys_word: RawWord, vals: &[RawWord]) -> RawWord {
         cold_path();
         let idx = self.words.len();
@@ -515,7 +504,7 @@ pub struct HeaderLayout {
 pub fn decode_header_layout(hdr: u64) -> Option<HeaderLayout> {
     let payload = RawWord::header_payload(hdr);
     match hdr & HDR_SUBTAG_MASK {
-        HDR_TUPLE | HDR_KEY_TUPLE => Some(HeaderLayout {
+        HDR_TUPLE => Some(HeaderLayout {
             total_words: 1 + payload,
             traced_start: 1,
             traced_end: 1 + payload,
@@ -592,20 +581,20 @@ pub fn decode_header_layout(hdr: u64) -> Option<HeaderLayout> {
     }
 }
 
-/// Computes canonical `KeyTuple` / `FlatMap` flags (`ALL_ATOMS`, `SORTED_CANON`) using
-/// Rust `1.94` `[T]::array_windows::<2>()`.
+/// Computes a `FlatMap` header's flags (`ALL_ATOMS`, `SORTED_CANON`) from its keys
+/// tuple's elements using Rust `1.94` `[T]::array_windows::<2>()`.
 #[inline]
-pub fn compute_key_tuple_flags(keys: &[RawWord]) -> u8 {
+pub fn compute_flatmap_flags(keys: &[RawWord]) -> u8 {
     let all_atoms = keys.iter().all(|k| k.is_atom());
     let sorted = keys
         .array_windows::<2>()
         .all(|[a, b]| a.immediate_key_cmp(*b).is_lt());
     let mut flags = 0u8;
     if all_atoms {
-        flags |= KEY_TUPLE_FLAG_ALL_ATOMS;
+        flags |= FLATMAP_FLAG_ALL_ATOMS;
     }
     if sorted {
-        flags |= KEY_TUPLE_FLAG_SORTED_CANON;
+        flags |= FLATMAP_FLAG_SORTED_CANON;
     }
     flags
 }
@@ -1144,20 +1133,23 @@ impl RegionOwner {
         Some(out)
     }
 
-    /// Appends a sorted `KeyTuple` into the literal pool (reserving index `0` as `Nil`).
+    /// Appends a sorted flatmap keys tuple (an ordinary tuple) into the literal pool
+    /// (reserving index `0` as `Nil`). No keys yield the immediate empty tuple.
     pub fn intern_literal_key_tuple(&mut self, keys: &[RawWord]) -> RawWord {
+        if keys.is_empty() {
+            return RawWord::EMPTY_TUPLE;
+        }
         let mut vec = self.lit.to_vec();
         if vec.is_empty() {
             vec.push(RawWord::nil());
         }
         let mut sorted = keys.to_vec();
         sorted.sort_by(|a, b| a.immediate_key_cmp(*b));
-        let flags = compute_key_tuple_flags(&sorted);
         let idx = vec.len();
-        vec.push(RawWord::key_tuple_header(sorted.len(), flags));
+        vec.push(RawWord::tuple_header(sorted.len()));
         vec.extend_from_slice(&sorted);
         self.lit = Arc::from(vec);
-        RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx)
+        RawWord::direct(TAG_TUPLE, SPACE_LITERAL, idx)
     }
 
     /// Appends a `FlatMap` into the literal pool (e.g. compile-time Elixir `%Struct{}` template).
@@ -1166,15 +1158,16 @@ impl RegionOwner {
         if vec.is_empty() {
             vec.push(RawWord::nil());
         }
-        let flags = if keys_word.ptr_space() == SPACE_LITERAL {
-            let kt_hdr = vec
-                .get(keys_word.ptr_index())
-                .copied()
-                .unwrap_or(RawWord(0));
-            ((kt_hdr.0 >> 7) & 0xFF) as u8
-        } else {
-            0
-        };
+        let flags =
+            if (keys_word.0 & TAG_MASK) == TAG_TUPLE && keys_word.ptr_space() == SPACE_LITERAL {
+                let idx = keys_word.ptr_index();
+                vec.get(idx + 1..idx + 1 + vals.len())
+                    .map_or(0, compute_flatmap_flags)
+            } else if keys_word == RawWord::EMPTY_TUPLE {
+                compute_flatmap_flags(&[])
+            } else {
+                0
+            };
         let idx = vec.len();
         vec.push(RawWord::flatmap_header(vals.len(), flags));
         vec.push(keys_word);

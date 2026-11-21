@@ -19,10 +19,13 @@ use dreamvm_core_heap::etf_wire::{
 };
 use dreamvm_core_heap::ets::{ETS_TID_REF_FLAG, EtsRegistry};
 use dreamvm_core_heap::ets_full::{CompiledMatchSpec, CounterOp, EtsTableType};
-use dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw;
+use dreamvm_core_heap::flatmap::{
+    alloc_flatmap_keys, alloc_flatmap_sharing_keys, alloc_flatmap_with_descriptor_raw,
+    flatmap_keys_word, share_literal_keys,
+};
 use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs, hamt_head_size, map_put_raw};
 use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
-use dreamvm_core_heap::region::{HeapErr, TurnRead, compute_key_tuple_flags};
+use dreamvm_core_heap::region::{HeapErr, TurnRead, compute_flatmap_flags};
 use dreamvm_core_heap::term_cmp::{
     collect_map_pairs, flatmap_key_cmp, map_get_general, term_eq_arith, term_eq_exact,
 };
@@ -1583,7 +1586,7 @@ fn cbif_maps_put<'call>(
             return BifRet::from_heap_result(map_put_raw(&mut env.ctx.heap, map, key, val));
         }
     }
-    let pairs = {
+    let (pairs, replaced) = {
         let read = env.turn_read();
         let mut pairs = collect_map_pairs(&read, map);
         if let Some(pos) = pairs
@@ -1595,12 +1598,18 @@ fn cbif_maps_put<'call>(
                 return BifRet::ok(args[2]);
             }
             pairs[pos].1 = val;
+            (pairs, true)
         } else {
             pairs.push((key, val));
+            pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
+            (pairs, false)
         }
-        pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
-        pairs
     };
+    if replaced {
+        // The key set is unchanged, so the new version shares the keys tuple.
+        let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
+        return BifRet::from_heap_result(alloc_flatmap_sharing_keys(&mut env.ctx.heap, map, &vals));
+    }
     build_map_from_sorted_pairs(env, &pairs)
 }
 
@@ -1728,12 +1737,27 @@ fn cbif_maps_merge<'call>(
                 p1.push((k2, v2));
             }
         }
-        p1.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
+        // Without an added key, a left flatmap's pairs stay in its own key order.
+        if !both_flat || p1.len() > n1 {
+            p1.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
+        }
         p1
     };
     if both_flat && merged.len() == n2 {
-        // Every left key is in the right map, which is the result.
+        // Every left key is in the right map, which is the result. With equal key sets, OTP
+        // also points the right map at the left map's keys tuple when only that one is a
+        // literal (`flatmap_merge`).
+        if n1 == n2
+            && let Some((_, left_keys, _)) = flatmap_keys_word(&env.ctx.heap, m1)
+        {
+            share_literal_keys(&mut env.ctx.heap, m2, left_keys);
+        }
         return BifRet::ok(args[1]);
+    }
+    if both_flat && merged.len() == n1 {
+        // Every right key is in the left map, so the result keeps the left keys tuple.
+        let vals: Vec<RawWord> = merged.iter().map(|(_, v)| *v).collect();
+        return BifRet::from_heap_result(alloc_flatmap_sharing_keys(&mut env.ctx.heap, m1, &vals));
     }
     build_map_from_sorted_pairs(env, &merged)
 }
@@ -1745,17 +1769,8 @@ fn build_map_from_sorted_pairs<'call>(
     if pairs.len() <= 32 {
         let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-        let flags = compute_key_tuple_flags(&keys);
-        let top = env.ctx.heap.young_top;
-        let kt_need = 1 + keys.len();
-        let kt_word = if let Some(dst) = env.ctx.heap.young.get_mut(top..top + kt_need) {
-            dst[0] = RawWord::key_tuple_header(keys.len(), flags);
-            dst[1..].copy_from_slice(&keys);
-            env.ctx.heap.young_top = top + kt_need;
-            RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-        } else {
-            env.ctx.heap.overflow_mut().alloc_key_tuple(flags, &keys)
-        };
+        let flags = compute_flatmap_flags(&keys);
+        let kt_word = alloc_flatmap_keys(&mut env.ctx.heap, &keys);
         BifRet::from_heap_result(alloc_flatmap_with_descriptor_raw(
             &mut env.ctx.heap,
             flags,

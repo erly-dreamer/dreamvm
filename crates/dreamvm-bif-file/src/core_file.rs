@@ -1669,8 +1669,8 @@ fn cbif_prim_file_open_common<'ctx, 'call, 'vm>(
                 } else {
                     ([k_handle, k_owner], [handle_w, env.self_pid])
                 };
-                let flags = dreamvm_core_heap::region::compute_key_tuple_flags(&keys);
-                let kt_word = env.ctx.heap.overflow_mut().alloc_key_tuple(flags, &keys);
+                let flags = dreamvm_core_heap::region::compute_flatmap_flags(&keys);
+                let kt_word = env.ctx.heap.overflow_mut().alloc_tuple(&keys);
                 let Ok(data_map_w) = dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw(
                     &mut env.ctx.heap,
                     flags,

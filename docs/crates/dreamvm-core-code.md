@@ -16,7 +16,7 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   into 1-word-per-PC `Insn(u64)` sequences, resolves labels and export tables,
   and materializes `LitT` and inline compound literals (`Tuple`, lists,
   `HeapBin`/`RefcBin`/bitstrings, `BigInt`, `Float`, `FlatMap` + canonical
-  `KeyTuple`, `HAMT` for `> 32` keys, native records, and external fun
+  keys tuple, `HAMT` for `> 32` keys, native records, and external fun
   descriptors) directly into `SPACE_LITERAL` with zero per-turn deserialization.
   `beamfile_module_md5` validates executable framing and `Recs`/`DbgB` chunks
   for `erts_internal:beamfile_module_md5/1`. Like OTP's loader it admits X

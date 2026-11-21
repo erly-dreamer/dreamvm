@@ -33,10 +33,10 @@ use dreamvm_core_heap::etf_wire::{
     MAX_ETF_BYTES, ScalarPair, VmIdentity, decode_etf_v131_to_detached,
 };
 use dreamvm_core_heap::origin_alloc::{OriginAlloc, Processes};
-use dreamvm_core_heap::region::{OffHeapBinTable, TurnRead, compute_key_tuple_flags};
+use dreamvm_core_heap::region::{OffHeapBinTable, TurnRead, compute_flatmap_flags};
 use dreamvm_core_word::{
-    ATOM_BADARG, AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderSubtag, HeaderWord,
-    KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, NodeIdentityTable, NodeSlot, RawWord,
+    ATOM_BADARG, AtomTable, FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, HDR_EXTERNAL_ID,
+    HDR_SUBTAG_MASK, HeaderSubtag, HeaderWord, NodeIdentityTable, NodeSlot, RawWord,
     SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use dreamvm_distribution::core_dist::{
@@ -5129,7 +5129,7 @@ fn build_node_lifecycle_term(
 
     let info_w = if opts.info_map {
         if count == 0 {
-            let empty_flags = KEY_TUPLE_FLAG_ALL_ATOMS | KEY_TUPLE_FLAG_SORTED_CANON;
+            let empty_flags = FLATMAP_FLAG_ALL_ATOMS | FLATMAP_FLAG_SORTED_CANON;
             let hdr = RawWord::flatmap_header(0, empty_flags);
             let idx = slab.words.len();
             slab.words.push(hdr);
@@ -5137,7 +5137,7 @@ fn build_node_lifecycle_term(
             RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
         } else {
             // Co-sort `(key_word, val_word)` by `RawWord::immediate_key_cmp` using a 3-element
-            // sorting network so `KeyTuple` and `FlatMap` value slots satisfy `SORTED_CANON`.
+            // sorting network so the keys tuple and `FlatMap` value slots satisfy `SORTED_CANON`.
             let [mut p0, mut p1, mut p2] = raw_pairs;
             if count >= 2 && p0.0.immediate_key_cmp(p1.0).is_gt() {
                 core::mem::swap(&mut p0, &mut p1);
@@ -5157,13 +5157,8 @@ fn build_node_lifecycle_term(
                 *dst = k;
             }
             let key_slice = key_buf.get(..count).unwrap_or(&[]);
-            let kt_flags = compute_key_tuple_flags(key_slice);
-            let kt_idx = slab.words.len();
-            slab.words.push(RawWord(
-                HeaderWord::new(HeaderSubtag::KeyTuple, kt_flags, count as u64).0,
-            ));
-            slab.words.extend_from_slice(key_slice);
-            let kt_w = RawWord::direct(TAG_BOXED, SPACE_DETACHED, kt_idx);
+            let kt_flags = compute_flatmap_flags(key_slice);
+            let kt_w = alloc_slab_tuple(&mut slab, key_slice);
 
             let fm_idx = slab.words.len();
             slab.words.push(RawWord::flatmap_header(count, kt_flags));

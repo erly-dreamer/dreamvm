@@ -41,21 +41,22 @@ use dreamvm_core_heap::compare::{
     flatmap_key_cmp_in_heap,
 };
 use dreamvm_core_heap::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_with_descriptor_raw,
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw, alloc_flatmap_sharing_keys,
+    alloc_flatmap_with_descriptor_raw, flatmap_keys_word,
 };
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, HeaderLayout, HeapErr, HeapMut, OffHeapBinTable, OverflowScratch, RegionOwner,
-    TrackedBinBox, decode_header_layout,
+    TrackedBinBox, compute_flatmap_flags, decode_header_layout,
 };
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW,
     ERR_SENTINEL_TAG, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP,
-    HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_MATCH_CTX,
-    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_BYTE_MASK,
-    IMM_PID_TAG, IMM_PORT_TAG, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
-    TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_NATIVE_REC,
+    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_BYTE_MASK, IMM_PID_TAG,
+    IMM_PORT_TAG, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
+    TAG_OVERFLOW, TAG_TUPLE,
 };
 use erly_term_hash::{
     BigInteger, BitString as HashBitString, HashError, TermSource, TermView, make_hash2,
@@ -1816,13 +1817,13 @@ impl<'call> CompatTermRef<'call> {
                 let Some(&kt_word) = tail.get(1) else {
                     return Ok(None);
                 };
-                let Some(kt_tail) = st.heap.object_tail(kt_word, TAG_BOXED) else {
+                let Some(kt_tail) = st.heap.object_tail(kt_word, TAG_TUPLE) else {
                     return Ok(None);
                 };
                 let Some(&kt_hdr) = kt_tail.first() else {
                     return Ok(None);
                 };
-                if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
+                if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
                     return Ok(None);
                 }
                 let (Some(keys), Some(vals), Some(dst)) = (
@@ -4253,7 +4254,7 @@ fn map_lookup_in_heap(heap: &HeapMut<'_>, map: RawWord, key: RawWord) -> Option<
                 return None;
             }
             let kt_word = *tail.get(1)?;
-            let kt_tail = heap.object_tail(kt_word, TAG_BOXED)?;
+            let kt_tail = heap.object_tail(kt_word, TAG_TUPLE)?;
             let keys = kt_tail.get(1..1 + arity)?;
             let vals = tail.get(2..2 + arity)?;
             for (&k, &v) in keys.iter().zip(vals.iter()) {
@@ -4297,25 +4298,8 @@ fn build_map_from_unique_pairs(
         }
         let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-        let flags = 0u8;
-        let any_ov_k = keys.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
-        let total_k = 1 + keys.len();
-        let top = heap.young_top;
-        let kt_word = if !any_ov_k
-            && let Some(end) = top.checked_add(total_k)
-            && let Some(dst) = heap.young.get_mut(top..end)
-            && let Some((hdr_slot, body_slots)) = dst.split_first_mut()
-            && body_slots.len() == keys.len()
-        {
-            *hdr_slot = RawWord::key_tuple_header(keys.len(), flags);
-            for (d, s) in body_slots.iter_mut().zip(keys.iter()) {
-                *d = *s;
-            }
-            heap.young_top = end;
-            RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-        } else {
-            heap.overflow_mut().alloc_key_tuple(flags, &keys)
-        };
+        let flags = compute_flatmap_flags(&keys);
+        let kt_word = alloc_flatmap_keys(heap, &keys);
         return alloc_flatmap_with_descriptor_raw(heap, flags, kt_word, &vals).map_err(
             |e| match e {
                 HeapErr::SystemLimit => CompatBuildErr::SystemLimit,
@@ -4351,7 +4335,7 @@ fn map_put_in_heap(
                     if arity == 0 {
                         true
                     } else if let Some(&kt_word) = tail.get(1)
-                        && let Some(kt_tail) = heap.object_tail(kt_word, TAG_BOXED)
+                        && let Some(kt_tail) = heap.object_tail(kt_word, TAG_TUPLE)
                         && let Some(keys) = kt_tail.get(1..1 + arity)
                     {
                         keys.iter().all(|k| is_immediate_word(*k))
@@ -4384,6 +4368,14 @@ fn map_put_in_heap(
         .find(|(k, _)| beam_eq_exact_in_heap(heap, *k, key))
     {
         *existing_val = val;
+        if flatmap_keys_word(heap, map).is_some() {
+            // The key set is unchanged, so the new version shares the keys tuple.
+            let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
+            return alloc_flatmap_sharing_keys(heap, map, &vals).map_err(|e| match e {
+                HeapErr::SystemLimit => CompatBuildErr::SystemLimit,
+                _ => CompatBuildErr::BadMap,
+            });
+        }
     } else {
         pairs.push((key, val));
     }

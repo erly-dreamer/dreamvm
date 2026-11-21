@@ -2609,11 +2609,11 @@ fn eval_dist_nodes_bif<'code>(
             if let Some((Some(mw), ov)) = env.heap.with_heap_mut(|h| {
                 let keys: Vec<RawWord> = kv_pairs.iter().map(|(k, _)| *k).collect();
                 let vals: Vec<RawWord> = kv_pairs.iter().map(|(_, v)| *v).collect();
-                let flags = dreamvm_core_heap::region::compute_key_tuple_flags(&keys);
+                let flags = dreamvm_core_heap::region::compute_flatmap_flags(&keys);
                 let kt = if keys.is_empty() {
                     RawWord::EMPTY_TUPLE
                 } else {
-                    h.overflow_mut().alloc_key_tuple(flags, &keys)
+                    h.overflow_mut().alloc_tuple(&keys)
                 };
                 dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw(h, flags, kt, &vals)
                     .ok()

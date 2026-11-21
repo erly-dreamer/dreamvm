@@ -23,7 +23,7 @@ use dreamvm_core_heap::binary::{
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, Code, Ets, Processes};
-use dreamvm_core_heap::region::{HeapMut, RegionOwner, compute_key_tuple_flags};
+use dreamvm_core_heap::region::{HeapMut, RegionOwner};
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
 use dreamvm_core_word::{
     ATOM_ERROR, AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN,
@@ -1591,8 +1591,7 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
             let kt_w = if keys.is_empty() {
                 RawWord::EMPTY_TUPLE
             } else {
-                let flags = compute_key_tuple_flags(&keys);
-                heap.overflow_mut().alloc_key_tuple(flags, &keys)
+                heap.overflow_mut().alloc_tuple(&keys)
             };
             let packed = (u64::from(m) << 32) | u64::from(n);
             let ov = heap.overflow_mut();

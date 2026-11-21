@@ -1169,7 +1169,7 @@ fn regression_closures_refs_and_external_ids_compare_by_value_not_heap_pointer()
 #[test]
 fn regression_deep_10000_singleton_map_keys_and_tag_overflow_in_heap_comparison() {
     const DEPTH: usize = 10_000;
-    // Each 1-pair `FlatMap` + `KeyTuple` consumes `3 + 2 = 5` words (`2 * 5 * 10_000 = 100_000`).
+    // Each 1-pair `FlatMap` + keys tuple consumes `3 + 2 = 5` words (`2 * 5 * 10_000 = 100_000`).
     let mut owner = RegionOwner::with_capacity(DEPTH * 11, 64);
 
     let ((map_a, map_b, map_a_dup), ov) = owner

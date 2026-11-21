@@ -62,9 +62,9 @@ use std::sync::Arc;
 use dreamvm_core_bif::{Bif1Id, Bif2Id, Bif3Id};
 use dreamvm_core_heap::{Code, MaxHeapSize, OriginAlloc};
 use dreamvm_core_word::{
-    HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE,
-    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
-    SPACE_LITERAL, TAG_HEADER, TAG_MASK,
+    HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
+    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_LITERAL,
+    TAG_HEADER, TAG_MASK,
 };
 
 /// X registers BEAM code may address (OTP `MAX_REG`, `erl_vm.h`).
@@ -1080,7 +1080,7 @@ pub struct MapOpDesc {
     pub fail_pc: u32,
     pub src: Op16,
     pub live: u8,
-    /// Optional pre-interned `SPACE_LITERAL` `KeyTuple` when all keys in `put_map_*` are static literals.
+    /// Optional pre-interned `SPACE_LITERAL` keys tuple when all keys in `put_map_*` are static literals.
     pub literal_key_tuple: Option<RawWord>,
     /// Pairs of `(key: Op16, val_or_dst: u16, map_key_ic_idx: u32)`.
     /// For `put_map_*`, `val_or_dst` is `Op16(u16)`; for `get_map_elements`, `Reg16(u16)`;
@@ -1220,7 +1220,7 @@ pub struct BsCreateBinDesc {
 pub struct RecordDefDesc {
     pub name_atom: u32,
     pub is_exported: bool,
-    /// Pre-interned `SPACE_LITERAL` `KeyTuple` of `field_atom`s in definition order.
+    /// Pre-interned `SPACE_LITERAL` tuple of `field_atom`s in definition order.
     pub keys_lit_word: RawWord,
     /// `(field_atom, default_val: Option<Op16>)` in definition order (`None` = mandatory).
     pub fields: Box<[(u32, Option<Op16>)], OriginAlloc<Code>>,
@@ -3505,7 +3505,7 @@ impl CodeServer {
             } else {
                 let payload = RawWord::header_payload(w0.0);
                 let (total, traced_start, traced_end) = match w0.0 & HDR_SUBTAG_MASK {
-                    HDR_TUPLE | HDR_KEY_TUPLE => (1 + payload, 1, 1 + payload),
+                    HDR_TUPLE => (1 + payload, 1, 1 + payload),
                     HDR_FLATMAP => (2 + payload, 1, 2 + payload),
                     HDR_HEAP_BIN => (1 + payload.div_ceil(8), 0, 0),
                     HDR_BIG_INT => (1 + payload, 0, 0),

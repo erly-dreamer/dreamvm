@@ -27,8 +27,13 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   `OverflowScratch` fallback (`TAG_OVERFLOW`), `TurnRead<'a, 'turn>` branded
   read views, and 4-phase Cheney copying Minor GC (`collect_minor`) with
   survivor promotion and non-recursive DAG relocation.
-- **FlatMaps and HAMTs (`flatmap`, `hamt`).** `FlatMap` + `KeyTuple`
-  (`<= 32` entries) with `x86_64` safe SSE4.1 atom-key scanning
+- **FlatMaps and HAMTs (`flatmap`, `hamt`).** OTP's flatmap layout
+  (`<= 32` entries): a `HDR_FLATMAP` header carrying the key flags, the keys as
+  an ordinary tuple (`{}` when empty), then the values. Every update that keeps
+  the key set reuses the keys word, so map versions share one tuple, as on OTP
+  (`erts_internal:map_to_tuple_keys/1` returns it), and `maps:merge/2` adopts
+  the left map's literal keys tuple as OTP's `flatmap_merge` does
+  (`share_literal_keys`). `x86_64` safe SSE4.1 atom-key scanning
   (`find_atom_key_simd_sse41`), 1-slot `MapKeyIC`, and XMM
   `update_map_exact_raw`. Maps exceeding 32 keys promote into OTP's large-map
   trie: 16-way bitmap-compressed nodes keyed by OTP's 64-bit

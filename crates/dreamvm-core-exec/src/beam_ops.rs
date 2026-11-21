@@ -29,11 +29,14 @@ use dreamvm_core_heap::bs_match::{
 };
 use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_arith, beam_eq_exact};
 use dreamvm_core_heap::etf_wire::{LocalFunEncoder, LocalFunWireMeta};
-use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
+use dreamvm_core_heap::flatmap::{
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_sharing_keys,
+    alloc_flatmap_with_descriptor_raw,
+};
 use dreamvm_core_heap::hamt::{
     alloc_empty_hamt_raw, hamt_get_in_heap, hamt_insert_raw, map_put_raw,
 };
-use dreamvm_core_heap::region::{HeapErr, compute_key_tuple_flags};
+use dreamvm_core_heap::region::{HeapErr, compute_flatmap_flags};
 use dreamvm_core_heap::term_cmp::{
     collect_map_pairs, flatmap_key_cmp, map_get_general, term_eq_exact,
 };
@@ -43,9 +46,9 @@ use dreamvm_core_word::{
     ATOM_BADRECORD, ATOM_ERLANG, ATOM_ERROR, ATOM_EXIT, ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_THROW,
     ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable, BrandWord, CLOSURE_FLAG_EXT_FUN,
     CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN,
-    HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED,
-    TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
+    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
+    TAG_MASK, TAG_SMALL, TAG_TUPLE,
 };
 
 use crate::cluster::{KernelTurnCtx, try_eval_kernel_bif};
@@ -4740,7 +4743,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
 }
 
 /// Executes `BPutMapAssoc` (`=>`) and `BPutMapExact` (`:=`), supporting `FlatMap`,
-/// seamless `FlatMap(32) -> HAMT(33)` promotion, `KeyTuple` reuse on `:=`, and compound keys.
+/// seamless `FlatMap(32) -> HAMT(33)` promotion, keys tuple reuse whenever the key set is
+/// unchanged, and compound keys.
 pub fn exec_put_map(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
@@ -4827,7 +4831,7 @@ pub fn exec_put_map(
         return Ok(pc + 1);
     }
 
-    // Fast path 2: `FlatMap` `BPutMapExact` -> zero `KeyTuple` allocation/copy!
+    // Fast path 2: `FlatMap` `BPutMapExact` -> zero keys tuple allocation/copy!
     if !is_hamt && is_exact {
         let flat_info = env
             .heap
@@ -4915,23 +4919,35 @@ pub fn exec_put_map(
     }
 
     // General compound-key map update/assoc (`Tuple`, `Float`, `Binary`, `List`, `Map` keys).
+    // As in OTP's `erts_gc_update_map_assoc`, an update that adds no key keeps the source
+    // flatmap's keys tuple, and one that also changes no value returns the source map.
     let atoms_ref = env.atoms;
     let merged_res = env.heap.with_turn_read(src_map, |read, _| {
         let mut pairs = collect_map_pairs(read, src_map);
+        let mut added_key = false;
+        let mut changed_value = false;
         for &(uk, uv) in &updates {
             if let Some(pos) = pairs.iter().position(|(k, _)| term_eq_exact(read, *k, uk)) {
+                changed_value |= pairs[pos].1 != uv;
                 pairs[pos].1 = uv;
             } else if is_exact {
                 return Err(uk);
             } else {
+                added_key = true;
                 pairs.push((uk, uv));
             }
         }
-        pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(read, atoms_ref, *ka, *kb));
-        Ok(pairs)
+        if added_key || is_hamt {
+            pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(read, atoms_ref, *ka, *kb));
+        }
+        Ok((pairs, !is_hamt && !added_key, changed_value))
     });
-    let pairs = match merged_res {
-        Some(Ok(p)) => p,
+    let (pairs, keep_keys) = match merged_res {
+        Some(Ok((_, true, false))) => {
+            write_reg16(env.regs, env.saved_words, dst, src_map);
+            return Ok(pc + 1);
+        }
+        Some(Ok((p, keep_keys, _))) => (p, keep_keys),
         Some(Err(bad_k)) => {
             if fail_pc != NO_FAIL_PC {
                 return Ok(fail_pc as usize);
@@ -4942,23 +4958,15 @@ pub fn exec_put_map(
         None => return Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_MAP_GET)),
     };
 
-    let _ = HDR_KEY_TUPLE;
     let Some((new_map_res, ov)) = env.heap.with_heap_mut(|h| -> Result<RawWord, HeapErr> {
         if pairs.len() <= MAX_FLATMAP_ARITY {
-            let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
             let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-            let flags = compute_key_tuple_flags(&keys);
-            let top = h.young_top;
-            let kt_need = 1 + keys.len();
-            let kt_word = if let Some(dst_kt) = h.young.get_mut(top..top + kt_need) {
-                dst_kt[0] = RawWord::key_tuple_header(keys.len(), flags);
-                dst_kt[1..].copy_from_slice(&keys);
-                h.young_top = top + kt_need;
-                RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-            } else {
-                h.overflow_mut().alloc_key_tuple(flags, &keys)
-            };
-            alloc_flatmap_with_descriptor_raw(h, flags, kt_word, &vals)
+            if keep_keys {
+                return alloc_flatmap_sharing_keys(h, src_map, &vals);
+            }
+            let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
+            let kt_word = alloc_flatmap_keys(h, &keys);
+            alloc_flatmap_with_descriptor_raw(h, compute_flatmap_flags(&keys), kt_word, &vals)
         } else {
             let mut acc = alloc_empty_hamt_raw(h);
             for &(k, v) in &pairs {
@@ -6262,11 +6270,13 @@ fn read_native_rec_full(heap: &RegionOwner, w: RawWord) -> Option<DecodedNativeR
         let packed = s.get(idx + 1)?.0;
         let kt_w = *s.get(idx + 2)?;
         let vals = s.get(idx + 3..idx + 3 + len)?.to_vec();
-        let ks_s = read.space_slice(kt_w.0);
-        let kt_idx = kt_w.ptr_index();
         let mut field_atoms = Vec::with_capacity(len);
-        for kw in ks_s.get(kt_idx + 1..kt_idx + 1 + len)? {
-            field_atoms.push(kw.as_atom()?);
+        if len > 0 {
+            let ks_s = read.space_slice(kt_w.0);
+            let kt_idx = kt_w.ptr_index();
+            for kw in ks_s.get(kt_idx + 1..kt_idx + 1 + len)? {
+                field_atoms.push(kw.as_atom()?);
+            }
         }
         Some((
             (packed >> 32) as u32,
@@ -9248,20 +9258,7 @@ fn eval_records_bif(
             let base = env.saved_words.len();
             env.saved_words.extend_from_slice(&f_vals);
             let keys_words: Vec<RawWord> = f_atoms.iter().map(|&a| RawWord::atom(a)).collect();
-            let kt_flags = compute_key_tuple_flags(&keys_words);
-            let kt_need = 1 + keys_words.len();
-            if env.heap.young_top + kt_need > env.heap.young.len() {
-                gc_turn_roots(env, None, kt_need);
-            }
-            let kt_w = if keys_words.is_empty() {
-                RawWord::EMPTY_TUPLE
-            } else {
-                let top = env.heap.young_top;
-                env.heap.young[top] = RawWord::key_tuple_header(keys_words.len(), kt_flags);
-                env.heap.young[top + 1..top + kt_need].copy_from_slice(&keys_words);
-                env.heap.young_top = top + kt_need;
-                RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-            };
+            let kt_w = alloc_tuple_gc(env, &keys_words);
             f_vals.copy_from_slice(&env.saved_words[base..]);
             env.saved_words.truncate(base);
             let rec_w = alloc_native_rec_gc(env, m_atom, n_atom, is_exp, kt_w, &f_vals);

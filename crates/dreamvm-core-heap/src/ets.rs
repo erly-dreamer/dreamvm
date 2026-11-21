@@ -281,7 +281,7 @@ impl ShardedEtsSet {
 
 fn build_detached_slab(src: &mut RegionOwner, root: RawWord) -> RegionSlab {
     // Reserve word 0 as `NIL_RAW` so no detached object ever sits at index 0 (preserving
-    // `flatmap::decode_ic(0)`'s `DirectBoxed(SPACE_DETACHED, 0)` empty-IC sentinel!).
+    // `flatmap::decode_ic(0)`'s `(SPACE_DETACHED, 0)` keys-tuple empty-IC sentinel!).
     let mut words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
     words.push(RawWord::nil());
     let mut shared_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());

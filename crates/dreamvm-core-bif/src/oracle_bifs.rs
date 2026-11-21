@@ -3063,14 +3063,6 @@ fn term_words(env: &CoreBifEnv<'_, '_, '_>, root: RawWord, shared: bool) -> usiz
                         stack.extend_from_slice(kids);
                     }
                 }
-                // The keys of an empty map are OTP's zero-word empty tuple.
-                dreamvm_core_word::HDR_KEY_TUPLE if payload == 0 => {}
-                dreamvm_core_word::HDR_KEY_TUPLE => {
-                    words = words.saturating_add(1 + payload);
-                    if let Some(keys) = tail.get(1..1 + payload) {
-                        stack.extend_from_slice(keys);
-                    }
-                }
                 dreamvm_core_word::HDR_NATIVE_REC => {
                     words = words.saturating_add(3 + payload);
                     if let Some(vals) = tail.get(3..3 + payload) {

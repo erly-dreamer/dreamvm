@@ -11,8 +11,8 @@
 use core::hint::cold_path;
 
 use dreamvm_core_word::{
-    BrandWord, HDR_FLATMAP, HDR_HAMT_NODE, HDR_KEY_TUPLE, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG,
-    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
+    BrandWord, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::flatmap::{
@@ -296,13 +296,13 @@ pub fn map_put_raw(
             let keys_vec: Vec<RawWord> = if arity == 0 {
                 Vec::new()
             } else {
-                let Some(kt_tail) = heap.object_tail(keys_word, TAG_BOXED) else {
+                let Some(kt_tail) = heap.object_tail(keys_word, TAG_TUPLE) else {
                     return Err(HeapErr::BadMap);
                 };
                 let Some(&kt_hdr) = kt_tail.first() else {
                     return Err(HeapErr::BadMap);
                 };
-                if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE
+                if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE
                     || RawWord::header_payload(kt_hdr.0) != arity
                 {
                     return Err(HeapErr::BadMap);

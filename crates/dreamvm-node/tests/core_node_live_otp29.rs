@@ -639,21 +639,14 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
     ];
     pairs.sort_by(|(a, _), (b, _)| RawWord::atom(*a).immediate_key_cmp(RawWord::atom(*b)));
     let key_words: Vec<RawWord> = pairs.iter().map(|(k, _)| RawWord::atom(*k)).collect();
-    let kt_flags = dreamvm_core_heap::region::compute_key_tuple_flags(&key_words);
+    let kt_flags = dreamvm_core_heap::region::compute_flatmap_flags(&key_words);
     let kt_idx = owner.young_top;
-    owner.young[kt_idx] = RawWord(
-        HeaderWord::new(
-            dreamvm_core_word::HeaderSubtag::KeyTuple,
-            kt_flags,
-            key_words.len() as u64,
-        )
-        .0,
-    );
+    owner.young[kt_idx] = RawWord::tuple_header(key_words.len());
     for (i, kw) in key_words.iter().enumerate() {
         owner.young[kt_idx + 1 + i] = *kw;
     }
     owner.young_top = kt_idx + 1 + key_words.len();
-    let kt_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, kt_idx);
+    let kt_w = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, kt_idx);
 
     let fm_idx = owner.young_top;
     owner.young[fm_idx] = RawWord::flatmap_header(pairs.len(), kt_flags);

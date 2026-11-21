@@ -3,9 +3,12 @@
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
+use dreamvm_core_heap::flatmap::{
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_sharing_keys,
+    alloc_flatmap_with_descriptor_raw,
+};
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
-use dreamvm_core_heap::region::{HeapErr, compute_key_tuple_flags};
+use dreamvm_core_heap::region::{HeapErr, compute_flatmap_flags};
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, flatmap_key_cmp, term_eq_exact};
 use dreamvm_core_word::{
     ATOM_ERROR, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED,
@@ -30,21 +33,8 @@ fn build_sorted_map(
     if pairs.len() <= MAX_FLATMAP_ARITY {
         let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-        let flags = compute_key_tuple_flags(&keys);
-        let kt_word = if keys.is_empty() {
-            RawWord::EMPTY_TUPLE
-        } else {
-            let top = heap.young_top;
-            let need = 1 + keys.len();
-            if let Some(dst) = heap.young.get_mut(top..top + need) {
-                dst[0] = RawWord::key_tuple_header(keys.len(), flags);
-                dst[1..].copy_from_slice(&keys);
-                heap.young_top = top + need;
-                RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-            } else {
-                heap.overflow_mut().alloc_key_tuple(flags, &keys)
-            }
-        };
+        let flags = compute_flatmap_flags(&keys);
+        let kt_word = alloc_flatmap_keys(heap, &keys);
         alloc_flatmap_with_descriptor_raw(heap, flags, kt_word, &vals)
     } else {
         let mut acc = alloc_empty_hamt_raw(heap);
@@ -85,7 +75,20 @@ fn cbif_maps_update<'call>(
         pairs[pos].1 = val_v.raw();
         pairs
     };
-    match build_sorted_map(env, &updated) {
+    let is_flatmap = {
+        let read = env.turn_read();
+        read.space_slice(map_w.0)
+            .get(map_w.ptr_index())
+            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_FLATMAP)
+    };
+    let rebuilt = if is_flatmap {
+        // The key set is unchanged, so the new version shares the keys tuple, as on OTP.
+        let vals: Vec<RawWord> = updated.iter().map(|(_, v)| *v).collect();
+        alloc_flatmap_sharing_keys(&mut env.ctx.heap, map_w, &vals)
+    } else {
+        build_sorted_map(env, &updated)
+    };
+    match rebuilt {
         Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
         Err(_) => BifRet::err(BifErr::SystemLimit),
     }

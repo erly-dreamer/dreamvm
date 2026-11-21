@@ -1,7 +1,7 @@
 //! End-to-end Next-Gen (`CoreBifRegistration` + `CorePayload`) round-trip tests
 //! for `dreamvm-liveview`:
 //! - Compile-time lexical atom key sorting (`#[derive(Assigns)]` with unsorted fields),
-//! - 1-slot `FlatMapFieldCache` (`HDR_KEY_TUPLE`) inline cache + `> 32`-key `HDR_HAMT_NODE`
+//! - 1-slot `FlatMapFieldCache` (keys tuple) inline cache + `> 32`-key `HDR_HAMT_NODE`
 //!   fallback for both atom-keyed assigns and binary-keyed client payloads,
 //! - Full signed `i64` range (`i64::MIN..=i64::MAX`, covering `TAG_SMALL` and `HDR_BIGNUM`),
 //! - Minimal diff emission on `handle_event` & `handle_info`,
@@ -22,8 +22,8 @@ use dreamvm_native::__private::core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_native::__private::core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_native::__private::core_heap::region::TurnRead;
 use dreamvm_native::__private::core_word::{
-    ATOM_FALSE, ATOM_TRUE, AtomTable, BrandWord, HDR_FLATMAP, HDR_KEY_TUPLE, HDR_SUBTAG_MASK,
-    RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    ATOM_FALSE, ATOM_TRUE, AtomTable, BrandWord, HDR_FLATMAP, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
+    TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use dreamvm_native::codec::{Decode, TurnByteScratch, TurnDecoder};
 
@@ -249,9 +249,10 @@ fn read_flatmap_atom_keys_and_vals(
         return Vec::new();
     }
     let kt = s[idx + 1];
+    assert_eq!(kt.tag(), TAG_TUPLE);
     let ks = read.space_slice(kt.0);
     let kt_idx = kt.ptr_index();
-    assert_eq!(ks[kt_idx].0 & HDR_SUBTAG_MASK, HDR_KEY_TUPLE);
+    assert_eq!(ks[kt_idx].0 & HDR_SUBTAG_MASK, HDR_TUPLE);
     let keys = &ks[kt_idx + 1..kt_idx + 1 + arity];
     let vals = &s[idx + 2..idx + 2 + arity];
     keys.iter()
@@ -740,11 +741,9 @@ register_live_view!(ZetaAlphaView);
 #[test]
 fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() {
     use dreamvm_native::__private::core_heap::flatmap::flatmap_or_hamt_get_in_heap;
-    use dreamvm_native::__private::core_heap::region::compute_key_tuple_flags;
+    use dreamvm_native::__private::core_heap::region::compute_flatmap_flags;
     use dreamvm_native::__private::core_heap::term_cmp::map_get_general;
-    use dreamvm_native::__private::core_word::{
-        KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON,
-    };
+    use dreamvm_native::__private::core_word::{FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON};
     use dreamvm_native::codec::FlatMapFieldCache;
 
     // Intern `"zeta"` BEFORE `"alpha"` so `AtomIndex("zeta") < AtomIndex("alpha")`,
@@ -807,7 +806,8 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
     let mount_elems = read_tuple_elems(&owner, mounted);
     let assigns_map = mount_elems[0];
 
-    // Inspect raw `HDR_KEY_TUPLE` words & flags and verify `map_get_general` + `FlatMapFieldCache`!
+    // Inspect the raw keys tuple, the flatmap header flags, and verify `map_get_general` +
+    // `FlatMapFieldCache`!
     {
         let read = TurnRead::new(
             [
@@ -822,17 +822,19 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
         let idx = assigns_map.ptr_index();
         let arity = RawWord::header_payload(s[idx].0);
         assert_eq!(arity, 2);
+        let map_flags = ((s[idx].0 >> 7) & 0xFF) as u8;
         let kt = s[idx + 1];
+        assert_eq!(kt.tag(), TAG_TUPLE);
         let ks = read.space_slice(kt.0);
         let kt_idx = kt.ptr_index();
         let kt_hdr = ks[kt_idx].0;
-        let kt_flags = ((kt_hdr >> 7) & 0xFF) as u8;
+        assert_eq!(kt_hdr, RawWord::tuple_header(arity).0);
         let keys = &ks[kt_idx + 1..kt_idx + 1 + arity];
         assert_eq!(
-            kt_flags,
-            KEY_TUPLE_FLAG_ALL_ATOMS | KEY_TUPLE_FLAG_SORTED_CANON
+            map_flags,
+            FLATMAP_FLAG_ALL_ATOMS | FLATMAP_FLAG_SORTED_CANON
         );
-        assert_eq!(compute_key_tuple_flags(keys), kt_flags);
+        assert_eq!(compute_flatmap_flags(keys), map_flags);
         assert_eq!(keys, &[RawWord::atom(zeta_id), RawWord::atom(alpha_id)]);
 
         let mut ic_zeta = 0u32;

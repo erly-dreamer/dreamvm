@@ -44,17 +44,19 @@ use dreamvm_native::__private::core_bif::CoreBifEnv;
 use dreamvm_native::__private::core_heap::binary::{
     BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary,
 };
-use dreamvm_native::__private::core_heap::flatmap::{MAX_FLATMAP_ARITY, find_atom_key_fast};
+use dreamvm_native::__private::core_heap::flatmap::{
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, find_atom_key_fast,
+};
 use dreamvm_native::__private::core_heap::hamt::{
     alloc_empty_hamt_raw, binary_key_hash, hamt_get, hamt_insert_raw, immediate_key_hash,
 };
 use dreamvm_native::__private::core_heap::region::{
-    OffHeapBinTable, TurnRead, compute_key_tuple_flags,
+    OffHeapBinTable, TurnRead, compute_flatmap_flags,
 };
 use dreamvm_native::__private::core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, BrandWord, HDR_BIG_INT, HDR_FLATMAP, HDR_HAMT_NODE,
-    HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG,
-    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
+    HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 use dreamvm_native::__private::nif::core_codec::{
     BeamDecode as CoreBeamDecode, BeamEncode as CoreBeamEncode, BifCtxSink, FlatMapFieldCache,
@@ -432,9 +434,9 @@ fn lookup_atom_in_overflow_map<'a>(
         }
         let kt = *tail.get(1).ok_or(ViewError::InvalidField)?;
         let ks_tail =
-            object_tail_ov(read, overflow, kt, TAG_BOXED).ok_or(ViewError::InvalidField)?;
+            object_tail_ov(read, overflow, kt, TAG_TUPLE).ok_or(ViewError::InvalidField)?;
         let kt_hdr = ks_tail.first().ok_or(ViewError::InvalidField)?.0;
-        if (kt_hdr & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE || RawWord::header_payload(kt_hdr) != arity {
+        if (kt_hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(kt_hdr) != arity {
             return Err(ViewError::InvalidField);
         }
         let keys = ks_tail.get(1..1 + arity).ok_or(ViewError::InvalidField)?;
@@ -589,7 +591,7 @@ impl<'a> CorePayload<'a> {
         }
     }
 
-    /// Decodes an atom-keyed assign using a 1-slot `FlatMapFieldCache` (`HDR_KEY_TUPLE` IC),
+    /// Decodes an atom-keyed assign using a 1-slot `FlatMapFieldCache` (keys-tuple IC),
     /// falling back to `O(1)` `hamt_get` when the socket map exceeds 32 keys (and supporting
     /// `TAG_OVERFLOW`-spilled maps transparently).
     ///
@@ -655,9 +657,9 @@ impl<'a> CorePayload<'a> {
                 return Err(ViewError::InvalidField);
             }
             let kt = *tail.get(1).ok_or(ViewError::InvalidField)?;
-            let ks = object_tail_ov(&read, self.overflow, kt, TAG_BOXED)
+            let ks = object_tail_ov(&read, self.overflow, kt, TAG_TUPLE)
                 .ok_or(ViewError::InvalidField)?;
-            if (ks.first().ok_or(ViewError::InvalidField)?.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
+            if (ks.first().ok_or(ViewError::InvalidField)?.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
                 return Err(ViewError::InvalidField);
             }
             let keys = ks.get(1..1 + arity).ok_or(ViewError::InvalidField)?;
@@ -1136,26 +1138,8 @@ pub mod __private {
         v_sub: &[RawWord],
     ) -> Result<RawWord, crate::ViewError> {
         let len = k_sub.len();
-        let flags = super::compute_key_tuple_flags(k_sub);
-        let any_key_ov = k_sub
-            .iter()
-            .any(|w| (w.0 & super::TAG_MASK) == super::TAG_OVERFLOW);
-        let kt_total = 1 + len;
-        let top = env.ctx.heap.young_top;
-        let keys_tuple = if !any_key_ov
-            && let Some(end) = top.checked_add(kt_total)
-            && let Some(dst) = env.ctx.heap.young.get_mut(top..end)
-            && let Some((hdr_slot, key_slots)) = dst.split_first_mut()
-        {
-            *hdr_slot = RawWord::key_tuple_header(len, flags);
-            for (slot, &k) in key_slots.iter_mut().zip(k_sub.iter()) {
-                *slot = k;
-            }
-            env.ctx.heap.young_top = end;
-            RawWord::direct(super::TAG_BOXED, super::SPACE_YOUNG, top)
-        } else {
-            env.ctx.heap.overflow_mut().alloc_key_tuple(flags, k_sub)
-        };
+        let flags = super::compute_flatmap_flags(k_sub);
+        let keys_tuple = super::alloc_flatmap_keys(&mut env.ctx.heap, k_sub);
 
         let any_fm_ov = (keys_tuple.0 & super::TAG_MASK) == super::TAG_OVERFLOW
             || v_sub

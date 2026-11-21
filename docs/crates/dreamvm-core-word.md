@@ -24,11 +24,11 @@ buffers, scheduler, I/O, or bytecode decoder.
   (`TAG_FORWARD = 0b110`), and mid-turn overflow references
   (`TAG_OVERFLOW = 0b111`).
 - **Boxed headers (`HeaderWord`, `HeaderSubtag`).** Encodes canonical 7-bit
-  subtags (`HDR_TUPLE`, `HDR_KEY_TUPLE`, `HDR_FLATMAP`, `HDR_HAMT_NODE`,
+  subtags (`HDR_TUPLE`, `HDR_FLATMAP`, `HDR_HAMT_NODE`,
   `HDR_BIG_INT`, `HDR_FLOAT`, `HDR_HEAP_BIN`, `HDR_SUB_BIN`, `HDR_REFC_BIN`,
   `HDR_MATCH_CTX`, `HDR_CLOSURE`, `HDR_COLD_HANDLE`, `HDR_NATIVE_REC`,
   `HDR_LOCAL_REF`, `HDR_EXTERNAL_ID`), 8-bit subtag flags (such as
-  `KEY_TUPLE_FLAG_ALL_ATOMS`, `KEY_TUPLE_FLAG_SORTED_CANON`, and
+  `FLATMAP_FLAG_ALL_ATOMS`, `FLATMAP_FLAG_SORTED_CANON`, and
   `BIG_INT_FLAG_NEGATIVE`), 49-bit payload lengths or bitmaps, and the
   register-only `ERR_SENTINEL_TAG` (`0x7D`).
 - **Branded turn words and infallible adapters.** `BrandWord<'turn>` carries an

@@ -1,7 +1,7 @@
 //! Real OTP 29 `.beam` loader (`#![forbid(unsafe_code)]`) over `erly-beam-format` +
 //! `erly-beam-disasm`:
 //! - Materializes `LitT` and inline compound literals (`Tuple`, `List`, `Binary`, `BitBinary`,
-//!   `Float`, `FlatMap` + canonical `KeyTuple`, `HAMT` `> 32` keys, `Export`) directly into
+//!   `Float`, `FlatMap` + canonical keys tuple, `HAMT` `> 32` keys, `Export`) directly into
 //!   `CodeModule`'s `SPACE_LITERAL` word buffer (`0` runtime deserialization per turn!).
 //! - Lowers OTP 29 bytecode into a 1-word-per-PC `BytecodeStream` (`Box<[Insn], OriginAlloc<Code>>`)
 //!   and `OriginAlloc<Code>`-accounted side-tables (`JumpTableDesc`, `ExportIC`, `MapKeyIC`,
@@ -15,7 +15,7 @@ use dreamvm_core_heap::OriginAlloc;
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
 use dreamvm_core_heap::bs_create::{BSF_ALIGNED, BSF_EXACT, BSF_LITTLE, BSF_NATIVE, BSF_SIGNED};
 use dreamvm_core_heap::hamt::alloc_hamt_from_pairs;
-use dreamvm_core_heap::region::{RegionOwner, compute_key_tuple_flags, pack_bytes_le_into_slice};
+use dreamvm_core_heap::region::{RegionOwner, compute_flatmap_flags, pack_bytes_le_into_slice};
 use dreamvm_core_heap::term_cmp::flatmap_key_cmp;
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, RawWord, SMALL_MAX, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG,
@@ -996,18 +996,11 @@ impl<'a> LowerCtx<'a> {
                 .map_err(BeamLoadError::AtomTableFull),
             Term::Nil => Ok(RawWord::nil()),
             Term::Tuple(elems) => {
-                if elems.is_empty() {
-                    return Ok(RawWord::EMPTY_TUPLE);
-                }
                 let mut child_words = Vec::with_capacity(elems.len());
                 for e in elems {
                     child_words.push(self.materialize_etf_term(e)?);
                 }
-                let idx = self.lit_words.len();
-                self.lit_words
-                    .push(RawWord::tuple_header(child_words.len()));
-                self.lit_words.extend_from_slice(&child_words);
-                Ok(RawWord::direct(TAG_TUPLE, SPACE_LITERAL, idx))
+                Ok(self.push_lit_tuple(&child_words))
             }
             Term::List { elements, tail } => {
                 let mut cur = self.materialize_etf_term(tail)?;
@@ -1054,12 +1047,8 @@ impl<'a> LowerCtx<'a> {
                 if kv.len() <= FLATMAP_LITERAL_LIMIT {
                     let keys: Vec<RawWord> = kv.iter().map(|(k, _)| *k).collect();
                     let vals: Vec<RawWord> = kv.iter().map(|(_, v)| *v).collect();
-                    let flags = compute_key_tuple_flags(&keys);
-                    let kt_idx = self.lit_words.len();
-                    self.lit_words
-                        .push(RawWord::key_tuple_header(keys.len(), flags));
-                    self.lit_words.extend_from_slice(&keys);
-                    let kt_word = RawWord::direct(TAG_BOXED, SPACE_LITERAL, kt_idx);
+                    let flags = compute_flatmap_flags(&keys);
+                    let kt_word = self.push_lit_tuple(&keys);
 
                     let fm_idx = self.lit_words.len();
                     self.lit_words
@@ -1090,6 +1079,17 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// Sorts literal map pairs into map-key order; `false` when two keys are equal.
+    /// Appends an ordinary tuple to the literal area; `{}` is the immediate empty tuple.
+    fn push_lit_tuple(&mut self, elems: &[RawWord]) -> RawWord {
+        if elems.is_empty() {
+            return RawWord::EMPTY_TUPLE;
+        }
+        let idx = self.lit_words.len();
+        self.lit_words.push(RawWord::tuple_header(elems.len()));
+        self.lit_words.extend_from_slice(elems);
+        RawWord::direct(TAG_TUPLE, SPACE_LITERAL, idx)
+    }
+
     fn sort_lit_map_pairs(&self, kv: &mut [(RawWord, RawWord)]) -> bool {
         if kv.len() < 2 {
             return true;
@@ -1917,12 +1917,7 @@ impl<'a> LowerCtx<'a> {
                         .collect();
                     self.sort_lit_map_pairs(&mut kv_tmp);
                     let sorted_keys: Vec<RawWord> = kv_tmp.iter().map(|(k, _)| *k).collect();
-                    let flags = compute_key_tuple_flags(&sorted_keys);
-                    let kt_idx = self.lit_words.len();
-                    self.lit_words
-                        .push(RawWord::key_tuple_header(sorted_keys.len(), flags));
-                    self.lit_words.extend_from_slice(&sorted_keys);
-                    Some(RawWord::direct(TAG_BOXED, SPACE_LITERAL, kt_idx))
+                    Some(self.push_lit_tuple(&sorted_keys))
                 } else {
                     None
                 };
@@ -3271,12 +3266,7 @@ impl<'a> LowerCtx<'a> {
                 fields_out.push((f_atom, def_op));
             }
 
-            let kt_flags = compute_key_tuple_flags(&field_atoms_raw);
-            let kt_idx = self.lit_words.len();
-            self.lit_words
-                .push(RawWord::key_tuple_header(field_atoms_raw.len(), kt_flags));
-            self.lit_words.extend_from_slice(&field_atoms_raw);
-            let keys_lit_word = RawWord::direct(TAG_BOXED, SPACE_LITERAL, kt_idx);
+            let keys_lit_word = self.push_lit_tuple(&field_atoms_raw);
 
             let rec_name_atom = self.atoms.intern(rec_name_str);
             self.record_defs.push(RecordDefDesc {

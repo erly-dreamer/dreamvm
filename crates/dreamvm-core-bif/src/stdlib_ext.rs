@@ -9,15 +9,16 @@ use core::hint::cold_path;
 
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
 use dreamvm_core_heap::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_with_descriptor_raw,
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
+    alloc_flatmap_with_descriptor_raw,
 };
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
-use dreamvm_core_heap::region::{HeapMut, compute_key_tuple_flags, pack_bytes_le_into_slice};
+use dreamvm_core_heap::region::{HeapMut, compute_flatmap_flags, pack_bytes_le_into_slice};
 use dreamvm_core_word::{
     AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
-    HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
-    HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG,
-    NIL_RAW, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
+    HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW,
+    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::registry::{CoreBifEntry, CoreBifEnv};
@@ -1404,9 +1405,9 @@ pub fn bif_maps_keys<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -> 
             return BifRet::ok(BifVal::nil());
         }
         if let Some(&kt_word) = tail.get(1)
-            && let Some(kt_tail) = read.object_tail(kt_word, TAG_BOXED)
+            && let Some(kt_tail) = read.object_tail(kt_word, TAG_TUPLE)
             && let Some(&kt_hdr) = kt_tail.first()
-            && (kt_hdr.0 & HDR_SUBTAG_MASK) == HDR_KEY_TUPLE
+            && (kt_hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
             && RawWord::header_payload(kt_hdr.0) == arity
             && let Some(keys) = kt_tail.get(1..1 + arity)
             && let Some(need) = arity.checked_mul(2)
@@ -1581,23 +1582,8 @@ pub fn bif_maps_from_list<'call>(
         unique.sort_by(|(ka, _), (kb, _)| heap_flatmap_key_cmp(&ctx.heap, atoms, *ka, *kb));
         let keys: Vec<RawWord> = unique.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = unique.iter().map(|(_, v)| *v).collect();
-        let flags = compute_key_tuple_flags(&keys);
-        let any_overflow = keys.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
-        let kt_need = 1 + keys.len();
-        let top = ctx.heap.young_top;
-        let kt_word = if !any_overflow
-            && let Some(end) = top.checked_add(kt_need)
-            && let Some(dst) = ctx.heap.young.get_mut(top..end)
-        {
-            dst[0] = RawWord::key_tuple_header(keys.len(), flags);
-            if let Some(payload) = dst.get_mut(1..) {
-                payload.copy_from_slice(&keys);
-            }
-            ctx.heap.young_top = end;
-            RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-        } else {
-            ctx.heap.overflow_mut().alloc_key_tuple(flags, &keys)
-        };
+        let flags = compute_flatmap_flags(&keys);
+        let kt_word = alloc_flatmap_keys(&mut ctx.heap, &keys);
         return BifRet::from_heap_result(alloc_flatmap_with_descriptor_raw(
             &mut ctx.heap,
             flags,
@@ -2096,7 +2082,7 @@ fn otp_term_type(heap: &HeapMut<'_>, w: RawWord) -> Option<&'static str> {
     let tail = heap.object_tail(w, TAG_BOXED)?;
     let hdr = tail.first()?.0;
     let name = match hdr & HDR_SUBTAG_MASK {
-        HDR_TUPLE | HDR_KEY_TUPLE => "tuple",
+        HDR_TUPLE => "tuple",
         HDR_FLATMAP => "flatmap",
         HDR_HAMT_NODE if RawWord::is_hamt_head(hdr) => "hashmap",
         HDR_HAMT_NODE => "hashmap_node",
@@ -2135,9 +2121,9 @@ fn otp_term_type(heap: &HeapMut<'_>, w: RawWord) -> Option<&'static str> {
     Some(name)
 }
 
-/// `erts_internal:map_to_tuple_keys/1` (`erl_map.c`): a flatmap's keys as a tuple. OTP
-/// returns the map's own keys tuple; DREAM's keys tuple is not a tuple value, so this
-/// returns a tuple of the same keys, which `erts_debug:size/1` counts the same way.
+/// `erts_internal:map_to_tuple_keys/1` (`erl_map.c`): a flatmap's own keys tuple, as on
+/// OTP. Map versions that share a key set share this tuple, so `erts_debug:same/2` can
+/// observe it. A large (hash) map has no keys tuple and raises `badarg`.
 fn cbif_erts_internal_map_to_tuple_keys_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -2147,18 +2133,8 @@ fn cbif_erts_internal_map_to_tuple_keys_1<'call>(
     };
     let tail = env.ctx.heap.object_tail(a0.raw(), TAG_BOXED);
     match tail.and_then(|t| Some((t.first()?.0, t.get(1).copied()))) {
-        Some((hdr, _)) if hdr & HDR_SUBTAG_MASK == HDR_FLATMAP => {
-            let keys: Vec<RawWord> = collect_map_pairs_in_heap(&env.ctx.heap, a0.raw())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect();
-            let tuple = if keys.is_empty() {
-                RawWord(EMPTY_TUPLE_RAW)
-            } else {
-                env.ctx.heap.alloc_tuple(&keys)
-            };
-            BifRet::ok(BifVal::from_raw_unchecked_call(tuple))
+        Some((hdr, Some(keys))) if hdr & HDR_SUBTAG_MASK == HDR_FLATMAP => {
+            BifRet::ok(BifVal::from_raw_unchecked_call(keys))
         }
         Some((hdr, _)) if hdr & HDR_SUBTAG_MASK == HDR_HAMT_NODE => BifRet::err(BifErr::BadArg),
         _ => {

@@ -21,7 +21,7 @@ composition roots retain its registrations through
 ## Resident map boundary
 
 All map operations act directly on the calling actor's `RegionOwner` heap
-(`FlatMap` with shared `KeyTuple` up to `MAX_FLATMAP_ARITY = 32` pairs, and
+(`FlatMap` with a shared keys tuple up to `MAX_FLATMAP_ARITY = 32` pairs, and
 OTP's 16-way `HDR_HAMT_NODE` hash tries above 32 pairs):
 
 - **Non-map rejection**: `update/3` and `take/2` validate `HDR_FLATMAP` or

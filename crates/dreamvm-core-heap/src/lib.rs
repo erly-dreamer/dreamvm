@@ -9,7 +9,7 @@
 //! - `region` (`#[forbid(unsafe_code)]`): `RegionOwner`, `TurnRead<'a, 'turn>`, `HeapMut<'a>`,
 //!   `OffHeapBinTable`, `bin_vheap`, `std::mem::DropGuard` transactional young allocation, and
 //!   4-phase Cheney copying Minor GC + `OverflowScratch` DAG relocation.
-//! - `flatmap` (`#[forbid(unsafe_code)]`): `FlatMap` + `KeyTuple`, 100% safe SSE4.1 value-SIMD
+//! - `flatmap` (`#[forbid(unsafe_code)]`): `FlatMap` + shared keys tuple, 100% safe SSE4.1 value-SIMD
 //!   atom scan (`find_atom_key_simd_sse41`), 1-slot `MapKeyIC`, and XMM `update_map_exact_raw`.
 //! - `hamt` (`#[forbid(unsafe_code)]`): OTP's large-map hash trie (16-way nodes over the
 //!   64-bit `erts_internal_hash`) and `FlatMap(32) -> HAMT(33)` promotion.
@@ -93,6 +93,6 @@ pub use origin_alloc::{AllocCategory, Binary, Code, Ets, OriginAlloc, OriginStat
 pub use region::{
     BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, HeapErr, HeapMut, MaxHeapSize, MinorGcStats,
     OffHeapBinTable, OverflowScratch, ProcWordVec, RawBifParts, RegionOwner, TrackedBinBox,
-    TrackedBinVec, TurnRead, compute_key_tuple_flags, decode_header_layout,
+    TrackedBinVec, TurnRead, compute_flatmap_flags, decode_header_layout,
     pack_bytes_le_into_proc_vec, pack_bytes_le_into_slice, pack_bytes_le_into_std_vec,
 };

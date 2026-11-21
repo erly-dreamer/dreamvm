@@ -30,8 +30,8 @@ use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{RegionOwner, TurnRead};
 use dreamvm_core_word::{
-    ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, BrandWord, HDR_FLATMAP, HDR_KEY_TUPLE,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, BrandWord, HDR_FLATMAP, HDR_SUBTAG_MASK, HDR_TUPLE,
+    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
 use crate::kernel::{DetachedTerm, alloc_kernel_ref_id, pack_alias_ref_id};
@@ -295,7 +295,7 @@ impl<'a, 'turn, T: BeamDecode<'a, 'turn>, E: BeamDecode<'a, 'turn>> BeamDecode<'
     }
 }
 
-/// Lock-free `O(1)` `KeyTuple` field-offset inline cache for decoding Rust structs from
+/// Lock-free `O(1)` keys-tuple field-offset inline cache for decoding Rust structs from
 /// BEAM `FlatMap`s / Elixir `%Struct{}` maps without hashing (`09` §2.2).
 pub struct FlatMapFieldCache {
     packed: AtomicU64,
@@ -333,9 +333,12 @@ impl FlatMapFieldCache {
         }
         let arity = RawWord::header_payload(hdr);
         let kt = *s.get(idx + 1)?;
+        if kt.tag() != TAG_TUPLE {
+            return None;
+        }
         let ks = read.space_slice(kt.0);
         let kt_idx = kt.ptr_index();
-        if (ks.get(kt_idx)?.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
+        if (ks.get(kt_idx)?.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
             return None;
         }
         let target_key = RawWord::atom(field_atom);

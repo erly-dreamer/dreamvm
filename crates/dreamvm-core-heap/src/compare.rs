@@ -13,10 +13,10 @@ use core::hint::cold_path;
 
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
-    HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE,
-    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
-    IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, RawWord, TAG_BOXED, TAG_CONS,
-    TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
+    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_ATOM_TAG,
+    IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK,
+    TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::bigint::{cmp_bigint_f64, cmp_i64_f64_lossless, cmp_int_slices};
@@ -1330,13 +1330,13 @@ pub(crate) fn collect_map_pairs<'a, S: CompareSource<'a>>(
             let Some(&kt_word) = s.get(1) else {
                 return out;
             };
-            let Some(ks_tail) = src.object_tail(kt_word, TAG_BOXED) else {
+            let Some(ks_tail) = src.object_tail(kt_word, TAG_TUPLE) else {
                 return out;
             };
             let Some(&kt_hdr) = ks_tail.first() else {
                 return out;
             };
-            if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
+            if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
                 return out;
             }
             if let (Some(keys), Some(vals)) = (ks_tail.get(1..1 + arity), s.get(2..2 + arity)) {

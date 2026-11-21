@@ -34,14 +34,15 @@ use dreamvm_core_heap::compare::{
     flatmap_key_cmp_in_heap,
 };
 use dreamvm_core_heap::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_with_descriptor_raw,
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw, alloc_flatmap_sharing_keys,
+    alloc_flatmap_with_descriptor_raw, flatmap_keys_word,
 };
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, HeapErr, HeapMut, OffHeapBinTable,
     OverflowScratch, ProcWordVec, RegionOwner, TrackedBinBox, TurnRead, alloc_tracked_bin_box,
-    decode_header_layout,
+    compute_flatmap_flags, decode_header_layout,
 };
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
@@ -1310,7 +1311,7 @@ fn map_lookup_in_state(
             }
             let &kt_word = tail.get(1).ok_or(NifError::BadArg)?;
             let kt_tail = heap
-                .object_tail(kt_word, TAG_BOXED)
+                .object_tail(kt_word, TAG_TUPLE)
                 .ok_or(NifError::BadArg)?;
             let keys = kt_tail.get(1..1 + arity).ok_or(NifError::BadArg)?;
             let vals = tail.get(2..2 + arity).ok_or(NifError::BadArg)?;
@@ -1346,7 +1347,7 @@ fn map_put_in_state(
                     if arity == 0 {
                         true
                     } else if let Some(&kt_word) = tail.get(1)
-                        && let Some(kt_tail) = st.heap.object_tail(kt_word, TAG_BOXED)
+                        && let Some(kt_tail) = st.heap.object_tail(kt_word, TAG_TUPLE)
                         && let Some(keys) = kt_tail.get(1..1 + arity)
                     {
                         keys.iter().all(|k| is_immediate_word(*k))
@@ -1374,6 +1375,12 @@ fn map_put_in_state(
         .find(|(k, _)| beam_eq_exact_in_heap(&st.heap, *k, key))
     {
         *existing_val = val;
+        if flatmap_keys_word(&st.heap, map).is_some() {
+            // The key set is unchanged, so the new version shares the keys tuple.
+            let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
+            return alloc_flatmap_sharing_keys(&mut st.heap, map, &vals)
+                .map_err(NifError::from_heap_err);
+        }
     } else {
         pairs.push((key, val));
     }
@@ -1405,25 +1412,8 @@ fn build_map_from_unique_pairs(
         }
         let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-        let flags = 0u8;
-        let any_ov_k = keys.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
-        let total_k = 1 + keys.len();
-        let top = st.heap.young_top;
-        let kt_word = if !any_ov_k
-            && let Some(end) = top.checked_add(total_k)
-            && let Some(dst) = st.heap.young.get_mut(top..end)
-            && let Some((hdr_slot, body_slots)) = dst.split_first_mut()
-            && body_slots.len() == keys.len()
-        {
-            *hdr_slot = RawWord::key_tuple_header(keys.len(), flags);
-            for (d, s) in body_slots.iter_mut().zip(keys.iter()) {
-                *d = *s;
-            }
-            st.heap.young_top = end;
-            RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-        } else {
-            st.heap.overflow_mut().alloc_key_tuple(flags, &keys)
-        };
+        let flags = compute_flatmap_flags(&keys);
+        let kt_word = alloc_flatmap_keys(&mut st.heap, &keys);
         return alloc_flatmap_with_descriptor_raw(&mut st.heap, flags, kt_word, &vals)
             .map_err(NifError::from_heap_err);
     }

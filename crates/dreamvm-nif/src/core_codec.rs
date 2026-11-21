@@ -20,7 +20,7 @@
 //!
 //! - [`CachedAtomKey`] pre-interned atom resolution (without interning untrusted
 //!   atoms during decode),
-//! - [`FlatMapFieldCache`] 1-slot `HDR_KEY_TUPLE` field-offset inline caching
+//! - [`FlatMapFieldCache`] 1-slot keys-tuple field-offset inline caching
 //!   with automatic `HAMT` fallback for maps larger than 32 keys, and
 //! - zero-copy `&'turn [u8]` / `&'turn str` borrows from off-heap `RefcBin`
 //!   buffers paired with [`TurnByteScratch`] for inline `<= 64`-byte `HeapBin`s.
@@ -49,7 +49,7 @@ use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, fin
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
-    HeapMut, OffHeapBinTable, RegionOwner, TurnRead, compute_key_tuple_flags, decode_header_layout,
+    HeapMut, OffHeapBinTable, RegionOwner, TurnRead, compute_flatmap_flags, decode_header_layout,
     ensure_proc_vec_space, pack_bytes_le_into_slice,
 };
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
@@ -60,7 +60,7 @@ use dreamvm_core_word::erly_bridge::{
 };
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
-    EMPTY_TUPLE_RAW, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_HAMT_NODE, HDR_KEY_TUPLE, HDR_SUBTAG_MASK,
+    EMPTY_TUPLE_RAW, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, HDR_TUPLE,
     HeaderSubtag, HeaderWord, NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN,
     SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
 };
@@ -312,7 +312,7 @@ impl CachedAtomKey {
     }
 }
 
-/// Lock-free 1-slot `KeyTuple` field-offset inline cache for decoding Rust
+/// Lock-free 1-slot keys-tuple field-offset inline cache for decoding Rust
 /// structs from BEAM `FlatMap`s / Elixir `%Struct{}` maps without hashing,
 /// falling back to `HAMT` lookup when map arity exceeds 32 keys.
 pub struct FlatMapFieldCache {
@@ -383,13 +383,13 @@ impl FlatMapFieldCache {
             };
             let ks = read.space_slice(kt.0);
             let kt_idx = kt.ptr_index();
-            let Some(&kt_hdr) = ks.get(kt_idx) else {
+            let Some(&kt_hdr) = ks.get(kt_idx).filter(|_| kt.tag() == TAG_TUPLE) else {
                 return Err(CoreDecodeError::WrongType {
                     expected: "map",
                     actual: "invalid key tuple",
                 });
             };
-            if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
+            if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
                 return Err(CoreDecodeError::WrongType {
                     expected: "map",
                     actual: "non-key-tuple flatmap",
@@ -1791,7 +1791,7 @@ impl TermSink for InlineWordsSink<'_> {
         &mut self,
         _pairs: &[(RawWord, RawWord)],
     ) -> Result<RawWord, CoreEncodeError> {
-        // Maps require a KeyTuple + FlatMap header (`>= 3` words plus key descriptor),
+        // Maps require a keys tuple + FlatMap header (`>= 3` words plus key descriptor),
         // so promote directly to `DetachedTermSlab`.
         Err(CoreEncodeError::InlineCapacityExceeded)
     }
@@ -3007,15 +3007,16 @@ fn copy_turn_read_to_slab(
     }
 
     let mut memo: HashMap<(u8, usize), RawWord> = HashMap::new();
-    let mut fixup_ranges: Vec<(usize, usize, bool)> = Vec::new();
-    // Headers of copied external pids, ports, and references, by position.
-    let mut external_ids: Vec<usize> = Vec::new();
+    let mut fixup_ranges: Vec<(usize, usize)> = Vec::new();
+    // Headers that depend on remapped identities, by position: copied external pids, ports
+    // and references, and flatmaps, whose flags describe their (atom) keys.
+    let mut remapped_headers: Vec<usize> = Vec::new();
 
     let alloc_shallow = |w: RawWord,
                          owner: &mut RegionOwner,
                          memo: &mut HashMap<(u8, usize), RawWord>,
-                         fixup_ranges: &mut Vec<(usize, usize, bool)>,
-                         external_ids: &mut Vec<usize>|
+                         fixup_ranges: &mut Vec<(usize, usize)>,
+                         remapped_headers: &mut Vec<usize>|
      -> Result<RawWord, CoreEncodeError> {
         if !w.is_direct_ptr() {
             return Ok(w);
@@ -3038,7 +3039,7 @@ fn copy_turn_read_to_slab(
             owner.young_top = dst + 2;
             let new_w = RawWord::direct(TAG_CONS, dreamvm_core_word::SPACE_YOUNG, dst);
             memo.insert((space, idx), new_w);
-            fixup_ranges.push((dst, 2, false));
+            fixup_ranges.push((dst, 2));
             Ok(new_w)
         } else {
             let hdr = src_slice.get(idx).ok_or(CoreEncodeError::SystemLimit)?.0;
@@ -3065,17 +3066,15 @@ fn copy_turn_read_to_slab(
                 let new_bin_id = owner.bins.alloc_shared_bytes(bytes);
                 owner.young[dst + 1] = RawWord(u64::from(new_bin_id));
             }
-            if (hdr & HDR_SUBTAG_MASK) == HDR_EXTERNAL_ID {
-                external_ids.push(dst);
+            if matches!(hdr & HDR_SUBTAG_MASK, HDR_EXTERNAL_ID | HDR_FLATMAP) {
+                remapped_headers.push(dst);
             }
             let new_w = RawWord::direct(tag, dreamvm_core_word::SPACE_YOUNG, dst);
             memo.insert((space, idx), new_w);
-            let is_key_tuple = (hdr & HDR_SUBTAG_MASK) == HDR_KEY_TUPLE;
             if layout.traced_end > layout.traced_start {
                 fixup_ranges.push((
                     dst + layout.traced_start,
                     layout.traced_end - layout.traced_start,
-                    is_key_tuple,
                 ));
             }
             Ok(new_w)
@@ -3087,11 +3086,11 @@ fn copy_turn_read_to_slab(
         &mut owner,
         &mut memo,
         &mut fixup_ranges,
-        &mut external_ids,
+        &mut remapped_headers,
     )?;
     let mut cursor = 0;
     while cursor < fixup_ranges.len() {
-        let (start, count, is_key_tuple) = fixup_ranges[cursor];
+        let (start, count) = fixup_ranges[cursor];
         cursor += 1;
         for pos in start..start + count {
             let child = owner.young[pos];
@@ -3101,7 +3100,7 @@ fn copy_turn_read_to_slab(
                     &mut owner,
                     &mut memo,
                     &mut fixup_ranges,
-                    &mut external_ids,
+                    &mut remapped_headers,
                 )?
             } else if let (Some(atom_id), Some(remap)) = (child.as_atom(), remap.as_mut()) {
                 remap.atom(atom_id)?
@@ -3110,15 +3109,27 @@ fn copy_turn_read_to_slab(
             };
             owner.young[pos] = rewritten;
         }
-        if is_key_tuple && remap.is_some() {
-            let flags = compute_key_tuple_flags(&owner.young[start..start + count]);
-            owner.young[start - 1] = RawWord::key_tuple_header(count, flags);
-        }
     }
 
     if let Some(remap) = remap.as_mut() {
-        for pos in external_ids {
+        for pos in remapped_headers {
             let hdr = HeaderWord(owner.young[pos].0);
+            if hdr.subtag_raw() == HDR_FLATMAP {
+                // Every keys tuple is copied by now, so the remapped keys set the flags.
+                let keys = owner.young[pos + 1];
+                let n = hdr.payload();
+                let flags = if keys == RawWord::EMPTY_TUPLE {
+                    compute_flatmap_flags(&[])
+                } else {
+                    let k = keys.ptr_index() + 1;
+                    owner
+                        .young
+                        .get(k..k + n)
+                        .map_or(hdr.flags(), compute_flatmap_flags)
+                };
+                owner.young[pos] = RawWord::flatmap_header(n, flags);
+                continue;
+            }
             let slot = remap.node(NodeSlot(hdr.payload() as u32))?;
             owner.young[pos] = RawWord(
                 HeaderWord::new(HeaderSubtag::ExternalId, hdr.flags(), u64::from(slot.0)).0,

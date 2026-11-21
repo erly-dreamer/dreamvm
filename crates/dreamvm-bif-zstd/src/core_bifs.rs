@@ -9,12 +9,12 @@ use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::{from_i64, from_u64, read_bigint_limbs, to_i64_in_heap};
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::{alloc_cold_handle_in_heap, read_cold_handle_in_heap};
-use dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw;
-use dreamvm_core_heap::region::{TurnRead, compute_key_tuple_flags};
+use dreamvm_core_heap::flatmap::{alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw};
+use dreamvm_core_heap::region::{TurnRead, compute_flatmap_flags};
 use dreamvm_core_heap::term_cmp::flatmap_key_cmp;
 use dreamvm_core_word::{
-    ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_CONS, TAG_TUPLE,
+    ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, RawWord, SPACE_YOUNG, TAG_CONS,
+    TAG_TUPLE,
 };
 use dreamvm_resources::Resource;
 
@@ -805,17 +805,8 @@ fn cbif_frame_header<'call>(
     }
     let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
     let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-    let flags = compute_key_tuple_flags(&keys);
-    let top = env.ctx.heap.young_top;
-    let kt_need = 1 + keys.len();
-    let kt_w = if let Some(dst) = env.ctx.heap.young.get_mut(top..top + kt_need) {
-        dst[0] = RawWord::key_tuple_header(keys.len(), flags);
-        dst[1..].copy_from_slice(&keys);
-        env.ctx.heap.young_top = top + kt_need;
-        RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-    } else {
-        env.ctx.heap.overflow_mut().alloc_key_tuple(flags, &keys)
-    };
+    let flags = compute_flatmap_flags(&keys);
+    let kt_w = alloc_flatmap_keys(&mut env.ctx.heap, &keys);
     let Ok(map_w) = alloc_flatmap_with_descriptor_raw(&mut env.ctx.heap, flags, kt_w, &vals) else {
         return BifRet::err(BifErr::SystemLimit);
     };

@@ -751,8 +751,8 @@ fn heap_mut_tag_overflow_spill_and_zero_recursion_5000_deep_structures() {
                 .1;
                 deep_map = dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw(
                     heap,
-                    dreamvm_core_word::KEY_TUPLE_FLAG_ALL_ATOMS
-                        | dreamvm_core_word::KEY_TUPLE_FLAG_SORTED_CANON,
+                    dreamvm_core_word::FLATMAP_FLAG_ALL_ATOMS
+                        | dreamvm_core_word::FLATMAP_FLAG_SORTED_CANON,
                     kt,
                     &[deep_map],
                 )
