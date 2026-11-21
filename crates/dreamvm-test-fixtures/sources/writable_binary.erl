@@ -48,9 +48,11 @@ greet(Name) ->
     <<"hello, ", Name/binary>>.
 
 %% Keep the completed binary live across a confirmed explicit major collection.
+%% The collection count is VM-wide, so only its change across that collection
+%% belongs to this call.
 build_collect(N) ->
     Binary = build(N),
     {Before, _, 0} = erlang:statistics(garbage_collection),
     true = erlang:garbage_collect(),
     {After, _, 0} = erlang:statistics(garbage_collection),
-    {Before, After, Binary}.
+    {After - Before, Binary}.

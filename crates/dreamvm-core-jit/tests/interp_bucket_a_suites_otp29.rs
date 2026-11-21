@@ -1440,17 +1440,19 @@ fn suite_08_private_append_writable_binary() {
         true,
     );
     let Term::Tuple(parts) = &collected else {
-        panic!("expected {{Before, After, Binary}}: {collected:?}");
+        panic!("expected {{Collections, Binary}}: {collected:?}");
     };
-    assert_eq!(parts.len(), 3);
+    assert_eq!(parts.len(), 2);
     let as_i64 = |t: &Term| match t {
         Term::SmallInteger(u) => i64::from(*u),
         Term::Integer(i) => i64::from(*i),
         other => panic!("expected integer: {other:?}"),
     };
-    assert!(as_i64(&parts[1]) > as_i64(&parts[0]));
+    // `statistics(garbage_collection)` counts the whole VM, so the engines agree
+    // only on how many collections this call's explicit one added.
+    assert!(as_i64(&parts[0]) >= 1);
     let expected: Vec<u8> = (0..4096usize).map(|i| (i & 0xFF) as u8).collect();
-    assert_eq!(parts[2], Term::Binary(expected));
+    assert_eq!(parts[1], Term::Binary(expected));
 }
 
 #[test]
