@@ -5385,4 +5385,70 @@ mod wire_decode_tests {
         // OTP rejects a first number of 2^18 or more in its own node's reference.
         assert!(local_ref_words([1 << 18, 0, 0], Some(&table)).is_none());
     }
+
+    /// `{[1, 2], "ab", <<"xyzw">>, #{0 => 0, ..., 39 => 39}}`: a tuple, list,
+    /// string, binary and a 40-pair map, whose OTP units are known.
+    fn mixed_term_v131() -> Vec<u8> {
+        let mut b = vec![ETF_VERSION_MAGIC, TAG_SMALL_TUPLE_EXT, 4];
+        b.extend([TAG_LIST_EXT, 0, 0, 0, 2, TAG_SMALL_INTEGER_EXT, 1]);
+        b.extend([TAG_SMALL_INTEGER_EXT, 2, TAG_NIL_EXT]);
+        b.extend([TAG_STRING_EXT, 0, 2, b'a', b'b']);
+        b.extend([TAG_BINARY_EXT, 0, 0, 0, 4, b'x', b'y', b'z', b'w']);
+        b.extend([TAG_MAP_EXT, 0, 0, 0, 40]);
+        for i in 0..40 {
+            b.extend([TAG_SMALL_INTEGER_EXT, i, TAG_SMALL_INTEGER_EXT, i]);
+        }
+        b
+    }
+
+    #[test]
+    fn a_decode_in_one_unit_slices_builds_the_same_term_and_bills_otp_units() {
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+        let ctx = EtfContext {
+            atoms: &atoms,
+            nodes: &nodes,
+            local_id: &local_id,
+        };
+        let bytes = mixed_term_v131();
+        let (whole, used) = decode_etf_v131_to_detached(
+            &bytes,
+            &atoms,
+            &nodes,
+            &local_id,
+            EtfDecodeOpts::default(),
+        )
+        .expect("whole decode");
+        assert_eq!(used, bytes.len());
+
+        let mut cursor = EtfDecodeCursor::default();
+        let mut slab = DetachedEtfSlab::new();
+        let mut slices = 0;
+        let used_body = loop {
+            slices += 1;
+            let limit = cursor.units() + 1;
+            match decode_etf_body_slice_to_detached(
+                &bytes[1..],
+                &mut cursor,
+                &mut slab,
+                ctx,
+                EtfDecodeOpts::default(),
+                limit,
+            )
+            .expect("sliced decode")
+            {
+                DecodeSlice::Done { used, .. } => break used,
+                DecodeSlice::Paused => {}
+            }
+        };
+        assert_eq!(1 + used_body, bytes.len());
+        assert_eq!(slab.root, whole.root);
+        assert_eq!(slab.words, whole.words);
+        // Two a term (tuple, list, 2 ints, nil, string, binary, map, 80
+        // ints: 88 terms), the tuple's arity 4, the list's length 2, the
+        // string's 2, and nothing for 4 binary bytes.
+        assert_eq!(cursor.units(), 2 * 88 + 4 + 2 + 2);
+        assert!(slices > 80, "every slice of one unit gives up: {slices}");
+    }
 }
