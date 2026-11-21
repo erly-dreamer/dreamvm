@@ -414,7 +414,8 @@ impl RegionOwner {
         let otp_words = self
             .with_heap_mut(|heap| otp_terms_words(heap, &copies, TermWords::Shared, usize::MAX))
             .map_or(0, |(words, _)| words);
-        self.old_otp_extra = otp_words.saturating_sub(self.old_top);
+        self.old_otp_extra =
+            u32::try_from(otp_words.saturating_sub(self.old_top)).unwrap_or(u32::MAX);
     }
 }
 

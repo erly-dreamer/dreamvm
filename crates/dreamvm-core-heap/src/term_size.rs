@@ -5,10 +5,10 @@
 //! in OTP's layout rather than read from DREAM's heap.
 
 use dreamvm_core_word::{
-    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HeaderWord, RawWord, SPACE_LITERAL, TAG_BOXED, TAG_CONS, TAG_MASK,
-    TAG_OVERFLOW, TAG_TUPLE,
+    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP,
+    HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN,
+    HDR_SUB_BIN, HDR_SUBTAG_MASK, HeaderWord, RawWord, SPACE_LITERAL, TAG_BOXED, TAG_CONS,
+    TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::binary::unwrap_bit_window_in_heap;
@@ -195,6 +195,9 @@ pub fn otp_terms_words(
                 HDR_CLOSURE if !skips_literals => words = words.saturating_add(2),
                 HDR_CLOSURE => {}
                 HDR_LOCAL_REF => words = words.saturating_add(3),
+                // A resource or other magic reference is OTP's `ErtsMRefThing`
+                // (erl_term.h): a header, the magic binary, and the off-heap link.
+                HDR_COLD_HANDLE => words = words.saturating_add(3),
                 HDR_EXTERNAL_ID => {
                     let kind = HeaderWord(hdr.0).flags() & 0b11;
                     let size = if kind == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF {
@@ -209,4 +212,18 @@ pub fn otp_terms_words(
         }
     }
     words
+}
+
+/// The words OTP's layout of the heap object with header `hdr` takes beyond DREAM's
+/// (`decode_header_layout`): OTP's flatmap and heap bits carry a size word, its
+/// off-heap binary is an `ErlSubBits` over a `BinRef` (eight words against two),
+/// its sub-binary a five-word `ErlSubBits`, and its refs and magic refs three words
+/// (erl_map.h, erl_bits.h, erl_term.h).
+#[must_use]
+pub fn otp_extra_words(hdr: u64) -> u32 {
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_FLATMAP | HDR_HEAP_BIN | HDR_SUB_BIN | HDR_LOCAL_REF | HDR_COLD_HANDLE => 1,
+        HDR_REFC_BIN => 6,
+        _ => 0,
+    }
 }
