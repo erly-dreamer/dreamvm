@@ -216,6 +216,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Timeouts never fire early (`receive after`, `send_after`, `start_timer`):
     // sources/timeout_never_early.erl.
     "timeout_never_early",
+    // Scheduler binding and signals across a move: sources/scheduler_binding.erl.
+    "scheduler_binding",
     "bundle_calc",
     "fiber_beam_math",
     "iso_probe_a",

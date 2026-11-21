@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-21T13:20:35Z"
-git_commit       = "628ec415a068dcaea02bc6d69128912a48ef6723"
+generated_at     = "2026-11-21T13:15:34Z"
+git_commit       = "049b7a4a3e7f530b8ca67a9ce2c6b74908cea8f4"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -209,6 +209,7 @@ ref_reply_match = "1a4c8260784a7fa35b14aa18c5a669f3f405b1f5e5f3f9d6e5b236448fa7a
 remote_identity_probe = "37ae25691215cc020959f0aad74e54b53cf4c2ba0d93b462fa374fef7f5490e9"
 resource_table_diagnostics = "9be5b737d369203ba9c949cab9eb6bbb901f2145638103568366c2a2f60ff9c9"
 ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"
+scheduler_binding = "82197ea7bb8c09e2f238f8baa186edc15bcecb431852d3bb8a95bd00cddf2c16"
 select_arity_test = "1371237069ede47193586363787e23fa190fffaa8fe6035146b2e16e664dabcd"
 selected_custom_tracer = "7c69f24f8cb30a44a5133d214f860dd6fdf153d4edd75006dc3232fca6dc30ae"
 selected_process_dictionary = "fbc9da6c961d626bd6f14edede66a453d34462efba56f18d6d73f67b2824cf3e"
