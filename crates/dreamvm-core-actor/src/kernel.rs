@@ -1,4 +1,4 @@
-//! Multi-scheduler `ActorKernel` primitives (`#![forbid(unsafe_code)]`):
+//! Multi-scheduler kernel primitives (`#![forbid(unsafe_code)]`):
 //! - **`DetachedTerm` & `ProcessSlab`** (`SPACE_DETACHED = 0b11`): zero-allocation inline
 //!   transport for immediates and `<= 4`-word (`<= 32 B`) small tuples/lists/floats/refs,
 //!   spilling larger compound DAGs into `OriginAlloc<Processes>`-tracked `ProcessSlab`s.

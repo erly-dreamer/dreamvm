@@ -252,9 +252,8 @@ consumer without duplicating canonical identity types (`ADR 0004`).
 - Finish the `erly-sys` ADR 0008 oracle, and consume `erly-code-blocking` and
   `erly-port-info-blocking` codecs when `erly` ships them.
 - Do not call `erly-*-blocking` inside DREAM's async/scheduler paths. Keep BEAM
-  `gen_server` and supervisor execution in OTP bytecode; `erly-*-host-core`
-  crates serve native Rust processes over `DirectNodeSubstrate` and
-  `QueuedNodeSubstrate`.
+  `gen_server` and supervisor execution in OTP bytecode; OTP's own `code`,
+  `io`, `file`, `global`, `pg`, and `erpc` modules serve Rust processes too.
 
 ### Correctness and parity work
 

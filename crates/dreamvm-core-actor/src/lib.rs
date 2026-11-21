@@ -123,10 +123,7 @@ pub mod io_port_driver;
 pub mod kernel;
 pub mod observability;
 pub mod port_trace;
-pub mod substrate;
 pub mod trace_registry;
-
-pub use substrate::{NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL};
 
 pub use homes::{
     ActivePendingCall, ApplyOutcome, AsyncDriverCommand, AsyncFutureHome, AsyncHandle,
@@ -153,10 +150,6 @@ pub use kernel::{
     unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
-pub use substrate::{
-    ActorKernel, ActorKernelHandle, CoreIdentityBridge, CoreMailbox, CoreOutboundEffect,
-    CoreSubstrateError, DirectNodeSubstrate, HostExitControl, QueuedNodeSubstrate,
-};
 
 // ============================================================================
 // 16-Byte `(rax, rdx)` `ScalarPair` `TurnOutcome`

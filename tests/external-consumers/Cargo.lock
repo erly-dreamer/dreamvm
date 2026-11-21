@@ -697,15 +697,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-channel"
-version = "0.5.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d85363c37faeca707aef026efa9f3b34d077bce547e48f770770625c6013679e"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-utils"
 version = "0.8.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1238,10 +1229,6 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
- "erly-etf",
- "erly-node-substrate",
- "erly-symbols",
- "thiserror",
 ]
 
 [[package]]
@@ -1407,12 +1394,8 @@ dependencies = [
  "dreamvm-os-signal",
  "dreamvm-port",
  "dreamvm-resources",
- "erly-code-host-core",
- "erly-erpc-host-tokio",
  "erly-etf",
- "erly-file-host-core",
  "erly-genserver-core",
- "erly-io-host-core",
  "erly-node-substrate",
  "erly-supervisor-host-core",
  "erly-symbols",
@@ -1707,36 +1690,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
-name = "erly-anchor"
-version = "0.1.0"
-dependencies = [
- "erly-companion-beams",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-anchor-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-anchor",
- "erly-companion-beams",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "erly-app-resource"
 version = "0.1.0"
 dependencies = [
@@ -1744,31 +1697,6 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "thiserror",
-]
-
-[[package]]
-name = "erly-app-runtime"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-app-runtime-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-app-runtime",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -1810,93 +1738,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-cluster"
-version = "0.1.0"
-dependencies = [
- "erly-app-runtime",
- "erly-code",
- "erly-erldist",
- "erly-etf",
- "erly-global",
- "erly-net-kernel",
- "erly-process-info",
- "erly-rpc",
- "erly-symbols",
- "erly-system-info",
-]
-
-[[package]]
-name = "erly-cluster-fanout"
-version = "0.1.0"
-dependencies = [
- "erly-cluster",
- "erly-dist-pool-blocking",
- "erly-erldist",
- "erly-etf",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-cluster-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-cluster",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-global",
- "erly-net-kernel",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-code"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-code-host-core"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-code-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-code",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-companion-beams"
-version = "0.1.0"
-dependencies = [
- "erly-beam-format",
- "erly-etf",
- "erly-symbols",
-]
-
-[[package]]
 name = "erly-config"
 version = "0.1.0"
 dependencies = [
@@ -1912,88 +1753,6 @@ version = "0.1.0"
 dependencies = [
  "erly-symbols",
  "rand 0.9.5",
-]
-
-[[package]]
-name = "erly-cover-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-anchor",
- "erly-beam-format",
- "erly-cluster-fanout",
- "erly-cover-types",
- "erly-dist-pool-blocking",
- "erly-erl-ast",
- "erly-erl-rewrite",
- "erly-erldist",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-cover-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-cover-blocking",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "futures-util",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-cover-types"
-version = "0.1.0"
-dependencies = [
- "erly-erl-rewrite",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-cprof"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-cprof-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-cprof",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-cprof-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-cprof",
- "erly-cprof-blocking",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -2021,27 +1780,6 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "num-bigint",
-]
-
-[[package]]
-name = "erly-dist-pool-blocking"
-version = "0.1.0"
-dependencies = [
- "crossbeam-channel",
- "erly-dist-pool-types",
- "erly-erldist",
- "erly-rpc",
- "erly-symbols",
- "rand 0.9.5",
- "thiserror",
-]
-
-[[package]]
-name = "erly-dist-pool-types"
-version = "0.1.0"
-dependencies = [
- "erly-symbols",
- "thiserror",
 ]
 
 [[package]]
@@ -2095,63 +1833,6 @@ dependencies = [
  "erly-epmd",
  "thiserror",
  "tokio",
-]
-
-[[package]]
-name = "erly-eprof"
-version = "0.1.0"
-dependencies = [
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-eprof-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-eprof",
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-file",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-eprof-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-eprof",
- "erly-eprof-blocking",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-file",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-erl-ast"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "num-bigint",
-]
-
-[[package]]
-name = "erly-erl-rewrite"
-version = "0.1.0"
-dependencies = [
- "erly-erl-ast",
- "erly-symbols",
 ]
 
 [[package]]
@@ -2220,29 +1901,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-erpc-host-core"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-node-substrate",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-erpc-host-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erpc-host-core",
- "erly-etf",
- "erly-node-substrate",
- "erly-node-tokio",
- "erly-symbols",
- "futures-util",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "erly-etf"
 version = "0.1.0"
 dependencies = [
@@ -2276,149 +1934,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-file-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-file",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-fprof"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "erly-trace-events",
- "thiserror",
-]
-
-[[package]]
-name = "erly-fprof-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-fprof",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-fprof-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-fprof",
- "erly-fprof-blocking",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "erly-genserver-core"
 version = "0.1.0"
 dependencies = [
  "erly-etf",
- "erly-node-substrate",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-global"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-global-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-global",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-inet-opts"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-instrument"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-instrument-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-instrument",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-instrument-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-instrument",
- "erly-instrument-blocking",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-io-host-core"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-io-lib",
  "erly-node-substrate",
  "erly-symbols",
  "thiserror",
@@ -2434,196 +1953,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-msacc"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-msacc-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-msacc",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-net-kernel"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-inet-opts",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-net-kernel-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-net-kernel",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "erly-node-substrate"
 version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-etf",
  "erly-symbols",
-]
-
-[[package]]
-name = "erly-node-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-anchor-tokio",
- "erly-app-runtime-tokio",
- "erly-cluster-tokio",
- "erly-code-tokio",
- "erly-cover-tokio",
- "erly-cprof-tokio",
- "erly-eprof-tokio",
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-file-tokio",
- "erly-fprof-tokio",
- "erly-global-tokio",
- "erly-instrument-tokio",
- "erly-msacc-tokio",
- "erly-net-kernel-tokio",
- "erly-node-substrate",
- "erly-persistent-term-tokio",
- "erly-pg-tokio",
- "erly-port-info-tokio",
- "erly-process-info-tokio",
- "erly-rpc",
- "erly-supervisor-tokio",
- "erly-symbols",
- "erly-sys-tokio",
- "erly-system-info-tokio",
- "erly-trace-tokio",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-persistent-term"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-persistent-term-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-persistent-term",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-pg"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-pg-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-pg",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-port-info"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-port-info-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-port-info",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-process-info"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-process-info-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-process-info",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -2665,18 +2000,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-rpc-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
 name = "erly-rpc-tokio"
 version = "0.1.0"
 dependencies = [
@@ -2686,16 +2009,6 @@ dependencies = [
  "erly-symbols",
  "thiserror",
  "tokio",
-]
-
-[[package]]
-name = "erly-supervisor"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
 ]
 
 [[package]]
@@ -2709,21 +2022,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-supervisor-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-supervisor",
- "erly-symbols",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "erly-symbols"
 version = "0.1.0"
 dependencies = [
@@ -2731,106 +2029,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "erly-sys"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-sys-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "erly-sys",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-system-info"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-rpc",
- "erly-symbols",
- "thiserror",
-]
-
-[[package]]
-name = "erly-system-info-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "erly-system-info",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "erly-term-hash"
 version = "0.1.0"
-
-[[package]]
-name = "erly-trace-blocking"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-blocking",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-blocking",
- "erly-symbols",
- "erly-trace-events",
- "erly-tracer-client",
- "thiserror",
-]
-
-[[package]]
-name = "erly-trace-events"
-version = "0.1.0"
-dependencies = [
- "erly-etf",
- "erly-symbols",
-]
-
-[[package]]
-name = "erly-trace-tokio"
-version = "0.1.0"
-dependencies = [
- "erly-erldist",
- "erly-erldist-tokio",
- "erly-etf",
- "erly-rpc",
- "erly-rpc-tokio",
- "erly-symbols",
- "erly-trace-blocking",
- "erly-trace-events",
- "erly-tracer-client",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "erly-tracer-client"
-version = "0.1.0"
-dependencies = [
- "erly-trace-events",
- "thiserror",
-]
 
 [[package]]
 name = "errno"

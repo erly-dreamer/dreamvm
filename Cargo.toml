@@ -146,10 +146,8 @@ erly-file = { path = "../erly/crates/erly-file" }
 erly-file-host-core = { path = "../erly/crates/erly-file-host-core" }
 # ADR 0015 C7: the substrate-generic read-only code_server query host DREAM
 # drives over the NodeSubstrate seam (get_object_code / all_loaded / is_loaded).
-erly-code-host-core = { path = "../erly/crates/erly-code-host-core" }
 # ADR 0015 C8: the substrate-generic io_protocol group-leader device host DREAM
 # drives over the NodeSubstrate seam ({io_request,...} -> {io_reply,...}).
-erly-io-host-core = { path = "../erly/crates/erly-io-host-core" }
 # ADR 0015 C10: the substrate-generic local `global` name registry DREAM drives
 # over the NodeSubstrate seam (register_name / unregister_name / whereis_name /
 # send), the first host that forces the authoritative-read query hatch.
@@ -250,13 +248,11 @@ erly-genserver-core = { path = "../erly/crates/erly-genserver-core" }
 erly-supervisor-host-core = { path = "../erly/crates/erly-supervisor-host-core" }
 # ADR 0015 C5: erly's NodeSubstrate conformance battery (test-only). DREAM's
 # dreamvm-core-actor runs its substrate against it as a dev-dependency.
-erly-node-substrate-conformance = { path = "../erly/crates/erly-node-substrate-conformance" }
 # v0.5 C6: host-side pg scope registry (dreamvm-host-runtime). The sans-io core,
 # driven over DreamSubstrateTx -- DREAM brings its own substrate, so it does not
 # consume the tokio bridge.
 # ADR 0015 C9: erpc spawn-request host (dreamvm-host-runtime). Drives erly's
 # ErpcHost over DreamSubstrateTx; replies route through HostOp::SpawnReply.
-erly-erpc-host-tokio = { path = "../erly/crates/erly-erpc-host-tokio" }
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread", "fs", "signal"] }
 # v0.5 C4: concurrent multi-peer drive loop. `join_all` awaits a dynamic set of

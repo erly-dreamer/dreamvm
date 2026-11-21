@@ -24,10 +24,6 @@ beam = [
     "dep:dreamvm-logging",
     "dep:dreamvm-port",
     "dep:dreamvm-rustler-shim",
-    "dep:erly-code-host-core",
-    "dep:erly-erpc-host-tokio",
-    "dep:erly-file-host-core",
-    "dep:erly-io-host-core",
     "dep:dreamvm-bif-macro",
     "dep:inventory",
     "dreamvm-core-actor/beam",
@@ -58,10 +54,6 @@ dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim", 
 erly-node-substrate = { workspace = true }
 erly-genserver-core = { workspace = true }
 erly-supervisor-host-core = { workspace = true }
-erly-file-host-core = { workspace = true, optional = true }
-erly-code-host-core = { workspace = true, optional = true }
-erly-io-host-core = { workspace = true, optional = true }
-erly-erpc-host-tokio = { workspace = true, optional = true }
 inventory = { workspace = true, optional = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }

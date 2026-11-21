@@ -188,8 +188,7 @@ The main ownership points are:
   native `os_mon` BIFs.
 - [`CoreVm`](../../../crates/dreamvm/src/core_vm.rs) hosts `CoreOsMonService`
   for supervised OTP `os_mon` applications (`cpu_sup`, `memsup`, `disksup`, and
-  `alarm_handler`), while [`otp_hosts.rs`](../../../crates/dreamvm-host-runtime/src/core_host/otp_hosts.rs)
-  exposes the pure-Rust `erly-os-mon-host-core` adapter for native processes.
+  `alarm_handler`).
 - [`vm_settings.rs`](../../../crates/dreamvm-resources/src/vm_settings.rs) and
   [`os_monitor.rs`](../../../crates/dreamvm-resources/src/os_monitor.rs) own the
   VM-scoped sampling generation and service configuration.

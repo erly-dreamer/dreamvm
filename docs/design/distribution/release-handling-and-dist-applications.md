@@ -302,17 +302,14 @@ milestone:
 - [two-daemon placement](../../../crates/dreamvm-acceptance/tests/r5b_dist_app_placement.rs)
   and [failover and takeover](../../../crates/dreamvm-acceptance/tests/r6_dist_app_failover.rs);
 - [live-frame purge](../../../crates/dreamvm-core-code/src/lib.rs) across
-  2-generation module epochs; and
-- [substrate conformance](../../../crates/dreamvm-core-actor/tests/core_substrate_conformance.rs).
+  2-generation module epochs.
 
-The daemon and substrate suites can be run with:
+The daemon suites can be run with:
 
 ```bash
 cargo nextest run -p dreamvm-acceptance \
   --test r5b_dist_app_placement \
   --test r6_dist_app_failover
-cargo nextest run -p dreamvm-core-actor \
-  --test core_substrate_conformance
 ```
 
 Finish repository changes with `just gate`; use `just preflight` when changing

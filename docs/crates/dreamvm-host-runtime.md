@@ -1186,124 +1186,23 @@ appear on `VmConfig` or `Node`. `tests/distribution_seams.rs` covers them.
 
 ### BEAM runtime plumbing
 
-The `beam` feature adds adapters for runtime-owned OTP services:
+With the `beam` feature a `Vm` runs OTP's own modules for its runtime
+services; this crate has no Rust stand-in for any of them. An embedded VM
+that does not boot OTP's `init` gets `dreamvm_host_init`
+(`sources/dreamvm_host_init.erl`), which answers OTP's `init` request protocol
+from the configured arguments. `VmConfig::start_application` boots `kernel`,
+`stdlib`, and the named applications through it, so `code_server`,
+`file_server_2` and its file devices, `user` and `standard_error`,
+`global_name_server`, and any `pg` scopes are the OTP processes those
+applications start. Without a started application only `init` is registered.
 
-| Adapter | Responsibility |
-| --- | --- |
-| `install_file_server_2` | File server and per-open file device processes |
-| `install_code_host` | Snapshot object-code queries and live canonical loaded-module queries |
-| `install_io_host` | Group-leader I/O protocol device |
-| `install_net_kernel_host` | Node state, connect requests, tick synchronization, and node event forwarding |
-| `install_erpc_host` | Supervised host endpoint for erpc spawn requests |
-
-The two `net_kernel` installers take the tick time in different units, and the
-split is deliberate. `install_net_kernel_host` takes whole seconds, the unit
-`-kernel net_ticktime` and `sys.config` use, and serves boot paths that have no
-option map. `install_net_kernel_host_with_lifecycle` takes milliseconds,
-because a tick time that came through `net_kernel:start/1,2` has already been
-rounded up to a whole multiple of the tick intensity and need not be a whole
-number of seconds. Seconds would silently truncate it.
-
-The root adapters use one typed scheduler admission instead of publishing a
-bare process and installing its host later. The file, code, I/O,
-net-kernel, and erpc adapters admit an unnamed resident and prepared Active
-attachment before guarded task start. Root gen_server admission also applies
-its trap-exit policy and optional name before user init. Name collision remains
-an immediate operation against the live candidate, followed by exact
-synchronous rollback on failure; it does not claim simultaneous PID and name
-visibility. Start and init unwinds remove the exact unstarted attachment
-without invoking the user exit callback, run the scheduler's full process
-teardown, then drop user state. Public capacity failures keep their established
-system-limit error shape whether process reservation or attachment capacity
-rejected admission.
-
-Native child assembly builds one erased `SchedulerNativeSpawner` from the
-scheduler's exact child-request sender and runtime handle, then installs it
-through a scheduler-owned capability method. Host runtime does not reach
-through `Scheduler` to mutate `ProcessState` or `ResidentStore`. The installed
-capability remains the sole native-spawn entry; absence, replacement, and a
-stopped request lane retain their existing `NotSupported`, replacement, and
-`SchedulerGone` behavior.
-
-Each per-open file device carries its move-only fresh-PID reservation directly
-to the scheduler-owned `FileDeviceServiceDriver`. This driver is a nonresident
-service, separate from the scheduler's `HostAttachmentStore`. It has no PID or
-process-exit callback and receives only a concrete context for reserved mailbox
-publication, liveness classification, and native message consumption.
-The host's synchronous `spawn_local` does not return until a bounded
-acknowledgement confirms that the exact directory generation, mailbox
-resident, and driver tracking are published. Since the erly file host
-constructs `{ok, DevicePid}` only after that return, a reply routed to a sibling
-scheduler cannot let the caller's first I/O request race a Reserved or absent
-PID. No PID-keyed reservation side map participates in this handshake.
-
-The I/O host keeps OTP's formatter/device separation. In particular,
-`io_lib` may return a raw integer from unicode `~tc`; the group-leader device
-validates the resulting chardata before dispatching it to the sink. A negative
-integer, surrogate, or value above U+10FFFF produces `{error, format}` without
-partial sink output, which `io:format/2` exposes as a device-cause `badarg`.
-
-The `Supervised*Host`, `*Inbound`, `SubstrateWiring`, and raw installer types
-are assembly seams. Normal services should use the facade's `Node`, service,
-and supervision APIs.
-
-The CLI's restartable on-demand distribution owner retains one hidden
-`net_kernel` lifecycle fence. It closes task admission, cancels queued drive
-messages, resolves pending connect replies as `false`, resolves pending
-ticktime replies without leaking reply authority, and waits through the
-supervised task watchers before the old distribution identity can be reset.
-An admitted child's connect reply first keeps its ordinary live reply route.
-A prepublication refusal can instead use that child's retained close
-callback source, with the original envelope and captured generation. The
-auxiliary task credit remains held through enqueue, so the producer fence
-cannot precede that reply. Static hosts retain only their ordinary route.
-Configured transport binds before boot and is claimed by its actual supervised
-child. Bare static hosts retain their existing process-owned lifetime.
-
-The distribution child uses that same compiled-child admission.
-The original `erl_distribution` and supervisor bytecode owns live kernel
-application environment validation, the `net_sup` process and startup errors.
-Only the concrete `gen_server:start_link({local, net_kernel}, net_kernel,
-InitOpts, [])` child binding enters the native transport host. Its original
-child receipt owns registration, parent linkage and initialization readiness;
-transport acquisition must not create another root process or supervisor.
-Direct replies, auxiliary replies and parent-exit preparation use the admitted
-child's original generation-bound resident effects. A configured child claims
-the already-bound runtime; runtime startup acquires it through the same request
-owner. Queue publication wakes the original transport scheduler before the
-child waits for its startup or stop reply.
-
-The compiled factory retains only the existing distribution queues, connection
-state, tick-time state and effect sender. It retains no whole-VM Arc and does
-not depend on thread-current VM lookup from its Tokio factory task. Transport startup and
-stop remain on the existing distribution request queues. A stopped child
-first quiesces its original host producers, then joins transport retirement
-before its generation-bound terminal completion releases the supervisor.
-The factory retains the immutable command-line or runtime startup origin for
-`get_state().started`, separately from node-name type. Startup uses
-the child's original mailbox apply to synchronize auth before its ready reply.
-
-The actual `net_sup` auth child runs loaded OTP `auth` callbacks under the
-original `gen_server` and `proc_lib` owners. Cookie-file startup uses the
-original `auth:init/1`. Explicit configuration supplies immutable atom-cookie
-initialization data through the private boot helper, which creates the real
-protected cookie table under that child before acknowledging startup and
-entering the loaded callback loop. Restart repeats the selected initialization.
-The table and state are the sole managed cookie authority; no native auth
-factory or managed cookie mirror remains.
-
-Public cookie BIFs call that same process through the original caller's apply
-engine, including while initialization is pending. Accepted requests survive
-waiting-caller death. Raw term graphs, arbitrary peer keys, external GC and
-legacy callbacks use the actual BEAM state, table and exception spine.
-Distribution queries classify the selected value in BEAM before exporting an
-atom cookie through the existing callback path. Non-atoms fail the handshake
-with a typed error. An absent managed process selects `nocookie`; unmanaged
-native hosts retain their separate original cookie capability.
-
-Custom registrar callbacks preserve OTP process identity: `start_link/0` runs
-supervised under `net_sup`, while `register_node/3` executes in the native `net_kernel`
-child via caller apply.
+A Rust process reaches these services the way a BEAM process does: by message,
+through `Node::eval_blocking`, or by a same-pid apply of the OTP function.
+`tests/otp_services_from_rust.rs` drives `code`, `file`, `io`, and `erpc` from
+a Rust process, and `tests/pg_beam_membership.rs` and
+`tests/global_beam_names.rs` cover `pg` and `global`. Distribution comes from
+`dreamvm-node`'s `NodeVmHooks`; see the embedded named VM section of its
+scope doc.
 
 This crate owns `dreamvm:spawn_native/2,3` (`native_children.rs`). The
 functions are Erlang code in the `dreamvm` support module
@@ -1483,12 +1382,6 @@ runtime remains the embedder's responsibility.
 - Rust-authored supervisors do not expose OTP's retired `simple_one_for_one`
   strategy or BEAM `{M, F, A}` child starts. Use named dynamic children in
   Rust, or put BEAM children under an Erlang or Elixir supervisor.
-- The net-kernel host implements a bounded
-  subset and returns `{error, not_supported}` for mutation and control calls it
-  cannot honor.
-- The daemon does not boot an erpc host: inbound erpc continues through the
-  BEAM distribution path, and `install_erpc_host` stays available until a
-  scheduler-side forward exists.
 
 Durable product work belongs in the [backlog](../process/backlog.md) or the
 [Rust interop issue register](../process/rust-interop-known-issues.md), not in a
@@ -1515,11 +1408,12 @@ children of `process_tier`:
 
 ## Dependency boundaries
 
-This layer composes `dreamvm-sched`, `dreamvm-node-substrate`,
-`dreamvm-rust-process`, the process, term, atom, ETF, codec, messaging,
-fiber, and resource crates, and the substrate-generic erly behavior
-cores. Its optional `beam` edges add the VM, code server, ETS, distribution,
-and BEAM-facing host adapters.
+This layer composes the core word, heap, BIF, and actor crates, the codec
+(`dreamvm-nif`), fiber, resource, and OS-signal crates, and three erly cores:
+`erly-genserver-core` and `erly-node-substrate` for the raw gen_server
+system-message protocol, and `erly-supervisor-host-core` for the Rust
+supervisors' value types. Its optional `beam` edges add the code server,
+interpreter, BIF, ETS, port, and logging crates that run BEAM code.
 
 `dreamvm-cli` and `dreamvm-node` sit above this crate. `dreamvm-node` owns EPMD,
 scheduler-facing distribution routing, inbound listener tasks, public embedded

@@ -10,12 +10,18 @@ pub(crate) mod boot_beams;
 pub mod gen_server;
 pub mod homes;
 pub mod native_pool;
-pub mod otp_hosts;
 
 pub use dreamvm_core_actor::GenCallFrom;
+#[cfg(feature = "beam")]
+use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
+use dreamvm_core_heap::region::TurnRead;
+use dreamvm_core_word::{
+    BrandWord, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
+    TAG_TUPLE,
+};
 pub use gen_server::{
-    CoreCallReply, CoreCastAction, CoreDeferredReply, CoreRawGenServerDriver, CoreServiceCtx,
-    CoreServiceInitCtx, CoreTypedService, classify_mailbox_etf_event,
+    CoreCallReply, CoreCastAction, CoreDeferredReply, CoreServiceCtx, CoreServiceInitCtx,
+    CoreTypedService,
 };
 #[cfg(feature = "beam")]
 pub(crate) use homes::lookup_atom_existing;
@@ -29,16 +35,6 @@ pub use homes::{
 };
 pub(crate) use homes::{RemoteDest, SendRoute};
 pub use native_pool::{NativeActorPool, NativeCompletedRecord};
-#[cfg(feature = "beam")]
-pub use otp_hosts::{CoreCapturingIoSink, CoreCodeHost, CoreErpcHost, CoreFileHost, CoreIoHost};
-pub use otp_hosts::{CoreChildStarter, CoreSupervisedChild, CoreSupervisorHost};
-
-use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
-use dreamvm_core_heap::region::TurnRead;
-use dreamvm_core_word::{
-    BrandWord, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_TUPLE,
-};
 
 /// Non-generic `--emit=asm` probe encoding an OTP `{'$gen_call', {SelfPid, AliasRef}, Payload}`
 /// envelope directly onto `BifCtx<'call>` in a single young-heap slice check (`0` `sret`,

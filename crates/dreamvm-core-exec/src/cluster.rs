@@ -224,7 +224,7 @@ pub struct KernelTurnCtx<'a> {
 }
 
 /// Emits a BEAM `!` / `erlang:send/2` message in exact causal order when running inside an
-/// `ActorKernel` turn (`Pid` or `ALIAS_REF_FLAG` `HDR_LOCAL_REF`), or falls back to `env.outbox`.
+/// scheduler turn (`Pid` or `ALIAS_REF_FLAG` `HDR_LOCAL_REF`), or falls back to `env.outbox`.
 pub fn emit_beam_send(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: Option<&mut KernelTurnCtx<'_>>,
@@ -6235,7 +6235,7 @@ fn flush_down_in_turn_env(env: &mut InterpTurnEnv<'_, '_>, mon_ref_id: u64) -> b
 }
 
 // ============================================================================
-// Per-Scheduler `SchedulerShard` (`ActorKernel` Execution Engine)
+// Per-Scheduler `SchedulerShard` (Execution Engine)
 // ============================================================================
 
 /// Final exit outcome captured when `result_recorder` is enabled.

@@ -1,18 +1,12 @@
-//! Comprehensive integration tests for the Next-Gen polyglot Rust SDK homes and
-//! OTP host runtime (`dreamvm_host_runtime::core_host`):
+//! Integration tests for the polyglot Rust process homes
+//! (`dreamvm_host_runtime::core_host`):
 //! 1. `CoreAsyncCtx` (`AsyncFutureHome` + Drop-safe `CoreCallFuture` cancellation),
 //! 2. `CoreThreadCtx` (`ThreadHome` + `ThreadTierPool` ceiling + `DrainThreadIdle` + finalizer),
 //! 3. `CoreFiberCtx` / `CoreFiberCoroutine` (`FiberHome` + GC-relocated `pinned_roots_mut` + pinning),
 //! 4. `CoreTypedService` (`ServiceHome` + `CoreResource` owner-down + `CoreDeferredReply` + stop),
-//! 5. `CoreRawGenServerDriver` (`erly_genserver_core::GenServer` over `DirectNodeSubstrate` &
-//!    `QueuedNodeSubstrate` + `LocalTimerWheel` receive-timeout + `sys` protocol),
-//! 6. `CoreNode::with_process` (`!Send + !'static` stack/Rc borrow + `pdict` + panic cleanup),
-//! 7. `CoreSupervisorHost` (`one_for_one`, `one_for_all`, `rest_for_one`, dynamic lifecycle,
-//!    and `max_restarts` intensity shutdown),
-//! 8. `#[cfg(feature = "beam")]` Same-PID Rust <-> `.beam` `apply` / `apply_caught` across homes
-//!    using committed `.beam` fixtures (`arith`, `bif0_dispatch_perf`),
-//! 9. `#[cfg(feature = "beam")]` OTP hosts (`CoreCodeHost`,
-//!    `CoreIoHost`, `CoreFileHost`, and `CoreErpcHost`).
+//! 5. `CoreNode::with_process` (`!Send + !'static` stack/Rc borrow + `pdict` + panic cleanup),
+//! 6. `#[cfg(feature = "beam")]` Same-PID Rust <-> `.beam` `apply` / `apply_caught` across homes
+//!    using committed `.beam` fixtures (`arith`, `bif0_dispatch_perf`).
 
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
@@ -23,37 +17,25 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::time::Duration;
 
-use dreamvm_core_actor::substrate::{ActorKernel, DirectNodeSubstrate};
 use dreamvm_core_actor::{GenCallFrom, MigrationError};
 use dreamvm_core_word::RawWord;
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::EvalError;
 use dreamvm_host_runtime::core_host::{
     CoreAsyncCtx, CoreCallReply, CoreCastAction, CoreDeferredReply, CoreDest, CoreFiberCoroutine,
-    CoreFiberCtx, CoreFiberStep, CoreProcessSpec, CoreRawGenServerDriver, CoreRecvTimeoutError,
-    CoreScopeError, CoreServiceCtx, CoreServiceInitCtx, CoreShutdownOutcome, CoreSpawnError,
-    CoreSupervisedChild, CoreSupervisorHost, CoreTypedService, CoreVm, CoreVmConfig,
+    CoreFiberCtx, CoreFiberStep, CoreProcessSpec, CoreRecvTimeoutError, CoreScopeError,
+    CoreServiceCtx, CoreServiceInitCtx, CoreShutdownOutcome, CoreSpawnError, CoreTypedService,
+    CoreVm, CoreVmConfig,
 };
 use dreamvm_host_runtime::errors::CallError;
 use dreamvm_nif::{BeamDecode, BeamEncode};
 use dreamvm_resources::NifResource;
 use dreamvm_resources::core_resource::{CoreOnOwnerDown, CorePid, CoreResource};
-use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply, SysReply, Timeout};
-use erly_node_substrate::{
-    GenCallEnvelope, NodeSubstrate, SendTarget, SpawnOptions, SystemMessage,
-};
-use erly_supervisor_host_core::{
-    AutoShutdown, ChildStatus, RestartStrategy, RestartType, Shutdown, SupervisorHostError,
-};
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 
 #[cfg(feature = "beam")]
-use dreamvm_core_actor::substrate::CoreOutboundEffect;
-#[cfg(feature = "beam")]
 use dreamvm_host_runtime::core_host::{
-    CoreBoundaryOutcome, CoreCapturingIoSink, CoreCodeHost, CoreErpcHost, CoreFileHost, CoreIoHost,
-    decode_from_detached, encode_to_detached,
+    CoreBoundaryOutcome, decode_from_detached, encode_to_detached,
 };
 
 fn boot_native_and_default_vms(cfg_fn: impl Fn() -> CoreVmConfig) -> Vec<CoreVm> {
@@ -570,145 +552,7 @@ fn core_typed_service_resource_owner_deferred_reply_and_stop() {
 }
 
 // ============================================================================
-// 5. `CoreRawGenServerDriver` over `DirectNodeSubstrate` & `QueuedNodeSubstrate`
-// ============================================================================
-
-struct RawTimerServer;
-
-impl GenServer for RawTimerServer {
-    type State = i32;
-
-    fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        match args {
-            EtfTerm::SmallInteger(n) => Ok(i32::from(n)),
-            EtfTerm::Integer(n) => Ok(n),
-            _ => Ok(0),
-        }
-    }
-
-    fn init_timeout(_state: &Self::State) -> Timeout {
-        Timeout::After { after_ms: 50 }
-    }
-
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        let next = match envelope.request {
-            EtfTerm::SmallInteger(d) => state + i32::from(d),
-            EtfTerm::Integer(d) => state + d,
-            _ => state,
-        };
-        CallReply::Reply {
-            reply_term: EtfTerm::Integer(next),
-            state: next,
-        }
-    }
-
-    fn handle_cast(state: Self::State, msg: EtfTerm) -> CastReply<Self::State> {
-        let next = match msg {
-            EtfTerm::SmallInteger(d) => state + i32::from(d),
-            EtfTerm::Integer(d) => state + d,
-            _ => state,
-        };
-        CastReply::Continue { state: next }
-    }
-
-    fn handle_info(state: Self::State, msg: EtfTerm) -> InfoReply<Self::State> {
-        if msg == EtfTerm::Atom(Atom::known("timeout")) {
-            return InfoReply::Continue { state: state + 100 };
-        }
-        InfoReply::Continue { state }
-    }
-
-    fn handle_sys(state: Self::State, message: SystemMessage) -> SysReply<Self::State> {
-        match message {
-            SystemMessage::GetState => SysReply::Reply {
-                reply_term: EtfTerm::Integer(state),
-                state,
-            },
-            _ => SysReply::Ignore { state },
-        }
-    }
-}
-
-#[test]
-fn core_raw_gen_server_driver_over_direct_and_queued_substrates() {
-    let kernel = ActorKernel::new("raw_gs@localhost", 1)
-        .expect("kernel")
-        .into_handle();
-    let mut direct = kernel.direct_substrate();
-    let mut queued = kernel.queued_substrate();
-
-    let mut driver = CoreRawGenServerDriver::<RawTimerServer>::spawn_on(
-        &mut direct,
-        Some(Atom::known("raw_timer_gs")),
-        EtfTerm::Integer(5),
-    )
-    .expect("spawn raw gen_server");
-    assert_eq!(driver.state(), Some(&5));
-
-    // Advance `ActorKernel` timer wheel past `50ms` -> `timeout` atom fires `+100`!
-    kernel.advance_timers_to(60);
-    assert_eq!(driver.drain_turn(&mut direct), 1);
-    assert_eq!(driver.state(), Some(&105));
-
-    // Send `$gen_call` and `sys:get_state` from off-scheduler `QueuedNodeSubstrate`!
-    let (caller_pid, caller_mb) = queued
-        .spawn_local(SpawnOptions { trap_exit: false })
-        .expect("spawn caller");
-    kernel.service();
-
-    let call_ref = queued.local_ref();
-    queued
-        .send(
-            SendTarget::LocalName(Atom::known("raw_timer_gs")),
-            EtfTerm::Tuple(vec![
-                EtfTerm::Atom(Atom::known("$gen_call")),
-                EtfTerm::Tuple(vec![
-                    EtfTerm::Pid(caller_pid.clone()),
-                    EtfTerm::Reference(call_ref.clone()),
-                ]),
-                EtfTerm::Integer(20),
-            ]),
-        )
-        .expect("send $gen_call");
-    let sys_ref = queued.local_ref();
-    queued
-        .send(
-            SendTarget::LocalPid(driver.pid().clone()),
-            EtfTerm::Tuple(vec![
-                EtfTerm::Atom(Atom::known("system")),
-                EtfTerm::Tuple(vec![
-                    EtfTerm::Pid(caller_pid),
-                    EtfTerm::Reference(sys_ref.clone()),
-                ]),
-                EtfTerm::Atom(Atom::known("get_state")),
-            ]),
-        )
-        .expect("send sys get_state");
-    kernel.service();
-
-    assert_eq!(driver.drain_turn(&mut queued), 2);
-    kernel.service();
-
-    let r1 = caller_mb.try_recv().expect("call reply");
-    assert_eq!(
-        r1,
-        EtfTerm::Tuple(vec![
-            EtfTerm::Reference(call_ref),
-            EtfTerm::SmallInteger(125),
-        ])
-    );
-    let r2 = caller_mb.try_recv().expect("sys get_state reply");
-    assert_eq!(
-        r2,
-        EtfTerm::Tuple(vec![
-            EtfTerm::Reference(sys_ref),
-            EtfTerm::SmallInteger(125),
-        ])
-    );
-}
-
-// ============================================================================
-// 6. `CoreNode::with_process`: `!Send + !'static` borrow + `pdict` + panic cleanup
+// 5. `CoreNode::with_process`: `!Send + !'static` borrow + `pdict` + panic cleanup
 // ============================================================================
 
 #[test]
@@ -845,141 +689,7 @@ fn core_with_process_non_send_borrow_pdict_and_panic_cleanup() {
 }
 
 // ============================================================================
-// 7. `CoreSupervisorHost`: strategies + dynamic ops + restart intensity
-// ============================================================================
-
-fn spawn_dummy_child(id: &str, restart: RestartType) -> CoreSupervisedChild {
-    let mut child = CoreSupervisedChild::worker(id, |sub: &mut DirectNodeSubstrate| {
-        let (pid, _mb) = sub
-            .spawn_local(SpawnOptions { trap_exit: false })
-            .map_err(|e| e.to_string())?;
-        Ok(pid)
-    });
-    child.spec.restart_type = restart;
-    child.spec.shutdown = Shutdown::BrutalKill;
-    child
-}
-
-fn running_pids(sup: &CoreSupervisorHost) -> Vec<Option<ErlPid>> {
-    sup.which_children()
-        .into_iter()
-        .map(|c| match c.status {
-            ChildStatus::Running(p) => Some(p),
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn core_supervisor_host_one_for_one_one_for_all_rest_for_one_and_intensity() {
-    let kernel = ActorKernel::new("sup_test@localhost", 1)
-        .expect("kernel")
-        .into_handle();
-    let mut ctl = kernel.direct_substrate();
-
-    // A) `OneForAll`: crashing middle child restarts ALL 3 children!
-    let mut sup_all = CoreSupervisorHost::start(
-        &kernel,
-        Some("sup_one_for_all"),
-        RestartStrategy::OneForAll,
-        5,
-        10,
-        AutoShutdown::Never,
-        vec![
-            spawn_dummy_child("c1", RestartType::Permanent),
-            spawn_dummy_child("c2", RestartType::Permanent),
-            spawn_dummy_child("c3", RestartType::Permanent),
-        ],
-    )
-    .expect("start OneForAll");
-    let before_all = running_pids(&sup_all);
-    ctl.exit(
-        before_all[1].clone().unwrap(),
-        EtfTerm::Atom(Atom::known("boom")),
-    )
-    .expect("crash c2");
-    sup_all.step_events().expect("step OneForAll");
-    let after_all = running_pids(&sup_all);
-    for i in 0..3 {
-        assert!(after_all[i].is_some());
-        assert_ne!(
-            before_all[i], after_all[i],
-            "OneForAll must restart child {i}"
-        );
-    }
-
-    // B) `RestForOne`: crashing `r2` keeps `r1` untouched and restarts `r2` + `r3`!
-    let mut sup_rest = CoreSupervisorHost::start(
-        &kernel,
-        None,
-        RestartStrategy::RestForOne,
-        5,
-        10,
-        AutoShutdown::Never,
-        vec![
-            spawn_dummy_child("r1", RestartType::Permanent),
-            spawn_dummy_child("r2", RestartType::Permanent),
-            spawn_dummy_child("r3", RestartType::Permanent),
-        ],
-    )
-    .expect("start RestForOne");
-    let before_rest = running_pids(&sup_rest);
-    ctl.exit(
-        before_rest[1].clone().unwrap(),
-        EtfTerm::Atom(Atom::known("boom")),
-    )
-    .expect("crash r2");
-    sup_rest.step_events().expect("step RestForOne");
-    let after_rest = running_pids(&sup_rest);
-    assert_eq!(
-        before_rest[0], after_rest[0],
-        "RestForOne must keep r1 running"
-    );
-    assert_ne!(before_rest[1], after_rest[1], "RestForOne must restart r2");
-    assert_ne!(before_rest[2], after_rest[2], "RestForOne must restart r3");
-
-    // C) Dynamic `start_child` / `terminate_child` / `restart_child` / `delete_child`
-    // + `max_restarts = 1` intensity breach!
-    let mut sup_one = CoreSupervisorHost::start(
-        &kernel,
-        None,
-        RestartStrategy::OneForOne,
-        1,
-        60,
-        AutoShutdown::Never,
-        vec![spawn_dummy_child("w1", RestartType::Permanent)],
-    )
-    .expect("start OneForOne");
-    let dyn_pid = sup_one
-        .start_child(spawn_dummy_child("dyn", RestartType::Transient))
-        .expect("dynamic start_child");
-    assert_eq!(sup_one.count_children().active, 2);
-    sup_one.terminate_child("dyn").expect("terminate_child");
-    assert_eq!(sup_one.count_children().active, 1);
-    let restarted_dyn = sup_one.restart_child("dyn").expect("restart_child");
-    assert_ne!(dyn_pid, restarted_dyn);
-    sup_one
-        .terminate_child("dyn")
-        .expect("terminate_child again");
-    sup_one.delete_child("dyn").expect("delete_child");
-    assert_eq!(sup_one.count_children().specs, 1);
-
-    // First crash within `max_restarts = 1` succeeds; second crash exceeds intensity!
-    let p1 = running_pids(&sup_one)[0].clone().unwrap();
-    ctl.exit(p1, EtfTerm::Atom(Atom::known("crash_1"))).unwrap();
-    sup_one.step_events().expect("first restart allowed");
-    let p2 = running_pids(&sup_one)[0].clone().unwrap();
-    ctl.exit(p2, EtfTerm::Atom(Atom::known("crash_2"))).unwrap();
-    let breach = sup_one.step_events();
-    assert!(matches!(
-        breach,
-        Err(SupervisorHostError::MaxRestartIntensityExceeded { .. })
-    ));
-    assert!(sup_one.is_stopped());
-}
-
-// ============================================================================
-// 8. `#[cfg(feature = "beam")]` Same-PID Rust <-> `.beam` `apply` / `apply_caught`
+// 6. `#[cfg(feature = "beam")]` Same-PID Rust <-> `.beam` `apply` / `apply_caught`
 // ============================================================================
 
 #[cfg(feature = "beam")]
@@ -1215,260 +925,6 @@ fn core_same_pid_rust_to_beam_apply_across_homes() {
     assert_eq!(dec, (123, "ok".to_owned()));
 
     assert_eq!(vm.stop(), CoreShutdownOutcome::Drained);
-}
-
-// ============================================================================
-// 9. `#[cfg(feature = "beam")]` All 6 BEAM OTP Hosts over Direct & Queued Substrates
-// ============================================================================
-
-#[cfg(feature = "beam")]
-#[test]
-fn core_otp_hosts_code_io_file_and_erpc() {
-    use erly_code_host_core::ModuleEntry;
-    use erly_node_substrate::{MonitorTarget, SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};
-    use erly_symbols::NodeName;
-
-    let kernel = ActorKernel::new("hosts@localhost", 1)
-        .expect("kernel")
-        .into_handle();
-    let mut direct = kernel.direct_substrate();
-    let (client_pid, client_mb) = direct
-        .spawn_local(SpawnOptions { trap_exit: false })
-        .expect("spawn client");
-
-    // 1. `CoreCodeHost`: serves real `arith.beam` bytes via `{code_call, Caller, {get_object_code, arith}}`!
-    let arith_bytes = dreamvm_test_fixtures::fixture_bytes("arith").to_vec();
-    let mut code_host = CoreCodeHost::new(
-        &kernel,
-        vec![ModuleEntry {
-            module: Atom::known("arith"),
-            object_code: arith_bytes.clone(),
-            source_path: "a.beam".into(),
-        }],
-    )
-    .expect("start code_server");
-    direct
-        .send(
-            SendTarget::LocalName(Atom::known("code_server")),
-            EtfTerm::Tuple(vec![
-                EtfTerm::Atom(Atom::known("code_call")),
-                EtfTerm::Pid(client_pid.clone()),
-                EtfTerm::Tuple(vec![
-                    EtfTerm::Atom(Atom::known("get_object_code")),
-                    EtfTerm::Atom(Atom::known("arith")),
-                ]),
-            ]),
-        )
-        .expect("send code_call");
-    code_host.step_events().expect("step code_server");
-    let code_reply = client_mb.try_recv().expect("code_server reply");
-    match &code_reply {
-        EtfTerm::Tuple(outer) => {
-            assert_eq!(outer.len(), 2);
-            assert_eq!(outer[0], EtfTerm::Atom(Atom::known("code_server")));
-            match &outer[1] {
-                EtfTerm::Tuple(inner) => {
-                    assert_eq!(inner.len(), 3);
-                    assert_eq!(inner[0], EtfTerm::Atom(Atom::known("arith")));
-                    assert_eq!(inner[1], EtfTerm::Binary(arith_bytes));
-                }
-                other => panic!("expected inner 3-tuple, got {other:?}"),
-            }
-        }
-        other => panic!("expected code_server reply tuple, got {other:?}"),
-    }
-
-    // 2. `CoreIoHost` + `CoreCapturingIoSink`: `{io_request, From, ReplyAs, {put_chars, unicode, ...}}`!
-    let sink = CoreCapturingIoSink::new();
-    let mut io_host = CoreIoHost::new(&kernel, sink.clone()).expect("start group_leader");
-    let reply_as = EtfTerm::Reference(direct.local_ref());
-    direct
-        .send(
-            SendTarget::LocalPid(io_host.pid().clone()),
-            EtfTerm::Tuple(vec![
-                EtfTerm::Atom(Atom::known("io_request")),
-                EtfTerm::Pid(client_pid.clone()),
-                reply_as.clone(),
-                EtfTerm::Tuple(vec![
-                    EtfTerm::Atom(Atom::known("put_chars")),
-                    EtfTerm::Atom(Atom::known("unicode")),
-                    EtfTerm::Binary(b"hello next-gen dream!".to_vec()),
-                ]),
-            ]),
-        )
-        .expect("send io_request");
-    io_host.step_events().expect("step group_leader");
-    assert_eq!(sink.text(), "hello next-gen dream!");
-    assert_eq!(
-        client_mb.try_recv().expect("io_reply"),
-        EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::known("io_reply")),
-            reply_as,
-            EtfTerm::Atom(Atom::known("ok")),
-        ])
-    );
-
-    // 3. `CoreFileHost` over `QueuedNodeSubstrate` against a real `tempfile::TempDir`!
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let mut file_host =
-        CoreFileHost::new_read_write(kernel.queued_substrate(), temp_dir.path().to_path_buf())
-            .expect("start file_server_2");
-    kernel.service();
-
-    let write_ref = direct.local_ref();
-    direct
-        .send(
-            SendTarget::LocalName(Atom::known("file_server_2")),
-            EtfTerm::Tuple(vec![
-                EtfTerm::Atom(Atom::known("$gen_call")),
-                EtfTerm::Tuple(vec![
-                    EtfTerm::Pid(client_pid.clone()),
-                    EtfTerm::Reference(write_ref.clone()),
-                ]),
-                EtfTerm::Tuple(vec![
-                    EtfTerm::Atom(Atom::known("write_file")),
-                    EtfTerm::Binary(b"greeting.txt".to_vec()),
-                    EtfTerm::Binary(b"sandboxed bytes".to_vec()),
-                ]),
-            ]),
-        )
-        .expect("send write_file");
-    file_host
-        .step_with_kernel(&kernel)
-        .expect("step write_file");
-    assert_eq!(
-        client_mb.try_recv().expect("write_file reply"),
-        EtfTerm::Tuple(vec![
-            EtfTerm::Reference(write_ref),
-            EtfTerm::Atom(Atom::known("ok")),
-        ])
-    );
-
-    let read_ref = direct.local_ref();
-    direct
-        .send(
-            SendTarget::LocalName(Atom::known("file_server_2")),
-            EtfTerm::Tuple(vec![
-                EtfTerm::Atom(Atom::known("$gen_call")),
-                EtfTerm::Tuple(vec![
-                    EtfTerm::Pid(client_pid.clone()),
-                    EtfTerm::Reference(read_ref.clone()),
-                ]),
-                EtfTerm::Tuple(vec![
-                    EtfTerm::Atom(Atom::known("read_file")),
-                    EtfTerm::Binary(b"greeting.txt".to_vec()),
-                ]),
-            ]),
-        )
-        .expect("send read_file");
-    file_host.step_with_kernel(&kernel).expect("step read_file");
-    assert_eq!(
-        client_mb.try_recv().expect("read_file reply"),
-        EtfTerm::Tuple(vec![
-            EtfTerm::Reference(read_ref),
-            EtfTerm::Tuple(vec![
-                EtfTerm::Atom(Atom::known("ok")),
-                EtfTerm::Binary(b"sandboxed bytes".to_vec()),
-            ]),
-        ])
-    );
-
-    // 4. `CoreErpcHost` over `QueuedNodeSubstrate` inside Tokio runtime!
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let mut erpc_host = CoreErpcHost::new(kernel.queued_substrate(), |call| async move {
-        assert_eq!(call.module.as_str(), "math_svc");
-        assert_eq!(call.function.as_str(), "triple");
-        match call.args.as_ref() {
-            EtfTerm::List { elements, .. } => match elements.first() {
-                Some(EtfTerm::Integer(n)) => EtfTerm::Integer(n * 3),
-                _ => EtfTerm::Integer(0),
-            },
-            _ => EtfTerm::Integer(0),
-        }
-    });
-
-    let peer_node = NodeName::parse("caller@peerhost").expect("peer node");
-    let spawn_req_ref = direct.local_ref();
-    let erpc_reply_ref = direct.local_ref();
-    let spawn_req = SpawnRequest {
-        from: client_pid.clone(),
-        ref_: spawn_req_ref.clone(),
-        group_leader: client_pid.clone(),
-        mfa: SpawnMfa {
-            module: Atom::known("erpc"),
-            function: Atom::known("execute_call"),
-            arity: 4,
-        },
-        args: EtfTerm::List {
-            elements: vec![
-                EtfTerm::Reference(erpc_reply_ref.clone()),
-                EtfTerm::Atom(Atom::known("math_svc")),
-                EtfTerm::Atom(Atom::known("triple")),
-                EtfTerm::List {
-                    elements: vec![EtfTerm::Integer(14)],
-                    tail: Box::new(EtfTerm::Nil),
-                },
-            ],
-            tail: Box::new(EtfTerm::Nil),
-        },
-        opts: SpawnOpts::default(),
-        trace_token: None,
-    };
-
-    rt.block_on(async {
-        erpc_host
-            .submit_spawn_request(peer_node.clone(), spawn_req)
-            .expect("submit erpc spawn_request");
-        tokio::task::yield_now().await;
-    });
-
-    kernel.service();
-    let initial_effects = kernel.with_kernel_mut(|k| k.drain_outbound_effects());
-    let work_pid = initial_effects
-        .iter()
-        .find_map(|eff| match eff {
-            CoreOutboundEffect::SpawnReply {
-                peer_node: Some(pn),
-                request_ref,
-                response: SpawnResponse::Accepted { pid },
-                ..
-            } if pn == &peer_node && request_ref == &spawn_req_ref => Some(pid.clone()),
-            _ => None,
-        })
-        .expect("SpawnReply Accepted(work_pid)");
-
-    let mon_ref = direct
-        .monitor(client_pid, MonitorTarget::Pid(work_pid.clone()))
-        .expect("monitor erpc work_pid");
-
-    for _ in 0..20 {
-        let _ = erpc_host.drain_with_kernel(&kernel).expect("drain erpc");
-        if !direct.is_process_alive(&work_pid) {
-            break;
-        }
-        rt.block_on(async {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        });
-    }
-    assert!(!direct.is_process_alive(&work_pid));
-    let down_msg = client_mb.try_recv().expect("erpc worker DOWN message");
-    assert_eq!(
-        down_msg,
-        EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::known("DOWN")),
-            EtfTerm::Reference(mon_ref),
-            EtfTerm::Atom(Atom::known("process")),
-            EtfTerm::Pid(work_pid),
-            EtfTerm::Tuple(vec![
-                EtfTerm::Reference(erpc_reply_ref),
-                EtfTerm::Atom(Atom::known("return")),
-                EtfTerm::SmallInteger(42),
-            ]),
-        ])
-    );
 }
 
 /// Request 1 panics in `handle_call`; 2 stops with reply `7` through a panicking
