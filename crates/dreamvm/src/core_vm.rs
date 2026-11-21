@@ -897,6 +897,15 @@ impl CoreVm {
                 {
                     let _ = self.run_scheduled_etf("file_server", "start", &[]);
                 }
+                // `kernel:start` initializes the shell os:cmd/1,2 runs before user
+                // code; this headless kernel does not start `kernel`, so run its
+                // real initializer rather than synthesizing the persistent term.
+                if self
+                    .check_module_export("os", "internal_init_cmd_shell", 0)
+                    .is_ok()
+                {
+                    let _ = self.run_scheduled_etf("os", "internal_init_cmd_shell", &[]);
+                }
                 self.kernel_io_ready = true;
                 Ok(())
             }
