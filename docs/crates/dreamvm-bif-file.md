@@ -7,7 +7,8 @@ Layer: 6 (see `crates/xtask/src/check_layers.rs`)
 `dreamvm-bif-file` implements DREAM's native `prim_file`,
 `erl_prim_loader`, and `file:native_name_encoding/0` BIF surface on
 `dreamvm-core-bif` (`src/core_file.rs`), backed by `erly-file` and
-`erly-file-host-core` in 100% `#![forbid(unsafe_code)]` Rust.
+`erly-file-host-core` in safe Rust, apart from one necessary-FFI module (see
+[Unsafe code](#unsafe-code)).
 
 Application code calls Erlang's `file`, `prim_file`, and `io` modules; VM
 composition roots install a per-VM `CoreFileRegistry` (into `CoreBifEnv`) and
@@ -45,6 +46,10 @@ retain static BIF registrations via `dreamvm_bif_file::core_bif_link_anchor()`.
   routes), `seek_nif/3` (`bof`, `cur`, `eof`), `truncate_nif/1`, `sync_nif/2`
   (`fsync` and `fdatasync`), `read_handle_info_nif/1`, `get_handle_nif/1`,
   `advise_nif/4`, `allocate_nif/3`, and `ipread_s32bu_p32bu_nif/3`.
+- **Inherited descriptors**: `file_desc_to_ref_nif/1` (`prim_file:file_desc_to_ref/2`,
+  which `application_controller` uses for `-configfd`) adopts a descriptor
+  number as `efile_from_fd` does: `{error, ebadf}` for one the process does not
+  have open, `badarg` for a non-`int`, and the handle owns and closes it.
 - **Positioned I/O**: `pread_nif/3`, `pwrite_nif/3`, and list `pread`/`pwrite`
   forms preserving progressive prefix writes and `{error, {CompletedCount,
   Posix}}` reporting while invalidating sequential read-ahead caches on write.
@@ -75,6 +80,14 @@ Key compatibility invariants:
   `read_handle_info/{1,2}` per OTP's wrapper).
 - Write iodata flattening uses an iterative heap work stack so deeply nested
   improper byte-aligned binary tails never overflow the native call stack.
+
+## Unsafe code
+
+The crate sets `unsafe_code = "deny"` and opens it in one module under
+ADR 0021: `src/adopt_fd.rs` turns a caller's descriptor number into an owned
+`File` for `file_desc_to_ref_nif/1`. `std`, `rustix`, and `erly-file` construct
+a descriptor from a number only through `BorrowedFd::borrow_raw` and
+`OwnedFd::from_raw_fd`, both `unsafe`.
 
 ## Dependencies
 

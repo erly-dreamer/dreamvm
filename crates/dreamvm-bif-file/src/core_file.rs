@@ -2424,12 +2424,33 @@ pub fn cbif_prim_file_file_desc_to_ref_nif_1<'ctx, 'call, 'vm>(
     let [fd_int_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(_fd_num) = read_int_i64(&env.ctx.heap, fd_int_v.raw()) else {
+    // `file_desc_to_ref_nif`: a number that fits a C `int`, else `badarg`.
+    let Some(fd_num) = fd_int_v
+        .raw()
+        .as_small()
+        .and_then(|n| i32::try_from(n).ok())
+    else {
         return BifRet::err(BifErr::BadArg);
     };
-    // Adopting arbitrary raw OS fds from integer args without unsafe `FromRawFd` is declined
-    // under `#![forbid(unsafe_code)]`; surface `enotsup` cleanly.
-    alloc_error_atom(env.ctx, env.atoms, "enotsup")
+    #[cfg(unix)]
+    match crate::adopt_fd::adopt_descriptor(fd_num) {
+        // The handle's modes live on the Erlang side; the kernel answers a read
+        // or write the descriptor does not allow.
+        Ok(file) => {
+            let cold = current_core_file_registry().insert_file(file, env.self_pid, true, true);
+            let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
+            alloc_ok_tuple(env.ctx, handle_w)
+        }
+        Err(errno) => {
+            let reason = crate::errno::errno_to_atom(errno);
+            alloc_error_atom(env.ctx, env.atoms, reason.as_str())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fd_num;
+        alloc_error_atom(env.ctx, env.atoms, "enotsup")
+    }
 }
 
 /// `prim_file:ipread_s32bu_p32bu_nif/3`

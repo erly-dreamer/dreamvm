@@ -451,7 +451,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(accepta
 # The `# Errors` / `# Panics` contract, enabled at the end of the sweep that
 # paid off the backlog so it cannot silently regrow.
 #
-# Eleven crates declare their own `[lints.rust]` table and so do NOT carry
+# Twelve crates declare their own `[lints.rust]` table and so do NOT carry
 # `[lints] workspace = true` -- Cargo gives them nothing from here. Each of
 # them mirrors these two lints in its own `[lints.clippy]` block, and between
 # them they are most of the workspace by weight (bif-erlang, interp, sched,

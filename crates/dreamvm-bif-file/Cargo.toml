@@ -28,5 +28,20 @@ tokio = { workspace = true }
 name = "dirty_offload"
 harness = false
 
-[lints]
-workspace = true
+# `[workspace.lints]` forbids unsafe code; this crate needs one
+# necessary-FFI module under ADR 0021, `src/adopt_fd.rs`, to adopt a caller's
+# descriptor number for `prim_file:file_desc_to_ref_nif/1`. Keep the lint at
+# `deny`, open it only in that module, and keep this set in sync with
+# `[workspace.lints]` in the root Cargo.toml.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(acceptance)',
+    'cfg(acceptance_strict_perf)',
+    'cfg(loom)',
+] }
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

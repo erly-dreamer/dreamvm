@@ -12,8 +12,10 @@
 //! by `SharedColdResourceTable` handles and `erly-file-host-core`, while
 //! `encoding` exposes the per-VM `+fn{l,u,a}{w,i,e}` filename encoding policy.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+#[cfg(unix)]
+mod adopt_fd;
 pub mod core_file;
 mod encoding;
 mod errno;
