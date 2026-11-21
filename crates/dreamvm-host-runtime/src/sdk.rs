@@ -883,6 +883,10 @@ impl AsyncCtx {
 
     /// `link(Pid)`: links this process with `pid`.
     ///
+    /// Like every link, monitor and exit call on this context, it queues the
+    /// signal behind this process's earlier sends and returns without waiting
+    /// for it to be delivered, as BEAM signals are asynchronous.
+    ///
     /// # Errors
     ///
     /// Returns [`ProcessEffectError::NoProcess`] if `pid` does not exist and
@@ -920,7 +924,10 @@ impl AsyncCtx {
         crate::process_effects::monitor(self, pid)
     }
 
-    /// `demonitor(Ref)`: removes the monitor. A `DOWN` already in the mailbox stays.
+    /// `demonitor(Ref)`: removes the monitor, as `erlang:demonitor/1` does. A
+    /// `DOWN` this process has already received stays in its mailbox; one still
+    /// in flight never arrives. Like `demonitor/1`, it does not report whether
+    /// the monitor was still active.
     ///
     /// # Errors
     ///
@@ -1215,6 +1222,10 @@ impl ThreadCtx<'_, '_> {
 
     /// `link(Pid)`: links this process with `pid`.
     ///
+    /// Like every link, monitor and exit call on this context, it queues the
+    /// signal behind this process's earlier sends and returns without waiting
+    /// for it to be delivered, as BEAM signals are asynchronous.
+    ///
     /// # Errors
     ///
     /// Returns [`ProcessEffectError::NoProcess`] if `pid` does not exist and
@@ -1252,7 +1263,10 @@ impl ThreadCtx<'_, '_> {
         crate::process_effects::monitor(self, pid)
     }
 
-    /// `demonitor(Ref)`: removes the monitor. A `DOWN` already in the mailbox stays.
+    /// `demonitor(Ref)`: removes the monitor, as `erlang:demonitor/1` does. A
+    /// `DOWN` this process has already received stays in its mailbox; one still
+    /// in flight never arrives. Like `demonitor/1`, it does not report whether
+    /// the monitor was still active.
     ///
     /// # Errors
     ///

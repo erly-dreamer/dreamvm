@@ -1976,10 +1976,17 @@ impl ProcessEffect {
                 .get_or_insert_with(ColdSuspendedState::new_empty)
                 .outbound_monitors
                 .push(OriginMonitor::by_id(monitor_ref, target)),
+            // OTP turns a `DOWN` signal into a message only while its monitor is
+            // still in the observer's table (`erts_proc_sig_handle_incoming`), so
+            // one in flight when an active monitor is removed never arrives.
             Self::Demonitor { monitor_ref, .. } => {
                 if let Some(cold) = cold.as_mut() {
+                    let before = cold.outbound_monitors.len();
                     cold.outbound_monitors
                         .retain(|m| m.monitor_ref != monitor_ref);
+                    if cold.outbound_monitors.len() != before {
+                        cold.flushed_monitors.insert(monitor_ref);
+                    }
                 }
             }
             Self::Exit { .. } => {}

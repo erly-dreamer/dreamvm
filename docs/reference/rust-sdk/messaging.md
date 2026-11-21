@@ -389,7 +389,12 @@ run time, with the same `ProcessMonitor` and `ProcessEffectError` types.
 A typed service's `ServiceContext` monitors and demonitors the same way; its
 monitors end when the service exits.
 These methods queue the effect in the same order as the process's messages and
-return at once:
+return at once. On an async or thread context, `demonitor` follows
+`erlang:demonitor/1`: a `DOWN` the process has already received stays in its
+mailbox, and one still in flight never arrives.
+
+The usual shape monitors, waits for the matching `DOWN`, and demonitors on the
+way out:
 
 ```rust
 # use dreamvm_native::prelude::*;

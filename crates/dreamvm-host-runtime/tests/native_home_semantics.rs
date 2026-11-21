@@ -1232,3 +1232,42 @@ fn fibers_link_monitor_and_time_like_the_other_contexts() {
         "{foreign:?}"
     );
 }
+
+/// A `DOWN` still in flight when an active monitor is removed never arrives, as
+/// OTP drops a `DOWN` signal whose monitor has left the observer's table. The
+/// observer monitors, kills, and demonitors in one turn, so the victim's `DOWN`
+/// is sent after the demonitor is recorded and before it reaches the victim.
+#[test]
+fn a_down_in_flight_at_demonitor_never_arrives() {
+    let vm = boot();
+    let node = vm.node();
+    let victim = node
+        .spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
+            ctx.ready();
+            let _ = ctx.recv::<OwnedTerm>();
+            Ok(())
+        }))
+        .expect("victim starts");
+    let victim_pid = victim.pid();
+    let (tx, rx) = mpsc::channel();
+    node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+        ctx.ready();
+        let monitor = ctx.monitor(&victim_pid).expect("monitor");
+        ctx.exit(&victim_pid, atom("kill")).expect("exit");
+        ctx.demonitor(&monitor).expect("demonitor");
+        let me = ctx.self_pid();
+        ctx.send(me, atom("marker")).await.expect("send to self");
+        let first = ctx.recv::<Atom>().await;
+        let later = ctx.recv_timeout::<Atom>(Duration::from_millis(300)).await;
+        let _ = tx.send((
+            matches!(first, Some(Delivery::Info(m)) if m == atom("marker")),
+            later.is_err(),
+        ));
+        Ok(())
+    }))
+    .expect("observer starts");
+    let (marker_first, nothing_after) = rx.recv_timeout(TIMEOUT).expect("observer reports");
+    assert!(marker_first, "the marker arrives, not a DOWN");
+    assert!(nothing_after, "no DOWN follows a demonitor");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
