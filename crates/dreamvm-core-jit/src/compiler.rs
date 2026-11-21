@@ -148,6 +148,10 @@ pub enum JitCompileError {
     HostIsaUnavailable(&'static str),
     CodegenError(String),
     LoaderError(SafeLoaderError),
+    /// The module is larger than [`JIT_MODULE_INSN_LIMIT`]; it stays interpreted.
+    NotAdmitted {
+        insns: usize,
+    },
 }
 
 impl core::fmt::Display for JitCompileError {
@@ -156,11 +160,34 @@ impl core::fmt::Display for JitCompileError {
             Self::HostIsaUnavailable(msg) => write!(f, "host ISA unavailable: {msg}"),
             Self::CodegenError(msg) => write!(f, "Cranelift codegen failed: {msg}"),
             Self::LoaderError(e) => write!(f, "safe loader error: {e}"),
+            Self::NotAdmitted { insns } => write!(
+                f,
+                "module of {insns} instructions exceeds the JIT's {JIT_MODULE_INSN_LIMIT}"
+            ),
         }
     }
 }
 
 impl std::error::Error for JitCompileError {}
+
+/// The largest module the JIT compiles, in loaded instructions; larger ones
+/// stay interpreted.
+///
+/// A module lowers to one Cranelift function, and its compile cost per
+/// instruction is near flat up to about 8,000 instructions, then climbs:
+/// about 3 M instructions per module instruction at 13,600 to 17,400, and
+/// 10.7 M for `unicode_util` at 21,668. Every ordinary runtime module
+/// (`Elixir.Enum` at 9,318 the largest) fits under the bound; the modules over
+/// it are compiler passes, generated parsers and tables (`unicode_util`,
+/// `elixir_parser`, `erl_parse`, the xmerl SAX parsers).
+/// `docs/perf/inside-out-optimization-map.md` records the measured curve.
+pub const JIT_MODULE_INSN_LIMIT: usize = 12_000;
+
+/// Whether the JIT compiles `module` ([`JIT_MODULE_INSN_LIMIT`]).
+#[must_use]
+pub fn admits(module: &CodeModule) -> bool {
+    module.insns.len() <= JIT_MODULE_INSN_LIMIT
+}
 
 /// Compiled native module pairing a W^X-sealed RX artifact with optional Cranelift disassembly.
 pub struct CompiledModule {
@@ -4373,6 +4400,11 @@ impl JitEngine {
             }
             return Ok(Arc::clone(existing));
         }
+        if !admits(module) {
+            return Err(JitCompileError::NotAdmitted {
+                insns: module.insns.len(),
+            });
+        }
         let compiled = Arc::new(self.compiler.compile_module(module)?);
         let rx_addr = compiled
             .artifact
@@ -4528,6 +4560,7 @@ impl JitEngine {
                         .module_rx_entry_ptr
                         .load(core::sync::atomic::Ordering::Acquire)
                         == 0
+                    && admits(active_mod)
                     && active_mod.try_claim_warmup_compile()
                 {
                     let _ = self.get_or_compile(code_server, active_mod_id)?;
@@ -4535,11 +4568,12 @@ impl JitEngine {
                 }
 
                 // A BIF call parked in the last turn resumes in the interpreter.
-                let use_native = (!tiered_warmup
-                    || active_mod
-                        .module_rx_entry_ptr
-                        .load(core::sync::atomic::Ordering::Acquire)
-                        != 0)
+                let use_native = admits(active_mod)
+                    && (!tiered_warmup
+                        || active_mod
+                            .module_rx_entry_ptr
+                            .load(core::sync::atomic::Ordering::Acquire)
+                            != 0)
                     && actor.parked_bif_mfa().is_none();
 
                 if !use_native {
@@ -4598,7 +4632,8 @@ impl JitEngine {
                     if let Some(post_mod) = code_server.get_by_id(match &actor.exec.home {
                         ExecutionHome::Beam(b) => b.active_mod_id,
                         _ => active_mod_id,
-                    }) && post_mod.try_claim_warmup_compile()
+                    }) && admits(post_mod)
+                        && post_mod.try_claim_warmup_compile()
                     {
                         let post_id = match &actor.exec.home {
                             ExecutionHome::Beam(b) => b.active_mod_id,
@@ -4607,7 +4642,7 @@ impl JitEngine {
                         let _ = self.get_or_compile(code_server, post_id)?;
                         stats.tiered_compilations += 1;
                     }
-                    if active_mod.try_claim_warmup_compile() {
+                    if admits(active_mod) && active_mod.try_claim_warmup_compile() {
                         let _ = self.get_or_compile(code_server, active_mod_id)?;
                         stats.tiered_compilations += 1;
                     }
@@ -4750,6 +4785,7 @@ impl JitEngine {
                         return TurnOutcome::fault(FAULT_BAD_PC);
                     };
                     if tiered_warmup
+                        && admits(active_mod)
                         && active_mod.try_claim_cluster_tierup()
                         && let Err(e) = self.get_or_compile(cs, active_mod_id)
                     {
@@ -4758,11 +4794,12 @@ impl JitEngine {
                     }
 
                     // A BIF call parked in the last turn resumes in the interpreter.
-                    let use_native = (!tiered_warmup
-                        || active_mod
-                            .module_rx_entry_ptr
-                            .load(core::sync::atomic::Ordering::Acquire)
-                            != 0)
+                    let use_native = admits(active_mod)
+                        && (!tiered_warmup
+                            || active_mod
+                                .module_rx_entry_ptr
+                                .load(core::sync::atomic::Ordering::Acquire)
+                                != 0)
                         && actor.parked_bif_mfa().is_none();
 
                     if !use_native {
@@ -4834,13 +4871,15 @@ impl JitEngine {
                             _ => active_mod_id,
                         };
                         if let Some(post_mod) = cs.get_by_id(post_id)
+                            && admits(post_mod)
                             && post_mod.try_claim_cluster_tierup()
                             && let Err(e) = self.get_or_compile(cs, post_id)
                         {
                             compile_err = Some(e);
                             return TurnOutcome::fault(FAULT_BAD_PC);
                         }
-                        if active_mod.try_claim_cluster_tierup()
+                        if admits(active_mod)
+                            && active_mod.try_claim_cluster_tierup()
                             && let Err(e) = self.get_or_compile(cs, active_mod_id)
                         {
                             compile_err = Some(e);
@@ -5098,7 +5137,7 @@ impl SharedJitEngine {
                         let Some(active_mod) = cs.get_by_id(active_mod_id) else {
                             return TurnOutcome::fault(FAULT_BAD_PC);
                         };
-                        if active_mod.try_claim_cluster_tierup() {
+                        if admits(active_mod) && active_mod.try_claim_cluster_tierup() {
                             shared_c.compile_in_background(cs, active_mod_id);
                         }
 
@@ -5185,11 +5224,12 @@ impl SharedJitEngine {
                                 _ => active_mod_id,
                             };
                             if let Some(post_mod) = cs.get_by_id(post_id)
+                                && admits(post_mod)
                                 && post_mod.try_claim_cluster_tierup()
                             {
                                 shared_c.compile_in_background(cs, post_id);
                             }
-                            if active_mod.try_claim_cluster_tierup() {
+                            if admits(active_mod) && active_mod.try_claim_cluster_tierup() {
                                 shared_c.compile_in_background(cs, active_mod_id);
                             }
                             return out;
