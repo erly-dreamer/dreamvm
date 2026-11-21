@@ -83,6 +83,13 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
+- **`erts_debug:size_shared/1` of a large map.** OTP's `size_shared` counts a
+  large map's trie above its `flat_size` (216 against 148 words for 40 integer
+  keys); DREAM counts it at `flat_size`. Small maps, and maps reached through
+  their values, agree. `dream_erts_debug_surface_diff` keeps its large-map
+  terms out of `size_shared`. Closing the gap means reproducing
+  `size_shared`'s hashmap arm in `copy.c` against `term_size`.
+
 - **Rustler resource binaries copy their bytes once.** `ResourceArc::make_binary`
   copies the selected bytes when it builds the binary, which keeps the resource
   alive and decodes back to it. OTP's `enif_make_resource_binary` points the
@@ -343,6 +350,17 @@ Not parity gaps, but durable ownership boundaries:
 <a id="intentional-deviations"></a>
 
 ### Intentional deviations: DREAM diverges deliberately
+
+- **`erts_debug` emulator probes.** `erts_debug:instructions/0` answers `[]`:
+  DREAM's interpreter runs none of OTP's specific instructions, whose names
+  OTP lists. DREAM has no dirty schedulers, so the dirty-scheduler test BIFs
+  `dirty_cpu/2`, `dirty_io/2`, `dirty/3` on a dirty type, and `dirty/3`'s
+  `copy`, `send`, `wait`, `reschedule` and exit-probe operations raise
+  `notsup`; `dirty(normal, scheduler, type)` and `dirty(normal, error, E)`
+  answer as OTP does. `erts_internal:term_type/1` reports a small
+  `erts_debug:unaligned_bitstring/2` result as `heap_binary`, the type every
+  other small bitstring has in OTP, where OTP reports `sub_binary`. Pinned by
+  `dream_erts_debug_surface_diff`.
 
 - **Scheduler and allocator flags without the machinery.**
   `erlang:system_flag(multi_scheduling, _)` records blocks, returns, and

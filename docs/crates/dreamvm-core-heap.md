@@ -149,7 +149,9 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   implements all four OTP table modes (`Set`, `OrderedSet`, `Bag`,
   `DuplicateBag`) in `SPACE_DETACHED` `DetachedRow` slabs with `update_element`,
   `update_counter`, select scans that run `match_spec` programs over rows
-  without copying them, and the resumable walks behind chunked selects
+  without copying them, `copy_shared_to_heap` (`erts_debug:copy_shared/2`'s
+  sharing-preserving copy through a row, keeping or flattening module
+  literals), and the resumable walks behind chunked selects
   (`ordered_select_walk` from a key toward a partly bound end condition with
   OTP's per-trap visit budget, `hash_select_walk` over whole buckets).
 - **The ERTS `%T` term printer (`term_printer`).** `render_term` transcribes

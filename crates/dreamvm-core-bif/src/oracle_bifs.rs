@@ -172,6 +172,66 @@ pub static ORACLE_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
         arity: 1,
         func: cbif_erts_debug_size_shared_1,
     },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "map_info",
+        arity: 1,
+        func: crate::erts_debug::map_info_1,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "copy_shared",
+        arity: 2,
+        func: crate::erts_debug::copy_shared_2,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "unaligned_bitstring",
+        arity: 2,
+        func: crate::erts_debug::unaligned_bitstring_2,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "dist_ext_to_term",
+        arity: 2,
+        func: crate::erts_debug::dist_ext_to_term_2,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "lcnt_clear",
+        arity: 0,
+        func: crate::erts_debug::lcnt_not_enabled,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "lcnt_collect",
+        arity: 0,
+        func: crate::erts_debug::lcnt_not_enabled,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "lcnt_control",
+        arity: 1,
+        func: crate::erts_debug::lcnt_control,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "lcnt_control",
+        arity: 2,
+        func: crate::erts_debug::lcnt_control,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "interpreter_size",
+        arity: 0,
+        func: crate::erts_debug::interpreter_size_0,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "disassemble",
+        arity: 1,
+        func: crate::erts_debug::disassemble_1,
+    },
     // --- `string:*` (OTP `erts` BIFs in `erl_bif_lists.c`) ---
     CoreBifEntry {
         module: "string",

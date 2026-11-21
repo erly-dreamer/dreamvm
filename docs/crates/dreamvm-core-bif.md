@@ -30,6 +30,11 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   and `erts_internal` (`map_next/3`) BIFs invoked by interpreter and JIT
   `BifIC` sites, alongside the Rustler scheduler-context TLS marker
   (`scheduler_thread`).
+- **`erts_debug` term BIFs (`erts_debug`).** `map_info/1`, `copy_shared/2`,
+  `unaligned_bitstring/2` and `dist_ext_to_term/2` over the caller's heap,
+  and the answers of an emulator without lock counting or an interpreter loop
+  (`lcnt_*`, `interpreter_size/0`, `disassemble/1`). They register in
+  `oracle_bifs`' table beside `same/2`, `flat_size/1` and `size_shared/1`.
 - **Pending distribution entries (`dist_entries`).** The per-VM state behind
   `erts_internal:new_connection/1` and `abort_pending_connection/2`: a node's
   entry is idle or pending under a connection id, and a dist handle

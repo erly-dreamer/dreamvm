@@ -23,6 +23,7 @@ pub mod cluster;
 mod emulator_log;
 mod erl_debugger;
 mod erl_tracer;
+mod erts_debug;
 pub mod interp;
 pub mod polyglot;
 pub mod programs;

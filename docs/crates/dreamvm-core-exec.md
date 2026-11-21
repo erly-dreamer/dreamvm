@@ -81,6 +81,9 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   `resume_process/1` drive the core-actor suspend protocol.
   `erts_internal:process_display/2` renders stack dumps (`backtrace`) for the
   caller, or for a target scheduled on this pool.
+- **`erts_debug` probes that raise (`erts_debug`).** `instructions/0` and the
+  dirty-scheduler test BIFs `dirty_cpu/2`, `dirty_io/2` and `dirty/3`, which
+  raise reasons a core BIF cannot (`notsup`, `undef`, `noproc`).
 - **Debugger BIFs (`erl_debugger`).** `erl_debugger:*` and
   `erts_internal:notify_breakpoint_hit/3` over the code server's
   `DebuggerSupport`. The inspection BIFs ask a suspended target, which answers

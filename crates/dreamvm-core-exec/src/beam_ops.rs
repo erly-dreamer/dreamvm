@@ -4823,6 +4823,15 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             };
         }
         if mname == "erts_debug"
+            && let Some(res) = crate::erts_debug::try_eval(env, pc, *reds, fname.as_str(), arity)
+        {
+            *reds = reds.saturating_sub(1);
+            return match res {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
+        }
+        if mname == "erts_debug"
             && fname == "breakpoint"
             && arity == 2
             && let Some(res) = crate::trace_ops::eval_debug_breakpoint(env, pc, *reds)

@@ -13,8 +13,8 @@ use std::sync::{Arc, RwLock};
 use dreamvm_core_word::{
     AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID,
     HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG,
-    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_LITERAL,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::bigint::OwnedBigInt;
@@ -250,13 +250,94 @@ fn build_detached_from_source(
     root: RawWord,
     target_space: usize,
 ) -> Result<DetachedRow, HeapErr> {
+    build_detached_with(src, root, target_space, LiteralCopy::Shared)
+}
+
+/// `erts_debug:copy_shared/2` (`copy_shared_perform`): a copy of `root` on `heap`
+/// that keeps its sharing, each object reached twice copied once. With
+/// `copy_literals` every occurrence of a module literal is copied, flat, as OTP
+/// cannot mark read-only literals as visited; without it they stay references to
+/// the literal area.
+pub fn copy_shared_to_heap(
+    heap: &mut HeapMut<'_>,
+    root: RawWord,
+    copy_literals: bool,
+) -> Result<RawWord, HeapErr> {
+    let literals = if copy_literals {
+        LiteralCopy::Flat
+    } else {
+        LiteralCopy::Keep
+    };
+    let row = build_detached_with(HeapMutCopySrc(heap), root, SPACE_DETACHED, literals)?;
+    Ok(copy_term_source_to_heap(KeptLiterals(&row), row.root, heap))
+}
+
+/// A `SPACE_DETACHED` row whose references into the literal area are leaves to
+/// keep, not row objects to copy.
+#[derive(Clone, Copy)]
+struct KeptLiterals<'a>(&'a DetachedRow);
+
+impl<'a> TermSource<'a> for KeptLiterals<'a> {
+    fn ptr_tag(self, w: RawWord) -> Option<u64> {
+        if w.ptr_space() == SPACE_LITERAL {
+            None
+        } else {
+            self.0.ptr_tag(w)
+        }
+    }
+
+    fn object_tail(self, raw: RawWord, expected_ptr_tag: u64) -> Option<&'a [RawWord]> {
+        self.0.object_tail(raw, expected_ptr_tag)
+    }
+
+    fn refc_slice(self, word: RawWord, bin_id: u32, byte_len: usize) -> Option<&'a [u8]> {
+        self.0.refc_slice(word, bin_id, byte_len)
+    }
+
+    fn refc_arc_or_copy(
+        self,
+        word: RawWord,
+        bin_id: u32,
+        byte_len: usize,
+    ) -> Option<Arc<TrackedBinBox>> {
+        self.0.refc_arc_or_copy(word, bin_id, byte_len)
+    }
+
+    fn each_cold_carrier(
+        self,
+        word: RawWord,
+        slot_idx: u32,
+        generation: u32,
+        f: &mut dyn FnMut(&ColdRef),
+    ) {
+        self.0.each_cold_carrier(word, slot_idx, generation, f);
+    }
+}
+
+/// How a slab copy treats module literals.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiteralCopy {
+    /// Copied like any other object, once however often reached.
+    Shared,
+    /// Copied at every occurrence.
+    Flat,
+    /// Left as references to the literal area.
+    Keep,
+}
+
+fn build_detached_with(
+    src: HeapMutCopySrc<'_, '_>,
+    root: RawWord,
+    target_space: usize,
+    literals: LiteralCopy,
+) -> Result<DetachedRow, HeapErr> {
     let mut words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
     words.push(RawWord::nil());
     let mut shared_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
     let mut cold_refs: EtsColdVec = Vec::new_in(OriginAlloc::new());
     let mut memo: HashMap<u64, RawWord> = HashMap::new();
 
-    let detached_root = copy_heap_to_slab_iter(
+    let detached_root = copy_heap_to_slab_with(
         src.0,
         root,
         target_space,
@@ -264,6 +345,7 @@ fn build_detached_from_source(
         &mut shared_bins,
         &mut cold_refs,
         &mut memo,
+        literals,
     )?;
     words.shrink_to_fit();
     shared_bins.shrink_to_fit();
@@ -283,6 +365,29 @@ pub(crate) fn copy_heap_to_slab_iter(
     shared_bins: &mut EtsBinVec,
     cold_refs: &mut EtsColdVec,
     memo: &mut HashMap<u64, RawWord>,
+) -> Result<RawWord, HeapErr> {
+    copy_heap_to_slab_with(
+        heap,
+        root,
+        target_space,
+        words,
+        shared_bins,
+        cold_refs,
+        memo,
+        LiteralCopy::Shared,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_heap_to_slab_with(
+    heap: &mut HeapMut<'_>,
+    root: RawWord,
+    target_space: usize,
+    words: &mut EtsWordVec,
+    shared_bins: &mut EtsBinVec,
+    cold_refs: &mut EtsColdVec,
+    memo: &mut HashMap<u64, RawWord>,
+    literals: LiteralCopy,
 ) -> Result<RawWord, HeapErr> {
     #[inline]
     fn is_src_ptr(w: RawWord) -> Option<u64> {
@@ -309,8 +414,12 @@ pub(crate) fn copy_heap_to_slab_iter(
     stack.push((0, true, root));
 
     while let Some((dst_slot_idx, is_root, src_word)) = stack.pop() {
-        let resolved = if let Some(ptr_tag) = is_src_ptr(src_word) {
-            if let Some(&cached) = memo.get(&src_word.0) {
+        let literal = src_word.is_direct_ptr() && src_word.ptr_space() == SPACE_LITERAL;
+        let remember = !(literal && literals == LiteralCopy::Flat);
+        let resolved = if literal && literals == LiteralCopy::Keep {
+            src_word
+        } else if let Some(ptr_tag) = is_src_ptr(src_word) {
+            if let Some(&cached) = memo.get(&src_word.0).filter(|_| remember) {
                 cached
             } else if ptr_tag == TAG_CONS {
                 let pair = copy_read_tail(heap, src_word, TAG_CONS).ok_or(HeapErr::BadArg)?;
@@ -318,7 +427,9 @@ pub(crate) fn copy_heap_to_slab_iter(
                 words.push(pair[0]);
                 words.push(pair[1]);
                 let out = RawWord::direct(TAG_CONS, target_space, dst_idx);
-                memo.insert(src_word.0, out);
+                if remember {
+                    memo.insert(src_word.0, out);
+                }
                 stack.push((dst_idx + 1, false, pair[1]));
                 stack.push((dst_idx, false, pair[0]));
                 out
@@ -339,7 +450,9 @@ pub(crate) fn copy_heap_to_slab_iter(
                     words.push(hdr);
                     words.push(RawWord(slab_bin_id as u64));
                     let out = RawWord::direct(ptr_tag, target_space, dst_idx);
-                    memo.insert(src_word.0, out);
+                    if remember {
+                        memo.insert(src_word.0, out);
+                    }
                     out
                 } else {
                     if let Some((slot, generation)) = cold_handle_key(&obj) {
@@ -350,7 +463,9 @@ pub(crate) fn copy_heap_to_slab_iter(
                     let dst_idx = words.len();
                     words.extend_from_slice(&obj);
                     let out = RawWord::direct(ptr_tag, target_space, dst_idx);
-                    memo.insert(src_word.0, out);
+                    if remember {
+                        memo.insert(src_word.0, out);
+                    }
                     for off in (layout.traced_start..layout.traced_end).rev() {
                         stack.push((dst_idx + off, false, obj[off]));
                     }
