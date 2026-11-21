@@ -63,10 +63,14 @@ row names and timing boundaries are:
 
 | Row | Timed work |
 | --- | --- |
-| `cold_start_integrated/disk_otp_boot_to_ready` | `Vm::start_blocking` with the pinned OTP installation's `lib` directory, starting kernel and stdlib. Comparable to the baseline's disk boot-to-ready row. |
-| `cold_start_integrated/embedded_otp_bundle_construct` | `compiled_runtime_bundle` over the exact OTP archive compiled into the benchmark, including archive validation, followed by explicit BootImage attachment. The attachment preserves this historical comparison row; it is not the production default. |
-| `cold_start_integrated/embedded_otp_boot_to_ready` | `Vm::start_blocking` with that explicitly image-enabled comparison bundle, starting kernel and stdlib. Bundle construction is untimed setup. |
-| `cold_start_integrated/embedded_otp_boot_to_ready_image_disabled` | The same executable, archive, and readiness boundary through the production-default bundle, with the BootImage left detached. |
+| `cold_start_integrated/disk_otp_boot_to_ready` | A `CoreVm` boot through OTP's `init:boot/1` with the `no_dot_erlang` script from the pinned OTP installation's `lib` directory, to an `-eval` halt. Comparable to the baseline's disk boot-to-ready row. |
+| `cold_start_integrated/embedded_otp_bundle_construct` | `compiled_runtime_bundle` over the exact OTP archive compiled into the benchmark, including archive validation. |
+| `cold_start_integrated/embedded_otp_boot_to_ready_image_disabled` | The same boot from the production-default bundle's archive in the same executable, with no BootImage attached. The embedded `-bindir` cache is written once before timing. |
+
+The CoreVm cutover retired the BootImage producer, so no build carries an
+image and the historical image-enabled `embedded_otp_boot_to_ready` row, and
+the bundle-construct row's image attachment, are not measured. Their earlier
+records below remain historical.
 
 The integrated boot rows return the running `Vm` from Criterion's timed
 routine. `BatchSize::PerIteration` ends the measurement before Criterion drops

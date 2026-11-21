@@ -31,23 +31,7 @@ fn production_default_spot_does_not_construct_the_enabled_bundle() {
         "production-default row must clone the already detached bundle"
     );
     assert!(
-        !disabled.contains("embedded_otp_bundle()"),
-        "production-default row must not construct the image-enabled bundle"
+        !rows.contains("embedded_otp_bundle()"),
+        "no row may construct an image-enabled bundle: no build produces a BootImage"
     );
-
-    for enabled_row in [
-        "embedded_otp_bundle_construct",
-        "embedded_otp_boot_to_ready\"",
-    ] {
-        let (_, enabled_and_after) = rows
-            .split_once(&format!("group.bench_function(\"{enabled_row}"))
-            .unwrap_or_else(|| panic!("benchmark must retain enabled row {enabled_row}"));
-        let (enabled, _) = enabled_and_after
-            .split_once("group.bench_function")
-            .expect("enabled rows must precede another benchmark row");
-        assert!(
-            enabled.contains("embedded_otp_bundle()"),
-            "enabled row {enabled_row} must attach the image only inside its selected closure"
-        );
-    }
 }
