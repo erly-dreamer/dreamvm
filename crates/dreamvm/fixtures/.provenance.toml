@@ -7,11 +7,11 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-21T10:54:24Z"
-git_commit       = "7ad9a9e18baaf486c45a521faf1a18fcecbe3f65"
+generated_at     = "2026-11-21T10:54:43Z"
+git_commit       = "35bf18da1b9356cacf76366f7cfbb2f637b7de4c"
 
 [sources]
-dreamvm_boot = "d2d7628e2bcfb04d08b72d8e2e0a0ea1b42c9a3a48cc1cd0fae08bb806732651"
+dreamvm_boot = "54f4e0a8a81fa06b1fdcbbae89f9c5fad9eddec9d6558c348c3fdcd9dd4f4b0e"
 dreamvm_dist_ac = "dc248334962ddbad970466f29a67889f86258e3ef4270b0cb9b7ed0394a87de0"
 dreamvm_native_apply = "3a4cb17b1b54152532612ed9e7c528eba879380f7d5234af13c250866e4f280e"
 dreamvm_net_kernel = "602b342a80dd2a70d57500f361cdb91773649afd6cd3c9daeae7587d861e64e5"
