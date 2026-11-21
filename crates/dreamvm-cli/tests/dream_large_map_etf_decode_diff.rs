@@ -20,11 +20,11 @@ fn original_large_map_argument_decodes_from_the_same_valid_etf() {
     let mut script = b"#!/usr/bin/env escript\n%%! +S 1:1 -noshell\n".to_vec();
     script.extend_from_slice(dreamvm_test_fixtures::fixture_bytes("maps_yielding"));
     let script = support::executable_tempfile("maps-yielding", ".escript", script);
-    let run = |command: &mut Command| {
+    let run = |leg: &str, command: &mut Command| {
         let output = command.output().expect("run bounded real map ETF control");
         assert!(
             output.status.success(),
-            "{operation} control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+            "{operation} control failed on {leg}: {:?}\nstdout:\n{}\nstderr:\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -36,13 +36,16 @@ fn original_large_map_argument_decodes_from_the_same_valid_etf() {
     // bytes and observes the resulting map's cardinality. Each leg keeps the
     // original one-minute cap; this does not qualify DREAM's shuffled-input
     // preparation, map operation completion, fairness or throughput.
-    let expected = run(Command::new("timeout")
-        .args(["--kill-after=5s", "60s"])
-        .arg(support::tool_bin(&otp, "escript"))
-        .arg(&script)
-        .arg("save")
-        .arg(operation)
-        .arg(&input));
+    let expected = run(
+        "the pinned OTP",
+        Command::new("timeout")
+            .args(["--kill-after=5s", "60s"])
+            .arg(support::tool_bin(&otp, "escript"))
+            .arg(&script)
+            .arg("save")
+            .arg(operation)
+            .arg(&input),
+    );
     assert_eq!(
         expected,
         format!(
@@ -50,17 +53,20 @@ fn original_large_map_argument_decodes_from_the_same_valid_etf() {
         ),
         "the pinned control must observe target-BIF out/in pairs and progress"
     );
-    let actual = run(Command::new("timeout")
-        .args(["--kill-after=5s", "60s"])
-        .arg(env!("CARGO_BIN_EXE_dreamvm"))
-        .arg("escript")
-        .arg(&script)
-        .arg("decode_map")
-        .arg(operation)
-        .arg(&input)
-        .env("DREAM_OTP_ROOT", &otp)
-        .env("DREAM_SCHEDULERS", "1")
-        .env("RUST_LOG", "off"));
+    let actual = run(
+        "DREAM",
+        Command::new("timeout")
+            .args(["--kill-after=5s", "60s"])
+            .arg(env!("CARGO_BIN_EXE_dreamvm"))
+            .arg("escript")
+            .arg(&script)
+            .arg("decode_map")
+            .arg(operation)
+            .arg(&input)
+            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAM_SCHEDULERS", "1")
+            .env("RUST_LOG", "off"),
+    );
     assert_eq!(actual, "DECODED_MAP=1000001\n");
 }
 
@@ -72,24 +78,27 @@ fn assert_large_map_yielding_schedule_matches_otp(operation: &str) {
     let mut script = b"#!/usr/bin/env escript\n%%! +S 1:1 -noshell\n".to_vec();
     script.extend_from_slice(dreamvm_test_fixtures::fixture_bytes("maps_yielding"));
     let script = support::executable_tempfile("maps-yielding", ".escript", script);
-    let run = |command: &mut Command| {
+    let run = |leg: &str, command: &mut Command| {
         let output = command.output().expect("run bounded real map ETF control");
         assert!(
             output.status.success(),
-            "{operation} control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+            "{operation} control failed on {leg}: {:?}\nstdout:\n{}\nstderr:\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).expect("map control output is UTF-8")
     };
-    let expected = run(Command::new("timeout")
-        .args(["--kill-after=5s", "45s"])
-        .arg(support::tool_bin(&otp, "escript"))
-        .arg(&script)
-        .arg("save")
-        .arg(operation)
-        .arg(&input));
+    let expected = run(
+        "the pinned OTP",
+        Command::new("timeout")
+            .args(["--kill-after=5s", "45s"])
+            .arg(support::tool_bin(&otp, "escript"))
+            .arg(&script)
+            .arg("save")
+            .arg(operation)
+            .arg(&input),
+    );
     assert_eq!(
         expected,
         format!(
@@ -97,17 +106,20 @@ fn assert_large_map_yielding_schedule_matches_otp(operation: &str) {
         ),
         "the pinned control must observe target-BIF out/in pairs and progress"
     );
-    let actual = run(Command::new("timeout")
-        .args(["--kill-after=5s", "45s"])
-        .arg(env!("CARGO_BIN_EXE_dreamvm"))
-        .arg("escript")
-        .arg(&script)
-        .arg("load")
-        .arg(operation)
-        .arg(&input)
-        .env("DREAM_OTP_ROOT", &otp)
-        .env("DREAM_SCHEDULERS", "1")
-        .env("RUST_LOG", "off"));
+    let actual = run(
+        "DREAM",
+        Command::new("timeout")
+            .args(["--kill-after=5s", "45s"])
+            .arg(env!("CARGO_BIN_EXE_dreamvm"))
+            .arg("escript")
+            .arg(&script)
+            .arg("load")
+            .arg(operation)
+            .arg(&input)
+            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAM_SCHEDULERS", "1")
+            .env("RUST_LOG", "off"),
+    );
     assert_eq!(actual, expected);
 }
 
