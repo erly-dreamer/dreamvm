@@ -1675,33 +1675,7 @@ pub fn try_eval_core_bif_ic(
             eval_external_size(env, atoms, arity, args_raw)
                 .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
         ),
-        BIF_SLOT_ERL_B2T => Some(
-            eval_binary_to_term_core(env, atoms, arity, args_raw)
-                .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
-        ),
-        BIF_SLOT_ERL_MAKE_FUN => {
-            let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
-            let made = eval_core_bif_slot(env, atoms, raw_slot, args_raw)?;
-            // `make_fun_3` finds or makes the export entry (`erts_export_get_or_make_stub`).
-            if made.is_ok()
-                && let (Some(cs), Some(m), Some(f), Some(Ok(a))) = (
-                    env.code_server,
-                    args_raw[0].as_atom(),
-                    args_raw[1].as_atom(),
-                    args_raw[2].as_small().map(u8::try_from),
-                )
-                && CoreBifRegistry::resolve_atoms(atoms, m, f, a).is_none()
-            {
-                cs.make_export_stub(m, f, a);
-            }
-            Some(made)
-        }
-        BIF_SLOT_ERL_DISPLAY => {
-            Some(eval_display(env, atoms, args_raw[0]).map_err(|(e, c)| CoreBifFailure::Fast(e, c)))
-        }
-        BIF_SLOT_TERM_TO_STRING => Some(
-            eval_term_to_string(env, atoms, args_raw).map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
-        ),
+        BIF_SLOT_ERL_B2T => Some(eval_binary_to_term_core(env, atoms, arity, args_raw)),
         BIF_SLOT_ERL_ID_TO_LIST => {
             if let Some(text) = format_external_identity(env, atoms, fun_atom, args_raw[0]) {
                 return Some(Ok(alloc_ascii_charlist_gc(env, &text)));
@@ -8266,37 +8240,22 @@ fn eval_term_to_binary_with_funs(
     Ok(val)
 }
 
-/// Decodes a fun of a known module generation as that generation's local fun, so
-/// `binary_to_term(term_to_binary(F)) =:= F`, as ERTS resolves the term to the same fun entry.
-struct CodeServerFuns<'a>(&'a CodeServer);
-
-impl dreamvm_core_heap::etf_wire::LocalFunDecoder for CodeServerFuns<'_> {
-    fn local_fun(
-        &self,
-        module: u32,
-        index: u32,
-        arity: u8,
-        uniq: &[u8; 16],
-        _old_uniq: u32,
-        num_free: usize,
-    ) -> Option<(u8, u64)> {
-        self.0
-            .local_fun_closure(module, index, arity, uniq, num_free)
-    }
-}
-
+/// `erlang:binary_to_term/1,2`. A binary whose decode could cost more than
+/// [`yielding_b2t::INLINE_DECODE_UNITS`] decodes in slices across the
+/// caller's turns, as OTP's trapping `binary_to_term` does.
 fn eval_binary_to_term_core(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     arity: u8,
     args_raw: &[RawWord],
-) -> Result<RawWord, (BifErr, RawWord)> {
+) -> Result<RawWord, CoreBifFailure> {
+    use crate::yielding_b2t;
+    let bad_arg = || CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil());
     let bin_w = args_raw.first().copied().unwrap_or(RawWord::nil());
-    let fallback_nodes = dreamvm_core_word::NodeIdentityTable::new();
-    let (nodes_ref, mut local_vm_id) = match env.code_server {
-        Some(cs) => (cs.nodes.as_ref(), cs.local_vm_identity()),
+    let (nodes, mut local_vm_id) = match env.code_server {
+        Some(cs) => (std::sync::Arc::clone(&cs.nodes), cs.local_vm_identity()),
         None => (
-            &fallback_nodes,
+            std::sync::Arc::new(dreamvm_core_word::NodeIdentityTable::new()),
             dreamvm_core_heap::etf_wire::VmIdentity::new(atoms, "nonode@nohost", 0),
         ),
     };
@@ -8311,68 +8270,63 @@ fn eval_binary_to_term_core(
     if arity == 2 {
         let opts_w = args_raw.get(1).copied().unwrap_or(RawWord::nil());
         let Some(items) = unpack_proper_list(env.heap, opts_w) else {
-            return Err((BifErr::BadArg, RawWord::nil()));
+            return Err(bad_arg());
         };
         for item in items {
             let Some(a_name) = item.as_atom().and_then(|id| atoms.resolve(id)) else {
-                return Err((BifErr::BadArg, RawWord::nil()));
+                return Err(bad_arg());
             };
             match a_name.as_str() {
                 "safe" => opts.safe = true,
                 "used" => opts.used = true,
-                _ => return Err((BifErr::BadArg, RawWord::nil())),
+                _ => return Err(bad_arg()),
             }
         }
     }
     let Some(bytes) = read_binary_bytes_turn(env.heap, bin_w) else {
-        return Err((BifErr::BadArg, RawWord::nil()));
+        return Err(bad_arg());
     };
-    let local_funs = env.code_server.map(CodeServerFuns);
+    let fail = |err: &dreamvm_etf::core_wire::CoreEtfErr| {
+        CoreBifFailure::Fast(yielding_b2t::decode_failure(err), RawWord::nil())
+    };
+    let prepared = dreamvm_etf::core_wire::prepare_binary_to_term(&bytes, atoms, opts)
+        .map_err(|e| fail(&e))?;
+    if prepared.units + yielding_b2t::decode_units_bound(prepared.v131.len())
+        > yielding_b2t::INLINE_DECODE_UNITS
+    {
+        let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
+            args_raw.len(),
+            dreamvm_core_heap::OriginAlloc::new(),
+        );
+        args.extend_from_slice(args_raw);
+        return Err(CoreBifFailure::Yield(Box::new(YieldingBif {
+            work: Box::new(yielding_b2t::BinaryToTerm::new(
+                prepared,
+                opts.used,
+                nodes,
+                local_vm_id,
+            )),
+            args,
+            roots: yielding_b2t::BinaryToTerm::roots(),
+        })));
+    }
     let (decoded_res, overflow) = env
         .heap
         .with_heap_mut(|h| {
             let etf_ctx = dreamvm_core_heap::etf_wire::EtfContext {
                 atoms,
-                nodes: nodes_ref,
+                nodes: &nodes,
                 local_id: &local_vm_id,
                 cold_table: env.code_server.map(|cs| &cs.resources),
             };
-            // `safe` admits only an active export entry: loaded code's export, a BIF, or an
-            // activated stub (`erts_active_export_entry`). A trusted decode makes a stub
-            // for any other `M:F/A` (`erts_export_get_or_make_stub`).
-            let active_export = |m: u32, f: u32, arity: u32| {
-                u8::try_from(arity).is_ok_and(|arity| {
-                    env.code_server
-                        .is_some_and(|cs| cs.export_entry_active(m, f, arity))
-                        || CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_some()
-                })
-            };
-            let make_stub = |m: u32, f: u32, arity: u32| {
-                if let (Some(cs), Ok(arity)) = (env.code_server, u8::try_from(arity))
-                    && CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_none()
-                {
-                    cs.make_export_stub(m, f, arity);
-                }
-            };
-            let exports = if opts.safe {
-                dreamvm_core_heap::etf_wire::ExportEntries::Active(&active_export)
-            } else {
-                dreamvm_core_heap::etf_wire::ExportEntries::MakeStub(&make_stub)
-            };
-            dreamvm_etf::core_wire::binary_to_term_to_heap_with_opts(
-                &bytes,
-                h,
-                etf_ctx,
-                opts,
-                Some(exports),
-                local_funs
-                    .as_ref()
-                    .map(|funs| funs as &dyn dreamvm_core_heap::etf_wire::LocalFunDecoder),
-            )
+            dreamvm_etf::core_wire::decode_prepared_to_heap(&prepared, h, etf_ctx, opts.used)
         })
-        .ok_or((BifErr::BadArg, RawWord::nil()))?;
+        .ok_or_else(bad_arg)?;
+    if let Ok((_, units)) = &decoded_res {
+        dreamvm_core_bif::registry::charge_reductions(1 + yielding_b2t::decode_reductions(*units));
+    }
     match decoded_res {
-        Ok(dec) => {
+        Ok((dec, _)) => {
             let mut root = dec.root;
             if let Some(ov) = overflow {
                 env.saved_words.push(root);
@@ -8385,12 +8339,7 @@ fn eval_binary_to_term_core(
             if let Some(ov) = overflow {
                 gc_turn_roots(env, Some(&ov), 0);
             }
-            match err {
-                dreamvm_etf::core_wire::CoreEtfErr::SystemLimit => {
-                    Err((BifErr::SystemLimit, RawWord::nil()))
-                }
-                _ => Err((BifErr::BadArg, RawWord::nil())),
-            }
+            Err(fail(&err))
         }
     }
 }

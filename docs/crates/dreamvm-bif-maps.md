@@ -39,7 +39,7 @@ OTP's 16-way `HDR_HAMT_NODE` hash tries above 32 pairs):
   flatmap/HAMT keys), and builds a `FlatMap` or `HAMT` associating every key
   with `Value`. Improper key lists raise `badarg`. A list of more than 32
   keys builds in slices across the caller's turns
-  (`dreamvm_core_bif::yielding_maps::FromKeys`), as OTP's trapping
+  (`dreamvm_core_bif::yielding_maps::FromList::start_keys`), as OTP's trapping
   `maps:from_keys/2` does.
 
 For `erts_internal:map_next/3` iterator paths executed by the core runtime,

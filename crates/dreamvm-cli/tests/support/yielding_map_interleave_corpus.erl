@@ -1,5 +1,5 @@
-%% Large map BIFs give up the scheduler while they build, as OTP's trapping
-%% map BIFs do. On one scheduler a sibling process can only run between the
+%% Large map BIFs, and binary_to_term of a large map, give up the scheduler
+%% while they build, as OTP's trapping BIFs do. On one scheduler a sibling process can only run between the
 %% builder's slices, so the sibling seeing the builder inside the call shows
 %% the call yielded. The second time, the sibling also collects the builder's
 %% heap, and the call's result must stay exact. Map iteration order is not
@@ -16,7 +16,7 @@ main() ->
     Map = maps:from_list(Pairs),
     Other = maps:from_list([{K, -K} || K <- lists:seq(?N div 2, ?N + ?N div 2)]),
     Cases = [{from_list, Pairs}, {from_keys, Keys}, {merge, {Map, Other}},
-             {keys, Map}, {values, Map}],
+             {keys, Map}, {values, Map}, {binary_to_term, term_to_binary(Map)}],
     %% Warm the calling function past the JIT's threshold on small inputs.
     Small = [{I, I} || I <- lists:seq(1, 8)],
     _ = [hot(Op, small(Op, Small)) || _ <- lists:seq(1, 50), {Op, _} <- Cases],
@@ -25,6 +25,7 @@ main() ->
     ok.
 
 small(merge, Small) -> {maps:from_list(Small), #{}};
+small(binary_to_term, Small) -> term_to_binary(maps:from_list(Small));
 small(from_keys, Small) -> [K || {K, _} <- Small];
 small(from_list, Small) -> Small;
 small(_, Small) -> maps:from_list(Small).
@@ -33,6 +34,7 @@ small(_, Small) -> maps:from_list(Small).
 hot(from_list, L) -> {ok, maps:from_list(L)};
 hot(from_keys, L) -> {ok, maps:from_keys(L, v)};
 hot(merge, {A, B}) -> {ok, maps:merge(A, B)};
+hot(binary_to_term, B) -> {ok, binary_to_term(B)};
 %% Tail calls.
 hot(keys, M) -> maps:keys(M);
 hot(values, M) -> maps:values(M).
@@ -88,6 +90,7 @@ watch(Phase, Builder, Seen, Parent) ->
 check(from_list, {ok, M}) -> map_facts(M);
 check(from_keys, {ok, M}) -> map_facts(M);
 check(merge, {ok, M}) -> map_facts(M);
+check(binary_to_term, {ok, M}) -> map_facts(M);
 check(keys, L) -> {length(L), lists:sort(L) =:= lists:seq(1, ?N), L =:= in_order_keys()};
 check(values, L) -> {length(L), lists:sort(L) =:= [2 * I || I <- lists:seq(1, ?N)]}.
 

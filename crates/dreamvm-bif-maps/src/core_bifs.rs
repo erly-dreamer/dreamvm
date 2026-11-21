@@ -137,7 +137,7 @@ fn cbif_maps_from_keys<'call>(
     };
     let val_w = val_v.raw();
     if yielding_maps::list_builds_in_slices(&env.ctx.heap, keys_v.raw()) {
-        return yielding_maps::FromKeys::start(env.ctx, keys_v.raw(), val_w);
+        return yielding_maps::FromList::start_keys(env.ctx, keys_v.raw(), val_w);
     }
     let pairs = {
         let read = env.turn_read();

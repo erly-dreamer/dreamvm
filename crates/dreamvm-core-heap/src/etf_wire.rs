@@ -204,6 +204,8 @@ impl Default for EtfDecodeOpts {
 pub struct EtfDecoded {
     pub root: RawWord,
     pub bytes_consumed: usize,
+    /// The decode's work in OTP's `binary_to_term` units ([`EtfDecodeCursor`]).
+    pub units: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2548,20 +2550,23 @@ pub fn decode_etf_v131_to_heap_checked(
         return Err(EtfDecodeErr::InvalidVersion(ver));
     }
     let ckpt = HeapRollbackCheckpoint::capture(heap);
+    let mut cursor = EtfDecodeCursor::default();
     let res = {
-        let mut arena = HeapMutArena {
-            heap,
-            cold_table,
-            exports,
-            local_funs,
+        let mut arena = HeapMutArena { heap };
+        let ctx = EtfContext {
+            atoms,
+            nodes,
+            local_id,
         };
-        decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)
+        decode_body_slice(rest, &mut cursor, &mut arena, ctx, &[], opts, u64::MAX)
     };
     match res {
-        Ok((root, body_used)) => Ok(EtfDecoded {
+        Ok(DecodeSlice::Done { root, used }) => Ok(EtfDecoded {
             root,
-            bytes_consumed: 1 + body_used,
+            bytes_consumed: 1 + used,
+            units: cursor.units,
         }),
+        Ok(DecodeSlice::Paused) => unreachable!("an unbounded decode runs to its end"),
         Err(e) => {
             ckpt.restore(heap);
             Err(e)
@@ -2623,22 +2628,26 @@ pub fn decode_etf_v131_to_detached_checked(
     let saved_words_len = slab.words.len();
     let saved_cold_len = slab.cold_refs.len();
     let saved_root = slab.root;
+    let mut cursor = EtfDecodeCursor::default();
     let res = {
-        let mut arena = DetachedSlabArena {
-            slab,
-            cold_table,
-            exports,
+        let mut arena = DetachedSlabArena { slab };
+        let ctx = EtfContext {
+            atoms,
+            nodes,
+            local_id,
         };
-        decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)
+        decode_body_slice(rest, &mut cursor, &mut arena, ctx, &[], opts, u64::MAX)
     };
     match res {
-        Ok((root, body_used)) => {
+        Ok(DecodeSlice::Done { root, used }) => {
             slab.root = root;
             Ok(EtfDecoded {
                 root,
-                bytes_consumed: 1 + body_used,
+                bytes_consumed: 1 + used,
+                units: cursor.units,
             })
         }
+        Ok(DecodeSlice::Paused) => unreachable!("an unbounded decode runs to its end"),
         Err(e) => {
             slab.words.truncate(saved_words_len);
             slab.cold_refs.truncate(saved_cold_len);
@@ -3712,15 +3721,121 @@ fn decode_term_body_with_arena(
     attab: &[u32],
     opts: EtfDecodeOpts,
 ) -> Result<(RawWord, usize), EtfDecodeErr> {
+    let mut cursor = EtfDecodeCursor::default();
+    let ctx = EtfContext {
+        atoms,
+        nodes,
+        local_id,
+    };
+    match decode_body_slice(bytes, &mut cursor, arena, ctx, attab, opts, u64::MAX)? {
+        DecodeSlice::Done { root, used } => Ok((root, used)),
+        DecodeSlice::Paused => unreachable!("an unbounded decode runs to its end"),
+    }
+}
+
+/// Where a decode that gave up its slice stands: the reader position, the
+/// containers still open, and the work units spent so far.
+///
+/// Units follow OTP's `binary_to_term` trap (`external.c`): a term costs one
+/// in the size pass and one in the decode pass, a tuple its arity, a list
+/// or string its length, and a binary a unit per 8 bytes; 128 units are a
+/// reduction.
+#[derive(Default)]
+pub struct EtfDecodeCursor {
+    pos: usize,
+    frames: Vec<DecodeFrame>,
+    pending_containers: usize,
+    units: u64,
+}
+
+impl EtfDecodeCursor {
+    /// The work units spent so far.
+    #[must_use]
+    pub fn units(&self) -> u64 {
+        self.units
+    }
+}
+
+/// What a slice of a decode ended with.
+pub enum DecodeSlice {
+    /// The term is decoded at `root`, from `used` body bytes.
+    Done { root: RawWord, used: usize },
+    /// The slice's units ran out; the cursor resumes the decode.
+    Paused,
+}
+
+/// OTP's `binary_to_term` work units per reduction (`B2T_BYTES_PER_REDUCTION`).
+pub const ETF_DECODE_UNITS_PER_REDUCTION: u64 = 128;
+
+/// Bytes a binary's copy costs per work unit (`B2T_MEMCPY_FACTOR`).
+const ETF_DECODE_COPY_BYTES_PER_UNIT: u64 = 8;
+
+/// Decodes the ETF v131 body `body` (without its version byte) into `slab`
+/// until it is done or `cursor` has spent `units_limit` work units. A paused
+/// decode resumes by calling again with the same `body`, `cursor` and `slab`.
+/// The slab's words live outside any process heap, so a collection while the
+/// decode is paused has nothing of it to trace.
+///
+/// # Errors
+/// Returns [`EtfDecodeErr`] as [`decode_etf_v131_to_detached`] does; the slab
+/// then holds partial words and is discarded.
+pub fn decode_etf_body_slice_to_detached(
+    body: &[u8],
+    cursor: &mut EtfDecodeCursor,
+    slab: &mut DetachedEtfSlab,
+    ctx: EtfContext<'_>,
+    opts: EtfDecodeOpts,
+    units_limit: u64,
+) -> Result<DecodeSlice, EtfDecodeErr> {
+    let slice = {
+        let mut arena = DetachedSlabArena { slab: &mut *slab };
+        decode_body_slice(body, cursor, &mut arena, ctx, &[], opts, units_limit)?
+    };
+    if let DecodeSlice::Done { root, .. } = slice {
+        slab.root = root;
+    }
+    Ok(slice)
+}
+
+impl DetachedEtfSlab {
+    /// Copies the term at `self.root` into `heap`, as a process receives it.
+    pub fn copy_root_to_heap(&self, heap: &mut HeapMut<'_>) -> RawWord {
+        crate::ets_full::copy_term_source_to_heap(&self.as_turn_read(), self.root, heap)
+    }
+}
+
+fn decode_body_slice(
+    bytes: &[u8],
+    cursor: &mut EtfDecodeCursor,
+    arena: &mut impl DecodeArena,
+    ctx: EtfContext<'_>,
+    attab: &[u32],
+    opts: EtfDecodeOpts,
+    units_limit: u64,
+) -> Result<DecodeSlice, EtfDecodeErr> {
+    let EtfContext {
+        atoms,
+        nodes,
+        local_id,
+    } = ctx;
     let max_bytes = opts.max_bytes.min(MAX_ETF_BYTES);
     if bytes.len() > max_bytes {
         return Err(EtfDecodeErr::SystemLimit);
     }
     let mut r = WireReader::new(bytes);
-    let mut frames: Vec<DecodeFrame> = Vec::new();
-    let mut pending_containers: usize = 0;
+    r.pos = cursor.pos;
+    let mut frames = core::mem::take(&mut cursor.frames);
+    let mut pending_containers = cursor.pending_containers;
 
     loop {
+        if cursor.units >= units_limit {
+            cursor.pos = r.pos;
+            cursor.frames = frames;
+            cursor.pending_containers = pending_containers;
+            return Ok(DecodeSlice::Paused);
+        }
+        // One unit in OTP's size pass and one in its decode pass.
+        cursor.units += 2;
         let tag = r.read_u8()?;
         let produced: Option<RawWord> = match tag {
             TAG_SMALL_INTEGER_EXT => {
@@ -3835,6 +3950,7 @@ fn decode_term_body_with_arena(
                     return Err(EtfDecodeErr::Truncated);
                 }
                 let raw = r.read_slice(len)?;
+                cursor.units += len as u64;
                 let mut list = RawWord::nil();
                 for &b in raw.iter().rev() {
                     list = arena.alloc_cons(RawWord::small(i64::from(b)), list);
@@ -3851,6 +3967,7 @@ fn decode_term_body_with_arena(
                     return Err(EtfDecodeErr::Truncated);
                 }
                 let data = r.read_slice(len)?;
+                cursor.units += len as u64 / ETF_DECODE_COPY_BYTES_PER_UNIT;
                 if len <= ON_HEAP_BIN_LIMIT {
                     Some(arena.alloc_heap_bin(data))
                 } else {
@@ -4161,6 +4278,7 @@ fn decode_term_body_with_arena(
                     if pending_containers > opts.max_containers {
                         return Err(EtfDecodeErr::SystemLimit);
                     }
+                    cursor.units += arity as u64;
                     frames.push(DecodeFrame::Tuple {
                         elems: Vec::with_capacity(arity.min(256)),
                         arity,
@@ -4181,6 +4299,7 @@ fn decode_term_body_with_arena(
                 if pending_containers > opts.max_containers {
                     return Err(EtfDecodeErr::SystemLimit);
                 }
+                cursor.units += len as u64;
                 frames.push(DecodeFrame::List {
                     elems: Vec::with_capacity(len.min(256)),
                     len,
@@ -4220,7 +4339,10 @@ fn decode_term_body_with_arena(
 
         loop {
             let Some(top) = frames.last_mut() else {
-                return Ok((val, r.pos));
+                return Ok(DecodeSlice::Done {
+                    root: val,
+                    used: r.pos,
+                });
             };
             match top {
                 DecodeFrame::Tuple { elems, arity } => {

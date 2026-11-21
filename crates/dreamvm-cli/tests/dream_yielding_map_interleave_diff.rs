@@ -1,6 +1,7 @@
 //! Large map BIFs give up the scheduler while they build their result, as
 //! OTP's trapping `maps:from_list/1`, `maps:from_keys/2`, `maps:merge/2`,
-//! `maps:keys/1` and `maps:values/1` do, so other processes run in between.
+//! `maps:keys/1` and `maps:values/1` do, so other processes run in between;
+//! so does `binary_to_term/1` of a large map, as OTP's trapping decode does.
 //!
 //! On one scheduler a sibling process runs only between the builder's slices.
 //! The probe (`support/yielding_map_interleave_corpus.erl`) has the sibling
@@ -45,7 +46,7 @@ fn a_sibling_runs_and_collects_while_a_large_map_bif_is_parked_like_otp() {
         .args(["+S", "1:1", "-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", &eval]));
-    assert_eq!(expected.lines().count(), 7, "OTP oracle output: {expected}");
+    assert_eq!(expected.lines().count(), 8, "OTP oracle output: {expected}");
     assert!(
         expected
             .lines()

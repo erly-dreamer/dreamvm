@@ -8,6 +8,7 @@
 //! `MAX_DECOMPRESSED_ETF_BYTES` zip-bomb protection without allocating any
 //! intermediate `erly_etf::Term` AST.
 
+use std::borrow::Cow;
 use std::io::Read;
 
 use dreamvm_core_heap::etf_wire::{
@@ -482,36 +483,53 @@ pub fn binary_to_term_to_heap_with_opts(
     exports: Option<ExportEntries<'_>>,
     local_funs: Option<&dyn LocalFunDecoder>,
 ) -> Result<CoreDecodedTerm, CoreEtfErr> {
-    let decoded = decode_core_dispatch(bytes, ctx.atoms, opts, |v131_bytes, decode_opts| {
-        let res = decode_etf_v131_to_heap_checked(
-            v131_bytes,
-            heap,
-            ctx.atoms,
-            ctx.nodes,
-            ctx.local_id,
-            ctx.cold_table,
-            decode_opts,
-            exports,
-            local_funs,
-        )?;
-        Ok(CoreDecodedTerm {
-            root: res.root,
-            bytes_consumed: res.bytes_consumed,
-        })
-    })?;
+    let prepared = prepare_binary_to_term(bytes, ctx.atoms, opts)?;
+    decode_prepared_to_heap(&prepared, heap, ctx, opts.used, exports, local_funs)
+        .map(|(decoded, _)| decoded)
+}
 
-    if opts.used {
-        let used_i64 =
-            i64::try_from(decoded.bytes_consumed).map_err(|_| CoreEtfErr::SystemLimit)?;
-        let used_word = RawWord::try_from_i64(used_i64).ok_or(CoreEtfErr::SystemLimit)?;
-        let tup = heap.alloc_tuple2(decoded.root, used_word);
-        Ok(CoreDecodedTerm {
-            root: tup,
-            bytes_consumed: decoded.bytes_consumed,
-        })
-    } else {
-        Ok(decoded)
+/// Decodes `prepared` into `heap`, as `{Term, BytesUsed}` when `used`,
+/// resolving `EXPORT_EXT` funs through `exports` and local funs through
+/// `local_funs`, with
+/// the work it cost in OTP's `binary_to_term` units ([`PreparedBinaryToTerm::units`]).
+///
+/// # Errors
+/// Returns [`CoreEtfErr`] if the term is malformed or fails its checks.
+pub fn decode_prepared_to_heap(
+    prepared: &PreparedBinaryToTerm<'_>,
+    heap: &mut HeapMut<'_>,
+    ctx: EtfContext<'_>,
+    used: bool,
+    exports: Option<ExportEntries<'_>>,
+    local_funs: Option<&dyn LocalFunDecoder>,
+) -> Result<(CoreDecodedTerm, u64), CoreEtfErr> {
+    let raw = decode_etf_v131_to_heap_checked(
+        &prepared.v131,
+        heap,
+        ctx.atoms,
+        ctx.nodes,
+        ctx.local_id,
+        ctx.cold_table,
+        prepared.opts,
+        exports,
+        local_funs,
+    )?;
+    let mut decoded = prepared.finish(raw.root, raw.bytes_consumed)?;
+    if used {
+        decoded.root = heap.alloc_tuple2(decoded.root, used_word(decoded.bytes_consumed)?);
     }
+    Ok((decoded, prepared.units + raw.units))
+}
+
+/// The small integer `{Term, BytesUsed}` reports.
+///
+/// # Errors
+/// [`CoreEtfErr::SystemLimit`] past the small integer range.
+pub fn used_word(bytes_consumed: usize) -> Result<RawWord, CoreEtfErr> {
+    i64::try_from(bytes_consumed)
+        .ok()
+        .and_then(RawWord::try_from_i64)
+        .ok_or(CoreEtfErr::SystemLimit)
 }
 
 /// Decodes ETF bytes (compressed or uncompressed) directly into a fresh `DetachedEtfSlab`.
@@ -538,8 +556,7 @@ pub fn binary_to_term_to_detached_with_opts(
 ) -> Result<(DetachedEtfSlab, usize), CoreEtfErr> {
     let (mut slab, used) = binary_to_term_to_detached_with_exports(bytes, ctx, opts, None)?;
     if opts.used {
-        let used_i64 = i64::try_from(used).map_err(|_| CoreEtfErr::SystemLimit)?;
-        let used_word = RawWord::try_from_i64(used_i64).ok_or(CoreEtfErr::SystemLimit)?;
+        let used_word = used_word(used)?;
         let idx = slab.words.len();
         slab.words.push(RawWord::tuple_header(2));
         slab.words.push(slab.root);
@@ -562,34 +579,63 @@ pub fn binary_to_term_to_detached_with_exports(
     opts: CoreBinaryToTermOpts,
     exports: Option<ExportEntries<'_>>,
 ) -> Result<(DetachedEtfSlab, usize), CoreEtfErr> {
+    let prepared = prepare_binary_to_term(bytes, ctx.atoms, opts)?;
     let mut slab = DetachedEtfSlab::new();
-    let decoded = decode_core_dispatch(bytes, ctx.atoms, opts, |v131_bytes, decode_opts| {
-        slab = DetachedEtfSlab::new();
-        let decoded = decode_etf_v131_to_detached_checked(
-            v131_bytes,
-            &mut slab,
-            ctx.atoms,
-            ctx.nodes,
-            ctx.local_id,
-            ctx.cold_table,
-            decode_opts,
-            exports,
-        )?;
-        Ok(CoreDecodedTerm {
-            root: decoded.root,
-            bytes_consumed: decoded.bytes_consumed,
-        })
-    })?;
+    let raw = decode_etf_v131_to_detached_checked(
+        &prepared.v131,
+        &mut slab,
+        ctx.atoms,
+        ctx.nodes,
+        ctx.local_id,
+        ctx.cold_table,
+        prepared.opts,
+        exports,
+    )?;
+    let decoded = prepared.finish(raw.root, raw.bytes_consumed)?;
     slab.root = decoded.root;
     Ok((slab, decoded.bytes_consumed))
 }
 
-fn decode_core_dispatch(
-    bytes: &[u8],
+/// A `binary_to_term` input made ready to decode: the v131 bytes to decode,
+/// with their options, and what the decoded term must satisfy.
+///
+/// Preparing inflates a compressed binary, unwraps a `LOCAL_EXT` (`121`) term
+/// and, for `safe`, checks every atom the term names, all before decoding.
+pub struct PreparedBinaryToTerm<'a> {
+    /// The bytes to decode, with their version byte.
+    pub v131: Cow<'a, [u8]>,
+    /// The options to decode them under.
+    pub opts: EtfDecodeOpts,
+    /// OTP's `binary_to_term` work units (`external.c`) the preparation cost:
+    /// a unit an inflated or hashed byte.
+    pub units: u64,
+    check: PreparedCheck,
+}
+
+enum PreparedCheck {
+    /// The decoded span is the input's.
+    Plain,
+    /// The inflated term must fill its body; the input spans `total` bytes.
+    Compressed { total: usize },
+    /// A `LOCAL_EXT` term whose bytes must hash to `expected`; inside a
+    /// compressed binary it must fill the body, which spans `compressed`.
+    Local {
+        seed: u32,
+        expected: u32,
+        compressed: Option<usize>,
+    },
+}
+
+/// Prepares `bytes` for `binary_to_term` under `opts`.
+///
+/// # Errors
+/// Returns [`CoreEtfErr`] for a malformed header or compressed stream, a
+/// `LOCAL_EXT` term without a seed, or an unknown atom under `safe`.
+pub fn prepare_binary_to_term<'a>(
+    bytes: &'a [u8],
     atoms: &AtomTable,
     opts: CoreBinaryToTermOpts,
-    mut decode_v131: impl FnMut(&[u8], EtfDecodeOpts) -> Result<CoreDecodedTerm, CoreEtfErr>,
-) -> Result<CoreDecodedTerm, CoreEtfErr> {
+) -> Result<PreparedBinaryToTerm<'a>, CoreEtfErr> {
     let Some((&ver, rest)) = bytes.split_first() else {
         return Err(CoreEtfErr::BadArg);
     };
@@ -600,11 +646,11 @@ fn decode_core_dispatch(
         return Err(CoreEtfErr::BadArg);
     };
 
-    // When `opts.safe` is enabled, `run_v131` pre-validates every atom in the wire prefix
-    // (including `ATOM_UTF8_EXT`, `SMALL_ATOM_UTF8_EXT`, `ATOM_EXT`, `SMALL_ATOM_EXT`,
-    // `EXPORT_EXT`, `NEW_FUN_EXT`, `RECORD_EXT`, and external PID/Port/Ref node atoms)
-    // before invoking `etf_wire` with `safe: false` so known node atoms with previously
-    // unseen creations decode identically to OTP 29.0.5 `erlang:binary_to_term(Bin, [safe])`.
+    // With `opts.safe`, every atom in the wire prefix (including `ATOM_UTF8_EXT`,
+    // `SMALL_ATOM_UTF8_EXT`, `ATOM_EXT`, `SMALL_ATOM_EXT`, `EXPORT_EXT`, `NEW_FUN_EXT`,
+    // `RECORD_EXT`, and external PID/Port/Ref node atoms) is checked before decoding with
+    // `safe: false`, so known node atoms with previously unseen creations decode identically
+    // to OTP 29.0.5 `erlang:binary_to_term(Bin, [safe])`.
     let decode_opts = EtfDecodeOpts {
         safe: false,
         used: opts.used,
@@ -612,21 +658,8 @@ fn decode_core_dispatch(
         max_containers: opts.max_containers,
         local: false,
     };
-    let mut run_v131 =
-        |v131_bytes: &[u8], inner_opts: EtfDecodeOpts| -> Result<CoreDecodedTerm, CoreEtfErr> {
-            if opts.safe {
-                validate_safe_etf_v131_prefix(
-                    v131_bytes,
-                    atoms,
-                    inner_opts.max_bytes,
-                    inner_opts.max_containers,
-                    inner_opts.local,
-                )?;
-            }
-            decode_v131(v131_bytes, inner_opts)
-        };
 
-    if tag == TAG_COMPRESSED {
+    let prepared = if tag == TAG_COMPRESSED {
         let Some((len_bytes, zlib_stream)) = rest.get(1..).and_then(|s| s.split_first_chunk::<4>())
         else {
             return Err(CoreEtfErr::BadArg);
@@ -640,55 +673,136 @@ fn decode_core_dispatch(
         }
         let (inflated_v131, compressed_used) =
             decompress_etf_body_bounded(zlib_stream, declared_len, opts.max_decompressed_bytes)?;
-        let total_consumed = 6usize.saturating_add(compressed_used);
-        let body = inflated_v131.get(1..).ok_or(CoreEtfErr::BadArg)?;
-
+        let total = 6usize.saturating_add(compressed_used);
         // Compressed payload must decode completely; inner trailing bytes inside the inflated
         // stream are always `badarg`, even when `[used]` is passed for outer trailing bytes.
         let inner_opts = EtfDecodeOpts {
             used: false,
             ..decode_opts
         };
+        let body = inflated_v131.get(1..).ok_or(CoreEtfErr::BadArg)?;
         if body.first() == Some(&TAG_LOCAL_EXT) {
-            let decoded =
-                decode_local_ext_body(body, opts.local_hash_seed, inner_opts, &mut run_v131)?;
-            if decoded.bytes_consumed != body.len() {
-                return Err(CoreEtfErr::BadArg);
+            let (wrapped, seed, expected) = unwrap_local_ext(body, opts.local_hash_seed)?;
+            PreparedBinaryToTerm {
+                units: (declared_len + wrapped.len()) as u64,
+                v131: Cow::Owned(wrapped),
+                opts: EtfDecodeOpts {
+                    local: true,
+                    ..inner_opts
+                },
+                check: PreparedCheck::Local {
+                    seed,
+                    expected,
+                    compressed: Some(total),
+                },
             }
-            return Ok(CoreDecodedTerm {
-                root: decoded.root,
-                bytes_consumed: total_consumed,
-            });
+        } else {
+            PreparedBinaryToTerm {
+                v131: Cow::Owned(inflated_v131),
+                opts: inner_opts,
+                units: declared_len as u64,
+                check: PreparedCheck::Compressed { total },
+            }
         }
-
-        let decoded = run_v131(&inflated_v131, inner_opts)?;
-        if decoded.bytes_consumed != inflated_v131.len() {
-            return Err(CoreEtfErr::BadArg);
+    } else if tag == TAG_LOCAL_EXT {
+        let (wrapped, seed, expected) = unwrap_local_ext(rest, opts.local_hash_seed)?;
+        PreparedBinaryToTerm {
+            units: wrapped.len() as u64,
+            v131: Cow::Owned(wrapped),
+            opts: EtfDecodeOpts {
+                local: true,
+                ..decode_opts
+            },
+            check: PreparedCheck::Local {
+                seed,
+                expected,
+                compressed: None,
+            },
         }
-        return Ok(CoreDecodedTerm {
-            root: decoded.root,
-            bytes_consumed: total_consumed,
-        });
+    } else {
+        PreparedBinaryToTerm {
+            v131: Cow::Borrowed(bytes),
+            opts: decode_opts,
+            units: 0,
+            check: PreparedCheck::Plain,
+        }
+    };
+    if opts.safe {
+        validate_safe_etf_v131_prefix(
+            &prepared.v131,
+            atoms,
+            prepared.opts.max_bytes,
+            prepared.opts.max_containers,
+            prepared.opts.local,
+        )?;
     }
-
-    if tag == TAG_LOCAL_EXT {
-        let decoded =
-            decode_local_ext_body(rest, opts.local_hash_seed, decode_opts, &mut run_v131)?;
-        return Ok(CoreDecodedTerm {
-            root: decoded.root,
-            bytes_consumed: 1usize.saturating_add(decoded.bytes_consumed),
-        });
-    }
-
-    run_v131(bytes, decode_opts)
+    Ok(prepared)
 }
 
-fn decode_local_ext_body(
+impl PreparedBinaryToTerm<'_> {
+    /// The same preparation, owning its bytes, for a decode that outlives
+    /// the input.
+    #[must_use]
+    pub fn into_owned(self) -> PreparedBinaryToTerm<'static> {
+        PreparedBinaryToTerm {
+            v131: Cow::Owned(self.v131.into_owned()),
+            opts: self.opts,
+            units: self.units,
+            check: self.check,
+        }
+    }
+
+    /// Checks the term decoded at `root` from the first `used` bytes of
+    /// [`Self::v131`], and reports the input bytes it spans.
+    ///
+    /// # Errors
+    /// [`CoreEtfErr::BadArg`] when a compressed term leaves inflated bytes over
+    /// or a `LOCAL_EXT` term's hash does not match.
+    pub fn finish(&self, root: RawWord, used: usize) -> Result<CoreDecodedTerm, CoreEtfErr> {
+        let bytes_consumed = match self.check {
+            PreparedCheck::Plain => used,
+            PreparedCheck::Compressed { total } => {
+                if used != self.v131.len() {
+                    return Err(CoreEtfErr::BadArg);
+                }
+                total
+            }
+            PreparedCheck::Local {
+                seed,
+                expected,
+                compressed,
+            } => {
+                let actual_slice = self.v131.get(1..used).ok_or(CoreEtfErr::BadArg)?;
+                let mut hasher = SelectedBlockHash::new(seed, actual_slice.len());
+                hasher.push(actual_slice);
+                if hasher.finish().ok_or(CoreEtfErr::BadArg)? != expected {
+                    return Err(CoreEtfErr::BadArg);
+                }
+                match compressed {
+                    // The version byte, the `LOCAL_EXT` header and the term.
+                    None => 1 + 5 + actual_slice.len(),
+                    Some(total) => {
+                        if used != self.v131.len() {
+                            return Err(CoreEtfErr::BadArg);
+                        }
+                        total
+                    }
+                }
+            }
+        };
+        Ok(CoreDecodedTerm {
+            root,
+            bytes_consumed,
+        })
+    }
+}
+
+/// The v131 bytes inside a `LOCAL_EXT` (`121`) body, with the hash seed and
+/// the hash they must match.
+fn unwrap_local_ext(
     local_body: &[u8],
     local_hash_seed: Option<u32>,
-    decode_opts: EtfDecodeOpts,
-    decode_v131: &mut impl FnMut(&[u8], EtfDecodeOpts) -> Result<CoreDecodedTerm, CoreEtfErr>,
-) -> Result<CoreDecodedTerm, CoreEtfErr> {
+) -> Result<(Vec<u8>, u32, u32), CoreEtfErr> {
     let seed = local_hash_seed.ok_or(CoreEtfErr::BadArg)?;
     let Some((hdr, inner)) = local_body.split_first_chunk::<5>() else {
         return Err(CoreEtfErr::BadArg);
@@ -696,29 +810,11 @@ fn decode_local_ext_body(
     if hdr[0] != TAG_LOCAL_EXT {
         return Err(CoreEtfErr::BadArg);
     }
-    let expected_hash = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+    let expected = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
     let mut wrapped = Vec::with_capacity(1 + inner.len());
     wrapped.push(ETF_VERSION_MAGIC);
     wrapped.extend_from_slice(inner);
-    let decoded = decode_v131(
-        &wrapped,
-        EtfDecodeOpts {
-            local: true,
-            ..decode_opts
-        },
-    )?;
-    let used_inner = decoded.bytes_consumed.saturating_sub(1);
-    let actual_slice = inner.get(..used_inner).ok_or(CoreEtfErr::BadArg)?;
-    let mut hasher = SelectedBlockHash::new(seed, actual_slice.len());
-    hasher.push(actual_slice);
-    let actual_hash = hasher.finish().ok_or(CoreEtfErr::BadArg)?;
-    if actual_hash != expected_hash {
-        return Err(CoreEtfErr::BadArg);
-    }
-    Ok(CoreDecodedTerm {
-        root: decoded.root,
-        bytes_consumed: 5usize.saturating_add(used_inner),
-    })
+    Ok((wrapped, seed, expected))
 }
 
 struct ZlibStreamReader<'a> {

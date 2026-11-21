@@ -51,7 +51,8 @@ fn map_subtag(heap: &HeapMut<'_>, map: RawWord) -> Option<u64> {
 const FROM_LIST_ITERATIONS_PER_RED: u64 = 40;
 const MAP_LIST_ITERATIONS_PER_RED: u64 = 15;
 
-/// Iterations one association costs `maps:from_list/1` over `n` of them, in
+/// Iterations one association costs `maps:from_list/1` or `maps:from_keys/2`
+/// over `n` of them, in
 /// tenths. OTP validates and collects the list and then sorts it by hash, so
 /// the cost grows with `log2(n)`; the line is fitted to the pinned OTP's
 /// figures for 1,000, 20,000 and 100,000 associations, which it meets within
@@ -59,9 +60,6 @@ const MAP_LIST_ITERATIONS_PER_RED: u64 = 15;
 fn from_list_tenths_per_pair(n: u64) -> u64 {
     114 + 14 * u64::from(n.max(1).ilog2())
 }
-
-/// `maps:from_keys/2` costs the pinned OTP 40 iterations, one reduction, a key.
-const FROM_KEYS_ITERATIONS_PER_KEY: u64 = 40;
 
 /// `maps:merge/2` bills a reduction for every few associations it puts.
 const MERGE_PUTS_PER_RED: u64 = 3;
@@ -81,14 +79,18 @@ enum Walk {
     Bad,
 }
 
-/// `maps:from_list/1` over a long list.
+/// `maps:from_list/1` or `maps:from_keys/2` over a long list.
 ///
-/// Its roots are the list cursor, the map built so far, and the list. It
-/// first walks the list to check it and count its associations, as OTP validates before it
-/// builds, then puts them in list order, so a later key replaces an earlier
-/// one and the map is a flatmap exactly when at most 32 keys are distinct.
+/// Its roots are the list cursor, the map built so far, the list, and for
+/// `from_keys` the value. It first walks the list to check it and count its
+/// elements, as OTP validates before it builds, then puts them in list order,
+/// so a later key replaces an earlier one and the map is a flatmap exactly
+/// when at most 32 keys are distinct. Both BIFs share OTP's hashmap build
+/// (`hashmap_from_validated_list`), so they bill alike.
 pub struct FromList {
     phase: FromListPhase,
+    /// `from_keys`: every key maps to `roots[VALUE]`.
+    keys_only: bool,
 }
 
 enum FromListPhase {
@@ -101,6 +103,7 @@ enum FromListPhase {
 const CURSOR: usize = 0;
 const ACC: usize = 1;
 const LIST_HEAD: usize = 2;
+const VALUE: usize = 3;
 
 impl FromList {
     /// Continues `maps:from_list(List)` in slices.
@@ -109,13 +112,46 @@ impl FromList {
             Ok(map) => map,
             Err(_) => return BifRet::err(BifErr::SystemLimit),
         };
-        let roots = proc_words(&[list, empty, list]);
         yield_core_bif(
             Box::new(Self {
                 phase: FromListPhase::Check { walked: 0 },
+                keys_only: false,
             }),
-            roots,
+            proc_words(&[list, empty, list]),
         )
+    }
+
+    /// Continues `maps:from_keys(Keys, Value)` in slices.
+    pub fn start_keys<'call>(
+        ctx: &mut BifCtx<'call>,
+        keys: RawWord,
+        value: RawWord,
+    ) -> BifRet<'call> {
+        let empty = match alloc_flatmap_pairs_raw(&mut ctx.heap, &[]) {
+            Ok(map) => map,
+            Err(_) => return BifRet::err(BifErr::SystemLimit),
+        };
+        yield_core_bif(
+            Box::new(Self {
+                phase: FromListPhase::Check { walked: 0 },
+                keys_only: true,
+            }),
+            proc_words(&[keys, empty, keys, value]),
+        )
+    }
+
+    /// The association element `w` stands for, if it is one.
+    fn association(
+        &self,
+        heap: &HeapMut<'_>,
+        roots: &ProcWordVec,
+        w: RawWord,
+    ) -> Option<(RawWord, RawWord)> {
+        if self.keys_only {
+            Some((w, roots[VALUE]))
+        } else {
+            pair_of(heap, w)
+        }
     }
 }
 
@@ -173,8 +209,9 @@ impl CoreYieldingBif for FromList {
         match &mut self.phase {
             FromListPhase::Check { walked } => {
                 let before = *walked;
+                let keys_only = self.keys_only;
                 let walk = walk_list(&mut ctx.heap, roots, budget, walked, |heap, _, w| {
-                    pair_of(heap, w).is_some()
+                    keys_only || pair_of(heap, w).is_some()
                 });
                 let reductions = reductions(*walked - before, FROM_LIST_ITERATIONS_PER_RED);
                 match walk {
@@ -193,8 +230,9 @@ impl CoreYieldingBif for FromList {
                 let tenths = *tenths;
                 let pairs = (budget * 10 / tenths).max(1);
                 let mut put = 0;
+                let this = &*self;
                 let walk = walk_list(&mut ctx.heap, roots, pairs, &mut put, |heap, roots, w| {
-                    let Some((k, v)) = pair_of(heap, w) else {
+                    let Some((k, v)) = this.association(heap, roots, w) else {
                         return false;
                     };
                     put_into(heap, roots, ACC, k, v)
@@ -246,47 +284,6 @@ fn proc_words(words: &[RawWord]) -> ProcWordVec {
     let mut roots = ProcWordVec::with_capacity_in(words.len(), OriginAlloc::new());
     roots.extend_from_slice(words);
     roots
-}
-
-/// `maps:from_keys/2` over a long list. Its roots are the list cursor, the
-/// map built so far and the value; an improper list fails once it is reached.
-pub struct FromKeys;
-
-const VALUE: usize = 2;
-
-impl FromKeys {
-    /// Continues `maps:from_keys(Keys, Value)` in slices.
-    pub fn start<'call>(ctx: &mut BifCtx<'call>, keys: RawWord, value: RawWord) -> BifRet<'call> {
-        let empty = match alloc_flatmap_pairs_raw(&mut ctx.heap, &[]) {
-            Ok(map) => map,
-            Err(_) => return BifRet::err(BifErr::SystemLimit),
-        };
-        yield_core_bif(Box::new(Self), proc_words(&[keys, empty, value]))
-    }
-}
-
-impl CoreYieldingBif for FromKeys {
-    fn step(
-        &mut self,
-        ctx: &mut BifCtx<'_>,
-        _atoms: &AtomTable,
-        _resources: &mut ColdResourceTable,
-        roots: &mut ProcWordVec,
-        reductions_budget: u32,
-    ) -> CoreYieldStep {
-        let budget = u64::from(reductions_budget) * FROM_LIST_ITERATIONS_PER_RED;
-        let keys = (budget / FROM_KEYS_ITERATIONS_PER_KEY).max(1);
-        let mut put = 0;
-        let walk = walk_list(&mut ctx.heap, roots, keys, &mut put, |heap, roots, k| {
-            let v = roots[VALUE];
-            put_into(heap, roots, ACC, k, v)
-        });
-        let reductions = reductions(
-            put * FROM_KEYS_ITERATIONS_PER_KEY,
-            FROM_LIST_ITERATIONS_PER_RED,
-        );
-        finish_build(walk, roots, reductions)
-    }
 }
 
 /// `maps:keys/1` or `maps:values/1` of a hash trie.
