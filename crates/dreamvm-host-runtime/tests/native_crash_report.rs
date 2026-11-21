@@ -30,6 +30,10 @@ mod app {
     #[import(process)]
     pub fn identity() -> OwnedTerm;
 
+    /// `process_info(self(), Items)`.
+    #[import(process)]
+    pub fn self_view(items: OwnedTerm) -> OwnedTerm;
+
     /// Links a neighbour that waits in a receive, and returns its pid.
     #[import(process)]
     pub fn spawn_neighbour() -> OwnedTerm;
@@ -45,6 +49,9 @@ mod app {
 enum PolicyRequest {
     #[term(rename = "identity")]
     Identity,
+    /// `{self_view, Items}`: what the policy sees of itself.
+    #[term(rename = "self_view")]
+    SelfView(OwnedTerm),
     #[term(rename = "neighbour")]
     Neighbour,
     #[term(rename = "wait")]
@@ -90,6 +97,7 @@ impl HandleCall<PolicyRequest> for Policy {
     ) -> TypedCallReply<OwnedTerm, Self> {
         let import = match request {
             PolicyRequest::Identity => app::identity_prepare(context),
+            PolicyRequest::SelfView(items) => app::self_view_prepare(context, items),
             PolicyRequest::Neighbour => app::spawn_neighbour_prepare(context),
             PolicyRequest::Wait => app::wait_prepare(context),
             PolicyRequest::Stop(reason) => return TypedCallReply::stop_noreply(reason),
@@ -167,8 +175,19 @@ fn boot(otp_lib: &Path, application: &Path) -> Vm {
     .unwrap_or_else(|error| panic!("the application starts its Rust policy: {error}"))
 }
 
-/// Runs `check` under pinned `erl` and on DREAM; both must return `ok`.
+/// Runs `check`, which stops the policy, under pinned `erl` and on DREAM; both
+/// must return `ok`, and the supervisor must have restarted the policy.
 fn assert_reported_like_otp(check: &str) {
+    assert_like_otp(check);
+    assert!(
+        STARTED.load(Ordering::SeqCst) > 1,
+        "the supervisor restarted the policy"
+    );
+}
+
+/// Runs `check` under pinned `erl` and on DREAM; both must return `ok`, and
+/// every policy started must be dropped once.
+fn assert_like_otp(check: &str) {
     assert_eq!(
         otp_reference(check),
         "ok",
@@ -198,9 +217,10 @@ fn assert_reported_like_otp(check: &str) {
         panic!("{check} on DREAM returned {:?}", readable(&vm, outcome));
     }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-    let started = STARTED.load(Ordering::SeqCst);
-    assert!(started > 1, "the supervisor restarted the policy");
-    assert_eq!(DROPPED.load(Ordering::SeqCst), started);
+    assert_eq!(
+        DROPPED.load(Ordering::SeqCst),
+        STARTED.load(Ordering::SeqCst)
+    );
 }
 
 /// `term` as an ETF value, for a failure message.
@@ -228,6 +248,11 @@ fn the_report_names_a_linked_waiting_neighbour() {
 #[test]
 fn normal_and_shutdown_exits_are_not_reported() {
     assert_reported_like_otp("quiet_exits");
+}
+
+#[test]
+fn another_process_sees_the_policy_as_it_sees_itself() {
+    assert_like_otp("foreign_view");
 }
 
 #[test]

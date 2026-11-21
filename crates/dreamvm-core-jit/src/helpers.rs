@@ -546,6 +546,7 @@ fn with_synced_env<R>(
                 default_old_cap: kh.default_old_cap,
                 total_reds_base: actor.total_reds,
                 turn_budget: kh.turn_budget,
+                answering_for_rust_home: false,
             };
             let r = f(&mut env, Some(&mut kctx));
             if let Some(ts) = kctx.terminate_self {

@@ -230,6 +230,11 @@ pub struct KernelTurnCtx<'a> {
     pub default_old_cap: usize,
     pub total_reds_base: u64,
     pub turn_budget: u32,
+    /// Set while a Rust home answers another process's `process_info`: its
+    /// links, monitors, dictionary, mailbox and flags are its own, but it runs no
+    /// BEAM code, so the items that describe BEAM execution come from its
+    /// published telemetry.
+    pub answering_for_rust_home: bool,
 }
 
 /// Emits a BEAM `!` / `erlang:send/2` message in exact causal order when running inside an
@@ -6319,15 +6324,12 @@ fn eval_process_info(
                 ));
             }
             return Ok(RawWord::atom(ATOM_UNDEFINED));
-        } else if kctx
-            .dir
-            .slot_for_pid(target)
-            .is_some_and(|slot| slot.native_state().is_none())
-        {
+        } else if kctx.dir.slot_for_pid(target).is_some() {
             // `process_info_aux` on another process is a signal-ordered request
             // (`erts_proc_sig_send_process_info_request`): the target answers after
-            // every signal this process sent it earlier. Native processes have no
-            // BEAM state to evaluate and answer from their published telemetry.
+            // every signal this process sent it earlier, a Rust home from its own
+            // state too. A home that cannot answer replies `[]`, and its
+            // published telemetry answers instead.
             let items = if arity == 2 {
                 DetachedTerm::from_owner(env.heap, env.regs[1])
             } else {
@@ -6592,7 +6594,20 @@ fn eval_one_process_info_item(
             None => Some(RawWord::nil()),
         };
     }
-    let val_w = if target == env.self_pid {
+    // A Rust home runs no BEAM code: what describes BEAM execution comes from its
+    // published telemetry, as for any process that is not answering for itself.
+    const BEAM_EXECUTION_ITEMS: &[&str] = &[
+        "current_function",
+        "current_location",
+        "current_stacktrace",
+        "backtrace",
+        "catchlevel",
+        "last_calls",
+        "stack_size",
+    ];
+    let own_state = target == env.self_pid
+        && !(kctx.answering_for_rust_home && BEAM_EXECUTION_ITEMS.contains(&key_str));
+    let val_w = if own_state {
         match key_str {
             "dictionary" => crate::beam_ops::pdict_get_all(env),
             "sequential_trace_token" => crate::trace_ops::own_seq_token_word(env, kctx),
@@ -8483,26 +8498,30 @@ impl SchedulerShard {
                             requester,
                             items,
                             arity,
-                        } if matches!(actor.exec.home, ExecutionHome::Beam(_)) => {
-                            answer_process_info(
-                                actor,
-                                ProcessInfoAsk {
-                                    requester,
-                                    items,
-                                    arity,
-                                },
-                                SignalScope {
-                                    xregs: &mut self.xregs,
-                                    fregs: &mut self.fregs,
-                                    code_server: &self.code_server,
-                                    atoms: &self.atoms,
-                                    dir: &self.dir,
-                                    timer_wheel: &mut self.timer_wheel,
-                                    outbox: &mut self.outbox,
-                                    young_cap: self.default_young_cap,
-                                    old_cap: self.default_old_cap,
-                                },
-                            );
+                        } if matches!(actor.exec.home, ExecutionHome::Beam(_))
+                            || matches!(arity, 1 | 2) =>
+                        {
+                            let ask = ProcessInfoAsk {
+                                requester,
+                                items,
+                                arity,
+                            };
+                            let scope = SignalScope {
+                                xregs: &mut self.xregs,
+                                fregs: &mut self.fregs,
+                                code_server: &self.code_server,
+                                atoms: &self.atoms,
+                                dir: &self.dir,
+                                timer_wheel: &mut self.timer_wheel,
+                                outbox: &mut self.outbox,
+                                young_cap: self.default_young_cap,
+                                old_cap: self.default_old_cap,
+                            };
+                            if matches!(actor.exec.home, ExecutionHome::Beam(_)) {
+                                answer_process_info(actor, ask, scope, false);
+                            } else {
+                                answer_rust_home_process_info(actor, ask, scope);
+                            }
                             continue;
                         }
                         SignalEnvelope::GarbageCollect {
@@ -8869,6 +8888,7 @@ impl SchedulerShard {
                             default_old_cap: self.default_old_cap,
                             total_reds_base: actor.hot.total_reds,
                             turn_budget: reduction_budget,
+                            answering_for_rust_home: false,
                         };
                         let out = run_turn_with_kernel(&mut env, Some(&mut kctx));
                         let x_window = env.x_window;
@@ -12856,6 +12876,7 @@ fn with_signal_env<R>(
             default_old_cap: scope.old_cap,
             total_reds_base: actor.hot.total_reds,
             turn_budget: 0,
+            answering_for_rust_home: false,
         };
         let out = f(&mut env, &mut kctx);
         (out, env.x_window)
@@ -12869,7 +12890,12 @@ fn with_signal_env<R>(
 /// Evaluates another process's `process_info` request against this BEAM process's
 /// own state, as its signal handler does in OTP, and replies `{ok, Result}` or
 /// `badarg`.
-fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, mut scope: SignalScope<'_>) {
+fn answer_process_info(
+    actor: &mut Actor,
+    ask: ProcessInfoAsk,
+    mut scope: SignalScope<'_>,
+    rust_home: bool,
+) {
     // Between turns the process is not running: report what OTP's signal handler sees. A
     // sender parked on a busy port is suspended, as OTP suspends it until the port drains.
     let parked_on_port = actor
@@ -12896,6 +12922,7 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, mut scope: Signal
     ensure_cold_state(&mut actor.exec.cold_suspended).gc_delayed = true;
     let items_w = ask.items.materialize_into(&mut actor.exec.heap);
     let reply = with_signal_env(actor, &mut scope, |env, kctx| {
+        kctx.answering_for_rust_home = rust_home;
         let result = if ask.arity == TRACE_INFO_ASK {
             crate::trace_ops::answer_trace_info(env, kctx.dir, items_w)
         } else if ask.arity == DEBUGGER_INSPECT_ASK {
@@ -12927,6 +12954,32 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, mut scope: Signal
         ask.requester,
         SignalEnvelope::ProcessInfoReply { result: reply },
     );
+}
+
+/// Answers another process's `process_info/1,2` of this Rust home between its
+/// turns, from its own links, monitors, dictionary, mailbox, group leader and
+/// flags, as a BEAM process's signal handler does. The answer is built through
+/// a placeholder BEAM home that runs nothing (the one a same-pid apply uses), and
+/// the Rust home is restored before its next turn.
+fn answer_rust_home_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: SignalScope<'_>) {
+    let module = Arc::new(CodeModule::new_ext_call_trampoline(
+        dreamvm_core_word::ATOM_ERLANG,
+        ATOM_UNDEFINED,
+        0,
+    ));
+    let mut ic_table = Vec::with_capacity_in(module.ic_count, OriginAlloc::new());
+    ic_table.resize(module.ic_count, 0u32);
+    let placeholder = ExecutionHome::Beam(dreamvm_core_actor::BeamHome {
+        module,
+        active_mod_id: u32::MAX,
+        ic_table,
+        call_frames: Vec::new_in(OriginAlloc::new()),
+        catch_frames: Vec::new_in(OriginAlloc::new()),
+        saved_words: Vec::new_in(OriginAlloc::new()),
+    });
+    let rust_home = core::mem::replace(&mut actor.exec.home, placeholder);
+    answer_process_info(actor, ask, scope, true);
+    actor.exec.home = rust_home;
 }
 
 /// Answers a copy-literals request between this BEAM process's turns, as OTP's

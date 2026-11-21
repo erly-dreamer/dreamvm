@@ -97,22 +97,6 @@ bounded clean self-hosted Tokenboard build before closing this issue.
 
 Owner: `dreamvm-cli` producer execution and mixed-language assembly.
 
-## Rust process homes as BEAM processes
-
-### `process_info/2` on a Rust process answers from published telemetry
-
-Another process's `process_info(RustPid, Item)` reads the pid slot's
-published counters instead of asking the process. `links`, `monitors`,
-`messages` and `dictionary` are `[]`, `current_stacktrace` is `[]`, and
-`group_leader` is `user`. So `application:get_application(RustPid)` is
-`undefined` for a service an application's supervisor started, though the
-process's own `group_leader()` is the application master, and `proc_lib`'s
-neighbour report of a crashing BEAM process sees no links or `'$ancestors'`
-for a linked Rust neighbour. Fix by answering these items from the actor, as
-`answer_process_info` does for a BEAM home, or by publishing them.
-
-Owner: `dreamvm-core-exec` (`eval_one_process_info_item`).
-
 ## Rustler drop-in shim source-compatibility edges
 
 ### `rustler::Atom` is `Clone`, not `Copy`

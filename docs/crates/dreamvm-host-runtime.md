@@ -159,6 +159,14 @@ remote pid or `{Name, Node}` routes through the installed distribution hooks
   core-actor), keeping one wheel timer per process for the earliest one. A
   dropped wait stops its timer, so it cannot end a later one early
   (`tests/async_effect_cancellation.rs`).
+- **Seen from BEAM.** Another process's `process_info(RustPid, Items)` is a
+  signal-ordered request the home answers between its turns from its own
+  links, monitors, `monitored_by`, dictionary, mailbox, group leader and flags,
+  so `application:get_application(RustPid)` names the application whose
+  supervisor started it (`tests/native_crash_report.rs`). Items that describe
+  BEAM execution (`current_function`, `current_stacktrace`, `stack_size` and
+  the like) come from the pid's published telemetry. `messages` lists the
+  mailbox; mail a home has taken but not yet received is not in it.
 - **Signals.** `trap_signal` subscribes the process; each OS signal arrives as
   a `{'$dreamvm_signal', Name}` message that classifies as `Delivery::Signal`.
   It fails with `TrapSignalError::NotOwner` unless the VM owns OS signals, and

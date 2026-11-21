@@ -4756,6 +4756,7 @@ impl JitEngine {
                                 default_old_cap,
                                 total_reds_base: actor.hot.total_reds,
                                 turn_budget: reduction_budget,
+                                answering_for_rust_home: false,
                             };
                             let o = dreamvm_core_exec::interp::run_turn_with_kernel(
                                 &mut env,
@@ -5103,6 +5104,7 @@ impl SharedJitEngine {
                                     default_old_cap,
                                     total_reds_base: actor.hot.total_reds,
                                     turn_budget: reduction_budget,
+                                    answering_for_rust_home: false,
                                 };
                                 let o = dreamvm_core_exec::interp::run_turn_with_kernel(
                                     &mut env,

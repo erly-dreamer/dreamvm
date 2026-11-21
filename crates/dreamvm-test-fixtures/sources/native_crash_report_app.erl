@@ -12,7 +12,8 @@
 -behaviour(supervisor).
 -export([start/2, stop/1, init/1, start_policy/0]).
 -export([handle_call/3, handle_cast/2]).
--export([identity/0, spawn_neighbour/0, neighbour_wait/1, wait/0]).
+-export([identity/0, self_view/1, spawn_neighbour/0, neighbour_wait/1, wait/0]).
+-export([foreign_view/0]).
 -export([crash_report/0, neighbour_report/0, quiet_exits/0, killed_quietly/0]).
 -export([adding_handler/1, removing_handler/1, log/2]).
 
@@ -33,6 +34,7 @@ start_policy() ->
 %% The stock OTP policy's gen_server callbacks: the requests the Rust policy
 %% answers.
 handle_call(identity, _, State) -> {reply, identity(), State};
+handle_call({self_view, Items}, _, State) -> {reply, self_view(Items), State};
 handle_call(neighbour, _, State) -> {reply, spawn_neighbour(), State};
 handle_call(wait, _, State) -> {reply, wait(), State};
 handle_call({stop, Reason}, _, State) -> {stop, Reason, State}.
@@ -40,6 +42,9 @@ handle_cast(_, State) -> {noreply, State}.
 
 %% Run as the policy process.
 identity() -> {self(), group_leader(), get('$ancestors'), get('$initial_call')}.
+
+%% Run as the policy process: what it sees of itself.
+self_view(Items) -> process_info(self(), Items).
 
 %% Run as the policy process: a linked neighbour that does not trap exits,
 %% waiting in a receive.
@@ -94,6 +99,26 @@ neighbour_report() ->
         checks(report_checks(Report, Identity, Reason)
                ++ neighbour_checks(Neighbours, Neighbour, Policy))
     end).
+
+%% Another process's process_info of the policy is what the policy sees of
+%% itself: its links (its supervisor and a neighbour), dictionary, group
+%% leader (its application master) and trap_exit. Its monitored_by holds this
+%% checker's monitor, and the group leader names the application.
+foreign_view() ->
+    {Policy, _, _, _} = identity_of(crash_report_policy),
+    Neighbour = gen_server:call(Policy, neighbour),
+    Monitor = monitor(process, Policy),
+    Items = [links, dictionary, group_leader, trap_exit],
+    Own = gen_server:call(Policy, {self_view, Items}),
+    Foreign = process_info(Policy, Items),
+    {monitored_by, MonitoredBy} = process_info(Policy, monitored_by),
+    true = demonitor(Monitor, [flush]),
+    {links, Links} = lists:keyfind(links, 1, Foreign),
+    checks([{agrees, Foreign =:= Own},
+            {links_neighbour, lists:member(Neighbour, Links)},
+            {links_supervisor, lists:member(whereis(native_crash_sup), Links)},
+            {monitored_by_checker, lists:member(self(), MonitoredBy)},
+            {application, application:get_application(Policy) =:= {ok, ?MODULE}}]).
 
 %% proc_lib reports no exit with reason normal, shutdown or {shutdown, _}.
 quiet_exits() ->
