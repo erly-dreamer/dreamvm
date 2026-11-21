@@ -126,9 +126,11 @@ impl PortTraceEvent {
         what: u32,
         args: impl FnOnce() -> Vec<DetachedTerm>,
     ) -> Option<Self> {
+        // `erl_tracer`'s `enabled` discards an event whose tracer is the tracee
+        // itself (`erl_tracer_nif.c`), so a port that traces itself reports nothing.
         let tracers: Vec<PortTracer> = tracers
             .iter()
-            .filter(|t| t.flags & flag != 0)
+            .filter(|t| t.flags & flag != 0 && t.tracer != port)
             .copied()
             .collect();
         (!tracers.is_empty()).then(|| Self {
@@ -270,6 +272,10 @@ pub const fn word(w: RawWord) -> DetachedTerm {
 /// into the port host. The caller decides their order against its own events:
 /// OTP runs such a port signal in line, so the tracer sees
 /// `{trace, Pid, link, Port}` before `{trace, Port, getting_linked, Pid}`.
+///
+/// A port may report while it holds its slot lock, so a sink must not do port
+/// I/O or run tracer callbacks synchronously: it may only push to a process
+/// mailbox or keep the message for later.
 pub trait PortTraceSink: Send {
     fn port_trace(&mut self, trace: PortTrace);
 }

@@ -266,6 +266,10 @@ drain(Me, Port, Acc) ->
 shaped(Me, Port) -> [shape(Me, Port, T) || T <- events(Me, Port)].
 
 open() -> open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]).
+collect_data(P, Acc) ->
+    receive {P, {data, D}} -> collect_data(P, <<Acc/binary, D/binary>>)
+    after 300 -> Acc
+    end.
 
 %% The timestamp a trace_ts message ends with, reduced to its kind.
 ts_kind({_, _, _} = Now) ->
@@ -337,6 +341,13 @@ main() ->
     N = open_port({spawn, "true caf" ++ [233]}, [binary]),
     0 = erlang:trace(new_ports, false, [ports]),
     line("open_name", [element(5, T) || T <- shaped(Me, N), element(3, T) =:= open]),
+    %% A port that traces itself reports nothing: `erl_tracer` discards an event
+    %% whose tracer is the tracee, so the echo is only the commands.
+    Own = open(),
+    1 = erlang:trace(Own, true, ['receive', send, {tracer, Own}]),
+    [true = port_command(Own, <<"x">>) || _ <- lists:seq(1, 20)],
+    line("self_traced", collect_data(Own, <<>>)),
+    true = erlang:port_close(Own),
     halt(0).
 "#;
 

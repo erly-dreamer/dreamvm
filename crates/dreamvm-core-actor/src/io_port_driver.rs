@@ -2215,7 +2215,6 @@ impl PortTable {
         let mut close_reason: Option<u32> = None;
         let mut staged_trap: Option<IoTrapTicket> = None;
         let mut send_sync_inet_reply = false;
-        let received;
         let outcome = 'out: {
             let mut inner = lock_mutex(&slot.inner);
             let sched_home = inner.sched_home;
@@ -2235,7 +2234,11 @@ impl PortTable {
             let Some(data) = data else {
                 return Err(PortError::BadArg);
             };
-            received = PortTraceEvent::new(
+            // The driver receives the command before it writes a byte, so the
+            // `'receive'` event precedes anything the write makes the child send
+            // back (`call_driver_output`). Delivering it under the slot lock is
+            // safe: a call's trace sink never does port I/O synchronously.
+            let received = PortTraceEvent::new(
                 port,
                 &inner.tracers,
                 port_trace::flags::RECEIVE,
@@ -2250,6 +2253,9 @@ impl PortTable {
                     ])]
                 },
             );
+            if let Some(event) = received {
+                host.deliver_port_trace(event);
+            }
             let Some(data) = frame_packet(packet, data) else {
                 close_reason = Some(ATOM_EINVAL);
                 break 'out Ok(PortCmdResult::SyncOk);
@@ -2361,9 +2367,6 @@ impl PortTable {
             }
         };
 
-        if let Some(event) = received {
-            host.deliver_port_trace(event);
-        }
         if let Some(reason) = close_reason {
             let _ = self.close_port(port, reason, host);
         }

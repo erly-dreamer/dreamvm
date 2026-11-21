@@ -190,24 +190,43 @@ pub fn port_traces<'k>(kctx: &'k mut KernelTurnCtx<'_>) -> TurnPortTraces<'k> {
     }
 }
 
+/// A tracer that is a local process: the only kind a port's events reach at
+/// once, by a mailbox push. Port and tracer-module tracers do I/O or run
+/// callbacks, so they always wait for the end of the turn.
+#[derive(Clone, Copy)]
+struct ProcessTracer(RawWord);
+
+impl ProcessTracer {
+    fn of(tracer: RawWord) -> Option<Self> {
+        tracer.as_pid().map(|_| Self(tracer))
+    }
+}
+
 impl TurnPortTraces<'_> {
     /// Sends `payload` from `from` to a process tracer at once, or queues it
     /// behind the turn's earlier signals to that tracer.
     fn deliver(&mut self, from: RawWord, tracer: RawWord, payload: DetachedTerm) {
-        let queued = tracer.as_pid().is_none()
-            || self
+        let now = ProcessTracer::of(tracer).filter(|_| {
+            !self
                 .events
                 .iter()
-                .any(|e| e.target().is_none_or(|to| to == tracer));
-        if queued {
-            self.events
-                .push(KernelTurnEvent::TraceDeliver { tracer, payload });
-        } else {
-            let _ = self.dir.send_signal(
-                tracer,
-                dreamvm_core_actor::kernel::SignalEnvelope::Message { from, payload },
-            );
+                .any(|e| e.target().is_none_or(|to| to == tracer))
+        });
+        match now {
+            Some(process) => self.send_now(process, from, payload),
+            None => self
+                .events
+                .push(KernelTurnEvent::TraceDeliver { tracer, payload }),
         }
+    }
+
+    /// The immediate path: a mailbox push and nothing more, so a port may call
+    /// it while it holds its slot lock.
+    fn send_now(&self, tracer: ProcessTracer, from: RawWord, payload: DetachedTerm) {
+        let _ = self.dir.send_signal(
+            tracer.0,
+            dreamvm_core_actor::kernel::SignalEnvelope::Message { from, payload },
+        );
     }
 }
 
