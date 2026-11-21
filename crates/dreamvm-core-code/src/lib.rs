@@ -16,6 +16,7 @@ pub mod bundle;
 pub mod cpu_topology;
 pub mod debug_info;
 pub mod debugger;
+mod line_breakpoints;
 pub mod nif_interception;
 #[doc(hidden)]
 pub use inventory;
@@ -2095,11 +2096,11 @@ pub struct CodeServerShared {
     /// The VM's global literal pool: every module's literals and every persistent term.
     pub literals: Arc<dreamvm_core_heap::literal_pool::LiteralPool>,
     pub persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
-    pub app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
+    pub app_env: dreamvm_core_heap::app_env::AppEnvTable,
     /// `init`'s configuration-descriptor map (`init:get_configfd/1`,
     /// `init:set_configfd/2`): the configuration read from each `-configfd`
     /// descriptor, so it is never read twice, and any term a caller stores.
-    pub config_descriptors: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
+    pub config_descriptors: dreamvm_core_heap::app_env::AppEnvTable,
     pub nodes: Arc<dreamvm_core_word::NodeIdentityTable>,
     pub local_vm_id: std::sync::RwLock<dreamvm_core_heap::etf_wire::VmIdentity>,
     pub real_application_controller: core::sync::atomic::AtomicBool,
@@ -2110,7 +2111,8 @@ pub struct CodeServerShared {
     /// Packages whose NIF surface DREAM served for a successful `load_nif/2`.
     observed_nif_interceptions: std::sync::Mutex<std::collections::BTreeSet<&'static str>>,
     breakpoints: breakpoints::BreakpointTable,
-    line_breakpoints: breakpoints::LineBreakpoints,
+    on_load_requests: breakpoints::OnLoadRequests,
+    line_breakpoints: line_breakpoints::LineBreakpoints,
     /// `erl_debugger` support flags and the registered debugger.
     pub debugger: debugger::DebuggerSupport,
     autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
@@ -2136,6 +2138,10 @@ pub struct CodeServerShared {
     pub min_heap_size: core::sync::atomic::AtomicUsize,
     pub min_bin_vheap_size: core::sync::atomic::AtomicUsize,
     pub fullsweep_after: core::sync::atomic::AtomicUsize,
+    /// Process collections this VM has run, and the words they reclaimed
+    /// (`statistics(garbage_collection)`).
+    gc_collections: AtomicU64,
+    gc_words_reclaimed: AtomicU64,
     /// `erlang:system_flag(max_heap_size, _)`: the [`MaxHeapSize::pack`] default
     /// for new processes and the base flags of an integer `max_heap_size`.
     pub max_heap_size: AtomicU64,
@@ -2238,6 +2244,26 @@ impl Default for CodeServer {
 }
 
 impl CodeServer {
+    /// Counts one process collection that reclaimed `words`.
+    pub fn record_garbage_collection(&self, words: u64) {
+        self.gc_collections
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        self.gc_words_reclaimed
+            .fetch_add(words, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `(collections, words_reclaimed)` across every process of this VM, as
+    /// `statistics(garbage_collection)` reports them (`erts_gc_info`, erl_gc.c).
+    #[must_use]
+    pub fn garbage_collection_stats(&self) -> (u64, u64) {
+        (
+            self.gc_collections
+                .load(core::sync::atomic::Ordering::Relaxed),
+            self.gc_words_reclaimed
+                .load(core::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// The system `max_heap_size` default (`erlang:system_flag(max_heap_size, _)`).
     #[must_use]
     pub fn system_max_heap_size(&self) -> MaxHeapSize {
@@ -2266,11 +2292,13 @@ impl CodeServer {
                 mod_gen_epochs,
                 ets: dreamvm_core_heap::ets::EtsRegistry::new(),
                 resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable::new(),
-                persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(
-                ),
-                app_env: dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
-                config_descriptors:
-                    dreamvm_core_heap::persistent_term::CorePersistentTermTable::new(),
+                persistent_terms:
+                    dreamvm_core_heap::persistent_term::CorePersistentTermTable::with_literals(
+                        Arc::clone(&literals),
+                    ),
+                literals,
+                app_env: dreamvm_core_heap::app_env::AppEnvTable::new(),
+                config_descriptors: dreamvm_core_heap::app_env::AppEnvTable::new(),
                 nodes: Arc::new(dreamvm_core_word::NodeIdentityTable::new()),
                 local_vm_id: std::sync::RwLock::new(dreamvm_core_heap::etf_wire::VmIdentity {
                     node_atom_id: 0,
@@ -2282,7 +2310,8 @@ impl CodeServer {
                 nif_on_load: std::sync::RwLock::new(None),
                 observed_nif_interceptions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
                 breakpoints: breakpoints::BreakpointTable::default(),
-                line_breakpoints: breakpoints::LineBreakpoints::default(),
+                on_load_requests: breakpoints::OnLoadRequests::default(),
+                line_breakpoints: line_breakpoints::LineBreakpoints::default(),
                 debugger: debugger::DebuggerSupport::default(),
                 autoloader: std::sync::RwLock::new(None),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
@@ -2306,6 +2335,8 @@ impl CodeServer {
                 min_heap_size: core::sync::atomic::AtomicUsize::new(233),
                 min_bin_vheap_size: core::sync::atomic::AtomicUsize::new(46_422),
                 fullsweep_after: core::sync::atomic::AtomicUsize::new(65_535),
+                gc_collections: AtomicU64::new(0),
+                gc_words_reclaimed: AtomicU64::new(0),
                 max_heap_size: AtomicU64::new(MaxHeapSize::DEFAULT.pack()),
                 scheduler_bind_type: core::sync::atomic::AtomicU8::new(0),
                 outstanding_system_requests_limit: core::sync::atomic::AtomicUsize::new(0),

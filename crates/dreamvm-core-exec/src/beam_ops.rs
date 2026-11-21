@@ -4121,7 +4121,11 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 *reds = 0;
                 return finish_bif_call_return(env, pc, 0, RawWord::atom(ATOM_TRUE), is_tail, kctx);
             }
-            ("garbage_collect", 0) | ("garbage_collect", 1) => {
+            // Another process's collection is a system task request, which
+            // `erlang:garbage_collect/1` in erlang.erl sends and awaits.
+            ("garbage_collect", 0) | ("garbage_collect", 1)
+                if arity == 0 || env.regs[0] == env.self_pid =>
+            {
                 *reds = reds.saturating_sub(1);
                 crate::trace_ops::run_gc_with_trace(env, kctx.as_deref_mut(), |e| {
                     e.live_x_regs().fill(RawWord::nil());
@@ -6206,7 +6210,10 @@ pub fn execute_beam_mfa(
         .cold_suspended
         .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
         .min_heap_size = young_cap as u64;
-    actor.exec.heap.lit = code_server.global_literals().clone();
+    actor
+        .exec
+        .heap
+        .adopt_literals(code_server.global_literals());
     if let dreamvm_core_actor::ExecutionHome::Beam(beam) = &mut actor.exec.home {
         beam.active_mod_id = mod_id;
     }
@@ -8559,14 +8566,20 @@ fn eval_statistics(
         ));
     };
     let val = match key_str.as_str() {
-        "garbage_collection" => alloc_tuple_gc(
-            env,
-            &[
-                RawWord::small(env.heap.gc_count as i64),
-                RawWord::small(0),
-                RawWord::small(0),
-            ],
-        ),
+        // VM-wide, as `erts_gc_info` (erl_gc.c) sums every scheduler's counts.
+        "garbage_collection" => {
+            let (collections, reclaimed) = env
+                .code_server
+                .map_or((env.heap.gc_count, 0), |cs| cs.garbage_collection_stats());
+            alloc_tuple_gc(
+                env,
+                &[
+                    RawWord::small(collections as i64),
+                    RawWord::small(reclaimed as i64),
+                    RawWord::small(0),
+                ],
+            )
+        }
         key => match kctx {
             Some(kc) => match statistics_from_kernel(env, kc, atoms, key, reds) {
                 Some(val) => val,
@@ -11878,4 +11891,17 @@ impl dreamvm_core_bif::term_printer::TermPrinterHost for TurnPrinterHost<'_> {
             old_uniq: lambda.old_uniq as i32,
         })
     }
+}
+
+/// Whether signals sent to `pid` wait in its signal queue. `loop_rec` at the end of
+/// the message queue yields so the scheduler takes them in first, as OTP's receive
+/// does before it gives up on an empty queue (`erts_proc_sig_receive_helper`). A
+/// message a port delivered during the caller's own `port_control/3` is then seen by
+/// an `after 0` that follows.
+pub fn has_unreceived_signals(
+    kctx: Option<&crate::cluster::KernelTurnCtx<'_>>,
+    pid: RawWord,
+) -> bool {
+    kctx.and_then(|k| k.dir.slot_for_pid(pid))
+        .is_some_and(|slot| slot.has_pending_signals())
 }

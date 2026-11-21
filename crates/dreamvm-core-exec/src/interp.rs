@@ -2072,8 +2072,11 @@ fn gc_turn_roots_impl(
     if let Some(since) = msacc_since {
         dreamvm_core_actor::kernel::msacc_turn::record_gc(since.elapsed());
     }
+    let reclaimed = words_before.saturating_sub(env.heap.young_top + env.heap.old_top);
+    if let Some(cs) = env.code_server {
+        cs.record_garbage_collection(reclaimed as u64);
+    }
     if !gc_tracers.is_empty() {
-        let reclaimed = words_before.saturating_sub(env.heap.young_top + env.heap.old_top);
         crate::trace_ops::record_gc_trace(env, &gc_tracers, end_tag, reclaimed);
     }
 }

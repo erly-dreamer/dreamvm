@@ -231,7 +231,7 @@ pub struct KernelTurnCtx<'a> {
 }
 
 /// Emits a BEAM `!` / `erlang:send/2` message in exact causal order when running inside an
-/// `ActorKernel` turn (`Pid` or `ALIAS_REF_FLAG` `HDR_LOCAL_REF`), or falls back to `env.outbox`.
+/// scheduler turn (`Pid` or `ALIAS_REF_FLAG` `HDR_LOCAL_REF`), or falls back to `env.outbox`.
 ///
 /// Returns the reductions the message's copy costs the sender, which the caller charges.
 pub fn emit_beam_send(
@@ -3450,10 +3450,11 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             };
             let res_bool = match atoms.resolve(kind_a).as_deref() {
                 Some("garbage_collect") => {
-                    if !atoms
-                        .resolve(arg_a)
-                        .is_some_and(|s| matches!(s.as_str(), "minor" | "major"))
-                    {
+                    let Some(major) = atoms.resolve(arg_a).and_then(|s| match s.as_str() {
+                        "major" => Some(true),
+                        "minor" => Some(false),
+                        _ => None,
+                    }) else {
                         return Some(Err(raise_beam_error(
                             env,
                             pc,
@@ -3461,8 +3462,41 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                             ATOM_ERROR,
                             RawWord::atom(ATOM_BADARG),
                         )));
+                    };
+                    if target == env.self_pid {
+                        true
+                    } else {
+                        // The target collects on its own scheduler and answers; one
+                        // that is gone answers `false` (`noproc_res`, erl_process.c).
+                        env.saved_words.push(req_id);
+                        let reply_true = alloc_tuple_gc(
+                            env,
+                            &[
+                                RawWord::atom(kind_a),
+                                env.saved_words[env.saved_words.len() - 1],
+                                RawWord::atom(ATOM_TRUE),
+                            ],
+                        );
+                        let reply_true = DetachedTerm::from_owner(env.heap, reply_true);
+                        let id_now = env.saved_words.pop().unwrap_or(req_id);
+                        let reply_false = alloc_tuple_gc(
+                            env,
+                            &[RawWord::atom(kind_a), id_now, RawWord::atom(ATOM_FALSE)],
+                        );
+                        let reply_false = DetachedTerm::from_owner(env.heap, reply_false);
+                        if kctx.dir.send_signal(
+                            target,
+                            SignalEnvelope::GarbageCollect {
+                                requester,
+                                major,
+                                reply_true,
+                                reply_false,
+                            },
+                        ) {
+                            return Some(Ok(RawWord::atom(ATOM_OK)));
+                        }
+                        false
                     }
-                    true
                 }
                 Some("check_process_code") => {
                     let old_id = env.code_server.and_then(|cs| cs.old_id_of(arg_a));
@@ -7592,6 +7626,18 @@ impl SchedulerShard {
                                     old_cap: self.default_old_cap,
                                 },
                             );
+                            continue;
+                        }
+                        SignalEnvelope::GarbageCollect {
+                            requester,
+                            major,
+                            reply_true,
+                            ..
+                        } => {
+                            let reclaimed = dreamvm_core_actor::kernel::collect_for_request(
+                                actor, major, requester, reply_true, &self.dir,
+                            );
+                            self.code_server.record_garbage_collection(reclaimed as u64);
                             continue;
                         }
                         other => other,

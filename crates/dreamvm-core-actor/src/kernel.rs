@@ -732,6 +732,15 @@ pub enum SignalEnvelope {
     /// `erlang:suspend_process/2` / `resume_process/1` traffic (`ERTS_MON_TYPE_SUSPEND`
     /// monitors and `ERTS_SIG_Q_OP_SYNC_SUSPEND`, `erl_process.c` / `erl_proc_sig_queue.c`).
     Suspend(SuspendSignal),
+    /// `erts_internal:request_system_task` `garbage_collect` from another process:
+    /// the target collects between turns and sends `reply_true`, or `reply_false`
+    /// once it has exited (`noproc_res`, erl_process.c).
+    GarbageCollect {
+        requester: RawWord,
+        major: bool,
+        reply_true: DetachedTerm,
+        reply_false: DetachedTerm,
+    },
     /// `erlang:process_display(Pid, backtrace)` from another process: the target writes
     /// its stack dump to standard error and replies `{Tag, true}` (an
     /// `erts_proc_sig_send_rpc_request` running `process_display`, `erl_bif_info.c`).
@@ -3218,8 +3227,14 @@ impl PidSlotDirectory {
                     SuspendSignal::Demonitor { .. } | SuspendSignal::SuspendeeGone { .. },
                 )
                 | SignalEnvelope::PollHome => {}
-                // An exited process holds no code; ERTS answers `false` for it.
+                // An exited process holds no code and runs no collection; ERTS
+                // answers `false` for either request.
                 SignalEnvelope::CheckProcessCode {
+                    requester,
+                    reply_false,
+                    ..
+                }
+                | SignalEnvelope::GarbageCollect {
                     requester,
                     reply_false,
                     ..
@@ -4178,6 +4193,15 @@ pub fn fold_signal_into_actor(
             let woke = actor.wake_on_message(wheel);
             SignalFoldResult::KeepRunning { woke }
         }
+        SignalEnvelope::GarbageCollect {
+            requester,
+            major,
+            reply_true,
+            ..
+        } => {
+            let _ = collect_for_request(actor, major, requester, reply_true, dir);
+            SignalFoldResult::KeepRunning { woke: false }
+        }
         SignalEnvelope::CheckProcessCode {
             requester,
             old_mod_id,
@@ -4199,6 +4223,34 @@ pub fn fold_signal_into_actor(
             SignalFoldResult::KeepRunning { woke: false }
         }
     }
+}
+
+/// Runs the collection another process requested on `actor`, between its turns,
+/// answers `requester` with `reply`, and returns the words it reclaimed.
+pub fn collect_for_request(
+    actor: &mut Actor,
+    major: bool,
+    requester: RawWord,
+    reply: DetachedTerm,
+    dir: &PidSlotDirectory,
+) -> usize {
+    let heap = &actor.exec.heap;
+    let before = heap.young_top + heap.old_top;
+    if major {
+        let _ = actor.collect_full_all(None, false);
+    } else {
+        let _ = actor.collect_minor_all(None);
+    }
+    let heap = &actor.exec.heap;
+    let reclaimed = before.saturating_sub(heap.young_top + heap.old_top);
+    let _ = dir.send_signal(
+        requester,
+        SignalEnvelope::Message {
+            from: actor.hot.pid,
+            payload: reply,
+        },
+    );
+    reclaimed
 }
 
 fn fold_suspend_signal(
