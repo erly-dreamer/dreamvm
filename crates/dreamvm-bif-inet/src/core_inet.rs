@@ -3443,7 +3443,7 @@ fn receive_messages<'call>(
                 Some(_) => alloc_list_words(env.ctx, &terms),
                 None => terms[0],
             };
-            alloc_ok_tuple(env.ctx, value)
+            alloc_received(env, &res, select_ref, value)
         }
         Err(e) if e.kind() == io::ErrorKind::WouldBlock && poll => BifRet::ok(
             env.ctx

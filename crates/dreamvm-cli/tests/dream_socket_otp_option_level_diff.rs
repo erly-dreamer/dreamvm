@@ -48,6 +48,7 @@ main(_) ->
     p("iow", fun iow/0),
     p("select_read", fun select_read/0),
     p("select_read_delivery", fun select_read_delivery/0),
+    p("select_read_dgram", fun select_read_dgram/0),
     p("meta", fun meta/0),
     p("meta_survives_bind", fun meta_survives_bind/0),
     p("rcvbuf_default", fun rcvbuf_default/0),
@@ -159,6 +160,29 @@ select_read_delivery() ->
     _ = socket:cancel(A, {select_info, recv, Handle}),
     socket:close(C), socket:close(A),
     {First, Woke, Next}.
+
+%% recvfrom and recvmsg deliver ready data as `select_read` too.
+select_read_dgram() ->
+    {R, S, Addr} = udp_pair(),
+    ok = socket:setopt(R, {otp, select_read}, true),
+    H1 = make_ref(),
+    ok = socket:sendto(S, <<"from">>, Addr),
+    timer:sleep(100),
+    From = case socket:recvfrom(R, 0, [], H1) of
+               {select_read, {{select_info, recvfrom, H1}, {_, D1}}} -> {select_read, D1};
+               O1 -> O1
+           end,
+    _ = socket:cancel(R, {select_info, recvfrom, H1}),
+    H2 = make_ref(),
+    ok = socket:sendto(S, <<"msg">>, Addr),
+    timer:sleep(100),
+    Msg = case socket:recvmsg(R, 0, 0, [], H2) of
+              {select_read, {{select_info, recvmsg, H2}, #{iov := D2}}} -> {select_read, D2};
+              O2 -> O2
+          end,
+    _ = socket:cancel(R, {select_info, recvmsg, H2}),
+    socket:close(S), socket:close(R),
+    {From, Msg}.
 
 recv_select_read(Socket, Handle) ->
     case socket:recv(Socket, 1, [], Handle) of
@@ -492,7 +516,7 @@ fn dream_socket_otp_option_level_matches_otp() {
     let dream = run_dream_escript(&otp_root, &script, &[]);
     let otp_lines = result_lines(&otp);
     let dream_lines = result_lines(&dream);
-    assert_eq!(otp_lines.len(), 33, "OTP probe did not complete:\n{otp}");
+    assert_eq!(otp_lines.len(), 34, "OTP probe did not complete:\n{otp}");
     assert_result_lines_match(
         &dream_lines,
         &otp_lines,
