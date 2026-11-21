@@ -25,6 +25,7 @@ use core::marker::PhantomData;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::DropGuard;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use dreamvm_core_heap::ProcWordVec;
@@ -32,7 +33,7 @@ use dreamvm_core_heap::bigint::{
     bigint_to_f64_in_heap, from_i64, from_sign_and_limbs, from_u64, is_integer_in_heap,
     to_i64_in_heap,
 };
-use dreamvm_core_heap::binary::alloc_binary_raw;
+use dreamvm_core_heap::binary::{alloc_binary_raw, alloc_shared_refc_bin_raw};
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdResourceTable, MagicRefPayload, ResourceArc, ResourceDtor,
     alloc_cold_handle_in_heap, alloc_untracked_cold_handle_in_heap, read_cold_handle_in_heap,
@@ -1737,6 +1738,38 @@ impl<'call> CompatTermRef<'call> {
         }
     }
 
+    /// The shared backing and byte window of a byte-aligned binary over a
+    /// `RefcBin`, so a caller can keep the bytes past this call without
+    /// copying them, as an `ErlNifIOVec` keeps its `ref_bins`. `None` for heap
+    /// binaries, bit-offset windows, non-binaries and bitstrings.
+    pub fn shared_refc_window(self) -> Option<(Arc<TrackedBinBox>, Range<usize>)> {
+        let mut st = self.frame.state.borrow_mut();
+        let tail = st.heap.object_tail(self.raw, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
+        let (orig, start, len) = match hdr & HDR_SUBTAG_MASK {
+            HDR_REFC_BIN => (self.raw, 0, RawWord::header_payload(hdr)),
+            HDR_SUB_BIN | HDR_MATCH_CTX => {
+                let (orig, byte_off, bit_off_rem, byte_len, bit_len_rem) =
+                    sub_or_match_window(hdr, tail)?;
+                if bit_off_rem != 0 || bit_len_rem != 0 {
+                    return None;
+                }
+                (orig, byte_off, byte_len)
+            }
+            _ => return None,
+        };
+        let orig_tail = st.heap.object_tail(orig, TAG_BOXED)?;
+        let orig_hdr = orig_tail.first()?.0;
+        if orig_hdr & HDR_SUBTAG_MASK != HDR_REFC_BIN {
+            return None;
+        }
+        let total = RawWord::header_payload(orig_hdr);
+        let end = start.checked_add(len).filter(|&end| end <= total)?;
+        let bin_id = orig_tail.get(1)?.0 as u32;
+        let arc = freeze_or_clone_refc(st.heap.bins, bin_id, total)?;
+        Some((arc, start..end))
+    }
+
     /// Copies a whole-byte bitstring (including unaligned bit offsets) into aligned `Vec<u8>`.
     pub fn copy_aligned_bitstring_bytes(self) -> Option<Vec<u8>> {
         let st = self.frame.state.borrow();
@@ -2297,6 +2330,37 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         }
         let mut st = self.frame.state.borrow_mut();
         let raw = alloc_binary_raw(&mut st.heap, data);
+        Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
+    }
+
+    /// A binary over `backing[window]` that shares the bytes instead of
+    /// copying them, whatever the window's size.
+    pub fn shared_binary_window(
+        &mut self,
+        backing: Arc<TrackedBinBox>,
+        window: Range<usize>,
+    ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
+        if window.start > window.end || window.end > backing.len() {
+            return Err(CompatBuildErr::BadArg);
+        }
+        let whole = window.start == 0 && window.end == backing.len();
+        let mut st = self.frame.state.borrow_mut();
+        let refc = alloc_shared_refc_bin_raw(&mut st.heap, backing);
+        if whole {
+            return Ok(CompatBuilt(BifVal::from_raw_unchecked_call(refc)));
+        }
+        let raw = dreamvm_core_heap::binary::alloc_sub_bin_raw(
+            &mut st.heap,
+            0,
+            0,
+            refc,
+            window.start,
+            window.len(),
+        )
+        .map_err(|e| match e {
+            HeapErr::SystemLimit => CompatBuildErr::SystemLimit,
+            _ => CompatBuildErr::BadArg,
+        })?;
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 

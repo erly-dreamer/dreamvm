@@ -28,6 +28,7 @@ mod local_zone;
 #[cfg(unix)]
 mod locale_ffi;
 mod os_info;
+mod prim_buffer;
 pub mod prim_tty;
 mod prim_tty_caps;
 pub mod prim_tty_nif;
