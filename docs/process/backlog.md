@@ -302,6 +302,12 @@ consumer without duplicating canonical identity types (`ADR 0004`).
 - **Mnesia loopback heal.** Investigate EPMD-pinned rejoin timing on the
   ignored `two_node_mnesia_add_table_copy_set_master_partition_matching_otp`
   test (see [`mnesia.md`](../design/otp-surface/mnesia.md)).
+- **Embedded host boot through `init:boot/1`.** The CLI boots OTP's real
+  `init`; the embedded host runtime still runs the scriptless
+  `dreamvm_host_init` surrogate and `dreamvm_boot_driver`. Converge it on a
+  generated boot script run by `erl_init:start/2`, with the host's
+  applications and logger handler as boot-time applies, then delete both
+  modules (see [`boot-startup.md`](../design/boot-startup.md)).
 - **wxErlang (`wx`).** Design a feature-gated runtime integration for the
   generated `wxe` surface and display dependencies (`observer_backend`,
   `et_collector`, `reltool_server`, and `erl_debugger` cores already work).

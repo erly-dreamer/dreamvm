@@ -25,17 +25,23 @@ backend), `CodePath`, and multi-scheduler worker pool (`N >= 1` OS threads with
 dedicated BEAM interpreter stacks).
 
 - `Vm::new` and `Vm::with_config` construct a fresh isolated VM instance with
-  bootstrap atoms, embedded BEAM support modules (`dreamvm_user_io`,
-  `dreamvm_boot_driver`, `dreamvm_dist_ac`, and `dreamvm_net_kernel`), and all
-  linked `CoreBifRegistration` entries retained.
+  bootstrap atoms, embedded BEAM support modules (`dreamvm_user_io` from
+  [`dreamvm-core-exec`](dreamvm-core-exec.md), `dreamvm_boot`,
+  `dreamvm_dist_ac`, and `dreamvm_net_kernel`), and all linked
+  `CoreBifRegistration` entries retained.
+- `Vm::boot_through_init` boots OTP: it starts `erts_code_purger` and runs
+  `erl_init:start(init, BootArgs)`, so OTP's `init:boot/1` runs the boot script,
+  `-s`/`-run`/`-eval` and `.erlang`. `dreamvm_boot:start/1` is DREAM's
+  boot-time extension, which the launcher passes as the first `-s`: it adds the
+  `dream_ring_buffer` logger handler and starts `dream.toml` applications.
 - `Vm::load_file` and `Vm::load_bytes` lower `.beam` modules into `CodeModule`
   records via [`dreamvm-core-code`](dreamvm-core-code.md) and publish them into
   the VM's `CodeServer`.
 - `Vm::configure_code_path` installs search directories, `.ez` archives, and
   embedded runtime or application archives (`CodePath`) together with lazy
   on-demand `error_handler` and `code` hooks.
-- `Vm::call_mfa`, `Vm::run_scheduled_etf`, `Vm::run_scheduled_etf_with_kernel_io`,
-  `Vm::run_boot_script`, and `Vm::run_erl_boot_actions` admit BEAM processes on
+- `Vm::call_mfa`, `Vm::run_scheduled_etf`, and `Vm::run_scheduled_etf_with_kernel_io`
+  admit BEAM processes on
   the actor scheduler and return typed `CoreExecOutcome` results (`Value`,
   `Exception`, or `Halted`) without terminating the embedding Rust process.
 - `Vm::park_daemon_until_halt_or_stop` drives long-lived daemon and distributed

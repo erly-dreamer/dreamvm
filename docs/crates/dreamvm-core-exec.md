@@ -94,6 +94,12 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   error handler as `breakpoint(M, F, Args)`, in the caller's place, as
   `call_error_handler` does; a handler that is not loaded or lacks
   `breakpoint/3` raises `undef` for the marked function.
+- **Headless I/O support module (`DREAMVM_USER_IO_BEAM`).** Ships
+  `dreamvm_user_io` (`sources/dreamvm_user_io.erl`) beside its native
+  `host_write/2` BIF: the no-TTY `user` and `standard_error` io servers, and
+  stand-ins for a VM that does not boot OTP's `init` (an `init` request sink,
+  OTP's real `erl_prim_loader` and `erts_code_purger` started under a parked
+  parent). `dreamvm` and `dreamvm-host-runtime` load it.
 - **Codegen probes (`lib.rs::asm_probe_*`).** Exports non-generic
   `#[inline(never)]` functions across immediate tagging, `TurnRead`, `BifCtx`,
   `FlatMap`/`HAMT`, `bs_get_u32_be`, `EtsShard`, `MailboxQueue`,

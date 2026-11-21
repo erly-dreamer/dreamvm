@@ -51,95 +51,43 @@ Bounded portable-preparation, prewarm and activation workers opt into the
 allocation-origin thread caches before entering captured accounting contexts.
 Their thread-local cache owners flush and destroy the caches on thread exit.
 
-## Assessment: CLI boot through OTP `init:boot/1`
+## CLI boot through OTP `init:boot/1`
 
-Status: Accepted; the cutover follows the order below. The `dreamvm erl`
-launcher boots the pinned OTP's kernel, but does not run OTP's `init` boot
-code. The preloaded `init.beam` answers queries through `init.erl`'s request
-wrappers. The registered `init` process is DREAM's `dreamvm_user_io` relay.
+Status: Current. The `dreamvm erl` family and `dreamvm daemon` boot through
+the pinned OTP's own `init`. `core_daemon` assembles OTP's `BootArgs` and
+`Vm::boot_through_init` spawns `erl_init:start(init, BootArgs)`, as ERTS does.
+OTP's `init:boot/1` then runs the boot script, `-s`/`-run`/`-eval`/`-S`,
+`.erlang`, `init:stop/1`'s `clear_system/3` shutdown and its boot-failure
+crash path (`Error! Failed to eval:`, `Runtime terminating during boot (...)`,
+a crash dump). OTP's real `erl_prim_loader` serves the boot file, `primLoad`
+modules and archive probes. `-config` reaches `application_controller` and a
+custom `-user` reaches `user_sup`.
 
-### What the CLI does today
+Rust supplies what ERTS supplies around `init`:
 
-`core_daemon::run_core_node_inner` orders startup itself:
+- **Arguments.** OTP's `erl` leading flags (`-root`, `-bindir`, `-progname`,
+  `-home`), the parsed `vm.args` and command-line flags in order, then
+  `-extra` plain arguments. DREAM's launch options become their OTP spellings
+  (`-boot`, `-boot_var`, `-config`, `-kernel logger_level`), and a daemon
+  without `--shell` adds `-noshell`.
+- **DREAM extensions.** `-s dreamvm_boot start App...` precedes the command
+  line's own start instructions. It adds the `dream_ring_buffer` logger
+  handler and starts the `dream.toml [boot] start_apps` and `--start`
+  applications.
+- **Distribution.** The Rust node binds before boot and `net_sup`'s
+  `net_kernel` child adopts it.
+- **Host services.** The serve loop, readiness and `sd_notify`, the OS signal
+  claim, native Rust children, the Elixir CLI entry and escript stay in Rust,
+  around `init:boot/1`. `halt/1,2` and crash dumps stay VM services.
 
-| Step | DREAM today | OTP `init` equivalent |
-| --- | --- | --- |
-| 0 | Rust parses flags and assembles init flags; Rust prepares the node and its EPMD before boot, and kernel's `net_kernel` binds and registers it. | `erl_init:start/2` hands the raw arguments to `init:boot/1`; `erl_distribution` starts under `net_sup`. |
-| 1 | `dreamvm_user_io:ensure_init_relay/0`: relay `init` plus `erl_prim_loader` and `erts_code_purger` sinks. | `init:boot/1` and `start_prim_loader/3`. |
-| 2 | Rust parses the `.boot` file, splices DREAM's `sys.config` seeds after `application_controller` and the logger ring-buffer handler, then `dreamvm_boot_driver:run/1` evaluates it. | `init:do_boot/3` and `eval_script/2`; `application_controller` reads `-config` itself. |
-| 3 | `dream.toml` / `--start` applications. | No equivalent: a DREAM extension. |
-| 4 | `dreamvm_net_kernel` surrogate, cluster seeds, deferred distributed applications. | `net_sup` children. |
-| 5 | Custom `-user` start. | `user_sup:init/1` inside `kernel_sup`. |
-| 6 | `ensure_kernel_io/0`: headless `user`, `standard_error`, `file_server_2` if absent. | `kernel_sup` children. |
-| 7 | `c:erlangrc/0`. | The boot script's `{apply,{c,erlangrc,[]}}`. |
-| 8 | `-eval`/`-s`/`-run`/`-S` through `dreamvm_boot_driver:eval/1` and Rust-side `CoreBootAction`s; Rust prints `init terminating in do_boot`. | `init:start_em/1`/`start_it/1`, which print `Error! Failed to eval:` and crash through `halt("Runtime terminating during boot (...)")`. |
-| 9 | Serve loop until halt, `init:stop`, SIGTERM or SIGINT. The relay's `init:stop` traps straight to halt. | `init:stop/1` runs `clear_system/3`: each `kernelProcess` gets `{'EXIT', BootPid, shutdown}` in reverse start order, so applications stop and logger handlers flush before `halt/1`. |
+The embedded host runtime keeps its scriptless `dreamvm_host_init` surrogate
+(see [`dreamvm-host-runtime`](../crates/dreamvm-host-runtime.md)); its
+convergence on this boot is tracked in the backlog. `dreamvm run` executes one
+function without booting `init`, over `dreamvm_user_io`'s stand-ins.
 
-Divergences that come from steps 1, 8 and 9 rather than from any one bug:
-user stack traces carry `dreamvm_boot_driver` frames instead of
-`{init,start_it,1,[]}`, `{init,start_em,1,[]}`, `{init,do_boot,3,[]}`; boot
-failures print DREAM wording and write no crash dump; a halt inside `-eval`
-can be reported as `Failed to eval`; `init:stop/0` loses queued logger output;
-and SIGTERM, which reaches OTP's `erl_signal_handler`, logs nothing for the
-same reason. These cannot be fixed in the driver without copying `init.erl`.
-
-### What DREAM must still supply
-
-- **Code and boot file access.** `init:boot/1` reads the boot script with
-  `erl_prim_loader:get_file/1`, loads `primLoad` modules with
-  `get_modules/2`, and probes archives with `read_file_info/1`. DREAM serves
-  `get_path`, `set_path`, `get_file`, `read_link_info` and
-  `set_primary_archive` from the runtime bundle; `start/0`, `get_modules/2`
-  and `read_file_info/1` must also resolve embedded-archive paths.
-- **Arguments.** The launcher must pass OTP's `BootArgs` shape (binaries,
-  `-flag` groups and `-extra`) to `init:boot/1`, after DREAM-only options are
-  removed. `dreamvm_user_io`'s argument projections then disappear.
-- **`-bindir`.** As `erl` does, every boot passes `-bindir` after `-root`:
-  `CoreVm::set_init_args` adds it when a caller gives `-root` alone, and the
-  SDK's host init surrogate passes it too. `inet_db` resolves the host name as
-  it starts, and on Linux with no configured domain that runs
-  `inet_gethost_native`, which opens `<bindir>/inet_gethost`. An installed OTP
-  root supplies its `erts-<vsn>/bin`. The build packs that one executable into
-  the embedded OTP archive (mode 0755), and `dreamvm_core_code::otp_bindir`
-  writes it once to `$XDG_CACHE_HOME/dreamvm/erts-bin/<digest>` (else
-  `$HOME/.cache`, else the temporary directory) and names that directory, so
-  an embedded boot resolves hosts as an installed OTP does.
-- **Runtime profile and configuration.** The `dream.toml` logger level, ring
-  buffer handler, and `--start` applications are DREAM extensions. They need a
-  boot-script or `-s` form that runs after `init`'s own steps, not a splice
-  into OTP's script. `sys.config` can go back to `application_controller` as
-  `-config`.
-- **Distribution.** The Rust node is prepared before boot; OTP's own `net_sup`
-  and its `net_kernel` child bind, register and name it.
-- **Host services.** The daemon serve loop, readiness and `sd_notify`, the
-  OS signal claim, native Rust children, the Elixir CLI entry and escript
-  stay in Rust, around `init:boot/1` rather than in place of it.
-- **`halt/1,2` and crash dumps.** These stay VM services: `init` calls
-  `halt(Slogan)` itself.
-- **Host VMs.** The SDK's embedded init surrogate is a separate consumer. It
-  needs its own decision: adopt the same path, or document why a host VM
-  without a boot script keeps the surrogate.
-
-### Cost
-
-The maintained `cold_start_integrated` rows measure `Vm::start_blocking`, not
-the CLI path, so they would not see this change. Running `init.erl` adds
-interpreted boot work: argument parsing, `eval_script/2`, the prim-loader
-round trips and `start_em/1`. It removes the Rust script parse, the splice
-and the driver. Measure the CLI process wall row on a quiet host before and
-after. A spot check on a heavily loaded shared host was not interpretable.
-
-### Order of the change
-
-1. Land distribution's change that stops withholding `-name`/`-sname` from
-   `kernel_sup`; it is the one `init:boot/1` needs.
-2. Extend the `erl_prim_loader` service to the calls listed above, with
-   embedded-archive differentials.
-3. Switch the `erl` launcher to `init:boot/1`. Delete `dreamvm_boot_driver`'s
-   `eval`/`apply` path, the relay's stop surrogate and argument projections,
-   steps 5 to 8, and the Rust `CoreBootAction` sequencing, in the same series.
-4. Re-home the DREAM extensions (step 3 and the logger preamble) as ordinary
-   boot-time applies, then decide the host-VM surrogate.
+The maintained `cold_start_integrated` bench rows boot through `init:boot/1`
+to an `-eval` halt. The CLI process wall time before and after the cutover
+still needs a measurement on a quiet host.
 
 ## Artifact and cleanup boundary
 

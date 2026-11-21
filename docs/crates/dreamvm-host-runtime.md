@@ -300,17 +300,29 @@ An embedded VM starts `dreamvm_host_init` as `init` before user code. It
 answers `get_arguments`, `get_argument`, `get_plain_arguments`, `get_status`
 and `notify_when_started` from `VmConfig::argument` and `plain_arguments`
 plus the `-root`, `-bindir`, `-progname` and `-home` flags that `erlexec`
-would add. It sets `-user dreamvm_user_io` unless `user` or `nouser` is given.
-`init:stop/1` shuts the kernel processes down and halts the VM.
+would add, and `script_id`, `ensure_loaded`, the config-fd and script-name
+calls, and `make_permanent` as init.erl's started state does; core-exec
+answers `fetch_loaded` natively. It sets `-user dreamvm_user_io` unless `user`
+or `nouser` is given. `init:stop/1` shuts the kernel processes down and halts
+the VM.
 
-`boot_applications` builds one `dreamvm_boot_driver` script: the init I/O
-relay, `application_controller` from `kernel.app`, the logger preamble,
-`ensure_application_started` for `kernel`, `stdlib` and each requested
-application, and `code:add_pathsz` with the VM's path after `kernel`. `init`
-runs the script in a boot process (60 s), and a failure becomes
-`BootError::Beam` at `BeamBootStage::ApplicationBoot` with the OTP reason.
-Without applications only `init` is registered. The CLI boots OTP's real
-`init` and does not load this module.
+`boot_applications` builds one `dreamvm_boot_driver` script
+(`sources/dreamvm_boot_driver.erl`): OTP's real `erl_prim_loader` and
+`erts_code_purger`, the loader path set to the VM code path as init's
+`start_prim_loader/3` does, `application_controller` from `kernel.app`, the
+logger handler, `ensure_application_started` for `kernel`, `stdlib` and each
+requested application, and `code:add_pathsz` with the VM's path after
+`kernel`. `init` runs the script in a boot process (60 s), and a failure
+becomes `BootError::Beam` at `BeamBootStage::ApplicationBoot` with the OTP
+reason. Without applications only `init` is registered. While no
+`code_server` runs, the VM stays the code loader (`CodeServer::keep_autoload`).
+
+The CLI boots OTP's real `init` through `init:boot/1` and does not load this
+module. `dreamvm_host_init` is a scriptless stand-in for `init:boot/1`;
+converging the embedded host on the CLI's boot (a generated boot script run
+by `erl_init:start/2`, with the host's applications and logger handler as
+boot-time applies) would retire it and `dreamvm_boot_driver`, and the backlog
+tracks that convergence.
 
 ### Distribution seams (`src/distribution.rs`)
 

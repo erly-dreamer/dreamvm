@@ -92,7 +92,7 @@ the target, evaluate an expression, and recall it from shell history.
 ## Implementation map
 
 - `crates/dreamvm-bif-erlang/src/prim_tty.rs` implements the terminal NIFs.
-- `crates/dreamvm-sched/sources/dreamvm_user_io.erl` implements no-TTY I/O.
+- `crates/dreamvm-core-exec/sources/dreamvm_user_io.erl` implements no-TTY I/O.
 - `crates/dreamvm-interp/src/lib.rs` exposes the selected user process through
   OTP's `init` argument interface.
 - `crates/dreamvm-cli/src/daemon_cmd.rs` and `daemon_cmd/init_args.rs`
