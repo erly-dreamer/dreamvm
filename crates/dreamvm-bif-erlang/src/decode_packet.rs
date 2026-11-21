@@ -88,6 +88,7 @@ pub struct Options {
 ///
 /// HTTP byte strings use a flat byte-list role, so a long valid header does
 /// not create a recursive owning cons chain before destination admission.
+#[derive(Debug, PartialEq)]
 pub enum PacketValue {
     /// An atom.
     Atom(erly_symbols::Atom),
@@ -247,7 +248,8 @@ fn finish_as_is(bytes: &[u8], verdict: LengthVerdict, body_strip_tail: usize) ->
 
 /// Apply OTP's `remain:` label: given header length and decoded body length,
 /// produce a length verdict. `packet_size` caps the *body* length (`plen`),
-/// not the total. OTP source: `packet_parser.c` `remain:`.
+/// not the total. The total is a C `int` there, so one past `INT_MAX` fails
+/// the wrap-around guard. OTP source: `packet_parser.c` `remain:`.
 fn remain(bytes_len: usize, hlen: usize, plen: usize, packet_size: Option<usize>) -> LengthVerdict {
     if let Some(max) = packet_size
         && plen > max
@@ -255,6 +257,9 @@ fn remain(bytes_len: usize, hlen: usize, plen: usize, packet_size: Option<usize>
         return LengthVerdict::Error;
     }
     let total = hlen + plen;
+    if total > i32::MAX as usize {
+        return LengthVerdict::Error;
+    }
     if bytes_len < total {
         LengthVerdict::More(Some(total))
     } else {
@@ -563,6 +568,9 @@ fn parse_line(bytes: &[u8], opts: &Options) -> PacketValue {
 /// Matches `http_meth_strings[]` in `packet_parser.c:125-135` exactly.
 static KNOWN_HTTP_METHODS: &[&str] = &["OPTIONS", "GET", "HEAD", "POST", "PUT", "DELETE", "TRACE"];
 
+/// `HTTP_MAX_NAME_LEN`: the longest header name OTP title-cases and looks up.
+const HTTP_MAX_NAME_LEN: usize = 50;
+
 /// Well-known HTTP header field names that OTP emits as atoms.
 /// Matches `http_hdr_strings[]` in `packet_parser.c` exactly.
 /// The 1-based index into this array is the `bit` field in `http_header` tuples.
@@ -691,27 +699,59 @@ fn lookup_known_header(name: &[u8]) -> Option<(usize, &'static str)> {
 // HTTP grammar runs over exactly that slice.
 // ---------------------------------------------------------------------------
 
-fn parse_http_start_line(bytes: &[u8], opts: &Options, binary_form: bool) -> PacketValue {
-    // Phase 1: find the line. For request/response (statep==0) OTP terminates
-    // at the first `\n`; line_length folds into packet_size when packet_size
-    // is unset (backward-compat). OTP source: TCP_PB_HTTP branch.
-    let max_plen = http_effective_max(opts);
-    let Some(nl) = bytes.iter().position(|&b| b == b'\n') else {
-        if let Some(m) = max_plen
-            && bytes.len() >= m
-        {
-            return error_tuple(atom_named("invalid"));
-        }
-        return more_undefined();
-    };
-    let packet_sz = nl + 1;
-    if let Some(m) = max_plen
-        && packet_sz > m
-    {
-        return error_tuple(atom_named("invalid"));
+/// `packet_get_length` for the HTTP types: the length of the line at the head
+/// of `bytes`, or the `{more, undefined}` / `{error, invalid}` verdict. A
+/// header line (`in_headers`) is complete only once the byte after its newline
+/// shows that no folded continuation (SP or TAB) follows. `line_length` stands
+/// in for an unset `packet_size`, for backward compatibility.
+///
+/// A buffer that is exactly `\n` or `\r\n` is one packet in every state, with
+/// no length check: it is the blank line that ends the headers, and nothing can
+/// fold onto it.
+///
+/// OTP source: `packet_parser.c:packet_get_length`, `TCP_PB_HTTP*` branch.
+fn http_line_length(bytes: &[u8], opts: &Options, in_headers: bool) -> Result<usize, PacketValue> {
+    let n = bytes.len();
+    if bytes == b"\n" || bytes == b"\r\n" {
+        return Ok(n);
     }
+    let max_plen = http_effective_max(opts);
+    let checked = |plen: usize| match max_plen {
+        Some(m) if plen > m => Err(error_tuple(atom_named("invalid"))),
+        _ => Ok(plen),
+    };
+    let mut search_from = 0;
+    loop {
+        let Some(rel) = bytes[search_from..].iter().position(|&b| b == b'\n') else {
+            return match max_plen {
+                Some(m) if n >= m => Err(error_tuple(atom_named("invalid"))),
+                _ => Err(more_undefined()),
+            };
+        };
+        let plen = search_from + rel + 1;
+        if !in_headers {
+            return checked(plen);
+        }
+        if plen == n {
+            // The newline is the last byte: a continuation may still follow.
+            checked(plen)?;
+            return Err(more_undefined());
+        }
+        if is_sp(bytes[plen]) && plen > 2 {
+            search_from = plen;
+            continue;
+        }
+        return checked(plen);
+    }
+}
 
-    // Phase 2: parse the `packet_sz`-byte line (CRLF included).
+fn parse_http_start_line(bytes: &[u8], opts: &Options, binary_form: bool) -> PacketValue {
+    let packet_sz = match http_line_length(bytes, opts, false) {
+        Ok(len) => len,
+        Err(verdict) => return verdict,
+    };
+
+    // Parse the `packet_sz`-byte line (CRLF included).
     let line = &bytes[..packet_sz];
     let rest = &bytes[packet_sz..];
     let packet = parse_http_request_or_response(bytes, line, binary_form);
@@ -766,10 +806,10 @@ fn parse_status_line(source: &[u8], body: &[u8], binary_form: bool) -> Option<Pa
     Some(PacketValue::tuple(vec![
         atom_named("http_response"),
         PacketValue::tuple(vec![
-            PacketValue::int(major as i64),
-            PacketValue::int(minor as i64),
+            PacketValue::int(i64::from(major)),
+            PacketValue::int(i64::from(minor)),
         ]),
-        PacketValue::int(status as i64),
+        PacketValue::int(i64::from(status)),
         build_http_string(source, phrase, binary_form),
     ]))
 }
@@ -830,14 +870,14 @@ fn parse_request_line(source: &[u8], body: &[u8], binary_form: bool) -> Option<P
     Some(http_request_term(method_term, uri_term, major, minor))
 }
 
-fn http_request_term(method: PacketValue, uri: PacketValue, major: u32, minor: u32) -> PacketValue {
+fn http_request_term(method: PacketValue, uri: PacketValue, major: i32, minor: i32) -> PacketValue {
     PacketValue::tuple(vec![
         atom_named("http_request"),
         method,
         uri,
         PacketValue::tuple(vec![
-            PacketValue::int(major as i64),
-            PacketValue::int(minor as i64),
+            PacketValue::int(i64::from(major)),
+            PacketValue::int(i64::from(minor)),
         ]),
     ])
 }
@@ -907,11 +947,14 @@ fn absolute_uri(source: &[u8], scheme: &str, after: &[u8], binary_form: bool) ->
         (Some(colon), _) => (&authority[..colon], Some(&authority[colon + 1..])),
         (None, _) => (authority, None),
     };
+    // A port is named only when every byte after the colon is a digit and the
+    // (C `int`) value is not 0.
     let port_term = port_bytes
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|digits| digits.parse::<u32>().ok())
-        .filter(|&port| port != 0)
-        .map(|port| PacketValue::int(i64::from(port)))
+        .and_then(|bytes| {
+            let mut p = 0;
+            let port = scan_int(bytes, &mut p);
+            (p == bytes.len() && port != 0).then(|| PacketValue::int(i64::from(port)))
+        })
         .unwrap_or_else(|| atom_named("undefined"));
     PacketValue::tuple(vec![
         atom_named("absoluteURI"),
@@ -926,73 +969,25 @@ fn absolute_uri(source: &[u8], scheme: &str, after: &[u8], binary_form: bool) ->
 // HTTP header parser (Type = :httph_bin / :httph)
 // ---------------------------------------------------------------------------
 
-/// Parse one HTTP header line. The defining OTP subtlety: a header is only
-/// "complete" once a `\n` is found that is *not* followed by a folded
-/// continuation line (SP/TAB). When the terminating `\n` is the last byte in
-/// the buffer, OTP returns `{more, undefined}` -- it cannot yet rule out a
-/// continuation. The lone exception is the blank line: a buffer that is
-/// *exactly* `\n` or `\r\n` is the end-of-headers marker and decodes to
-/// `http_eoh` immediately, even though its newline is the final byte. OTP
-/// short-circuits this before the folding scan (`packet_parser.c:398`:
-/// `((plen==1) && NL(ptr)) || ((plen==2) && CRNL(ptr)) -> goto done`); a blank
-/// line can never be folded, so there is nothing to wait for.
+/// Parse one HTTP header line. A header is complete only once a `\n` is found
+/// that is *not* followed by a folded continuation line (SP/TAB), so a header
+/// whose newline is the last byte of the buffer is `{more, undefined}`. The
+/// blank line that ends the headers decodes to `http_eoh` even when it is the
+/// whole buffer (see [`http_line_length`]).
+///
+/// A header name is any run of non-tspecial bytes, the empty one included.
+/// Names of at most `HTTP_MAX_NAME_LEN` bytes are title-cased and looked up;
+/// longer ones are returned as they came.
 ///
 /// OTP source: `packet_parser.c:TCP_PB_HTTPH` (length, with `*statep = 1`) +
 /// `packet_parse_http` (the `*statep != 0` header branch).
 fn parse_http_header(bytes: &[u8], opts: &Options, binary_form: bool) -> PacketValue {
-    let n = bytes.len();
-    let max_plen = http_effective_max(opts);
-
-    // OTP's blank-line short-circuit (packet_parser.c:398). A buffer that is
-    // exactly `\n` or `\r\n` is the end-of-headers blank line: it goes straight
-    // to `done` (the folding scan is skipped) and decodes to `http_eoh`.
-    // Without this, the trailing `\r\n\r\n` of every complete request leaves a
-    // final `\r\n` buffer that the folding scan below would (wrongly) report as
-    // `{more, undefined}` -- a continuation that can never arrive -- so an
-    // incremental reader like Bandit would block forever waiting on http_eoh.
-    if bytes == b"\n" || bytes == b"\r\n" {
-        return ok_packet(atom_named("http_eoh"), bytes, b"");
-    }
-
-    // Phase 1: find the header's terminating newline, honouring folding.
-    // OTP scans for `\n`; if the byte after it is SP/TAB *and* there are bytes
-    // beyond, the value continues on the next line and the scan resumes.
-    let mut search_from = 0usize;
-    let packet_sz = loop {
-        let Some(rel) = bytes[search_from..].iter().position(|&b| b == b'\n') else {
-            if let Some(m) = max_plen
-                && n >= m
-            {
-                return error_tuple(atom_named("invalid"));
-            }
-            return more_undefined();
-        };
-        let plen = search_from + rel + 1;
-        if plen < n {
-            // At least one byte follows this newline.
-            if is_sp(bytes[plen]) && plen > 2 {
-                // Folded continuation -- keep scanning past this newline.
-                search_from = plen;
-                continue;
-            }
-            if let Some(m) = max_plen
-                && plen > m
-            {
-                return error_tuple(atom_named("invalid"));
-            }
-            break plen;
-        } else {
-            // Newline is the final byte: cannot rule out a continuation.
-            if let Some(m) = max_plen
-                && plen > m
-            {
-                return error_tuple(atom_named("invalid"));
-            }
-            return more_undefined();
-        }
+    let packet_sz = match http_line_length(bytes, opts, true) {
+        Ok(len) => len,
+        Err(verdict) => return verdict,
     };
 
-    // Phase 2: parse exactly the `packet_sz`-byte slice.
+    // Parse exactly the `packet_sz`-byte slice.
     let line = &bytes[..packet_sz];
     let rest = &bytes[packet_sz..];
     let body = http_strip_eol(line);
@@ -1008,7 +1003,7 @@ fn parse_http_header(bytes: &[u8], opts: &Options, binary_form: bool) -> PacketV
         p += 1;
     }
     let name = &body[..p];
-    if name.is_empty() || p >= body.len() || body[p] != b':' {
+    if p >= body.len() || body[p] != b':' {
         return http_error_ok(bytes, line, rest, binary_form);
     }
     p += 1; // past ':'
@@ -1022,9 +1017,19 @@ fn parse_http_header(bytes: &[u8], opts: &Options, binary_form: bool) -> PacketV
     // Known headers -> atom from the canonical table; no transform needed.
     // Unknown headers -> OTP title-cases the Name (3rd) element
     //   (`erl_bif_port.c` `http_header` branch) while Oname (4th) keeps the
-    //   raw wire bytes.  Apply the same transform here.
-    let (bit_term, name_term) = match lookup_known_header(name) {
+    //   raw wire bytes. A name too long for OTP's name buffer is neither
+    //   looked up nor title-cased.
+    let known = if name.len() <= HTTP_MAX_NAME_LEN {
+        lookup_known_header(name)
+    } else {
+        None
+    };
+    let (bit_term, name_term) = match known {
         Some((idx, canonical)) => (PacketValue::int(idx as i64), atom_named(canonical)),
+        None if name.len() > HTTP_MAX_NAME_LEN => (
+            PacketValue::int(0),
+            build_http_string(bytes, name, binary_form),
+        ),
         None => {
             let title_cased = http_header_title_case(name);
             let name_term = if binary_form {
@@ -1144,18 +1149,21 @@ fn skip_sp_required(body: &[u8], p: &mut usize) -> bool {
     *p > start
 }
 
-/// Scan a run of ASCII digits as a `u32`. Returns `None` if no digit present.
-fn scan_digits(body: &[u8], p: &mut usize) -> Option<u32> {
+/// Scan a run of ASCII digits. Returns `None` if no digit present.
+fn scan_digits(body: &[u8], p: &mut usize) -> Option<i32> {
     let start = *p;
     let val = scan_int(body, p);
     if *p == start { None } else { Some(val) }
 }
 
-/// Scan a run of ASCII digits as a `u32`, tolerating an empty run (returns 0).
-fn scan_int(body: &[u8], p: &mut usize) -> u32 {
-    let mut val: u32 = 0;
+/// Scan a run of ASCII digits, tolerating an empty run (returns 0). OTP
+/// accumulates `10*v + digit` in a C `int`, which wraps on the pinned build.
+fn scan_int(body: &[u8], p: &mut usize) -> i32 {
+    let mut val: i32 = 0;
     while *p < body.len() && body[*p].is_ascii_digit() {
-        val = val.wrapping_mul(10).wrapping_add((body[*p] - b'0') as u32);
+        val = val
+            .wrapping_mul(10)
+            .wrapping_add(i32::from(body[*p] - b'0'));
         *p += 1;
     }
     val
@@ -1200,4 +1208,654 @@ fn more_known(total: usize) -> PacketValue {
 /// `{error, Reason}`.
 fn error_tuple(reason: PacketValue) -> PacketValue {
     PacketValue::tuple(vec![atom_named("error"), reason])
+}
+
+#[cfg(test)]
+mod tests {
+    //! Each expectation is what `erlang:decode_packet/3` answers on the pinned
+    //! OTP for the same arguments.
+
+    use super::*;
+
+    fn opts() -> Options {
+        Options {
+            packet_size: None,
+            line_length: None,
+            delimiter: b'\n',
+        }
+    }
+
+    fn sized(packet_size: usize) -> Options {
+        Options {
+            packet_size: Some(packet_size),
+            ..opts()
+        }
+    }
+
+    fn truncated(line_length: usize) -> Options {
+        Options {
+            line_length: Some(line_length),
+            ..opts()
+        }
+    }
+
+    /// The result with every input range read out as the binary it names.
+    fn decode(ptype: PacketType, input: &[u8], opts: &Options) -> PacketValue {
+        fn resolve(value: PacketValue, input: &[u8]) -> PacketValue {
+            match value {
+                PacketValue::InputRange { start, len } => {
+                    PacketValue::Binary(input[start..start + len].to_vec())
+                }
+                PacketValue::Tuple(items) => {
+                    PacketValue::Tuple(items.into_iter().map(|v| resolve(v, input)).collect())
+                }
+                other => other,
+            }
+        }
+        resolve(parse_packet(ptype, input, opts), input)
+    }
+
+    fn atom(name: &str) -> PacketValue {
+        atom_named(name)
+    }
+
+    fn bin(bytes: &[u8]) -> PacketValue {
+        PacketValue::Binary(bytes.to_vec())
+    }
+
+    fn list(bytes: &[u8]) -> PacketValue {
+        PacketValue::ByteList(bytes.to_vec())
+    }
+
+    fn int(n: i64) -> PacketValue {
+        PacketValue::Integer(n)
+    }
+
+    fn tuple(items: Vec<PacketValue>) -> PacketValue {
+        PacketValue::Tuple(items)
+    }
+
+    /// `{ok, Packet, Rest}`.
+    fn ok(packet: PacketValue, rest: &[u8]) -> PacketValue {
+        tuple(vec![atom("ok"), packet, bin(rest)])
+    }
+
+    /// `{ok, Body, Rest}` for a type that delivers a plain binary.
+    fn ok_bin(body: &[u8], rest: &[u8]) -> PacketValue {
+        ok(bin(body), rest)
+    }
+
+    fn more(total: i64) -> PacketValue {
+        tuple(vec![atom("more"), int(total)])
+    }
+
+    fn more_unknown() -> PacketValue {
+        tuple(vec![atom("more"), atom("undefined")])
+    }
+
+    fn invalid() -> PacketValue {
+        tuple(vec![atom("error"), atom("invalid")])
+    }
+
+    #[test]
+    fn raw_takes_the_whole_buffer() {
+        assert_eq!(decode(PacketType::Raw, b"", &opts()), more_unknown());
+        assert_eq!(
+            decode(PacketType::Raw, b"abc", &opts()),
+            ok_bin(b"abc", b"")
+        );
+        // `packet_size` does not limit raw packets.
+        assert_eq!(
+            decode(PacketType::Raw, b"abc", &sized(1)),
+            ok_bin(b"abc", b"")
+        );
+    }
+
+    #[test]
+    fn sized_headers_are_stripped_from_the_body() {
+        let one = PacketType::Sized1;
+        assert_eq!(decode(one, b"", &opts()), more_unknown());
+        assert_eq!(decode(one, b"\x03ab", &opts()), more(4));
+        assert_eq!(decode(one, b"\x03abcd", &opts()), ok_bin(b"abc", b"d"));
+        assert_eq!(decode(one, b"\x00x", &opts()), ok_bin(b"", b"x"));
+
+        let two = PacketType::Sized2;
+        assert_eq!(decode(two, b"\x00", &opts()), more_unknown());
+        assert_eq!(decode(two, b"\x01\x00", &opts()), more(258));
+        assert_eq!(decode(two, b"\x00\x02hi!", &opts()), ok_bin(b"hi", b"!"));
+
+        let four = PacketType::Sized4;
+        assert_eq!(decode(four, b"\x00\x00\x00", &opts()), more_unknown());
+        assert_eq!(decode(four, b"\x00\x00\x00\x02h", &opts()), more(6));
+        assert_eq!(
+            decode(four, b"\x00\x00\x00\x02hiXY", &opts()),
+            ok_bin(b"hi", b"XY")
+        );
+    }
+
+    #[test]
+    fn packet_size_limits_the_declared_body() {
+        let two = PacketType::Sized2;
+        assert_eq!(decode(two, b"\x00\x03abc", &sized(3)), ok_bin(b"abc", b""));
+        assert_eq!(decode(two, b"\x00\x04abcd", &sized(3)), invalid());
+        // The verdict comes from the header alone.
+        assert_eq!(decode(two, b"\x00\x04", &sized(3)), invalid());
+    }
+
+    #[test]
+    fn a_total_past_int_max_is_invalid() {
+        let four = PacketType::Sized4;
+        // 4 + 0x7FFF_FFFB is `INT_MAX`: still a length OTP can wait for.
+        assert_eq!(
+            decode(four, &[0x7f, 0xff, 0xff, 0xfb], &opts()),
+            more(0x7fff_ffff)
+        );
+        assert_eq!(decode(four, &[0x7f, 0xff, 0xff, 0xfc], &opts()), invalid());
+        assert_eq!(decode(four, &[0xff; 4], &opts()), invalid());
+        let sunrm = PacketType::SunRm;
+        assert_eq!(
+            decode(sunrm, &[0x7f, 0xff, 0xff, 0xfb], &opts()),
+            more(0x7fff_ffff)
+        );
+        assert_eq!(decode(sunrm, &[0xff; 4], &opts()), invalid());
+        let cdr = |size: [u8; 4]| {
+            let mut head = b"GIOP\x01\x02\x00\x00".to_vec();
+            head.extend_from_slice(&size);
+            decode(PacketType::Cdr, &head, &opts())
+        };
+        assert_eq!(cdr([0x7f, 0xff, 0xff, 0xf3]), more(0x7fff_ffff));
+        assert_eq!(cdr([0x7f, 0xff, 0xff, 0xf4]), invalid());
+        let asn1 = PacketType::Asn1;
+        assert_eq!(
+            decode(asn1, &[0x30, 0x84, 0x7f, 0xff, 0xff, 0xf9], &opts()),
+            more(0x7fff_ffff)
+        );
+        assert_eq!(
+            decode(asn1, &[0x30, 0x84, 0xff, 0xff, 0xff, 0xff], &opts()),
+            invalid()
+        );
+    }
+
+    #[test]
+    fn asn1_returns_the_whole_tlv() {
+        let asn1 = PacketType::Asn1;
+        assert_eq!(decode(asn1, b"\x30", &opts()), more_unknown());
+        assert_eq!(decode(asn1, b"\x30\x03ab", &opts()), more(5));
+        assert_eq!(
+            decode(asn1, b"\x30\x03abcX", &opts()),
+            ok_bin(b"\x30\x03abc", b"X")
+        );
+        // Long length form.
+        assert_eq!(decode(asn1, b"\x30\x82\x00", &opts()), more_unknown());
+        assert_eq!(
+            decode(asn1, b"\x30\x81\x02hi", &opts()),
+            ok_bin(b"\x30\x81\x02hi", b"")
+        );
+        assert_eq!(decode(asn1, b"\x30\x80", &opts()), ok_bin(b"\x30\x80", b""));
+        assert_eq!(
+            decode(asn1, b"\x30\x85\x00\x00\x00\x00\x01", &opts()),
+            invalid()
+        );
+        // Long tag form: continuation bytes have the high bit set.
+        assert_eq!(decode(asn1, b"\x1f\x81", &opts()), more_unknown());
+        assert_eq!(
+            decode(asn1, b"\x1f\x81\x01\x01zy", &opts()),
+            ok_bin(b"\x1f\x81\x01\x01z", b"y")
+        );
+        assert_eq!(decode(asn1, b"\x30\x03abc", &sized(2)), invalid());
+    }
+
+    #[test]
+    fn sunrm_masks_the_record_marker_and_keeps_the_header() {
+        let sunrm = PacketType::SunRm;
+        assert_eq!(decode(sunrm, b"\x00\x00", &opts()), more_unknown());
+        assert_eq!(decode(sunrm, b"\x00\x00\x00\x03ab", &opts()), more(7));
+        assert_eq!(
+            decode(sunrm, b"\x80\x00\x00\x03abcX", &opts()),
+            ok_bin(b"\x80\x00\x00\x03abc", b"X")
+        );
+        assert_eq!(decode(sunrm, b"\x00\x00\x00\x03abc", &sized(2)), invalid());
+        assert_eq!(
+            decode(sunrm, b"\x00\x00\x00\x03abc", &sized(3)),
+            ok_bin(b"\x00\x00\x00\x03abc", b"")
+        );
+    }
+
+    #[test]
+    fn cdr_reads_the_size_in_the_flagged_byte_order() {
+        let cdr = PacketType::Cdr;
+        assert_eq!(
+            decode(cdr, b"GIOP\x01\x02\x01\x00\x03", &opts()),
+            more_unknown()
+        );
+        let big = b"GIOP\x01\x02\x00\x00\x00\x00\x00\x03abc";
+        assert_eq!(
+            decode(cdr, &[&big[..], b"X"].concat(), &opts()),
+            ok_bin(big, b"X")
+        );
+        let little = b"GIOP\x01\x02\x01\x00\x03\x00\x00\x00abc";
+        assert_eq!(decode(cdr, little, &opts()), ok_bin(little, b""));
+        assert_eq!(decode(cdr, &little[..14], &opts()), more(15));
+        assert_eq!(decode(cdr, little, &sized(2)), invalid());
+        assert_eq!(
+            decode(cdr, b"GIOX\x01\x02\x01\x00\x03\x00\x00\x00abc", &opts()),
+            invalid()
+        );
+    }
+
+    #[test]
+    fn fcgi_strips_the_padding_but_not_the_header() {
+        let fcgi = PacketType::Fcgi;
+        assert_eq!(decode(fcgi, b"\x01\x01\x00", &opts()), more_unknown());
+        let record = b"\x01\x01\x00\x01\x00\x03\x02\x00abcpp";
+        assert_eq!(
+            decode(fcgi, &[&record[..], b"rest"].concat(), &opts()),
+            ok_bin(&record[..11], b"rest")
+        );
+        assert_eq!(decode(fcgi, &record[..12], &opts()), more(13));
+        // `packet_size` limits content and padding together.
+        assert_eq!(decode(fcgi, record, &sized(4)), invalid());
+        assert_eq!(decode(fcgi, record, &sized(5)), ok_bin(&record[..11], b""));
+        assert_eq!(
+            decode(fcgi, b"\x02\x01\x00\x01\x00\x03\x02\x00abcpp", &opts()),
+            invalid()
+        );
+    }
+
+    #[test]
+    fn tpkt_counts_the_header_in_its_length() {
+        let tpkt = PacketType::Tpkt;
+        assert_eq!(decode(tpkt, b"\x03\x00", &opts()), more_unknown());
+        assert_eq!(decode(tpkt, b"\x03\x00\x00\x07ab", &opts()), more(7));
+        assert_eq!(
+            decode(tpkt, b"\x03\x00\x00\x07abcd", &opts()),
+            ok_bin(b"\x03\x00\x00\x07abc", b"d")
+        );
+        assert_eq!(
+            decode(tpkt, b"\x03\x00\x00\x04x", &opts()),
+            ok_bin(b"\x03\x00\x00\x04", b"x")
+        );
+        // A length shorter than the header wraps and trips the guard.
+        assert_eq!(decode(tpkt, b"\x03\x00\x00\x03", &opts()), invalid());
+        assert_eq!(decode(tpkt, b"\x02\x00\x00\x07abc", &opts()), invalid());
+        assert_eq!(decode(tpkt, b"\x03\x00\x00\x07abcd", &sized(2)), invalid());
+        assert_eq!(
+            decode(tpkt, b"\x03\x00\x00\x07abcd", &sized(3)),
+            ok_bin(b"\x03\x00\x00\x07abc", b"d")
+        );
+    }
+
+    #[test]
+    fn ssl_tls_decodes_a_record_or_an_ssl_v2_hello() {
+        let tls = PacketType::SslTls;
+        assert_eq!(decode(tls, b"\x16\x03\x01\x00", &opts()), more_unknown());
+        assert_eq!(decode(tls, b"\x16\x03\x01\x00\x02h", &opts()), more(7));
+        let record = |content_type: i64, major: i64, minor: i64, payload: &[u8]| {
+            tuple(vec![
+                atom("ssl_tls"),
+                PacketValue::Nil,
+                int(content_type),
+                tuple(vec![int(major), int(minor)]),
+                bin(payload),
+            ])
+        };
+        assert_eq!(
+            decode(tls, b"\x16\x03\x01\x00\x02hiX", &opts()),
+            ok(record(22, 3, 1, b"hi"), b"X")
+        );
+        // `<<1:1, Len:15, 1, Major, Minor, ...>>` becomes a handshake message.
+        assert_eq!(
+            decode(tls, b"\x80\x05\x01\x03\x00ab", &opts()),
+            ok(record(22, 3, 0, b"\x01\x00\x00\x04\x03\x00ab"), b"")
+        );
+        assert_eq!(decode(tls, b"\x80\x02\x01\x03\x00", &opts()), invalid());
+        assert_eq!(decode(tls, b"\x16\x03\x01\x00\x02hi", &sized(1)), invalid());
+    }
+
+    #[test]
+    fn line_ends_at_the_delimiter_or_the_truncation_length() {
+        let line = PacketType::Line;
+        assert_eq!(decode(line, b"abc", &opts()), more_unknown());
+        assert_eq!(decode(line, b"ab\ncd", &opts()), ok_bin(b"ab\n", b"cd"));
+        // `line_length` splits a long line, with or without its delimiter.
+        assert_eq!(decode(line, b"abc", &truncated(3)), ok_bin(b"abc", b""));
+        assert_eq!(
+            decode(line, b"abcdef\n", &truncated(3)),
+            ok_bin(b"abc", b"def\n")
+        );
+        assert_eq!(decode(line, b"ab", &truncated(3)), more_unknown());
+        // `packet_size` counts the delimiter and wins over `line_length`.
+        assert_eq!(decode(line, b"abcd\n", &sized(5)), ok_bin(b"abcd\n", b""));
+        assert_eq!(decode(line, b"abcd\n", &sized(4)), invalid());
+        assert_eq!(decode(line, b"abcde", &sized(4)), invalid());
+        let both = Options {
+            packet_size: Some(5),
+            line_length: Some(3),
+            delimiter: b'\n',
+        };
+        assert_eq!(decode(line, b"abcdef\n", &both), invalid());
+        let pipe = Options {
+            delimiter: b'|',
+            ..opts()
+        };
+        assert_eq!(decode(line, b"ab|cd\n", &pipe), ok_bin(b"ab|", b"cd\n"));
+    }
+
+    fn request(method: PacketValue, uri: PacketValue, version: (i64, i64)) -> PacketValue {
+        tuple(vec![
+            atom("http_request"),
+            method,
+            uri,
+            tuple(vec![int(version.0), int(version.1)]),
+        ])
+    }
+
+    fn uri(http_bin: &[u8]) -> PacketValue {
+        let line = [b"GET ", http_bin, b" HTTP/1.1\r\n"].concat();
+        let PacketValue::Tuple(mut parts) = decode(PacketType::HttpBin, &line, &opts()) else {
+            panic!("no result tuple");
+        };
+        let PacketValue::Tuple(mut request) = parts.swap_remove(1) else {
+            panic!("no request for {line:?}");
+        };
+        request.swap_remove(2)
+    }
+
+    fn absolute(scheme: &str, host: &[u8], port: PacketValue, path: &[u8]) -> PacketValue {
+        tuple(vec![
+            atom("absoluteURI"),
+            atom(scheme),
+            bin(host),
+            port,
+            bin(path),
+        ])
+    }
+
+    #[test]
+    fn http_request_lines() {
+        let http_bin = PacketType::HttpBin;
+        let abs_path = |path: &[u8]| tuple(vec![atom("abs_path"), bin(path)]);
+        assert_eq!(
+            decode(http_bin, b"GET /x HTTP/1.1\r\nHost", &opts()),
+            ok(request(atom("GET"), abs_path(b"/x"), (1, 1)), b"Host")
+        );
+        // Unknown and lower-case methods are strings; `http` makes them lists.
+        assert_eq!(
+            decode(http_bin, b"get / HTTP/1.0\n", &opts()),
+            ok(request(bin(b"get"), abs_path(b"/"), (1, 0)), b"")
+        );
+        assert_eq!(
+            decode(PacketType::Http, b"BREW /pot HTTP/1.1\r\n", &opts()),
+            ok(
+                request(
+                    list(b"BREW"),
+                    tuple(vec![atom("abs_path"), list(b"/pot")]),
+                    (1, 1)
+                ),
+                b""
+            )
+        );
+        // No version is HTTP/0.9; characters after the minor version are ignored.
+        assert_eq!(
+            decode(http_bin, b"GET /\r\n", &opts()),
+            ok(request(atom("GET"), abs_path(b"/"), (0, 9)), b"")
+        );
+        assert_eq!(
+            decode(http_bin, b"GET / HTTP/1.1xyz\r\n", &opts()),
+            ok(request(atom("GET"), abs_path(b"/"), (1, 1)), b"")
+        );
+        for bad in [
+            &b"GET / HTTP/1\r\n"[..],
+            b"GET  \r\n",
+            b"GET / FTP/1.1\r\n",
+            b" GET /\r\n",
+        ] {
+            assert_eq!(
+                decode(http_bin, bad, &opts()),
+                ok(tuple(vec![atom("http_error"), bin(bad)]), b""),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_request_targets() {
+        assert_eq!(uri(b"*"), atom("*"));
+        assert_eq!(uri(b"x"), tuple(vec![atom("abs_path"), bin(b"x")]));
+        assert_eq!(uri(b"/a?b"), tuple(vec![atom("abs_path"), bin(b"/a?b")]));
+        assert_eq!(
+            uri(b"HTTP://h:81/p"),
+            absolute("http", b"h", int(81), b"/p")
+        );
+        assert_eq!(
+            uri(b"https://h"),
+            absolute("https", b"h", atom("undefined"), b"/")
+        );
+        assert_eq!(
+            uri(b"http://[::1]:4000/"),
+            absolute("http", b"[::1]", int(4000), b"/")
+        );
+        assert_eq!(
+            uri(b"http://[::1]:80:90/"),
+            absolute("http", b"[::1]", atom("undefined"), b"/")
+        );
+        assert_eq!(
+            uri(b"urn:a:b"),
+            tuple(vec![atom("scheme"), bin(b"urn"), bin(b"a:b")])
+        );
+        assert_eq!(uri(b"plain"), bin(b"plain"));
+    }
+
+    #[test]
+    fn http_ports_are_c_ints_of_digits_only() {
+        let port = |authority: &[u8]| {
+            let PacketValue::Tuple(parts) = uri(&[b"http://", authority, b"/"].concat()) else {
+                panic!("not an absolute URI");
+            };
+            parts.into_iter().nth(3)
+        };
+        assert_eq!(port(b"h:+80"), Some(atom("undefined")));
+        assert_eq!(port(b"h:80x"), Some(atom("undefined")));
+        assert_eq!(port(b"h:"), Some(atom("undefined")));
+        assert_eq!(port(b"h:0"), Some(atom("undefined")));
+        assert_eq!(port(b"h:0080"), Some(int(80)));
+        assert_eq!(port(b"h:4294967376"), Some(int(80)));
+        assert_eq!(port(b"h:2147483648"), Some(int(-2_147_483_648)));
+    }
+
+    #[test]
+    fn http_status_lines() {
+        let http_bin = PacketType::HttpBin;
+        let response = |version: (i64, i64), status: i64, phrase: &[u8]| {
+            tuple(vec![
+                atom("http_response"),
+                tuple(vec![int(version.0), int(version.1)]),
+                int(status),
+                bin(phrase),
+            ])
+        };
+        assert_eq!(
+            decode(http_bin, b"HTTP/1.1 200 OK\r\n", &opts()),
+            ok(response((1, 1), 200, b"OK"), b"")
+        );
+        assert_eq!(
+            decode(http_bin, b"HTTP/1.0 404\r\n", &opts()),
+            ok(response((1, 0), 404, b""), b"")
+        );
+        // Version and status accumulate as C `int`s.
+        assert_eq!(
+            decode(http_bin, b"HTTP/2147483648.1 200 OK\r\n", &opts()),
+            ok(response((-2_147_483_648, 1), 200, b"OK"), b"")
+        );
+        assert_eq!(
+            decode(http_bin, b"HTTP/1.1 4294967297 OK\r\n", &opts()),
+            ok(response((1, 1), 1, b"OK"), b"")
+        );
+        for bad in [
+            &b"HTTP/1.1\r\n"[..],
+            b"HTTP/1 200 OK\r\n",
+            b"HTTP/1.1 200OK\r\n",
+        ] {
+            assert_eq!(
+                decode(http_bin, bad, &opts()),
+                ok(tuple(vec![atom("http_error"), bin(bad)]), b""),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            decode(PacketType::Http, b"HTTP/1.1 200 OK\r\n", &opts()),
+            ok(
+                tuple(vec![
+                    atom("http_response"),
+                    tuple(vec![int(1), int(1)]),
+                    int(200),
+                    list(b"OK"),
+                ]),
+                b""
+            )
+        );
+    }
+
+    #[test]
+    fn http_line_limits() {
+        let http_bin = PacketType::HttpBin;
+        assert_eq!(decode(http_bin, b"GET / HTTP/1.1", &opts()), more_unknown());
+        assert_eq!(
+            decode(http_bin, b"GET / HTTP/1.1\r\n", &sized(15)),
+            invalid()
+        );
+        assert_eq!(decode(http_bin, b"GET / HTTP/1.1", &sized(14)), invalid());
+        assert_eq!(
+            decode(http_bin, b"GET / HTTP/1.1", &sized(15)),
+            more_unknown()
+        );
+        // `line_length` stands in for an unset `packet_size`.
+        assert_eq!(
+            decode(http_bin, b"GET / HTTP/1.1\r\n", &truncated(15)),
+            invalid()
+        );
+        let both = Options {
+            packet_size: Some(16),
+            line_length: Some(3),
+            delimiter: b'\n',
+        };
+        assert!(matches!(
+            decode(http_bin, b"GET / HTTP/1.1\r\n", &both),
+            PacketValue::Tuple(t) if t[0] == atom("ok")
+        ));
+        // A buffer that is only a line end is one packet with no length check.
+        let crlf = ok(tuple(vec![atom("http_error"), bin(b"\r\n")]), b"");
+        assert_eq!(decode(http_bin, b"\r\n", &sized(1)), crlf);
+        assert_eq!(decode(http_bin, b"\r\nX", &sized(1)), invalid());
+        assert_eq!(
+            decode(PacketType::HttphBin, b"\r\n", &sized(1)),
+            ok(atom("http_eoh"), b"")
+        );
+    }
+
+    fn header(bit: i64, name: PacketValue, oname: &[u8], value: &[u8]) -> PacketValue {
+        tuple(vec![
+            atom("http_header"),
+            int(bit),
+            name,
+            bin(oname),
+            bin(value),
+        ])
+    }
+
+    #[test]
+    fn http_headers() {
+        let httph_bin = PacketType::HttphBin;
+        assert_eq!(
+            decode(httph_bin, b"content-length:  12 \r\n\r\n", &opts()),
+            ok(
+                header(38, atom("Content-Length"), b"content-length", b"12 "),
+                b"\r\n"
+            )
+        );
+        assert_eq!(
+            decode(httph_bin, b"x-my-HEADER: v\r\n\r\n", &opts()),
+            ok(
+                header(0, bin(b"X-My-Header"), b"x-my-HEADER", b"v"),
+                b"\r\n"
+            )
+        );
+        // A name may be empty.
+        assert_eq!(
+            decode(httph_bin, b": foo\r\n\r\n", &opts()),
+            ok(header(0, bin(b""), b"", b"foo"), b"\r\n")
+        );
+        // Folded continuation lines belong to the value.
+        assert_eq!(
+            decode(httph_bin, b"Via: a\r\n b\r\nX", &opts()),
+            ok(header(7, atom("Via"), b"Via", b"a\r\n b"), b"X")
+        );
+        assert_eq!(
+            decode(PacketType::Httph, b"Foo: bar\r\n\r\n", &opts()),
+            ok(
+                tuple(vec![
+                    atom("http_header"),
+                    int(0),
+                    list(b"Foo"),
+                    list(b"Foo"),
+                    list(b"bar")
+                ]),
+                b"\r\n"
+            )
+        );
+        for bad in [&b"Foo\r\n"[..], b"Foo bar: x\r\n"] {
+            assert_eq!(
+                decode(httph_bin, &[bad, b"\r\n"].concat(), &opts()),
+                ok(tuple(vec![atom("http_error"), bin(bad)]), b"\r\n"),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_header_names_past_the_name_buffer_keep_their_case() {
+        let at_limit = [b'a'; HTTP_MAX_NAME_LEN];
+        let over = [b'a'; HTTP_MAX_NAME_LEN + 1];
+        let line = |name: &[u8]| [name, b": v\r\n\r\n"].concat();
+        let mut title = at_limit.to_vec();
+        title[0] = b'A';
+        assert_eq!(
+            decode(PacketType::HttphBin, &line(&at_limit), &opts()),
+            ok(header(0, bin(&title), &at_limit, b"v"), b"\r\n")
+        );
+        assert_eq!(
+            decode(PacketType::HttphBin, &line(&over), &opts()),
+            ok(header(0, bin(&over), &over, b"v"), b"\r\n")
+        );
+    }
+
+    #[test]
+    fn http_header_ends() {
+        let httph_bin = PacketType::HttphBin;
+        assert_eq!(
+            decode(httph_bin, b"\r\n", &opts()),
+            ok(atom("http_eoh"), b"")
+        );
+        assert_eq!(decode(httph_bin, b"\n", &opts()), ok(atom("http_eoh"), b""));
+        assert_eq!(
+            decode(httph_bin, b"\r\nGET", &opts()),
+            ok(atom("http_eoh"), b"GET")
+        );
+        // A newline at the end of the buffer may still be folded onto.
+        assert_eq!(decode(httph_bin, b"Host: x\r\n", &opts()), more_unknown());
+        assert_eq!(decode(httph_bin, b"Host: x\r\n", &sized(8)), invalid());
+        assert_eq!(decode(httph_bin, b"Host: x", &sized(7)), invalid());
+        assert_eq!(
+            decode(httph_bin, b"Host: x\r\nA", &sized(9)),
+            ok(header(14, atom("Host"), b"Host", b"x"), b"A")
+        );
+    }
+
+    #[test]
+    fn packet_types_by_name_and_number() {
+        assert_eq!(PacketType::from_atom("tpkt"), Some(PacketType::Tpkt));
+        assert_eq!(PacketType::from_atom("asn2"), None);
+        assert_eq!(PacketType::from_int(4), Some(PacketType::Sized4));
+        assert_eq!(PacketType::from_int(3), None);
+    }
 }
