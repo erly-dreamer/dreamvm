@@ -15,7 +15,10 @@ use dreamvm_test_toolchain::OtpInstallation;
 
 mod support;
 
-const WALL: Duration = Duration::from_secs(60);
+/// One leg's bound. Each leg runs well under a second in a debug build on a
+/// loaded host; the four legs stay under the 180-second nextest cap, so a hung
+/// leg is named by its own deadline.
+const WALL: Duration = Duration::from_secs(30);
 
 /// Calls `jit_callext_b` from `jit_callext_a`, and reports which copy of
 /// `jit_callext_b` the code server loaded.
