@@ -782,6 +782,26 @@ pub extern "C" fn rt_call_ext(
         }
     }
 
+    // OTP's `call_light_bif` charges the BIF's reduction before its body and schedules
+    // out at the call when that ends the slice (`dec FCALLS; jle yield`); the call
+    // re-runs when it resumes, as in the interpreter.
+    if actor.reds <= 1
+        && with_synced_env(actor, ctx, |env, _| {
+            env.module.ext_calls.get(ext_idx).is_some_and(|ext| {
+                dreamvm_core_exec::beam_ops::is_ext_call_native_bif(
+                    env.module,
+                    ext,
+                    env.atoms,
+                    env.code_server,
+                ) && dreamvm_core_exec::beam_ops::stops_before_bif_body(env, ext)
+            })
+        })
+    {
+        actor.pc = pc as u32;
+        actor.reds = 0;
+        return ctx.set_exit_outcome(TurnOutcome::YIELD);
+    }
+
     // Fast path for non-tail `BCallExt` hitting a cached `CoreBifRegistry` slot (`arity <= 6`,
     // no trace/max-heap gates): executes directly over `actor.x[..arity]` without syncing
     // the register file or resizing `call_frames`/`catch_frames`/`saved_words`!
@@ -1565,17 +1585,24 @@ pub extern "C" fn rt_exec_complex(
                 Ok(insn.imm_u32() as usize)
             }
             x if x == Opcode::BBeamSend as u8 => {
+                // `send` is a `call_light_bif` of `erlang:send/2` in OTP's JIT, so it
+                // schedules out before sending when its reduction ends the slice. A
+                // process recording its calls enters it with no entry reduction, as
+                // in the interpreter.
+                let recording = env
+                    .cold_suspended
+                    .as_ref()
+                    .is_some_and(|cold| cold.save_calls > 0);
+                if reds <= 1 && !recording {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = 0;
+                    return Err(TurnOutcome::YIELD);
+                }
                 let dst_pid = env.regs[0];
                 let msg = env.regs[1];
                 match emit_beam_send(env, kctx, dst_pid, msg) {
                     Ok(copy_reductions) => {
                         env.regs[0] = msg;
-                        // A process recording its calls enters `send` with no entry
-                        // reduction, as in the interpreter.
-                        let recording = env
-                            .cold_suspended
-                            .as_ref()
-                            .is_some_and(|cold| cold.save_calls > 0);
                         if recording {
                             dreamvm_core_exec::beam_ops::save_call(
                                 env,

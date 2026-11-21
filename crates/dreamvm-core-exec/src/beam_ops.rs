@@ -4519,7 +4519,7 @@ fn pays_no_indirect_entry(
 /// charging the BIF's reduction and scheduling out before its body when that ends
 /// the slice. OTP's loader gives `yield/0` and `hibernate/0` their own instructions,
 /// and a process recording its calls enters every BIF through its export.
-pub(crate) fn stops_before_bif_body(
+pub fn stops_before_bif_body(
     env: &InterpTurnEnv<'_, '_>,
     ext: &dreamvm_core_code::ExtCallDesc,
 ) -> bool {

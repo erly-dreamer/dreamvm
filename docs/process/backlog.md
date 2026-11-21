@@ -60,17 +60,6 @@ instrumentation and is differential-tested. Native `function`,
 counters in `dreamvm-core-exec` and `dreamvm-core-jit`. `planned_native_coverage_matches_pinned_otp`
 in `dream_code_coverage_diff` is the ignored acceptance test.
 
-### Finish debugger support (`+D`)
-
-Under `+D`, attach, line breakpoints, enumeration, suspended-process
-inspection, and `code:get_debug_info/1` listings follow `erl_debugger.c` and
-`beam_bif_load.c`. `dream_debugger_inspection_diff`'s
-`unauthored_query_refusal_keeps_the_same_target_suspended_and_alive` stays
-ignored: suspending a process that spins through `list_to_existing_atom/1`
-lands at its loop entry far more often than on OTP, so the probe misses its
-selection deadline in about half the runs. Where a suspend lands relative to
-slice ends is the open question, listed in `docs/reference/otp-parity-gaps.md`.
-
 ### Record off-heap message queue data
 
 `process_flag(message_queue_data, off_heap)` is not recorded and
