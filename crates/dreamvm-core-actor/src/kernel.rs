@@ -450,29 +450,33 @@ impl DetachedTerm {
         let free_before = dst.heap_free_words(reserved);
         dst.reserve_message(words, reserved);
         let in_fragment = dst.fragment_words != fragments;
-        let root = self.materialize_owned(dst);
-        dst.place_message_as_otp(root, words, free_before, in_fragment);
+        let (root, otp_surplus) = self.materialize_owned(dst);
+        dst.place_message_as_otp(root, words, otp_surplus, free_before, in_fragment);
         root
     }
 
     /// Delivers `self` onto `dst.young` like [`Self::materialize_into`], moving the slab's
-    /// cold-handle custody into `dst` instead of cloning it.
-    pub fn materialize_owned(self, dst: &mut RegionOwner) -> RawWord {
+    /// cold-handle custody into `dst` instead of cloning it. Also returns the words
+    /// OTP's copy takes beyond this one, counted as it copies, or `None` when the copy
+    /// must be measured (`RegionOwner::otp_copy_words`).
+    fn materialize_owned(self, dst: &mut RegionOwner) -> (RawWord, Option<usize>) {
         match self {
             Self::Slab(slab) => {
-                let root = {
+                let (root, otp_surplus) = {
                     let mut cx = SlabCopy::new(&slab);
                     if let Some(lit) = slab.custody.literals() {
                         dst.adopt_literals(lit);
                     }
-                    copy_slab_to_owner_rec(dst, &slab, slab.root, &mut cx)
+                    let root = copy_slab_to_owner_rec(dst, &slab, slab.root, &mut cx);
+                    (root, cx.otp_surplus)
                 };
                 for cold in slab.custody {
                     dst.cold.insert(cold);
                 }
-                root
+                (root, otp_surplus)
             }
-            other => other.materialize_into(dst),
+            Self::Immediate(word) => (word, Some(0)),
+            inline @ Self::InlineWords { .. } => (inline.materialize_into(dst), None),
         }
     }
 }
@@ -598,9 +602,21 @@ fn copy_owner_to_slab_rec(src: &mut RegionOwner, word: RawWord, out: &mut SlabBu
 struct SlabCopy<'s> {
     memo: HashMap<u64, RawWord>,
     rescue: Option<LiteralRescue<'s>>,
+    /// The words OTP's layout of the objects copied so far takes beyond theirs
+    /// ([`dreamvm_core_heap::term_size::otp_object_words`]), or `None` once an
+    /// object's OTP size depends on more than its header, or a literal was copied.
+    otp_surplus: Option<usize>,
 }
 
 impl<'s> SlabCopy<'s> {
+    /// Adds the OTP surplus of a copied boxed object of `words` words with header `hdr`.
+    fn count_otp(&mut self, hdr: u64, words: usize) {
+        self.otp_surplus = self.otp_surplus.and_then(|surplus| {
+            let otp = dreamvm_core_heap::term_size::otp_object_words(hdr)?;
+            Some(surplus + otp.saturating_sub(words))
+        });
+    }
+
     fn new(slab: &'s ProcessSlab) -> Self {
         let rescue = slab
             .custody
@@ -613,6 +629,7 @@ impl<'s> SlabCopy<'s> {
         Self {
             memo: HashMap::new(),
             rescue,
+            otp_surplus: Some(0),
         }
     }
 }
@@ -663,7 +680,13 @@ fn copy_slab_to_owner_rec(
     // A shared literal stays a pointer; the receiver has adopted its snapshot.
     if word.ptr_space() == SPACE_LITERAL {
         return match cx.rescue.as_mut() {
-            Some(rescue) => rescue.rescue(dst, word),
+            Some(rescue) => {
+                let rescued = rescue.rescue(dst, word);
+                if rescued != word {
+                    cx.otp_surplus = None;
+                }
+                rescued
+            }
             None => word,
         };
     }
@@ -706,6 +729,7 @@ fn copy_slab_to_owner_rec(
         let arc = Arc::clone(&slab.shared_bins[slab_bin_id]);
         let dst_bin_id = dst.bins.alloc_shared_arc(arc);
         dst.note_refc_bin_young(byte_len);
+        cx.count_otp(hdr.0, 2);
         let base = dst.alloc_young(2);
         dst.young[base] = RawWord::refc_bin_header(byte_len);
         dst.young[base + 1] = RawWord(dst_bin_id as u64);
@@ -722,6 +746,9 @@ fn copy_slab_to_owner_rec(
         } else {
             staged.push(w);
         }
+    }
+    if ptr_tag == TAG_BOXED {
+        cx.count_otp(hdr.0, layout.total_words);
     }
     let base = dst.alloc_young(layout.total_words);
     dst.young[base..base + layout.total_words].copy_from_slice(&staged);
@@ -4993,5 +5020,46 @@ pub fn install_seq_token(
             sender: sender_w,
             lastcnt: token.lastcnt,
         });
+    }
+}
+
+#[cfg(test)]
+mod message_copy_tests {
+    use dreamvm_core_word::{SPACE_YOUNG, TAG_BOXED, TAG_TUPLE};
+
+    use super::*;
+
+    /// A detached tuple of `refs` local references, and its words.
+    fn detached_refs(refs: usize) -> (DetachedTerm, usize) {
+        let mut src = RegionOwner::with_capacity(4 + 3 * refs, 0);
+        let mut at = 1 + refs;
+        src.young[0] = RawWord::tuple_header(refs);
+        for i in 0..refs {
+            src.young[at] = RawWord::local_ref_header();
+            src.young[at + 1] = RawWord(i as u64 + 1);
+            src.young[1 + i] = RawWord::direct(TAG_BOXED, SPACE_YOUNG, at);
+            at += 2;
+        }
+        src.young_top = at;
+        let tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0);
+        (DetachedTerm::from_owner(&mut src, tuple), at)
+    }
+
+    #[test]
+    fn the_copy_counts_otp_surplus_without_measuring() {
+        let (term, words) = detached_refs(10);
+        let mut dst = RegionOwner::with_capacity(1024, 0);
+        let (_, surplus) = term.materialize_owned(&mut dst);
+        assert_eq!(surplus, Some(10), "a reference is three words in OTP");
+        assert_eq!(dst.young_top, words);
+    }
+
+    #[test]
+    fn a_delivered_message_on_a_roomy_heap_counts_at_otp_size() {
+        let (term, words) = detached_refs(10);
+        let mut dst = RegionOwner::with_capacity(1024, 0);
+        term.materialize_message(&mut dst, 0);
+        assert_eq!(dst.heap_top_otp_words(), words + 10);
+        assert_eq!(dst.fragment_otp_words(), 0);
     }
 }

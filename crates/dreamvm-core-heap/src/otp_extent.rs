@@ -300,4 +300,66 @@ mod tests {
         heap.collect_full(&mut roots, None, false);
         assert_eq!(heap.heap_top_otp_words(), 3);
     }
+
+    /// A tuple of `refs` local references at the young top of `heap`, and its words.
+    fn tuple_of_refs(heap: &mut RegionOwner, refs: usize) -> (RawWord, usize) {
+        let start = heap.young_top;
+        let mut at = start + 1 + refs;
+        heap.young[start] = RawWord::tuple_header(refs);
+        for i in 0..refs {
+            heap.young[at] = RawWord::local_ref_header();
+            heap.young[at + 1] = RawWord(i as u64);
+            heap.young[start + 1 + i] = RawWord::direct(TAG_BOXED, SPACE_YOUNG, at);
+            at += 2;
+        }
+        heap.young_top = at;
+        (RawWord::direct(TAG_TUPLE, SPACE_YOUNG, start), at - start)
+    }
+
+    #[test]
+    fn otp_object_words_is_how_a_copy_counts_each_object() {
+        let mut heap = RegionOwner::with_capacity(64, 0);
+        let (tuple, words) = tuple_of_refs(&mut heap, 3);
+        let ref_hdr = heap.young[4].0;
+        assert_eq!(
+            crate::term_size::otp_object_words(ref_hdr),
+            Some(3),
+            "ERTS_REF_THING_SIZE"
+        );
+        // The tuple's four words and three references at OTP's three.
+        assert_eq!(heap.otp_copy_words(tuple), words + 3);
+        assert_eq!(heap.otp_copy_words(tuple), 4 + 3 * 3);
+    }
+
+    #[test]
+    fn a_message_copy_left_on_a_roomy_heap_counts_its_otp_surplus() {
+        let mut heap = RegionOwner::with_capacity(1024, 0);
+        let free_before = heap.heap_free_words(0);
+        let (tuple, words) = tuple_of_refs(&mut heap, 10);
+        // Counted by the copy, and measured: both charge the heap block, whatever
+        // the room, and no fragment.
+        heap.place_message_as_otp(tuple, words, Some(10), free_before, false);
+        assert_eq!(heap.heap_top_otp_words(), words + 10);
+        assert_eq!(heap.fragment_otp_words(), 0);
+
+        let mut measured = RegionOwner::with_capacity(1024, 0);
+        let free_before = measured.heap_free_words(0);
+        let (tuple, words) = tuple_of_refs(&mut measured, 10);
+        measured.place_message_as_otp(tuple, words, None, free_before, false);
+        assert_eq!(measured.heap_top_otp_words(), words + 10);
+    }
+
+    #[test]
+    fn a_message_copy_that_fits_only_at_dream_size_is_a_fragment_at_otp_size() {
+        let (mut heap, words) = {
+            let mut probe = RegionOwner::with_capacity(64, 0);
+            let (_, words) = tuple_of_refs(&mut probe, 10);
+            (RegionOwner::with_capacity(words + 5, 0), words)
+        };
+        let free_before = heap.heap_free_words(0);
+        let (tuple, _) = tuple_of_refs(&mut heap, 10);
+        heap.place_message_as_otp(tuple, words, Some(10), free_before, false);
+        assert_eq!(heap.fragment_otp_words(), words + 10);
+        assert_eq!(heap.heap_free_words(0), free_before);
+    }
 }

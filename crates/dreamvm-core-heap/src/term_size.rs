@@ -112,18 +112,18 @@ pub fn otp_terms_words(
         {
             let sub = hdr.0 & HDR_SUBTAG_MASK;
             let payload = RawWord::header_payload(hdr.0);
+            let own = otp_object_words(hdr.0).unwrap_or(0);
             match sub {
-                HDR_FLOAT => words = words.saturating_add(2),
-                HDR_BIG_INT => words = words.saturating_add(1 + payload),
+                HDR_FLOAT | HDR_BIG_INT | HDR_LOCAL_REF | HDR_COLD_HANDLE | HDR_EXTERNAL_ID => {
+                    words = words.saturating_add(own);
+                }
                 // OTP 29 (`erl_bits.h`): heap bits are a header, a size, and the
                 // data words; an off-heap binary is an `ErlSubBits` (5 words)
                 // over a `BinRef` (3); a window is an `ErlSubBits` over its
                 // original's storage.
                 // A literal binary too large for a process heap is stored inline, as
                 // module literals are, but is an off-heap binary on OTP.
-                HDR_HEAP_BIN if payload <= ONHEAP_BINARY_LIMIT => {
-                    words = words.saturating_add(2 + payload.div_ceil(8));
-                }
+                HDR_HEAP_BIN if payload <= ONHEAP_BINARY_LIMIT => words = words.saturating_add(own),
                 HDR_HEAP_BIN | HDR_REFC_BIN => words = words.saturating_add(8),
                 // A window copies as heap bits up to 64 bytes
                 // (`erts_extracted_bitstring_size`).
@@ -156,7 +156,7 @@ pub fn otp_terms_words(
                 // OTP's flatmap is a header, its size, a pointer to its keys
                 // tuple, and the values; the keys tuple is its own object.
                 HDR_FLATMAP => {
-                    words = words.saturating_add(3 + payload);
+                    words = words.saturating_add(own);
                     if let Some(&kt) = tail.get(1) {
                         stack.push(kt);
                     }
@@ -167,7 +167,7 @@ pub fn otp_terms_words(
                 // Trie nodes have OTP's layout (`erl_map.h`): a head holds the
                 // map size before its children.
                 HDR_HAMT_NODE => {
-                    words = words.saturating_add(RawWord::hamt_node_words(hdr.0));
+                    words = words.saturating_add(own);
                     let children =
                         RawWord::hamt_children_offset(hdr.0)..RawWord::hamt_node_words(hdr.0);
                     if let Some(kids) = tail.get(children) {
@@ -175,7 +175,7 @@ pub fn otp_terms_words(
                     }
                 }
                 HDR_NATIVE_REC => {
-                    words = words.saturating_add(3 + payload);
+                    words = words.saturating_add(own);
                     if let Some(vals) = tail.get(3..3 + payload) {
                         stack.extend_from_slice(vals);
                     }
@@ -185,7 +185,7 @@ pub fn otp_terms_words(
                     if (HeaderWord(hdr.0).flags() & dreamvm_core_word::CLOSURE_FLAG_EXT_FUN)
                         == 0 =>
                 {
-                    words = words.saturating_add(2 + payload);
+                    words = words.saturating_add(own);
                     if let Some(free) = tail.get(2..2 + payload) {
                         stack.extend_from_slice(free);
                     }
@@ -194,24 +194,45 @@ pub fn otp_terms_words(
                 // literal (`erts_is_literal`), so only `Flat` counts it.
                 HDR_CLOSURE if !skips_literals => words = words.saturating_add(2),
                 HDR_CLOSURE => {}
-                HDR_LOCAL_REF => words = words.saturating_add(3),
-                // A resource or other magic reference is OTP's `ErtsMRefThing`
-                // (erl_term.h): a header, the magic binary, and the off-heap link.
-                HDR_COLD_HANDLE => words = words.saturating_add(3),
-                HDR_EXTERNAL_ID => {
-                    let kind = HeaderWord(hdr.0).flags() & 0b11;
-                    let size = if kind == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF {
-                        5
-                    } else {
-                        4
-                    };
-                    words = words.saturating_add(size);
-                }
                 _ => words = words.saturating_add(2),
             }
         }
     }
     words
+}
+
+/// The words OTP's layout of the boxed object with header `hdr` takes, as
+/// [`otp_terms_words`] counts it, when that depends on the header alone: a float,
+/// bignum, heap or off-heap binary, map node, native record, local fun, reference,
+/// magic reference or external identity (erl_term.h, erl_bits.h, erl_map.h). A
+/// local reference and a magic reference are three words, an external pid or port
+/// four and an external reference five. `None` for a sub-binary, an external fun and
+/// a binary too large for a process heap, whose size depends on what they refer to,
+/// and for a header that is not a boxed object's.
+#[must_use]
+pub fn otp_object_words(hdr: u64) -> Option<usize> {
+    let payload = RawWord::header_payload(hdr);
+    Some(match hdr & HDR_SUBTAG_MASK {
+        HDR_FLOAT => 2,
+        HDR_BIG_INT => 1 + payload,
+        HDR_HEAP_BIN if payload <= ONHEAP_BINARY_LIMIT => 2 + payload.div_ceil(8),
+        HDR_REFC_BIN => 8,
+        HDR_FLATMAP => 3 + payload,
+        HDR_HAMT_NODE => RawWord::hamt_node_words(hdr),
+        HDR_NATIVE_REC => 3 + payload,
+        HDR_CLOSURE if (HeaderWord(hdr).flags() & dreamvm_core_word::CLOSURE_FLAG_EXT_FUN) == 0 => {
+            2 + payload
+        }
+        HDR_LOCAL_REF | HDR_COLD_HANDLE => 3,
+        HDR_EXTERNAL_ID => {
+            if HeaderWord(hdr).flags() & 0b11 == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF {
+                5
+            } else {
+                4
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// The words OTP's layout of the heap object with header `hdr` takes beyond DREAM's

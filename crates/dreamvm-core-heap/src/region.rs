@@ -1687,38 +1687,42 @@ impl RegionOwner {
 
     /// Places a message copy of `words` words, just materialized at `root`, as OTP
     /// would have placed OTP's own copy (`erts_try_alloc_message_on_heap`,
-    /// erl_message.c). `free_before` is the heap room below the receiver's stack the
-    /// placement saw and `in_fragment` whether the copy went into a fragment.
+    /// erl_message.c). `otp_surplus` is the words OTP's copy takes beyond this one as
+    /// the copy counted them, or `None` to measure them; `free_before` is the heap room
+    /// below the receiver's stack the placement saw and `in_fragment` whether the copy
+    /// went into a fragment.
     ///
     /// OTP sizes the copy by its objects (`size_object_litopt`), and some of DREAM's
     /// are smaller: a reference is two words to OTP's three, an off-heap binary two to
     /// its eight. A copy that fit only because it is smaller is counted as the fragment
-    /// OTP's would have been. The OTP surplus of a measured copy is charged to the
-    /// OTP-size accounting, the fragments' or the heap block's, so `total_heap_size`,
-    /// `heap_size` and the collection the fragment asks for match. No DREAM object is
-    /// under a quarter of OTP's size, so a copy that left more than three times its
-    /// words free fits in OTP too and is not measured.
+    /// OTP's would have been, and the surplus is charged to the fragments or the heap
+    /// block, so `total_heap_size`, `heap_size` and the collection a fragment asks for
+    /// match.
     pub fn place_message_as_otp(
         &mut self,
         root: RawWord,
         words: usize,
+        otp_surplus: Option<usize>,
         free_before: usize,
         in_fragment: bool,
     ) {
-        if words == 0 || (!in_fragment && free_before > words.saturating_mul(4)) {
+        let surplus = match otp_surplus {
+            Some(surplus) => surplus,
+            None => self.otp_copy_words(root).saturating_sub(words),
+        };
+        if surplus == 0 {
             return;
         }
-        let otp_words = self.otp_copy_words(root);
         if !in_fragment {
-            if free_before > otp_words {
-                self.charge_heap_surplus(otp_words - words);
+            if free_before > words + surplus {
+                self.charge_heap_surplus(surplus);
                 return;
             }
             // The copy sits at the heap top; counting it as a fragment gives the block
             // back the room OTP's would have kept.
             self.reserve_fragment(words);
         }
-        self.charge_fragment_surplus(otp_words.saturating_sub(words));
+        self.charge_fragment_surplus(surplus);
     }
 
     #[inline(always)]
