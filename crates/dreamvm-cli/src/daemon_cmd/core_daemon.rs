@@ -907,10 +907,13 @@ fn insert_before_start_flags(boot_args: &mut Vec<String>, flag: &[String]) {
     boot_args.splice(at..at, flag.iter().cloned());
 }
 
+/// One `init` flag and the value groups of its occurrences, as `init:get_argument/1` gives.
+type InitFlagGroup = (String, Vec<Vec<String>>);
+
 /// The flag groups and plain arguments `init:parse_boot_args/1` derives from `boot_args`, for
 /// the Rust `code` intercepts that read `-root` and `-elixir_root`.
-fn init_flag_groups(boot_args: &[String]) -> (Vec<(String, Vec<Vec<String>>)>, Vec<String>) {
-    let mut groups: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+fn init_flag_groups(boot_args: &[String]) -> (Vec<InitFlagGroup>, Vec<String>) {
+    let mut groups: Vec<InitFlagGroup> = Vec::new();
     let mut at = 0;
     while at < boot_args.len() {
         let arg = boot_args[at].as_str();
@@ -932,7 +935,7 @@ fn init_flag_groups(boot_args: &[String]) -> (Vec<(String, Vec<Vec<String>>)>, V
 }
 
 fn append_init_flag_group(
-    list: &mut Vec<(String, Vec<Vec<String>>)>,
+    list: &mut Vec<InitFlagGroup>,
     key: &str,
     vals: Vec<String>,
 ) {

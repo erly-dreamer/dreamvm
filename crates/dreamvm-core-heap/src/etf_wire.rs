@@ -2553,17 +2553,23 @@ pub fn decode_etf_v131_to_heap(
     cold_table: Option<&SharedColdResourceTable>,
     opts: EtfDecodeOpts,
 ) -> Result<EtfDecoded, EtfDecodeErr> {
-    decode_etf_v131_to_heap_with_local_funs(bytes, heap, atoms, nodes, local_id, opts, None)
+    decode_etf_v131_to_heap_checked(
+        bytes, heap, atoms, nodes, local_id, cold_table, opts, None, None,
+    )
 }
 
-/// [`decode_etf_v131_to_heap`] that decodes each fun `local_funs` resolves as that local fun.
-pub fn decode_etf_v131_to_heap_with_local_funs(
+/// [`decode_etf_v131_to_heap`] that resolves each `EXPORT_EXT` through `exports` and
+/// decodes each fun `local_funs` resolves as that local fun.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_etf_v131_to_heap_checked(
     bytes: &[u8],
     heap: &mut HeapMut<'_>,
     atoms: &AtomTable,
     nodes: &NodeIdentityTable,
     local_id: &VmIdentity,
+    cold_table: Option<&SharedColdResourceTable>,
     opts: EtfDecodeOpts,
+    exports: Option<ExportEntries<'_>>,
     local_funs: Option<&dyn LocalFunDecoder>,
 ) -> Result<EtfDecoded, EtfDecodeErr> {
     let Some((&ver, rest)) = bytes.split_first() else {
@@ -2574,7 +2580,12 @@ pub fn decode_etf_v131_to_heap_with_local_funs(
     }
     let ckpt = HeapRollbackCheckpoint::capture(heap);
     let res = {
-        let mut arena = HeapMutArena { heap, local_funs };
+        let mut arena = HeapMutArena {
+            heap,
+            cold_table,
+            exports,
+            local_funs,
+        };
         decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)
     };
     match res {
@@ -2687,6 +2698,8 @@ pub fn decode_dist_body_to_heap(
         let mut arena = HeapMutArena {
             heap,
             local_funs: None,
+            cold_table: ctx.cold_table,
+            exports,
         };
         let (ctrl, used) = decode_term_body_with_arena(
             body,
@@ -2905,6 +2918,8 @@ trait DecodeArena: RawWordSource {
 struct HeapMutArena<'a, 'h> {
     heap: &'a mut HeapMut<'h>,
     local_funs: Option<&'a dyn LocalFunDecoder>,
+    cold_table: Option<&'a SharedColdResourceTable>,
+    exports: Option<ExportEntries<'a>>,
 }
 
 /// OTP's canonical large-map trie over `pairs` (unique keys, in map-key order).
@@ -2913,6 +2928,8 @@ pub(crate) fn build_hamt_in_heap(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawW
         &mut HeapMutArena {
             heap,
             local_funs: None,
+            cold_table: None,
+            exports: None,
         },
         pairs,
     )

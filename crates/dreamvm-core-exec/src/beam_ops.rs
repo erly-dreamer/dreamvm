@@ -7318,7 +7318,7 @@ fn eval_display(
     let text = crate::term_print::print_in_turn(env, atoms, term, crate::term_print::UNBOUNDED)
         .map_err(|_| CoreBifFailure::Fast(BifErr::BadArg, term))?;
     let mut line = Vec::with_capacity(text.len() + 2);
-    for byte in text.into_iter().chain([b'\n']) {
+    for byte in text.into_iter().chain(*b"\n") {
         if byte == b'\n' {
             line.push(b'\r');
         }
