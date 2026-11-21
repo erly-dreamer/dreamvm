@@ -614,6 +614,18 @@ pub enum SignalEnvelope {
         linked: bool,
         direct_kill: bool,
     },
+    /// An exit signal from a process on another node: a linked exit (`DOP_EXIT`,
+    /// or `noconnection` when the connection goes down) or an explicit
+    /// `exit/2` (`DOP_EXIT2`). `link` is the receiver's link-set entry that stands
+    /// for links over that connection (the peer node atom); `sender` is the remote
+    /// pid the `{'EXIT', From, Reason}` message names, as OTP delivers it. A remote
+    /// `kill` arrives as an [`SignalEnvelope::Exit`] with `direct_kill`.
+    RemoteExit {
+        link: RawWord,
+        sender: DetachedTerm,
+        reason: DetachedTerm,
+        linked: bool,
+    },
     /// `exit_signal/2,3` addressed to a process alias (`send_exit_signal_bif`'s
     /// `is_internal_ref` arm). The receiver acts only while the alias is active, and
     /// converts a trapped exit into a priority message only for a priority alias
@@ -3105,6 +3117,7 @@ impl PidSlotDirectory {
                 | SignalEnvelope::Demonitor { .. }
                 | SignalEnvelope::Down { .. }
                 | SignalEnvelope::Exit { .. }
+                | SignalEnvelope::RemoteExit { .. }
                 | SignalEnvelope::SetGroupLeader { .. }
                 | SignalEnvelope::AliasExit { .. }
                 | SignalEnvelope::ProcessInfoReply { .. }
@@ -3708,11 +3721,13 @@ pub fn flush_monitor_down_from_mailbox(actor: &mut Actor, mon_ref_id: u64) -> bo
 fn fold_explicit_exit(
     actor: &mut Actor,
     from: RawWord,
+    sender: Option<DetachedTerm>,
     reason: DetachedTerm,
     priority: bool,
     wheel: &mut LocalTimerWheel,
 ) -> SignalFoldResult {
     if actor.hot.trap_exit {
+        let from = exit_sender(actor, from, sender);
         let reason_word = reason.materialize_into(&mut actor.exec.heap);
         let woke = enqueue_exit_tuple_ext(actor, from, reason_word, priority, wheel);
         SignalFoldResult::KeepRunning { woke }
@@ -3720,6 +3735,42 @@ fn fold_explicit_exit(
         SignalFoldResult::KeepRunning { woke: false }
     } else {
         SignalFoldResult::Terminate { reason }
+    }
+}
+
+/// A linked exit through the link-set entry `link`: removed from the links, then
+/// trapped as `{'EXIT', From, Reason}` or acted on.
+fn fold_linked_exit(
+    actor: &mut Actor,
+    link: RawWord,
+    sender: Option<DetachedTerm>,
+    reason: DetachedTerm,
+    wheel: &mut LocalTimerWheel,
+) -> SignalFoldResult {
+    let Some(pos) = actor.exec.links.iter().position(|&p| p == link) else {
+        // Already unlinked before this linked exit arrived.
+        return SignalFoldResult::KeepRunning { woke: false };
+    };
+    actor.exec.links.swap_remove(pos);
+    let priority = actor.take_prio_link(link);
+    if actor.hot.trap_exit {
+        let from = exit_sender(actor, link, sender);
+        let reason_word = reason.materialize_into(&mut actor.exec.heap);
+        let woke = enqueue_exit_tuple_ext(actor, from, reason_word, priority, wheel);
+        return SignalFoldResult::KeepRunning { woke };
+    }
+    if reason.as_atom() == Some(ATOM_NORMAL) {
+        return SignalFoldResult::KeepRunning { woke: false };
+    }
+    SignalFoldResult::Terminate { reason }
+}
+
+/// The pid an `{'EXIT', From, Reason}` message names: the remote `sender` on the
+/// receiver's heap, or the local `from`.
+fn exit_sender(actor: &mut Actor, from: RawWord, sender: Option<DetachedTerm>) -> RawWord {
+    match sender {
+        Some(sender) => sender.materialize_into(&mut actor.exec.heap),
+        None => from,
     }
 }
 
@@ -3913,27 +3964,25 @@ pub fn fold_signal_into_actor(
                 };
             }
             if linked {
-                let Some(pos) = actor.exec.links.iter().position(|&p| p == from) else {
-                    // Already unlinked before this linked exit arrived!
-                    return SignalFoldResult::KeepRunning { woke: false };
-                };
-                actor.exec.links.swap_remove(pos);
-                let priority = actor.take_prio_link(from);
-                if actor.hot.trap_exit {
-                    let reason_word = reason.materialize_into(&mut actor.exec.heap);
-                    let woke = enqueue_exit_tuple_ext(actor, from, reason_word, priority, wheel);
-                    return SignalFoldResult::KeepRunning { woke };
-                }
-                if reason.as_atom() == Some(ATOM_NORMAL) {
-                    return SignalFoldResult::KeepRunning { woke: false };
-                }
-                return SignalFoldResult::Terminate { reason };
+                return fold_linked_exit(actor, from, None, reason, wheel);
             }
 
             // Explicit `exit_signal(Pid, Reason)` (`linked == false`, `direct_kill == false`).
             // `normal` never kills here: `exit/2`'s self-suicide quirk
             // (`ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS`) is applied synchronously by the BIF.
-            fold_explicit_exit(actor, from, reason, false, wheel)
+            fold_explicit_exit(actor, from, None, reason, false, wheel)
+        }
+        SignalEnvelope::RemoteExit {
+            link,
+            sender,
+            reason,
+            linked,
+        } => {
+            if linked {
+                fold_linked_exit(actor, link, Some(sender), reason, wheel)
+            } else {
+                fold_explicit_exit(actor, link, Some(sender), reason, false, wheel)
+            }
         }
         SignalEnvelope::AliasExit {
             from,
@@ -3955,7 +4004,7 @@ pub fn fold_signal_into_actor(
                 };
             }
             let priority = priority && (alias_ref & ALIAS_PRIORITY_FLAG) != 0;
-            fold_explicit_exit(actor, from, reason, priority, wheel)
+            fold_explicit_exit(actor, from, None, reason, priority, wheel)
         }
         SignalEnvelope::SetGroupLeader { leader } => {
             actor.set_group_leader(&leader);

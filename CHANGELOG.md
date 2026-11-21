@@ -30,6 +30,12 @@ the `net_kernel` process, and its creation names the node, as under OTP. OTP's
 `erl_epmd` holds the EPMD registration for a default node. `ERL_EPMD_PORT` now
 reaches `erl` as the `-epmd_port` init flag, as erlexec passes it.
 
+An exit signal from another node now names the remote process. A process that
+traps exits receives `{'EXIT', RemotePid, Reason}` when a linked process there
+exits, when one sends it `exit/2`, and once per link when the connection goes
+down; it used to receive the peer's node name in place of the pid, which left
+`ct_master:run/1` waiting for a node controller whose exit it could not match.
+
 OTP's own `pg.beam` now serves every `pg` scope, distributed or not. The native
 `pg` service that took over its host arities on distributed VMs (the
 `dreamvm-bif-pg` crate) and `dreamvm-host-runtime`'s Rust-side `CorePgHost`

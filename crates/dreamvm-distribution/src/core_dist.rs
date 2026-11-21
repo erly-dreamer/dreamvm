@@ -2132,7 +2132,8 @@ impl CoreDistPeer {
                     }
                     _ => return Err(CoreDistErr::InvalidControlTuple("DOP_EXIT arity")),
                 };
-                let (_, from_id_serial) = self.validate_peer_bound_pid(&slab, from_w, nodes)?;
+                let (from_slot, from_id_serial) =
+                    self.validate_peer_bound_pid(&slab, from_w, nodes)?;
                 let link_key = (to_pid.0, from_id_serial);
                 if self.pending_unlinks.contains_key(&link_key) {
                     // Per OTP 23+ `DFLAG_UNLINK_ID`, ignore in-flight link exits while an outbound
@@ -2145,11 +2146,11 @@ impl CoreDistPeer {
                 let reason = detached_slab_to_term(slab, reason_w);
                 if dir.send_signal(
                     to_pid,
-                    SignalEnvelope::Exit {
-                        from: exit_from,
+                    SignalEnvelope::RemoteExit {
+                        link: exit_from,
+                        sender: detached_external_pid(from_slot, from_id_serial),
                         reason,
                         linked: true,
-                        direct_kill: false,
                     },
                 ) {
                     if has_other_peer_link {
@@ -2180,19 +2181,27 @@ impl CoreDistPeer {
                     }
                     _ => return Err(CoreDistErr::InvalidControlTuple("DOP_EXIT2 arity")),
                 };
-                let _ = self.validate_peer_bound_pid(&slab, from_w, nodes)?;
+                let (from_slot, from_id_serial) =
+                    self.validate_peer_bound_pid(&slab, from_w, nodes)?;
                 let direct_kill = reason_w.as_atom() == Some(self.atoms_id.kill);
                 let exit_from = self.peer_link_word(atoms);
                 let reason = detached_slab_to_term(slab, reason_w);
-                if dir.send_signal(
-                    to_pid,
+                let signal = if direct_kill {
                     SignalEnvelope::Exit {
                         from: exit_from,
                         reason,
                         linked: false,
                         direct_kill,
-                    },
-                ) {
+                    }
+                } else {
+                    SignalEnvelope::RemoteExit {
+                        link: exit_from,
+                        sender: detached_external_pid(from_slot, from_id_serial),
+                        reason,
+                        linked: false,
+                    }
+                };
+                if dir.send_signal(to_pid, signal) {
                     Ok(Some(CoreDistEvent::Delivered {
                         opcode,
                         target_pid: Some(to_pid),
@@ -2884,16 +2893,24 @@ impl CoreDistPeer {
             );
         }
 
+        // Each link gets its own `{'EXIT', RemotePid, noconnection}`. The receiver's
+        // link set holds one entry for the connection, so it is restored before every
+        // further exit to the same local process, as a `DOP_EXIT` with links left does.
         let mut links_notified = 0usize;
-        for (local_pid_raw, _) in links {
+        let mut links = links;
+        links.sort_unstable();
+        for (i, &(local_pid_raw, remote_id_serial)) in links.iter().enumerate() {
             let local_pid = RawWord(local_pid_raw);
+            if i > 0 && links[i - 1].0 == local_pid_raw {
+                let _ = dir.send_signal(local_pid, SignalEnvelope::Link { from: peer_atom });
+            }
             if dir.send_signal(
                 local_pid,
-                SignalEnvelope::Exit {
-                    from: peer_atom,
+                SignalEnvelope::RemoteExit {
+                    link: peer_atom,
+                    sender: detached_external_pid(self.peer_slot, remote_id_serial),
                     reason: DetachedTerm::immediate(RawWord::atom(noconn_atom)),
                     linked: true,
-                    direct_kill: false,
                 },
             ) {
                 links_notified += 1;
@@ -3076,6 +3093,13 @@ fn alloc_external_pid_into_slab(
     slab.words.push(hdr);
     slab.words.push(RawWord(packed_id_serial));
     RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+}
+
+/// The remote pid `slot`/`packed_id_serial` names, as a detached term.
+fn detached_external_pid(slot: NodeSlot, packed_id_serial: u64) -> DetachedTerm {
+    let mut slab = DetachedEtfSlab::new();
+    let pid = alloc_external_pid_into_slab(&mut slab, slot, packed_id_serial);
+    detached_slab_to_term(slab, pid)
 }
 
 fn alloc_external_ref_into_slab(

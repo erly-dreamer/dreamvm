@@ -83,6 +83,13 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
+- **A process's links to another node are one entry per connection.**
+  `process_info(Pid, links)` lists the peer node's name once for any number of
+  links to processes there, where OTP lists each remote pid. Exit signals are
+  exact: each linked remote exit, each explicit `exit/2` from another node, and
+  each link's `noconnection` delivers `{'EXIT', RemotePid, Reason}` as OTP does.
+  Closing the gap means keeping each remote pid in the local link set.
+
 - **Rustler resource binaries copy their bytes once.** `ResourceArc::make_binary`
   copies the selected bytes when it builds the binary, which keeps the resource
   alive and decodes back to it. OTP's `enif_make_resource_binary` points the
