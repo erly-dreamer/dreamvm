@@ -29,7 +29,10 @@ over [`dreamvm-core-word`](dreamvm-core-word.md),
 - **Identity and EPMD**: manages the local `NodeName`, incarnation `creation`
   (adopting EPMD's assigned creation on registration, or static creation `>= 4`
   in `with_erl_dist_port` fixed-port bypass mode), default and per-peer cookies,
-  and visible vs hidden node flags (`core_default_dflags`).
+  and visible vs hidden node flags (`core_default_dflags`). A node made with
+  `with_dynamic_name` is hidden, starts as `undefined@Host` with creation 0, and
+  adopts the name and creation its first peer assigns (`DFLAG_NAME_ME`), telling
+  a `set_name_assigned_listener` callback before the connection carries traffic.
 - **Handshakes and arbitration**: drives `erly-erldist`'s 5-step OTP 29
   distribution handshake (`Framing::Packet2` on TCP, `Framing::Packet4` on
   mutual or server-auth rustls TLS via `CoreTlsConfig`) and applies `net_kernel`
@@ -40,9 +43,14 @@ over [`dreamvm-core-word`](dreamvm-core-word.md),
   inbound `SignalEnvelope`s straight into `PidSlotDirectory`, enforces per-peer
   `max_tx_queue_bytes` backpressure, and fans out `net_kernel:monitor_nodes/1,2`
   and `erlang:monitor_node/2,3` notifications.
+- **Sequential tracing**: remote sends, spawn requests and replies, and link
+  exits carry the sender's `seq_trace` token as the `DOP_*_TT` operations, and
+  the node traces the spawn and link-exit events ERTS emits outside a process
+  (`dist.c`, `erl_create_process`).
 - **Ordered teardown**: `CoreDistributionRuntime` owns the background inbound
   accept loop and optional `EpmdLease`, splitting `begin_shutdown` and
   `finish_shutdown` so listeners close before peers and EPMD release.
+  `CoreDistributionRuntime::outbound_only` runs a node that only dials out.
 
 ### VM Distribution Hooks (`vm_hooks`)
 
@@ -59,7 +67,12 @@ table, and a `NodeVmIdentity` for the name and creation it runs under), so the
   `ensure_boot_accepting` for a boot without `net_sup`.
 - **On-demand node**: a `NodeBringup` qualifies `net_kernel:start` names and
   starts a `StartedNode` on Tokio from the host's cookie, EPMD, listener, and
-  TLS configuration; a stop restores the replaced identity.
+  TLS configuration; a stop restores the replaced identity. With `dist_listen`
+  false the node only dials out, and one named `undefined` takes its name from
+  its first peer, as `erl -remsh` without `-sname` needs.
+- **Non-blocking signals**: a remote send, link, monitor, exit, spawn or
+  `net_kernel:connect_node/1` to a node that is not connected queues, in order,
+  behind one auto-connect; no scheduler waits on the dial.
 
 ### EPMD Ownership (`epmd`)
 
