@@ -326,7 +326,16 @@ consumer without duplicating canonical identity types (`ADR 0004`).
 - **Trace-session handle parity.** Validate `trace_session_create/3` name,
   tracer, and options, use monotonic weak identity and true Erlang reference
   semantics for strong handles, and scope handles explicitly per VM.
-
+- **A priority exit signal to a remote pid loses its priority.** OTP sends
+  `exit_signal/3` with the `priority` option to a pid on another node as
+  `DOP_ALTACT_SIG_SEND` with `ERTS_DOP_ALTACT_SIG_FLG_EXIT | ..._FLG_PRIO`
+  (`erts_dsig_send_exit2`, `dist.c`), and the receiver turns a trapped one into
+  a priority message (`handle_exit_signal`, `erl_proc_sig_queue.c`). DREAM's
+  `dist_exit_remote` hook carries no priority, so the exit goes out as
+  `DOP_EXIT2` and arrives as an ordinary exit. Closing it means passing the
+  option through `dist_exit_remote` to an ALTACT exit encoder beside
+  `send_dop_altact_alias_exit`, and delivering an inbound `PRIO` pid exit with
+  its priority. Accepted for the v0.8 push.
 
 ### Acceptance and test infrastructure
 
