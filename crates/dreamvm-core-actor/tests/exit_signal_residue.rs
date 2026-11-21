@@ -55,7 +55,7 @@ fn monitor_and_link_requests_left_in_a_dead_slot_are_answered_with_noproc() {
     ));
     assert!(matches!(
         &answers[1],
-        SignalEnvelope::Exit { from, reason, linked: true, direct_kill: false }
+        SignalEnvelope::Exit { from, reason, linked: true, direct_kill: false, .. }
             if *from == target && is_noproc(reason)
     ));
 

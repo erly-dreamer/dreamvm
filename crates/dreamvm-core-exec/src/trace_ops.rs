@@ -2275,7 +2275,14 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
         return;
     };
     let cur_ep = sync_actor_seq_epoch(env.cold_suspended, kc.gates, kc.dir);
+    let arrived = match arrived {
+        // A system message, such as a `DOWN`, leaves the token as it is.
+        Some(dreamvm_core_actor::MessageSeqToken::Preserve) => return,
+        Some(dreamvm_core_actor::MessageSeqToken::Token(tok)) => Some(tok),
+        None => None,
+    };
     if let Some(det_tok) = arrived.filter(|t| t.reset_epoch >= cur_ep) {
+        kc.dir.note_seq_token();
         env.saved_words.push(msg_word);
         let label_w = det_tok.label.materialize_into(env.heap);
         env.saved_words.push(label_w);
@@ -4845,6 +4852,7 @@ fn eval_seq_trace(
         cold.seq_reset_epoch = cur_ep;
         cold.seq_trace_clock = ser;
         cold.seq_trace_lastcnt = lcnt;
+        kctx.dir.note_seq_token();
         cold.seq_token = Some(ActorSeqToken {
             flags: fl,
             label: lbl,
@@ -4884,6 +4892,7 @@ fn eval_seq_trace(
 
     match what_str.as_str() {
         "label" => {
+            kctx.dir.note_seq_token();
             let cold = ensure_tok(env.cold_suspended, kctx.gates, env.self_pid, cur_ep);
             let tok = cold.seq_token.as_mut().unwrap();
             let prev = tok.label;
@@ -4912,6 +4921,7 @@ fn eval_seq_trace(
                 ));
             };
             let (prev_lc, prev_sr) = {
+                kctx.dir.note_seq_token();
                 let cold = ensure_tok(env.cold_suspended, kctx.gates, env.self_pid, cur_ep);
                 let tok = cold.seq_token.as_mut().unwrap();
                 let p = (tok.lastcnt, tok.serial);
@@ -4953,6 +4963,7 @@ fn eval_seq_trace(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
+            kctx.dir.note_seq_token();
             let cold = ensure_tok(env.cold_suspended, kctx.gates, env.self_pid, cur_ep);
             let tok = cold.seq_token.as_mut().unwrap();
             let prev = (tok.flags & bit) != 0;

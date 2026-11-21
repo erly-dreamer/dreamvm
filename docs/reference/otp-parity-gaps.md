@@ -188,10 +188,12 @@ flagged inside a row is tracked in `backlog.md`.
   native and have no port. How often the event fires depends on when the
   connection drains, as in OTP.
 
-- **Sequential trace tokens on local `'DOWN'` and `'EXIT'` messages.** A
-  receiver holding a token loses it when it receives a local monitor `'DOWN'`,
-  where OTP keeps it, and a trapping linked receiver does not take the dying
-  process's token from the `{'EXIT', ...}` message
+- **Sequential trace tokens on system messages queued before any token.** A
+  `'DOWN'`, timer or port message leaves the receiver's token as it is, as
+  OTP's `am_undefined` does, once any process in the VM has held a token. One
+  queued before that, and received after its receiver has set a token, resets
+  the token, where OTP keeps it: DREAM marks system messages only once
+  `seq_trace` is in use, so that untraced work pays nothing
   (`dream_seq_trace_send_reset_diff`).
 
 - **Emulator reports without a logger.** When no logger process is running,

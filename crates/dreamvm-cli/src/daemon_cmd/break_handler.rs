@@ -346,6 +346,7 @@ fn kill(vm: &BreakVm, pid: RawWord) {
             reason,
             linked: false,
             direct_kill: true,
+            seq_token: None,
         },
     );
 }

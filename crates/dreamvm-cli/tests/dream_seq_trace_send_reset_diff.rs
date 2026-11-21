@@ -195,3 +195,47 @@ fn dream_seq_trace_send_reset_matches_otp() {
          OTP-29.\n--- DREAM ---\n{dream}\n--- OTP ---\n{otp}"
     );
 }
+
+/// Messages a process does not send, a `send_after` or `start_timer` message,
+/// a port's data and a `DOWN`, leave the receiver's token as it is
+/// (`erts_queue_message` queues them with `am_undefined`), while a process's
+/// tokenless send resets it.
+const SYSTEM_PROBE_BODY: &str = r#"
+    seq_trace:set_token(label, 5),
+    erlang:send_after(10, self(), tick),
+    receive tick -> ok end,
+    io:format("after_timer=~p~n", [lab()]),
+    erlang:start_timer(10, self(), tock),
+    receive {timeout, _, tock} -> ok end,
+    io:format("after_start_timer=~p~n", [lab()]),
+    P = open_port({spawn_executable, "/bin/cat"}, [binary]),
+    seq_trace:set_token([]), port_command(P, <<"x">>), seq_trace:set_token(label, 6),
+    receive {P, {data, _}} -> ok end,
+    io:format("after_port_data=~p~n", [lab()]),
+    {Pid, Ref} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', Ref, process, Pid, _} -> ok end,
+    io:format("after_down=~p~n", [lab()]),
+    Me = self(), seq_trace:set_token([]),
+    spawn(fun() -> Me ! plain end), seq_trace:set_token(label, 7),
+    receive plain -> ok end,
+    io:format("after_plain_send=~p~n", [lab()]),
+    halt(0).
+
+lab() -> case seq_trace:get_token(label) of {label, L} -> L; [] -> none end.
+"#;
+
+#[test]
+fn system_messages_preserve_the_token_like_otp() {
+    let Some(otp_root) = support::otp_root() else {
+        return;
+    };
+    let src = format!("#!/usr/bin/env escript\n%%! -noshell\nmain(_) ->{SYSTEM_PROBE_BODY}\n");
+    let script = executable_tempfile("seq-trace-system-messages", ".escript", src);
+    let otp = run_otp(&otp_root, &script);
+    assert!(
+        otp.contains("after_timer=5\n") && otp.contains("after_plain_send=none\n"),
+        "OTP sanity: a timer message keeps the token and a plain send resets it; got:\n{otp}"
+    );
+    let dream = run_dream(&otp_root, &script);
+    assert_eq!(dream, otp, "--- DREAM ---\n{dream}\n--- OTP ---\n{otp}");
+}

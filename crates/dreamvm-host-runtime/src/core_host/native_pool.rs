@@ -321,6 +321,7 @@ impl NativeShardState {
                             reason: noproc(),
                             linked: true,
                             direct_kill: false,
+                            seq_token: None,
                         },
                     );
                 }
@@ -379,6 +380,7 @@ impl NativeShardState {
                         reason,
                         linked: false,
                         direct_kill,
+                        seq_token: None,
                     },
                 );
             }
@@ -564,6 +566,7 @@ impl NativeShardState {
                     reason: exit_signal_reason.clone(),
                     linked: true,
                     direct_kill: false,
+                    seq_token: None,
                 },
             );
         }
@@ -1340,6 +1343,7 @@ impl NativeActorPool {
                 reason,
                 linked: false,
                 direct_kill,
+                seq_token: None,
             },
         )
     }

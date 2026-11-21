@@ -403,6 +403,7 @@ impl ServiceMonitors {
                         reason,
                         linked: false,
                         direct_kill,
+                        seq_token: None,
                     },
                 );
             }

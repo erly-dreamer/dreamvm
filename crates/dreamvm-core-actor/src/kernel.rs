@@ -793,6 +793,9 @@ pub enum SignalEnvelope {
         reason: DetachedTerm,
         linked: bool,
         direct_kill: bool,
+        /// The `seq_trace` token a dying linked process held, which the
+        /// `{'EXIT', From, Reason}` it becomes hands to the receiver.
+        seq_token: Option<Box<crate::DetachedSeqTraceToken>>,
     },
     /// An exit signal from the process `link` names on another node: a linked
     /// exit (`DOP_EXIT`, or `noconnection` when the connection goes down), which
@@ -2732,6 +2735,9 @@ pub struct PidSlotDirectory {
     pub monitor_flags: crate::trace_registry::MonitorFlags,
     /// `system_flag(trace_control_word, N)` (`erts_set_trace_control_word`).
     pub trace_control_word: AtomicU32,
+    /// Some process has held a `seq_trace` token, so system messages mark that
+    /// they leave the receiver's token as it is ([`Self::seq_tokens_used`]).
+    seq_tokens_used: AtomicBool,
     /// The `erts_trace_cleaner` system process's pid word, or 0 before boot
     /// starts it (`erts_trace_cleaner`, erl_bif_trace.c).
     pub trace_cleaner: AtomicU64,
@@ -2788,6 +2794,7 @@ impl PidSlotDirectory {
             trace_registry: Mutex::new(crate::trace_registry::TraceRegistry::default()),
             monitor_flags: crate::trace_registry::MonitorFlags::default(),
             trace_control_word: AtomicU32::new(0),
+            seq_tokens_used: AtomicBool::new(false),
             trace_cleaner: AtomicU64::new(0),
             profiles_port_calls: AtomicBool::new(false),
             seq_reset_epoch: AtomicU64::new(1),
@@ -3412,6 +3419,7 @@ impl PidSlotDirectory {
                             reason: DetachedTerm::immediate(RawWord::atom(self.atom_noproc)),
                             linked: true,
                             direct_kill: false,
+                            seq_token: None,
                         },
                     );
                 }
@@ -3699,6 +3707,20 @@ impl PidSlotDirectory {
         }
     }
 
+    /// Whether some process has held a `seq_trace` token.
+    #[inline]
+    pub fn seq_tokens_used(&self) -> bool {
+        self.seq_tokens_used.load(Ordering::Relaxed)
+    }
+
+    /// Notes that a process now holds a `seq_trace` token.
+    #[inline]
+    pub fn note_seq_token(&self) {
+        if !self.seq_tokens_used() {
+            self.seq_tokens_used.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Routes a reply addressed to an alias `HDR_LOCAL_REF` (`ALIAS_REF_FLAG`) directly to
     /// `(home_sched, slot_idx)` in `O(1)`.
     pub fn send_alias_reply(&self, from: RawWord, alias_ref: u64, payload: DetachedTerm) -> bool {
@@ -3895,7 +3917,7 @@ pub fn enqueue_exit_tuple(
     reason_word: RawWord,
     wheel: &mut LocalTimerWheel,
 ) -> bool {
-    enqueue_exit_tuple_ext(actor, from_pid, reason_word, false, wheel)
+    enqueue_exit_tuple_ext(actor, from_pid, reason_word, false, None, wheel)
 }
 
 /// [`enqueue_exit_tuple`] that inserts the `{'EXIT', From, Reason}` message into the
@@ -3905,6 +3927,7 @@ pub fn enqueue_exit_tuple_ext(
     from_pid: RawWord,
     reason_word: RawWord,
     priority: bool,
+    seq_token: Option<crate::DetachedSeqTraceToken>,
     wheel: &mut LocalTimerWheel,
 ) -> bool {
     let elems = [RawWord::atom(ATOM_EXIT_UPPER), from_pid, reason_word];
@@ -3922,10 +3945,10 @@ pub fn enqueue_exit_tuple_ext(
             &mut actor.hot.prio_save_cursor,
             &mut actor.hot.save_cursor,
             tup,
-            None,
+            seq_token,
         );
     } else {
-        actor.exec.mailbox.push_back(tup);
+        actor.exec.mailbox.push_back_with_seq(tup, seq_token);
     }
     actor.wake_on_message(wheel)
 }
@@ -3966,12 +3989,14 @@ pub fn enqueue_down_object_tuple_ext(
         dead_object_word,
         reason_word,
         priority,
+        false,
         wheel,
     )
 }
 
 /// [`enqueue_down_object_tuple_ext`] with the monitored object's type atom (`process` or
 /// `port`) as the third element.
+#[allow(clippy::too_many_arguments)]
 pub fn enqueue_down_typed_tuple(
     observer: &mut Actor,
     mon_ref_id: u64,
@@ -3979,6 +4004,7 @@ pub fn enqueue_down_typed_tuple(
     dead_object_word: RawWord,
     reason_word: RawWord,
     priority: bool,
+    preserve_token: bool,
     wheel: &mut LocalTimerWheel,
 ) -> bool {
     let tag = observer.exec.cold_suspended.as_mut().and_then(|cold| {
@@ -4007,15 +4033,20 @@ pub fn enqueue_down_typed_tuple(
     observer.hot.young_top = observer.exec.heap.young_top as u32;
     observer.hot.young_limit = observer.exec.heap.young_alloc_limit() as u32;
     let down_tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+    // A `DOWN` leaves the receiver's `seq_trace` token as it is (`am_undefined`).
     if priority {
-        observer.exec.mailbox.push_priority(
+        observer.exec.mailbox.push_priority_token(
             observer.hot.msg_head,
             &mut observer.hot.prio_save_cursor,
             &mut observer.hot.save_cursor,
             down_tuple,
+            preserve_token.then_some(crate::MessageSeqToken::Preserve),
         );
     } else {
-        observer.exec.mailbox.push_back(down_tuple);
+        observer
+            .exec
+            .mailbox
+            .push_back_preserving(down_tuple, preserve_token);
     }
     observer.wake_on_message(wheel)
 }
@@ -4093,12 +4124,13 @@ fn fold_explicit_exit(
     sender: Option<DetachedTerm>,
     reason: DetachedTerm,
     priority: bool,
+    seq_token: Option<crate::DetachedSeqTraceToken>,
     wheel: &mut LocalTimerWheel,
 ) -> SignalFoldResult {
     if actor.hot.trap_exit {
         let from = exit_sender(actor, from, sender);
         let reason_word = reason.materialize_into(&mut actor.exec.heap);
-        let woke = enqueue_exit_tuple_ext(actor, from, reason_word, priority, wheel);
+        let woke = enqueue_exit_tuple_ext(actor, from, reason_word, priority, seq_token, wheel);
         SignalFoldResult::KeepRunning { woke }
     } else if reason.as_atom() == Some(ATOM_NORMAL) {
         SignalFoldResult::KeepRunning { woke: false }
@@ -4142,11 +4174,21 @@ pub fn fold_signal_into_actor(
     }
 
     match sig {
-        SignalEnvelope::Message { payload, .. } => {
+        SignalEnvelope::Message { from, payload } => {
             let msg_word = actor.materialize_message(payload);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
-            actor.exec.mailbox.push_back(msg_word);
+            // A process's send without a token resets the receiver's token; a
+            // timer's or a port's message leaves it as it is (`erts_queue_message`
+            // queues with `am_undefined`).
+            if from.is_nil() || from.as_port().is_some() {
+                actor
+                    .exec
+                    .mailbox
+                    .push_back_preserving(msg_word, dir.seq_tokens_used());
+            } else {
+                actor.exec.mailbox.push_back(msg_word);
+            }
             let woke = actor.wake_on_message(wheel);
             SignalFoldResult::KeepRunning { woke }
         }
@@ -4334,6 +4376,7 @@ pub fn fold_signal_into_actor(
                 dead_obj,
                 reason_word,
                 priority,
+                dir.seq_tokens_used(),
                 wheel,
             );
             SignalFoldResult::KeepRunning { woke }
@@ -4343,6 +4386,7 @@ pub fn fold_signal_into_actor(
             reason,
             linked,
             direct_kill,
+            seq_token,
         } => {
             if direct_kill {
                 return SignalFoldResult::Terminate {
@@ -4356,13 +4400,14 @@ pub fn fold_signal_into_actor(
                 };
                 actor.exec.links.swap_remove(pos);
                 let priority = actor.take_prio_link(from);
-                return fold_explicit_exit(actor, from, None, reason, priority, wheel);
+                let token = seq_token.map(|t| *t);
+                return fold_explicit_exit(actor, from, None, reason, priority, token, wheel);
             }
 
             // Explicit `exit_signal(Pid, Reason)` (`linked == false`, `direct_kill == false`).
             // `normal` never kills here: `exit/2`'s self-suicide quirk
             // (`ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS`) is applied synchronously by the BIF.
-            fold_explicit_exit(actor, from, None, reason, false, wheel)
+            fold_explicit_exit(actor, from, None, reason, false, None, wheel)
         }
         SignalEnvelope::RemoteExit {
             link,
@@ -4381,7 +4426,15 @@ pub fn fold_signal_into_actor(
                 };
                 links.swap_remove(pos);
             }
-            fold_explicit_exit(actor, RawWord::nil(), Some(sender), reason, false, wheel)
+            fold_explicit_exit(
+                actor,
+                RawWord::nil(),
+                Some(sender),
+                reason,
+                false,
+                None,
+                wheel,
+            )
         }
         SignalEnvelope::RemoteLinked { link } => {
             let links = &mut actor
@@ -4420,7 +4473,7 @@ pub fn fold_signal_into_actor(
                 };
             }
             let priority = priority && (alias_ref & ALIAS_PRIORITY_FLAG) != 0;
-            fold_explicit_exit(actor, from, None, reason, priority, wheel)
+            fold_explicit_exit(actor, from, None, reason, priority, None, wheel)
         }
         SignalEnvelope::SetGroupLeader { leader } => {
             actor.set_group_leader(&leader);
@@ -4775,6 +4828,7 @@ pub fn install_seq_token(
         cold.seq_reset_epoch = cur_ep;
         cold.seq_trace_clock = clock;
         cold.seq_trace_lastcnt = lastcnt;
+        dir.note_seq_token();
         cold.seq_token = Some(ActorSeqToken {
             flags: token.flags,
             label: label_w,

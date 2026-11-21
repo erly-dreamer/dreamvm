@@ -825,6 +825,7 @@ impl AsyncHandle {
                 reason: DetachedTerm::immediate(RawWord::atom(dir.atom_kill)),
                 linked: false,
                 direct_kill: true,
+                seq_token: None,
             },
         );
     }

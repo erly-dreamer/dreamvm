@@ -1323,6 +1323,7 @@ impl CoreNodeInner {
                 reason: DetachedTerm::immediate(RawWord::atom(self.dir.atom_kill)),
                 linked: false,
                 direct_kill: true,
+                seq_token: None,
             },
         );
     }
@@ -2596,6 +2597,7 @@ impl StackfulFiberDriver {
                     reason: noproc,
                     linked: true,
                     direct_kill: false,
+                    seq_token: None,
                 },
             );
         }
@@ -2723,6 +2725,7 @@ impl StackfulFiberDriver {
                         reason,
                         linked: false,
                         direct_kill,
+                        seq_token: None,
                     },
                 );
                 Ok(())
@@ -3578,6 +3581,7 @@ pub(crate) fn link_at_spawn(dir: &PidSlotDirectory, parent: RawWord, child: RawW
             reason: DetachedTerm::immediate(RawWord::atom(dir.atom_noproc)),
             linked: true,
             direct_kill: false,
+            seq_token: None,
         },
     );
     false
@@ -3820,6 +3824,7 @@ impl CoreNode {
                 reason,
                 linked: false,
                 direct_kill,
+                seq_token: None,
             },
         )
     }

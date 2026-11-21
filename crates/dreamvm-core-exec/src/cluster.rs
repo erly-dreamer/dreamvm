@@ -8262,6 +8262,7 @@ impl SchedulerShard {
                             reason: undef_reason.clone(),
                             linked: true,
                             direct_kill: false,
+                            seq_token: None,
                         },
                     );
                 }
@@ -9674,6 +9675,7 @@ impl SchedulerShard {
                             reason: DetachedTerm::immediate(RawWord::atom(self.dir.atom_noproc)),
                             linked: true,
                             direct_kill: false,
+                            seq_token: None,
                         },
                     );
                 }
@@ -9745,6 +9747,7 @@ impl SchedulerShard {
                         reason,
                         linked: false,
                         direct_kill,
+                        seq_token: None,
                     },
                 );
             }
@@ -9822,6 +9825,7 @@ impl SchedulerShard {
                         reason,
                         linked: false,
                         direct_kill: false,
+                        seq_token: None,
                     },
                 );
             }
@@ -10192,6 +10196,27 @@ impl SchedulerShard {
         // Propagate linked exits & `DOWN` signals BEFORE releasing `live_actors` so quiescence
         // observers never see `live_actors == 0` while downstream exit/down signals are in flight!
         // Liveness ends first, so whoever receives them finds this process dead.
+        // The token a dying process still holds rides its link exits, to this node's
+        // trapping processes and to other nodes.
+        let held = actor.exec.cold_suspended.as_deref().and_then(|cold| {
+            let tok = cold.seq_token?;
+            (cold.seq_reset_epoch >= self.dir.seq_reset_epoch()).then_some((
+                tok,
+                cold.seq_trace_clock,
+                cold.seq_trace_lastcnt,
+                cold.seq_reset_epoch,
+            ))
+        });
+        let seq_token = held.map(|(tok, clock, lastcnt, reset_epoch)| {
+            dreamvm_core_actor::DetachedSeqTraceToken {
+                flags: tok.flags,
+                label: DetachedTerm::from_owner(&mut actor.exec.heap, tok.label),
+                serial: clock,
+                sender: DetachedTerm::immediate(pid),
+                lastcnt,
+                reset_epoch,
+            }
+        });
         self.dir.begin_exit(pid);
         for linked_pid in links {
             let _ = self.dir.send_signal(
@@ -10201,6 +10226,7 @@ impl SchedulerShard {
                     reason: reason.clone(),
                     linked: true,
                     direct_kill: false,
+                    seq_token: seq_token.clone().map(Box::new),
                 },
             );
         }
@@ -10246,26 +10272,6 @@ impl SchedulerShard {
             subs.deliver_port_notices(port_notices);
         }
 
-        // The token a dying process still holds rides its link exits to other nodes.
-        let held = actor.exec.cold_suspended.as_deref().and_then(|cold| {
-            let tok = cold.seq_token?;
-            (cold.seq_reset_epoch >= self.dir.seq_reset_epoch()).then_some((
-                tok,
-                cold.seq_trace_clock,
-                cold.seq_trace_lastcnt,
-                cold.seq_reset_epoch,
-            ))
-        });
-        let seq_token = held.map(|(tok, clock, lastcnt, reset_epoch)| {
-            dreamvm_core_actor::DetachedSeqTraceToken {
-                flags: tok.flags,
-                label: DetachedTerm::from_owner(&mut actor.exec.heap, tok.label),
-                serial: clock,
-                sender: DetachedTerm::immediate(pid),
-                lastcnt,
-                reset_epoch,
-            }
-        });
         // `erts_continue_exit_process` reports the finished exit last.
         if sched_traced {
             for (tracer, payload) in sched_traces(
@@ -10721,6 +10727,7 @@ impl SimCluster {
                 reason,
                 linked: false,
                 direct_kill,
+                seq_token: None,
             },
         )
     }
@@ -12209,6 +12216,7 @@ impl MultiSchedulerPool {
                 reason,
                 linked: false,
                 direct_kill,
+                seq_token: None,
             },
         )
     }
@@ -12932,6 +12940,7 @@ fn trace_link_signal(
             reason,
             linked: true,
             direct_kill: false,
+            ..
         } if linked(from) && (actor.hot.trap_exit || reason.as_atom() == Some(ATOM_NORMAL)) => {
             ("getting_unlinked".into(), *from)
         }

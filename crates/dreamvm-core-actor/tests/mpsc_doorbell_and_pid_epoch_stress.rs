@@ -203,6 +203,7 @@ fn cr5_rapid_spawn_exit_reuse_isolates_stale_pid_and_port_generations() {
                     reason: DetachedTerm::immediate(RawWord::atom(10)),
                     linked: false,
                     direct_kill: true,
+                    seq_token: None,
                 },
             ));
             let slot = dir.shards[0].slot_arc(slot_idx).unwrap();

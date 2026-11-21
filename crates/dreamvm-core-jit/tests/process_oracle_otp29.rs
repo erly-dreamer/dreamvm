@@ -266,6 +266,7 @@ normal_exit_trapping_mailbox_len() ->
                             reason: DetachedTerm::immediate(RawWord::atom(cluster.dir.atom_kill)),
                             linked: false,
                             direct_kill: true,
+                            seq_token: None,
                         },
                     );
                     if use_jit {

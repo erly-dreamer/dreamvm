@@ -923,6 +923,7 @@ impl IoTrapHost for DirectoryIoTrapHost {
                 reason: DetachedTerm::immediate(RawWord::atom(reason_atom)),
                 linked: true,
                 direct_kill: false,
+                seq_token: None,
             },
         );
     }
@@ -940,6 +941,7 @@ impl IoTrapHost for DirectoryIoTrapHost {
                 reason: reason.clone(),
                 linked: true,
                 direct_kill: false,
+                seq_token: None,
             },
         );
     }

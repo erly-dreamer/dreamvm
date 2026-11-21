@@ -526,8 +526,9 @@ pub struct MailboxQueue {
 
 #[derive(Default)]
 struct MailboxSide {
-    /// Sequential trace tokens of queued messages, by absolute entry index.
-    seq_tokens: Vec<(u32, DetachedSeqTraceToken)>,
+    /// Sequential trace tokens of queued messages, by absolute entry index. A
+    /// message without one carries none (`[]`) and resets the receiver's token.
+    seq_tokens: Vec<(u32, MessageSeqToken)>,
     /// Messages the process sent itself while its queue is on the heap, kept on that
     /// heap uncopied until their sends are handled, oldest first. OTP copies nothing
     /// for such a send (`erts_send_message`, erl_message.c). The collector roots them
@@ -558,7 +559,7 @@ impl MailboxQueue {
         self.side.get_or_insert_with(Default::default)
     }
 
-    fn seq_tokens_mut(&mut self) -> Option<&mut Vec<(u32, DetachedSeqTraceToken)>> {
+    fn seq_tokens_mut(&mut self) -> Option<&mut Vec<(u32, MessageSeqToken)>> {
         self.side.as_mut().map(|side| &mut side.seq_tokens)
     }
 
@@ -631,7 +632,23 @@ impl MailboxQueue {
             self.note_grown();
         }
         if let Some(tok) = seq_tok {
-            self.side_mut().seq_tokens.push((abs_idx, tok));
+            self.side_mut()
+                .seq_tokens
+                .push((abs_idx, MessageSeqToken::Token(tok)));
+        }
+    }
+
+    /// Queues a system message, such as a `DOWN` or a timer's, that leaves the
+    /// receiver's sequential trace token as it is (`am_undefined`). Marked only
+    /// once `seq_trace` is in use (`seq_tokens_used`), as a message without a
+    /// mark resets an absent token to nothing either way.
+    pub fn push_back_preserving(&mut self, msg: RawWord, seq_tokens_used: bool) {
+        let abs_idx = self.entries.len() as u32;
+        self.push_back(msg);
+        if seq_tokens_used {
+            self.side_mut()
+                .seq_tokens
+                .push((abs_idx, MessageSeqToken::Preserve));
         }
     }
 
@@ -653,6 +670,24 @@ impl MailboxQueue {
         save_cursor: &mut u32,
         msg: RawWord,
         seq_tok: Option<DetachedSeqTraceToken>,
+    ) {
+        self.push_priority_token(
+            msg_head,
+            prio_count,
+            save_cursor,
+            msg,
+            seq_tok.map(MessageSeqToken::Token),
+        );
+    }
+
+    /// [`Self::push_priority_with_seq`] for any [`MessageSeqToken`].
+    pub fn push_priority_token(
+        &mut self,
+        msg_head: u32,
+        prio_count: &mut u16,
+        save_cursor: &mut u32,
+        msg: RawWord,
+        seq_tok: Option<MessageSeqToken>,
     ) {
         let mut ins_abs = msg_head as usize;
         let mut seen_prio = 0usize;
@@ -894,7 +929,7 @@ impl MailboxQueue {
         msg_head: &mut u32,
         save_cursor: &mut u32,
         prio_count: &mut u16,
-    ) -> Option<DetachedSeqTraceToken> {
+    ) -> Option<MessageSeqToken> {
         let abs = (*msg_head as usize) + (*save_cursor as usize);
         let arrived_seq = self.take_seq_token_at(abs as u32);
         if *prio_count > 0 {
@@ -938,7 +973,7 @@ impl MailboxQueue {
     }
 
     #[inline]
-    fn take_seq_token_at(&mut self, abs_idx: u32) -> Option<DetachedSeqTraceToken> {
+    fn take_seq_token_at(&mut self, abs_idx: u32) -> Option<MessageSeqToken> {
         let vec = self.seq_tokens_mut()?;
         let pos = vec.iter().position(|(idx, _)| *idx == abs_idx)?;
         Some(vec.swap_remove(pos).1)
@@ -1350,6 +1385,16 @@ pub struct ActorSeqToken {
     pub serial: u64,
     pub sender: RawWord,
     pub lastcnt: u64,
+}
+
+/// What a queued message does to the receiver's sequential trace token when
+/// it is received (`ERL_MESSAGE_TOKEN`); a message without one resets it.
+#[derive(Clone, Debug)]
+pub enum MessageSeqToken {
+    /// The sender's token, which the receiver takes.
+    Token(DetachedSeqTraceToken),
+    /// A system message, which leaves the token as it is (`am_undefined`).
+    Preserve,
 }
 
 /// Heap-independent `seq_trace` token carried across MPSC `SignalEnvelope`s and `MailboxQueue`.

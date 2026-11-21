@@ -2217,6 +2217,7 @@ impl CoreDistPeer {
                         reason,
                         linked: false,
                         direct_kill,
+                        seq_token: None,
                     }
                 } else {
                     SignalEnvelope::RemoteExit {
@@ -2713,6 +2714,7 @@ impl CoreDistPeer {
                             reason,
                             linked: false,
                             direct_kill,
+                            seq_token: None,
                         },
                     ) {
                         Ok(Some(CoreDistEvent::Delivered {
