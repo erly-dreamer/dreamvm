@@ -648,10 +648,6 @@ fn read_proper_list_words(heap: &HeapMut<'_>, mut cur: RawWord) -> Option<Vec<Ra
     if cur.is_nil() { Some(out) } else { None }
 }
 
-fn lookup_existing_atom(atoms: &AtomTable, name: &str) -> Option<u32> {
-    atoms.with_read_slice(|slice| slice.iter().position(|s| s == name).map(|i| i as u32))
-}
-
 // ============================================================================
 // `erlang:*` Implementations
 // ============================================================================
@@ -889,6 +885,15 @@ fn binary_to_atom_impl<'call>(
     };
     let s: String = match enc {
         AtomEnc::Utf8 => {
+            // `erts_atom_put_index`: the byte bound (`MAX_ATOM_SZ_LIMIT`) is checked
+            // before the encoding.
+            if bytes.len() > 4 * 255 {
+                return BifRet::err(if existing_only {
+                    BifErr::BadArg
+                } else {
+                    BifErr::SystemLimit
+                });
+            }
             let Ok(txt) = core::str::from_utf8(&bytes) else {
                 return BifRet::err(BifErr::BadArg);
             };
@@ -913,7 +918,7 @@ fn binary_to_atom_impl<'call>(
         }
     };
     if existing_only {
-        match lookup_existing_atom(env.atoms, &s) {
+        match env.atoms.lookup(&s) {
             Some(id) => BifRet::ok(BifVal::atom(id)),
             None => BifRet::err(BifErr::BadArg),
         }
@@ -1000,7 +1005,7 @@ fn list_to_atom_impl<'call>(
         return BifRet::err(BifErr::BadArg);
     }
     if existing_only {
-        match lookup_existing_atom(env.atoms, &s) {
+        match env.atoms.lookup(&s) {
             Some(id) => BifRet::ok(BifVal::atom(id)),
             None => BifRet::err(BifErr::BadArg),
         }

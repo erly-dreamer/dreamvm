@@ -874,6 +874,11 @@ impl AtomTable {
         guard.insert(name)
     }
 
+    /// The id of the atom named `name`, if it exists, without creating it.
+    pub fn lookup(&self, name: &str) -> Option<u32> {
+        self.inner.read().unwrap().by_str.get(name).copied()
+    }
+
     /// Interns a name chosen by BEAM code or external input, failing when a new atom
     /// would exceed the table's capacity.
     #[inline]
