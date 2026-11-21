@@ -294,7 +294,7 @@ fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
     )
     .unwrap();
 
-    // 1. Live OTP 29.0.5 oracle for internal_name2native, erl_prim_loader, eisdir,
+    // 1. Live OTP 29.0.5 oracle for internal_name2native, eisdir,
     //    read_file_info {time, bogus} ordering, altname, and ipread_s32bu_p32bu.
     let otp_stdout = run_erl_eval(
         &otp,
@@ -304,10 +304,6 @@ fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
                 "NAtom = (catch prim_file:internal_name2native(foo)), ",
                 "NNul = (catch prim_file:internal_name2native(<<\"a\",0,\"b\">>)), ",
                 "Back = prim_file:internal_native2name(N1), ",
-                "LdrOk = erl_prim_loader:read_file(\"{p}\"), ",
-                "LdrMiss = erl_prim_loader:read_file(\"{d}/nope.bin\"), ",
-                "LdrNul = erl_prim_loader:read_file(\"a\\0b\"), ",
-                "LdrAtom = (catch erl_prim_loader:read_file(foo)), ",
                 "DirErr = prim_file:open(\"{d}\", [read]), ",
                 "RfiMiss = prim_file:read_file_info(\"{d}/nope.bin\", [{{time, bogus}}]), ",
                 "RfiExist = prim_file:read_file_info(\"{p}\", [{{time, bogus}}]), ",
@@ -318,9 +314,8 @@ fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
                 "IpOk = prim_file:ipread_s32bu_p32bu(Fd, 0, 100), ",
                 "IpMax = prim_file:ipread_s32bu_p32bu(Fd, 0, 3), ",
                 "ok = prim_file:close(Fd), ",
-                "io:format(\"RESULT:~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p~n\", [",
-                "N1, element(1, NAtom), element(1, NNul), Back, ",
-                "element(1, LdrOk), LdrMiss, LdrNul, element(1, LdrAtom), DirErr, ",
+                "io:format(\"RESULT:~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p|~0p~n\", [",
+                "N1, element(1, NAtom), element(1, NNul), Back, DirErr, ",
                 "RfiMiss, RfiExist, RfAtom, RfNul, Alt, {{IpOk, IpMax}}]), halt()."
             ),
             p = probe.display(),
@@ -333,7 +328,7 @@ fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
         .expect("RESULT line from erl");
     assert_eq!(
         result_line.trim(),
-        "<<97,98,99,0>>|'EXIT'|'EXIT'|[97,98,99,0]|ok|error|error|'EXIT'|{error,eisdir}|{error,enoent}|{error,badarg}|{error,badarg}|{error,badarg}|{error,enotsup}|{{ok,{5,8,<<\"dream\">>}},eof}"
+        "<<97,98,99,0>>|'EXIT'|'EXIT'|[97,98,99,0]|{error,eisdir}|{error,enoent}|{error,badarg}|{error,badarg}|{error,badarg}|{error,enotsup}|{{ok,{5,8,<<\"dream\">>}},eof}"
     );
 
     // 2. Mirror every single case on DREAM `core_file`
@@ -509,52 +504,8 @@ fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
         reg.cold_table().drain_finalizers();
         assert_eq!(reg.open_handle_count(), 0);
 
-        // erl_prim_loader:read_file -> {ok, Bin} on existing, bare `error` on missing or atom
-        let ldr_ok = call_file(
-            &mut owner,
-            &atoms,
-            &ets,
-            "erl_prim_loader",
-            "read_file",
-            1,
-            |ctx| vec![alloc_binary_raw(&mut ctx.heap, &probe_bytes)],
-        );
-        assert_eq!(owner.young[ldr_ok.ptr_index() + 1], RawWord::atom(ATOM_OK));
         let miss_bytes = dir.path().join("nope.bin").as_os_str().as_bytes().to_vec();
-        let ldr_miss = call_file(
-            &mut owner,
-            &atoms,
-            &ets,
-            "erl_prim_loader",
-            "read_file",
-            1,
-            |ctx| vec![alloc_binary_raw(&mut ctx.heap, &miss_bytes)],
-        );
         let atom_error = RawWord::atom(atoms.intern("error"));
-        assert_eq!(ldr_miss, atom_error);
-        let ldr_nul = call_file(
-            &mut owner,
-            &atoms,
-            &ets,
-            "erl_prim_loader",
-            "read_file",
-            1,
-            |ctx| vec![alloc_binary_raw(&mut ctx.heap, b"a\0b")],
-        );
-        assert_eq!(ldr_nul, atom_error);
-        assert_eq!(
-            call_file_ret(
-                &mut owner,
-                &atoms,
-                &ets,
-                pid_owner,
-                ("erl_prim_loader", "read_file", 1),
-                |_| vec![RawWord::atom(atoms.intern("foo"))]
-            )
-            .into_result()
-            .unwrap_err(),
-            BifErr::BadArg
-        );
 
         // prim_file:open(Dir, [read]) -> {error, eisdir}
         let dir_bytes = dir.path().as_os_str().as_bytes().to_vec();

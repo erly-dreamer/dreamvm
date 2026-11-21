@@ -414,6 +414,7 @@ fn local_used_safe_and_zip_bomb_protection() {
                     ..Default::default()
                 },
                 None,
+                None,
             ),
             Err(CoreEtfErr::SystemLimit)
         );
@@ -516,6 +517,7 @@ fn otp_differential_compressed_levels_used_tail_and_lying_declared_len() {
                         used: true,
                         ..Default::default()
                     },
+                    None,
                     None,
                 )
                 .expect("compressed + [used] on heap")
