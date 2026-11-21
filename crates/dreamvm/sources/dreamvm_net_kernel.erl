@@ -61,9 +61,14 @@ init(#{name := Name,
        dist_listen := DistListen,
        hidden := Hidden}) ->
     process_flag(trap_exit, true),
+    %% OTP's own registrar needs an EPMD; a custom `epmd_module` never touches one,
+    %% and `-no_epmd` leaves `erl_epmd` out of `net_sup` (`erl_distribution.erl`).
+    ErlEpmd = net_kernel:epmd_module() =:= erl_epmd
+        andalso init:get_argument(no_epmd) =:= error,
     Ref = make_ref(),
     ok = dreamvm_internal:start_distribution(
-           Name, NameDomain, NetTicktime, NetTickIntensity, Hidden, DistListen, Ref),
+           Name, NameDomain, NetTicktime, NetTickIntensity, Hidden, DistListen,
+           ErlEpmd, Ref),
     Started = receive {Ref, Result} -> listen(Result) end,
     case Started of
         ok ->

@@ -145,16 +145,17 @@ impl DistBringup {
 
     /// Binds the listener and registers the name, without accepting connections yet.
     pub(crate) async fn bind(&self, opts: NodeStartOptions) -> Result<BoundNode, DistStartError> {
-        let (epmd_lease, epmd_addr) = self.acquire_epmd().await?;
+        let (epmd_lease, epmd_addr) = self.acquire_epmd(true).await?;
         let node = Arc::new(self.configure(&opts, epmd_addr)?);
         let bound = self.listen(&node).await?;
         Ok(BoundNode::new(node, epmd_lease, bound, epmd_addr))
     }
 
-    /// Configures a `net_kernel:start` node that listens, and provides the EPMD its
-    /// `epmd_module` registers with. `net_kernel` binds and registers it.
+    /// Configures a `net_kernel:start` node that listens, and provides the EPMD
+    /// `erl_epmd` registers with (a custom `epmd_module` needs none). `net_kernel`
+    /// binds and registers it.
     async fn prepare(&self, opts: &NodeStartOptions) -> Result<PreparedNode, DistStartError> {
-        let (epmd_lease, epmd_addr) = self.acquire_epmd().await?;
+        let (epmd_lease, epmd_addr) = self.acquire_epmd(opts.erl_epmd).await?;
         let node = Arc::new(self.configure(opts, epmd_addr)?);
         let dist = &self.config.dist;
         let default_ports = match dist.erl_dist_port.or(self.listen_port) {
@@ -168,15 +169,18 @@ impl DistBringup {
         })
     }
 
-    /// The EPMD this VM hosts or borrows (none with a fixed `ERL_DIST_PORT`), and
-    /// its address.
-    async fn acquire_epmd(&self) -> Result<(Option<EpmdLease>, SocketAddr), DistStartError> {
+    /// The EPMD this VM hosts or borrows when `needed` (never with a fixed
+    /// `ERL_DIST_PORT`), and its address.
+    async fn acquire_epmd(
+        &self,
+        needed: bool,
+    ) -> Result<(Option<EpmdLease>, SocketAddr), DistStartError> {
         let config = &self.config;
         let configured_epmd_addr = config
             .dist
             .epmd
             .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
-        let epmd_lease = if config.dist.erl_dist_port.is_some() {
+        let epmd_lease = if !needed || config.dist.erl_dist_port.is_some() {
             None
         } else {
             Some(

@@ -129,7 +129,7 @@ drive all CLI execution paths over `CoreVm`:
   `gen_server` callbacks are `dreamvm_net_kernel`'s (see
   [`dreamvm-node`](dreamvm-node.md#vm-distribution-hooks-vm_hooks)). Its
   `init/1` asks the VM's `dreamvm_node::NodeVmHooks` (installed by
-  `core_engine`) for a node through `dreamvm_internal:start_distribution/7`;
+  `core_engine`) for a node through `dreamvm_internal:start_distribution/8`;
   `daemon_cmd::dist_bringup` prepares it from the CLI's configuration on Tokio,
   so no scheduler thread blocks, and acquires the EPMD it registers with. A
   listening node is then bound and registered by OTP's `inet_tcp_dist` sequence

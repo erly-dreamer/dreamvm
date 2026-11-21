@@ -169,6 +169,9 @@ pub struct NodeStartOptions {
     /// EPMD. Without it the node only dials out, and one named `undefined@Host`
     /// takes its name from the first peer it reaches.
     pub listen: bool,
+    /// Whether the registrar is OTP's `erl_epmd`, so a listening node needs the
+    /// EPMD the VM hosts or borrows. A custom `epmd_module` needs none.
+    pub erl_epmd: bool,
 }
 
 /// Why a [`NodeBringup`] produced no node: the reason `net_kernel:start` reports.
@@ -1672,6 +1675,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
             net_ticktime: Duration::from_millis(request.net_ticktime_ms),
             tick_intensity: request.tick_intensity,
             listen: request.listen,
+            erl_epmd: request.erl_epmd,
         };
         rt.spawn(async move {
             if options.listen {

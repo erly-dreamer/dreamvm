@@ -1581,6 +1581,9 @@ pub struct CoreDistStartRequest {
     /// `dist_listen`: whether the node accepts connections and registers with
     /// EPMD. A node named `undefined` never listens; its first peer names it.
     pub listen: bool,
+    /// Whether the node's registrar is OTP's `erl_epmd`, which registers with an
+    /// EPMD the VM provides. A custom `epmd_module` needs none.
+    pub erl_epmd: bool,
 }
 
 /// What a send hook answers when the sender must suspend and re-run the send

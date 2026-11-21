@@ -2793,22 +2793,16 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
         }
         // `dreamvm_net_kernel:init/1` (the `net_kernel` child of `net_sup`):
         // `start_distribution(Name, NameDomain, NetTicktimeMs, TickIntensity, Hidden,
-        // DistListen, Ref)` returns `ok` at once; the distribution owner later answers
-        // `{Ref, ok | {listen, Node} | {error, Reason}}`.
-        ("dreamvm_internal", "start_distribution", 7) => {
+        // DistListen, ErlEpmd, Ref)` returns `ok` at once; the distribution owner later
+        // answers `{Ref, ok | {listen, Node} | {error, Reason}}`. `ErlEpmd` says the
+        // registrar is OTP's `erl_epmd`, which needs an EPMD to register with.
+        ("dreamvm_internal", "start_distribution", 8) => {
             let longnames = match env.regs[1].as_atom() {
                 Some(a) if atoms.resolve(a).as_deref() == Some("longnames") => Some(true),
                 Some(a) if atoms.resolve(a).as_deref() == Some("shortnames") => Some(false),
                 _ => None,
             };
-            let hidden = if env.regs[4] == RawWord::atom(ATOM_TRUE) {
-                Some(true)
-            } else if env.regs[4] == RawWord::atom(ATOM_FALSE) {
-                Some(false)
-            } else {
-                None
-            };
-            let listen = match env.regs[5] {
+            let bool_arg = |w: RawWord| match w {
                 w if w == RawWord::atom(ATOM_TRUE) => Some(true),
                 w if w == RawWord::atom(ATOM_FALSE) => Some(false),
                 _ => None,
@@ -2818,9 +2812,10 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
                 longnames,
                 env.regs[2].as_small().filter(|&ms| ms > 0),
                 env.regs[3].as_small().filter(|&n| (1..=1000).contains(&n)),
-                hidden,
-                listen,
-                extract_local_ref_id(env.heap, env.regs[6]),
+                bool_arg(env.regs[4]),
+                bool_arg(env.regs[5]),
+                bool_arg(env.regs[6]),
+                extract_local_ref_id(env.heap, env.regs[7]),
             ) {
                 (
                     Some(name_atom),
@@ -2829,6 +2824,7 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
                     Some(n),
                     Some(hidden),
                     Some(listen),
+                    Some(erl_epmd),
                     Some(ref_id),
                 ) => Some((
                     dreamvm_core_actor::kernel::CoreDistStartRequest {
@@ -2838,6 +2834,7 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
                         tick_intensity: n as u32,
                         hidden,
                         listen,
+                        erl_epmd,
                     },
                     ref_id,
                 )),
