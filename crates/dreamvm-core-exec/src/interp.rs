@@ -2213,7 +2213,14 @@ fn gc_turn_roots_impl(
                 return 0;
             }
         }
-        minor_fallback = !old_generation_takes_mature(env.heap, usage);
+        // OTP's heap holds none of an off-heap queue's unread messages, so their
+        // mature words are not part of what a minor collection must promote.
+        let queued_mature = {
+            let roots = GcRoots::gather(env);
+            let queued = &roots.words[roots.uncharged()];
+            env.heap.mature_words_reached_from(queued)
+        };
+        minor_fallback = !old_generation_takes_mature(env.heap, usage, queued_mature);
         if minor_fallback && !gc_tracers.is_empty() {
             // The minor collection that found no room reports an empty end before
             // the full sweep (`garbage_collect`, erl_gc.c).
@@ -2665,8 +2672,12 @@ fn heap_size_step_after(words: usize) -> usize {
 /// Whether a minor collection can run: the old generation, allocated here when the
 /// heap has mature data and none exists, has room for that mature data
 /// (`minor_collection`, erl_gc.c). Otherwise OTP runs a full sweep instead.
-fn old_generation_takes_mature(heap: &mut RegionOwner, young_usage: usize) -> bool {
-    let mature = heap.young_mature_limit;
+fn old_generation_takes_mature(
+    heap: &mut RegionOwner,
+    young_usage: usize,
+    queued_mature: usize,
+) -> bool {
+    let mature = heap.young_mature_limit.saturating_sub(queued_mature);
     if heap.old.is_empty() && mature != 0 {
         // OTP sizes the first old heap one step past the young usage, which
         // reduces later full sweeps.

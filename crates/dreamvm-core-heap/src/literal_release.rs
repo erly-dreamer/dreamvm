@@ -101,12 +101,17 @@ pub enum CopyTarget {
     /// The old heap, where a literal-area collection puts its copies. Their binaries
     /// count toward neither virtual binary heap until a full sweep.
     Old,
+    /// The old heap, for an unread message's own copies, which OTP keeps in the
+    /// message's heap fragment. As with `Old`, and while only an off-heap queue's unread
+    /// messages reach them, their binaries charge nothing in any collection
+    /// ([`crate::region::BinSlot::deferred`]).
+    UnreadMessage,
 }
 
 fn alloc_words(dst: &mut RegionOwner, target: CopyTarget, words: &[RawWord]) -> usize {
     let (space, top) = match target {
         CopyTarget::Young { .. } => (&mut dst.young, &mut dst.young_top),
-        CopyTarget::Old => (&mut dst.old, &mut dst.old_top),
+        CopyTarget::Old | CopyTarget::UnreadMessage => (&mut dst.old, &mut dst.old_top),
     };
     ensure_proc_vec_space(space, *top, words.len());
     let at = *top;
@@ -118,21 +123,21 @@ fn alloc_words(dst: &mut RegionOwner, target: CopyTarget, words: &[RawWord]) -> 
 fn target_space(target: CopyTarget) -> usize {
     match target {
         CopyTarget::Young { .. } => SPACE_YOUNG,
-        CopyTarget::Old => SPACE_OLD,
+        CopyTarget::Old | CopyTarget::UnreadMessage => SPACE_OLD,
     }
 }
 
 fn target_words(dst: &RegionOwner, target: CopyTarget) -> &[RawWord] {
     match target {
         CopyTarget::Young { .. } => &dst.young[..dst.young_top],
-        CopyTarget::Old => &dst.old[..dst.old_top],
+        CopyTarget::Old | CopyTarget::UnreadMessage => &dst.old[..dst.old_top],
     }
 }
 
 fn target_words_mut(dst: &mut RegionOwner, target: CopyTarget) -> &mut [RawWord] {
     match target {
         CopyTarget::Young { .. } => &mut dst.young[..dst.young_top],
-        CopyTarget::Old => &mut dst.old[..dst.old_top],
+        CopyTarget::Old | CopyTarget::UnreadMessage => &mut dst.old[..dst.old_top],
     }
 }
 
@@ -173,6 +178,11 @@ fn place_literal(
                 CopyTarget::Young { charge: true } => dst.note_refc_bin_young(byte_len),
                 CopyTarget::Young { charge: false } => {}
                 CopyTarget::Old => dst.bins.slots[bin_id as usize].in_old = true,
+                CopyTarget::UnreadMessage => {
+                    let slot = &mut dst.bins.slots[bin_id as usize];
+                    slot.in_old = true;
+                    slot.deferred = true;
+                }
             }
             alloc_words(
                 dst,
@@ -189,7 +199,7 @@ fn place_literal(
                 }) {
                     dst.cold.insert_clone(carrier);
                 }
-                if target == CopyTarget::Old {
+                if matches!(target, CopyTarget::Old | CopyTarget::UnreadMessage) {
                     dst.cold.mark_promoted_old(slot, generation);
                 }
             }
@@ -324,7 +334,7 @@ impl RegionOwner {
     pub fn copy_message_literals(&mut self, root: RawWord, area: &ActiveLiteralArea) -> RawWord {
         let src = LiteralSource::of_area(area);
         if area.contains(root) {
-            return copy_literal_term(self, CopyTarget::Old, src, root, None);
+            return copy_literal_term(self, CopyTarget::UnreadMessage, src, root, None);
         }
         let mut fields: Vec<(usize, usize)> = Vec::new();
         reachable_fields(self, &[root], |space, idx, field| {
@@ -339,7 +349,7 @@ impl RegionOwner {
             } else {
                 &self.young[idx]
             };
-            let copy = copy_literal_term(self, CopyTarget::Old, src, *slot, None);
+            let copy = copy_literal_term(self, CopyTarget::UnreadMessage, src, *slot, None);
             if space == SPACE_OLD {
                 self.old[idx] = copy;
             } else {

@@ -185,6 +185,10 @@ pub struct BinSlot {
     pub next_free: u32,
     pub in_old: bool,
     pub marked_young: bool,
+    /// A copy-literals collection made this reference for an unread message of an
+    /// off-heap queue, the copy OTP puts in the message's own heap fragment. It charges
+    /// nothing until a collection reaches it from outside the queue, after the receive.
+    pub deferred: bool,
 }
 
 /// Per-actor off-heap binary table (`MSO` / `ProcBin` equivalent with `O(1)` indexed access).
@@ -222,6 +226,7 @@ impl OffHeapBinTable {
             slot.next_free = NO_FREE_BIN;
             slot.in_old = false;
             slot.marked_young = false;
+            slot.deferred = false;
             free_idx
         } else {
             let idx = self.slots.len() as u32;
@@ -231,8 +236,24 @@ impl OffHeapBinTable {
                 next_free: NO_FREE_BIN,
                 in_old: false,
                 marked_young: false,
+                deferred: false,
             });
             idx
+        }
+    }
+
+    /// Whether binary `id` charges nothing in this pass: it is [`BinSlot::deferred`] and
+    /// reached only from an off-heap queue's unread messages (`uncharged_pass`). A
+    /// reference from anywhere else ends the deferral.
+    pub(crate) fn defers_charge(&mut self, id: u32, uncharged_pass: bool) -> bool {
+        let Some(slot) = self.slots.get_mut(id as usize) else {
+            return false;
+        };
+        if uncharged_pass {
+            slot.deferred
+        } else {
+            slot.deferred = false;
+            false
         }
     }
 
@@ -1652,6 +1673,41 @@ impl RegionOwner {
         self.old_top
     }
 
+    /// The words of the mature young objects (below `young_mature_limit`) reachable
+    /// from `roots`, each counted once. Only young objects are followed.
+    #[must_use]
+    pub fn mature_words_reached_from(&self, roots: &[RawWord]) -> usize {
+        let young = &self.young[..self.young_top];
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut stack: Vec<RawWord> = roots.to_vec();
+        let mut words = 0;
+        while let Some(w) = stack.pop() {
+            if !w.is_direct_ptr() || w.ptr_space() != SPACE_YOUNG {
+                continue;
+            }
+            let idx = w.ptr_index();
+            if !seen.insert(idx) {
+                continue;
+            }
+            let (fields, total) = if w.tag() == TAG_CONS {
+                (idx..idx + 2, 2)
+            } else {
+                let Some(layout) = young.get(idx).and_then(|h| decode_header_layout(h.0)) else {
+                    continue;
+                };
+                (
+                    idx + layout.traced_start..idx + layout.traced_end,
+                    layout.total_words,
+                )
+            };
+            if idx < self.young_mature_limit {
+                words += total;
+            }
+            stack.extend(fields.filter_map(|f| young.get(f).copied()));
+        }
+        words
+    }
+
     /// The old heap's used words as OTP counts them (`OLD_HTOP - OLD_HEAP`): what
     /// `process_info` reports and what bounds the room a minor collection promotes
     /// into.
@@ -2011,7 +2067,10 @@ impl RegionOwner {
                             let byte_len = RawWord::header_payload(w0.0);
                             let bin_id = to_space[young_scan + 1].0 as u32;
                             let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
-                            surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
+                            if !self.bins.defers_charge(bin_id, uncharged_pass) {
+                                surviving_vheap_young =
+                                    surviving_vheap_young.saturating_add(charge);
+                            }
                         } else if track_cold
                             && let Some((slot, generation)) =
                                 cold_handle_key(&to_space[young_scan..])
@@ -2078,7 +2137,9 @@ impl RegionOwner {
                         if layout.marks_refc_bin {
                             let byte_len = RawWord::header_payload(w0.0);
                             let bin_id = self.old[old_scan + 1].0 as u32;
-                            if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len) {
+                            if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len)
+                                && !self.bins.defers_charge(bin_id, uncharged_pass)
+                            {
                                 self.bin_vheap_old =
                                     self.bin_vheap_old.saturating_add(vheap_charge(charge));
                             }
@@ -2265,7 +2326,9 @@ impl RegionOwner {
                         let byte_len = RawWord::header_payload(w0.0);
                         let bin_id = to_space[scan + 1].0 as u32;
                         let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
-                        surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
+                        if !self.bins.defers_charge(bin_id, uncharged_pass) {
+                            surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
+                        }
                     } else if track_cold
                         && let Some((slot, generation)) = cold_handle_key(&to_space[scan..])
                     {
