@@ -83,6 +83,12 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
+- **Rustler resource binaries copy their bytes once.** `ResourceArc::make_binary`
+  copies the selected bytes when it builds the binary, which keeps the resource
+  alive and decodes back to it. OTP's `enif_make_resource_binary` points the
+  binary into the resource's memory, so `binary:referenced_byte_size/1` reports
+  the resource allocation there and the selected length on DREAM.
+
 - **Retrying an autoloaded module whose `on_load` failed.** When a module that a
   call or `code:ensure_loaded/1` needed fails its `on_load`, every waiting call
   answers once (`{error, on_load_failure}` from `ensure_loaded`), but later calls

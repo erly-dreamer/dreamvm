@@ -1911,7 +1911,7 @@ mod tests {
             ),
         )
         .expect("named VM starts on a private EPMD");
-        assert_eq!(vm.name(), &name);
+        assert_eq!(vm.name(), name);
         assert!(vm.connected_nodes().is_empty());
         let node: Atom = vm
             .node()
