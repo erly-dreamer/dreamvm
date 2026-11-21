@@ -68,11 +68,18 @@ execution and in-VM linked-in drivers over
     `send_timeout_close` as the words it was sent and GETOPTS reports them back,
     as `inet_drv.c` does; behaviour reads them as the C driver tests them.
   - A command's caller tag is any external term and is echoed in
-    `{inet_reply, S, Status, Tag}`. The driver rebuilds atoms, integers that fit
-    a small, tuples, lists, binaries and this node's pids and references; a tag
-    it cannot rebuild or decode gets no reply. The host knows the node's name
-    but not its creation, so a pid or reference naming this node is taken as
-    local whatever its creation.
+    `{inet_reply, S, Status, Tag}`. As `inet_drv.c` does, the port keeps the
+    tag's bytes and decodes them when it replies (`ERL_DRV_EXT2TERM`), through
+    `dreamvm-etf`'s `binary_to_term` decoder against the code server that
+    `CorePortHost::new` is given: its node table, this node's name and creation,
+    and its resource table. Bytes after the term are ignored; an empty tag or
+    bytes that are not an external term get no reply. The decoded slab starts
+    the reply message and the rest is laid out after it.
+  - The drivers' messages are reported to `send` port tracers. A readiness
+    event is one scheduled execution of the port, which `running_ports`
+    tracers see as `{trace, Port, in, 0}` and `{trace, Port, out, 0}` around
+    it; timer expiries and commands from processes are not reported as
+    executions.
   - `TCP_REQ_SENDFILE` backs `file:sendfile/2,5` on a classic socket, through
     OTP's own `file.erl` and `prim_file:sendfile/8`. The port duplicates the raw
     file's descriptor with `pidfd_getfd`, writes the output queued before the
@@ -123,7 +130,8 @@ execution and in-VM linked-in drivers over
 `dreamvm-port` enforces `#![forbid(unsafe_code)]`, using `command-fds` and
 `rustix` on Unix for safe descriptor mapping and `CLOEXEC` / `NONBLOCK` pipe
 configuration. It depends downward on `dreamvm-core-word`, `dreamvm-core-heap`,
-and `dreamvm-core-actor`.
+`dreamvm-etf`, `dreamvm-core-code` (the code server whose tables caller tags
+decode against) and `dreamvm-core-actor`.
 
 ## Verification
 
@@ -138,3 +146,10 @@ and `dreamvm-core-actor`.
   framing, `exit_status`, `nouse_stdio` fd `3`/`4`, backpressure watermarks,
   owner-exit link/monitor teardown, and differential parity against the
   `mise.toml`-pinned OTP `erl`, alongside `tests/oracles/port_oracle.toml`.
+- The classic inet drivers are compared with the pinned OTP by
+  `dream_classic_driver_diff`, `dream_inet_socket_opts_diff` (its
+  `udp_raw_caller_tags` case sends atom, tuple, float, bignum, map, bit string
+  and fun tags), `dream_inet_close_recv_diff`, `dream_inet_udp_ancillary_diff`,
+  `dream_inet_udp_active_passive_diff` and `dream_file_sendfile_diff` in
+  `dreamvm-cli`, and by the OTP corpus's `gen_tcp_*`, `gen_udp_SUITE` and
+  `inet_SUITE` runs.

@@ -7851,18 +7851,24 @@ semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 
 `lib/kernel/test/gen_udp_SUITE.erl`
 
-- **`read_packets`** — ADDRESS. The case sends 30000 datagrams and counts how many the receiving port
-delivers per read with `{read_packets, N}`, tracing the port's sends; DREAM's
-run is aborted by the timetrap before it reports.
+- **`read_packets`** — ADDRESS. The case starts a peer node, sends 30000 datagrams from it and counts how
+many the receiving port delivers per execution with `{read_packets, N}`,
+tracing the port's sends and `running_ports` scheduling. DREAM's run is aborted
+by the timetrap in `kernel_test_lib:start_node/3`'s `global:sync/0`: DREAM
+orders a local pid before every external pid where OTP orders pids by serial,
+number and node, so the two `global` lockers build different lock ids and
+neither lock is set. The sender's fun closes over a tuple, and a remote spawn
+of such a fun onto a DREAM node then crashes that node.
 
-ADDRESS. udp_inet's read_packets batching, or the port send tracing the case
-observes it through, does not finish as OTP's does.
+ADDRESS. Pid term order and inbound fun spawns, not udp_inet: the case body
+(`do_read_packets`) passes against a C BEAM sender node.
 - **`t_kernel_options`** — ADDRESS. The case starts a peer node with `-kernel inet_default_udp_options` and
 reads the resulting buffer and recbuf over rpc; DREAM's run is aborted by the
-timetrap before it reports.
+timetrap in `kernel_test_lib:start_node/3`'s `global:sync/0`, which never
+completes because DREAM's pid order differs from OTP's (see `read_packets`).
 
-ADDRESS. The peer start with kernel options, or the default options it applies
-to udp_inet, does not complete as OTP's does.
+ADDRESS. Pid term order, not udp_inet: a DREAM node started with those kernel
+options reports the same buffer and recbuf as OTP's.
 
 ### `global_group_SUITE.erl`
 

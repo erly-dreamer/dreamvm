@@ -90,10 +90,10 @@ is no longer seeded. Open items:
 - `dream_classic_driver_diff`'s two `wrapper_backend` cases expect `gen_tcp`
   and `gen_udp` to become undefined after `code:delete/1` and `code:purge/1`
   with an empty path; DREAM keeps them preloaded. That is code-authority work.
-- A caller tag holding a float, bignum, map, fun, bit string, port or remote
-  identifier gets no `inet_reply`, where OTP echoes it; the driver's term
-  builder lacks those shapes.
-- `gen_udp_SUITE:read_packets` and `t_kernel_options` abort;
+- `gen_udp_SUITE:read_packets` and `t_kernel_options` abort in
+  `kernel_test_lib:start_node/3`'s `global:sync/0`, outside the driver (see
+  the pid-order and remote-spawn items under correctness and parity work).
+  `do_read_packets` itself passes with a C BEAM sender node.
   `gen_tcp_socket_SUITE` overruns its budget on a loaded host, its `socket`
   group (the NIF backend) being the slow part; that is host load, not the
   driver.
@@ -244,6 +244,21 @@ consumer without duplicating canonical identity types (`ADR 0004`).
 - **Argon2 direct-MFA version edge.** RustCrypto 0.5 models Argon2 versions 16
   and 19 (exact in DREAM) and returns `-26` for uncommon raw version integers;
   revisit when the upstream crate exposes arbitrary version numbers.
+- **Pid order across nodes.** `compare.rs`'s `cmp_port_or_pid` orders every
+  local pid before every external one, and two external pids by node slot
+  first. OTP orders pids by serial, then number, then node (`pid_common` in
+  `utils.c`). `global`'s lockers each sort `[self(), HisLocker]` into the lock
+  id, so a DREAM node and its peer build different ids, neither lock is set,
+  and `global:sync/0` waits forever with the peer `pending`. This blocks every
+  corpus case that starts a peer through `kernel_test_lib:start_node/3`.
+- **Remote spawn of a fun with a boxed free variable.** A `DOP_SPAWN_REQUEST`
+  to a DREAM node whose fun closes over a tuple (`spawn(Node, fun() -> T end)`)
+  kills the child, and the uncaught-exception report then panics the VM in
+  `copy_owner_to_slab_rec` ("valid header in DetachedTerm::from_owner").
+  The same fun sent as a message runs correctly.
+- **Local fun equality after `binary_to_term`.** For a local fun `F`, even one
+  with no free variables, `binary_to_term(term_to_binary(F)) =:= F` is `false`
+  where OTP answers `true`.
 - **Trace-session handle parity.** Validate `trace_session_create/3` name,
   tracer, and options, use monotonic weak identity and true Erlang reference
   semantics for strong handles, and scope handles explicitly per VM.
