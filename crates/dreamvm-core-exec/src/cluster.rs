@@ -13491,11 +13491,7 @@ fn collect_on_request(
     let ((reclaimed, killed), events) = with_signal_env(actor, &mut scope, |env, kctx| {
         let before = env.heap.young_top + env.heap.old_top;
         crate::trace_ops::run_gc_with_trace(env, Some(kctx), |e| {
-            if major {
-                gc_turn_roots_full(e, 0, false);
-            } else {
-                gc_turn_roots(e, None, 0);
-            }
+            crate::interp::gc_on_request(e, major);
         });
         let after = env.heap.young_top + env.heap.old_top;
         (before.saturating_sub(after), exceeds_max_heap_kill(env))

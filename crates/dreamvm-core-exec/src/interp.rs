@@ -2036,6 +2036,19 @@ pub fn exceeds_max_heap_kill(env: &InterpTurnEnv<'_, '_>) -> bool {
         .is_some_and(|cold| cold.max_heap_reached.is_some())
 }
 
+/// Who asked for a collection, which decides the stack it sees.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GcCaller {
+    /// The running code: a heap test or a BIF. OTP's x86-64 JIT runs these on
+    /// the process's native stack after a call into shared code, so the stack
+    /// it collects with holds that call's return address too
+    /// (`emit_garbage_collect` and `emit_enter_runtime`, beam/jit/x86).
+    Code,
+    /// Another process's request or a literal-area release, which a process
+    /// handles while it is not running (`erts_proc_sys_task`, erl_process.c).
+    Signal,
+}
+
 #[inline(never)]
 #[cold]
 pub fn gc_turn_roots(
@@ -2043,7 +2056,7 @@ pub fn gc_turn_roots(
     overflow: Option<&OverflowScratch>,
     min_free_after: usize,
 ) {
-    gc_turn_roots_impl(env, overflow, min_free_after, false, false);
+    gc_turn_roots_impl(env, overflow, min_free_after, false, false, GcCaller::Code);
 }
 
 #[inline(never)]
@@ -2053,7 +2066,22 @@ pub fn gc_turn_roots_full(
     min_free_after: usize,
     shrink_to_live: bool,
 ) {
-    gc_turn_roots_impl(env, None, min_free_after, true, shrink_to_live);
+    gc_turn_roots_impl(
+        env,
+        None,
+        min_free_after,
+        true,
+        shrink_to_live,
+        GcCaller::Code,
+    );
+}
+
+/// A collection another process requested with `garbage_collect/1,2`, full
+/// when `major` is set.
+#[inline(never)]
+#[cold]
+pub fn gc_on_request(env: &mut InterpTurnEnv<'_, '_>, major: bool) {
+    gc_turn_roots_impl(env, None, 0, major, false, GcCaller::Signal);
 }
 
 fn gc_turn_roots_impl(
@@ -2062,6 +2090,7 @@ fn gc_turn_roots_impl(
     min_free_after: usize,
     full_gc: bool,
     shrink_to_live: bool,
+    caller: GcCaller,
 ) {
     cold_path();
     // A delayed collection satisfies the need in a heap fragment
@@ -2086,7 +2115,9 @@ fn gc_turn_roots_impl(
     // falls back to a full sweep too.
     let full_requested = full_gc || env.heap.minor_gc_count as usize >= fullsweep_after(env);
     let usage = env.heap.young_top + overflow.map_or(0, |ov| ov.words.len());
-    let stack_words = env.stack_words();
+    // Hibernation has discarded the stack, return address included.
+    let return_address = caller == GcCaller::Code && !shrink_to_live;
+    let stack_words = env.stack_words() + usize::from(return_address);
     let min_heap = process_min_heap_size(env);
     let gc_tracers = crate::trace_ops::gc_tracers(env);
     let words_before = env.heap.young_top + env.heap.old_top;
@@ -2107,11 +2138,24 @@ fn gc_turn_roots_impl(
     let mut minor_fallback = false;
     if !full_requested {
         if !gc_tracers.is_empty() {
-            crate::trace_ops::record_gc_trace(env, &gc_tracers, "gc_minor_start", min_free_after);
+            crate::trace_ops::record_gc_trace(
+                env,
+                stack_words,
+                &gc_tracers,
+                "gc_minor_start",
+                min_free_after,
+            );
         }
         if check_max_heap {
             let reached = minor_max_heap_reach(env.heap, max_heap_usage, min_free_after, min_heap);
-            if refuse_at_max_heap(env, &gc_tracers, max_heap, reached, min_free_after) {
+            if refuse_at_max_heap(
+                env,
+                stack_words,
+                &gc_tracers,
+                max_heap,
+                reached,
+                min_free_after,
+            ) {
                 return;
             }
         }
@@ -2119,7 +2163,7 @@ fn gc_turn_roots_impl(
         if minor_fallback && !gc_tracers.is_empty() {
             // The minor collection that found no room reports an empty end before
             // the full sweep (`garbage_collect`, erl_gc.c).
-            crate::trace_ops::record_gc_trace(env, &gc_tracers, "gc_minor_end", 0);
+            crate::trace_ops::record_gc_trace(env, stack_words, &gc_tracers, "gc_minor_end", 0);
         }
     }
     let full_gc = full_requested || minor_fallback;
@@ -2127,7 +2171,13 @@ fn gc_turn_roots_impl(
         .then(|| full_sweep_young_words(env.heap, usage, stack_words, min_heap));
     if full_gc {
         if !gc_tracers.is_empty() {
-            crate::trace_ops::record_gc_trace(env, &gc_tracers, "gc_major_start", min_free_after);
+            crate::trace_ops::record_gc_trace(
+                env,
+                stack_words,
+                &gc_tracers,
+                "gc_major_start",
+                min_free_after,
+            );
         }
         if check_max_heap && let Some(new_sz) = full_block {
             let heap = &*env.heap;
@@ -2143,7 +2193,14 @@ fn gc_turn_roots_impl(
                 new_heap_words: new_sz,
                 new_old_heap_words: 0,
             };
-            if refuse_at_max_heap(env, &gc_tracers, max_heap, reached, min_free_after) {
+            if refuse_at_max_heap(
+                env,
+                stack_words,
+                &gc_tracers,
+                max_heap,
+                reached,
+                min_free_after,
+            ) {
                 return;
             }
         }
@@ -2213,10 +2270,10 @@ fn gc_turn_roots_impl(
         cs.record_garbage_collection(reclaimed as u64);
     }
     if !gc_tracers.is_empty() {
-        crate::trace_ops::record_gc_trace(env, &gc_tracers, end_tag, reclaimed);
+        crate::trace_ops::record_gc_trace(env, stack_words, &gc_tracers, end_tag, reclaimed);
     }
     if monitored {
-        record_monitored_gc(env, monitor, gc_since);
+        record_monitored_gc(env, stack_words, monitor, gc_since);
     }
 }
 
@@ -2228,6 +2285,7 @@ fn gc_turn_roots_impl(
 #[cold]
 fn record_monitored_gc(
     env: &InterpTurnEnv<'_, '_>,
+    stack_words: usize,
     monitor: GcWatch,
     since: Option<std::time::Instant>,
 ) {
@@ -2246,7 +2304,7 @@ fn record_monitored_gc(
         return;
     }
     let [old_block, block, mbuf, _recent, stack, old, young, ..] =
-        crate::emulator_log::gc_info_values(heap, env.stack_words()).map(|v| v as u64);
+        crate::emulator_log::gc_info_values(heap, stack_words).map(|v| v as u64);
     record_gc(GcEvent {
         pid: env.self_pid,
         long_gc,
@@ -2387,7 +2445,7 @@ impl GcRoots {
 /// that old heap before it is allocated. Returns `false`, having copied nothing, when
 /// that check says the process must be killed.
 pub fn gc_copy_literal_area(env: &mut InterpTurnEnv<'_, '_>, area: &ActiveLiteralArea) -> bool {
-    gc_turn_roots_impl(env, None, 0, true, false);
+    gc_turn_roots_impl(env, None, 0, true, false, GcCaller::Signal);
     if env
         .cold_suspended
         .as_ref()
@@ -2474,6 +2532,7 @@ fn off_heap_queue_words(env: &mut InterpTurnEnv<'_, '_>) -> usize {
 /// delayed collection does, and returns `true`.
 fn refuse_at_max_heap(
     env: &mut InterpTurnEnv<'_, '_>,
+    stack_words: usize,
     gc_tracers: &[(u32, RawWord)],
     setting: MaxHeapSize,
     reached: MaxHeapReached,
@@ -2488,7 +2547,7 @@ fn refuse_at_max_heap(
         return false;
     }
     if !gc_tracers.is_empty() {
-        let mut info = crate::emulator_log::gc_info_values(env.heap, env.stack_words());
+        let mut info = crate::emulator_log::gc_info_values(env.heap, stack_words);
         info[0] += reached.new_old_heap_words;
         info[1] += reached.new_heap_words;
         crate::trace_ops::record_gc_trace_info(env, gc_tracers, "gc_max_heap_size", 0, info);

@@ -722,11 +722,12 @@ pub(crate) fn gc_tracers(env: &InterpTurnEnv<'_, '_>) -> Vec<(u32, RawWord)> {
 /// was asked to make room for at a start, and the words it freed at an end.
 pub(crate) fn record_gc_trace(
     env: &mut InterpTurnEnv<'_, '_>,
+    stack_words: usize,
     tracers: &[(u32, RawWord)],
     tag: &str,
     word_size: usize,
 ) {
-    let values = crate::emulator_log::gc_info_values(env.heap, env.stack_words());
+    let values = crate::emulator_log::gc_info_values(env.heap, stack_words);
     record_gc_trace_info(env, tracers, tag, word_size, values);
 }
 
