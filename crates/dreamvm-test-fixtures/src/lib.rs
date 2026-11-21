@@ -207,6 +207,10 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // A received message whose fragment outgrows the free heap is collected at the
     // receiver's next schedule-in. Source: sources/received_fragment_collection.erl.
     "received_fragment_collection",
+    // A loading process that on_load mails while it waits gets one load and its
+    // own answer. Sources: sources/code_load_caller_mail{,_target}.erl.
+    "code_load_caller_mail",
+    "code_load_caller_mail_target",
     // `erts_debug:breakpoint/2` differential: the probe (its own error handler)
     // and the module it marks, which `int:i/1` interprets (compiled with
     // `debug_info`). Sources: sources/erts_debug_breakpoint_{test,target}.erl.

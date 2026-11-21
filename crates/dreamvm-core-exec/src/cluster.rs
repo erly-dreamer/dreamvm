@@ -9589,6 +9589,7 @@ impl SchedulerShard {
                 {
                     if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
                         actor.hot.status = ActorStatus::WaitingRecv;
+                        actor.cold_mut().parked_on_code_op = true;
                     }
                     if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
                         self.sync_pid_slot_telemetry(actor, slot_idx);

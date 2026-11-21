@@ -1987,6 +1987,13 @@ pub struct ColdSuspendedState {
     /// Parked by a `port_command` or `Port !` on a busy port: only the port's resume
     /// signal wakes the process, as `erts_suspend` does, so the command retries then.
     pub parked_on_busy_port: bool,
+    /// Parked until the code coordinator answers its load, purge, delete, or
+    /// `on_load` finish. Only the coordinator's [`Actor::wake_from_park`] resumes
+    /// it: a message arriving meanwhile would re-run the call before its answer
+    /// exists and stage the operation again. OTP's caller waits for
+    /// `code_server`'s reply in a receive that other messages do not end
+    /// (`code_server:call/1`).
+    pub parked_on_code_op: bool,
     pub last_fault_pc: u32,
     /// The fault code a process that faulted stopped with, which a monitor set up
     /// on it afterwards reports.
@@ -2132,6 +2139,7 @@ impl ColdSuspendedState {
                 system_process: false,
                 explicit_unalias_aliases: Vec::new_in(OriginAlloc::new()),
                 parked_on_busy_port: false,
+                parked_on_code_op: false,
                 last_fault_pc: 0,
                 fault_code: 0,
                 reductions_overdraft: 0,
@@ -3118,7 +3126,7 @@ impl Actor {
             .exec
             .cold_suspended
             .as_ref()
-            .is_some_and(|c| c.parked_on_busy_port)
+            .is_some_and(|c| c.parked_on_busy_port || c.parked_on_code_op)
         {
             return false;
         }
@@ -3150,6 +3158,9 @@ impl Actor {
     /// suspended, in which case it becomes runnable when resumed. Returns whether the
     /// caller should enqueue it now.
     pub fn wake_from_park(&mut self) -> bool {
+        if let Some(cold) = self.exec.cold_suspended.as_mut() {
+            cold.parked_on_code_op = false;
+        }
         if self.hot.status == ActorStatus::Suspended {
             if let Some(cold) = self.exec.cold_suspended.as_mut() {
                 cold.suspend_prior_status = ActorStatus::Runnable;

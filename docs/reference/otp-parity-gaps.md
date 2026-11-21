@@ -122,6 +122,16 @@ flagged inside a row is tracked in `backlog.md`.
   the code path changes. OTP's `code_server` reads the file and runs `on_load`
   again on each request, so a later attempt can succeed.
 
+- **Reloading the current bytes of a module with `on_load`.** When
+  `code:load_binary/3` loads the bytes that are already current, and those
+  bytes have an `on_load` function, it answers `{module, Mod}` but does not run
+  `on_load` again. OTP installs a new instance and runs `on_load` on every load.
+  `erlang:finish_loading/1` treats an `on_load` image whose bytes match the
+  current generation as a re-run of its own call and does not install it.
+  Closing the gap means identifying a re-run by its pending answer rather than
+  by the image's content. `dream_code_load_caller_mail_diff` loads distinct
+  outcomes and leaves out this reload.
+
 - **Break menu `(i)nfo` sections.** `break.c::info` prints `erts_memory`,
   then hash- and index-table statistics for the atom, module and export
   tables, the register, fun, node and distribution tables, and the
