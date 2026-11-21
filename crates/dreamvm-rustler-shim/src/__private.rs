@@ -284,7 +284,10 @@ impl CoreProcessHost for VmProcessHost<'_> {
         if !(self.state.callbacks.is_alive)(target_pid) {
             return false;
         }
-        (self.state.callbacks.send_slab)(target_pid, slab)
+        // The send is the calling process's signal, so it keeps order with the
+        // signals its turn has already queued.
+        let send_slab = Arc::clone(&self.state.callbacks.send_slab);
+        dreamvm_core_bif::turn_signals::send_in_order(move || send_slab(target_pid, slab))
     }
 
     #[inline]

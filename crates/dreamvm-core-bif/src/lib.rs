@@ -23,6 +23,7 @@ pub mod registry;
 #[doc(hidden)]
 pub mod scheduler_thread;
 pub mod stdlib_ext;
+pub mod turn_signals;
 pub mod yielding_binary;
 pub mod yielding_iodata;
 pub mod yielding_lists;

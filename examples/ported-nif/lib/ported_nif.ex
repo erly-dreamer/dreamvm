@@ -903,6 +903,60 @@ defmodule PortedNif do
   @doc false
   def rustler_init_report_probe, do: Native.init_report()
 
+  # A NIF's send from the calling process is that process's signal, so it keeps
+  # order with the signals the process sent before it: an exit signal, and the
+  # trace flags `erlang:trace/3` set on the receiver.
+  @doc false
+  def rustler_signal_order_probe do
+    caller = self()
+
+    receiver =
+      spawn(fn ->
+        Process.flag(:trap_exit, true)
+        send(caller, :signal_order_receiver_ready)
+        seen = for _ <- 1..2, do: receive(do: (message -> message))
+        send(caller, {:signal_order_received, seen})
+      end)
+
+    receive do
+      :signal_order_receiver_ready -> :ok
+    end
+
+    true = Process.exit(receiver, :first)
+    true = Native.send_message(receiver, :second)
+
+    exit_then_send =
+      receive do
+        {:signal_order_received, [{:EXIT, from, reason}, second]} ->
+          [{:EXIT, from == caller, reason}, second]
+
+        {:signal_order_received, other} ->
+          {:unexpected, length(other)}
+      after
+        5_000 -> :timeout
+      end
+
+    traced = spawn(fn -> receive(do: (:stop -> :ok)) end)
+    1 = :erlang.trace(traced, true, [:receive, {:tracer, self()}])
+    true = Native.send_message(traced, :one)
+    true = Native.send_message(traced, :two)
+    send(traced, :stop)
+    trace_then_send = traced_receives(traced, [])
+
+    result = {exit_then_send, trace_then_send}
+    {[{:EXIT, true, :first}, :second], [:one, :two, :stop]} = result
+    result
+  end
+
+  defp traced_receives(pid, seen) do
+    receive do
+      {:trace, ^pid, :receive, :stop} -> Enum.reverse([:stop | seen])
+      {:trace, ^pid, :receive, message} -> traced_receives(pid, [message | seen])
+    after
+      5_000 -> {:timeout, Enum.reverse(seen)}
+    end
+  end
+
   @doc false
   def rustler_scheduler_thread_probe do
     normal = Native.scheduler_thread_normal()

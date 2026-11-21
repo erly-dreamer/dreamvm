@@ -56,6 +56,9 @@ pub enum KernelTurnEvent {
         target: RawWord,
         payload: DetachedTerm,
     },
+    /// A signal a native function sent for the process during the turn
+    /// ([`dreamvm_core_bif::turn_signals`]), delivered in its place among the turn's events.
+    Deferred(dreamvm_core_bif::turn_signals::DeferredSignal),
     TracedSend {
         target: RawWord,
         payload: DetachedTerm,
@@ -146,7 +149,10 @@ impl KernelTurnEvent {
             | Self::TargetRequest { target, .. }
             | Self::PortExit { target, .. } => Some(*target),
             Self::TraceDeliver { tracer, .. } => Some(*tracer),
-            Self::AliasSend { .. } | Self::TracedAliasSend { .. } | Self::AliasExit { .. } => None,
+            Self::AliasSend { .. }
+            | Self::TracedAliasSend { .. }
+            | Self::AliasExit { .. }
+            | Self::Deferred(_) => None,
         }
     }
 }
@@ -9351,6 +9357,11 @@ impl SchedulerShard {
         // turn's results, as OTP queues the notice inside the retiring BIF.
         self.notify_literal_area_collector(pid);
         // Flush ordered `KernelTurnEvent`s BEFORE actor exit signals so causal FIFO holds!
+        // Every BIF closed the scope it ran in, so no native send is left behind.
+        debug_assert!(
+            dreamvm_core_bif::turn_signals::is_idle(),
+            "a turn ended inside a turn-signal scope"
+        );
         for ev in events.drain(..) {
             self.dispatch_turn_event(slot_idx, pid, ev);
         }
@@ -9644,6 +9655,7 @@ impl SchedulerShard {
             .unwrap_or((0, 0));
 
         match ev {
+            KernelTurnEvent::Deferred(signal) => signal(),
             KernelTurnEvent::Send { target, payload } => {
                 if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
                     self.flight_ring.record(
