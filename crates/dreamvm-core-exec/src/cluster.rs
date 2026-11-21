@@ -3713,16 +3713,11 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             {
                 let _ = cs.literal_area_collector.set(child_pid);
             }
-            let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
-                Vec::with_capacity_in(raw_args.len(), OriginAlloc::new());
-            for a in raw_args {
-                det_args.push(DetachedTerm::from_owner_sharing_literals(env.heap, a));
-            }
+            let arity = raw_args.len();
+            let det_args = DetachedTerm::from_owner_sharing_literals(env.heap, env.regs[2]);
             // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`.
-            if let (Ok(arity), Some(slot)) = (
-                u8::try_from(det_args.len()),
-                kctx.dir.slot_for_pid(child_pid),
-            ) {
+            if let (Ok(arity), Some(slot)) = (u8::try_from(arity), kctx.dir.slot_for_pid(child_pid))
+            {
                 slot.set_initial_call(m_atom, f_atom, arity);
             }
             let trace = spawn_trace(env, kctx.dir, false);
@@ -3734,6 +3729,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     mod_atom: m_atom,
                     fun_atom: f_atom,
                     args: det_args,
+                    arity,
                 },
                 initial_link: None,
                 initial_remote_link: None,
@@ -4431,11 +4427,8 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             } else {
                 None
             };
-            let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
-                Vec::with_capacity_in(raw_args.len(), OriginAlloc::new());
-            for a in raw_args {
-                det_args.push(DetachedTerm::from_owner_sharing_literals(env.heap, a));
-            }
+            let arity = raw_args.len();
+            let det_args = DetachedTerm::from_owner_sharing_literals(env.heap, env.regs[2]);
             let initial_monitor = if do_mon {
                 ensure_cold_state(env.cold_suspended)
                     .outbound_monitors
@@ -4461,10 +4454,8 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             );
             let reply_tag = env.saved_words.pop().unwrap_or(reply_tag);
             // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`.
-            if let (Ok(arity), Some(slot)) = (
-                u8::try_from(det_args.len()),
-                kctx.dir.slot_for_pid(child_pid),
-            ) {
+            if let (Ok(arity), Some(slot)) = (u8::try_from(arity), kctx.dir.slot_for_pid(child_pid))
+            {
                 slot.set_initial_call(m_atom, f_atom, arity);
             }
             note_inherited_tracers(kctx.dir, child_pid, &trace);
@@ -4475,6 +4466,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     mod_atom: m_atom,
                     fun_atom: f_atom,
                     args: det_args,
+                    arity,
                 },
                 initial_link,
                 initial_remote_link: None,
@@ -5717,10 +5709,7 @@ fn spawn_closure_with_opts(
     kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
         pid: child_pid,
         slot_idx,
-        target: SpawnTarget::BeamClosure {
-            fun: det_fun,
-            args: Vec::new_in(OriginAlloc::new()),
-        },
+        target: SpawnTarget::BeamClosure { fun: det_fun },
         initial_link,
         initial_remote_link: None,
         initial_monitor,
@@ -5902,11 +5891,8 @@ fn spawn_mfa_with_opts(
         None
     };
     let arity_u8 = raw_args.len() as u8;
-    let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
-        Vec::with_capacity_in(raw_args.len(), OriginAlloc::new());
-    for a in raw_args {
-        det_args.push(DetachedTerm::from_owner_sharing_literals(env.heap, a));
-    }
+    let arity = raw_args.len();
+    let det_args = DetachedTerm::from_owner_sharing_literals(env.heap, args_w);
     let mut args_reloc = args_w;
     let (initial_monitor, ret_word) = if do_mon {
         let mon_ref_id = alloc_kernel_ref_id();
@@ -5939,10 +5925,7 @@ fn spawn_mfa_with_opts(
     args_reloc = env.saved_words.pop().unwrap_or(args_reloc);
     let ret_word = env.saved_words.pop().unwrap_or(ret_word);
     // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`.
-    if let (Ok(arity), Some(slot)) = (
-        u8::try_from(det_args.len()),
-        kctx.dir.slot_for_pid(child_pid),
-    ) {
+    if let (Ok(arity), Some(slot)) = (u8::try_from(arity), kctx.dir.slot_for_pid(child_pid)) {
         slot.set_initial_call(m_atom, f_atom, arity);
     }
     note_inherited_tracers(kctx.dir, child_pid, &trace);
@@ -5953,6 +5936,7 @@ fn spawn_mfa_with_opts(
             mod_atom: m_atom,
             fun_atom: f_atom,
             args: det_args,
+            arity,
         },
         initial_link,
         initial_remote_link: None,
@@ -7919,14 +7903,16 @@ impl SchedulerShard {
         }
     }
 
-    /// A BEAM child entering `module` at `entry_pc` with `args` in `X0..`.
+    /// A BEAM child entering `module` at `entry_pc` with the elements of the
+    /// argument list `args` in `X0..`. The list is copied onto the new heap first,
+    /// as `erl_create_process` copies it, and stays there unreferenced.
     fn new_spawned_beam_actor(
         &self,
         req: &PendingSpawn,
         module: Arc<CodeModule>,
         active_mod_id: u32,
         entry_pc: u32,
-        args: &[DetachedTerm],
+        args: &DetachedTerm,
     ) -> Actor {
         let mut actor = Actor::new_beam(req.pid, module, req.young_cap, req.old_cap);
         actor
@@ -7937,9 +7923,10 @@ impl SchedulerShard {
             beam.active_mod_id = active_mod_id;
         }
         actor.hot.pc = entry_pc;
-        actor.reserve_x_regs(args.len());
-        for (i, det) in args.iter().enumerate() {
-            let w = det.materialize_into(&mut actor.exec.heap);
+        let list = args.materialize_into(&mut actor.exec.heap);
+        let words = unpack_proper_list(&actor.exec.heap, list).unwrap_or_default();
+        actor.reserve_x_regs(words.len());
+        for (i, w) in words.into_iter().enumerate() {
             actor.set_reg(i, w);
         }
         actor.hot.young_top = actor.exec.heap.young_used() as u32;
@@ -7953,7 +7940,7 @@ impl SchedulerShard {
         req: &PendingSpawn,
         mod_atom: u32,
         fun_atom: u32,
-        args: &[DetachedTerm],
+        args: &DetachedTerm,
     ) -> Actor {
         self.apply_actor(
             req.pid,
@@ -7965,6 +7952,8 @@ impl SchedulerShard {
         )
     }
 
+    /// A BEAM child that runs `erlang:apply(M, F, Args)` with `args` copied onto
+    /// its heap.
     fn apply_actor(
         &self,
         pid: RawWord,
@@ -7972,7 +7961,7 @@ impl SchedulerShard {
         old_cap: usize,
         mod_atom: u32,
         fun_atom: u32,
-        args: &[DetachedTerm],
+        args: &DetachedTerm,
     ) -> Actor {
         let apply = Arc::new(CodeModule::new_ext_call_trampoline(
             dreamvm_core_word::ATOM_ERLANG,
@@ -7985,22 +7974,7 @@ impl SchedulerShard {
             beam.active_mod_id = u32::MAX;
         }
         actor.hot.pc = 0;
-        let heap = &mut actor.exec.heap;
-        let words: Vec<RawWord> = args.iter().map(|d| d.materialize_into(heap)).collect();
-        // Reserve the cons cells up front so the list is built in place on the young heap.
-        let need = heap.young_top + 2 * words.len();
-        if heap.young.len() < need {
-            heap.young.resize(need, RawWord(0));
-        }
-        let list = heap
-            .with_heap_mut(|h| {
-                words
-                    .iter()
-                    .rev()
-                    .fold(RawWord::nil(), |tail, &head| h.alloc_cons(head, tail))
-            })
-            .and_then(|(list, overflow)| overflow.is_none().then_some(list))
-            .unwrap_or(RawWord::nil());
+        let list = args.materialize_into(&mut actor.exec.heap);
         actor.set_reg(0, RawWord::atom(mod_atom));
         actor.set_reg(1, RawWord::atom(fun_atom));
         actor.set_reg(2, list);
@@ -8013,9 +7987,10 @@ impl SchedulerShard {
         if let SpawnTarget::BeamMfa {
             mod_atom,
             fun_atom,
-            args,
+            arity,
+            ..
         } = &req.target
-            && let Ok(arity) = u8::try_from(args.len())
+            && let Ok(arity) = u8::try_from(*arity)
             && !crate::beam_ops::is_native_bif_mfa_with_cs(
                 Some(&self.atoms),
                 Some(&self.code_server),
@@ -8063,8 +8038,9 @@ impl SchedulerShard {
                 mod_atom,
                 fun_atom,
                 ref args,
+                arity,
             } => {
-                let arity = u8::try_from(args.len()).ok();
+                let arity = u8::try_from(arity).ok();
                 if let Some(arity) = arity
                     && crate::beam_ops::is_native_bif_mfa_with_cs(
                         Some(&self.atoms),
@@ -8100,8 +8076,8 @@ impl SchedulerShard {
                     Ok(self.new_spawned_apply_actor(&req, mod_atom, fun_atom, args))
                 }
             }
-            SpawnTarget::BeamClosure { ref fun, ref args } => {
-                if let Some(apply_args) = self.closure_badarity_apply(fun, args, req.young_cap) {
+            SpawnTarget::BeamClosure { ref fun } => {
+                if let Some(apply_args) = self.closure_badarity_apply(fun, req.young_cap) {
                     // OTP's child runs `erlang:apply(Fun, Args)`; a fun of another arity
                     // ends it with `{badarity, {Fun, Args}}` from that call.
                     let apply = self.atoms.intern("apply");
@@ -8112,7 +8088,7 @@ impl SchedulerShard {
                         &apply_args,
                     ))
                 } else {
-                    self.build_closure_actor(req.pid, fun, args, req.young_cap, req.old_cap)
+                    self.build_closure_actor(req.pid, fun, req.young_cap, req.old_cap)
                 }
             }
             SpawnTarget::BeamOnLoad {
@@ -8328,12 +8304,13 @@ impl SchedulerShard {
 
     /// `[Fun, Args]` for `erlang:apply/2` when the local fun `fun_det` takes a
     /// number of arguments other than `args_det` holds; `None` otherwise.
+    /// For a fun that takes arguments, the list `[Fun, []]` its child applies
+    /// `erlang:apply/2` to, so that call raises `badarity`; `None` otherwise.
     fn closure_badarity_apply(
         &self,
         fun_det: &DetachedTerm,
-        args_det: &[DetachedTerm],
         young_cap: usize,
-    ) -> Option<[DetachedTerm; 2]> {
+    ) -> Option<DetachedTerm> {
         let mut heap = RegionOwner::with_literals(young_cap, 0, self.code_server.global_literals());
         let fun_w = fun_det.materialize_into(&mut heap);
         let (flags, packed) = heap
@@ -8354,43 +8331,27 @@ impl SchedulerShard {
         };
         let code = self.code_server.fun_code(mod_id)?;
         let lam = *code.lambdas().get((packed >> 32) as usize)?;
-        if usize::from(lam.arity) == args_det.len() {
+        if lam.arity == 0 {
             return None;
         }
-        let words: Vec<RawWord> = args_det
-            .iter()
-            .map(|d| d.materialize_into(&mut heap))
-            .collect();
-        // Room for the list's cells, so none spills where the copy would not see it.
-        dreamvm_core_heap::region::ensure_proc_vec_space(
-            &mut heap.young,
-            heap.young_top,
-            2 * words.len() + 16,
-        );
-        let (list, _) = heap.with_heap_mut(|h| {
-            let mut list = RawWord::nil();
-            for &w in words.iter().rev() {
-                list = h.alloc_cons(w, list);
-            }
-            list
-        })?;
-        Some([
-            DetachedTerm::from_owner(&mut heap, fun_w),
-            DetachedTerm::from_owner(&mut heap, list),
-        ])
+        let list = alloc_list(&mut heap, &[fun_w, RawWord::nil()]);
+        Some(DetachedTerm::from_owner(&mut heap, list))
     }
 
+    /// The child of `spawn(Fun)`, which runs `erlang:apply(Fun, [])`. Its heap
+    /// holds what `erl_create_process` copies: the fun and the cell of the list
+    /// `[Fun, []]` whose tail `erlang.erl` builds as a literal.
     fn build_closure_actor(
         &self,
         pid: RawWord,
         fun_det: &DetachedTerm,
-        args_det: &[DetachedTerm],
         young_cap: usize,
         old_cap: usize,
     ) -> Result<Actor, DetachedTerm> {
         let mut temp_heap =
             RegionOwner::with_literals(young_cap, old_cap, self.code_server.global_literals());
         let fun_w = fun_det.materialize_into(&mut temp_heap);
+        let _ = alloc_list(&mut temp_heap, &[fun_w]);
         let decoded = temp_heap
             .with_turn_read(fun_w, |read, _| {
                 let s = read.space_slice(fun_w.0);
@@ -8414,7 +8375,7 @@ impl SchedulerShard {
         if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
             let mod_atom = (packed >> 32) as u32;
             let fun_atom = packed as u32;
-            let arity = args_det.len() as u8;
+            let arity = 0;
             if crate::beam_ops::is_native_bif_mfa_with_cs(
                 Some(&self.atoms),
                 Some(&self.code_server),
@@ -8431,11 +8392,6 @@ impl SchedulerShard {
                     beam.active_mod_id = u32::MAX;
                 }
                 actor.hot.pc = 0;
-                actor.reserve_x_regs(args_det.len());
-                for (i, d) in args_det.iter().enumerate() {
-                    let w = d.materialize_into(&mut actor.exec.heap);
-                    actor.set_reg(i, w);
-                }
                 actor.hot.young_top = actor.exec.heap.young_used() as u32;
                 actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
                 return Ok(actor);
@@ -8449,7 +8405,8 @@ impl SchedulerShard {
                     Some((mod_id, entry_pc, self.code_server.get_arc_by_id(mod_id)?))
                 });
             let Some((mod_id, entry_pc, mod_arc)) = resolved else {
-                return Ok(self.apply_actor(pid, young_cap, old_cap, mod_atom, fun_atom, args_det));
+                let no_args = DetachedTerm::immediate(RawWord::nil());
+                return Ok(self.apply_actor(pid, young_cap, old_cap, mod_atom, fun_atom, &no_args));
             };
             let mut actor = Actor::new_beam(pid, Arc::clone(mod_arc), young_cap, old_cap);
             actor.exec.heap = temp_heap;
@@ -8457,11 +8414,6 @@ impl SchedulerShard {
                 beam.active_mod_id = mod_id;
             }
             actor.hot.pc = entry_pc;
-            actor.reserve_x_regs(args_det.len());
-            for (i, d) in args_det.iter().enumerate() {
-                let w = d.materialize_into(&mut actor.exec.heap);
-                actor.set_reg(i, w);
-            }
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
             return Ok(actor);
@@ -8491,20 +8443,9 @@ impl SchedulerShard {
             beam.active_mod_id = mod_id;
         }
         actor.hot.pc = lam.entry_pc;
-        let arity_u = args_det.len();
-        let mut any_ptr_reg = false;
-        actor.reserve_x_regs(arity_u + env_words.len());
-        for (i, d) in args_det.iter().enumerate() {
-            let w = d.materialize_into(&mut actor.exec.heap);
-            any_ptr_reg |= w.is_direct_ptr() && w.ptr_space() == SPACE_YOUNG;
-            actor.set_reg(i, w);
-        }
+        actor.reserve_x_regs(env_words.len());
         for (i, &w) in env_words.iter().enumerate() {
-            any_ptr_reg |= w.is_direct_ptr() && w.ptr_space() == SPACE_YOUNG;
-            actor.set_reg(arity_u + i, w);
-        }
-        if !any_ptr_reg && actor.exec.heap.bin_vheap_young == 0 {
-            actor.exec.heap.young_top = 0;
+            actor.set_reg(i, w);
         }
         actor.hot.young_top = actor.exec.heap.young_used() as u32;
         actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
@@ -10640,11 +10581,7 @@ impl SimCluster {
         let fun_atom = self.atoms.intern(fun_name);
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
         self.watch_result(pid);
-        let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
-            Vec::with_capacity_in(args.len(), OriginAlloc::new());
-        for a in args {
-            det_args.push(a.clone());
-        }
+        let det_args = detached_list(args, &self.code_server);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
@@ -10652,6 +10589,7 @@ impl SimCluster {
                 mod_atom,
                 fun_atom,
                 args: det_args,
+                arity: args.len(),
             },
             initial_link: None,
             initial_remote_link: None,
@@ -12055,11 +11993,7 @@ impl MultiSchedulerPool {
         let fun_atom = self.atoms.intern(fun_name);
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
         self.watch_result(pid);
-        let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
-            Vec::with_capacity_in(args.len(), OriginAlloc::new());
-        for a in args {
-            det_args.push(a.clone());
-        }
+        let det_args = detached_list(args, &self.code_server);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
@@ -12067,6 +12001,7 @@ impl MultiSchedulerPool {
                 mod_atom,
                 fun_atom,
                 args: det_args,
+                arity: args.len(),
             },
             initial_link: None,
             initial_remote_link: None,
@@ -13085,6 +13020,26 @@ fn trace_received_signal(
     for (tracer, det) in event {
         send_trace(dir, code_server, atoms, tracer, pid, det);
     }
+}
+
+/// Builds the proper list of `elems` on `heap`'s young generation.
+fn alloc_list(heap: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
+    let mut list = RawWord::nil();
+    for &head in elems.iter().rev() {
+        let idx = heap.alloc_young(2);
+        heap.young[idx] = head;
+        heap.young[idx + 1] = list;
+        list = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
+    }
+    list
+}
+
+/// The detached list of `args`, for a spawn the VM itself makes.
+fn detached_list(args: &[DetachedTerm], code_server: &CodeServer) -> DetachedTerm {
+    let mut heap = RegionOwner::with_literals(64, 0, code_server.global_literals());
+    let words: Vec<RawWord> = args.iter().map(|a| a.materialize_into(&mut heap)).collect();
+    let list = alloc_list(&mut heap, &words);
+    DetachedTerm::from_owner_sharing_literals(&mut heap, list)
 }
 
 /// OTP's `ERTS_SIG_REDS_CNT_FACTOR` (erl_proc_sig_queue.c): signal handling

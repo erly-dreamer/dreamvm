@@ -927,16 +927,21 @@ pub enum SpawnTarget {
     BeamMfa {
         mod_atom: u32,
         fun_atom: u32,
-        args: Vec<DetachedTerm, OriginAlloc<Processes>>,
+        /// The argument list as the spawn received it. `erl_create_process`
+        /// (erl_process.c) copies the list itself onto the new heap
+        /// (`copy_struct_litopt`), and the child's call takes its elements.
+        args: DetachedTerm,
+        /// The list's length.
+        arity: usize,
     },
     BeamOnLoad {
         mod_atom: u32,
         mod_id: u32,
         entry_pc: u32,
     },
+    /// `spawn(Fun)` and its variants, which run `erlang:apply(Fun, [])`.
     BeamClosure {
         fun: DetachedTerm,
-        args: Vec<DetachedTerm, OriginAlloc<Processes>>,
     },
     RustHome(Box<dyn AsyncActorBody>),
     RustFuture(Box<crate::homes::AsyncFutureHome>),

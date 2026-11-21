@@ -32,7 +32,7 @@ use dreamvm_core_heap::etf_wire::{
     DIST_HEADER_TAG, DetachedEtfSlab, EXT_KIND_PID, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr,
     MAX_ETF_BYTES, ScalarPair, VmIdentity, decode_etf_v131_to_detached,
 };
-use dreamvm_core_heap::origin_alloc::{OriginAlloc, Processes};
+use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::{OffHeapBinTable, TurnRead, compute_flatmap_flags};
 use dreamvm_core_word::{
     ATOM_BADARG, AtomTable, FLATMAP_FLAG_ALL_ATOMS, FLATMAP_FLAG_SORTED_CANON, HDR_EXTERNAL_ID,
@@ -4206,11 +4206,8 @@ fn handle_inbound_beam_spawn_request(
         refuse(core_peer, ATOM_BADARG);
         return;
     };
-    let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
-        Vec::with_capacity_in(elems.len(), OriginAlloc::new());
-    for w in elems {
-        det_args.push(DetachedTerm::from_owner(&mut owner, w));
-    }
+    let arity = elems.len();
+    let det_args = DetachedTerm::from_owner(&mut owner, list_w);
     // `{scheduler, 0}` and no option leave the child unbound; the range was checked above.
     let bound_scheduler = opts.scheduler.map_or(0, |n| n as u16);
     // `dist.c` answers a DOP_SPAWN_REQUEST that `erl_create_process` cannot admit with
@@ -4255,6 +4252,7 @@ fn handle_inbound_beam_spawn_request(
             mod_atom: module_atom,
             fun_atom: function_atom,
             args: det_args,
+            arity,
         },
         initial_link: None,
         initial_remote_link: opts.link.then_some(dreamvm_core_actor::RemoteLink {
