@@ -244,27 +244,16 @@ consumer without duplicating canonical identity types (`ADR 0004`).
 - **Argon2 direct-MFA version edge.** RustCrypto 0.5 models Argon2 versions 16
   and 19 (exact in DREAM) and returns `-26` for uncommon raw version integers;
   revisit when the upstream crate exposes arbitrary version numbers.
-- **Reference wire layout.** DREAM encodes a local reference's three id words
-  as it stores them, so an alias carries its flags in the first word, above
-  OTP's 18-bit `MAX_REFERENCE`, and is not OTP's five-word pid-reference. Map
-  local references onto OTP's layout on encode and back on decode; the decoder
-  can then reject this node's oversized first word as `dec_term` does
-  (`dream_identity_provenance_lifecycle_diff`'s oversized reference row).
-- **Pid order across nodes.** `compare.rs`'s `cmp_port_or_pid` orders every
-  local pid before every external one, and two external pids by node slot
-  first. OTP orders pids by serial, then number, then node (`pid_common` in
-  `utils.c`). `global`'s lockers each sort `[self(), HisLocker]` into the lock
-  id, so a DREAM node and its peer build different ids, neither lock is set,
-  and `global:sync/0` waits forever with the peer `pending`. This blocks every
-  corpus case that starts a peer through `kernel_test_lib:start_node/3`.
-- **Remote spawn of a fun with a boxed free variable.** A `DOP_SPAWN_REQUEST`
-  to a DREAM node whose fun closes over a tuple (`spawn(Node, fun() -> T end)`)
-  kills the child, and the uncaught-exception report then panics the VM in
-  `copy_owner_to_slab_rec` ("valid header in DetachedTerm::from_owner").
-  The same fun sent as a message runs correctly.
-- **Local fun equality after `binary_to_term`.** For a local fun `F`, even one
-  with no free variables, `binary_to_term(term_to_binary(F)) =:= F` is `false`
-  where OTP answers `true`.
+- **Literal-area release residuals.** The release path follows OTP, but
+  `dream_max_heap_size_policy_diff`'s unread-message rows still differ where
+  DREAM keeps an off-heap queue's messages on the heap (no heap fragments, so
+  `mbuf_size` stays `0` and the copies land in `heap_size` or `old_heap_size`),
+  where its off-heap binary reference is two words instead of OTP's eight (so a
+  copy adds less to `memory`), and where `max_heap_size` checks a collection's
+  result rather than its prospective size. A message rescued after its area was
+  freed has lost the area's cold-handle carriers. Publication copies the whole
+  pool, about 18 million words over an Elixir boot; making it `O(value)` needs a
+  segmented literal space that the interpreter and the JIT index directly.
 - **Trace-session handle parity.** Validate `trace_session_create/3` name,
   tracer, and options, use monotonic weak identity and true Erlang reference
   semantics for strong handles, and scope handles explicitly per VM.

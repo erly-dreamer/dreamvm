@@ -130,10 +130,10 @@ A heap that already holds an entry for the id keeps one carrier.
   `materialize_into` increment.
 - **ETS rows.** `DetachedRow` gains a cold carrier list beside `shared_bins`.
   Insert clones from the source heap, and delete or overwrite drops.
-- **`persistent_term`.** Snapshots are `DetachedRow`s, so they inherit the
-  row carriers. A replaced or erased term drops its carriers when its
-  snapshot drops. OTP's delayed literal-area release is an existing
-  `persistent_term` concern, not new here.
+- **`persistent_term`.** A binding is a block of the VM literal pool, and the
+  block holds one carrier per cold handle in it. A replaced or erased binding
+  keeps them through literal-area release: each process that copies a handle out
+  of the area takes its own carrier, and freeing the block drops the binding's.
 - **Rustler and native slabs.** `DetachedTermSlab` and the `OwnedEnv` arena
   carry custody the same way, so a Rustler message or saved term keeps its
   resources alive.
