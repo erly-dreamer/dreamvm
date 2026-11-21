@@ -697,6 +697,38 @@ of handling fallible introspection terminal publishing (`ResidentTraceInfoFailur
 `ResidentTraceInfoFailure::SystemLimit`), which current `ResumeRecipe` primitives in
 `dreamvm-error` do not express.
 
+## First-use JIT compile time
+
+Code that runs once pays for Cranelift compiling it. Compiling a source escript
+of about 300 lines (the `dream_socket_operation_queue_diff` driver with its
+`main` body removed, so about 20 functions are unused) on a release `dreamvm`
+spends about two thirds of its samples in Cranelift codegen, mostly regalloc2
+and ISLE lowering. DREAM's own lowering is under 1% and the interpreter about
+6%. Most of the cold-versus-warm compile difference is that first use: DREAM
+compiles each of OTP's compiler modules to native code when it is first called.
+
+| Run (release, loaded host) | DREAM | OTP 29.0.5 |
+|---|---|---|
+| `escript` cold, whole run | 3.5–3.7 s | 0.5–0.6 s |
+| `compile:forms/2` cold | 2.2–2.5 s | 0.035 s |
+| `compile:forms/2` warm (second call, same VM) | 0.46–0.87 s | 0.035 s |
+| `escript` cold, `regalloc_algorithm = "single_pass"` | 1.9–2.0 s | |
+
+The single-pass row adds `flag_builder.set("regalloc_algorithm",
+"single_pass")` next to `opt_level` in `dreamvm-core-jit/src/compiler.rs` and
+changes nothing else; it was not kept. Single-pass allocation trades generated
+code quality for compile speed, so the lead is a JIT policy decision for the
+performance phase. It needs the steady-state benchmark suite and the pre-C1/C3
+reference beside the cold-start number, not this number alone. Tiering (run
+cold code in the interpreter and compile only hot functions) is the other
+candidate.
+
+Replay: `dreamvm escript <file>` against `escript <file>` with
+`DREAM_OTP_ROOT` set to the pinned OTP, and per-pass times from
+`compile:forms(Forms, [time, binary, return_errors])` on the same source as a
+module. The figures above come from a host with load average 50–110, so
+repeat them on a quiet host before deciding.
+
 ## Work owned elsewhere
 
 - Boxed-term allocation and build arenas are owned by
