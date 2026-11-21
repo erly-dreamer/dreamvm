@@ -169,6 +169,12 @@ impl Harness {
             "otp/erlang.beam",
         )
         .unwrap_or_else(|error| panic!("otp/erlang.beam must load: {error}"));
+        // Preloaded on OTP; compiled map comprehensions call its `mc_iterator/1`.
+        vm.load_bytes(
+            dreamvm_test_fixtures::fixture_bytes("otp/erts_internal"),
+            "otp/erts_internal.beam",
+        )
+        .expect("otp/erts_internal.beam must load (test-harness baseline preload)");
         vm.load_bytes(
             dreamvm_test_fixtures::fixture_bytes("otp/lists"),
             "otp/lists.beam",

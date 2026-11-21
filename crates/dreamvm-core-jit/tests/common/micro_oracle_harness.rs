@@ -76,7 +76,15 @@ impl MicroCoreHarness {
     pub fn new() -> Self {
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let mut cs = CodeServer::new();
-        for baseline in ["otp/erlang", "otp/lists", "otp/maps", "otp/ets"] {
+        // `erts_internal` is preloaded as on OTP: compiled map comprehensions call its
+        // `mc_iterator/1` and `mc_refill/1`.
+        for baseline in [
+            "otp/erlang",
+            "otp/erts_internal",
+            "otp/lists",
+            "otp/maps",
+            "otp/ets",
+        ] {
             let bytes = shared_fixture_bytes(baseline);
             let module = load_beam_module(&bytes, &atoms)
                 .unwrap_or_else(|e| panic!("baseline {baseline}.beam must load: {e:?}"));
