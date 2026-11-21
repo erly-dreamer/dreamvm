@@ -17,6 +17,10 @@ use crate::{BifCtx, BifRet, BifVal};
 pub struct PaidWork {
     units_left: u64,
     units_per_red: u64,
+    /// The slice after the first that runs out does the rest at once, as
+    /// some OTP traps do (`binary_copy_trap`).
+    rest_at_once: bool,
+    settle_after_first: bool,
 }
 
 impl CoreYieldingBif for PaidWork {
@@ -29,7 +33,7 @@ impl CoreYieldingBif for PaidWork {
         reductions_budget: u32,
     ) -> CoreYieldStep {
         let slice = u64::from(reductions_budget) * self.units_per_red;
-        if self.units_left <= slice {
+        if self.units_left <= slice || self.rest_at_once {
             return CoreYieldStep::Complete {
                 result: roots[0],
                 reductions: u32::try_from(self.units_left / self.units_per_red).unwrap_or(u32::MAX),
@@ -38,6 +42,7 @@ impl CoreYieldingBif for PaidWork {
         // A slice that leaves work over bills all its reductions, as OTP's
         // traps do (`BUMP_ALL_REDS`).
         self.units_left -= slice;
+        self.rest_at_once = self.settle_after_first;
         CoreYieldStep::BudgetExhausted {
             reductions: reductions_budget,
         }
@@ -52,6 +57,28 @@ pub fn pay_for<'call>(
     units_per_red: u64,
     inline_reductions: u64,
 ) -> BifRet<'call> {
+    pay(result, units, units_per_red, inline_reductions, false)
+}
+
+/// [`pay_for`] for work OTP finishes in the slice after its first trap,
+/// however much is left, billing what that slice can hold
+/// (`binary_copy_trap`).
+pub fn pay_for_settling_after_first<'call>(
+    result: RawWord,
+    units: u64,
+    units_per_red: u64,
+    inline_reductions: u64,
+) -> BifRet<'call> {
+    pay(result, units, units_per_red, inline_reductions, true)
+}
+
+fn pay<'call>(
+    result: RawWord,
+    units: u64,
+    units_per_red: u64,
+    inline_reductions: u64,
+    settle_after_first: bool,
+) -> BifRet<'call> {
     if units <= inline_reductions * units_per_red {
         crate::registry::charge_reductions(
             1 + u32::try_from(units / units_per_red).unwrap_or(u32::MAX),
@@ -64,6 +91,8 @@ pub fn pay_for<'call>(
         Box::new(PaidWork {
             units_left: units,
             units_per_red,
+            rest_at_once: false,
+            settle_after_first,
         }),
         roots,
     )

@@ -34,8 +34,8 @@ use dreamvm_core_heap::term_cmp::{
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, CLOSURE_FLAG_EXT_FUN,
     EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG,
-    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
 };
 use erly_term_hash::{
     BigInteger, BitString, HashError, RecordField, RecordValueOrder, TermSource, TermView,
@@ -1675,6 +1675,26 @@ fn cbif_maps_merge<'call>(
         env.bad_culprit = m2;
         return BifRet::err(BifErr::BadMap);
     }
+    // OTP returns an argument when the result equals it (`maps_merge_2`, `flatmap_merge`).
+    let (n1, n2, both_flat) = {
+        let read = env.turn_read();
+        let flat = |m: RawWord| {
+            read.space_slice(m.0)
+                .get(m.ptr_index())
+                .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_FLATMAP)
+        };
+        (
+            dreamvm_core_heap::term_cmp::map_size(&read, m1).unwrap_or(0),
+            dreamvm_core_heap::term_cmp::map_size(&read, m2).unwrap_or(0),
+            flat(m1) && flat(m2),
+        )
+    };
+    if m1 == m2 || n2 == 0 {
+        return BifRet::ok(args[0]);
+    }
+    if n1 == 0 {
+        return BifRet::ok(args[1]);
+    }
     if crate::yielding_maps::merge_builds_in_slices(&env.ctx.heap, m1, m2) {
         return crate::yielding_maps::Merge::start(env.ctx, m1, m2);
     }
@@ -1789,7 +1809,36 @@ fn cbif_binary_copy_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    binary_copy_impl(env, args[0].raw(), 1)
+    billed_binary_copy(env, args[0].raw(), 1)
+}
+
+/// Bits `binary:copy` copies per reduction (`BITSTRING_COPY_LOOP_FACTOR`).
+const BINARY_COPY_BITS_PER_RED: u64 = 64 * 8;
+
+/// `binary:copy` billed as OTP's `do_binary_copy`: a slice's worth of bits
+/// a reduction, and if the copy is larger, the trap copies the rest at
+/// once on the next turn.
+fn billed_binary_copy<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    subject: RawWord,
+    count: u64,
+) -> BifRet<'call> {
+    match binary_copy_impl(env, subject, count).into_result() {
+        Ok(result) => {
+            let bits = {
+                let read = env.turn_read();
+                read_binary(&read, read.brand(result.raw()))
+                    .map_or(0, |v| v.as_slice().len() as u64 * 8)
+            };
+            crate::yielding_paid::pay_for_settling_after_first(
+                result.raw(),
+                bits,
+                BINARY_COPY_BITS_PER_RED,
+                64,
+            )
+        }
+        Err(err) => BifRet::err(err),
+    }
 }
 
 fn cbif_binary_copy_2<'call>(
@@ -1802,7 +1851,7 @@ fn cbif_binary_copy_2<'call>(
     let Some(count) = count else {
         return BifRet::err(BifErr::BadArg);
     };
-    binary_copy_impl(env, args[0].raw(), count)
+    billed_binary_copy(env, args[0].raw(), count)
 }
 
 /// Repeats a whole-byte binary, which may start at a bit offset in its parent.
