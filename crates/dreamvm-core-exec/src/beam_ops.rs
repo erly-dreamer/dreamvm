@@ -4531,7 +4531,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     dreamvm_core_code::CodeOpOutcome::Purged
                     | dreamvm_core_code::CodeOpOutcome::NoOldCode
                     | dreamvm_core_code::CodeOpOutcome::Loaded
-                    | dreamvm_core_code::CodeOpOutcome::OnLoadFailed => {
+                    | dreamvm_core_code::CodeOpOutcome::OnLoadFailed
+                    | dreamvm_core_code::CodeOpOutcome::OnLoadPending => {
                         unreachable!("a delete_module caller only receives a delete outcome")
                     }
                     dreamvm_core_code::CodeOpOutcome::NotPurged => {
@@ -4583,7 +4584,58 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 let tup = alloc_tuple_gc(env, &[RawWord::small(0), RawWord::nil()]);
                 return finish_bif_call_return(env, pc, *reds, tup, is_tail, kctx);
             }
+            // `beam_bif_load.c` `finish_after_on_load_2`: the code coordinator makes the
+            // pending image current (`true`) or discards it, and this call re-executes to
+            // read that back.
             ("finish_after_on_load", 2) => {
+                let (Some(mod_a), Some(cs)) = (env.regs[0].as_atom(), env.code_server) else {
+                    return raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )
+                    .map(Some);
+                };
+                let keep = match env.regs[1] {
+                    w if w == RawWord::atom(ATOM_TRUE) => true,
+                    w if w == RawWord::atom(ATOM_FALSE) => false,
+                    _ => {
+                        return raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        )
+                        .map(Some);
+                    }
+                };
+                if cs.take_code_op_outcome(env.self_pid.0).is_none() {
+                    if cs.pending_on_load_entry(mod_a).is_none() {
+                        return raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        )
+                        .map(Some);
+                    }
+                    cs.enqueue_code_op(dreamvm_core_code::StagedCodeOp::FinishOnLoad {
+                        module: mod_a,
+                        caller: env.self_pid.0,
+                        keep,
+                    });
+                    *env.pc = pc as u32;
+                    *env.reductions_left = 0;
+                    *reds = 0;
+                    return Err(TurnOutcome {
+                        kind: dreamvm_core_actor::TurnKind::Trap,
+                        payload: dreamvm_core_code::pack_load_binary_trap_payload(mod_a),
+                    });
+                }
                 *reds = reds.saturating_sub(1);
                 return finish_bif_call_return(
                     env,
@@ -4593,6 +4645,42 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     is_tail,
                     kctx,
                 );
+            }
+            // `call_on_load_function_1`: run the pending image's `on_load` function in this
+            // process, as a call into that generation.
+            ("call_on_load_function", 1) => {
+                let entry = env.regs[0]
+                    .as_atom()
+                    .zip(env.code_server)
+                    .and_then(|(mod_a, cs)| {
+                        let (mod_id, entry_pc) = cs.pending_on_load_entry(mod_a)?;
+                        Some((mod_id, cs.get_by_id(mod_id)?, entry_pc))
+                    });
+                let Some((mod_id, module, entry_pc)) = entry else {
+                    return raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )
+                    .map(Some);
+                };
+                if !is_tail {
+                    env.call_frames.push(CallFrame {
+                        caller_mod_id: *env.active_mod_id,
+                        ret_pc: (pc + 1) as u32,
+                        saved_base: env.saved_words.len() as u32,
+                        ret_dst: CALL_FRAME_BEAM_MARKER,
+                        saved_count: 0,
+                    });
+                }
+                if mod_id != *env.active_mod_id {
+                    env.enter_module(module);
+                    *env.active_mod_id = mod_id;
+                }
+                *reds = reds.saturating_sub(1);
+                return Ok(Some(entry_pc as usize));
             }
             ("hibernate", 0) => {
                 *reds = reds.saturating_sub(1);
@@ -9828,6 +9916,7 @@ pub fn is_native_bif_mfa_with_cs(
                     | ("has_prepared_code_on_load", 1)
                     | ("finish_loading", 1)
                     | ("finish_after_on_load", 2)
+                    | ("call_on_load_function", 1)
                     | ("check_old_code", 1)
                     | ("delete_module", 1)
                     | ("pre_loaded", 0)
@@ -10069,7 +10158,6 @@ fn eval_load_binary_bif(
         let badfile = RawWord::atom(atoms.intern("badfile"));
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
     }
-    let raw_sha256 = loaded.raw_sha256;
     drop(loaded);
 
     // The coordinator installs a new instance even for identical bytes, as ERTS does, and
@@ -10366,21 +10454,15 @@ fn eval_finish_loading_bif(
         return Ok(alloc_tuple_gc(env, &[dup_tag, list_restored]));
     }
 
-    if outcome == Some(dreamvm_core_code::CodeOpOutcome::Loaded) {
-        // This scheduler's code view can lag the commit, and the caller's next call
-        // must reach the new generation: yield until the view has it.
-        if entries
-            .iter()
-            .any(|&(_, mod_a, _, _, _)| cs.has_pending_on_load(mod_a))
-        {
-            cs.record_code_op_outcome(env.self_pid.0, dreamvm_core_code::CodeOpOutcome::Loaded);
-            *env.pc = pc as u32;
-            *env.reductions_left = 0;
-            *reds = 0;
-            return Err(Err(TurnOutcome::YIELD));
-        }
+    // The last image is staged with its `on_load` function still to run, which the caller
+    // does (`erlang:call_on_load_function/1`) before `finish_after_on_load/2`.
+    if outcome == Some(dreamvm_core_code::CodeOpOutcome::OnLoadPending)
+        && let Some(&(_, pending, _, _, _)) = entries.iter().rev().find(|entry| !entry.3)
+    {
         consume_all(&ids);
-        return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
+        let list = alloc_cons_gc(env, RawWord::atom(pending), RawWord::nil());
+        let tag = RawWord::atom(atoms.intern("on_load"));
+        return Ok(alloc_tuple_gc(env, &[tag, list]));
     }
 
     // The last image this call waited for ran an `on_load` function that did not
@@ -10424,7 +10506,7 @@ fn eval_finish_loading_bif(
     let last = to_install.len().checked_sub(1);
     for (i, &(mod_a, bytes)) in to_install.iter().enumerate() {
         let caller = (Some(i) == last).then_some(env.self_pid.0);
-        cs.enqueue_binary_load_for(mod_a, bytes.clone(), caller);
+        cs.enqueue_finish_loading(mod_a, bytes.clone(), caller);
     }
     if let Some(&(wait_mod, _)) = to_install.last() {
         *env.pc = pc as u32;

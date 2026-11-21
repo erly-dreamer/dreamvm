@@ -1483,6 +1483,7 @@ pub fn try_eval_kernel_bif<'code>(
                 env.regs[0],
                 do_link,
                 do_mon,
+                None,
                 SpawnMemOpts::default(),
                 kctx.default_young_cap,
             ))
@@ -1490,18 +1491,7 @@ pub fn try_eval_kernel_bif<'code>(
         ("spawn_opt", 2) => {
             let fun_w = env.regs[0];
             let opts_w = env.regs[1];
-            // `erlang:spawn_opt/2` takes a fun before it reads the options
-            // (`badarg_with_info([F, O])`, erlang.erl).
-            if !is_callable_fun(env.heap, fun_w) {
-                return Some(Err(crate::beam_ops::raise_bif_cause(
-                    env,
-                    pc,
-                    *reds,
-                    RawWord::atom(ATOM_BADARG),
-                    None,
-                )));
-            }
-            let Some((do_link, do_mon, mem_opts, y_cap)) = parse_spawn_opts(
+            let Some((do_link, do_mon, mon_tag, mem_opts, y_cap)) = parse_spawn_opts(
                 env,
                 opts_w,
                 kctx.default_young_cap,
@@ -1516,7 +1506,7 @@ pub fn try_eval_kernel_bif<'code>(
                 )));
             };
             Some(spawn_closure_with_opts(
-                env, kctx, pc, *reds, fun_w, do_link, do_mon, mem_opts, y_cap,
+                env, kctx, pc, *reds, fun_w, do_link, do_mon, mon_tag, mem_opts, y_cap,
             ))
         }
         ("spawn", 3) | ("spawn_link", 3) | ("spawn_monitor", 3) => {
@@ -1532,12 +1522,13 @@ pub fn try_eval_kernel_bif<'code>(
                 env.regs[2],
                 do_link,
                 do_mon,
+                None,
                 SpawnMemOpts::default(),
                 kctx.default_young_cap,
             ))
         }
         ("spawn_opt", 4) => {
-            let Some((do_link, do_mon, mem_opts, y_cap)) = parse_spawn_opts(
+            let Some((do_link, do_mon, mon_tag, mem_opts, y_cap)) = parse_spawn_opts(
                 env,
                 env.regs[3],
                 kctx.default_young_cap,
@@ -1561,6 +1552,7 @@ pub fn try_eval_kernel_bif<'code>(
                 env.regs[2],
                 do_link,
                 do_mon,
+                mon_tag,
                 mem_opts,
                 y_cap,
             ))
@@ -4711,16 +4703,47 @@ pub(crate) fn parse_max_heap_opt(
         .flatten()
 }
 
+/// The `tag` of `spawn_opt`'s `{monitor, MonitorOpts}`: `Some(Some(Tag))` for a
+/// `{tag, Tag}` option, `Some(None)` without one, and `None` for an improper option list.
+fn spawn_monitor_tag(
+    env: &InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    opts: RawWord,
+) -> Option<Option<RawWord>> {
+    let mut tag = None;
+    for opt in unpack_proper_list(env.heap, opts)? {
+        let pair = env
+            .heap
+            .with_turn_read(opt, |read, bw| {
+                if read.tuple_arity(bw)? != 2 {
+                    return None;
+                }
+                Some((
+                    read.tuple_element_1based(bw, 1)?.as_atom()?,
+                    read.tuple_element_1based(bw, 2)?.raw(),
+                ))
+            })
+            .flatten();
+        if let Some((key, value)) = pair
+            && atoms.resolve(key).as_deref() == Some("tag")
+        {
+            tag = Some(value);
+        }
+    }
+    Some(tag)
+}
+
 fn parse_spawn_opts(
     env: &InterpTurnEnv<'_, '_>,
     opts_w: RawWord,
     default_young_cap: usize,
     schedulers: usize,
-) -> Option<(bool, bool, SpawnMemOpts, usize)> {
+) -> Option<(bool, bool, Option<RawWord>, SpawnMemOpts, usize)> {
     let opts = unpack_proper_list(env.heap, opts_w)?;
     let atoms = env.atoms?;
     let mut do_link = false;
     let mut do_mon = false;
+    let mut mon_tag = None;
     let mut mem_opts = SpawnMemOpts::default();
     let mut y_cap = default_young_cap;
     let mut min_heap = crate::beam_ops::system_min_heap_size(env);
@@ -4763,7 +4786,10 @@ fn parse_spawn_opts(
             "message_queue_data" => {
                 mem_opts.off_heap_message_queue = parse_message_queue_data(atoms, kv.1)?;
             }
-            "monitor" => do_mon = true,
+            "monitor" => {
+                do_mon = true;
+                mon_tag = spawn_monitor_tag(env, atoms, kv.1)?;
+            }
             "scheduler" => mem_opts.bound_scheduler = parse_bound_scheduler(kv.1, schedulers)?,
             "priority" => {
                 mem_opts.priority =
@@ -4776,7 +4802,7 @@ fn parse_spawn_opts(
         }
     }
     max_heap_fits_min_heap(mem_opts.max_heap, min_heap)
-        .then_some((do_link, do_mon, mem_opts, y_cap))
+        .then_some((do_link, do_mon, mon_tag, mem_opts, y_cap))
 }
 
 /// A spawn's `min_heap_size` option as `erts_parse_spawn_opts` (`erl_process.c`)
@@ -4928,9 +4954,13 @@ fn spawn_closure_with_opts(
     fun_w: RawWord,
     do_link: bool,
     do_mon: bool,
+    mon_tag: Option<RawWord>,
     mem_opts: SpawnMemOpts,
     young_cap: usize,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    // `{monitor, [{tag, Tag}]}`: the `DOWN` message leads with `Tag`, kept detached
+    // across the allocations below.
+    let mon_tag = mon_tag.map(|tag| DetachedTerm::from_owner(env.heap, tag));
     if !is_callable_fun(env.heap, fun_w) {
         return Err(raise_beam_error(
             env,
@@ -4962,6 +4992,11 @@ fn spawn_closure_with_opts(
         env.saved_words.push(fun_w);
         let pair = alloc_pid_ref_pair_gc(env, child_pid, mon_ref_id);
         fun_reloc = env.saved_words.pop().unwrap_or(fun_w);
+        if let Some(tag) = mon_tag {
+            ensure_cold_state(env.cold_suspended)
+                .monitor_tags
+                .push((mon_ref_id, tag));
+        }
         (Some(MonitorEntry::pid(mon_ref_id, env.self_pid)), pair)
     } else {
         (None, child_pid)
@@ -5121,9 +5156,13 @@ fn spawn_mfa_with_opts(
     args_w: RawWord,
     do_link: bool,
     do_mon: bool,
+    mon_tag: Option<RawWord>,
     mem_opts: SpawnMemOpts,
     young_cap: usize,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    // `{monitor, [{tag, Tag}]}`: the `DOWN` message leads with `Tag`, kept detached
+    // across the allocations below.
+    let mon_tag = mon_tag.map(|tag| DetachedTerm::from_owner(env.heap, tag));
     let (Some(m_atom), Some(f_atom), Some(raw_args)) = (
         mod_w.as_atom(),
         fun_w.as_atom(),
@@ -5164,6 +5203,11 @@ fn spawn_mfa_with_opts(
         env.saved_words.push(args_w);
         let pair = alloc_pid_ref_pair_gc(env, child_pid, mon_ref_id);
         args_reloc = env.saved_words.pop().unwrap_or(args_w);
+        if let Some(tag) = mon_tag {
+            ensure_cold_state(env.cold_suspended)
+                .monitor_tags
+                .push((mon_ref_id, tag));
+        }
         (Some(MonitorEntry::pid(mon_ref_id, env.self_pid)), pair)
     } else {
         (None, child_pid)
@@ -9432,7 +9476,9 @@ impl SimCluster {
         }
 
         // 2. Commit any staged `code:load_binary/3` / `erlang:load_module/2` payloads.
-        while let Some((mod_atom, bytes, caller)) = self.code_server.pop_staged_binary_load() {
+        while let Some((mod_atom, bytes, caller, defer_on_load)) =
+            self.code_server.pop_staged_binary_load()
+        {
             progressed = true;
             let mut moved_to_on_load = false;
             if let Ok(code_mod) = dreamvm_core_code::beam_loader::load_beam_module_with(
@@ -9442,6 +9488,22 @@ impl SimCluster {
             ) {
                 if self.code_server.old_id_of(mod_atom).is_some() {
                     let _ = self.soft_purge(&self.atoms.resolve(mod_atom).unwrap_or_default());
+                }
+                if defer_on_load && code_mod.on_load_entry_pc.is_some() {
+                    // `finish_loading/1`: the caller runs `on_load` and finishes the load.
+                    let staged = self.mutate_code_server(|cs| {
+                        cs.stage_on_load(code_mod, RawWord::nil()).is_ok()
+                    });
+                    if staged && let Some(caller) = caller {
+                        self.code_server.record_code_op_outcome(
+                            caller,
+                            dreamvm_core_code::CodeOpOutcome::OnLoadPending,
+                        );
+                    }
+                    for shard in &mut self.shards {
+                        shard.wake_load_binary_waiters(mod_atom, false);
+                    }
+                    continue;
                 }
                 match self.stage_beam_on_load(code_mod) {
                     Ok(Some(owner_pid)) => {
@@ -9485,6 +9547,28 @@ impl SimCluster {
                         dreamvm_core_code::CodeOpOutcome::Purged
                     } else {
                         dreamvm_core_code::CodeOpOutcome::NoOldCode
+                    };
+                    (module, caller, outcome)
+                }
+                dreamvm_core_code::StagedCodeOp::FinishOnLoad {
+                    module,
+                    caller,
+                    keep,
+                } => {
+                    let committed =
+                        keep && self.mutate_code_server(|cs| cs.commit_on_load(module).is_ok());
+                    if !committed {
+                        self.mutate_code_server(|cs| {
+                            cs.abort_on_load(module);
+                        });
+                    }
+                    for shard in &mut self.shards {
+                        shard.wake_on_load_waiters(module);
+                    }
+                    let outcome = if committed {
+                        dreamvm_core_code::CodeOpOutcome::Loaded
+                    } else {
+                        dreamvm_core_code::CodeOpOutcome::OnLoadFailed
                     };
                     (module, caller, outcome)
                 }
@@ -10933,7 +11017,7 @@ fn pool_service_code_traps(
     }
 
     // 2. Commit any staged `code:load_binary/3` / `erlang:load_module/2` payloads.
-    while let Some((mod_atom, bytes, caller)) = working_cs.pop_staged_binary_load() {
+    while let Some((mod_atom, bytes, caller, defer_on_load)) = working_cs.pop_staged_binary_load() {
         let mut moved_to_on_load = false;
         if let Ok(code_mod) = dreamvm_core_code::beam_loader::load_beam_module_with(
             &bytes,
@@ -10943,7 +11027,21 @@ fn pool_service_code_traps(
             if working_cs.old_id_of(mod_atom).is_some() {
                 let _ = Arc::make_mut(&mut working_cs).purge(mod_atom, |_| 0);
             }
-            if let Some(epc) = code_mod.on_load_entry_pc {
+            if defer_on_load && code_mod.on_load_entry_pc.is_some() {
+                // `finish_loading/1`: the caller runs `on_load` and finishes the load.
+                if Arc::make_mut(&mut working_cs)
+                    .stage_on_load(code_mod, RawWord::nil())
+                    .is_ok()
+                {
+                    cs_mutated = true;
+                    if let Some(caller) = caller {
+                        working_cs.record_code_op_outcome(
+                            caller,
+                            dreamvm_core_code::CodeOpOutcome::OnLoadPending,
+                        );
+                    }
+                }
+            } else if let Some(epc) = code_mod.on_load_entry_pc {
                 let (sched_id, owner_pid, slot_idx) = dir.reserve_pid_round_robin();
                 results
                     .lock()
@@ -11001,6 +11099,25 @@ fn pool_service_code_traps(
                     dreamvm_core_code::CodeOpOutcome::Purged
                 } else {
                     dreamvm_core_code::CodeOpOutcome::NoOldCode
+                };
+                (module, caller, outcome)
+            }
+            dreamvm_core_code::StagedCodeOp::FinishOnLoad {
+                module,
+                caller,
+                keep,
+            } => {
+                let cs_mut = Arc::make_mut(&mut working_cs);
+                let committed = keep && cs_mut.commit_on_load(module).is_ok();
+                if !committed {
+                    cs_mut.abort_on_load(module);
+                }
+                cs_mutated = true;
+                broadcast_events.push((2, module, false));
+                let outcome = if committed {
+                    dreamvm_core_code::CodeOpOutcome::Loaded
+                } else {
+                    dreamvm_core_code::CodeOpOutcome::OnLoadFailed
                 };
                 (module, caller, outcome)
             }

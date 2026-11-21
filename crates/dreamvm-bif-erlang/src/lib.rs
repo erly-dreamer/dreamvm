@@ -15,7 +15,6 @@
 #[macro_use]
 mod stateless;
 
-mod call_on_load;
 use dreamvm_core_bif::canonical_bifs;
 mod checksum;
 #[doc(hidden)]

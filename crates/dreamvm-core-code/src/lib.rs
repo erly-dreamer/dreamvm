@@ -1613,11 +1613,19 @@ pub enum StagedCodeOp {
     Delete { module: u32, caller: u64 },
     /// `erts_internal:purge_module(Module, complete)`: drop the old generation.
     Purge { module: u32, caller: u64 },
+    /// `erlang:finish_after_on_load(Module, Keep)`: make the image staged by
+    /// `finish_loading/1` current (`keep`) or discard it, once its `on_load` ran.
+    FinishOnLoad {
+        module: u32,
+        caller: u64,
+        keep: bool,
+    },
 }
 
 /// A module image queued for the code coordinator, with the process (pid word) that waits for
-/// it when one does.
-pub type StagedBinaryLoad = (u32, Vec<u8>, Option<u64>);
+/// it when one does, and whether an `on_load` image stays pending for that process to run its
+/// `on_load` function (`erlang:finish_loading/1`) rather than the coordinator running it.
+pub type StagedBinaryLoad = (u32, Vec<u8>, Option<u64>, bool);
 
 /// The coordinator's answer to a [`StagedCodeOp`], read back by the requesting process.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1638,6 +1646,9 @@ pub enum CodeOpOutcome {
     /// A staged image's `on_load` function did not return `ok`, so the image was
     /// discarded (`code:load_binary/3` answers `{error, on_load_failure}`).
     OnLoadFailed,
+    /// `finish_loading/1` staged an image whose `on_load` function its caller runs
+    /// (`{on_load, [Module]}`).
+    OnLoadPending,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2603,6 +2614,17 @@ impl CodeServer {
     /// Queues an image whose installation `caller` (a pid word) waits for: the coordinator
     /// records [`CodeOpOutcome::Loaded`] for it once the image is current.
     pub fn enqueue_binary_load_for(&self, mod_atom: u32, bytes: Vec<u8>, caller: Option<u64>) {
+        self.enqueue_staged_load((mod_atom, bytes, caller, false));
+    }
+
+    /// `erlang:finish_loading/1`: an `on_load` image stays pending for `caller` to run its
+    /// `on_load` function (`erlang:call_on_load_function/1`).
+    pub fn enqueue_finish_loading(&self, mod_atom: u32, bytes: Vec<u8>, caller: Option<u64>) {
+        self.enqueue_staged_load((mod_atom, bytes, caller, true));
+    }
+
+    fn enqueue_staged_load(&self, load: StagedBinaryLoad) {
+        let mod_atom = load.0;
         self.failed_autoloads
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -2610,7 +2632,7 @@ impl CodeServer {
         self.staged_binary_loads
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_back((mod_atom, bytes, caller));
+            .push_back(load);
         self.has_staged_loads.store(true, Ordering::Release);
     }
 
@@ -3144,6 +3166,12 @@ impl CodeServer {
         self.slots
             .get(&name_atom)
             .and_then(|s| s.old.as_ref().map(|(_, m)| m))
+    }
+
+    /// The generation id and `on_load` entry of `name_atom`'s pending image.
+    pub fn pending_on_load_entry(&self, name_atom: u32) -> Option<(u32, u32)> {
+        let (id, module) = self.slots.get(&name_atom)?.pending.as_ref()?;
+        Some((*id, module.on_load_entry_pc?))
     }
 
     pub fn get_pending(&self, name_atom: u32) -> Option<&Arc<CodeModule>> {
