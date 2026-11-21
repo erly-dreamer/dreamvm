@@ -95,6 +95,7 @@ impl FiberCoroutine for RootedAccumulatorFiber {
                     fun_name: "beam_self_and_calc".to_owned(),
                     args: vec![RawWord::small(a + b)],
                     catch_exceptions: false,
+                    unread: Vec::new(),
                 }
             }
             2 => {

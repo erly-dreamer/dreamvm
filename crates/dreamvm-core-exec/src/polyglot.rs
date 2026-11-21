@@ -87,7 +87,9 @@ fn drive_home_turn(
     // 1. Retire any `Drop`-cancelled `PendingRequest`s BEFORE inspecting `MailboxQueue`!
     drain_retired_pending_requests(actor, events);
 
-    let mut apply_req: Option<(String, String, Vec<RawWord>, bool)> = None;
+    // A same-pid apply: `M`, `F`, `Args`, whether it catches, and the mail the
+    // Rust home took but has not received, which the apply receives first.
+    let mut apply_req: Option<(String, String, Vec<RawWord>, bool, Vec<RawWord>)> = None;
 
     let mut outcome = match &mut actor.exec.home {
         ExecutionHome::RustFuture(fh) => {
@@ -205,7 +207,12 @@ fn drive_home_turn(
                         for a in &args {
                             raw_args.push(a.materialize_into(&mut actor.exec.heap));
                         }
-                        apply_req = Some((mod_name, fun_name, raw_args, catch_exceptions));
+                        let unread = fh
+                            .take_inbound_msgs()
+                            .iter()
+                            .map(|m| m.materialize_into(&mut actor.exec.heap))
+                            .collect();
+                        apply_req = Some((mod_name, fun_name, raw_args, catch_exceptions, unread));
                     }
                     AsyncDriverCommand::SleepMs(ms) => {
                         let tok = timer_wheel.schedule(ms, pid.0);
@@ -307,7 +314,9 @@ fn drive_home_turn(
                     args,
                     catch_exceptions,
                 } => {
-                    apply_req = Some((mod_name, fun_name, args, catch_exceptions));
+                    // A service takes one message per step, so its mail is
+                    // still in the mailbox.
+                    apply_req = Some((mod_name, fun_name, args, catch_exceptions, Vec::new()));
                     TurnOutcome::YIELD
                 }
                 ServiceTurnStep::Stop { reason } => {
@@ -365,8 +374,9 @@ fn drive_home_turn(
                     fun_name,
                     args,
                     catch_exceptions,
+                    unread,
                 } => {
-                    apply_req = Some((mod_name, fun_name, args, catch_exceptions));
+                    apply_req = Some((mod_name, fun_name, args, catch_exceptions, unread));
                     TurnOutcome::YIELD
                 }
                 FiberStep::Done(val) => TurnOutcome::completed(val),
@@ -401,12 +411,20 @@ fn drive_home_turn(
                         fun_name,
                         args,
                         catch_exceptions,
+                        unread,
                     } => {
                         let raw_args = args
                             .iter()
                             .map(|a| a.materialize_into(&mut actor.exec.heap))
                             .collect();
-                        apply_req = Some((mod_name, fun_name, raw_args, catch_exceptions));
+                        // The thread's own stash is older than the messages
+                        // this scheduler handed it and it has not taken yet.
+                        let unread = unread
+                            .into_iter()
+                            .chain(th.bridge.take_messages())
+                            .map(|m| m.materialize_into(&mut actor.exec.heap))
+                            .collect();
+                        apply_req = Some((mod_name, fun_name, raw_args, catch_exceptions, unread));
                     }
                     ThreadOutboundEffect::FinishedOk(ret_det) => {
                         let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
@@ -446,7 +464,13 @@ fn drive_home_turn(
         collect_native_home_young(actor);
     }
 
-    if let Some((mod_name, fun_name, args, catch_exceptions)) = apply_req {
+    if let Some((mod_name, fun_name, args, catch_exceptions, unread)) = apply_req {
+        actor.exec.mailbox.return_unread(
+            actor.hot.msg_head,
+            actor.hot.prio_save_cursor,
+            &mut actor.hot.save_cursor,
+            &unread,
+        );
         return enter_same_pid_beam_apply(
             sched_id,
             actor,

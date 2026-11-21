@@ -1925,6 +1925,8 @@ impl CoreThreadCtx<'_> {
                 function.to_owned(),
                 det_args,
                 catch_exceptions,
+                // The apply receives the mail this thread set aside first.
+                self.unread_stash.drain(..).collect(),
             )
             .ok_or(EvalError::VmStopped)?;
         match outcome {
@@ -2357,6 +2359,7 @@ impl StackfulFiberDriver {
             fun_name: "raise_exit".to_owned(),
             args: vec![reason_w],
             catch_exceptions: false,
+            unread: Vec::new(),
         }
     }
 
@@ -3004,6 +3007,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                             fun_name: "set_trap_exit".to_owned(),
                             args: vec![arg],
                             catch_exceptions: true,
+                            unread: Vec::new(),
                         };
                     }
                     FiberDesire::Register { name } => {
@@ -3037,12 +3041,26 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 continue 'step_loop;
                             }
                         }
+                        // The apply receives the mail this fiber set aside first.
+                        let Some(unread) = self
+                            .unread_stash
+                            .iter()
+                            .map(|slab| slab_to_raw_word_on_owner(raw_ctx.heap, slab))
+                            .collect::<Option<Vec<_>>>()
+                        else {
+                            next_resume = FiberResume::ApplyResult(Err(
+                                dreamvm_fiber::FiberApplyError::VmStopped,
+                            ));
+                            continue 'step_loop;
+                        };
+                        self.unread_stash.clear();
                         self.wait_state = StackfulWaitState::WaitingApplyBeam { catch_exceptions };
                         return FiberStep::ApplyBeam {
                             mod_name: module,
                             fun_name: function,
                             args: raw_args,
                             catch_exceptions,
+                            unread,
                         };
                     }
                     FiberDesire::EvalIsolated {

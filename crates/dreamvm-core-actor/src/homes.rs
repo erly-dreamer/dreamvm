@@ -951,6 +951,11 @@ impl AsyncFutureHome {
         self.shared.lock().unwrap().inbound_msgs.push_back(msg);
     }
 
+    /// Takes the mailbox messages the body has not received yet, oldest first.
+    pub fn take_inbound_msgs(&mut self) -> Vec<DetachedTerm> {
+        self.shared.lock().unwrap().inbound_msgs.drain(..).collect()
+    }
+
     pub fn drain_commands(&mut self) -> Vec<AsyncDriverCommand> {
         self.shared.lock().unwrap().commands.drain(..).collect()
     }
@@ -1440,6 +1445,9 @@ pub enum FiberStep {
         fun_name: String,
         args: Vec<RawWord>,
         catch_exceptions: bool,
+        /// Mail the fiber took but has not received, oldest first; the apply
+        /// receives it ahead of the rest of the mailbox.
+        unread: Vec<RawWord>,
     },
     Done(RawWord),
 }
@@ -1570,6 +1578,9 @@ pub enum ThreadOutboundEffect {
         fun_name: String,
         args: Vec<DetachedTerm>,
         catch_exceptions: bool,
+        /// Mail the thread took but has not received, oldest first; the apply
+        /// receives it ahead of the rest of the mailbox.
+        unread: Vec<DetachedTerm>,
     },
     FinishedOk(DetachedTerm),
     FinishedExit(DetachedTerm),
@@ -1632,6 +1643,11 @@ impl ThreadBridge {
 
     pub fn drain_from_thread(&self) -> Vec<ThreadOutboundEffect> {
         self.from_thread.lock().unwrap().drain(..).collect()
+    }
+
+    /// Takes back the messages handed to the thread that it has not received.
+    pub fn take_messages(&self) -> Vec<DetachedTerm> {
+        self.to_thread.lock().unwrap().messages.drain(..).collect()
     }
 }
 
@@ -1722,13 +1738,16 @@ impl ThreadCtx {
 
 impl ThreadCtx {
     /// Runs `M:F(Args)` as this process on its scheduler, blocking this thread
-    /// until it returns; `None` once the process has ended.
+    /// until it returns; `None` once the process has ended. `unread` is mail
+    /// the caller took but has not received, oldest first: the apply receives
+    /// it, then the messages still waiting for this thread, then the mailbox.
     pub fn apply_beam(
         &self,
         mod_name: String,
         fun_name: String,
         args: Vec<DetachedTerm>,
         catch_exceptions: bool,
+        unread: Vec<DetachedTerm>,
     ) -> Option<ApplyOutcome> {
         self.bridge.to_thread.lock().unwrap().apply_outcome = None;
         self.bridge
@@ -1740,6 +1759,7 @@ impl ThreadCtx {
                 fun_name,
                 args,
                 catch_exceptions,
+                unread,
             });
         (self.wake_sched)();
         let mut g = self.bridge.to_thread.lock().unwrap();

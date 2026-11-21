@@ -540,6 +540,49 @@ impl MailboxQueue {
         }
     }
 
+    /// Puts back `msgs`, which a Rust home took from this mailbox but has not
+    /// received, in order ahead of the ordinary unread messages and behind any
+    /// priority ones (`[msg_head .. msg_head + prio_count)`).
+    ///
+    /// A same-pid BEAM apply receives from the process's whole unread mailbox,
+    /// including mail its Rust home buffered for a later `recv`.
+    pub fn return_unread(
+        &mut self,
+        msg_head: u32,
+        prio_count: u16,
+        save_cursor: &mut u32,
+        msgs: &[RawWord],
+    ) {
+        if msgs.is_empty() {
+            return;
+        }
+        let mut ins_abs = msg_head as usize;
+        let mut seen_prio = 0usize;
+        while ins_abs < self.entries.len() && seen_prio < prio_count as usize {
+            if self.entries[ins_abs] != MAILBOX_TOMBSTONE {
+                seen_prio += 1;
+            }
+            ins_abs += 1;
+        }
+        let n = msgs.len();
+        self.entries.extend_from_slice(msgs);
+        self.entries[ins_abs..].rotate_right(n);
+        self.unread_count = self.unread_count.saturating_add(n as u32);
+        if let Some(vec) = self.seq_tokens.as_mut() {
+            for (idx, _) in vec.iter_mut() {
+                if (*idx as usize) >= ins_abs {
+                    *idx = idx.saturating_add(n as u32);
+                }
+            }
+        }
+        for m in &mut self.markers {
+            if m.active && (m.abs_idx as usize) >= ins_abs {
+                m.abs_idx = m.abs_idx.saturating_add(n as u32);
+            }
+        }
+        *save_cursor = 0;
+    }
+
     #[inline(always)]
     pub fn unread_len(&self, _msg_head: u32) -> usize {
         self.unread_count as usize

@@ -1035,6 +1035,7 @@ impl CoreFiberCoroutine for BeamFiberCaller {
                 fun_name: "add".to_owned(),
                 args: vec![RawWord::small(19), RawWord::small(23)],
                 catch_exceptions: false,
+                unread: Vec::new(),
             }
         } else {
             let outcome = ctx.take_apply_outcome().expect("apply outcome present");

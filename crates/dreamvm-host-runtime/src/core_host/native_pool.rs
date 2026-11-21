@@ -872,7 +872,16 @@ fn drive_home_turn(
                     fun_name,
                     args,
                     catch_exceptions,
+                    unread,
                 } => {
+                    // No BEAM code runs here, so the fiber's set-aside mail goes
+                    // back to the mailbox for its next receive.
+                    actor.exec.mailbox.return_unread(
+                        actor.hot.msg_head,
+                        actor.hot.prio_save_cursor,
+                        &mut actor.hot.save_cursor,
+                        &unread,
+                    );
                     if mod_name == "__dreamvm_host" {
                         if fun_name == "set_trap_exit"
                             && let Some(&val) = args.first()
@@ -960,8 +969,21 @@ fn drive_home_turn(
                         effect.record(&mut actor.exec.links, &mut actor.exec.cold_suspended);
                         events.push(LocalTurnEvent::Effect(effect));
                     }
-                    // This pool runs no BEAM code, so nothing can be applied.
-                    ThreadOutboundEffect::ApplyBeam { .. } => {
+                    // This pool runs no BEAM code, so nothing can be applied, and
+                    // the thread's set-aside mail goes back to the mailbox ahead
+                    // of what it has not taken yet.
+                    ThreadOutboundEffect::ApplyBeam { unread, .. } => {
+                        let unread: Vec<RawWord> = unread
+                            .into_iter()
+                            .chain(th.bridge.take_messages())
+                            .map(|m| m.materialize_into(&mut actor.exec.heap))
+                            .collect();
+                        actor.exec.mailbox.return_unread(
+                            actor.hot.msg_head,
+                            actor.hot.prio_save_cursor,
+                            &mut actor.hot.save_cursor,
+                            &unread,
+                        );
                         th.bridge.push_apply_outcome(Err((
                             RawWord::atom(dreamvm_core_word::ATOM_ERROR),
                             DetachedTerm::immediate(RawWord::atom(dreamvm_core_word::ATOM_UNDEF)),
