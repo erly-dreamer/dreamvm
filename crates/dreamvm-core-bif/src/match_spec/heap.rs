@@ -107,7 +107,11 @@ pub fn match_spec_test(
                 .map(|text| {
                     Term::Tuple(vec![
                         Term::atom("error"),
-                        Term::proper_list(text.into_iter().map(|b| Term::small(i64::from(b))).collect()),
+                        Term::proper_list(
+                            text.into_iter()
+                                .map(|b| Term::small(i64::from(b)))
+                                .collect(),
+                        ),
                     ])
                 })
                 .collect();

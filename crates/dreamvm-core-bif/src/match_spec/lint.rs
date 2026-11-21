@@ -115,24 +115,27 @@ impl Linter {
         }
         let mut clauses = Vec::with_capacity(items.len());
         for item in items {
-            let Some([head, guard, body]) = item.as_tuple().and_then(|t| <&[Term; 3]>::try_from(t).ok()) else {
+            let Some([head, guard, body]) =
+                item.as_tuple().and_then(|t| <&[Term; 3]>::try_from(t).ok())
+            else {
                 self.error("Match program part is not a tuple of arity 3.");
                 return None;
             };
-            let (head, prefix) = if self.dialect == Dialect::Trace && matches!(head, Term::List(..) | Term::Nil) {
-                let (items, tail) = match head {
-                    Term::List(items, tail) => (items.clone(), &**tail),
-                    _ => (Vec::new(), head),
+            let (head, prefix) =
+                if self.dialect == Dialect::Trace && matches!(head, Term::List(..) | Term::Nil) {
+                    let (items, tail) = match head {
+                        Term::List(items, tail) => (items.clone(), &**tail),
+                        _ => (Vec::new(), head),
+                    };
+                    let prefix = tail.is_atom("_");
+                    if !prefix && !matches!(tail, Term::Nil) {
+                        self.term_error("Match expression part ", head, " is not a proper list.");
+                        return None;
+                    }
+                    (Term::Tuple(items), prefix)
+                } else {
+                    (head.clone(), false)
                 };
-                let prefix = tail.is_atom("_");
-                if !prefix && !matches!(tail, Term::Nil) {
-                    self.term_error("Match expression part ", head, " is not a proper list.");
-                    return None;
-                }
-                (Term::Tuple(items), prefix)
-            } else {
-                (head.clone(), false)
-            };
             clauses.push(Clause {
                 head,
                 guard: guard.clone(),
@@ -410,7 +413,11 @@ impl Linter {
             }
             "andalso" | "andthen" | "orelse" => {
                 if arity < 2 {
-                    let shown = if name == "orelse" { "orelse" } else { "andalso" };
+                    let shown = if name == "orelse" {
+                        "orelse"
+                    } else {
+                        "andalso"
+                    };
                     self.term_error(
                         &format!("Special form '{shown}' called without arguments in "),
                         t,
@@ -511,7 +518,11 @@ impl Linter {
     fn guard_bif(&mut self, name: &str, elems: &[Term]) {
         let arity = elems.len() - 1;
         // With a fake-destructive compile `set_tcw` is the table's `set_tcw_fake`.
-        let lookup = if name == "set_tcw" { "set_tcw_fake" } else { name };
+        let lookup = if name == "set_tcw" {
+            "set_tcw_fake"
+        } else {
+            name
+        };
         let Some(bif) = super::bif::lookup(lookup, arity) else {
             self.term_error("Function ", &elems[0], &format!("/{arity} does_not_exist."));
             return;

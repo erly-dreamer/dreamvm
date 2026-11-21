@@ -233,8 +233,18 @@ pub fn compare(a: &Term, b: &Term, exact: bool, opaque: &dyn OpaqueOrder) -> Ord
             }
             match x.len().cmp(&y.len()) {
                 Ordering::Equal => compare(xt, yt, exact, opaque),
-                Ordering::Less => compare(xt, &Term::List(y[x.len()..].to_vec(), yt.clone()), exact, opaque),
-                Ordering::Greater => compare(&Term::List(x[y.len()..].to_vec(), xt.clone()), yt, exact, opaque),
+                Ordering::Less => compare(
+                    xt,
+                    &Term::List(y[x.len()..].to_vec(), yt.clone()),
+                    exact,
+                    opaque,
+                ),
+                Ordering::Greater => compare(
+                    &Term::List(x[y.len()..].to_vec(), xt.clone()),
+                    yt,
+                    exact,
+                    opaque,
+                ),
             }
         }
         (Term::Map(x), Term::Map(y)) => compare_maps(x, y, exact, opaque),
@@ -276,10 +286,7 @@ fn compare_maps(
     if x.len() != y.len() {
         return x.len().cmp(&y.len());
     }
-    fn sorted<'m>(
-        m: &'m [(Term, Term)],
-        opaque: &dyn OpaqueOrder,
-    ) -> Vec<&'m (Term, Term)> {
+    fn sorted<'m>(m: &'m [(Term, Term)], opaque: &dyn OpaqueOrder) -> Vec<&'m (Term, Term)> {
         let mut pairs: Vec<&(Term, Term)> = m.iter().collect();
         pairs.sort_by(|p, q| compare(&p.0, &q.0, true, opaque));
         pairs
@@ -305,7 +312,11 @@ fn compare_int_float(i: &BigInt, f: f64) -> Ordering {
     let whole = f.trunc();
     let Some(whole_int) = BigInt::from_f64(whole) else {
         // Not finite: every integer is smaller than +inf and larger than -inf.
-        return if f > 0.0 { Ordering::Less } else { Ordering::Greater };
+        return if f > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
     };
     match i.cmp(&whole_int) {
         Ordering::Equal => {
@@ -331,7 +342,8 @@ pub fn eq_exact(a: &Term, b: &Term, opaque: &dyn OpaqueOrder) -> bool {
 /// Whether `n` is an Erlang small integer in OTP (60-bit) terms.
 #[must_use]
 pub fn is_otp_small(n: &BigInt) -> bool {
-    n.to_i64().is_some_and(|v| (-(1_i64 << 59)..(1_i64 << 59)).contains(&v))
+    n.to_i64()
+        .is_some_and(|v| (-(1_i64 << 59)..(1_i64 << 59)).contains(&v))
 }
 
 // ----------------------------------------------------------------------------
@@ -583,14 +595,36 @@ mod tests {
     fn order_is_otps() {
         let o = &NoOpaque;
         let ord = |a: &Term, b: &Term, exact| compare(a, b, exact, o);
-        assert_eq!(ord(&Term::small(1), &Term::Float(1.0), false), Ordering::Equal);
-        assert_eq!(ord(&Term::small(1), &Term::Float(1.0), true), Ordering::Less);
-        assert_eq!(ord(&Term::small(2), &Term::Float(1.5), false), Ordering::Greater);
-        assert_eq!(ord(&Term::small(9), &Term::atom("a"), false), Ordering::Less);
-        assert_eq!(ord(&Term::atom("b"), &Term::Tuple(vec![]), false), Ordering::Less);
-        assert_eq!(ord(&Term::Nil, &Term::proper_list(vec![Term::Nil]), false), Ordering::Less);
         assert_eq!(
-            ord(&Term::Tuple(vec![Term::small(1)]), &Term::Tuple(vec![Term::small(1), Term::small(0)]), false),
+            ord(&Term::small(1), &Term::Float(1.0), false),
+            Ordering::Equal
+        );
+        assert_eq!(
+            ord(&Term::small(1), &Term::Float(1.0), true),
+            Ordering::Less
+        );
+        assert_eq!(
+            ord(&Term::small(2), &Term::Float(1.5), false),
+            Ordering::Greater
+        );
+        assert_eq!(
+            ord(&Term::small(9), &Term::atom("a"), false),
+            Ordering::Less
+        );
+        assert_eq!(
+            ord(&Term::atom("b"), &Term::Tuple(vec![]), false),
+            Ordering::Less
+        );
+        assert_eq!(
+            ord(&Term::Nil, &Term::proper_list(vec![Term::Nil]), false),
+            Ordering::Less
+        );
+        assert_eq!(
+            ord(
+                &Term::Tuple(vec![Term::small(1)]),
+                &Term::Tuple(vec![Term::small(1), Term::small(0)]),
+                false
+            ),
             Ordering::Less
         );
     }

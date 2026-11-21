@@ -208,7 +208,10 @@ impl Run<'_> {
                 if pitems.len() > sitems.len() {
                     return false;
                 }
-                let heads = pitems.iter().zip(sitems).all(|(p, s)| self.match_term(p, s));
+                let heads = pitems
+                    .iter()
+                    .zip(sitems)
+                    .all(|(p, s)| self.match_term(p, s));
                 heads && {
                     let rest = Term::list(sitems[pitems.len()..].to_vec(), (**stail).clone());
                     self.match_term(ptail, &rest)
@@ -249,7 +252,9 @@ impl Run<'_> {
         let body = clause.body.proper_items().unwrap_or(&[]);
         for (i, expr) in body.iter().enumerate() {
             // A trace body discards each action's value, and these two only build one.
-            if self.dialect == Dialect::Trace && is_form(expr, &["process_dump", "current_stacktrace"]) {
+            if self.dialect == Dialect::Trace
+                && is_form(expr, &["process_dump", "current_stacktrace"])
+            {
                 continue;
             }
             let value = self.eval(expr)?;
@@ -474,7 +479,9 @@ impl Run<'_> {
             ("is_tuple", [x]) => Ok(Term::boolean(matches!(x, Term::Tuple(_)))),
             ("is_map", [x]) => Ok(Term::boolean(matches!(x, Term::Map(_)))),
             ("is_binary", [x]) => Ok(Term::boolean(matches!(x, Term::Binary(_)))),
-            ("is_bitstring", [x]) => Ok(Term::boolean(matches!(x, Term::Binary(_) | Term::Bits(..)))),
+            ("is_bitstring", [x]) => {
+                Ok(Term::boolean(matches!(x, Term::Binary(_) | Term::Bits(..))))
+            }
             ("is_boolean", [x]) => Ok(Term::boolean(x.is_atom("true") || x.is_atom("false"))),
             ("is_function", [x]) => Ok(Term::boolean(is_opaque(x, OpaqueKind::Fun))),
             ("is_function", [x, arity]) => self.is_function(x, arity),
@@ -492,16 +499,10 @@ impl Run<'_> {
                     .ok_or(Bad::Error),
                 _ => Err(Bad::Error),
             },
-            ("hd", [x]) => match x {
-                Term::List(items, _) => Ok(items[0].clone()),
-                _ => Err(Bad::Error),
-            },
-            ("tl", [x]) => match x {
-                Term::List(items, tail) => {
-                    Ok(Term::list(items[1..].to_vec(), (**tail).clone()))
-                }
-                _ => Err(Bad::Error),
-            },
+            ("hd", [Term::List(items, _)]) => Ok(items[0].clone()),
+            ("tl", [Term::List(items, tail)]) => {
+                Ok(Term::list(items[1..].to_vec(), (**tail).clone()))
+            }
             ("length", [x]) => x
                 .proper_items()
                 .map(|items| Term::small(items.len() as i64))
@@ -517,56 +518,31 @@ impl Run<'_> {
                 a.clone()
             }),
             ("node", []) => Ok(Term::Atom(self.host.node_name())),
-            ("node", [Term::Opaque(o)]) => self
-                .host
-                .node_of(o)
-                .map(Term::Atom)
-                .ok_or(Bad::Error),
+            ("node", [Term::Opaque(o)]) => self.host.node_of(o).map(Term::Atom).ok_or(Bad::Error),
             ("round" | "trunc" | "floor" | "ceil", [x]) => round_like(name, x),
             ("float", [x]) => match x {
                 Term::Float(_) => Ok(x.clone()),
                 Term::Int(n) => float_of(n).map(Term::Float),
                 _ => Err(Bad::Error),
             },
-            ("size", [x]) => match x {
-                Term::Tuple(elems) => Ok(Term::small(elems.len() as i64)),
-                Term::Binary(b) => Ok(Term::small(b.len() as i64)),
-                // Whole bytes only, unlike `byte_size/1`.
-                Term::Bits(_, bits) => Ok(Term::small((bits / 8) as i64)),
-                _ => Err(Bad::Error),
-            },
-            ("byte_size", [x]) => match x {
-                Term::Binary(b) => Ok(Term::small(b.len() as i64)),
-                Term::Bits(_, bits) => Ok(Term::small(bits.div_ceil(8) as i64)),
-                _ => Err(Bad::Error),
-            },
-            ("bit_size", [x]) => match x {
-                Term::Binary(b) => Ok(Term::small(b.len() as i64 * 8)),
-                Term::Bits(_, bits) => Ok(Term::small(*bits as i64)),
-                _ => Err(Bad::Error),
-            },
-            ("tuple_size", [x]) => match x {
-                Term::Tuple(elems) => Ok(Term::small(elems.len() as i64)),
-                _ => Err(Bad::Error),
-            },
-            ("map_size", [x]) => match x {
-                Term::Map(pairs) => Ok(Term::small(pairs.len() as i64)),
-                _ => Err(Bad::Error),
-            },
-            ("map_get", [key, map]) => match map {
-                Term::Map(pairs) => pairs
+            ("size" | "tuple_size", [Term::Tuple(elems)]) => Ok(Term::small(elems.len() as i64)),
+            ("size" | "byte_size", [Term::Binary(b)]) => Ok(Term::small(b.len() as i64)),
+            // Whole bytes only, unlike `byte_size/1`.
+            ("size", [Term::Bits(_, bits)]) => Ok(Term::small((bits / 8) as i64)),
+            ("byte_size", [Term::Bits(_, bits)]) => Ok(Term::small(bits.div_ceil(8) as i64)),
+            ("bit_size", [Term::Binary(b)]) => Ok(Term::small(b.len() as i64 * 8)),
+            ("bit_size", [Term::Bits(_, bits)]) => Ok(Term::small(*bits as i64)),
+            ("map_size", [Term::Map(pairs)]) => Ok(Term::small(pairs.len() as i64)),
+            ("map_get", [key, Term::Map(pairs)]) => pairs
+                .iter()
+                .find(|(k, _)| eq_exact(k, key, self.host_order()))
+                .map(|(_, v)| v.clone())
+                .ok_or(Bad::Error),
+            ("is_map_key", [key, Term::Map(pairs)]) => Ok(Term::boolean(
+                pairs
                     .iter()
-                    .find(|(k, _)| eq_exact(k, key, self.host_order()))
-                    .map(|(_, v)| v.clone())
-                    .ok_or(Bad::Error),
-                _ => Err(Bad::Error),
-            },
-            ("is_map_key", [key, map]) => match map {
-                Term::Map(pairs) => Ok(Term::boolean(
-                    pairs.iter().any(|(k, _)| eq_exact(k, key, self.host_order())),
-                )),
-                _ => Err(Bad::Error),
-            },
+                    .any(|(k, _)| eq_exact(k, key, self.host_order())),
+            )),
             ("binary_part", [bin, Term::Tuple(range)]) => match range.as_slice() {
                 [start, len] => binary_part(bin, start, len),
                 _ => Err(Bad::Error),
@@ -631,10 +607,7 @@ impl Run<'_> {
     }
 
     fn is_function(&self, x: &Term, arity: &Term) -> Call {
-        let arity_ok = match arity {
-            Term::Int(n) if !n.is_negative() => true,
-            _ => false,
-        };
+        let arity_ok = matches!(arity, Term::Int(n) if !n.is_negative());
         if !arity_ok {
             return Err(Bad::Error);
         }
@@ -697,7 +670,9 @@ fn is_record(x: &Term, tag: &Term, size: &Term) -> Call {
         Term::Int(n) if is_otp_small(n) => Ok(Term::boolean(match x {
             Term::Tuple(elems) => {
                 BigInt::from(elems.len()) == *n
-                    && elems.first().is_some_and(|first| first.as_atom() == tag.as_atom())
+                    && elems
+                        .first()
+                        .is_some_and(|first| first.as_atom() == tag.as_atom())
             }
             _ => false,
         })),
@@ -771,7 +746,11 @@ fn shift_int(left: bool, a: &BigInt, shift: &BigInt) -> Call {
         // Too large for a shift: a right shift of any size leaves only the sign.
         let right = shift.is_negative() == left;
         return if right {
-            Ok(Term::Int(if a.is_negative() { BigInt::from(-1) } else { BigInt::zero() }))
+            Ok(Term::Int(if a.is_negative() {
+                BigInt::from(-1)
+            } else {
+                BigInt::zero()
+            }))
         } else {
             Err(Bad::Error)
         };
@@ -805,7 +784,10 @@ fn binary_part(bin: &Term, start: &Term, len: &Term) -> Call {
         (start, len.unsigned_abs())
     };
     let end = from.checked_add(count).ok_or(Bad::Error)?;
-    let end = usize::try_from(end).ok().filter(|&e| e <= bytes.len()).ok_or(Bad::Error)?;
+    let end = usize::try_from(end)
+        .ok()
+        .filter(|&e| e <= bytes.len())
+        .ok_or(Bad::Error)?;
     Ok(Term::Binary(bytes[from as usize..end].to_vec()))
 }
 
@@ -817,17 +799,29 @@ fn seq_trace_info(token: Option<&SeqToken>, item: &Term) -> Call {
     let pair = |value: Term| Ok(Term::Tuple(vec![item.clone(), value]));
     let Some(token) = token else {
         return match name {
-            "send" | "spawn" | "receive" | "print" | "timestamp" | "monotonic_timestamp"
+            "send"
+            | "spawn"
+            | "receive"
+            | "print"
+            | "timestamp"
+            | "monotonic_timestamp"
             | "strict_monotonic_timestamp" => pair(Term::boolean(false)),
             "label" | "serial" => Ok(Term::Nil),
             _ => Err(Bad::Error),
         };
     };
     match name {
-        "send" | "receive" | "print" | "timestamp" | "monotonic_timestamp"
+        "send"
+        | "receive"
+        | "print"
+        | "timestamp"
+        | "monotonic_timestamp"
         | "strict_monotonic_timestamp" => pair(Term::boolean(token.flags.contains(&name))),
         "label" => pair(token.label.clone()),
-        "serial" => pair(Term::Tuple(vec![token.last_count.clone(), token.serial.clone()])),
+        "serial" => pair(Term::Tuple(vec![
+            token.last_count.clone(),
+            token.serial.clone(),
+        ])),
         _ => Err(Bad::Error),
     }
 }

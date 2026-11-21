@@ -36,7 +36,8 @@ fn run_probe(mut command: Command, dir: &Path) -> String {
 
 /// Compares the two runtimes probe by probe, so a failure names every divergent row.
 fn assert_same(otp: &str, dream: &str) {
-    let (otp_lines, dream_lines): (Vec<&str>, Vec<&str>) = (otp.lines().collect(), dream.lines().collect());
+    let (otp_lines, dream_lines): (Vec<&str>, Vec<&str>) =
+        (otp.lines().collect(), dream.lines().collect());
     let mut diverged = Vec::new();
     for (i, o) in otp_lines.iter().enumerate() {
         match dream_lines.get(i) {

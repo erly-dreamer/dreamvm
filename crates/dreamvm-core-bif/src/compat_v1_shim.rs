@@ -4247,7 +4247,10 @@ fn extract_unaligned_whole_bytes(
     Some(out)
 }
 
-pub(crate) fn collect_map_pairs_in_heap(heap: &HeapMut<'_>, map: RawWord) -> Option<Vec<(RawWord, RawWord)>> {
+pub(crate) fn collect_map_pairs_in_heap(
+    heap: &HeapMut<'_>,
+    map: RawWord,
+) -> Option<Vec<(RawWord, RawWord)>> {
     let tail = heap.object_tail(map, TAG_BOXED)?;
     let hdr = tail.first()?.0;
     match hdr & HDR_SUBTAG_MASK {
