@@ -44,6 +44,9 @@ pub struct OtpExtent {
     /// until a receive moves them to the process (`erts_save_message_in_proc`,
     /// erl_message.c).
     queued: u32,
+    /// Beyond the heap block's words above `young_mature_limit`, for the message
+    /// copies placed on the block since the last collection.
+    young: u32,
 }
 
 fn saturate(words: usize) -> u32 {
@@ -51,14 +54,11 @@ fn saturate(words: usize) -> u32 {
 }
 
 impl OtpExtent {
-    /// The fragment surplus, kept with a [`crate::region::YoungMark`] so a rewind
-    /// returns it.
-    pub(crate) fn fragment_surplus(self) -> u32 {
-        self.fragment
-    }
-
-    pub(crate) fn rewind_fragment(&mut self, surplus: u32) {
-        self.fragment = surplus;
+    /// Returns the young generation's surpluses, fragments' and heap block's, to
+    /// those of `mark`, kept with a [`crate::region::YoungMark`].
+    pub(crate) fn rewind_young(&mut self, mark: Self) {
+        self.fragment = mark.fragment;
+        self.young = mark.young;
     }
 
     /// Records the surplus of an object a minor collection promoted to the old heap.
@@ -71,6 +71,7 @@ impl OtpExtent {
     pub(crate) fn collected(&mut self, full: bool) {
         self.fragment = 0;
         self.queued = 0;
+        self.young = 0;
         if full {
             self.old = 0;
         }
@@ -98,6 +99,14 @@ impl RegionOwner {
     /// words). The next collection clears the charge when it absorbs the fragment.
     pub fn charge_fragment_surplus(&mut self, surplus: usize) {
         self.otp.fragment = self.otp.fragment.saturating_add(saturate(surplus));
+    }
+
+    /// Charges `surplus` more words to the heap block, the part of OTP's copy of a
+    /// message placed there beyond the words DREAM's copy took (`otp_copy_words` less
+    /// its words). The next collection clears the charge and measures the survivors
+    /// again.
+    pub fn charge_heap_surplus(&mut self, surplus: usize) {
+        self.otp.young = self.otp.young.saturating_add(saturate(surplus));
     }
 
     /// Records that `otp_words` of the heap fragments, as OTP counts them, belong to an
@@ -139,7 +148,7 @@ impl RegionOwner {
     /// them: the young usage a collection sizes its next heap block from.
     #[inline(always)]
     pub fn young_otp_words(&self) -> usize {
-        self.young_top + self.otp.fragment as usize
+        self.young_top + self.otp.fragment as usize + self.otp.young as usize
     }
 
     /// The old heap's used words as OTP counts them (`OLD_HTOP - OLD_HEAP`). This is
@@ -157,11 +166,14 @@ impl RegionOwner {
         self.mature_otp_words_upto(usize::MAX)
     }
 
-    /// The heap block's used words (`HTOP - HEAP_START`) with its mature region at
-    /// OTP's sizes: the `heap_size` that `garbage_collection_info` reports.
+    /// The heap block's used words as OTP counts them (`HTOP - HEAP_START`), its
+    /// mature region measured and the message copies placed since charged: the
+    /// `heap_size` that `garbage_collection_info` reports.
     #[must_use]
     pub fn heap_top_otp_words(&self) -> usize {
-        self.heap_top_words() + (self.mature_otp_words() - self.young_mature_limit)
+        self.heap_top_words()
+            + (self.mature_otp_words() - self.young_mature_limit)
+            + self.otp.young as usize
     }
 
     /// Whether OTP's mature data fits in `room` old-heap words, which a minor
@@ -264,5 +276,28 @@ mod tests {
         heap.collect_full(&mut roots, None, false);
         assert_eq!(heap.old_heap_words(), 0);
         assert_eq!(heap.mature_otp_words(), 8);
+    }
+
+    #[test]
+    fn a_message_copy_on_the_heap_counts_at_otp_size_until_a_collection() {
+        let mut heap = RegionOwner::with_capacity(64, 0);
+        heap.young[..3].copy_from_slice(&[
+            RawWord::tuple_header(2),
+            RawWord::nil(),
+            RawWord::nil(),
+        ]);
+        heap.young_top = 3;
+        let mark = heap.young_mark();
+        // A copy whose OTP layout takes two more words, such as two references.
+        heap.charge_heap_surplus(2);
+        assert_eq!(heap.heap_top_otp_words(), 5);
+        assert_eq!(heap.young_otp_words(), 5);
+        assert!(heap.rewind_young(mark));
+        assert_eq!(heap.heap_top_otp_words(), 3);
+
+        heap.charge_heap_surplus(2);
+        let mut roots = [RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0)];
+        heap.collect_full(&mut roots, None, false);
+        assert_eq!(heap.heap_top_otp_words(), 3);
     }
 }

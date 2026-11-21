@@ -1381,7 +1381,7 @@ pub struct YoungMark {
     len: usize,
     capacity: usize,
     fragment_words: usize,
-    fragment_otp_surplus: u32,
+    otp: OtpExtent,
     bin_vheap_young: usize,
     needs_gc: bool,
     gc_count: u32,
@@ -1651,7 +1651,7 @@ impl RegionOwner {
             len: self.young.len(),
             capacity: self.young.capacity(),
             fragment_words: self.fragment_words,
-            fragment_otp_surplus: self.otp.fragment_surplus(),
+            otp: self.otp,
             bin_vheap_young: self.bin_vheap_young,
             needs_gc: self.needs_gc,
             gc_count: self.gc_count,
@@ -1669,7 +1669,7 @@ impl RegionOwner {
         self.young.truncate(mark.len);
         self.young.shrink_to(mark.capacity);
         self.fragment_words = mark.fragment_words;
-        self.otp.rewind_fragment(mark.fragment_otp_surplus);
+        self.otp.rewind_young(mark.otp);
         self.bin_vheap_young = mark.bin_vheap_young;
         self.needs_gc = mark.needs_gc;
         true
@@ -1693,10 +1693,11 @@ impl RegionOwner {
     /// OTP sizes the copy by its objects (`size_object_litopt`), and some of DREAM's
     /// are smaller: a reference is two words to OTP's three, an off-heap binary two to
     /// its eight. A copy that fit only because it is smaller is counted as the fragment
-    /// OTP's would have been, and a fragment's OTP surplus is charged to the OTP-size
-    /// accounting, so `total_heap_size` and the collection the fragment asks for
-    /// match. No DREAM object is under a quarter of OTP's size, so a copy that left
-    /// more than three times its words free fits in OTP too and is not measured.
+    /// OTP's would have been. The OTP surplus of a measured copy is charged to the
+    /// OTP-size accounting, the fragments' or the heap block's, so `total_heap_size`,
+    /// `heap_size` and the collection the fragment asks for match. No DREAM object is
+    /// under a quarter of OTP's size, so a copy that left more than three times its
+    /// words free fits in OTP too and is not measured.
     pub fn place_message_as_otp(
         &mut self,
         root: RawWord,
@@ -1710,6 +1711,7 @@ impl RegionOwner {
         let otp_words = self.otp_copy_words(root);
         if !in_fragment {
             if free_before > otp_words {
+                self.charge_heap_surplus(otp_words - words);
                 return;
             }
             // The copy sits at the heap top; counting it as a fragment gives the block
