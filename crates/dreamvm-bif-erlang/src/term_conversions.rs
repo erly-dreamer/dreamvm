@@ -217,7 +217,11 @@ fn parse_local_ref(text: &str) -> Option<u64> {
         if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
-        let value: u64 = part.parse().ok().filter(|v| *v < 1 << bits)?;
+        // Each number accumulates in a wrapping 64-bit word (`list_to_ref_1`).
+        let value = part.bytes().fold(0_u64, |acc, b| {
+            acc.wrapping_mul(10).wrapping_add(u64::from(b - b'0'))
+        });
+        let value = Some(value).filter(|v| *v < 1 << bits)?;
         id = (id << bits) | value;
     }
     parts.next().is_none().then_some(id)
@@ -245,7 +249,14 @@ fn impl_erlang_list_to_ref_1<'call>(
         .ok()
         .flatten()
     });
+    // A C string: a NUL ends the text.
     let id = bytes
+        .map(|mut bytes| {
+            if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+                bytes.truncate(nul);
+            }
+            bytes
+        })
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| parse_local_ref(&text));
     match id {

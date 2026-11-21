@@ -5410,20 +5410,30 @@ fn parse_port_text(heap: &RegionOwner, text: RawWord) -> Option<u32> {
         .iter()
         .map(|item| item.as_small().and_then(|n| u8::try_from(n).ok()))
         .collect::<Option<_>>()?;
-    let text = core::str::from_utf8(&bytes).ok()?;
-    let (channel, number) = text
-        .strip_prefix("#Port<")?
-        .strip_suffix('>')?
-        .split_once('.')?;
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    if !digits(channel) || !digits(number) {
+    // `list_to_port_1` reads a C string, so a NUL ends the text; the node number
+    // accumulates in a wrapping 32-bit word and the port number in a 64-bit one.
+    let text = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+    let rest = text.strip_prefix(b"#Port<")?;
+    let digits = |s: &[u8]| s.iter().take_while(|b| b.is_ascii_digit()).count();
+    let n = digits(rest);
+    if n == 0 {
         return None;
     }
-    // Leading zeros are allowed; only channel 0 is this node.
-    if channel.bytes().any(|b| b != b'0') {
+    let channel = rest[..n].iter().fold(0_u32, |acc, &b| {
+        acc.wrapping_mul(10).wrapping_add(u32::from(b - b'0'))
+    });
+    let rest = rest[n..].strip_prefix(b".")?;
+    let n = digits(rest);
+    if n == 0 {
         return None;
     }
-    number.parse::<u32>().ok()
+    let number = rest[..n].iter().fold(0_u64, |acc, &b| {
+        acc.wrapping_mul(10).wrapping_add(u64::from(b - b'0'))
+    });
+    if &rest[n..] != b">" || channel != 0 {
+        return None;
+    }
+    u32::try_from(number).ok()
 }
 
 pub(crate) fn alloc_local_ref_gc(env: &mut InterpTurnEnv<'_, '_>, ref_id: u64) -> RawWord {

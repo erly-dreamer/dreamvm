@@ -3447,6 +3447,30 @@ fn cbif_erlang_pid_to_list_1<'call>(
     BifRet::ok(BifVal::from_raw_unchecked_call(list))
 }
 
+/// The `N` dot-separated decimal numbers of `prefix N.N.N suffix`, each
+/// accumulated as OTP's `bif.c` parsers do, in a wrapping 64-bit word.
+fn parse_identity_numbers<const N: usize>(
+    text: &[u8],
+    prefix: &[u8],
+    suffix: u8,
+) -> Option<[u64; N]> {
+    let mut rest = text.strip_prefix(prefix)?;
+    let mut out = [0_u64; N];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        *slot = rest[..digits].iter().fold(0_u64, |acc, &b| {
+            acc.wrapping_mul(10).wrapping_add(u64::from(b - b'0'))
+        });
+        rest = &rest[digits..];
+        let sep = if i + 1 == N { suffix } else { b'.' };
+        rest = rest.strip_prefix(&[sep])?;
+    }
+    rest.is_empty().then_some(out)
+}
+
 fn cbif_erlang_list_to_pid_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3472,24 +3496,16 @@ fn cbif_erlang_list_to_pid_1<'call>(
     if !cur.is_nil() {
         return BifRet::err(BifErr::BadArg);
     }
-    let Ok(text) = core::str::from_utf8(&bytes) else {
+    // `list_to_pid_1` reads the bytes as a C string, so a NUL ends the text, and
+    // accumulates each number in a wrapping `Uint`.
+    let text = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+    let Some([node, id, ser]) = parse_identity_numbers(text, b"<", b'>') else {
         return BifRet::err(BifErr::BadArg);
     };
-    let inner = text
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .ok_or(())
-        .ok();
-    let Some(parts_str) = inner else {
+    if node != 0 {
         return BifRet::err(BifErr::BadArg);
-    };
-    let mut parts = parts_str.split('.');
-    let (Some("0"), Some(id_s), Some(ser_s), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let (Ok(id), Ok(ser)) = (id_s.parse::<u32>(), ser_s.parse::<u16>()) else {
+    }
+    let (Ok(id), Ok(ser)) = (u32::try_from(id), u16::try_from(ser)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let sched = ((id >> 16) & 0x3FFF) as u16;
