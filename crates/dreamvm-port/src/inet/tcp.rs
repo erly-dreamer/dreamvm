@@ -13,9 +13,10 @@ use rustix::net::{RecvFlags, SendFlags, Shutdown, SocketFlags};
 
 use super::opts::{Active, SetTail, pb};
 use super::{
-    AsyncOp, Caller, Ctx, Desc, F_ACC, F_BUSY, F_CON, F_MULTI_CLIENT, InetProto, STATE_ACCEPTING, STATE_CLOSED,
-    STATE_CONNECTED, STATE_CONNECTING, STATE_LISTENING, STATE_MULTI_ACCEPTING, STATE_OPEN, Term,
-    addr, be32, deadline_after, error, errno_reply, ok, req,
+    AsyncOp, Caller, Ctx, Desc, F_ACC, F_BUSY, F_CON, F_MULTI_CLIENT, InetProto, SEL_READ,
+    SEL_WRITE, STATE_ACCEPTING, STATE_CLOSED, STATE_CONNECTED, STATE_CONNECTING, STATE_LISTENING,
+    STATE_MULTI_ACCEPTING, STATE_OPEN, Term, addr, be32, deadline_after, errno_reply, error, ok,
+    req,
 };
 use crate::inet::reactor::Ready;
 
@@ -127,9 +128,13 @@ impl Desc {
         match rustix::net::connect(fd.as_ref(), &target) {
             Ok(()) => {
                 self.state = STATE_CONNECTED;
+                if self.opts.active != Active::Passive {
+                    self.sock_select(SEL_READ, true);
+                }
                 ok(&[])
             }
             Err(Errno::INPROGRESS) => {
+                self.sock_select(SEL_WRITE, true);
                 self.state = STATE_CONNECTING;
                 let id = self.next_id();
                 self.op = Some(AsyncOp {
@@ -158,8 +163,10 @@ impl Desc {
             let Some(fd) = self.socket.clone() else {
                 return error("einval");
             };
-            match rustix::net::accept_with(fd.as_ref(), SocketFlags::NONBLOCK | SocketFlags::CLOEXEC)
-            {
+            match rustix::net::accept_with(
+                fd.as_ref(),
+                SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            ) {
                 Ok(conn) => {
                     let id = self.next_id();
                     let op = AsyncOp {
@@ -185,6 +192,7 @@ impl Desc {
                     });
                     self.timer = deadline_after(tmo);
                     self.state = STATE_ACCEPTING;
+                    self.sock_select(SEL_READ, true);
                     ok(&id.to_be_bytes())
                 }
                 Err(e) => errno_reply(e),
@@ -271,8 +279,12 @@ impl Desc {
             deadline: None,
             len: n,
         });
-        let delivered = self.tcp_recv(cx);
-        if delivered == 0
+        let delivered = if self.ignored.is_some() {
+            Some(0)
+        } else {
+            self.tcp_recv(cx)
+        };
+        if delivered == Some(0)
             && let Some(op) = self.op.as_mut()
             && op.id == id
         {
@@ -282,6 +294,10 @@ impl Desc {
                 cx.async_error(op, cx.atoms().timeout);
             } else {
                 op.deadline = deadline_after(tmo);
+                match self.ignored.as_mut() {
+                    Some(ignored) => ignored.read = true,
+                    None => self.sock_select(SEL_READ, true),
+                }
             }
         }
         ok(&id.to_be_bytes())
@@ -318,25 +334,29 @@ impl Desc {
 
     /// Acts on what SETOPTS changed: start reading, or deliver what is buffered.
     pub(super) fn after_setopts(&mut self, cx: &mut Ctx<'_>, tail: SetTail) {
-        if self.opts.active != Active::Passive {
-            self.read_closed = false;
-            // `stype` is unset until OPEN, so a port that never had a socket
-            // takes active options silently.
-            if self.state == STATE_CLOSED && self.family.is_some() {
-                if self.close.delayed_econnreset {
-                    self.close.delayed_econnreset = false;
-                    self.tcp_error_message(cx, Errno::CONNRESET);
-                }
-                self.tcp_closed_message(cx);
-                if self.opts.exitf {
-                    cx.exit_port(cx.atoms().normal);
-                }
-                return;
+        // `stype` is unset until OPEN, so a port that never had a socket takes
+        // active options silently.
+        if self.opts.active != Active::Passive
+            && self.state == STATE_CLOSED
+            && self.family.is_some()
+        {
+            if self.close.delayed_econnreset {
+                self.close.delayed_econnreset = false;
+                self.tcp_error_message(cx, Errno::CONNRESET);
             }
+            self.tcp_closed_message(cx);
+            if self.opts.exitf {
+                cx.exit_port(cx.atoms().normal);
+            } else if self.socket.is_some() {
+                self.sock_select(SEL_READ, false);
+            }
+            return;
         }
         match tail {
             SetTail::Recv => {
-                self.tcp_recv(cx);
+                if self.tcp_recv(cx).is_some() && self.opts.active != Active::Passive {
+                    self.sock_select(SEL_READ, true);
+                }
             }
             SetTail::Deliver => {
                 self.tcp_deliver(cx);
@@ -345,43 +365,38 @@ impl Desc {
         }
     }
 
-    /// `(read, write)` interest for the reactor.
-    pub(super) fn tcp_wants(&self) -> (bool, bool) {
-        if self.ignored {
-            return (false, false);
-        }
-        if self.state == STATE_CONNECTING {
-            return (false, true);
-        }
-        if self.state & F_ACC != 0 {
-            return (self.op.is_some() || !self.accepts.is_empty(), false);
-        }
-        if !self.is_connected() {
-            return (false, false);
-        }
-        if self.flushing {
-            return (false, self.output_len > 0);
-        }
-        let read = !self.read_closed && (self.opts.active != Active::Passive || self.op.is_some());
-        (read, self.output_len > 0)
-    }
-
+    /// Readiness on any descriptor the port selected. Both handlers act on the
+    /// current socket and state, whichever registration fired.
     pub(super) fn tcp_event(&mut self, cx: &mut Ctx<'_>, ready: Ready, now: Instant) {
-        if self.state == STATE_CONNECTING {
-            if ready.writable {
-                self.connect_done(cx);
-            }
-        } else if self.state & F_ACC != 0 {
-            self.accept_event(cx, ready);
-        } else if self.is_connected() {
-            if ready.writable && self.output_len > 0 {
-                self.tcp_output(cx);
-            }
-            if ready.readable && self.is_connected() {
-                self.tcp_recv(cx);
-            }
+        if ready.writable {
+            self.tcp_inet_output(cx);
+        }
+        if ready.readable && cx.exit.is_none() {
+            self.tcp_inet_input(cx);
         }
         self.tcp_timeouts(cx, now);
+    }
+
+    /// `tcp_inet_output`: completes a connect or writes queued output.
+    fn tcp_inet_output(&mut self, cx: &mut Ctx<'_>) {
+        if self.state == STATE_CONNECTING {
+            self.connect_done(cx);
+        } else if self.is_connected() {
+            self.tcp_output(cx);
+        } else {
+            self.sock_select(SEL_WRITE, false);
+        }
+    }
+
+    /// `tcp_inet_input`: accepts or reads.
+    fn tcp_inet_input(&mut self, cx: &mut Ctx<'_>) {
+        if self.state & F_ACC != 0 {
+            self.accept_event(cx);
+        } else if self.is_connected() {
+            self.tcp_recv(cx);
+        } else {
+            self.sock_select(SEL_READ, false);
+        }
     }
 
     /// The port timer fired (`tcp_inet_timeout`). Its meaning depends on the state:
@@ -401,6 +416,8 @@ impl Desc {
             if let Some(op) = self.op
                 && expired(op.deadline)
             {
+                // `tcp_inet_recv_timeout`.
+                self.sock_select(SEL_READ, false);
                 self.op = None;
                 cx.async_error(op, cx.atoms().timeout);
             }
@@ -413,6 +430,7 @@ impl Desc {
                     cx.async_error(op, cx.atoms().timeout);
                 }
                 if self.accepts.is_empty() {
+                    self.sock_select(SEL_READ, false);
                     self.state = STATE_LISTENING;
                 }
             }
@@ -426,6 +444,7 @@ impl Desc {
                 cx.async_error(op, cx.atoms().timeout);
             }
         } else if self.state == STATE_ACCEPTING {
+            self.sock_select(SEL_READ, false);
             self.state = STATE_LISTENING;
             if let Some(op) = self.op.take() {
                 cx.async_error(op, cx.atoms().timeout);
@@ -446,17 +465,20 @@ impl Desc {
     }
 
     fn connect_done(&mut self, cx: &mut Ctx<'_>) {
+        self.sock_select(SEL_WRITE, false);
+        self.timer = None;
         let Some(op) = self.op.take() else {
             return;
         };
-        self.timer = None;
-        let result = self
-            .socket
-            .as_ref()
-            .map_or(Ok(Err(Errno::BADF)), |fd| rustix::net::sockopt::socket_error(fd.as_ref()));
+        let result = self.socket.as_ref().map_or(Ok(Err(Errno::BADF)), |fd| {
+            rustix::net::sockopt::socket_error(fd.as_ref())
+        });
         match result {
             Ok(Ok(())) => {
                 self.state = STATE_CONNECTED;
+                if self.opts.active != Active::Passive {
+                    self.sock_select(SEL_READ, true);
+                }
                 cx.async_reply(op, Term::Atom(cx.atoms().ok));
             }
             Ok(Err(e)) | Err(e) => {
@@ -467,14 +489,14 @@ impl Desc {
         }
     }
 
-    fn accept_event(&mut self, cx: &mut Ctx<'_>, ready: Ready) {
+    fn accept_event(&mut self, cx: &mut Ctx<'_>) {
         // A waiter whose process died is dropped silently (`tcp_inet_process_exit`).
         if self.op.is_some_and(|op| !cx.is_alive(op.caller)) {
             self.op = None;
             self.timer = None;
         }
         self.accepts.retain(|op| cx.is_alive(op.caller));
-        if let (true, Some(fd)) = (ready.readable, self.socket.clone()) {
+        if let Some(fd) = self.socket.clone() {
             loop {
                 let Some(op) = self.op.or_else(|| self.accepts.front().copied()) else {
                     break;
@@ -503,19 +525,21 @@ impl Desc {
             }
         }
         if self.op.is_none() && self.accepts.is_empty() {
+            self.sock_select(SEL_READ, false);
             self.state = STATE_LISTENING;
         }
     }
 
     /// `tcp_recv`: reads once if the buffer holds no complete packet, then delivers.
-    /// Returns the number of packets delivered.
-    fn tcp_recv(&mut self, cx: &mut Ctx<'_>) -> usize {
-        let delivered = self.tcp_deliver(cx);
-        if delivered > 0 || !self.is_connected() || !self.wants_input() || self.ignored {
-            return delivered;
+    /// Returns the number of packets delivered, `None` when the read or a packet
+    /// failed (OTP's `-1`).
+    fn tcp_recv(&mut self, cx: &mut Ctx<'_>) -> Option<usize> {
+        let delivered = self.tcp_deliver(cx)?;
+        if delivered > 0 || !self.is_connected() || !self.wants_input() || self.ignored.is_some() {
+            return Some(delivered);
         }
         let Some(fd) = self.socket.clone() else {
-            return 0;
+            return Some(0);
         };
         let want = self.read_size();
         let start = self.input.len();
@@ -525,7 +549,7 @@ impl Desc {
             Ok((0, _)) => {
                 self.input.truncate(start);
                 self.recv_closed(cx);
-                0
+                None
             }
             Ok((n, _)) => {
                 self.input.truncate(start + n);
@@ -534,14 +558,14 @@ impl Desc {
             Err(e) => {
                 self.input.truncate(start);
                 match e {
-                    Errno::AGAIN | Errno::INTR => 0,
+                    Errno::AGAIN | Errno::INTR => Some(0),
                     Errno::CONNRESET if !self.opts.show_econnreset => {
                         self.recv_closed(cx);
-                        0
+                        None
                     }
                     e => {
                         self.recv_error(cx, e);
-                        0
+                        None
                     }
                 }
             }
@@ -560,7 +584,8 @@ impl Desc {
     }
 
     /// `tcp_deliver`: delivers complete packets, one at a time while passive.
-    fn tcp_deliver(&mut self, cx: &mut Ctx<'_>) -> usize {
+    /// `None` when a packet is malformed.
+    fn tcp_deliver(&mut self, cx: &mut Ctx<'_>) -> Option<usize> {
         let mut count = 0;
         while self.wants_input() {
             let request = if self.opts.active == Active::Passive {
@@ -573,7 +598,7 @@ impl Desc {
                 Ok(None) => break,
                 Err(()) => {
                     self.recv_error(cx, Errno::MSGSIZE);
-                    break;
+                    return None;
                 }
             };
             self.input.drain(..packet.len);
@@ -581,10 +606,11 @@ impl Desc {
             self.reply_data(cx, packet);
             count += 1;
             if self.opts.active == Active::Passive {
+                self.sock_select(SEL_READ, false);
                 break;
             }
         }
-        count
+        Some(count)
     }
 
     /// The packet at the head of the buffer, `None` if it is incomplete.
@@ -594,7 +620,11 @@ impl Desc {
         }
         let htype = self.opts.htype;
         if request > 0 || htype == pb::RAW {
-            let len = if request > 0 { request } else { self.input.len() };
+            let len = if request > 0 {
+                request
+            } else {
+                self.input.len()
+            };
             if self.input.len() < len {
                 return Ok(None);
             }
@@ -633,9 +663,7 @@ impl Desc {
         };
         let mut parts = parts.into_iter();
         let tag = parts.next();
-        let is = |v: &Option<PacketValue>, name: &str| {
-            matches!(v, Some(PacketValue::Atom(a)) if a.as_str() == name)
-        };
+        let is = |v: &Option<PacketValue>, name: &str| matches!(v, Some(PacketValue::Atom(a)) if a.as_str() == name);
         if is(&tag, "more") {
             let cap = self.opts.bufsz.max(self.opts.psize as usize);
             let unknown = !matches!(parts.next(), Some(PacketValue::Integer(_)));
@@ -714,8 +742,7 @@ impl Desc {
     /// `{ssl_tls, S, Type, Vsn, Bin}` names the socket where `decode_packet` has `[]`.
     fn with_socket(&self, cx: &Ctx<'_>, value: Term) -> Term {
         match value {
-            Term::Tuple(mut items)
-                if matches!(items.first(), Some(Term::Atom(a)) if *a == cx.atom("ssl_tls")) =>
+            Term::Tuple(mut items) if matches!(items.first(), Some(Term::Atom(a)) if *a == cx.atom("ssl_tls")) =>
             {
                 if let Some(slot) = items.get_mut(1) {
                     *slot = cx.port_term();
@@ -786,11 +813,19 @@ impl Desc {
             }
             return Sent::Ok;
         }
-        if len == 0 {
+        if bytes.is_empty() {
             return Sent::Ok;
         }
-        if self.opts.delay_send || self.ignored {
+        if let Some(ignored) = self.ignored.as_mut() {
+            ignored.write = true;
             self.enqueue(bytes);
+            return Sent::Ok;
+        }
+        // OTP writes delayed output from a zero timer; selecting for writing
+        // sends it as soon.
+        if self.opts.delay_send {
+            self.enqueue(bytes);
+            self.sock_select(SEL_WRITE, true);
             return Sent::Ok;
         }
         let Some(fd) = self.socket.clone() else {
@@ -801,10 +836,12 @@ impl Desc {
             Ok(n) => {
                 bytes.drain(..n);
                 self.enqueue(bytes);
+                self.sock_select(SEL_WRITE, true);
                 Sent::Ok
             }
             Err(Errno::AGAIN | Errno::INTR) => {
                 self.enqueue(bytes);
+                self.sock_select(SEL_WRITE, true);
                 Sent::Ok
             }
             Err(e) => {
@@ -826,7 +863,11 @@ impl Desc {
         };
         while let Some(front) = self.output.front() {
             let chunk_len = front.len() - self.output_offset;
-            let sent = rustix::net::send(fd.as_ref(), &front[self.output_offset..], SendFlags::NOSIGNAL);
+            let sent = rustix::net::send(
+                fd.as_ref(),
+                &front[self.output_offset..],
+                SendFlags::NOSIGNAL,
+            );
             match sent {
                 Ok(n) => {
                     self.output_len -= n;
@@ -854,6 +895,7 @@ impl Desc {
             }
         }
         if self.output_len == 0 {
+            self.sock_select(SEL_WRITE, false);
             for pid in std::mem::take(&mut self.subscribers) {
                 let msg = Term::Tuple(vec![Term::Atom(cx.atoms().empty_out_q), cx.port_term()]);
                 cx.to_pid(pid, msg);
@@ -965,7 +1007,7 @@ impl Desc {
             if self.opts.exitf {
                 self.tcp_desc_close();
             } else {
-                self.read_closed = true;
+                self.sock_select(SEL_READ, false);
             }
             if let Some(op) = self.op.take() {
                 let reason = err.map_or(cx.atoms().closed, |e| cx.errno_atom(e));
@@ -980,7 +1022,7 @@ impl Desc {
                 let reason = err.map_or(cx.atoms().normal, |e| cx.errno_atom(e));
                 cx.exit_port(reason);
             } else {
-                self.read_closed = true;
+                self.sock_select(SEL_READ, false);
             }
         }
     }
@@ -997,14 +1039,19 @@ impl Desc {
         cx.tagged(cx.atoms().tcp_error, vec![Term::Atom(reason)]);
     }
 
-    /// `tcp_close_check`: every pending operation gets `{error, closed}`.
+    /// `tcp_close_check`: pending accepts, a connect or a receive get
+    /// `{error, closed}`. A descriptor in any other state keeps its operation
+    /// unanswered.
     pub(super) fn tcp_close_check(&mut self, cx: &mut Ctx<'_>) {
         let closed = cx.atoms().closed;
         if self.state & F_ACC != 0 {
+            self.sock_select(SEL_READ, false);
             self.state = STATE_LISTENING;
             for op in std::mem::take(&mut self.accepts) {
                 cx.async_error(op, closed);
             }
+        } else if !matches!(self.state, STATE_CONNECTING | STATE_CONNECTED) {
+            return;
         }
         if let Some(op) = self.op.take() {
             cx.async_error(op, closed);
@@ -1042,7 +1089,6 @@ pub(super) fn split_reply_tag<'d>(cx: &Ctx<'_>, data: &'d [u8]) -> Option<(Calle
     ))
 }
 
-
 /// A `decode_packet` value as a message term; ranges index `input`.
 fn packet_term(cx: &Ctx<'_>, input: &[u8], value: PacketValue) -> Term {
     match value {
@@ -1053,9 +1099,12 @@ fn packet_term(cx: &Ctx<'_>, input: &[u8], value: PacketValue) -> Term {
             Term::Bin(input.get(start..start + len).unwrap_or_default().to_vec())
         }
         PacketValue::ByteList(b) => Term::string(&b),
-        PacketValue::Tuple(items) => {
-            Term::Tuple(items.into_iter().map(|v| packet_term(cx, input, v)).collect())
-        }
+        PacketValue::Tuple(items) => Term::Tuple(
+            items
+                .into_iter()
+                .map(|v| packet_term(cx, input, v))
+                .collect(),
+        ),
         PacketValue::Nil => Term::Nil,
     }
 }

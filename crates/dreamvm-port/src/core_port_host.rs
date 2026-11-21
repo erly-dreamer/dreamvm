@@ -1041,7 +1041,9 @@ impl CorePortHost {
                 Ok(port)
             }
             CorePortOpenName::Inet(proto) => {
-                let port = self.inet.open(proto, sched_home, owner_pid, opts.binary_mode, table_cfg)?;
+                let port =
+                    self.inet
+                        .open(proto, sched_home, owner_pid, opts.binary_mode, table_cfg)?;
                 self.record_meta(port, proto.driver_name().to_owned(), None, &opts);
                 Ok(port)
             }
@@ -1671,12 +1673,7 @@ impl CorePortHost {
     ///
     /// # Errors
     /// Returns [`CorePortErr`] if `port` is closed or the target pid is invalid.
-    pub fn connect_owner(
-        &self,
-        port: RawWord,
-        new_owner_pid: RawWord,
-        traces: &mut dyn PortTraceSink,
-    ) -> Result<(), CorePortErr> {
+    pub fn connect_owner(&self, port: RawWord, new_owner_pid: RawWord) -> Result<(), CorePortErr> {
         Ok(self
             .table
             .connect_owner(port, new_owner_pid, self.trap_host.as_ref())?)

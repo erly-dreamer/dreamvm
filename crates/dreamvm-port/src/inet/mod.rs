@@ -320,6 +320,26 @@ struct CloseFlags {
     pending_shutdown: Option<rustix::net::Shutdown>,
 }
 
+/// `sock_select` modes: `FD_READ` (and `FD_ACCEPT`), `FD_WRITE` (and `FD_CONNECT`).
+const SEL_READ: u8 = 1;
+const SEL_WRITE: u8 = 2;
+
+/// One descriptor the poller watches for the port. It is keyed by the number the
+/// driver selects on (`desc->event`), so a registration outlives an `FDOPEN` that
+/// replaces its socket and serves whichever socket is current when it fires.
+struct Selection {
+    event: i32,
+    fd: Arc<OwnedFd>,
+    mode: u8,
+}
+
+/// What `IGNOREFD` took off the selection, to restore when it is lifted.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ignored {
+    read: bool,
+    write: bool,
+}
+
 /// The driver descriptor (`inet_descriptor` + `tcp_descriptor` / `udp_descriptor`).
 struct Desc {
     proto: InetProto,
@@ -349,18 +369,18 @@ struct Desc {
     subscribers: Vec<RawWord>,
     stats: Stats,
     close: CloseFlags,
-    /// Reads stopped (`desc_close_read`) while the socket stays connected.
-    read_closed: bool,
     fake_name: Option<SocketAddrAny>,
     fake_peer: Option<SocketAddrAny>,
-    /// The descriptor the reactor polls (`desc->event` while selected).
-    selected: Option<Arc<OwnedFd>>,
+    /// `event_mask`: the modes last selected, whatever descriptor they went to.
+    event_mask: u8,
+    /// What the poller watches for this port (`driver_select`).
+    selections: Vec<Selection>,
     /// Sockets a later `FDOPEN` replaced; OTP never closes them.
     replaced: Vec<Arc<OwnedFd>>,
     /// The descriptor number `FDOPEN` was given, which `GETFD` reports.
     donor_fd: Option<i32>,
     /// `IGNOREFD`: readiness is not watched and sends only queue.
-    ignored: bool,
+    ignored: Option<Ignored>,
     /// The port exited and is writing out its queue before it closes.
     flushing: bool,
     /// UDP: the connected peer.
@@ -403,13 +423,13 @@ impl Desc {
             subscribers: Vec::new(),
             stats: Stats::default(),
             close: CloseFlags::default(),
-            read_closed: false,
             fake_name: None,
             fake_peer: None,
-            selected: None,
+            event_mask: 0,
+            selections: Vec::new(),
             replaced: Vec::new(),
             donor_fd: None,
-            ignored: false,
+            ignored: None,
             flushing: false,
             remote: None,
             timer: None,
@@ -436,10 +456,53 @@ impl Desc {
     /// from `FDOPEN` (`prebound`) is not closed: it keeps its socket and state.
     fn close_socket(&mut self) {
         self.subscribers.clear();
+        self.deselect();
         if self.donor_fd.is_none() {
             self.socket = None;
             self.state = STATE_CLOSED;
         }
+    }
+
+    /// `desc->event`: the number the driver selects on, the donor's for `FDOPEN`.
+    fn event(&self) -> Option<i32> {
+        let fd = self.socket.as_ref()?;
+        Some(
+            self.donor_fd
+                .unwrap_or_else(|| std::os::fd::AsRawFd::as_raw_fd(fd.as_ref())),
+        )
+    }
+
+    /// `sock_select`: sets or clears `mode` in the event mask and in the current
+    /// socket's registration. Without a socket only the mask changes.
+    fn sock_select(&mut self, mode: u8, on: bool) {
+        let apply = |m: u8| if on { m | mode } else { m & !mode };
+        self.event_mask = apply(self.event_mask);
+        let (Some(event), Some(fd)) = (self.event(), self.socket.as_ref()) else {
+            return;
+        };
+        match self.selections.iter().position(|s| s.event == event) {
+            Some(at) => {
+                let mode = apply(self.selections[at].mode);
+                if mode == 0 {
+                    self.selections.swap_remove(at);
+                } else {
+                    self.selections[at].mode = mode;
+                }
+            }
+            None if on => self.selections.push(Selection {
+                event,
+                fd: Arc::clone(fd),
+                mode,
+            }),
+            None => {}
+        }
+    }
+
+    /// `desc_close` / a prebound `erl_inet_close`: the current socket is no longer
+    /// watched and the event mask is cleared.
+    fn deselect(&mut self) {
+        self.sock_select(SEL_READ | SEL_WRITE, false);
+        self.event_mask = 0;
     }
 
     fn socket_family(&self) -> Option<Family> {
@@ -457,12 +520,8 @@ impl Desc {
             },
             req::SETOPTS => match opts::set(self, cx, data) {
                 Some(tail) => {
-                    match self.proto {
-                        InetProto::Tcp => self.after_setopts(cx, tail),
-                        InetProto::Udp if self.opts.active == opts::Active::Passive => {
-                            self.timer = None;
-                        }
-                        InetProto::Udp => {}
+                    if self.proto == InetProto::Tcp {
+                        self.after_setopts(cx, tail);
                     }
                     ok(&[])
                 }
@@ -485,8 +544,20 @@ impl Desc {
                     return error("enotconn");
                 }
                 match (self.proto, data, self.ignored) {
-                    (InetProto::Tcp, [1], false) => self.ignored = true,
-                    (InetProto::Tcp, [0], true) => self.ignored = false,
+                    (InetProto::Tcp, [1], None) => {
+                        self.sock_select(SEL_READ | SEL_WRITE, false);
+                        self.ignored = Some(Ignored {
+                            read: self.opts.active != opts::Active::Passive,
+                            write: false,
+                        });
+                    }
+                    (InetProto::Tcp, [0], Some(was)) => {
+                        self.ignored = None;
+                        let mode = u8::from(was.read) * SEL_READ | u8::from(was.write) * SEL_WRITE;
+                        if mode != 0 {
+                            self.sock_select(mode, true);
+                        }
+                    }
                     _ => return error("einval"),
                 }
                 ok(&[])
@@ -684,7 +755,9 @@ impl Desc {
             (_, 1) => Some(rustix::net::ipproto::TCP),
             (_, 2) => Some(rustix::net::ipproto::UDP),
             _ => rustix::net::Protocol::from_raw(
-                std::num::NonZeroU32::new(262).unwrap_or(std::num::NonZeroU32::MIN).into(),
+                std::num::NonZeroU32::new(262)
+                    .unwrap_or(std::num::NonZeroU32::MIN)
+                    .into(),
             )
             .into(),
         };
@@ -694,6 +767,7 @@ impl Desc {
                 self.socket = Some(Arc::new(fd));
                 self.family = Some(family);
                 self.state = STATE_OPEN;
+                self.select_active_datagrams();
                 ok(&[])
             }
             Err(e) => errno_reply(e),
@@ -743,26 +817,28 @@ impl Desc {
         }
         self.family = Some(family);
         self.donor_fd = Some(raw);
+        self.select_active_datagrams();
         ok(&[])
     }
 
-    /// What the reactor should wait for.
-    ///
-    /// The descriptor polled is the one that was current when the port started
-    /// waiting, and stays so until it stops waiting: OTP's driver keeps its select
-    /// registration across an `FDOPEN` that replaces the socket.
-    fn interest(&mut self) -> Interest {
-        let (read, write) = match self.proto {
-            InetProto::Tcp => self.tcp_wants(),
-            InetProto::Udp => (self.udp_wants_read(), false),
-        };
-        // Queued output keeps its write selection even while the state does not
-        // let it be written (`FD_WRITE` stays in the event mask).
-        if !(read || write || self.output_len > 0) || self.socket.is_none() {
-            self.selected = None;
-        } else if self.selected.is_none() {
-            self.selected.clone_from(&self.socket);
+    /// `packet_inet_ctl` OPEN and FDOPEN: an active `udp_inet` socket reads at once.
+    fn select_active_datagrams(&mut self) {
+        if self.proto == InetProto::Udp && self.opts.active != opts::Active::Passive {
+            self.sock_select(SEL_READ, true);
         }
+    }
+
+    /// What the reactor should wait for. A port writing out its queue before it
+    /// closes takes no more input.
+    fn interest(&self) -> Interest {
+        let sockets = self
+            .selections
+            .iter()
+            .map(|s| {
+                let read = s.mode & SEL_READ != 0 && !self.flushing;
+                (Arc::clone(&s.fd), read, s.mode & SEL_WRITE != 0)
+            })
+            .collect();
         let deadlines = [
             self.timer,
             self.op.and_then(|op| op.deadline),
@@ -770,7 +846,7 @@ impl Desc {
             self.send_deadline,
         ];
         Interest {
-            socket: self.selected.clone().map(|fd| (fd, read, write)),
+            sockets,
             deadline: deadlines.into_iter().flatten().min(),
         }
     }
@@ -964,7 +1040,10 @@ impl InetPort {
                 cx.exit = cx.exit.take().or_else(|| desc.deferred_exit.take());
                 cx.unbusy |= core::mem::take(&mut desc.deferred_unbusy);
             }
-            (result, in_table && (desc.deferred_exit.is_some() || desc.deferred_unbusy))
+            (
+                result,
+                in_table && (desc.deferred_exit.is_some() || desc.deferred_unbusy),
+            )
         };
         self.apply(cx);
         if deferred {
@@ -991,9 +1070,7 @@ impl InetPort {
                 let _ = host.table.unlink_port(port, owner, host.trap.as_ref());
             }
             let reason = term::detach(&exit.reason);
-            let _ = host
-                .table
-                .close_port_now(port, &reason, host.trap.as_ref());
+            let _ = host.table.close_port_now(port, &reason, host.trap.as_ref());
         }
     }
 
@@ -1002,7 +1079,9 @@ impl InetPort {
     }
 
     pub(crate) fn on_event(&self, ready: Ready, now: Instant) {
-        self.with(RawWord::NIL, false, |desc, cx| desc.on_event(cx, ready, now));
+        self.with(RawWord::NIL, false, |desc, cx| {
+            desc.on_event(cx, ready, now)
+        });
     }
 }
 
@@ -1033,14 +1112,14 @@ impl PortDriver for InetDriver {
         Some(self.0.lock().output_len)
     }
 
-    /// `tcp_inet_flush`: queued output on a connected socket is written out before
-    /// the port closes, unless `{linger, {true, 0}}` discards it.
+    /// `tcp_inet_flush`: queued output is written out before the port closes,
+    /// unless nothing selects for writing or `{linger, {true, 0}}` discards it.
     fn flush(&self) -> bool {
         let mut desc = self.0.lock();
+        // Output nobody selects for would never drain (OTP-7615).
         desc.flushing = desc.proto == InetProto::Tcp
             && desc.output_len > 0
-            && desc.is_connected()
-            && !desc.ignored
+            && desc.event_mask & SEL_WRITE != 0
             && !desc.opts.linger_zero;
         desc.flushing
     }

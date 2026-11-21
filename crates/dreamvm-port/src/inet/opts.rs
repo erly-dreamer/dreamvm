@@ -235,7 +235,8 @@ impl<'a> Reader<'a> {
     }
 
     fn i32(&mut self) -> Option<i32> {
-        self.take(4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        self.take(4)
+            .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     fn u8(&mut self) -> Option<u8> {
@@ -361,7 +362,11 @@ pub(super) fn set(desc: &mut Desc, cx: &mut Ctx<'_>, data: &[u8]) -> Option<SetT
                         o.bufsz = want;
                     }
                 }
-                set_with_prio_tos(fd, &so(libc::SOL_SOCKET, libc::SO_RCVBUF, false), &ival.to_ne_bytes());
+                set_with_prio_tos(
+                    fd,
+                    &so(libc::SOL_SOCKET, libc::SO_RCVBUF, false),
+                    &ival.to_ne_bytes(),
+                );
             }
             MULTICAST_IF => {
                 let (level, name, value) = match desc.family {
@@ -516,6 +521,12 @@ fn set_tail(desc: &mut Desc, old_active: Active, old_htype: u8) -> SetTail {
     {
         return SetTail::Recv;
     }
+    if active != old_active {
+        if active == Active::Passive && !stream {
+            desc.timer = None;
+        }
+        desc.sock_select(super::SEL_READ, active != Active::Passive);
+    }
     if stream && active != Active::Passive {
         if old_active == Active::Passive {
             return SetTail::Deliver;
@@ -642,8 +653,10 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
             PKTOPTIONS => continue,
             _ => {
                 let opt = int_sockopt(code, inet6)?;
-                if matches!(code, NODELAY | NOPUSH | KEEPCNT | KEEPIDLE | KEEPINTVL | USER_TIMEOUT)
-                    && !stream
+                if matches!(
+                    code,
+                    NODELAY | NOPUSH | KEEPCNT | KEEPIDLE | KEEPINTVL | USER_TIMEOUT
+                ) && !stream
                 {
                     continue;
                 }
@@ -694,7 +707,10 @@ impl Desc {
         if hsz == 0 {
             return Term::Bin(bytes.to_vec());
         }
-        Term::Bytes(bytes[..hsz].to_vec(), Box::new(Term::Bin(bytes[hsz..].to_vec())))
+        Term::Bytes(
+            bytes[..hsz].to_vec(),
+            Box::new(Term::Bin(bytes[hsz..].to_vec())),
+        )
     }
 
     /// `{S, {data, D}}` (`deliver = port`), shaped by the port's own `binary` flag.
@@ -705,7 +721,10 @@ impl Desc {
         } else if hsz == 0 {
             Term::Bin(bytes.to_vec())
         } else {
-            Term::Bytes(bytes[..hsz].to_vec(), Box::new(Term::Bin(bytes[hsz..].to_vec())))
+            Term::Bytes(
+                bytes[..hsz].to_vec(),
+                Box::new(Term::Bin(bytes[hsz..].to_vec())),
+            )
         };
         let msg = Term::Tuple(vec![
             cx.port_term(),

@@ -10,8 +10,8 @@ use super::opts::Active;
 use super::reactor::Ready;
 use super::tcp::split_reply_tag;
 use super::{
-    AsyncOp, Ctx, Desc, F_ACTIVE, INFINITY, Term, addr, be32, deadline_after, error, errno_reply,
-    ok, req,
+    AsyncOp, Ctx, Desc, F_ACTIVE, INFINITY, SEL_READ, Term, addr, be32, deadline_after,
+    errno_reply, error, ok, req,
 };
 
 impl Desc {
@@ -92,16 +92,16 @@ impl Desc {
         ok(&id.to_be_bytes())
     }
 
-    pub(super) fn udp_wants_read(&self) -> bool {
-        self.is_open() && (self.opts.active != Active::Passive || self.op.is_some())
-    }
-
+    /// Readiness on any descriptor the port selected; input is read from the
+    /// current socket.
     pub(super) fn udp_event(&mut self, cx: &mut Ctx<'_>, ready: Ready, now: Instant) {
-        if ready.readable && self.udp_wants_read() {
+        if ready.readable {
             self.udp_input(cx);
         }
         if self.timer.is_some_and(|t| t <= now) {
+            // `packet_inet_timeout`.
             self.timer = None;
+            self.sock_select(SEL_READ, false);
             if let Some(op) = self.op.take() {
                 cx.async_error(op, cx.atoms().timeout);
             }
@@ -174,13 +174,20 @@ impl Desc {
             };
             let (n, from) = match received {
                 Ok(got) => got,
-                Err(Errno::AGAIN | Errno::INTR) => return count,
+                Err(Errno::AGAIN | Errno::INTR) => {
+                    if self.opts.active == Active::Passive {
+                        self.sock_select(SEL_READ, true);
+                    }
+                    return count;
+                }
                 Err(e) => {
                     let reason = cx.errno_atom(e);
                     if self.opts.active == Active::Passive {
                         if let Some(op) = self.op.take() {
                             cx.async_error(op, reason);
                         }
+                        self.timer = None;
+                        self.sock_select(SEL_READ, false);
                     } else {
                         cx.tagged(cx.atoms().udp_error, vec![Term::Atom(reason)]);
                     }
@@ -200,6 +207,7 @@ impl Desc {
             count += 1;
             if self.opts.active == Active::Passive {
                 self.timer = None;
+                self.sock_select(SEL_READ, false);
                 return count;
             }
         }

@@ -77,11 +77,19 @@ pub(crate) fn decode(
             let any = tag == 3;
             let addr: SocketAddrAny = match socket_family {
                 Some(Family::Inet) => {
-                    let ip = if any { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+                    let ip = if any {
+                        Ipv4Addr::UNSPECIFIED
+                    } else {
+                        Ipv4Addr::LOCALHOST
+                    };
                     SocketAddrV4::new(ip, p).into()
                 }
                 Some(Family::Inet6) => {
-                    let ip = if any { Ipv6Addr::UNSPECIFIED } else { Ipv6Addr::LOCALHOST };
+                    let ip = if any {
+                        Ipv6Addr::UNSPECIFIED
+                    } else {
+                        Ipv6Addr::LOCALHOST
+                    };
                     SocketAddrV6::new(ip, p, 0, 0).into()
                 }
                 _ => return Err("eafnosupport"),
@@ -144,12 +152,22 @@ pub(crate) fn terms(addr: &SocketAddrAny, local_atom: u32) -> Option<(Term, Term
     match addr.address_family() {
         AddressFamily::INET => {
             let a = SocketAddrV4::try_from(addr.clone()).ok()?;
-            let ip = a.ip().octets().iter().map(|&b| Term::Int(i64::from(b))).collect();
+            let ip = a
+                .ip()
+                .octets()
+                .iter()
+                .map(|&b| Term::Int(i64::from(b)))
+                .collect();
             Some((Term::Tuple(ip), Term::Int(i64::from(a.port()))))
         }
         AddressFamily::INET6 => {
             let a = SocketAddrV6::try_from(addr.clone()).ok()?;
-            let ip = a.ip().segments().iter().map(|&s| Term::Int(i64::from(s))).collect();
+            let ip = a
+                .ip()
+                .segments()
+                .iter()
+                .map(|&s| Term::Int(i64::from(s)))
+                .collect();
             Some((Term::Tuple(ip), Term::Int(i64::from(a.port()))))
         }
         AddressFamily::UNIX => {

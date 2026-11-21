@@ -16,13 +16,13 @@ use super::InetPort;
 
 /// What a port currently waits for.
 pub(crate) struct Interest {
-    /// The socket to poll, with `readable` / `writable` interest.
-    pub(crate) socket: Option<(Arc<OwnedFd>, bool, bool)>,
+    /// The descriptors to poll, with `readable` / `writable` interest.
+    pub(crate) sockets: Vec<(Arc<OwnedFd>, bool, bool)>,
     /// The earliest pending timeout.
     pub(crate) deadline: Option<Instant>,
 }
 
-/// Readiness the reactor observed for one port.
+/// Readiness the reactor observed for one port, over all its descriptors.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Ready {
     pub(crate) readable: bool,
@@ -92,7 +92,7 @@ fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd) {
         let mut fds = vec![PollFd::new(wake_rx, PollFlags::IN)];
         let mut polled = Vec::new();
         for (idx, interest) in interests.iter().enumerate() {
-            if let Some((socket, read, write)) = &interest.socket {
+            for (socket, read, write) in &interest.sockets {
                 let mut flags = PollFlags::empty();
                 if *read {
                     flags |= PollFlags::IN;
@@ -102,7 +102,7 @@ fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd) {
                 }
                 if !flags.is_empty() {
                     fds.push(PollFd::new(socket.as_ref(), flags));
-                    polled.push(idx);
+                    polled.push((idx, *read, *write));
                 }
             }
         }
@@ -119,13 +119,12 @@ fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd) {
             return;
         }
         let mut ready = vec![Ready::default(); ports.len()];
-        for (fd, &idx) in fds.iter().skip(1).zip(&polled) {
+        // An error or hangup is reported as whichever mode the descriptor waits for.
+        for (fd, &(idx, read, write)) in fds.iter().skip(1).zip(&polled) {
             let rev = fd.revents();
             let failed = rev.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL);
-            ready[idx] = Ready {
-                readable: failed || rev.contains(PollFlags::IN),
-                writable: failed || rev.contains(PollFlags::OUT),
-            };
+            ready[idx].readable |= read && (failed || rev.contains(PollFlags::IN));
+            ready[idx].writable |= write && (failed || rev.contains(PollFlags::OUT));
         }
         drop(fds);
         drop(interests);

@@ -517,12 +517,7 @@ impl PortDriverKind {
     }
 
     #[inline]
-    pub fn control_from(
-        &self,
-        caller: RawWord,
-        command: u32,
-        data: &[u8],
-    ) -> Result<Vec<u8>, u32> {
+    pub fn control_from(&self, caller: RawWord, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
         match self {
             Self::Custom(d) => d.control_from(caller, command, data),
             _ => self.control(command, data),
