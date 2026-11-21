@@ -155,11 +155,7 @@ fn r6_distributed_app_failover_and_takeover_matching_c_beam() {
     let s2 = lab.await_app_status("r5_dist_app", n2, "loaded", settle);
 
     if s1.is_none() && s2.is_none() {
-        eprintln!(
-            "SKIP r6_dist_app_failover: neither daemon answered the app-status RPC \
-             (cluster did not form -- likely a sandboxed-loopback environment)."
-        );
-        return;
+        panic!("r6_dist_app_failover: neither daemon answered the app-status RPC");
     }
 
     println!("R6 step1 placement: n1 -> {s1:?}, n2 -> {s2:?} (oracle: n1=running, n2=loaded)");
@@ -193,11 +189,10 @@ fn r6_distributed_app_failover_and_takeover_matching_c_beam() {
 
     // --- step 3: TAKEOVER -- restart n1, assert app returns ----------------
     if let Err(e) = lab.restart(n1) {
-        eprintln!(
-            "R6b takeover step SKIPPED: could not restart n1 daemon: {e} \
+        panic!(
+            "R6b takeover step: could not restart n1 daemon: {e} \
              (R6a failover already asserted)."
         );
-        return;
     }
     println!("R6 step3: restarted n1; awaiting takeover back to n1 ...");
 

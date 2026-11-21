@@ -76,8 +76,9 @@
 //!
 //! The ORACLE gate runs first: if the pinned OTP cannot itself start a `slave`
 //! node in this environment (no loopback distribution, no spawnable child), the
-//! test skips rather than reporting a DREAM defect. Once the oracle is green a
-//! DREAM divergence is a real bug and fails.
+//! test skips per the prerequisite policy (a strict run fails) rather than
+//! reporting a DREAM defect. A missing `dreamvm` binary fails. Once the oracle is
+//! green a DREAM divergence is a real bug and fails.
 //!
 //! Run single-threaded (binds dist sockets and a private epmd):
 //!   cargo test -p dreamvm-acceptance --test slave_start_diff -- --test-threads=1
@@ -87,6 +88,7 @@ mod harness;
 use std::process::Command;
 use std::time::Duration;
 
+use dreamvm_acceptance::prerequisite::unavailable;
 use harness::{
     EpmdGuard, dream_cli_bin as dream_bin, otp_executable, require_otp, run_command_with_input,
 };
@@ -183,19 +185,18 @@ fn run_slave_differential(context: &str, tag: &str, start_call: fn(&str, &str) -
     let Some(otp) = require_otp(context) else {
         return;
     };
-    let Some(dream) = dream_bin() else {
-        eprintln!("SKIP {context}: dreamvm binary not found");
-        return;
-    };
+    let dream = dream_bin();
     let erl = otp_executable(&otp, "erl");
     let erl_dir = erl.parent().map(std::path::Path::to_path_buf);
     let Some(erl_dir) = erl_dir else {
-        eprintln!("SKIP {context}: cannot resolve the pinned OTP bin directory");
+        unavailable(format!(
+            "{context}: cannot resolve the pinned OTP bin directory"
+        ));
         return;
     };
 
     let Some(epmd_guard) = EpmdGuard::start() else {
-        eprintln!("SKIP {context}: could not start private epmd");
+        unavailable(format!("{context}: could not start private epmd"));
         return;
     };
     let epmd_port = epmd_guard.port().to_string();
@@ -218,7 +219,9 @@ fn run_slave_differential(context: &str, tag: &str, start_call: fn(&str, &str) -
         None => Some(erl_dir.clone().into_os_string()),
     };
     let Some(path) = path else {
-        eprintln!("SKIP {context}: could not build a PATH containing the pinned erl");
+        unavailable(format!(
+            "{context}: could not build a PATH containing the pinned erl"
+        ));
         return;
     };
 
@@ -236,20 +239,20 @@ fn run_slave_differential(context: &str, tag: &str, start_call: fn(&str, &str) -
     let oracle =
         run_command_with_input(oracle_cmd, &[], Duration::from_secs(90)).unwrap_or_default();
     let Some(oracle_marker) = marker(&oracle) else {
-        eprintln!(
-            "SKIP {context}: the pinned OTP printed no marker line \
+        unavailable(format!(
+            "{context}: the pinned OTP printed no marker line \
              (environment cannot run the probe). Output: {oracle:?}"
-        );
+        ));
         return;
     };
     if !oracle_marker
         .starts_with("LONGNAMES=false SLAVE_OK=true SAMEVM=true EXECRESOLVES=true RPC=")
         || !oracle_marker.contains('@')
     {
-        eprintln!(
-            "SKIP {context}: the pinned OTP could not start a slave node here \
+        unavailable(format!(
+            "{context}: the pinned OTP could not start a slave node here \
              (no loopback distribution or no spawnable child). Oracle: {oracle_marker:?}"
-        );
+        ));
         return;
     }
 

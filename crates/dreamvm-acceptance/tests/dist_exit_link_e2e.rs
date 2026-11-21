@@ -52,9 +52,8 @@
 //! # Flake honesty
 //!
 //! 2-daemon e2e is heavy and can flake under parallel load. The four steps are
-//! sequenced over generous bounded waits and reuse one settled cluster; the
-//! whole test self-skips green if the cluster never forms (a sandbox that blocks
-//! loopback dist). If a future environment makes a step non-deterministic, pin
+//! sequenced over generous bounded waits and reuse one settled cluster; the whole test fails if
+//! the cluster never forms. If a future environment makes a step non-deterministic, pin
 //! the deterministic steps and `#[ignore]` the flaky one with a reason rather
 //! than committing a flaky gate.
 
@@ -329,8 +328,8 @@ struct Cluster {
 }
 
 /// Boot n1 + n2 as seed peers loading the driver, dial both as hidden RPC
-/// nodes, and start the coordinator on each. Returns `None` (caller self-skips
-/// green) when the toolchain / binary is absent or the cluster never forms.
+/// nodes, and start the coordinator on each. Returns `None` (caller self-skips green) when the
+/// OTP toolchain is absent; a cluster that never forms panics.
 fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
     let dir = tempfile::tempdir().expect("create temp dir");
     let drv_ebin = build_drv_ebin(dir.path());
@@ -367,8 +366,7 @@ fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
     let d1 = match spawn_daemon(bin, &toml1) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("SKIP dist_exit_link_e2e: could not spawn n1 daemon: {e}");
-            return None;
+            panic!("dist_exit_link_e2e: could not spawn n1 daemon: {e}");
         }
     };
     // n1 owns the embedded EPMD (`epmd_mode = "embedded"`); wait until that
@@ -376,24 +374,16 @@ fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
     // `"auto"` mode). A fixed 750ms sleep here raced n2's probe against n1's
     // bind under parallel load and was the dominant dist_exit_link_e2e flake.
     if !wait_tcp(epmd_port, Duration::from_secs(60)) {
-        eprintln!(
-            "SKIP dist_exit_link_e2e: n1's embedded EPMD on {epmd_addr} never came up \
-             (sandboxed-loopback environment)."
-        );
-        return None;
+        panic!("dist_exit_link_e2e: n1's embedded EPMD on {epmd_addr} never came up");
     }
     if !wait_tcp(n1_port, Duration::from_secs(60)) {
-        eprintln!(
-            "SKIP dist_exit_link_e2e: n1 never bound its reserved distribution port {n1_port}."
-        );
-        return None;
+        panic!("dist_exit_link_e2e: n1 never bound its reserved distribution port {n1_port}.");
     }
     n2_reservation.release();
     let d2 = match spawn_daemon(bin, &toml2) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("SKIP dist_exit_link_e2e: could not spawn n2 daemon: {e}");
-            return None;
+            panic!("dist_exit_link_e2e: could not spawn n2 daemon: {e}");
         }
     };
 
@@ -422,11 +412,10 @@ fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
                 }
             }
             if Instant::now() >= deadline {
-                eprintln!(
-                    "SKIP dist_exit_link_e2e: daemons did not answer RPC / form the \
-                     cluster within the window (likely a sandboxed-loopback environment)."
+                panic!(
+                    "dist_exit_link_e2e: daemons did not answer RPC / form the \
+                     cluster within the window."
                 );
-                return None;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -475,10 +464,7 @@ fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
         return;
     };
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
-    let Some(bin) = dream_cli_bin() else {
-        eprintln!("SKIP dist_exit_link_e2e: `dreamvm` binary not found.");
-        return;
-    };
+    let bin = dream_cli_bin();
 
     let o_exit2 = oracle_step("exit2");
     let o_nodedown = oracle_step("nodedown");
@@ -621,10 +607,7 @@ fn dist_remote_link_exit_propagation_matching_c_beam() {
         return;
     };
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
-    let Some(bin) = dream_cli_bin() else {
-        eprintln!("SKIP dist_exit_link_e2e: `dreamvm` binary not found.");
-        return;
-    };
+    let bin = dream_cli_bin();
 
     let o_link_die = oracle_step("link_die");
     let o_unlink = oracle_step("unlink");

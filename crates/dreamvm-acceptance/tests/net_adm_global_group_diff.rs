@@ -39,10 +39,9 @@
 //!
 //! # Self-skip convention
 //!
-//! Returns green (with a printed reason) when [`ClusterLab::boot`] reports the
-//! mise OTP 29.0.5 install or the `dreamvm-cli` binary unavailable, or when
-//! neither daemon forms a cluster (sandboxed-loopback environments). A
-//! reachable-but-wrong result does fail.
+//! Returns green (with a printed reason) only when [`ClusterLab::boot`] reports the mise OTP
+//! 29.0.5 install unavailable (a strict run fails instead). A missing `dreamvm-cli` binary, no
+//! daemon forming a cluster, or a reachable-but-wrong result does fail.
 //!
 //! # Failing-test-first discipline
 //!
@@ -90,11 +89,7 @@ fn net_adm_ping_returns_pong_for_live_peer_and_pang_for_unreachable() {
     }
 
     if !n1_up && !n2_up {
-        eprintln!(
-            "SKIP net_adm_ping: neither daemon answered `cluster ping` \
-             (cluster did not form -- likely a sandboxed-loopback environment)."
-        );
-        return;
+        panic!("net_adm_ping: neither daemon answered `cluster ping`");
     }
 
     assert!(n1_up, "n1 must answer `cluster ping` with pong");
@@ -184,11 +179,7 @@ fn net_adm_names_returns_epmd_registry_on_live_daemon() {
     }
 
     if !n1_up && !n2_up {
-        eprintln!(
-            "SKIP net_adm_names: neither daemon answered `cluster ping` \
-             (likely sandboxed-loopback)."
-        );
-        return;
+        panic!("net_adm_names: neither daemon answered `cluster ping`");
     }
 
     assert!(n1_up, "n1 must be alive");
@@ -278,8 +269,7 @@ fn global_group_info_returns_no_conf_state_without_config() {
     }
 
     if !n1_up {
-        eprintln!("SKIP global_group_info: n1 did not come up (likely sandboxed-loopback).");
-        return;
+        panic!("global_group_info: n1 did not come up.");
     }
 
     // `global_group:info/0` returns a keyword list. Without `kernel:global_groups`

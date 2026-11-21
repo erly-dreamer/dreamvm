@@ -54,15 +54,10 @@ fn cluster_lab_boots_two_daemons_and_drives_rpc() {
         std::thread::sleep(Duration::from_millis(500));
     }
 
-    // If neither daemon ever answered, the cluster never came up -- skip rather
-    // than fail on an environment gap (e.g. a sandbox that blocks loopback
-    // dist). One-up-one-down, or wrong RPC results, DO fail.
+    // If neither daemon ever answered, the cluster never came up: fail. One-up-one-down, or
+    // wrong RPC results, DO fail too.
     if !n1_up && !n2_up {
-        eprintln!(
-            "SKIP cluster_lab_smoke: neither daemon answered `cluster ping` \
-             (cluster did not form -- likely a sandboxed-loopback environment)."
-        );
-        return;
+        panic!("cluster_lab_smoke: neither daemon answered `cluster ping`");
     }
 
     assert!(n1_up, "n1 must answer `cluster ping` with pong");

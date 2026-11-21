@@ -36,11 +36,9 @@
 //!
 //! # Self-skip convention
 //!
-//! Same as the other ClusterLab differentials: self-skips green when the mise
-//! OTP toolchain or the `dreamvm` binary is absent, or when the origin daemon
-//! never answers `cluster ping` (a sandboxed-loopback box where the daemon /
-//! socket cannot form). A wrong result on a box where the daemon DOES come up
-//! fails loud.
+//! Same as the other ClusterLab differentials: self-skips green only when the mise OTP
+//! toolchain is absent (a strict run fails instead). A missing `dreamvm` binary, an origin
+//! daemon that never answers `cluster ping`, or a wrong result fails loud.
 //!
 //! Run single-threaded (binds a listen socket + a shared embedded EPMD):
 //!   cargo test -p dreamvm-acceptance --test peer_socket_alt_connection_diff \
@@ -51,6 +49,7 @@ mod harness;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use dreamvm_acceptance::prerequisite::unavailable;
 use harness::cluster_lab::{COOKIE, ClusterLab, NodeSpec, compile_fixture};
 use harness::decode_charlist;
 
@@ -110,7 +109,7 @@ fn socket_alt_peer_start_link_returns_ok_pid_node_not_in_cluster() {
     let _ = std::fs::create_dir_all(&workdir);
     let src = workdir.join("peer_alt_drv.erl");
     if std::fs::write(&src, driver_source()).is_err() {
-        eprintln!("SKIP peer_socket_alt_connection_diff: could not write the driver source.");
+        unavailable("peer_socket_alt_connection_diff: could not write the driver source.");
         return;
     }
     let ebin = workdir.join("ebin");
@@ -141,12 +140,10 @@ fn socket_alt_peer_start_link_returns_ok_pid_node_not_in_cluster() {
         std::thread::sleep(Duration::from_millis(500));
     }
     if !up {
-        eprintln!(
-            "SKIP peer_socket_alt_connection_diff: origin daemon never answered \
-             `cluster ping` (cluster did not come up -- likely a sandboxed-loopback \
-             environment)."
+        panic!(
+            "peer_socket_alt_connection_diff: origin daemon never answered \
+             `cluster ping`."
         );
-        return;
     }
 
     // Drive the origin: call peer:start_link(#{connection => 0, ...}) and report

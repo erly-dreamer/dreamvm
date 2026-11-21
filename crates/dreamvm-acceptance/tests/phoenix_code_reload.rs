@@ -211,10 +211,7 @@ fn wait_for_generation(server: &mut Server, port: u16, generation: &str) {
 
 #[test]
 fn mix_server_reloads_changed_elixir_on_request() {
-    let Some(binary) = harness::dream_cli_bin() else {
-        unavailable("the release DREAM binary was not found");
-        return;
-    };
+    let binary = harness::dream_cli_bin();
     if Command::new("mise").arg("--version").output().is_err() {
         unavailable("mise is required to prepare the Phoenix development fixture");
         return;

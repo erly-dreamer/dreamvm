@@ -190,11 +190,7 @@ fn r7_three_node_takeover_under_contention_matching_c_beam() {
     let p3 = lab.await_app_status("r5_dist_app", n3, &expect(&oracle.placement, "n3"), settle);
 
     if p1.is_none() && p2.is_none() && p3.is_none() {
-        eprintln!(
-            "SKIP r7_takeover_contention: no daemon answered the app-status RPC \
-             (likely a sandboxed-loopback environment)."
-        );
-        return;
+        panic!("r7_takeover_contention: no daemon answered the app-status RPC");
     }
 
     println!("R7 step1 placement: n1={p1:?} n2={p2:?} n3={p3:?}");

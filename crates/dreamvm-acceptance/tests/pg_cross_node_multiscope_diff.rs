@@ -45,9 +45,9 @@
 //! # Gating (headless-safe)
 //!
 //! Self-skips green (like `cross_node_alias_demonitor_diff` / `cluster_lab_smoke`)
-//! when the mise OTP toolchain or the `dreamvm-cli` binary is absent, or the
-//! 2-node cluster never forms (sandboxed loopback). A FORMED cluster with a
-//! wrong result FAILS. `#[ignore]`d for the same reason its sibling is: it
+//! only when the mise OTP toolchain is absent (a strict run fails instead). A missing
+//! `dreamvm-cli` binary or a 2-node cluster that never forms FAILS, as does a FORMED cluster
+//! with a wrong result. `#[ignore]`d for the same reason its sibling is: it
 //! daemon-spawns and flakes under parallel `cargo test` load; run via
 //! `cargo test -- --ignored` or `just acceptance`.
 
@@ -112,8 +112,8 @@ fn poll_members(
 
 /// Materialise the driver onto a temp ebin via the pinned mise erlc and boot the
 /// 2-node lab (1 DREAM + 1 C BEAM) with the driver on BOTH nodes' code paths.
-/// Returns `(lab, scratch_dir)` on success, or `None` (the caller self-skips
-/// green) when the toolchain / cluster is unavailable. `scratch` is owned by the
+/// Returns `(lab, scratch_dir)` on success, or `None` (the caller self-skips green) when the
+/// OTP toolchain is unavailable; a cluster that never forms panics. `scratch` is owned by the
 /// caller (NOT the lab) because the C BEAM node lazily loads `.beam` bytes from
 /// it for its whole life, so it must outlive `lab`.
 fn boot_lab() -> Option<(ClusterLab, PathBuf)> {
@@ -139,13 +139,7 @@ fn boot_lab() -> Option<(ClusterLab, PathBuf)> {
 
     let (dream_up, cbeam_up) = lab.await_both_up(DREAM_NODE, CBEAM_NODE, Duration::from_secs(120));
     if !dream_up && !cbeam_up {
-        eprintln!(
-            "SKIP pg_cross_node_multiscope: neither node answered `cluster ping` \
-             (cluster did not form -- likely a sandboxed-loopback environment)."
-        );
-        drop(lab);
-        let _ = std::fs::remove_dir_all(&scratch);
-        return None;
+        panic!("pg_cross_node_multiscope: neither node answered `cluster ping`");
     }
     assert!(dream_up, "the DREAM daemon must answer `cluster ping`");
     assert!(
@@ -179,13 +173,7 @@ fn boot_lab() -> Option<(ClusterLab, PathBuf)> {
             break;
         }
         if Instant::now() >= connect_deadline {
-            eprintln!(
-                "SKIP pg_cross_node_multiscope: DREAM<->C-BEAM connection never formed \
-                 -- likely a sandboxed-loopback environment."
-            );
-            drop(lab);
-            let _ = std::fs::remove_dir_all(&scratch);
-            return None;
+            panic!("pg_cross_node_multiscope: DREAM<->C-BEAM connection never formed");
         }
         std::thread::sleep(Duration::from_millis(500));
     }

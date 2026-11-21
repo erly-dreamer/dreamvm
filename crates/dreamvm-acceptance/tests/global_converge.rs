@@ -42,11 +42,9 @@
 //!
 //! # Self-skip convention
 //!
-//! Returns green (with a printed reason) when [`ClusterLab::boot`] reports the
-//! mise OTP 29.0.5 install or the `dreamvm-cli` binary unavailable, or when
-//! neither daemon forms a cluster (a sandboxed-loopback box). A headless box
-//! without the toolchain must not fail the suite. A reachable-but-CRASHED daemon
-//! DOES fail.
+//! Returns green (with a printed reason) only when [`ClusterLab::boot`] reports the mise OTP
+//! 29.0.5 install unavailable (a strict run fails instead). A missing `dreamvm-cli` binary, no
+//! daemon forming a cluster, or a reachable-but-CRASHED daemon DOES fail.
 
 mod harness;
 
@@ -76,16 +74,14 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
     let _ = lab.await_peer_mesh(n1, n2, Duration::from_secs(6));
 
     if !lab.is_alive(n1) || !lab.is_alive(n2) {
-        // A daemon died during plain boot (no churn yet). On a sandboxed box
-        // this is an environment gap, not the fix regressing. The churn
-        // loop below is where the survival invariant is actually asserted.
-        eprintln!(
-            "SKIP global_converge: a daemon exited during boot (n1 alive={}, \
-             n2 alive={}), likely a sandboxed-loopback environment.",
+        // A daemon died during plain boot (no churn yet): a DREAM startup failure, so fail here
+        // rather than at the churn loop below.
+        panic!(
+            "global_converge: a daemon exited during boot (n1 alive={}, \
+             n2 alive={}).",
             lab.is_alive(n1),
             lab.is_alive(n2)
         );
-        return;
     }
 
     // Drive SUSTAINED inbound RPC churn: repeated short-lived hidden-node
@@ -133,13 +129,8 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
     }
 
     if !reachable_any {
-        // The cluster never answered any probe round: a sandboxed-loopback box
-        // that blocks the hidden-node dist handshake. Skip rather than fail.
-        eprintln!(
-            "SKIP global_converge: the cluster did not answer any probe round \
-             (likely a sandboxed-loopback environment)."
-        );
-        return;
+        // The cluster never answered any probe round: fail.
+        panic!("global_converge: the cluster did not answer any probe round");
     }
 
     // Both daemons survived all ROUNDS of inbound RPC churn. The wedge +
@@ -247,13 +238,12 @@ fn global_cluster_survives_concurrent_dist_churn() {
     let _ = lab.await_peer_mesh(n1, n2, Duration::from_secs(6));
 
     if !lab.is_alive(n1) || !lab.is_alive(n2) {
-        eprintln!(
-            "SKIP concurrent churn: a daemon exited during boot (n1 alive={}, \
-             n2 alive={}), likely a sandboxed-loopback environment.",
+        panic!(
+            "concurrent churn: a daemon exited during boot (n1 alive={}, \
+             n2 alive={}).",
             lab.is_alive(n1),
             lab.is_alive(n2)
         );
-        return;
     }
 
     let converged = AtomicUsize::new(0);
@@ -312,12 +302,8 @@ fn global_cluster_survives_concurrent_dist_churn() {
     );
 
     if converged == 0 && divergent == 0 {
-        // The cluster never answered any probe: a sandboxed-loopback box.
-        eprintln!(
-            "SKIP concurrent churn: no probe round reached the cluster (likely a \
-             sandboxed-loopback environment)."
-        );
-        return;
+        // The cluster never answered any probe: fail.
+        panic!("concurrent churn: no probe round reached the cluster.");
     }
 
     // THE HARD INVARIANT: both daemons survived the full concurrent storm. A
@@ -453,11 +439,10 @@ fn global_locker_round_trip_completes_under_tight_rpc_budget() {
             );
         }
         ProbeOutcome::Unreachable => {
-            // The cluster never formed (sandboxed-loopback box). Skip, matching
-            // the convergence test's self-skip convention.
-            eprintln!(
-                "SKIP global_locker_round_trip: the cluster did not answer the \
-                 probe (likely a sandboxed-loopback environment). \
+            // The cluster never answered the probe: a DREAM defect, so fail.
+            panic!(
+                "global_locker_round_trip: the cluster did not answer the \
+                 probe. \
                  Original peer-mesh observation: {peer_mesh_ready}."
             );
         }

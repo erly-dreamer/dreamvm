@@ -41,9 +41,9 @@
 //!
 //! # Gating / self-skip
 //!
-//! The test compiles its own driver and uses embedded EPMD. An ordinary
-//! workspace run may skip when OTP or the `dreamvm` binary is unavailable, or
-//! when the cluster cannot form in a sandboxed loopback environment.
+//! The test compiles its own driver and uses embedded EPMD. An ordinary workspace run may skip
+//! when OTP is unavailable or the OTP oracle cannot run (a strict run fails instead). A missing
+//! `dreamvm` binary or a cluster that cannot form FAILS.
 
 mod harness;
 
@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use dreamvm_acceptance::prerequisite::unavailable;
 use harness::cluster_lab::{ClusterLab, NodeSpec};
 use harness::{decode_charlist, otp_executable, require_otp};
 
@@ -121,14 +122,14 @@ fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
         .output()
         .ok()?;
     if !out.status.success() {
-        eprintln!(
-            "SKIP rpc_io_redirection_diff: erlc failed to compile the driver: {}",
+        unavailable(format!(
+            "rpc_io_redirection_diff: erlc failed to compile the driver: {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        );
+        ));
         return None;
     }
     if !ebin.join(format!("{DRIVER_MODULE}.beam")).is_file() {
-        eprintln!("SKIP rpc_io_redirection_diff: erlc produced no .beam");
+        unavailable("rpc_io_redirection_diff: erlc produced no .beam");
         return None;
     }
     Some(ebin)
@@ -137,7 +138,8 @@ fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
 /// OTP oracle: the escript node is the CALLER; it spawns n1 + n2 `peer` nodes,
 /// connects them, then `rpc:call(N1, run, [N2])`. The group-leader chain matches
 /// DREAM exactly (a third caller node drives `run/1` on n1 via rpc). Returns the
-/// parsed `key -> bool-string` map, or `None` if peers could not boot (sandbox).
+/// parsed `key -> bool-string` map, or `None` if the OTP oracle peers could not boot (the
+/// caller self-skips per the prerequisite policy).
 fn otp_oracle(dir: &Path, escript_bin: &Path, ebin: &Path) -> Option<BTreeMap<String, String>> {
     let escript = dir.join("oracle.escript");
     let body = format!(
@@ -166,10 +168,10 @@ main(_) ->
 
     let out = Command::new(escript_bin).arg(&escript).output().ok()?;
     if !out.status.success() {
-        eprintln!(
-            "SKIP rpc_io_redirection_diff: OTP oracle failed (no peer node?): {}",
+        unavailable(format!(
+            "rpc_io_redirection_diff: OTP oracle failed (no peer node?): {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        );
+        ));
         return None;
     }
     // Take the last non-empty line -- the `run/1` return string (the `~s~n`
@@ -258,11 +260,7 @@ fn rpc_group_leader_redirection_matches_c_beam() {
         std::thread::sleep(Duration::from_millis(500));
     }
     if !formed {
-        eprintln!(
-            "SKIP rpc_io_redirection_diff: the 2-daemon cluster never formed / answered RPC \
-             (likely a sandboxed-loopback environment)."
-        );
-        return;
+        panic!("rpc_io_redirection_diff: the 2-daemon cluster never formed / answered RPC");
     }
 
     // 3. Drive run/1 on DREAM n1 toward n2 via the `cluster rpc` prober (the

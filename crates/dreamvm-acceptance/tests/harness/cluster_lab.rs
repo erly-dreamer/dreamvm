@@ -14,12 +14,13 @@
 //!   and asserts they agree (see `cross_node_alias_demonitor_diff.rs`). A
 //!   `CBeam` spec must follow at least one `Dream` spec (the EPMD owner).
 //!
-//! # Self-skip convention
+//! # Failure and skip convention
 //!
-//! [`ClusterLab::boot`] returns `None` (the caller self-skips green, printing
-//! why) during an ordinary workspace run when OTP or the `dreamvm` binary is
-//! unavailable. Missing OTP follows the acceptance prerequisite policy, so a
-//! strict run fails instead of skipping.
+//! [`ClusterLab::boot`] returns `None` (the caller self-skips, printing why)
+//! only when OTP is unavailable, and that follows the acceptance prerequisite
+//! policy, so a strict run fails instead of skipping. A missing `dreamvm`
+//! binary, a node that never answers `cluster ping`, or a mesh that never forms
+//! is DREAM behaviour under test and fails the test in every run.
 
 #![allow(dead_code)]
 
@@ -70,10 +71,10 @@ pub fn compile_fixture(src: &Path, out_ebin: &Path) -> Option<PathBuf> {
     match status {
         Ok(s) if s.success() => Some(out_ebin.to_owned()),
         other => {
-            eprintln!(
-                "SKIP compile_fixture: erlc {} failed: {other:?}",
+            dreamvm_acceptance::prerequisite::unavailable(format!(
+                "compile_fixture: erlc {} failed: {other:?}",
                 src.display()
-            );
+            ));
             None
         }
     }
@@ -414,10 +415,10 @@ pub struct ClusterLab {
 }
 
 impl ClusterLab {
-    /// Boot the cluster from `specs`. Returns `None` (the caller self-skips
-    /// green) during an ordinary workspace run when OTP or the `dreamvm`
-    /// binary is absent. A launched node's startup failure is a test failure.
-    /// Missing OTP follows the acceptance prerequisite policy.
+    /// Boot the cluster from `specs`. Returns `None` (the caller self-skips)
+    /// only when OTP is absent, under the acceptance prerequisite policy, which
+    /// fails a strict run. A missing `dreamvm` binary or a launched node's
+    /// startup failure is a test failure.
     ///
     /// All nodes share ONE embedded EPMD on a fixed ephemeral port: the first
     /// DREAM daemon to boot binds it (`epmd_mode = "auto"`), the rest -- DREAM
@@ -448,13 +449,7 @@ impl ClusterLab {
         }
 
         let otp = require_otp("ClusterLab::boot")?;
-        let Some(bin) = dream_cli_bin() else {
-            eprintln!(
-                "SKIP ClusterLab::boot: `dreamvm` binary not found next to the \
-                 test target. Build it with `cargo build -p dreamvm-cli`."
-            );
-            return None;
-        };
+        let bin = dream_cli_bin();
 
         let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
         let erl = specs

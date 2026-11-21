@@ -31,10 +31,10 @@
 //!
 //! # Self-skip convention
 //!
-//! An ordinary workspace run may skip when OTP or the `dreamvm` binary
-//! is absent, when `epmd` will not start, or when an OTP-vs-OTP ORACLE dial
-//! cannot form loopback dist in this environment (a sandboxed-loopback box).
-//! Only a WRONG DREAM result -- `{error, not_supported}`, `false`, or a target
+//! An ordinary workspace run may skip when OTP is absent, when `epmd` will not start, or when
+//! an OTP-vs-OTP ORACLE dial cannot form loopback dist in this environment (a strict run fails
+//! instead). A missing `dreamvm` binary FAILS.
+//! A silent DREAM shell or a WRONG DREAM result -- `{error, not_supported}`, `false`, or a target
 //! missing from `nodes()` -- FAILS. The oracle dial is the gate: it proves the
 //! environment CAN form dist, so any DREAM divergence after that is a real bug.
 //!
@@ -48,6 +48,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use dreamvm_acceptance::prerequisite::unavailable;
 use harness::{
     EpmdGuard, dream_cli_bin as dream_bin, otp_executable, require_otp, run_command_with_input,
 };
@@ -92,10 +93,7 @@ fn interactive_dream_erl_connect_node_dials_out() {
     let Some(otp) = require_otp("interactive_dist_connect_diff") else {
         return;
     };
-    let Some(dream) = dream_bin() else {
-        eprintln!("SKIP interactive_dist_connect_diff: dreamvm binary not found");
-        return;
-    };
+    let dream = dream_bin();
     let erl = otp_executable(&otp, "erl");
     let epmd = otp_executable(&otp, "epmd");
 
@@ -109,7 +107,7 @@ fn interactive_dream_erl_connect_node_dials_out() {
     let cookie = "dream_interactive_connect_cookie";
 
     let Some(_epmd_guard) = EpmdGuard::start() else {
-        eprintln!("SKIP interactive_dist_connect_diff: could not start private epmd");
+        unavailable("interactive_dist_connect_diff: could not start private epmd");
         return;
     };
     let epmd_port = _epmd_guard.port();
@@ -123,16 +121,13 @@ fn interactive_dream_erl_connect_node_dials_out() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let Ok(child) = target_cmd.spawn() else {
-        eprintln!("SKIP interactive_dist_connect_diff: could not spawn OTP target");
+        unavailable("interactive_dist_connect_diff: could not spawn OTP target");
         return;
     };
     let _target = Reaped(child);
 
     if !epmd_has(&epmd, epmd_port, &tgt_short, Duration::from_secs(15)) {
-        eprintln!(
-            "SKIP interactive_dist_connect_diff: OTP target never registered in epmd \
-             (sandboxed-loopback environment)"
-        );
+        unavailable("interactive_dist_connect_diff: OTP target never registered in epmd");
         return;
     }
 
@@ -147,10 +142,10 @@ fn interactive_dream_erl_connect_node_dials_out() {
     let oracle = run_with_stdin(oracle_cmd, "", Duration::from_secs(30)).unwrap_or_default();
     let oracle_ok = oracle.contains("ORACLE=true") && oracle.contains(&tgt);
     if !oracle_ok {
-        eprintln!(
-            "SKIP interactive_dist_connect_diff: OTP-vs-OTP oracle dial did not form dist \
+        unavailable(format!(
+            "interactive_dist_connect_diff: OTP-vs-OTP oracle dial did not form dist \
              (env cannot form loopback distribution). oracle output: {oracle:?}"
-        );
+        ));
         return;
     }
 
@@ -176,8 +171,7 @@ fn interactive_dream_erl_connect_node_dials_out() {
     );
     let Some(out) = run_with_stdin(dream_cmd, &script, Duration::from_secs(40)) else {
         // No output within budget: the shell never ran (env), not a wrong result.
-        eprintln!("SKIP interactive_dist_connect_diff: DREAM shell produced no output in time");
-        return;
+        panic!("interactive_dist_connect_diff: DREAM shell produced no output in time");
     };
 
     // The oracle proved dist forms here, so any DREAM divergence is a real bug.

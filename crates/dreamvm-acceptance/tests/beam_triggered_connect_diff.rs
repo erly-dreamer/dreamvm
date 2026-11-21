@@ -29,10 +29,9 @@
 //!
 //! # Self-skip convention
 //!
-//! Same as `cluster_lab_smoke`: self-skips green when the mise OTP toolchain or
-//! the `dreamvm-cli` binary is absent, or when neither daemon ever answers
-//! `cluster ping` (a sandboxed-loopback box where dist cannot form). A
-//! one-up-one-down, or a wrong RPC result, DO fail.
+//! Same as `cluster_lab_smoke`: self-skips green only when the mise OTP toolchain is absent (a
+//! strict run fails instead). A missing `dreamvm-cli` binary, no daemon ever answering `cluster
+//! ping`, a one-up-one-down, or a wrong RPC result all FAIL.
 //!
 //! Run single-threaded (binds dist sockets + a shared embedded EPMD):
 //!   cargo test -p dreamvm-acceptance --test beam_triggered_connect_diff \
@@ -75,11 +74,7 @@ fn beam_triggered_connect_node_and_ping() {
         std::thread::sleep(Duration::from_millis(500));
     }
     if !u1 && !u2 && !u3 {
-        eprintln!(
-            "SKIP beam_triggered_connect_diff: no daemon answered `cluster ping` \
-             (cluster did not come up -- likely a sandboxed-loopback environment)."
-        );
-        return;
+        panic!("beam_triggered_connect_diff: no daemon answered `cluster ping`");
     }
     assert!(
         u1 && u2 && u3,

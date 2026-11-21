@@ -33,10 +33,9 @@
 //!
 //! # Self-skip convention
 //!
-//! Same as the other ClusterLab differentials: self-skips green when the mise
-//! OTP toolchain or the `dreamvm` binary is absent, or when the origin daemon
-//! never answers `cluster ping` (a sandboxed-loopback box where dist cannot
-//! form). A timeout / wrong result on a box where dist DOES form fails loud.
+//! Same as the other ClusterLab differentials: self-skips green only when the mise OTP
+//! toolchain is absent (a strict run fails instead). A missing `dreamvm` binary, an origin
+//! daemon that never answers `cluster ping`, or a timeout / wrong result fails loud.
 //!
 //! Run single-threaded (binds dist sockets + a shared embedded EPMD):
 //!   cargo test -p dreamvm-acceptance --test peer_boot_concurrency_diff \
@@ -47,6 +46,7 @@ mod harness;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use dreamvm_acceptance::prerequisite::unavailable;
 use harness::cluster_lab::{COOKIE, ClusterLab, NodeSpec, compile_fixture};
 use harness::decode_charlist;
 
@@ -131,7 +131,7 @@ fn default_dist_peer_start_link_child_connects_back() {
     let _ = std::fs::create_dir_all(&workdir);
     let src = workdir.join("peer_boot_drv.erl");
     if std::fs::write(&src, driver_source()).is_err() {
-        eprintln!("SKIP peer_boot_concurrency_diff: could not write the driver source.");
+        unavailable("peer_boot_concurrency_diff: could not write the driver source.");
         return;
     }
     let ebin = workdir.join("ebin");
@@ -160,12 +160,10 @@ fn default_dist_peer_start_link_child_connects_back() {
         std::thread::sleep(Duration::from_millis(500));
     }
     if !up {
-        eprintln!(
-            "SKIP peer_boot_concurrency_diff: origin daemon never answered \
-             `cluster ping` (cluster did not come up -- likely a sandboxed-loopback \
-             environment)."
+        panic!(
+            "peer_boot_concurrency_diff: origin daemon never answered \
+             `cluster ping`."
         );
-        return;
     }
 
     // Drive the origin: call peer:start_link/1 for a default-dist child and

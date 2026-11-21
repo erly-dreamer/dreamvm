@@ -300,8 +300,8 @@ struct Cluster {
 }
 
 /// Boot n1 + n2 as seed peers loading the driver, dial both as hidden RPC
-/// nodes, and start the coordinator on each. Returns `None` (caller self-skips
-/// green) when the toolchain / binary is absent or the cluster never forms.
+/// nodes, and start the coordinator on each. Returns `None` (caller self-skips green) when the
+/// OTP toolchain is absent; a cluster that never forms panics.
 fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
     let dir = tempfile::tempdir().expect("create temp dir");
     let drv_ebin = build_drv_ebin(dir.path());
@@ -333,28 +333,22 @@ fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
     let d1 = match spawn_daemon(bin, &toml1) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("SKIP dist_disconnect_node_diff: could not spawn n1 daemon: {e}");
-            return None;
+            panic!("dist_disconnect_node_diff: could not spawn n1 daemon: {e}");
         }
     };
     if !wait_tcp(epmd_port, Duration::from_secs(60)) {
-        eprintln!(
-            "SKIP dist_disconnect_node_diff: n1's embedded EPMD on {epmd_addr} never came up."
-        );
-        return None;
+        panic!("dist_disconnect_node_diff: n1's embedded EPMD on {epmd_addr} never came up.");
     }
     if !wait_tcp(n1_port, Duration::from_secs(60)) {
-        eprintln!(
-            "SKIP dist_disconnect_node_diff: n1 never bound its reserved distribution port {n1_port}."
+        panic!(
+            "dist_disconnect_node_diff: n1 never bound its reserved distribution port {n1_port}."
         );
-        return None;
     }
     n2_reservation.release();
     let d2 = match spawn_daemon(bin, &toml2) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("SKIP dist_disconnect_node_diff: could not spawn n2 daemon: {e}");
-            return None;
+            panic!("dist_disconnect_node_diff: could not spawn n2 daemon: {e}");
         }
     };
 
@@ -381,11 +375,10 @@ fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
                 }
             }
             if Instant::now() >= deadline {
-                eprintln!(
-                    "SKIP dist_disconnect_node_diff: daemons did not form the cluster \
-                     within the window (likely a sandboxed-loopback environment)."
+                panic!(
+                    "dist_disconnect_node_diff: daemons did not form the cluster \
+                     within the window."
                 );
-                return None;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -429,10 +422,7 @@ fn disconnect_node_delivers_noconnection_link_exit_matching_c_beam() {
         return;
     };
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
-    let Some(bin) = dream_cli_bin() else {
-        eprintln!("SKIP dist_disconnect_node_diff: `dreamvm` binary not found.");
-        return;
-    };
+    let bin = dream_cli_bin();
 
     let o_noconnection = oracle_step("nodedown");
     assert_eq!(

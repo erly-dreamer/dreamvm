@@ -29,11 +29,11 @@
 //!
 //! # Self-skip convention
 //!
-//! An ordinary workspace run may skip when OTP or the `dreamvm` binary
-//! is absent, when `epmd` will not start, or when an OTP-vs-OTP ORACLE ping
-//! cannot form loopback dist in this environment (a sandboxed-loopback box).
+//! An ordinary workspace run may skip when OTP is absent, when `epmd` will not start, or when
+//! an OTP-vs-OTP ORACLE ping cannot form loopback dist in this environment (a strict run fails
+//! instead). A missing `dreamvm` binary FAILS.
 //! The oracle ping is the gate: it proves the environment CAN form dist, so a
-//! WRONG DREAM result -- a HANG (timeout) or a `pang` -- after that is a real
+//! DREAM target that never registers, or a WRONG DREAM result -- a HANG (timeout) or a `pang` -- after that is a real
 //! bug and FAILS.
 //!
 //! Run single-threaded (binds dist sockets + a private epmd):
@@ -47,6 +47,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use dreamvm_acceptance::prerequisite::unavailable;
 use harness::{EpmdGuard, dream_cli_bin, otp_executable, require_otp, run_command_with_input};
 
 /// A child process killed on drop (best-effort), so a panicking assertion does
@@ -132,10 +133,7 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
     let Some(otp) = require_otp("inbound_ping_diff") else {
         return;
     };
-    let Some(dream) = dream_cli_bin() else {
-        eprintln!("SKIP inbound_ping_diff: dreamvm binary not found");
-        return;
-    };
+    let dream = dream_cli_bin();
     let erl = otp_executable(&otp, "erl");
     let epmd = otp_executable(&otp, "epmd");
 
@@ -149,7 +147,7 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
     let cookie = "dream_inbound_ping_cookie";
 
     let Some(_epmd_guard) = EpmdGuard::start() else {
-        eprintln!("SKIP inbound_ping_diff: could not start private epmd");
+        unavailable("inbound_ping_diff: could not start private epmd");
         return;
     };
     let epmd_port = _epmd_guard.port();
@@ -158,14 +156,11 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
     //     AND that an inbound `net_adm:ping` returns `pong` between two real
     //     nodes here. ---
     let Some(_oracle_target) = spawn_otp_node(&erl, epmd_port, &orc_tgt, cookie) else {
-        eprintln!("SKIP inbound_ping_diff: could not spawn OTP oracle target");
+        unavailable("inbound_ping_diff: could not spawn OTP oracle target");
         return;
     };
     if !epmd_has(&epmd, epmd_port, &orc_tgt_short, Duration::from_secs(15)) {
-        eprintln!(
-            "SKIP inbound_ping_diff: OTP oracle target never registered in epmd \
-             (sandboxed-loopback environment)"
-        );
+        unavailable("inbound_ping_diff: OTP oracle target never registered in epmd");
         return;
     }
     let oracle = otp_ping(
@@ -178,10 +173,10 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
     )
     .unwrap_or_default();
     if !oracle.contains("PING=pong") {
-        eprintln!(
-            "SKIP inbound_ping_diff: OTP-vs-OTP oracle ping did not return pong \
+        unavailable(format!(
+            "inbound_ping_diff: OTP-vs-OTP oracle ping did not return pong \
              (env cannot form loopback distribution). oracle output: {oracle:?}"
-        );
+        ));
         return;
     }
 
@@ -206,8 +201,7 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let Ok(mut dream_child) = dream_cmd.spawn() else {
-        eprintln!("SKIP inbound_ping_diff: could not spawn dreamvm target");
-        return;
+        panic!("inbound_ping_diff: could not spawn dreamvm target");
     };
     let dream_stdin = dream_child.stdin.take().map(|mut si| {
         let _ = si.write_all(b"timer:sleep(120000).\n");
@@ -219,11 +213,10 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
     };
 
     if !epmd_has(&epmd, epmd_port, &drm_short, Duration::from_secs(30)) {
-        eprintln!(
-            "SKIP inbound_ping_diff: dream target never registered in epmd \
+        panic!(
+            "inbound_ping_diff: dream target never registered in epmd \
              (boot did not complete in time)"
         );
-        return;
     }
 
     // --- The real assertion: OTP pinger -> DREAM scripted-boot target. The

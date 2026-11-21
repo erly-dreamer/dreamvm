@@ -168,46 +168,43 @@ pub fn epmd_available() -> bool {
     true
 }
 
-/// Locate the release `dreamvm` binary the `just acceptance` recipe builds.
+/// Locate the `dreamvm` binary under test.
 ///
-/// The integration test runs from the crate dir; the workspace `target/` is two
-/// levels up (`crates/dreamvm-acceptance/` -> workspace root). An explicit
-/// `DREAM_CLI_BIN` env var overrides (the recipe can point at the exact path).
-/// Returns `None` (skip) when the binary is absent: the recipe builds it first,
-/// but a bare `cargo test --cfg acceptance` without the build should skip, not
-/// fail.
-pub fn dream_cli_bin() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
+/// `DREAM_CLI_BIN` names it explicitly (the `just acceptance` recipes point it
+/// at the assembled release binary). Otherwise the binary is found beside the
+/// test executable's Cargo profile directory: the walk up from the test binary
+/// covers both `<profile>/deps/` and `<profile>/build/<crate>/<hash>/out/`, and
+/// checks each ancestor and its `release`/`debug` children.
+///
+/// # Panics
+///
+/// Panics when the binary is missing. It is the product under test, not an
+/// optional prerequisite, so a run without it must fail rather than report a
+/// green skip.
+pub fn dream_cli_bin() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("DREAM_CLI_BIN") {
         let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
+        assert!(
+            p.is_file(),
+            "DREAM_CLI_BIN names {}, which is not a file",
+            p.display()
+        );
+        return p;
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(profile_dir) = exe.parent().and_then(|p| p.parent())
-    {
-        for name in ["dreamvm", "dreamvm-cli"] {
-            let here = profile_dir.join(name);
-            if here.is_file() {
-                return Some(here);
-            }
-        }
-        if let Some(target) = profile_dir.parent() {
-            for profile in ["release", "debug"] {
-                for name in ["dreamvm", "dreamvm-cli"] {
-                    let candidate = target.join(profile).join(name);
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                }
-            }
-        }
-    }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    // crates/dreamvm-acceptance -> crates -> workspace root.
-    let workspace = manifest.parent()?.parent()?;
-    let bin = workspace.join("target/release/dreamvm");
-    bin.is_file().then_some(bin)
+    let exe = std::env::current_exe().expect("test executable path");
+    let found = exe.ancestors().skip(1).find_map(|dir| {
+        [dir.to_path_buf(), dir.join("release"), dir.join("debug")]
+            .into_iter()
+            .flat_map(|d| ["dreamvm", "dreamvm-cli"].map(|name| d.join(name)))
+            .find(|candidate| candidate.is_file())
+    });
+    found.unwrap_or_else(|| {
+        panic!(
+            "no `dreamvm` binary beside {}; build it with `cargo build -p dreamvm-cli` \
+             or set DREAM_CLI_BIN",
+            exe.display()
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -585,8 +582,9 @@ impl TempDir {
 /// Spawn the full 3-node cluster: generate the PKI, start epmd, write per-node
 /// `dream.toml`s, and launch three TLS-dist daemons health-gated on `--check`.
 ///
-/// Returns `None` (the caller self-skips) when `epmd`, the `dreamvm`
-/// release binary, or `--check` health-gating is unavailable.
+/// Returns `None` (the caller self-skips, under the acceptance prerequisite
+/// policy) when `epmd` or `--check` health-gating is unavailable. A missing
+/// `dreamvm` binary panics.
 ///
 /// This distribution-only shape does not start the Phoenix application. Use
 /// [`start_cluster_with_acceptance_app`] when the scenario needs the endpoint.
@@ -654,15 +652,7 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
             return None;
         }
     };
-    let bin = match dream_cli_bin() {
-        Some(b) => b,
-        None => {
-            unavailable(
-                "the dreamvm release binary was not found; run `cargo build --release -p dreamvm-cli`",
-            );
-            return None;
-        }
-    };
+    let bin = dream_cli_bin();
     // The single-daemon variant gets its own private EPMD so we don't
     // contend with any other test's port. We give the daemon a node
     // name + cookie so its run_until_signal scheduler drive loop kicks
@@ -768,15 +758,7 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
             return None;
         }
     };
-    let bin = match dream_cli_bin() {
-        Some(bin) => bin,
-        None => {
-            unavailable(
-                "the dreamvm release binary was not found; run `cargo build --release -p dreamvm-cli`",
-            );
-            return None;
-        }
-    };
+    let bin = dream_cli_bin();
 
     start_no_dist_acceptance_daemon(bin, ebins)
 }
@@ -878,15 +860,7 @@ pub fn start_captured_pinned_serving_daemon_at(schedulers: usize) -> Option<Capt
             return None;
         }
     };
-    let bin = match dream_cli_bin() {
-        Some(b) => b,
-        None => {
-            unavailable(
-                "the dreamvm release binary was not found; run `cargo build --release -p dreamvm-cli`",
-            );
-            return None;
-        }
-    };
+    let bin = dream_cli_bin();
 
     let pki = ClusterPki::generate(NO_DIST_LABEL, 1);
     let dir = TempDir::new(NO_DIST_LABEL);
@@ -1091,15 +1065,7 @@ pub fn start_cluster_with_acceptance_app() -> Option<Cluster> {
 }
 
 fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
-    let bin = match dream_cli_bin() {
-        Some(b) => b,
-        None => {
-            unavailable(
-                "the dreamvm release binary was not found; run `cargo build --release -p dreamvm-cli`",
-            );
-            return None;
-        }
-    };
+    let bin = dream_cli_bin();
     start_cluster_with_binary(code_paths, bin)
 }
 

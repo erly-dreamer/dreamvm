@@ -41,9 +41,9 @@
 //! The two `spawn_request_*` assertions below are the irreducible reproduction;
 //! the `mnesia_*` ones are the integration surface that rides on it.
 //!
-//! Self-skips green (like `cluster_lab_smoke`) when the mise OTP toolchain or the
-//! `dreamvm-cli` binary is absent, or the cluster never forms (sandboxed
-//! loopback). A formed cluster with a wrong/hung result FAILS -- that is the
+//! Self-skips green (like `cluster_lab_smoke`) only when the mise OTP toolchain is
+//! absent (a strict run fails instead). A missing `dreamvm-cli` binary or a cluster that never forms
+//! FAILS, as does a formed cluster with a wrong/hung result -- that is the
 //! point of the oracle. Run explicitly with
 //! `cargo test -p dreamvm-acceptance --test mnesia_dist -- --nocapture`.
 
@@ -197,12 +197,7 @@ fn two_node_mnesia_replicates_matching_otp() {
     // and only a daemon that NEVER comes up fails, which is a real boot bug.
     let (n1_up, n2_up) = lab.await_both_up(N1, N2, Duration::from_secs(120));
     if !n1_up && !n2_up {
-        eprintln!(
-            "SKIP mnesia_dist: neither daemon answered `cluster ping` \
-             (cluster did not form -- likely a sandboxed-loopback environment)."
-        );
-        let _ = std::fs::remove_dir_all(&scratch);
-        return;
+        panic!("mnesia_dist: neither daemon answered `cluster ping`");
     }
     assert!(n1_up, "n1 must answer `cluster ping` with pong");
     assert!(n2_up, "n2 must answer `cluster ping` with pong");
@@ -449,8 +444,8 @@ const N4: &str = "mddn4@127.0.0.1";
 ///   replicates -- the convergence assertion at the v0.6 release-handler bar
 ///   (a disconnect + reconnect + converge, not a full Byzantine partition).
 ///
-/// Self-skips green like the first test when the toolchain / binary is absent or
-/// the cluster never forms in a sandboxed-loopback environment.
+/// Self-skips green like the first test only when the OTP toolchain is absent; a cluster that
+/// never forms fails.
 #[test]
 #[ignore = "2-node cluster daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
@@ -487,12 +482,7 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
 
     let (n3_up, n4_up) = lab.await_both_up(N3, N4, Duration::from_secs(120));
     if !n3_up && !n4_up {
-        eprintln!(
-            "SKIP mnesia_dist (add_table_copy): neither daemon answered `cluster ping` \
-             (cluster did not form -- likely a sandboxed-loopback environment)."
-        );
-        let _ = std::fs::remove_dir_all(&scratch);
-        return;
+        panic!("mnesia_dist (add_table_copy): neither daemon answered `cluster ping`");
     }
     assert!(n3_up, "n3 must answer `cluster ping` with pong");
     assert!(n4_up, "n4 must answer `cluster ping` with pong");
@@ -788,8 +778,8 @@ const N6: &str = "mfdn2@127.0.0.1";
 /// cross-node `frag_read_one(99) -> {ok, 990}`). The assertions verify each step
 /// against the canonical oracle fixture.
 ///
-/// Self-skips green like the other two when the toolchain / binary is absent or
-/// the cluster never forms in a sandboxed-loopback environment.
+/// Self-skips green like the other two only when the OTP toolchain is absent; a cluster that
+/// never forms fails.
 #[test]
 #[ignore = "2-node cluster daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn two_node_mnesia_frag_distributes_matching_otp() {
@@ -823,12 +813,7 @@ fn two_node_mnesia_frag_distributes_matching_otp() {
 
     let (n5_up, n6_up) = lab.await_both_up(N5, N6, Duration::from_secs(120));
     if !n5_up && !n6_up {
-        eprintln!(
-            "SKIP mnesia_dist (frag): neither daemon answered `cluster ping` \
-             (cluster did not form -- likely a sandboxed-loopback environment)."
-        );
-        let _ = std::fs::remove_dir_all(&scratch);
-        return;
+        panic!("mnesia_dist (frag): neither daemon answered `cluster ping`");
     }
     assert!(n5_up, "n5 must answer `cluster ping` with pong");
     assert!(n6_up, "n6 must answer `cluster ping` with pong");

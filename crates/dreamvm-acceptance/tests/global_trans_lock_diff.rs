@@ -52,9 +52,9 @@
 //!
 //! # Self-skip convention
 //!
-//! Returns green (printing why) when the pinned OTP or the `dreamvm` binary is
-//! unavailable, or when the cluster never forms (a sandboxed-loopback box). A
-//! cluster that forms and then disagrees FAILS.
+//! Returns green (printing why) only when the pinned OTP is unavailable (a strict run fails
+//! instead). A missing `dreamvm` binary, a cluster that never forms, or a cluster that forms
+//! and then disagrees FAILS.
 
 mod harness;
 
@@ -203,11 +203,7 @@ fn global_lock_contention_matches_c_beam() {
     // The C BEAM node connects on demand; a ping both establishes the link and
     // confirms the cluster formed at all.
     if !lab.ping(dream_a) || !lab.ping(cbeam) {
-        eprintln!(
-            "SKIP global_lock_contention: the cluster did not answer a ping \
-             (likely a sandboxed-loopback environment)."
-        );
-        return;
+        panic!("global_lock_contention: the cluster did not answer a ping");
     }
 
     // DREAM<->DREAM: the baseline the distributed-app takeover path runs on.
@@ -311,11 +307,7 @@ fn global_lock_released_when_holder_node_dies() {
     };
 
     if !lab.await_peer_mesh(survivor, doomed, Duration::from_secs(10)) {
-        eprintln!(
-            "SKIP global_lock_holder_death: the two daemons never meshed \
-             (likely a sandboxed-loopback environment)."
-        );
-        return;
+        panic!("global_lock_holder_death: the two daemons never meshed");
     }
 
     // The doomed node takes a lock spanning BOTH nodes and keeps it.

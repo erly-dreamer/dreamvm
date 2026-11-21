@@ -71,11 +71,7 @@ fn dist_failover_healed_partition_no_auto_handback_until_explicit_takeover() {
     let s2 = lab.await_app_status("r5_dist_app", n2, "loaded", Duration::from_secs(20));
 
     if s1.is_none() && s2.is_none() {
-        eprintln!(
-            "SKIP dist_failover_takeover: neither daemon answered app-status RPC \
-             (cluster did not form -- likely a sandboxed-loopback environment)."
-        );
-        return;
+        panic!("dist_failover_takeover: neither daemon answered app-status RPC");
     }
 
     assert_eq!(

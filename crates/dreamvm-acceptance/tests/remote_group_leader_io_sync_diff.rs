@@ -39,9 +39,9 @@
 //!
 //! # Gating / self-skip
 //!
-//! Self-contained (compiles its own driver ebin, embedded EPMD) and self-skips
-//! green when OTP or the `dreamvm` binary is absent,
-//! or the cluster never forms (a sandboxed-loopback environment).
+//! Self-contained (compiles its own driver ebin, embedded EPMD) and self-skips green only when
+//! OTP is absent (a strict run fails instead). A missing `dreamvm` binary or a cluster that
+//! never forms FAILS.
 
 mod harness;
 
@@ -50,6 +50,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use dreamvm_acceptance::prerequisite::unavailable;
 use harness::cluster_lab::{ClusterLab, NodeSpec};
 use harness::{decode_charlist, otp_executable, require_otp};
 
@@ -124,14 +125,14 @@ fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
         .output()
         .ok()?;
     if !out.status.success() {
-        eprintln!(
-            "SKIP remote_group_leader_io_sync_diff: erlc failed to compile the driver: {}",
+        unavailable(format!(
+            "remote_group_leader_io_sync_diff: erlc failed to compile the driver: {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        );
+        ));
         return None;
     }
     if !ebin.join(format!("{DRIVER_MODULE}.beam")).is_file() {
-        eprintln!("SKIP remote_group_leader_io_sync_diff: erlc produced no .beam");
+        unavailable("remote_group_leader_io_sync_diff: erlc produced no .beam");
         return None;
     }
     Some(ebin)
@@ -139,7 +140,8 @@ fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
 
 /// OTP oracle: the escript node is the CALLER; it spawns n1 + n2 `peer` nodes,
 /// connects them, then `rpc:call(N1, run, [N2])`. Returns the parsed `key ->
-/// bool-string` map, or `None` if peers could not boot (sandbox).
+/// bool-string` map, or `None` if the OTP oracle peers could not boot (the caller self-skips
+/// per the prerequisite policy).
 fn otp_oracle(dir: &Path, escript_bin: &Path, ebin: &Path) -> Option<BTreeMap<String, String>> {
     let escript = dir.join("oracle.escript");
     let body = format!(
@@ -168,10 +170,10 @@ main(_) ->
 
     let out = Command::new(escript_bin).arg(&escript).output().ok()?;
     if !out.status.success() {
-        eprintln!(
-            "SKIP remote_group_leader_io_sync_diff: OTP oracle failed (no peer node?): {}",
+        unavailable(format!(
+            "remote_group_leader_io_sync_diff: OTP oracle failed (no peer node?): {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        );
+        ));
         return None;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -256,11 +258,10 @@ fn remote_group_leader_io_format_is_synchronous_like_c_beam() {
         std::thread::sleep(Duration::from_millis(500));
     }
     if !formed {
-        eprintln!(
-            "SKIP remote_group_leader_io_sync_diff: the 2-daemon cluster never formed / answered \
-             RPC (likely a sandboxed-loopback environment)."
+        panic!(
+            "remote_group_leader_io_sync_diff: the 2-daemon cluster never formed / answered \
+             RPC."
         );
-        return;
     }
 
     // 3. Drive run/1 on DREAM n1 toward n2 via the `cluster rpc` prober.

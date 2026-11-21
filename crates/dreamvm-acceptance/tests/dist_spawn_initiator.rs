@@ -53,9 +53,9 @@
 //! # Gating / self-skip
 //!
 //! The test is self-contained: it compiles its driver, uses embedded EPMD, and
-//! needs no external EPMD daemon. An ordinary workspace run may skip when OTP
-//! or the `dreamvm` binary is unavailable, or when the cluster cannot form in a
-//! sandboxed loopback environment.
+//! needs no external EPMD daemon. An ordinary workspace run may skip when OTP is unavailable or
+//! the OTP oracle cannot run (a strict run fails instead). A missing `dreamvm` binary or a
+//! cluster that cannot form FAILS.
 //!
 //! # History -- the DREAM-as-initiator arg-detach defect (now fixed)
 //!
@@ -84,6 +84,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use dreamvm_acceptance::prerequisite::unavailable;
 use harness::cluster_lab::{ClusterLab, NodeSpec};
 use harness::{otp_executable, require_otp};
 
@@ -227,8 +228,8 @@ await_down(ReqId, ChildPid) ->
 /// Write the test-local driver `.erl` and compile it with `erlc` into an `ebin`
 /// dir, returning that dir (to be put on each daemon's code path via
 /// `extra_ebins`). This is the runtime-`erlc` path: nothing lands in the shared
-/// committed-fixture / provenance tree. Returns `None` (caller self-skips) if the
-/// compile fails for an environment reason.
+/// committed-fixture / provenance tree. Returns `None` (caller self-skips, per the prerequisite
+/// policy) if the compile fails.
 fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
     let src = dir.join(format!("{DRIVER_MODULE}.erl"));
     std::fs::write(&src, DRIVER_SOURCE).expect("write driver .erl");
@@ -242,14 +243,14 @@ fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
         .output()
         .ok()?;
     if !out.status.success() {
-        eprintln!(
-            "SKIP dist_spawn_initiator: erlc failed to compile the driver: {}",
+        unavailable(format!(
+            "dist_spawn_initiator: erlc failed to compile the driver: {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        );
+        ));
         return None;
     }
     if !ebin.join(format!("{DRIVER_MODULE}.beam")).is_file() {
-        eprintln!("SKIP dist_spawn_initiator: erlc produced no .beam");
+        unavailable("dist_spawn_initiator: erlc produced no .beam");
         return None;
     }
     Some(ebin)
@@ -316,11 +317,7 @@ fn dream_as_initiator_spawn_request_daemon_to_daemon() {
     }
 
     if !started {
-        eprintln!(
-            "SKIP dist_spawn_initiator: the 2-daemon cluster never formed / answered RPC \
-             (likely a sandboxed-loopback environment)."
-        );
-        return;
+        panic!("dist_spawn_initiator: the 2-daemon cluster never formed / answered RPC");
     }
 
     // Trigger the spawn_request on n1 toward n2. The coordinator runs it

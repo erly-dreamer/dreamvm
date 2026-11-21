@@ -39,9 +39,9 @@
 //! The `local_event_absent` leg is the discriminator: it proves the routing is
 //! group-leader-directed, not a blind broadcast.
 //!
-//! Self-skips green (like `mnesia_dist` / `cluster_lab_smoke`) when the mise OTP
-//! toolchain or the `dreamvm-cli` binary is absent, or the cluster never forms
-//! (sandboxed loopback). A formed cluster with a wrong result FAILS -- that is
+//! Self-skips green (like `mnesia_dist` / `cluster_lab_smoke`) only when the mise OTP toolchain
+//! is absent (a strict run fails instead). A missing `dreamvm-cli` binary or a cluster that
+//! never forms FAILS, as does a formed cluster with a wrong result -- that is
 //! the point of the oracle. Run explicitly with
 //! `cargo test -p dreamvm-acceptance --test sasl_multinode_route -- --ignored --nocapture`.
 
@@ -125,12 +125,7 @@ fn cross_node_report_follows_group_leader_matching_otp() {
     // Generous boot + mesh budgets: only a daemon that NEVER comes up fails.
     let (a_up, b_up) = lab.await_both_up(A, B, Duration::from_secs(120));
     if !a_up && !b_up {
-        eprintln!(
-            "SKIP sasl_multinode_route: neither daemon answered `cluster ping` \
-             (cluster did not form -- likely a sandboxed-loopback environment)."
-        );
-        let _ = std::fs::remove_dir_all(&scratch);
-        return;
+        panic!("sasl_multinode_route: neither daemon answered `cluster ping`");
     }
     assert!(a_up, "emitter node A must answer `cluster ping` with pong");
     assert!(b_up, "observer node B must answer `cluster ping` with pong");

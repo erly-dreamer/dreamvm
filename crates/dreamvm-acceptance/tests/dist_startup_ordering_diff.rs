@@ -34,10 +34,10 @@
 //!
 //! # Self-skip convention
 //!
-//! An ordinary workspace run may skip when OTP or the `dreamvm` binary
-//! is absent, when `epmd` will not start, or when an OTP-vs-OTP ORACLE `-eval`
-//! cannot form loopback dist in this environment (a sandboxed-loopback box).
-//! Only a WRONG DREAM result -- `ALIVE=false`, `NK=false`, `CONNECT` not `true`,
+//! An ordinary workspace run may skip when OTP is absent, when `epmd` will not start, or when
+//! an OTP-vs-OTP ORACLE `-eval` cannot form loopback dist in this environment (a strict run
+//! fails instead). A missing `dreamvm` binary FAILS.
+//! A silent DREAM run or a WRONG DREAM result -- `ALIVE=false`, `NK=false`, `CONNECT` not `true`,
 //! or a target missing from `nodes()` -- FAILS. The oracle `-eval` is the gate:
 //! it proves the environment CAN form dist from an `-eval`, so any DREAM
 //! divergence after that is a real bug.
@@ -52,6 +52,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use dreamvm_acceptance::prerequisite::unavailable;
 use harness::{
     EpmdGuard, dream_cli_bin as dream_bin, otp_executable, require_otp, run_command_with_input,
 };
@@ -111,10 +112,7 @@ fn dist_up_before_eval_mfas_run() {
     let Some(otp) = require_otp("dist_startup_ordering_diff") else {
         return;
     };
-    let Some(dream) = dream_bin() else {
-        eprintln!("SKIP dist_startup_ordering_diff: dreamvm binary not found");
-        return;
-    };
+    let dream = dream_bin();
     let erl = otp_executable(&otp, "erl");
     let epmd = otp_executable(&otp, "epmd");
 
@@ -128,7 +126,7 @@ fn dist_up_before_eval_mfas_run() {
     let cookie = "dream_startup_ordering_cookie";
 
     let Some(_epmd_guard) = EpmdGuard::start() else {
-        eprintln!("SKIP dist_startup_ordering_diff: could not start private epmd");
+        unavailable("dist_startup_ordering_diff: could not start private epmd");
         return;
     };
     let epmd_port = _epmd_guard.port();
@@ -142,16 +140,13 @@ fn dist_up_before_eval_mfas_run() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let Ok(child) = target_cmd.spawn() else {
-        eprintln!("SKIP dist_startup_ordering_diff: could not spawn OTP target");
+        unavailable("dist_startup_ordering_diff: could not spawn OTP target");
         return;
     };
     let _target = Reaped(child);
 
     if !epmd_has(&epmd, epmd_port, &tgt_short, Duration::from_secs(15)) {
-        eprintln!(
-            "SKIP dist_startup_ordering_diff: OTP target never registered in epmd \
-             (sandboxed-loopback environment)"
-        );
+        unavailable("dist_startup_ordering_diff: OTP target never registered in epmd");
         return;
     }
 
@@ -175,10 +170,10 @@ fn dist_up_before_eval_mfas_run() {
         && oracle.contains("CONNECT=true")
         && oracle.contains(&tgt);
     if !oracle_ok {
-        eprintln!(
-            "SKIP dist_startup_ordering_diff: OTP-vs-OTP oracle `-eval` did not form dist \
+        unavailable(format!(
+            "dist_startup_ordering_diff: OTP-vs-OTP oracle `-eval` did not form dist \
              (env cannot form loopback distribution from an -eval). oracle output: {oracle:?}"
-        );
+        ));
         return;
     }
 
@@ -204,8 +199,7 @@ fn dist_up_before_eval_mfas_run() {
     let Some(out) = run_capture(dream_cmd, Duration::from_secs(40)) else {
         // No output within budget: the node never ran the eval (env), not a
         // wrong result.
-        eprintln!("SKIP dist_startup_ordering_diff: DREAM produced no output in time");
-        return;
+        panic!("dist_startup_ordering_diff: DREAM produced no output in time");
     };
 
     // The oracle proved dist forms from an `-eval` here, so any DREAM divergence

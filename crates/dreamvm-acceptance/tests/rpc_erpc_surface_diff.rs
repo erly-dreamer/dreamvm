@@ -80,9 +80,9 @@
 //!
 //! # Gating / self-skip
 //!
-//! The test compiles its own driver and uses embedded EPMD. An ordinary
-//! workspace run may skip when OTP or the `dreamvm` binary is unavailable, or
-//! when the cluster cannot form in a sandboxed loopback environment.
+//! The test compiles its own driver and uses embedded EPMD. An ordinary workspace run may skip
+//! when OTP is unavailable or the OTP oracle cannot run (a strict run fails instead). A missing
+//! `dreamvm` binary or a cluster that cannot form FAILS.
 
 mod harness;
 
@@ -91,6 +91,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use dreamvm_acceptance::prerequisite::unavailable;
 use harness::cluster_lab::{ClusterLab, NodeSpec};
 use harness::{decode_charlist, otp_executable, require_otp};
 
@@ -346,7 +347,7 @@ strip_loc(X) -> X.
 // ---------------------------------------------------------------------------
 
 /// Write + compile the driver `.erl` into an `ebin` dir. Returns the ebin dir,
-/// or `None` (caller self-skips) if the compile fails for an environment reason.
+/// or `None` (caller self-skips, per the prerequisite policy) if the compile fails.
 fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
     let src = dir.join(format!("{DRIVER_MODULE}.erl"));
     std::fs::write(&src, DRIVER_SOURCE).expect("write driver .erl");
@@ -360,14 +361,14 @@ fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
         .output()
         .ok()?;
     if !out.status.success() {
-        eprintln!(
-            "SKIP rpc_erpc_surface_diff: erlc failed to compile the driver: {}",
+        unavailable(format!(
+            "rpc_erpc_surface_diff: erlc failed to compile the driver: {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        );
+        ));
         return None;
     }
     if !ebin.join(format!("{DRIVER_MODULE}.beam")).is_file() {
-        eprintln!("SKIP rpc_erpc_surface_diff: erlc produced no .beam");
+        unavailable("rpc_erpc_surface_diff: erlc produced no .beam");
         return None;
     }
     Some(ebin)
@@ -376,8 +377,8 @@ fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
 /// Generate the OTP oracle: a real `erl` master node (n1) spawns a `peer` node
 /// (n2), loads the driver on both, runs `run/1` on n1 toward n2, and prints the
 /// canonical battery string. This IS the ADR-0008 C-BEAM reference. Returns the
-/// parsed `key -> value` map, or `None` if the oracle could not run (no peer
-/// node -- a sandbox gap; the caller self-skips).
+/// parsed `key -> value` map, or `None` if the oracle could not run (no peer node; the caller
+/// self-skips per the prerequisite policy).
 fn otp_oracle(dir: &Path, escript_bin: &Path, ebin: &Path) -> Option<BTreeMap<String, String>> {
     let escript = dir.join("oracle.escript");
     // The escript boots a `peer` n2, loads the driver binary on it from the
@@ -407,10 +408,10 @@ main(_) ->
 
     let out = Command::new(escript_bin).arg(&escript).output().ok()?;
     if !out.status.success() {
-        eprintln!(
-            "SKIP rpc_erpc_surface_diff: OTP oracle failed (no peer node?): {}",
+        unavailable(format!(
+            "rpc_erpc_surface_diff: OTP oracle failed (no peer node?): {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        );
+        ));
         return None;
     }
     let line = String::from_utf8_lossy(&out.stdout);
@@ -486,11 +487,7 @@ fn rpc_erpc_full_surface_matches_c_beam() {
         std::thread::sleep(Duration::from_millis(500));
     }
     if !formed {
-        eprintln!(
-            "SKIP rpc_erpc_surface_diff: the 2-daemon cluster never formed / answered RPC \
-             (likely a sandboxed-loopback environment)."
-        );
-        return;
+        panic!("rpc_erpc_surface_diff: the 2-daemon cluster never formed / answered RPC");
     }
 
     // 3. Run the battery on DREAM n1 toward n2 (60s: the timeout probes sleep up

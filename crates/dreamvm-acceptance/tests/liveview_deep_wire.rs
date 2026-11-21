@@ -239,7 +239,8 @@ fn liveview_phx_leave_acknowledged() {
 /// response's `diff.e` array -- NOT a separate server-push frame.
 ///
 /// OTP 29.0.5 oracle wire shape (handle_event path):
-///   phx_reply: {"response":{"diff":{"e":[["push-echo",{"echoed":"hello-from-test"}]]}},"status":"ok"}
+/// phx_reply:
+/// {"response":{"diff":{"e":[["push-echo",{"echoed":"hello-from-test"}]]}},"status":"ok"}
 ///
 /// This is distinct from the handle_info path (test 2b), where push_event
 /// produces a separate "diff" push with null ref and no phx_reply.

@@ -29,9 +29,9 @@
 //!
 //! # Self-skip convention
 //!
-//! Same as the other cluster differentials: self-skips green when the mise OTP
-//! toolchain or the `dreamvm` binary is absent, or when no node ever answers
-//! `cluster ping` (a sandboxed-loopback box where dist cannot form).
+//! Same as the other cluster differentials: self-skips green only when the mise OTP toolchain
+//! is absent (a strict run fails instead). A missing `dreamvm` binary, or no node ever
+//! answering `cluster ping`, FAILS.
 //!
 //! Run single-threaded (binds dist sockets + a shared embedded EPMD):
 //!   cargo test -p dreamvm-acceptance --test dist_signal_order_diff \
@@ -86,13 +86,7 @@ fn boot_lab(tag: &str) -> Option<(ClusterLab, PathBuf)> {
         .map(|n| lab.await_ping(n, Duration::from_secs(120)))
         .collect();
     if !up.iter().any(|u| *u) {
-        eprintln!(
-            "SKIP dist_signal_order_diff/{tag}: no node answered `cluster ping` \
-             (cluster did not form -- likely a sandboxed-loopback environment)."
-        );
-        drop(lab);
-        let _ = std::fs::remove_dir_all(&scratch);
-        return None;
+        panic!("dist_signal_order_diff/{tag}: no node answered `cluster ping`");
     }
     assert!(
         up.iter().all(|u| *u),

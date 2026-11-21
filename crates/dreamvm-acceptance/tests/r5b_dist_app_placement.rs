@@ -43,9 +43,9 @@
 //!
 //! # Self-skip convention
 //!
-//! [`ClusterLab::boot`] returns `None` (the caller self-skips green) when the
-//! mise OTP 29.0.5 install or the `dreamvm-cli` binary is unavailable -- a
-//! headless box without the toolchain must not fail the suite.
+//! [`ClusterLab::boot`] returns `None` (the caller self-skips green) only when
+//! the mise OTP 29.0.5 install is unavailable (a strict run fails instead). A
+//! missing `dreamvm-cli` binary or a cluster that never answers fails.
 
 mod harness;
 
@@ -137,15 +137,10 @@ fn r5b_distributed_app_runs_on_primary_only_matching_c_beam() {
     let n1_status = lab.await_app_status("r5_dist_app", n1, "running", probe_timeout);
     let n2_status = lab.await_app_status("r5_dist_app", n2, "loaded", probe_timeout);
 
-    // If neither daemon was reachable at all (no app-status line), the cluster
-    // never came up -- skip rather than fail on an environment gap (e.g. a
-    // sandbox that blocks loopback dist). A reachable-but-wrong status DOES fail.
+    // If neither daemon was reachable at all (no app-status line), the cluster never came up:
+    // fail. A reachable-but-wrong status DOES fail too.
     if n1_status.is_none() && n2_status.is_none() {
-        eprintln!(
-            "SKIP r5b_dist_app_placement: neither daemon answered the app-status RPC \
-             (cluster did not form -- likely a sandboxed-loopback environment)."
-        );
-        return;
+        panic!("r5b_dist_app_placement: neither daemon answered the app-status RPC");
     }
 
     println!(
