@@ -7615,6 +7615,7 @@ pub fn execute_beam_mfa(
                 save_cursor: &mut actor.hot.save_cursor,
                 prio_save_cursor: &mut actor.hot.prio_save_cursor,
                 heap: &mut actor.exec.heap,
+                gc_reductions: &mut actor.exec.gc_reductions,
                 mailbox: &mut actor.exec.mailbox,
                 cold_suspended: &mut actor.exec.cold_suspended,
                 call_frames: &mut beam.call_frames,

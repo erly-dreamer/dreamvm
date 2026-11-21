@@ -312,7 +312,7 @@ stack, as both arguments (`garbage_collect_hibernate`). A delayed collection,
 or one `max_heap_size` refuses, costs nothing; the refused process dies.
 
 `interp::gc_turn_roots_impl` returns the cost, and the process's
-`RegionOwner::gc_reductions` holds it until the running slice takes it, at most
+`ActorColdExec::gc_reductions` holds it until the running slice takes it, at most
 what is left, as OTP's `erts_garbage_collect_nobump` and `BUMP_REDS` take it
 from `fcalls`. The interpreter takes it before its next instruction, JIT code
 when the helper that collected returns, and the scheduler at the end of the

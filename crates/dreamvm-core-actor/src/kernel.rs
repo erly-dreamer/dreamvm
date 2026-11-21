@@ -4773,7 +4773,8 @@ pub fn collect_for_request(
     } else {
         heap.young_top + (heap.old_top - old_before)
     };
-    heap.gc_reductions = heap
+    actor.exec.gc_reductions = actor
+        .exec
         .gc_reductions
         .saturating_add(dreamvm_core_heap::gc_cost(live, 0));
     let _ = dir.send_signal(

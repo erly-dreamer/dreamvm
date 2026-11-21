@@ -1434,9 +1434,6 @@ pub struct RegionOwner {
     pub minor_gc_count: u16,
     /// Every collection this heap has run, minor and full, wrapping; never reset.
     pub gc_count: u32,
-    /// What the collections run since the scheduler last billed them cost in
-    /// reductions ([`gc_cost`]), for it to take from the process's slice.
-    pub gc_reductions: u32,
     /// The heap words allocated since `call_memory` first read this heap,
     /// counted only from then on.
     pub allocation_count: Option<Box<AllocationCount>>,
@@ -1476,7 +1473,6 @@ impl RegionOwner {
             needs_gc: false,
             minor_gc_count: 0,
             gc_count: 0,
-            gc_reductions: 0,
             allocation_count: None,
             grow_at_next_full: false,
         }
@@ -1696,11 +1692,11 @@ impl RegionOwner {
     ///
     /// OTP sizes the copy by its objects (`size_object_litopt`), and some of DREAM's
     /// are smaller: a reference is two words to OTP's three, an off-heap binary two to
-    /// its eight. A copy that fit only because it is smaller becomes the fragment OTP's
-    /// would have been, and a fragment is padded to OTP's size with one dead tuple
-    /// that nothing names, so `total_heap_size` and the collection the fragment asks
-    /// for match. No DREAM object is under a quarter of OTP's size, so a copy that
-    /// left more than three times its words free fits in OTP too and is not measured.
+    /// its eight. A copy that fit only because it is smaller is counted as the fragment
+    /// OTP's would have been, and a fragment's OTP surplus is charged to the OTP-size
+    /// accounting, so `total_heap_size` and the collection the fragment asks for
+    /// match. No DREAM object is under a quarter of OTP's size, so a copy that left
+    /// more than three times its words free fits in OTP too and is not measured.
     pub fn place_message_as_otp(
         &mut self,
         root: RawWord,
@@ -1711,16 +1707,7 @@ impl RegionOwner {
         if words == 0 || (!in_fragment && free_before > words.saturating_mul(4)) {
             return;
         }
-        let otp_words = self
-            .with_heap_mut(|heap| {
-                crate::term_size::otp_terms_words(
-                    heap,
-                    &[root],
-                    crate::term_size::TermWords::Copied,
-                    usize::MAX,
-                )
-            })
-            .map_or(0, |(otp_words, _)| otp_words);
+        let otp_words = self.otp_copy_words(root);
         if !in_fragment {
             if free_before > otp_words {
                 return;
@@ -1729,16 +1716,7 @@ impl RegionOwner {
             // back the room OTP's would have kept.
             self.reserve_fragment(words);
         }
-        let Some(pad) = otp_words.checked_sub(words).filter(|&pad| pad > 0) else {
-            return;
-        };
-        self.reserve_fragment(pad);
-        let at = self.young_top;
-        self.young[at] = RawWord::tuple_header(pad - 1);
-        for slot in &mut self.young[at + 1..at + pad] {
-            *slot = RawWord::nil();
-        }
-        self.young_top += pad;
+        self.charge_fragment_surplus(otp_words.saturating_sub(words));
     }
 
     #[inline(always)]

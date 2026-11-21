@@ -9231,6 +9231,7 @@ impl SchedulerShard {
                             save_cursor: &mut actor.hot.save_cursor,
                             prio_save_cursor: &mut actor.hot.prio_save_cursor,
                             heap: &mut actor.exec.heap,
+                            gc_reductions: &mut actor.exec.gc_reductions,
                             mailbox: &mut actor.exec.mailbox,
                             cold_suspended: &mut actor.exec.cold_suspended,
                             call_frames: &mut beam.call_frames,
@@ -13296,7 +13297,7 @@ fn bill_between_turns(actor: &mut Actor, budget: u32) -> (u32, u64) {
         0 => 0,
         cnt => cnt / SIG_REDS_CNT_FACTOR + 1,
     };
-    let collections = core::mem::take(&mut actor.exec.heap.gc_reductions);
+    let collections = core::mem::take(&mut actor.exec.gc_reductions);
     let left = budget.saturating_sub(signals).saturating_sub(collections);
     let copies = actor
         .exec
@@ -13428,6 +13429,7 @@ fn with_signal_env<R>(
             save_cursor: &mut actor.hot.save_cursor,
             prio_save_cursor: &mut actor.hot.prio_save_cursor,
             heap: &mut actor.exec.heap,
+            gc_reductions: &mut actor.exec.gc_reductions,
             mailbox: &mut actor.exec.mailbox,
             cold_suspended: &mut actor.exec.cold_suspended,
             call_frames: &mut beam.call_frames,

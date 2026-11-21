@@ -152,6 +152,7 @@ pub fn poll_actor_turn_with_code(
                 save_cursor: &mut actor.hot.save_cursor,
                 prio_save_cursor: &mut actor.hot.prio_save_cursor,
                 heap: &mut actor.exec.heap,
+                gc_reductions: &mut actor.exec.gc_reductions,
                 mailbox: &mut actor.exec.mailbox,
                 cold_suspended: &mut actor.exec.cold_suspended,
                 call_frames: &mut beam.call_frames,
@@ -228,7 +229,11 @@ pub fn poll_actor_turn_with_code(
         }
         TurnOutcomeView::Fault(code) => {
             actor.hot.status = ActorStatus::Faulted;
-            actor.exec.exit_reason = code;
+            actor
+                .exec
+                .cold_suspended
+                .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
+                .fault_code = code;
         }
     }
     outcome

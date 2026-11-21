@@ -70,6 +70,9 @@ pub struct InterpTurnEnv<'a, 'code> {
     pub save_cursor: &'a mut u32,
     pub prio_save_cursor: &'a mut u16,
     pub heap: &'a mut RegionOwner,
+    /// What the collections run since the scheduler last billed them cost
+    /// ([`dreamvm_core_actor::ActorColdExec::gc_reductions`]).
+    pub gc_reductions: &'a mut u32,
     pub mailbox: &'a mut MailboxQueue,
     pub cold_suspended: &'a mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
     pub call_frames: &'a mut Vec<CallFrame, OriginAlloc<Processes>>,
@@ -229,8 +232,8 @@ pub fn run_turn_with_kernel(
     }
 
     loop {
-        if env.heap.gc_reductions != 0 {
-            bill_collections(env.heap, &mut reds, env.cold_suspended);
+        if *env.gc_reductions != 0 {
+            bill_collections(env.gc_reductions, &mut reds, env.cold_suspended);
         }
         if reds == 0 {
             *env.pc = pc as u32;
@@ -2053,7 +2056,7 @@ pub enum GcCaller {
 }
 
 /// A collection the running code needs to allocate `min_free_after` words.
-/// Its cost waits in [`RegionOwner::gc_reductions`] for [`bill_collections`].
+/// Its cost waits in [`InterpTurnEnv::gc_reductions`] for [`bill_collections`].
 #[inline(never)]
 #[cold]
 pub fn gc_turn_roots(
@@ -2062,7 +2065,7 @@ pub fn gc_turn_roots(
     min_free_after: usize,
 ) {
     let cost = gc_turn_roots_impl(env, overflow, min_free_after, false, false, GcCaller::Code);
-    add_gc_reductions(env.heap, cost);
+    add_gc_reductions(env.gc_reductions, cost);
 }
 
 /// A full sweep the running code asked for, or hibernation's when
@@ -2082,7 +2085,7 @@ pub fn gc_turn_roots_full(
         shrink_to_live,
         GcCaller::Code,
     );
-    add_gc_reductions(env.heap, cost);
+    add_gc_reductions(env.gc_reductions, cost);
 }
 
 /// A collection another process requested with `garbage_collect/1,2`, full
@@ -2092,7 +2095,7 @@ pub fn gc_turn_roots_full(
 #[cold]
 pub fn gc_on_request(env: &mut InterpTurnEnv<'_, '_>, major: bool) {
     let cost = gc_turn_roots_impl(env, None, 0, major, false, GcCaller::Signal);
-    add_gc_reductions(env.heap, cost);
+    add_gc_reductions(env.gc_reductions, cost);
 }
 
 /// The collection OTP runs when it schedules in a process whose heap fragments
@@ -2101,14 +2104,15 @@ pub fn gc_on_request(env: &mut InterpTurnEnv<'_, '_>, major: bool) {
 #[cold]
 pub fn gc_on_schedule_in(env: &mut InterpTurnEnv<'_, '_>) {
     let cost = gc_turn_roots_impl(env, None, 0, false, false, GcCaller::Signal);
-    add_gc_reductions(env.heap, cost);
+    add_gc_reductions(env.gc_reductions, cost);
 }
 
-fn add_gc_reductions(heap: &mut RegionOwner, cost: u32) {
-    heap.gc_reductions = heap.gc_reductions.saturating_add(cost);
+fn add_gc_reductions(gc_reductions: &mut u32, cost: u32) {
+    *gc_reductions = gc_reductions.saturating_add(cost);
 }
 
-/// Takes what the process's collections cost ([`RegionOwner::gc_reductions`])
+/// Takes what the process's collections cost (`gc_reductions`, see
+/// [`dreamvm_core_actor::ActorColdExec::gc_reductions`])
 /// from `reds`, the running slice's remaining reductions, as OTP's
 /// `erts_garbage_collect_nobump` and `BUMP_REDS` take them from `fcalls`: at
 /// most what is left. A collection that takes all of it leaves OTP's `fcalls`
@@ -2118,11 +2122,11 @@ fn add_gc_reductions(heap: &mut RegionOwner, cost: u32) {
 /// overdraft.
 #[cold]
 pub fn bill_collections(
-    heap: &mut RegionOwner,
+    gc_reductions: &mut u32,
     reds: &mut u32,
     cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
 ) {
-    let cost = core::mem::take(&mut heap.gc_reductions);
+    let cost = core::mem::take(gc_reductions);
     if *reds == 0 {
         return;
     }

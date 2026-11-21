@@ -528,6 +528,7 @@ fn with_synced_env<R>(
             save_cursor: &mut actor.save_cursor,
             prio_save_cursor: &mut actor.prio_save_cursor,
             heap: &mut ctx.rust_env.exec.heap,
+            gc_reductions: &mut ctx.rust_env.exec.gc_reductions,
             mailbox: &mut ctx.rust_env.exec.mailbox,
             cold_suspended: &mut ctx.rust_env.exec.cold_suspended,
             call_frames: &mut beam.call_frames,
@@ -574,9 +575,9 @@ fn with_synced_env<R>(
         actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
         // The native code reloads `reds` after the callout, so a collection's
         // cost reaches its next reduction check.
-        if ctx.rust_env.exec.heap.gc_reductions != 0 {
+        if ctx.rust_env.exec.gc_reductions != 0 {
             dreamvm_core_exec::interp::bill_collections(
-                &mut ctx.rust_env.exec.heap,
+                &mut ctx.rust_env.exec.gc_reductions,
                 &mut actor.reds,
                 &mut ctx.rust_env.exec.cold_suspended,
             );

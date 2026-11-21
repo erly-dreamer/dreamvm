@@ -1988,6 +1988,9 @@ pub struct ColdSuspendedState {
     /// signal wakes the process, as `erts_suspend` does, so the command retries then.
     pub parked_on_busy_port: bool,
     pub last_fault_pc: u32,
+    /// The fault code a process that faulted stopped with, which a monitor set up
+    /// on it afterwards reports.
+    pub fault_code: u32,
     /// Reductions charged past the end of the time slice, as OTP's `fcalls` goes
     /// negative under `BUMP_REDS`. The scheduler adds them to the process's
     /// reductions when the turn ends.
@@ -2121,6 +2124,7 @@ impl ColdSuspendedState {
                 explicit_unalias_aliases: Vec::new_in(OriginAlloc::new()),
                 parked_on_busy_port: false,
                 last_fault_pc: 0,
+                fault_code: 0,
                 reductions_overdraft: 0,
                 literal_copy_reds: 0,
                 outbound_monitors: Vec::new_in(OriginAlloc::new()),
@@ -2289,12 +2293,15 @@ pub struct ActorColdExec {
     pub links: Vec<RawWord, OriginAlloc<Processes>>,
     pub cold_suspended: Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
     pub home: ExecutionHome,
-    pub exit_reason: u32,
     /// OTP's signal-handling count (`cnt` in `erts_proc_sig_handle_incoming`,
     /// erl_proc_sig_queue.c) of the non-message signals handled since the
     /// process last ran, or `0` when none were. The next turn starts with
     /// `cnt / 4 + 1` fewer reductions, as `erts_schedule` subtracts them.
     pub signal_cnt: u32,
+    /// What the collections run since the scheduler last billed them cost in
+    /// reductions ([`dreamvm_core_heap::gc_cost`]), for it to take from the
+    /// process's slice with `signal_cnt`'s charge.
+    pub gc_reductions: u32,
 }
 
 /// `get(Key)`, or `put(Key, Value)` when `value` is given, on a process
@@ -2573,8 +2580,8 @@ impl Actor {
                     catch_frames: Vec::new_in(OriginAlloc::new()),
                     saved_words: Vec::new_in(OriginAlloc::new()),
                 }),
-                exit_reason: 0,
                 signal_cnt: 0,
+                gc_reductions: 0,
             },
         }
     }
@@ -2633,8 +2640,8 @@ impl Actor {
                 links: Vec::new_in(OriginAlloc::new()),
                 cold_suspended: None,
                 home,
-                exit_reason: 0,
                 signal_cnt: 0,
+                gc_reductions: 0,
             },
         }
     }
@@ -2900,10 +2907,10 @@ impl Actor {
     }
 
     /// Takes what this process's collections cost and its slice has not paid
-    /// ([`RegionOwner::gc_reductions`]) from what is left of the slice, at most
+    /// ([`ActorColdExec::gc_reductions`]) from what is left of the slice, at most
     /// all of it, as OTP's `BUMP_REDS` leaves `fcalls` at zero (bif.h).
     pub fn bill_unpaid_collections(&mut self) {
-        let cost = core::mem::take(&mut self.exec.heap.gc_reductions);
+        let cost = core::mem::take(&mut self.exec.gc_reductions);
         self.hot.reds = self.hot.reds.saturating_sub(cost);
     }
 
@@ -3374,7 +3381,8 @@ impl ActorTable {
             tgt.hot.status,
             ActorStatus::Completed | ActorStatus::Faulted
         ) {
-            let reason = RawWord::atom(tgt.exec.exit_reason.max(1));
+            let fault_code = tgt.exec.cold_suspended.as_ref().map_or(0, |c| c.fault_code);
+            let reason = RawWord::atom(fault_code.max(1));
             let woke = enqueue_down_tuple(obs, mon_ref, target_pid, reason, wheel);
             return Some((mon_ref, woke));
         }

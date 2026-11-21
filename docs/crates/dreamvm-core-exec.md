@@ -93,7 +93,7 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   live words it left, the mature words a minor collection moved included, plus
   a hundredth of the words a resize of the block moved; hibernation's is
   `gc_cost(final, final)` of the compacted block. The cost waits in
-  `RegionOwner::gc_reductions` until the running slice takes it, at most what
+  `ActorColdExec::gc_reductions` until the running slice takes it, at most what
   is left: the interpreter at its next instruction, JIT code when a helper
   returns, the scheduler at the end of the turn. A collection that takes the
   rest leaves one reduction, billed as overdraft, for the call at which the
