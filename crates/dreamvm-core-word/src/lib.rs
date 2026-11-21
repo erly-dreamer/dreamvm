@@ -171,6 +171,10 @@ pub const HDR_TUPLE: u64 = TAG_HEADER; // (0x0 << 3) | TAG_HEADER = 0x05
 pub const HDR_KEY_TUPLE: u64 = (0x1 << 3) | TAG_HEADER; // 0x0D
 pub const HDR_FLATMAP: u64 = (0x2 << 3) | TAG_HEADER; // 0x15
 pub const HDR_HAMT_NODE: u64 = (0x3 << 3) | TAG_HEADER; // 0x1D
+/// `HDR_HAMT_NODE` bit 7: a collision node (leaf count in bits `9..32`).
+pub const HAMT_COLLISION_BIT: u64 = 1 << 7;
+/// `HDR_HAMT_NODE` bit 8: the root (head) node, whose word 1 is the map size.
+pub const HAMT_HEAD_BIT: u64 = 1 << 8;
 pub const HDR_BIG_INT: u64 = (0x4 << 3) | TAG_HEADER; // 0x25
 pub const HDR_FLOAT: u64 = (0x5 << 3) | TAG_HEADER; // 0x2D
 pub const HDR_HEAP_BIN: u64 = (0x6 << 3) | TAG_HEADER; // 0x35
@@ -518,35 +522,64 @@ impl RawWord {
         ((hdr >> 7) & (BIG_INT_FLAG_NEGATIVE as u64)) != 0
     }
 
-    /// 32-way bitmap-compressed HAMT node (`kind = 0` in `bit 7`, `count_hint` in `bits 9..32`,
-    /// `bitmap: u32` in `bits 32..64`).
+    /// Header of a large map's root (head) node: OTP's `HAMT_SUBTAG_HEAD_BITMAP`, or
+    /// `HAMT_SUBTAG_HEAD_ARRAY` when all 16 slots are occupied. The children start after one
+    /// size word, the map's entry count as a small integer, so the node takes OTP's
+    /// `2 + n` words.
     #[inline(always)]
-    pub const fn hamt_bitmap_header(count_hint: u32, bitmap: u32) -> Self {
-        Self(((bitmap as u64) << 32) | (((count_hint as u64) & 0x7F_FFFF) << 9) | HDR_HAMT_NODE)
+    pub const fn hamt_head_header(bitmap: u16) -> Self {
+        Self(((bitmap as u64) << 32) | HAMT_HEAD_BIT | HDR_HAMT_NODE)
     }
 
+    /// Header of an inner large-map node (OTP's `HAMT_SUBTAG_NODE_BITMAP`, `1 + n` words).
+    #[inline(always)]
+    pub const fn hamt_inner_header(bitmap: u16) -> Self {
+        Self(((bitmap as u64) << 32) | HDR_HAMT_NODE)
+    }
+
+    /// Header of a collision node: `len` `[K|V]` leaves whose 64-bit hashes are equal
+    /// (OTP stores it as an arity-`len` tuple, `1 + len` words).
     #[inline(always)]
     pub const fn hamt_collision_header(len: usize) -> Self {
-        Self((((len as u64) & 0x7F_FFFF) << 9) | (1 << 7) | HDR_HAMT_NODE)
+        Self((((len as u64) & 0x7F_FFFF) << 9) | HAMT_COLLISION_BIT | HDR_HAMT_NODE)
     }
 
     #[inline(always)]
     pub const fn is_hamt_collision(hdr: u64) -> bool {
-        (hdr & HDR_SUBTAG_MASK) == HDR_HAMT_NODE && ((hdr >> 7) & 1) == 1
+        (hdr & HDR_SUBTAG_MASK) == HDR_HAMT_NODE && (hdr & HAMT_COLLISION_BIT) != 0
     }
 
+    #[inline(always)]
+    pub const fn is_hamt_head(hdr: u64) -> bool {
+        (hdr & HDR_SUBTAG_MASK) == HDR_HAMT_NODE && (hdr & HAMT_HEAD_BIT) != 0
+    }
+
+    /// The 16-bit slot bitmap of a head or inner node (`0` for a collision node).
     #[inline(always)]
     pub const fn hamt_bitmap(hdr: u64) -> u32 {
-        (hdr >> 32) as u32
+        (hdr >> 32) as u16 as u32
     }
 
+    /// Number of child words: occupied slots, or a collision node's leaves.
     #[inline(always)]
     pub const fn hamt_child_len(hdr: u64) -> usize {
-        if ((hdr >> 7) & 1) == 1 {
+        if (hdr & HAMT_COLLISION_BIT) != 0 {
             ((hdr >> 9) & 0x7F_FFFF) as usize
         } else {
-            ((hdr >> 32) as u32).count_ones() as usize
+            ((hdr >> 32) as u16).count_ones() as usize
         }
+    }
+
+    /// Word index of the first child: after the header, and after the size word of a head.
+    #[inline(always)]
+    pub const fn hamt_children_offset(hdr: u64) -> usize {
+        if (hdr & HAMT_HEAD_BIT) != 0 { 2 } else { 1 }
+    }
+
+    /// Words the node occupies, header included.
+    #[inline(always)]
+    pub const fn hamt_node_words(hdr: u64) -> usize {
+        Self::hamt_children_offset(hdr) + Self::hamt_child_len(hdr)
     }
 
     #[inline(always)]
