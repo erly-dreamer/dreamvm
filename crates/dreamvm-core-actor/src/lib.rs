@@ -2231,9 +2231,19 @@ impl Actor {
 
     /// Delivers `payload` as a message onto this process's heap, or into a heap
     /// fragment when it does not fit above the stack and redzone
-    /// (`erts_try_alloc_message_on_heap`, erl_message.c).
+    /// (`erts_try_alloc_message_on_heap`, erl_message.c). An off-heap queue keeps
+    /// every message in its own fragment (`erts_alloc_message_heap_state`).
     pub fn materialize_message(&mut self, payload: DetachedTerm) -> RawWord {
-        let reserved = self.stack_words() + dreamvm_core_heap::region::S_REDZONE;
+        let off_heap = self
+            .exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|cold| cold.off_heap_message_queue);
+        let reserved = if off_heap {
+            usize::MAX
+        } else {
+            self.stack_words() + dreamvm_core_heap::region::S_REDZONE
+        };
         payload.materialize_message(&mut self.exec.heap, reserved)
     }
 

@@ -1543,6 +1543,16 @@ pub fn exec_remove_message_traced(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: Option<&mut KernelTurnCtx<'_>>,
 ) {
+    remove_message(env, kctx);
+    // A received message joins the heap fragments; when they outgrow the free heap OTP
+    // collects at the process's next schedule-in (`beam_jit_remove_message` and
+    // `ERTS_IS_GC_DESIRED_INTERNAL`). DREAM collects here.
+    if env.gc_desired() {
+        gc_turn_roots(env, None, 0);
+    }
+}
+
+fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnCtx<'_>>) {
     let abs = (*env.msg_head as usize) + (*env.save_cursor as usize);
     let msg_word = env
         .mailbox

@@ -89,11 +89,27 @@ impl<'code> InterpTurnEnv<'_, 'code> {
         dreamvm_core_actor::stack_words(self.saved_words, self.call_frames)
     }
 
+    /// Whether OTP would collect this process at its next chance: its heap fragments
+    /// exceed the heap block's free words, or its binaries its virtual heap
+    /// (`ERTS_IS_GC_DESIRED_INTERNAL`, erl_gc.h).
+    #[inline]
+    pub fn gc_desired(&self) -> bool {
+        self.heap.needs_gc || self.heap.heap_free_words(self.stack_words()) < self.heap.fragment_words
+    }
+
     /// Delivers `payload` as a message to this process: onto its heap when it fits
     /// above the stack and redzone, otherwise into a heap fragment
     /// (`erts_try_alloc_message_on_heap`, erl_message.c).
     pub fn materialize_message(&mut self, payload: dreamvm_core_actor::DetachedTerm) -> RawWord {
-        let reserved = self.stack_words() + dreamvm_core_heap::region::S_REDZONE;
+        let off_heap = self
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|cold| cold.off_heap_message_queue);
+        let reserved = if off_heap {
+            usize::MAX
+        } else {
+            self.stack_words() + dreamvm_core_heap::region::S_REDZONE
+        };
         payload.materialize_message(self.heap, reserved)
     }
 
