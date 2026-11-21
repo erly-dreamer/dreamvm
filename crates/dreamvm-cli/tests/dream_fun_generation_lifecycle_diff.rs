@@ -418,16 +418,16 @@ fn purged_generation_fun_metadata_matches_pinned_otp() {
          Load=fun(P) -> {{ok,B}}=file:read_file(P), {{module,M}}=code:load_binary(M,\"convergence_fun_gen.beam\",B) end, \
          Describe=fun(F) -> {{[I || I <- erlang:fun_info(F), element(1,I) =/= pid], \
            erlang:fun_info_mfa(F), erlang:fun_to_list(F), \
-           lists:flatten(io_lib:format(\"~~p\",[F])), is_function(F,0)}} end, \
+           lists:flatten(io_lib:format(\"~p\",[F])), is_function(F,0)}} end, \
          Call=fun(F) -> try F() catch C:R -> {{C, element(1, R)}} end end, \
          Load(\"{v1}\"), F=M:make_local(), Before=Describe(F), Wire=term_to_binary(F), \
          true=code:delete(M), _=code:purge(M), \
-         io:format(\"unchanged|~~w~~n\",[Describe(F) =:= Before]), \
-         io:format(\"describe|~~w~~n\",[Describe(F)]), \
-         io:format(\"wire|~~w~~n\",[term_to_binary(F) =:= Wire]), \
-         Load(\"{v1}\"), io:format(\"same_code|~~w~~n\",[Call(F)]), \
+         io:format(\"unchanged|~w~n\",[Describe(F) =:= Before]), \
+         io:format(\"describe|~w~n\",[Describe(F)]), \
+         io:format(\"wire|~w~n\",[term_to_binary(F) =:= Wire]), \
+         Load(\"{v1}\"), io:format(\"same_code|~w~n\",[Call(F)]), \
          true=code:delete(M), _=code:purge(M), Load(\"{v2}\"), \
-         io:format(\"other_code|~~w~~n\",[Call(F)]), halt().",
+         io:format(\"other_code|~w~n\",[Call(F)]), halt().",
         v1 = dir.join("convergence_fun_gen_v1.beam").display(),
         v2 = dir.join("convergence_fun_gen_v2.beam").display(),
     );

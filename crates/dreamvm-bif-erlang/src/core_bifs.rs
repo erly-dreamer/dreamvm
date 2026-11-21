@@ -1050,7 +1050,13 @@ fn impl_erlang_display_string_1<'call>(
     let Some(t) = args.get(0) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    display_string(call, DisplayDevice::Stdout, None, t)
+    let Some(bytes) = read_re_bytes(t, true) else {
+        return call.raise(CompatExceptionSpec::Badarg);
+    };
+    // `display_string/1` writes to standard error, as `display_string(stderr, String)`.
+    let _ = std::io::stderr().write_all(&bytes);
+    let _ = std::io::stderr().flush();
+    call.return_atom_str("true")
 }
 
 /// `erlang:display_string/2` (`display_string_2` in `bif.c`).

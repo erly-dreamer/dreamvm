@@ -853,6 +853,32 @@ fn assemble_core_init_args(
     })
 }
 
+/// `init:boot/1` arguments for `dreamvm run`, which boots OTP without a shell or `.erlang`
+/// before applying its function, or `None` without an OTP runtime to boot.
+pub(crate) fn run_boot_args(bundle: &RuntimeBundle) -> Option<Vec<String>> {
+    let (_, embedded, on_disk) = super::discover_otp_ebins_for_core_vm(None, bundle);
+    let root = match (embedded, on_disk) {
+        (Some(_), _) => EMBEDDED_OTP_ROOT.to_owned(),
+        (None, Some(root)) => root.to_string_lossy().into_owned(),
+        (None, None) => return None,
+    };
+    let bindir = boot_bindir(&root, bundle).to_string_lossy().into_owned();
+    Some(vec![
+        "-root".to_owned(),
+        root.clone(),
+        "-bindir".to_owned(),
+        bindir,
+        "-progname".to_owned(),
+        invoked_program_name(),
+        "-noshell".to_owned(),
+        "-boot".to_owned(),
+        format!("{root}/bin/no_dot_erlang"),
+        "-s".to_owned(),
+        "dreamvm_boot".to_owned(),
+        "start".to_owned(),
+    ])
+}
+
 /// The `-bindir` `erl` passes: `erts-<vsn>/bin` under the OTP root, or for the embedded root
 /// the cache directory its `inet_gethost` port program is written to.
 fn boot_bindir(otp_root: &str, bundle: &RuntimeBundle) -> PathBuf {

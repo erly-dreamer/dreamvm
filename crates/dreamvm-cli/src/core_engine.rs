@@ -406,9 +406,33 @@ fn run_cmd_on_core_vm_inner(
         }
     }
 
-    if let Err(err) = vm.ensure_kernel_io() {
-        eprintln!("error: kernel I/O initialization failed: {err}");
-        return ExitCode::from(EXIT_INTERNAL);
+    // With an OTP runtime the function runs on a booted node, as under `erl -noshell`, so
+    // OTP's `code_server` and the kernel services are there; without one, on the minimal
+    // stand-ins `ensure_kernel_io` starts.
+    let booted = match daemon_cmd::run_boot_args(bundle) {
+        Some(boot_args) => vm
+            .boot_through_init(&boot_args)
+            .and_then(|_| vm.run_scheduled_etf("dreamvm_boot", "await_started", &[])),
+        None => vm
+            .ensure_kernel_io()
+            .map(|()| CoreExecOutcome::Value(erly_etf::Term::Nil)),
+    };
+    match booted {
+        Ok(CoreExecOutcome::Value(_)) => {}
+        Ok(CoreExecOutcome::Halted(code)) => {
+            return ExitCode::from(daemon_cmd::halt_code_for_exit(&vm, code));
+        }
+        Ok(CoreExecOutcome::Exception { class, reason }) => {
+            eprintln!(
+                "error: boot failed: {class}:{}",
+                erly_dialect::Dialect::Erlang.term(&reason)
+            );
+            return ExitCode::from(EXIT_INTERNAL);
+        }
+        Err(err) => {
+            eprintln!("error: kernel I/O initialization failed: {err}");
+            return ExitCode::from(EXIT_INTERNAL);
+        }
     }
 
     match vm.run_scheduled_etf(module, function, args) {

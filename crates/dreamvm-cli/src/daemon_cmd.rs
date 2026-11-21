@@ -28,7 +28,7 @@ use core_daemon::{
     resolve_otp_source_opt, resolved_async_threads, validate_preboot_vm_flags,
 };
 pub(crate) use core_daemon::{
-    augment_run_code_path_with_otp_libs, halt_code_for_exit, path_candidates,
+    augment_run_code_path_with_otp_libs, halt_code_for_exit, path_candidates, run_boot_args,
 };
 use erlexec::{
     check_elixir_cli_flag_support, compat_flag_support, dispatch_erlexec_man,

@@ -13,7 +13,7 @@
 %% `default` handler, then starts the `dream.toml [boot] start_apps` and
 %% `--start` applications in order with their dependencies.
 -module(dreamvm_boot).
--export([start/0, start/1]).
+-export([start/0, start/1, await_started/0]).
 
 %% `init` calls `start/0` for `-s dreamvm_boot start` with no applications.
 start() ->
@@ -29,11 +29,22 @@ start(Applications) ->
     lists:foreach(fun ensure_started/1, Applications).
 
 announce_started() ->
-    case init:notify_when_started(self()) of
-        started -> ok;
-        ok -> receive {init, started} -> ok end
-    end,
+    await_started(),
     ok = dreamvm_internal:boot_started().
+
+%% Returns once `init` reports `started`, for a launcher that runs work on the booted node.
+%% It may run before `erl_init` has registered `init`.
+await_started() ->
+    case whereis(init) of
+        undefined ->
+            receive after 1 -> ok end,
+            await_started();
+        _ ->
+            case init:notify_when_started(self()) of
+                started -> ok;
+                ok -> receive {init, started} -> ok end
+            end
+    end.
 
 ensure_started(Application) ->
     case application:ensure_all_started(Application) of
