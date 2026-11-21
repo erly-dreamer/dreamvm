@@ -107,14 +107,13 @@ pub(crate) fn build_trace_detached_on_owner(
     build_stamped_trace(owner, atoms, tracee_pid, stamp, scheduler, tag_and_rest)
 }
 
-/// The scheduler a `scheduler_id` tracer of `tracee` is told: the one the
-/// process runs on, its home (`erts_get_scheduler_id`).
+/// The scheduler a `scheduler_id` tracer of `tracee` is told: the one making
+/// the event (`erts_get_scheduler_id`), which runs the process. Off the
+/// scheduler threads, as in a single-threaded VM, it is the process's home.
 fn scheduler_of(trace_flags: u32, tracee: RawWord) -> Option<u32> {
     (trace_flags & actor_trace_flags::TF_SCHED_NO != 0).then(|| {
-        tracee
-            .as_pid()
-            .map(|(sched, _, _)| u32::from(sched) + 1)
-            .or_else(dreamvm_core_actor::kernel::scheduler_thread::current)
+        dreamvm_core_actor::kernel::scheduler_thread::current()
+            .or_else(|| tracee.as_pid().map(|(sched, _, _)| u32::from(sched) + 1))
             .unwrap_or(1)
     })
 }
