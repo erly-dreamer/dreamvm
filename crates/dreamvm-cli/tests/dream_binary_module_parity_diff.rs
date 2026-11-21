@@ -1,8 +1,8 @@
 //! Differential: the `binary` module's argument validation and EEP-54
 //! `error_info`, DREAM vs the pinned OTP 29.
 //!
-//! Three defects, all surfaced by `binary_module_SUITE` once that suite became
-//! reachable:
+//! Four defects. The first three surfaced in `binary_module_SUITE` once that
+//! suite became reachable; the fourth in the Rustler sub-binary oracle:
 //!
 //! 1. **A compiled pattern's `bm`/`ac` tag was not checked against the
 //!    automaton it names.** `binary:compile_pattern/1` returns `{bm, Ref}` for
@@ -29,6 +29,14 @@
 //!    (`erl_stdlib_errors:format_binary_error/3`). DREAM validated the subject
 //!    before the options, so a call wrong in both -- which the suite asserts
 //!    explains arguments 1 AND 4 -- never reached the option parse.
+//!
+//! 4. **`binary:copy/1,2` and `iolist_to_binary/1` rejected a binary at a bit
+//!    offset.** Matching `<<_:3, U:100/binary, _/bitstring>>` yields a binary
+//!    whose first byte starts three bits into its parent. OTP reads each
+//!    argument with `ERTS_GET_BITSTRING`, which yields the bit offset
+//!    (`do_binary_copy` in `erl_bif_binary.c`, `iolist_to_binary_1` and
+//!    `list_to_bitstring_bif` in `erl_iolist.c`). DREAM read them with its
+//!    byte-aligned view only and raised `badarg`.
 //!
 //! ## Why this shape
 //!
@@ -178,6 +186,25 @@ byte_access_windows() ->
                 Badarg(fun() -> binary:first(Partial) end),
                 Badarg(fun() -> binary:last(Partial) end)}]).
 
+%% A whole-byte binary that starts at a bit offset is still a binary. Each
+%% reader must accept it, not only the byte-addressed ones above.
+unaligned_whole_bytes() ->
+    Parent = binary:copy(<<16#12,16#34,16#56,16#78>>, 50),
+    <<_:3, U:100/binary, _/bitstring>> = Parent,
+    Aligned = list_to_binary(binary_to_list(U)),
+    Result = fun(F) -> try F() catch error:Reason -> {error, class(Reason)} end end,
+    io:format("unaligned_whole_bytes -> ~p~n",
+              [[Result(F) || F <- [
+                  fun() -> binary:copy(U) =:= Aligned end,
+                  fun() -> binary:copy(U, 3) =:= <<Aligned/binary, Aligned/binary, Aligned/binary>> end,
+                  fun() -> binary:referenced_byte_size(binary:copy(U)) end,
+                  fun() -> iolist_to_binary(U) =:= Aligned end,
+                  fun() -> iolist_to_binary([1, U, [U]]) =:= <<1, Aligned/binary, Aligned/binary>> end,
+                  fun() -> iolist_to_binary([1 | U]) =:= <<1, Aligned/binary>> end,
+                  fun() -> list_to_binary([U, 2]) =:= <<Aligned/binary, 2>> end,
+                  fun() -> erlang:md5(U) =:= erlang:md5(Aligned) end,
+                  fun() -> erlang:phash2(U) =:= erlang:phash2(Aligned) end]]]).
+
 copy_count_bounds() ->
     Result = fun(N) ->
                  try binary:copy(<<0,1>>, N)
@@ -190,6 +217,7 @@ main() ->
     compiled_pattern_tags(),
     referenced_sizes(),
     byte_access_windows(),
+    unaligned_whole_bytes(),
     copy_count_bounds(),
     [render(F, Args) || {F, Args} <- error_info_cases()],
     io:format("done~n"),
@@ -242,6 +270,7 @@ fn dream_binary_module_validation_and_error_info_match_otp() {
         "bm_holds_ms -> {error,badarg}",
         "referenced_sizes -> {63,64,1024}",
         "byte_windows -> {145,162,162,{error,badarg},{error,badarg}}",
+        "unaligned_whole_bytes -> [true,true,100,true,true,true,true,true,true]",
         "copy_count_bounds -> {{error,system_limit},{error,badarg}}",
         "*** argument 1: not a binary",
         "*** argument 4: invalid options",

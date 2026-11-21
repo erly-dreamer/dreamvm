@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use dreamvm_core_heap::bigint::from_u64;
+use dreamvm_core_heap::bigint::{from_u64, read_bigint_view};
 use dreamvm_core_heap::binary::{
-    BinView, alloc_binary_raw, binary_byte_size_raw, binary_part_signed_raw, read_binary,
-    read_bits_be_u64,
+    alloc_binary_raw, binary_byte_size_raw, binary_part_signed_raw, read_binary,
+    read_binary_bytes_any_offset, read_bits_be_u64,
 };
+use dreamvm_core_heap::bs_create::MAX_BS_CREATE_BYTES;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::etf_wire::{
     ETF_VERSION_MAGIC, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts, ResolveLocalFunFn,
@@ -1204,10 +1205,9 @@ fn cbif_erlang_iolist_to_binary<'call>(
     let root = args[0].raw();
     let bytes_opt = {
         let read = env.turn_read();
-        // Top-level byte-aligned binary is returned as-is or copied if SubBin?
-        // In OTP `iolist_to_binary(Bin)` returns `Bin` directly when `is_binary(Bin)`!
-        if let Some(bv) = read_binary(&read, BrandWord::from_raw_unchecked_call_raw(&read, root)) {
-            let _ = bv;
+        // OTP returns any binary argument itself, including one at a bit offset.
+        let top = BrandWord::from_raw_unchecked_call_raw(&read, root);
+        if read_binary(&read, top).is_some() || read_binary_bytes_any_offset(&read, top).is_some() {
             return BifRet::ok(args[0]);
         }
         if root.is_nil() {
@@ -1259,18 +1259,26 @@ fn flatten_iolist(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
             } else if h.tag() == TAG_CONS {
                 cur = h;
             } else {
-                // A byte-sized binary may sit at any bit offset.
-                let bytes = read_binary_bytes_any_offset(read, read.brand(h))?;
-                out.extend_from_slice(&bytes);
+                extend_binary_bytes(read, h, &mut out)?;
                 cur = RawWord::nil();
             }
         }
         if !cur.is_nil() {
-            let bytes = read_binary_bytes_any_offset(read, read.brand(cur))?;
-            out.extend_from_slice(&bytes);
+            extend_binary_bytes(read, cur, &mut out)?;
         }
     }
     Some(out)
+}
+
+/// Appends a binary's bytes, including a binary that starts at a bit offset.
+fn extend_binary_bytes(read: &TurnRead<'_, '_>, raw: RawWord, out: &mut Vec<u8>) -> Option<()> {
+    let word = read.brand(raw);
+    if let Some(bv) = read_binary(read, word) {
+        out.extend_from_slice(bv.as_slice());
+    } else {
+        out.extend_from_slice(&read_binary_bytes_any_offset(read, word)?);
+    }
+    Some(())
 }
 
 // ============================================================================
@@ -1872,23 +1880,36 @@ fn cbif_binary_copy_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    // `term_to_Uint`: any count that is not a word-sized unsigned integer is `badarg`.
-    let count = dreamvm_core_heap::bigint::to_i128_in_heap(&env.ctx.heap, args[1].raw())
-        .and_then(|n| u64::try_from(n).ok());
+    let count = {
+        let read = env.turn_read();
+        let word = read.brand(args[1].raw());
+        match args[1].as_small() {
+            Some(n) => u64::try_from(n).ok(),
+            None => read_bigint_view(&read, word)
+                .filter(|big| !big.is_negative && big.limb_count() == 1)
+                .map(|big| big.limb(0)),
+        }
+    };
     let Some(count) = count else {
         return BifRet::err(BifErr::BadArg);
     };
     binary_copy_impl(env, args[0].raw(), count)
 }
 
+/// Repeats a whole-byte binary, which may start at a bit offset in its parent.
+///
+/// Pinned OTP `erl_bif_binary.c::do_binary_copy` reads `N` through
+/// `term_to_Uint`, so a negative or wider value raises `badarg`. A count at or
+/// past `ERTS_UINT_MAX / bit_size` raises `system_limit` before allocation, as
+/// does a result past the per-binary construction cap.
 fn binary_copy_impl<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     subject: RawWord,
     count: u64,
 ) -> BifRet<'call> {
-    let src_bytes: Option<Vec<u8>> = {
+    let src_bytes = {
         let read = env.turn_read();
-        read_binary(&read, read.brand(subject)).map(|bv: BinView<'_>| bv.as_slice().to_vec())
+        read_binary_bytes_any_offset(&read, read.brand(subject))
     };
     let Some(unit) = src_bytes else {
         return BifRet::err(BifErr::BadArg);
@@ -1897,17 +1918,18 @@ fn binary_copy_impl<'call>(
         let empty = alloc_binary_raw(&mut env.ctx.heap, &[]);
         return BifRet::ok(BifVal::from_raw_unchecked_call(empty));
     }
-    // `binary_copy`: a result of `UINT_MAX` bits or more is a system limit.
-    let bits = unit.len() as u64 * 8;
-    if count >= u64::MAX / bits {
+    let unit_bits = (unit.len() as u64).saturating_mul(8);
+    if count >= u64::MAX / unit_bits {
         return BifRet::err(BifErr::SystemLimit);
     }
-    let total_len = usize::try_from(count * (unit.len() as u64));
-    let mut out = Vec::new();
-    // A copy this host cannot allocate is refused rather than aborting the VM.
-    if total_len.map_or(true, |n| out.try_reserve_exact(n).is_err()) {
-        return BifRet::err(BifErr::SystemLimit);
-    }
+    let total_len = match usize::try_from(count)
+        .ok()
+        .and_then(|count| unit.len().checked_mul(count))
+    {
+        Some(len) if len <= MAX_BS_CREATE_BYTES => len,
+        _ => return BifRet::err(BifErr::SystemLimit),
+    };
+    let mut out = Vec::with_capacity(total_len);
     for _ in 0..count {
         out.extend_from_slice(&unit);
     }
@@ -2081,7 +2103,7 @@ fn binary_to_term_impl<'call>(
 
     let raw_bytes: Option<Vec<u8>> = {
         let read = env.turn_read();
-        read_binary(&read, read.brand(bin_word)).map(|bv| bv.as_slice().to_vec())
+        read_binary_bytes_any_offset(&read, read.brand(bin_word))
     };
     let Some(bytes) = raw_bytes else {
         return BifRet::err(BifErr::BadArg);
