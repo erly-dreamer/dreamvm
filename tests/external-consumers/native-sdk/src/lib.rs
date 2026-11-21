@@ -22,9 +22,8 @@ use sdk::distribution::{
 use sdk::embed::{
     AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
     BeamEnvironmentError, BootError, BootExecError, ChildCommandInstallError,
-    ChildCommandPolicyError, EmbeddedApplication, LimitError, NativeImportTargets,
-    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, SchedulerRuntimeError,
-    SchedulerTopology, SchedulerTopologyError,
+    ChildCommandPolicyError, EmbeddedApplication, LimitError, RuntimeArchiveError, RuntimeBundle,
+    RuntimeBundleError, SchedulerRuntimeError, SchedulerTopology, SchedulerTopologyError,
 };
 use sdk::imports::{ImportError, beam_module};
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
@@ -412,19 +411,6 @@ pub fn unknown_node_down_reason(reason: Option<&NodeDownReason>) -> Option<&Owne
         Some(NodeDownReason::Other(reason)) => Some(reason),
         _ => None,
     }
-}
-
-/// Prove boot validation exposes a typed, inspectable target collection.
-pub fn missing_native_imports(error: &BootError) -> Option<&NativeImportTargets> {
-    match error {
-        BootError::Beam(source) => source.missing_native_imports(),
-        _ => None,
-    }
-}
-
-/// Borrow the first missing native import reported during boot validation.
-pub fn first_missing_native_import(error: &BootError) -> Option<&Mfa> {
-    missing_native_imports(error)?.iter().next()
 }
 
 /// Prove an embedded application's BEAM failure remains an inspectable term.
