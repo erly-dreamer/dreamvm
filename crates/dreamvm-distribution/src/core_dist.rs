@@ -1498,6 +1498,40 @@ impl CoreDistPeer {
         self.encode_ctrl_only(&ctrl_slab, ctrl, false, atoms, nodes)
     }
 
+    /// Queues an exit signal to a remote process alias: `DOP_ALTACT_SIG_SEND (37)`
+    /// with the alias and exit flags and the reason as its payload
+    /// (`erts_dsig_send_exit2`). A peer without `DFLAG_ALTACT_SIG` cannot take
+    /// one, and OTP drops it then, as this does.
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if ETF encoding fails.
+    pub fn send_dop_altact_alias_exit(
+        &mut self,
+        from_local_pid: RawWord,
+        remote_alias_ref: RemoteWireRef,
+        reason_src: &impl RawWordSource,
+        reason: RawWord,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        if !self.negotiated_dflags.contains(DFlag::AltactSig) {
+            return Ok(());
+        }
+        let mut ctrl_slab = DetachedEtfSlab::new();
+        let alias_w = alloc_external_ref_into_slab(&mut ctrl_slab, remote_alias_ref)?;
+        let flags = ALTACT_FLG_ALIAS | ALTACT_FLG_EXIT;
+        let ctrl = alloc_slab_tuple(
+            &mut ctrl_slab,
+            &[
+                RawWord::small(i64::from(DOP_ALTACT_SIG_SEND)),
+                RawWord::small(flags as i64),
+                from_local_pid,
+                alias_w,
+            ],
+        );
+        self.encode_ctrl_and_payload(&ctrl_slab, ctrl, reason_src, reason, atoms, nodes)
+    }
+
     /// Queues `DOP_ALIAS_SEND (33)` or `DOP_ALIAS_SEND_TT (34)` (`DFLAG_ALIAS`).
     ///
     /// # Errors
@@ -2682,8 +2716,26 @@ impl CoreDistPeer {
                         read_external_ref(&slab, to_w)?;
                         return Ok(Some(CoreDistEvent::TargetNotFound { opcode }));
                     };
-                    let payload = detached_slab_to_term(slab, pay_w);
-                    if dir.send_alias_reply_with_seq(from_w, alias_ref, payload, prio, seq_token) {
+                    // An exit signal to an alias reaches its owner as `exit/2` from
+                    // the remote sender, while the alias is active
+                    // (`erts_proc_sig_send_dist_exit`, `handle_exit_signal`'s
+                    // `ERTS_SIG_ALTACT_SIG_X_ALIAS` arm).
+                    let delivered = if is_exit {
+                        let (slot, id_serial) =
+                            self.validate_peer_bound_pid(&slab, from_raw, nodes)?;
+                        let reason = detached_slab_to_term(slab, pay_w);
+                        dir.send_alias_exit(
+                            RawWord::NIL,
+                            Some(detached_external_pid(slot, id_serial)),
+                            alias_ref,
+                            reason,
+                            prio,
+                        )
+                    } else {
+                        let payload = detached_slab_to_term(slab, pay_w);
+                        dir.send_alias_reply_with_seq(from_w, alias_ref, payload, prio, seq_token)
+                    };
+                    if delivered {
                         return Ok(Some(CoreDistEvent::Delivered {
                             opcode,
                             target_pid: None,
@@ -2705,16 +2757,16 @@ impl CoreDistPeer {
                 };
 
                 if is_exit {
-                    let direct_kill = pay_w.as_atom() == Some(self.atoms_id.kill);
+                    // `exit/2` from the remote sender, as `DOP_EXIT2` delivers it.
+                    let (slot, id_serial) = self.validate_peer_bound_pid(&slab, from_raw, nodes)?;
                     let reason = detached_slab_to_term(slab, pay_w);
                     if dir.send_signal(
                         target_pid,
-                        SignalEnvelope::Exit {
-                            from: from_w,
+                        SignalEnvelope::RemoteExit {
+                            link: remote_link(slot, id_serial),
+                            sender: detached_external_pid(slot, id_serial),
                             reason,
                             linked: false,
-                            direct_kill,
-                            seq_token: None,
                         },
                     ) {
                         Ok(Some(CoreDistEvent::Delivered {

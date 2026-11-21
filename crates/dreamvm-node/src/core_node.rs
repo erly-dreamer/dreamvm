@@ -935,6 +935,7 @@ fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
             .saturating_add(64),
         CorePeerCmd::Exit { reason, .. }
         | CorePeerCmd::Exit2 { reason, .. }
+        | CorePeerCmd::AliasExit { reason, .. }
         | CorePeerCmd::NotifyLocalProcessExit { reason, .. } => {
             estimate_detached_term_bytes(reason).saturating_add(32)
         }
@@ -999,6 +1000,11 @@ enum CorePeerCmd {
         remote_alias_ref: RemoteWireRef,
         payload: DetachedTerm,
         trace_token: Option<DetachedTerm>,
+    },
+    AliasExit {
+        from_local_pid: RawWord,
+        remote_alias_ref: RemoteWireRef,
+        reason: DetachedTerm,
     },
     #[allow(clippy::too_many_arguments)]
     SpawnRequest {
@@ -2706,6 +2712,29 @@ impl CoreDreamNode {
                 from_local_pid,
                 to_slot,
                 remote_id_serial,
+                reason,
+            },
+            false,
+        )
+    }
+
+    /// Sends `exit(Alias, Reason)` to a process alias on `peer`
+    /// (`DOP_ALTACT_SIG_SEND (37)` with the alias and exit flags).
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if `peer` is not connected or backpressured.
+    pub fn alias_exit(
+        &self,
+        peer: &NodeName,
+        from_local_pid: RawWord,
+        remote_alias_ref: RemoteWireRef,
+        reason: DetachedTerm,
+    ) -> Result<(), CoreNodeError> {
+        let handle = self.get_peer_handle(peer)?;
+        handle.enqueue_cmd(
+            CorePeerCmd::AliasExit {
+                from_local_pid,
+                remote_alias_ref,
                 reason,
             },
             false,
@@ -4703,6 +4732,20 @@ fn apply_peer_cmd(
                 )
             })
         }
+        CorePeerCmd::AliasExit {
+            from_local_pid,
+            remote_alias_ref,
+            reason,
+        } => with_detached_term_read(&reason, |reason_tr, reason_w| {
+            core_peer.send_dop_altact_alias_exit(
+                from_local_pid,
+                remote_alias_ref,
+                reason_tr,
+                reason_w,
+                atoms,
+                nodes,
+            )
+        }),
         CorePeerCmd::AliasSend {
             from_local_pid,
             remote_alias_ref,

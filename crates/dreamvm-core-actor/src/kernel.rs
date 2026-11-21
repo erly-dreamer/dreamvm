@@ -876,6 +876,8 @@ pub enum SignalEnvelope {
     /// with the `priority` option (`handle_exit_signal`, `ERTS_SIG_ALTACT_SIG_X_ALIAS`).
     AliasExit {
         from: RawWord,
+        /// The sender when it lives on another node, which `from` cannot name.
+        sender: Option<DetachedTerm>,
         alias_ref: u64,
         reason: DetachedTerm,
         priority: bool,
@@ -2589,7 +2591,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         }
     }
 
-    /// Outbound `erlang:exit(RemotePid, Reason)`.
+    /// Outbound `erlang:exit(Target, Reason)` to a pid or process alias on another node.
     fn dist_exit_remote(
         &self,
         caller_pid: RawWord,
@@ -3951,6 +3953,7 @@ impl PidSlotDirectory {
     pub fn send_alias_exit(
         &self,
         from: RawWord,
+        sender: Option<DetachedTerm>,
         alias_ref: u64,
         reason: DetachedTerm,
         priority: bool,
@@ -3966,6 +3969,7 @@ impl PidSlotDirectory {
         };
         if slot.push_alias_signal(SignalEnvelope::AliasExit {
             from,
+            sender,
             alias_ref,
             reason,
             priority,
@@ -4638,6 +4642,7 @@ pub fn fold_signal_into_actor(
         }
         SignalEnvelope::AliasExit {
             from,
+            sender,
             alias_ref,
             reason,
             priority,
@@ -4656,7 +4661,7 @@ pub fn fold_signal_into_actor(
                 };
             }
             let priority = priority && (alias_ref & ALIAS_PRIORITY_FLAG) != 0;
-            fold_explicit_exit(actor, from, None, reason, priority, None, wheel)
+            fold_explicit_exit(actor, from, sender, reason, priority, None, wheel)
         }
         SignalEnvelope::SetGroupLeader { leader } => {
             actor.set_group_leader(&leader);

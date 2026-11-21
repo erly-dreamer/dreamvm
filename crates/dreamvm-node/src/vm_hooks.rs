@@ -1674,6 +1674,20 @@ impl CoreSubsystemHooks for NodeVmHooks {
         if self.node().is_none() {
             return Err(ATOM_BADARG);
         }
+        // `exit/2` to a process alias on another node (`erts_dsig_send_exit2`).
+        if let Some(wire_ref) = read_ext_ref_from_owner(heap, remote_pid_word) {
+            let Some(peer) = self.resolve_slot_peer(wire_ref.node_slot) else {
+                return Ok(());
+            };
+            let det = DetachedTerm::from_owner(heap, reason_word);
+            let to = peer.clone();
+            self.on_connection(&peer, move |node| {
+                if let Some(node) = node {
+                    let _ = node.alias_exit(&to, caller_pid, wire_ref, det);
+                }
+            });
+            return Ok(());
+        }
         let (to_slot, remote_id_serial) =
             read_ext_pid_from_owner(heap, remote_pid_word).ok_or(ATOM_BADARG)?;
         let Some(peer) = self.resolve_slot_peer(to_slot) else {

@@ -1521,9 +1521,13 @@ fn eval_send_exit_signal_bif(
             }
             Ok(RawWord::atom(ATOM_TRUE))
         }
-        // A remote alias: delivery over distribution belongs to the dist exit path, which
-        // carries pid targets only. OTP answers `true` either way.
-        Some(dreamvm_core_heap::etf_wire::EXT_KIND_REF) => Ok(RawWord::atom(ATOM_TRUE)),
+        // A remote alias: the exit goes to its node as an alias-targeted exit signal.
+        Some(dreamvm_core_heap::etf_wire::EXT_KIND_REF) => {
+            if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
+                let _ = subs.dist_exit_remote(env.self_pid, target, reason, env.heap, atoms);
+            }
+            Ok(RawWord::atom(ATOM_TRUE))
+        }
         _ => Err(raise_bif_error_with_frame(
             env,
             pc,
@@ -9961,7 +9965,7 @@ impl SchedulerShard {
             } => {
                 let _ = self
                     .dir
-                    .send_alias_exit(from_pid, alias_ref, reason, priority);
+                    .send_alias_exit(from_pid, None, alias_ref, reason, priority);
             }
             KernelTurnEvent::TargetRequest {
                 target,

@@ -14,9 +14,10 @@ use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, OriginAlloc, Proces
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, NodeIdentityTable, RawWord};
 use dreamvm_distribution::core_dist::{
-    CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, DOP_ALIAS_SEND, DOP_EXIT_TT,
-    DOP_EXIT2_TT, DOP_LINK, DOP_MONITOR_P, DOP_PAYLOAD_EXIT, DOP_REG_SEND, DOP_SEND,
-    DOP_SPAWN_REPLY, DOP_SPAWN_REQUEST, DOP_UNLINK_ID, RemoteWireRef, core_dist_ctrl_opcode_probe,
+    CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, DOP_ALIAS_SEND,
+    DOP_ALTACT_SIG_SEND, DOP_EXIT_TT, DOP_EXIT2_TT, DOP_LINK, DOP_MONITOR_P, DOP_PAYLOAD_EXIT,
+    DOP_REG_SEND, DOP_SEND, DOP_SPAWN_REPLY, DOP_SPAWN_REQUEST, DOP_UNLINK_ID, RemoteWireRef,
+    core_dist_ctrl_opcode_probe,
 };
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_erldist::{DFlag, DFlags, NodeDownReason};
@@ -1451,4 +1452,130 @@ fn link_sources_bind_to_the_peer_name_and_stale_targets_answer_noproc() {
         .expect("decode the noproc answer");
     assert_eq!(answer.frames_decoded, 1);
     assert_eq!(single_event_opcode(&answer.events), Some(DOP_PAYLOAD_EXIT));
+}
+
+/// `exit(Alias, Reason)` to a process alias on another node travels as
+/// `DOP_ALTACT_SIG_SEND` with the alias and exit flags (`erts_dsig_send_exit2`).
+/// The alias's owner traps it as an `exit/2` from the remote sender, while the
+/// alias is active; an alias no process has is dropped with the connection kept.
+#[test]
+fn an_exit_through_a_remote_alias_reaches_its_owner_from_the_sender() {
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_a = PidSlotDirectory::new(
+        1,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+    let dir_b = PidSlotDirectory::new(
+        1,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+    let dflags = DFlags::default();
+    let mut peer_a = CoreDistPeer::new(
+        VmIdentity::new(&atoms_a, "alpha@localhost", 1),
+        "beta@localhost",
+        1,
+        dflags,
+        &atoms_a,
+        &nodes_a,
+    );
+    let mut peer_b = CoreDistPeer::new(
+        VmIdentity::new(&atoms_b, "beta@localhost", 1),
+        "alpha@localhost",
+        1,
+        dflags,
+        &atoms_b,
+        &nodes_b,
+    );
+    let (_, pid_a, slot_a) = dir_a.reserve_pid_on(0);
+    let (_, pid_b, _) = dir_b.reserve_pid_on(0);
+    let mut actor_a = make_actor(pid_a);
+    actor_a.hot.trap_exit = true;
+    let mut wheel_a = LocalTimerWheel::new(1);
+    let empty = DetachedEtfSlab::new();
+    let reason = RawWord::atom(atoms_b.intern("custom_alias_reason"));
+
+    let alias_id = pack_alias_ref_id(0, slot_a, false);
+    actor_a.register_alias(alias_id);
+    let alias = RemoteWireRef::new3(
+        peer_b.peer_slot,
+        dreamvm_core_word::local_ref_numbers(0, alias_id),
+    );
+    peer_b
+        .send_dop_altact_alias_exit(
+            pid_b,
+            alias,
+            &empty.as_turn_read(),
+            reason,
+            &atoms_b,
+            &nodes_b,
+        )
+        .unwrap();
+    let delivered = peer_a
+        .feed_wire_bytes(&peer_b.drain_wire_bytes(), &atoms_a, &nodes_a, &dir_a)
+        .unwrap();
+    assert!(matches!(
+        delivered.events.as_slice(),
+        [CoreDistEvent::Delivered { opcode, .. }] if *opcode == DOP_ALTACT_SIG_SEND
+    ));
+    drain_actor_signals(&mut actor_a, &dir_a, &mut wheel_a);
+    let mut head = actor_a.hot.msg_head;
+    let mut cursor = actor_a.hot.save_cursor;
+    let exit = actor_a
+        .exec
+        .mailbox
+        .pop_front(&mut head, &mut cursor)
+        .expect("the trapped exit");
+    actor_a.exec.heap.with_turn_read(exit, |read, bw| {
+        assert_eq!(read.tuple_arity(bw), Some(3));
+        let tag = read.tuple_element_1based(bw, 1).unwrap().raw();
+        assert_eq!(
+            atoms_a.resolve(tag.as_atom().unwrap()).as_deref(),
+            Some("EXIT")
+        );
+        // `From` is the sender on beta, not a local word standing for its node.
+        let from = read.tuple_element_1based(bw, 2).unwrap().raw();
+        assert!(
+            from.as_pid().is_none() && from.as_atom().is_none(),
+            "{from:?}"
+        );
+        let why = read.tuple_element_1based(bw, 3).unwrap().raw();
+        assert_eq!(
+            atoms_a.resolve(why.as_atom().unwrap()).as_deref(),
+            Some("custom_alias_reason")
+        );
+    });
+
+    // An alias its owner does not hold is dropped, and the connection stays up.
+    let inactive = RemoteWireRef::new3(
+        peer_b.peer_slot,
+        dreamvm_core_word::local_ref_numbers(0, pack_alias_ref_id(0, slot_a, true)),
+    );
+    peer_b
+        .send_dop_altact_alias_exit(
+            pid_b,
+            inactive,
+            &empty.as_turn_read(),
+            reason,
+            &atoms_b,
+            &nodes_b,
+        )
+        .unwrap();
+    peer_a
+        .feed_wire_bytes(&peer_b.drain_wire_bytes(), &atoms_a, &nodes_a, &dir_a)
+        .expect("an inactive alias keeps the connection");
+    drain_actor_signals(&mut actor_a, &dir_a, &mut wheel_a);
+    assert!(
+        actor_a
+            .exec
+            .mailbox
+            .pop_front(&mut head, &mut cursor)
+            .is_none()
+    );
 }
