@@ -104,8 +104,9 @@ fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> support::TempFile {
 /// in `dreamvm-interp` is retired; `application_controller:*` calls fall
 /// through to the real OTP gen_server.
 ///
-/// Skipped when the acceptance fixtures (mise OTP 29.0.5, Elixir 1.20.2-otp-29,
-/// or the Phoenix `_build/` tree) are not present. Unix-only.
+/// Skipped with a `SKIP:` notice, which `just acceptance` rejects, when the
+/// mise-pinned OTP or Elixir or the Phoenix `_build/` tree is not present.
+/// Unix-only.
 #[cfg(unix)]
 #[test]
 #[ignore = "daemon-spawn OTP-oracle subprocess; flakes under full-workspace parallel load (verified pass 3/3 isolated 2026-06-24); run via `cargo test -- --ignored` / `just acceptance`. Root fix = inter-test resource cleanup, see backlog Test-infrastructure."]
@@ -114,17 +115,19 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
     use std::time::{Duration, Instant};
 
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skipping phase6.0 integration: mise OTP 29.0.5 not installed");
+        eprintln!("SKIP: --start Phoenix boot requires the mise-pinned OTP (run `mise install`)");
         return;
     };
     let Some(elixir_root) = support::elixir_root() else {
-        eprintln!("skipping phase6.0 integration: mise Elixir 1.19.4-otp-28 not installed");
+        eprintln!(
+            "SKIP: --start Phoenix boot requires the mise-pinned Elixir (run `mise install`)"
+        );
         return;
     };
     let Some(phoenix_lib) = phoenix_build_lib_dir() else {
         eprintln!(
-            "skipping phase6.0 integration: acceptance Phoenix app not built. \
-             Run `just acceptance-fixtures` first."
+            "SKIP: --start Phoenix boot requires the acceptance Phoenix app build \
+             (run `just acceptance-fixtures`)"
         );
         return;
     };
@@ -280,21 +283,162 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
 /// Whether the health probe at `addr` answers `/readyz` with `200`.
 #[cfg(unix)]
 fn readyz_ok(addr: &str) -> bool {
+    readyz_response(addr).is_some_and(|response| response.starts_with("HTTP/1.1 200"))
+}
+
+/// The health probe's whole `/readyz` response, or `None` when it does not answer.
+#[cfg(unix)]
+fn readyz_response(addr: &str) -> Option<String> {
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
-    let Ok(mut stream) =
-        TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(100))
-    else {
-        return false;
-    };
+    let mut stream =
+        TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(100)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let mut response = String::new();
     stream
         .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .is_ok()
-        && stream.read_to_string(&mut response).is_ok()
-        && response.starts_with("HTTP/1.1 200")
+        .ok()?;
+    stream.read_to_string(&mut response).ok()?;
+    Some(response)
+}
+
+/// An application whose `start/2` records that it began, then waits for the
+/// test to release it before it starts its (empty) supervisor.
+#[cfg(unix)]
+const GATED_START_APP: &str = r#"-module(gated_start_app).
+-behaviour(application).
+-behaviour(supervisor).
+-export([start/2, stop/1, init/1]).
+
+start(_Type, _Args) ->
+    Dir = os:getenv("DREAM_GATED_START_DIR"),
+    ok = file:write_file(filename:join(Dir, "entered"), <<>>),
+    await_release(filename:join(Dir, "release")),
+    supervisor:start_link(?MODULE, []).
+
+stop(_State) ->
+    ok.
+
+init([]) ->
+    {ok, {#{}, []}}.
+
+await_release(Path) ->
+    case filelib:is_file(Path) of
+        true -> ok;
+        false -> receive after 10 -> await_release(Path) end
+    end.
+"#;
+
+/// `--start` readiness follows the started application, not OTP's boot script.
+///
+/// OTP's `init` reports `started` at the boot script's `{progress, started}`,
+/// before it runs the `-s` instruction that starts the `--start` applications.
+/// While the application's `start/2` is still running, `/readyz` answers `503`;
+/// once it returns, `/readyz` answers `200` and stdout carries
+/// `started application <name>`.
+#[cfg(unix)]
+#[test]
+fn daemon_start_reports_readiness_after_the_application_starts() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!("SKIP: --start readiness test requires the mise-pinned OTP (run `mise install`)");
+        return;
+    };
+    let work = support::tempdir("gated-start");
+    let ebin = work.join("ebin");
+    std::fs::create_dir(&ebin).expect("create ebin");
+    support::erlc(
+        &support::tool_bin(&otp_root, "erlc"),
+        &ebin,
+        &[("gated_start_app", GATED_START_APP)],
+    );
+    std::fs::write(
+        ebin.join("gated_start_app.app"),
+        "{application, gated_start_app, [{vsn, \"1\"}, {modules, [gated_start_app]}, \
+         {registered, []}, {applications, [kernel, stdlib]}, \
+         {mod, {gated_start_app, []}}]}.\n",
+    )
+    .expect("write gated_start_app.app");
+    let toml = support::tempfile(
+        "gated-start",
+        ".toml",
+        format!("[code]\npaths = [{:?}]\n", ebin.to_str().unwrap()),
+    );
+    let entered = work.join("entered");
+
+    let probe = format!("127.0.0.1:{}", dreamvm_test_toolchain::free_port());
+    let mut cmd = Command::new(support::dream_bin());
+    cmd.args([
+        "daemon",
+        "--config",
+        toml.to_str().unwrap(),
+        "--healthz-addr",
+        &probe,
+        "--start",
+        "gated_start_app",
+    ])
+    .env("DREAM_GATED_START_DIR", &*work);
+    let child = support::spawn_bounded(&mut cmd);
+
+    let entered_by = Instant::now() + Duration::from_secs(30);
+    while !entered.exists() {
+        assert!(
+            Instant::now() < entered_by,
+            "gated_start_app:start/2 never ran"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The application is mid-start: the probe answers, and not with ready.
+    let answered_by = Instant::now() + Duration::from_secs(10);
+    let response = loop {
+        if let Some(response) = readyz_response(&probe) {
+            break response;
+        }
+        assert!(
+            Instant::now() < answered_by,
+            "the health probe never answered"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        response.starts_with("HTTP/1.1 503"),
+        "readiness must wait for gated_start_app:start/2 to return, got {response:?}"
+    );
+
+    std::fs::write(work.join("release"), b"").expect("release the application");
+    let ready_by = Instant::now() + Duration::from_secs(30);
+    while !readyz_ok(&probe) {
+        assert!(
+            Instant::now() < ready_by,
+            "daemon never published readiness after the application started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(killed.success(), "kill -TERM must succeed");
+    let run = child.wait(Duration::from_secs(10));
+    let output = run.combined();
+    assert!(
+        !run.timed_out && run.status.success(),
+        "daemon must exit 0 after SIGTERM, got {:?}:\n{output}",
+        run.status
+    );
+    assert!(
+        run.stdout
+            .contains("dreamvm daemon: started application gated_start_app"),
+        "expected the started-application banner:\n{output}"
+    );
+    assert!(
+        run.stdout.contains("shutdown complete"),
+        "expected orderly shutdown banner:\n{output}"
+    );
 }
 
 /// Spawn the daemon as a real long-lived process, wait for readiness, send SIGTERM,

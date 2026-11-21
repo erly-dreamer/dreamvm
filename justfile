@@ -439,6 +439,7 @@ _acceptance-suite:
     sweep_step "build mix producer" 'cargo test -p dreamvm-cli --test dream_build_mix_producer --no-fail-fast -- --ignored --show-output --test-threads=1'
     sweep_step "build beam projects" 'cargo test -p dreamvm-cli --test dream_build_beam_projects --no-fail-fast -- --ignored --show-output --test-threads=1'
     sweep_step "build runtime profiles" 'cargo test -p dreamvm-cli --test dream_build_runtime_profiles --no-fail-fast -- --ignored --show-output --test-threads=1'
+    sweep_step "daemon --start Phoenix boot" 'cargo test -p dreamvm-cli --test dream_daemon_lifecycle --no-fail-fast -- daemon_start_flag_boots_acceptance_app_and_exits_cleanly --ignored --show-output --test-threads=1'
     sweep_step "erl smoke" 'cargo test -p dreamvm-cli --test dream_erl_smoke --no-fail-fast -- --ignored --show-output --test-threads=1'
     sweep_step "application crash node-down differential" 'cargo test -p dreamvm-cli --test dream_application_crash_node_down_diff --no-fail-fast -- --ignored --show-output --test-threads=1'
     sweep_step "dets advanced differential" 'cargo test -p dreamvm-cli --test dream_dets_advanced_diff --no-fail-fast -- --ignored --show-output --test-threads=1'

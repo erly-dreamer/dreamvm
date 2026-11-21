@@ -80,8 +80,12 @@ Rust supplies what ERTS supplies around `init`:
   starts the `dream.toml [boot] start_apps` and `--start` applications; the
   daemon form also adds the `dream_ring_buffer` logger handler, whose
   `tracing` bridge would otherwise repeat an OTP-compatible launcher's log
-  output on stderr. A watcher it spawns reports when `init` reaches `started`;
-  health readiness and `sd_notify` `READY=1` follow it.
+  output on stderr. Once those applications run, a watcher it spawns reports
+  when `init` reaches `started`; health readiness, `sd_notify` `READY=1` and
+  the daemon's `started application <name>` lines follow it. `init` reports
+  `started` at the boot script's `{progress, started}`, before any `-s`
+  instruction runs, so watching from the start of the instruction would report
+  readiness before the applications had started.
 - **Distribution.** Rust prepares the node and its EPMD before boot; kernel's
   `net_sup` and its `net_kernel` child bind, register and name it. Once `init`
   reports `started`, a boot whose kernel started no `net_sup` brings the node
