@@ -22,9 +22,8 @@ use cargo_metadata::{DependencyKind, MetadataCommand};
 /// Layer 7: actor kernel and substrate (`dreamvm-core-actor`), stackful fiber
 ///          home (`dreamvm-fiber`), bytecode interpreter and multi-scheduler
 ///          cluster (`dreamvm-core-exec`), ETS (`dreamvm-ets`), ports
-///          (`dreamvm-port`), boot image (`dreamvm-boot-image`), config
-///          (`dreamvm-config`), logging (`dreamvm-logging`), and VM facade
-///          (`dreamvm`).
+///          (`dreamvm-port`), config (`dreamvm-config`), logging
+///          (`dreamvm-logging`), and VM facade (`dreamvm`).
 /// Layer 8: Cranelift JIT and W^X loader (`dreamvm-core-jit`), distribution
 ///          wire engine (`dreamvm-distribution`), application builder
 ///          (`dreamvm-build`), and polyglot host runtime
@@ -60,13 +59,12 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-bif-asn1", 6),
         ("dreamvm-bif-inet", 6),
         // Layer 7: actor kernel, fiber home, interpreter/scheduler, ETS, port,
-        // boot-image, config, logging, and VM facade.
+        // config, logging, and VM facade.
         ("dreamvm-core-actor", 7),
         ("dreamvm-fiber", 7),
         ("dreamvm-core-exec", 7),
         ("dreamvm-ets", 7),
         ("dreamvm-port", 7),
-        ("dreamvm-boot-image", 7),
         ("dreamvm-config", 7),
         ("dreamvm-logging", 7),
         ("dreamvm", 7),

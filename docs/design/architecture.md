@@ -25,7 +25,7 @@ layers above them rather than redefining the lower tiers.
 | 4 | Tagged words, identity tables, allocation accounting, and OS signal ownership | `dreamvm-core-word`, `dreamvm-alloc`, `dreamvm-os-signal` |
 | 5 | Generational process heaps, ETF boundary, typed codecs, and resources | `dreamvm-core-heap`, `dreamvm-etf`, `dreamvm-nif`, `dreamvm-resources` |
 | 6 | BIF ABI, `.beam` loader and code server, and BIF families | `dreamvm-core-bif`, `dreamvm-core-code`, `dreamvm-bif-erlang`, `dreamvm-bif-crypto` |
-| 7 | Actor runtime, bytecode interpreter, fibers, and VM subsystems | `dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-fiber`, `dreamvm`, `dreamvm-boot-image`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
+| 7 | Actor runtime, bytecode interpreter, fibers, and VM subsystems | `dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-fiber`, `dreamvm`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
 | 8 | Tier-2 JIT, host and protocol adapters, and BEAM build support | `dreamvm-core-jit`, `dreamvm-host-runtime`, `dreamvm-distribution`, `dreamvm-build` |
 | 9 | Node and application composition | `dreamvm-node`, `dreamvm-cli`, `dreamvm-code-server-cluster` |
 | 10 | External Rust SDK facade | `dreamvm-native`, `dreamvm-liveview` |
@@ -117,8 +117,7 @@ its interpreter loop and coordinates multi-scheduler execution over
 code with Cranelift and shares the same actor turn, inline-cache, and BIF
 contracts.
 
-`dreamvm-boot-image` owns deterministic pre-compiled module envelopes paired
-with embedded runtime archives. BIFs are registered through `dreamvm-core-bif`
+BIFs are registered through `dreamvm-core-bif`
 and the `#[bif]` surface; pure and subsystem BIF families live at layer 6.
 
 ## Ownership and asynchronous work

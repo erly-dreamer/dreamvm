@@ -79,9 +79,6 @@ own.
 ### Layer 7
 
 - [`dreamvm`](dreamvm.md) — `dreamvm` assembles the low-level bytecode VM.
-- [`dreamvm-boot-image`](dreamvm-boot-image.md) — the deterministic, versioned
-  envelope for pre-lowered modules paired with an exact embedded runtime
-  archive.
 - [`dreamvm-config`](dreamvm-config.md) — `dreamvm-config` parses and combines
   configuration used while a VM starts.
 - [`dreamvm-core-actor`](dreamvm-core-actor.md) — 128-byte cache-aligned

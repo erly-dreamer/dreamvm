@@ -204,7 +204,6 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-dreamvm-boot-image = { path = "../dreamvm-boot-image" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 assert_cmd = { workspace = true }

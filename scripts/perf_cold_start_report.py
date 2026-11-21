@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, TextIO
 
 
-SCHEMA_VERSION = 4
-SPOT_SCHEMA_VERSION = 1
+SCHEMA_VERSION = 5
+SPOT_SCHEMA_VERSION = 2
 SPOT_REPORT_KIND = "production_default_spot"
 SPOT_INTEGRATED_ROW = (
     "cold_start_integrated/embedded_otp_boot_to_ready_image_disabled"
@@ -26,16 +26,14 @@ SPOT_REPETITIONS = 10
 SPOT_SCRUBBED_ENVIRONMENT = (
     "DREAM_EMBED_OTP_ROOT",
     "DREAM_EMBED_OTP_ARCHIVE",
-    "DREAM_EMBED_OTP_BOOT_IMAGE",
     "DREAM_EMBED_OTP_ZIP_POLICY",
-    "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE",
 )
 SPOT_BASE_FIELDS = {
     "report_kind",
     "schema_version",
     "rows_ms",
     "criterion_estimates_ms",
-    "provenance",
+    "subject",
 }
 SPOT_OPTIONAL_FIELDS = {
     "production_diagnostic",
@@ -43,8 +41,14 @@ SPOT_OPTIONAL_FIELDS = {
     "production_full_evidence",
     "post_measurement_binary",
 }
-PROVENANCE_PREFIX = "DREAM_COLD_START_PROVENANCE "
-IMAGE_DISABLED_SUFFIX = "_image_disabled"
+WALL_OBSERVATION_FIELDS = {"sequence", "row", "repetition", "milliseconds"}
+WALL_SUMMARY_FIELDS = {
+    "samples_ms",
+    "median_ms",
+    "median_absolute_deviation_ms",
+    "minimum_ms",
+    "maximum_ms",
+}
 ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 NUMBER = r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 UNIT = r"(?:ns|us|µs|μs|ms|s)"
@@ -151,95 +155,21 @@ def parse_criterion_rows(texts: Iterable[str], rows: Iterable[str]) -> dict[str,
     }
 
 
-def parse_benchmark_provenance(texts: Iterable[str]) -> dict[str, Any]:
-    """Parse the single structured provenance record emitted by the bench."""
-
-    records: list[dict[str, Any]] = []
-    for text in texts:
-        for line in _clean_lines(text):
-            if not line.startswith(PROVENANCE_PREFIX):
-                continue
-            payload = line.removeprefix(PROVENANCE_PREFIX)
-            try:
-                record = json.loads(payload)
-            except json.JSONDecodeError as error:
-                raise ReportError(f"malformed benchmark provenance: {error}") from error
-            if not isinstance(record, dict):
-                raise ReportError("benchmark provenance must be a JSON object")
-            records.append(record)
-    if len(records) != 1:
-        raise ReportError(
-            f"expected exactly one benchmark provenance record, found {len(records)}"
-        )
-    record = records[0]
-    if record.get("zip_policy") not in {"deflated", "boot-beams-stored"}:
-        raise ReportError("benchmark provenance has an unknown or missing zip_policy")
-    if record.get("archive_source") not in {"packed-root", "configured-prepacked"}:
-        raise ReportError("benchmark provenance has an unknown or missing archive_source")
-    if record.get("production_boot_image_attached") is not False:
-        raise ReportError("benchmark provenance must identify the detached production image")
-    if (
-        record.get("enabled_row_activation")
-        != "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE"
-    ):
-        raise ReportError("benchmark provenance has an unknown enabled-row activation")
-    image = record.get("boot_image")
-    if not isinstance(image, dict):
-        raise ReportError("benchmark provenance is missing boot_image")
-    digest = image.get("sha256")
-    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-        raise ReportError("benchmark provenance boot_image.sha256 must be lowercase SHA-256")
-    for field in ("bytes", "modules"):
-        value = image.get(field)
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            raise ReportError(
-                f"benchmark provenance boot_image.{field} must be a positive integer"
-            )
-    for method in ("stored", "deflated"):
-        stats = record.get(method)
-        if not isinstance(stats, dict):
-            raise ReportError(f"benchmark provenance is missing {method} ZIP statistics")
-        for field in ("entries", "compressed_bytes", "uncompressed_bytes"):
-            value = stats.get(field)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ReportError(
-                    f"benchmark provenance {method}.{field} must be a non-negative integer"
-                )
-    return record
-
-
 def build_report(
     texts: Iterable[str], rows: Iterable[str], subject: dict[str, Any]
 ) -> dict[str, Any]:
     """Assemble the stable report schema from benchmark output and subject data."""
 
-    outputs = tuple(texts)
     if not isinstance(subject, dict):
         raise ReportError("subject provenance must be a JSON object")
-    archive = parse_benchmark_provenance(outputs)
-    selector = subject.get("otp_zip_policy")
-    if selector not in {"deflated", "boot-beams-stored"}:
+    if subject.get("otp_zip_policy") not in {"deflated", "boot-beams-stored"}:
         raise ReportError("subject provenance has an unknown or missing otp_zip_policy")
-    if archive["zip_policy"] != selector:
-        raise ReportError(
-            "subject otp_zip_policy does not match the measured embedded archive"
-        )
-    if subject.get("production_boot_image_attached") is not False:
-        raise ReportError("subject provenance must identify the detached production image")
-    if (
-        subject.get("enabled_row_activation")
-        != "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1"
-    ):
-        raise ReportError("subject provenance has an unknown enabled-row activation")
-    estimates = parse_criterion_estimates(outputs, rows)
+    estimates = parse_criterion_estimates(texts, rows)
     return {
         "schema_version": SCHEMA_VERSION,
         "rows_ms": {row: estimate["point"] for row, estimate in estimates.items()},
         "criterion_estimates_ms": estimates,
-        "provenance": {
-            "subject": subject,
-            "embedded_archive": archive,
-        },
+        "subject": subject,
     }
 
 
@@ -280,9 +210,6 @@ def _validate_spot_subject(subject: Any) -> dict[str, Any]:
         "perf_version",
         "host",
         "cpu",
-        "otp_zip_selector",
-        "otp_zip_policy",
-        "production_boot_image_attached",
         "scrubbed_environment",
         "wall_repetitions",
         "full_evidence",
@@ -337,12 +264,6 @@ def _validate_spot_subject(subject: Any) -> dict[str, Any]:
     if sum(governors.values()) != len(affinity):
         raise ReportError("subject cpu.governors must cover the affinity")
 
-    if subject["otp_zip_selector"] is not None:
-        raise ReportError("production-default spot must record an absent OTP ZIP selector")
-    if subject["otp_zip_policy"] != "boot-beams-stored":
-        raise ReportError("production-default spot must classify the Stored archive policy")
-    if subject["production_boot_image_attached"] is not False:
-        raise ReportError("production-default spot must leave the BootImage detached")
     if subject["wall_repetitions"] != SPOT_REPETITIONS:
         raise ReportError(f"production-default spot requires exactly {SPOT_REPETITIONS} repetitions")
     if subject["full_evidence"] is not True:
@@ -397,49 +318,6 @@ def _validate_spot_subject(subject: Any) -> dict[str, Any]:
     return subject
 
 
-def _validate_spot_archive(archive: Any) -> dict[str, Any]:
-    fields = {
-        "kind",
-        "archive_sha256",
-        "archive_bytes",
-        "ebin_dirs",
-        "boot_image",
-        "production_boot_image_attached",
-        "enabled_row_activation",
-        "archive_source",
-        "zip_policy",
-        "stored",
-        "deflated",
-    }
-    archive = _require_exact_keys(archive, fields, "production-default spot archive")
-    if archive["kind"] != "embedded_otp" or archive["archive_source"] != "packed-root":
-        raise ReportError("production-default spot archive must be packed from the pinned root")
-    if archive["zip_policy"] != "boot-beams-stored":
-        raise ReportError("production-default spot archive is not the Stored default")
-    if archive["production_boot_image_attached"] is not False:
-        raise ReportError("production-default spot benchmark attached a BootImage")
-    if archive["enabled_row_activation"] != "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE":
-        raise ReportError("production-default spot archive has an unknown image activation")
-    _require_sha256(archive["archive_sha256"], "embedded archive digest")
-    _require_positive_integer(archive["archive_bytes"], "embedded archive bytes")
-    _require_positive_integer(archive["ebin_dirs"], "embedded archive ebin_dirs")
-    image = _require_exact_keys(archive["boot_image"], {"sha256", "bytes", "modules"}, "embedded boot image")
-    _require_sha256(image["sha256"], "embedded boot image digest")
-    _require_positive_integer(image["bytes"], "embedded boot image bytes")
-    _require_positive_integer(image["modules"], "embedded boot image modules")
-    for method, entries in (("stored", 202), ("deflated", 1326)):
-        stats = _require_exact_keys(
-            archive[method],
-            {"entries", "compressed_bytes", "uncompressed_bytes"},
-            f"embedded archive {method}",
-        )
-        if stats["entries"] != entries:
-            raise ReportError(f"production-default spot archive must contain {entries} {method.title()} entries")
-        _require_positive_integer(stats["compressed_bytes"], f"embedded archive {method} compressed_bytes")
-        _require_positive_integer(stats["uncompressed_bytes"], f"embedded archive {method} uncompressed_bytes")
-    return archive
-
-
 def _validate_spot_base(report: dict[str, Any]) -> None:
     fields = set(report)
     if not SPOT_BASE_FIELDS <= fields or not fields <= SPOT_BASE_FIELDS | SPOT_OPTIONAL_FIELDS:
@@ -456,29 +334,19 @@ def _validate_spot_base(report: dict[str, Any]) -> None:
     ) != {SPOT_INTEGRATED_ROW}:
         raise ReportError("production-default spot report must contain only its integrated row")
     _validate_criterion_payload(report)
-
-    provenance = report.get("provenance")
-    if not isinstance(provenance, dict) or set(provenance) != {
-        "subject",
-        "embedded_archive",
-    }:
-        raise ReportError("production-default spot report has invalid provenance")
-    _validate_spot_subject(provenance["subject"])
-    _validate_spot_archive(provenance["embedded_archive"])
+    _validate_spot_subject(report["subject"])
 
 
 def build_spot_report(texts: Iterable[str], subject: dict[str, Any]) -> dict[str, Any]:
     """Build the compact production-default spot report base."""
 
-    outputs = tuple(texts)
-    archive = parse_benchmark_provenance(outputs)
-    estimates = parse_criterion_estimates(outputs, [SPOT_INTEGRATED_ROW])
+    estimates = parse_criterion_estimates(texts, [SPOT_INTEGRATED_ROW])
     report = {
         "report_kind": SPOT_REPORT_KIND,
         "schema_version": SPOT_SCHEMA_VERSION,
         "rows_ms": {SPOT_INTEGRATED_ROW: estimates[SPOT_INTEGRATED_ROW]["point"]},
         "criterion_estimates_ms": estimates,
-        "provenance": {"subject": subject, "embedded_archive": archive},
+        "subject": subject,
     }
     _validate_spot_base(report)
     return report
@@ -528,15 +396,40 @@ def _validate_criterion_payload(report: dict[str, Any]) -> None:
             raise ReportError(f"Criterion row {row!r} point does not match rows_ms")
 
 
+def _wall_summary(samples: list[float]) -> dict[str, Any]:
+    middle = statistics.median(samples)
+    return {
+        "samples_ms": samples,
+        "median_ms": middle,
+        "median_absolute_deviation_ms": statistics.median(
+            abs(value - middle) for value in samples
+        ),
+        "minimum_ms": min(samples),
+        "maximum_ms": max(samples),
+    }
+
+
+def _require_consistent_summary(summary: Any, samples: list[float], field: str) -> None:
+    if not isinstance(summary, dict) or set(summary) != WALL_SUMMARY_FIELDS:
+        raise ReportError(f"{field} has an invalid summary shape")
+    if summary["samples_ms"] != samples:
+        raise ReportError(f"{field} samples do not match observations")
+    for name, expected in _wall_summary(samples).items():
+        if name == "samples_ms":
+            continue
+        actual = _validated_number(summary[name], f"{field} {name}")
+        if not math.isclose(actual, expected, rel_tol=0.0, abs_tol=1e-12):
+            raise ReportError(f"{field} has an inconsistent {name}")
+
+
 def _validate_wall_payload(report: dict[str, Any]) -> None:
-    fields = ("wall_rows_ms", "wall_evidence", "wall_observations", "wall_schedule")
+    fields = ("wall_rows_ms", "wall_evidence", "wall_observations")
     present = [field in report for field in fields]
     if not any(present):
         return
     if not all(present):
         raise ReportError("cold-start report has an incomplete wall evidence payload")
-    subject = report["provenance"].get("subject")
-    repetitions = subject.get("wall_repetitions") if isinstance(subject, dict) else None
+    repetitions = report["subject"].get("wall_repetitions")
     if (
         isinstance(repetitions, bool)
         or not isinstance(repetitions, int)
@@ -549,14 +442,8 @@ def _validate_wall_payload(report: dict[str, Any]) -> None:
         raise ReportError("wall_observations must be a non-empty list")
     samples: dict[str, list[float]] = defaultdict(list)
     row_repetitions: dict[str, list[int]] = defaultdict(list)
-    checked_order: list[tuple[str, int]] = []
     for expected_sequence, observation in enumerate(observations, 1):
-        if not isinstance(observation, dict) or set(observation) != {
-            "sequence",
-            "row",
-            "repetition",
-            "milliseconds",
-        }:
+        if not isinstance(observation, dict) or set(observation) != WALL_OBSERVATION_FIELDS:
             raise ReportError("wall observations have an invalid shape")
         sequence = observation["sequence"]
         if (
@@ -583,7 +470,6 @@ def _validate_wall_payload(report: dict[str, Any]) -> None:
             )
         )
         row_repetitions[row].append(repetition)
-        checked_order.append((row, repetition))
     invalid_counts = [
         row
         for row, values in row_repetitions.items()
@@ -605,76 +491,14 @@ def _validate_wall_payload(report: dict[str, Any]) -> None:
     ):
         raise ReportError("wall evidence row names must match observations")
     for row, values in samples.items():
-        summary = evidence[row]
-        if not isinstance(summary, dict) or set(summary) != {
-            "samples_ms",
-            "median_ms",
-            "median_absolute_deviation_ms",
-            "minimum_ms",
-            "maximum_ms",
-        }:
-            raise ReportError(f"wall row {row!r} has an invalid summary shape")
-        summary_samples = summary["samples_ms"]
-        if not isinstance(summary_samples, list) or [
-            _validated_number(value, f"wall row {row!r} sample")
-            for value in summary_samples
-        ] != values:
-            raise ReportError(f"wall row {row!r} samples do not match observations")
-        middle = statistics.median(values)
-        expected_summary = {
-            "median_ms": middle,
-            "median_absolute_deviation_ms": statistics.median(
-                abs(value - middle) for value in values
-            ),
-            "minimum_ms": min(values),
-            "maximum_ms": max(values),
-        }
-        for field, expected in expected_summary.items():
-            actual = _validated_number(summary[field], f"wall row {row!r} {field}")
-            if not math.isclose(actual, expected, rel_tol=0.0, abs_tol=1e-12):
-                raise ReportError(f"wall row {row!r} has an inconsistent {field}")
+        _require_consistent_summary(evidence[row], values, f"wall row {row!r}")
         if not math.isclose(
             _validated_number(medians[row], f"wall row {row!r} median"),
-            middle,
+            evidence[row]["median_ms"],
             rel_tol=0.0,
             abs_tol=1e-12,
         ):
             raise ReportError(f"wall row {row!r} median does not match wall_rows_ms")
-
-    schedule = report["wall_schedule"]
-    if not isinstance(schedule, dict) or set(schedule) != {
-        "paired_order",
-        "required_pairs",
-    }:
-        raise ReportError("wall_schedule has an invalid shape")
-    if schedule["paired_order"] != "AB/BA alternating per repetition, enabled first":
-        raise ReportError("wall_schedule has an unknown paired order")
-    if subject.get("wall_pair_schedule") != schedule["paired_order"]:
-        raise ReportError("wall schedule does not match subject provenance")
-    pairs = schedule["required_pairs"]
-    if (
-        not isinstance(pairs, list)
-        or any(not isinstance(base, str) or not base for base in pairs)
-        or len(set(pairs)) != len(pairs)
-    ):
-        raise ReportError("wall_schedule required_pairs must be unique names")
-    for base in pairs:
-        disabled = f"{base}{IMAGE_DISABLED_SUFFIX}"
-        if base not in samples or disabled not in samples:
-            raise ReportError(f"wall schedule is missing pair {base!r}")
-        actual = [
-            observation
-            for observation in checked_order
-            if observation[0] in {base, disabled}
-        ]
-        expected: list[tuple[str, int]] = []
-        for repetition in range(1, repetitions + 1):
-            if repetition % 2 == 1:
-                expected.extend(((base, repetition), (disabled, repetition)))
-            else:
-                expected.extend(((disabled, repetition), (base, repetition)))
-        if actual != expected:
-            raise ReportError(f"wall pair {base!r} does not follow AB/BA order")
 
 
 def decode_report(payload: str) -> dict[str, Any]:
@@ -686,9 +510,8 @@ def decode_report(payload: str) -> dict[str, Any]:
         raise ReportError(f"malformed cold-start report: {error}") from error
     if not isinstance(report, dict) or report.get("schema_version") != SCHEMA_VERSION:
         raise ReportError(f"cold-start report must use schema version {SCHEMA_VERSION}")
-    provenance = report.get("provenance")
-    if not isinstance(provenance, dict):
-        raise ReportError("cold-start report is missing provenance")
+    if not isinstance(report.get("subject"), dict):
+        raise ReportError("cold-start report is missing its subject")
     _validate_criterion_payload(report)
     _validate_wall_payload(report)
     return report
@@ -729,132 +552,31 @@ def parse_wall_observations_tsv(text: str) -> list[dict[str, Any]]:
 
 
 def add_wall_observations(
-    report: dict[str, Any],
-    observations: list[dict[str, Any]],
-    required_pairs: Iterable[str] = (),
+    report: dict[str, Any], observations: list[dict[str, Any]]
 ) -> dict[str, Any]:
     """Add ordered raw wall observations and robust summaries to a report."""
 
     decoded = decode_report(encode_report(report))
-    repetitions = decoded["provenance"]["subject"].get("wall_repetitions")
-    if (
-        isinstance(repetitions, bool)
-        or not isinstance(repetitions, int)
-        or repetitions <= 0
-    ):
-        raise ReportError("subject wall_repetitions must be a positive integer")
     if not isinstance(observations, list) or not observations:
         raise ReportError("wall observations must be a non-empty list")
+    checked: list[dict[str, Any]] = []
     samples: dict[str, list[float]] = defaultdict(list)
-    repetitions_by_row: dict[str, list[int]] = defaultdict(list)
-    checked_observations: list[dict[str, Any]] = []
-    for expected_sequence, observation in enumerate(observations, 1):
-        if not isinstance(observation, dict) or set(observation) != {
-            "sequence",
-            "row",
-            "repetition",
-            "milliseconds",
-        }:
+    for position, observation in enumerate(observations, 1):
+        if not isinstance(observation, dict) or set(observation) != WALL_OBSERVATION_FIELDS:
             raise ReportError("wall observations have an invalid shape")
-        sequence = observation["sequence"]
         row = observation["row"]
-        repetition = observation["repetition"]
-        if (
-            isinstance(sequence, bool)
-            or not isinstance(sequence, int)
-            or sequence != expected_sequence
-        ):
-            raise ReportError("wall observation sequence must be contiguous from 1")
         if not isinstance(row, str) or not row:
             raise ReportError("wall observation row must be non-empty")
-        if (
-            isinstance(repetition, bool)
-            or not isinstance(repetition, int)
-            or repetition < 1
-            or repetition > repetitions
-        ):
-            raise ReportError("wall observation repetition is out of range")
         milliseconds = _non_negative_number(
-            observation["milliseconds"], f"wall observation {sequence}"
+            observation["milliseconds"], f"wall observation {position}"
         )
-        checked = {
-            "sequence": sequence,
-            "row": row,
-            "repetition": repetition,
-            "milliseconds": milliseconds,
-        }
-        checked_observations.append(checked)
+        checked.append({**observation, "milliseconds": milliseconds})
         samples[row].append(milliseconds)
-        repetitions_by_row[row].append(repetition)
-    invalid_populations = [
-        row
-        for row, values in repetitions_by_row.items()
-        if sorted(values) != list(range(1, repetitions + 1))
-    ]
-    if invalid_populations:
-        raise ReportError(
-            "wall rows do not match subject wall_repetitions: "
-            + ", ".join(sorted(invalid_populations))
-        )
-    pairs = tuple(required_pairs)
-    if (
-        any(not isinstance(base, str) or not base for base in pairs)
-        or len(set(pairs)) != len(pairs)
-    ):
-        raise ReportError("required wall pairs must be unique and non-empty")
-    evidence: dict[str, dict[str, Any]] = {}
-    for name, values in samples.items():
-        if not name or not isinstance(values, list) or not values:
-            raise ReportError("wall samples must use non-empty names and populations")
-        checked = [
-            _non_negative_number(value, f"wall sample {name!r}") for value in values
-        ]
-        middle = statistics.median(checked)
-        evidence[name] = {
-            "samples_ms": checked,
-            "median_ms": middle,
-            "median_absolute_deviation_ms": statistics.median(
-                abs(value - middle) for value in checked
-            ),
-            "minimum_ms": min(checked),
-            "maximum_ms": max(checked),
-        }
-    missing_pairs = [
-        base
-        for base in pairs
-        if base not in evidence or f"{base}{IMAGE_DISABLED_SUFFIX}" not in evidence
-    ]
-    if missing_pairs:
-        raise ReportError(
-            "wall samples are missing enabled/disabled pairs: "
-            + ", ".join(missing_pairs)
-        )
-    for base in pairs:
-        disabled = f"{base}{IMAGE_DISABLED_SUFFIX}"
-        actual = [
-            (observation["row"], observation["repetition"])
-            for observation in checked_observations
-            if observation["row"] in {base, disabled}
-        ]
-        expected: list[tuple[str, int]] = []
-        for repetition in range(1, repetitions + 1):
-            if repetition % 2 == 1:
-                expected.extend(((base, repetition), (disabled, repetition)))
-            else:
-                expected.extend(((disabled, repetition), (base, repetition)))
-        if actual != expected:
-            raise ReportError(f"wall pair {base!r} does not follow AB/BA order")
-    decoded["wall_rows_ms"] = {
-        name: summary["median_ms"] for name, summary in evidence.items()
-    }
+    evidence = {row: _wall_summary(values) for row, values in samples.items()}
+    decoded["wall_rows_ms"] = {row: summary["median_ms"] for row, summary in evidence.items()}
     decoded["wall_evidence"] = evidence
-    decoded["wall_observations"] = checked_observations
-    decoded["wall_schedule"] = {
-        "paired_order": "AB/BA alternating per repetition, enabled first",
-        "required_pairs": list(pairs),
-    }
-    decode_report(encode_report(decoded))
-    return decoded
+    decoded["wall_observations"] = checked
+    return decode_report(encode_report(decoded))
 
 
 def _non_negative_number(value: Any, field: str) -> float:
@@ -885,24 +607,13 @@ def _population_sha256(values: Iterable[Any]) -> str:
 def parse_boot_diagnostics(text: str) -> dict[str, Any]:
     """Aggregate one JSON tracing transcript from a complete successful boot."""
 
-    admissions = {"accepted": 0, "raw_fallback": 0, "not_considered": 0}
-    fallback_reasons: dict[str, int] = defaultdict(int)
-    timings = {
-        "resolve": 0.0,
-        "archive_read": 0.0,
-        "parse": 0.0,
-        "lower": 0.0,
-        "prepare": 0.0,
-        "publish": 0.0,
-    }
+    timings = {"resolve": 0.0, "archive_read": 0.0}
     prepared_modules: list[str] = []
     resolved_modules: list[str] = []
     embedded_resolved_modules: list[str] = []
     resolved_records: list[tuple[str, str, int]] = []
-    raw_modules: list[str] = []
     archive_modules: list[str] = []
     archive_records: list[tuple[str, str, int, int]] = []
-    published_modules: list[str] = []
     resolved_sources: dict[str, int] = defaultdict(int)
     compression_counts: dict[str, int] = defaultdict(int)
     resolved_bytes = 0
@@ -918,14 +629,13 @@ def parse_boot_diagnostics(text: str) -> dict[str, Any]:
                     f"malformed relevant diagnostic JSON on line {line_number}: {error}"
                 ) from error
             continue
-        if not isinstance(event, dict):
+        if not isinstance(event, dict) or event.get("target") != "dreamvm_code_server::load":
             continue
-        target = event.get("target")
         fields = event.get("fields")
         if not isinstance(fields, dict):
             continue
         message = fields.get("message")
-        if target == "dreamvm_code_server::load" and message == "module resolved":
+        if message == "module resolved":
             module = fields.get("module")
             source = fields.get("source")
             if not isinstance(module, str) or not module:
@@ -951,7 +661,7 @@ def parse_boot_diagnostics(text: str) -> dict[str, Any]:
             timings["resolve"] += _non_negative_number(
                 fields.get("resolve_us"), f"diagnostic line {line_number} resolve_us"
             )
-        elif target == "dreamvm_code_server::load" and message == "embedded module read":
+        elif message == "embedded module read":
             module = fields.get("module")
             compression = fields.get("compression")
             if not isinstance(module, str) or not module:
@@ -979,69 +689,16 @@ def parse_boot_diagnostics(text: str) -> dict[str, Any]:
                 fields.get("entry_read_us"),
                 f"diagnostic line {line_number} entry_read_us",
             )
-        elif target == "dreamvm_code_server::load" and message == "module prepared":
+        elif message == "module prepared":
             module = fields.get("module")
-            admission = fields.get("admission")
             if not isinstance(module, str) or not module:
                 raise ReportError(f"diagnostic line {line_number} has no prepared module")
-            if admission not in admissions:
-                raise ReportError(
-                    f"diagnostic line {line_number} has unknown admission {admission!r}"
-                )
             prepared_modules.append(module)
-            admissions[admission] += 1
-            timings["prepare"] += _non_negative_number(
-                fields.get("prepare_us"), f"diagnostic line {line_number} prepare_us"
-            )
-        elif target == "dreamvm_code_server::load" and message == "load":
-            module = fields.get("module")
-            if not isinstance(module, str) or not module:
-                raise ReportError(f"diagnostic line {line_number} has no raw module")
-            raw_modules.append(module)
-            timings["parse"] += _non_negative_number(
-                fields.get("parse_us"), f"diagnostic line {line_number} parse_us"
-            )
-            timings["lower"] += _non_negative_number(
-                fields.get("lower_us"), f"diagnostic line {line_number} lower_us"
-            )
-        elif (
-            target == "dreamvm_code_server::load"
-            and message == "module generation published"
-        ):
-            module = fields.get("module")
-            outcome = fields.get("outcome")
-            if not isinstance(module, str) or not module:
-                raise ReportError(f"diagnostic line {line_number} has no published module")
-            if outcome not in {"loaded", "upgraded"}:
-                raise ReportError(
-                    f"diagnostic line {line_number} has unknown publication {outcome!r}"
-                )
-            published_modules.append(module)
-            timings["publish"] += _non_negative_number(
-                fields.get("publish_us"), f"diagnostic line {line_number} publish_us"
-            )
-        elif (
-            target == "dreamvm_code_server::boot_image"
-            and message == "boot-image admission fell back to selected raw BEAM"
-        ):
-            reason = fields.get("reason")
-            if not isinstance(reason, str) or not reason:
-                raise ReportError(f"diagnostic line {line_number} has no fallback reason")
-            fallback_reasons[reason] += 1
 
     if not prepared_modules:
         raise ReportError("diagnostic transcript has no prepared modules")
     if not resolved_modules:
         raise ReportError("diagnostic transcript has no resolved modules")
-    if not published_modules:
-        raise ReportError("diagnostic transcript has no published generations")
-    expected_raw = admissions["raw_fallback"] + admissions["not_considered"]
-    if len(raw_modules) != expected_raw:
-        raise ReportError(
-            "diagnostic raw load count does not match raw_fallback + not_considered"
-        )
-    if sum(fallback_reasons.values()) != admissions["raw_fallback"]:
-        raise ReportError("diagnostic fallback reasons do not match raw_fallback count")
     if sorted(archive_modules) != sorted(embedded_resolved_modules):
         raise ReportError(
             "diagnostic embedded archive reads do not match embedded resolutions by module"
@@ -1051,12 +708,9 @@ def parse_boot_diagnostics(text: str) -> dict[str, Any]:
         "unique_modules": len(set(prepared_modules)),
         "resolved_modules": len(resolved_modules),
         "unique_resolved_modules": len(set(resolved_modules)),
-        "published_generations": len(published_modules),
-        "unique_published_modules": len(set(published_modules)),
         "module_population_sha256": {
             "resolved": _population_sha256(resolved_modules),
             "prepared": _population_sha256(prepared_modules),
-            "published": _population_sha256(published_modules),
         },
         "record_population_sha256": {
             "resolved": _population_sha256(resolved_records),
@@ -1069,63 +723,8 @@ def parse_boot_diagnostics(text: str) -> dict[str, Any]:
             "archive_compressed": archive_compressed_bytes,
             "archive_uncompressed": archive_uncompressed_bytes,
         },
-        "admission_counts": admissions,
-        "fallback_reasons": dict(sorted(fallback_reasons.items())),
         "timings_us": {name: round(value, 6) for name, value in timings.items()},
-        # Kept only until paired validation below, then omitted from the report.
-        "_module_populations": {
-            "resolved": sorted(resolved_modules),
-            "prepared": sorted(prepared_modules),
-            "published": sorted(published_modules),
-        },
-        "_record_populations": {
-            "resolved": sorted(resolved_records),
-            "embedded_reads": sorted(archive_records),
-        },
     }
-
-
-def add_boot_diagnostics(
-    report: dict[str, Any], enabled_text: str, disabled_text: str
-) -> dict[str, Any]:
-    """Add paired same-binary boot-image admission diagnostics."""
-
-    decoded = decode_report(encode_report(report))
-    enabled = parse_boot_diagnostics(enabled_text)
-    disabled = parse_boot_diagnostics(disabled_text)
-    if enabled["admission_counts"]["accepted"] <= 0:
-        raise ReportError("enabled diagnostic transcript accepted no image modules")
-    if disabled["admission_counts"]["accepted"] != 0:
-        raise ReportError("disabled diagnostic transcript accepted image modules")
-    if disabled["admission_counts"]["raw_fallback"] != 0:
-        raise ReportError("disabled diagnostic transcript unexpectedly consulted an image")
-    if (
-        enabled["prepared_modules"] != disabled["prepared_modules"]
-        or enabled["unique_modules"] != disabled["unique_modules"]
-        or enabled["resolved_modules"] != disabled["resolved_modules"]
-        or enabled["unique_resolved_modules"] != disabled["unique_resolved_modules"]
-        or enabled["published_generations"] != disabled["published_generations"]
-        or enabled["unique_published_modules"] != disabled["unique_published_modules"]
-        or enabled["module_population_sha256"]
-        != disabled["module_population_sha256"]
-        or enabled["_module_populations"] != disabled["_module_populations"]
-        or enabled["record_population_sha256"]
-        != disabled["record_population_sha256"]
-        or enabled["_record_populations"] != disabled["_record_populations"]
-    ):
-        raise ReportError(
-            "enabled and disabled boots have different populations across resolution, "
-            "archive-read, preparation, or publication"
-        )
-    enabled.pop("_module_populations")
-    disabled.pop("_module_populations")
-    enabled.pop("_record_populations")
-    disabled.pop("_record_populations")
-    decoded["boot_image_diagnostics"] = {
-        "enabled": enabled,
-        "disabled": disabled,
-    }
-    return decoded
 
 
 def _logical_perf_event(raw: str) -> str | None:
@@ -1239,25 +838,13 @@ def parse_resource_summary(payload: str) -> dict[str, Any]:
     return result
 
 
-def add_full_evidence(
-    report: dict[str, Any],
-    enabled_perf: str,
-    disabled_perf: str,
-    enabled_resources: str,
-    disabled_resources: str,
-) -> dict[str, Any]:
+def add_full_evidence(report: dict[str, Any], perf: str, resources: str) -> dict[str, Any]:
     """Add optional counter and exact-child resource observations."""
 
     decoded = decode_report(encode_report(report))
     decoded["full_evidence"] = {
-        "enabled": {
-            "perf": parse_perf_stat(enabled_perf),
-            "resources": parse_resource_summary(enabled_resources),
-        },
-        "disabled": {
-            "perf": parse_perf_stat(disabled_perf),
-            "resources": parse_resource_summary(disabled_resources),
-        },
+        "perf": parse_perf_stat(perf),
+        "resources": parse_resource_summary(resources),
     }
     return decoded
 
@@ -1272,15 +859,11 @@ def _validate_spot_optional_payloads(report: dict[str, Any]) -> None:
                 "unique_modules",
                 "resolved_modules",
                 "unique_resolved_modules",
-                "published_generations",
-                "unique_published_modules",
                 "module_population_sha256",
                 "record_population_sha256",
                 "resolved_sources",
                 "compression_counts",
                 "bytes",
-                "admission_counts",
-                "fallback_reasons",
                 "timings_us",
             },
             "production-default spot diagnostic",
@@ -1288,7 +871,6 @@ def _validate_spot_optional_payloads(report: dict[str, Any]) -> None:
         population_pairs = (
             ("prepared_modules", "unique_modules"),
             ("resolved_modules", "unique_resolved_modules"),
-            ("published_generations", "unique_published_modules"),
         )
         for total_field, unique_field in population_pairs:
             total = _require_positive_integer(diagnostic[total_field], f"diagnostic {total_field}")
@@ -1297,7 +879,7 @@ def _validate_spot_optional_payloads(report: dict[str, Any]) -> None:
                 raise ReportError(f"diagnostic {unique_field} exceeds {total_field}")
         module_hashes = _require_exact_keys(
             diagnostic["module_population_sha256"],
-            {"resolved", "prepared", "published"},
+            {"resolved", "prepared"},
             "diagnostic module_population_sha256",
         )
         record_hashes = _require_exact_keys(
@@ -1334,33 +916,9 @@ def _validate_spot_optional_payloads(report: dict[str, Any]) -> None:
         )
         for name, count in byte_counts.items():
             _require_positive_integer(count, f"diagnostic bytes.{name}")
-        admissions = _require_exact_keys(
-            diagnostic["admission_counts"],
-            {"accepted", "raw_fallback", "not_considered"},
-            "diagnostic admission_counts",
-        )
-        for name, count in admissions.items():
-            _non_negative_integer(count, f"diagnostic admission_counts.{name}")
-        if sum(admissions.values()) != diagnostic["prepared_modules"]:
-            raise ReportError("diagnostic admissions do not match prepared_modules")
-        if admissions["accepted"] != 0:
-            raise ReportError("production-default spot diagnostic accepted image modules")
-        if admissions["raw_fallback"] != 0:
-            raise ReportError("production-default spot diagnostic consulted a BootImage")
-        if admissions["not_considered"] <= 0:
-            raise ReportError("production-default spot diagnostic has no NotConsidered modules")
-        fallback = diagnostic["fallback_reasons"]
-        if not isinstance(fallback, dict) or any(
-            not isinstance(reason, str) or not reason for reason in fallback
-        ):
-            raise ReportError("diagnostic fallback_reasons has an invalid shape")
-        for reason, count in fallback.items():
-            _require_positive_integer(count, f"diagnostic fallback reason {reason!r}")
-        if sum(fallback.values()) != admissions["raw_fallback"]:
-            raise ReportError("diagnostic fallback reasons do not match raw_fallback")
         timings = _require_exact_keys(
             diagnostic["timings_us"],
-            {"resolve", "archive_read", "parse", "lower", "prepare", "publish"},
+            {"resolve", "archive_read"},
             "diagnostic timings_us",
         )
         for name, value in timings.items():
@@ -1384,12 +942,7 @@ def _validate_spot_optional_payloads(report: dict[str, Any]) -> None:
             raise ReportError("production-default spot requires ten wall observations")
         samples: list[float] = []
         for sequence, observation in enumerate(observations, 1):
-            if not isinstance(observation, dict) or set(observation) != {
-                "sequence",
-                "row",
-                "repetition",
-                "milliseconds",
-            }:
+            if not isinstance(observation, dict) or set(observation) != WALL_OBSERVATION_FIELDS:
                 raise ReportError("production-default spot wall observation has an invalid shape")
             if observation["sequence"] != sequence:
                 raise ReportError("production-default spot wall sequence is not contiguous")
@@ -1402,34 +955,7 @@ def _validate_spot_optional_payloads(report: dict[str, Any]) -> None:
                     observation["milliseconds"], f"spot wall observation {sequence}"
                 )
             )
-        summary = wall["summary"]
-        if not isinstance(summary, dict) or set(summary) != {
-            "samples_ms",
-            "median_ms",
-            "median_absolute_deviation_ms",
-            "minimum_ms",
-            "maximum_ms",
-        }:
-            raise ReportError("production-default spot wall summary has an invalid shape")
-        if summary["samples_ms"] != samples:
-            raise ReportError("production-default spot wall summary changed its samples")
-        middle = statistics.median(samples)
-        expected = {
-            "median_ms": middle,
-            "median_absolute_deviation_ms": statistics.median(
-                abs(value - middle) for value in samples
-            ),
-            "minimum_ms": min(samples),
-            "maximum_ms": max(samples),
-        }
-        for field, value in expected.items():
-            if not math.isclose(
-                _validated_number(summary[field], f"spot wall {field}"),
-                value,
-                rel_tol=0.0,
-                abs_tol=1e-12,
-            ):
-                raise ReportError(f"production-default spot wall has inconsistent {field}")
+        _require_consistent_summary(wall["summary"], samples, "production-default spot wall")
 
     evidence = report.get("production_full_evidence")
     if evidence is not None:
@@ -1500,7 +1026,7 @@ def _validate_spot_optional_payloads(report: dict[str, Any]) -> None:
             {"path", "sha256", "bytes"},
             "production-default spot post-measurement binary",
         )
-        subject = report["provenance"]["subject"]
+        subject = report["subject"]
         _require_nonempty_string(post_binary["path"], "post-measurement binary path")
         _require_sha256(post_binary["sha256"], "post-measurement binary digest")
         _require_positive_integer(post_binary["bytes"], "post-measurement binary bytes")
@@ -1539,13 +1065,10 @@ def decode_spot_report(payload: str, *, complete: bool = False) -> dict[str, Any
 
 
 def add_spot_diagnostic(report: dict[str, Any], text: str) -> dict[str, Any]:
-    """Add the one production raw-archive admission transcript."""
+    """Add the one production module-load transcript."""
 
     decoded = decode_spot_report(encode_report(report))
-    diagnostic = parse_boot_diagnostics(text)
-    diagnostic.pop("_module_populations")
-    diagnostic.pop("_record_populations")
-    decoded["production_diagnostic"] = diagnostic
+    decoded["production_diagnostic"] = parse_boot_diagnostics(text)
     decode_spot_report(encode_report(decoded))
     return decoded
 
@@ -1575,24 +1098,11 @@ def add_spot_wall(
             }
         )
         samples.append(elapsed)
-    if samples:
-        middle = statistics.median(samples)
-        summary = {
-            "samples_ms": samples,
-            "median_ms": middle,
-            "median_absolute_deviation_ms": statistics.median(
-                abs(value - middle) for value in samples
-            ),
-            "minimum_ms": min(samples),
-            "maximum_ms": max(samples),
-        }
-    else:
-        summary = {}
     decoded["production_wall"] = {
         "row": SPOT_PROCESS_ROW,
         "order": "sequential repetitions 1..10",
         "observations": checked,
-        "summary": summary,
+        "summary": _wall_summary(samples) if samples else {},
     }
     decode_spot_report(encode_report(decoded))
     return decoded
@@ -1653,29 +1163,13 @@ def _parse_args() -> argparse.Namespace:
         type=Path,
         help="read ordered sequence/name/repetition/milliseconds TSV observations",
     )
-    wall.add_argument(
-        "--require-pair",
-        action="append",
-        default=[],
-        metavar="BASE",
-        help="require BASE and BASE_image_disabled rows",
-    )
-
-    diagnostics = subcommands.add_parser(
-        "add-diagnostics", help="add paired boot-image trace summaries"
-    )
-    diagnostics.add_argument("--report", required=True, type=Path)
-    diagnostics.add_argument("--enabled-log", required=True, type=Path)
-    diagnostics.add_argument("--disabled-log", required=True, type=Path)
 
     evidence = subcommands.add_parser(
-        "add-full-evidence", help="add paired perf and resource observations"
+        "add-full-evidence", help="add perf and resource observations"
     )
     evidence.add_argument("--report", required=True, type=Path)
-    evidence.add_argument("--enabled-perf", required=True, type=Path)
-    evidence.add_argument("--disabled-perf", required=True, type=Path)
-    evidence.add_argument("--enabled-resources", required=True, type=Path)
-    evidence.add_argument("--disabled-resources", required=True, type=Path)
+    evidence.add_argument("--perf", required=True, type=Path)
+    evidence.add_argument("--resources", required=True, type=Path)
 
     spot_build = subcommands.add_parser(
         "spot-build", help="build a production-default spot report"
@@ -1684,7 +1178,7 @@ def _parse_args() -> argparse.Namespace:
     spot_build.add_argument("--subject-json", required=True)
 
     spot_diagnostic = subcommands.add_parser(
-        "spot-add-diagnostic", help="add the production admission transcript"
+        "spot-add-diagnostic", help="add the production module-load transcript"
     )
     spot_diagnostic.add_argument("--report", required=True, type=Path)
     spot_diagnostic.add_argument("--log", required=True, type=Path)
@@ -1802,33 +1296,16 @@ def main() -> int:
             observations = parse_wall_observations_tsv(
                 args.samples_file.read_text(encoding="utf-8")
             )
-            print(
-                encode_report(
-                    add_wall_observations(report, observations, args.require_pair)
-                )
-            )
+            print(encode_report(add_wall_observations(report, observations)))
             return 0
 
-        if args.command == "add-diagnostics":
-            print(
-                encode_report(
-                    add_boot_diagnostics(
-                        report,
-                        args.enabled_log.read_text(encoding="utf-8", errors="replace"),
-                        args.disabled_log.read_text(encoding="utf-8", errors="replace"),
-                    )
-                )
-            )
-            return 0
         if args.command == "add-full-evidence":
             print(
                 encode_report(
                     add_full_evidence(
                         report,
-                        args.enabled_perf.read_text(encoding="utf-8", errors="replace"),
-                        args.disabled_perf.read_text(encoding="utf-8", errors="replace"),
-                        args.enabled_resources.read_text(encoding="utf-8"),
-                        args.disabled_resources.read_text(encoding="utf-8"),
+                        args.perf.read_text(encoding="utf-8", errors="replace"),
+                        args.resources.read_text(encoding="utf-8"),
                     )
                 )
             )

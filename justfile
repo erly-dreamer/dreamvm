@@ -168,7 +168,6 @@ gate: _guard-cargo-target
     sweep_step "process-density harness tests" 'python3 -B -m unittest scripts/test_perf_process_density.py'
     sweep_step "formatting" 'cargo fmt --check --all'
     sweep_step "clippy (workspace)" 'cargo clippy --workspace --all-targets -- -D warnings'
-    sweep_step "boot-image schema golden" 'cargo test -p dreamvm-boot-image --lib --tests --no-fail-fast'
     sweep_step "clippy (rustler serde)" 'cargo clippy -p rustler --features serde --all-targets -- -D warnings'
     # Bin targets are doc-linted in their own pass, before the lib pass. Doing
     # both in one invocation trips cargo issue 6313: `dreamvm-cli`'s `dreamvm`

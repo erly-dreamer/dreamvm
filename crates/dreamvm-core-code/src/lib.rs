@@ -46,7 +46,7 @@ pub use bundle::{
 };
 pub use code_path::{
     CodePath, CodePathSources, ModuleReadError, ModuleReadErrorKind, ModuleSourceKind,
-    OBJFILE_EXTENSION, RawBootImageAttachment, ResolvedModule, ResolvedRawBootImageOrigin,
+    OBJFILE_EXTENSION, ResolvedModule,
 };
 pub use embedded::{
     EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive, EmbeddedFileMetadata,

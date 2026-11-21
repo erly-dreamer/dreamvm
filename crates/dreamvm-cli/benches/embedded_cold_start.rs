@@ -13,9 +13,8 @@
 //   validates a `RuntimeBundle` from the exact OTP ZIP compiled into this
 //   benchmark by `dreamvm-cli`'s production build script.
 // - `cold_start_integrated/embedded_otp_boot_to_ready_image_disabled` boots the
-//   production-default raw archive from the same executable, with no BootImage
-//   attached. No build produces a BootImage, so the historical image-enabled
-//   `embedded_otp_boot_to_ready` row is not measured.
+//   production-default raw archive from the same executable. Its name keeps the
+//   historical row's: the pre-lowered BootImage it was compared against is retired.
 //
 // `BatchSize::PerIteration` makes Criterion end each measurement before it
 // drops the returned `Vm`, so VM teardown is outside the boot rows.
@@ -32,7 +31,7 @@ use dreamvm_cli::{ApplicationBundle, RuntimeBundle, RuntimeProfile, compiled_run
 use dreamvm_core_code::EMBEDDED_OTP_ROOT;
 use dreamvm_test_toolchain::OtpInstallation;
 
-fn embedded_otp_bundle_without_image() -> RuntimeBundle {
+fn embedded_otp_bundle() -> RuntimeBundle {
     compiled_runtime_bundle(RuntimeProfile::Otp, ApplicationBundle::empty())
         .expect("the benchmark must be built with embedded OTP and without embedded Elixir")
 }
@@ -68,11 +67,7 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
         .expect("the selected OTP root must contain application ebin directories");
 
     // Validate the production default before Criterion starts.
-    let production = embedded_otp_bundle_without_image();
-    assert!(
-        !production.has_otp_boot_image(),
-        "the production bundle must leave any BootImage detached"
-    );
+    let production = embedded_otp_bundle();
 
     let disk_bindir = otp
         .root()
@@ -100,7 +95,7 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
     });
 
     group.bench_function("embedded_otp_bundle_construct", |b| {
-        b.iter(|| black_box(embedded_otp_bundle_without_image()));
+        b.iter(|| black_box(embedded_otp_bundle()));
     });
 
     group.bench_function("embedded_otp_boot_to_ready_image_disabled", |b| {

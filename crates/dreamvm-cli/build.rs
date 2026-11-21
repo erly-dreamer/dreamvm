@@ -6,9 +6,6 @@
 //!     written to `$OUT_DIR/embedded_otp.zip`. The exact no-dot boot BEAM set is
 //!     Stored by default after measurement; every other entry remains Deflated,
 //!     and `DREAM_EMBED_OTP_ZIP_POLICY=deflated` selects the compact opt-out.
-//!   - `embedded-otp`: a deterministic BootImage for the finalized ZIP's
-//!     authoritative no-dot `primLoad` set, written beside it as
-//!     `$OUT_DIR/embedded_boot_image.bin`.
 //!   - `embedded-elixir`: the pinned Elixir stdlib
 //!     (`lib/{elixir,eex,ex_unit,iex,logger,mix}/ebin` + each app's `priv`),
 //!     written to `$OUT_DIR/embedded_elixir.zip`.
@@ -45,10 +42,8 @@
 //! would re-stat the whole install every build) -- an install is immutable per
 //! version, so the version stamp is the correctness key. Bump a pinned version
 //! (a new root/version) and the stamp mismatch forces a repack.
-//! A distribution build regenerates the BootImage from the finalized ZIP and
-//! writes only when its canonical bytes change. A generated application carries
-//! the exact sibling bytes and this script verifies their archive pairing before
-//! copying them into its own output directory.
+//! A generated application carries the exact archive bytes of the distribution
+//! that assembled it, and this script copies them into its own output directory.
 //!
 //! ## Version guard
 //!
@@ -289,7 +284,7 @@ fn embed_source() {
 /// stamp still matches `(build-script hash, root, version, licenses-mtime)`.
 ///
 /// The build-source hash makes a packing-LOGIC change self-invalidate: any edit
-/// to `build.rs`, `build_support.rs`, or `boot_image_producer.rs` changes the
+/// to `build.rs` or `build_support.rs` changes the
 /// hash, so the stamp mismatches and forces a repack even when the source
 /// root/version is unchanged. No `rerun-if-changed` over the source tree.
 fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: OtpZipPolicy) {

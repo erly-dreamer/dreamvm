@@ -68,16 +68,9 @@ This is the application-assembly path. Building a DREAM distribution with a
 different OTP or Elixir version still needs those inputs on the build host.
 Finer-grained runtime-content selection is not implemented yet.
 
-An OTP or Elixir runtime also carries a deterministic BootImage beside its
-finalized OTP archive. It is precomputed module preparation for the small,
-fixed set that OTP itself names in `no_dot_erlang.script`; DREAM does not
-maintain a separate module list. Generated and ejected projects still copy the
-exact archive and image together.
-
-There is no user-facing image switch to manage. Normal stock and generated
-runtime bundles do not attach the BootImage: they load the authoritative raw
-BEAM bytes. Filesystem paths, `.ez` files, escripts, and explicit byte loading
-likewise remain on the ordinary raw path.
+Stock and generated runtime bundles load the raw BEAM bytes of their
+archives, as filesystem paths, `.ez` files, escripts, and explicit byte loading
+do.
 
 The bounded archive change that stores only OTP's 202 boot-selected BEAM
 entries improved startup and is now the source-pack default;

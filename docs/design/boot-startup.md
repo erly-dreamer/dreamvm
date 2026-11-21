@@ -7,16 +7,14 @@ optimization needs a current attributed cost.
 ## Current decision
 
 Keep the measured bounded Stored archive policy as the production default and
-the explicit compact all-Deflated alternative. Production bundles do not attach
-BootImage automatically. The measured image-activation counterfactual regresses
-startup.
-
-The [quiet-host result](../perf/runs/boot-image-cold-start-2026-07-22.md) and
-[production-default check](../perf/runs/production-default-cold-start-spot-2026-07-22.md)
-own those measurements.
-[ADR 0039](../decisions/0039-canonical-pre-lowered-boot-image.md) owns
-exact-source artifact admission. BootImage production and generated-project
-carriage remain dormant; diagnostic activation is separate from production.
+the explicit compact all-Deflated alternative. Every runtime loads the raw BEAM
+bytes of its archive. The pre-lowered BootImage that
+[ADR 0039](../decisions/0039-canonical-pre-lowered-boot-image.md) admitted is
+retired: its measured activation regressed startup
+([quiet-host result](../perf/runs/boot-image-cold-start-2026-07-22.md),
+[production-default check](../perf/runs/production-default-cold-start-spot-2026-07-22.md)),
+the `CoreVm` cutover removed its producer, and its envelope crate, bundle
+attachment and diagnostic switch are deleted.
 
 ## Elixir CLI activation
 
@@ -101,19 +99,6 @@ the same way before it runs its function, and runs it over
 The maintained `cold_start_integrated` bench rows boot through `init:boot/1`
 to an `-eval` halt. The CLI process wall time before and after the cutover
 still needs a measurement on a quiet host.
-
-## Artifact and cleanup boundary
-
-Dormant production bytes can be removed without changing ordinary raw-BEAM
-loading. Decide which diagnostic producer remains useful, then remove unused
-build-script and generated-project carriage with its affected consumers.
-Confirm ordinary artifact absence and compare bundle/OUT_DIR size and build
-cost. Automatic image activation stays disabled unless new evidence selects it.
-
-The [BootImage scope](../crates/dreamvm-boot-image.md) owns the envelope,
-admission, and raw fallback. The [core-code scope](../crates/dreamvm-core-code.md)
-owns module loading. AOT and BootImage have different artifact, lifetime, and
-acceptance contracts.
 
 ## Measuring a new startup change
 

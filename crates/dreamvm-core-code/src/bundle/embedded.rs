@@ -187,8 +187,7 @@ pub struct EmbeddedArchive {
     /// The ZIP blob: entries keyed by path relative to `root`.
     blob: Arc<std::borrow::Cow<'static, [u8]>>,
     /// SHA-256 of the exact compressed blob, computed at most once across all
-    /// clones. Boot-image admission consults this value for every selected
-    /// module, so recomputing a whole-runtime digest per lookup is not viable.
+    /// clones.
     sha256: Arc<OnceLock<[u8; 32]>>,
     /// The ZIP central directory, parsed once and shared across clones.
     ///

@@ -376,65 +376,11 @@ fn configured_archive_rejects_duplicate_entry_names() {
     assert!(error.contains("duplicate ZIP entry name"));
 }
 
-fn real_boot_archive(script_modules: &[&str], files: &[(&str, &[u8])]) -> Vec<u8> {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    write(&root.join("releases/start_erl.data"), b"14.0 29\n");
-    write(&root.join("releases/29/OTP_VERSION"), b"29.0.5\n");
-    let script = format!(
-        "{{script,{{\"Erlang/OTP\",\"29\"}},[{{path,[\"$ROOT/lib/kernel-1/ebin\"]}},{{primLoad,[{}]}}]}}.\n",
-        script_modules.join(",")
-    );
-    write(
-        &root.join("releases/29/no_dot_erlang.script"),
-        script.as_bytes(),
-    );
-    for (module, bytes) in files {
-        write(
-            &root.join(format!("lib/kernel-1/ebin/{module}.beam")),
-            bytes,
-        );
-    }
-    pack_tree(
-        root,
-        Path::new("/missing-licenses"),
-        "otp",
-        OtpZipPolicy::Deflated,
-    )
-    .unwrap()
-}
-
-#[test]
-fn boot_image_selector_derives_the_sorted_exact_primload_set() {
-    let factorial = dreamvm_test_fixtures::fixture_bytes("factorial");
-    let arith = dreamvm_test_fixtures::fixture_bytes("arith");
-    let archive = real_boot_archive(
-        &["factorial", "arith"],
-        &[("factorial", factorial), ("arith", arith)],
-    );
-    let selected = build_support::select_otp_boot_image_source(&archive).unwrap();
-    assert_eq!(selected.otp_release, "29.0.5");
-    assert_eq!(
-        selected
-            .modules
-            .iter()
-            .map(|module| module.entry.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "lib/kernel-1/ebin/arith.beam",
-            "lib/kernel-1/ebin/factorial.beam",
-        ]
-    );
-    assert_eq!(selected.modules[0].bytes, arith);
-    assert_eq!(selected.modules[1].bytes, factorial);
-}
-
 #[cfg(feature = "embedded-otp")]
 #[test]
 fn real_build_script_artifacts_are_exact_and_reproducible() {
     let out_dir = Path::new(env!("OUT_DIR"));
     let archive = std::fs::read(out_dir.join("embedded_otp.zip")).unwrap();
-    let selected = build_support::select_otp_boot_image_source(&archive).unwrap();
     let stats = build_support::inspect_archive(&archive).unwrap();
 
     assert_eq!(
@@ -446,6 +392,5 @@ fn real_build_script_artifacts_are_exact_and_reproducible() {
         build_support::classify_otp_archive_policy(&archive).unwrap(),
         OtpZipPolicy::BootBeamsStored
     );
-    assert_eq!(selected.modules.len(), 202);
     assert_eq!(stats.stored.entries, 202);
 }

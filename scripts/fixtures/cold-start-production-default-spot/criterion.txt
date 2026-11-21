@@ -1,3 +1,2 @@
 cold_start_integrated/embedded_otp_boot_to_ready_image_disabled
   time:   [90 ms 91 ms 92 ms]
-DREAM_COLD_START_PROVENANCE {"kind":"embedded_otp","archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","archive_bytes":43909120,"ebin_dirs":23,"boot_image":{"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","bytes":11953766,"modules":202},"production_boot_image_attached":false,"enabled_row_activation":"DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE","archive_source":"packed-root","zip_policy":"boot-beams-stored","stored":{"entries":202,"compressed_bytes":2028592,"uncompressed_bytes":2028592},"deflated":{"entries":1326,"compressed_bytes":39880528,"uncompressed_bytes":88132000}}

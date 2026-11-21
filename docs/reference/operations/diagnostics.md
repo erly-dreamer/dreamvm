@@ -166,8 +166,7 @@ high-volume diagnostic targets currently exposed by the runtime:
 | `dreamvm_sched::exceptions` | Raised BEAM exceptions |
 | `dreamvm_resources::trap` | Async operation arm events |
 | `dreamvm_sched::trap_resume` | Async operation resume events |
-| `dreamvm_code_server::boot_image` | Optional image rejection and same-source raw fallback |
-| `dreamvm_code_server::load` | Per-module preparation timing and image admission outcome |
+| `dreamvm_code_server::load` | Each module resolved and prepared |
 | `dreamvm_distribution::dist_send` | Outbound distribution routing |
 | `dreamvm_distribution::pg_payload` | Summaries of `pg` protocol payloads |
 | `dreamvm_node::nodeup` | Node-up delivery |

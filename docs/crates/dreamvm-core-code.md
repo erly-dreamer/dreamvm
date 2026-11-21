@@ -135,9 +135,6 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
 
 ### Deferred (with engineering reason)
 
-- **Pre-lowered boot-image archive serialization.** `CodeModule` currently
-  lowers directly from `.beam` chunks in memory; snapshot serialization awaits
-  re-hosting `dreamvm-boot-image` onto the `BytecodeStream` descriptor format.
 
 ## Runtime stance
 

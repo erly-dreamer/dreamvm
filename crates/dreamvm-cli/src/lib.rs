@@ -1514,11 +1514,7 @@ enum InspectWhat {
 /// `profile` selected from this build's `embedded-otp` / `embedded-elixir`
 /// cargo features does not match the archives actually embedded in this
 /// executable. The same feature flags gate both, so the two stay in sync by
-/// construction; this only fires on a broken build configuration. Also
-/// panics (with a distinct message) if `DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE`
-/// is set, an embedded OTP boot image is found, but `bundle` was not built
-/// with an OTP runtime profile (`with_otp_boot_image` requires one); this
-/// path only runs under the internal boot-image comparison tooling.
+/// construction; this only fires on a broken build configuration.
 fn default_runtime_bundle() -> RuntimeBundle {
     let profile = if cfg!(feature = "embedded-elixir") {
         RuntimeProfile::Elixir
@@ -2539,13 +2535,12 @@ mod unit_tests {
             RuntimeProfile::Minimal
         };
         let bundle = compiled_runtime_bundle(profile, ApplicationBundle::empty()).unwrap();
-        assert!(!bundle.has_otp_boot_image());
+        assert_eq!(bundle.has_otp(), profile != RuntimeProfile::Minimal);
 
         let minimal =
             compiled_runtime_bundle(RuntimeProfile::Minimal, ApplicationBundle::empty()).unwrap();
         assert!(!minimal.has_otp());
         assert!(!minimal.has_elixir());
-        assert!(!minimal.has_otp_boot_image());
     }
 
     // -- argv[0] basename extraction --

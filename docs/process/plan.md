@@ -17,7 +17,7 @@ Waves 0 through 5 (micro-core foundation, actor kernel, register-pinned
 Cranelift JIT, peripheral crate re-hosting, and quiet-host paired-slope
 qualification recorded in [status.md](../perf/status.md)) and Wave 6 Phases 6.1
 through 6.3a (`CoreVm` sole CLI/VM engine, all 12 `dreamvm-bif-*` crates,
-`dreamvm-{ets,etf,distribution,port,node,build,boot-image,code-server-cluster,acceptance}`,
+`dreamvm-{ets,etf,distribution,port,node,build,code-server-cluster,acceptance}`,
 `dreamvm-{resources,nif,rustler-shim,fiber,host-runtime,liveview}`, `xtask`,
 CI, and retired scope documentation) are integrated on `integration/core-vm`
 across both `dreamvm` and `erly`.

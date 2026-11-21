@@ -676,7 +676,6 @@ impl CoreVm {
         tracing::trace!(
             target: "dreamvm_code_server::load",
             module = %mod_name,
-            admission = "not_considered",
             "module prepared"
         );
         let file_reg = Arc::clone(&self.file_registry);
@@ -1295,7 +1294,6 @@ fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLock<CodePath>
                     tracing::trace!(
                         target: "dreamvm_code_server::load",
                         module = %mod_name,
-                        admission = "not_considered",
                         "module prepared"
                     );
                     return Some((bytes, path.to_string_lossy().into_owned()));
@@ -1307,7 +1305,6 @@ fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLock<CodePath>
                     tracing::trace!(
                         target: "dreamvm_code_server::load",
                         module = %mod_name,
-                        admission = "not_considered",
                         "module prepared"
                     );
                     return Some((bytes, candidate.to_string_lossy().into_owned()));
@@ -1320,7 +1317,6 @@ fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLock<CodePath>
             tracing::trace!(
                 target: "dreamvm_code_server::load",
                 module = %mod_name,
-                admission = "not_considered",
                 "module prepared"
             );
             (

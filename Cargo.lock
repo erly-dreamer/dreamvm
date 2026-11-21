@@ -1341,18 +1341,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-boot-image"
-version = "0.8.0-dev"
-dependencies = [
- "dreamvm-core-code",
- "dreamvm-core-word",
- "dreamvm-test-fixtures",
- "dreamvm-test-toolchain",
- "sha2",
- "thiserror",
-]
-
-[[package]]
 name = "dreamvm-build"
 version = "0.8.0-dev"
 dependencies = [
@@ -1378,7 +1366,6 @@ dependencies = [
  "dreamvm-alloc",
  "dreamvm-bif-erlang",
  "dreamvm-bif-inet",
- "dreamvm-boot-image",
  "dreamvm-build",
  "dreamvm-config",
  "dreamvm-core-actor",
@@ -1534,6 +1521,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-test-toolchain",
  "rustix",
+ "tracing",
 ]
 
 [[package]]

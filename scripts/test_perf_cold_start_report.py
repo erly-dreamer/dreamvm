@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from perf_cold_start_report import (  # noqa: E402
     ReportError,
-    add_boot_diagnostics,
     add_full_evidence,
     add_spot_diagnostic,
     add_spot_binary_verification,
@@ -41,7 +40,6 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures/cold-start-production-def
 ROWS = [
     "cold_start_integrated/disk_otp_boot_to_ready",
     "cold_start_integrated/embedded_otp_bundle_construct",
-    "cold_start_integrated/embedded_otp_boot_to_ready",
     "cold_start_integrated/embedded_otp_boot_to_ready_image_disabled",
 ]
 
@@ -68,49 +66,26 @@ def row(name: str, low: str, middle: str, high: str, unit: str) -> str:
     return f"{name}\n  time:   [{low} {unit} {middle} {unit} {high} {unit}]\n"
 
 
-def provenance(policy: str = "deflated") -> str:
-    return (
-        'DREAM_COLD_START_PROVENANCE {"kind":"embedded_otp",'
-        '"archive_sha256":"abc","archive_bytes":42,"ebin_dirs":3,'
-        '"boot_image":{"sha256":"'
-        + "ab" * 32
-        + '","bytes":123,"modules":17},'
-        '"production_boot_image_attached":false,'
-        '"enabled_row_activation":"DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE",'
-        f'"archive_source":"packed-root","zip_policy":"{policy}",'
-        '"stored":{"entries":0,"compressed_bytes":0,"uncompressed_bytes":0},'
-        '"deflated":{"entries":7,"compressed_bytes":31,'
-        '"uncompressed_bytes":52}}\n'
-    )
-
-
 def subject(policy: str = "deflated") -> dict[str, object]:
     return {
         "git_revision": "deadbeef",
         "otp_root": "/opt/otp 29",
         "otp_zip_policy": policy,
-        "production_boot_image_attached": False,
-        "enabled_row_activation": "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1",
         "wall_repetitions": 3,
-        "wall_pair_schedule": "AB/BA alternating per repetition, enabled first",
     }
 
 
-def paired_observations(base: str = "gleam_run_warm") -> list[dict[str, object]]:
-    disabled = f"{base}_image_disabled"
-    rows = [base, disabled, disabled, base, base, disabled]
-    repetitions = [1, 1, 2, 2, 3, 3]
-    milliseconds = [1.0, 2.0, 4.0, 3.0, 100.0, 6.0]
+def wall_observations(
+    row_name: str = "gleam_run_warm", milliseconds: tuple[float, ...] = (1.0, 3.0, 100.0)
+) -> list[dict[str, object]]:
     return [
         {
-            "sequence": sequence,
+            "sequence": repetition,
             "row": row_name,
             "repetition": repetition,
             "milliseconds": elapsed,
         }
-        for sequence, (row_name, repetition, elapsed) in enumerate(
-            zip(rows, repetitions, milliseconds), 1
-        )
+        for repetition, elapsed in enumerate(milliseconds, 1)
     ]
 
 
@@ -121,18 +96,22 @@ class CriterionParserTests(unittest.TestCase):
                 row(ROWS[0], "450", "500", "550", "ns"),
                 "cold_start_integrated/not_disk_otp_boot_to_ready\n  time: [1 ms 2 ms 3 ms]\n",
                 row(ROWS[1], "0.08", "0.09", "0.10", "s"),
-                "\x1b[32m" + row(ROWS[2], "950", "1000", "1050", "us") + "\x1b[0m",
-                row(ROWS[3], "850", "900", "950", "µs").replace("\n", "\r"),
+                "\x1b[32m"
+                + row(ROWS[2], "950", "1000", "1050", "µs").replace("\n", "\r")
+                + "\x1b[0m",
             ]
         )
         parsed = parse_criterion_rows([output], ROWS)
         self.assertEqual(parsed[ROWS[0]], 0.0005)
         self.assertEqual(parsed[ROWS[1]], 90.0)
         self.assertEqual(parsed[ROWS[2]], 1.0)
-        self.assertEqual(parsed[ROWS[3]], 0.9)
         estimates = parse_criterion_estimates([output], ROWS)
         self.assertEqual(
             estimates[ROWS[2]], {"lower": 0.95, "point": 1.0, "upper": 1.05}
+        )
+        self.assertEqual(
+            parse_criterion_rows([row(ROWS[0], "8", "9", "10", "us")], [ROWS[0]]),
+            {ROWS[0]: 0.009},
         )
 
     def test_duplicate_row_is_rejected(self) -> None:
@@ -156,41 +135,46 @@ class CriterionParserTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
-    def test_provenance_round_trip(self) -> None:
-        output = row(ROWS[0], "1", "2", "3", "ms") + provenance()
+    def test_report_round_trip(self) -> None:
+        output = row(ROWS[0], "1", "2", "3", "ms")
         report_subject = subject()
         report = build_report([output], [ROWS[0]], report_subject)
-        report = add_wall_observations(
-            report, paired_observations(), ["gleam_run_warm"]
-        )
+        report = add_wall_observations(report, wall_observations())
         self.assertEqual(decode_report(encode_report(report)), report)
-        self.assertEqual(report["provenance"]["subject"], report_subject)
         self.assertEqual(
-            report["provenance"]["embedded_archive"]["archive_sha256"], "abc"
+            set(report),
+            {
+                "schema_version",
+                "rows_ms",
+                "criterion_estimates_ms",
+                "subject",
+                "wall_rows_ms",
+                "wall_evidence",
+                "wall_observations",
+            },
         )
+        self.assertEqual(report["subject"], report_subject)
         self.assertEqual(report["wall_rows_ms"]["gleam_run_warm"], 3.0)
         self.assertEqual(
             report["criterion_estimates_ms"][ROWS[0]],
             {"lower": 1.0, "point": 2.0, "upper": 3.0},
         )
 
-    def test_duplicate_or_missing_provenance_is_rejected(self) -> None:
+    def test_subject_requires_a_known_otp_zip_policy(self) -> None:
         timed = row(ROWS[0], "1", "2", "3", "ms")
-        with self.assertRaisesRegex(ReportError, "found 0"):
+        with self.assertRaisesRegex(ReportError, "otp_zip_policy"):
             build_report([timed], [ROWS[0]], {})
-        record = provenance()
-        with self.assertRaisesRegex(ReportError, "found 2"):
-            build_report([timed + record + record], [ROWS[0]], subject())
-
-    def test_malformed_provenance_is_rejected(self) -> None:
-        output = row(ROWS[0], "1", "2", "3", "ms")
-        output += "DREAM_COLD_START_PROVENANCE {bad json}\n"
-        with self.assertRaisesRegex(ReportError, "malformed benchmark provenance"):
-            build_report([output], [ROWS[0]], {})
+        with self.assertRaisesRegex(ReportError, "otp_zip_policy"):
+            build_report([timed], [ROWS[0]], subject("stored-everything"))
+        self.assertEqual(
+            build_report([timed], [ROWS[0]], subject("boot-beams-stored"))["subject"][
+                "otp_zip_policy"
+            ],
+            "boot-beams-stored",
+        )
 
     def test_invalid_criterion_payload_is_rejected_on_decode(self) -> None:
         output = row(ROWS[0], "1", "2", "3", "ms")
-        output += provenance()
         report = build_report([output], [ROWS[0]], subject())
         report["criterion_estimates_ms"][ROWS[0]]["point"] = 4.0
         with self.assertRaisesRegex(ReportError, "unordered interval"):
@@ -211,40 +195,10 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ReportError, "finite non-negative"):
             decode_report(encode_report(report))
 
-    def test_policy_mismatch_is_rejected(self) -> None:
-        output = row(ROWS[0], "1", "2", "3", "ms") + provenance(
-            "boot-beams-stored"
-        )
-        with self.assertRaisesRegex(ReportError, "does not match"):
-            build_report([output], [ROWS[0]], subject("deflated"))
-
-    def test_production_image_semantics_are_required_in_provenance(self) -> None:
-        timed = row(ROWS[0], "1", "2", "3", "ms")
-        attached = provenance().replace(
-            '"production_boot_image_attached":false',
-            '"production_boot_image_attached":true',
-        )
-        with self.assertRaisesRegex(ReportError, "detached production image"):
-            build_report([timed + attached], [ROWS[0]], subject())
-
-        wrong_subject = subject()
-        wrong_subject["enabled_row_activation"] = "old-seam"
-        with self.assertRaisesRegex(ReportError, "enabled-row activation"):
-            build_report([timed + provenance()], [ROWS[0]], wrong_subject)
-
-    def test_invalid_method_statistics_are_rejected(self) -> None:
-        output = row(ROWS[0], "1", "2", "3", "ms") + provenance().replace(
-            '"entries":0', '"entries":-1', 1
-        )
-        with self.assertRaisesRegex(ReportError, "stored.entries"):
-            build_report([output], [ROWS[0]], subject())
-
-    def test_invalid_boot_image_provenance_is_rejected(self) -> None:
-        output = row(ROWS[0], "1", "2", "3", "ms") + provenance().replace(
-            '"modules":17', '"modules":0'
-        )
-        with self.assertRaisesRegex(ReportError, "boot_image.modules"):
-            build_report([output], [ROWS[0]], subject())
+        report = build_report([output], [ROWS[0]], subject())
+        del report["subject"]
+        with self.assertRaisesRegex(ReportError, "missing its subject"):
+            decode_report(encode_report(report))
 
 
 class ProductionDefaultSpotTests(unittest.TestCase):
@@ -254,7 +208,7 @@ class ProductionDefaultSpotTests(unittest.TestCase):
     def base(self) -> dict[str, object]:
         return build_spot_report(
             [self.fixture("criterion.txt")],
-            __import__("json").loads(self.fixture("subject.json")),
+            json.loads(self.fixture("subject.json")),
         )
 
     def complete(self) -> dict[str, object]:
@@ -265,7 +219,7 @@ class ProductionDefaultSpotTests(unittest.TestCase):
         report = add_spot_full_evidence(
             report, self.fixture("perf.csv"), self.fixture("resources.json")
         )
-        subject_payload = report["provenance"]["subject"]
+        subject_payload = report["subject"]
         report["post_measurement_binary"] = {
             "path": subject_payload["dream_binary"],
             "sha256": subject_payload["dream_binary_sha256"],
@@ -281,19 +235,19 @@ class ProductionDefaultSpotTests(unittest.TestCase):
             {"cold_start_integrated/embedded_otp_boot_to_ready_image_disabled"},
         )
         self.assertEqual(
-            report["provenance"]["subject"]["scrubbed_environment"],
+            report["subject"]["scrubbed_environment"],
             {
                 "DREAM_EMBED_OTP_ROOT": None,
                 "DREAM_EMBED_OTP_ARCHIVE": None,
-                "DREAM_EMBED_OTP_BOOT_IMAGE": None,
                 "DREAM_EMBED_OTP_ZIP_POLICY": None,
-                "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE": None,
             },
         )
-        self.assertIsNone(report["provenance"]["subject"]["otp_zip_selector"])
         self.assertEqual(
-            report["production_diagnostic"]["admission_counts"],
-            {"accepted": 0, "raw_fallback": 0, "not_considered": 1},
+            report["production_diagnostic"]["resolved_sources"],
+            {"embedded_archive": 1},
+        )
+        self.assertEqual(
+            report["production_diagnostic"]["compression_counts"], {"stored": 1}
         )
         self.assertEqual(len(report["production_wall"]["observations"]), 10)
         self.assertEqual(
@@ -301,25 +255,20 @@ class ProductionDefaultSpotTests(unittest.TestCase):
             list(range(1, 11)),
         )
         self.assertEqual(set(report["production_full_evidence"]), {"perf", "resources"})
-        self.assertNotIn("boot_image_diagnostics", report)
-        self.assertNotIn("enabled", report["production_full_evidence"])
 
-    def test_selector_or_enabled_execution_cannot_enter_spot_provenance(self) -> None:
-        subject_payload = __import__("json").loads(self.fixture("subject.json"))
-        subject_payload["otp_zip_selector"] = "boot-beams-stored"
-        with self.assertRaisesRegex(ReportError, "absent OTP ZIP selector"):
+    def test_embed_inputs_and_disk_resolution_cannot_enter_the_spot(self) -> None:
+        subject_payload = json.loads(self.fixture("subject.json"))
+        subject_payload["scrubbed_environment"]["DREAM_EMBED_OTP_ZIP_POLICY"] = "deflated"
+        with self.assertRaisesRegex(ReportError, "every embedded input as scrubbed"):
             build_spot_report([self.fixture("criterion.txt")], subject_payload)
 
-        with self.assertRaisesRegex(ReportError, "accepted image modules"):
-            add_spot_diagnostic(
-                self.base(),
-                self.fixture("diagnostic.jsonl").replace(
-                    '"admission":"not_considered"', '"admission":"accepted"'
-                ).replace(
-                    '{"target":"dreamvm_code_server::load","fields":{"message":"load","module":"erl_eval","parse_us":10,"lower_us":20}}\n',
-                    "",
-                ),
-            )
+        disk_boot = "".join(
+            line + "\n"
+            for line in self.fixture("diagnostic.jsonl").splitlines()
+            if '"embedded module read"' not in line
+        ).replace('"source":"embedded_archive"', '"source":"filesystem"')
+        with self.assertRaisesRegex(ReportError, "only from the embedded archive"):
+            add_spot_diagnostic(self.base(), disk_boot)
 
     def test_spot_requires_ten_ordered_samples_and_full_evidence(self) -> None:
         observations = parse_wall_observations_tsv(self.fixture("wall.tsv"))
@@ -343,29 +292,22 @@ class ProductionDefaultSpotTests(unittest.TestCase):
             decode_spot_report(encode_report(report), complete=True)
 
         report = self.complete()
-        del report["provenance"]
+        del report["subject"]
         with self.assertRaisesRegex(ReportError, "top-level shape"):
             decode_spot_report(encode_report(report), complete=True)
 
         report = self.complete()
-        del report["provenance"]["subject"]["otp_pin"]
+        del report["subject"]["otp_pin"]
         with self.assertRaisesRegex(ReportError, "subject.*invalid shape"):
             decode_spot_report(encode_report(report), complete=True)
 
         report = self.complete()
-        report["provenance"]["subject"]["built_binary"]["bytes"] += 1
+        report["subject"]["built_binary"]["bytes"] += 1
         with self.assertRaisesRegex(ReportError, "snapshot does not match"):
             decode_spot_report(encode_report(report), complete=True)
 
         report = self.complete()
-        del report["provenance"]["embedded_archive"]["ebin_dirs"]
-        with self.assertRaisesRegex(ReportError, "archive.*invalid shape"):
-            decode_spot_report(encode_report(report), complete=True)
-
-        report = self.complete()
-        report["production_diagnostic"] = {
-            "admission_counts": {"accepted": 0, "raw_fallback": 0, "not_considered": 1}
-        }
+        report["production_diagnostic"] = {"prepared_modules": 1}
         with self.assertRaisesRegex(ReportError, "diagnostic.*invalid shape"):
             decode_spot_report(encode_report(report), complete=True)
 
@@ -377,6 +319,11 @@ class ProductionDefaultSpotTests(unittest.TestCase):
         report = self.complete()
         del report["production_full_evidence"]["resources"]["max_rss_kb"]
         with self.assertRaisesRegex(ReportError, "resources.*invalid shape"):
+            decode_spot_report(encode_report(report), complete=True)
+
+        report = self.complete()
+        report["production_wall"]["summary"]["median_ms"] = 1.0
+        with self.assertRaisesRegex(ReportError, "inconsistent median_ms"):
             decode_spot_report(encode_report(report), complete=True)
 
         report = self.complete()
@@ -417,11 +364,11 @@ class ProductionDefaultSpotTests(unittest.TestCase):
             with self.assertRaisesRegex(ReportError, "changed during measurement"):
                 add_spot_binary_verification(report, binary)
 
-    def test_historical_and_spot_schemas_remain_distinct(self) -> None:
-        with self.assertRaisesRegex(ReportError, "schema version 4"):
+    def test_full_and_spot_schemas_remain_distinct(self) -> None:
+        with self.assertRaisesRegex(ReportError, "schema version 5"):
             decode_report(encode_report(self.base()))
         historical = build_report(
-            [row(ROWS[0], "1", "2", "3", "ms") + provenance()],
+            [row(ROWS[0], "1", "2", "3", "ms")],
             [ROWS[0]],
             subject(),
         )
@@ -430,17 +377,14 @@ class ProductionDefaultSpotTests(unittest.TestCase):
 
 
 def trace_event(target: str, **fields: object) -> str:
-    return __import__("json").dumps({"target": target, "fields": fields}) + "\n"
+    return json.dumps({"target": target, "fields": fields}) + "\n"
 
 
 def diagnostic(
-    admission: str,
     module: str = "erl_eval",
     *,
     source: str | None = None,
     compression: str = "deflated",
-    compressed_bytes: int = 60,
-    uncompressed_bytes: int = 100,
 ) -> str:
     source = source or ("filesystem" if module == "file" else "embedded_archive")
     output = trace_event(
@@ -458,129 +402,77 @@ def diagnostic(
             module=module,
             entry=f"lib/kernel/ebin/{module}.beam",
             compression=compression,
-            compressed_bytes=compressed_bytes,
-            uncompressed_bytes=uncompressed_bytes,
+            compressed_bytes=60,
+            uncompressed_bytes=100,
             entry_read_us=7,
         )
     output += trace_event(
         "dreamvm_code_server::load",
         message="module prepared",
         module=module,
-        admission=admission,
-        prepare_us=30,
-    )
-    if admission != "accepted":
-        output += trace_event(
-            "dreamvm_code_server::load",
-            message="load",
-            module=module,
-            parse_us=10,
-            lower_us=20,
-        )
-    if admission == "raw_fallback":
-        output += trace_event(
-            "dreamvm_code_server::boot_image",
-            message="boot-image admission fell back to selected raw BEAM",
-            module=module,
-            reason="raw digest mismatch",
-        )
-    output += trace_event(
-        "dreamvm_code_server::load",
-        message="module generation published",
-        module=module,
-        outcome="loaded",
-        publish_us=3,
     )
     return output
 
 
 class EvidenceTests(unittest.TestCase):
     def report(self) -> dict[str, object]:
-        output = row(ROWS[0], "1", "2", "3", "ms") + provenance()
-        return build_report([output], [ROWS[0]], subject())
+        return build_report([row(ROWS[0], "1", "2", "3", "ms")], [ROWS[0]], subject())
 
-    def test_paired_diagnostics_aggregate_admission_and_stage_totals(self) -> None:
-        enabled = diagnostic("accepted") + diagnostic("not_considered", "file")
-        disabled = diagnostic("not_considered") + diagnostic("not_considered", "file")
-        report = add_boot_diagnostics(self.report(), enabled, disabled)
+    def test_diagnostics_aggregate_sources_reads_and_stage_totals(self) -> None:
+        parsed = parse_boot_diagnostics(diagnostic() + diagnostic("file"))
+        self.assertEqual(parsed["prepared_modules"], 2)
+        self.assertEqual(parsed["resolved_modules"], 2)
         self.assertEqual(
-            report["boot_image_diagnostics"]["enabled"]["admission_counts"],
-            {"accepted": 1, "raw_fallback": 0, "not_considered": 1},
+            parsed["resolved_sources"], {"embedded_archive": 1, "filesystem": 1}
         )
+        self.assertEqual(parsed["compression_counts"], {"deflated": 1})
         self.assertEqual(
-            report["boot_image_diagnostics"]["disabled"]["timings_us"],
-            {
-                "resolve": 10.0,
-                "archive_read": 7.0,
-                "parse": 20.0,
-                "lower": 40.0,
-                "prepare": 60.0,
-                "publish": 6.0,
-            },
+            parsed["bytes"],
+            {"resolved": 200, "archive_compressed": 60, "archive_uncompressed": 100},
+        )
+        self.assertEqual(parsed["timings_us"], {"resolve": 10.0, "archive_read": 7.0})
+        self.assertEqual(
+            set(parsed["module_population_sha256"]), {"resolved", "prepared"}
         )
         self.assertEqual(
-            report["boot_image_diagnostics"]["enabled"]["compression_counts"],
-            {"deflated": 1},
+            set(parsed["record_population_sha256"]), {"resolved", "embedded_reads"}
+        )
+        digests = [
+            *parsed["module_population_sha256"].values(),
+            *parsed["record_population_sha256"].values(),
+        ]
+        self.assertTrue(all(len(digest) == 64 for digest in digests))
+
+    def test_diagnostic_populations_identify_modules_and_records(self) -> None:
+        base = parse_boot_diagnostics(diagnostic())
+        renamed = parse_boot_diagnostics(diagnostic("lists"))
+        recompressed = parse_boot_diagnostics(diagnostic(compression="stored"))
+        self.assertNotEqual(
+            base["module_population_sha256"], renamed["module_population_sha256"]
         )
         self.assertEqual(
-            report["boot_image_diagnostics"]["enabled"]["published_generations"],
-            2,
+            base["module_population_sha256"], recompressed["module_population_sha256"]
         )
-        populations = report["boot_image_diagnostics"]["enabled"]
-        self.assertNotIn("_module_populations", populations)
-        self.assertEqual(
-            set(populations["module_population_sha256"]),
-            {"resolved", "prepared", "published"},
-        )
-        self.assertTrue(
-            all(
-                len(digest) == 64
-                for digest in populations["module_population_sha256"].values()
-            )
-        )
-        self.assertEqual(
-            set(populations["record_population_sha256"]),
-            {"resolved", "embedded_reads"},
-        )
-        self.assertTrue(
-            all(
-                len(digest) == 64
-                for digest in populations["record_population_sha256"].values()
-            )
+        self.assertNotEqual(
+            base["record_population_sha256"]["embedded_reads"],
+            recompressed["record_population_sha256"]["embedded_reads"],
         )
 
-    def test_fallback_reason_histogram_is_preserved(self) -> None:
-        parsed = parse_boot_diagnostics(
-            diagnostic("raw_fallback") + diagnostic("raw_fallback", "file")
+    def test_diagnostics_require_prepared_and_resolved_modules(self) -> None:
+        resolved_only = "".join(
+            line + "\n"
+            for line in diagnostic().splitlines()
+            if '"module prepared"' not in line
         )
-        self.assertEqual(parsed["admission_counts"]["raw_fallback"], 2)
-        self.assertEqual(parsed["fallback_reasons"], {"raw digest mismatch": 2})
-
-    def test_diagnostics_reject_incomplete_raw_and_fallback_records(self) -> None:
-        raw_event = trace_event(
-            "dreamvm_code_server::load",
-            message="load",
-            module="erl_eval",
-            parse_us=10,
-            lower_us=20,
-        )
-        with self.assertRaisesRegex(ReportError, "raw load count"):
-            add_boot_diagnostics(
-                self.report(),
-                diagnostic("accepted"),
-                diagnostic("not_considered").replace(raw_event, ""),
-            )
-        fallback_event = trace_event(
-            "dreamvm_code_server::boot_image",
-            message="boot-image admission fell back to selected raw BEAM",
-            module="erl_eval",
-            reason="raw digest mismatch",
-        )
-        with self.assertRaisesRegex(ReportError, "fallback reasons"):
-            add_boot_diagnostics(
-                self.report(),
-                diagnostic("accepted"),
-                diagnostic("raw_fallback").replace(fallback_event, ""),
+        with self.assertRaisesRegex(ReportError, "no prepared modules"):
+            parse_boot_diagnostics(resolved_only)
+        with self.assertRaisesRegex(ReportError, "no resolved modules"):
+            parse_boot_diagnostics(
+                trace_event(
+                    "dreamvm_code_server::load",
+                    message="module prepared",
+                    module="erl_eval",
+                )
             )
 
     def test_malformed_relevant_diagnostic_json_is_rejected(self) -> None:
@@ -590,80 +482,29 @@ class EvidenceTests(unittest.TestCase):
     def test_embedded_read_requires_an_embedded_resolution(self) -> None:
         with self.assertRaisesRegex(ReportError, "archive reads"):
             parse_boot_diagnostics(
-                diagnostic("not_considered").replace(
+                diagnostic().replace(
                     '"source": "embedded_archive"', '"source": "filesystem"'
                 )
             )
 
-    def test_paired_diagnostics_require_the_same_module_populations(self) -> None:
-        enabled = diagnostic("accepted", "erl_eval") + diagnostic(
-            "not_considered", "file"
-        )
-        disabled = diagnostic("not_considered", "lists") + diagnostic(
-            "not_considered", "file"
-        )
-        with self.assertRaisesRegex(ReportError, "different populations"):
-            add_boot_diagnostics(self.report(), enabled, disabled)
-
-    def test_paired_diagnostics_reject_per_module_source_swaps(self) -> None:
-        enabled = diagnostic(
-            "accepted", "erl_eval", source="embedded_archive"
-        ) + diagnostic("not_considered", "file", source="filesystem")
-        disabled = diagnostic(
-            "not_considered", "erl_eval", source="filesystem"
-        ) + diagnostic("not_considered", "file", source="embedded_archive")
-        with self.assertRaisesRegex(ReportError, "different populations"):
-            add_boot_diagnostics(self.report(), enabled, disabled)
-
-    def test_paired_diagnostics_reject_archive_metadata_mismatch(self) -> None:
-        enabled = diagnostic("accepted", compression="deflated")
-        disabled = diagnostic(
-            "not_considered",
-            compression="stored",
-            compressed_bytes=100,
-            uncompressed_bytes=100,
-        )
-        with self.assertRaisesRegex(ReportError, "different populations"):
-            add_boot_diagnostics(self.report(), enabled, disabled)
-
-    def test_wall_observations_require_enabled_disabled_pairs(self) -> None:
-        with self.assertRaisesRegex(ReportError, "enabled/disabled pairs"):
-            add_wall_observations(
-                self.report(),
-                [
-                    {
-                        "sequence": repetition,
-                        "row": "gleam_run_warm",
-                        "repetition": repetition,
-                        "milliseconds": 1.0,
-                    }
-                    for repetition in range(1, 4)
-                ],
-                ["gleam_run_warm"],
-            )
-        paired = add_wall_observations(
-            self.report(), paired_observations(), ["gleam_run_warm"]
-        )
-        self.assertEqual(paired["wall_rows_ms"]["gleam_run_warm"], 3.0)
-
     def test_wall_observations_retain_order_population_and_robust_spread(self) -> None:
         observations = parse_wall_observations_tsv(
             "1\tgleam_run_warm\t1\t1.0\n"
-            "2\tgleam_run_warm_image_disabled\t1\t2.0\n"
-            "3\tgleam_run_warm_image_disabled\t2\t4.0\n"
-            "4\tgleam_run_warm\t2\t3.0\n"
-            "5\tgleam_run_warm\t3\t100.0\n"
-            "6\tgleam_run_warm_image_disabled\t3\t6.0\n"
+            "2\tgleam_run_warm\t2\t3.0\n"
+            "3\tgleam_run_warm\t3\t100.0\n"
+            "4\tdisk_cli_erl_halt\t1\t2.0\n"
+            "5\tdisk_cli_erl_halt\t2\t4.0\n"
+            "6\tdisk_cli_erl_halt\t3\t6.0\n"
         )
-        report = add_wall_observations(
-            self.report(), observations, ["gleam_run_warm"]
-        )
+        report = add_wall_observations(self.report(), observations)
         self.assertEqual(report["wall_observations"], observations)
         self.assertEqual(
             report["wall_evidence"]["gleam_run_warm"]["samples_ms"],
             [1.0, 3.0, 100.0],
         )
-        self.assertEqual(report["wall_rows_ms"]["gleam_run_warm"], 3.0)
+        self.assertEqual(
+            report["wall_rows_ms"], {"gleam_run_warm": 3.0, "disk_cli_erl_halt": 4.0}
+        )
         self.assertEqual(
             report["wall_evidence"]["gleam_run_warm"][
                 "median_absolute_deviation_ms"
@@ -671,58 +512,33 @@ class EvidenceTests(unittest.TestCase):
             2.0,
         )
 
-    def test_wall_observations_reject_all_a_then_b_order(self) -> None:
-        base = "gleam_run_warm"
-        disabled = f"{base}_image_disabled"
-        observations = [
-            {
-                "sequence": sequence,
-                "row": row_name,
-                "repetition": repetition,
-                "milliseconds": 1.0,
-            }
-            for sequence, (row_name, repetition) in enumerate(
-                [
-                    (base, 1),
-                    (base, 2),
-                    (base, 3),
-                    (disabled, 1),
-                    (disabled, 2),
-                    (disabled, 3),
-                ],
-                1,
-            )
-        ]
-        with self.assertRaisesRegex(ReportError, "does not follow AB/BA order"):
-            add_wall_observations(self.report(), observations, [base])
-
     def test_wall_observations_reject_wrong_repetition_population(self) -> None:
-        observations = paired_observations()[:-2]
         with self.assertRaisesRegex(ReportError, "wall_repetitions"):
-            add_wall_observations(
-                self.report(), observations, ["gleam_run_warm"]
-            )
+            add_wall_observations(self.report(), wall_observations()[:-1])
+        observations = wall_observations()
+        observations[1]["sequence"] = 3
+        with self.assertRaisesRegex(ReportError, "contiguous"):
+            add_wall_observations(self.report(), observations)
 
-    def test_decode_rejects_inconsistent_wall_summary_and_schedule(self) -> None:
-        report = add_wall_observations(
-            self.report(), paired_observations(), ["gleam_run_warm"]
-        )
+    def test_decode_rejects_inconsistent_wall_summary(self) -> None:
+        report = add_wall_observations(self.report(), wall_observations())
         report["wall_evidence"]["gleam_run_warm"]["median_ms"] = 9.0
         with self.assertRaisesRegex(ReportError, "inconsistent median_ms"):
             decode_report(encode_report(report))
 
-        report = add_wall_observations(
-            self.report(), paired_observations(), ["gleam_run_warm"]
-        )
-        report["wall_observations"][0]["row"] = "gleam_run_warm_image_disabled"
-        with self.assertRaisesRegex(ReportError, "wall_repetitions|AB/BA"):
+        report = add_wall_observations(self.report(), wall_observations())
+        report["wall_rows_ms"]["gleam_run_warm"] = 9.0
+        with self.assertRaisesRegex(ReportError, "does not match wall_rows_ms"):
             decode_report(encode_report(report))
 
-        report = add_wall_observations(
-            self.report(), paired_observations(), ["gleam_run_warm"]
-        )
-        report["provenance"]["subject"]["wall_pair_schedule"] = "all A then B"
-        with self.assertRaisesRegex(ReportError, "subject provenance"):
+        report = add_wall_observations(self.report(), wall_observations())
+        report["wall_observations"][0]["row"] = "disk_cli_erl_halt"
+        with self.assertRaisesRegex(ReportError, "wall_repetitions"):
+            decode_report(encode_report(report))
+
+        report = add_wall_observations(self.report(), wall_observations())
+        del report["wall_evidence"]
+        with self.assertRaisesRegex(ReportError, "incomplete wall evidence"):
             decode_report(encode_report(report))
 
     def test_wall_sample_tsv_is_strict(self) -> None:
@@ -806,8 +622,10 @@ class EvidenceTests(unittest.TestCase):
             '{"repetitions":3,"wall_ms_median":4.5,'
             '"minor_faults_median":6,"major_faults_median":0,"max_rss_kb":99}'
         )
-        report = add_full_evidence(self.report(), perf, perf, resources, resources)
-        self.assertEqual(report["full_evidence"]["enabled"]["resources"]["max_rss_kb"], 99.0)
+        report = add_full_evidence(self.report(), perf, resources)
+        self.assertEqual(set(report["full_evidence"]), {"perf", "resources"})
+        self.assertEqual(report["full_evidence"]["resources"]["max_rss_kb"], 99.0)
+        self.assertEqual(decode_report(encode_report(report)), report)
 
 
 if __name__ == "__main__":

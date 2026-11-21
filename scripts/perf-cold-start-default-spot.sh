@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Narrow production-default cold-start spot mode. Invoked by
-# `PRODUCTION_DEFAULT_SPOT=1 scripts/perf-cold-start.sh`; not a standalone A/B.
+# `PRODUCTION_DEFAULT_SPOT=1 scripts/perf-cold-start.sh`.
 
 set -uo pipefail
 
@@ -16,11 +16,8 @@ PROCESS_ROW="embedded_cli_erl_halt_production_default"
 SPOT_EMBED_ENV=(
   DREAM_EMBED_OTP_ROOT
   DREAM_EMBED_OTP_ARCHIVE
-  DREAM_EMBED_OTP_BOOT_IMAGE
   DREAM_EMBED_OTP_ZIP_POLICY
-  DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE
 )
-SPOT_UNSET_ARGS=()
 
 fail() { echo "perf-cold-start: production-default spot: $*" >&2; exit 1; }
 
@@ -35,32 +32,21 @@ case "$DRY_RUN" in
 esac
 
 # The spot subject is defined by absence, not by spelling the current default.
-for name in "${SPOT_EMBED_ENV[@]}"; do
-  unset "$name"
-  SPOT_UNSET_ARGS+=(-u "$name")
-done
+# Every command below inherits this scrubbed environment.
+unset "${SPOT_EMBED_ENV[@]}"
 
 if [ "$DRY_RUN" = 1 ]; then
-  python3 - <<'PYEOF'
-import json, os
-names = [
-    "DREAM_EMBED_OTP_ROOT",
-    "DREAM_EMBED_OTP_ARCHIVE",
-    "DREAM_EMBED_OTP_BOOT_IMAGE",
-    "DREAM_EMBED_OTP_ZIP_POLICY",
-    "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE",
-]
+  python3 - "$INTEGRATED_ROW" "$PROCESS_ROW" "${SPOT_EMBED_ENV[@]}" <<'PYEOF'
+import json, os, sys
+integrated_row, process_row, *names = sys.argv[1:]
 print(json.dumps({
-    "classified_policy": "boot-beams-stored",
-    "criterion_rows": ["cold_start_integrated/embedded_otp_boot_to_ready_image_disabled"],
+    "criterion_rows": [integrated_row],
     "env_unset": names,
     "full_evidence": ["instructions", "cycles", "task-clock", "minor_faults", "major_faults", "peak_rss"],
     "mode": "production_default_spot",
-    "process_rows": ["embedded_cli_erl_halt_production_default"],
+    "process_rows": [process_row],
     "repetitions": 10,
-    "runs_image_enabled": False,
     "scrubbed_environment": {name: os.environ.get(name) for name in names},
-    "selector": None,
     "wall_order": "sequential repetitions 1..10",
 }, sort_keys=True, separators=(",", ":")))
 PYEOF
@@ -141,8 +127,7 @@ PERF_OUT="$SCRATCH/perf.csv"
 RESOURCES_OUT="$SCRATCH/resources.json"
 
 echo "perf-cold-start: production-default spot: building ordinary release..." >&2
-(cd "$ROOT" && env "${SPOT_UNSET_ARGS[@]}" \
-  DREAM_OTP_ROOT="$OTP_ROOT" cargo build --release -p dreamvm-cli) >&2 \
+(cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" cargo build --release -p dreamvm-cli) >&2 \
   || fail "release build failed"
 BUILT_DREAM_BIN="$TARGET_DIR/release/dreamvm"
 [ -x "$BUILT_DREAM_BIN" ] || fail "built binary not found at $BUILT_DREAM_BIN"
@@ -156,7 +141,7 @@ DREAM_BIN="$(realpath -e "$SNAPSHOT_DREAM_BIN")" \
   || fail "cannot canonicalize the production executable snapshot"
 
 echo "perf-cold-start: production-default spot: running one integrated row..." >&2
-if ! (cd "$ROOT" && env "${SPOT_UNSET_ARGS[@]}" DREAM_OTP_ROOT="$OTP_ROOT" \
+if ! (cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" \
   cargo bench -p dreamvm-cli --bench embedded_cold_start \
     --no-default-features --features embedded-otp -- \
     "$INTEGRATED_ROW") >"$INTEGRATED_OUT" 2>&1; then
@@ -192,22 +177,17 @@ PYEOF
 )" || fail "cannot collect CPU provenance"
 SUBJECT_JSON="$(python3 - "$GIT_REVISION" "$OTP_ROOT" "$OTP_PIN" "$OTP_RELEASE" \
   "$OTP_VERSION" "$CARGO_VERSION" "$RUSTC_VERSION" "$PERF_VERSION" "$HOST" \
-  "$CPU_PROVENANCE_JSON" "$DREAM_BIN" "$BINARY_PROVENANCE_JSON" <<'PYEOF'
+  "$CPU_PROVENANCE_JSON" "$DREAM_BIN" "$BINARY_PROVENANCE_JSON" "$INTEGRATED_ROW" \
+  "${SPOT_EMBED_ENV[@]}" <<'PYEOF'
 import json, pathlib, sys
 (git_revision, otp_root, otp_pin, otp_release, otp_version, cargo, rustc,
- perf_version, host, cpu_json, binary, binary_provenance_json) = sys.argv[1:]
+ perf_version, host, cpu_json, binary, binary_provenance_json, integrated_row,
+ *scrubbed) = sys.argv[1:]
 binary_path = pathlib.Path(binary)
 binary_provenance = json.loads(binary_provenance_json)
 measured_binary = binary_provenance["measured_binary"]
 if measured_binary["path"] != str(binary_path):
     raise SystemExit("measured binary provenance changed paths")
-scrubbed = [
-    "DREAM_EMBED_OTP_ROOT",
-    "DREAM_EMBED_OTP_ARCHIVE",
-    "DREAM_EMBED_OTP_BOOT_IMAGE",
-    "DREAM_EMBED_OTP_ZIP_POLICY",
-    "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE",
-]
 scrub = " ".join(f"-u {name}" for name in scrubbed)
 subject = {
     "git_revision": git_revision,
@@ -221,9 +201,6 @@ subject = {
     "perf_version": perf_version,
     "host": host,
     "cpu": json.loads(cpu_json),
-    "otp_zip_selector": None,
-    "otp_zip_policy": "boot-beams-stored",
-    "production_boot_image_attached": False,
     "scrubbed_environment": {name: None for name in scrubbed},
     "wall_repetitions": 10,
     "full_evidence": True,
@@ -233,7 +210,7 @@ subject = {
     "dream_binary_bytes": measured_binary["bytes"],
     "command_descriptions": {
         "release_build": f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo build --release -p dreamvm-cli",
-        "integrated": f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features embedded-otp -- cold_start_integrated/embedded_otp_boot_to_ready_image_disabled",
+        "integrated": f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features embedded-otp -- {integrated_row}",
         "process": f"env -u DREAM_OTP_ROOT {scrub} dreamvm erl -noshell -eval halt(0).",
     },
 }
@@ -245,18 +222,17 @@ python3 "$REPORT_PY" spot-build --bench-output "$INTEGRATED_OUT" \
   --subject-json "$SUBJECT_JSON" >"$BASE_REPORT" \
   || { cat "$INTEGRATED_OUT" >&2; fail "cannot build spot report"; }
 
-TRACE_FILTER='dreamvm_code_server::load=trace,dreamvm_code_server::boot_image=debug'
-env -u DREAM_OTP_ROOT "${SPOT_UNSET_ARGS[@]}" \
-  DREAM_LOG="$TRACE_FILTER" DREAM_LOG_FORMAT=json DREAM_LOG_FILE="$DIAGNOSTIC_LOG" \
+env -u DREAM_OTP_ROOT \
+  DREAM_LOG='dreamvm_code_server::load=trace' DREAM_LOG_FORMAT=json \
+  DREAM_LOG_FILE="$DIAGNOSTIC_LOG" \
   "$DREAM_BIN" erl -noshell -eval 'halt(0).' >/dev/null 2>&1 \
-  || fail "production admission diagnostic failed"
+  || fail "production load diagnostic failed"
 python3 "$REPORT_PY" spot-add-diagnostic --report "$BASE_REPORT" \
   --log "$DIAGNOSTIC_LOG" >"$DIAGNOSTIC_REPORT" \
   || fail "cannot add production diagnostic"
 
 run_production() {
-  env -u DREAM_OTP_ROOT "${SPOT_UNSET_ARGS[@]}" \
-    "$DREAM_BIN" erl -noshell -eval 'halt(0).'
+  env -u DREAM_OTP_ROOT "$DREAM_BIN" erl -noshell -eval 'halt(0).'
 }
 run_production >/dev/null 2>&1 || fail "production warmup failed"
 
@@ -289,25 +265,16 @@ python3 "$REPORT_PY" spot-add-wall --report "$DIAGNOSTIC_REPORT" \
 
 echo "perf-cold-start: production-default spot: collecting counters/resources..." >&2
 perf stat -x, -r 10 -e 'instructions:u,cycles:u,task-clock:u' -o "$PERF_OUT" -- \
-  env -u DREAM_OTP_ROOT "${SPOT_UNSET_ARGS[@]}" \
-  "$DREAM_BIN" erl -noshell -eval 'halt(0).' >/dev/null 2>&1 \
+  env -u DREAM_OTP_ROOT "$DREAM_BIN" erl -noshell -eval 'halt(0).' >/dev/null 2>&1 \
   || fail "production perf stat failed"
 python3 - "$RESOURCES_OUT" "$DREAM_BIN" <<'PYEOF'
-import json, resource, statistics, subprocess, sys, time
+import json, os, pathlib, resource, statistics, subprocess, sys, time
 output, binary = sys.argv[1:]
 wall, minor, major = [], [], []
 max_rss = 0
 command = [binary, "erl", "-noshell", "-eval", "halt(0)."]
-environment = dict(__import__("os").environ)
-for name in (
-    "DREAM_OTP_ROOT",
-    "DREAM_EMBED_OTP_ROOT",
-    "DREAM_EMBED_OTP_ARCHIVE",
-    "DREAM_EMBED_OTP_BOOT_IMAGE",
-    "DREAM_EMBED_OTP_ZIP_POLICY",
-    "DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE",
-):
-    environment.pop(name, None)
+environment = dict(os.environ)
+environment.pop("DREAM_OTP_ROOT", None)
 for _ in range(10):
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     started = time.monotonic_ns()
@@ -327,7 +294,6 @@ summary = {
     "major_faults_median": statistics.median(major),
     "max_rss_kb": max_rss,
 }
-pathlib = __import__("pathlib")
 pathlib.Path(output).write_text(json.dumps(summary, sort_keys=True, separators=(",", ":")), encoding="utf-8")
 PYEOF
 

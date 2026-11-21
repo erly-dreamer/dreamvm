@@ -1,7 +1,13 @@
 # 0039: Canonical pre-lowered boot images
 
-Status: Accepted
+Status: Retired (2026-11-21)
 Date: 2026-07-18
+
+Retired: the measured image activation regressed startup, the `CoreVm`
+cutover removed the image producer, and the envelope crate
+(`dreamvm-boot-image`), `RuntimeBundle` attachment, code-path origin and
+diagnostic activation switch are deleted. Every runtime loads raw BEAM bytes.
+The decision below is kept as history; a revival needs a fresh ADR.
 
 Relates to: ADR 0005 (scope before dependents), ADR 0008 (BEAM
 compatibility), ADR 0010 (runtime code path), ADR 0034 (scheduler-owned code

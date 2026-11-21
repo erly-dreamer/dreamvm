@@ -65,12 +65,13 @@ row names and timing boundaries are:
 | --- | --- |
 | `cold_start_integrated/disk_otp_boot_to_ready` | A `CoreVm` boot through OTP's `init:boot/1` with the `no_dot_erlang` script from the pinned OTP installation's `lib` directory, to an `-eval` halt. Comparable to the baseline's disk boot-to-ready row. |
 | `cold_start_integrated/embedded_otp_bundle_construct` | `compiled_runtime_bundle` over the exact OTP archive compiled into the benchmark, including archive validation. |
-| `cold_start_integrated/embedded_otp_boot_to_ready_image_disabled` | The same boot from the production-default bundle's archive in the same executable, with no BootImage attached. The embedded `-bindir` cache is written once before timing. |
+| `cold_start_integrated/embedded_otp_boot_to_ready_image_disabled` | The same boot from the production-default bundle's archive in the same executable. The embedded `-bindir` cache is written once before timing. |
 
-The CoreVm cutover retired the BootImage producer, so no build carries an
-image and the historical image-enabled `embedded_otp_boot_to_ready` row, and
-the bundle-construct row's image attachment, are not measured. Their earlier
-records below remain historical.
+The pre-lowered BootImage is retired (ADR 0039), so every row measures the raw
+archive. The historical image-enabled `embedded_otp_boot_to_ready` row and the
+bundle-construct row's image attachment are no longer measured; their earlier
+records below remain historical, and the production row keeps its historical
+`_image_disabled` name so its series continues.
 
 The integrated boot rows return the running `Vm` from Criterion's timed
 routine. `BatchSize::PerIteration` ends the measurement before Criterion drops
@@ -80,53 +81,39 @@ readiness boundary. Earlier records in this file measured the narrower
 directly with the integrated rows, and do not read `disk_otp_boot_to_ready`
 against the `<100ms` bar.
 
-The stock executable also recognizes
-`DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE=1` for this maintainer counterfactual.
-The variable is intentionally read only by the stock `dreamvm` composition
-root. `compiled_runtime_bundle` and generated applications remain on the
-production raw-archive path, and the public assembly contract has no image
-control. A valid comparison records one binary hash and invokes that exact
-binary once with the variable present and once with it absent. This is
-diagnostic instrumentation, not a user-facing enablement switch.
-
 The integrated benchmark lives in `dreamvm-cli` because that crate owns the
 production build-time archive. Run it with only the OTP payload enabled. An
 unset selector uses the measured 202-entry Stored default:
 
 ```console
 cargo bench -p dreamvm-cli --bench embedded_cold_start \
-  --no-default-features --features unsafe-arena,embedded-otp
+  --no-default-features --features embedded-otp
 ```
 
 Set `DREAM_EMBED_OTP_ZIP_POLICY=deflated` explicitly to reproduce the compact
 all-Deflated comparison subject.
 
-After adoption, a final-default spot check does not need to repeat that A/B or
-activate the dormant image. The narrow canonical mode removes every embedded
-OTP source, archive, image, policy, and activation override from its environment,
-then supplies only the pinned `DREAM_OTP_ROOT`. It filters Criterion to the
-production image-detached integrated row and records ten production process
-starts plus counters, faults, RSS, archive/executable hashes, and admission
-provenance:
+A final-default spot check is a separate compact mode. It removes the embedded
+OTP source, archive and policy overrides from its environment, then supplies
+only the pinned `DREAM_OTP_ROOT`. It filters Criterion to the production
+integrated row and records ten production process starts plus counters,
+faults, RSS, and executable hashes:
 
 ```console
 taskset -c "$WORK_CPUS" env \
   -u DREAM_EMBED_OTP_ROOT \
   -u DREAM_EMBED_OTP_ARCHIVE \
-  -u DREAM_EMBED_OTP_BOOT_IMAGE \
   -u DREAM_EMBED_OTP_ZIP_POLICY \
-  -u DREAMVM_INTERNAL_ENABLE_OTP_BOOT_IMAGE \
   PRODUCTION_DEFAULT_SPOT=1 \
   REPORT_OUT="$HOME/dream-perf-work/production-default-spot.json" \
   scripts/perf-cold-start.sh
 ```
 
-This mode requires a clean worktree and exactly ten repetitions. Its separate
-compact schema requires selector absence, the classified 202 Stored / 1326
-Deflated archive, `NotConsidered` production admissions, one integrated row,
-one sequential process population, production-only full evidence, and an
-unchanged executable hash and size after measurement. It does not run the
-historical `<100 ms` row, so its result cannot close that bar.
+This mode requires a clean worktree and exactly ten repetitions. Its compact
+schema requires one integrated row, one sequential process population,
+production-only full evidence, and an unchanged executable hash and size after
+measurement. It does not run the historical `<100 ms` row, so its result cannot
+close that bar.
 
 The mode copies the exact ordinary release executable into its on-disk scratch
 directory before Cargo builds the OTP-only Criterion target. Every production
@@ -135,12 +122,11 @@ immutable copy. The report retains both the original build path and the
 measured-copy identity and requires their initial hash and size to match, so a
 later Cargo feature-specific build cannot silently replace the process subject.
 
-It uses the public `compiled_runtime_bundle`, `RuntimeBundle` attachment,
-`ApplicationBundle`, `VmConfig`, and `Vm::start_blocking` APIs. It does not
-reach into the CLI's private archive module or duplicate the runtime packer.
-`dreamvm-cli/build.rs` selects the explicit OTP root, verifies the pinned
-version, invokes the same deterministic packer used by normal builds, and
-`include_bytes!` supplies those exact archive and image bytes to the benchmark.
+The bench boots `CoreVm` through OTP's `init:boot/1` from
+`compiled_runtime_bundle`'s archive; `dreamvm-cli/build.rs` selects the
+explicit OTP root, verifies the pinned version, and invokes the same
+deterministic packer used by normal builds, and `include_bytes!` supplies those
+exact archive bytes.
 
 `DREAM_EMBED_OTP_ZIP_POLICY` accepts exactly `deflated` and
 `boot-beams-stored`. The latter parses the installed, pinned
@@ -165,18 +151,19 @@ prepacked archive bytes are unchanged. A configured archive is validated and
 copied byte-for-byte; the selector never repacks it. Its actual policy is
 classified from the entry methods and, for a hybrid, from an exact comparison
 with its own embedded no-dot script. A wrong Stored set or an explicit
-selector which conflicts with those bytes fails the build. With no explicit
-selector, provenance uses the classified policy.
+selector which conflicts with those bytes fails the build.
 
 The process rows are also explicit:
 
-- `embedded_cli_erl_halt` removes `DREAM_OTP_ROOT` and explicitly enables the
-  dormant image, preserving the historical enabled-row meaning;
-- `embedded_cli_erl_halt_image_disabled` invokes that same binary and archive
-  with the production-default image-detached path;
+- `embedded_cli_erl_halt` removes `DREAM_OTP_ROOT` and runs the production
+  embedded archive (before the BootImage retirement this name was the
+  image-enabled row; compare it with the historical `_image_disabled` rows);
 - `disk_cli_erl_halt` sets `DREAM_OTP_ROOT` to the same pinned root used to
-  build the archive; and
-- `otp_cli_erl_halt` invokes the `mise.toml`-pinned C BEAM.
+  build the archive;
+- `otp_cli_erl_halt` invokes the `mise.toml`-pinned C BEAM; and
+- `erlang_escript_short`, `elixir_eval_short` and `gleam_run_warm` run a tiny
+  Erlang escript, an Elixir evaluation and a dependency-free warmed
+  `gleam run` through the same executable.
 
 A nonzero process sample fails the rig. A failed command is never recorded as a
 startup duration.
@@ -197,31 +184,13 @@ The rig prints a canonical JSON report and optionally writes it through
 - Cargo and Rust compiler versions, benchmark profile and feature selection;
 - host kernel, CPU count, inherited CPU-affinity set, CPU model, observed
   scaling-governor counts, repetition count, and optional perf version;
-- normalized command descriptions and DREAM binary path, SHA-256, and size; and
-- the requested OTP ZIP selector and whether the measured bytes came from the
-  root packer or a configured prepacked archive;
-- embedded OTP archive SHA-256, archive size, virtual ebin count, plus Stored
-  and Deflated entry counts and compressed/uncompressed byte totals;
-- embedded image SHA-256, byte length, and module count; and
-- paired enabled/disabled resolution sources, embedded-entry compression and
-  byte totals, admission counts, unique prepared and published-module counts,
-  stable resolved/prepared/published module-population digests plus detailed
-  resolution and embedded-read record-population digests, fallback-reason
-  histograms, and summed resolve, archive-read, parse, lower, prepare, and
-  generation-publication microseconds from conditional production trace points;
-  and
-- paired real short-tooling wall rows for a tiny Erlang escript, an Elixir
-  evaluation, and a dependency-free warmed `gleam run`, including the fixture,
-  pinned Gleam executable, and warm-up provenance.
-
-Resolution time surrounds the selected source access and therefore includes
-embedded-entry read time. The report keeps both totals to distinguish source
-selection from ZIP read/decompression work, but they are nested observations,
-not additive stages.
+- normalized command descriptions and DREAM binary path, SHA-256, and size;
+- the requested OTP ZIP policy; and
+- the short-tooling fixture, pinned Gleam executable, and warm-up provenance.
 
 The default run needs no perf-event privileges. `FULL_EVIDENCE=1` additionally
-records `perf stat -x, -r "$REPS"` instructions, cycles, and task-clock for both
-modes, summing numeric hybrid-PMU rows and rejecting an event below 99% running
+records `perf stat -x, -r "$REPS"` instructions, cycles, and task-clock for the
+production embedded row, summing numeric hybrid-PMU rows and rejecting an event below 99% running
 time. It also runs each exact DREAM child through a fresh `RUSAGE_CHILDREN`
 observer and records median wall time, median minor/major page-fault deltas, and
 peak RSS. These optional fields are observations for the quiet-host decision
@@ -233,29 +202,16 @@ comes from the ordered raw wall observations, their robust spread, and
 Criterion's retained interval; counters support attribution rather than
 replacing that evidence.
 
-For every enabled/disabled primary process wall pair, the script alternates
-invocation order on each repetition: AB, then BA, then AB again. The report
-builder rejects a missing repetition, a population that differs from
-`wall_repetitions`, or observations recorded all-A-then-all-B. This limits
-ordering drift without pretending that paired samples make a busy host suitable
-for closeout. One persistent Python helper reads the monotonic clock around
-each process invocation, so system-time adjustments cannot distort a sample
-and clock-helper interpreter startup stays outside every timed interval.
-Optional perf/resource collections remain enabled-then-disabled aggregate
-corroboration. The disk and C-BEAM reference rows are unpaired populations and
-still retain their raw samples.
+One persistent Python helper reads the monotonic clock around each process
+invocation, so system-time adjustments cannot distort a sample and
+clock-helper interpreter startup stays outside every timed interval. Every row
+retains its raw samples.
 
 The repeated process rows observe a warm host page cache. Minor and major
 faults, peak RSS, archive size, and executable size are useful policy evidence,
 but they are not a claim about first access after an OS cache eviction. The rig
 does not require privilege, drop global caches, or add a synthetic `mincore`
 policy to manufacture that claim.
-
-The report builder rejects a selector that differs from the benchmark's
-compiled archive provenance. This catches the easy failure mode where an A/B
-label changes but Cargo reuses a binary built under the other policy. Cargo's
-rerun input and archive sidecar stamp also include the selector, while the
-build-script identity hashes both the driver and shared packer source.
 
 `scripts/perf_cold_start_report.py` parses exact Criterion name lines and
 normalizes `ns`, `us`, `µs`, `μs`, `ms`, and `s`. Missing, duplicate, malformed,
@@ -266,8 +222,7 @@ benchmark build nor perf-event privileges:
 python3 scripts/test_perf_cold_start_report.py
 ```
 
-The report schema aggregates the paired Criterion/process rows and admission
-traces on every run. Hardware counters, faults, and RSS are present only when
+The report schema aggregates the Criterion and process rows on every run. Hardware counters, faults, and RSS are present only when
 the caller opts into `FULL_EVIDENCE=1`. A report created under concurrent build
 load remains a harness smoke rather than closeout evidence.
 
