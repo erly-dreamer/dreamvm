@@ -5052,10 +5052,12 @@ impl SharedJitEngine {
                             shared_c.compile_in_background(cs, active_mod_id);
                         }
 
+                        // A BIF call parked in the last turn resumes in the interpreter.
                         let compiled_opt = if active_mod
                             .module_rx_entry_ptr
                             .load(core::sync::atomic::Ordering::Acquire)
                             != 0
+                            && actor.parked_bif_mfa().is_none()
                         {
                             active_mod
                                 .jit_keepalive_ref()
