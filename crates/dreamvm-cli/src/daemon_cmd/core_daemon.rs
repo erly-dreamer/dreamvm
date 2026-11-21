@@ -375,6 +375,18 @@ fn run_core_node_inner(
     if !toml_paths.is_empty() {
         boot_args.splice(0..0, std::iter::once("-pa".to_owned()).chain(toml_paths));
     }
+    // An assembled executable's bundled application ebins reach the code server
+    // too, below every explicit path and above OTP: as the first `-pa` group they
+    // come last among the `-pa` paths.
+    let bundled_ebins: Vec<String> = bundle
+        .applications()
+        .applications()
+        .iter()
+        .map(|application| application.ebin_dir().to_string_lossy().into_owned())
+        .collect();
+    if !bundled_ebins.is_empty() {
+        boot_args.splice(0..0, std::iter::once("-pa".to_owned()).chain(bundled_ebins));
+    }
 
     let health_ready = ReadyFlag::new();
     if config.health.enabled
