@@ -565,6 +565,16 @@ impl HostTimerService {
         )
     }
 
+    /// Whether `entry` is addressed to a process that has exited. OTP cancels
+    /// a timer whose destination pid exits (`erlang:send_after/3`); a timer
+    /// addressed to a name is kept.
+    fn dest_exited(&self, entry: &ActiveHostTimer) -> bool {
+        !matches!(entry.dest, FiberDest::Named(_))
+            && self
+                .resolve_dest(&entry.dest)
+                .is_none_or(|raw| !self.dir.is_alive(raw))
+    }
+
     fn ref_key(timer_ref: &ErlRef) -> u64 {
         let ids = timer_ref.ids();
         let low = u64::from(ids.first().copied().unwrap_or(0));
@@ -763,7 +773,7 @@ impl FiberTimerProvider for HostTimerService {
     }
 
     fn read_timer(&self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError> {
-        let g = self
+        let mut g = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -774,6 +784,10 @@ impl FiberTimerProvider for HostTimerService {
         let Some(entry) = g.active.get(&key) else {
             return Ok(None);
         };
+        if self.dest_exited(entry) {
+            g.active.remove(&key);
+            return Ok(None);
+        }
         Ok(Some(
             entry.deadline.saturating_duration_since(Instant::now()),
         ))
@@ -791,6 +805,9 @@ impl FiberTimerProvider for HostTimerService {
         let Some(entry) = g.active.remove(&key) else {
             return Ok(None);
         };
+        if self.dest_exited(&entry) {
+            return Ok(None);
+        }
         Ok(Some(
             entry.deadline.saturating_duration_since(Instant::now()),
         ))

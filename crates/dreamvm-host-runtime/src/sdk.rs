@@ -2132,7 +2132,9 @@ pub trait TypedGenServer: Send + Sized + 'static {
         TypedAction::Continue
     }
 
-    /// Optional teardown hook invoked when the service stops cleanly.
+    /// Runs when a callback stops the service or `sys:terminate/2` does. An
+    /// exit signal, such as a supervisor's `shutdown` or a `kill`, ends the
+    /// service without it, as it ends a `gen_server` that does not trap exits.
     fn terminate(self, _reason: OwnedTerm, _context: &mut ServiceContext<'_>) {}
 }
 
@@ -2611,22 +2613,10 @@ impl Drop for SharedOwnerDownGuard {
     }
 }
 
+/// A service that ends on an exit signal runs no `terminate`, as a
+/// `gen_server` that does not trap exits; its state just drops.
 impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
     fn drop(&mut self) {
-        if let TypedSlot::Active(st) = std::mem::replace(&mut self.state, TypedSlot::Gone) {
-            let mut ctx = ServiceContext {
-                raw_pid: self.raw_pid,
-                owner: &self.owner,
-                node: &self.node,
-                monitors: &self.monitors,
-                current_from: None,
-            };
-            // Runs during process teardown on a scheduler thread; a panic here
-            // must not unwind it.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                st.terminate(OwnedTerm::from_atom(Atom::known("shutdown")), &mut ctx);
-            }));
-        }
         self.monitors.release(&self.node.core.inner, self.raw_pid);
     }
 }

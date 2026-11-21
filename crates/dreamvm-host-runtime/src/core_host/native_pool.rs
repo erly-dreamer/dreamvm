@@ -624,7 +624,7 @@ fn drive_home_turn(
 
     drain_retired_requests(actor, events);
 
-    let mut outcome = match &mut actor.exec.home {
+    let outcome = match &mut actor.exec.home {
         ExecutionHome::RustFuture(fh) => {
             while let Some(msg) = actor
                 .exec
@@ -646,7 +646,6 @@ fn drive_home_turn(
 
             let poll_res = fh.poll_future();
             let cmds = fh.drain_commands();
-            let mut scheduled_timer: Option<u64> = None;
             let mut pdict_answered = false;
             for cmd in cmds {
                 match cmd {
@@ -744,10 +743,6 @@ fn drive_home_turn(
                             return TurnOutcome::fault(FAULT_EXIT);
                         }
                     }
-                    AsyncDriverCommand::SleepMs(ms) => {
-                        let tok = timer_wheel.schedule(ms, pid.0);
-                        scheduled_timer = Some(tok.0);
-                    }
                     AsyncDriverCommand::Pdict { key, value } => {
                         let previous = dreamvm_core_actor::exchange_pdict_entry(
                             &mut actor.exec.cold_suspended,
@@ -760,16 +755,15 @@ fn drive_home_turn(
                     }
                 }
             }
+            let slept = fh.settle_sleeps(timer_wheel, &mut actor.hot.active_timer, pid, true);
             // An external body polls on its caller's executor; it consumes the
             // messages and completions delivered in this turn.
             fh.wake_external();
             match poll_res {
                 Poll::Ready(ret_val) => TurnOutcome::completed(ret_val),
                 Poll::Pending => {
-                    if pdict_answered && !fh.is_external() {
+                    if (pdict_answered || slept) && !fh.is_external() {
                         TurnOutcome::YIELD
-                    } else if let Some(tok_raw) = scheduled_timer {
-                        TurnOutcome::waiting_timer(tok_raw)
                     } else if fh.has_buffered_inbound() && !fh.is_external() {
                         TurnOutcome::YIELD
                     } else {
@@ -1041,12 +1035,6 @@ fn drive_home_turn(
     };
 
     drain_retired_requests(actor, events);
-    if matches!(outcome.kind, TurnKind::WaitingRecv)
-        && actor.hot.active_timer.is_some()
-        && matches!(actor.exec.home, ExecutionHome::RustFuture(_))
-    {
-        outcome = TurnOutcome::waiting_timer(actor.hot.active_timer.0);
-    }
     outcome
 }
 

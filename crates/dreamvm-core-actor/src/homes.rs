@@ -564,7 +564,6 @@ pub enum AsyncDriverCommand {
         args: Vec<DetachedTerm>,
         catch_exceptions: bool,
     },
-    SleepMs(u64),
     /// Reads, or with a value replaces, `key` in the process dictionary; the
     /// previous value comes back to the body.
     Pdict {
@@ -578,12 +577,33 @@ struct AsyncSharedMailbox {
     commands: VecDeque<AsyncDriverCommand>,
     inbound_msgs: VecDeque<DetachedTerm>,
     waiting_for_msg: bool,
-    sleep_done: bool,
-    apply_result: Option<Result<DetachedTerm, (RawWord, DetachedTerm)>>,
+    sleeps: SleepRequests,
+    apply: ApplyState,
     /// The previous value from the last [`AsyncDriverCommand::Pdict`].
     pdict_result: Option<Option<DetachedTerm>>,
     /// Set when the body runs on a caller's executor rather than the scheduler.
     external: Option<ExternalSide>,
+}
+
+/// The body's sleeps as its driver sees them: new ones to time, dropped ones
+/// to stop timing, and fired ones their futures have not observed yet.
+#[derive(Default)]
+struct SleepRequests {
+    next_id: u64,
+    /// `(id, delay_ms)` of sleeps armed since the driver last looked.
+    armed: Vec<(u64, u64)>,
+    cancelled: Vec<u64>,
+    fired: Vec<u64>,
+}
+
+/// Where the body's same-pid apply stands.
+enum ApplyState {
+    Idle,
+    /// The `ApplyBeam` command waits in the queue.
+    Queued,
+    /// The driver took the command; BEAM code runs as this process.
+    Running,
+    Done(Result<DetachedTerm, (RawWord, DetachedTerm)>),
 }
 
 /// The caller's side of an externally polled async home.
@@ -603,6 +623,7 @@ struct ExternalSide {
 pub struct AsyncHandle {
     inner: Arc<Mutex<AsyncSharedMailbox>>,
     retired_sink: Arc<Mutex<Vec<RetiredRequest>>>,
+    waker_state: Arc<AsyncTaskWaker>,
 }
 
 impl AsyncHandle {
@@ -612,9 +633,15 @@ impl AsyncHandle {
 
     /// Queues `command` for the driver; an external home also asks for a turn.
     fn push_command(&self, command: AsyncDriverCommand) {
+        self.update_and_poke(|g| g.commands.push_back(command));
+    }
+
+    /// Applies `update` to the shared state; an external home also asks for
+    /// a turn so its driver sees the change.
+    fn update_and_poke(&self, update: impl FnOnce(&mut AsyncSharedMailbox)) {
         let poke = {
             let mut g = self.inner.lock().unwrap();
-            g.commands.push_back(command);
+            update(&mut g);
             g.external.as_ref().map(|side| side.poke.clone())
         };
         if let Some(poke) = poke {
@@ -678,23 +705,15 @@ impl AsyncHandle {
         })
     }
 
-    pub fn sleep_ms(&self, delay_ms: u64) -> impl Future<Output = ()> + '_ {
-        let mut armed = false;
-        core::future::poll_fn(move |_cx| {
-            if !armed {
-                armed = true;
-                self.inner.lock().unwrap().sleep_done = false;
-                self.push_command(AsyncDriverCommand::SleepMs(delay_ms));
-                return Poll::Pending;
-            }
-            let mut g = self.inner.lock().unwrap();
-            if g.sleep_done {
-                g.sleep_done = false;
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
+    /// Waits `delay_ms` on the scheduler's timer wheel. Each sleep is timed
+    /// on its own, and dropping one before it fires stops its timer.
+    pub fn sleep_ms(&self, delay_ms: u64) -> Sleep<'_> {
+        Sleep {
+            handle: self,
+            delay_ms,
+            id: None,
+            fired: false,
+        }
     }
 
     /// Starts an OTP `$gen_call` (`{'$gen_call', {self(), AliasRef}, req}`) backed by a
@@ -738,38 +757,21 @@ impl AsyncHandle {
         })
     }
 
-    /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`** via `SuspendedContinuation`!
+    /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`** via
+    /// `SuspendedContinuation`; an exception's reason is the result.
     pub fn apply_beam(
         &self,
         mod_name: &str,
         fun_name: &str,
         args: Vec<DetachedTerm>,
     ) -> impl Future<Output = DetachedTerm> + '_ {
-        let mod_s = mod_name.to_owned();
-        let fun_s = fun_name.to_owned();
-        let mut started = false;
-        core::future::poll_fn(move |_cx| {
-            if !started {
-                started = true;
-                self.inner.lock().unwrap().apply_result = None;
-                self.push_command(AsyncDriverCommand::ApplyBeam {
-                    mod_name: mod_s.clone(),
-                    fun_name: fun_s.clone(),
-                    args: args.clone(),
-                    catch_exceptions: false,
-                });
-                return Poll::Pending;
+        let apply = self.apply(mod_name, fun_name, args, false);
+        async move {
+            match apply.await {
+                Ok(value) => value,
+                Err((_, reason)) => reason,
             }
-            let mut g = self.inner.lock().unwrap();
-            if let Some(res) = g.apply_result.take() {
-                match res {
-                    Ok(v) => Poll::Ready(v),
-                    Err((_, reason)) => Poll::Ready(reason),
-                }
-            } else {
-                Poll::Pending
-            }
-        })
+        }
     }
 
     /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`**, catching any BEAM exception.
@@ -778,29 +780,151 @@ impl AsyncHandle {
         mod_name: &str,
         fun_name: &str,
         args: Vec<DetachedTerm>,
-    ) -> impl Future<Output = Result<DetachedTerm, (RawWord, DetachedTerm)>> + '_ {
-        let mod_s = mod_name.to_owned();
-        let fun_s = fun_name.to_owned();
-        let mut started = false;
-        core::future::poll_fn(move |_cx| {
-            if !started {
-                started = true;
-                self.inner.lock().unwrap().apply_result = None;
-                self.push_command(AsyncDriverCommand::ApplyBeam {
-                    mod_name: mod_s.clone(),
-                    fun_name: fun_s.clone(),
-                    args: args.clone(),
-                    catch_exceptions: true,
-                });
-                return Poll::Pending;
+    ) -> ApplyBeam<'_> {
+        self.apply(mod_name, fun_name, args, true)
+    }
+
+    fn apply(
+        &self,
+        mod_name: &str,
+        fun_name: &str,
+        args: Vec<DetachedTerm>,
+        catch_exceptions: bool,
+    ) -> ApplyBeam<'_> {
+        ApplyBeam {
+            handle: self,
+            command: Some(AsyncDriverCommand::ApplyBeam {
+                mod_name: mod_name.to_owned(),
+                fun_name: fun_name.to_owned(),
+                args,
+                catch_exceptions,
+            }),
+            finished: false,
+        }
+    }
+
+    /// Ends this process with an untrappable `kill`, ahead of the commands
+    /// still queued, for a body that abandoned the BEAM code running as it.
+    fn kill_now(&self) {
+        let dir = &self.waker_state.dir;
+        let pid = RawWord(self.waker_state.pid.load(Ordering::Acquire));
+        let _ = dir.send_signal(
+            pid,
+            crate::kernel::SignalEnvelope::Exit {
+                from: pid,
+                reason: DetachedTerm::immediate(RawWord::atom(dir.atom_kill)),
+                linked: false,
+                direct_kill: true,
+            },
+        );
+    }
+}
+
+/// A sleep of an async home's body; see [`AsyncHandle::sleep_ms`].
+pub struct Sleep<'a> {
+    handle: &'a AsyncHandle,
+    delay_ms: u64,
+    id: Option<u64>,
+    fired: bool,
+}
+
+impl Future for Sleep<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        let Some(id) = self.id else {
+            let delay_ms = self.delay_ms;
+            let mut armed = 0;
+            self.handle.update_and_poke(|g| {
+                armed = g.sleeps.next_id;
+                g.sleeps.next_id += 1;
+                g.sleeps.armed.push((armed, delay_ms));
+            });
+            self.id = Some(armed);
+            return Poll::Pending;
+        };
+        let mut g = self.handle.inner.lock().unwrap();
+        let Some(at) = g.sleeps.fired.iter().position(|&fired| fired == id) else {
+            return Poll::Pending;
+        };
+        g.sleeps.fired.swap_remove(at);
+        drop(g);
+        self.fired = true;
+        Poll::Ready(())
+    }
+}
+
+impl Drop for Sleep<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.id.filter(|_| !self.fired) else {
+            return;
+        };
+        let mut g = self.handle.inner.lock().unwrap();
+        if let Some(at) = g.sleeps.fired.iter().position(|&fired| fired == id) {
+            g.sleeps.fired.swap_remove(at);
+        } else {
+            g.sleeps.cancelled.push(id);
+        }
+    }
+}
+
+/// A same-pid apply the body awaits.
+///
+/// Dropped before the driver takes it, the apply never starts. Once its BEAM
+/// code runs as this process it cannot be abandoned midway, so an external
+/// body that drops it then ends the process with `kill`. A scheduler-polled
+/// body is not polled while the apply runs, so it drops it only with its actor.
+pub struct ApplyBeam<'a> {
+    handle: &'a AsyncHandle,
+    command: Option<AsyncDriverCommand>,
+    finished: bool,
+}
+
+impl Future for ApplyBeam<'_> {
+    type Output = Result<DetachedTerm, (RawWord, DetachedTerm)>;
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Some(command) = self.command.take() {
+            self.handle.update_and_poke(|g| {
+                g.apply = ApplyState::Queued;
+                g.commands.push_back(command);
+            });
+            return Poll::Pending;
+        }
+        let mut g = self.handle.inner.lock().unwrap();
+        match core::mem::replace(&mut g.apply, ApplyState::Idle) {
+            ApplyState::Done(result) => {
+                drop(g);
+                self.finished = true;
+                Poll::Ready(result)
             }
-            let mut g = self.inner.lock().unwrap();
-            if let Some(res) = g.apply_result.take() {
-                Poll::Ready(res)
-            } else {
+            pending => {
+                g.apply = pending;
                 Poll::Pending
             }
-        })
+        }
+    }
+}
+
+impl Drop for ApplyBeam<'_> {
+    fn drop(&mut self) {
+        if self.command.is_some() || self.finished {
+            return;
+        }
+        let mut g = self.handle.inner.lock().unwrap();
+        match core::mem::replace(&mut g.apply, ApplyState::Idle) {
+            ApplyState::Queued => g
+                .commands
+                .retain(|c| !matches!(c, AsyncDriverCommand::ApplyBeam { .. })),
+            ApplyState::Running => {
+                let abandoned = g.external.as_ref().is_some_and(|side| !side.closed);
+                drop(g);
+                if abandoned {
+                    self.handle.kill_now();
+                }
+            }
+            ApplyState::Idle | ApplyState::Done(_) => {}
+        }
     }
 }
 
@@ -820,6 +944,10 @@ pub struct AsyncFutureHome {
     pub retired_sink: Arc<Mutex<Vec<RetiredRequest>>>,
     pub active_calls: Vec<ActivePendingCall>,
     pub pinned_roots: Vec<RawWord>,
+    /// `(deadline_ms, id)` of the body's sleeps that have not fired.
+    sleeps: Vec<(u64, u64)>,
+    /// The deadline the actor's one wheel timer is armed for.
+    armed_deadline: Option<u64>,
 }
 
 impl AsyncFutureHome {
@@ -882,8 +1010,8 @@ impl AsyncFutureHome {
             commands: VecDeque::new(),
             inbound_msgs: VecDeque::new(),
             waiting_for_msg: false,
-            sleep_done: false,
-            apply_result: None,
+            sleeps: SleepRequests::default(),
+            apply: ApplyState::Idle,
             pdict_result: None,
             external: external.then(|| ExternalSide {
                 waker: None,
@@ -896,6 +1024,7 @@ impl AsyncFutureHome {
         let handle = AsyncHandle {
             inner: Arc::clone(&shared),
             retired_sink: Arc::clone(&retired_sink),
+            waker_state: Arc::clone(&waker_state),
         };
         let fut = Box::pin(factory(handle));
         Self {
@@ -905,6 +1034,8 @@ impl AsyncFutureHome {
             retired_sink,
             active_calls: Vec::new(),
             pinned_roots: Vec::new(),
+            sleeps: Vec::new(),
+            armed_deadline: None,
         }
     }
 
@@ -934,7 +1065,7 @@ impl AsyncFutureHome {
     }
 
     pub fn deliver_apply_outcome(&mut self, res: Result<DetachedTerm, (RawWord, DetachedTerm)>) {
-        self.shared.lock().unwrap().apply_result = Some(res);
+        self.shared.lock().unwrap().apply = ApplyState::Done(res);
     }
 
     /// Completes the body's pending [`AsyncHandle::pdict`] with the previous value.
@@ -942,8 +1073,56 @@ impl AsyncFutureHome {
         self.shared.lock().unwrap().pdict_result = Some(previous);
     }
 
+    /// The actor's wheel timer fired; the next turn fires the sleeps now due.
     pub fn notify_timer_fired(&mut self) {
-        self.shared.lock().unwrap().sleep_done = true;
+        self.armed_deadline = None;
+    }
+
+    /// Times the sleeps the body armed, forgets those it dropped, and fires
+    /// those due by `wheel`'s clock. While `arm` holds, `timer`, the actor's one
+    /// wheel timer, is kept for the earliest sleep left; otherwise it is
+    /// cancelled, as before a same-pid apply, whose BEAM code may need it.
+    /// Returns whether a sleep fired.
+    pub fn settle_sleeps(
+        &mut self,
+        wheel: &mut crate::LocalTimerWheel,
+        timer: &mut crate::TimerToken,
+        pid: RawWord,
+        arm: bool,
+    ) -> bool {
+        let now = wheel.current_ms;
+        let mut g = self.shared.lock().unwrap();
+        let requests = &mut g.sleeps;
+        for (id, delay_ms) in requests.armed.drain(..) {
+            self.sleeps.push((now.saturating_add(delay_ms), id));
+        }
+        let cancelled = core::mem::take(&mut requests.cancelled);
+        let fired_before = requests.fired.len();
+        self.sleeps.retain(|&(deadline, id)| {
+            if cancelled.contains(&id) {
+                false
+            } else if deadline <= now {
+                requests.fired.push(id);
+                false
+            } else {
+                true
+            }
+        });
+        let fired = requests.fired.len() > fired_before;
+        drop(g);
+        let earliest = arm
+            .then(|| self.sleeps.iter().map(|&(deadline, _)| deadline).min())
+            .flatten();
+        if earliest != self.armed_deadline {
+            if timer.is_some() {
+                let _ = wheel.cancel(*timer);
+            }
+            *timer = earliest.map_or(crate::TimerToken::NONE, |deadline| {
+                wheel.schedule(deadline - now, pid.0)
+            });
+            self.armed_deadline = earliest;
+        }
+        fired
     }
 
     pub fn push_inbound_msg(&mut self, msg: DetachedTerm) {
@@ -956,7 +1135,15 @@ impl AsyncFutureHome {
     }
 
     pub fn drain_commands(&mut self) -> Vec<AsyncDriverCommand> {
-        self.shared.lock().unwrap().commands.drain(..).collect()
+        let mut g = self.shared.lock().unwrap();
+        let commands: Vec<_> = g.commands.drain(..).collect();
+        if commands
+            .iter()
+            .any(|c| matches!(c, AsyncDriverCommand::ApplyBeam { .. }))
+        {
+            g.apply = ApplyState::Running;
+        }
+        commands
     }
 
     pub fn poll_future(&mut self) -> Poll<RawWord> {

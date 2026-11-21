@@ -99,7 +99,7 @@ fn drive_home_turn(
 
     let mut apply_req: Option<SamePidApply> = None;
 
-    let mut outcome = match &mut actor.exec.home {
+    let outcome = match &mut actor.exec.home {
         ExecutionHome::RustFuture(fh) => {
             // 2. Drain unread mailbox entries into either active `PendingRequest`s or `fh.inbound_msgs`.
             while let Some(msg) = actor
@@ -133,7 +133,6 @@ fn drive_home_turn(
             // 3. Poll the Rust `Future` and process emitted `AsyncDriverCommand`s!
             let poll_res = fh.poll_future();
             let cmds = fh.drain_commands();
-            let mut scheduled_timer: Option<u64> = None;
             let mut pdict_answered = false;
             for cmd in cmds {
                 match cmd {
@@ -224,10 +223,6 @@ fn drive_home_turn(
                             unread,
                         });
                     }
-                    AsyncDriverCommand::SleepMs(ms) => {
-                        let tok = timer_wheel.schedule(ms, pid.0);
-                        scheduled_timer = Some(tok.0);
-                    }
                     AsyncDriverCommand::Pdict { key, value } => {
                         let previous = dreamvm_core_actor::exchange_pdict_entry(
                             &mut actor.exec.cold_suspended,
@@ -241,16 +236,22 @@ fn drive_home_turn(
                 }
             }
 
+            // A same-pid apply's BEAM code may need the actor's wheel timer.
+            let slept = fh.settle_sleeps(
+                timer_wheel,
+                &mut actor.hot.active_timer,
+                pid,
+                apply_req.is_none(),
+            );
             // An external body polls on its caller's executor; it consumes the
             // messages and completions delivered in this turn.
             fh.wake_external();
             match poll_res {
                 Poll::Ready(ret_val) => TurnOutcome::completed(ret_val),
                 Poll::Pending => {
-                    if apply_req.is_some() || (pdict_answered && !fh.is_external()) {
+                    let answered = pdict_answered || slept;
+                    if apply_req.is_some() || (answered && !fh.is_external()) {
                         TurnOutcome::YIELD
-                    } else if let Some(tok_raw) = scheduled_timer {
-                        TurnOutcome::waiting_timer(tok_raw)
                     } else if fh.has_buffered_inbound() && !fh.is_external() {
                         TurnOutcome::YIELD
                     } else {
@@ -481,12 +482,6 @@ fn drive_home_turn(
 
     // Also retire any `PendingRequest`s dropped synchronously *during* `fh.poll_future()`!
     drain_retired_pending_requests(actor, events);
-    if matches!(outcome.kind, dreamvm_core_actor::TurnKind::WaitingRecv)
-        && actor.hot.active_timer.is_some()
-        && matches!(actor.exec.home, ExecutionHome::RustFuture(_))
-    {
-        outcome = TurnOutcome::waiting_timer(actor.hot.active_timer.0);
-    }
 
     if apply_req.is_none()
         && matches!(
@@ -711,12 +706,15 @@ pub fn try_resume_suspended_continuation(
     if (actor.hot.gates & gate_bits::SUSPENDED_CONT) == 0 {
         return false;
     }
+    // A caught apply catches what `try` catches: a BEAM exception. A
+    // `max_heap_size` kill, like any other fault, ends the process.
+    let is_exception = ret_or_fault_code as u32 == FAULT_UNCAUGHT_EXCEPTION;
     let can_catch = actor
         .exec
         .cold_suspended
         .as_ref()
         .and_then(|c| c.suspended_continuations.last())
-        .is_some_and(|sc| !is_fault || sc.catch_exceptions);
+        .is_some_and(|sc| !is_fault || (sc.catch_exceptions && is_exception));
     if !can_catch {
         return false;
     }
@@ -737,18 +735,13 @@ pub fn try_resume_suspended_continuation(
         actor.hot.gates &= !gate_bits::SUSPENDED_CONT;
     }
 
-    let boundary = if !is_fault {
-        BoundaryOutcome::Returned(RawWord(ret_or_fault_code))
-    } else if (ret_or_fault_code as u32) == FAULT_UNCAUGHT_EXCEPTION {
+    let boundary = if is_fault {
         BoundaryOutcome::Caught {
             class: actor.reg(0),
             reason: actor.reg(1),
         }
     } else {
-        BoundaryOutcome::Caught {
-            class: RawWord::atom(ATOM_ERROR),
-            reason: RawWord::small(ret_or_fault_code as i64),
-        }
+        BoundaryOutcome::Returned(RawWord(ret_or_fault_code))
     };
 
     actor.hot.home_tag = sc.parked_home_tag;

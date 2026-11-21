@@ -126,11 +126,11 @@ pub mod port_trace;
 pub mod trace_registry;
 
 pub use homes::{
-    ActivePendingCall, ApplyOutcome, AsyncDriverCommand, AsyncFutureHome, AsyncHandle,
+    ActivePendingCall, ApplyBeam, ApplyOutcome, AsyncDriverCommand, AsyncFutureHome, AsyncHandle,
     BeamApplyRequest, BeamDecode, BeamEncode, BoundaryOutcome, CallAction, CastAction,
     FiberCoroutine, FiberCtx, FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute,
     MigrationError, PendingRequest, ProcessEffect, RequestCancelCell, RetiredRequest, ServiceCtx,
-    ServiceHome, ServiceHomeObj, ServiceTurnStep, SpawnRefusal, SuspendedContinuation,
+    ServiceHome, ServiceHomeObj, ServiceTurnStep, Sleep, SpawnRefusal, SuspendedContinuation,
     ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadTierPool,
     TypedGenServer, decode_from_owner, rust_panic_exit_reason,
 };
@@ -2720,9 +2720,7 @@ impl Actor {
                 true
             }
             ActorStatus::WaitingTimer => {
-                if !matches!(self.exec.home, ExecutionHome::RustFuture(_))
-                    && self.hot.active_timer.is_some()
-                {
+                if self.hot.active_timer.is_some() {
                     let _ = wheel.cancel(self.hot.active_timer);
                     self.hot.active_timer = TimerToken::NONE;
                 }

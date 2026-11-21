@@ -4412,9 +4412,7 @@ fn fold_suspend_signal(
                 // `suspend_process` + `erts_pause_proc_timer` + `erts_pause_bif_timers`.
                 cold.suspend_prior_status = actor.hot.status;
                 cold.suspend_timer_left = None;
-                if actor.hot.status == ActorStatus::WaitingTimer
-                    && actor.hot.active_timer.is_some()
-                    && !matches!(actor.exec.home, crate::ExecutionHome::RustFuture(_))
+                if actor.hot.status == ActorStatus::WaitingTimer && actor.hot.active_timer.is_some()
                 {
                     cold.suspend_timer_left = wheel.cancel(actor.hot.active_timer);
                     actor.hot.active_timer = crate::TimerToken::NONE;
