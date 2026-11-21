@@ -2180,8 +2180,7 @@ pub fn try_eval_kernel_bif<'code>(
                     }
                 }
             }
-            let removed_target = mon_ref_id
-                .and_then(|mon_ref_id| env.cold_suspended.as_mut().map(|c| (c, mon_ref_id)));
+            let removed_target = env.cold_suspended.as_mut().zip(mon_ref_id);
             let removed_target = removed_target.and_then(|(c, mon_ref_id)| {
                 c.prio_monitors.retain(|&r| r != mon_ref_id);
                 c.active_aliases.retain(|&r| r != mon_ref_id);
