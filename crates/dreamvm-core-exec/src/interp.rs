@@ -22,7 +22,7 @@ use dreamvm_core_code::{
     Opcode, Reg16, TypeTestKind, WAIT_FOREVER_MS,
 };
 use dreamvm_core_heap::flatmap::map_get_atom;
-use dreamvm_core_heap::region::S_RESERVED;
+use dreamvm_core_heap::region::{S_RESERVED, next_vheap_size};
 use dreamvm_core_heap::{MaxHeapSize, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR,
@@ -2046,6 +2046,7 @@ fn gc_turn_roots_impl(
         ("gc_minor_start", "gc_minor_end")
     };
     let words_before = env.heap.young_top + env.heap.old_top;
+    let bin_vheap_before = env.heap.bin_vheap_young;
     if !gc_tracers.is_empty() {
         if minor_fallback {
             // The minor collection that found no room reports its start and an
@@ -2138,6 +2139,17 @@ fn gc_turn_roots_impl(
         }
     }
 
+    // Size the binary virtual heaps from what survived (`sweep_off_heap`, erl_gc.c);
+    // a full sweep also resizes the old one from the young charge it started with.
+    let min_vheap = process_min_bin_vheap_bytes(env);
+    let heap = &mut *env.heap;
+    if full_gc {
+        heap.bin_old_vheap_limit =
+            next_vheap_size(bin_vheap_before, heap.bin_old_vheap_limit, min_vheap);
+    }
+    heap.bin_vheap_limit = next_vheap_size(heap.bin_vheap_young, heap.bin_vheap_limit, min_vheap);
+    heap.needs_gc = heap.bin_vheap_young > heap.bin_vheap_limit;
+
     if !shrink_to_live {
         let need_after = env.heap.young_top + min_free_after + S_RESERVED + stack_words;
         let words = if full_gc {
@@ -2191,7 +2203,9 @@ fn old_generation_takes_mature(heap: &mut RegionOwner, young_usage: usize) -> bo
         heap.old
             .resize(heap_size_step_after(young_usage), RawWord(0));
     }
-    !heap.old.is_empty() && mature <= heap.old.len() - heap.old_top
+    !heap.old.is_empty()
+        && mature <= heap.old.len() - heap.old_top
+        && heap.bin_old_vheap_limit > heap.bin_vheap_old
 }
 
 /// The young block a full sweep copies every live word into, as `major_collection`
@@ -2271,6 +2285,15 @@ fn young_words_after_full_sweep(
     } else {
         None
     }
+}
+
+/// This process's `min_bin_vheap_size`, in bytes.
+fn process_min_bin_vheap_bytes(env: &InterpTurnEnv<'_, '_>) -> usize {
+    let words = env
+        .cold_suspended
+        .as_ref()
+        .map_or(46_422, |cold| cold.min_bin_vheap_size as usize);
+    words * core::mem::size_of::<RawWord>()
 }
 
 /// This process's `min_heap_size`, or the system's when it never set one.

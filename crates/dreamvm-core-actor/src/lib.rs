@@ -1694,6 +1694,9 @@ pub struct ColdSuspendedState {
     /// Garbage-collection trace events recorded during this turn's collections,
     /// sent with the turn's other signals.
     pub pending_gc_traces: Vec<PendingGcTrace, OriginAlloc<Processes>>,
+    /// How many of this turn's events precede [`Self::pending_gc_traces`]: an explicit
+    /// collection sends its trace events in turn order, so later ones follow them.
+    pub gc_traces_after_event: usize,
     /// The process whose `process_info` reply this process is parked on.
     pub process_info_wait: Option<RawWord>,
     /// That reply, once it arrives, for the re-run call to take.
@@ -1754,6 +1757,7 @@ impl ColdSuspendedState {
                 prio_monitors: Vec::new_in(OriginAlloc::new()),
                 session_tracers: Vec::new_in(OriginAlloc::new()),
                 pending_gc_traces: Vec::new_in(OriginAlloc::new()),
+                gc_traces_after_event: 0,
                 process_info_wait: None,
                 process_info_reply: None,
                 dirty_nif_done: false,

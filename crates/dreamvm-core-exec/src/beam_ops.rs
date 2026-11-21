@@ -8745,7 +8745,7 @@ fn eval_statistics(
         "garbage_collection" => {
             let (collections, reclaimed) = env
                 .code_server
-                .map_or((env.heap.gc_count, 0), |cs| cs.garbage_collection_stats());
+                .map_or((u64::from(env.heap.gc_count), 0), |cs| cs.garbage_collection_stats());
             alloc_tuple_gc(
                 env,
                 &[

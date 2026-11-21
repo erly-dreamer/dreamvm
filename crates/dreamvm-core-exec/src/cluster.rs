@@ -7182,8 +7182,11 @@ impl SchedulerShard {
                     }
                     if req.mem_opts.min_bin_vheap_size > 0 {
                         cold.min_bin_vheap_size = req.mem_opts.min_bin_vheap_size;
-                        actor.exec.heap.bin_vheap_limit =
+                        // Both binary virtual heaps start at the floor (`erl_create_process`).
+                        let bytes =
                             ((req.mem_opts.min_bin_vheap_size as usize).max(1)).saturating_mul(8);
+                        actor.exec.heap.bin_vheap_limit = bytes;
+                        actor.exec.heap.bin_old_vheap_limit = bytes;
                     }
                 }
                 if let Some(leader) = &req.group_leader {
@@ -7968,7 +7971,7 @@ impl SchedulerShard {
                         actor.hot.home_tag as u8,
                         FlightKind::Gc,
                         consumed,
-                        actor.exec.heap.gc_count,
+                        u64::from(actor.exec.heap.gc_count),
                     );
                 }
                 self.flight_ring.record(
@@ -8003,27 +8006,31 @@ impl SchedulerShard {
             self.outbox = legacy_msgs;
         }
 
-        // The turn's collections went first; their trace events precede its others.
-        let gc_traces = match self.slots.get_mut(slot_idx as usize) {
-            Some(Some(actor)) => actor
-                .exec
-                .cold_suspended
-                .as_mut()
-                .map_or_else(Vec::new, |cold| {
-                    crate::trace_ops::take_gc_traces(cold, &self.atoms, pid)
-                }),
-            _ => Vec::new(),
+        // The turn's implicit collections ran before its other events, after any
+        // explicit collection's trace events.
+        let (gc_traces, after) = match self.slots.get_mut(slot_idx as usize) {
+            Some(Some(actor)) => {
+                actor
+                    .exec
+                    .cold_suspended
+                    .as_mut()
+                    .map_or_else(Default::default, |cold| {
+                        let after = core::mem::take(&mut cold.gc_traces_after_event);
+                        (crate::trace_ops::take_gc_traces(cold, &self.atoms, pid), after)
+                    })
+            }
+            _ => Default::default(),
         };
-        for (tracer, payload) in gc_traces {
-            self.dispatch_turn_event(
-                slot_idx,
-                pid,
-                KernelTurnEvent::TraceDeliver { tracer, payload },
-            );
-        }
+        let mut events = core::mem::take(&mut self.turn_events);
+        let at = after.min(events.len());
+        events.splice(
+            at..at,
+            gc_traces
+                .into_iter()
+                .map(|(tracer, payload)| KernelTurnEvent::TraceDeliver { tracer, payload }),
+        );
 
         // Flush ordered `KernelTurnEvent`s BEFORE actor exit signals so causal FIFO holds!
-        let mut events = core::mem::take(&mut self.turn_events);
         for ev in events.drain(..) {
             self.dispatch_turn_event(slot_idx, pid, ev);
         }

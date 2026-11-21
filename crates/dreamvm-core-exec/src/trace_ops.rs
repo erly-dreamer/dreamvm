@@ -352,6 +352,7 @@ pub fn run_gc_with_trace(
             kc.events
                 .push(KernelTurnEvent::TraceDeliver { tracer, payload });
         }
+        cold.gc_traces_after_event = kc.events.len();
     }
 }
 

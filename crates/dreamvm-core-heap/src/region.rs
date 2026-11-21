@@ -21,7 +21,9 @@ use crate::cold_resources::{ColdCustodyTable, ColdRef, cold_handle_key};
 use crate::origin_alloc::{Binary, OriginAlloc, Processes};
 
 const NO_FREE_BIN: u32 = u32::MAX;
-pub const DEFAULT_BIN_VHEAP_LIMIT: usize = 64 * 1024;
+/// A process's initial binary virtual heap, in bytes: `BIN_VH_MIN_SIZE`, the 46422
+/// words of `erts_next_heap_size(VH_DEFAULT_SIZE, 0)` (erl_gc.c).
+pub const DEFAULT_BIN_VHEAP_LIMIT: usize = 46_422 * core::mem::size_of::<RawWord>();
 
 /// Stack words below the stack top that runtime code leaves to the emulator,
 /// `S_REDZONE` (erl_vm.h), as OTP's x86-64 native-stack JIT (`[jit:ns]`) sets it.
@@ -32,6 +34,15 @@ pub const S_REDZONE: usize = 3;
 pub const S_RESERVED: usize = 1 + S_REDZONE;
 
 pub type ProcWordVec = Vec<RawWord, OriginAlloc<Processes>>;
+
+/// The binary virtual-heap charge of a `byte_len`-byte off-heap binary, in bytes: OTP
+/// charges each reference its size in whole words (`OH_OVERHEAD(oh, size /
+/// sizeof(Eterm))`, erl_gc.c and copy.c).
+#[inline(always)]
+#[must_use]
+pub const fn vheap_charge(byte_len: usize) -> usize {
+    byte_len & !(core::mem::size_of::<RawWord>() - 1)
+}
 pub type TrackedBinVec = Vec<u8, OriginAlloc<Binary>>;
 
 /// Immutable off-heap binary bytes tracked under the `Binary` category.
@@ -864,8 +875,8 @@ impl<'a> HeapMut<'a> {
 
     #[inline(always)]
     pub fn note_refc_bin_young(&mut self, byte_len: usize) {
-        self.bin_vheap_young = self.bin_vheap_young.saturating_add(byte_len);
-        if self.bin_vheap_young >= self.bin_vheap_limit {
+        self.bin_vheap_young = self.bin_vheap_young.saturating_add(vheap_charge(byte_len));
+        if self.bin_vheap_young > self.bin_vheap_limit {
             self.needs_gc = true;
         }
     }
@@ -1063,6 +1074,28 @@ impl Default for MaxHeapSize {
     }
 }
 
+/// The binary virtual heap a collection leaves for `used` bytes of surviving
+/// binaries in a `limit`-byte heap, at least `min` (`next_vheap_size`, erl_gc.c):
+/// above 75% use it grows by the golden ratio, below 25% it halves.
+#[must_use]
+pub fn next_vheap_size(used: usize, limit: usize, min: usize) -> usize {
+    let word = core::mem::size_of::<RawWord>();
+    let (vheap, mut vheap_sz) = ((used / word) as u64, (limit / word) as u64);
+    if vheap / 3 > vheap_sz / 4 {
+        while vheap / 3 > vheap_sz / 4 {
+            // OTP grows in `double` and truncates; a size that cannot grow stays.
+            let grown = (vheap_sz as f64 * 1.618) as u64;
+            if grown <= vheap_sz {
+                break;
+            }
+            vheap_sz = grown;
+        }
+    } else if vheap < vheap_sz / 4 {
+        vheap_sz >>= 1;
+    }
+    (vheap_sz as usize * word).max(min)
+}
+
 /// A young-generation allocation point that [`RegionOwner::rewind_young`] returns to.
 #[derive(Clone, Copy, Debug)]
 pub struct YoungMark {
@@ -1071,7 +1104,7 @@ pub struct YoungMark {
     fragment_words: usize,
     bin_vheap_young: usize,
     needs_gc: bool,
-    gc_count: u64,
+    gc_count: u32,
 }
 
 /// The young block a full sweep copies into.
@@ -1104,17 +1137,17 @@ pub struct RegionOwner {
     pub cold: ColdCustodyTable,
     pub bin_vheap_young: usize,
     pub bin_vheap_old: usize,
+    /// The young binary virtual heap, in bytes (`bin_vheap_sz`); binaries charged
+    /// beyond it ask for a collection.
     pub bin_vheap_limit: usize,
+    /// The old binary virtual heap, in bytes (`bin_old_vheap_sz`).
+    pub bin_old_vheap_limit: usize,
     pub needs_gc: bool,
-    /// Minor collections since the last full sweep (`GEN_GCS` in erl_gc.c).
-    pub minor_gc_count: u32,
-    /// Every collection this heap has run, minor and full; never reset.
-    pub gc_count: u64,
-    /// Words allocated on `young` before its last collection, past what the
-    /// one before kept (OTP's `erts_adjust_memory_break` sums, erl_gc.c).
-    pub allocated_before_gc: u64,
-    /// `young_top` as the last collection left it (OTP's `high_water`).
-    pub young_high_water: usize,
+    /// Minor collections since the last full sweep (`GEN_GCS`, a `Uint16` in
+    /// erl_process.h).
+    pub minor_gc_count: u16,
+    /// Every collection this heap has run, minor and full, wrapping; never reset.
+    pub gc_count: u32,
     /// A full sweep found the young block more than 75% used, so the next full
     /// sweep grows it one size step (`F_HEAP_GROW` in erl_gc.c).
     pub grow_at_next_full: bool,
@@ -1151,6 +1184,7 @@ impl RegionOwner {
             bin_vheap_young: 0,
             bin_vheap_old: 0,
             bin_vheap_limit: DEFAULT_BIN_VHEAP_LIMIT,
+            bin_old_vheap_limit: DEFAULT_BIN_VHEAP_LIMIT,
             needs_gc: false,
             minor_gc_count: 0,
             gc_count: 0,
@@ -1291,8 +1325,8 @@ impl RegionOwner {
 
     #[inline(always)]
     pub fn note_refc_bin_young(&mut self, byte_len: usize) {
-        self.bin_vheap_young = self.bin_vheap_young.saturating_add(byte_len);
-        if self.bin_vheap_young >= self.bin_vheap_limit {
+        self.bin_vheap_young = self.bin_vheap_young.saturating_add(vheap_charge(byte_len));
+        if self.bin_vheap_young > self.bin_vheap_limit {
             self.needs_gc = true;
         }
     }
@@ -1301,7 +1335,7 @@ impl RegionOwner {
     pub fn should_trigger_minor_gc(&self, required_young_words: usize) -> bool {
         self.needs_gc
             || self.young_top.saturating_add(required_young_words) > self.young.len()
-            || self.bin_vheap_young >= self.bin_vheap_limit
+            || self.bin_vheap_young > self.bin_vheap_limit
     }
 
     /// Adopts `lit` if it is longer than the current literal snapshot. Snapshots of
@@ -1621,8 +1655,8 @@ impl RegionOwner {
                     if layout.marks_refc_bin {
                         let byte_len = RawWord::header_payload(w0.0);
                         let bin_id = to_space[young_scan + 1].0 as u32;
-                        let charge = self.bins.mark_young(bin_id, byte_len);
-                        surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
+                        self.bins.mark_young(bin_id);
+                        surviving_vheap_young = surviving_vheap_young.saturating_add(vheap_charge(byte_len));
                     } else if track_cold
                         && let Some((slot, generation)) = cold_handle_key(&to_space[young_scan..])
                     {
@@ -1685,8 +1719,8 @@ impl RegionOwner {
                     if layout.marks_refc_bin {
                         let byte_len = RawWord::header_payload(w0.0);
                         let bin_id = self.old[old_scan + 1].0 as u32;
-                        if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len) {
-                            self.bin_vheap_old = self.bin_vheap_old.saturating_add(charge);
+                        if self.bins.mark_promoted_old(bin_id) {
+                            self.bin_vheap_old = self.bin_vheap_old.saturating_add(vheap_charge(byte_len));
                         }
                     } else if track_cold
                         && let Some((slot, generation)) = cold_handle_key(&self.old[old_scan..])
@@ -1722,14 +1756,13 @@ impl RegionOwner {
         stats.surviving_bin_vheap_young = surviving_vheap_young;
 
         self.bin_vheap_young = surviving_vheap_young;
-        self.needs_gc = self.bin_vheap_young >= self.bin_vheap_limit;
-        self.note_collected_allocation(to_top);
+        self.needs_gc = self.bin_vheap_young > self.bin_vheap_limit;
         self.spare_young = core::mem::replace(&mut self.young, to_space);
         self.young_top = to_top;
         self.fragment_words = 0;
         self.young_mature_limit = to_top;
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
-        self.gc_count = self.gc_count.saturating_add(1);
+        self.gc_count = self.gc_count.wrapping_add(1);
 
         stats
     }
@@ -1847,8 +1880,8 @@ impl RegionOwner {
                 if layout.marks_refc_bin {
                     let byte_len = RawWord::header_payload(w0.0);
                     let bin_id = to_space[scan + 1].0 as u32;
-                    let charge = self.bins.mark_young(bin_id, byte_len);
-                    surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
+                    self.bins.mark_young(bin_id);
+                    surviving_vheap_young = surviving_vheap_young.saturating_add(vheap_charge(byte_len));
                 } else if track_cold
                     && let Some((slot, generation)) = cold_handle_key(&to_space[scan..])
                 {
@@ -1901,7 +1934,7 @@ impl RegionOwner {
         self.needs_gc = false;
         // A full sweep restarts the generational count (`GEN_GCS(p) = 0` in erl_gc.c).
         self.minor_gc_count = 0;
-        self.gc_count = self.gc_count.saturating_add(1);
+        self.gc_count = self.gc_count.wrapping_add(1);
         stats
     }
 
