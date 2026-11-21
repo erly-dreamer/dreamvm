@@ -3034,7 +3034,7 @@ fn cbif_unicode_characters_to_binary_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    characters_to_binary_impl(env, args[0].raw(), UniEnc::Utf8, UniEnc::Utf8)
+    billed_characters_to_binary(env, args[0].raw(), UniEnc::Utf8)
 }
 
 fn cbif_unicode_characters_to_binary_2<'call>(
@@ -3044,7 +3044,73 @@ fn cbif_unicode_characters_to_binary_2<'call>(
     let Some(in_enc) = parse_uni_enc(&env.ctx.heap, env.atoms, args[1].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    characters_to_binary_impl(env, args[0].raw(), in_enc, UniEnc::Utf8)
+    billed_characters_to_binary(env, args[0].raw(), in_enc)
+}
+
+/// OTP's `unicode_characters_to_binary_2` work units per reduction (`LOOP_FACTOR`).
+const UNICODE_UNITS_PER_RED: u64 = 10;
+
+/// `characters_to_binary` to UTF-8, billed as OTP's BIF is: its size pass
+/// (`utf8_need`, a fifth of a unit for each character cell, and for each
+/// binary one, or each byte of a latin1 one) and its build (`do_build_utf8`,
+/// a unit for each character or byte), across the caller's turns when the
+/// work is large. A valid UTF-8 binary returned as it is costs only the
+/// size pass.
+fn billed_characters_to_binary<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    data_w: RawWord,
+    in_enc: UniEnc,
+) -> BifRet<'call> {
+    let (need, build) = chardata_units(&env.ctx.heap, data_w, matches!(in_enc, UniEnc::Latin1));
+    match characters_to_binary_impl(env, data_w, in_enc, UniEnc::Utf8).into_result() {
+        Ok(result) => {
+            let units =
+                if sole_binary(&env.ctx.heap, data_w).is_some_and(|(b, _)| b == result.raw()) {
+                    need / 5
+                } else {
+                    need / 5 + build
+                };
+            crate::yielding_paid::pay_for(result.raw(), units, UNICODE_UNITS_PER_RED, 64)
+        }
+        Err(err) => {
+            crate::registry::charge_reductions(
+                1 + u32::try_from((need / 5) / UNICODE_UNITS_PER_RED).unwrap_or(u32::MAX),
+            );
+            BifRet::err(err)
+        }
+    }
+}
+
+/// OTP's size-pass and build units for the chardata `w`.
+fn chardata_units(heap: &HeapMut<'_>, w: RawWord, latin1: bool) -> (u64, u64) {
+    let (mut need, mut build) = (0u64, 0u64);
+    let binary = |bytes: u64, need: &mut u64, build: &mut u64| {
+        *need += if latin1 { bytes } else { 1 };
+        *build += bytes;
+    };
+    let mut stack = vec![w];
+    while let Some(mut cur) = stack.pop() {
+        while is_cons_word(cur) {
+            let Some(&[h, t]) = heap.object_tail(cur, TAG_CONS).and_then(|c| c.get(..2)) else {
+                break;
+            };
+            if h.as_small().is_some() {
+                need += 1;
+                build += 1;
+            } else if is_cons_word(h) {
+                stack.push(t);
+                cur = h;
+                continue;
+            } else if let Some(bytes) = read_whole_binary_bytes(heap, h) {
+                binary(bytes.len() as u64, &mut need, &mut build);
+            }
+            cur = t;
+        }
+        if let Some(bytes) = read_whole_binary_bytes(heap, cur) {
+            binary(bytes.len() as u64, &mut need, &mut build);
+        }
+    }
+    (need, build)
 }
 
 fn cbif_unicode_characters_to_binary_3<'call>(

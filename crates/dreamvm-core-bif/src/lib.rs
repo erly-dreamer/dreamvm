@@ -27,6 +27,7 @@ pub mod yielding_binary;
 pub mod yielding_iodata;
 pub mod yielding_lists;
 pub mod yielding_maps;
+pub mod yielding_paid;
 pub use declaration::BifDeclaration;
 pub use registry::{
     CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifRegistration, CoreBifRegistry,
