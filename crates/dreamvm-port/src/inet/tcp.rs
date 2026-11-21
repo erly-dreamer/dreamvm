@@ -497,10 +497,7 @@ impl Desc {
         }
         self.accepts.retain(|op| cx.is_alive(op.caller));
         if let Some(fd) = self.socket.clone() {
-            loop {
-                let Some(op) = self.op.or_else(|| self.accepts.front().copied()) else {
-                    break;
-                };
+            while let Some(op) = self.op.or_else(|| self.accepts.front().copied()) {
                 let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
                 let result = match rustix::net::accept_with(fd.as_ref(), flags) {
                     Err(Errno::AGAIN | Errno::INTR) => break,
@@ -722,7 +719,7 @@ impl Desc {
                 }
             } else if matches!(&value, Term::Tuple(items) if matches!(items.first(), Some(Term::Atom(a)) if *a == cx.atom("ssl_tls")))
             {
-                cx.to_owner(value);
+                cx.send_owner(value);
             } else {
                 cx.tagged(cx.atom("http"), vec![value]);
             }
@@ -898,13 +895,13 @@ impl Desc {
             self.sock_select(SEL_WRITE, false);
             for pid in std::mem::take(&mut self.subscribers) {
                 let msg = Term::Tuple(vec![Term::Atom(cx.atoms().empty_out_q), cx.port_term()]);
-                cx.to_pid(pid, msg);
+                cx.send_pid(pid, msg);
             }
-            if let Some(how) = self.close.pending_shutdown.take() {
-                if let Err(e) = rustix::net::shutdown(fd.as_ref(), how) {
-                    self.close.shutdown_wr_done = true;
-                    self.send_error(cx, e);
-                }
+            if let Some(how) = self.close.pending_shutdown.take()
+                && let Err(e) = rustix::net::shutdown(fd.as_ref(), how)
+            {
+                self.close.shutdown_wr_done = true;
+                self.send_error(cx, e);
             }
         }
     }

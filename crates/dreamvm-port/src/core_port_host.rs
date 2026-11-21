@@ -124,6 +124,8 @@ pub struct CorePortAtoms {
     pub disabled: u32,
     /// `"ebadf"`
     pub ebadf: u32,
+    /// `"einval"`
+    pub einval: u32,
     /// `"hide"`
     pub hide: u32,
     /// `"overlapped_io"`
@@ -172,6 +174,7 @@ impl CorePortAtoms {
             busy_limits_msgq: atoms.intern("busy_limits_msgq"),
             disabled: atoms.intern("disabled"),
             ebadf: atoms.intern("ebadf"),
+            einval: atoms.intern("einval"),
             hide: atoms.intern("hide"),
             overlapped_io: atoms.intern("overlapped_io"),
             parallelism: atoms.intern("parallelism"),
@@ -370,6 +373,17 @@ impl Default for CorePortOpenOpts {
 
 /// Zero-`sret`, zero-bounds-panic probe checking whether `buf` holds a complete `{packet, 1|2|4}` frame.
 ///
+/// The `{packet, 1 | 2 | 4}` length header for `len` bytes, `None` when it does not
+/// fit (`spawn` driver `outputv`). A 4-byte header truncates, as there.
+fn packet_header(width: u8, len: usize) -> Option<Vec<u8>> {
+    match width {
+        1 => u8::try_from(len).ok().map(|n| vec![n]),
+        2 => u16::try_from(len).ok().map(|n| n.to_be_bytes().to_vec()),
+        4 => Some((len as u32).to_be_bytes().to_vec()),
+        _ => None,
+    }
+}
+
 /// Returns `ScalarPair { lo: payload_len, hi: header_len }` (`hi == 0` if incomplete/invalid).
 #[inline(never)]
 pub fn core_port_packet_header_probe(buf: &[u8], packet_width: u8) -> ScalarPair {
@@ -1477,6 +1491,56 @@ impl CorePortHost {
                 binary_mode,
                 self.atoms.data,
             );
+        }
+    }
+
+    /// Applies `{packet, 1|2|4}` outbound framing, then writes through the driver.
+    fn port_command_framed(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        data: &[u8],
+        flags: u32,
+    ) -> Result<PortCmdResult, CorePortErr> {
+        let framing = {
+            let g = match self.metas.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.get(&port.0).map(|m| m.framing).unwrap_or_default()
+        };
+        match framing {
+            CorePortFraming::Packet(width) => {
+                // The spawn driver fails the port with `einval` for data its header
+                // cannot count, once a busy port takes the command; the command
+                // itself was delivered.
+                let Some(header) = packet_header(width, data.len()) else {
+                    if let Some(parked) = self.table.busy_admission(port, caller_pid, flags)? {
+                        return Ok(parked);
+                    }
+                    let reason = DetachedTerm::immediate(RawWord::atom(self.atoms.einval));
+                    self.table
+                        .close_port_now(port, &reason, self.trap_host.as_ref())?;
+                    return Ok(PortCmdResult::SyncOk);
+                };
+                let mut framed = Vec::with_capacity(header.len() + data.len());
+                framed.extend_from_slice(&header);
+                framed.extend_from_slice(data);
+                Ok(self.table.port_command(
+                    port,
+                    caller_pid,
+                    &framed,
+                    flags,
+                    self.trap_host.as_ref(),
+                )?)
+            }
+            CorePortFraming::Stream | CorePortFraming::Line(_) => Ok(self.table.port_command(
+                port,
+                caller_pid,
+                data,
+                flags,
+                self.trap_host.as_ref(),
+            )?),
         }
     }
 

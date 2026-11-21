@@ -2179,6 +2179,55 @@ impl PortTable {
         closed_count
     }
 
+    /// A busy port answers a command before its driver sees the data: `BusyFalse`
+    /// with `nosuspend`, otherwise the caller waits (`BusySuspend`) unless `force`.
+    /// `None` lets the command through.
+    ///
+    /// # Errors
+    /// Returns [`PortError::BadArg`] if `port` is invalid or closed.
+    pub fn busy_admission(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        flags: u32,
+    ) -> Result<Option<PortCmdResult>, PortError> {
+        let Some((generation, local_id)) = unpack_local_port(port) else {
+            return Err(PortError::BadArg);
+        };
+        let Some(slot) = self.slot_arc(local_id) else {
+            return Err(PortError::BadArg);
+        };
+        let mut inner = lock_mutex(&slot.inner);
+        if !inner.alive || inner.generation != generation {
+            return Err(PortError::BadArg);
+        }
+        Ok(Self::busy_admission_locked(
+            &slot, &mut inner, caller_pid, flags,
+        ))
+    }
+
+    fn busy_admission_locked(
+        slot: &PortSlot,
+        inner: &mut PortSlotInner,
+        caller_pid: RawWord,
+        flags: u32,
+    ) -> Option<PortCmdResult> {
+        if !inner.busy {
+            return None;
+        }
+        if (flags & PORT_CMD_FLAG_NOSUSPEND) != 0 {
+            return Some(PortCmdResult::BusyFalse);
+        }
+        if (flags & PORT_CMD_FLAG_FORCE) != 0 {
+            return None;
+        }
+        if !inner.busy_waiters.contains(&caller_pid.0) {
+            inner.busy_waiters.push_back(caller_pid.0);
+        }
+        slot.sync_probe(inner);
+        Some(PortCmdResult::BusySuspend)
+    }
+
     /// Synchronous nonblocking `port_command(Port, Data, Flags)`:
     /// - Fast path (`pending_output_bytes == 0` and `Completed`) executes inline with `0` trap tickets
     ///   and delivers immediate `{inet_reply, Port, ok}` when configured.
@@ -2257,6 +2306,10 @@ impl PortTable {
             }
             let wants_inet_reply = inner.emit_inet_reply || (flags & PORT_CMD_FLAG_INET_REPLY) != 0;
 
+            if let Some(parked) = Self::busy_admission_locked(&slot, &mut inner, caller_pid, flags)
+            {
+                return Ok(parked);
+            }
             if inner.busy {
                 // `FORCE` bypasses busy suspension while preserving strict FIFO output order!
                 if !inner.pending_queue.is_empty() {
@@ -2461,9 +2514,11 @@ impl PortTable {
                     pending_bytes: inner.pending_output_bytes,
                 })
             }
+            // The driver failed the port while taking the command, which was still
+            // delivered: `port_command/2` answers `true`.
             SyncWriteOutcome::Closed(r) => {
                 *close_reason = Some(if r == 0 { self.atom_closed } else { r });
-                Err(PortError::Closed)
+                Ok(PortCmdResult::SyncOk)
             }
         }
     }

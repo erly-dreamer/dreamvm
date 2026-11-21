@@ -84,7 +84,8 @@ pub(super) const CMSG_RECVTTL: u8 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Active {
     Passive = 0,
-    Active = 1,
+    /// `{active, true}`.
+    True = 1,
     Once = 2,
     Multi = 3,
 }
@@ -437,7 +438,7 @@ fn set_active(desc: &mut Desc, cx: &mut Ctx<'_>, ival: i32, r: &mut Reader<'_>) 
     let o = &mut desc.opts;
     o.active = match ival {
         0 => Active::Passive,
-        1 => Active::Active,
+        1 => Active::True,
         2 => Active::Once,
         3 => Active::Multi,
         _ => return None,
@@ -693,7 +694,7 @@ impl Desc {
                     self.passive_message(cx);
                 }
             }
-            Active::Passive | Active::Active => {}
+            Active::Passive | Active::True => {}
         }
     }
 
@@ -730,6 +731,6 @@ impl Desc {
             cx.port_term(),
             Term::Tuple(vec![Term::Atom(cx.atoms().data), data]),
         ]);
-        cx.to_owner(msg);
+        cx.send_owner(msg);
     }
 }

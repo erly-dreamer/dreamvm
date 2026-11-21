@@ -553,7 +553,8 @@ impl Desc {
                     }
                     (InetProto::Tcp, [0], Some(was)) => {
                         self.ignored = None;
-                        let mode = u8::from(was.read) * SEL_READ | u8::from(was.write) * SEL_WRITE;
+                        let mode =
+                            (u8::from(was.read) * SEL_READ) | (u8::from(was.write) * SEL_WRITE);
                         if mode != 0 {
                             self.sock_select(mode, true);
                         }
@@ -755,9 +756,7 @@ impl Desc {
             (_, 1) => Some(rustix::net::ipproto::TCP),
             (_, 2) => Some(rustix::net::ipproto::UDP),
             _ => rustix::net::Protocol::from_raw(
-                std::num::NonZeroU32::new(262)
-                    .unwrap_or(std::num::NonZeroU32::MIN)
-                    .into(),
+                std::num::NonZeroU32::new(262).unwrap_or(std::num::NonZeroU32::MIN),
             )
             .into(),
         };
@@ -902,11 +901,11 @@ impl<'a> Ctx<'a> {
     }
 
     /// A message to the port's connected process.
-    fn to_owner(&mut self, term: Term) {
+    fn send_owner(&mut self, term: Term) {
         self.sends.push((None, term));
     }
 
-    fn to_pid(&mut self, pid: RawWord, term: Term) {
+    fn send_pid(&mut self, pid: RawWord, term: Term) {
         self.sends.push((Some(pid), term));
     }
 
@@ -917,7 +916,7 @@ impl<'a> Ctx<'a> {
     fn tagged(&mut self, tag: u32, rest: Vec<Term>) {
         let mut items = vec![Term::Atom(tag), self.port_term()];
         items.extend(rest);
-        self.to_owner(Term::Tuple(items));
+        self.send_owner(Term::Tuple(items));
     }
 
     fn error_term(&self, reason: u32) -> Term {
@@ -936,7 +935,7 @@ impl<'a> Ctx<'a> {
             Term::Int(i64::from(op.id)),
             status,
         ]);
-        self.to_pid(op.caller, msg);
+        self.send_pid(op.caller, msg);
     }
 
     fn async_ok(&mut self, op: AsyncOp, value: Term) {
@@ -960,7 +959,7 @@ impl<'a> Ctx<'a> {
             status,
             Term::Ref(tag),
         ]);
-        self.to_pid(caller.pid, msg);
+        self.send_pid(caller.pid, msg);
     }
 
     fn inet_reply_ok(&mut self, caller: Caller) {

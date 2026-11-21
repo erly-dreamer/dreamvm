@@ -679,9 +679,10 @@ fn in_only_ebadf_out_only_stay_open_and_kill_wait_zero_zombies() {
             },
         )
         .expect("open [in]-only port");
+    // The command was delivered before the driver failed the port: OTP answers `true`.
     assert!(matches!(
-        host.port_command(in_port, owner_pid, Some(b"disallowed"), 0, &mut Vec::new()),
-        Err(CorePortErr::Closed)
+        host.port_command(in_port, owner_pid, b"disallowed", 0),
+        Ok(PortCmdResult::SyncOk)
     ));
     let in_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 1, Duration::from_secs(2));
     assert_eq!(in_msgs.len(), 1);
