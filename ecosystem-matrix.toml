@@ -116,8 +116,8 @@ anchor = { file = "crates/dreamvm-cli/tests/fixtures/build-projects/gleam/app/ma
 # an HTTP stack DREAM has never run, because the acceptance app is
 # Bandit/thousand_island.
 repo = "https://github.com/phoenixframework/phoenix"
-tag = "v1.8.9"
-commit = "734c8d1c32253627e234c8a1cb831367191ff5dd"
+tag = "v1.8.17"
+commit = "bd8b91c97c3e3b657fa29f81f7287461e6d34c9e"
 paths = ["."]
 runner = "exunit-mix"
 # `acceptance/phoenix_app/mix.lock` already pins Phoenix by exact version and
