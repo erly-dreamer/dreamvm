@@ -2065,6 +2065,8 @@ pub struct CodeServerShared {
     has_call_counters: core::sync::atomic::AtomicBool,
     autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
     failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
+    /// Modules whose autoloaded image's `on_load` did not return `ok`.
+    failed_on_loads: std::sync::RwLock<std::collections::HashSet<u32>>,
     dynamic_code_paths: std::sync::RwLock<Vec<String>>,
     loaded_files: std::sync::RwLock<HashMap<u32, ([u8; 32], LoadedFile)>>,
     staged_binary_loads: std::sync::Mutex<std::collections::VecDeque<StagedBinaryLoad>>,
@@ -2234,6 +2236,7 @@ impl CodeServer {
                 has_call_counters: core::sync::atomic::AtomicBool::new(false),
                 autoloader: std::sync::RwLock::new(None),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
+                failed_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 dynamic_code_paths: std::sync::RwLock::new(Vec::new()),
                 loaded_files: std::sync::RwLock::new(HashMap::new()),
                 staged_binary_loads: std::sync::Mutex::new(std::collections::VecDeque::new()),
@@ -2329,6 +2332,25 @@ impl CodeServer {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         loader(mod_name, &dyn_paths)
+    }
+
+    /// Records that `mod_atom`'s autoloaded image failed its `on_load`, so callers
+    /// waiting on it stop autoloading it and `code:ensure_loaded/1` answers
+    /// `{error, on_load_failure}`. Staging another image of the module clears it.
+    pub fn mark_on_load_failed(&self, mod_atom: u32) {
+        self.mark_autoload_failed(mod_atom);
+        self.failed_on_loads
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mod_atom);
+    }
+
+    /// Whether [`Self::mark_on_load_failed`] recorded `mod_atom`.
+    pub fn on_load_failed(&self, mod_atom: u32) -> bool {
+        self.failed_on_loads
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&mod_atom)
     }
 
     pub fn mark_autoload_failed(&self, mod_atom: u32) {
@@ -3093,6 +3115,18 @@ impl CodeServer {
         // none, before its `on_load` hook runs (`finish_loading` in
         // beam_bif_load.c clears the module's breakpoints).
         self.forget_breakpoints(name_atom);
+        // A new image of the module gets its own `on_load` outcome.
+        if self
+            .failed_on_loads
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&name_atom)
+        {
+            self.failed_autoloads
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&name_atom);
+        }
         let mod_id = self.modules_by_id.len() as u32;
         self.relocate_module_literals(&mut module, mod_id);
 

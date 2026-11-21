@@ -238,6 +238,7 @@ pub fn binary_term(bytes: &[u8]) -> DetachedTerm {
     DetachedTerm::Slab(ProcessSlab {
         words,
         shared_bins,
+        cold_refs: Vec::new_in(OriginAlloc::new()),
         root,
     })
 }

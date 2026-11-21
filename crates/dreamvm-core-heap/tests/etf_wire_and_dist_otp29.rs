@@ -2056,3 +2056,55 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
     );
     assert!(nodes.resolve(dreamvm_core_word::NodeSlot(0)).is_none());
 }
+
+/// OTP decodes an export with any non-negative integer arity, creating its export
+/// stub, and re-encodes an arity above 255 as `INTEGER_EXT` (`dec_term` and
+/// `enc_term` `EXPORT_EXT`).
+#[test]
+fn otp29_export_ext_with_an_arity_above_255_round_trips() {
+    let _guard = ORIGIN_TEST_GATE.read().unwrap();
+    assert!(erl_available(), "OTP 29 erl is required on PATH");
+
+    let atoms = AtomTable::with_bootstrap();
+    let nodes = NodeIdentityTable::new();
+    let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+    let wide = [
+        131,
+        TAG_EXPORT_EXT,
+        100,
+        0,
+        1,
+        b'm',
+        100,
+        0,
+        1,
+        b'f',
+        98,
+        0,
+        0,
+        1,
+        0,
+    ];
+    let otp_reencoded = erl_roundtrip_etf(&wide, true);
+
+    let (slab, used) = decode_etf_v131_to_detached(
+        &wide,
+        &atoms,
+        &nodes,
+        &local_id,
+        None,
+        EtfDecodeOpts::default(),
+    )
+    .expect("an arity above 255 decodes");
+    assert_eq!(used, wide.len());
+    let reencoded = encode_etf_v131(
+        &slab.as_turn_read(),
+        slab.root,
+        &atoms,
+        &nodes,
+        &local_id,
+        EtfEncodeOpts::default(),
+    )
+    .unwrap();
+    assert_eq!(reencoded, otp_reencoded);
+}

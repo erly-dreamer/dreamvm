@@ -83,6 +83,13 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
+- **Retrying an autoloaded module whose `on_load` failed.** When a module that a
+  call or `code:ensure_loaded/1` needed fails its `on_load`, every waiting call
+  answers once (`{error, on_load_failure}` from `ensure_loaded`), but later calls
+  do not load the module again until another image of it is loaded explicitly or
+  the code path changes. OTP's `code_server` reads the file and runs `on_load`
+  again on each request, so a later attempt can succeed.
+
 - **Break menu `(i)nfo` sections.** `break.c::info` prints `erts_memory`,
   then hash- and index-table statistics for the atom, module and export
   tables, the register, fun, node and distribution tables, and the

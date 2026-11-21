@@ -993,7 +993,6 @@ fn eval_core_bif_slot(
                         return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                     };
                     match *cold {
-                        BifColdOutcome::NotHandled => return None,
                         BifColdOutcome::AwaitDirty => return Some(Err(CoreBifFailure::AwaitDirty)),
                         BifColdOutcome::Exception {
                             class,
@@ -1148,7 +1147,6 @@ pub fn try_eval_jit_core_bif_fast(
                     return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                 };
                 match *cold {
-                    BifColdOutcome::NotHandled => return None,
                     BifColdOutcome::AwaitDirty => {
                         unreachable!("a dirty NIF is reached only through its NIF stub")
                     }
@@ -7247,19 +7245,16 @@ fn eval_load_nif(
         .as_deref()
         .is_some_and(CoreBifRegistry::has_module_nifs);
     if intercepted {
+        // The atoms a static NIF library creates as it loads are already in the boot atom
+        // table, at OTP's indices.
         let interception =
             dreamvm_core_code::nif_interception::by_basename(basename).or_else(|| {
                 cur_mod_name
                     .as_deref()
                     .and_then(dreamvm_core_code::nif_interception::by_module)
             });
-        if let Some(interception) = interception {
-            for name in interception.load_atoms {
-                atoms.intern(name);
-            }
-            if let Some(cs) = env.code_server {
-                cs.observe_nif_interception(interception);
-            }
+        if let (Some(interception), Some(cs)) = (interception, env.code_server) {
+            cs.observe_nif_interception(interception);
         }
         this_module.mark_nif_loaded();
         return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
@@ -10801,10 +10796,15 @@ fn try_eval_host_boot_bif(
                 let mod_tag = RawWord::atom(atoms.intern("module"));
                 return Some(Ok(alloc_tuple_gc(env, &[mod_tag, RawWord::atom(m_atom)])));
             }
-            let nofile = RawWord::atom(atoms.intern("nofile"));
+            let reason = if cs.on_load_failed(m_atom) {
+                "on_load_failure"
+            } else {
+                "nofile"
+            };
+            let reason = RawWord::atom(atoms.intern(reason));
             Some(Ok(alloc_tuple_gc(
                 env,
-                &[RawWord::atom(ATOM_ERROR), nofile],
+                &[RawWord::atom(ATOM_ERROR), reason],
             )))
         }
         ("code", "ensure_modules_loaded", 1) => {

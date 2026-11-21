@@ -7068,7 +7068,7 @@ impl SchedulerShard {
                 .get(idx)
                 .and_then(Option::as_ref)
                 .map(|actor| actor.hot.pid);
-            self.terminate_actor(slot_idx, None, None, reason);
+            self.terminate_actor(slot_idx, false, None, None, reason);
             if let Some(pid) = pid
                 && !unfolded.is_empty()
             {
@@ -8738,18 +8738,13 @@ impl SimCluster {
         // 1. Finalize any completed `-on_load` owner processes.
         let mut idx = 0usize;
         while idx < self.active_on_loads.len() {
-            let ActiveOnLoad {
-                module: mod_atom,
-                owner: owner_pid,
-                caller,
-            } = self.active_on_loads[idx];
-            if self.completed_record(owner_pid).is_some() {
+            let active = self.active_on_loads[idx];
+            if self.completed_record(active.owner).is_some() {
                 self.active_on_loads.swap_remove(idx);
-                let loaded = self.finish_staged_on_load(mod_atom, owner_pid).is_ok();
-                if let Some(caller) = caller {
-                    self.code_server
-                        .record_code_op_outcome(caller, ActiveOnLoad::outcome(loaded));
-                }
+                let loaded = self
+                    .finish_staged_on_load(active.module, active.owner)
+                    .is_ok();
+                active.answer(&self.code_server, loaded);
                 progressed = true;
             } else {
                 idx += 1;
@@ -8771,7 +8766,7 @@ impl SimCluster {
                         self.active_on_loads.push(ActiveOnLoad {
                             module: mod_atom,
                             owner: owner_pid,
-                            caller,
+                            requester: OnLoadRequester::Load(caller),
                         });
                         moved_to_on_load = true;
                     }
@@ -8875,7 +8870,7 @@ impl SimCluster {
                                 self.active_on_loads.push(ActiveOnLoad {
                                     module: mod_atom,
                                     owner: owner_pid,
-                                    caller: None,
+                                    requester: OnLoadRequester::Autoload,
                                 });
                                 moved_to_on_load = true;
                             }
@@ -10159,21 +10154,39 @@ impl Drop for MultiSchedulerPool {
     }
 }
 
-/// A module whose `on_load` owner process is still running, and the process
-/// (pid word) whose `code:load_binary/3` waits for its outcome, if any.
+/// A module whose `on_load` owner process is still running, and what started it.
 #[derive(Clone, Copy)]
 struct ActiveOnLoad {
     module: u32,
     owner: RawWord,
-    caller: Option<u64>,
+    requester: OnLoadRequester,
+}
+
+/// What started an `on_load` image, and so who learns its outcome.
+#[derive(Clone, Copy)]
+enum OnLoadRequester {
+    /// A staged load, with the process (pid word) whose load call waits, if any.
+    Load(Option<u64>),
+    /// Autoloading a module that a call or `code:ensure_loaded/1` needed.
+    Autoload,
 }
 
 impl ActiveOnLoad {
-    const fn outcome(loaded: bool) -> dreamvm_core_code::CodeOpOutcome {
-        if loaded {
-            dreamvm_core_code::CodeOpOutcome::Loaded
-        } else {
-            dreamvm_core_code::CodeOpOutcome::OnLoadFailed
+    /// Tells the requester whether the image became current.
+    fn answer(self, code: &CodeServer, loaded: bool) {
+        match self.requester {
+            OnLoadRequester::Load(Some(caller)) => code.record_code_op_outcome(
+                caller,
+                if loaded {
+                    dreamvm_core_code::CodeOpOutcome::Loaded
+                } else {
+                    dreamvm_core_code::CodeOpOutcome::OnLoadFailed
+                },
+            ),
+            OnLoadRequester::Load(None) => {}
+            // Waiters re-run their call and must not autoload the image again.
+            OnLoadRequester::Autoload if !loaded => code.mark_on_load_failed(self.module),
+            OnLoadRequester::Autoload => {}
         }
     }
 }
@@ -10200,11 +10213,8 @@ fn pool_service_code_traps(
     // 1. Finalize any completed `-on_load` owner processes.
     let mut idx = 0usize;
     while idx < coord.len() {
-        let ActiveOnLoad {
-            module: mod_atom,
-            owner: owner_pid,
-            caller,
-        } = coord[idx];
+        let active = coord[idx];
+        let (mod_atom, owner_pid) = (active.module, active.owner);
         let rec_opt = results
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -10217,9 +10227,7 @@ fn pool_service_code_traps(
             if !loaded {
                 cs_mut.abort_on_load(mod_atom);
             }
-            if let Some(caller) = caller {
-                cs_mut.record_code_op_outcome(caller, ActiveOnLoad::outcome(loaded));
-            }
+            active.answer(cs_mut, loaded);
             cs_mutated = true;
             broadcast_events.push((2, mod_atom, false));
         } else {
@@ -10247,7 +10255,7 @@ fn pool_service_code_traps(
                         coord.push(ActiveOnLoad {
                             module: mod_atom,
                             owner: owner_pid,
-                            caller,
+                            requester: OnLoadRequester::Load(caller),
                         });
                         moved_to_on_load = true;
                         cs_mutated = true;
@@ -10349,7 +10357,7 @@ fn pool_service_code_traps(
                                 coord.push(ActiveOnLoad {
                                     module: mod_atom,
                                     owner: owner_pid,
-                                    caller: None,
+                                    requester: OnLoadRequester::Autoload,
                                 });
                                 moved_to_on_load = true;
                                 cs_mutated = true;

@@ -2055,15 +2055,24 @@ fn encode_term_body_with_cache(
                             if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
                                 let arity_w = tail.get(2).ok_or(EtfEncodeErr::BadTerm)?;
                                 let arity_i64 = arity_w.as_small().ok_or(EtfEncodeErr::BadTerm)?;
-                                let arity =
-                                    u8::try_from(arity_i64).map_err(|_| EtfEncodeErr::BadTerm)?;
                                 let m_atom = (packed >> 32) as u32;
                                 let f_atom = packed as u32;
                                 out.push(TAG_EXPORT_EXT);
                                 encode_atom_id(m_atom, atoms, dist_cache.as_deref_mut(), out)?;
                                 encode_atom_id(f_atom, atoms, dist_cache.as_deref_mut(), out)?;
-                                out.push(TAG_SMALL_INTEGER_EXT);
-                                out.push(arity);
+                                // The arity is an ordinary integer term.
+                                match u8::try_from(arity_i64) {
+                                    Ok(arity) => {
+                                        out.push(TAG_SMALL_INTEGER_EXT);
+                                        out.push(arity);
+                                    }
+                                    Err(_) => {
+                                        let arity = i32::try_from(arity_i64)
+                                            .map_err(|_| EtfEncodeErr::BadTerm)?;
+                                        out.push(TAG_INTEGER_EXT);
+                                        out.extend_from_slice(&arity.to_be_bytes());
+                                    }
+                                }
                             } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
                                 if payload < 4 {
                                     return Err(EtfEncodeErr::BadTerm);
@@ -2710,6 +2719,46 @@ pub fn decode_dist_body_to_detached(
     Ok((slab, ctrl, payload))
 }
 
+/// The value of a `FLOAT_EXT` string, by `sys_chars_to_double`'s grammar
+/// (`sys_float.c`): `[+-]digits[.,]digits` with an optional
+/// `[eE][+-]digits` exponent and nothing else. Overflow is an error; underflow
+/// is zero.
+fn float_ext_value(text: &[u8]) -> Option<f64> {
+    let digits = |at: usize| text[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let mut at = usize::from(matches!(text.first(), Some(b'+' | b'-')));
+    let int = digits(at);
+    if int == 0 {
+        return None;
+    }
+    at += int;
+    let radix = at;
+    if !matches!(text.get(at), Some(b'.' | b',')) {
+        return None;
+    }
+    at += 1;
+    let frac = digits(at);
+    if frac == 0 {
+        return None;
+    }
+    at += frac;
+    if matches!(text.get(at), Some(b'e' | b'E')) {
+        at += 1;
+        at += usize::from(matches!(text.get(at), Some(b'+' | b'-')));
+        let exp = digits(at);
+        if exp == 0 {
+            return None;
+        }
+        at += exp;
+    }
+    if at != text.len() {
+        return None;
+    }
+    let mut normalized = text.to_vec();
+    normalized[radix] = b'.';
+    let value: f64 = core::str::from_utf8(&normalized).ok()?.parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
 /// The boxed words of a local reference read from the wire, with the custody that keeps the
 /// handle alive when they name one.
 ///
@@ -2763,7 +2812,7 @@ trait DecodeArena: RawWordSource {
     fn alloc_external_id(&mut self, kind: u8, payload: u64, word1: u64) -> RawWord;
     /// Allocates a boxed object whose header and body are `words`.
     fn alloc_boxed_words(&mut self, words: &[RawWord]) -> RawWord;
-    fn alloc_export_fun(&mut self, m_atom: u32, f_atom: u32, arity: u8) -> RawWord;
+    fn alloc_export_fun(&mut self, m_atom: u32, f_atom: u32, arity: u32) -> RawWord;
     #[allow(clippy::too_many_arguments)]
     fn alloc_wire_fun(
         &mut self,
@@ -2796,7 +2845,13 @@ struct HeapMutArena<'a, 'h> {
 
 /// OTP's canonical large-map trie over `pairs` (unique keys, in map-key order).
 pub(crate) fn build_hamt_in_heap(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawWord)]) -> RawWord {
-    build_hamt_iter(&mut HeapMutArena { heap }, pairs)
+    build_hamt_iter(
+        &mut HeapMutArena {
+            heap,
+            cold_table: None,
+        },
+        pairs,
+    )
 }
 
 impl RawWordSource for HeapMutArena<'_, '_> {
@@ -2943,7 +2998,7 @@ impl DecodeArena for HeapMutArena<'_, '_> {
         RawWord::overflow_ref(TAG_BOXED, idx)
     }
 
-    fn alloc_export_fun(&mut self, m_atom: u32, f_atom: u32, arity: u8) -> RawWord {
+    fn alloc_export_fun(&mut self, m_atom: u32, f_atom: u32, arity: u32) -> RawWord {
         let packed = (u64::from(m_atom) << 32) | u64::from(f_atom);
         self.heap.alloc_closure(
             CLOSURE_FLAG_EXT_FUN,
@@ -3199,7 +3254,7 @@ impl DecodeArena for DetachedSlabArena<'_> {
         self.slab.alloc_obj(TAG_BOXED, words)
     }
 
-    fn alloc_export_fun(&mut self, m_atom: u32, f_atom: u32, arity: u8) -> RawWord {
+    fn alloc_export_fun(&mut self, m_atom: u32, f_atom: u32, arity: u32) -> RawWord {
         let packed = (u64::from(m_atom) << 32) | u64::from(f_atom);
         self.slab.alloc_obj(
             TAG_BOXED,
@@ -3985,10 +4040,12 @@ fn decode_term_body_with_arena(
                 let (m_atom, _) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
                 let (f_atom, _) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
                 let arity_tag = r.read_u8()?;
+                // Any non-negative integer arity names an export entry, which
+                // trusted decoding creates on demand (`dec_term` `EXPORT_EXT`).
                 let arity = match arity_tag {
-                    TAG_SMALL_INTEGER_EXT => r.read_u8()?,
+                    TAG_SMALL_INTEGER_EXT => u32::from(r.read_u8()?),
                     TAG_INTEGER_EXT => {
-                        u8::try_from(r.read_i32_be()?).map_err(|_| EtfDecodeErr::BadArg)?
+                        u32::try_from(r.read_i32_be()?).map_err(|_| EtfDecodeErr::BadArg)?
                     }
                     _ => return Err(EtfDecodeErr::BadArg),
                 };
@@ -5032,6 +5089,26 @@ impl FragmentReassembler {
 #[cfg(test)]
 mod wire_decode_tests {
     use super::*;
+
+    #[test]
+    fn float_ext_strings_follow_otp_grammar() {
+        assert_eq!(float_ext_value(b"2.5"), Some(2.5));
+        assert_eq!(float_ext_value(b"2.5"), Some(2.5));
+        assert_eq!(float_ext_value(b"-1.5e-3"), Some(-1.5e-3));
+        assert_eq!(float_ext_value(b"1.0e-400"), Some(0.0));
+        for rejected in [
+            &b" 3.14"[..],
+            b"3.14 ",
+            b"3e5",
+            b"3.",
+            b".5",
+            b"1.0e999",
+            b"1.0e",
+            b"",
+        ] {
+            assert_eq!(float_ext_value(rejected), None, "{rejected:?}");
+        }
+    }
 
     #[test]
     fn a_live_cold_handle_reference_decodes_back_to_the_handle() {
