@@ -488,7 +488,12 @@ impl LocalTimerWheel {
             }
         }
         self.current_ms = target_ms;
-        self.next_deadline_hint_ms = self.earliest_active_deadline().unwrap_or(u64::MAX);
+        // Only entries due by `target_ms` expired, so a hint past it is still the earliest
+        // deadline (or below it, when a cancelled entry was the earliest): rescan the wheel
+        // only when the earliest entry may have expired.
+        if self.next_deadline_hint_ms <= target_ms {
+            self.next_deadline_hint_ms = self.earliest_active_deadline().unwrap_or(u64::MAX);
+        }
     }
 }
 
