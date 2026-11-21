@@ -8319,6 +8319,7 @@ fn eval_get_module_info(
                 | "functions"
                 | "nifs"
                 | "native"
+                | "native_addresses"
         ) {
             return Err(raise_bif_error_with_frame(
                 env,
@@ -8392,7 +8393,8 @@ fn eval_get_module_info(
         let val = match ks.as_str() {
             "module" => RawWord::atom(target_m_atom),
             "native" => bool_word(false),
-            "nifs" => RawWord::nil(),
+            // No module has native code, so `native_addresses` is `[]` as in OTP.
+            "nifs" | "native_addresses" => RawWord::nil(),
             "attributes" => {
                 if is_preloaded {
                     RawWord::nil()
