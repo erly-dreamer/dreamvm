@@ -1063,15 +1063,15 @@ impl CoreDistPeer {
         to_remote_pid: RawWord,
         reason_src: &impl RawWordSource,
         reason: RawWord,
-        trace_token: Option<RawWord>,
+        trace_token: Option<(&TurnRead<'_, '_>, RawWord)>,
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
         let mut ctrl_slab = DetachedEtfSlab::new();
         let to_w = copy_word_into_slab(remote_src, to_remote_pid, &mut ctrl_slab)?;
         if self.negotiated_dflags.contains(DFlag::ExitPayload) {
-            let ctrl = if let Some(tok) = trace_token {
-                let tok_w = copy_word_into_slab(reason_src, tok, &mut ctrl_slab)?;
+            let ctrl = if let Some((tok_src, tok)) = trace_token {
+                let tok_w = copy_word_into_slab(tok_src, tok, &mut ctrl_slab)?;
                 alloc_slab_tuple(
                     &mut ctrl_slab,
                     &[
@@ -1094,8 +1094,8 @@ impl CoreDistPeer {
             self.encode_ctrl_and_payload(&ctrl_slab, ctrl, reason_src, reason, atoms, nodes)
         } else {
             let reason_w = copy_word_into_slab(reason_src, reason, &mut ctrl_slab)?;
-            let ctrl = if let Some(tok) = trace_token {
-                let tok_w = copy_word_into_slab(reason_src, tok, &mut ctrl_slab)?;
+            let ctrl = if let Some((tok_src, tok)) = trace_token {
+                let tok_w = copy_word_into_slab(tok_src, tok, &mut ctrl_slab)?;
                 alloc_slab_tuple(
                     &mut ctrl_slab,
                     &[
@@ -2772,11 +2772,19 @@ impl CoreDistPeer {
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if ETF encoding of an exit signal fails.
+    ///
+    /// A dying process that holds a `seq_trace` token sends each link exit as
+    /// `DOP_EXIT_TT` / `DOP_PAYLOAD_EXIT_TT`, its serial advanced once per link
+    /// (`erts_dsig_send_exit_tt`, `dist.c`). `traced` receives each such link's
+    /// serial and remote pid, for the caller to trace the send.
+    #[allow(clippy::too_many_arguments)]
     pub fn notify_local_process_exit(
         &mut self,
         local_pid: RawWord,
         reason_src: &impl RawWordSource,
         reason: RawWord,
+        seq_token: Option<&DetachedSeqTraceToken>,
+        traced: &mut Vec<(u64, DetachedTerm)>,
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(usize, usize), CoreDistErr> {
@@ -2806,17 +2814,34 @@ impl CoreDistPeer {
         }
 
         let link_count = linked_remotes.len();
+        let mut serial = seq_token.map(|t| t.serial);
         for remote_id_serial in linked_remotes {
             let mut ext_slab = DetachedEtfSlab::new();
             let to_w =
                 alloc_external_pid_into_slab(&mut ext_slab, self.peer_slot, remote_id_serial);
+            let mut tok_slab = DetachedEtfSlab::new();
+            let tok_w = match (seq_token, serial.as_mut()) {
+                (Some(token), Some(serial)) => {
+                    *serial += 1;
+                    let mut to_slab = DetachedEtfSlab::new();
+                    let to = alloc_external_pid_into_slab(
+                        &mut to_slab,
+                        self.peer_slot,
+                        remote_id_serial,
+                    );
+                    traced.push((*serial, detached_slab_to_term(to_slab, to)));
+                    Some(seq_token_into_slab(token, *serial, &mut tok_slab)?)
+                }
+                _ => None,
+            };
+            let tok_read = tok_slab.as_turn_read();
             self.send_dop_exit(
                 local_pid,
                 &ext_slab.as_turn_read(),
                 to_w,
                 reason_src,
                 reason,
-                None,
+                tok_w.map(|w| (&tok_read, w)),
                 atoms,
                 nodes,
             )?;
@@ -3366,6 +3391,35 @@ fn slab_list_elems(slab: &DetachedEtfSlab, mut cur: RawWord) -> Option<Vec<RawWo
         cur = *slab.words.get(idx + 1)?;
     }
     (cur == RawWord::NIL).then_some(out)
+}
+
+/// `{Flags, Label, Serial, From, LastCnt}` for `token` at `serial`, built in `slab`.
+fn seq_token_into_slab(
+    token: &DetachedSeqTraceToken,
+    serial: u64,
+    slab: &mut DetachedEtfSlab,
+) -> Result<RawWord, CoreDistErr> {
+    let mut copy = |term: &DetachedTerm| {
+        let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
+        let w = term.materialize_into(&mut owner);
+        owner
+            .with_turn_read(w, |read, bw| copy_word_into_slab(read, bw.raw(), slab))
+            .ok_or(CoreDistErr::InvalidControlTuple("seq_trace token"))?
+    };
+    let label = copy(&token.label)?;
+    let sender = copy(&token.sender)?;
+    let serial_w = alloc_u64_into_slab(slab, serial);
+    let lastcnt_w = alloc_u64_into_slab(slab, token.lastcnt);
+    Ok(alloc_slab_tuple(
+        slab,
+        &[
+            RawWord::small(i64::from(token.flags)),
+            label,
+            serial_w,
+            sender,
+            lastcnt_w,
+        ],
+    ))
 }
 
 /// A token that arrives over distribution belongs to the receiving node's current

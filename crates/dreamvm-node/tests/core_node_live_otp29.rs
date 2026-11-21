@@ -349,6 +349,7 @@ async fn core_node_to_core_node_live_tcp_cluster_roundtrip() {
     rt_b.node().notify_local_process_exit(
         pid_b2,
         dreamvm_core_actor::kernel::DetachedTerm::immediate(RawWord::atom(boom_atom)),
+        None,
     );
 
     let down_msg = recv_next_msg(&mut actor_a, &dir_a, &mut wheel_a, Duration::from_secs(2)).await;
@@ -1028,6 +1029,7 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
         dreamvm_core_actor::kernel::DetachedTerm::immediate(RawWord::atom(
             atoms.intern("dream_stopped"),
         )),
+        None,
     );
 
     let erl_observed = recv_next_msg(

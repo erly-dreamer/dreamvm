@@ -683,6 +683,8 @@ fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
             pid_b,
             &slab_empty.as_turn_read(),
             RawWord::atom(atoms_b.intern("shutdown")),
+            None,
+            &mut Vec::new(),
             &atoms_b,
             &nodes_b,
         )
@@ -901,7 +903,7 @@ fn dop_exit_tt_13_18_remote_down_object_fidelity_and_demonitor_gate() {
             ext_b_w,
             &slab.as_turn_read(),
             reason13,
-            Some(tok_w),
+            Some((&slab.as_turn_read(), tok_w)),
             &atoms_a,
             &nodes_a,
         )

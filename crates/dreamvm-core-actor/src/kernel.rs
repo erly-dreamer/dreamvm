@@ -1619,7 +1619,16 @@ pub trait CoreSubsystemHooks: Send + Sync {
     /// Sends the notices [`Self::on_exit_close_ports`] returned.
     fn deliver_port_notices(&self, notices: Vec<PortNotice>) {}
 
-    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {}
+    /// A process has exited with `reason`. `seq_token` is the `seq_trace` token it
+    /// held, which its link exits to other nodes carry.
+    fn on_actor_exit(
+        &self,
+        dead_pid: RawWord,
+        reason_atom: u32,
+        reason: &DetachedTerm,
+        seq_token: Option<&DetachedSeqTraceToken>,
+    ) {
+    }
 
     /// Runs the VM resource table's pending finalizers on a scheduler thread. A host with
     /// native resource callbacks (Rustler destructors) also runs those here.

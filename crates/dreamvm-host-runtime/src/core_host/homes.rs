@@ -4649,19 +4649,13 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         self.port_host.deliver_port_notices(notices);
     }
 
-    fn drain_resource_finalizers(
+    fn on_actor_exit(
         &self,
-        table: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+        dead_pid: RawWord,
+        reason_atom: u32,
+        reason: &DetachedTerm,
+        seq_token: Option<&dreamvm_core_actor::DetachedSeqTraceToken>,
     ) {
-        // The Rustler domain drains the same table, then runs the destructor callbacks the
-        // finalized holders queued.
-        if let Some(lease) = &self.rustler_lease {
-            lease.drain_finalizers(usize::MAX);
-        }
-        let _ = table.drain_finalizers();
-    }
-
-    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
         self.signal_traps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4674,7 +4668,9 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         }
         let _ =
             dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(&self.resources);
-        self.with_ext((), |ext| ext.on_actor_exit(dead_pid, reason_atom, reason));
+        self.with_ext((), |ext| {
+            ext.on_actor_exit(dead_pid, reason_atom, reason, seq_token)
+        });
     }
 
     fn open_port(

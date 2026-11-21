@@ -67,6 +67,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for ExitCounter {
         _dead_pid: dreamvm_core_word::RawWord,
         _reason_atom: u32,
         _reason: &dreamvm_core_actor::DetachedTerm,
+        _seq_token: Option<&dreamvm_core_actor::DetachedSeqTraceToken>,
     ) {
         self.0.fetch_add(1, Ordering::SeqCst);
     }

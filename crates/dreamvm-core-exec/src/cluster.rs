@@ -8296,21 +8296,26 @@ impl SchedulerShard {
             subs.deliver_port_notices(port_notices);
         }
 
-        // `erts_continue_exit_process` reports the finished exit last.
-        if sched_traced {
-            for (tracer, payload) in sched_traces(
-                &actor,
-                &self.code_server,
-                &self.atoms,
-                "out_exited",
-                dreamvm_core_actor::actor_trace_flags::TF_EXITING,
-                true,
-            ) {
-                let _ = self
-                    .dir
-                    .send_signal(tracer, SignalEnvelope::Message { from: pid, payload });
+        // The token a dying process still holds rides its link exits to other nodes.
+        let held = actor.exec.cold_suspended.as_deref().and_then(|cold| {
+            let tok = cold.seq_token?;
+            (cold.seq_reset_epoch >= self.dir.seq_reset_epoch()).then_some((
+                tok,
+                cold.seq_trace_clock,
+                cold.seq_trace_lastcnt,
+                cold.seq_reset_epoch,
+            ))
+        });
+        let seq_token = held.map(|(tok, clock, lastcnt, reset_epoch)| {
+            dreamvm_core_actor::DetachedSeqTraceToken {
+                flags: tok.flags,
+                label: DetachedTerm::from_owner(&mut actor.exec.heap, tok.label),
+                serial: clock,
+                sender: DetachedTerm::immediate(pid),
+                lastcnt,
+                reset_epoch,
             }
-        }
+        });
         drop(actor);
         let ac_atom = self.atoms.intern("application_controller");
         let was_ac = self.dir.whereis_name(ac_atom) == Some(pid);
@@ -8322,7 +8327,7 @@ impl SchedulerShard {
         }
         if let Some(subs) = self.dir.subsystems() {
             let reason_atom = reason.as_atom().unwrap_or(ATOM_NORMAL);
-            subs.on_actor_exit(pid, reason_atom, &reason);
+            subs.on_actor_exit(pid, reason_atom, &reason, seq_token.as_ref());
         }
     }
 

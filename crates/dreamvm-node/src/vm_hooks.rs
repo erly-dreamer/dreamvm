@@ -816,12 +816,23 @@ fn alloc_cons_on_owner(owner: &mut RegionOwner, head: RawWord, tail: RawWord) ->
 }
 
 impl CoreSubsystemHooks for NodeVmHooks {
-    fn on_actor_exit(&self, dead_pid: RawWord, _reason_atom: u32, reason: &DetachedTerm) {
+    fn on_scheduler_thread_start(&self, _sched_id: u16) {
+        let _ = set_current_core_pg_service(Some(Arc::clone(&self.pg_service)));
+    }
+
+    fn on_actor_exit(
+        &self,
+        dead_pid: RawWord,
+        _reason_atom: u32,
+        reason: &DetachedTerm,
+        seq_token: Option<&DetachedSeqTraceToken>,
+    ) {
+        self.pg_service.on_process_exit(dead_pid);
         lock_dist(&self.dist.state)
             .node_monitors
             .retain(|&(pid, _)| pid != dead_pid);
         if let Some(node) = self.node() {
-            node.notify_local_process_exit(dead_pid, reason.clone());
+            node.notify_local_process_exit(dead_pid, reason.clone(), seq_token.cloned());
         }
     }
 

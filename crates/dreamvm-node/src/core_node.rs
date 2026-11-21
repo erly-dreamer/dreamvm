@@ -960,6 +960,7 @@ enum CorePeerCmd {
     NotifyLocalProcessExit {
         local_pid: RawWord,
         reason: DetachedTerm,
+        seq_token: Option<DetachedSeqTraceToken>,
     },
     UpdateTicktime {
         net_ticktime: Duration,
@@ -2641,7 +2642,12 @@ impl CoreDreamNode {
 
     /// Broadcasts local process termination across all connected peers so remote links and
     /// inbound monitors receive `DOP_PAYLOAD_EXIT` / `DOP_PAYLOAD_MONITOR_P_EXIT`.
-    pub fn notify_local_process_exit(&self, local_pid: RawWord, reason: DetachedTerm) {
+    pub fn notify_local_process_exit(
+        &self,
+        local_pid: RawWord,
+        reason: DetachedTerm,
+        seq_token: Option<DetachedSeqTraceToken>,
+    ) {
         let handles: Vec<CorePeerHandle> = {
             let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
             guard.values().map(|e| e.handle.clone()).collect()
@@ -2651,6 +2657,7 @@ impl CoreDreamNode {
                 CorePeerCmd::NotifyLocalProcessExit {
                     local_pid,
                     reason: reason.clone(),
+                    seq_token: seq_token.clone(),
                 },
                 false,
             );
@@ -4561,11 +4568,59 @@ fn apply_peer_cmd(
             atoms,
             nodes,
         ),
-        CorePeerCmd::NotifyLocalProcessExit { local_pid, reason } => {
+        CorePeerCmd::NotifyLocalProcessExit {
+            local_pid,
+            reason,
+            seq_token,
+        } => {
+            let mut traced = Vec::new();
             with_detached_term_read(&reason, |tr, reason_w| {
-                core_peer.notify_local_process_exit(local_pid, tr, reason_w, atoms, nodes)?;
-                Ok(())
-            })
+                core_peer.notify_local_process_exit(
+                    local_pid,
+                    tr,
+                    reason_w,
+                    seq_token.as_ref(),
+                    &mut traced,
+                    atoms,
+                    nodes,
+                )
+            })?;
+            // `seq_trace_output_exit`: `{send, {LastCnt, Serial}, Pid, To, {'EXIT', Pid, Reason}}`.
+            if let Some(token) =
+                seq_token.filter(|t| t.flags & dreamvm_core_actor::seq_trace_flags::SEQ_SEND != 0)
+                && let Some(tracer) = shared.dir.get_system_seq_tracer()
+            {
+                let exit = crate::vm_hooks::build_detached_tuple_on_fresh_owner(|owner| {
+                    let reason_w = reason.materialize_into(owner);
+                    crate::vm_hooks::alloc_tuple_on_owner(
+                        owner,
+                        &[
+                            RawWord::atom(dreamvm_core_word::ATOM_EXIT_UPPER),
+                            local_pid,
+                            reason_w,
+                        ],
+                    )
+                });
+                for (serial, to) in traced {
+                    let event = crate::vm_hooks::seq_trace_event(
+                        atoms,
+                        &token.label,
+                        "send",
+                        (token.lastcnt, serial),
+                        &token.sender,
+                        &to,
+                        &exit,
+                    );
+                    let _ = shared.dir.send_signal(
+                        tracer,
+                        SignalEnvelope::Message {
+                            from: local_pid,
+                            payload: event,
+                        },
+                    );
+                }
+            }
+            Ok(())
         }
         CorePeerCmd::UpdateTicktime { .. } => Ok(()),
     }

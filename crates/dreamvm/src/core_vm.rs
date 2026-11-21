@@ -2424,7 +2424,13 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         let _ = table.drain_finalizers();
     }
 
-    fn on_actor_exit(&self, dead_pid: RawWord, reason_atom: u32, reason: &DetachedTerm) {
+    fn on_actor_exit(
+        &self,
+        dead_pid: RawWord,
+        reason_atom: u32,
+        reason: &DetachedTerm,
+        seq_token: Option<&dreamvm_core_actor::DetachedSeqTraceToken>,
+    ) {
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
         let _ = self.file_registry.on_process_exit(dead_pid);
         let _ = self.socket_registry.on_process_exit(dead_pid);
@@ -2433,7 +2439,9 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         }
         let _ =
             dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(&self.resources);
-        self.with_ext((), |ext| ext.on_actor_exit(dead_pid, reason_atom, reason));
+        self.with_ext((), |ext| {
+            ext.on_actor_exit(dead_pid, reason_atom, reason, seq_token)
+        });
     }
 
     fn open_port(

@@ -360,8 +360,11 @@ impl MonitorNode {
             let _ = self.node().demonitor_p(&peer, pid, tgt, ref_id);
         }
         let reason_id = self.atoms.intern(reason_atom);
-        self.node()
-            .notify_local_process_exit(pid, DetachedTerm::immediate(RawWord::atom(reason_id)));
+        self.node().notify_local_process_exit(
+            pid,
+            DetachedTerm::immediate(RawWord::atom(reason_id)),
+            None,
+        );
     }
 
     fn register(&self, name: &str, pid: RawWord) {
