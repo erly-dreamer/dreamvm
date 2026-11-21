@@ -190,7 +190,11 @@ impl DistBringup {
         }
         node.enable_auto_beam_spawn();
         node.set_local_fun_resolver(self.local_fun_resolver());
-        node.set_system_logger(self.system_logger());
+        node.set_system_logger(dreamvm_host_runtime::distribution::system_logger(
+            self.code_server.clone(),
+            Arc::clone(&self.dir),
+            &self.atoms,
+        ));
 
         let node = Arc::new(node);
         let bound = self.listen(&node).await?;
@@ -199,24 +203,6 @@ impl DistBringup {
 
     fn local_fun_resolver(&self) -> SharedLocalFunResolver {
         dreamvm_host_runtime::distribution::local_fun_resolver(self.code_server.clone())
-    }
-
-    /// The process `erlang:system_logger/1` names: the registered `logger` by default.
-    fn system_logger(&self) -> dreamvm_node::core_node::SystemLoggerFn {
-        let code_server = self.code_server.clone();
-        let dir = Arc::clone(&self.dir);
-        let logger_atom = self.atoms.intern("logger");
-        Arc::new(move || {
-            let configured = code_server
-                .current()
-                .system_logger
-                .load(std::sync::atomic::Ordering::Acquire);
-            match dreamvm_core_word::RawWord(configured) {
-                _ if configured == 0 => dir.whereis_name(logger_atom),
-                w if w.as_pid().is_some() => Some(w),
-                w => w.as_atom().and_then(|name| dir.whereis_name(name)),
-            }
-        })
     }
 
     async fn listen(&self, node: &CoreDreamNode) -> Result<SocketAddr, DistStartError> {
