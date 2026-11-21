@@ -61,6 +61,11 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   term onto the heap at the end, so a collection while it is parked has
   nothing of it to trace. It bills OTP's units (`external.c`), inflating a
   compressed binary first and paying for that over its first slices.
+  `term_to_binary/1,2` and `term_to_iovec/1,2` encode at once and bill OTP's
+  `erts_term_to_binary_int` units (`core_wire::term_to_binary_units`) at 32 a
+  reduction, two reductions for a binary of at most 64 bytes; past 64
+  reductions the call pays them in slices parked in
+  `erts_internal:term_to_binary_trap/1`. Compression is not billed.
 - **BIF call reductions.** A direct call to a light BIF charges its entry; a
   tail call to one also charges the calling function's `return`, as OTP's
   loader expands it (`call_light_bif | deallocate | return`). A BIF reached

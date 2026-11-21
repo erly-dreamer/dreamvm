@@ -1579,14 +1579,26 @@ pub fn try_eval_core_bif_ic(
     };
 
     match slot {
-        BIF_SLOT_ERL_T2B => Some(
-            eval_term_to_binary_with_funs(env, atoms, arity, args_raw)
-                .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
-        ),
-        BIF_SLOT_ERL_T2IOV => Some(
-            eval_term_to_iovec(env, atoms, arity, args_raw)
-                .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
-        ),
+        BIF_SLOT_ERL_T2B | BIF_SLOT_ERL_T2IOV => {
+            let iovec = slot == BIF_SLOT_ERL_T2IOV;
+            // Counted before the result is built: building it can collect.
+            let term = args_raw.first().copied().unwrap_or(RawWord::nil());
+            let units = env
+                .heap
+                .with_turn_read(term, |read, _| {
+                    dreamvm_etf::core_wire::term_to_binary_units(read, term)
+                })
+                .unwrap_or(0);
+            let encoded = if iovec {
+                eval_term_to_iovec(env, atoms, arity, args_raw).map(|list| (list, false))
+            } else {
+                eval_term_to_binary_with_funs(env, atoms, arity, args_raw)
+            };
+            Some(match encoded {
+                Ok((result, simple)) => bill_term_to_binary(args_raw, result, units, simple),
+                Err((e, c)) => Err(CoreBifFailure::Fast(e, c)),
+            })
+        }
         BIF_SLOT_ERL_EXTSIZE => Some(
             eval_external_size(env, atoms, arity, args_raw)
                 .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
@@ -8277,13 +8289,23 @@ fn eval_term_to_iovec(
     Ok(list)
 }
 
+/// `term_to_binary/1,2`'s binary, and whether OTP builds it in one go: an
+/// encoding of at most `ERL_ONHEAP_BINARY_LIMIT` (64) bytes before compression
+/// (`erts_term_to_binary_simple`).
 fn eval_term_to_binary_with_funs(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     arity: u8,
     args_raw: &[RawWord],
-) -> Result<RawWord, (BifErr, RawWord)> {
+) -> Result<(RawWord, bool), (BifErr, RawWord)> {
     let bytes = encode_term_bytes(env, atoms, arity, args_raw, false, false)?.bytes;
+    let uncompressed = match bytes.get(1..6) {
+        Some([dreamvm_etf::core_wire::TAG_COMPRESSED, len @ ..]) => {
+            1 + u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize
+        }
+        _ => bytes.len(),
+    };
+    let simple = uncompressed <= 64;
     let (mut val, overflow) = env
         .heap
         .with_heap_mut(|h| dreamvm_core_heap::binary::alloc_binary_raw(h, &bytes))
@@ -8293,7 +8315,53 @@ fn eval_term_to_binary_with_funs(
         gc_turn_roots(env, Some(&ov), 0);
         val = env.saved_words.pop().unwrap_or(val);
     }
-    Ok(val)
+    Ok((val, simple))
+}
+
+/// OTP's `term_to_binary` work units per reduction (`TERM_TO_BINARY_LOOP_FACTOR`).
+const T2B_UNITS_PER_REDUCTION: u64 = 32;
+
+/// The most reductions an encoding bills in the call before it continues as
+/// a parked call that pays them across the caller's turns.
+const T2B_INLINE_REDUCTIONS: u64 = 64;
+
+/// Bills an encoding that produced `result` from `units` of work
+/// ([`dreamvm_etf::core_wire::term_to_binary_units`]) as OTP's
+/// `erts_term_to_binary_int` does: two reductions for a `simple` one, and
+/// otherwise one plus the units at 32 a reduction, paid in slices parked in
+/// `erts_internal:term_to_binary_trap/1` when that is large.
+fn bill_term_to_binary(
+    args_raw: &[RawWord],
+    result: RawWord,
+    units: u64,
+    simple: bool,
+) -> Result<RawWord, CoreBifFailure> {
+    if simple {
+        dreamvm_core_bif::registry::charge_reductions(2);
+        return Ok(result);
+    }
+    if units <= T2B_INLINE_REDUCTIONS * T2B_UNITS_PER_REDUCTION {
+        let reductions = u32::try_from(units / T2B_UNITS_PER_REDUCTION).unwrap_or(u32::MAX);
+        dreamvm_core_bif::registry::charge_reductions(1 + reductions);
+        return Ok(result);
+    }
+    let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
+        args_raw.len(),
+        dreamvm_core_heap::OriginAlloc::new(),
+    );
+    args.extend_from_slice(args_raw);
+    let mut roots =
+        dreamvm_core_heap::ProcWordVec::with_capacity_in(1, dreamvm_core_heap::OriginAlloc::new());
+    roots.push(result);
+    Err(CoreBifFailure::Yield(Box::new(YieldingBif {
+        work: Box::new(dreamvm_core_bif::yielding_paid::PaidWork::owing(
+            units,
+            T2B_UNITS_PER_REDUCTION,
+            Some(("erts_internal", "term_to_binary_trap", 1)),
+        )),
+        args,
+        roots,
+    })))
 }
 
 /// Decodes a fun of a known module generation as that generation's local fun, so

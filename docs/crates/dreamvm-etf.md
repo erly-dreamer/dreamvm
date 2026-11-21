@@ -39,6 +39,10 @@ AST.
   low 18 bits of its slot, the rest of its slot above its kind, and its
   bit-31-marked generation, so its first number varies per handle as an OTP
   magic reference's does.
+- `term_to_binary_units`: the work units OTP's `term_to_binary` spends on a
+  term over its size and encoding passes (a unit a term in each, half a
+  list's leading run of bytes, a string's whole length when encoding, and a
+  hash trie's inner nodes), which the runtime bills at 32 a reduction.
 - `binary_to_term_to_heap` and `binary_to_term_to_heap_with_opts`: decode
   version-131 ETF bytes directly onto a destination `HeapMut`, returning
   `CoreDecodedTerm { root, bytes_consumed }` for both plain `binary_to_term/1`

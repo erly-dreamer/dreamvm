@@ -24,6 +24,22 @@ pub struct PaidWork {
     trap: Option<TrapMfa>,
 }
 
+impl PaidWork {
+    /// `units` of work still owed at `units_per_red`, parked in `trap` (the
+    /// BIF's own export when `None`), for a result the caller keeps at
+    /// `roots[0]`.
+    #[must_use]
+    pub fn owing(units: u64, units_per_red: u64, trap: Option<TrapMfa>) -> Self {
+        Self {
+            units_left: units,
+            units_per_red,
+            rest_at_once: false,
+            settle_after_first: false,
+            trap,
+        }
+    }
+}
+
 impl CoreYieldingBif for PaidWork {
     fn step(
         &mut self,
@@ -96,14 +112,7 @@ fn pay<'call>(
     }
     let mut roots = ProcWordVec::with_capacity_in(1, OriginAlloc::new());
     roots.push(result);
-    yield_core_bif(
-        Box::new(PaidWork {
-            units_left: units,
-            units_per_red,
-            rest_at_once: false,
-            settle_after_first,
-            trap,
-        }),
-        roots,
-    )
+    let mut work = PaidWork::owing(units, units_per_red, trap);
+    work.settle_after_first = settle_after_first;
+    yield_core_bif(Box::new(work), roots)
 }

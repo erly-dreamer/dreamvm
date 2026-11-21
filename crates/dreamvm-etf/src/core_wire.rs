@@ -1310,6 +1310,128 @@ fn is_boxed_like(w: RawWord) -> bool {
     w.tag() == TAG_BOXED || matches!(w.as_overflow_ref(), Some((TAG_BOXED, _)))
 }
 
+/// OTP's `term_to_binary` work units for `root` (`erts_term_to_binary_int` in
+/// `external.c`), which it bills at `TERM_TO_BINARY_LOOP_FACTOR` (32) a
+/// reduction.
+///
+/// Its size pass spends a unit for each term it visits and half the run of
+/// leading byte elements of each list; its encoding pass spends a unit for
+/// each term but the last, the whole run of a string (`STRING_EXT`) and half
+/// the run of any other list. A list's tail is a term of its own.
+pub fn term_to_binary_units(src: &impl RawWordSource, root: RawWord) -> u64 {
+    // `MAX_STRING_LEN`: a longer run of bytes is a list, not a string.
+    const MAX_STRING_LEN: u64 = 0xffff;
+    let mut visits = 0u64;
+    let mut list_units = 0u64;
+    let mut stack = vec![root];
+    while let Some(w) = stack.pop() {
+        visits += 1;
+        if is_cons_like(w) {
+            let mut heads = Vec::new();
+            let mut cur = w;
+            while is_cons_like(cur) {
+                let Some(pair) = src.read_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
+                    break;
+                };
+                heads.push(pair[0]);
+                cur = pair[1];
+            }
+            // `is_external_string`: the run of leading bytes, counted to one
+            // past the longest string.
+            let is_byte = |h: &RawWord| h.as_small().is_some_and(|c| (0..=255).contains(&c));
+            let run = heads.iter().take_while(|h| is_byte(h)).count() as u64;
+            let run = run.min(MAX_STRING_LEN + 1);
+            if run == heads.len() as u64 && run <= MAX_STRING_LEN && cur.0 == NIL_RAW {
+                list_units += run / 2 + run;
+                continue;
+            }
+            list_units += 2 * (run / 2);
+            stack.push(cur);
+            stack.extend(heads);
+            continue;
+        }
+        if is_tuple_like(w) {
+            if let Some(tail) = src.read_tail(w, TAG_TUPLE)
+                && let Some(&hdr_w) = tail.first()
+                && (hdr_w.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
+                && let Some(elems) = tail.get(1..1 + RawWord::header_payload(hdr_w.0))
+            {
+                stack.extend_from_slice(elems);
+            }
+            continue;
+        }
+        if is_boxed_like(w)
+            && let Some(tail) = src.read_tail(w, TAG_BOXED)
+            && let Some(&hdr_w) = tail.first()
+        {
+            let hdr = hdr_w.0;
+            match hdr & HDR_SUBTAG_MASK {
+                HDR_FLATMAP => {
+                    if let Some(pairs) = collect_map_pairs_iter(src, w) {
+                        for (k, v) in pairs {
+                            stack.push(k);
+                            stack.push(v);
+                        }
+                    }
+                }
+                // A hash trie's inner nodes are terms of their own; each leaf
+                // `[K|V]` cell gives its key and value.
+                HDR_HAMT_NODE => {
+                    let mut nodes = vec![w];
+                    while let Some(node) = nodes.pop() {
+                        let Some(ntail) = src.read_tail(node, TAG_BOXED) else {
+                            continue;
+                        };
+                        let Some(&nhdr) = ntail.first() else {
+                            continue;
+                        };
+                        let children = ntail
+                            .get(
+                                RawWord::hamt_children_offset(nhdr.0)
+                                    ..RawWord::hamt_node_words(nhdr.0),
+                            )
+                            .unwrap_or_default();
+                        for &child in children {
+                            if is_cons_like(child) {
+                                if let Some(kv) =
+                                    src.read_tail(child, TAG_CONS).and_then(|c| c.get(..2))
+                                {
+                                    stack.push(kv[0]);
+                                    stack.push(kv[1]);
+                                }
+                            } else {
+                                visits += 1;
+                                nodes.push(child);
+                            }
+                        }
+                    }
+                }
+                HDR_CLOSURE => {
+                    let flags = ((hdr >> 7) & 0xFF) as u8;
+                    let payload = RawWord::header_payload(hdr);
+                    if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 && payload >= 4 {
+                        if let Some(fvs) = tail.get(6..6 + (payload - 4)) {
+                            stack.extend_from_slice(fvs);
+                        }
+                    } else if (flags & CLOSURE_FLAG_EXT_FUN) == 0
+                        && let Some(fvs) = tail.get(2..2 + payload)
+                    {
+                        stack.extend_from_slice(fvs);
+                    }
+                }
+                HDR_NATIVE_REC => {
+                    let len = RawWord::header_payload(hdr);
+                    if let Some(vals) = tail.get(3..3 + len) {
+                        stack.extend_from_slice(vals);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (2 * visits - 1) + list_units
+}
+
 /// Iterative scan checking if `root` contains any 3/4-word wide `erly_bridge` reference
 /// (`EXT_REF_FLAG_WIDE` on `HDR_EXTERNAL_ID` or `4..=5`-word `HDR_LOCAL_REF`).
 fn has_wide_bridge_ref(src: &impl RawWordSource, root: RawWord) -> bool {
