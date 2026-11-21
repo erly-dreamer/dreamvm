@@ -792,22 +792,15 @@ pub fn run_turn_with_kernel(
                     saved_count: 0,
                 });
                 let target_pc = insn.imm_u32();
-                if env.code_server.is_some_and(|cs| cs.has_call_counters())
-                    && let Some(&f) = env.module.find_function_by_entry_pc(target_pc)
-                {
-                    crate::trace_ops::count_call(env, env.module.name_atom, f.fun_atom, f.arity);
-                }
-                if let Some(kc) = kctx.as_deref_mut()
-                    && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
+                if crate::trace_ops::breakpoints_armed(env, kctx.as_deref())
                     && let Some(&f) = env.module.find_function_by_entry_pc(target_pc)
                 {
                     let depth = env.call_frames.len() as u32;
-                    crate::trace_ops::on_call_traced(
+                    let mfa = (env.module.name_atom, f.fun_atom, f.arity);
+                    crate::trace_ops::on_call_breakpoints(
                         env,
-                        kc,
-                        env.module.name_atom,
-                        f.fun_atom,
-                        f.arity,
+                        kctx.as_deref_mut(),
+                        mfa,
                         false,
                         depth,
                     );
@@ -818,22 +811,15 @@ pub fn run_turn_with_kernel(
             }
             x if x == Opcode::BCallOnly as u8 => {
                 let target_pc = insn.imm_u32();
-                if env.code_server.is_some_and(|cs| cs.has_call_counters())
-                    && let Some(&f) = env.module.find_function_by_entry_pc(target_pc)
-                {
-                    crate::trace_ops::count_call(env, env.module.name_atom, f.fun_atom, f.arity);
-                }
-                if let Some(kc) = kctx.as_deref_mut()
-                    && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
+                if crate::trace_ops::breakpoints_armed(env, kctx.as_deref())
                     && let Some(&f) = env.module.find_function_by_entry_pc(target_pc)
                 {
                     let depth = env.call_frames.len() as u32;
-                    crate::trace_ops::on_call_traced(
+                    let mfa = (env.module.name_atom, f.fun_atom, f.arity);
+                    crate::trace_ops::on_call_breakpoints(
                         env,
-                        kc,
-                        env.module.name_atom,
-                        f.fun_atom,
-                        f.arity,
+                        kctx.as_deref_mut(),
+                        mfa,
                         false,
                         depth,
                     );
@@ -915,17 +901,12 @@ pub fn run_turn_with_kernel(
                             saved_count: 0,
                         });
                     }
-                    crate::trace_ops::count_call(env, ext.mod_atom, ext.fun_atom, ext.arity);
-                    if let Some(kc) = kctx.as_deref_mut()
-                        && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
-                    {
+                    if crate::trace_ops::breakpoints_armed(env, kctx.as_deref()) {
                         let depth = env.call_frames.len() as u32;
-                        crate::trace_ops::on_call_traced(
+                        crate::trace_ops::on_call_breakpoints(
                             env,
-                            kc,
-                            ext.mod_atom,
-                            ext.fun_atom,
-                            ext.arity,
+                            kctx.as_deref_mut(),
+                            (ext.mod_atom, ext.fun_atom, ext.arity),
                             true,
                             depth,
                         );

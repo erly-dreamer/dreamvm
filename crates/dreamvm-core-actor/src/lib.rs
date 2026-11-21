@@ -1107,12 +1107,34 @@ pub mod seq_trace_flags {
     pub const SEQ_MON_TS: u8 = 32;
 }
 
-/// Pending `{return_trace}` / `{exception_trace}` activation armed at `call_depth`.
+/// Work armed for the return from the function entered at `call_depth`: a
+/// return trace frame or a profile's call-accounting frame in OTP.
 #[derive(Clone, Copy, Debug)]
 pub struct ReturnTraceHook {
-    /// The session whose call trace armed the hook (`None` for legacy).
+    /// The session whose breakpoint armed the hook (`None` for legacy).
     pub session: Option<i64>,
     pub call_depth: u32,
+    pub action: ReturnHookAction,
+}
+
+/// What a [`ReturnTraceHook`] does when its function returns.
+#[derive(Clone, Copy, Debug)]
+pub enum ReturnHookAction {
+    /// A call or meta trace's `return_from`, `return_to` or `exception_from`.
+    Trace(ReturnTrace),
+    /// The `call_time` and `call_memory` profiles charge the returning
+    /// function, then resume charging `resume` (`erts_call_trace_return`,
+    /// beam_bp.c). An exception drops it without charging.
+    Profile {
+        time: bool,
+        memory: bool,
+        resume: Option<(u32, u32, u8)>,
+    },
+}
+
+/// The trace events a returning function owes.
+#[derive(Clone, Copy, Debug)]
+pub struct ReturnTrace {
     pub mod_atom: u32,
     pub fun_atom: u32,
     pub arity: u8,
@@ -1121,6 +1143,19 @@ pub struct ReturnTraceHook {
     pub return_from: bool,
     /// Emit `return_to` (process flag `return_to` on a `local` pattern).
     pub return_to: bool,
+    /// A meta trace's tracer, which takes the events with the fixed meta flags
+    /// `call` and `timestamp` instead of the process's (`erts_trace_return`).
+    pub meta_tracer: Option<RawWord>,
+}
+
+/// The function a session's `call_time` or `call_memory` profile charges this
+/// process's time or allocation to, and the clock or allocation count when it
+/// began (`process_breakpoint_trace_t`, beam_bp.c).
+#[derive(Clone, Copy, Debug)]
+pub struct ProfileCursor {
+    pub session: Option<i64>,
+    pub current: Option<(u32, u32, u8)>,
+    pub mark: u64,
 }
 
 /// Resident `seq_trace` token on an `Actor` (`label` is rooted across minor & major GC).
@@ -1564,6 +1599,10 @@ pub struct ColdSuspendedState {
     pub trace_flags: u32,
     pub tracer_pid: Option<RawWord>,
     pub return_trace_frames: Vec<ReturnTraceHook, OriginAlloc<Processes>>,
+    /// Per session, where `call_time` charges this process's running time.
+    pub call_time_cursors: Vec<ProfileCursor, OriginAlloc<Processes>>,
+    /// Per session, where `call_memory` charges this process's allocation.
+    pub call_memory_cursors: Vec<ProfileCursor, OriginAlloc<Processes>>,
     pub seq_trace_clock: u64,
     pub seq_trace_lastcnt: u64,
     pub seq_reset_epoch: u64,
@@ -1628,6 +1667,8 @@ impl ColdSuspendedState {
                 trace_flags: 0,
                 tracer_pid: None,
                 return_trace_frames: Vec::new_in(OriginAlloc::new()),
+                call_time_cursors: Vec::new_in(OriginAlloc::new()),
+                call_memory_cursors: Vec::new_in(OriginAlloc::new()),
                 seq_trace_clock: 0,
                 seq_trace_lastcnt: 0,
                 seq_reset_epoch: 0,

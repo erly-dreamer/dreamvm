@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use dreamvm_core_actor::{Actor, DetachedTerm, SignalEnvelope, actor_trace_flags};
 use dreamvm_core_code::CodeModule;
+use dreamvm_core_code::breakpoints::{BreakClasses, BreakOp, BreakpointChange, TraceMatch};
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_heap::match_spec::{CompiledTraceMatchSpec, Permissions};
 use dreamvm_core_jit::JitEngine;
@@ -24,6 +25,23 @@ use micro_oracle_harness::{DualExecOutcome, MicroCoreHarness, etf_to_raw_word, r
 struct TraceScenario {
     name: String,
     events: Vec<String>,
+}
+
+/// The legacy session's `local` call trace with `spec`.
+fn local_trace(spec: Arc<CompiledTraceMatchSpec>) -> BreakpointChange {
+    BreakpointChange {
+        session: None,
+        op: BreakOp::Set,
+        classes: BreakClasses {
+            local: true,
+            ..BreakClasses::default()
+        },
+        spec: TraceMatch {
+            compiled: spec,
+            source: None,
+        },
+        meta_tracer: RawWord::nil(),
+    }
 }
 
 fn load_trace_oracle() -> Vec<TraceScenario> {
@@ -283,14 +301,11 @@ fn replay_matchspec_dual(ms_term: Term) -> Vec<String> {
     let m_atom = harness.atoms.intern("trace_matchspec");
     let f_atom = harness.atoms.intern("classify");
     let spec = compile_ms_term(&harness, &ms_term);
-    let matched = harness.code_server.set_trace_pattern(
-        None,
+    let matched = harness.code_server.set_breakpoints(
+        &local_trace(spec),
         Some(m_atom),
         Some(f_atom),
         Some(1),
-        true,
-        Some(spec),
-        None,
     );
     assert_eq!(matched, 1, "trace_matchspec:classify/1 must match");
 
@@ -533,14 +548,11 @@ fn exception_trace_caught_and_uncaught_match_otp29() {
     let f_atom = harness.atoms.intern("boom");
     let spec = compile_ms_term(&harness, &ms_exc);
     assert_eq!(
-        harness.code_server.set_trace_pattern(
-            None,
+        harness.code_server.set_breakpoints(
+            &local_trace(spec),
             Some(m_atom),
             Some(f_atom),
-            Some(1),
-            true,
-            Some(spec),
-            None
+            Some(1)
         ),
         1
     );

@@ -3685,17 +3685,17 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
 
     // A traced BIF reports its call at its export entry, before its body runs, as
     // OTP's export breakpoint does. Its `return_from` fires in `finish_bif_call_return`.
-    if env.code_server.is_some_and(|cs| cs.has_call_counters())
-        && is_native_bif_mfa_with_cs(env.atoms, env.code_server, mod_atom, fun_atom, arity)
-    {
-        crate::trace_ops::count_call(env, mod_atom, fun_atom, arity);
-    }
-    if let Some(kc) = kctx.as_deref_mut()
-        && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
+    if crate::trace_ops::breakpoints_armed(env, kctx.as_deref())
         && is_native_bif_mfa_with_cs(env.atoms, env.code_server, mod_atom, fun_atom, arity)
     {
         let depth = env.call_frames.len() as u32 + 1;
-        crate::trace_ops::on_call_traced(env, kc, mod_atom, fun_atom, arity, true, depth);
+        crate::trace_ops::on_call_breakpoints(
+            env,
+            kctx.as_deref_mut(),
+            (mod_atom, fun_atom, arity),
+            true,
+            depth,
+        );
     }
 
     // Fast path: `16 B` `BifIC` already resolved to a `CoreBifRegistry` slot (`O(1)` atomic load,
@@ -4642,12 +4642,15 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 saved_count: 0,
             });
         }
-        crate::trace_ops::count_call(env, mod_atom, fun_atom, arity);
-        if let Some(kc) = kctx
-            && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
-        {
+        if crate::trace_ops::breakpoints_armed(env, kctx.as_deref()) {
             let depth = env.call_frames.len() as u32;
-            crate::trace_ops::on_call_traced(env, kc, mod_atom, fun_atom, arity, true, depth);
+            crate::trace_ops::on_call_breakpoints(
+                env,
+                kctx,
+                (mod_atom, fun_atom, arity),
+                true,
+                depth,
+            );
         }
         if target_mod_id != *env.active_mod_id {
             env.enter_module(target_mod);

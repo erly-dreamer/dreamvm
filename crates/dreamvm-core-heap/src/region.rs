@@ -992,6 +992,11 @@ pub struct RegionOwner {
     pub minor_gc_count: u32,
     /// Every collection this heap has run, minor and full; never reset.
     pub gc_count: u64,
+    /// Words allocated on `young` before its last collection, past what the
+    /// one before kept (OTP's `erts_adjust_memory_break` sums, erl_gc.c).
+    pub allocated_before_gc: u64,
+    /// `young_top` as the last collection left it (OTP's `high_water`).
+    pub young_high_water: usize,
 }
 
 fn alloc_zeroed_proc_vec(len: usize) -> ProcWordVec {
@@ -1027,7 +1032,24 @@ impl RegionOwner {
             needs_gc: false,
             minor_gc_count: 0,
             gc_count: 0,
+            allocated_before_gc: 0,
+            young_high_water: 0,
         }
+    }
+
+    /// Words this heap has allocated since it was created, as `call_memory`
+    /// counts them (`get_allocated_words`, beam_bp.c): what each collection
+    /// found allocated since the one before, plus what has come since.
+    #[inline]
+    pub fn allocated_words(&self) -> u64 {
+        self.allocated_before_gc + self.young_top.saturating_sub(self.young_high_water) as u64
+    }
+
+    /// Counts the words allocated since the previous collection as one leaves
+    /// `survivors` words on `young`.
+    fn note_collected_allocation(&mut self, survivors: usize) {
+        self.allocated_before_gc += self.young_top.saturating_sub(self.young_high_water) as u64;
+        self.young_high_water = survivors;
     }
 
     #[inline(always)]
@@ -1454,6 +1476,7 @@ impl RegionOwner {
 
         self.bin_vheap_young = surviving_vheap_young;
         self.needs_gc = self.bin_vheap_young >= self.bin_vheap_limit;
+        self.note_collected_allocation(to_top);
         self.spare_young = core::mem::replace(&mut self.young, to_space);
         self.young_top = to_top;
         self.young_mature_limit = to_top;
@@ -1586,6 +1609,7 @@ impl RegionOwner {
             self.old.shrink_to_fit();
         }
 
+        self.note_collected_allocation(to_top);
         self.young = to_space;
         self.young_top = to_top;
         self.young_mature_limit = 0;

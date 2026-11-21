@@ -5,15 +5,15 @@
 use std::sync::Arc;
 
 use dreamvm_core_actor::{
-    ActorSeqToken, DetachedSeqTraceToken, DetachedTerm, ReturnTraceHook, SignalEnvelope,
-    TurnOutcome, actor_trace_flags, alloc_kernel_ref_id, alloc_local_ref_on_owner,
-    apply_trace_flags, gate_bits,
+    ActorSeqToken, DetachedSeqTraceToken, DetachedTerm, ReturnHookAction, ReturnTrace,
+    ReturnTraceHook, SignalEnvelope, TurnOutcome, actor_trace_flags, alloc_kernel_ref_id,
+    alloc_local_ref_on_owner, apply_trace_flags, gate_bits,
     seq_trace_flags::{
         SEQ_MON_TS, SEQ_PRINT, SEQ_RECEIVE, SEQ_SEND, SEQ_STRICT_MON_TS, SEQ_TIMESTAMP,
     },
     unpack_alias_ref_id,
 };
-use dreamvm_core_code::CallCountOp;
+use dreamvm_core_code::breakpoints::{BreakClasses, BreakOp, BreakpointChange, TraceMatch};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::ets_full::DetachedRow;
 use dreamvm_core_heap::match_spec::{CompiledTraceMatchSpec, Host, LocalProcess, Permissions};
@@ -35,13 +35,16 @@ use crate::interp::{InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn
 /// are wider, so `seq_trace` counters check OTP's range explicitly.
 const OTP_SMALL_BITS: u32 = 60;
 
-/// `unsigned_val` of an OTP small: the 60-bit pattern a `seq_trace` counter holds.
-fn seq_counter_of(w: RawWord) -> Option<u64> {
+/// `w` as an integer when OTP holds it as a small (`is_small`), not a bignum.
+fn otp_small(w: RawWord) -> Option<i64> {
     let n = w.as_small()?;
     let limit = 1i64 << (OTP_SMALL_BITS - 1);
-    (-limit..limit)
-        .contains(&n)
-        .then_some((n as u64) & ((1u64 << OTP_SMALL_BITS) - 1))
+    (-limit..limit).contains(&n).then_some(n)
+}
+
+/// `unsigned_val` of an OTP small: the 60-bit pattern a `seq_trace` counter holds.
+fn seq_counter_of(w: RawWord) -> Option<u64> {
+    otp_small(w).map(|n| (n as u64) & ((1u64 << OTP_SMALL_BITS) - 1))
 }
 
 /// `make_small` of a `seq_trace` counter: its low 60 bits, sign-extended.
@@ -438,69 +441,341 @@ pub fn take_gc_traces(
     out
 }
 
-/// Counts a call of `(m, f, a)` against its `call_count` breakpoint. OTP's
-/// breakpoint sits on the callee, so every process's calls count, traced or not.
+/// Whether a call must look for breakpoints: the process is call traced, or
+/// some function has a breakpoint every process hits. This is all an untraced
+/// call pays.
 #[inline(always)]
-pub fn count_call(env: &InterpTurnEnv<'_, '_>, m: u32, f: u32, a: u8) {
-    if let Some(cs) = env.code_server {
-        cs.count_call(m, f, a);
-    }
+pub fn breakpoints_armed(env: &InterpTurnEnv<'_, '_>, kctx: Option<&KernelTurnCtx<'_>>) -> bool {
+    kctx.is_some_and(|kc| (*kc.gates & gate_bits::TRACE_CALLS) != 0)
+        || env
+            .code_server
+            .is_some_and(|cs| cs.has_every_process_breakpoints())
 }
 
-/// Evaluates `TRACE_CALLS` match-spec on function entry and arms `ReturnTraceHook` if requested.
+/// Monotonic nanoseconds, the clock `call_time` charges with (`get_mtime`).
+fn profile_clock_ns() -> u64 {
+    dreamvm_core_heap::clock::core_monotonic_epoch()
+        .elapsed()
+        .as_nanos() as u64
+}
+
+/// Hits every session's breakpoint on the entered function `mfa`, as
+/// `do_session_breakpoint` (beam_bp.c) does for each `GenericBp`: the call
+/// trace and the `call_time` and `call_memory` profiles of a session that call
+/// traces the process, then any `meta` trace and `call_count`, which act for
+/// every process. A `global` call trace applies to external calls only.
 #[cold]
 #[inline(never)]
-pub fn on_call_traced(
+pub fn on_call_breakpoints(
     env: &mut InterpTurnEnv<'_, '_>,
-    kctx: &mut KernelTurnCtx<'_>,
-    mod_atom: u32,
-    fun_atom: u32,
-    arity: u8,
+    mut kctx: Option<&mut KernelTurnCtx<'_>>,
+    mfa: (u32, u32, u8),
     is_external_call: bool,
     call_depth_for_return: u32,
 ) {
     let Some(cs) = env.code_server else {
         return;
     };
-    let patterns = cs.lookup_trace_patterns(mod_atom, fun_atom, arity, is_external_call);
-    if patterns.is_empty() {
+    let breakpoints = cs.breakpoints_of(mfa.0, mfa.1, mfa.2);
+    if breakpoints.is_empty() {
         return;
     }
-    // Each session's pattern reports to that session's tracer of this process.
-    let tracers = own_tracers(env, actor_trace_flags::TF_CALL);
-    for pattern in patterns {
-        let Some(&(_, trace_flags, tracer)) = tracers
-            .iter()
-            .find(|&&(session, _, _)| session == pattern.session)
-        else {
-            continue;
+    let traced = kctx
+        .as_deref()
+        .is_some_and(|kc| (*kc.gates & gate_bits::TRACE_CALLS) != 0);
+    for bp in breakpoints {
+        let entry = if traced {
+            env.cold_suspended
+                .as_deref()
+                .and_then(|c| session_entry(c, bp.session))
+                .filter(|&(flags, _)| (flags & actor_trace_flags::TF_CALL) != 0)
+        } else {
+            None
         };
-        trace_call_for_session(
-            env,
-            kctx,
-            &pattern,
-            trace_flags,
-            tracer,
-            (mod_atom, fun_atom, arity),
-            call_depth_for_return,
-        );
+        if let (Some((flags, tracer)), Some(kc)) = (entry, kctx.as_deref_mut())
+            && tracer != env.self_pid
+        {
+            let call = match (&bp.local, &bp.global) {
+                (Some(spec), _) => Some((spec, true)),
+                (None, Some(spec)) if is_external_call => Some((spec, false)),
+                _ => None,
+            };
+            if let Some((spec, local)) = call {
+                trace_call_for_session(
+                    env,
+                    kc,
+                    CallTracer::Process {
+                        session: bp.session,
+                        flags,
+                        tracer,
+                        local,
+                    },
+                    spec,
+                    mfa,
+                    call_depth_for_return,
+                );
+            }
+        }
+        if let (Some(meta), Some(kc)) = (&bp.meta, kctx.as_deref_mut()) {
+            meta_call(env, kc, bp.session, meta, mfa, call_depth_for_return);
+        }
+        if let Some(count) = &bp.call_count {
+            count.hit();
+        }
+        if entry.is_some() {
+            profile_call(env, &bp, mfa, call_depth_for_return);
+        }
     }
 }
 
-/// One session's `call` event for a call of `mfa`, and its return hook.
+/// A `meta` trace's call event (`erts_call_trace` without a tracer ref): the
+/// meta tracer takes it with the fixed flags `call` and `timestamp`, whatever
+/// the process's own; a tracer that has gone is removed, and the process's own
+/// events are discarded (`erl_tracer:enabled/3`).
+fn meta_call(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    session: Option<i64>,
+    meta: &dreamvm_core_code::breakpoints::MetaTrace,
+    mfa: (u32, u32, u8),
+    call_depth_for_return: u32,
+) {
+    let Some(tracer) = meta.tracer() else {
+        return;
+    };
+    if !kctx.dir.is_alive_or_open(tracer) {
+        meta.remove_tracer();
+        return;
+    }
+    if tracer == env.self_pid {
+        return;
+    }
+    trace_call_for_session(
+        env,
+        kctx,
+        CallTracer::Meta { session, tracer },
+        &meta.spec,
+        mfa,
+        call_depth_for_return,
+    );
+}
+
+/// `call_time` and `call_memory` on entering `mfa` (`erts_trace_call_acc`): the
+/// time or allocation since the last switch goes to the function the process
+/// was in, this function's call is counted, and the process is now in it. Unless
+/// the function was tail called from one already accounted, its return charges
+/// it and resumes the function it left.
+fn profile_call(
+    env: &mut InterpTurnEnv<'_, '_>,
+    bp: &dreamvm_core_code::breakpoints::SessionBreakpoint,
+    mfa: (u32, u32, u8),
+    call_depth_for_return: u32,
+) {
+    let time = bp.call_time.as_ref().filter(|p| p.is_active());
+    let memory = bp.call_memory.as_ref().filter(|p| p.is_active());
+    if time.is_none() && memory.is_none() {
+        return;
+    }
+    let (pid, allocated) = (env.self_pid, env.heap.allocated_words());
+    let cs = env.code_server;
+    let cold = ensure_cold_state(env.cold_suspended);
+    let mut resume = None;
+    if let Some(profile) = time {
+        resume = charge_and_enter(
+            &mut cold.call_time_cursors,
+            bp.session,
+            mfa,
+            profile_clock_ns(),
+            |prev, delta| {
+                if let Some(p) = profile_of(cs, bp.session, prev, false) {
+                    p.accumulate(pid, 0, delta);
+                }
+            },
+        );
+        profile.accumulate(pid, 1, 0);
+    }
+    if let Some(profile) = memory {
+        resume = charge_and_enter(
+            &mut cold.call_memory_cursors,
+            bp.session,
+            mfa,
+            allocated,
+            |prev, delta| {
+                if let Some(p) = profile_of(cs, bp.session, prev, true) {
+                    p.accumulate(pid, 0, delta);
+                }
+            },
+        );
+        profile.accumulate(pid, 1, 0);
+    }
+    // A return trace or accounting frame already on top takes this function's
+    // return, as when it was tail called (`do_session_breakpoint`).
+    let framed = cold
+        .return_trace_frames
+        .last()
+        .is_some_and(|h| h.call_depth == call_depth_for_return);
+    if !framed {
+        cold.return_trace_frames.push(ReturnTraceHook {
+            session: bp.session,
+            call_depth: call_depth_for_return,
+            action: ReturnHookAction::Profile {
+                time: time.is_some(),
+                memory: memory.is_some(),
+                resume,
+            },
+        });
+    }
+}
+
+/// Moves `session`'s cursor in `cursors` to `mfa` at `now`, handing what the
+/// function it left used since its mark to `charge`; returns that function.
+fn charge_and_enter(
+    cursors: &mut Vec<
+        dreamvm_core_actor::ProfileCursor,
+        dreamvm_core_heap::OriginAlloc<dreamvm_core_heap::Processes>,
+    >,
+    session: Option<i64>,
+    mfa: (u32, u32, u8),
+    now: u64,
+    charge: impl FnOnce((u32, u32, u8), u64),
+) -> Option<(u32, u32, u8)> {
+    let Some(cursor) = cursors.iter_mut().find(|c| c.session == session) else {
+        cursors.push(dreamvm_core_actor::ProfileCursor {
+            session,
+            current: Some(mfa),
+            mark: now,
+        });
+        return None;
+    };
+    let prev = cursor.current.replace(mfa);
+    if let Some(prev) = prev {
+        charge(prev, now.saturating_sub(cursor.mark));
+    }
+    cursor.mark = now;
+    prev
+}
+
+/// `session`'s `call_time` (or with `memory`, `call_memory`) profile on `mfa`,
+/// paused or not (`get_time_break`, `get_memory_break`).
+fn profile_of(
+    cs: Option<&dreamvm_core_code::CodeServer>,
+    session: Option<i64>,
+    mfa: (u32, u32, u8),
+    memory: bool,
+) -> Option<Arc<dreamvm_core_code::breakpoints::CallProfile>> {
+    let bp = cs?
+        .session_breakpoint(session, mfa.0, mfa.1, mfa.2)
+        .flatten()?;
+    if memory {
+        bp.call_memory.clone()
+    } else {
+        bp.call_time.clone()
+    }
+}
+
+/// A returning function's profile frame (`erts_call_trace_return`): it is
+/// charged what it used since the last switch, and `resume` is current again.
+fn profile_return(
+    env: &mut InterpTurnEnv<'_, '_>,
+    session: Option<i64>,
+    (time, memory): (bool, bool),
+    resume: Option<(u32, u32, u8)>,
+) {
+    let (pid, allocated, cs) = (env.self_pid, env.heap.allocated_words(), env.code_server);
+    let Some(cold) = env.cold_suspended.as_deref_mut() else {
+        return;
+    };
+    if session_entry(cold, session).is_none() {
+        return;
+    }
+    for (on, cursors, now, is_memory) in [
+        (time, &mut cold.call_time_cursors, profile_clock_ns(), false),
+        (memory, &mut cold.call_memory_cursors, allocated, true),
+    ] {
+        if !on {
+            continue;
+        }
+        let Some(cursor) = cursors.iter_mut().find(|c| c.session == session) else {
+            continue;
+        };
+        if let Some(current) = cursor.current
+            && let Some(p) = profile_of(cs, session, current, is_memory)
+        {
+            p.accumulate(pid, 0, now.saturating_sub(cursor.mark));
+        }
+        cursor.current = resume;
+        cursor.mark = now;
+    }
+}
+
+/// The process leaves (`out`) or enters (`in`) a scheduler while call traced
+/// (`erts_schedule_time_break`): leaving charges each session's current
+/// `call_time` function, entering restarts the clock.
+pub fn schedule_time_break(
+    cold: &mut dreamvm_core_actor::ColdSuspendedState,
+    cs: &dreamvm_core_code::CodeServer,
+    pid: RawWord,
+    scheduled_in: bool,
+) {
+    if cold.call_time_cursors.is_empty() {
+        return;
+    }
+    let now = profile_clock_ns();
+    for cursor in cold.call_time_cursors.iter_mut() {
+        if !scheduled_in
+            && let Some(current) = cursor.current
+            && let Some(p) = profile_of(Some(cs), cursor.session, current, false)
+        {
+            p.accumulate(pid, 0, now.saturating_sub(cursor.mark));
+        }
+        cursor.mark = now;
+    }
+}
+
+/// Who takes a call event: the process's tracer in a session that call traces
+/// it, with its flags, or a meta trace's own tracer.
+#[derive(Clone, Copy)]
+enum CallTracer {
+    Process {
+        session: Option<i64>,
+        flags: u32,
+        tracer: RawWord,
+        /// A `local` pattern rather than a `global` one.
+        local: bool,
+    },
+    Meta {
+        session: Option<i64>,
+        tracer: RawWord,
+    },
+}
+
+/// The fixed flags of a meta trace's events (`erts_call_trace`).
+const META_TRACE_FLAGS: u32 = actor_trace_flags::TF_CALL | actor_trace_flags::TF_TS_NOW;
+
+/// One `call` event for a call of `mfa` matching `spec`, and its return hook.
 fn trace_call_for_session(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
-    pattern: &dreamvm_core_code::TracePatternEntry,
-    trace_flags: u32,
-    tracer_pid: RawWord,
+    to: CallTracer,
+    spec: &dreamvm_core_code::breakpoints::TraceMatch,
     (mod_atom, fun_atom, arity): (u32, u32, u8),
     call_depth_for_return: u32,
 ) {
     let Some(atoms) = env.atoms else {
         return;
     };
-    let (spec, local_pattern) = (&pattern.spec, pattern.local_scope);
+    let (session, trace_flags, tracer_pid, local_pattern, meta_tracer) = match to {
+        CallTracer::Process {
+            session,
+            flags,
+            tracer,
+            local,
+        } => (session, flags, tracer, local, None),
+        CallTracer::Meta { session, tracer } => {
+            (session, META_TRACE_FLAGS, tracer, true, Some(tracer))
+        }
+    };
+    let spec = &spec.compiled;
     let arity_u = (arity as usize).min(env.regs.len());
     let saved_mark = env.saved_words.len();
     let mut args_list = RawWord::nil();
@@ -593,20 +868,25 @@ fn trace_call_for_session(
     }
 
     // `erts_call_trace`: `return_to` applies to `local` patterns of a process traced
-    // with the `return_to` flag.
-    let return_to = local_pattern && (trace_flags & actor_trace_flags::TF_RETURN_TO) != 0;
+    // with the `return_to` flag; no process flag affects a meta trace.
+    let return_to = meta_tracer.is_none()
+        && local_pattern
+        && (trace_flags & actor_trace_flags::TF_RETURN_TO) != 0;
     if matched_out.return_trace || return_to {
         ensure_cold_state(env.cold_suspended)
             .return_trace_frames
             .push(ReturnTraceHook {
-                session: pattern.session,
+                session,
                 call_depth: call_depth_for_return,
-                mod_atom,
-                fun_atom,
-                arity,
-                exception_trace: matched_out.exception_trace,
-                return_from: matched_out.return_trace,
-                return_to,
+                action: ReturnHookAction::Trace(ReturnTrace {
+                    mod_atom,
+                    fun_atom,
+                    arity,
+                    exception_trace: matched_out.exception_trace,
+                    return_from: matched_out.return_trace,
+                    return_to,
+                    meta_tracer,
+                }),
             });
     }
 }
@@ -631,21 +911,30 @@ pub fn on_return_traced(
             if last.call_depth >= current_call_depth {
                 let hook = c.return_trace_frames.pop()?;
                 let entry = session_entry(c, hook.session);
-                Some((hook, entry.map_or(0, |e| e.0), entry.map(|e| e.1)))
+                Some((hook, entry))
             } else {
                 None
             }
         });
-        let Some((hook, trace_flags, tracer_opt)) = popped else {
+        let Some((hook, entry)) = popped else {
             break;
         };
-        if (trace_flags & actor_trace_flags::TF_CALL) == 0 {
-            continue;
-        }
-        let Some(tracer_pid) = tracer_opt.filter(|&p| p != env.self_pid) else {
+        let trace = match hook.action {
+            ReturnHookAction::Trace(trace) => trace,
+            ReturnHookAction::Profile {
+                time,
+                memory,
+                resume,
+            } => {
+                profile_return(env, hook.session, (time, memory), resume);
+                continue;
+            }
+        };
+        let Some((trace_flags, tracer_pid)) = return_tracer(env, &trace, entry) else {
             continue;
         };
         env.saved_words.push(ret_val);
+        let hook = trace;
         if hook.return_from {
             let mfa_tup = alloc_tuple_gc(
                 env,
@@ -704,6 +993,21 @@ pub fn on_return_traced(
     ret_val
 }
 
+/// Who takes a returning function's trace events, with which flags
+/// (`erts_trace_return`): a meta trace's tracer with the fixed meta flags, else
+/// the session's tracer of a process the session still call traces.
+fn return_tracer(
+    env: &InterpTurnEnv<'_, '_>,
+    trace: &ReturnTrace,
+    entry: Option<(u32, RawWord)>,
+) -> Option<(u32, RawWord)> {
+    let (flags, tracer) = match trace.meta_tracer {
+        Some(tracer) => (META_TRACE_FLAGS, tracer),
+        None => entry.filter(|&(flags, _)| (flags & actor_trace_flags::TF_CALL) != 0)?,
+    };
+    (tracer != env.self_pid).then_some((flags, tracer))
+}
+
 #[inline(always)]
 pub fn has_pending_return_trace(env: &InterpTurnEnv<'_, '_>, min_depth: u32) -> bool {
     env.cold_suspended.as_ref().is_some_and(|c| {
@@ -750,18 +1054,22 @@ pub fn unwind_exception_traces(
             if target_depth.is_none_or(|d| last.call_depth > d) {
                 let hook = c.return_trace_frames.pop()?;
                 let entry = session_entry(c, hook.session);
-                Some((hook, entry.map_or(0, |e| e.0), entry.map(|e| e.1)))
+                Some((hook, entry))
             } else {
                 None
             }
         });
-        let Some((hook, trace_flags, tracer_opt)) = popped else {
+        let Some((hook, entry)) = popped else {
             break;
         };
-        if !hook.exception_trace || (trace_flags & actor_trace_flags::TF_CALL) == 0 {
+        // An exception passes a profile's accounting frame by (`next_catch`).
+        let ReturnHookAction::Trace(hook) = hook.action else {
+            continue;
+        };
+        if !hook.exception_trace {
             continue;
         }
-        let Some(tracer_pid) = tracer_opt.filter(|&p| p != env.self_pid) else {
+        let Some((trace_flags, tracer_pid)) = return_tracer(env, &hook, entry) else {
             continue;
         };
         env.saved_words.push(reason);
@@ -1558,7 +1866,8 @@ pub fn try_eval_trace_or_reg_bif<'code>(
             Some(eval_trace_pattern(env, pc, *reds, true, None, args))
         }
         ("erts_internal", "trace_pattern", 4) => {
-            let Some((weak_id, _)) = crate::system_trace::lookup_session(env, kctx, env.regs[0])
+            let Some((weak_id, tracer)) =
+                crate::system_trace::lookup_session(env, kctx, env.regs[0])
             else {
                 return Some(Err(raise_session_badarg(
                     env,
@@ -1574,7 +1883,7 @@ pub fn try_eval_trace_or_reg_bif<'code>(
                 pc,
                 *reds,
                 true,
-                Some(weak_id),
+                Some((weak_id, tracer)),
                 args,
             ))
         }
@@ -2346,14 +2655,17 @@ fn eval_session_trace(
 }
 
 /// `erts_internal:trace_pattern/3,4` for `session` (the legacy session for
-/// `None`). `args` are the call's `MFA`, `MatchSpec` and flag list (`[]` for
-/// `erlang:trace_pattern/2`).
+/// `None`, else a dynamic session's weak id and its tracer). `args` are the
+/// call's `MFA`, `MatchSpec` and flag list (`[]` for `erlang:trace_pattern/2`).
+/// Follows `trace_pattern` (erl_bif_trace.c): the flag list, then the match
+/// specification, then the `MFA` are checked, and the change applies to every
+/// matched function (`erts_set_trace_pattern`).
 fn eval_trace_pattern(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
     reds: u32,
     has_flag_list: bool,
-    session: Option<i64>,
+    session: Option<(i64, Option<RawWord>)>,
     args: [RawWord; 3],
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
     let [mfa_w, ms_w, flags_w] = args;
@@ -2366,67 +2678,17 @@ fn eval_trace_pattern(
             RawWord::atom(ATOM_BADARG),
         ));
     };
+    let atom_named = |w: RawWord| w.as_atom().and_then(|id| atoms.resolve(id));
 
-    let mut local_scope = false;
-    let mut call_count = false;
-    let mut call_trace = false;
-    let (mut saw_local, mut saw_global) = (false, false);
-    if has_flag_list {
-        let Some(flags) = unpack_proper_list(env.heap, flags_w) else {
-            return Err(raise_bif_cause(
-                env,
-                pc,
-                reds,
-                RawWord::atom(ATOM_BADARG),
-                Some("badopt"),
-            ));
-        };
-        for fl in flags {
-            let Some(fl_name) = fl.as_atom().and_then(|id| atoms.resolve(id)) else {
-                return Err(raise_bif_cause(
-                    env,
-                    pc,
-                    reds,
-                    RawWord::atom(ATOM_BADARG),
-                    Some("badopt"),
-                ));
-            };
-            match fl_name.as_str() {
-                // A `call_count` breakpoint counts calls; it installs no call trace.
-                "call_count" => call_count = true,
-                "local" | "meta" | "call_time" | "call_memory" => {
-                    saw_local |= fl_name.as_str() == "local";
-                    local_scope = true;
-                    call_trace = true;
-                }
-                "global" => {
-                    saw_global = true;
-                    local_scope = false;
-                    call_trace = true;
-                }
-                _ => {
-                    return Err(raise_bif_cause(
-                        env,
-                        pc,
-                        reds,
-                        RawWord::atom(ATOM_BADARG),
-                        Some("badopt"),
-                    ));
-                }
-            }
-        }
-    }
-
-    if mfa_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("on_load")
-        || mfa_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("send")
-        || mfa_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("receive")
-    {
-        return Ok(RawWord::small(0));
-    }
-
-    // `global` excludes `local` (`erts_internal_trace_pattern`). Without a
-    // breakpoint flag the pattern is a call trace, `global` by default.
-    if saw_local && saw_global {
+    let mut classes = BreakClasses::default();
+    let mut is_global = false;
+    let mut meta_tracer = RawWord::nil();
+    let flags = if has_flag_list {
+        unpack_proper_list(env.heap, flags_w)
+    } else {
+        Some(Vec::new())
+    };
+    let Some(flags) = flags else {
         return Err(raise_bif_cause(
             env,
             pc,
@@ -2434,86 +2696,118 @@ fn eval_trace_pattern(
             RawWord::atom(ATOM_BADARG),
             Some("badopt"),
         ));
+    };
+    for fl in flags {
+        // Only the legacy session, which has no tracer of its own, takes a
+        // `{meta, Tracer}` or `{meta, TracerModule, TracerState}` flag.
+        let ok = if session.is_none() && fl.as_atom().is_none() && fl.is_direct_ptr() {
+            match meta_tracer_of(env, atoms, fl) {
+                Some(tracer) => {
+                    meta_tracer = tracer;
+                    classes.meta = true;
+                    true
+                }
+                None => false,
+            }
+        } else {
+            match atom_named(fl).as_deref() {
+                Some("local") if !is_global => {
+                    classes.local = true;
+                    true
+                }
+                Some("meta") if !is_global => {
+                    classes.meta = true;
+                    if meta_tracer.is_nil() {
+                        meta_tracer = match session {
+                            None => env.self_pid,
+                            Some((_, tracer)) => tracer.unwrap_or(RawWord::nil()),
+                        };
+                    }
+                    true
+                }
+                Some("global") if !classes.any() => {
+                    is_global = true;
+                    true
+                }
+                Some("call_count") if !is_global => {
+                    classes.call_count = true;
+                    true
+                }
+                Some("call_time") if !is_global => {
+                    classes.call_time = true;
+                    true
+                }
+                Some("call_memory") if !is_global => {
+                    classes.call_memory = true;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !ok {
+            return Err(raise_bif_cause(
+                env,
+                pc,
+                reds,
+                RawWord::atom(ATOM_BADARG),
+                Some("badopt"),
+            ));
+        }
     }
-    let call_trace = call_trace || !call_count;
-    // OTP checks the option list, then the match specification, then the MFA
-    // (`erts_internal_trace_pattern`, erl_bif_trace.c). `[]` means `true`, and a
-    // match specification may come with `call_count` only beside a call trace.
-    let count_op = if call_count {
-        match ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() {
-            Some("true") => Some(CallCountOp::Start),
-            Some("false") => Some(CallCountOp::Stop),
-            Some("restart") => Some(CallCountOp::Restart),
-            Some("pause") => Some(CallCountOp::Pause),
-            _ if ms_w == RawWord::nil() || call_trace => Some(CallCountOp::Start),
-            _ => {
-                let valid = env
-                    .heap
-                    .with_heap_mut(|h| {
-                        CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w, Permissions::CALL)
-                    })
-                    .is_some_and(|(spec, _)| spec.is_ok());
+
+    // The match specification: `[]` means `true`. The pattern keeps its source
+    // for `trace_info(MFA, match_spec)`.
+    let (op, spec) = match atom_named(ms_w).as_deref() {
+        Some("false") => (BreakOp::Clear, None),
+        Some("true") => (BreakOp::Set, None),
+        Some("restart") => (BreakOp::Restart, None),
+        Some("pause") => (BreakOp::Pause, None),
+        _ if ms_w.is_nil() => (BreakOp::Set, None),
+        _ => {
+            let compiled = env.heap.with_heap_mut(|h| {
+                let spec = CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w)?;
+                Ok::<_, dreamvm_core_heap::HeapErr>((spec, DetachedRow::from_heap_mut(h, ms_w)?))
+            });
+            let Some((Ok((compiled, source)), ov)) = compiled else {
                 return Err(raise_bif_cause(
                     env,
                     pc,
                     reds,
                     RawWord::atom(ATOM_BADARG),
-                    Some(if valid { "call_count" } else { "match_spec" }),
+                    Some("match_spec"),
                 ));
+            };
+            if let Some(ov_ref) = ov {
+                gc_turn_roots(env, Some(&ov_ref), 0);
             }
+            let spec = TraceMatch {
+                compiled: Arc::new(compiled),
+                source: Some(Arc::new(source)),
+            };
+            (BreakOp::Set, Some(spec))
         }
-    } else {
-        None
     };
+    // A match specification needs a call or meta trace beside the profiles.
+    if spec.is_some()
+        && !classes.local
+        && !classes.meta
+        && (classes.call_count || classes.call_time || classes.call_memory)
+    {
+        return Err(raise_bif_cause(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            Some("call_count"),
+        ));
+    }
 
-    // The pattern keeps its source for `trace_info(MFA, match_spec)`; `true` and
-    // `[]` keep none and read back as `[]` (`trace_info_func_epilogue`).
-    let (spec_opt, source): (Option<Arc<CompiledTraceMatchSpec>>, Option<DetachedRow>) =
-        if !call_trace || ms_w == RawWord::atom(ATOM_FALSE) {
-            (None, None)
-        } else if ms_w == RawWord::atom(ATOM_TRUE) || ms_w == RawWord::nil() {
-            (
-                Some(Arc::new(CompiledTraceMatchSpec::compile_all_true())),
-                None,
-            )
-        } else if ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("restart")
-            || ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("pause")
-        {
-            return Ok(RawWord::small(0));
-        } else {
-            let compiled = env.heap.with_heap_mut(|h| {
-                let spec =
-                    CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w, Permissions::CALL)?;
-                Ok::<_, HeapErr>((spec, DetachedRow::from_heap_mut(h, ms_w)?))
-            });
-            match compiled {
-                Some((Ok((spec, source)), ov)) => {
-                    if let Some(ov_ref) = ov {
-                        gc_turn_roots(env, Some(&ov_ref), 0);
-                    }
-                    (Some(Arc::new(spec)), Some(source))
-                }
-                Some((Err(HeapErr::SystemLimit), _)) => {
-                    return Err(raise_beam_error(
-                        env,
-                        pc,
-                        reds,
-                        ATOM_ERROR,
-                        RawWord::atom(atoms.intern("system_limit")),
-                    ));
-                }
-                _ => {
-                    return Err(raise_bif_cause(
-                        env,
-                        pc,
-                        reds,
-                        RawWord::atom(ATOM_BADARG),
-                        Some("match_spec"),
-                    ));
-                }
-            }
-        };
-
+    let mfa_name = atom_named(mfa_w);
+    if mfa_name.as_deref() == Some("on_load") {
+        return Ok(RawWord::small(0));
+    }
+    // `{M, F, A}` names a function, or with trailing `'_'` all of a module's or
+    // all loaded functions; the arity may be any small integer.
     let parsed_mfa = env
         .heap
         .with_turn_read(mfa_w, |read, bw| {
@@ -2523,31 +2817,26 @@ fn eval_trace_pattern(
             let m_w = read.tuple_element_1based(bw, 1)?.raw();
             let f_w = read.tuple_element_1based(bw, 2)?.raw();
             let a_w = read.tuple_element_1based(bw, 3)?.raw();
-            let m_atom = m_w.as_atom()?;
-            let f_atom = f_w.as_atom()?;
-            let mod_pat = if atoms.resolve(m_atom).as_deref() == Some("_") {
-                None
-            } else {
-                Some(m_atom)
+            let (m_atom, f_atom) = (m_w.as_atom()?, f_w.as_atom()?);
+            let wild = |w: RawWord| {
+                w.as_atom()
+                    .is_some_and(|a| atoms.resolve(a).as_deref() == Some("_"))
             };
-            let fun_pat = if atoms.resolve(f_atom).as_deref() == Some("_") {
-                None
-            } else {
-                Some(f_atom)
+            let arity = match otp_small(a_w) {
+                Some(n) => Some(n),
+                None if wild(a_w) => None,
+                None => return None,
             };
-            let arity_pat = if let Some(aa) = a_w.as_atom() {
-                if atoms.resolve(aa).as_deref() == Some("_") {
-                    None
-                } else {
-                    return None;
-                }
-            } else {
-                let n = a_w.as_small().filter(|&v| (0..=255).contains(&v))?;
-                Some(n as u8)
-            };
-            Some((mod_pat, fun_pat, arity_pat))
+            match (wild(m_w), wild(f_w), arity) {
+                (false, false, Some(n)) => Some((Some(m_atom), Some(f_atom), Some(n))),
+                (false, false, None) => Some((Some(m_atom), Some(f_atom), None)),
+                (false, true, None) => Some((Some(m_atom), None, None)),
+                (true, true, None) => Some((None, None, None)),
+                _ => None,
+            }
         })
         .flatten();
+    // `send` and `'receive'` take their own path; any other atom is no event.
     let Some((mod_pat, fun_pat, arity_pat)) = parsed_mfa else {
         return Err(raise_beam_error(
             env,
@@ -2557,127 +2846,52 @@ fn eval_trace_pattern(
             RawWord::atom(ATOM_BADARG),
         ));
     };
+    let arity_pat = match arity_pat.map(u8::try_from) {
+        None => None,
+        Some(Ok(a)) => Some(a),
+        // No function has that arity.
+        Some(Err(_)) => return Ok(RawWord::small(0)),
+    };
 
-    if let Some(op) = count_op {
-        let matched = cs.set_call_count(session, mod_pat, fun_pat, arity_pat, op);
-        if !call_trace {
-            return Ok(RawWord::small(matched as i64));
-        }
-    }
-
-    let matched = cs.set_trace_pattern(
-        session,
-        mod_pat,
-        fun_pat,
-        arity_pat,
-        local_scope,
-        spec_opt,
-        source,
-    );
+    let change = BreakpointChange {
+        session: session.map(|(id, _)| id),
+        op,
+        classes,
+        spec: spec.unwrap_or_else(TraceMatch::always),
+        meta_tracer,
+    };
+    let matched = cs.set_breakpoints(&change, mod_pat, fun_pat, arity_pat);
     Ok(RawWord::small(matched as i64))
 }
 
-/// `erlang:match_spec_test(Against, Spec, Type)`: lints the spec with OTP's messages and
-/// runs it once. The matching itself lives in `dreamvm_core_bif::match_spec`; this hands it
-/// the calling process (pid, node, sequential trace token) and folds the allocations the
-/// run made into the heap.
-fn eval_match_spec_test(
+/// The tracer of a `{meta, Tracer}` or `{meta, erl_tracer, TracerState}` flag
+/// (`erts_term_to_tracer(am_meta, _)`, erl_trace.c), or `None` for any other
+/// term. `erl_tracer` is the only tracer module.
+fn meta_tracer_of(
     env: &mut InterpTurnEnv<'_, '_>,
-    kctx: &mut KernelTurnCtx<'_>,
-    pc: usize,
-    reds: u32,
-) -> Result<RawWord, Result<usize, TurnOutcome>> {
-    use dreamvm_core_bif::match_spec::{MatchSpecTestError, ProcessView, match_spec_test};
-    use std::io::Write as _;
-
-    let (against, spec, kind) = (env.regs[0], env.regs[1], env.regs[2]);
-    let Some(atoms) = env.atoms else {
-        return Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        ));
-    };
-    let node_atom = Some(kctx.dir.local_node_atom())
-        .filter(|&a| a != 0)
-        .unwrap_or_else(|| atoms.intern("nonode@nohost"));
-    let _ = sync_actor_seq_epoch(env.cold_suspended, kctx.gates, kctx.dir);
-    let seq_token = env
-        .cold_suspended
-        .as_ref()
-        .and_then(|c| c.seq_token)
-        .map(|t| dreamvm_core_heap::match_spec::SeqToken {
-            label: t.label,
-            last_count: t.lastcnt as i64,
-            serial: t.serial as i64,
-            flags: [
-                (SEQ_SEND, "send"),
-                (SEQ_RECEIVE, "receive"),
-                (SEQ_PRINT, "print"),
-                (SEQ_TIMESTAMP, "timestamp"),
-                (SEQ_STRICT_MON_TS, "strict_monotonic_timestamp"),
-                (SEQ_MON_TS, "monotonic_timestamp"),
-            ]
-            .into_iter()
-            .filter(|&(bit, _)| t.flags & bit != 0)
-            .map(|(_, name)| name)
-            .collect(),
-        });
-    let code_server = env.code_server;
-    let node_in_slot = |slot: u32| -> Option<u32> {
-        let (name, _) = code_server?
-            .nodes
-            .resolve(dreamvm_core_word::NodeSlot(slot))?;
-        Some(atoms.intern(&name))
-    };
-    let display = |text: &[u8]| {
-        let _ = std::io::stdout().write_all(text);
-    };
-    let view = ProcessView {
-        self_pid: env.self_pid,
-        node_atom,
-        node_in_slot: &node_in_slot,
-        seq_token,
-        display: &display,
-    };
-    let sys_limit = RawWord::atom(atoms.intern("system_limit"));
-    let notsup = RawWord::atom(atoms.intern("notsup"));
-    let Some((res, overflow)) = env
-        .heap
-        .with_heap_mut(|h| match_spec_test(h, atoms, &view, against, spec, kind))
-    else {
-        return Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        ));
-    };
-    let folded = overflow.is_some();
-    if let Some(ov) = overflow {
-        if let Ok(word) = &res {
-            env.saved_words.push(*word);
-        }
-        gc_turn_roots(env, Some(&ov), 0);
-    }
-    match res {
-        Ok(word) => Ok(if folded {
-            env.saved_words.pop().unwrap_or(word)
-        } else {
-            word
-        }),
-        Err(error) => {
-            let reason = match error {
-                MatchSpecTestError::BadArg => RawWord::atom(ATOM_BADARG),
-                MatchSpecTestError::SystemLimit => sys_limit,
-                MatchSpecTestError::Unsupported(_) => notsup,
-            };
-            Err(raise_beam_error(env, pc, reds, ATOM_ERROR, reason))
-        }
-    }
+    atoms: &AtomTable,
+    flag: RawWord,
+) -> Option<RawWord> {
+    let meta = atoms.intern("meta");
+    let erl_tracer = atoms.intern("erl_tracer");
+    env.heap
+        .with_turn_read(flag, |read, bw| {
+            let local = |w: RawWord| w.as_pid().is_some() || w.as_port().is_some();
+            if read.tuple_element_1based(bw, 1)?.as_atom()? != meta {
+                return None;
+            }
+            match read.tuple_arity(bw)? {
+                2 => Some(read.tuple_element_1based(bw, 2)?.raw()).filter(|&w| local(w)),
+                3 if read.tuple_element_1based(bw, 2)?.as_atom()? == erl_tracer => {
+                    // `erl_tracer:enabled/3` removes a tracer state that is no
+                    // local process or port at its first event.
+                    let state = read.tuple_element_1based(bw, 3)?.raw();
+                    Some(if local(state) { state } else { RawWord::nil() })
+                }
+                _ => None,
+            }
+        })
+        .flatten()
 }
 
 /// The running process's own `flags` or `tracer` for `session`, as
@@ -2772,19 +2986,8 @@ fn alloc_keyed_list(
     list
 }
 
-/// `trace_info(MFA, match_spec)` of a call-trace pattern: `false` without one,
-/// else the source match specification, or `[]` for `true`
-/// (`trace_info_func_epilogue`, erl_bif_trace.c:2203-2209).
-fn pattern_match_spec(
-    env: &mut InterpTurnEnv<'_, '_>,
-    pattern: Option<&dreamvm_core_code::TracePatternEntry>,
-) -> RawWord {
-    let Some(pattern) = pattern else {
-        return RawWord::atom(ATOM_FALSE);
-    };
-    let Some(source) = pattern.source.as_deref() else {
-        return RawWord::nil();
-    };
+/// A copy of `source` on the process heap.
+fn materialize_row(env: &mut InterpTurnEnv<'_, '_>, source: &DetachedRow) -> RawWord {
     let Some((word, ov)) = env
         .heap
         .with_heap_mut(|h| source.copy_to_heap(h, source.root))
@@ -2797,6 +3000,137 @@ fn pattern_match_spec(
     env.saved_words.push(word);
     gc_turn_roots(env, Some(&ov_ref), 8);
     env.saved_words.pop().unwrap_or(RawWord::nil())
+}
+
+/// A call or meta trace's match specification as `trace_info/2` reads it back:
+/// the source, or `[]` for the unconditional pattern.
+fn match_spec_term(env: &mut InterpTurnEnv<'_, '_>, spec: &TraceMatch) -> RawWord {
+    match spec.source.as_deref() {
+        Some(source) => materialize_row(env, source),
+        None => RawWord::nil(),
+    }
+}
+
+/// A `call_time` (`[{Pid, Calls, Secs, MicroSecs}]`) or `call_memory`
+/// (`[{Pid, Calls, Words}]`) profile as `trace_info/2` reads it back
+/// (`erts_build_timem_info`, beam_bp.c).
+fn profile_term(
+    env: &mut InterpTurnEnv<'_, '_>,
+    profile: &dreamvm_core_code::breakpoints::CallProfile,
+    memory: bool,
+) -> RawWord {
+    let mut list = RawWord::nil();
+    for e in profile.entries().into_iter().rev() {
+        let calls = RawWord::small(e.calls as i64);
+        env.saved_words.push(list);
+        let row = if memory {
+            let words = RawWord::small(i64::try_from(e.total).unwrap_or(i64::MAX));
+            alloc_tuple_gc(env, &[e.pid, calls, words])
+        } else {
+            let us = e.total / 1_000;
+            let (secs, micros) = (us / 1_000_000, us % 1_000_000);
+            alloc_tuple_gc(
+                env,
+                &[
+                    e.pid,
+                    calls,
+                    RawWord::small(secs as i64),
+                    RawWord::small(micros as i64),
+                ],
+            )
+        };
+        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, row, tail);
+    }
+    list
+}
+
+/// `item` of a function with `session`'s breakpoint `bp`, following
+/// `trace_info_func_epilogue` (erl_bif_trace.c): `false` for a function without
+/// the asked for kind; a `global` call trace excludes every breakpoint class
+/// (`function_is_traced`).
+fn function_trace_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    bp: Option<&dreamvm_core_code::breakpoints::SessionBreakpoint>,
+    item: &str,
+) -> RawWord {
+    let false_w = RawWord::atom(ATOM_FALSE);
+    let Some(bp) = bp else {
+        return false_w;
+    };
+    let call = bp
+        .global
+        .as_ref()
+        .map(|s| (s, false))
+        .or(bp.local.as_ref().map(|s| (s, true)));
+    let (meta, count, time, memory) = if bp.global.is_some() {
+        (None, None, None, None)
+    } else {
+        (
+            bp.meta.as_ref(),
+            bp.call_count.as_ref(),
+            bp.call_time.as_ref(),
+            bp.call_memory.as_ref(),
+        )
+    };
+    let traced = |kind: Option<(&TraceMatch, bool)>| match kind {
+        Some((_, true)) => RawWord::atom(atoms.intern("local")),
+        Some((_, false)) => RawWord::atom(atoms.intern("global")),
+        None => false_w,
+    };
+    match item {
+        "traced" => traced(call),
+        "match_spec" => call.map_or(false_w, |(spec, _)| match_spec_term(env, spec)),
+        // An `erl_tracer` tracer reads back as its state; one that has gone as
+        // `[]`, for backward compatibility.
+        "meta" => meta.map_or(false_w, |m| m.tracer().unwrap_or(RawWord::nil())),
+        "meta_match_spec" => meta.map_or(false_w, |m| match_spec_term(env, &m.spec)),
+        "call_count" => count.map_or(false_w, |c| RawWord::small(c.count() as i64)),
+        "call_time" => time.map_or(false_w, |p| profile_term(env, p, false)),
+        "call_memory" => memory.map_or(false_w, |p| profile_term(env, p, true)),
+        _ => {
+            // `all`: every item, or `false` for a function with none.
+            if call.is_none()
+                && meta.is_none()
+                && count.is_none()
+                && time.is_none()
+                && memory.is_none()
+            {
+                return false_w;
+            }
+            let base = env.saved_words.len();
+            let match_spec = call.map_or(false_w, |(spec, _)| match_spec_term(env, spec));
+            env.saved_words.push(match_spec);
+            let meta_ms = meta.map_or(false_w, |m| match_spec_term(env, &m.spec));
+            env.saved_words.push(meta_ms);
+            let call_memory = memory.map_or(false_w, |p| profile_term(env, p, true));
+            env.saved_words.push(call_memory);
+            let call_time = time.map_or(false_w, |p| profile_term(env, p, false));
+            let [match_spec, meta_ms, call_memory] = [
+                env.saved_words[base],
+                env.saved_words[base + 1],
+                env.saved_words[base + 2],
+            ];
+            env.saved_words.truncate(base);
+            alloc_keyed_list(
+                env,
+                atoms,
+                &[
+                    ("traced", traced(call)),
+                    ("match_spec", match_spec),
+                    ("meta", meta.and_then(|m| m.tracer()).unwrap_or(false_w)),
+                    ("meta_match_spec", meta_ms),
+                    ("call_memory", call_memory),
+                    ("call_time", call_time),
+                    (
+                        "call_count",
+                        count.map_or(false_w, |c| RawWord::small(c.count() as i64)),
+                    ),
+                ],
+            )
+        }
+    }
 }
 
 /// `erts_internal:trace_info/3` for `session` (the legacy session for `None`):
@@ -2988,9 +3322,7 @@ fn eval_trace_info(
                 Some((
                     read.tuple_element_1based(bw, 1)?.as_atom()?,
                     read.tuple_element_1based(bw, 2)?.as_atom()?,
-                    read.tuple_element_1based(bw, 3)?
-                        .as_small()
-                        .filter(|&n| (0..=255).contains(&n))? as u8,
+                    otp_small(read.tuple_element_1based(bw, 3)?.raw())?,
                 ))
             })
             .flatten()
@@ -3016,60 +3348,14 @@ fn eval_trace_info(
                 RawWord::atom(ATOM_BADARG),
             ));
         }
-        let Some(pattern) = cs.trace_pattern_info(session, m, f, a) else {
+        let Some(bp) = u8::try_from(a)
+            .ok()
+            .and_then(|a| cs.session_breakpoint(session, m, f, a))
+        else {
             return Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_UNDEFINED)]));
         };
-        let traced_opt = pattern.as_ref().map(|p| p.local_scope);
-        return match item_name.as_str() {
-            "traced" => {
-                let v = match traced_opt {
-                    Some(true) => RawWord::atom(atoms.intern("local")),
-                    Some(false) => RawWord::atom(atoms.intern("global")),
-                    None => RawWord::atom(ATOM_FALSE),
-                };
-                Ok(alloc_tuple_gc(env, &[item, v]))
-            }
-            "match_spec" => {
-                let v = pattern_match_spec(env, pattern.as_ref());
-                Ok(alloc_tuple_gc(env, &[item, v]))
-            }
-            "call_count" => {
-                let v = cs
-                    .call_count_of(session, m, f, a)
-                    .map_or(RawWord::atom(ATOM_FALSE), |n| RawWord::small(n as i64));
-                Ok(alloc_tuple_gc(env, &[item, v]))
-            }
-            // Every item in `trace_info/2` order, or `false` when the function has
-            // no trace and no breakpoint (`function_is_traced`, erl_bif_trace.c).
-            "all" => {
-                let count = cs.call_count_of(session, m, f, a);
-                if traced_opt.is_none() && count.is_none() {
-                    return Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_FALSE)]));
-                }
-                let traced = match traced_opt {
-                    Some(true) => RawWord::atom(atoms.intern("local")),
-                    Some(false) => RawWord::atom(atoms.intern("global")),
-                    None => RawWord::atom(ATOM_FALSE),
-                };
-                let count = count.map_or(RawWord::atom(ATOM_FALSE), |n| RawWord::small(n as i64));
-                let match_spec = pattern_match_spec(env, pattern.as_ref());
-                let list = alloc_keyed_list(
-                    env,
-                    atoms,
-                    &[
-                        ("traced", traced),
-                        ("match_spec", match_spec),
-                        ("meta", RawWord::atom(ATOM_FALSE)),
-                        ("meta_match_spec", RawWord::atom(ATOM_FALSE)),
-                        ("call_memory", RawWord::atom(ATOM_FALSE)),
-                        ("call_time", RawWord::atom(ATOM_FALSE)),
-                        ("call_count", count),
-                    ],
-                );
-                Ok(alloc_tuple_gc(env, &[item, list]))
-            }
-            _ => Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_FALSE)])),
-        };
+        let value = function_trace_info(env, atoms, bp.as_deref(), &item_name);
+        return Ok(alloc_tuple_gc(env, &[item, value]));
     }
 
     // Neither a pid, a port, nor an MFA: `badopt` names the tracee argument.

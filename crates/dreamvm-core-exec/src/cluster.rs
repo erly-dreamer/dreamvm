@@ -7381,6 +7381,13 @@ impl SchedulerShard {
                         .send_signal(tracer, SignalEnvelope::Message { from: pid, payload });
                 }
             }
+            // `call_time` excludes the time a call-traced process is not running
+            // (`erts_schedule_time_break`, erl_process.c).
+            if (actor_gates & gate_bits::TRACE_CALLS) != 0
+                && let Some(cold) = actor.exec.cold_suspended.as_deref_mut()
+            {
+                crate::trace_ops::schedule_time_break(cold, &self.code_server, pid, true);
+            }
             self.outbox.clear();
             self.turn_events.clear();
             let mut self_term: Option<DetachedTerm> = None;
@@ -7400,8 +7407,9 @@ impl SchedulerShard {
             };
             let outcome = if matches!(actor.exec.home, ExecutionHome::Beam(_))
                 && (actor.hot.gates & gate_bits::JIT_EXCLUDE) == 0
-                // Calls are counted at interpreter call seams only.
-                && !self.code_server.has_call_counters()
+                // Every process's calls hit `meta` and `call_count` breakpoints at
+                // interpreter call seams only.
+                && !self.code_server.has_every_process_breakpoints()
                 && !active_beam_oversized
                 && let Some(runner) = custom_beam
             {
@@ -7532,6 +7540,11 @@ impl SchedulerShard {
             );
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+            if (actor.hot.gates & gate_bits::TRACE_CALLS) != 0
+                && let Some(cold) = actor.exec.cold_suspended.as_deref_mut()
+            {
+                crate::trace_ops::schedule_time_break(cold, &self.code_server, pid, false);
+            }
             if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
                 if actor.exec.heap.gc_count > prev_gc_count {
                     self.flight_ring.record(
