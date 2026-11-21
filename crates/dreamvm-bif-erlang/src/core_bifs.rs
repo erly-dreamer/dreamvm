@@ -1206,85 +1206,6 @@ fn write_display_string(
     }
 }
 
-fn impl_erlang_system_flag_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    // `system_flag_2` (`bif.c`) raises `badarg` with `cause => badopt` for a flag
-    // it does not know, a non-atom included.
-    let Some(flag) = args.get(0).and_then(|t| t.as_atom_str()) else {
-        return call.raise(CompatExceptionSpec::BadOption);
-    };
-    match flag.as_str() {
-        "backtrace_depth" => {
-            let Some(d) = args.get(1).and_then(|t| t.as_i64()) else {
-                return call.raise(CompatExceptionSpec::Badarg);
-            };
-            if d < 0 {
-                return call.raise(CompatExceptionSpec::Badarg);
-            }
-            call.return_i64(8)
-        }
-        "schedulers_online" => {
-            let Some(n) = args.get(1).and_then(|t| t.as_i64()) else {
-                return call.raise(CompatExceptionSpec::Badarg);
-            };
-            if n < 1 {
-                return call.raise(CompatExceptionSpec::Badarg);
-            }
-            call.return_i64(2)
-        }
-        "fullsweep_after" | "min_heap_size" | "min_bin_vheap_size" => {
-            let Some(n) = args.get(1).and_then(|t| t.as_i64()) else {
-                return call.raise(CompatExceptionSpec::Badarg);
-            };
-            if n < 0 {
-                return call.raise(CompatExceptionSpec::Badarg);
-            }
-            call.return_i64(233)
-        }
-        "system_logger" => {
-            let Some(arg1) = args.get(1) else {
-                return call.raise(CompatExceptionSpec::Badarg);
-            };
-            let valid = arg1.is_pid()
-                || matches!(arg1.as_atom_str().as_deref(), Some("logger" | "undefined"));
-            if !valid {
-                return call.raise(CompatExceptionSpec::Badarg);
-            }
-            call.return_atom_str("logger")
-        }
-        "scheduler_wall_time" => {
-            let Some(b) = args.get(1).and_then(|t| t.as_atom_str()) else {
-                return call.raise(CompatExceptionSpec::Badarg);
-            };
-            if !matches!(b.as_str(), "true" | "false") {
-                return call.raise(CompatExceptionSpec::Badarg);
-            }
-            call.return_atom_str("false")
-        }
-        "sequential_tracer" => {
-            let Some(arg1) = args.get(1) else {
-                return call.raise(CompatExceptionSpec::Badarg);
-            };
-            if !arg1.is_pid() && arg1.as_atom_str().as_deref() != Some("false") {
-                return call.raise(CompatExceptionSpec::Badarg);
-            }
-            call.return_atom_str("false")
-        }
-        "reset_seq_trace" => {
-            if args.get(1).and_then(|t| t.as_atom_str()).as_deref() != Some("true") {
-                return call.raise(CompatExceptionSpec::Badarg);
-            }
-            call.return_atom_str("true")
-        }
-        "cpu_topology" => call.return_atom_str("undefined"),
-        "time_offset" => call.return_atom_str("final"),
-        "internal_cpu_topology" => call.raise(CompatExceptionSpec::Badarg),
-        _ => call.raise(CompatExceptionSpec::BadOption),
-    }
-}
-
 // Native code coverage. DREAM has no native coverage substrate, so it answers as a
 // pinned OTP built without `BEAMASM`: `coverage_support/0` is `false` and every other
 // coverage BIF raises `badarg` (`erts/emulator/beam/erl_bif_coverage.c`:
@@ -4744,14 +4665,6 @@ register_erl_cbif!(
     true,
 );
 register_erl_cbif!(
-    cbif_system_flag_2,
-    impl_erlang_system_flag_2,
-    "erlang",
-    "system_flag",
-    2,
-    true,
-);
-register_erl_cbif!(
     cbif_code_cov_sup_0,
     impl_code_coverage_support_0,
     "code",
@@ -5578,7 +5491,6 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_is_builtin_3 as *const (),
         cbif_display_string_1 as *const (),
         cbif_display_string_2 as *const (),
-        cbif_system_flag_2 as *const (),
         cbif_code_cov_sup_0 as *const (),
         cbif_code_get_cov_0 as *const (),
         cbif_code_set_cov_1 as *const (),
