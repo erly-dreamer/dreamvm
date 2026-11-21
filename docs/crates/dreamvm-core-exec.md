@@ -68,8 +68,10 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   `erts_internal:term_to_binary_trap/1`. A call that trapped and leaves a
   collection due (the result overran the binary virtual heap) ends one more
   slice in `erlang:bif_return_trap/2` before returning, with the rest of that
-  slice unbilled (`CoreYieldStep::YieldReturn`, OTP's `ERTS_BIF_YIELD_RETURN`).
-  Compression is not billed.
+  slice unbilled (`CoreYieldStep::GiveUp`, OTP's `ERTS_BIF_YIELD_RETURN`).
+  Compression is not billed. `binary:copy` gives up its first slice the same
+  way (`ERTS_BIF_YIELD3` in `do_binary_copy`), and its trap then bills the
+  rest of the copy, at most a slice.
 - **BIF call reductions.** A direct call to a light BIF charges its entry; a
   tail call to one also charges the calling function's `return`, as OTP's
   loader expands it (`call_light_bif | deallocate | return`). A BIF reached

@@ -79,18 +79,24 @@ impl CoreYieldingBif for PaidWork {
                 u32::try_from(self.units_left / self.units_per_red).unwrap_or(u32::MAX);
             if self.trapped && self.yield_return {
                 self.returning = true;
-                return CoreYieldStep::YieldReturn { reductions };
+                return CoreYieldStep::GiveUp { reductions };
             }
             return CoreYieldStep::Complete {
                 result: roots[0],
                 reductions,
             };
         }
-        // A slice that leaves work over bills all its reductions, as OTP's
-        // traps do (`BUMP_ALL_REDS`).
         self.units_left -= slice;
         self.trapped = true;
-        self.rest_at_once = self.settle_after_first;
+        if self.settle_after_first {
+            // `do_binary_copy` copies a slice's worth unbilled and yields with
+            // `ERTS_BIF_YIELD3`, so its slice ends on virtual reductions; the
+            // trap then bills the rest, at most a slice.
+            self.rest_at_once = true;
+            return CoreYieldStep::GiveUp { reductions: 0 };
+        }
+        // A slice that leaves work over bills all its reductions, as OTP's
+        // traps do (`BUMP_ALL_REDS`).
         CoreYieldStep::BudgetExhausted {
             reductions: reductions_budget,
         }

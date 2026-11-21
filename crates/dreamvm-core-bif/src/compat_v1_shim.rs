@@ -416,11 +416,12 @@ pub enum CoreYieldStep {
     BudgetExhausted {
         reductions: u32,
     },
-    /// The work is done, and the call gives up the rest of the turn without
-    /// billing it before its next slice returns the result (OTP's
-    /// `ERTS_BIF_YIELD_RETURN`: `ERTS_VBUMP_ALL_REDS`, then a trap to
-    /// `erlang:bif_return_trap/2`).
-    YieldReturn {
+    /// The call gives up the rest of the turn without billing it, and its
+    /// next slice goes on in the trap export the BIF names: OTP's
+    /// `ERTS_VBUMP_ALL_REDS` in `ERTS_BIF_YIELD*`, and in
+    /// `ERTS_BIF_YIELD_RETURN` before `erlang:bif_return_trap/2` returns the
+    /// result.
+    GiveUp {
         reductions: u32,
     },
     Complete {

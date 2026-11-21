@@ -3914,9 +3914,9 @@ enum YieldedSlices {
     /// The turn's reductions ran out first.
     Unfinished,
     /// The BIF gave up the rest of the turn without billing it
-    /// ([`CoreYieldStep::YieldReturn`]).
+    /// ([`CoreYieldStep::GiveUp`]).
     ///
-    /// [`CoreYieldStep::YieldReturn`]: dreamvm_core_bif::compat_v1_shim::CoreYieldStep::YieldReturn
+    /// [`CoreYieldStep::GiveUp`]: dreamvm_core_bif::compat_v1_shim::CoreYieldStep::GiveUp
     GaveUp,
 }
 
@@ -3959,7 +3959,7 @@ fn run_yielding_slices(
             match work.step_with_exports(ctx, atoms, &mut resources, roots, budget, live) {
                 CoreYieldStep::Yielded { reductions }
                 | CoreYieldStep::BudgetExhausted { reductions } => (reductions, None),
-                CoreYieldStep::YieldReturn { reductions } => {
+                CoreYieldStep::GiveUp { reductions } => {
                     gave_up = true;
                     (reductions, None)
                 }
