@@ -94,8 +94,6 @@ mod config;
 mod cookie;
 mod core_daemon;
 mod dist_bringup;
-#[cfg(unix)]
-mod embedded_bindir;
 pub(crate) use dist_bringup::DistBringup;
 mod erlexec;
 mod init_args;
@@ -116,9 +114,6 @@ pub enum BeamEnvMode {
 pub(crate) struct LoadedSysConfig {
     pub(crate) display: String,
     pub(crate) config: erly_config::SysConfig,
-    /// For a `-configfd` source, its descriptor and the term read from it
-    /// before include resolution, which `init:get_configfd/1` answers.
-    pub(crate) configfd: Option<(i32, erly_etf::Term)>,
 }
 
 /// Internal launch scratchpad mutated during boot, separated from the operator-facing
@@ -215,6 +210,9 @@ pub struct DaemonArgs {
     pub epmd_mode: Option<String>,
 
     /// Maximum milliseconds to wait for applications to shut down cleanly.
+    /// OTP's `-shutdown_time` equivalent. When omitted, the kernel application's
+    /// `shutdown_timeout` setting may supply the deadline; without either value,
+    /// DREAM waits indefinitely. `0` also means no deadline.
     #[arg(long = "shutdown-time", value_name = "MS")]
     pub shutdown_time: Option<u64>,
 
@@ -235,7 +233,16 @@ pub struct DaemonArgs {
     #[arg(long = "crashdump-format", value_name = "FORMAT")]
     pub crashdump_format: Option<String>,
 
-    /// Erlang runtime flags passed after `--`.
+    /// Erlang runtime flags that a release wrapper may pass
+    /// (`-name`, `-sname`, `-setcookie`, `-config`, `-pa`, `-pz`,
+    /// `-proto_dist`, `-boot`, and `-mode`). Recognized options participate in
+    /// the same configuration precedence as their DREAM equivalents. Pass them
+    /// after `--`, for example `daemon -- -name n@h -setcookie c`.
+    ///
+    /// `-remsh n@host` connects this shell to a named remote node. Without an
+    /// explicit local `-name`/`-sname`, the target assigns DREAM a hidden dynamic
+    /// name. A named DREAM node can also serve remote shells from other BEAM
+    /// nodes.
     #[arg(
         trailing_var_arg = true,
         allow_hyphen_values = true,
