@@ -97,12 +97,10 @@ pub(crate) fn local_sun_path(address: &socket2::SockAddr) -> &[u8] {
 }
 
 /// Apply an arbitrary byte payload via `setsockopt(2)`.
-pub fn raw_setsockopt(
-    fd: impl AsFd,
-    level: i32,
-    optname: i32,
-    val: &[u8],
-) -> io::Result<()> {
+///
+/// # Errors
+/// The `setsockopt(2)` error.
+pub fn raw_setsockopt(fd: impl AsFd, level: i32, optname: i32, val: &[u8]) -> io::Result<()> {
     raw_setsockopt_ordinal(fd.as_fd().as_raw_fd(), level, optname, val)
 }
 
@@ -127,6 +125,9 @@ fn raw_setsockopt_ordinal(fd: i32, level: i32, optname: i32, val: &[u8]) -> io::
 }
 
 /// Read an arbitrary `getsockopt(2)` value into a caller-supplied buffer.
+///
+/// # Errors
+/// The `getsockopt(2)` error.
 pub fn raw_getsockopt_into(
     fd: impl AsFd,
     level: i32,
