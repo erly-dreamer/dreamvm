@@ -620,6 +620,7 @@ fn decode_core_dispatch(
                     atoms,
                     inner_opts.max_bytes,
                     inner_opts.max_containers,
+                    inner_opts.local,
                 )?;
             }
             decode_v131(v131_bytes, inner_opts)
@@ -918,11 +919,27 @@ fn check_safe_atom(bytes: &[u8], pos: &mut usize, atoms: &AtomTable) -> Result<(
     check_safe_atom_with_tag(tag, bytes, pos, atoms)
 }
 
+/// A pid's, port's or reference's node: an atom, or inside `LOCAL_EXT` the `NIL`
+/// that names this node, which OTP's `dec_sysname` accepts for an internal decode.
+fn check_safe_node(
+    bytes: &[u8],
+    pos: &mut usize,
+    atoms: &AtomTable,
+    local: bool,
+) -> Result<(), CoreEtfErr> {
+    if local && bytes.get(*pos) == Some(&TAG_NIL_EXT) {
+        *pos += 1;
+        return Ok(());
+    }
+    check_safe_atom(bytes, pos, atoms)
+}
+
 fn validate_safe_etf_v131_prefix(
     v131_bytes: &[u8],
     atoms: &AtomTable,
     max_bytes: usize,
     max_containers: usize,
+    local: bool,
 ) -> Result<(), CoreEtfErr> {
     let Some((&ver, body)) = v131_bytes.split_first() else {
         return Err(CoreEtfErr::BadArg);
@@ -1014,12 +1031,12 @@ fn validate_safe_etf_v131_prefix(
                 let _ = safe_read_slice(body, &mut pos, len)?;
             }
             TAG_NEW_PID_EXT | TAG_PID_EXT => {
-                check_safe_atom(body, &mut pos, atoms)?;
+                check_safe_node(body, &mut pos, atoms, local)?;
                 let rem_len = if tag == TAG_NEW_PID_EXT { 12 } else { 9 };
                 let _ = safe_read_slice(body, &mut pos, rem_len)?;
             }
             TAG_V4_PORT_EXT | TAG_NEW_PORT_EXT | TAG_PORT_EXT => {
-                check_safe_atom(body, &mut pos, atoms)?;
+                check_safe_node(body, &mut pos, atoms, local)?;
                 let rem_len = match tag {
                     TAG_V4_PORT_EXT => 12,
                     TAG_NEW_PORT_EXT => 8,
@@ -1032,12 +1049,12 @@ fn validate_safe_etf_v131_prefix(
                 if id_count == 0 || id_count > MAX_REF_IDS {
                     return Err(CoreEtfErr::BadArg);
                 }
-                check_safe_atom(body, &mut pos, atoms)?;
+                check_safe_node(body, &mut pos, atoms, local)?;
                 let cr_len = if tag == TAG_NEWER_REFERENCE_EXT { 4 } else { 1 };
                 let _ = safe_read_slice(body, &mut pos, cr_len + id_count * 4)?;
             }
             TAG_REFERENCE_EXT => {
-                check_safe_atom(body, &mut pos, atoms)?;
+                check_safe_node(body, &mut pos, atoms, local)?;
                 let _ = safe_read_slice(body, &mut pos, 5)?;
             }
             TAG_EXPORT_EXT => {

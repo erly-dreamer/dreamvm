@@ -34,6 +34,12 @@ main(_) ->
     Decoded = binary_to_term(Local),
     emit("local_roundtrip", Decoded =:= Term),
     emit("nested_identity_shapes", identity_shapes(Decoded)),
+    %% `safe` admits this node's NIL-named identities inside `LOCAL_EXT`
+    %% (`dec_sysname` with `ERTS_DIST_EXT_INTERNAL_NC`).
+    emit("local_safe_roundtrip", binary_to_term(Local, [safe]) =:= Term),
+    emit("local_safe_identities",
+         [binary_to_term(term_to_binary(X, [local]), [safe]) =:= X
+          || X <- [self(), Port, Ref]]),
 
     Compressed = term_to_binary(Term, [local, {compressed, 6}]),
     emit("compressed_outer", is_compressed(Compressed)),
@@ -157,6 +163,8 @@ fn local_ext_semantics_match_otp() {
         vec![
             "local_roundtrip|true",
             "nested_identity_shapes|true",
+            "local_safe_roundtrip|true",
+            "local_safe_identities|[true,true,true]",
             "compressed_outer|true",
             "compressed_roundtrip|true",
             "iovec_default|true",
