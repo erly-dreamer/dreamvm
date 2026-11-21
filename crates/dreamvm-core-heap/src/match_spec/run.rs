@@ -29,7 +29,7 @@ use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 use super::compile::{Bif, Clause, Expr, Form, Pat, Program};
 use super::lint::{Dialect, is_otp_small};
 use super::list_items;
-use super::{Host, SeqToken};
+use super::{Host, SeqToken, TraceAnswer, TraceChange, TraceFlagItem};
 use crate::bigint::OwnedBigInt;
 use crate::cold_resources::ColdRef;
 use crate::compare::{collect_map_pairs, extract_bitstring};
@@ -577,9 +577,18 @@ impl State<'_, '_> {
                 }
                 Ok(boolean(true))
             }
-            // DREAM's trace runtime has no silent flag for this to change yet.
+            // `matchSilent`: `true` or `false` sets the session's silent flag; any other
+            // value changes nothing, and `match_spec_test/3` ignores it.
             Form::Silent => {
-                self.eval(&args[0])?;
+                let v = self.eval(&args[0])?;
+                let on = match v.as_atom() {
+                    Some(ATOM_TRUE) => Some(true),
+                    Some(ATOM_FALSE) => Some(false),
+                    _ => None,
+                };
+                if let Some(on) = on {
+                    let _ = self.run.host.change_trace(TraceChange::Silent(on));
+                }
                 Ok(boolean(true))
             }
             Form::Caller => Ok(match self.run.host.caller() {
@@ -600,18 +609,89 @@ impl State<'_, '_> {
             // atom `'EXIT'`, before any process is looked up or changed.
             Form::EnableTrace | Form::DisableTrace => {
                 let values = self.eval_reversed(args)?;
-                let flag = values
+                let Some(flag) = values
                     .last()
                     .and_then(|w| w.as_atom())
-                    .and_then(|id| self.run.atoms?.resolve(id));
-                if flag.is_some_and(|f| TRACE_FLAGS.contains(&f.as_str())) {
-                    Err(Stop::Unsupported("changing trace flags from a match spec"))
-                } else {
-                    Ok(exit_atom())
-                }
+                    .filter(|&id| self.is_trace_flag(id))
+                else {
+                    return Ok(exit_atom());
+                };
+                let tracee = (values.len() == 2).then(|| values[0]);
+                self.trace_change(TraceChange::Flag {
+                    enable: matches!(form, Form::EnableTrace),
+                    tracee,
+                    flag,
+                })
             }
-            Form::Trace => Err(Stop::Unsupported("changing trace flags from a match spec")),
+            // `matchTrace2` and `matchTrace3`: either flag list failing
+            // `erts_trace_flags` is `FAIL_TERM`.
+            Form::Trace => {
+                let values = self.eval_reversed(args)?;
+                let n = values.len();
+                let (Some(disable), Some(enable)) = (
+                    self.trace_flag_items(values[n - 2]),
+                    self.trace_flag_items(values[n - 1]),
+                ) else {
+                    return Ok(exit_atom());
+                };
+                let tracee = (n == 3).then(|| values[0]);
+                self.trace_change(TraceChange::Trace {
+                    tracee,
+                    disable: &disable,
+                    enable: &enable,
+                })
+            }
         }
+    }
+
+    /// Asks the host for a trace-flag change and turns its answer into the action's
+    /// value.
+    fn trace_change(&mut self, change: TraceChange<'_>) -> Eval {
+        match self.run.host.change_trace(change) {
+            TraceAnswer::Value(changed) => Ok(boolean(changed)),
+            TraceAnswer::Fail => Ok(exit_atom()),
+            TraceAnswer::Unsupported => {
+                Err(Stop::Unsupported("changing trace flags from a match spec"))
+            }
+        }
+    }
+
+    fn is_trace_flag(&self, atom: u32) -> bool {
+        self.run
+            .atoms
+            .and_then(|atoms| atoms.resolve(atom))
+            .is_some_and(|f| TRACE_FLAGS.contains(&f.as_str()))
+    }
+
+    /// `erts_trace_flags` over a flag list: flag names and tracer tuples, or `None`
+    /// for anything else, `cpu_timestamp` included, which a match spec may not set.
+    fn trace_flag_items(&self, list: RawWord) -> Option<Vec<TraceFlagItem>> {
+        let (items, tail) = list_items(self.src(), list);
+        if !tail.is_nil() {
+            return None;
+        }
+        let atoms = self.run.atoms?;
+        let tracer = atoms.lookup("tracer");
+        let erl_tracer = atoms.lookup("erl_tracer");
+        let target = |w: RawWord| (w.as_pid().is_some() || w.as_port().is_some()).then_some(w);
+        items
+            .into_iter()
+            .map(|item| match item.as_atom() {
+                Some(id) => self.is_trace_flag(id).then_some(TraceFlagItem::Flag(id)),
+                None => match *self.tuple_elems(item)? {
+                    [tag, to] if Some(tag) == tracer.map(RawWord::atom) => {
+                        target(to).map(TraceFlagItem::Tracer)
+                    }
+                    [tag, module, to]
+                        if Some(tag) == tracer.map(RawWord::atom)
+                            && Some(module) == erl_tracer.map(RawWord::atom) =>
+                    {
+                        target(to).map(TraceFlagItem::Tracer)
+                    }
+                    _ => None,
+                },
+            })
+            .collect()
     }
 
     /// `{set_seq_token, Item, _}` under `DCOMP_FAKE_DESTRUCTIVE`: `seq_trace_fake`

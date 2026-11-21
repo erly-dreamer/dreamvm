@@ -1121,7 +1121,8 @@ pub mod actor_trace_flags {
     pub const TF_EXITING: u32 = 1 << 15;
     /// `running_procs`: `in` and `out` events, as `running`.
     pub const TF_RUNNING_PROCS: u32 = 1 << 16;
-    /// `silent`: the call trace sends no messages (`F_TRACE_SILENT`).
+    /// `silent`: a match spec ran but the event is not sent (`F_TRACE_SILENT`). It is
+    /// not an active flag, so it alone does not keep a process traced.
     pub const TF_SILENT: u32 = 1 << 17;
     /// The flags behind a process's `in` and `out` events.
     pub const TF_SCHED_MASK: u32 = TF_RUNNING | TF_RUNNING_PROCS;

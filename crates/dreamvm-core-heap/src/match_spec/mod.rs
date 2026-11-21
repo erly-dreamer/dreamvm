@@ -42,6 +42,51 @@ pub trait Host {
     fn caller(&self) -> Option<(u32, u32, u32)> {
         None
     }
+    /// Makes a trace-flag change in the trace session the spec runs for, as
+    /// `db_prog_match` does.
+    fn change_trace(&self, _change: TraceChange<'_>) -> TraceAnswer {
+        TraceAnswer::Unsupported
+    }
+}
+
+/// A host's answer to a [`TraceChange`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceAnswer {
+    /// The action's value: whether anything changed.
+    Value(bool),
+    /// OTP's `FAIL_TERM`, the atom `'EXIT'`.
+    Fail,
+    /// The host cannot change trace flags; `match_spec_test/3` raises `notsup`.
+    Unsupported,
+}
+
+/// An item of a `{trace, Disable, Enable}` flag list, as `erts_trace_flags` reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceFlagItem {
+    /// A flag name `erts_trace_flag2bit` knows.
+    Flag(u32),
+    /// `{tracer, PidOrPort}`, or `{tracer, erl_tracer, PidOrPort}`, which sends to that
+    /// process or port the same way.
+    Tracer(RawWord),
+}
+
+/// A trace-flag change a match specification makes.
+#[derive(Clone, Copy, Debug)]
+pub enum TraceChange<'a> {
+    /// `{enable_trace, [Tracee,] Flag}` or `{disable_trace, [Tracee,] Flag}`.
+    Flag {
+        enable: bool,
+        tracee: Option<RawWord>,
+        flag: u32,
+    },
+    /// `{trace, [Tracee,] Disable, Enable}`.
+    Trace {
+        tracee: Option<RawWord>,
+        disable: &'a [TraceFlagItem],
+        enable: &'a [TraceFlagItem],
+    },
+    /// `{silent, true}` or `{silent, false}`.
+    Silent(bool),
 }
 
 /// The parts of a sequential trace token a match spec reads.

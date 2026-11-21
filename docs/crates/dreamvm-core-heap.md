@@ -186,13 +186,14 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   and run it with `db_prog_match`'s semantics: every guard BIF, OTP's
   evaluation order, `'EXIT'` for a failing body call, and the trace forms. The
   process a spec runs in is a `Host` (`self()`, `node/0,1`, the sequential
-  trace token, `{display, _}`, `{caller}`); `dreamvm-core-bif` supplies the
-  `match_spec_test/3` host, `dreamvm-ets` and `dreamvm-core-exec` the ETS and
-  trace-event hosts. Forms DREAM cannot run (`{process_dump}` and
-  `{current_stacktrace}` values, trace-flag changes, `get_seq_token` with an
-  active token) raise `notsup` from `match_spec_test/3` and leave a trace
-  event reported as a plain match; `{silent, _}` has no runtime flag to set
-  yet.
+  trace token, `{display, _}`, `{caller}`, and the trace-flag changes of
+  `enable_trace`, `disable_trace`, `trace` and `silent`, as `TraceChange`);
+  `dreamvm-core-bif` supplies the `match_spec_test/3` host, `dreamvm-ets` and
+  `dreamvm-core-exec` the ETS and trace-event hosts. Forms DREAM cannot run
+  (`{process_dump}` and `{current_stacktrace}` values, `get_seq_token` with an
+  active token, and trace-flag changes outside a send or call event) raise
+  `notsup` from `match_spec_test/3` and leave a trace event reported as a
+  plain match.
 - **Zero-AST streaming ETF and distribution wire engine (`etf_wire`).**
   Single-pass `v131` External Term Format encoder and decoder operating directly
   over `TurnRead<'_, '_>`, `&HeapMut<'_>`, and `SPACE_DETACHED`

@@ -16,7 +16,9 @@ use dreamvm_core_actor::{
 use dreamvm_core_code::breakpoints::{BreakClasses, BreakOp, BreakpointChange, TraceMatch};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::ets_full::DetachedRow;
-use dreamvm_core_heap::match_spec::{CompiledTraceMatchSpec, Host, LocalProcess, Permissions};
+use dreamvm_core_heap::match_spec::{
+    CompiledTraceMatchSpec, Host, LocalProcess, Permissions, TraceAnswer, TraceChange,
+};
 use dreamvm_core_heap::region::HeapErr;
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable,
@@ -692,10 +694,10 @@ pub fn on_call_breakpoints(
         } else {
             None
         };
-        // `silent` keeps the call trace's messages back (`erts_call_trace`).
+        // A silent session still runs its spec, which may clear `silent`;
+        // `trace_call_for_session` then holds the message back (`erts_call_trace`).
         if let (Some((flags, tracer)), Some(kc)) = (entry, kctx.as_deref_mut())
             && tracer != env.self_pid
-            && (flags & actor_trace_flags::TF_SILENT) == 0
         {
             let call = match (&bp.local, &bp.global) {
                 (Some(spec), _) => Some((spec, true)),
@@ -1041,16 +1043,42 @@ fn trace_call_for_session(
         let f = module.function_containing_pc(frame.ret_pc)?;
         Some((module.name_atom, f.fun_atom, u32::from(f.arity)))
     });
-    let process = CallTraceProcess {
+    let host = EventTraceHost {
         process: trace_process(env.self_pid, kctx.dir.local_node_atom(), atoms),
         caller,
+        session,
+        atoms,
+        dir: kctx.dir,
+        state: core::cell::RefCell::new(EventTraceState {
+            gates: &mut *kctx.gates,
+            cold: ensure_cold_state(env.cold_suspended),
+            others: Vec::new(),
+        }),
     };
     let outcome = env
         .heap
-        .with_heap_mut(|h| spec.evaluate(args_list, h, Some(atoms), &process));
+        .with_heap_mut(|h| spec.evaluate(args_list, h, Some(atoms), &host));
+    kctx.events.extend(host.state.into_inner().others);
     let Some((matched_out, ov)) = outcome else {
         env.saved_words.truncate(saved_mark);
         return;
+    };
+    // `erts_call_trace`: the spec may have removed or silenced this session's entry;
+    // the event keeps the tracer it had before the spec ran. A meta trace is never
+    // silent.
+    let trace_flags = if meta_tracer.is_some() {
+        trace_flags
+    } else {
+        let now = env
+            .cold_suspended
+            .as_deref()
+            .and_then(|c| session_entry(c, session))
+            .map_or(0, |(flags, _)| flags);
+        if (now & actor_trace_flags::TF_SILENT) != 0 {
+            env.saved_words.truncate(saved_mark);
+            return;
+        }
+        now
     };
     let mut msg_extra = matched_out.message;
     if let Some(ov_ref) = ov {
@@ -1485,6 +1513,7 @@ pub fn emit_send_trace(
     env.saved_words.push(msg_word);
     env.saved_words.push(to);
     for (session, trace_flags, tracer_pid) in tracers {
+        let mut ran_spec = false;
         let pattern = kctx
             .dir
             .trace_registry
@@ -1495,17 +1524,62 @@ pub fn emit_send_trace(
             dreamvm_core_actor::trace_registry::EventPattern::Off => continue,
             dreamvm_core_actor::trace_registry::EventPattern::On => None,
             dreamvm_core_actor::trace_registry::EventPattern::MatchSpec(ms) => {
+                ran_spec = true;
                 // `trace_send`: the match spec runs over `[To, Msg]`.
                 let msg = env.saved_words[base];
                 let args = alloc_cons_gc(env, msg, RawWord::nil());
                 let to = env.saved_words[base + 1];
                 let args = alloc_cons_gc(env, to, args);
-                let process = trace_process(env.self_pid, kctx.dir.local_node_atom(), atoms);
-                match eval_event_ms_in_turn(env, atoms, &ms.compiled, args, &process) {
-                    None => continue,
-                    Some(extra) => extra,
+                let host = EventTraceHost {
+                    process: trace_process(env.self_pid, kctx.dir.local_node_atom(), atoms),
+                    caller: None,
+                    session,
+                    atoms,
+                    dir: kctx.dir,
+                    state: core::cell::RefCell::new(EventTraceState {
+                        gates: &mut *kctx.gates,
+                        cold: ensure_cold_state(env.cold_suspended),
+                        others: Vec::new(),
+                    }),
+                };
+                let evaluated = env
+                    .heap
+                    .with_heap_mut(|h| ms.compiled.evaluate(args, h, Some(atoms), &host));
+                kctx.events.extend(host.state.into_inner().others);
+                let Some((outcome, ov)) = evaluated else {
+                    continue;
+                };
+                let mut message = outcome.message;
+                if let Some(ov_ref) = ov {
+                    if let Some(m) = message {
+                        env.saved_words.push(m);
+                    }
+                    gc_turn_roots(env, Some(&ov_ref), 8);
+                    if message.is_some() {
+                        message = env.saved_words.pop();
+                    }
                 }
+                if !outcome.matched {
+                    continue;
+                }
+                message
             }
+        };
+        // A spec may have rerouted this session's tracer or made it silent:
+        // `trace_send_session` reads the tracer ref after the match.
+        let (trace_flags, tracer_pid) = if ran_spec {
+            match env
+                .cold_suspended
+                .as_deref()
+                .and_then(|c| session_entry(c, session))
+            {
+                Some((flags, tracer)) if (flags & actor_trace_flags::TF_SILENT) == 0 => {
+                    (flags, tracer)
+                }
+                _ => continue,
+            }
+        } else {
+            (trace_flags, tracer_pid)
         };
         let (msg, to) = (env.saved_words[base], env.saved_words[base + 1]);
         let mut fields = vec![RawWord::atom(op), msg, to];
@@ -1533,13 +1607,78 @@ fn trace_process(self_pid: RawWord, node_atom: u32, atoms: &AtomTable) -> LocalP
     }
 }
 
-/// A process in a traced call, for `{caller}`.
-struct CallTraceProcess {
+/// The traced process of a send or call event, whose match spec may change trace
+/// flags (`db_prog_match` with the tracee as `c_p`). Its own flags change at once, as
+/// OTP changes them under the process lock; another process's change waits for the
+/// turn to end as a `SetTrace` event.
+struct EventTraceHost<'a> {
     process: LocalProcess,
+    /// `{caller}` of a traced call.
     caller: Option<(u32, u32, u32)>,
+    session: Option<i64>,
+    atoms: &'a AtomTable,
+    dir: &'a dreamvm_core_actor::PidSlotDirectory,
+    state: core::cell::RefCell<EventTraceState<'a>>,
 }
 
-impl Host for CallTraceProcess {
+struct EventTraceState<'a> {
+    gates: &'a mut u32,
+    cold: &'a mut dreamvm_core_actor::ColdSuspendedState,
+    others: Vec<KernelTurnEvent>,
+}
+
+impl EventTraceHost<'_> {
+    /// `set_tracee_flags` on this process: clears `disable`, then sets `enable` with
+    /// `tracer` (its own tracer when `None`), and reports whether anything changed.
+    fn set_own(&self, disable: u32, enable: u32, tracer: Option<RawWord>) -> bool {
+        let mut st = self.state.borrow_mut();
+        let EventTraceState { gates, cold, .. } = &mut *st;
+        let before = session_entry(cold, self.session);
+        let Some(own) = tracer.or(before.map(|(_, tr)| tr)) else {
+            // No tracer in this session: nothing to set (`ERTS_TRACER_IS_NIL`).
+            return false;
+        };
+        if disable != 0 {
+            apply_trace_flags(gates, cold, self.session, false, disable, None, own);
+        }
+        if enable != 0 || tracer.is_some() {
+            apply_trace_flags(gates, cold, self.session, true, enable, Some(own), own);
+        }
+        session_entry(cold, self.session) != before
+    }
+
+    /// Queues the change for `target`, a live process other than this one.
+    fn set_other(&self, target: RawWord, how: bool, mask: u32, tracer: Option<RawWord>) {
+        let mut st = self.state.borrow_mut();
+        let explicit_tracer = tracer.or(session_entry(st.cold, self.session).map(|(_, t)| t));
+        st.others.push(KernelTurnEvent::SetTrace {
+            target,
+            session: self.session,
+            how,
+            mask,
+            explicit_tracer,
+        });
+    }
+
+    /// The tracee a `/2` or `/3` action names: this process, another live local
+    /// process, or `None` (`get_proc` fails).
+    fn tracee(&self, tracee: Option<RawWord>) -> Option<Option<RawWord>> {
+        match tracee {
+            None => Some(None),
+            Some(p) if p == self.process.self_pid => Some(None),
+            Some(p) if p.as_pid().is_some() && self.dir.is_alive(p) => Some(Some(p)),
+            Some(_) => None,
+        }
+    }
+
+    fn flag_mask(&self, flag: u32) -> u32 {
+        self.atoms
+            .resolve(flag)
+            .map_or(0, |name| trace_flag_mask(&name))
+    }
+}
+
+impl Host for EventTraceHost<'_> {
     fn self_pid(&self) -> RawWord {
         self.process.self_pid
     }
@@ -1551,36 +1690,105 @@ impl Host for CallTraceProcess {
     fn caller(&self) -> Option<(u32, u32, u32)> {
         self.caller
     }
-}
 
-/// Runs a message-event match spec over `args`: `None` when it does not match,
-/// otherwise the `{message, X}` term to append, if any.
-fn eval_event_ms_in_turn(
-    env: &mut InterpTurnEnv<'_, '_>,
-    atoms: &AtomTable,
-    spec: &CompiledTraceMatchSpec,
-    args: RawWord,
-    process: &LocalProcess,
-) -> Option<Option<RawWord>> {
-    let (outcome, ov) = env
-        .heap
-        .with_heap_mut(|h| spec.evaluate(args, h, Some(atoms), process))?;
-    let mut message = outcome.message;
-    if let Some(ov_ref) = ov {
-        if let Some(m) = message {
-            env.saved_words.push(m);
-        }
-        gc_turn_roots(env, Some(&ov_ref), 8);
-        if message.is_some() {
-            message = env.saved_words.pop();
-        }
+    fn change_trace(&self, change: TraceChange<'_>) -> TraceAnswer {
+        use dreamvm_core_heap::match_spec::TraceFlagItem;
+        let answer = match change {
+            // `erts_change_proc_trace_session_flags` on the session's own entry.
+            TraceChange::Silent(on) => {
+                let mut st = self.state.borrow_mut();
+                let session = self.session;
+                let cold = &mut *st.cold;
+                let flags = match session {
+                    None => cold.tracer_pid.is_some().then_some(&mut cold.trace_flags),
+                    Some(id) => cold
+                        .session_tracers
+                        .iter_mut()
+                        .find(|t| t.session == id)
+                        .map(|t| &mut t.flags),
+                };
+                if let Some(flags) = flags {
+                    if on {
+                        *flags |= actor_trace_flags::TF_SILENT;
+                    } else {
+                        *flags &= !actor_trace_flags::TF_SILENT;
+                    }
+                }
+                Some(true)
+            }
+            // `matchEnableTrace(2)`/`matchDisableTrace(2)`: the tracee keeps (or, for
+            // another process, gets) this process's tracer in the session.
+            TraceChange::Flag {
+                enable,
+                tracee,
+                flag,
+            } => {
+                let mask = self.flag_mask(flag);
+                match self.tracee(tracee) {
+                    None => None,
+                    Some(None) => {
+                        let (d, e) = if enable { (0, mask) } else { (mask, 0) };
+                        self.set_own(d, e, None);
+                        Some(true)
+                    }
+                    Some(Some(other)) => {
+                        self.set_other(other, enable, mask, None);
+                        Some(true)
+                    }
+                }
+            }
+            // `matchTrace2`/`matchTrace3` and `set_match_trace`.
+            TraceChange::Trace {
+                tracee,
+                disable,
+                enable,
+            } => {
+                let mut tracer = None;
+                let mut masks = [0u32; 2];
+                for (mask, items) in masks.iter_mut().zip([disable, enable]) {
+                    for &item in items {
+                        match item {
+                            TraceFlagItem::Flag(flag) => *mask |= self.flag_mask(flag),
+                            // A session with its own tracer takes no tracer tuple.
+                            TraceFlagItem::Tracer(_) if self.session.is_some() => {
+                                return TraceAnswer::Fail;
+                            }
+                            TraceFlagItem::Tracer(t) => tracer = Some(t),
+                        }
+                    }
+                }
+                let [d, e] = masks;
+                // `erts_is_tracer_enabled`: a tracer process must be alive.
+                if let Some(t) = tracer
+                    && t.as_pid().is_some()
+                    && t != self.process.self_pid
+                    && !self.dir.is_alive(t)
+                {
+                    return TraceAnswer::Fail;
+                }
+                match self.tracee(tracee) {
+                    None => None,
+                    Some(None) => Some(self.set_own(d, e, tracer)),
+                    Some(Some(other)) => {
+                        if d != 0 {
+                            self.set_other(other, false, d, tracer);
+                        }
+                        if e != 0 || tracer.is_some() {
+                            self.set_other(other, true, e, tracer);
+                        }
+                        Some(true)
+                    }
+                }
+            }
+        };
+        answer.map_or(TraceAnswer::Fail, TraceAnswer::Value)
     }
-    outcome.matched.then_some(message)
 }
 
-/// `eval_event_ms_in_turn` for a process between turns. Young space is reserved
-/// first so the evaluation does not spill; if it still does, the event keeps no
-/// `{message, X}` term.
+/// Runs a message-event match spec over `args` for a process between turns: `None`
+/// when it does not match, otherwise the `{message, X}` term to append, if any.
+/// Young space is reserved first so the evaluation does not spill; if it still does,
+/// the event keeps no `{message, X}` term.
 pub fn eval_event_ms_on_heap(
     heap: &mut RegionOwner,
     atoms: &AtomTable,
@@ -2401,6 +2609,34 @@ fn raise_reg_badarg(
 /// `erlang:trace/3`; `Some((weak_id, tracer))` a dynamic one with its tracer.
 type TraceSessionArg = Option<(i64, Option<RawWord>)>;
 
+/// A process's flag bits for a flag name `erts_trace_flag2bit` knows; the port-only
+/// and `scheduler_id` flags have none.
+fn trace_flag_mask(name: &str) -> u32 {
+    use actor_trace_flags as tf;
+    match name {
+        "call" => tf::TF_CALL,
+        "arity" => tf::TF_ARITY,
+        "return_to" => tf::TF_RETURN_TO,
+        "silent" => tf::TF_SILENT,
+        "procs" => tf::TF_PROCS,
+        "exiting" => tf::TF_EXITING,
+        "send" => tf::TF_SEND,
+        "receive" => tf::TF_RECEIVE,
+        "garbage_collection" => tf::TF_GARBAGE_COLLECTION,
+        "running" => tf::TF_RUNNING,
+        "running_procs" => tf::TF_RUNNING_PROCS,
+        "set_on_spawn" => tf::TF_SET_ON_SPAWN,
+        "set_on_first_spawn" => tf::TF_SET_ON_FIRST_SPAWN,
+        "set_on_link" => tf::TF_SET_ON_LINK,
+        "set_on_first_link" => tf::TF_SET_ON_FIRST_LINK,
+        "timestamp" => tf::TF_TS_NOW,
+        "monotonic_timestamp" => tf::TF_TS_MONO,
+        "strict_monotonic_timestamp" => tf::TF_TS_STRICT,
+        "all" => tf::TF_ACTIVE_MASK | tf::TF_INHERIT_MASK | tf::TF_TS_NOW,
+        _ => 0,
+    }
+}
+
 fn eval_erlang_trace(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -2470,39 +2706,11 @@ fn eval_erlang_trace(
                 ));
             };
             otp_mask |= bit;
-            match name.as_str() {
-                "call" => mask |= actor_trace_flags::TF_CALL,
-                "arity" => mask |= actor_trace_flags::TF_ARITY,
-                "return_to" => mask |= actor_trace_flags::TF_RETURN_TO,
-                "procs" => mask |= actor_trace_flags::TF_PROCS,
-                "exiting" => mask |= actor_trace_flags::TF_EXITING,
-                "send" => mask |= actor_trace_flags::TF_SEND,
-                "receive" => mask |= actor_trace_flags::TF_RECEIVE,
-                "garbage_collection" => mask |= actor_trace_flags::TF_GARBAGE_COLLECTION,
-                "running" => mask |= actor_trace_flags::TF_RUNNING,
-                "running_procs" => mask |= actor_trace_flags::TF_RUNNING_PROCS,
-                "set_on_spawn" => mask |= actor_trace_flags::TF_SET_ON_SPAWN,
-                "set_on_first_spawn" => mask |= actor_trace_flags::TF_SET_ON_FIRST_SPAWN,
-                "set_on_link" => mask |= actor_trace_flags::TF_SET_ON_LINK,
-                "set_on_first_link" => mask |= actor_trace_flags::TF_SET_ON_FIRST_LINK,
-                "timestamp" => {
-                    mask = (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_NOW;
-                }
-                "monotonic_timestamp" => {
-                    mask = (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_MONO;
-                }
-                "strict_monotonic_timestamp" => {
-                    mask =
-                        (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_STRICT;
-                }
-                "all" => {
-                    mask |= actor_trace_flags::TF_ACTIVE_MASK
-                        | actor_trace_flags::TF_INHERIT_MASK
-                        | actor_trace_flags::TF_TS_NOW;
-                }
-                "silent" => mask |= actor_trace_flags::TF_SILENT,
-                "ports" | "running_ports" | "scheduler_id" => {}
-                _ => unreachable!("validated by flags::flag_from_atom"),
+            let flag = trace_flag_mask(name.as_str());
+            if (flag & actor_trace_flags::TF_TS_MASK) != 0 && name != "all" {
+                mask = (mask & !actor_trace_flags::TF_TS_MASK) | flag;
+            } else {
+                mask |= flag;
             }
             continue;
         }
