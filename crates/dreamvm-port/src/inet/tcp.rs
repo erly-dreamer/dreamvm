@@ -2,6 +2,7 @@
 //! queue with its watermarks, and `sendfile` (`tcp_inet_ctl`, `tcp_inet_commandv`,
 //! `tcp_inet_input`, `tcp_inet_output`, `tcp_inet_sendfile`).
 
+use std::collections::TryReserveError;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Instant;
@@ -78,6 +79,98 @@ impl Packet {
     }
 }
 
+/// The most one read zero-fills ahead of the received bytes beyond the size of
+/// what the buffer already holds.
+const READ_AHEAD: usize = 64 * 1024;
+
+/// TCP bytes read and not yet delivered (`i_buf`). `bytes[start..filled]` is
+/// the undelivered input; `bytes[filled..]` is zeroed space that a later read
+/// fills, so each byte of the buffer is zero-filled once however many reads
+/// fill it.
+#[derive(Debug, Default)]
+pub(super) struct RecvBuf {
+    bytes: Vec<u8>,
+    start: usize,
+    filled: usize,
+}
+
+impl RecvBuf {
+    /// The undelivered input.
+    fn data(&self) -> &[u8] {
+        &self.bytes[self.start..self.filled]
+    }
+
+    fn len(&self) -> usize {
+        self.filled - self.start
+    }
+
+    fn is_empty(&self) -> bool {
+        self.start == self.filled
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.start = 0;
+        self.filled = 0;
+    }
+
+    /// Drops `n` delivered bytes from the front. An emptied buffer larger than
+    /// one read-ahead is released, as `tcp_deliver` frees one it has emptied
+    /// (`tcp_clear_input`).
+    fn consume(&mut self, n: usize) {
+        self.start += n;
+        if self.is_empty() {
+            self.clear();
+            if self.bytes.len() > READ_AHEAD {
+                self.bytes = Vec::new();
+            }
+        }
+    }
+
+    /// `TCP_UNRECV`: puts `data` back in front of the undelivered input.
+    fn unrecv(&mut self, data: &[u8]) {
+        self.bytes = [data, self.data()].concat();
+        self.start = 0;
+        self.filled = self.bytes.len();
+    }
+
+    /// Moves the undelivered input to the front (`tcp_restart_input`).
+    fn restart(&mut self) {
+        if self.start > 0 {
+            self.bytes.copy_within(self.start..self.filled, 0);
+            self.filled -= self.start;
+            self.start = 0;
+        }
+    }
+
+    /// `tcp_expand_buffer`: makes room for `total` bytes of input without
+    /// touching it, failing as `driver_realloc_binary` does when the memory
+    /// cannot be had.
+    fn reserve(&mut self, total: usize) -> Result<(), TryReserveError> {
+        self.restart();
+        self.bytes
+            .try_reserve(total.saturating_sub(self.bytes.len()))
+    }
+
+    /// Space for the next read of at most `want` bytes, after the input. One
+    /// read zero-fills at most `READ_AHEAD` bytes or as many as the buffer
+    /// holds, whichever is more, so a packet's declared length commits no
+    /// memory until its bytes arrive.
+    fn read_space(&mut self, want: usize) -> Result<&mut [u8], TryReserveError> {
+        self.restart();
+        let end = self.filled + want.min(READ_AHEAD.max(self.filled));
+        if self.bytes.len() < end {
+            self.bytes.try_reserve(end - self.bytes.len())?;
+            self.bytes.resize(end, 0);
+        }
+        Ok(&mut self.bytes[self.filled..end])
+    }
+
+    /// The last read filled `n` bytes of its space.
+    fn filled(&mut self, n: usize) {
+        self.filled += n;
+    }
+}
+
 /// `SENDFILE_CHUNK_SIZE`: the most one `sendfile(2)` call is asked to send.
 const SENDFILE_CHUNK: u64 = (1 << 30) - 1;
 
@@ -120,9 +213,7 @@ impl Desc {
                 if !self.is_connected() {
                     return error("enotconn");
                 }
-                let mut input = data.to_vec();
-                input.append(&mut self.input);
-                self.input = input;
+                self.input.unrecv(data);
                 if self.opts.is_active() {
                     self.tcp_deliver(cx);
                 }
@@ -638,33 +729,38 @@ impl Desc {
             return Some(0);
         };
         let want = self.read_size();
-        let start = self.input.len();
-        self.input.resize(start + want, 0);
-        let result = rustix::net::recv(fd.as_ref(), &mut self.input[start..], RecvFlags::empty());
-        match result {
+        let Ok(space) = self.input.read_space(want) else {
+            self.recv_error(cx, self.grow_error());
+            return None;
+        };
+        match rustix::net::recv(fd.as_ref(), space, RecvFlags::empty()) {
             Ok((0, _)) => {
-                self.input.truncate(start);
                 self.recv_closed(cx);
                 None
             }
             Ok((n, _)) => {
-                self.input.truncate(start + n);
+                self.input.filled(n);
                 self.tcp_deliver(cx)
             }
-            Err(e) => {
-                self.input.truncate(start);
-                match e {
-                    Errno::AGAIN | Errno::INTR => Some(0),
-                    Errno::CONNRESET if !self.opts.show_econnreset => {
-                        self.recv_closed(cx);
-                        None
-                    }
-                    e => {
-                        self.recv_error(cx, e);
-                        None
-                    }
-                }
+            Err(Errno::AGAIN | Errno::INTR) => Some(0),
+            Err(Errno::CONNRESET) if !self.opts.show_econnreset => {
+                self.recv_closed(cx);
+                None
             }
+            Err(e) => {
+                self.recv_error(cx, e);
+                None
+            }
+        }
+    }
+
+    /// The error a buffer that cannot grow fails the receive with: `enomem`
+    /// for a receive of a length, `emsgsize` for a packet (`tcp_recv`).
+    fn grow_error(&self) -> Errno {
+        if self.op.is_some_and(|op| op.len > 0) {
+            Errno::NOMEM
+        } else {
+            Errno::MSGSIZE
         }
     }
 
@@ -700,7 +796,7 @@ impl Desc {
                 0
             };
             let packet = match frame(
-                &self.input,
+                self.input.data(),
                 &self.opts,
                 self.input_cap,
                 self.http_state,
@@ -710,6 +806,10 @@ impl Desc {
                 // `tcp_expand_buffer`: the buffer grows to fit the packet.
                 Framed::Partial(total) => {
                     self.input_cap = self.input_cap.max(total);
+                    if self.input.reserve(self.input_cap).is_err() {
+                        self.recv_error(cx, self.grow_error());
+                        return None;
+                    }
                     break;
                 }
                 Framed::Unknown if self.input.len() < self.input_cap => break,
@@ -717,6 +817,10 @@ impl Desc {
                 // `packet_size` once, or the packet fails.
                 Framed::Unknown if self.opts.psize as usize > self.input.len() => {
                     self.input_cap = self.opts.psize as usize;
+                    if self.input.reserve(self.input_cap).is_err() {
+                        self.recv_error(cx, Errno::MSGSIZE);
+                        return None;
+                    }
                     break;
                 }
                 Framed::Unknown | Framed::Invalid => {
@@ -727,8 +831,8 @@ impl Desc {
             self.http_state = packet.http_state(self.http_state);
             let parsed = packet
                 .parsed
-                .map(|value| packet_term(cx, &self.input, value));
-            self.input.drain(..packet.len);
+                .map(|value| packet_term(cx, self.input.data(), value));
+            self.input.consume(packet.len);
             self.stats.input(packet.len);
             self.reply_data(cx, packet.body, parsed);
             count += 1;
@@ -1538,7 +1642,7 @@ mod tests {
         let start = [&b"GET /"[..], &[b'a'; 59]].concat();
 
         let mut desc = receiving(PB_HTTP_BIN);
-        desc.input = start.clone();
+        desc.input.unrecv(&start);
         desc.input_cap = 64;
         desc.opts.psize = 200;
         assert_eq!(desc.tcp_deliver(&mut cx), Some(0));
@@ -1547,7 +1651,7 @@ mod tests {
         assert!(harness.take_messages(&mut cx).is_empty());
 
         let mut desc = receiving(PB_HTTP_BIN);
-        desc.input = start;
+        desc.input.unrecv(&start);
         desc.input_cap = 64;
         assert_eq!(desc.tcp_deliver(&mut cx), None);
         assert_eq!(
@@ -1563,7 +1667,8 @@ mod tests {
         let mut desc = receiving(pb::FOUR);
         desc.opts.bufsz = 64;
         assert_eq!(desc.read_size(), 64);
-        desc.input = [&[0, 0, 0, 100][..], &[b'x'; 10]].concat();
+        desc.input
+            .unrecv(&[&[0, 0, 0, 100][..], &[b'x'; 10]].concat());
         assert_eq!(desc.tcp_deliver(&mut cx), Some(0));
         assert_eq!(desc.input_cap, 104);
         assert_eq!(desc.read_size(), 90);
@@ -1573,6 +1678,144 @@ mod tests {
         let mut desc = receiving(pb::RAW);
         desc.op = desc.op.map(|op| AsyncOp { len: 5, ..op });
         assert_eq!(desc.read_size(), 5);
+    }
+
+    /// Bytes of `RecvBuf` that have been zero-filled, at most twice what it
+    /// holds plus one read-ahead.
+    fn assert_committed_tracks_input(desc: &Desc) {
+        let zeroed = desc.input.bytes.len();
+        assert!(
+            zeroed <= 2 * desc.input.filled + READ_AHEAD,
+            "{zeroed} bytes zero-filled for {} received",
+            desc.input.filled
+        );
+    }
+
+    /// Writes `bytes` from `peer` in `piece`-sized writes while the port reads,
+    /// until the receive is answered. Returns the messages the port sent.
+    fn feed(
+        harness: &Harness,
+        cx: &mut Ctx<'_>,
+        desc: &mut Desc,
+        peer: &OwnedFd,
+        bytes: &[u8],
+        piece: usize,
+    ) -> Vec<String> {
+        let mut sent = 0;
+        loop {
+            if sent < bytes.len() {
+                let end = (sent + piece).min(bytes.len());
+                if let Ok(n) = rustix::io::write(peer, &bytes[sent..end]) {
+                    sent += n;
+                }
+            }
+            let before = desc.input.filled;
+            assert!(desc.tcp_recv(cx).is_some(), "the receive failed");
+            assert_committed_tracks_input(desc);
+            let messages = harness.take_messages(cx);
+            if !messages.is_empty() {
+                return messages;
+            }
+            assert!(
+                sent < bytes.len() || desc.input.filled > before,
+                "all {} bytes were written but the receive was not answered",
+                bytes.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_large_packet_arriving_in_pieces_is_received_intact() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, peer) = connected();
+        desc.opts.htype = pb::FOUR;
+        desc.opts.mode = 1;
+        desc.op = receiving(pb::FOUR).op;
+        let body: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
+        let wire = [&(body.len() as u32).to_be_bytes()[..], &body].concat();
+
+        let messages = feed(&harness, &mut cx, &mut desc, &peer, &wire, 100_000);
+        let expected = format!(
+            "Caller ! {{inet_async,Port,1,{{ok,{}}}}}",
+            crate::inet::testing::binary(&body)
+        );
+        assert!(messages == [expected], "the packet arrived damaged");
+        assert!(desc.input.is_empty());
+    }
+
+    #[test]
+    fn a_raw_receive_of_a_length_arriving_in_pieces_is_received_intact() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, peer) = connected();
+        desc.opts.mode = 1;
+        let body: Vec<u8> = (0..3 << 20).map(|i| (i % 249) as u8).collect();
+        desc.op = receiving(pb::RAW).op.map(|op| AsyncOp {
+            len: body.len(),
+            ..op
+        });
+
+        let messages = feed(&harness, &mut cx, &mut desc, &peer, &body, 100_000);
+        let expected = format!(
+            "Caller ! {{inet_async,Port,1,{{ok,{}}}}}",
+            crate::inet::testing::binary(&body)
+        );
+        assert!(messages == [expected], "the data arrived damaged");
+    }
+
+    /// A packet header claims close to 2 GiB. `tcp_expand_buffer` reallocates
+    /// for it without touching the memory, and fails the receive with
+    /// `emsgsize` when the allocation fails; the bytes that arrive are buffered
+    /// without committing the rest.
+    #[test]
+    fn a_huge_declared_packet_length_commits_only_what_arrives() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, peer) = connected();
+        desc.opts.htype = pb::FOUR;
+        desc.op = receiving(pb::FOUR).op;
+        let start = [&[0x7f, 0xff, 0xff, 0xf0][..], &[7; 10]].concat();
+        rustix::io::write(&peer, &start).expect("header");
+
+        match desc.tcp_recv(&mut cx) {
+            Some(0) => {
+                assert_eq!(desc.input_cap, 0x7fff_fff4);
+                assert_committed_tracks_input(&desc);
+                // More of the packet arrives; only it is committed.
+                let more = vec![9u8; 1 << 20];
+                let mut sent = 0;
+                while sent < more.len() {
+                    if let Ok(n) = rustix::io::write(&peer, &more[sent..]) {
+                        sent += n;
+                    }
+                    assert_eq!(desc.tcp_recv(&mut cx), Some(0));
+                    assert_committed_tracks_input(&desc);
+                }
+                assert!(harness.take_messages(&mut cx).is_empty());
+            }
+            None => assert_eq!(
+                harness.take_messages(&mut cx),
+                ["Caller ! {inet_async,Port,1,{error,emsgsize}}"]
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A length that overflows the packet's `int` total fails at once
+    /// (`packet_get_length`'s wrap-around protection).
+    #[test]
+    fn a_packet_length_past_the_int_range_fails_with_emsgsize() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = receiving(pb::FOUR);
+        desc.input.unrecv(&[0x7f, 0xff, 0xff, 0xfc, 1]);
+        assert_eq!(desc.tcp_deliver(&mut cx), None);
+        assert_eq!(
+            harness.take_messages(&mut cx),
+            ["Caller ! {inet_async,Port,1,{error,emsgsize}}"]
+        );
+        assert!(desc.input.bytes.capacity() < 64);
     }
 
     fn read_available(peer: &OwnedFd, into: &mut Vec<u8>) {

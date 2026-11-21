@@ -415,7 +415,7 @@ struct Desc {
     /// Waiting accepts, in arrival order.
     accepts: VecDeque<AsyncOp>,
     /// TCP bytes read and not yet delivered.
-    input: Vec<u8>,
+    input: tcp::RecvBuf,
     /// `i_bufsz`: how much input the receive buffer holds. It starts at `buffer`
     /// (or a receive's length) when the buffer is empty, grows to fit a packet
     /// whose length is known, and grows to `packet_size` once when one packet
@@ -482,7 +482,7 @@ impl Desc {
             op_ref: 0,
             op: None,
             accepts: VecDeque::new(),
-            input: Vec::new(),
+            input: tcp::RecvBuf::default(),
             input_cap: 0,
             http_state: false,
             output: VecDeque::new(),

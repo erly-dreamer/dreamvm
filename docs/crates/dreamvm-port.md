@@ -76,6 +76,13 @@ execution and in-VM linked-in drivers over
     `packet_size` allows more. Every packet type is framed by
     `dreamvm_bif_erlang::decode_packet`, the parser behind
     `erlang:decode_packet/3`.
+  - Growing that size reserves memory without touching it, as
+    `tcp_expand_buffer` reallocates; a reservation that fails ends the receive
+    with `emsgsize`, or `enomem` for a receive of a length, instead of
+    aborting the VM. A read zero-fills at most 64 KiB or the size of what the
+    buffer holds, whichever is more, so a declared length commits memory only
+    as its bytes arrive and each byte is zero-filled once. A buffer larger than
+    that is released when it empties, as `tcp_deliver` frees one.
   - A local address request follows `inet_set_address`: a path must leave a
     byte of `sun_path` for its NUL, while an abstract name may fill it.
     Addresses the kernel reports (the socket and peer names and a datagram's
@@ -188,7 +195,8 @@ decode against) and `dreamvm-core-actor`.
   owner-exit link/monitor teardown, and differential parity against the
   `mise.toml`-pinned OTP `erl`, alongside `tests/oracles/port_oracle.toml`.
 - Unit tests in `src/inet` cover packet framing over a byte buffer, the
-  receive buffer bound, the output queue over a real nonblocking socket pair
+  receive buffer bound, large packets and a huge declared length read over a
+  real socket pair, the output queue over a real nonblocking socket pair
   (partial writes, watermarks, busy and unbusy, `send_timeout` and
   `send_timeout_close`), the delayed close flags, the SETOPTS / GETOPTS codecs
   and the address codecs. `src/inet/testing.rs` gives them a host and context
@@ -196,6 +204,8 @@ decode against) and `dreamvm-core-actor`.
 - The classic inet drivers are compared with the pinned OTP by
   `dream_inet_header_packet_diff` (`cdr`, `fcgi`, `sunrm` and `tpkt` through
   `decode_packet/3` and sockets, and the receive buffer bound),
+  `dream_inet_large_packet_diff` (large packets and receive lengths arriving in
+  pieces, a huge declared length, and a length past the `int` range),
   `dream_inet_send_queue_diff` (blocked sends, `send_timeout`, ordered
   delivery through partial writes),
   `dream_classic_driver_diff`, `dream_inet_socket_opts_diff` (its
