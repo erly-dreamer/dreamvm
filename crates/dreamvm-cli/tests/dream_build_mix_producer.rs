@@ -62,6 +62,10 @@ fn assembled_binary_runs_a_locked_mix_application_graph_without_build_inputs() {
 
     let clean = tempdir("mix-producer-runtime");
     let binary = clean.join("dreamvm");
+    // The user's cache is not beside the binary: the embedded OTP's `inet_gethost`
+    // port program is written there, as a derived file a boot can recreate.
+    let home = tempdir("mix-producer-home");
+    let cache = home.join("cache");
     std::fs::copy(&output, &binary).unwrap();
     std::fs::remove_dir_all(&project).unwrap();
     std::fs::remove_file(&manifest).unwrap();
@@ -80,7 +84,8 @@ fn assembled_binary_runs_a_locked_mix_application_graph_without_build_inputs() {
         .current_dir(&clean)
         .env_clear()
         .env("PATH", &clean)
-        .env("HOME", &clean)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &cache)
         .env("ERL_LIBS", "")
         .timeout(Duration::from_secs(120));
     let runtime = runtime.output().unwrap();
@@ -106,4 +111,14 @@ fn assembled_binary_runs_a_locked_mix_application_graph_without_build_inputs() {
         "assembly read stale project-local Mix output: {stdout}"
     );
     assert_eq!(std::fs::read_dir(&clean).unwrap().count(), 1);
+    let bindirs: Vec<_> = std::fs::read_dir(cache.join("dreamvm/erts-bin"))
+        .expect("the embedded inet_gethost bindir is under XDG_CACHE_HOME")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(bindirs.len(), 1, "one digest-named bindir: {bindirs:?}");
+    assert!(bindirs[0].join("inet_gethost").is_file());
+    assert!(
+        !home.join(".cache").exists(),
+        "XDG_CACHE_HOME replaces $HOME/.cache"
+    );
 }

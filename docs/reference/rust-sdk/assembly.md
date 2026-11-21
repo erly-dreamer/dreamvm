@@ -294,6 +294,15 @@ same check applies when an embedding application supplies runtime bytes:
 malformed archives, unsafe or duplicate paths, non-file entries, and archives
 without a `lib/<application>/ebin/<file>` payload fail during configuration.
 
+An `otp` or `elixir` executable writes one file outside itself when it starts.
+OTP's host-name lookup runs the `inet_gethost` port program, and a program
+inside the executable cannot be run in place, so the first start writes it to
+`$XDG_CACHE_HOME/dreamvm/erts-bin/<digest>/inet_gethost`. Without
+`XDG_CACHE_HOME` the directory is `$HOME/.cache/dreamvm/erts-bin`, and without
+either it is under the system temporary directory. The file is derived from the
+executable, so deleting it is safe: the next start writes it again. Nothing is
+written next to the executable.
+
 ## Add rebar3 or Gleam projects
 
 BEAM projects can be combined in one manifest. They are built in manifest
