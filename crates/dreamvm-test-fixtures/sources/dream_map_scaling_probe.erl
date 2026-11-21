@@ -31,7 +31,20 @@ main(_) ->
     p("merge_small_left", fun() ->
         summary(lists:foldl(fun(K, M) -> maps:merge(#{K => 3, extra => K}, M) end, Big, Some))
     end),
+    %% Whole-map walks and builds: each is linear on OTP (map_next reads one
+    %% chunk from its path; merge and from_list build the trie in bulk).
+    p("fold", fun() -> maps:fold(fun(_, V, A) -> A + V end, 0, Big) end),
+    p("iterator", fun() -> walk(maps:next(maps:iterator(Big)), 0) end),
+    p("to_list", fun() -> length(maps:to_list(Big)) end),
+    p("keys_values", fun() -> {length(maps:keys(Big)), lists:sum(maps:values(Big))} end),
+    p("from_keys", fun() -> summary(maps:from_keys(Keys, 4)) end),
+    p("merge_large", fun() ->
+        summary(maps:merge(Big, maps:from_list([{K, 5} || K <- lists:nthtail(?N div 2, Keys)])))
+    end),
     halt(0).
+
+walk(none, N) -> N;
+walk({_, V, I}, N) -> walk(maps:next(I), N + V).
 
 summary(M) -> {map_size(M), erlang:phash2(lists:sort(maps:to_list(M)))}.
 

@@ -58,7 +58,7 @@ fn dream_large_compound_key_maps_scale_like_otp() {
     );
     let otp_lines = result_lines(&otp);
     let dream_lines = result_lines(&dream);
-    assert_eq!(otp_lines.len(), 10, "OTP probe did not complete:\n{otp}");
+    assert_eq!(otp_lines.len(), 16, "OTP probe did not complete:\n{otp}");
     assert_result_lines_match(
         &dream_lines,
         &otp_lines,
