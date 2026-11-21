@@ -202,6 +202,14 @@ fn lookup_attached_vm_state(resources_key: usize) -> Option<Arc<AttachedCoreVmSt
         .and_then(Weak::upgrade)
 }
 
+/// The active-export check of the VM `domain` serves, when it serves one.
+pub(crate) fn vm_active_export(
+    domain: &CoreResourceDomain,
+) -> Option<Arc<dyn Fn(u32, u32, u32) -> bool + Send + Sync>> {
+    lookup_attached_vm_state(domain.table.table_id())
+        .map(|state| Arc::clone(&state.callbacks.active_export))
+}
+
 fn standalone_domain_for_env(env: &CoreBifEnv<'_, '_, '_>) -> Arc<CoreResourceDomain> {
     let key = env.resources.table_id();
     let mut map = STANDALONE_DOMAINS.lock().unwrap_or_else(|e| e.into_inner());

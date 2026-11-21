@@ -4111,6 +4111,9 @@ pub struct CoreVmRustlerCallbacks {
     pub send_slab: Arc<dyn Fn(RawWord, DetachedTermSlab) -> bool + Send + Sync>,
     /// Wakes a process parked on its dirty NIF job; `false` when it is gone.
     pub dirty_done: Arc<dyn Fn(RawWord) -> bool + Send + Sync>,
+    /// Whether `m:f/arity` (atom indices) is an active export of loaded code or a
+    /// BIF, as safe term decoding requires (`erts_active_export_entry`).
+    pub active_export: Arc<dyn Fn(u32, u32, u32) -> bool + Send + Sync>,
     pub local_node: Arc<dyn Fn() -> String + Send + Sync>,
 }
 

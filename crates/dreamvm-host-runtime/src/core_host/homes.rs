@@ -5357,6 +5357,8 @@ impl CoreVm {
             let atoms_whereis = Arc::clone(&atoms);
             let dir_send = Arc::clone(&dir);
             let dir_dirty = Arc::clone(&dir);
+            let code_view = pool.code_server_view();
+            let atoms_export = Arc::clone(&atoms);
             let node_str = node_atom.as_str().to_owned();
             let res_key = shared_resources.table_id();
             let lease: Option<Arc<dyn CoreVmRustlerLease>> = attach_core_rustler_vm(
@@ -5380,6 +5382,18 @@ impl CoreVm {
                                 payload: det,
                             },
                         )
+                    }),
+                    active_export: Arc::new(move |m, f, arity| {
+                        u8::try_from(arity).is_ok_and(|arity| {
+                            code_view.current().resolve_export(m, f, arity).is_some()
+                                || dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms(
+                                    &atoms_export,
+                                    m,
+                                    f,
+                                    arity,
+                                )
+                                .is_some()
+                        })
                     }),
                     dirty_done: Arc::new(move |pid| {
                         dir_dirty.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)

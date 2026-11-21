@@ -382,9 +382,14 @@ impl CoreVm {
             .with_environment(Arc::clone(vm_context.env())),
         );
 
+        let code_view = match &cluster {
+            CoreClusterBackend::Single(sim) => sim.code_server_view(),
+            CoreClusterBackend::Multi(pool) => pool.code_server_view(),
+        };
         let rustler_lease = attach_rustler_lease_to_core_vm(
             res_key,
             &shared_cs,
+            code_view,
             &dir,
             &atoms,
             &shared_resources,
@@ -2197,6 +2202,7 @@ fn install_socket_notification_sink(
 fn attach_rustler_lease_to_core_vm(
     res_key: usize,
     cs: &Arc<CodeServer>,
+    code_view: dreamvm_core_exec::CodeServerView,
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
     atoms: &Arc<AtomTable>,
     shared_resources: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
@@ -2217,6 +2223,7 @@ fn attach_rustler_lease_to_core_vm(
     let dir_node = Arc::clone(dir);
     let atoms_node = Arc::clone(atoms);
     let dir_dirty = Arc::clone(dir);
+    let atoms_export = Arc::clone(atoms);
 
     let callbacks = CoreVmRustlerCallbacks {
         atoms: Arc::clone(atoms),
@@ -2258,6 +2265,18 @@ fn attach_rustler_lease_to_core_vm(
                     payload,
                 },
             )
+        }),
+        active_export: Arc::new(move |m, f, arity| {
+            u8::try_from(arity).is_ok_and(|arity| {
+                code_view.current().resolve_export(m, f, arity).is_some()
+                    || dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms(
+                        &atoms_export,
+                        m,
+                        f,
+                        arity,
+                    )
+                    .is_some()
+            })
         }),
         dirty_done: Arc::new(move |pid| {
             dir_dirty.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
