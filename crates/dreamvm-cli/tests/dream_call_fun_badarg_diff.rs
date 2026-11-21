@@ -3,7 +3,11 @@
 //! The probe retains both legacy `call_fun` and annotated `call_fun2`, plus
 //! their fused tail forms. OTP detects badfun and badarity before a tail
 //! instruction deallocates, so each failure retains the faulting BEAM helper
-//! as the live top frame.
+//! as the live top frame. A call that returns has pushed its continuation
+//! before `call_fun` fails (beam_common.c), so a generic non-tail failure --
+//! badfun, badarity, or `undef` for a fun whose code is gone and whose process
+//! has no error handler -- names the helper again as the second frame. A typed
+//! `call_fun2` reaches the fun's own arity check instead, and does not.
 
 mod support;
 
@@ -13,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PROBE_SRC: &str = r#"-module(dream_call_fun_badarg_probe).
--export([main/0, generic_tail/2, generic_non_tail/2,
+-export([main/0, gone_undef/0, generic_tail/2, generic_non_tail/2,
          generic2_tail/3, generic2_non_tail/3,
          typed_badarity_tail/2, typed_badarity_non_tail/2,
          typed_value_tail/1, typed_value_non_tail/1]).
@@ -48,7 +52,18 @@ typed_value_non_tail(A) ->
     Value = F(value),
     {kept, Value}.
 
-top([{M, F, A, _} | _]) -> {M, F, A}.
+%% The two innermost frames.
+top([{M1, F1, A1, _}, {M2, F2, A2, _} | _]) -> [{M1, F1, A1}, {M2, F2, A2}].
+
+%% Calls a fun whose module was deleted and purged, in a process with no error
+%% handler: `call_fun` raises `undef` itself.
+gone_undef() ->
+    F = dream_call_fun_gone:make(),
+    true = code:delete(dream_call_fun_gone),
+    _ = code:purge(dream_call_fun_gone),
+    process_flag(error_handler, dream_call_fun_no_handler),
+    Value = F(),
+    {kept, Value}.
 
 capture(Fun) ->
     try Fun() of
@@ -57,8 +72,14 @@ capture(Fun) ->
         error:{badfun, Value}:Stack -> {badfun, Value, top(Stack)};
         error:{badarity, {BadFun, Args}}:Stack ->
             {arity, Arity} = erlang:fun_info(BadFun, arity),
-            {badarity, Arity, Args, top(Stack)}
+            {badarity, Arity, Args, top(Stack)};
+        error:undef:Stack -> {undef, top(Stack)}
     end.
+
+in_process(Fun) ->
+    Self = self(),
+    spawn(fun() -> Self ! {captured, capture(Fun)} end),
+    receive {captured, Captured} -> Captured end.
 
 line(Label, Value) -> io:format("~s -> ~0p~n", [Label, Value]).
 
@@ -74,16 +95,26 @@ main() ->
     line("call_fun2_nontail_badarity", capture(fun() -> typed_badarity_non_tail(a, b) end)),
     line("call_fun2_tail_value", capture(fun() -> typed_value_tail(a) end)),
     line("call_fun2_nontail_value", capture(fun() -> typed_value_non_tail(a) end)),
+    line("call_fun_nontail_gone_undef", in_process(fun gone_undef/0)),
     halt(0).
+"#;
+
+const GONE_SRC: &str = r#"-module(dream_call_fun_gone).
+-export([make/0]).
+
+make() -> fun() -> gone end.
 "#;
 
 fn compile(erlc: &Path, out_dir: &Path) -> PathBuf {
     let source = out_dir.join("dream_call_fun_badarg_probe.erl");
     std::fs::write(&source, PROBE_SRC).expect("write call-fun badarg probe");
+    let gone = out_dir.join("dream_call_fun_gone.erl");
+    std::fs::write(&gone, GONE_SRC).expect("write purged-module probe");
     let status = Command::new(erlc)
         .arg("-o")
         .arg(out_dir)
         .arg(&source)
+        .arg(&gone)
         .status()
         .expect("run pinned erlc");
     assert!(status.success(), "the pinned erlc must compile the probe");
@@ -136,16 +167,17 @@ fn call_fun_badarg_frames_match_pinned_otp() {
     ));
     let oracle_verdicts = support::verdicts(&oracle, " -> ");
     for expected in [
-        "call_fun_tail_badfun -> {badfun,not_a_fun,{dream_call_fun_badarg_probe,generic_tail,2}}",
-        "call_fun_nontail_badfun -> {badfun,not_a_fun,{dream_call_fun_badarg_probe,generic_non_tail,2}}",
-        "call_fun_tail_badarity -> {badarity,1,[a,b],{dream_call_fun_badarg_probe,generic2_tail,3}}",
-        "call_fun_nontail_badarity -> {badarity,1,[a,b],{dream_call_fun_badarg_probe,generic2_non_tail,3}}",
+        "call_fun_tail_badfun -> {badfun,not_a_fun,[{dream_call_fun_badarg_probe,generic_tail,2},{dream_call_fun_badarg_probe,capture,1}]}",
+        "call_fun_nontail_badfun -> {badfun,not_a_fun,[{dream_call_fun_badarg_probe,generic_non_tail,2},{dream_call_fun_badarg_probe,generic_non_tail,2}]}",
+        "call_fun_tail_badarity -> {badarity,1,[a,b],[{dream_call_fun_badarg_probe,generic2_tail,3},{dream_call_fun_badarg_probe,capture,1}]}",
+        "call_fun_nontail_badarity -> {badarity,1,[a,b],[{dream_call_fun_badarg_probe,generic2_non_tail,3},{dream_call_fun_badarg_probe,generic2_non_tail,3}]}",
         "call_fun_tail_value -> {ok,{one,a}}",
         "call_fun_nontail_value -> {ok,{kept,{one,a}}}",
-        "call_fun2_tail_badarity -> {badarity,1,[a,b],{dream_call_fun_badarg_probe,typed_badarity_tail,2}}",
-        "call_fun2_nontail_badarity -> {badarity,1,[a,b],{dream_call_fun_badarg_probe,typed_badarity_non_tail,2}}",
+        "call_fun2_tail_badarity -> {badarity,1,[a,b],[{dream_call_fun_badarg_probe,typed_badarity_tail,2},{dream_call_fun_badarg_probe,capture,1}]}",
+        "call_fun2_nontail_badarity -> {badarity,1,[a,b],[{dream_call_fun_badarg_probe,typed_badarity_non_tail,2},{dream_call_fun_badarg_probe,capture,1}]}",
         "call_fun2_tail_value -> {ok,{typed,a,value}}",
         "call_fun2_nontail_value -> {ok,{kept,{typed,a,value}}}",
+        "call_fun_nontail_gone_undef -> {undef,[{dream_call_fun_badarg_probe,gone_undef,0},{dream_call_fun_badarg_probe,gone_undef,0}]}",
     ] {
         assert!(
             oracle_verdicts.contains(expected),

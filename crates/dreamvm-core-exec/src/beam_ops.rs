@@ -3705,9 +3705,10 @@ fn exec_call_fun_impl<'code>(
     tail_dealloc: Option<usize>,
     mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
+    let returns = !is_tail && tail_dealloc.is_none();
     if fun_word.tag() != TAG_BOXED {
         let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
-        return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+        return raise_call_fun_error(env, pc, *reds, returns, reason);
     }
     let decoded = env
         .heap
@@ -3727,7 +3728,7 @@ fn exec_call_fun_impl<'code>(
         .flatten();
     let Some((flags, packed, env_words)) = decoded else {
         let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
-        return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+        return raise_call_fun_error(env, pc, *reds, returns, reason);
     };
 
     if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
@@ -3738,7 +3739,7 @@ fn exec_call_fun_impl<'code>(
             let fw = env.saved_words.pop().unwrap_or(fun_word);
             let inner = alloc_tuple_gc(env, &[fw, args_list]);
             let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADARITY), inner]);
-            return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+            return raise_call_fun_error(env, pc, *reds, returns, reason);
         }
         let mod_atom = (packed >> 32) as u32;
         let fun_atom = packed as u32;
@@ -3815,7 +3816,7 @@ fn exec_call_fun_impl<'code>(
     if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
         if env_words.len() < 4 {
             let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
-            return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+            return raise_call_fun_error(env, pc, *reds, returns, reason);
         }
         let meta0 = env_words[0].as_small().unwrap_or(0);
         let wire_arity = ((meta0 >> 32) & 0xFF) as u8;
@@ -3825,13 +3826,13 @@ fn exec_call_fun_impl<'code>(
             let fw = env.saved_words.pop().unwrap_or(fun_word);
             let inner = alloc_tuple_gc(env, &[fw, args_list]);
             let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADARITY), inner]);
-            return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+            return raise_call_fun_error(env, pc, *reds, returns, reason);
         }
         let index = (packed >> 32) as u32;
         let def_mod_atom = packed as u32;
         let Some(uniq_bytes) = read_heap_bin_16(env.heap, env_words[2]) else {
             let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
-            return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+            return raise_call_fun_error(env, pc, *reds, returns, reason);
         };
         let free_vars = &env_words[4..];
         let resolved_mod: Option<(u32, &'code CodeModule)> = if let Some(cs) = env.code_server {
@@ -3853,7 +3854,7 @@ fn exec_call_fun_impl<'code>(
                 });
             if loaded {
                 let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
-                return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+                return raise_call_fun_error(env, pc, *reds, returns, reason);
             }
             return call_undefined_lambda(
                 env,
@@ -3874,11 +3875,10 @@ fn exec_call_fun_impl<'code>(
             .find(|l| l.index == index && l.arity == call_arity)
         else {
             let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
-            return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+            return raise_call_fun_error(env, pc, *reds, returns, reason);
         };
         if lam.num_free as usize != free_vars.len() {
-            return raise_beam_error(env, pc, *reds, ATOM_ERROR, RawWord::atom(ATOM_UNDEF))
-                .map(Some);
+            return raise_call_fun_error(env, pc, *reds, returns, RawWord::atom(ATOM_UNDEF));
         }
         if let Some(drop_w) = tail_dealloc {
             let keep = env.saved_words.len().saturating_sub(drop_w);
@@ -3940,11 +3940,11 @@ fn exec_call_fun_impl<'code>(
                 );
             }
             let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
-            return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+            return raise_call_fun_error(env, pc, *reds, returns, reason);
         };
         let Some(&lam) = target_mod.lambdas.get(lam_idx) else {
             let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
-            return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+            return raise_call_fun_error(env, pc, *reds, returns, reason);
         };
         if lam.arity != call_arity {
             env.saved_words.push(fun_word);
@@ -3952,7 +3952,7 @@ fn exec_call_fun_impl<'code>(
             let fw = env.saved_words.pop().unwrap_or(fun_word);
             let inner = alloc_tuple_gc(env, &[fw, args_list]);
             let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADARITY), inner]);
-            return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+            return raise_call_fun_error(env, pc, *reds, returns, reason);
         }
         if let Some(drop_w) = tail_dealloc {
             let keep = env.saved_words.len().saturating_sub(drop_w);
@@ -3999,11 +3999,11 @@ fn exec_call_fun_impl<'code>(
     };
 
     let Some((target_mod_id, target_mod)) = resolved_mod else {
-        return raise_beam_error(env, pc, *reds, ATOM_ERROR, RawWord::atom(ATOM_UNDEF)).map(Some);
+        return raise_call_fun_error(env, pc, *reds, returns, RawWord::atom(ATOM_UNDEF));
     };
     let Some(&lam) = target_mod.lambdas.get(lam_idx) else {
         let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
-        return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+        return raise_call_fun_error(env, pc, *reds, returns, reason);
     };
     if lam.arity != call_arity {
         env.saved_words.push(fun_word);
@@ -4011,7 +4011,7 @@ fn exec_call_fun_impl<'code>(
         let fw = env.saved_words.pop().unwrap_or(fun_word);
         let inner = alloc_tuple_gc(env, &[fw, args_list]);
         let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADARITY), inner]);
-        return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+        return raise_call_fun_error(env, pc, *reds, returns, reason);
     }
 
     if let Some(drop_w) = tail_dealloc {
@@ -4352,6 +4352,29 @@ pub fn dispatch_mfa_dynamic<'code>(
     dispatch_mfa_dynamic_with_kernel(env, pc, reds, mod_atom, fun_atom, arity, is_tail, None)
 }
 
+/// Raises a failed fun call's `error:Reason`. A call that returns to its caller has
+/// pushed its continuation before `call_fun` fails (beam_common.c), so the caller's
+/// frame appears twice in the stacktrace: as the current function and as the frame the
+/// call would have returned to.
+fn raise_call_fun_error(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    returns: bool,
+    reason: RawWord,
+) -> Result<Option<usize>, TurnOutcome> {
+    if returns {
+        env.call_frames.push(CallFrame {
+            caller_mod_id: *env.active_mod_id,
+            ret_pc: (pc + 1) as u32,
+            saved_base: env.saved_words.len() as u32,
+            ret_dst: CALL_FRAME_BEAM_MARKER,
+            saved_count: 0,
+        });
+    }
+    raise_beam_error(env, pc, reds, ATOM_ERROR, reason).map(Some)
+}
+
 /// Calls `Handler:undefined_lambda(Module, Fun, Args)` for a fun whose module has no
 /// current code, `Handler` being the process's `error_handler` flag, as `call_fun` in
 /// beam_common.c does. The handler loads `Module` and applies the fun, or raises
@@ -4369,6 +4392,7 @@ fn call_undefined_lambda<'code>(
     tail_dealloc: Option<usize>,
     kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
+    let returns = !is_tail && tail_dealloc.is_none();
     let handler = env.atoms.and_then(|atoms| {
         let handler = env
             .cold_suspended
@@ -4381,7 +4405,7 @@ fn call_undefined_lambda<'code>(
             .map(|_| (handler, lambda))
     });
     let Some((handler, lambda)) = handler else {
-        return raise_beam_error(env, pc, *reds, ATOM_ERROR, RawWord::atom(ATOM_UNDEF)).map(Some);
+        return raise_call_fun_error(env, pc, *reds, returns, RawWord::atom(ATOM_UNDEF));
     };
     let saved_n = (call_arity as usize).max(4);
     let prev_regs = ArgRegs::copy_of(&env.regs[..saved_n]);
