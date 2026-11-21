@@ -164,7 +164,7 @@ fn copies_between_heaps_and_detached_rows_carry_custody() {
 #[test]
 fn a_rust_holder_keeps_the_handle_identity_alive() {
     let table = SharedColdResourceTable::new();
-    let (cold, holder) = table.alloc_resource_arc(Arc::new(5u64), None);
+    let (cold, holder) = table.alloc_resource_arc(Arc::new(5u64), None, 0);
     let id = cold.id();
     drop(cold);
     assert_eq!(table.live_count(), 1);

@@ -53,6 +53,20 @@ impl TrackedBinBox {
         self.resource.as_ref()
     }
 
+    /// Bytes this box charges to a heap's virtual binary heap: its resource's OTP
+    /// magic-binary size ([`ColdRef::orig_size`]) when it has one, else its length.
+    ///
+    /// OTP charges a resource binary's `BinRef` the magic binary's `orig_size`, not the
+    /// window it exposes (`erts_wrap_refc_bitstring`, `erl_bits.c`).
+    #[inline]
+    #[must_use]
+    pub fn vheap_bytes(&self) -> usize {
+        match self.resource.as_ref().map(ColdRef::orig_size) {
+            Some(orig_size) if orig_size != 0 => orig_size,
+            _ => self.bytes.len(),
+        }
+    }
+
     /// A copy of the first `len` bytes, belonging to the same resource.
     #[must_use]
     pub fn prefix(&self, len: usize) -> Option<Self> {
@@ -251,20 +265,41 @@ impl OffHeapBinTable {
     }
 
     #[inline(always)]
-    pub(crate) fn mark_young(&mut self, id: u32) {
-        if let Some(slot) = self.slots.get_mut(id as usize) {
-            slot.marked_young = true;
-        }
+    /// Marks binary `id`, whose heap object holds `byte_len` bytes, as reachable and returns
+    /// the bytes it charges to the virtual binary heap ([`TrackedBinBox::vheap_bytes`]).
+    pub(crate) fn mark_young(&mut self, id: u32, byte_len: usize) -> usize {
+        let Some(slot) = self.slots.get_mut(id as usize) else {
+            return byte_len;
+        };
+        slot.marked_young = true;
+        Self::vheap_charge(slot, byte_len)
+    }
+
+    /// Marks binary `id` as promoted to the old generation. Returns the bytes it charges to
+    /// the old virtual binary heap the first time, and `None` once it is already old.
+    #[inline(always)]
+    pub(crate) fn mark_promoted_old(&mut self, id: u32, byte_len: usize) -> Option<usize> {
+        let slot = self.slots.get_mut(id as usize)?;
+        let newly_old = !slot.in_old;
+        slot.in_old = true;
+        newly_old.then(|| Self::vheap_charge(slot, byte_len))
+    }
+
+    /// The bytes binary `id`, whose heap object holds `byte_len` bytes, reports as its
+    /// referenced size and charges to a virtual binary heap: a resource binary's OTP
+    /// magic-binary size, else `byte_len`.
+    #[inline]
+    pub fn charged_bytes(&self, id: u32, byte_len: usize) -> usize {
+        self.slots
+            .get(id as usize)
+            .map_or(byte_len, |slot| Self::vheap_charge(slot, byte_len))
     }
 
     #[inline(always)]
-    pub(crate) fn mark_promoted_old(&mut self, id: u32) -> bool {
-        if let Some(slot) = self.slots.get_mut(id as usize) {
-            let newly_old = !slot.in_old;
-            slot.in_old = true;
-            newly_old
-        } else {
-            false
+    fn vheap_charge(slot: &BinSlot, byte_len: usize) -> usize {
+        match &slot.backing {
+            Some(BinBacking::Shared(shared)) if shared.resource().is_some() => shared.vheap_bytes(),
+            _ => byte_len,
         }
     }
 
@@ -1448,12 +1483,14 @@ impl RegionOwner {
                     if layout.marks_refc_bin {
                         let byte_len = RawWord::header_payload(w0.0);
                         let bin_id = to_space[young_scan + 1].0 as u32;
-                        self.bins.mark_young(bin_id);
-                        surviving_vheap_young = surviving_vheap_young.saturating_add(byte_len);
+                        let charge = self.bins.mark_young(bin_id, byte_len);
+                        surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
                     } else if track_cold
                         && let Some((slot, generation)) = cold_handle_key(&to_space[young_scan..])
                     {
                         self.cold.mark_young(slot, generation);
+                        surviving_vheap_young = surviving_vheap_young
+                            .saturating_add(self.cold.orig_size(slot, generation));
                     }
                     for off in layout.traced_start..layout.traced_end {
                         let child = to_space[young_scan + off];
@@ -1510,13 +1547,16 @@ impl RegionOwner {
                     if layout.marks_refc_bin {
                         let byte_len = RawWord::header_payload(w0.0);
                         let bin_id = self.old[old_scan + 1].0 as u32;
-                        if self.bins.mark_promoted_old(bin_id) {
-                            self.bin_vheap_old = self.bin_vheap_old.saturating_add(byte_len);
+                        if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len) {
+                            self.bin_vheap_old = self.bin_vheap_old.saturating_add(charge);
                         }
                     } else if track_cold
                         && let Some((slot, generation)) = cold_handle_key(&self.old[old_scan..])
                     {
                         self.cold.mark_promoted_old(slot, generation);
+                        self.bin_vheap_old = self
+                            .bin_vheap_old
+                            .saturating_add(self.cold.orig_size(slot, generation));
                     }
                     for off in layout.traced_start..layout.traced_end {
                         let child = self.old[old_scan + off];
@@ -1636,12 +1676,14 @@ impl RegionOwner {
                 if layout.marks_refc_bin {
                     let byte_len = RawWord::header_payload(w0.0);
                     let bin_id = to_space[scan + 1].0 as u32;
-                    self.bins.mark_young(bin_id);
-                    surviving_vheap_young = surviving_vheap_young.saturating_add(byte_len);
+                    let charge = self.bins.mark_young(bin_id, byte_len);
+                    surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
                 } else if track_cold
                     && let Some((slot, generation)) = cold_handle_key(&to_space[scan..])
                 {
                     self.cold.mark_young(slot, generation);
+                    surviving_vheap_young =
+                        surviving_vheap_young.saturating_add(self.cold.orig_size(slot, generation));
                 }
                 for off in layout.traced_start..layout.traced_end {
                     let child = to_space[scan + off];

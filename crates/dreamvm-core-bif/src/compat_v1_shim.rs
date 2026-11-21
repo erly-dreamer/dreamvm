@@ -724,7 +724,7 @@ impl CompatFrameState<'_> {
     ) -> Result<(RawWord, ResourceArc<T>), CompatBuildErr> {
         let (id, holder, cold) = match &mut self.resources {
             ResourceTableRef::Shared(tbl) => {
-                let (cold, holder) = tbl.alloc_resource_arc(arc, dtor);
+                let (cold, holder) = tbl.alloc_resource_arc(arc, dtor, 0);
                 (cold.id(), holder, Some(cold))
             }
             ResourceTableRef::BorrowedMut(tbl) => {

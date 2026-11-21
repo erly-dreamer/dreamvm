@@ -75,6 +75,10 @@ pub const fn cold_handle_header(kind: ColdKind, generation: u32) -> RawWord {
 #[inline]
 pub fn alloc_cold_handle_in_heap(heap: &mut HeapMut<'_>, cold: &ColdRef) -> RawWord {
     heap.cold.insert_clone(cold);
+    // OTP charges a magic reference's binary at birth (`erts_mk_magic_ref`).
+    if cold.orig_size() != 0 {
+        heap.note_refc_bin_young(cold.orig_size());
+    }
     alloc_untracked_cold_handle_in_heap(heap, cold.id())
 }
 
@@ -159,6 +163,9 @@ pub struct ColdRef(Arc<ColdCustody>);
 struct ColdCustody {
     id: ColdHandleId,
     table: Weak<SharedColdInner>,
+    /// The magic binary's `orig_size` in bytes that OTP reports and charges to the virtual
+    /// heap for this handle, or `0` when the slot has no OTP-visible size.
+    orig_size: usize,
 }
 
 impl Drop for ColdCustody {
@@ -174,6 +181,16 @@ impl ColdRef {
     #[inline(always)]
     pub fn id(&self) -> ColdHandleId {
         self.0.id
+    }
+
+    /// The OTP magic-binary size of this slot in bytes, or `0` when it has none.
+    ///
+    /// It is what `binary:referenced_byte_size/1` reports for a resource binary and what each
+    /// handle and resource binary charges to its heap's virtual binary heap, as OTP charges
+    /// `orig_size` for every magic reference and binary reference (`erl_gc.c`).
+    #[inline(always)]
+    pub fn orig_size(&self) -> usize {
+        self.0.orig_size
     }
 
     /// Identity of the owning table ([`SharedColdResourceTable::table_id`]).
@@ -293,6 +310,14 @@ impl ColdCustodyTable {
             .get(&custody_key(slot_idx, generation))
             .into_iter()
             .flat_map(CustodyEntry::carriers)
+    }
+
+    /// The OTP magic-binary size of the handle `(slot_idx, generation)`, or `0`.
+    #[inline]
+    pub fn orig_size(&self, slot_idx: u32, generation: u32) -> usize {
+        self.entries
+            .get(&custody_key(slot_idx, generation))
+            .map_or(0, |e| e.carrier.orig_size())
     }
 
     /// Whether this heap holds custody of `(slot_idx, generation)`.
@@ -1146,7 +1171,11 @@ impl SharedColdResourceTable {
     }
 
     /// Allocates in a round-robin shard and returns the slot's first custody.
-    fn alloc_with(&self, alloc: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId) -> ColdRef {
+    fn alloc_with(
+        &self,
+        orig_size: usize,
+        alloc: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
+    ) -> ColdRef {
         let shard_idx = self.pick_alloc_shard();
         let mut shard = self.inner.shards[shard_idx]
             .0
@@ -1158,6 +1187,7 @@ impl SharedColdResourceTable {
         let cold = ColdRef(Arc::new(ColdCustody {
             id,
             table: Arc::downgrade(&self.inner),
+            orig_size,
         }));
         if let Some(slot) = shard.slots.get_mut(local_slot as usize) {
             slot.custody = Arc::downgrade(&cold.0);
@@ -1166,7 +1196,7 @@ impl SharedColdResourceTable {
     }
 
     pub fn alloc_resource<T: Any + Send + Sync + 'static>(&self, value: T) -> ColdRef {
-        self.alloc_with(|shard| shard.alloc_resource(value))
+        self.alloc_with(0, |shard| shard.alloc_resource(value))
     }
 
     pub fn alloc_resource_with_dtor<T: Any + Send + Sync + 'static>(
@@ -1174,18 +1204,20 @@ impl SharedColdResourceTable {
         value: T,
         dtor: impl FnOnce(&dyn Any) + Send + 'static,
     ) -> ColdRef {
-        self.alloc_with(|shard| shard.alloc_resource_with_dtor(value, dtor))
+        self.alloc_with(0, |shard| shard.alloc_resource_with_dtor(value, dtor))
     }
 
     /// Allocates a resource slot and returns its custody with a keep-counted holder that also
-    /// carries the custody.
+    /// carries the custody. `orig_size` is the slot's OTP magic-binary size
+    /// ([`ColdRef::orig_size`]), `0` for a resource with no OTP counterpart.
     pub fn alloc_resource_arc<T: Any + Send + Sync + 'static>(
         &self,
         arc: Arc<T>,
         dtor: Option<ResourceDtor>,
+        orig_size: usize,
     ) -> (ColdRef, ResourceArc<T>) {
         let mut res_arc = None;
-        let cold = self.alloc_with(|shard| {
+        let cold = self.alloc_with(orig_size, |shard| {
             let (id, arc) = shard.alloc_resource_arc(arc, dtor);
             res_arc = Some(arc);
             id
@@ -1197,7 +1229,7 @@ impl SharedColdResourceTable {
     }
 
     pub fn alloc_magic_ref(&self, payload: MagicRefPayload) -> ColdRef {
-        self.alloc_with(|shard| shard.alloc_magic_ref(payload))
+        self.alloc_with(0, |shard| shard.alloc_magic_ref(payload))
     }
 
     /// Whether some custody still keeps the handle `id` alive: a term, a detached carrier, or a

@@ -946,7 +946,7 @@ impl<T: ResourceState> CoreResource<T> {
     /// [`ColdResourceArc<T>`]. Dropping the last one retires the slot and queues its finalizer.
     pub fn alloc_in_shared_cold_table(&self, table: &SharedColdResourceTable) -> ColdRef {
         let cloned = Arc::clone(&self.inner);
-        let (cold, keep) = table.alloc_resource_arc(cloned, Some(Box::new(run_inner_dtor::<T>)));
+        let (cold, keep) = table.alloc_resource_arc(cloned, Some(Box::new(run_inner_dtor::<T>)), 0);
         drop(keep);
         cold
     }
@@ -970,7 +970,7 @@ impl<T: ResourceState> CoreResource<T> {
     ) -> (ColdHandleId, ColdResourceArc<T>) {
         let cloned = Arc::clone(&self.inner);
         let (cold, keep_arc) =
-            table.alloc_resource_arc(cloned, Some(Box::new(run_inner_dtor::<T>)));
+            table.alloc_resource_arc(cloned, Some(Box::new(run_inner_dtor::<T>)), 0);
         (cold.id(), ColdResourceArc { keep_arc })
     }
 

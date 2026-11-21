@@ -485,7 +485,8 @@ pub fn extract_otp_bitstring_raw(
 }
 
 /// OTP `binary:referenced_byte_size/1` over any bitstring (`HeapBin`, `RefcBin`, `SubBin`, `MatchCtx`):
-/// - For a `RefcBin`-backed window, reports the retained `RefcBin` allocation byte size.
+/// - For a `RefcBin`-backed window, reports the retained `RefcBin` allocation byte size, or
+///   for a resource binary the resource's magic-binary size, as OTP reports `orig_size`.
 /// - For an inline `HeapBin`-backed value, reports complete bytes (`bit_len >> 3`, excluding partial tail bits).
 pub fn bitstring_referenced_byte_size_raw(
     heap: &HeapMut<'_>,
@@ -502,7 +503,12 @@ pub fn bitstring_referenced_byte_size_raw(
     };
     let orig_hdr = orig_hdr_w.0;
     match orig_hdr & HDR_SUBTAG_MASK {
-        HDR_REFC_BIN => Ok(RawWord::header_payload(orig_hdr)),
+        HDR_REFC_BIN => {
+            let byte_len = RawWord::header_payload(orig_hdr);
+            Ok(orig_tail.get(1).map_or(byte_len, |id| {
+                heap.bins.charged_bytes(id.0 as u32, byte_len)
+            }))
+        }
         HDR_HEAP_BIN => Ok(bit_len >> 3),
         _ => Err(HeapErr::BadArg),
     }

@@ -362,7 +362,7 @@ impl<'a> ResourceTableRef<'a> {
         match self {
             Self::BorrowedMut(tbl) => Some(tbl.alloc_resource_arc(arc, dtor)),
             Self::Shared(tbl) => {
-                let (cold, holder) = tbl.alloc_resource_arc(arc, dtor);
+                let (cold, holder) = tbl.alloc_resource_arc(arc, dtor, 0);
                 Some((cold.id(), holder))
             }
             Self::None | Self::Borrowed(_) => None,
@@ -423,9 +423,10 @@ impl<'a> Env<'a> {
     /// resource binary must (`enif_make_resource_binary`).
     pub fn shared_binary(&self, shared: Arc<TrackedBinBox>) -> NifTerm<'a> {
         let len = shared.len();
+        let charge = shared.vheap_bytes();
         let mut st = self.0.state.borrow_mut();
         let bin_id = st.heap.bins.alloc_shared_arc(shared);
-        st.heap.note_refc_bin_young(len);
+        st.heap.note_refc_bin_young(charge);
         let raw = st.heap.heap_alloc_refc_header(len, bin_id);
         NifTerm { env: *self, raw }
     }

@@ -441,7 +441,9 @@ impl CoreResourceDomain {
             type_id: TypeId::of::<T>(),
             holder: dyn_holder,
         });
-        let (_id, cold) = self.table.alloc_resource_arc(erased, None);
+        let (_id, cold) =
+            self.table
+                .alloc_resource_arc(erased, None, rustler_resource_orig_size::<T>());
         ResourceArc { cold, typed }
     }
 
@@ -1443,4 +1445,25 @@ pub fn core_rustler_add_i64_probe<'call>(
         let sum = x.checked_add(y).ok_or(Error::BadArg)?;
         Ok(sum.encode(env))
     })
+}
+
+/// The magic-binary `orig_size` stock OTP gives a Rustler resource of type `T`, in bytes.
+///
+/// Rustler allocates `size_of::<T>() + align_of::<T>()` data bytes so it can align the value
+/// itself. `enif_alloc_resource` (`erl_nif.c`) prefixes them with `offsetof(ErtsResource,
+/// data)`, and `erts_create_magic_binary_x` adds `ERTS_MAGIC_DATA_OFFSET`: 40 bytes together
+/// on a 64-bit build. A type with a `down` callback places an `ErtsResourceMonitors` after
+/// the data aligned to `ERTS_ALLOC_ALIGN_BYTES`.
+fn rustler_resource_orig_size<T: Resource>() -> usize {
+    const RESOURCE_HEADER_BYTES: usize = 40;
+    // `ERTS_ALLOC_ALIGN_BYTES` and `sizeof(ErtsResourceMonitors)` for the target's
+    // ethread mutex.
+    const MONITOR_GEOMETRY: (usize, usize) = if cfg!(windows) { (16, 96) } else { (8, 64) };
+    let data = core::mem::size_of::<T>() + core::mem::align_of::<T>();
+    if T::IMPLEMENTS_DOWN {
+        let (align, monitors) = MONITOR_GEOMETRY;
+        RESOURCE_HEADER_BYTES + data.next_multiple_of(align) + monitors
+    } else {
+        RESOURCE_HEADER_BYTES + data
+    }
 }
