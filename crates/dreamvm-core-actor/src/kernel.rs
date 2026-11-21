@@ -5136,4 +5136,28 @@ mod message_copy_tests {
             "no surplus and no underflow"
         );
     }
+
+    /// A two-byte window over a 56-byte heap binary: DREAM copies the window and the
+    /// whole original, 12 words; OTP copies the window's bits, 3.
+    #[test]
+    fn a_small_window_over_a_heap_binary_charges_no_surplus() {
+        let mut sender = RegionOwner::with_capacity(16, 0);
+        sender.young[0] = RawWord::heap_bin_header(56);
+        sender.young[8] = RawWord::sub_bin_header(0, 0);
+        sender.young[9] = RawWord::direct(TAG_BOXED, SPACE_YOUNG, 0);
+        sender.young[10] = RawWord(0);
+        sender.young[11] = RawWord(2);
+        sender.young_top = 12;
+        let window = RawWord::direct(TAG_BOXED, SPACE_YOUNG, 8);
+        assert_eq!(sender.otp_copy_words(window), 3);
+        let message = DetachedTerm::from_owner(&mut sender, window);
+        let mut receiver = RegionOwner::with_capacity(64, 0);
+        message.materialize_message(&mut receiver, 0);
+        assert_eq!(receiver.young_top, 12);
+        assert_eq!(
+            receiver.young_otp_words(),
+            12,
+            "no surplus and no underflow"
+        );
+    }
 }
