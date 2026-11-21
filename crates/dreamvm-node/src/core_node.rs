@@ -932,6 +932,7 @@ enum CorePeerCmd {
         from_local_pid: RawWord,
         remote_alias_ref: RemoteWireRef,
         payload: DetachedTerm,
+        trace_token: Option<DetachedTerm>,
     },
     #[allow(clippy::too_many_arguments)]
     SpawnRequest {
@@ -946,6 +947,7 @@ enum CorePeerCmd {
         reply_mode: OutboundSpawnReplyMode,
         reply_tag: Option<DetachedTerm>,
         monitor_tag: Option<DetachedTerm>,
+        trace_token: Option<DetachedTerm>,
     },
     SpawnReply {
         remote_req_ref: RemoteWireRef,
@@ -2520,6 +2522,7 @@ impl CoreDreamNode {
         from_local_pid: RawWord,
         remote_alias_ref: RemoteWireRef,
         payload: DetachedTerm,
+        trace_token: Option<DetachedTerm>,
     ) -> Result<(), CoreNodeError> {
         let handle = self.get_peer_handle(peer)?;
         handle.enqueue_cmd(
@@ -2527,6 +2530,7 @@ impl CoreDreamNode {
                 from_local_pid,
                 remote_alias_ref,
                 payload,
+                trace_token,
             },
             true,
         )
@@ -2562,6 +2566,7 @@ impl CoreDreamNode {
             OutboundSpawnReplyMode::Yes,
             None,
             None,
+            None,
         )
     }
 
@@ -2585,6 +2590,7 @@ impl CoreDreamNode {
         reply_mode: OutboundSpawnReplyMode,
         reply_tag: Option<DetachedTerm>,
         monitor_tag: Option<DetachedTerm>,
+        trace_token: Option<DetachedTerm>,
     ) -> Result<(), CoreNodeError> {
         let handle = self.get_peer_handle(peer)?;
         handle.enqueue_cmd(
@@ -2600,6 +2606,7 @@ impl CoreDreamNode {
                 reply_mode,
                 reply_tag,
                 monitor_tag,
+                trace_token,
             },
             true,
         )
@@ -4318,13 +4325,14 @@ fn apply_peer_cmd(
             from_local_pid,
             remote_alias_ref,
             payload,
-        } => with_detached_term_read(&payload, |tr, pay_w| {
+            trace_token,
+        } => with_detached_and_opt(&payload, trace_token.as_ref(), |tr, pay_w, tok_w| {
             core_peer.send_dop_alias_send(
                 tr,
                 from_local_pid,
                 remote_alias_ref,
                 pay_w,
-                None,
+                tok_w,
                 atoms,
                 nodes,
             )
@@ -4341,6 +4349,7 @@ fn apply_peer_cmd(
             reply_mode,
             reply_tag,
             monitor_tag,
+            trace_token,
         } => {
             core_peer.register_outbound_spawn_policy(
                 req_ref_id,
@@ -4349,25 +4358,29 @@ fn apply_peer_cmd(
                 reply_tag,
                 monitor_tag,
             );
-            with_detached_term_read(&opts_list, |opts_tr, opts_w| {
-                with_detached_term_read(&arg_list, |args_tr, args_w| {
-                    core_peer.send_dop_spawn_request(
-                        req_ref_id,
-                        from_local_pid,
-                        group_leader,
-                        mod_atom,
-                        fun_atom,
-                        arity,
-                        opts_tr,
-                        opts_w,
-                        args_tr,
-                        args_w,
-                        None,
-                        atoms,
-                        nodes,
-                    )
-                })
-            })
+            with_detached_and_opt(
+                &opts_list,
+                trace_token.as_ref(),
+                |opts_tr, opts_w, tok_w| {
+                    with_detached_term_read(&arg_list, |args_tr, args_w| {
+                        core_peer.send_dop_spawn_request(
+                            req_ref_id,
+                            from_local_pid,
+                            group_leader,
+                            mod_atom,
+                            fun_atom,
+                            arity,
+                            opts_tr,
+                            opts_w,
+                            args_tr,
+                            args_w,
+                            tok_w,
+                            atoms,
+                            nodes,
+                        )
+                    })
+                },
+            )
         }
         CorePeerCmd::SpawnReply {
             remote_req_ref,

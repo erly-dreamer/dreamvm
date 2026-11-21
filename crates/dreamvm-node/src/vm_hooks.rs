@@ -62,9 +62,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dreamvm_core_actor::kernel::{CoreCookieReply, CoreDistStartRequest};
+use dreamvm_bif_pg::core_pg::{CorePgService, set_current_core_pg_service};
+use dreamvm_core_actor::kernel::{CoreCookieReply, CoreDistStartRequest, SpawnSeqTrace};
 use dreamvm_core_actor::{
-    CoreSubsystemHooks, DetachedTerm, PidSlotDirectory, SignalEnvelope, alloc_kernel_ref_id,
+    CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm, PidSlotDirectory, SignalEnvelope,
+    alloc_kernel_ref_id,
 };
 use dreamvm_core_heap::etf_wire::{EXT_KIND_PID, VmIdentity};
 use dreamvm_core_heap::region::RegionOwner;
@@ -734,6 +736,56 @@ fn ensure_young_words(owner: &mut RegionOwner, needed: usize) {
     }
 }
 
+/// A seq_trace token as it crosses the wire: `{Flags, Label, Serial, From, LastCnt}`.
+fn wire_seq_token(token: &DetachedSeqTraceToken) -> DetachedTerm {
+    build_detached_tuple_on_fresh_owner(|owner| {
+        let label = token.label.materialize_into(owner);
+        let sender = token.sender.materialize_into(owner);
+        alloc_tuple_on_owner(
+            owner,
+            &[
+                RawWord::small(i64::from(token.flags)),
+                label,
+                RawWord::small(token.serial as i64),
+                sender,
+                RawWord::small(token.lastcnt as i64),
+            ],
+        )
+    })
+}
+
+/// `{seq_trace, Label, {Kind, {LastCnt, Serial}, From, To, Msg}}`, as
+/// `seq_trace_output` reports an event (`erl_trace.c`).
+fn seq_trace_event(
+    atoms: &AtomTable,
+    token: &DetachedSeqTraceToken,
+    kind: &str,
+    serial: u64,
+    from: RawWord,
+    to: RawWord,
+    msg: &DetachedTerm,
+) -> DetachedTerm {
+    build_detached_tuple_on_fresh_owner(|owner| {
+        let counters = alloc_tuple_on_owner(
+            owner,
+            &[
+                RawWord::small(token.lastcnt as i64),
+                RawWord::small(serial as i64),
+            ],
+        );
+        let msg_w = msg.materialize_into(owner);
+        let info = alloc_tuple_on_owner(
+            owner,
+            &[RawWord::atom(atoms.intern(kind)), counters, from, to, msg_w],
+        );
+        let label = token.label.materialize_into(owner);
+        alloc_tuple_on_owner(
+            owner,
+            &[RawWord::atom(atoms.intern("seq_trace")), label, info],
+        )
+    })
+}
+
 fn alloc_local_ref_on_owner(owner: &mut RegionOwner, ref_id: u64) -> RawWord {
     ensure_young_words(owner, 2);
     let top = owner.young_top;
@@ -1020,6 +1072,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         msg_word: RawWord,
         noconnect: bool,
         nosuspend: bool,
+        seq_token: Option<DetachedSeqTraceToken>,
         heap: &mut RegionOwner,
         _atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
@@ -1032,6 +1085,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
         let det = DetachedTerm::from_owner(heap, msg_word);
+        let tok = seq_token.as_ref().map(wire_seq_token);
         if !self.is_up(&node, &peer) {
             if noconnect && !self.is_connecting(&peer) {
                 return Ok("noconnect");
@@ -1039,12 +1093,12 @@ impl CoreSubsystemHooks for NodeVmHooks {
             let to = peer.clone();
             self.on_connection(&peer, move |node| {
                 if let Some(node) = node {
-                    let _ = node.send_detached_to_pid(&to, to_slot, remote_id_serial, det, None);
+                    let _ = node.send_detached_to_pid(&to, to_slot, remote_id_serial, det, tok);
                 }
             });
             return Ok("ok");
         }
-        match node.send_detached_to_pid(&peer, to_slot, remote_id_serial, det, None) {
+        match node.send_detached_to_pid(&peer, to_slot, remote_id_serial, det, tok) {
             Ok(()) => Ok("ok"),
             Err(CoreNodeError::TxQueueFull { .. }) if nosuspend => Ok("nosuspend"),
             Err(_) => Ok("ok"),
@@ -1058,6 +1112,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         msg_word: RawWord,
         noconnect: bool,
         nosuspend: bool,
+        seq_token: Option<DetachedSeqTraceToken>,
         heap: &mut RegionOwner,
         _atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
@@ -1069,6 +1124,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
         let det = DetachedTerm::from_owner(heap, msg_word);
+        let tok = seq_token.as_ref().map(wire_seq_token);
         if !self.is_up(&node, &peer) {
             if noconnect && !self.is_connecting(&peer) {
                 return Ok("noconnect");
@@ -1076,12 +1132,12 @@ impl CoreSubsystemHooks for NodeVmHooks {
             let to = peer.clone();
             self.on_connection(&peer, move |node| {
                 if let Some(node) = node {
-                    let _ = node.alias_send(&to, caller_pid, wire_ref, det);
+                    let _ = node.alias_send(&to, caller_pid, wire_ref, det, tok);
                 }
             });
             return Ok("ok");
         }
-        match node.alias_send(&peer, caller_pid, wire_ref, det) {
+        match node.alias_send(&peer, caller_pid, wire_ref, det, tok) {
             Ok(()) => Ok("ok"),
             Err(CoreNodeError::TxQueueFull { .. }) if nosuspend => Ok("nosuspend"),
             Err(_) => Ok("ok"),
@@ -1096,6 +1152,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         msg_word: RawWord,
         noconnect: bool,
         nosuspend: bool,
+        seq_token: Option<DetachedSeqTraceToken>,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
@@ -1109,6 +1166,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
         let det = DetachedTerm::from_owner(heap, msg_word);
+        let tok = seq_token.as_ref().map(wire_seq_token);
         if !self.is_up(&node, &peer) {
             if noconnect && !self.is_connecting(&peer) {
                 return Ok("noconnect");
@@ -1116,12 +1174,12 @@ impl CoreSubsystemHooks for NodeVmHooks {
             let to = peer.clone();
             self.on_connection(&peer, move |node| {
                 if let Some(node) = node {
-                    let _ = node.reg_send_detached(&to, caller_pid, reg_atom, det, None);
+                    let _ = node.reg_send_detached(&to, caller_pid, reg_atom, det, tok);
                 }
             });
             return Ok("ok");
         }
-        match node.reg_send_detached(&peer, caller_pid, reg_atom, det, None) {
+        match node.reg_send_detached(&peer, caller_pid, reg_atom, det, tok) {
             Ok(()) => Ok("ok"),
             Err(CoreNodeError::TxQueueFull { .. }) if nosuspend => Ok("nosuspend"),
             Err(_) => Ok("ok"),
@@ -1482,6 +1540,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         arg_list_word: RawWord,
         opts_list_word: RawWord,
         is_spawn_opt: bool,
+        seq_trace: Option<SpawnSeqTrace>,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(u64, bool), u32> {
@@ -1598,6 +1657,49 @@ impl CoreSubsystemHooks for NodeVmHooks {
             }
             DetachedTerm::from_owner(heap, list_w)
         };
+        // `dsig_send_spawn_request` traces the request as two sends to the node:
+        // the request with the options that go out, then the argument list.
+        let trace_token = seq_trace.map(|seq| {
+            if let Some(tracer) = seq.tracer {
+                let node = RawWord::atom(node_atom);
+                let request = build_detached_tuple_on_fresh_owner(|owner| {
+                    let ref_w = alloc_local_ref_on_owner(owner, req_ref_id);
+                    let mfa = alloc_tuple_on_owner(
+                        owner,
+                        &[
+                            RawWord::atom(mod_atom),
+                            RawWord::atom(fun_atom),
+                            RawWord::small(i64::from(arity)),
+                        ],
+                    );
+                    let opts_w = wire_opts_det.materialize_into(owner);
+                    alloc_tuple_on_owner(
+                        owner,
+                        &[
+                            RawWord::atom(atoms.intern("spawn_request")),
+                            ref_w,
+                            caller_pid,
+                            group_leader,
+                            mfa,
+                            opts_w,
+                        ],
+                    )
+                });
+                let token = &seq.token;
+                for (serial, msg) in [(seq.first_serial, &request), (token.serial, &args_det)] {
+                    let event =
+                        seq_trace_event(atoms, token, "send", serial, caller_pid, node, msg);
+                    let _ = self.dir.send_signal(
+                        tracer,
+                        SignalEnvelope::Message {
+                            from: caller_pid,
+                            payload: event,
+                        },
+                    );
+                }
+            }
+            wire_seq_token(&seq.token)
+        });
 
         let dir = Arc::clone(&self.dir);
         let spawn_reply_atom = atoms.intern("spawn_reply");
@@ -1668,6 +1770,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                     reply_mode,
                     reply_tag_det,
                     monitor_tag_det,
+                    trace_token,
                 )
                 .is_ok()
             });

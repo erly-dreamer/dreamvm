@@ -486,6 +486,7 @@ pub fn emit_beam_send_with_opts(
         if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0 {
             crate::trace_ops::emit_send_trace(env, kctx, dst, msg);
         }
+        let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
         if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
             return subs.dist_send_remote_reg(
                 env.self_pid,
@@ -494,6 +495,7 @@ pub fn emit_beam_send_with_opts(
                 msg,
                 noconnect,
                 nosuspend,
+                seq_token,
                 env.heap,
                 atoms,
             );
@@ -507,6 +509,7 @@ pub fn emit_beam_send_with_opts(
             crate::trace_ops::emit_send_trace(env, kctx, dst, msg);
         }
         if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_PID {
+            let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
             if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                 return subs.dist_send_remote_pid(
                     env.self_pid,
@@ -514,6 +517,7 @@ pub fn emit_beam_send_with_opts(
                     msg,
                     noconnect,
                     nosuspend,
+                    seq_token,
                     env.heap,
                     atoms,
                 );
@@ -521,6 +525,7 @@ pub fn emit_beam_send_with_opts(
             return Ok("ok");
         }
         if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_REF {
+            let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
             if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                 return subs.dist_send_remote_alias(
                     env.self_pid,
@@ -528,6 +533,7 @@ pub fn emit_beam_send_with_opts(
                     msg,
                     noconnect,
                     nosuspend,
+                    seq_token,
                     env.heap,
                     atoms,
                 );
@@ -3522,6 +3528,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             let Some(subs) = kctx.dir.subsystems() else {
                 return Some(Ok(RawWord::atom(ATOM_BADARG)));
             };
+            let seq_trace = crate::trace_ops::prepare_seq_spawn_request(env, kctx);
             match subs.dist_spawn_request(
                 env.self_pid,
                 gl,
@@ -3531,6 +3538,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 args_w,
                 opts_w,
                 is_spawn_opt,
+                seq_trace,
                 env.heap,
                 atoms,
             ) {

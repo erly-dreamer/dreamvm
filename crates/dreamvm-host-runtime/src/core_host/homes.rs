@@ -976,7 +976,16 @@ impl CoreNodeInner {
                 let Ok(pid_w) = self.encode_on(pid, &mut heap) else {
                     return;
                 };
-                hooks.dist_send_remote_pid(from, pid_w, msg, false, false, &mut heap, &self.atoms)
+                hooks.dist_send_remote_pid(
+                    from,
+                    pid_w,
+                    msg,
+                    false,
+                    false,
+                    None,
+                    &mut heap,
+                    &self.atoms,
+                )
             }
             RemoteDest::Name { name, node } => hooks.dist_send_remote_reg(
                 from,
@@ -985,6 +994,7 @@ impl CoreNodeInner {
                 msg,
                 false,
                 false,
+                None,
                 &mut heap,
                 &self.atoms,
             ),

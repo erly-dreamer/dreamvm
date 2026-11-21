@@ -992,6 +992,49 @@ pub fn prepare_seq_send(
     })
 }
 
+/// The requester's token for a distributed spawn request, which OTP presents as
+/// two sends (`dsig_send_spawn_request`, `dist.c`): the clock advances once for
+/// the request and once for the argument list. The distribution layer traces
+/// both sends, since only it knows the options that go out on the wire.
+pub fn prepare_seq_spawn_request(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+) -> Option<dreamvm_core_actor::kernel::SpawnSeqTrace> {
+    if (*kctx.gates & gate_bits::SEQ_CAUSAL) == 0
+        && env
+            .cold_suspended
+            .as_ref()
+            .is_none_or(|c| c.seq_token.is_none())
+    {
+        return None;
+    }
+    let cur_ep = sync_actor_seq_epoch(env.cold_suspended, kctx.gates, kctx.dir);
+    let cold = env.cold_suspended.as_mut()?;
+    let mut tok = cold.seq_token?;
+    let first_serial = cold.seq_trace_clock.wrapping_add(1);
+    cold.seq_trace_clock = first_serial.wrapping_add(1);
+    tok.serial = cold.seq_trace_clock;
+    tok.lastcnt = cold.seq_trace_lastcnt;
+    tok.sender = env.self_pid;
+    cold.seq_token = Some(tok);
+    let tracer = ((tok.flags & SEQ_SEND) != 0)
+        .then(|| kctx.dir.get_system_seq_tracer())
+        .flatten()
+        .filter(|&tr| tr != env.self_pid);
+    Some(dreamvm_core_actor::kernel::SpawnSeqTrace {
+        token: DetachedSeqTraceToken {
+            flags: tok.flags,
+            label: DetachedTerm::from_owner(env.heap, tok.label),
+            serial: tok.serial,
+            sender: DetachedTerm::immediate(tok.sender),
+            lastcnt: tok.lastcnt,
+            reset_epoch: cur_ep,
+        },
+        first_serial,
+        tracer,
+    })
+}
+
 /// Removes the matched message at `(msg_head, save_cursor)` and updates receiver `seq_trace` state.
 pub fn exec_remove_message_traced(
     env: &mut InterpTurnEnv<'_, '_>,

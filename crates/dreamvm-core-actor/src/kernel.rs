@@ -1478,6 +1478,20 @@ pub struct CoreDistStartRequest {
     pub listen: bool,
 }
 
+/// The requester's side of a sequentially traced distributed spawn
+/// (`dsig_send_spawn_request`, `dist.c`): the request is presented as two sends,
+/// `{spawn_request, Ref, From, GroupLeader, MFA, Opts}` at `first_serial` and the
+/// argument list at `token.serial`, and `DOP_SPAWN_REQUEST_TT` carries `token`.
+#[derive(Clone, Debug)]
+pub struct SpawnSeqTrace {
+    /// The token after both sends.
+    pub token: DetachedSeqTraceToken,
+    /// The serial of the first send.
+    pub first_serial: u64,
+    /// The system sequential tracer when the token traces sends.
+    pub tracer: Option<RawWord>,
+}
+
 /// Pluggable VM-wide runtime subsystem hooks (ports, socket monitors, distribution,
 /// OS-scheduler thread TLS bindings, and actor-exit resource cleanup) installed on
 /// [`PidSlotDirectory`] without introducing Tokio or upper-layer dependencies into `dreamvm-core-*`.
@@ -1852,6 +1866,9 @@ pub trait CoreSubsystemHooks: Send + Sync {
 
     /// Outbound send to an external remote `Pid` (`HDR_EXTERNAL_ID`).
     /// Returns `"ok"`, `"noconnect"`, or `"nosuspend"` for `erlang:send/3`.
+    /// `seq_token` is the sender's token for a `DOP_SEND_TT`, already advanced
+    /// and traced as the send.
+    #[allow(clippy::too_many_arguments)]
     fn dist_send_remote_pid(
         &self,
         caller_pid: RawWord,
@@ -1859,6 +1876,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         msg_word: RawWord,
         noconnect: bool,
         nosuspend: bool,
+        seq_token: Option<DetachedSeqTraceToken>,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
@@ -1869,6 +1887,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
                 msg_word,
                 noconnect,
                 nosuspend,
+                seq_token,
                 heap,
                 atoms,
             );
@@ -1878,6 +1897,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
 
     /// Outbound send to an external remote alias `Ref` (`HDR_EXTERNAL_ID` / `EXT_KIND_REF`).
     /// Returns `"ok"`, `"noconnect"`, or `"nosuspend"` for `erlang:send/3`.
+    #[allow(clippy::too_many_arguments)]
     fn dist_send_remote_alias(
         &self,
         caller_pid: RawWord,
@@ -1885,6 +1905,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         msg_word: RawWord,
         noconnect: bool,
         nosuspend: bool,
+        seq_token: Option<DetachedSeqTraceToken>,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
@@ -1895,6 +1916,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
                 msg_word,
                 noconnect,
                 nosuspend,
+                seq_token,
                 heap,
                 atoms,
             );
@@ -1905,6 +1927,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
             msg_word,
             noconnect,
             nosuspend,
+            seq_token,
             heap,
             atoms,
         );
@@ -1921,12 +1944,14 @@ pub trait CoreSubsystemHooks: Send + Sync {
         msg_word: RawWord,
         noconnect: bool,
         nosuspend: bool,
+        seq_token: Option<DetachedSeqTraceToken>,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
         if let Some(delegate) = self.dist_delegate() {
             return delegate.dist_send_remote_reg(
-                caller_pid, reg_atom, node_atom, msg_word, noconnect, nosuspend, heap, atoms,
+                caller_pid, reg_atom, node_atom, msg_word, noconnect, nosuspend, seq_token, heap,
+                atoms,
             );
         }
         Ok("ok")
@@ -2069,6 +2094,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         arg_list_word: RawWord,
         opts_list_word: RawWord,
         is_spawn_opt: bool,
+        seq_trace: Option<SpawnSeqTrace>,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(u64, bool), u32> {
@@ -2082,6 +2108,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
                 arg_list_word,
                 opts_list_word,
                 is_spawn_opt,
+                seq_trace,
                 heap,
                 atoms,
             );
@@ -2095,6 +2122,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
             arg_list_word,
             opts_list_word,
             is_spawn_opt,
+            seq_trace,
             heap,
             atoms,
         );
