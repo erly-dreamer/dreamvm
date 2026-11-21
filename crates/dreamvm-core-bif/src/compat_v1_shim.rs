@@ -416,6 +416,13 @@ pub enum CoreYieldStep {
     BudgetExhausted {
         reductions: u32,
     },
+    /// The work is done, and the call gives up the rest of the turn without
+    /// billing it before its next slice returns the result (OTP's
+    /// `ERTS_BIF_YIELD_RETURN`: `ERTS_VBUMP_ALL_REDS`, then a trap to
+    /// `erlang:bif_return_trap/2`).
+    YieldReturn {
+        reductions: u32,
+    },
     Complete {
         result: RawWord,
         reductions: u32,

@@ -22,6 +22,13 @@ pub struct PaidWork {
     rest_at_once: bool,
     settle_after_first: bool,
     trap: Option<TrapMfa>,
+    /// Whether a call that trapped yields once more before returning, as
+    /// OTP's trap does when a collection is due after it (`ERTS_BIF_YIELD_RETURN`).
+    yield_return: bool,
+    /// Whether a slice has given up the turn.
+    trapped: bool,
+    /// Whether the work is paid and the next slice returns the result.
+    returning: bool,
 }
 
 impl PaidWork {
@@ -36,7 +43,18 @@ impl PaidWork {
             rest_at_once: false,
             settle_after_first: false,
             trap,
+            yield_return: false,
+            trapped: false,
+            returning: false,
         }
+    }
+
+    /// The same work, returning through `erlang:bif_return_trap/2` when it
+    /// trapped and `yield_return` holds.
+    #[must_use]
+    pub fn yielding_return(mut self, yield_return: bool) -> Self {
+        self.yield_return = yield_return;
+        self
     }
 }
 
@@ -49,16 +67,29 @@ impl CoreYieldingBif for PaidWork {
         roots: &mut ProcWordVec,
         reductions_budget: u32,
     ) -> CoreYieldStep {
-        let slice = u64::from(reductions_budget) * self.units_per_red;
-        if self.units_left <= slice || self.rest_at_once {
+        if self.returning {
             return CoreYieldStep::Complete {
                 result: roots[0],
-                reductions: u32::try_from(self.units_left / self.units_per_red).unwrap_or(u32::MAX),
+                reductions: 0,
+            };
+        }
+        let slice = u64::from(reductions_budget) * self.units_per_red;
+        if self.units_left <= slice || self.rest_at_once {
+            let reductions =
+                u32::try_from(self.units_left / self.units_per_red).unwrap_or(u32::MAX);
+            if self.trapped && self.yield_return {
+                self.returning = true;
+                return CoreYieldStep::YieldReturn { reductions };
+            }
+            return CoreYieldStep::Complete {
+                result: roots[0],
+                reductions,
             };
         }
         // A slice that leaves work over bills all its reductions, as OTP's
         // traps do (`BUMP_ALL_REDS`).
         self.units_left -= slice;
+        self.trapped = true;
         self.rest_at_once = self.settle_after_first;
         CoreYieldStep::BudgetExhausted {
             reductions: reductions_budget,
@@ -66,7 +97,11 @@ impl CoreYieldingBif for PaidWork {
     }
 
     fn trap_mfa(&self) -> Option<TrapMfa> {
-        self.trap
+        if self.returning {
+            Some(("erlang", "bif_return_trap", 2))
+        } else {
+            self.trap
+        }
     }
 }
 

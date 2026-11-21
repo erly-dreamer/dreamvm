@@ -65,7 +65,11 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   `erts_term_to_binary_int` units (`core_wire::term_to_binary_units`) at 32 a
   reduction, two reductions for a binary of at most 64 bytes; past 64
   reductions the call pays them in slices parked in
-  `erts_internal:term_to_binary_trap/1`. Compression is not billed.
+  `erts_internal:term_to_binary_trap/1`. A call that trapped and leaves a
+  collection due (the result overran the binary virtual heap) ends one more
+  slice in `erlang:bif_return_trap/2` before returning, with the rest of that
+  slice unbilled (`CoreYieldStep::YieldReturn`, OTP's `ERTS_BIF_YIELD_RETURN`).
+  Compression is not billed.
 - **BIF call reductions.** A direct call to a light BIF charges its entry; a
   tail call to one also charges the calling function's `return`, as OTP's
   loader expands it (`call_light_bif | deallocate | return`). A BIF reached

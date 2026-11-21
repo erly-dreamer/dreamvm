@@ -1595,7 +1595,10 @@ pub fn try_eval_core_bif_ic(
                 eval_term_to_binary_with_funs(env, atoms, arity, args_raw)
             };
             Some(match encoded {
-                Ok((result, simple)) => bill_term_to_binary(args_raw, result, units, simple),
+                Ok((result, simple)) => {
+                    let gc_due = env.heap.needs_gc;
+                    bill_term_to_binary(args_raw, result, units, simple, gc_due)
+                }
                 Err((e, c)) => Err(CoreBifFailure::Fast(e, c)),
             })
         }
@@ -3887,6 +3890,11 @@ enum YieldedSlices {
     Done(Result<RawWord, CoreBifFailure>),
     /// The turn's reductions ran out first.
     Unfinished,
+    /// The BIF gave up the rest of the turn without billing it
+    /// ([`CoreYieldStep::YieldReturn`]).
+    ///
+    /// [`CoreYieldStep::YieldReturn`]: dreamvm_core_bif::compat_v1_shim::CoreYieldStep::YieldReturn
+    GaveUp,
 }
 
 /// Runs `bif`'s slices against `reds`, the turn's remaining reductions, until
@@ -3922,11 +3930,16 @@ fn run_yielding_slices(
         }
         let budget = *reds;
         let YieldingBif { work, args, roots } = bif;
+        let mut gave_up = false;
         let slice = env.heap.with_bif_ctx(|ctx| {
             let mut resources = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
             match work.step_with_exports(ctx, atoms, &mut resources, roots, budget, live) {
                 CoreYieldStep::Yielded { reductions }
                 | CoreYieldStep::BudgetExhausted { reductions } => (reductions, None),
+                CoreYieldStep::YieldReturn { reductions } => {
+                    gave_up = true;
+                    (reductions, None)
+                }
                 CoreYieldStep::Complete { result, reductions } => (reductions, Some(Ok(result))),
                 CoreYieldStep::Failed {
                     err,
@@ -3964,6 +3977,9 @@ fn run_yielding_slices(
         *reds = reds.saturating_sub(spent.max(1));
         if let Some(done) = done {
             return YieldedSlices::Done(done);
+        }
+        if gave_up {
+            return YieldedSlices::GaveUp;
         }
     }
 }
@@ -4024,7 +4040,7 @@ fn park_or_finish_yielding_bif(
                 arity,
             )
         }
-        YieldedSlices::Unfinished => {
+        unfinished @ (YieldedSlices::Unfinished | YieldedSlices::GaveUp) => {
             let YieldingBif { work, args, roots } = *bif;
             let trap_mfa = match (work.trap_mfa(), env.atoms) {
                 (Some((m, f, a)), Some(atoms)) => (atoms.intern(m), atoms.intern(f), a),
@@ -4042,7 +4058,13 @@ fn park_or_finish_yielding_bif(
                     charges_return: is_tail,
                 });
             *env.pc = pc as u32;
-            *env.reductions_left = 0;
+            // A call that gave up the turn leaves the rest of it unspent, as
+            // `ERTS_VBUMP_ALL_REDS` does.
+            *env.reductions_left = if matches!(unfinished, YieldedSlices::GaveUp) {
+                *reds
+            } else {
+                0
+            };
             Err(TurnOutcome::YIELD)
         }
     }
@@ -8329,12 +8351,16 @@ const T2B_INLINE_REDUCTIONS: u64 = 64;
 /// ([`dreamvm_etf::core_wire::term_to_binary_units`]) as OTP's
 /// `erts_term_to_binary_int` does: two reductions for a `simple` one, and
 /// otherwise one plus the units at 32 a reduction, paid in slices parked in
-/// `erts_internal:term_to_binary_trap/1` when that is large.
+/// `erts_internal:term_to_binary_trap/1` when that is large. A call that
+/// trapped returns through `erlang:bif_return_trap/2` when a collection is
+/// due (`gc_due`), as `term_to_binary_trap_1` does when the result overruns
+/// the binary virtual heap.
 fn bill_term_to_binary(
     args_raw: &[RawWord],
     result: RawWord,
     units: u64,
     simple: bool,
+    gc_due: bool,
 ) -> Result<RawWord, CoreBifFailure> {
     if simple {
         dreamvm_core_bif::registry::charge_reductions(2);
@@ -8354,11 +8380,14 @@ fn bill_term_to_binary(
         dreamvm_core_heap::ProcWordVec::with_capacity_in(1, dreamvm_core_heap::OriginAlloc::new());
     roots.push(result);
     Err(CoreBifFailure::Yield(Box::new(YieldingBif {
-        work: Box::new(dreamvm_core_bif::yielding_paid::PaidWork::owing(
-            units,
-            T2B_UNITS_PER_REDUCTION,
-            Some(("erts_internal", "term_to_binary_trap", 1)),
-        )),
+        work: Box::new(
+            dreamvm_core_bif::yielding_paid::PaidWork::owing(
+                units,
+                T2B_UNITS_PER_REDUCTION,
+                Some(("erts_internal", "term_to_binary_trap", 1)),
+            )
+            .yielding_return(gc_due),
+        ),
         args,
         roots,
     })))
