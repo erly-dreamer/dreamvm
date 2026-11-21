@@ -50,6 +50,10 @@ An instruction-sampled symbol diff splits it in two parts:
 `msg` and `gc` pay for one header test in the slab walk and the larger
 `DetachedTerm`. The `cold_refs` vector grows it from 56 to 80 bytes.
 
+A follow-up keeps that list behind one pointer (`ColdCarriers`), which brings
+`DetachedTerm` back to 64 bytes. On `msg` it measured -0.09% against the
+inline vector, with an A/A control of -0.02%, and `res` did not change.
+
 ## Replay
 
 ```bash
