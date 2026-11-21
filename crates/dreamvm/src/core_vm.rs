@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use dreamvm_core_actor::DetachedTerm;
-use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTrace, PortTracer};
+use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{CodePath, CodeServer, EmbeddedFileType, HostWriteFn};
 use dreamvm_core_exec::{MultiSchedulerPool, SimCluster};
@@ -2442,7 +2442,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         atoms: &AtomTable,
         name_w: RawWord,
         opts_w: RawWord,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<RawWord, u32> {
         let res = heap
             .with_turn_read(name_w, |read, _| {
@@ -2459,7 +2459,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         caller_pid: RawWord,
         data: Option<&[u8]>,
         flags: u32,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<dreamvm_core_actor::io_port_driver::PortCmdResult, u32> {
         self.port_host
             .port_command(port, caller_pid, data, flags, traces)
@@ -2471,7 +2471,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         port: RawWord,
         caller_pid: RawWord,
         via_msg: bool,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
         let res = if via_msg {
             self.port_host
@@ -2495,7 +2495,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         port: RawWord,
         caller_pid: RawWord,
         reason: &DetachedTerm,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
         self.port_host
             .exit_port(port, caller_pid, reason, traces)
@@ -2508,16 +2508,23 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         caller_pid: RawWord,
         new_owner: RawWord,
         _via_msg: bool,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
         self.port_host
             .connect_owner(port, caller_pid, new_owner, traces)
             .map_err(|e| self.map_port_err(e))
     }
 
-    fn port_control(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+    fn port_control(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        cmd: u32,
+        data: &[u8],
+        traces: &mut dyn PortTraceSink,
+    ) -> Result<Vec<u8>, u32> {
         self.port_host
-            .port_control(port, cmd, data)
+            .port_control(port, caller_pid, cmd, data, traces)
             .map_err(|e| self.map_port_err(e))
     }
 
@@ -2699,7 +2706,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         &self,
         port: RawWord,
         pid: RawWord,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
         self.port_host
             .link_port(port, pid, traces)
@@ -2710,7 +2717,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         &self,
         port: RawWord,
         pid: RawWord,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
         self.port_host
             .unlink_port(port, pid, traces)

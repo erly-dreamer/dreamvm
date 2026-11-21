@@ -908,13 +908,12 @@ impl IoTrapHost for DirectoryIoTrapHost {
     }
 
     fn new_port_tracers(&self) -> Vec<PortTracer> {
-        let registry = lock_mutex(&self.dir.trace_registry);
-        registry
-            .new_ports
-            .iter()
-            .filter(|t| self.dir.is_alive(t.tracer))
-            .copied()
-            .collect()
+        if self.dir.monitor_flags.get() & crate::trace_registry::NEW_PORTS_TRACED == 0 {
+            return Vec::new();
+        }
+        let mut tracers = lock_mutex(&self.dir.trace_registry).new_ports.clone();
+        tracers.retain(|t| self.dir.is_alive_or_open(t.tracer));
+        tracers
     }
 
     fn deliver_port_trace(&self, event: PortTraceEvent) {
@@ -1331,6 +1330,7 @@ impl IoTrapHost for LocalIoTrapHost {
 }
 
 const ATOM_EINVAL: u32 = dreamvm_core_word::static_atom("einval");
+const ATOM_CONTROL: u32 = dreamvm_core_word::static_atom("control");
 
 /// `data` behind its `{packet, N}` header (`packet` is `0` for none), or `None`
 /// when `data` is too long for the header.
@@ -1418,9 +1418,21 @@ fn deliver_data(
     format: PortPacketFormat,
     data: &[u8],
 ) {
-    trace_send(host, port, tracers, owner, || {
-        port_trace::data_message(port, format, data)
-    });
+    let event = PortTraceEvent::new(
+        port,
+        tracers,
+        port_trace::flags::SEND,
+        port_trace::ATOM_SEND,
+        || {
+            vec![
+                port_trace::data_message(port, format, data),
+                port_trace::word(owner),
+            ]
+        },
+    );
+    if let Some(event) = event {
+        host.deliver_port_trace(event.data_send());
+    }
     host.deliver_port_data(owner, port, format, data);
 }
 
@@ -1779,6 +1791,8 @@ impl PortTable {
         };
 
         let port = pack_local_port(generation, local_id);
+        // Read before the slot lock: a port tracer's liveness reads the table.
+        let tracers = host.new_port_tracers();
         {
             let mut inner = lock_mutex(&slot_arc.inner);
             inner.alive = true;
@@ -1806,7 +1820,7 @@ impl PortTable {
             inner.emit_inet_reply = config.emit_inet_reply;
             inner.active_write_ticket = None;
             inner.driver = Some(Arc::new(driver));
-            inner.tracers = host.new_port_tracers();
+            inner.tracers = tracers;
             slot_arc.sync_probe(&inner);
         }
 
@@ -2994,20 +3008,30 @@ impl PortTable {
         }
     }
 
-    /// Reports an event of a traced port that the port host, not the table, emits.
-    pub fn trace_event(
+    /// `trace_port_send` for inbound data the port host delivers, which is not
+    /// traced once its receiver has exited.
+    pub fn trace_data(
         &self,
         port: RawWord,
-        flag: u32,
-        what: u32,
-        args: impl FnOnce() -> Vec<DetachedTerm>,
+        to: RawWord,
+        msg: impl FnOnce() -> DetachedTerm,
         host: &dyn IoTrapHost,
     ) {
         if !self.lookup_probe(port).is_traced() {
             return;
         }
-        if let Some(tracers) = self.tracing(port) {
-            trace(host, port, &tracers, flag, what, args);
+        let Some(tracers) = self.tracing(port) else {
+            return;
+        };
+        let event = PortTraceEvent::new(
+            port,
+            &tracers,
+            port_trace::flags::SEND,
+            port_trace::ATOM_SEND,
+            || vec![msg(), port_trace::word(to)],
+        );
+        if let Some(event) = event {
+            host.deliver_port_trace(event.data_send());
         }
     }
 
@@ -3039,14 +3063,36 @@ impl PortTable {
         })
     }
 
-    pub fn port_control(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, PortError> {
+    pub fn port_control(
+        &self,
+        port: RawWord,
+        caller: RawWord,
+        cmd: u32,
+        data: &[u8],
+        host: &dyn IoTrapHost,
+    ) -> Result<Vec<u8>, PortError> {
+        self.driver_control(port, caller, cmd, data, host)
+    }
+
+    /// `erts_port_control` (`io.c`): a traced port reports the request as
+    /// `'receive'` `{Caller, {control, {Cmd, Data}}}` and its reply as `send`
+    /// `{Port, {control, Reply}}` to the caller. (No driver DREAM implements has
+    /// OTP's `call` callback, so `port_call/3` reports nothing.)
+    fn driver_control(
+        &self,
+        port: RawWord,
+        caller: RawWord,
+        cmd: u32,
+        data: &[u8],
+        host: &dyn IoTrapHost,
+    ) -> Result<Vec<u8>, PortError> {
         let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
             return Err(PortError::BadArg);
         };
-        let drv = {
+        let (drv, tracers) = {
             let inner = lock_mutex(&slot.inner);
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
@@ -3054,9 +3100,28 @@ impl PortTable {
             let Some(drv) = inner.driver.as_ref().map(Arc::clone) else {
                 return Err(PortError::BadArg);
             };
-            drv
+            (drv, inner.tracers.clone())
         };
-        drv.control(cmd, data).map_err(|_| PortError::BadArg)
+        trace_receive(host, port, &tracers, caller, || {
+            port_trace::tuple_term(&[
+                port_trace::word(RawWord::atom(ATOM_CONTROL)),
+                port_trace::tuple_term(&[
+                    port_trace::word(RawWord::small(i64::from(cmd))),
+                    port_trace::binary_term(data),
+                ]),
+            ])
+        });
+        let reply = drv.control(cmd, data).map_err(|_| PortError::BadArg)?;
+        trace_send(host, port, &tracers, caller, || {
+            port_trace::tuple_term(&[
+                port_trace::word(port),
+                port_trace::tuple_term(&[
+                    port_trace::word(RawWord::atom(ATOM_CONTROL)),
+                    port_trace::binary_term(&reply),
+                ]),
+            ])
+        });
+        Ok(reply)
     }
 
     /// Whether `port`'s driver accepts `port_command(Port, Data, [force])`.

@@ -147,21 +147,30 @@ impl TraceRegistry {
     /// The `send` (or, with `receive`, the `'receive'`) pattern of a session; a
     /// session that no longer exists traces nothing.
     pub fn event_pattern(&self, session: Option<i64>, receive: bool) -> EventPattern {
-        let events = match session {
-            None => Some(&self.legacy_events),
-            Some(id) => self
-                .sessions
-                .iter()
-                .find(|s| s.weak_id == id)
-                .map(|s| &s.events),
-        };
-        events.map_or(EventPattern::Off, |e| {
+        self.session_events(session).map_or(EventPattern::Off, |e| {
             if receive {
                 e.receive.clone()
             } else {
                 e.send.clone()
             }
         })
+    }
+
+    /// Whether a session's `send` pattern is on (`send_tracing[..].on`), which
+    /// is all a port's `send` events consult.
+    pub fn send_tracing_on(&self, session: Option<i64>) -> bool {
+        self.session_events(session).is_some_and(|e| e.send.is_on())
+    }
+
+    fn session_events(&self, session: Option<i64>) -> Option<&EventPatterns> {
+        match session {
+            None => Some(&self.legacy_events),
+            Some(id) => self
+                .sessions
+                .iter()
+                .find(|s| s.weak_id == id)
+                .map(|s| &s.events),
+        }
     }
 
     pub fn session_mut(&mut self, name_atom: u32, weak_id: i64) -> Option<&mut TraceSession> {
@@ -219,19 +228,25 @@ impl TraceRegistry {
             .collect()
     }
 
-    /// The monitor flags hot paths consult, recomputed after every change.
+    /// The flags hot paths consult, recomputed after every change.
     pub fn monitor_flags(&self) -> u32 {
-        core::iter::once(&self.legacy_monitor)
-            .chain(self.sessions.iter().map(|s| &s.monitor))
-            .filter(|m| m.receiver.is_some())
-            .fold(0, |acc, m| {
-                acc | if m.busy_port { MONITOR_BUSY_PORT } else { 0 }
-                    | if m.busy_dist_port {
-                        MONITOR_BUSY_DIST_PORT
-                    } else {
-                        0
-                    }
-            })
+        let new_ports = if self.new_ports.is_empty() {
+            0
+        } else {
+            NEW_PORTS_TRACED
+        };
+        new_ports
+            | core::iter::once(&self.legacy_monitor)
+                .chain(self.sessions.iter().map(|s| &s.monitor))
+                .filter(|m| m.receiver.is_some())
+                .fold(0, |acc, m| {
+                    acc | if m.busy_port { MONITOR_BUSY_PORT } else { 0 }
+                        | if m.busy_dist_port {
+                            MONITOR_BUSY_DIST_PORT
+                        } else {
+                            0
+                        }
+                })
     }
 }
 
@@ -239,6 +254,8 @@ impl TraceRegistry {
 pub const MONITOR_BUSY_PORT: u32 = 1 << 0;
 /// [`TraceRegistry::monitor_flags`] bit: some session monitors `busy_dist_port`.
 pub const MONITOR_BUSY_DIST_PORT: u32 = 1 << 1;
+/// [`TraceRegistry::monitor_flags`] bit: some session traces `new_ports`.
+pub const NEW_PORTS_TRACED: u32 = 1 << 2;
 
 /// Relaxed mirror of [`TraceRegistry::monitor_flags`] for emit sites.
 #[derive(Debug, Default)]

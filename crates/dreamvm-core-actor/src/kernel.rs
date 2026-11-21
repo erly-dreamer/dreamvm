@@ -26,7 +26,7 @@ use dreamvm_core_word::{
 };
 
 use crate::io_port_driver::{PortCmdResult, PortNotice};
-use crate::port_trace::{AlreadyTraced, PortTrace, PortTracer};
+use crate::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use crate::{
     Actor, ActorSeqToken, ActorStatus, AsyncActorBody, DetachedSeqTraceToken, LocalTimerWheel,
     MonitorEntry, apply_trace_flags, gate_bits,
@@ -1516,7 +1516,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         atoms: &AtomTable,
         name_w: RawWord,
         opts_w: RawWord,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<RawWord, u32> {
         Err(ATOM_BADARG)
     }
@@ -1533,7 +1533,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         caller_pid: RawWord,
         data: Option<&[u8]>,
         flags: u32,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<PortCmdResult, u32> {
         Err(ATOM_BADARG)
     }
@@ -1545,7 +1545,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         port: RawWord,
         caller_pid: RawWord,
         reason: &DetachedTerm,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
         Err(ATOM_BADARG)
     }
@@ -1562,7 +1562,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         port: RawWord,
         caller_pid: RawWord,
         via_msg: bool,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
         Err(ATOM_BADARG)
     }
@@ -1574,13 +1574,20 @@ pub trait CoreSubsystemHooks: Send + Sync {
         caller_pid: RawWord,
         new_owner: RawWord,
         via_msg: bool,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
         Err(ATOM_BADARG)
     }
 
     /// `erlang:port_control/3` / `erts_internal:port_control/3`.
-    fn port_control(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+    fn port_control(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        cmd: u32,
+        data: &[u8],
+        traces: &mut dyn PortTraceSink,
+    ) -> Result<Vec<u8>, u32> {
         Err(ATOM_BADARG)
     }
 
@@ -1637,7 +1644,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         &self,
         port: RawWord,
         pid: RawWord,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
         Err(ATOM_BADARG)
     }
@@ -1647,7 +1654,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         &self,
         port: RawWord,
         pid: RawWord,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
         Err(ATOM_BADARG)
     }
@@ -2221,7 +2228,6 @@ pub struct PidSlotDirectory {
     /// Mirror of the registry's monitor flags for emit sites.
     pub monitor_flags: crate::trace_registry::MonitorFlags,
     seq_reset_epoch: AtomicU64,
-    trace_ts_counter: AtomicU64,
     virtual_clock_ms: AtomicU64,
     use_real_time: AtomicBool,
     real_time_origin: RwLock<Option<Instant>>,
@@ -2269,7 +2275,6 @@ impl PidSlotDirectory {
             trace_registry: Mutex::new(crate::trace_registry::TraceRegistry::default()),
             monitor_flags: crate::trace_registry::MonitorFlags::default(),
             seq_reset_epoch: AtomicU64::new(1),
-            trace_ts_counter: AtomicU64::new(1),
             virtual_clock_ms: AtomicU64::new(0),
             use_real_time: AtomicBool::new(false),
             real_time_origin: RwLock::new(None),
@@ -3054,11 +3059,6 @@ impl PidSlotDirectory {
 
     pub fn reset_seq_trace(&self) -> u64 {
         self.seq_reset_epoch.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    #[inline]
-    pub fn next_trace_ts_seq(&self) -> u64 {
-        self.trace_ts_counter.fetch_add(1, Ordering::Relaxed)
     }
 
     #[inline]

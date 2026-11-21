@@ -1202,22 +1202,32 @@ pub enum TraceTs {
     StrictMonotonic,
 }
 
-/// Builds a trace timestamp of `kind` on `owner`'s young heap. Every trace message
-/// takes the next value of the VM's one trace clock, so timestamps order the events.
-pub fn alloc_trace_ts(owner: &mut RegionOwner, dir: &PidSlotDirectory, kind: TraceTs) -> RawWord {
+/// Builds a trace timestamp of `kind` on `owner`'s young heap, as OTP's
+/// `write_timestamp` (`erl_trace.c`): `erlang:now/0`'s strictly increasing
+/// `{MegaSecs, Secs, MicroSecs}`, `erlang:monotonic_time(nanosecond)`, or that
+/// time paired with the next `erlang:unique_integer([monotonic])`.
+pub fn alloc_trace_ts(owner: &mut RegionOwner, kind: TraceTs) -> RawWord {
+    use dreamvm_core_heap::clock;
     use dreamvm_core_heap::region::ensure_proc_vec_space;
     use dreamvm_core_word::{SPACE_YOUNG, TAG_TUPLE};
-    let seq = dir.next_trace_ts_seq();
+    let monotonic_ns = || {
+        RawWord::small(
+            i64::try_from(clock::core_monotonic_epoch().elapsed().as_nanos()).unwrap_or(i64::MAX),
+        )
+    };
     let elems = match kind {
-        TraceTs::Monotonic => return RawWord::small((seq * 10) as i64),
-        TraceTs::Now => vec![
-            RawWord::small(1_700),
-            RawWord::small((seq / 1_000_000) as i64),
-            RawWord::small((seq % 1_000_000) as i64),
-        ],
+        TraceTs::Monotonic => return monotonic_ns(),
+        TraceTs::Now => {
+            let us = clock::erlang_now_us();
+            vec![
+                RawWord::small(us / 1_000_000_000_000),
+                RawWord::small(us / 1_000_000 % 1_000_000),
+                RawWord::small(us % 1_000_000),
+            ]
+        }
         TraceTs::StrictMonotonic => vec![
-            RawWord::small((seq * 10) as i64),
-            RawWord::small(seq as i64),
+            monotonic_ns(),
+            RawWord::small(clock::next_monotonic_unique()),
         ],
     };
     ensure_proc_vec_space(&mut owner.young, owner.young_top, 1 + elems.len());

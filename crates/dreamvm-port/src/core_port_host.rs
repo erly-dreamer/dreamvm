@@ -28,7 +28,9 @@ use dreamvm_core_actor::io_port_driver::{
     PortSyncProbeResult, PortTable, SyncWriteOutcome, deliver_port_notices,
 };
 use dreamvm_core_actor::kernel::{DetachedTerm, PidSlotDirectory, ProcessSlab, SignalEnvelope};
-use dreamvm_core_actor::port_trace::{self, AlreadyTraced, PortTrace, PortTracer, TraceCollector};
+use dreamvm_core_actor::port_trace::{
+    self, AlreadyTraced, PortTraceEvent, PortTraceSink, PortTracer, TraceCollector,
+};
 use dreamvm_core_heap::etf_wire::{RawWordSource, ScalarPair};
 use dreamvm_core_heap::origin_alloc::{OriginAlloc, Processes};
 use dreamvm_core_heap::region::{alloc_tracked_bin_box, pack_bytes_le_into_proc_vec};
@@ -903,48 +905,55 @@ impl CorePortHost {
         name_word: RawWord,
         opts_word: RawWord,
         atoms: &AtomTable,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<RawWord, CorePortErr> {
         let (name, opts) =
             parse_core_open_port_args(src, name_word, opts_word, atoms, &self.atoms)?;
         let command = name.command();
+        // The tracing the port inherits from `new_ports`, read before the port
+        // opens so a port that closes at once still reports its opening.
+        let tracers = self.trap_host.new_port_tracers();
         let port = self.open_port(sched_home, owner_pid, name, opts)?;
-        // A port that inherits `new_ports` tracing reports its opening
-        // (`erts_open_driver`) and then its link to the opener (`open_port/2`).
+        // `erts_open_driver` reports the opening, then `open_port/2` the link
+        // to the opener.
+        let open = PortTraceEvent::new(
+            port,
+            &tracers,
+            port_trace::flags::PORTS,
+            port_trace::ATOM_OPEN,
+            || {
+                // The name's bytes as a Latin-1 atom, cut to the longest atom
+                // (`erts_atom_put(.., ERTS_ATOM_ENC_LATIN1, 1)`).
+                let name: String = command.bytes().take(255).map(char::from).collect();
+                vec![
+                    port_trace::word(owner_pid),
+                    port_trace::word(RawWord::atom(atoms.intern(&name))),
+                ]
+            },
+        );
+        let linked = PortTraceEvent::new(
+            port,
+            &tracers,
+            port_trace::flags::PORTS,
+            port_trace::ATOM_GETTING_LINKED,
+            || vec![port_trace::word(owner_pid)],
+        );
         self.in_call(traces, |host| {
-            self.table.trace_event(
-                port,
-                port_trace::flags::PORTS,
-                port_trace::ATOM_OPEN,
-                || {
-                    // OTP truncates a long port name to the longest atom.
-                    let name: String = command.chars().take(255).collect();
-                    vec![
-                        port_trace::word(owner_pid),
-                        port_trace::word(RawWord::atom(atoms.intern(&name))),
-                    ]
-                },
-                host,
-            );
-            self.table.trace_event(
-                port,
-                port_trace::flags::PORTS,
-                port_trace::ATOM_GETTING_LINKED,
-                || vec![port_trace::word(owner_pid)],
-                host,
-            );
+            open.into_iter()
+                .chain(linked)
+                .for_each(|event| host.deliver_port_trace(event));
         });
         Ok(port)
     }
 
-    /// Runs a process's call into the port table with a host that keeps the
-    /// port's trace messages in `traces`, for the caller to deliver after the
-    /// trace events of its own call.
-    fn in_call<R>(&self, traces: &mut Vec<PortTrace>, f: impl FnOnce(&dyn IoTrapHost) -> R) -> R {
-        let host = TraceCollector::new(&self.trap_host);
-        let res = f(&host);
-        traces.extend(host.into_traces());
-        res
+    /// Runs a process's call into the port table with a host that hands the
+    /// port's trace messages to `traces` as the port reports them.
+    fn in_call<R>(
+        &self,
+        traces: &mut dyn PortTraceSink,
+        f: impl FnOnce(&dyn IoTrapHost) -> R,
+    ) -> R {
+        f(&TraceCollector::new(&self.trap_host, traces))
     }
 
     /// `erlang:trace(Port, How, Flags)` for one session; `None` for a closed port.
@@ -957,8 +966,13 @@ impl CorePortHost {
         tracer: RawWord,
     ) -> Option<Result<(), AlreadyTraced>> {
         let dir = &self.trap_host.dir;
+        // The table probe takes no slot lock, so a port may trace itself.
+        let tracer_alive = |t: RawWord| match t.as_port() {
+            Some(_) => self.table.lookup_probe(t).is_alive(),
+            None => dir.is_alive(t),
+        };
         self.table
-            .set_tracing(port, session, on, mask, tracer, |t| dir.is_alive(t))
+            .set_tracing(port, session, on, mask, tracer, tracer_alive)
     }
 
     /// The sessions tracing a live port.
@@ -1395,7 +1409,7 @@ impl CorePortHost {
         caller_pid: RawWord,
         data: Option<&[u8]>,
         flags: u32,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<PortCmdResult, CorePortErr> {
         let packet = match lock_poisoned(&self.metas).get(&port.0).map(|m| m.framing) {
             Some(CorePortFraming::Packet(width)) => width,
@@ -1463,7 +1477,7 @@ impl CorePortHost {
         port: RawWord,
         caller_pid: RawWord,
         reason: &DetachedTerm,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), CorePortErr> {
         self.in_call(traces, |host| {
             self.table.exit_port(port, caller_pid, reason, host)
@@ -1495,7 +1509,7 @@ impl CorePortHost {
         &self,
         port: RawWord,
         caller_pid: RawWord,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), CorePortErr> {
         self.in_call(traces, |host| {
             // `port_sig_close` reports the request before the port terminates.
@@ -1521,7 +1535,7 @@ impl CorePortHost {
         &self,
         port: RawWord,
         caller_pid: RawWord,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), CorePortErr> {
         self.in_call(traces, |host| {
             self.table
@@ -1540,10 +1554,15 @@ impl CorePortHost {
     pub fn port_control(
         &self,
         port: RawWord,
+        caller_pid: RawWord,
         command: u32,
         data: &[u8],
+        traces: &mut dyn PortTraceSink,
     ) -> Result<Vec<u8>, CorePortErr> {
-        Ok(self.table.port_control(port, command, data)?)
+        Ok(self.in_call(traces, |host| {
+            self.table
+                .port_control(port, caller_pid, command, data, host)
+        })?)
     }
 
     /// Whether `erlang:port_control/3` on `port` answers a binary instead of a byte list.
@@ -1641,7 +1660,7 @@ impl CorePortHost {
         port: RawWord,
         caller_pid: RawWord,
         new_owner_pid: RawWord,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), CorePortErr> {
         Ok(self.in_call(traces, |host| {
             self.table
@@ -1657,7 +1676,7 @@ impl CorePortHost {
         &self,
         port: RawWord,
         pid: RawWord,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), CorePortErr> {
         Ok(self.in_call(traces, |host| self.table.link_port(port, pid, host))?)
     }
@@ -1670,7 +1689,7 @@ impl CorePortHost {
         &self,
         port: RawWord,
         pid: RawWord,
-        traces: &mut Vec<PortTrace>,
+        traces: &mut dyn PortTraceSink,
     ) -> Result<(), CorePortErr> {
         Ok(self.in_call(traces, |host| self.table.unlink_port(port, pid, host))?)
     }
@@ -2230,7 +2249,8 @@ fn deliver_port_line_data(
     send_from_port(table, host, owner, port, payload);
 }
 
-/// Sends `payload` from `port` to `owner`, reporting it to the port's `send` tracers.
+/// Sends inbound data `payload` from `port` to `owner`, reporting it to the
+/// port's `send` tracers.
 fn send_from_port(
     table: &PortTable,
     host: &DirectoryIoTrapHost,
@@ -2238,7 +2258,7 @@ fn send_from_port(
     port: RawWord,
     payload: DetachedTerm,
 ) {
-    table.trace_send(port, owner, || payload.clone(), host);
+    table.trace_data(port, owner, || payload.clone(), host);
     let _ = host.dir.send_signal(
         owner,
         SignalEnvelope::Message {

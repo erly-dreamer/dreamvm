@@ -1290,7 +1290,10 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
         table.recv_passive(p_zero, owner_pid),
         Err(PortError::BadArg)
     );
-    assert_eq!(table.port_control(p_zero, 1, b""), Err(PortError::BadArg));
+    assert_eq!(
+        table.port_control(p_zero, owner_pid, 1, b"", &host),
+        Err(PortError::BadArg)
+    );
     assert_eq!(table.port_call(p_zero, 1, b""), Err(PortError::BadArg));
 
     // Re-entrant `Custom` driver calling `table.port_info` inside `control`/`call` (`MINOR-1`)
@@ -1327,7 +1330,9 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
         .unwrap();
     *custom_drv.port_cell.lock().unwrap() = Some(p_custom);
     assert_eq!(
-        table.port_control(p_custom, 42, b"ok").unwrap(),
+        table
+            .port_control(p_custom, owner_pid, 42, b"ok", &host)
+            .unwrap(),
         vec![42, 1]
     );
     assert_eq!(table.port_call(p_custom, 7, b"ok").unwrap(), vec![7, 1]);

@@ -18,6 +18,14 @@
 //! traced port (link, unlink, command, data, connect, close, exit), `new_ports`
 //! inheritance, `trace_info/2` on a port and `new_ports`, a dead port, and a
 //! second tracer, in OTP's order (`erl_trace.c` `trace_port*`, `io.c`).
+//!
+//! `port_trace_edges_match_pinned_otp` covers the rest of `erl_trace.c`'s
+//! port rules. `port_control/3` reports its request and the spawn driver's
+//! refusal, and `port_call/3` reports nothing. A session with its `send`
+//! pattern off sees no port `send`. A command's `'receive'` precedes the echo
+//! the port reads back. The test also checks the three timestamp kinds, a
+//! port as tracer, data for an owner that has exited (not traced) and the
+//! Latin-1 name of the `open` event.
 
 mod support;
 
@@ -232,6 +240,129 @@ fn port_trace_events_match_pinned_otp() {
         &code_dir,
         &[],
         "dream_port_trace_events:main().",
+        &[],
+        12,
+    );
+}
+
+const EDGES_SRC: &str = r#"-module(dream_port_trace_edges).
+-export([main/0]).
+
+line(Label, Value) -> io:format("~s -> ~0p~n", [Label, Value]).
+
+shape(Me, Port, T) when is_tuple(T) ->
+    list_to_tuple([shape(Me, Port, E) || E <- tuple_to_list(T)]);
+shape(Me, _Port, Me) -> me;
+shape(_Me, Port, Port) -> port;
+shape(_Me, _Port, X) when is_pid(X) -> pid;
+shape(_Me, _Port, X) when is_port(X) -> other_port;
+shape(_Me, _Port, X) -> X.
+
+events(Me, Port) ->
+    Ref = erlang:trace_delivered(all),
+    receive {trace_delivered, all, Ref} -> ok end,
+    drain(Me, Port, []).
+drain(Me, Port, Acc) ->
+    receive
+        T when element(1, T) =:= trace orelse element(1, T) =:= trace_ts,
+               element(2, T) =:= Port ->
+            drain(Me, Port, [T | Acc])
+    after 0 -> lists:reverse(Acc)
+    end.
+shaped(Me, Port) -> [shape(Me, Port, T) || T <- events(Me, Port)].
+
+open() -> open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]).
+
+%% The timestamp a trace_ts message ends with, reduced to its kind.
+ts_kind({_, _, _} = Now) ->
+    {Mega, S, Us} = Now,
+    {now, is_integer(Mega) andalso Mega > 1000, S < 1000000, Us < 1000000};
+ts_kind({Mono, Unique}) when is_integer(Mono), is_integer(Unique) ->
+    {strict_monotonic, abs(erlang:monotonic_time(nanosecond) - Mono) < 10000000000};
+ts_kind(Mono) when is_integer(Mono) ->
+    {monotonic, abs(erlang:monotonic_time(nanosecond) - Mono) < 10000000000}.
+
+main() ->
+    Me = self(),
+    %% port_control reports the request, then fails in the spawn driver;
+    %% port_call has no driver callback and reports nothing.
+    P = open(),
+    1 = erlang:trace(P, true, [ports, send, 'receive', {tracer, Me}]),
+    line("control", try erlang:port_control(P, 99, <<"x">>) catch C1:R1 -> {C1, R1} end),
+    line("call", try erlang:port_call(P, 99, <<>>) catch C2:R2 -> {C2, R2} end),
+    line("control_events", shaped(Me, P)),
+
+    %% A session whose send pattern is off sees no port send event.
+    line("send_off", erlang:trace_pattern(send, false, [])),
+    true = port_command(P, <<"q">>),
+    receive {P, {data, <<"q">>}} -> ok end,
+    line("send_off_events", shaped(Me, P)),
+    line("send_on", erlang:trace_pattern(send, true, [])),
+    true = port_command(P, <<"r">>),
+    receive {P, {data, <<"r">>}} -> ok end,
+    line("send_on_events", shaped(Me, P)),
+    true = erlang:port_close(P),
+    _ = events(Me, P),
+
+    %% Timestamps are real clock readings.
+    TsKinds = [begin
+        Q = open(),
+        1 = erlang:trace(Q, true, [ports, Flag, {tracer, Me}]),
+        true = erlang:port_close(Q),
+        [{trace_ts, Q, closed, normal, Ts}] = events(Me, Q),
+        ts_kind(Ts)
+    end || Flag <- [timestamp, monotonic_timestamp, strict_monotonic_timestamp]],
+    line("timestamps", TsKinds),
+
+    %% A port can be another port's tracer.
+    TP = open_port({spawn, "cat >/dev/null"}, [binary, out]),
+    S = open(),
+    line("port_tracer", erlang:trace(S, true, [ports, {tracer, TP}])),
+    line("port_tracer_info", shape(Me, S, erlang:trace_info(S, tracer)) =:= {tracer, other_port}),
+    line("port_tracer_flags", erlang:trace_info(S, flags)),
+    true = erlang:port_close(S),
+    true = erlang:port_close(TP),
+
+    %% Inbound data for an owner that has exited is not traced.
+    Parent = self(),
+    Owner = spawn(fun() ->
+        O = open_port({spawn, "sleep 0.3; echo hi"}, [binary]),
+        true = unlink(O),
+        1 = erlang:trace(O, true, [send, {tracer, Parent}]),
+        Parent ! {port, O}
+    end),
+    O = receive {port, Port0} -> Port0 end,
+    ORef = monitor(process, Owner),
+    receive {'DOWN', ORef, _, _, _} -> ok end,
+    timer:sleep(600),
+    line("dead_owner_events", shaped(Me, O)),
+    _ = (try erlang:port_close(O) catch error:badarg -> true end),
+
+    %% The open event names the port by its bytes read as Latin-1.
+    0 = erlang:trace(new_ports, true, [ports, {tracer, Me}]),
+    N = open_port({spawn, "true caf" ++ [233]}, [binary]),
+    0 = erlang:trace(new_ports, false, [ports]),
+    line("open_name", [element(5, T) || T <- shaped(Me, N), element(3, T) =:= open]),
+    halt(0).
+"#;
+
+#[test]
+fn port_trace_edges_match_pinned_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let code_dir = tempdir("port-trace-edges");
+    erlc(
+        &otp_root.join("bin").join("erlc"),
+        &code_dir,
+        &[("dream_port_trace_edges", EDGES_SRC)],
+    );
+    support::assert_erl_eval_matches_otp(
+        "port trace edges",
+        &otp_root,
+        &code_dir,
+        &[],
+        "dream_port_trace_edges:main().",
         &[],
         12,
     );

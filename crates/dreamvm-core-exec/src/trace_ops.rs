@@ -73,46 +73,28 @@ fn session_entry(
     }
 }
 
-fn alloc_ts_on_owner(
-    owner: &mut RegionOwner,
-    dir: &dreamvm_core_actor::PidSlotDirectory,
-    trace_flags: u32,
-) -> Option<RawWord> {
-    if (trace_flags & actor_trace_flags::TF_TS_MASK) == 0 {
-        return None;
-    }
-    let seq = dir.next_trace_ts_seq();
-    if (trace_flags & actor_trace_flags::TF_TS_NOW) != 0 {
-        ensure_proc_vec_space(&mut owner.young, owner.young_top, 4);
-        let idx = owner.young_top;
-        owner.young[idx] = RawWord::tuple_header(3);
-        owner.young[idx + 1] = RawWord::small(1_700);
-        owner.young[idx + 2] = RawWord::small((seq / 1_000_000) as i64);
-        owner.young[idx + 3] = RawWord::small((seq % 1_000_000) as i64);
-        owner.young_top = idx + 4;
-        Some(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx))
+fn alloc_ts_on_owner(owner: &mut RegionOwner, trace_flags: u32) -> Option<RawWord> {
+    use dreamvm_core_actor::TraceTs;
+    let kind = if (trace_flags & actor_trace_flags::TF_TS_NOW) != 0 {
+        TraceTs::Now
     } else if (trace_flags & actor_trace_flags::TF_TS_STRICT) != 0 {
-        ensure_proc_vec_space(&mut owner.young, owner.young_top, 3);
-        let idx = owner.young_top;
-        owner.young[idx] = RawWord::tuple_header(2);
-        owner.young[idx + 1] = RawWord::small((seq * 10) as i64);
-        owner.young[idx + 2] = RawWord::small(seq as i64);
-        owner.young_top = idx + 3;
-        Some(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx))
+        TraceTs::StrictMonotonic
+    } else if (trace_flags & actor_trace_flags::TF_TS_MONO) != 0 {
+        TraceTs::Monotonic
     } else {
-        Some(RawWord::small((seq * 10) as i64))
-    }
+        return None;
+    };
+    Some(dreamvm_core_actor::alloc_trace_ts(owner, kind))
 }
 
 fn build_trace_detached_on_owner(
     owner: &mut RegionOwner,
     atoms: &AtomTable,
-    dir: &dreamvm_core_actor::PidSlotDirectory,
     tracee_pid: RawWord,
     trace_flags: u32,
     tag_and_rest: &[RawWord],
 ) -> DetachedTerm {
-    let ts_opt = alloc_ts_on_owner(owner, dir, trace_flags);
+    let ts_opt = alloc_ts_on_owner(owner, trace_flags);
     let head_atom = if ts_opt.is_some() {
         atoms.intern("trace_ts")
     } else {
@@ -139,7 +121,6 @@ fn build_trace_detached_on_owner(
 pub fn build_exit_trace_detached(
     owner: &mut RegionOwner,
     atoms: &AtomTable,
-    dir: &dreamvm_core_actor::PidSlotDirectory,
     tracee_pid: RawWord,
     trace_flags: u32,
     reason: &DetachedTerm,
@@ -149,7 +130,6 @@ pub fn build_exit_trace_detached(
     build_trace_detached_on_owner(
         owner,
         atoms,
-        dir,
         tracee_pid,
         trace_flags,
         &[exit_atom, reason_w],
@@ -174,7 +154,6 @@ pub fn emit_proc_trace_event(
         let det = build_trace_detached_on_owner(
             env.heap,
             atoms,
-            kctx.dir,
             env.self_pid,
             trace_flags,
             &[tag_w, data_word],
@@ -186,17 +165,48 @@ pub fn emit_proc_trace_event(
     }
 }
 
-/// Queues the trace messages a port reported during the running process's call
-/// into it, after the trace events the call itself queued.
-pub fn push_port_traces(
-    kctx: &mut KernelTurnCtx<'_>,
-    traces: Vec<dreamvm_core_actor::port_trace::PortTrace>,
-) {
-    kctx.events
-        .extend(traces.into_iter().map(|t| KernelTurnEvent::TraceDeliver {
-            tracer: t.tracer,
-            payload: t.payload,
-        }));
+/// The [`PortTraceSink`] for a process's call into the port host.
+///
+/// OTP runs the port in line, so its events reach a process tracer at once,
+/// ahead of what the port does next on its own (echoed data, say). A tracer
+/// this turn already signals gets them after those signals instead.
+///
+/// [`PortTraceSink`]: dreamvm_core_actor::port_trace::PortTraceSink
+pub struct TurnPortTraces<'k> {
+    events: &'k mut Vec<KernelTurnEvent>,
+    dir: &'k dreamvm_core_actor::PidSlotDirectory,
+}
+
+/// The sink for port traces reported during this turn.
+pub fn port_traces<'k>(kctx: &'k mut KernelTurnCtx<'_>) -> TurnPortTraces<'k> {
+    TurnPortTraces {
+        events: &mut *kctx.events,
+        dir: kctx.dir,
+    }
+}
+
+impl dreamvm_core_actor::port_trace::PortTraceSink for TurnPortTraces<'_> {
+    fn port_trace(&mut self, trace: dreamvm_core_actor::port_trace::PortTrace) {
+        let queued = trace.tracer.as_pid().is_none()
+            || self
+                .events
+                .iter()
+                .any(|e| e.target().is_none_or(|to| to == trace.tracer));
+        if queued {
+            self.events.push(KernelTurnEvent::TraceDeliver {
+                tracer: trace.tracer,
+                payload: trace.payload,
+            });
+        } else {
+            let _ = self.dir.send_signal(
+                trace.tracer,
+                dreamvm_core_actor::kernel::SignalEnvelope::Message {
+                    from: trace.port,
+                    payload: trace.payload,
+                },
+            );
+        }
+    }
 }
 
 /// `monitor_busy_port` (`erl_trace.c`), called from `erts_suspend` once a busy
@@ -237,7 +247,7 @@ pub fn run_gc_with_trace(
 ) {
     gc_fn(env);
     if let (Some(kc), Some(atoms), Some(cold)) = (kctx, env.atoms, env.cold_suspended.as_mut()) {
-        for (tracer, payload) in take_gc_traces(cold, atoms, kc.dir, env.self_pid) {
+        for (tracer, payload) in take_gc_traces(cold, atoms, env.self_pid) {
             kc.events
                 .push(KernelTurnEvent::TraceDeliver { tracer, payload });
         }
@@ -291,7 +301,6 @@ pub(crate) fn record_gc_trace(
 pub fn take_gc_traces(
     cold: &mut dreamvm_core_actor::ColdSuspendedState,
     atoms: &AtomTable,
-    dir: &dreamvm_core_actor::PidSlotDirectory,
     tracee: RawWord,
 ) -> Vec<(RawWord, DetachedTerm)> {
     if cold.pending_gc_traces.is_empty() {
@@ -319,7 +328,6 @@ pub fn take_gc_traces(
         let payload = build_trace_detached_on_owner(
             &mut scratch,
             atoms,
-            dir,
             tracee,
             ev.trace_flags,
             &[RawWord::atom(ev.tag), list],
@@ -429,7 +437,6 @@ pub fn on_call_traced(
             build_trace_detached_on_owner(
                 env.heap,
                 atoms,
-                kctx.dir,
                 env.self_pid,
                 trace_flags,
                 &[call_atom, mfa_tup, extra_w],
@@ -438,7 +445,6 @@ pub fn on_call_traced(
             build_trace_detached_on_owner(
                 env.heap,
                 atoms,
-                kctx.dir,
                 env.self_pid,
                 trace_flags,
                 &[call_atom, mfa_tup],
@@ -518,7 +524,6 @@ pub fn on_return_traced(
             let det = build_trace_detached_on_owner(
                 env.heap,
                 atoms,
-                kctx.dir,
                 env.self_pid,
                 trace_flags,
                 &[ret_from_atom, mfa_tup, ret_now],
@@ -549,7 +554,6 @@ pub fn on_return_traced(
             let det = build_trace_detached_on_owner(
                 env.heap,
                 atoms,
-                kctx.dir,
                 env.self_pid,
                 trace_flags,
                 &[RawWord::atom(atoms.intern("return_to")), where_w],
@@ -643,7 +647,6 @@ pub fn unwind_exception_traces(
         let det = build_trace_detached_on_owner(
             env.heap,
             atoms,
-            kc.dir,
             env.self_pid,
             trace_flags,
             &[exc_from_atom, mfa_reloc, exc_pair],
@@ -810,14 +813,8 @@ pub fn emit_send_trace(
         let (msg, to) = (env.saved_words[base], env.saved_words[base + 1]);
         let mut fields = vec![RawWord::atom(op), msg, to];
         fields.extend(extra);
-        let det = build_trace_detached_on_owner(
-            env.heap,
-            atoms,
-            kctx.dir,
-            env.self_pid,
-            trace_flags,
-            &fields,
-        );
+        let det =
+            build_trace_detached_on_owner(env.heap, atoms, env.self_pid, trace_flags, &fields);
         kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: tracer_pid,
             payload: det,
@@ -922,7 +919,7 @@ pub fn build_receive_trace(
         };
         let mut fields = vec![RawWord::atom(atoms.intern("receive")), msg_word];
         fields.extend(extra);
-        let det = build_trace_detached_on_owner(heap, atoms, dir, pid, flags, &fields);
+        let det = build_trace_detached_on_owner(heap, atoms, pid, flags, &fields);
         out.push((tracer, det));
     }
     out
@@ -1797,16 +1794,18 @@ fn eval_erlang_trace(
             }
         }
         if new && otp_mask & flags::PORT_TRACEE_FLAGS != 0 && !names_procs {
-            kctx.dir
+            let mut registry = kctx
+                .dir
                 .trace_registry
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .change_new_ports(
-                    session,
-                    how,
-                    otp_mask & flags::PORT_TRACEE_FLAGS,
-                    port_tracer,
-                );
+                .unwrap_or_else(|e| e.into_inner());
+            registry.change_new_ports(
+                session,
+                how,
+                otp_mask & flags::PORT_TRACEE_FLAGS,
+                port_tracer,
+            );
+            kctx.dir.monitor_flags.set(registry.monitor_flags());
         }
         return Ok(RawWord::small(matches));
     }
@@ -2310,7 +2309,7 @@ fn eval_trace_info(
     };
     if let Some(entry) = port_entry {
         // A tracer that has exited traces nothing (`erts_is_tracer_ref_proc_enabled`).
-        let entry = entry.filter(|t| kctx.dir.is_alive(t.tracer));
+        let entry = entry.filter(|t| kctx.dir.is_alive_or_open(t.tracer));
         let value = match item_name.as_str() {
             "flags" => {
                 // `build_trace_flags_term` conses the flags in its own order.

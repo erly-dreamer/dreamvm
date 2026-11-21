@@ -40,7 +40,6 @@ pub const ATOM_CONNECTED: u32 = static_atom("connected");
 pub const ATOM_DATA: u32 = static_atom("data");
 pub const ATOM_TCP: u32 = static_atom("tcp");
 pub const ATOM_SEND: u32 = static_atom("send");
-pub const ATOM_SEND_TO_NON_EXISTING_PROCESS: u32 = static_atom("send_to_non_existing_process");
 pub const ATOM_RECEIVE: u32 = static_atom("receive");
 pub const ATOM_GETTING_LINKED: u32 = static_atom("getting_linked");
 pub const ATOM_GETTING_UNLINKED: u32 = static_atom("getting_unlinked");
@@ -110,6 +109,9 @@ pub struct PortTraceEvent {
     pub tracers: Vec<PortTracer>,
     pub what: u32,
     pub args: Vec<DetachedTerm>,
+    /// Inbound data, which OTP traces only to a receiver that still exists
+    /// (`deliver_read_message`, `io.c`).
+    pub data_send: bool,
 }
 
 impl PortTraceEvent {
@@ -132,18 +134,43 @@ impl PortTraceEvent {
             tracers,
             what,
             args: args(),
+            data_send: false,
         })
     }
 
+    /// Marks a `send` of inbound data, which is not traced once its receiver
+    /// has exited.
+    #[must_use]
+    pub fn data_send(mut self) -> Self {
+        self.data_send = true;
+        self
+    }
+
     /// The message for each tracer: `{trace, Port, What, Args...}`, or
-    /// `{trace_ts, ..., Ts}` for a tracer with a timestamp flag. A `send` to a
-    /// process that has exited is `send_to_non_existing_process`.
+    /// `{trace_ts, ..., Ts}` for a tracer with a timestamp flag. A port's other
+    /// sends are traced as `send` even to a process that has exited
+    /// (`trace_port_send(.., 1)`).
     pub fn messages<'a>(
         &'a self,
         dir: &'a PidSlotDirectory,
         trace_ts_atom: u32,
     ) -> impl Iterator<Item = PortTrace> + 'a {
-        self.tracers.iter().map(move |t| {
+        let receiver_gone = self.data_send
+            && matches!(self.args.get(1), Some(DetachedTerm::Immediate(to)) if !dir.is_alive(*to));
+        let tracers: Vec<PortTracer> = if receiver_gone {
+            Vec::new()
+        } else if self.what == ATOM_SEND {
+            // `trace_port_send` skips a session whose `send` pattern is off.
+            let registry = crate::io_port_driver::lock_mutex(&dir.trace_registry);
+            self.tracers
+                .iter()
+                .filter(|t| registry.send_tracing_on(t.session))
+                .copied()
+                .collect()
+        } else {
+            self.tracers.clone()
+        };
+        tracers.into_iter().map(move |t| {
             let mut owner = RegionOwner::with_capacity(32, 0);
             // OTP's `ERTS_TFLGS2TSTYPE` takes the lowest timestamp bit.
             let ts = [
@@ -159,22 +186,14 @@ impl PortTraceEvent {
             } else {
                 ATOM_TRACE
             };
-            // `trace_port_send` names a receiver that no longer exists.
-            let what = match self.args.get(1) {
-                Some(DetachedTerm::Immediate(to))
-                    if self.what == ATOM_SEND && !dir.is_alive(*to) =>
-                {
-                    ATOM_SEND_TO_NON_EXISTING_PROCESS
-                }
-                _ => self.what,
-            };
-            let mut elems = vec![RawWord::atom(head), self.port, RawWord::atom(what)];
+            let mut elems = vec![RawWord::atom(head), self.port, RawWord::atom(self.what)];
             elems.extend(self.args.iter().map(|a| a.materialize_into(&mut owner)));
             if let Some(kind) = ts {
-                elems.push(alloc_trace_ts(&mut owner, dir, kind));
+                elems.push(alloc_trace_ts(&mut owner, kind));
             }
             let tuple = push_tuple(&mut owner, &elems);
             PortTrace {
+                port: self.port,
                 tracer: t.tracer,
                 payload: DetachedTerm::from_owner(&mut owner, tuple),
             }
@@ -185,6 +204,7 @@ impl PortTraceEvent {
 /// A port trace message ready for its tracer.
 #[derive(Clone, Debug)]
 pub struct PortTrace {
+    pub port: RawWord,
     pub tracer: RawWord,
     pub payload: DetachedTerm,
 }
@@ -243,29 +263,35 @@ pub const fn word(w: RawWord) -> DetachedTerm {
     DetachedTerm::immediate(w)
 }
 
-/// An [`IoTrapHost`] for a process's call into the port host. It keeps the
-/// trace messages the port reports, which the caller delivers after the trace
-/// events of its own call: OTP runs such a port signal in line, so the tracer
-/// sees `{trace, Pid, link, Port}` before `{trace, Port, getting_linked, Pid}`.
-/// Everything else goes straight to `inner`.
+/// Where the trace messages go that a port reports during a process's call
+/// into the port host. The caller decides their order against its own events:
+/// OTP runs such a port signal in line, so the tracer sees
+/// `{trace, Pid, link, Port}` before `{trace, Port, getting_linked, Pid}`.
+pub trait PortTraceSink: Send {
+    fn port_trace(&mut self, trace: PortTrace);
+}
+
+/// Keeps the messages, for a caller that delivers them itself.
+impl PortTraceSink for Vec<PortTrace> {
+    fn port_trace(&mut self, trace: PortTrace) {
+        self.push(trace);
+    }
+}
+
+/// An [`IoTrapHost`] for a process's call into the port host. The trace
+/// messages the port reports go to a [`PortTraceSink`] as they happen;
+/// everything else goes straight to `inner`.
 pub struct TraceCollector<'a> {
     inner: &'a DirectoryIoTrapHost,
-    traces: Mutex<Vec<PortTrace>>,
+    sink: Mutex<&'a mut dyn PortTraceSink>,
 }
 
 impl<'a> TraceCollector<'a> {
-    pub fn new(inner: &'a DirectoryIoTrapHost) -> Self {
+    pub fn new(inner: &'a DirectoryIoTrapHost, sink: &'a mut dyn PortTraceSink) -> Self {
         Self {
             inner,
-            traces: Mutex::new(Vec::new()),
+            sink: Mutex::new(sink),
         }
-    }
-
-    /// The trace messages kept so far.
-    pub fn into_traces(self) -> Vec<PortTrace> {
-        self.traces
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -344,8 +370,10 @@ impl IoTrapHost for TraceCollector<'_> {
         self.inner.resume_busy_waiter(waiter_pid, port_word);
     }
     fn deliver_port_trace(&self, event: PortTraceEvent) {
-        let messages = event.messages(&self.inner.dir, self.inner.atoms.trace_ts);
-        crate::io_port_driver::lock_mutex(&self.traces).extend(messages);
+        let mut sink = crate::io_port_driver::lock_mutex(&self.sink);
+        for trace in event.messages(&self.inner.dir, self.inner.atoms.trace_ts) {
+            sink.port_trace(trace);
+        }
     }
     fn new_port_tracers(&self) -> Vec<PortTracer> {
         self.inner.new_port_tracers()

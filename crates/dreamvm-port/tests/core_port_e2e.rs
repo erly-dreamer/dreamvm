@@ -119,7 +119,7 @@ fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
 
     assert!(host.lookup_probe(port).is_alive());
     let os_pid_bytes = host
-        .port_control(port, CORE_PORT_CTRL_OS_PID, &[])
+        .port_control(port, owner_pid, CORE_PORT_CTRL_OS_PID, &[], &mut Vec::new())
         .expect("query os_pid via port_control");
     assert_eq!(os_pid_bytes.len(), 4);
     assert!(u32::from_be_bytes(os_pid_bytes.try_into().unwrap()) > 0);
@@ -181,8 +181,14 @@ fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
     assert_eq!(info.output_bytes, 30);
 
     // Close stdin via `port_control(CORE_PORT_CTRL_CLOSE_STDIN)` so `cat` sees EOF and exits 7!
-    host.port_control(port, CORE_PORT_CTRL_CLOSE_STDIN, &[])
-        .expect("close stdin");
+    host.port_control(
+        port,
+        owner_pid,
+        CORE_PORT_CTRL_CLOSE_STDIN,
+        &[],
+        &mut Vec::new(),
+    )
+    .expect("close stdin");
 
     let tail_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 2, Duration::from_secs(3));
     assert!(
@@ -728,8 +734,14 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
         .unwrap(),
         PortCmdResult::SyncOk
     );
-    host.port_control(out_port, CORE_PORT_CTRL_CLOSE_STDIN, &[])
-        .unwrap();
+    host.port_control(
+        out_port,
+        owner_pid,
+        CORE_PORT_CTRL_CLOSE_STDIN,
+        &[],
+        &mut Vec::new(),
+    )
+    .unwrap();
     let out_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 2, Duration::from_secs(2));
     assert_eq!(out_msgs.len(), 2); // {Port, {exit_status, 0}} + {'EXIT', Port, normal}
 
@@ -749,7 +761,13 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
             )
             .expect("spawn /bin/sleep 60");
         let pid_bytes = host
-            .port_control(sleep_port, CORE_PORT_CTRL_OS_PID, &[])
+            .port_control(
+                sleep_port,
+                owner_pid,
+                CORE_PORT_CTRL_OS_PID,
+                &[],
+                &mut Vec::new(),
+            )
             .unwrap();
         let os_pid = u32::from_be_bytes(pid_bytes.try_into().unwrap());
         #[cfg(target_os = "linux")]
