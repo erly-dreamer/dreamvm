@@ -251,9 +251,44 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   where its off-heap binary reference is two words instead of OTP's eight (so a
   copy adds less to `memory`), and where `max_heap_size` checks a collection's
   result rather than its prospective size. A message rescued after its area was
-  freed has lost the area's cold-handle carriers. Publication copies the whole
-  pool, about 18 million words over an Elixir boot; making it `O(value)` needs a
-  segmented literal space that the interpreter and the JIT index directly.
+  freed has lost the area's cold-handle carriers.
+- **Incremental literal publication (perf phase decision).** Each publication
+  copies the whole pool into a new contiguous snapshot. A release-build Elixir
+  boot (`dreamvm elixir -e 'IO.puts(:ok)'`) made 185 publications copying about
+  19.1 million words before module loads published lazily, and 128 copying about
+  17.3 million after; publication took 36-44 ms of a 650-1300 ms boot (about 4-5%)
+  on a loaded host. The candidate that keeps the JIT's `base + index` reads is a
+  shared fixed-capacity `Arc<[AtomicU64]>` arena whose publication only raises a
+  visible length, doubling into a new arena when full (about 0.5 million words
+  copied per boot in a standalone model, 2-3 ms). It costs a refactor of the
+  `&[RawWord]` slice-read API for literal space, about 800 call sites
+  (`object_tail`, `space_slice`, `TurnRead`, `with_turn_read`), since safe Rust
+  cannot view atomics as plain words; and epoch-gated reuse, because a freed range
+  rewritten in a shared buffer breaks the rescue from a message's own snapshot, so
+  a range may be reused only once no snapshot older than its reclaim is alive. A
+  chunk table keeps snapshots immutable but adds a dependent load to every JIT
+  literal read (about 2.5 times an L1-hit read).
+- **Reference wire layout.** DREAM encodes a local reference's three id words
+  as it stores them, so an alias carries its flags in the first word, above
+  OTP's 18-bit `MAX_REFERENCE`, and is not OTP's five-word pid-reference. Map
+  local references onto OTP's layout on encode and back on decode; the decoder
+  can then reject this node's oversized first word as `dec_term` does
+  (`dream_identity_provenance_lifecycle_diff`'s oversized reference row).
+- **Pid order across nodes.** `compare.rs`'s `cmp_port_or_pid` orders every
+  local pid before every external one, and two external pids by node slot
+  first. OTP orders pids by serial, then number, then node (`pid_common` in
+  `utils.c`). `global`'s lockers each sort `[self(), HisLocker]` into the lock
+  id, so a DREAM node and its peer build different ids, neither lock is set,
+  and `global:sync/0` waits forever with the peer `pending`. This blocks every
+  corpus case that starts a peer through `kernel_test_lib:start_node/3`.
+- **Remote spawn of a fun with a boxed free variable.** A `DOP_SPAWN_REQUEST`
+  to a DREAM node whose fun closes over a tuple (`spawn(Node, fun() -> T end)`)
+  kills the child, and the uncaught-exception report then panics the VM in
+  `copy_owner_to_slab_rec` ("valid header in DetachedTerm::from_owner").
+  The same fun sent as a message runs correctly.
+- **Local fun equality after `binary_to_term`.** For a local fun `F`, even one
+  with no free variables, `binary_to_term(term_to_binary(F)) =:= F` is `false`
+  where OTP answers `true`.
 - **Trace-session handle parity.** Validate `trace_session_create/3` name,
   tracer, and options, use monotonic weak identity and true Erlang reference
   semantics for strong handles, and scope handles explicitly per VM.
