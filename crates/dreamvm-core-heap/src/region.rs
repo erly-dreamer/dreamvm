@@ -1675,6 +1675,16 @@ impl RegionOwner {
         true
     }
 
+    /// Gives back the last `words` of the heap fragments, reserved for a message copy
+    /// that turned out shorter, so the fragment holds only the copy.
+    pub fn release_fragment_words(&mut self, words: usize) {
+        let words = words
+            .min(self.fragment_words)
+            .min(self.young.len() - self.young_top);
+        self.young.truncate(self.young.len() - words);
+        self.fragment_words -= words;
+    }
+
     /// Makes room for a `words`-word message copy as `erts_try_alloc_message_on_heap`
     /// (erl_message.c) places it: on the heap only when more than `words` are free
     /// below `reserved` (the receiver's stack and redzone, `HEAP_LIMIT`), otherwise
@@ -1697,7 +1707,8 @@ impl RegionOwner {
     /// its eight. A copy that fit only because it is smaller is counted as the fragment
     /// OTP's would have been, and the surplus is charged to the fragments or the heap
     /// block, so `total_heap_size`, `heap_size` and the collection a fragment asks for
-    /// match.
+    /// match. A copy that took less than the fragment reserved for it, as a slab
+    /// holding words its root does not reach does, is placed by its own size.
     pub fn place_message_as_otp(
         &mut self,
         root: RawWord,
@@ -1710,19 +1721,24 @@ impl RegionOwner {
             Some(surplus) => surplus,
             None => self.otp_copy_words(root).saturating_sub(words),
         };
-        if surplus == 0 {
-            return;
-        }
-        if !in_fragment {
-            if free_before > words + surplus {
-                self.charge_heap_surplus(surplus);
-                return;
-            }
+        // OTP puts its copy on the heap when it fits strictly.
+        let fits = free_before > words + surplus;
+        match (in_fragment, fits) {
+            (false, true) => self.charge_heap_surplus(surplus),
             // The copy sits at the heap top; counting it as a fragment gives the block
             // back the room OTP's would have kept.
-            self.reserve_fragment(words);
+            (false, false) => {
+                self.reserve_fragment(words);
+                self.charge_fragment_surplus(surplus);
+            }
+            // A fragment reserved for more than the copy took, which is shorter than
+            // the room it started in, so it lies in the heap block.
+            (true, true) => {
+                self.release_fragment_words(words);
+                self.charge_heap_surplus(surplus);
+            }
+            (true, false) => self.charge_fragment_surplus(surplus),
         }
-        self.charge_fragment_surplus(surplus);
     }
 
     #[inline(always)]

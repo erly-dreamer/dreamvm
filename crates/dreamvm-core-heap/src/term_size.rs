@@ -206,7 +206,8 @@ pub fn otp_terms_words(
 /// bignum, heap or off-heap binary, map node, native record, local fun, reference,
 /// magic reference or external identity (erl_term.h, erl_bits.h, erl_map.h). A
 /// local reference and a magic reference are three words, an external pid or port
-/// four and an external reference five. `None` for a sub-binary, an external fun and
+/// four and an external reference five, or six with four or five ids. None of these
+/// is smaller in OTP than in DREAM. `None` for a sub-binary, an external fun and
 /// a binary too large for a process heap, whose size depends on what they refer to,
 /// and for a header that is not a boxed object's.
 #[must_use]
@@ -224,11 +225,16 @@ pub fn otp_object_words(hdr: u64) -> Option<usize> {
             2 + payload
         }
         HDR_LOCAL_REF | HDR_COLD_HANDLE => 3,
+        // `EXTERNAL_THING_HEAD_SIZE` (3) and the data: a pid's or port's 64 bits, a
+        // reference's `ids / 2 + 1` words, which for the four or five ids DREAM keeps
+        // in its wide layout is three.
         HDR_EXTERNAL_ID => {
-            if HeaderWord(hdr).flags() & 0b11 == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF {
-                5
-            } else {
+            if HeaderWord(hdr).flags() & 0b11 != dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF {
                 4
+            } else if dreamvm_core_word::erly_bridge::external_id_words(hdr) > 2 {
+                6
+            } else {
+                5
             }
         }
         _ => return None,

@@ -326,6 +326,17 @@ mod tests {
             Some(3),
             "ERTS_REF_THING_SIZE"
         );
+        // External identities are an `ExternalThing`: a pid four words, a reference
+        // five, or six with the four or five ids of DREAM's wide layout.
+        let external = |flags: u64| dreamvm_core_word::HDR_EXTERNAL_ID | (flags << 7);
+        let wide_ref = external(2 | (5 << 2) | (1 << 5));
+        assert_eq!(
+            dreamvm_core_word::erly_bridge::external_id_words(wide_ref),
+            4
+        );
+        assert_eq!(crate::term_size::otp_object_words(external(0)), Some(4));
+        assert_eq!(crate::term_size::otp_object_words(external(2)), Some(5));
+        assert_eq!(crate::term_size::otp_object_words(wide_ref), Some(6));
         // The tuple's four words and three references at OTP's three.
         assert_eq!(heap.otp_copy_words(tuple), words + 3);
         assert_eq!(heap.otp_copy_words(tuple), 4 + 3 * 3);

@@ -431,7 +431,8 @@ impl DetachedTerm {
         }
     }
 
-    /// The words materializing `self` allocates on a heap.
+    /// The words materializing `self` allocates on a heap at most: a slab can also
+    /// hold objects its root does not reach.
     #[must_use]
     pub fn heap_words(&self) -> usize {
         match self {
@@ -450,8 +451,17 @@ impl DetachedTerm {
         let free_before = dst.heap_free_words(reserved);
         dst.reserve_message(words, reserved);
         let in_fragment = dst.fragment_words != fragments;
+        let top = dst.young_top;
         let (root, otp_surplus) = self.materialize_owned(dst);
-        dst.place_message_as_otp(root, words, otp_surplus, free_before, in_fragment);
+        // A slab can hold objects its root does not reach: a distribution message is
+        // decoded with its control message, whose other terms stay behind. The copy is
+        // what the message takes, and a fragment reserved for the whole slab gives the
+        // rest back, as OTP's holds only the message (`erts_decode_dist_ext`).
+        let copied = dst.young_top - top;
+        if in_fragment {
+            dst.release_fragment_words(words - copied);
+        }
+        dst.place_message_as_otp(root, copied, otp_surplus, free_before, in_fragment);
         root
     }
 
@@ -612,6 +622,7 @@ impl<'s> SlabCopy<'s> {
     /// Adds the OTP surplus of a copied boxed object of `words` words with header `hdr`.
     fn count_otp(&mut self, hdr: u64, words: usize) {
         self.otp_surplus = self.otp_surplus.and_then(|surplus| {
+            // No object it sizes is smaller in OTP than here.
             let otp = dreamvm_core_heap::term_size::otp_object_words(hdr)?;
             Some(surplus + otp.saturating_sub(words))
         });
@@ -5025,7 +5036,7 @@ pub fn install_seq_token(
 
 #[cfg(test)]
 mod message_copy_tests {
-    use dreamvm_core_word::{SPACE_YOUNG, TAG_BOXED, TAG_TUPLE};
+    use dreamvm_core_word::{SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE};
 
     use super::*;
 
@@ -5061,5 +5072,42 @@ mod message_copy_tests {
         term.materialize_message(&mut dst, 0);
         assert_eq!(dst.heap_top_otp_words(), words + 10);
         assert_eq!(dst.fragment_otp_words(), 0);
+    }
+
+    /// A slab whose first `dead` words are a tuple its root, a reference, does not
+    /// reach, as a distribution payload keeps its control message's terms.
+    fn ref_behind_dead_words(dead: usize) -> DetachedTerm {
+        let mut words: ProcWordVec = Vec::new_in(OriginAlloc::new());
+        words.push(RawWord::tuple_header(dead - 1));
+        words.extend((1..dead).map(|_| RawWord::nil()));
+        words.push(RawWord::local_ref_header());
+        words.push(RawWord(7));
+        DetachedTerm::Slab(ProcessSlab {
+            words,
+            shared_bins: Vec::new_in(OriginAlloc::new()),
+            custody: SlabCustody::default(),
+            root: RawWord::direct(TAG_BOXED, SPACE_DETACHED, dead),
+        })
+    }
+
+    #[test]
+    fn a_message_slab_with_unreached_words_is_placed_at_its_copy() {
+        // On the heap: the copy is the reference's two words, which OTP's are three.
+        let mut dst = RegionOwner::with_capacity(1024, 0);
+        ref_behind_dead_words(8).materialize_message(&mut dst, 0);
+        assert_eq!(dst.young_top, 2);
+        assert_eq!(dst.heap_top_otp_words(), 3);
+
+        // Four free words take OTP's three-word copy, though not the slab's ten.
+        let mut dst = RegionOwner::with_capacity(4, 0);
+        ref_behind_dead_words(8).materialize_message(&mut dst, 0);
+        assert_eq!((dst.fragment_words, dst.young.len()), (0, 4));
+        assert_eq!(dst.heap_top_otp_words(), 3);
+
+        // Three do not: only the copy's words stay reserved, at OTP's size.
+        let mut dst = RegionOwner::with_capacity(3, 0);
+        ref_behind_dead_words(8).materialize_message(&mut dst, 0);
+        assert_eq!((dst.fragment_words, dst.young.len()), (2, 3 + 2));
+        assert_eq!(dst.fragment_otp_words(), 3);
     }
 }
