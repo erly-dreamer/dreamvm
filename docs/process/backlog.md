@@ -90,7 +90,28 @@ is no longer seeded. Open items:
   with an empty path; DREAM keeps them preloaded. That is code-authority work.
 - `dream_inet_info_diff` waits on the embedded runtime shipping
   `inet_gethost` under a bindir (`inet_gethost_native` reads
-  `init:get_argument(bindir)`); the boot lane owns it.
+  `init:get_argument(bindir)`); the boot lane owns it. Until then every VM on
+  the embedded root logs two `inet_gethost_native` error reports at boot,
+  because `inet_config:init/0` looks the hostname up natively.
+- Interface and service requests: `GETIFLIST`, `IFGET`, `IFSET`,
+  `GETIFADDRS`, `GETSERVBYNAME` and `GETSERVBYPORT` are not implemented
+  (`dream_prim_inet_open_diff`). They block deleting the registered Rust
+  shadows of `inet:gethostname/0`, `getifaddrs/0`, `getservbyname/2`,
+  `getservbyport/2`, `getaddr/2`, `getaddrs/2`, `getaddr_tm/3` and
+  `getaddrs_tm/3` in `dreamvm-bif-inet`, which diverge observably:
+  `inet:getaddrs(Host, inet6)` orders the native hostent differently, so
+  `gen_tcp_api_SUITE:t_implicit_inet6` and `gen_udp_SUITE:implicit_inet6`
+  skip.
+- `dream_inet_socket_opts_diff`: raw SETOPTS words are stored validated rather
+  than verbatim (`mode`, `deliver`, `active`, `packet`, `exit_on_close`,
+  `send_timeout_close` keep the raw integer in `inet_drv.c`, and the message
+  queue watermarks compare as unsigned); a `prim_inet:send` reply tag that is
+  not a local reference is not echoed (`ERL_DRV_EXT2TERM` takes any term).
+- `dream_inet_option_sweep_diff`: `{netns, Path}` answers `einval` where OTP
+  enters the namespace and answers `eperm` or `enoent`.
+- `gen_udp_SUITE:read_packets` and `t_kernel_options` abort;
+  `gen_tcp_socket_SUITE` overruns its budget on a loaded host, its `socket`
+  group (the NIF backend) being the slow part.
 
 <a id="1-the-interop-buildout"></a>
 
