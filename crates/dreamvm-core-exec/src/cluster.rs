@@ -3449,7 +3449,10 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 initial_monitor: None,
                 young_cap: kctx.default_young_cap,
                 old_cap: kctx.default_old_cap,
-                mem_opts: SpawnMemOpts::default(),
+                mem_opts: SpawnMemOpts {
+                    system: true,
+                    ..SpawnMemOpts::default()
+                },
                 group_leader: parent_group_leader(env),
                 trace: spawn_trace(env, kctx.dir, false),
                 seq_token: None,
@@ -3458,7 +3461,14 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
         }
         ("is_system_process", 1) => {
             let p = env.regs[0];
-            if p.as_pid().is_none() && !is_ext_pid(env.heap, p) {
+            // A pid of this node (`erts_internal_is_system_process_1`); one that is
+            // gone, or of an earlier incarnation, is no system process.
+            if external_id_kind_of(env.heap, p) == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
+                && external_names_this_node(env, kctx, p)
+            {
+                return Some(Ok(RawWord::atom(ATOM_FALSE)));
+            }
+            if p.as_pid().is_none() {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -3467,7 +3477,18 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             }
-            Some(Ok(RawWord::atom(ATOM_FALSE)))
+            let system = if p == env.self_pid {
+                env.cold_suspended
+                    .as_ref()
+                    .is_some_and(|c| c.system_process)
+            } else {
+                kctx.dir.slot_for_pid(p).is_some_and(|slot| {
+                    slot.proc_flags_bits.load(Ordering::Acquire)
+                        & dreamvm_core_actor::PROC_FLAG_SYSTEM
+                        != 0
+                })
+            };
+            Some(Ok(bool_word(system)))
         }
         ("group_leader", 2) => {
             let gl_pid = env.regs[0];
@@ -7768,6 +7789,9 @@ impl SchedulerShard {
                 if initial_call.is_some() {
                     ensure_cold_state(&mut actor.exec.cold_suspended).initial_call = initial_call;
                 }
+                if req.mem_opts.system {
+                    ensure_cold_state(&mut actor.exec.cold_suspended).system_process = true;
+                }
                 if req.mem_opts.priority != dreamvm_core_actor::ProcessPriority::Normal {
                     ensure_cold_state(&mut actor.exec.cold_suspended).priority =
                         req.mem_opts.priority;
@@ -8133,7 +8157,14 @@ impl SchedulerShard {
             dreamvm_core_actor::pack_proc_flags(actor.hot.trap_exit, waiting, actor.native_state())
                 | suspended_bit
                 | (u32::from(actor.priority_messages())
-                    * dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES),
+                    * dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES)
+                | (u32::from(
+                    actor
+                        .exec
+                        .cold_suspended
+                        .as_ref()
+                        .is_some_and(|c| c.system_process),
+                ) * dreamvm_core_actor::PROC_FLAG_SYSTEM),
             Ordering::Release,
         );
         let cold = actor.exec.cold_suspended.as_deref();

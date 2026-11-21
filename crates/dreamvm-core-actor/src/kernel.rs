@@ -865,6 +865,8 @@ pub struct SpawnMemOpts {
     pub bound_scheduler: u16,
     /// `{priority, P}`.
     pub priority: crate::ProcessPriority,
+    /// A system process (`erts_internal:spawn_system_process/3`).
+    pub system: bool,
     /// The process traps exits from its first turn. BEAM processes set it with
     /// `process_flag/2`; Rust homes request it at spawn.
     pub trap_exit: bool,
@@ -953,6 +955,8 @@ pub const PROC_FLAG_NATIVE_PENDING_MASK: u32 = 0b11 << PROC_FLAG_NATIVE_PENDING_
 pub const PROC_FLAG_SUSPENDED: u32 = 1 << 7;
 /// A priority alias, link or monitor is live (`process_info(Pid, priority_messages)`).
 pub const PROC_FLAG_PRIORITY_MESSAGES: u32 = 1 << 8;
+/// Spawned by `erts_internal:spawn_system_process/3` (`erts_internal:is_system_process/1`).
+pub const PROC_FLAG_SYSTEM: u32 = 1 << 9;
 
 const _: () = {
     let fields = [
@@ -962,6 +966,7 @@ const _: () = {
         PROC_FLAG_NATIVE_PENDING_MASK,
         PROC_FLAG_SUSPENDED,
         PROC_FLAG_PRIORITY_MESSAGES,
+        PROC_FLAG_SYSTEM,
     ];
     let mut seen = 0u32;
     let mut i = 0;

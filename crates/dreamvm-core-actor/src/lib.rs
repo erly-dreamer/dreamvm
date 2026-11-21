@@ -139,9 +139,9 @@ pub use kernel::{
     DetachedTerm, MalformedTerm, MaxHeapSize, MultiScheduling, NativeKind, NativePending,
     NativeProcess, PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT,
     PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_PRIORITY_MESSAGES,
-    PROC_FLAG_SUSPENDED, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn, PidSlot,
-    PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
-    SignalEnvelope, SignalFoldResult, SlabCustody, SpawnMemOpts, SpawnTarget, SuspendSignal,
+    PROC_FLAG_SUSPENDED, PROC_FLAG_SYSTEM, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn,
+    PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
+    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
     alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
     enqueue_down_object_tuple_ext, enqueue_down_ref_tuple, enqueue_down_typed_tuple,
     enqueue_exit_tuple, enqueue_exit_tuple_ext, flush_monitor_down_from_mailbox,
@@ -1656,6 +1656,8 @@ pub struct ColdSuspendedState {
     /// Reductions `bump_reductions/1` charged beyond what the turn had left, which
     /// `process_info(_, reductions)` still counts.
     pub bumped_reductions: u64,
+    /// Spawned by `erts_internal:spawn_system_process/3`.
+    pub system_process: bool,
     /// Parked by a `port_command` or `Port !` on a busy port: only the port's resume
     /// signal wakes the process, as `erts_suspend` does, so the command retries then.
     pub parked_on_busy_port: bool,
@@ -1761,6 +1763,7 @@ impl ColdSuspendedState {
                 woke_into_bif: false,
                 initial_call: None,
                 bumped_reductions: 0,
+                system_process: false,
                 parked_on_busy_port: false,
                 last_fault_pc: 0,
                 reductions_overdraft: 0,
