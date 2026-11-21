@@ -375,7 +375,8 @@ fn send_payload(
         map_field(env, control_w, "value"),
     ) {
         (Some(data), None) => {
-            if let Some(bytes) = read_bin_bytes(&env.ctx.heap, data) {
+            // `decode_cmsghdr_data` takes iodata first (`GET_BIN`).
+            if let Ok(bytes) = read_iodata(env.ctx, data, MAX_INET_IO_BYTES) {
                 return Some(bytes);
             }
             let number = read_bool(data)

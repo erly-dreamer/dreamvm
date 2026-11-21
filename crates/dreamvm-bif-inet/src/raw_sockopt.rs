@@ -47,6 +47,43 @@ pub(crate) fn sendto_local_address(path: &[u8]) -> Option<socket2::SockAddr> {
     }
 }
 
+/// A native address: `family`, then `addr` as the bytes after the family
+/// field, as `esock_decode_sockaddr_native` builds it.
+pub(crate) fn native_sockaddr(family: i32, addr: &[u8]) -> Option<socket2::SockAddr> {
+    let offset = std::mem::offset_of!(libc::sockaddr, sa_data);
+    let family = libc::sa_family_t::try_from(family).ok()?;
+    if offset + addr.len() > std::mem::size_of::<libc::sockaddr_storage>() {
+        return None;
+    }
+    // SAFETY: socket2 supplies zeroed aligned `sockaddr_storage`, and the
+    // checked address bytes fit after its family field.
+    unsafe {
+        socket2::SockAddr::try_init(|storage, length| {
+            (*storage).ss_family = family;
+            std::ptr::copy_nonoverlapping(
+                addr.as_ptr(),
+                storage.cast::<u8>().add(offset),
+                addr.len(),
+            );
+            *length = (offset + addr.len()) as libc::socklen_t;
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            {
+                (*storage).ss_len = *length as u8;
+            }
+            Ok(())
+        })
+        .ok()
+        .map(|(_, address)| address)
+    }
+}
+
 /// The `sun_path` bytes an `AF_UNIX` address's reported length covers.
 pub(crate) fn local_sun_path(address: &socket2::SockAddr) -> &[u8] {
     let offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
