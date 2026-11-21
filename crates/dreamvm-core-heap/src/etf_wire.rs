@@ -2552,11 +2552,17 @@ pub fn decode_etf_v131_to_heap_checked(
     let ckpt = HeapRollbackCheckpoint::capture(heap);
     let mut cursor = EtfDecodeCursor::default();
     let res = {
-        let mut arena = HeapMutArena { heap };
+        let mut arena = HeapMutArena {
+            heap,
+            cold_table,
+            exports,
+            local_funs,
+        };
         let ctx = EtfContext {
             atoms,
             nodes,
             local_id,
+            cold_table,
         };
         decode_body_slice(rest, &mut cursor, &mut arena, ctx, &[], opts, u64::MAX)
     };
@@ -2630,11 +2636,17 @@ pub fn decode_etf_v131_to_detached_checked(
     let saved_root = slab.root;
     let mut cursor = EtfDecodeCursor::default();
     let res = {
-        let mut arena = DetachedSlabArena { slab };
+        let mut arena = DetachedSlabArena {
+            slab,
+            local_funs: None,
+            cold_table,
+            exports,
+        };
         let ctx = EtfContext {
             atoms,
             nodes,
             local_id,
+            cold_table,
         };
         decode_body_slice(rest, &mut cursor, &mut arena, ctx, &[], opts, u64::MAX)
     };
@@ -2726,6 +2738,7 @@ pub fn decode_dist_body_to_detached(
     let mut slab = DetachedEtfSlab::new();
     let mut arena = DetachedSlabArena {
         slab: &mut slab,
+        local_funs: None,
         cold_table: ctx.cold_table,
         exports,
     };
@@ -3242,6 +3255,7 @@ impl DecodeArena for HeapMutArena<'_, '_> {
 
 struct DetachedSlabArena<'a> {
     slab: &'a mut DetachedEtfSlab,
+    local_funs: Option<&'a dyn LocalFunDecoder>,
     cold_table: Option<&'a SharedColdResourceTable>,
     exports: Option<ExportEntries<'a>>,
 }
@@ -3368,6 +3382,18 @@ impl DecodeArena for DetachedSlabArena<'_> {
         creator_pid: RawWord,
         free_vars: &[RawWord],
     ) -> RawWord {
+        if let Some((flags, packed)) = self
+            .local_funs
+            .and_then(|funs| funs.local_fun(m_atom, index, arity, uniq, old_uniq, free_vars.len()))
+        {
+            let idx = self.slab.words.len();
+            self.slab
+                .words
+                .push(RawWord::closure_header(free_vars.len(), flags));
+            self.slab.words.push(RawWord(packed));
+            self.slab.words.extend_from_slice(free_vars);
+            return RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx);
+        }
         let uniq_bin = self.alloc_heap_bin(uniq);
         let packed = (u64::from(index) << 32) | u64::from(m_atom);
         let meta0 = RawWord::small((i64::from(arity) << 32) | i64::from(old_index as u32));
@@ -3726,6 +3752,7 @@ fn decode_term_body_with_arena(
         atoms,
         nodes,
         local_id,
+        cold_table: None,
     };
     match decode_body_slice(bytes, &mut cursor, arena, ctx, attab, opts, u64::MAX)? {
         DecodeSlice::Done { root, used } => Ok((root, used)),
@@ -3774,21 +3801,31 @@ const ETF_DECODE_COPY_BYTES_PER_UNIT: u64 = 8;
 /// until it is done or `cursor` has spent `units_limit` work units. A paused
 /// decode resumes by calling again with the same `body`, `cursor` and `slab`.
 /// The slab's words live outside any process heap, so a collection while the
-/// decode is paused has nothing of it to trace.
+/// decode is paused has nothing of it to trace. `exports` and `local_funs`
+/// are consulted afresh by each slice, against the code loaded at that
+/// moment; each fun `local_funs` resolves decodes as that local fun.
 ///
 /// # Errors
 /// Returns [`EtfDecodeErr`] as [`decode_etf_v131_to_detached`] does; the slab
 /// then holds partial words and is discarded.
+#[allow(clippy::too_many_arguments)]
 pub fn decode_etf_body_slice_to_detached(
     body: &[u8],
     cursor: &mut EtfDecodeCursor,
     slab: &mut DetachedEtfSlab,
     ctx: EtfContext<'_>,
     opts: EtfDecodeOpts,
+    exports: Option<ExportEntries<'_>>,
+    local_funs: Option<&dyn LocalFunDecoder>,
     units_limit: u64,
 ) -> Result<DecodeSlice, EtfDecodeErr> {
     let slice = {
-        let mut arena = DetachedSlabArena { slab: &mut *slab };
+        let mut arena = DetachedSlabArena {
+            slab: &mut *slab,
+            local_funs,
+            cold_table: ctx.cold_table,
+            exports,
+        };
         decode_body_slice(body, cursor, &mut arena, ctx, &[], opts, units_limit)?
     };
     if let DecodeSlice::Done { root, .. } = slice {
@@ -3817,6 +3854,7 @@ fn decode_body_slice(
         atoms,
         nodes,
         local_id,
+        cold_table: _,
     } = ctx;
     let max_bytes = opts.max_bytes.min(MAX_ETF_BYTES);
     if bytes.len() > max_bytes {
@@ -5410,6 +5448,7 @@ mod wire_decode_tests {
             atoms: &atoms,
             nodes: &nodes,
             local_id: &local_id,
+            cold_table: None,
         };
         let bytes = mixed_term_v131();
         let (whole, used) = decode_etf_v131_to_detached(
@@ -5417,6 +5456,7 @@ mod wire_decode_tests {
             &atoms,
             &nodes,
             &local_id,
+            None,
             EtfDecodeOpts::default(),
         )
         .expect("whole decode");
@@ -5434,6 +5474,8 @@ mod wire_decode_tests {
                 &mut slab,
                 ctx,
                 EtfDecodeOpts::default(),
+                None,
+                None,
                 limit,
             )
             .expect("sliced decode")
