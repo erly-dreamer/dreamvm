@@ -168,6 +168,8 @@ fn run_core_node_inner(
         process: resolve_process_limit(config.scheduler.max_processes)?,
         atom: resolve_atom_limit(&args, effective_vm_args)?,
     };
+    // `dreamvm daemon` is the launcher; the `erl`-family tools arrive with erlexec's flags.
+    let daemon = !launch_state.erlexec_prepared;
     let mut vm = build_core_vm_configured(
         mode,
         scheduler_total,
@@ -197,6 +199,7 @@ fn run_core_node_inner(
         effective_vm_args,
         &otp_root_str,
         release_layout.as_ref(),
+        daemon && !args.shell,
     )?;
 
     let tokio_handle = runtime.handle().clone();
@@ -675,6 +678,7 @@ fn assemble_core_init_args(
     effective_vm_args: Option<&Path>,
     otp_root_str: &str,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
+    headless: bool,
 ) -> Result<CoreInitArgs, DaemonError> {
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
     let mut plain_args: Vec<String> = Vec::new();
@@ -746,6 +750,12 @@ fn assemble_core_init_args(
     }
     if !config_files.is_empty() {
         pairs.push(("-config".to_owned(), config_files));
+    }
+
+    // A daemon without `--shell` has no terminal: `user_sup` starts the headless `user`
+    // that `-noshell` selects rather than an interactive shell on standard input.
+    if headless && !has_flag(&pairs, "noshell") && !has_flag(&pairs, "noinput") {
+        pairs.push(("-noshell".to_owned(), Vec::new()));
     }
 
     let release_vars: &[(&str, &str)] = &[
