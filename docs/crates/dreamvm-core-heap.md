@@ -122,6 +122,16 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   without copying them, and the resumable walks behind chunked selects
   (`ordered_select_walk` from a key toward a partly bound end condition with
   OTP's per-trap visit budget, `hash_select_walk` over whole buckets).
+- **The ERTS `%T` term printer (`term_printer`).** `render_term` transcribes
+  `print_term` in OTP's `erl_printf_term.c` over any `TermSource`: one shared
+  precision counter, OTP's atom quoting, printable string and binary forms,
+  maps in flatmap key order and HAMT physical order, native records in
+  atom-index order, `%.6e` floats, and `"... "` after exhaustion. It is the one
+  printer behind `erlang:display/1`, `erts_internal:term_to_string/1,2`,
+  `erlang:fun_to_list/1`, and match-spec diagnostics and `{display, _}`. A
+  `TermPrinterHost` supplies remote-node channels and local fun entries; without
+  one those print as `#External<>` and `#Fun<>`. An optional byte bound serves a
+  fixed diagnostic buffer.
 - **Match specifications (`match_spec`).** The one match-spec authority for
   ETS, tracing and `erlang:match_spec_test/3`. `lint` ports the compile-time
   checks in OTP's `erl_db_util.c` over the spec in the process heap, with
