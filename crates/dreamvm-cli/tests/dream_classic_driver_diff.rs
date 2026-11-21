@@ -233,6 +233,16 @@ main(_) ->
     prim_inet:close(S),gen_udp:close(Peer).
 "#;
 
+/// `peer:start` with a TCP control connection listens and accepts through the
+/// origin's `tcp_inet` port (`prim_inet:async_accept`).
+const PEER_TCP_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok,Peer,_Node} = peer:start(#{name => peer:random_name(), connection => 0}),
+    Sum = peer:call(Peer, erlang, '+', [1, 2]),
+    io:format("PEER=~0p~n", [{Sum, peer:stop(Peer)}]).
+"#;
+
 fn run_probe(source: &str, dream: bool) -> Output {
     let otp = otp_root().expect("pinned OTP is required for linked inet controls");
     let script = executable_tempfile("classic-driver", ".escript", source);
@@ -1127,4 +1137,11 @@ fn classic_tcp_receive_statistics_follow_frames_across_mode_changes() {
         )
     );
     assert_eq!(verdict(&run_descriptor_fixture("frame_stats", true)), stock);
+}
+
+#[test]
+fn peer_tcp_connection_round_trips_through_the_original_driver() {
+    let stock = verdict(&run_probe(PEER_TCP_PROBE, false));
+    assert_eq!(stock, "PEER={3,ok}");
+    assert_eq!(verdict(&run_probe(PEER_TCP_PROBE, true)), stock);
 }
