@@ -1159,38 +1159,159 @@ fn impl_erlang_display_string_1<'call>(
     let Some(t) = args.get(0) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    let Some(bytes) = read_re_bytes(t, true) else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    let _ = std::io::stdout().write_all(&bytes);
-    let _ = std::io::stdout().flush();
-    call.return_atom_str("true")
+    display_string(call, DisplayDevice::Stdout, None, t)
 }
 
+/// `erlang:display_string/2` (`display_string_2` in `bif.c`).
+///
+/// The device is checked first, and `stdin`, which injects the bytes as terminal
+/// input with TIOCSTI, opens `/dev/tty` before the string is looked at. A
+/// string is a binary of whole bytes, written as is, or a proper list of Unicode
+/// scalars, written as UTF-8. Interrupted and blocked writes are retried; any
+/// other host failure raises `badarg` with its POSIX name as the error cause.
 fn impl_erlang_display_string_2<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let Some(dev) = args.get(0).and_then(|t| t.as_atom_str()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let device = match args.get(0).and_then(|t| t.as_atom_str()).as_deref() {
+        Some("stdout") => DisplayDevice::Stdout,
+        Some("stderr") => DisplayDevice::Stderr,
+        Some("stdin") if crate::display_string_ffi::SUPPORTED => DisplayDevice::Stdin,
+        _ => return call.raise(CompatExceptionSpec::Badarg),
     };
-    if !matches!(dev.as_str(), "stdout" | "stderr") {
-        return call.raise(CompatExceptionSpec::Badarg);
-    }
+    let terminal = if matches!(device, DisplayDevice::Stdin) {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+        {
+            Ok(file) => Some(file),
+            Err(error) => {
+                let _ = write!(
+                    std::io::stderr(),
+                    "failed to open /dev/tty ({})\r\n",
+                    display_error_text(&error)
+                );
+                return display_failure(call, &error);
+            }
+        }
+    } else {
+        None
+    };
     let Some(t) = args.get(1) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    let Some(bytes) = read_re_bytes(t, true) else {
+    display_string(call, device, terminal, t)
+}
+
+#[derive(Clone, Copy)]
+enum DisplayDevice {
+    Stdout,
+    Stderr,
+    Stdin,
+}
+
+fn display_string<'call>(
+    call: &mut CompatNativeCall<'call>,
+    device: DisplayDevice,
+    terminal: Option<std::fs::File>,
+    string: CompatTermRef<'_>,
+) -> CompatOutcome<'call> {
+    let Some(bytes) = display_string_bytes(string) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    if dev == "stderr" {
-        let _ = std::io::stderr().write_all(&bytes);
-        let _ = std::io::stderr().flush();
-    } else {
-        let _ = std::io::stdout().write_all(&bytes);
-        let _ = std::io::stdout().flush();
+    let written = match (device, terminal) {
+        (DisplayDevice::Stdout, _) => write_display_string(std::io::stdout(), &bytes),
+        (DisplayDevice::Stderr, _) => write_display_string(std::io::stderr(), &bytes),
+        (DisplayDevice::Stdin, Some(terminal)) => {
+            let result = crate::display_string_ffi::inject(&terminal, &bytes);
+            if let Err(error) = &result {
+                let _ = write!(
+                    std::io::stderr(),
+                    "failed to write to /proc/self/fd/0 ({})\r\n\
+to solve this you may need to enable legacy tiocsti\r\n\
+  sudo sysctl -w dev.tty.legacy_tiocsti=1\r\n",
+                    display_error_text(error)
+                );
+            }
+            result
+        }
+        (DisplayDevice::Stdin, None) => return call.raise(CompatExceptionSpec::Badarg),
+    };
+    match written {
+        Ok(()) => call.return_atom_str("true"),
+        Err(error) => display_failure(call, &error),
     }
-    call.return_atom_str("true")
+}
+
+/// The bytes `display_string` writes: a binary of whole bytes as is, or a proper
+/// list of Unicode scalars as UTF-8. Nested lists and binaries in a list are not
+/// strings.
+fn display_string_bytes(string: CompatTermRef<'_>) -> Option<Vec<u8>> {
+    if let Some(bytes) = string.as_aligned_bytes() {
+        return Some(bytes.into_owned());
+    }
+    let mut out = String::new();
+    let mut cur = string;
+    while !cur.is_nil() {
+        let (head, tail) = cur.list_head_tail()?;
+        let scalar = head.as_u64().and_then(|v| u32::try_from(v).ok())?;
+        out.push(char::from_u32(scalar)?);
+        cur = tail;
+    }
+    Some(out.into_bytes())
+}
+
+/// `badarg` with the failure's POSIX name as the error cause.
+fn display_failure<'call>(
+    call: &mut CompatNativeCall<'call>,
+    error: &std::io::Error,
+) -> CompatOutcome<'call> {
+    // `erl_errno_id`: an errno ERTS has no name for is `unknown`.
+    let name = error
+        .raw_os_error()
+        .map(rustix::io::Errno::from_raw_os_error)
+        .and_then(crate::prim_tty_nif::errno_atom)
+        .unwrap_or("unknown");
+    dreamvm_core_bif::registry::set_error_cause(name);
+    call.raise(CompatExceptionSpec::Badarg)
+}
+
+fn display_error_text(error: &std::io::Error) -> String {
+    let mut text = error.to_string();
+    if let Some(errno) = error.raw_os_error() {
+        let suffix = format!(" (os error {errno})");
+        if text.ends_with(&suffix) {
+            text.truncate(text.len() - suffix.len());
+        }
+    }
+    text
+}
+
+/// Writes the whole string and flushes it, retrying what OTP's `display_string_2`
+/// retries (`EINTR`, `EAGAIN`), so a buffered success cannot hide a write error.
+fn write_display_string(
+    mut output: impl std::io::Write,
+    mut remaining: &[u8],
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let transient =
+        |e: &std::io::Error| matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock);
+    while !remaining.is_empty() {
+        match output.write(remaining) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => remaining = &remaining[n..],
+            Err(e) if transient(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    loop {
+        match output.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if transient(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn impl_erlang_system_flag_2<'call>(

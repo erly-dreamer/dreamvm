@@ -49,10 +49,11 @@ serde = { workspace = true }
 toml = { workspace = true }
 
 # The workspace default is `unsafe_code = "forbid"`. This crate needs narrow
-# necessary-FFI blocks for live zlib deflate/inflate stream state (ADR 0021).
+# necessary-FFI blocks for live zlib deflate/inflate stream state, the locale
+# query and the TIOCSTI terminal-input ioctl (ADR 0021).
 # Keep the workspace lint set at `unsafe_code = "deny"` and open it only inside
-# those two audited modules (`zlib_deflate_ffi`, `zlib_inflate_ffi`) with
-# `#![allow(unsafe_code)]`.
+# those audited modules (`zlib_deflate_ffi`, `zlib_inflate_ffi`, `locale_ffi`,
+# `display_string_ffi`) with `#![allow(unsafe_code)]`.
 # Keep in sync with `[workspace.lints.rust]` in the root Cargo.toml.
 [lints.rust]
 unsafe_code = "deny"

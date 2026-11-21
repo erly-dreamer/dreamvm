@@ -85,9 +85,14 @@ fn fd_of(stream: Option<StdStream>) -> BorrowedFd<'static> {
 
 /// The ERTS spelling of the errnos these calls report
 /// (`erts/emulator/beam/erl_errno_str.c`).
-fn errno_name(errno: rustix::io::Errno) -> String {
+pub(crate) fn errno_name(errno: rustix::io::Errno) -> String {
+    errno_atom(errno).map_or_else(|| format!("{errno:?}").to_ascii_lowercase(), str::to_owned)
+}
+
+/// The ERTS name of `errno`, when it is one these calls and `display_string` report.
+pub(crate) fn errno_atom(errno: rustix::io::Errno) -> Option<&'static str> {
     use rustix::io::Errno;
-    let name = match errno {
+    Some(match errno {
         Errno::PERM => "eperm",
         Errno::NOENT => "enoent",
         Errno::INTR => "eintr",
@@ -101,9 +106,11 @@ fn errno_name(errno: rustix::io::Errno) -> String {
         Errno::NOTTY => "enotty",
         Errno::PIPE => "epipe",
         Errno::NOSPC => "enospc",
-        _ => return format!("{errno:?}").to_ascii_lowercase(),
-    };
-    name.to_owned()
+        Errno::FBIG => "efbig",
+        Errno::ROFS => "erofs",
+        Errno::NODEV => "enodev",
+        _ => return None,
+    })
 }
 
 /// `{error, {Function, Errno}}` (`make_errno_error`).

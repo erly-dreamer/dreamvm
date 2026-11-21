@@ -22,6 +22,7 @@ mod checksum;
 pub mod core_bifs;
 /// The `erlang:decode_packet/3` grammar, shared with the inet port driver's framing.
 pub mod decode_packet;
+mod display_string_ffi;
 mod dist_ctrl;
 mod dreamvm_info;
 mod local_zone;
