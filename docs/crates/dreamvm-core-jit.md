@@ -41,6 +41,12 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   cross-module `24`-byte `ExportIC` native calls with `ModuleEpoch` hot-reload
   invalidation, and promotes hot functions from interpreter execution via
   lock-free `AtomicU8` `FuncJitSlot` call-count warmup thresholds.
+  `SharedJitEngine` compiles a module that wins its tier-up claim on its own
+  `dream-jit` thread, never on a scheduler thread: a compile can last far
+  longer than a time slice, and every process on that scheduler, its timers
+  included, would wait for it (a `receive ... after 500` once waited five
+  seconds). Turns keep interpreting the module until its native entry is
+  published; `compiled_module_count` waits for queued compiles to finish.
 
 ## Out of scope
 
@@ -62,7 +68,8 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
 `#![deny(unsafe_code)]`. `compiler.rs` and `helpers.rs` carry
 `#![forbid(unsafe_code)]`; `unsafe` is confined exclusively to `safe_loader.rs`
 for `memmap2` RX sealing and the bounds-checked `extern "C"` function-pointer
-cast. Synchronous execution.
+cast. Generated code runs synchronously on the scheduler thread; compiling
+happens on the engine's `dream-jit` thread.
 
 ## Verification
 
