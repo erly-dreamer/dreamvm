@@ -14,8 +14,12 @@ Layer: 6 (see `crates/xtask/src/check_layers.rs`)
   `{$socket, SockRef, select, SelectHandle}` / `abort` protocol so loaded
   `socket.beam`, `gen_tcp_socket.beam`, `gen_tcp.beam`, `gen_udp.beam`, and
   `ssl.beam` run unmodified.
-- Implement `prim_net` and `inet` host, service, DNS resolver configuration,
-  IPv4/IPv6 address parsing, and network interface enumeration.
+- Implement `prim_net` host, service, and network interface enumeration, and
+  the DNS resolver configuration `inet_config` reads. OTP's own `inet.erl`
+  serves `inet`'s lookups through the classic driver in `dreamvm-port`.
+- Encode the classic `tcp_inet` and `udp_inet` drivers' service and interface
+  replies (`inet_drv_ctl`: `getservbyname`, `getservbyport`, `getiflist`,
+  `ifget`, `ifset`, `getifaddrs`) so `dreamvm-port` needs no FFI of its own.
 - Confine raw POSIX socket option and resolver FFI to two small audited modules
   (`src/raw_sockopt.rs` and `src/net_nif.rs`) while keeping `src/core_inet.rs`
   at `#![forbid(unsafe_code)]`.
@@ -49,9 +53,10 @@ via `dreamvm_bif_inet::core_bif_link_anchor()`.
   operation finishes without re-arming, is cancelled, or its process dies,
   and a failure aborts the waiting requestors with its reason. The poll
   reactor only watches the selects these queues arm.
-- **`src/address.rs`**: implements `inet_parse`'s relaxed IPv4 parser
-  (`parse_ipv4_relaxed` supporting 1-, 2-, 3-, and 4-part decimal/octal/hex
-  forms).
+- **`src/inet_drv_ctl.rs`**: the `inet_drv.c` reply bytes for
+  `INET_REQ_GETSERVBYNAME`, `GETSERVBYPORT`, `GETIFLIST`, `IFGET`, `IFSET`,
+  and `GETIFADDRS`, as safe Rust over `raw_sockopt`'s `ioctl` calls and
+  `net_nif`'s `servent` and `getifaddrs(3)` queries.
 - **`src/resolve.rs`**: parses `/etc/resolv.conf`, `/etc/hosts`, and environment
   overrides into `ResolverIdentity` snapshots mirroring OTP's `inet_config`.
 - **`src/socket_nif/` (`capability.rs`, `errno.rs`, `option_tables.rs`)**: owns

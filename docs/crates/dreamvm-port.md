@@ -64,6 +64,10 @@ execution and in-VM linked-in drivers over
     `{deliver, term | port}`, the output queue with its watermarks, busy-send
     timeouts, and `inet_reply` / `inet_async` replies. SCTP (`sctp_inet`) is not
     provided.
+  - The service and interface requests (`GETSERVBYNAME`, `GETSERVBYPORT`,
+    `GETIFLIST`, `IFGET`, `IFSET`, `GETIFADDRS`) back OTP's own `inet.erl`
+    lookups. Their reply bytes come from `dreamvm_bif_inet::inet_drv_ctl`, which
+    owns the host FFI; the driver answers `exbadport` for a closed port.
   - Readiness comes from one `poll(2)` thread. Each driver selects explicitly, as
     `sock_select` does: it keeps the event mask and a registration per
     descriptor number, so a registration outlives an `FDOPEN` that replaces the
