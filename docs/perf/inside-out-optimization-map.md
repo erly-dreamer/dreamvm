@@ -88,6 +88,14 @@ Every workload and subsystem advances monotonically through four passes:
 | `callext` (`100M` / `5M`) | `16.980 B` (`2.60x`) / `1.36x` wall | `26.824 B` ins / `47.19 ms` | `6.523 B` ins / `28.91 ms` | `4.11x` ins / `1.63x` wall | `Pass 2` | Cache resolved `(code_epoch, target_fn_ptr)` inline in export entries so cross-module calls avoid `JitModView` hash lookups when `code_epoch` is unchanged |
 | `callext_bif` (`200M` / `5M`) | `19.419 B` (`0.68x`) / `0.40x` wall | `84.884 B` ins / `76.46 ms` | `27.950 B` ins / `33.81 ms` | `3.04x` ins / `2.26x` wall | `Pass 1` | Lower pure guard/scalar `erlang:*` BIFs (`byte_size/1`, `tuple_size/1`, `element/2`, `hd/1`, `tl/1`, `abs/1`) inline in `BCallExt` too, not only `BGcBif*` |
 | `lists_reverse` (`256`-elem, `200K`) | n/a | `7.222 B` ins (`1,352.9 ns/op`) | `0.895 B` ins (`812.7 ns/op`) | `8.07x` ins / `1.66x` wall | `Pass 1` | Implement `lists:reverse/2` as a direct `v2` `CoreBifRegistration` copying `2 * N` words straight into `RegionOwner::young` |
+| `elixir -e` hello: background tier-up | n/a | about `0.6 B` ins of Cranelift on the `dream-jit` thread when tier-up compiles land before exit; timing-dependent, wall-neutral | n/a (BeamAsm compiles at load) | n/a | `Pass 1` | Defer background tier-up for a short window (reductions or milliseconds) after boot, or run the `dream-jit` thread at lower priority, so short-lived VMs stop compiling modules they will not run again |
+
+Boot-cost measurements count every thread, so `instructions:u` on a short run
+includes whichever background JIT compiles finish before exit. Compare boot
+paths on the scheduler threads only (`perf stat --per-thread`, or a `perf
+record` sorted by `comm`), and pin the OTP the CLI boots from with
+`DREAM_OTP_ROOT`: the embedded archive and an installed OTP change the boot's
+timing, and so how much tier-up work lands.
 
 ### `Ring 3`: `dreamvm-core-actor` and `dreamvm-core-exec` scheduler, MPSC, and atomics
 
