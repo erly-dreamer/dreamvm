@@ -2772,8 +2772,11 @@ impl<'a> Decoder<'a> for Atom {
     }
 }
 
+// Rustler reads a narrow integer through the wider `enif_get_int` /
+// `enif_get_uint` and casts it with `as`, so an in-range wide value wraps
+// (`256` decodes as `0u8`) and only a value outside the wide type is `badarg`.
 macro_rules! impl_fast_small_signed {
-    ($($ty:ty),+ $(,)?) => {
+    ($($ty:ty => $wide:ty),+ $(,)?) => {
         $(
             impl Encoder for $ty {
                 #[inline(always)]
@@ -2787,22 +2790,24 @@ macro_rules! impl_fast_small_signed {
 
             impl<'a> Decoder<'a> for $ty {
                 #[inline(always)]
+                #[allow(clippy::cast_possible_truncation, trivial_numeric_casts)]
                 fn decode(term: Term<'a>) -> NifResult<Self> {
-                    if let Some(s) = term.raw.as_small() {
-                        return <$ty>::try_from(s).map_err(|_| Error::BadArg);
-                    }
-                    let v = term.env.0.bridge.decode_i64_slow(term.raw)?;
-                    <$ty>::try_from(v).map_err(|_| Error::BadArg)
+                    let v = match term.raw.as_small() {
+                        Some(s) => s,
+                        None => term.env.0.bridge.decode_i64_slow(term.raw)?,
+                    };
+                    let wide = <$wide>::try_from(v).map_err(|_| Error::BadArg)?;
+                    Ok(wide as $ty)
                 }
             }
         )+
     };
 }
 
-impl_fast_small_signed!(i8, i16, i32);
+impl_fast_small_signed!(i8 => i32, i16 => i32, i32 => i32);
 
 macro_rules! impl_fast_small_unsigned {
-    ($($ty:ty),+ $(,)?) => {
+    ($($ty:ty => $wide:ty),+ $(,)?) => {
         $(
             impl Encoder for $ty {
                 #[inline(always)]
@@ -2816,19 +2821,23 @@ macro_rules! impl_fast_small_unsigned {
 
             impl<'a> Decoder<'a> for $ty {
                 #[inline(always)]
+                #[allow(clippy::cast_possible_truncation, trivial_numeric_casts)]
                 fn decode(term: Term<'a>) -> NifResult<Self> {
-                    if let Some(s) = term.raw.as_small() {
-                        return <$ty>::try_from(s).map_err(|_| Error::BadArg);
-                    }
-                    let v = term.env.0.bridge.decode_u64_slow(term.raw)?;
-                    <$ty>::try_from(v).map_err(|_| Error::BadArg)
+                    let wide = match term.raw.as_small() {
+                        Some(s) => <$wide>::try_from(s).map_err(|_| Error::BadArg)?,
+                        None => {
+                            let v = term.env.0.bridge.decode_u64_slow(term.raw)?;
+                            <$wide>::try_from(v).map_err(|_| Error::BadArg)?
+                        }
+                    };
+                    Ok(wide as $ty)
                 }
             }
         )+
     };
 }
 
-impl_fast_small_unsigned!(u8, u16, u32);
+impl_fast_small_unsigned!(u8 => u32, u16 => u32, u32 => u32);
 
 impl Encoder for i64 {
     #[inline(always)]
@@ -3154,13 +3163,10 @@ impl<T: Encoder> Encoder for Vec<T> {
 }
 
 impl<'a, T: Decoder<'a>> Decoder<'a> for Vec<T> {
+    /// As Rustler's, it collects a [`ListIterator`], whose `next` panics at an
+    /// improper tail, so the caller sees `nif_panicked` rather than `badarg`.
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        let mut iter = term.into_list_iterator()?;
-        let mut out = Vec::new();
-        while let Some(elem) = iter.next_checked()? {
-            out.push(T::decode(elem)?);
-        }
-        Ok(out)
+        term.into_list_iterator()?.map(T::decode).collect()
     }
 }
 

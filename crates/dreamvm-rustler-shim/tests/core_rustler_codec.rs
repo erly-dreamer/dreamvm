@@ -225,7 +225,6 @@ fn integer_codecs_reject_values_outside_the_upstream_wide_width() {
 /// through `enif_get_uint`, then casts with `as` (`types/primitive.rs`,
 /// `impl_number_transcoder!(i8, i32, ..)`), so an in-range wide value wraps.
 #[test]
-#[ignore = "divergence: the shim rejects narrow-integer overflow with BadArg; Rustler 0.37.4 wraps through the wide width"]
 fn integer_codecs_keep_rustlers_wide_then_cast_edges() {
     with_env(|env| {
         assert_eq!(ok(256_i64.encode(env).decode::<i8>()), 0);
@@ -292,7 +291,6 @@ fn list_and_tuple_codecs_round_trip_and_reject_wrong_shapes() {
 /// (`types/list.rs`), whose `next` panics with "list iterator found improper
 /// list"; the NIF boundary then raises `nif_panicked`, not `badarg`.
 #[test]
-#[ignore = "divergence: the shim's Vec<T> decode returns BadArg on an improper list; Rustler 0.37.4 panics"]
 fn improper_list_decode_keeps_rustlers_panic_boundary_contract() {
     with_env(|env| {
         let improper = improper_list(env);
