@@ -457,7 +457,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Normal, admitted dirty, initialization, and resource-callback
   `Env::send(&LocalPid, message)` encode in their respective call arenas and
   return the opaque `env::SendError` on a dead target, exiting sender, or
-  foreign-VM retained pid. A callback has no current sender. Its immutable
+  foreign-VM retained pid. A normal or initialization send is the caller's
+  signal, so it keeps order with the signals the caller's turn already queued
+  (`dreamvm_core_bif::turn_signals`). A callback has no current sender. Its immutable
   semantic document remains intact
   until the destination scheduler admits, constructs, and publishes it;
   sealing, construction, admission, or publication refusal also returns the

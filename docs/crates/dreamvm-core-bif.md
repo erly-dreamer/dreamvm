@@ -37,6 +37,15 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   (`scheduler_thread`). The `persistent_term` BIFs retire a replaced or erased
   binding's literal block through `CorePersistentTermTable`; the scheduler sends
   the literal-area collector its notice after the BIF's turn.
+- **Native sends in signal order (`turn_signals`).** A NIF's send from the
+  calling process is that process's signal, and OTP keeps a process's signals
+  to one receiver in order. The scheduler opens a `TurnScope` for each turn;
+  inside it `send_in_order` queues the send, and every BIF return site in the
+  interpreter and JIT (`take_turn_signals`) moves the queue into the turn's
+  events at its place, so `exit(P, R)` and a trace-flag change before a NIF
+  send to `P` arrive first. Outside a turn (a dirty NIF, a resource callback)
+  the send leaves at once. A turn that ends with sends still queued trips a
+  debug assertion.
 - **`erts_debug` term BIFs (`erts_debug`).** `map_info/1`, `copy_shared/2`,
   `unaligned_bitstring/2` and `dist_ext_to_term/2` over the caller's heap,
   and the answers of an emulator without lock counting or an interpreter loop
