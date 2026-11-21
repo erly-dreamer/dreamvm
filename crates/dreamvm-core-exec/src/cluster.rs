@@ -1281,7 +1281,9 @@ fn eval_link_bif(
         if target.as_pid().is_some()
             && let Some(cold) = env.cold_suspended.as_deref_mut()
         {
-            for t in dreamvm_core_actor::take_link_trace(cold) {
+            let inherited = dreamvm_core_actor::take_link_trace(cold);
+            note_inherited_tracers(kctx.dir, target, &inherited);
+            for t in inherited {
                 kctx.events.push(KernelTurnEvent::SetTrace {
                     target,
                     session: t.session,
@@ -3588,6 +3590,8 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             ) {
                 slot.set_initial_call(m_atom, f_atom, arity);
             }
+            let trace = spawn_trace(env, kctx.dir, false);
+            note_inherited_tracers(kctx.dir, child_pid, &trace);
             kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
                 pid: child_pid,
                 slot_idx,
@@ -3606,8 +3610,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     ..SpawnMemOpts::default()
                 },
                 group_leader: parent_group_leader(env),
-                dictionary: Vec::new(),
-                trace: spawn_trace(env, kctx.dir, false),
+                trace,
                 seq_token: None,
             });
             Some(Ok(child_pid))
@@ -4328,6 +4331,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             ) {
                 slot.set_initial_call(m_atom, f_atom, arity);
             }
+            note_inherited_tracers(kctx.dir, child_pid, &trace);
             kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
                 pid: child_pid,
                 slot_idx,
@@ -5582,6 +5586,7 @@ fn spawn_closure_with_opts(
     );
     fun_reloc = env.saved_words.pop().unwrap_or(fun_reloc);
     let ret_word = env.saved_words.pop().unwrap_or(ret_word);
+    note_inherited_tracers(kctx.dir, child_pid, &trace);
     kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
         pid: child_pid,
         slot_idx,
@@ -5813,6 +5818,7 @@ fn spawn_mfa_with_opts(
     ) {
         slot.set_initial_call(m_atom, f_atom, arity);
     }
+    note_inherited_tracers(kctx.dir, child_pid, &trace);
     kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
         pid: child_pid,
         slot_idx,
@@ -9822,6 +9828,21 @@ impl SchedulerShard {
         let Some(mut actor) = self.slots.get_mut(slot_idx as usize).and_then(|s| s.take()) else {
             return;
         };
+        // A traced process's tracers stop counting for `trace/3`'s one-tracer rule.
+        if actor
+            .exec
+            .cold_suspended
+            .as_deref()
+            .is_some_and(|c| c.tracer_pid.is_some() || !c.session_tracers.is_empty())
+        {
+            let pid = actor.hot.pid;
+            self.dir
+                .trace_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tracees
+                .retain(|t| t.tracee != pid);
+        }
         let sched_traced = (actor.hot.gates & gate_bits::TRACE_RUNNING) != 0;
         if sched_traced && !scheduled {
             for (tracer, payload) in sched_traces(
@@ -12601,6 +12622,23 @@ pub(crate) fn deliver_queued_port_traces(
             }
             other => kctx.events.push(other),
         }
+    }
+}
+
+/// Records tracers a process took by inheritance (`set_on_spawn`,
+/// `set_on_link`, `trace(new_processes, ...)`), which `trace/3`'s one-tracer
+/// rule then sees like the ones it set (`start_trace`, erl_bif_trace.c).
+fn note_inherited_tracers(
+    dir: &PidSlotDirectory,
+    tracee: RawWord,
+    inherited: &[dreamvm_core_actor::InheritedTracer],
+) {
+    if inherited.is_empty() {
+        return;
+    }
+    let mut registry = dir.trace_registry.lock().unwrap_or_else(|e| e.into_inner());
+    for t in inherited {
+        registry.note_tracee(t.session, tracee, true, t.flags, t.tracer);
     }
 }
 
