@@ -37,10 +37,10 @@ fn output_with_open_stdin(
     child.wait_with_output()
 }
 
-/// Strip C BEAM's non-deterministic Eshell startup/EOF lines from `ct_run -help`.
+/// Strip the non-deterministic Eshell startup/EOF lines from `ct_run -help`.
 ///
 /// In OTP's `init.erl`, `eval_script` signals `{progress, started}` before
-/// `start_em` runs `-s ct_run script_start -s erlang halt`. On C BEAM,
+/// `start_em` runs `-s ct_run script_start -s erlang halt`. On C BEAM and on DREAM,
 /// `shell:server(true)` races `ct_run:script_start()` on non-TTY stdin and
 /// frequently interleaves its Eshell banner, `(ct@<host>)1> ` prompt, and EOF
 /// termination notice around Common Test's `io:format("\n\nUsage:...")` output.
@@ -920,9 +920,10 @@ fn compatibility_launchers_match_the_pinned_tools() {
     );
     assert_eq!(actual.stderr, expected.stderr);
 
-    // Both runtimes prepend their own VM banner to ct_run. Everything after
-    // that branding boundary is exact, including the absence of an Eshell
-    // banner and prompt before Common Test's help.
+    // Both runtimes prepend their own VM banner to ct_run. Both also start the
+    // shell at init's `{progress, started}`, before `-s ct_run script_start`
+    // runs, so each gets the same live stdin and the same normalization of
+    // that Eshell race; the help text and stderr after it are exact.
     let upstream = otp_root.join("bin/ct_run");
     let ct_workdir = tempfile::TempDir::new().expect("create ct_run help workdir");
     assert!(
@@ -947,7 +948,7 @@ fn compatibility_launchers_match_the_pinned_tools() {
         .arg("-help")
         .current_dir(ct_workdir.path())
         .env("ERL_EPMD_PORT", actual_ct_epmd.port().to_string());
-    let actual = actual_command.output().expect("run DREAM ct_run -help");
+    let actual = output_with_open_stdin(&mut actual_command).expect("run DREAM ct_run -help");
     drop(actual_ct_epmd);
     assert_eq!(
         actual.status.code(),
@@ -955,8 +956,8 @@ fn compatibility_launchers_match_the_pinned_tools() {
         "ct_run status"
     );
     assert_eq!(
-        after_vm_banner(&actual.stdout),
-        strip_ct_run_eshell_race(after_vm_banner(&expected.stdout)).as_slice(),
+        strip_ct_run_eshell_race(after_vm_banner(&actual.stdout)),
+        strip_ct_run_eshell_race(after_vm_banner(&expected.stdout)),
         "ct_run stdout after VM banner"
     );
     assert_eq!(actual.stderr, expected.stderr, "ct_run stderr");
