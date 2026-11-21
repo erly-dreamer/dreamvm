@@ -60,6 +60,14 @@ pub const TAG_NEW_FLOAT_EXT: u8 = 70;
 pub const TAG_BIT_BINARY_EXT: u8 = 77;
 pub const TAG_ATOM_CACHE_REF: u8 = 82;
 pub const TAG_NEW_PID_EXT: u8 = 88;
+
+/// OTP's bounds on an identity of this node (`erl_term.h`, 64-bit): a pid number of
+/// `_PID_NUM_SIZE` bits and a port number of `_PORT_NUM_SIZE` bits. A larger one decodes
+/// as `badarg`, as does a `REFERENCE_EXT` or `NEW_REFERENCE_EXT` whose first word is not
+/// below `MAX_REFERENCE`.
+const MAX_INTERNAL_PID_NUMBER: u32 = (1 << 28) - 1;
+const MAX_INTERNAL_PORT_NUMBER: u64 = (1 << 60) - 1;
+const MAX_REFERENCE: u32 = 1 << 18;
 pub const TAG_NEW_PORT_EXT: u8 = 89;
 pub const TAG_NEWER_REFERENCE_EXT: u8 = 90;
 pub const TAG_SMALL_INTEGER_EXT: u8 = 97;
@@ -3900,6 +3908,9 @@ fn decode_term_body_with_arena(
                 )? {
                     let packed = (u64::from(serial) << 32) | u64::from(id);
                     Some(arena.alloc_external_id(EXT_KIND_PID, u64::from(slot.0), packed))
+                } else if id > MAX_INTERNAL_PID_NUMBER {
+                    // `dec_pid`: this node's pid number must fit an internal pid.
+                    return Err(EtfDecodeErr::BadArg);
                 } else if (serial >> 24) == 0 {
                     let generation = (serial & 0x3FFF) as u16;
                     let sched_home = ((serial >> 14) & 0x3FF) as u16;
@@ -3938,6 +3949,9 @@ fn decode_term_body_with_arena(
                     opts.safe,
                 )? {
                     Some(arena.alloc_external_id(EXT_KIND_PORT, u64::from(slot.0), port_id))
+                } else if port_id > MAX_INTERNAL_PORT_NUMBER {
+                    // This node's port number must fit an internal port.
+                    return Err(EtfDecodeErr::BadArg);
                 } else if (port_id >> LOCAL_PORT_NUMBER_BITS) == 0 {
                     let generation = ((port_id >> 32) & 0x3FFF) as u16;
                     Some(RawWord::port(port_id as u32, generation))
@@ -3971,6 +3985,10 @@ fn decode_term_body_with_arena(
                 for dst in ids.iter_mut().take(id_count) {
                     *dst = r.read_u32_be()?;
                 }
+                // `NEW_REFERENCE_EXT` bounds the first word whichever node it names.
+                if tag == TAG_NEW_REFERENCE_EXT && ids[0] >= MAX_REFERENCE {
+                    return Err(EtfDecodeErr::BadArg);
+                }
                 if let Some(slot) = intern_or_lookup_node(
                     node_atom_id,
                     &node_name,
@@ -3984,12 +4002,18 @@ fn decode_term_body_with_arena(
                         .map_err(|_| EtfDecodeErr::BadArg)?;
                     Some(arena.alloc_boxed_words(encoded.as_words()))
                 } else {
+                    // OTP also bounds this node's first word by `MAX_REFERENCE`, but DREAM's
+                    // own alias refs still carry their flags above it (see the backlog's
+                    // reference wire layout item).
                     Some(arena.alloc_local_ref(ids[0], ids[1], ids[2]))
                 }
             }
             TAG_REFERENCE_EXT => {
                 let (node_atom_id, node_name) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
                 let id0 = r.read_u32_be()?;
+                if id0 >= MAX_REFERENCE {
+                    return Err(EtfDecodeErr::BadArg);
+                }
                 let creation = u32::from(r.read_u8()?);
                 if let Some(slot) = intern_or_lookup_node(
                     node_atom_id,

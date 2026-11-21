@@ -244,21 +244,16 @@ consumer without duplicating canonical identity types (`ADR 0004`).
 - **Argon2 direct-MFA version edge.** RustCrypto 0.5 models Argon2 versions 16
   and 19 (exact in DREAM) and returns `-26` for uncommon raw version integers;
   revisit when the upstream crate exposes arbitrary version numbers.
-- **Pid order across nodes.** `compare.rs`'s `cmp_port_or_pid` orders every
-  local pid before every external one, and two external pids by node slot
-  first. OTP orders pids by serial, then number, then node (`pid_common` in
-  `utils.c`). `global`'s lockers each sort `[self(), HisLocker]` into the lock
-  id, so a DREAM node and its peer build different ids, neither lock is set,
-  and `global:sync/0` waits forever with the peer `pending`. This blocks every
-  corpus case that starts a peer through `kernel_test_lib:start_node/3`.
-- **Remote spawn of a fun with a boxed free variable.** A `DOP_SPAWN_REQUEST`
-  to a DREAM node whose fun closes over a tuple (`spawn(Node, fun() -> T end)`)
-  kills the child, and the uncaught-exception report then panics the VM in
-  `copy_owner_to_slab_rec` ("valid header in DetachedTerm::from_owner").
-  The same fun sent as a message runs correctly.
-- **Local fun equality after `binary_to_term`.** For a local fun `F`, even one
-  with no free variables, `binary_to_term(term_to_binary(F)) =:= F` is `false`
-  where OTP answers `true`.
+- **Reference wire layout.** DREAM encodes a local reference's three id words
+  as it stores them, so an alias carries its flags in the first word, above
+  OTP's 18-bit `MAX_REFERENCE`, and is not OTP's five-word pid-reference. Map
+  local references onto OTP's layout on encode and back on decode; the decoder
+  can then reject this node's oversized first word as `dec_term` does
+  (`dream_identity_provenance_lifecycle_diff`'s oversized reference row).
+- **Decoded funs resolve to loaded code.** `binary_to_term/1` builds a wire fun
+  even when the module instance with that MD5 is loaded, so a round-tripped
+  local fun is not `=:=` the original as it is in OTP, which resolves the fun
+  entry while decoding (`dream_identity_provenance_lifecycle_diff`).
 - **Trace-session handle parity.** Validate `trace_session_create/3` name,
   tracer, and options, use monotonic weak identity and true Erlang reference
   semantics for strong handles, and scope handles explicitly per VM.
