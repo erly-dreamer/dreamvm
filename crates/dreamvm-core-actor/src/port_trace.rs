@@ -357,8 +357,8 @@ impl IoTrapHost for TraceCollector<'_> {
         self.inner
             .deliver_port_exit_term(linked_pid, port_word, reason);
     }
-    fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord) {
-        self.inner.deliver_port_link(linked_pid, port_word);
+    fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord) -> bool {
+        self.inner.deliver_port_link(linked_pid, port_word)
     }
     fn deliver_port_unlink(&self, linked_pid: RawWord, port_word: RawWord) {
         self.inner.deliver_port_unlink(linked_pid, port_word);

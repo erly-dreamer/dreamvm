@@ -11,8 +11,8 @@ released thread home.
 Compiled typed-service registrations use the existing immutable native-child
 inventory. The public facade macro supplies a constructor borrowing decoded
 initialization arguments and returning `ServiceSpec`; the private adapter
-uses canonical `OwnedDecodeSession` projection, preserving the original graph
-on type or storage refusal. The requested registered name overrides the
+decodes the copied argument term and refuses a mismatched one as
+`{error, badarg}`. The requested registered name overrides the
 specification's name. Child planning, PID admission, initialization readiness
 and OTP supervisor linkage remain in their existing owners. Constructor and
 independent argument retirement follow the existing panic containment policy.
@@ -83,8 +83,7 @@ behavior; this boundary does not certify complete native runtime coverage.
 After original resident activation, asynchronous native process factories and
 body drives enter that resident's Processes allocation context for each poll
 and cancellation destruction. Thread process bodies and their original
-terminal finalization enter the same account synchronously. The existing
-TaskBridge, admission limits and lifecycle receipts are unchanged.
+terminal finalization enter the same account synchronously.
 
 Embedded scheduler construction preserves a rejected host clock qualification
 as the original typed runtime-service source. Module activation failures also
@@ -160,8 +159,7 @@ runs before effect validation. Pending or unreleased attachments remain closed;
 other child requests keep their order.
 
 The crate owns integration rather than protocol semantics. Process state stays
-in `dreamvm-sched`; codecs and message types stay in `dreamvm-nif` and
-`dreamvm-messaging`; gen_server, supervisor, file, I/O, and erpc behavior
+in `dreamvm-core-actor`; codecs stay in `dreamvm-nif`; gen_server, supervisor, file, I/O, and erpc behavior
 stays in the corresponding erly core crates. There is no Rust `pg` or `global`
 host: OTP's own `pg.beam` and `global.beam` serve them, and a Rust process
 joins a group or holds a name like a BEAM process does
@@ -196,8 +194,8 @@ error. BEAM-capable embedded startup constructs the scheduler on a dedicated
 canonical-stack startup thread before its existing worker handoff. The caller's
 Tokio handle is entered there when present; only the completed public VM handle
 returns, and construction panics and thread creation failures remain typed.
-Native-only `Vm::start` constructs `ProcessKernel` directly and does
-not expose BEAM operations that fail later at runtime. The dependency contract
+Native-only `Vm::start` runs a `NativeActorPool` (`core_host/native_pool.rs`)
+and does not expose BEAM operations that fail later at runtime. The dependency contract
 and shared ownership boundary are documented in the
 [native process capability boundary](../design/native/native-process-capability-boundary.md).
 Selected compiler and eval helpers, including typed import adapters, compile
@@ -219,14 +217,12 @@ values, retains the VM scope of process handles, owns reply aliases and caller
 timeouts, and submits work without sharing mutable scheduler state.
 
 ```text
-Rust task or thread
-    -> Node
-    -> HostOp ingress, query channel, or child-spawn channel
-    -> ProcessKernel
-       -> native-only drive loop
-       or BEAM Scheduler adapter
-    -> ProcessState, ResidentStore, or native host
-    -> detached reply
+Rust task, thread, or fiber
+    -> Node (CoreNode)
+    -> PidSlotDirectory signal to the target's scheduler shard
+    -> BEAM scheduler pool (dreamvm-core-exec) or native-only NativeActorPool
+    -> the target actor's mailbox or Rust process home
+    -> reply as an ordinary message
 ```
 
 Calls and sends follow OTP's observable rules in both feature modes; they do
@@ -255,9 +251,8 @@ report the same `EvalError`. Callers that already hold an `erly_symbols::Mfa`
 use the matching `*_mfa` methods, which reject an argument count that does not
 match its arity before dispatch.
 
-Hosted gen_servers retain canonical `OwnedTerm` messages through their
-pending-message trackers and consume `OpenGenServerDelivery` directly in the
-raw and typed drivers. Callback effects retain semantic send sources for
+Hosted gen_servers take their messages from the process mailbox in the raw and
+typed drivers. Callback effects retain semantic send sources for
 construction by the owning scheduler. Async and thread task bridges retain
 the same canonical mailbox payload. Their typed receive adapters return
 `Delivery::DecodeRejected` with that complete payload when projection, output
@@ -608,12 +603,10 @@ the resident async inbox until owner commit, and thread or hosted-service
 channels until the body receives them.
 They are resilience bounds, not hostile-tenant isolation.
 
-Native-only startup passes `VmConfig`'s checked process ceiling into one
-`ProcessKernel` constructor. BEAM startup passes the same policy through
-`SchedulerSeed` into scheduler construction. Both paths install their checked
-values before the runtime thread starts and before `Node` publication. Host
-runtime does not acquire `ProcessState` or `ResidentStore` or call a
-post-construction policy setter on either path.
+Both startup paths build the VM's `PidSlotDirectory` with `VmConfig`'s checked
+process ceiling (`ProcessLimit`) before the scheduler threads start and before
+`Node` publication; there is no post-construction policy setter. A spawn over
+the ceiling fails with `ProcessLimitReached`.
 
 Boot-time native registration validation checks imports only. Application
 environment accessor validation remains absent with the selected public
@@ -736,26 +729,6 @@ Entries use the platform executable suffix. Unix uses symbolic links. Other
 platforms stage one local executable and prefer hard links for the command
 names, falling back to copies when the executable and temporary directory are
 on different filesystems or hard links are unavailable.
-
-`SchedulerRuntime` is the lower-level bridge used by `Vm` and
-`dreamvm-test`. It drives the configured scheduler workers on dedicated OS
-threads, keeps the owned or borrowed Tokio runtime available to native hosts,
-constructs the `Node` ingress handles, and joins every worker during teardown.
-Its constructors return `SchedulerRuntimeError` for Tokio runtime and
-scheduler-thread failures; service constructors retain the factory error in
-`SchedulerRuntimeStartError`. It is runtime plumbing rather than the
-application facade, whose `BootError::Runtime` preserves the same source.
-
-`SchedulerRuntimeService` is the cycle-breaking extension seam for a higher
-runtime layer that needs the live scheduler and its Tokio runtime. Its factory
-runs on the scheduler thread after that runtime is entered and before OTP
-applications start, so identity and other VM-local boot invariants are visible
-to application callbacks. The service is driven after scheduler slots, begins
-shutdown before the application drain, continues driving during the drain, and
-finishes afterward. Dropping the runtime invokes its immediate abort path.
-Application boot failure after construction also invokes abort before the
-scheduler is joined. The service is owned by one `SchedulerRuntime`; two
-embedded VMs never share one accidentally.
 
 OTP-profile startup installs the canonical kernel I/O servers and the real
 init relay before application boot. The existing idempotent kernel I/O
@@ -944,10 +917,8 @@ supervisors without exposing scheduler-owned state.
 
 Group restarts stop affected siblings in reverse specification order, wait for
 each monitor DOWN, and restart non-temporary children in forward order. A
-finite `Shutdown::Timeout(Duration)` escalates to `kill`; zero is valid, while
-sub-millisecond precision and values larger than `u64` milliseconds produce
-`SpecError::InvalidShutdownTimeout` with the child id and supplied duration.
-DREAM lowers the duration only after recursive tree validation. Unrelated
+finite `Shutdown::Timeout(Duration)` sends `shutdown` and escalates to `kill`
+when the child has not exited within the duration. Unrelated
 child exits received during that selective wait are replayed after the current
 group settles. A nested Rust supervisor participates as one child and finishes
 stopping its own tree before its parent continues. Its configured policy is
@@ -1002,27 +973,21 @@ exit signals go out, so a supervisor restarting on `EXIT` can reuse it. Async an
 thread bodies acknowledge initialization with `ready()` or their first
 receive; fibers use the corresponding receive handshake. A failed or timed-out
 initialization fails the spawn rather than leaving an unowned process behind.
-`link_to_parent` accepts a successful DREAM-created `ProcessHandle` whose
-private generation witness is still current. Direct and supervised starts
-reject a handle from another VM with `ForeignProcessHandle` and reject a raw
-PID-imported, address-only handle with `UnverifiedProcessHandle`, both before
-reserving the child. The owner validates the generation again when committing
-the link after initialization and before exposing a successful spawn result.
-Restart and dynamic-child factories repeat that check for every fresh
-`ProcessSpec`.
+`link_to_parent` links the new process to the given handle's process as it
+starts, as `spawn_link` does.
 Async contexts expose `probe().await` for exact inspection at an owner turn;
 thread contexts retain immediate `try_recv`. Both distinguish empty from closed.
 Fibers provide `try_recv` without a closed state because their mailbox is
 owned directly by the VM process.
 
-Async unread mail remains in the resident inbox. One endpoint intent admits
-bounded `ResidentNativeMailboxDetachSession` progress. Cancellation and take
-arbitrate under its mutex; no decoder or user body runs there. Cancel before
-commit preserves the source and prompts owner cleanup without needing the user
-future to be polled again. Cancel after commit discards the independently owned
-completion. Receive-trace settlement still precedes delivery, and an abandoned
-traced result cannot satisfy a newer request generation. Close wakes waits and
-retains independently owned committed results until their consumer retires them.
+A Rust home can hold mail it has taken from the mailbox but not yet received:
+an async home in its inbound buffer, a thread home in its bridge queue and its
+own stash, and a fiber in its stash (for example, mail that arrived while it
+waited for a call reply). A process has one mailbox, so a same-pid apply first
+returns that mail to the front of the mailbox in arrival order, behind any
+priority messages; the BEAM code receives it as it would in a pure BEAM
+process, and the next Rust-home turn takes back what the BEAM code left
+(`tests/same_pid_apply_unread.rs`).
 
 Async and Thread homes classify their
 owned result synchronously in bounded positive work slices after all resident
@@ -1137,12 +1102,13 @@ typed deliveries.
 Each context also exposes `trap_signal`. On a BEAM-capable runtime it records a
 process-owned subscription and classifies later `{notify, Signal}` events as
 `Delivery::Signal`. Repeated subscriptions are idempotent and process exit
-removes the subscriber. The native-only runtime has no OS-signal watcher and
-returns `ProcessEffectError::SignalUnsupported`; it never reports success for a
-source that cannot deliver.
+removes the subscriber. A VM that does not own the process's OS signals
+(`VmConfig::os_signals`) returns `TrapSignalError::NotOwner`, and `SIGSTOP`
+returns `TrapSignalError::Uncatchable`; neither reports success for a source
+that cannot deliver.
 
 Async, thread, and fiber bodies return
-`Result<(), SelectedNativeExitSource>`; their
+`Result<(), FiberExit>`; their
 typed `stop` and `shutdown` payloads require `Encode + Send + 'static`. Panics
 are caught at native process boundaries and become abnormal exits. Every
 service and process home uses `SpawnError`: name collisions retain the existing
@@ -1154,19 +1120,9 @@ number of OS threads. `ProcessLimitReached` reports that the VM's shared
 PID directory has no free admission slot; rejected starts do not leave a pid,
 registration, resource owner, or thread permit behind. Supervisors wrap this
 same error for child startup and reapply the limit to replacements.
-`VmStopped` means the scheduler did not complete the spawn request;
-`InitInterrupted` means an accepted startup ended before reporting
-readiness or a typed initialization failure, usually because the process, its
-supervisor, or its VM stopped.
-`ForeignProcessHandle { pid }` reports the canonical projection of a link
-parent owned by another VM. The rejected handle retains exact provenance, so
-it cannot accidentally address an equal local pid.
-`UnverifiedProcessHandle { pid }` reports an address-only handle imported from
-a raw PID. It remains valid for observation and messaging but carries no live
-generation proof for a spawn-time link.
-`LinkParentGone` reports that an exact verified parent stopped after child
-admission but before the ready link could commit; the unclaimed child is
-reaped before the error returns.
+`VmStopped` means the VM stopped before the spawn completed; `InitTimeout`
+reports a process that did not reach readiness within its `init_timeout`, and
+`FactoryPanicked` a service initializer that panicked before readiness.
 
 ### Distribution seams
 
@@ -1239,20 +1195,14 @@ process homes also start through their `Node` and supervision APIs.
 
 ## Ownership and lifecycle invariants
 
-- The scheduler or process kernel is the sole mutable owner of its
-  `ProcessState` and `ResidentStore`. Host tasks receive channels and handles,
-  never raw state or Store borrows.
+- Each scheduler shard is the sole mutable owner of its actors. Host tasks
+  reach them through `PidSlotDirectory` signals and handles, never through
+  borrows of actor state.
 - BIF bodies and ordinary scheduler slots do not wait for Tokio work,
   filesystem work, host callbacks, or application-facing blocking calls. A
   runtime service may synchronously complete one bounded VM-owned cycle between
   slots; work which depends on a VM callback must pump the scheduler while it
   waits.
-- A `SchedulerRuntimeService` callback stays bounded and never retains a
-  scheduler borrow. A primary service may create one worker service for each
-  sibling scheduler when it needs to drain scheduler-owned work across the
-  topology. Each instance runs only on its scheduler's owning thread. On
-  graceful shutdown the primary closes admission first, worker services drain
-  and finish, and the primary releases shared resources last.
 - Foundation ownership services are prepended to ordinary application
   services. They build and drive first, then finish or abort last, so dependent
   services can publish their final work during shutdown.
@@ -1389,22 +1339,27 @@ chronological scope narrative.
 
 ## Where code lives
 
-`src/process_tier.rs` holds the init handshake, the body aliases, the receive
-timeout and error types, and the module declarations. Its concerns live in
-children of `process_tier`:
-
-- `process_tier/call_arguments.rs`: process-call and import argument custody
-  for native process homes.
-- `process_tier/mailbox.rs`: the native receive endpoint and the `TaskBridge`
-  resident owner.
-- `process_tier/home_effects.rs`: timers, send, reply and external process
-  scopes shared by both contexts.
-- `process_tier/async_ctx.rs`: the Tokio-task process context.
-- `process_tier/thread_ctx.rs`: the OS-thread and fiber process context.
-- `process_tier/spawn.rs`: terminal recipes, `ProcessSpec`, the spawn
-  factories and the thread-tier pool.
-- `process_tier/async_effect_cancellation_tests.rs`: scheduler-backed
-  cancellation tests for the async context.
+- `src/sdk.rs`: the public SDK surface: `Vm`, `VmConfig`, `Node`,
+  `ProcessSpec` and the async, thread, and fiber process contexts, `ServiceSpec`
+  and typed services, and the Rust supervisors (`SupervisorSpec`).
+- `src/core_host/homes.rs`: `CoreVm`, `CoreNode`, and the core process homes
+  the SDK wraps, with the BEAM backend and same-pid apply.
+- `src/core_host/native_pool.rs`: the native-only actor pool that runs Rust
+  process homes without the interpreter.
+- `src/core_host/gen_server.rs`: the typed gen_server driver
+  (`CoreTypedService`); `src/raw_gen_server.rs` the ETF-level one.
+- `src/core_host/boot_beams.rs` and `src/support_modules.rs`: the embedded
+  support `.beam` images (`dreamvm_host_init`, `dreamvm`) a BEAM VM loads.
+- `src/node_dest.rs`, `src/errors.rs`, and `src/process_effects.rs`: call and
+  send destinations, their errors, and links, monitors, exits, and timers for
+  Rust contexts.
+- `src/native_children.rs`, `src/native_info.rs`, and
+  `src/blocking_pool_info.rs`: the `dreamvm:spawn_native/2,3`,
+  `native_info/0,1`, and `blocking_pool_info/0` BEAM entry points.
+- `src/compile.rs`, `src/distribution.rs`, `src/child_commands.rs`,
+  `src/scheduler_topology.rs`, `src/blocking.rs`, and `src/boot_error.rs`:
+  compiling Erlang source, the pieces a distribution layer needs, child
+  commands, scheduler counts, the blocking-call boundary, and boot errors.
 
 ## Dependency boundaries
 
@@ -1416,10 +1371,11 @@ supervisors' value types. Its optional `beam` edges add the code server,
 interpreter, BIF, ETS, port, and logging crates that run BEAM code.
 
 `dreamvm-cli` and `dreamvm-node` sit above this crate. `dreamvm-node` owns EPMD,
-scheduler-facing distribution routing, inbound listener tasks, public embedded
-node configuration, and network teardown. Its `DistributionRuntime` implements
-`SchedulerRuntimeService`, so it can be driven by an embedded VM without
-reversing that dependency. The CLI retains its process-level configuration,
+distribution routing, inbound listener tasks, public embedded node
+configuration (`NamedVm`), and network teardown. It installs its
+`NodeVmHooks` through `CoreVm::install_external_subsystem_hooks` over the VM's
+`distribution` parts, so an embedded VM runs as a node without reversing that
+dependency. The CLI retains its process-level configuration,
 topology/reconnect cadence, command-level OS-signal policy, and process
 shutdown policy.
 `dreamvm-native` sits above it as the public SDK facade. Keep protocol behavior
@@ -1439,23 +1395,24 @@ cargo test --manifest-path examples/process-homes/Cargo.toml
 
 The integration tests are grouped by responsibility:
 
-- embedding and `Node`: `embed_gateway.rs`, `embed_runtime_service.rs`,
-  `embed_runtime_compile.rs`, `embedded_application_boot.rs`,
-  `environment_config.rs`, `node_eval.rs`, `node_call.rs`, `node_imports.rs`,
-  `node_introspection.rs`, and `process_handle_isolation.rs`;
-- services and supervision: `gen_server_roundtrip.rs`,
-  `typed_gen_server_roundtrip.rs`, `gen_server_hibernate.rs`,
-  `gen_supervisor_restart.rs`, `supervisor_spec.rs`, and
-  `supervisor_spec_ui.rs`;
-- process homes: `process_tier_sync.rs`, `process_tier_async.rs`,
-  `process_tier_thread.rs`, `process_spec_ui.rs`, and
-  `native_receive_trace.rs`;
-- BEAM registration and host adapters: `native_spawn_seam.rs`,
-  `file_server_2_*`, `file_open_device_read_line.rs`,
-  `code_server_roundtrip.rs`, `io_*`, `global_beam_names.rs`,
-  `net_kernel_roundtrip.rs`, and `erpc_*`.
+- embedding and `Node`: `application_boot.rs`, `embedded_application_boot.rs`,
+  `embed_runtime_compile.rs`, `compile_and_load.rs`, `environment_config.rs`,
+  `host_init.rs`, `node_dest.rs`, `eval_errors.rs`, `owned_term_eval.rs`,
+  `vm_context_isolation.rs`, `vm_limits.rs`, and `distribution_seams.rs`;
+- services and supervision: `raw_gen_server.rs`, `raw_gen_server_native.rs`,
+  `typed_hibernation.rs`, `typed_init_timeout.rs`, `typed_stop.rs`,
+  `async_service_init.rs`, `late_reply.rs`, `supervisor_group_temporary.rs`,
+  `supervisor_same_shard.rs`, and `supervisor_spec_ui.rs`;
+- process homes: `core_polyglot_homes_and_hosts.rs`,
+  `native_home_semantics.rs`, `async_tokio_context.rs`, `with_process.rs`,
+  `process_effects.rs`, `service_context_effects.rs`, `same_pid_apply.rs`,
+  `same_pid_apply_unread.rs`, `os_signals.rs`, and `process_spec_ui.rs`;
+- BEAM entry points and OTP services: `native_spawn.rs`, `dreamvm_info.rs`,
+  `dreamvm_native_get_state.rs`, `bif_contract.rs`, `on_load_failure.rs`,
+  `registered_before_start.rs`, `otp_services_from_rust.rs`,
+  `pg_beam_membership.rs`, and `global_beam_names.rs`.
 
-The Node call, eval, import, typed gen_server, and code-server query tests load
+The Node call, eval, import, and typed gen_server tests load
 their BEAM probes through `dreamvm-test-fixtures`. Those tests do not compile
 temporary Erlang source or skip coverage when `erlc` is unavailable.
 
