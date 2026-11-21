@@ -5246,6 +5246,30 @@ mod message_copy_tests {
         );
     }
 
+    /// A receive moves only its own message's fragments out of the off-heap queue's
+    /// share (`erts_save_message_in_proc`, erl_message.c), even when a collection has
+    /// absorbed that message's since it arrived.
+    #[test]
+    fn a_receive_leaves_later_messages_queued() {
+        let mut heap = RegionOwner::with_capacity(16, 0);
+        let (a, _) = detached_refs(30);
+        let a = crate::deliver_to_off_heap_queue(&mut heap, a);
+        assert_eq!(heap.queued_otp_words(), 1 + 30 + 30 * 3);
+        let mut roots = [a];
+        heap.collect_full(&mut roots, None, false);
+        assert_eq!(heap.queued_otp_words(), 0, "the collection absorbed A");
+        let (b, _) = detached_refs(1);
+        let b = crate::deliver_to_off_heap_queue(&mut heap, b);
+        assert_eq!(heap.queued_otp_words(), 2 + 3);
+        let unread_fragments = heap.fragment_otp_words();
+        heap.receive_queued(roots[0]);
+        assert_eq!(heap.queued_otp_words(), 2 + 3, "B is still unread");
+        assert_eq!(heap.fragment_otp_words(), unread_fragments);
+        heap.receive_queued(b);
+        assert_eq!(heap.queued_otp_words(), 0);
+        assert_eq!(heap.fragment_otp_words(), unread_fragments + 2 + 3);
+    }
+
     /// A message `{Lit}` sharing the literal tuple `Lit = {1, 2, 3}` of a block whose
     /// area its sender's pool then starts to release, before the message is delivered.
     fn message_naming_a_released_literal() -> (LiteralPool, DetachedTerm) {

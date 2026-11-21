@@ -21,7 +21,7 @@ use dreamvm_core_word::{
 use crate::cold_resources::{ColdCustodyTable, ColdRef, cold_handle_key};
 use crate::literal_pool::{LiteralPool, LiteralSnapshot};
 use crate::origin_alloc::{Binary, OriginAlloc, Processes};
-use crate::otp_extent::OtpExtent;
+use crate::otp_extent::{OtpExtent, QueuedFragments};
 use crate::term_size::otp_extra_words;
 
 const NO_FREE_BIN: u32 = u32::MAX;
@@ -1419,6 +1419,8 @@ pub struct RegionOwner {
     /// The words OTP's layout takes beyond the physical ones, by region
     /// ([`crate::otp_extent`]).
     pub(crate) otp: OtpExtent,
+    /// The fragments' OTP words an off-heap queue's unread messages hold.
+    pub(crate) queued: QueuedFragments,
     pub lit: LiteralSnapshot,
     pub bins: OffHeapBinTable,
     pub cold: ColdCustodyTable,
@@ -1464,6 +1466,7 @@ impl RegionOwner {
             old: alloc_zeroed_proc_vec(old_cap),
             old_top: 0,
             otp: OtpExtent::default(),
+            queued: QueuedFragments::default(),
             lit,
             bins: OffHeapBinTable::new(),
             cold: ColdCustodyTable::new(),
@@ -2259,6 +2262,7 @@ impl RegionOwner {
         // fragments, not heap data, so the next minor collection keeps it young.
         self.young_mature_limit = kept_top;
         self.otp.collected(false, kept_otp_extra);
+        self.queued.clear();
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
         self.gc_count = self.gc_count.wrapping_add(1);
 
@@ -2463,6 +2467,7 @@ impl RegionOwner {
         // An off-heap queue's unread messages are OTP's fragments, not heap data.
         self.young_mature_limit = kept_top;
         self.otp.collected(true, kept_otp_extra);
+        self.queued.clear();
         self.old_top = 0;
         self.bin_vheap_young = surviving_vheap_young;
         self.bin_vheap_old = 0;

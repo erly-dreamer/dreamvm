@@ -208,9 +208,10 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   physical words it keeps, in `OtpExtent`, OTP's surplus for each region, each
   object counted once in the region that holds it:
   - the heap fragments', charged by `charge_fragment_surplus`, of which
-    `queue_fragment_words` marks the part an off-heap queue's unread messages
-    hold until `receive_queued` moves a received message's share into
-    `MBUF_SIZE`;
+    `queue_message_words` records, per unread message of an off-heap queue, the
+    part that message holds, until `receive_queued` moves exactly that
+    message's share into `MBUF_SIZE` (`QueuedFragments`, which a collection
+    clears as it absorbs every fragment);
   - the heap block's, charged by `charge_heap_surplus` for message copies placed
     on it;
   - the old heap's, which a copy-literals collection sets and a minor

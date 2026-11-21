@@ -424,23 +424,26 @@ impl RegionOwner {
             }
             root
         };
-        self.account_message_fragment(fragment_at, block_len, &copies, queued);
+        let otp_words = self.account_message_fragment(fragment_at, block_len, &copies);
+        if queued {
+            self.queue_message_words(root, message, otp_words);
+        }
         message
     }
 
     /// Makes the words `copies` took from `young[fragment_at..]` one heap fragment,
     /// leaving the heap block of `block_len` words its free room, and charges what
-    /// OTP's copies take beyond them ([`crate::otp_extent`]).
+    /// OTP's copies take beyond them ([`crate::otp_extent`]). Returns the fragment's
+    /// OTP words.
     fn account_message_fragment(
         &mut self,
         fragment_at: usize,
         block_len: usize,
         copies: &[RawWord],
-        queued: bool,
-    ) {
+    ) -> usize {
         let words = self.young_top - fragment_at;
         if words == 0 {
-            return;
+            return 0;
         }
         self.young.resize(block_len + words, RawWord(0));
         self.fragment_words += words;
@@ -448,9 +451,7 @@ impl RegionOwner {
             .with_heap_mut(|heap| otp_terms_words(heap, copies, TermWords::Copied, usize::MAX))
             .map_or(words, |(otp_words, _)| otp_words);
         self.charge_fragment_surplus(otp_words.saturating_sub(words));
-        if queued {
-            self.queue_fragment_words(otp_words);
-        }
+        otp_words
     }
 
     /// Charges the young virtual binary heap for the binaries of the received message

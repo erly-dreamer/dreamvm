@@ -2352,7 +2352,8 @@ pub fn exchange_pdict_entry(
 pub fn deliver_to_off_heap_queue(heap: &mut RegionOwner, payload: DetachedTerm) -> RawWord {
     let before = heap.fragment_otp_words();
     let message = payload.materialize_message(heap, usize::MAX);
-    heap.queue_fragment_words(heap.fragment_otp_words().saturating_sub(before));
+    let otp_words = heap.fragment_otp_words().saturating_sub(before);
+    heap.queue_message_words(message, message, otp_words);
     message
 }
 

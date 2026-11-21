@@ -27,6 +27,8 @@
 //! Each stored count saturates at `u32::MAX` words (32 GiB). That keeps the actor
 //! record within its size budget.
 
+use std::collections::HashMap;
+
 use dreamvm_core_word::RawWord;
 
 use crate::region::RegionOwner;
@@ -39,11 +41,6 @@ pub struct OtpExtent {
     fragment: u32,
     /// Beyond `old_top`, for the old heap until the next full sweep.
     old: u32,
-    /// Of the fragments' OTP words, those an off-heap queue's unread messages hold.
-    /// OTP keeps such a message's fragments with the message, outside `MBUF_SIZE`,
-    /// until a receive moves them to the process (`erts_save_message_in_proc`,
-    /// erl_message.c).
-    queued: u32,
     /// Beyond the heap block's words above `young_mature_limit`, for the message
     /// copies placed on the block since the last collection.
     young: u32,
@@ -72,7 +69,6 @@ impl OtpExtent {
     /// layout takes `mature` more words. A full sweep also empties the old heap.
     pub(crate) fn collected(&mut self, full: bool, mature: usize) {
         self.fragment = 0;
-        self.queued = 0;
         self.young = 0;
         self.mature = saturate(mature);
         if full {
@@ -84,6 +80,37 @@ impl OtpExtent {
     /// an empty old heap now holding `old_top` words.
     pub(crate) fn literal_copies(&mut self, otp_words: usize, old_top: usize) {
         self.old = saturate(otp_words.saturating_sub(old_top));
+    }
+}
+
+/// The heap fragments' OTP words that an off-heap queue's unread messages hold. OTP
+/// keeps such a message's fragments with the message, outside `MBUF_SIZE`, until a
+/// receive moves exactly that message's fragments to the process
+/// (`erts_save_message_in_proc`, erl_message.c). A collection absorbs every fragment,
+/// so it [clears](Self::clear) them all. Boxed, as only an off-heap queue uses it.
+#[derive(Debug, Default)]
+pub struct QueuedFragments(Option<Box<QueuedShares>>);
+
+#[derive(Debug, Default)]
+struct QueuedShares {
+    /// The sum of `by_root`.
+    total: usize,
+    /// Each unread message's share, by its root word. Every message with a share is
+    /// a copy of its own, so no two share a root.
+    by_root: HashMap<u64, usize>,
+}
+
+impl QueuedFragments {
+    #[inline(always)]
+    fn total(&self) -> usize {
+        self.0.as_ref().map_or(0, |shares| shares.total)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if let Some(shares) = self.0.as_deref_mut() {
+            shares.total = 0;
+            shares.by_root.clear();
+        }
     }
 }
 
@@ -112,22 +139,31 @@ impl RegionOwner {
         self.otp.young = self.otp.young.saturating_add(saturate(surplus));
     }
 
-    /// Records that `otp_words` of the heap fragments, as OTP counts them, belong to an
-    /// unread message of an off-heap queue: its delivered copy, or the literal copies
-    /// a released literal area made for it (`handle_cla`, erl_proc_sig_queue.c). They
-    /// count toward the process's memory, but not its `MBUF_SIZE` until received.
-    pub fn queue_fragment_words(&mut self, otp_words: usize) {
-        self.otp.queued = self.otp.queued.saturating_add(saturate(otp_words));
+    /// Records that `otp_words` of the heap fragments, as OTP counts them, belong to
+    /// `message`, an unread message of an off-heap queue: its delivered copy, or the
+    /// literal copies a released literal area made for it (`handle_cla`,
+    /// erl_proc_sig_queue.c), which may have replaced its root `was`. They count toward
+    /// the process's memory, but not its `MBUF_SIZE` until received.
+    pub fn queue_message_words(&mut self, was: RawWord, message: RawWord, otp_words: usize) {
+        if otp_words == 0 {
+            return;
+        }
+        let shares = self.queued.0.get_or_insert_default();
+        let share = shares.by_root.remove(&was.0).unwrap_or(0) + otp_words;
+        let replaced = shares.by_root.insert(message.0, share);
+        debug_assert!(replaced.is_none(), "two queued messages at one root");
+        shares.total += otp_words;
     }
 
     /// Moves the received message `root` of an off-heap queue into the process's heap
-    /// fragments (`erts_save_message_in_proc`, erl_message.c): its fragments, OTP's
-    /// copy of it, now count toward `MBUF_SIZE`. A collection since its delivery has
-    /// already absorbed what it held.
+    /// fragments (`erts_save_message_in_proc`, erl_message.c): its fragments, as OTP
+    /// counts them, now count toward `MBUF_SIZE`. A collection since its delivery has
+    /// already absorbed what it held then.
     pub fn receive_queued(&mut self, root: RawWord) {
-        if self.otp.queued != 0 {
-            let words = saturate(self.otp_copy_words(root));
-            self.otp.queued = self.otp.queued.saturating_sub(words);
+        if let Some(shares) = self.queued.0.as_deref_mut()
+            && let Some(share) = shares.by_root.remove(&root.0)
+        {
+            shares.total -= share;
         }
     }
 
@@ -137,14 +173,14 @@ impl RegionOwner {
     /// whether to collect.
     #[inline(always)]
     pub fn fragment_otp_words(&self) -> usize {
-        (self.fragment_words + self.otp.fragment as usize).saturating_sub(self.otp.queued as usize)
+        (self.fragment_words + self.otp.fragment as usize).saturating_sub(self.queued.total())
     }
 
     /// The fragments' OTP words an off-heap queue's unread messages hold, which
     /// `process_info(_, memory)` counts with the message queue (`erts_process_memory`).
     #[inline(always)]
     pub fn queued_otp_words(&self) -> usize {
-        self.otp.queued as usize
+        self.queued.total()
     }
 
     /// The young generation's used words, heap block and fragments, as OTP counts
