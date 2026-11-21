@@ -1902,7 +1902,8 @@ fn gc_turn_roots_impl(
     // with no mature data, OTP's `minor_collection` allocates no old heap and
     // falls back to a full sweep too.
     let full_gc = full_gc || env.heap.minor_gc_count as usize >= fullsweep_after(env);
-    let minor_fallback = !full_gc && env.heap.old_top == 0 && env.heap.young_mature_limit == 0;
+    let usage = env.heap.young_top + overflow.map_or(0, |ov| ov.words.len());
+    let minor_fallback = !full_gc && !old_generation_takes_mature(env.heap, usage);
     let full_gc = full_gc || minor_fallback;
     let stack_words = env.saved_words.len() + env.call_frames.len();
     let min_heap = process_min_heap_size(env);
@@ -1960,7 +1961,6 @@ fn gc_turn_roots_impl(
         }
     }
 
-    let usage = env.heap.young_top + overflow.map_or(0, |ov| ov.words.len());
     if full_gc && shrink_to_live {
         env.heap.collect_full(&mut roots, overflow, true);
         env.ic_table.fill(0);
@@ -2030,12 +2030,32 @@ const S_RESERVED: usize = 1;
 /// The heap size table's size for `words`, but at least `min_heap`
 /// (`next_heap_size`, erl_gc.c).
 fn heap_size_at_least(words: usize, min_heap: usize) -> usize {
-    next_otp_heap_size(words).max(min_heap)
+    dreamvm_core_code::otp_next_heap_size(words).max(min_heap)
 }
 
-/// The size after `words` in the heap size table (`erts_next_heap_size(words, 1)`).
+/// One step past `words`' size in the heap size table (`erts_next_heap_size(words, 1)`);
+/// below the first size it is the first size.
 fn heap_size_step_after(words: usize) -> usize {
-    next_otp_heap_size(words.saturating_add(1))
+    let sizes = dreamvm_core_code::otp_heap_sizes();
+    if words < sizes[0] {
+        return sizes[0];
+    }
+    let ceiling = sizes.partition_point(|&s| s < words);
+    sizes[(ceiling + 1).min(sizes.len() - 1)]
+}
+
+/// Whether a minor collection can run: the old generation, allocated here when the
+/// heap has mature data and none exists, has room for that mature data
+/// (`minor_collection`, erl_gc.c). Otherwise OTP runs a full sweep instead.
+fn old_generation_takes_mature(heap: &mut RegionOwner, young_usage: usize) -> bool {
+    let mature = heap.young_mature_limit;
+    if heap.old.is_empty() && mature != 0 {
+        // OTP sizes the first old heap one step past the young usage, which
+        // reduces later full sweeps.
+        heap.old
+            .resize(heap_size_step_after(young_usage), RawWord(0));
+    }
+    !heap.old.is_empty() && mature <= heap.old.len() - heap.old_top
 }
 
 /// The young block a full sweep copies every live word into, as `major_collection`

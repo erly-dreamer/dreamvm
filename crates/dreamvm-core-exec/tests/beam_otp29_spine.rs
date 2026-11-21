@@ -534,7 +534,12 @@ trigger_if_clause(X) ->
         64,
     ));
     assert_eq!(list_sum.as_small(), Some(oracle_nums[5]));
-    assert!(gc_actor.exec.heap.minor_gc_count >= 3);
+    assert!(
+        gc_actor.exec.heap.minor_gc_count >= 3,
+        "minor {} total {}",
+        gc_actor.exec.heap.minor_gc_count,
+        gc_actor.exec.heap.gc_count
+    );
 
     // Verify clause / match fault shapes (`{badmatch, V}`, `{case_clause, V}`, `if_clause`)!
     match execute_beam_mfa(

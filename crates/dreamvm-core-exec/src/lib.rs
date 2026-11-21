@@ -279,7 +279,12 @@ mod tests {
         );
 
         let struct_actor = rt.actors.get(struct_pid).unwrap();
-        assert!(struct_actor.exec.heap.minor_gc_count >= 50);
+        assert!(
+            struct_actor.exec.heap.minor_gc_count >= 50,
+            "minor {} total {}",
+            struct_actor.exec.heap.minor_gc_count,
+            struct_actor.exec.heap.gc_count
+        );
         struct_actor
             .exec
             .heap
@@ -340,7 +345,12 @@ mod tests {
 
         let parser = rt.actors.get(parser_pid).unwrap();
         assert_eq!(parser.status(), ActorStatus::Completed);
-        assert!(parser.exec.heap.minor_gc_count > 10);
+        assert!(
+            parser.exec.heap.minor_gc_count > 10,
+            "minor {} total {}",
+            parser.exec.heap.minor_gc_count,
+            parser.exec.heap.gc_count
+        );
         parser
             .exec
             .heap

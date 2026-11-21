@@ -274,6 +274,12 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
     ) -> RawWord {
         let pid = self.actors.alloc_pid();
         let mut actor = Actor::new_beam(pid, module, young_cap, old_cap);
+        // A tight young capacity is this process's `min_heap_size`, as `spawn_opt` sets it.
+        actor
+            .exec
+            .cold_suspended
+            .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
+            .min_heap_size = young_cap as u64;
         actor.hot.x[0] = arg0;
         self.actors.insert(actor);
         self.run_queue.push_back(pid);

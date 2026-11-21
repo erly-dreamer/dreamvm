@@ -6171,10 +6171,13 @@ pub fn execute_beam_mfa(
     let module_arc = code_server.get_arc_by_id(mod_id)?.clone();
 
     let mut actor = Actor::new_beam(RawWord::pid(1, 1), module_arc, young_cap, old_cap);
+    // A tight young capacity is this process's `min_heap_size`, as `spawn_opt` sets it.
     actor
         .exec
-        .heap
-        .adopt_literals(code_server.global_literals());
+        .cold_suspended
+        .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
+        .min_heap_size = young_cap as u64;
+    actor.exec.heap.lit = code_server.global_literals().clone();
     if let dreamvm_core_actor::ExecutionHome::Beam(beam) = &mut actor.exec.home {
         beam.active_mod_id = mod_id;
     }

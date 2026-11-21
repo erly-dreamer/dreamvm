@@ -3670,6 +3670,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                         };
                         y_cap = next_otp_heap_size(w as usize);
                         min_heap = spawn_min_heap_size(env, w as usize);
+                        mem_opts.min_heap_size = min_heap as u64;
                     }
                     Some("message_queue_data") => {
                         let Some(off_heap) = parse_message_queue_data(atoms, v_w) else {
@@ -4706,6 +4707,7 @@ fn parse_spawn_opts(
                 let w = kv.1.as_small().filter(|&n| n >= 0)? as usize;
                 y_cap = next_otp_heap_size(w);
                 min_heap = spawn_min_heap_size(env, w);
+                mem_opts.min_heap_size = min_heap as u64;
             }
             "message_queue_data" => {
                 mem_opts.off_heap_message_queue = parse_message_queue_data(atoms, kv.1)?;
@@ -6889,10 +6891,14 @@ impl SchedulerShard {
                 if max_heap != MaxHeapSize::DEFAULT
                     || req.mem_opts.off_heap_message_queue
                     || req.mem_opts.min_bin_vheap_size > 0
+                    || req.mem_opts.min_heap_size > 0
                 {
                     let cold = ensure_cold_state(&mut actor.exec.cold_suspended);
                     cold.max_heap = max_heap;
                     cold.off_heap_message_queue = req.mem_opts.off_heap_message_queue;
+                    if req.mem_opts.min_heap_size > 0 {
+                        cold.min_heap_size = req.mem_opts.min_heap_size;
+                    }
                     if req.mem_opts.min_bin_vheap_size > 0 {
                         cold.min_bin_vheap_size = req.mem_opts.min_bin_vheap_size;
                         actor.exec.heap.bin_vheap_limit =

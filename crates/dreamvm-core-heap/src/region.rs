@@ -1074,6 +1074,11 @@ pub struct RegionOwner {
     pub minor_gc_count: u32,
     /// Every collection this heap has run, minor and full; never reset.
     pub gc_count: u64,
+    /// Words allocated on `young` before its last collection, past what the
+    /// one before kept (OTP's `erts_adjust_memory_break` sums, erl_gc.c).
+    pub allocated_before_gc: u64,
+    /// `young_top` as the last collection left it (OTP's `high_water`).
+    pub young_high_water: usize,
     /// A full sweep found the young block more than 75% used, so the next full
     /// sweep grows it one size step (`F_HEAP_GROW` in erl_gc.c).
     pub grow_at_next_full: bool,
@@ -1112,8 +1117,32 @@ impl RegionOwner {
             needs_gc: false,
             minor_gc_count: 0,
             gc_count: 0,
+            allocated_before_gc: 0,
+            young_high_water: 0,
             grow_at_next_full: false,
         }
+    }
+
+    /// Words this heap has allocated since it was created, as `call_memory`
+    /// counts them (`get_allocated_words`, beam_bp.c): what each collection
+    /// found allocated since the one before, plus what has come since.
+    #[inline]
+    pub fn allocated_words(&self) -> u64 {
+        self.allocated_before_gc + self.young_top.saturating_sub(self.young_high_water) as u64
+    }
+
+    /// Adds `words` (or with a negative count, takes them away) to what
+    /// [`Self::allocated_words`] reports, for an operation whose heap
+    /// allocation on OTP differs from DREAM's.
+    pub fn adjust_allocated_words(&mut self, words: i64) {
+        self.allocated_before_gc = self.allocated_before_gc.saturating_add_signed(words);
+    }
+
+    /// Counts the words allocated since the previous collection as one leaves
+    /// `survivors` words on `young`.
+    fn note_collected_allocation(&mut self, survivors: usize) {
+        self.allocated_before_gc += self.young_top.saturating_sub(self.young_high_water) as u64;
+        self.young_high_water = survivors;
     }
 
     /// Resizes the young block to `words`, which must hold its live data.
@@ -1727,9 +1756,10 @@ impl RegionOwner {
             self.spare_young.clear();
             self.spare_young.resize(16, RawWord(0));
             self.spare_young.shrink_to_fit();
-            self.old.clear();
-            self.old.shrink_to_fit();
         }
+        // A full sweep leaves no old generation (`major_collection` frees it).
+        self.old.clear();
+        self.old.shrink_to_fit();
 
         self.note_collected_allocation(to_top);
         self.young = to_space;
