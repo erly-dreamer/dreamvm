@@ -2857,7 +2857,7 @@ fn build_kv_tuple_list(env: &mut InterpTurnEnv<'_, '_>, pairs: &[(RawWord, RawWo
     list
 }
 
-fn alloc_utf8_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -> RawWord {
+pub(crate) fn alloc_utf8_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -> RawWord {
     let mut list = RawWord::nil();
     for ch in s.chars().rev() {
         list = alloc_cons_gc(env, RawWord::small(i64::from(u32::from(ch))), list);

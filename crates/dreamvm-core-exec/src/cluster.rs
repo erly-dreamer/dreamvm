@@ -6252,6 +6252,84 @@ fn eval_one_process_info_item(
                 }
                 list
             }
+            "current_location" => match env.module.function_containing_pc(pc as u32) {
+                Some(f) => {
+                    let loc = crate::beam_ops::frame_location(
+                        env.atoms,
+                        env.module,
+                        pc as u32,
+                        f.func_info_pc,
+                    );
+                    let (m, fun, arity) = (env.module.name_atom, f.fun_atom, f.arity);
+                    let mut info = RawWord::nil();
+                    if let Some((file, line)) = loc {
+                        if line > 0 {
+                            let line_tup = alloc_tuple_gc(
+                                env,
+                                &[
+                                    RawWord::atom(atoms.intern("line")),
+                                    RawWord::small(line.into()),
+                                ],
+                            );
+                            info = alloc_cons_gc(env, line_tup, info);
+                        }
+                        env.saved_words.push(info);
+                        let chars = crate::beam_ops::alloc_utf8_charlist_gc(env, &file);
+                        let file_tup =
+                            alloc_tuple_gc(env, &[RawWord::atom(atoms.intern("file")), chars]);
+                        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+                        info = alloc_cons_gc(env, file_tup, tail);
+                    }
+                    env.saved_words.push(info);
+                    let info = env.saved_words.pop().unwrap_or(RawWord::nil());
+                    alloc_tuple_gc(
+                        env,
+                        &[
+                            RawWord::atom(m),
+                            RawWord::atom(fun),
+                            RawWord::small(i64::from(arity)),
+                            info,
+                        ],
+                    )
+                }
+                None => RawWord::atom(ATOM_UNDEFINED),
+            },
+            // The number of active catches (`p->catches`).
+            "catchlevel" => RawWord::small(env.catch_frames.len() as i64),
+            // `false` until `process_flag(save_calls, N)` gives the process a buffer.
+            // DREAM records no calls in it, so the buffer reads back empty.
+            "last_calls" => {
+                if env
+                    .cold_suspended
+                    .as_ref()
+                    .is_some_and(|c| c.save_calls > 0)
+                {
+                    RawWord::nil()
+                } else {
+                    RawWord::atom(ATOM_FALSE)
+                }
+            }
+            // The magic references the process heap holds; DREAM lists none.
+            "magic_ref" => RawWord::nil(),
+            // `process_flag(async_dist, _)` is accepted but not kept.
+            "async_dist" => RawWord::atom(ATOM_FALSE),
+            "parent" => RawWord::atom(ATOM_UNDEFINED),
+            // The label `proc_lib:set_label/1` stores under `'$process_label'`.
+            "label" => {
+                let key = RawWord::atom(atoms.intern("$process_label"));
+                crate::beam_ops::pdict_get_one(env, key)
+            }
+            "fullsweep_after" => RawWord::small(crate::interp::fullsweep_after(env) as i64),
+            // The tracee flags, in DREAM's own bit layout; `0` when untraced.
+            "trace" => RawWord::small(
+                env.cold_suspended
+                    .as_ref()
+                    .map_or(0, |c| {
+                        dreamvm_core_actor::tracers_with(c, u32::MAX)
+                            .fold(0, |acc, (_, flags, _)| acc | flags)
+                    })
+                    .into(),
+            ),
             "current_function" => {
                 // A hibernated process sits in `erlang:hibernate/3` until it wakes; its pc
                 // already names the function it will resume in.
