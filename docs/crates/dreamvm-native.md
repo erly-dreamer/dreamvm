@@ -137,7 +137,7 @@ returns the exit reason as an `OwnedTerm` or a `WaitError`.
 `register_service!("type_name", constructor)` (with `beam`) publishes a typed
 service factory in the compiled native-child inventory. BEAM code starts it
 with `dreamvm:spawn_native/2,3`, Erlang code in host-runtime's bundled
-`dreamvm` module that calls `__dreamvm_host:start_native_child/4`. That module is
+`dreamvm` module that calls `__dreamvm_host:start_native_child/6`. That module is
 DREAM's one extension namespace; its other functions are supplied by the VM.
 
 ## Process homes

@@ -2469,9 +2469,8 @@ impl StackfulFiberDriver {
         to: &dreamvm_fiber::ReplyTo,
         message: DetachedTerm,
     ) -> Result<(), FiberSendError> {
-        match self.inner.reply_route(to) {
-            None => Ok(()),
-            Some(ReplyRoute::Alias(alias)) => {
+        match to.tag_ref_id {
+            Some(alias) if alias & ALIAS_REF_FLAG != 0 => {
                 if let Some(traced) = raw_ctx.traced_sends.as_deref_mut() {
                     traced.push((SentTo::Alias(alias), message.clone()));
                 }
@@ -2481,7 +2480,7 @@ impl StackfulFiberDriver {
                     .send_alias_reply(raw_ctx.self_pid, alias, message);
                 Ok(())
             }
-            Some(ReplyRoute::Process(_)) => {
+            _ => {
                 let dest = if to.raw_client.as_pid().is_some() {
                     FiberDest::RawPid(to.raw_client)
                 } else {

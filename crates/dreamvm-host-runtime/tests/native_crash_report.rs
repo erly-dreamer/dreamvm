@@ -10,6 +10,8 @@
 #![cfg(feature = "beam")]
 
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
@@ -52,7 +54,27 @@ enum PolicyRequest {
     Stop(OwnedTerm),
 }
 
+/// Policies started and dropped: each instance, crashed or replaced, is
+/// dropped once. The counts are shared by this binary's tests, which take
+/// `ONE_VM` to run one VM at a time.
+static STARTED: AtomicUsize = AtomicUsize::new(0);
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
+static ONE_VM: Mutex<()> = Mutex::new(());
+
 struct Policy;
+
+impl Policy {
+    fn start() -> Self {
+        STARTED.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Policy {
+    fn drop(&mut self) {
+        DROPPED.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 impl TypedGenServer for Policy {
     type Calls = PolicyRequest;
@@ -84,7 +106,7 @@ inventory::submit! {
         prepare: |arguments, atoms, resources, nodes, local_node, creation| {
             prepare_registered_service(
                 arguments, atoms, resources, nodes, local_node, creation,
-                |_: &OwnedTerm| ServiceSpec::typed(|| Policy),
+                |_: &OwnedTerm| ServiceSpec::typed(Policy::start),
             )
         },
     }
@@ -153,6 +175,11 @@ fn assert_reported_like_otp(check: &str) {
         "the OTP reference passes {check}"
     );
 
+    let _one_vm = ONE_VM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    STARTED.store(0, Ordering::SeqCst);
+    DROPPED.store(0, Ordering::SeqCst);
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let dir = application_dir();
     let vm = boot(&otp.root().join("lib"), dir.path());
@@ -171,6 +198,9 @@ fn assert_reported_like_otp(check: &str) {
         panic!("{check} on DREAM returned {:?}", readable(&vm, outcome));
     }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    let started = STARTED.load(Ordering::SeqCst);
+    assert!(started > 1, "the supervisor restarted the policy");
+    assert_eq!(DROPPED.load(Ordering::SeqCst), started);
 }
 
 /// `term` as an ETF value, for a failure message.

@@ -51,8 +51,9 @@ still selects the native pool, and BEAM operations then report
 - **Startup.** `Vm::start_blocking` and `Vm::start` (on `spawn_blocking`) run
   `Vm::start_sync`: install child commands, assemble the `CodePath` from the
   runtime bundle, application bundle and library directories, boot
-  `CoreVm::start` (or `start_native`), start the embedded `init`, boot the
-  requested applications, and register the VM's native child host. A
+  `CoreVm::start` (or `start_native`), register the VM's native child host,
+  start the embedded `init`, and boot the requested applications, whose
+  supervisors may start Rust children through `dreamvm:spawn_native/2,3`. A
   `library_dir` holding `.beam` files is added as is; otherwise each child's
   `ebin` and the directory itself are added. A runtime bundle's profile names
   its base applications: none (`Minimal`), `kernel` and `stdlib` (`Otp`), or
@@ -139,7 +140,8 @@ remote pid or `{Name, Node}` routes through the installed distribution hooks
   `try_recv` (`TryRecvError::{Empty, Closed}`), `send`, `reply`, `call`, the
   process effects below, `trap_signal`, `resource_owner`, and same-pid
   `apply` and `apply_caught`. `AsyncCtx` adds `sleep` and process dictionary
-  access. Messages classify into `dreamvm-fiber`'s `Delivery`. The fiber
+  access. A context's `reply` is the process's own send, queued in order with
+  its other sends and effects. Messages classify into `dreamvm-fiber`'s `Delivery`. The fiber
   context is `dreamvm_fiber::Fiber`; see the [fiber scope](dreamvm-fiber.md).
 - **Same-pid apply.** `apply` runs `M:F(Args)` as the calling process, with
   its pid, mailbox and dictionary, resolving as `erlang:apply/3` does. An
@@ -202,7 +204,9 @@ during its turn and demonitors what remains when it exits.
   `ServiceContext::take_reply_to`, and answer with `Node::reply`. A reply
   after the caller's timeout is dropped (`tests/late_reply.rs`).
 - `ServiceContext` sends, arms and cancels timers, and monitors. It has no
-  link operation.
+  link operation. The sends and replies of a turn leave as the service's own
+  sends when its step returns (`raw_gen_server::TurnSends`), so `send_self`
+  arrives after the current callback.
 - `sys` requests: suspend, resume, `get_state` (`$opaque`), `get_status`, and
   `terminate` are answered; `replace_state` fails with `notsup`. The status
   names `dreamvm_native_service` as the module and builds its dictionary item
@@ -232,7 +236,8 @@ returns, `init_continue` before the first message, a receive timeout delivers
 `timeout` unless a message arrives first, `sys:suspend/1` defers ordinary
 messages, `sys:get_status/1` omits the state item unless `handle_sys` answers,
 and a trapped `{'EXIT', Parent, Reason}` runs `terminate` and exits. A panic
-exits with `{rust_panic, Message}`. `Context` sends, arms timers, monitors,
+exits with `{rust_panic, Message}`. `Context` sends (as the service's own
+sends when the step returns, like its replies), arms timers, monitors,
 and prepares same-pid imports; `Hibernate` adds dormant state.
 
 `src/core_host/gen_server.rs` holds the lower typed driver
@@ -306,7 +311,18 @@ and prepares same-pid imports; `Hibernate` adds dormant state.
   `dreamvm_host_init` and `dreamvm_boot_driver`. `dreamvm_user_io` comes from
   [`dreamvm-core-exec`](dreamvm-core-exec.md)'s fixtures. `dreamvm:build_info/0` and `resource_info/0,1`
   are implemented in [`dreamvm-bif-erlang`](dreamvm-bif-erlang.md).
-- `dreamvm:spawn_native/2,3` calls `'__dreamvm_host':start_native_child/4`.
+- `dreamvm:spawn_native/2,3` calls `'__dreamvm_host':start_native_child/6`
+  with the caller's `group_leader()` and proc_lib ancestry
+  (`[RegisteredNameOrPid | '$ancestors']`). The child starts as a
+  `proc_lib:start_link/3` child does: with that group leader and with
+  `'$ancestors'` and `'$initial_call'` (`{dreamvm_native_service, init, 1}`)
+  in its dictionary (`PendingSpawn::dictionary`). A service whose dictionary
+  holds `'$initial_call'` and that stops with a reason other than `normal`
+  ends through `proc_lib:wake_up(erlang, raise, [exit, Reason, []])` when
+  `proc_lib` is loaded (`polyglot.rs`, `proc_lib_exit`): OTP's own frame logs
+  `proc_lib:crash_report/4`, with the process's links, neighbours and
+  dictionary, for any reason but `shutdown` and `{shutdown, _}`, and the
+  process exits with `Reason`. A `kill` is a signal and is not reported.
   The BIF answers at once for a registered name (`{error, {already_started,
   Pid}}`), a VM-provided type (`VmNativeChildren`, started directly), or an
   unknown type (raised as `{unknown_native_type, Type, KnownTypes}`). For a
@@ -437,6 +453,12 @@ stop.
   values, but not a sequence of its own. This is not an isolation boundary.
 - Timers from Rust contexts (`send_after`, `start_timer`) take local
   destinations only.
+- A Rust service that stops abnormally logs `proc_lib`'s crash report but not
+  `gen_server`'s `{gen_server, terminate}` error report, and the report's
+  `error_info` stack is `[]`. `sys:get_status/1` still builds its
+  `'$ancestors'` item from the link parent alone.
+- A `send` trace event for a message sent to a registered name names the
+  resolved pid, where OTP names the registered name.
 - `compile_and_load` has no `epp` or file context: no includes and no source
   chunks.
 - Rust supervisors have no `simple_one_for_one` and no `{M, F, A}` children;
@@ -471,11 +493,14 @@ cargo test --manifest-path examples/process-homes/Cargo.toml
   `async_service_init.rs`, `late_reply.rs`, `supervisor_dynamic_children.rs`,
   `supervisor_restart_limits.rs`, `supervisor_group_temporary.rs`,
   `supervisor_same_shard.rs`, `supervisor_spec_ui.rs`.
-- Process homes: `core_polyglot_homes_and_hosts.rs`,
+- Process homes: `core_polyglot_homes_and_hosts.rs`, `native_receive_trace.rs`
+  (`'receive'` and `send` trace events of every home, against pinned OTP),
   `native_home_semantics.rs`, `async_tokio_context.rs`, `with_process.rs`,
   `process_effects.rs`, `service_context_effects.rs`, `same_pid_apply.rs`,
   `same_pid_apply_unread.rs`, `os_signals.rs`, `process_spec_ui.rs`.
-- BEAM entry points and OTP services: `native_spawn.rs`, `dreamvm_info.rs`,
+- BEAM entry points and OTP services: `native_spawn.rs`,
+  `native_crash_report.rs` (proc_lib crash reports of a Rust service under a
+  real application, against pinned OTP), `dreamvm_info.rs`,
   `dreamvm_native_get_state.rs`, `bif_contract.rs`, `on_load_failure.rs`,
   `registered_before_start.rs`, `otp_services_from_rust.rs`,
   `pg_beam_membership.rs`, `global_beam_names.rs`.

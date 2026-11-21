@@ -335,9 +335,12 @@ fits an OTP child spec's `start` entry:
   start => {dreamvm, spawn_native, [counter, {init, 0}, counter]}}
 ```
 
-From the BEAM side the service is a `gen_server`. See
-[Elixir with Rust](elixir-with-rust.md) and
-[Erlang with Rust](erlang-with-rust.md).
+From the BEAM side the service is a `gen_server`, started as `proc_lib`
+starts one: it shares the caller's group leader and records `'$ancestors'`
+and `'$initial_call'`. When it stops with a reason other than `normal`,
+`shutdown` or `{shutdown, _}`, the logger receives `proc_lib`'s crash report,
+as for a crashed Erlang worker. See [Elixir with Rust](elixir-with-rust.md)
+and [Erlang with Rust](erlang-with-rust.md).
 
 ## What to read next
 

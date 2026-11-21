@@ -81,9 +81,9 @@ pub fn poll_polyglot_home_turn(
     outcome
 }
 
-/// `send` trace events for the messages a home sent in its turn: the `Send`
-/// and `AliasSend` events from `first_event` on, then those a fiber delivered
-/// itself.
+/// `send` trace events for the messages a home sent in its turn: each ahead
+/// of its `Send` or `AliasSend` event from `first_event` on, as a BEAM send
+/// queues them, then those of the messages a fiber delivered itself.
 fn trace_home_sends(
     actor: &Actor,
     atoms: &AtomTable,
@@ -92,25 +92,14 @@ fn trace_home_sends(
     first_event: usize,
     direct_sends: Vec<(SentTo, DetachedTerm)>,
 ) {
-    let queued = events[first_event..]
-        .iter()
-        .filter_map(|event| match event {
-            KernelTurnEvent::Send { target, payload } => Some((SentTo::Process(*target), payload)),
-            KernelTurnEvent::AliasSend {
-                alias_ref, payload, ..
-            } => Some((SentTo::Alias(*alias_ref), payload)),
-            _ => None,
-        });
-    let direct = direct_sends.iter().map(|(to, payload)| (*to, payload));
     let mut heap = RegionOwner::with_capacity(64, 16);
-    let mut traces = Vec::new();
-    for (to, payload) in queued.chain(direct) {
+    let mut trace = |to: SentTo, payload: &DetachedTerm, events: &mut Vec<KernelTurnEvent>| {
         let to = match to {
             SentTo::Process(word) => word,
             SentTo::Alias(alias_ref) => alloc_local_ref_on_owner(&mut heap, alias_ref),
         };
         let msg = payload.materialize_into(&mut heap);
-        traces.extend(crate::trace_ops::build_send_trace(
+        let traces = crate::trace_ops::build_send_trace(
             &mut heap,
             actor.exec.cold_suspended.as_deref(),
             atoms,
@@ -118,13 +107,29 @@ fn trace_home_sends(
             actor.hot.pid,
             to,
             msg,
-        ));
+        );
+        events.extend(
+            traces
+                .into_iter()
+                .map(|(tracer, payload)| KernelTurnEvent::TraceDeliver { tracer, payload }),
+        );
+    };
+    let turn: Vec<KernelTurnEvent> = events.drain(first_event..).collect();
+    for event in turn {
+        match &event {
+            KernelTurnEvent::Send { target, payload } => {
+                trace(SentTo::Process(*target), payload, events);
+            }
+            KernelTurnEvent::AliasSend {
+                alias_ref, payload, ..
+            } => trace(SentTo::Alias(*alias_ref), payload, events),
+            _ => {}
+        }
+        events.push(event);
     }
-    events.extend(
-        traces
-            .into_iter()
-            .map(|(tracer, payload)| KernelTurnEvent::TraceDeliver { tracer, payload }),
-    );
+    for (to, payload) in &direct_sends {
+        trace(*to, payload, events);
+    }
 }
 
 /// A same-pid apply a Rust home asked for in this turn.
