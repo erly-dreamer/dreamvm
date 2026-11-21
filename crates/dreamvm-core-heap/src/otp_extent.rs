@@ -322,8 +322,14 @@ mod tests {
         );
         assert_eq!(crate::term_size::otp_object_words(external(0)), Some(4));
         assert_eq!(crate::term_size::otp_object_words(external(2)), Some(5));
-        assert_eq!(crate::term_size::otp_object_words(external(2 | (1 << 2))), Some(4));
-        assert_eq!(crate::term_size::otp_object_words(external(2 | (2 << 2))), Some(5));
+        assert_eq!(
+            crate::term_size::otp_object_words(external(2 | (1 << 2))),
+            Some(4)
+        );
+        assert_eq!(
+            crate::term_size::otp_object_words(external(2 | (2 << 2))),
+            Some(5)
+        );
         assert_eq!(
             crate::term_size::otp_object_words(external(2 | (4 << 2) | (1 << 5))),
             Some(6)
