@@ -833,6 +833,10 @@ impl CoreDistPeer {
         if !self.dist_links.contains(&key) {
             self.dist_links.push(key);
         }
+        // `link/1` during an unlink in progress makes the link active again, so the
+        // pending unlink's acknowledgement no longer removes it
+        // (`erl_proc_sig_queue.c`, `ERTS_SIG_Q_OP_UNLINK_ACK` matches `unlinking`).
+        self.pending_unlinks.remove(&key);
         Ok(())
     }
 
@@ -864,6 +868,10 @@ impl CoreDistPeer {
         if !self.dist_links.contains(&key) {
             self.dist_links.push(key);
         }
+        // `link/1` during an unlink in progress makes the link active again, so the
+        // pending unlink's acknowledgement no longer removes it
+        // (`erl_proc_sig_queue.c`, `ERTS_SIG_Q_OP_UNLINK_ACK` matches `unlinking`).
+        self.pending_unlinks.remove(&key);
         Ok(())
     }
 
@@ -1898,6 +1906,15 @@ impl CoreDistPeer {
                     return Err(CoreDistErr::NonLocalTarget);
                 }
                 let link_key = (to_pid.0, from_id_serial);
+                if self.pending_unlinks.contains_key(&link_key) {
+                    // OTP discards a link signal for a link this process is
+                    // unlinking (`ERTS_SIG_Q_OP_LINK`, "Already linked or
+                    // unlinking"): the acknowledgement still removes it.
+                    return Ok(Some(CoreDistEvent::Delivered {
+                        opcode,
+                        target_pid: Some(to_pid),
+                    }));
+                }
                 if !self.dist_links.contains(&link_key) {
                     self.dist_links.push(link_key);
                 }

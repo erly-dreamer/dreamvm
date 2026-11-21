@@ -137,6 +137,19 @@ fn probe_eval_src(uname: &str, peer_node: &str, cookie: &str) -> String {
              Q=spawn(P, fun() -> receive go -> exit(gone) end end), true=link(Q), \
              true=unlink(Q), {{links,L}}=process_info(self(),links), Q ! go, \
              {{lists:member(Q,L),receive {{'EXIT',_,gone}} -> exited after 1000 -> quiet end}} end)), \
+         Pr(\"relink_during_unlink\", Run(fun() -> \
+             Q=spawn(P, fun() -> receive go -> exit(relinked) end end), \
+             true=link(Q), true=unlink(Q), true=link(Q), \
+             receive after 300 -> ok end, \
+             {{links,L}}=process_info(self(),links), Q ! go, \
+             {{lists:member(Q,L),Exit(Q)}} end)), \
+         Pr(\"relink_survives_stale_ack\", Run(fun() -> \
+             Q=spawn(P, fun() -> receive after infinity -> ok end end), \
+             MQ=monitor(process,Q), \
+             {{W,MW}}=spawn_monitor(fun() -> true=link(Q), true=unlink(Q), true=link(Q), \
+                 receive after 300 -> exit(relinker_died) end end), \
+             receive {{'DOWN',MW,process,W,_}} -> ok end, \
+             receive {{'DOWN',MQ,process,Q,Why}} -> Why after 3000 -> survived end end)), \
          Pr(\"peer_spawn_link\", Run(fun() -> Here=node(), \
              erpc:call(P, fun() -> process_flag(trap_exit,true), Me=self(), \
                  C=spawn_link(Here, fun() -> {{links,L}}=process_info(self(),links), \
@@ -166,6 +179,8 @@ const EXPECTED: &[&str] = &[
     "plain_link|{true,{true,gone},false}",
     "plain_link_untrapped|gone",
     "unlinked|{false,quiet}",
+    "relink_during_unlink|{true,{true,relinked}}",
+    "relink_survives_stale_ack|relinker_died",
     "peer_spawn_link|{child_links_parent,true}",
     "noconnection|{true,[noconnection,noconnection]}",
     "after_reconnect|{true,again}",
