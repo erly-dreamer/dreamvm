@@ -286,12 +286,16 @@ meta_follows_owner() ->
     S = open(),
     Parent = self(),
     ok = socket:setopt(S, {otp, meta}, first),
+    %% The child acts only once it controls the socket: OTP's meta setter
+    %% admits the controlling process alone, so acting earlier would race.
     Pid = spawn(fun() ->
+                    receive go -> ok end,
                     Parent ! {r1, socket:getopt(S, {otp, meta})},
                     Parent ! {r2, socket:setopt(S, {otp, meta}, second)},
                     receive never -> ok after 1000 -> ok end
                 end),
     ok = socket:setopt(S, {otp, controlling_process}, Pid),
+    Pid ! go,
     R1 = receive {r1, X} -> X after 2000 -> timeout end,
     R2 = receive {r2, Y} -> Y after 2000 -> timeout end,
     R3 = socket:getopt(S, {otp, meta}),

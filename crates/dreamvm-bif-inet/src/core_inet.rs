@@ -1087,6 +1087,20 @@ impl CoreSocketRegistry {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .use_registry;
                 let (was_open, selects, monitors) = arc.close_and_take_waiters();
+                // Later calls on the handle answer `{error, closed}`.
+                self.closed_info
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        (id.slot_idx, id.generation),
+                        ClosedCoreSocketInfo {
+                            domain: arc.domain,
+                            socktype: arc.socktype,
+                            protocol: arc.protocol,
+                            use_registry: use_reg,
+                            counters: arc.snapshot_counters(),
+                        },
+                    );
                 if was_open && use_reg {
                     notes.push(CoreSocketNotification::Registry {
                         add: false,
@@ -2264,6 +2278,36 @@ fn handle_socket_would_block<'call>(
     }
 }
 
+/// `{ok, Value}`, or with `{otp, select_read}` and a select handle,
+/// `{select_read, Value}` with a read select armed for the next data, as
+/// OTP's `recv_check_select` does.
+fn alloc_received<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    res: &CoreSocketResource,
+    select_ref: Option<u64>,
+    value: RawWord,
+) -> BifRet<'call> {
+    let select_read = res
+        .otp_opts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .select_read;
+    let Some(ref_id) = select_ref.filter(|_| select_read) else {
+        return alloc_ok_tuple(env.ctx, value);
+    };
+    res.register_select(CorePendingSelect {
+        caller_pid: env.self_pid,
+        interest: CoreIoInterest::Read,
+        select_ref: ref_id,
+    });
+    let reg = current_core_socket_registry();
+    reg.ensure_reactor();
+    reg.wake_reactor();
+    let tag = RawWord::atom(env.atoms.intern("select_read"));
+    let tup = alloc_tuple2_raw(env.ctx, tag, value);
+    BifRet::ok(env.ctx.brand_raw(tup))
+}
+
 /// `prim_socket:nif_accept/2` (`(ListenSRef, AccRef) -> {ok, ConnSRef} | select | TrapIo(0x67D) | {error, Reason}`)
 pub fn cbif_prim_socket_nif_accept_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
@@ -3011,7 +3055,7 @@ pub fn cbif_prim_socket_nif_recv_4<'ctx, 'call, 'vm>(
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             res.counters.read_packets.fetch_add(1, Ordering::Relaxed);
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-            alloc_ok_tuple(env.ctx, bin)
+            alloc_received(env, &res, select_ref, bin)
         }
         ReadNow::Error(reason, bytes) => alloc_recv_error(env, reason, &bytes),
         ReadNow::WouldBlock(bytes) if poll => alloc_recv_partial(env, "timeout", &bytes),
@@ -3187,8 +3231,18 @@ pub fn cbif_prim_socket_nif_recvfrom_safe_4<'ctx, 'call, 'vm>(
         Ok(l) => l,
         Err(e) => return BifRet::err(e),
     };
+    // A zero length reads one `{otp, rcvbuf}` buffer, as OTP does.
     let cap = if req_len == 0 {
-        DEFAULT_RECV_CHUNK_BYTES
+        match res
+            .otp_opts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rcvbuf
+        {
+            CoreSocketRcvBuf::Single(size) | CoreSocketRcvBuf::Multi { size, .. } => {
+                usize::try_from(size).unwrap_or(DEFAULT_RECV_CHUNK_BYTES)
+            }
+        }
     } else {
         req_len
     };
@@ -3236,7 +3290,7 @@ pub fn cbif_prim_socket_nif_recvfrom_safe_4<'ctx, 'call, 'vm>(
                 None => RawWord::atom(env.atoms.intern("undefined")),
             };
             let pair = alloc_tuple2_raw(env.ctx, src_w, bin);
-            alloc_ok_tuple(env.ctx, pair)
+            alloc_received(env, &res, select_ref, pair)
         }
         Err(nix::errno::Errno::EAGAIN) if atom_eq(env.atoms, ref_v.raw(), "zero") => BifRet::ok(
             env.ctx
@@ -4101,7 +4155,11 @@ fn execute_setopt_target<'call>(
             }
         }
         ResolvedOptTarget::Raw { level, opt } => {
-            let bytes = if let Some(b) = read_bin_bytes(&env.ctx.heap, val_w) {
+            // OTP `esock_setopt_native` takes iodata first (`GET_BIN`).
+            let iodata = (val_w.is_nil() || env.ctx.as_cons(env.ctx.brand_raw(val_w)).is_some())
+                .then(|| read_iodata(env.ctx, val_w, MAX_INET_IO_BYTES).ok())
+                .flatten();
+            let bytes = if let Some(b) = read_bin_bytes(&env.ctx.heap, val_w).or(iodata) {
                 b
             } else if let Some(b) = read_bool(val_w) {
                 let v: i32 = if b { 1 } else { 0 };
@@ -4151,11 +4209,12 @@ fn execute_setopt_target<'call>(
                         .iow = b;
                 }
                 1003 => {
+                    // OTP `esock_setopt_otp_ctrl_proc` checks the caller first.
+                    if res.owner_pid() != RawWord::NIL && env.self_pid != res.owner_pid() {
+                        return alloc_error_invalid(env, "not_owner");
+                    }
                     if val_w.as_pid().is_none() {
                         return alloc_invalid_setopt(env.ctx, env.atoms, from_nif, "value");
-                    }
-                    if res.owner_pid() != RawWord::NIL && env.self_pid != res.owner_pid() {
-                        return alloc_error_atom(env.ctx, env.atoms, "not_owner");
                     }
                     let reg = current_core_socket_registry();
                     if reg.is_process_alive(val_w) {
@@ -4173,7 +4232,11 @@ fn execute_setopt_target<'call>(
                         Some(CoreSocketRcvBuf::Single(n))
                     } else if let Some([cnt_w, sz_w]) = read_tuple(&env.ctx.heap, val_w)
                         && let Some(count) = read_int_i64(&env.ctx.heap, *cnt_w).filter(|&v| v > 0)
-                        && let Some(size) = read_int_i64(&env.ctx.heap, *sz_w).filter(|&v| v > 0)
+                        && let Some(size) = (if atom_eq(env.atoms, *sz_w, "default") {
+                            Some(8192)
+                        } else {
+                            read_int_i64(&env.ctx.heap, *sz_w).filter(|&v| v > 0)
+                        })
                     {
                         Some(CoreSocketRcvBuf::Multi { count, size })
                     } else {
@@ -4248,6 +4311,10 @@ fn execute_setopt_target<'call>(
                         .select_read = b;
                 }
                 1009 => {
+                    // OTP `esock_setopt_otp_meta`: only the controller sets meta.
+                    if res.owner_pid() != RawWord::NIL && env.self_pid != res.owner_pid() {
+                        return alloc_error_invalid(env, "not_owner");
+                    }
                     let Ok(row) = dreamvm_core_heap::ets_full::DetachedRow::from_heap_mut(
                         &mut env.ctx.heap,
                         val_w,
