@@ -4286,6 +4286,8 @@ inventory::submit! {
 struct Md5Sum(Md5Context);
 
 impl dreamvm_core_bif::yielding_iodata::Checksum for Md5Sum {
+    const TRAP_MFA: Option<dreamvm_core_bif::compat_v1_shim::TrapMfa> =
+        Some(("erlang", "md5_trap", 2));
     fn slice_bytes(reductions: u32) -> usize {
         // One MD5 round (4 bytes) a reduction, rounded down to whole blocks.
         (4 * reductions as usize) & !0x3f

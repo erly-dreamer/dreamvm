@@ -493,6 +493,10 @@ impl CoreYieldingBif for Merge {
             }
         }
     }
+
+    fn trap_mfa(&self) -> Option<crate::compat_v1_shim::TrapMfa> {
+        Some(("maps", "merge_trap", 1))
+    }
 }
 
 /// Where a merge's own words start in its roots, after the two tries.

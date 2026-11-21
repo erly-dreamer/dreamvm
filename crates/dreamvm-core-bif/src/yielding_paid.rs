@@ -10,7 +10,7 @@ use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{AtomTable, RawWord};
 
-use crate::compat_v1_shim::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
+use crate::compat_v1_shim::{CoreYieldStep, CoreYieldingBif, TrapMfa, yield_core_bif};
 use crate::{BifCtx, BifRet, BifVal};
 
 /// The result at `roots[0]` and the work units still owed for it.
@@ -21,6 +21,7 @@ pub struct PaidWork {
     /// some OTP traps do (`binary_copy_trap`).
     rest_at_once: bool,
     settle_after_first: bool,
+    trap: Option<TrapMfa>,
 }
 
 impl CoreYieldingBif for PaidWork {
@@ -47,17 +48,23 @@ impl CoreYieldingBif for PaidWork {
             reductions: reductions_budget,
         }
     }
+
+    fn trap_mfa(&self) -> Option<TrapMfa> {
+        self.trap
+    }
 }
 
 /// Returns `result`, charging `units` of work at `units_per_red`: in the
-/// call when it fits `inline_reductions`, otherwise across turns.
+/// call when it fits `inline_reductions`, otherwise across turns, parked in
+/// `trap` (the BIF's own export when `None`).
 pub fn pay_for<'call>(
     result: RawWord,
     units: u64,
     units_per_red: u64,
     inline_reductions: u64,
+    trap: Option<TrapMfa>,
 ) -> BifRet<'call> {
-    pay(result, units, units_per_red, inline_reductions, false)
+    pay(result, units, units_per_red, inline_reductions, false, trap)
 }
 
 /// [`pay_for`] for work OTP finishes in the slice after its first trap,
@@ -68,8 +75,9 @@ pub fn pay_for_settling_after_first<'call>(
     units: u64,
     units_per_red: u64,
     inline_reductions: u64,
+    trap: Option<TrapMfa>,
 ) -> BifRet<'call> {
-    pay(result, units, units_per_red, inline_reductions, true)
+    pay(result, units, units_per_red, inline_reductions, true, trap)
 }
 
 fn pay<'call>(
@@ -78,6 +86,7 @@ fn pay<'call>(
     units_per_red: u64,
     inline_reductions: u64,
     settle_after_first: bool,
+    trap: Option<TrapMfa>,
 ) -> BifRet<'call> {
     if units <= inline_reductions * units_per_red {
         crate::registry::charge_reductions(
@@ -93,6 +102,7 @@ fn pay<'call>(
             units_per_red,
             rest_at_once: false,
             settle_after_first,
+            trap,
         }),
         roots,
     )

@@ -42,10 +42,12 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   any other instruction, so other processes run in between. Every collection
   while the call is in flight roots and writes back those words. The JIT parks
   a call through the same path and leaves the resumed turn to the interpreter.
-  Guard BIF sites cannot give up the turn and finish the work inline. The
-  hook for `running` trace events is where the call parks and where
-  `resume_parked_bif` picks it up: they report `ParkedBif::mfa` in the
-  process's `out` and `in` events, as OTP reports a trapping BIF.
+  Guard BIF sites cannot give up the turn and finish the work inline. While
+  the call is parked the process is in `ParkedBif::trap_mfa`: the export OTP's
+  BIF traps to (`CoreYieldingBif::trap_mfa`, such as `maps:merge_trap/1` or
+  `erts_internal:binary_to_term_trap/1`), or the BIF itself for one that traps
+  to its own export (`maps:from_list/1`). A `running` trace reports it in the
+  `out` and `in` events, and `process_info(_, current_function)` returns it.
   `binary_to_term/1,2` (`yielding_b2t`) decodes a binary whose work could
   exceed 64 reductions into a detached slab in such slices and copies the
   term onto the heap at the end, so a collection while it is parked has

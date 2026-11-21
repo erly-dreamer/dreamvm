@@ -1876,6 +1876,9 @@ pub struct ParkedBif {
     pub roots: Vec<RawWord, OriginAlloc<Processes>>,
     /// `{Module, Function, Arity}` atoms of the BIF.
     pub mfa: (u32, u32, u8),
+    /// The function the process is in while the call is parked: the export
+    /// OTP's BIF traps to, or the BIF itself.
+    pub trap_mfa: (u32, u32, u8),
     /// The calling instruction, and whether it was a tail call.
     pub call_pc: u32,
     pub is_tail: bool,
@@ -3439,6 +3442,7 @@ mod tests {
             args: words(arg),
             roots: words(root),
             mfa: (0, 0, 1),
+            trap_mfa: (0, 0, 1),
             call_pc: 0,
             is_tail: false,
             charges_return: false,

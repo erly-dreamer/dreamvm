@@ -479,10 +479,17 @@ pub trait CoreYieldingBif: Send + 'static {
         self.step(ctx, atoms, resources, roots, reductions_budget)
     }
 
-    fn trap_arity(&self) -> Option<u32> {
+    /// The export OTP's BIF traps to when it is not the BIF's own
+    /// (`erts_init_trap_export`). While the call is parked the process is in
+    /// that function: a `running` trace reports it in the `out` and `in`
+    /// events.
+    fn trap_mfa(&self) -> Option<TrapMfa> {
         None
     }
 }
+
+/// `{Module, Function, Arity}` of a trap export.
+pub type TrapMfa = (&'static str, &'static str, u8);
 
 /// Cold control-transfer payload stored in `CompatCallFrame::cold_outcome` only when
 /// `%rax` returns the `((COLD_ERR_CODE as u64) << 8) | 0x7D` (`0x77D`) sentinel.

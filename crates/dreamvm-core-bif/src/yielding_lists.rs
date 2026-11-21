@@ -71,6 +71,10 @@ impl CoreYieldingBif for Reverse {
             }
         }
     }
+
+    fn trap_mfa(&self) -> Option<crate::compat_v1_shim::TrapMfa> {
+        Some(("lists", "reverse", 2))
+    }
 }
 
 /// `lists:reverse(List, Tail)`: in the call for a short list, otherwise in
@@ -168,6 +172,10 @@ impl CoreYieldingBif for BinaryToList {
         } else {
             CoreYieldStep::BudgetExhausted { reductions }
         }
+    }
+
+    fn trap_mfa(&self) -> Option<crate::compat_v1_shim::TrapMfa> {
+        Some(("erts_internal", "binary_to_list_continue", 1))
     }
 }
 

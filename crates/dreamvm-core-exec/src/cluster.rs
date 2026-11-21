@@ -152,6 +152,16 @@ impl KernelTurnEvent {
 /// The `{Module, Function, Arity}` of the function a process is in, if known
 /// (OTP's `p->current`).
 fn current_mfa(actor: &Actor, code_server: &CodeServer) -> Option<(u32, u32, u32)> {
+    // A parked BIF call is in its trap export, as OTP's trapped process is.
+    if let Some(parked) = actor
+        .exec
+        .cold_suspended
+        .as_deref()
+        .and_then(|c| c.parked_bif.as_ref())
+    {
+        let (m, f, a) = parked.trap_mfa;
+        return Some((m, f, u32::from(a)));
+    }
     match &actor.exec.home {
         ExecutionHome::Beam(beam) => {
             let module = code_server
@@ -8525,6 +8535,18 @@ impl SchedulerShard {
                 | (3u64 << 48)
                 | (((erl_a as u64) & 0xFF_FFFF) << 24)
                 | ((hib_a as u64) & 0xFF_FFFF)
+        } else if let Some(parked) = actor
+            .exec
+            .cold_suspended
+            .as_deref()
+            .and_then(|c| c.parked_bif.as_ref())
+        {
+            // A parked BIF call is in its trap export (`c_p->current`).
+            let (m_atom, f_atom, arity) = parked.trap_mfa;
+            (1u64 << 63)
+                | (u64::from(arity) << 48)
+                | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
+                | (u64::from(f_atom) & 0xFF_FFFF)
         } else if let ExecutionHome::Beam(beam) = &actor.exec.home {
             let m = self
                 .code_server

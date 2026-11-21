@@ -386,6 +386,10 @@ impl CoreYieldingBif for IolistToBinary {
             },
         }
     }
+
+    fn trap_mfa(&self) -> Option<crate::compat_v1_shim::TrapMfa> {
+        Some(("erts_internal", "list_to_bitstring_continue", 1))
+    }
 }
 
 /// Yield units a call may walk in its own turn before it hands the work to
@@ -465,6 +469,8 @@ pub trait Checksum: Send + 'static {
     fn update(&mut self, bytes: &[u8]);
     /// The BIF's result, once every byte is added.
     fn finish(&mut self, heap: &mut HeapMut<'_>) -> RawWord;
+    /// The export the BIF traps to, when it is not its own.
+    const TRAP_MFA: Option<crate::compat_v1_shim::TrapMfa>;
 }
 
 /// A [`Checksum`] BIF in progress over the iodata at `roots[0]`.
@@ -502,6 +508,10 @@ impl<C: Checksum> CoreYieldingBif for ChecksumBif<C> {
                 reductions: C::final_reductions(bytes),
             },
         }
+    }
+
+    fn trap_mfa(&self) -> Option<crate::compat_v1_shim::TrapMfa> {
+        C::TRAP_MFA
     }
 }
 

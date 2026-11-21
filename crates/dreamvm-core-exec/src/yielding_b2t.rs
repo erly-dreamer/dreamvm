@@ -168,6 +168,10 @@ impl CoreYieldingBif for BinaryToTerm {
     ) -> CoreYieldStep {
         self.slice(ctx, atoms, reductions_budget, Some(exports))
     }
+
+    fn trap_mfa(&self) -> Option<dreamvm_core_bif::compat_v1_shim::TrapMfa> {
+        Some(("erts_internal", "binary_to_term_trap", 1))
+    }
 }
 
 impl BinaryToTerm {

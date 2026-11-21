@@ -232,6 +232,10 @@ impl CoreYieldingBif for BinarySearch {
     ) -> CoreYieldStep {
         self.run(ctx, roots, reductions_budget)
     }
+
+    fn trap_mfa(&self) -> Option<crate::compat_v1_shim::TrapMfa> {
+        Some(("erlang", "binary_find_trap", 3))
+    }
 }
 
 impl BinarySearch {

@@ -1202,6 +1202,7 @@ fn eval_phash2<'call>(
                 phash2_iterations(&env.ctx.heap, term),
                 PHASH2_ITERATIONS_PER_RED,
                 64,
+                None,
             )
         }
         Err(_) => BifRet::err(BifErr::BadArg),
@@ -1835,6 +1836,7 @@ fn billed_binary_copy<'call>(
                 bits,
                 BINARY_COPY_BITS_PER_RED,
                 64,
+                Some(("erlang", "binary_copy_trap", 3)),
             )
         }
         Err(err) => BifRet::err(err),

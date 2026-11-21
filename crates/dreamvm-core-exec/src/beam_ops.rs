@@ -3944,19 +3944,21 @@ fn park_or_finish_yielding_bif(
         }
         YieldedSlices::Unfinished => {
             let YieldingBif { work, args, roots } = *bif;
+            let trap_mfa = match (work.trap_mfa(), env.atoms) {
+                (Some((m, f, a)), Some(atoms)) => (atoms.intern(m), atoms.intern(f), a),
+                _ => mfa,
+            };
             ensure_cold_state(env.cold_suspended).parked_bif =
                 Some(dreamvm_core_actor::ParkedBif {
                     work: Box::new(work),
                     args,
                     roots,
                     mfa,
+                    trap_mfa,
                     call_pc: pc as u32,
                     is_tail,
                     charges_return: is_tail,
                 });
-            // Trace hook: a `running` trace reports `ParkedBif::mfa` here in
-            // the process's `out` event, and in its `in` event when
-            // `resume_parked_bif` picks the call up again.
             *env.pc = pc as u32;
             *env.reductions_left = 0;
             Err(TurnOutcome::YIELD)
@@ -3977,6 +3979,7 @@ pub(crate) fn resume_parked_bif(
         args,
         roots,
         mfa,
+        trap_mfa: _,
         call_pc,
         is_tail,
         charges_return,

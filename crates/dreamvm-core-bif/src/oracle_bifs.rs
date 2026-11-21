@@ -1738,6 +1738,11 @@ fn billed_longest_common<'call>(
                 bits * others as u64,
                 LONGEST_COMMON_BITS_PER_RED,
                 64,
+                Some(if suffix {
+                    ("erlang", "binary_longest_suffix_trap", 4)
+                } else {
+                    ("erlang", "binary_longest_prefix_trap", 4)
+                }),
             )
         }
         Err(err) => BifRet::err(err),
@@ -3099,7 +3104,13 @@ fn billed_characters_to_binary<'call>(
                 } else {
                     need / 5 + build
                 };
-            crate::yielding_paid::pay_for(result.raw(), units, UNICODE_UNITS_PER_RED, 64)
+            crate::yielding_paid::pay_for(
+                result.raw(),
+                units,
+                UNICODE_UNITS_PER_RED,
+                64,
+                Some(("erlang", "characters_to_utf8_trap", 4)),
+            )
         }
         Err(err) => {
             crate::registry::charge_reductions(
