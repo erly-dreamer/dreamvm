@@ -79,6 +79,11 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   ordinary BIF call or `send` charges its reduction before the body and
   schedules out there when that ends the slice, as OTP's `call_light_bif` does,
   so a slice ends before a BIF body rather than after it.
+- **Debug breakpoints (`erts_debug:breakpoint/2`).** A call entering a marked
+  function hits its other breakpoints first and then goes to the process's
+  error handler as `breakpoint(M, F, Args)`, in the caller's place, as
+  `call_error_handler` does; a handler that is not loaded or lacks
+  `breakpoint/3` raises `undef` for the marked function.
 - **Codegen probes (`lib.rs::asm_probe_*`).** Exports non-generic
   `#[inline(never)]` functions across immediate tagging, `TurnRead`, `BifCtx`,
   `FlatMap`/`HAMT`, `bs_get_u32_be`, `EtsShard`, `MailboxQueue`,

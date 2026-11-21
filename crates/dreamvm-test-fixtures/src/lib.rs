@@ -197,6 +197,11 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // fixture (OTP 28+ process debugger). Source: sources/erl_debugger_attach_test.erl.
     "erl_debugger_attach_test",
     "debugger_inspection_probe",
+    // `erts_debug:breakpoint/2` differential: the probe (its own error handler)
+    // and the module it marks, which `int:i/1` interprets (compiled with
+    // `debug_info`). Sources: sources/erts_debug_breakpoint_{test,target}.erl.
+    "erts_debug_breakpoint_test",
+    "erts_debug_breakpoint_target",
     // `erl_debugger` AUTO-HIT differential fixture: a line breakpoint installed
     // via `erl_debugger:breakpoint/3` (no explicit `erts_internal:breakpoint/4`)
     // suspends a worker running the instrumented line. Compiled with

@@ -45,6 +45,9 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   `dreamvm-core-code`) is never tiered up: its `debug_line` sites make the
   `erts_internal:breakpoint/4` call in the interpreter, so it stays
   interpreted. Modules loaded without `+D` carry no sites and tier up as usual.
+  Likewise, no process runs JIT code while a breakpoint that acts on every
+  process's calls exists (`meta`, `call_count`, or an `erts_debug:breakpoint/2`
+  mark): the interpreter's call seams hit those breakpoints.
   `SharedJitEngine` compiles a module that wins its tier-up claim on its own
   `dream-jit` thread, never on a scheduler thread: a compile can last far
   longer than a time slice, and every process on that scheduler, its timers

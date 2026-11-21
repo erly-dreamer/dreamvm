@@ -3081,20 +3081,90 @@ pub fn exec_call_fun_with_kernel<'code>(
 
 /// A fun call entering the lambda at `entry_pc` of `module` hits that
 /// function's breakpoints: OTP's sit in the function's own code, so a fun call
-/// reaches them as a local call does.
+/// reaches them as a local call does. Answers the function when its debug mark
+/// reroutes the call.
 fn lambda_entry_breakpoints(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: Option<&mut KernelTurnCtx<'_>>,
     module: &CodeModule,
     entry_pc: u32,
-) {
+) -> Option<(u32, u32, u8)> {
     if crate::trace_ops::breakpoints_armed(env, kctx.as_deref())
         && let Some(f) = module.find_function_by_entry_pc(entry_pc)
     {
         let mfa = (module.name_atom, f.fun_atom, f.arity);
         let depth = env.call_frames.len() as u32;
-        crate::trace_ops::on_call_breakpoints(env, kctx, mfa, false, depth);
+        let hit = crate::trace_ops::on_call_breakpoints(env, kctx, mfa, false, depth);
+        return (hit == crate::trace_ops::CallBreak::Reroute).then_some(mfa);
     }
+    None
+}
+
+/// Calls the process's error handler as `breakpoint(M, F, Args)` in place of
+/// the call entering `mfa`, whose arguments are in the x registers and which
+/// `erts_debug:breakpoint/2` marked (`call_error_handler(..., am_breakpoint)` in
+/// `beam_common.c`). The handler takes the call's place, so it returns to the
+/// call's caller. A handler module that is not loaded, or does not export
+/// `breakpoint/3`, raises `undef` for `mfa`, as the emulator's
+/// `i_debug_breakpoint` does; it is not loaded on demand. (The pinned OTP's JIT
+/// crashes there instead; see `docs/process/upstream-issues.md`.) `frame_pushed`
+/// says the call has already pushed its return frame, which the `undef` drops
+/// so the trace names the caller once.
+#[cold]
+#[inline(never)]
+pub(crate) fn enter_breakpoint_handler(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    mfa: (u32, u32, u8),
+    frame_pushed: bool,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<Option<usize>, TurnOutcome> {
+    let Some(atoms) = env.atoms else {
+        return Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_INSN));
+    };
+    let (mod_atom, fun_atom, arity) = mfa;
+    let arity_u = arity as usize;
+    let handler = env
+        .cold_suspended
+        .as_ref()
+        .and_then(|c| c.error_handler)
+        .unwrap_or_else(|| atoms.intern("error_handler"));
+    let breakpoint_atom = atoms.intern("breakpoint");
+    let exported = env.code_server.is_some_and(|cs| {
+        cs.get_active(handler)
+            .and_then(|m| m.find_function(breakpoint_atom, 3))
+            .is_some_and(|f| f.is_exported)
+    });
+    if !exported {
+        if frame_pushed {
+            env.call_frames.pop();
+        }
+        let args = ArgRegs::copy_of(&env.regs[..arity_u]);
+        return raise_bif_error_with_frame(
+            env,
+            pc,
+            *reds,
+            RawWord::atom(ATOM_UNDEF),
+            mod_atom,
+            fun_atom,
+            args.as_slice(),
+            None,
+        )
+        .map(Some);
+    }
+    let base = env.saved_words.len();
+    env.saved_words.extend_from_slice(&env.regs[..arity_u]);
+    let mut args_list = RawWord::nil();
+    for i in (0..arity_u).rev() {
+        let item = env.saved_words[base + i];
+        args_list = alloc_cons_gc(env, item, args_list);
+    }
+    env.saved_words.truncate(base);
+    env.regs[0] = RawWord::atom(mod_atom);
+    env.regs[1] = RawWord::atom(fun_atom);
+    env.regs[2] = args_list;
+    dispatch_mfa_dynamic_with_kernel(env, pc, reds, handler, breakpoint_atom, 3, true, kctx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3106,7 +3176,7 @@ fn exec_call_fun_impl<'code>(
     fun_word: RawWord,
     mut is_tail: bool,
     tail_dealloc: Option<usize>,
-    kctx: Option<&mut KernelTurnCtx<'_>>,
+    mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     if fun_word.tag() != TAG_BOXED {
         let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
@@ -3284,7 +3354,11 @@ fn exec_call_fun_impl<'code>(
                 saved_count: 0,
             });
         }
-        lambda_entry_breakpoints(env, kctx, target_mod, lam.entry_pc);
+        if let Some(mfa) =
+            lambda_entry_breakpoints(env, kctx.as_deref_mut(), target_mod, lam.entry_pc)
+        {
+            return enter_breakpoint_handler(env, pc, reds, mfa, !is_tail, kctx);
+        }
         if target_mod_id != *env.active_mod_id {
             env.enter_module(target_mod);
             *env.active_mod_id = target_mod_id;
@@ -3378,7 +3452,11 @@ fn exec_call_fun_impl<'code>(
                 saved_count: 0,
             });
         }
-        lambda_entry_breakpoints(env, kctx, target_mod, lam.entry_pc);
+        if let Some(mfa) =
+            lambda_entry_breakpoints(env, kctx.as_deref_mut(), target_mod, lam.entry_pc)
+        {
+            return enter_breakpoint_handler(env, pc, reds, mfa, !is_tail, kctx);
+        }
         if mod_id != *env.active_mod_id {
             env.enter_module(target_mod);
             *env.active_mod_id = mod_id;
@@ -3435,7 +3513,10 @@ fn exec_call_fun_impl<'code>(
             saved_count: 0,
         });
     }
-    lambda_entry_breakpoints(env, kctx, target_mod, lam.entry_pc);
+    if let Some(mfa) = lambda_entry_breakpoints(env, kctx.as_deref_mut(), target_mod, lam.entry_pc)
+    {
+        return enter_breakpoint_handler(env, pc, reds, mfa, !is_tail, kctx);
+    }
     if target_mod_id != *env.active_mod_id {
         env.enter_module(target_mod);
         *env.active_mod_id = target_mod_id;
@@ -3828,7 +3909,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         && is_native_bif_mfa_with_cs(env.atoms, env.code_server, mod_atom, fun_atom, arity)
     {
         let depth = env.call_frames.len() as u32 + 1;
-        crate::trace_ops::on_call_breakpoints(
+        // `erts_debug:breakpoint/2` never marks a BIF, so this call runs.
+        let _ = crate::trace_ops::on_call_breakpoints(
             env,
             kctx.as_deref_mut(),
             (mod_atom, fun_atom, arity),
@@ -4524,6 +4606,17 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             };
         }
         if mname == "erts_debug"
+            && fname == "breakpoint"
+            && arity == 2
+            && let Some(res) = crate::trace_ops::eval_debug_breakpoint(env, pc, *reds)
+        {
+            *reds = reds.saturating_sub(1);
+            return match res {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
+        }
+        if mname == "erts_debug"
             && let Some(kc) = kctx.as_deref_mut()
             && let Some(is_res) = crate::trace_ops::try_eval_internal_state_bif(
                 env,
@@ -4827,13 +4920,12 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         }
         if crate::trace_ops::breakpoints_armed(env, kctx.as_deref()) {
             let depth = env.call_frames.len() as u32;
-            crate::trace_ops::on_call_breakpoints(
-                env,
-                kctx,
-                (mod_atom, fun_atom, arity),
-                true,
-                depth,
-            );
+            let mfa = (mod_atom, fun_atom, arity);
+            let hit =
+                crate::trace_ops::on_call_breakpoints(env, kctx.as_deref_mut(), mfa, true, depth);
+            if hit == crate::trace_ops::CallBreak::Reroute {
+                return enter_breakpoint_handler(env, pc, reds, mfa, !is_tail, kctx);
+            }
         }
         if target_mod_id != *env.active_mod_id {
             env.enter_module(target_mod);

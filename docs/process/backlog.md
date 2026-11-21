@@ -64,8 +64,7 @@ in `dream_code_coverage_diff` is the ignored acceptance test.
 
 Under `+D`, attach, line breakpoints, enumeration, suspended-process
 inspection, and `code:get_debug_info/1` listings follow `erl_debugger.c` and
-`beam_bif_load.c`. `erts_debug:breakpoint/2` (the `int` interpreter's reroute
-to `error_handler:breakpoint/3`) remains. Six
+`beam_bif_load.c`. Six
 `dream_debugger_inspection_diff` cases stay ignored on scheduler behaviour
 outside the debugger, both listed in `docs/reference/otp-parity-gaps.md`: five
 assert that `process_flag(scheduler, 1)` moves the caller to scheduler 1, and

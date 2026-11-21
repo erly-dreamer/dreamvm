@@ -685,3 +685,36 @@ The source authority is `decoded_size`'s LOCAL completion and trap branches,
 `binary_to_term_trap`'s DecodeInit transition, and `erts_block_hash` in
 `erl_term_hashing.c`. Any upstream change needs a deliberate pinned-version
 update and renewed behavioral qualification.
+
+### A debug breakpoint without a loaded `breakpoint/3` handler crashes the JIT emulator
+
+- **Project / module:** `erlang/otp`,
+  `erts/emulator/beam/jit/x86/instr_trace.cpp` (`emit_debug_bp`)
+- **Found while:** writing DREAM's `erts_debug:breakpoint/2` differential.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5 (x86-64 JIT)
+
+A call into a function that `erts_debug:breakpoint/2` marked segfaults the
+emulator when the calling process's error handler module is not loaded or does
+not export `breakpoint/3`:
+
+```erlang
+code:ensure_loaded(m),                     % m:f/1 is any ordinary function
+1 = erts_debug:breakpoint({m, f, 1}, true),
+process_flag(error_handler, no_such_module),
+m:f(1).
+%% SIGSEGV
+```
+
+The same happens when the handler module is loadable but not yet loaded,
+because `call_error_handler` (`beam_common.c`) looks the handler up with
+`erts_find_function`, which does not load it. `call_error_handler` returns
+`NULL` after setting `p->current` and `EXC_UNDEF`. The emulator loop's
+`i_debug_breakpoint` (`emu/trace_instrs.tab`) then raises `undef` for the marked
+function. The JIT's `emit_debug_bp` jumps to `raise_exception` with the
+breakpoint trampoline's saved return address. The suspected fault is that this
+address, and the return addresses the trampoline has already discarded, are
+not the state `raise_exception` expects. That is read from the source, not
+confirmed under a debugger. DREAM raises the emulator loop's `undef`, and its
+differential checks that case against DREAM's own expectation because OTP
+offers no oracle (`dream_erts_debug_breakpoint_diff`).

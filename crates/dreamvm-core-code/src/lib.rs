@@ -2835,12 +2835,44 @@ impl CodeServer {
         fun_pat: Option<u32>,
         arity_pat: Option<u8>,
     ) -> usize {
+        let functions = self.matching_functions(mod_pat, fun_pat, arity_pat);
+        let matched = self.breakpoints.apply(change, functions);
+        self.bump_trace_barrier_shared();
+        matched
+    }
+
+    /// Sets or clears `erts_debug:breakpoint/2`'s mark on every function of a
+    /// loaded `curr` module matching the pattern except a BIF's (`is_bif`),
+    /// returning how many it marked (`erts_bp_match_functions` ignoring BIFs).
+    pub fn set_debug_breakpoints(
+        &self,
+        mod_pat: Option<u32>,
+        fun_pat: Option<u32>,
+        arity_pat: Option<u8>,
+        on: bool,
+        is_bif: impl Fn(breakpoints::Mfa) -> bool,
+    ) -> usize {
         let functions = self
-            .slots
+            .matching_functions(mod_pat, fun_pat, arity_pat)
+            .filter(|&(mfa, _)| !is_bif(mfa));
+        let matched = self.breakpoints.set_debug(functions, on);
+        self.bump_trace_barrier_shared();
+        matched
+    }
+
+    /// `(mfa, exported)` of each function of a loaded `curr` module matching
+    /// `(mod_pat, fun_pat, arity_pat)`.
+    fn matching_functions(
+        &self,
+        mod_pat: Option<u32>,
+        fun_pat: Option<u32>,
+        arity_pat: Option<u8>,
+    ) -> impl Iterator<Item = (breakpoints::Mfa, bool)> + '_ {
+        self.slots
             .iter()
-            .filter(|&(&m_atom, _)| mod_pat.is_none_or(|mp| mp == m_atom))
+            .filter(move |&(&m_atom, _)| mod_pat.is_none_or(|mp| mp == m_atom))
             .filter_map(|(&m_atom, slot)| Some((m_atom, slot.curr.as_ref()?)))
-            .flat_map(|(m_atom, (_, curr_mod))| {
+            .flat_map(move |(m_atom, (_, curr_mod))| {
                 curr_mod
                     .functions
                     .iter()
@@ -2849,10 +2881,7 @@ impl CodeServer {
                             && arity_pat.is_none_or(|ap| ap == f.arity)
                     })
                     .map(move |f| ((m_atom, f.fun_atom, f.arity), f.is_exported))
-            });
-        let matched = self.breakpoints.apply(change, functions);
-        self.bump_trace_barrier_shared();
-        matched
+            })
     }
 
     /// Drops a destroyed session's breakpoints and on-load request.

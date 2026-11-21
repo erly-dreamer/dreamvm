@@ -70,10 +70,13 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
 - **Function breakpoints (`breakpoints`).** One record per trace session on
   each loaded function, as OTP's `GenericBp`: the `global` and `local` call
   traces with their match specifications, a `meta` trace with its tracer, and
-  the `call_count`, `call_time` and `call_memory` profiles. `CodeServer`
-  applies each `trace_pattern` change to the matched functions and publishes
-  whether any breakpoint exists and whether one acts on every process.
-- **Debugger support (`debugger`, `breakpoints::LineBreakpoints`).** The
+  the `call_count`, `call_time` and `call_memory` profiles. The legacy
+  session's record also carries `erts_debug:breakpoint/2`'s debug mark, which
+  matching skips for BIFs and a global `trace_pattern` clears. `CodeServer`
+  applies each `trace_pattern` change or debug mark to the matched functions
+  and publishes whether any breakpoint exists and whether one acts on every
+  process.
+- **Debugger support (`debugger`, `line_breakpoints`).** The
   `erl_debugger` flags of `erl_debugger.c` (`+D` support and `+Dibpl` line
   instrumentation) and the registered debugger live on the code server. A
   module loaded while both are on records each `debug_line` marker as a

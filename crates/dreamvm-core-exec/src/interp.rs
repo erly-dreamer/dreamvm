@@ -798,13 +798,28 @@ pub fn run_turn_with_kernel(
                 {
                     let depth = env.call_frames.len() as u32;
                     let mfa = (env.module.name_atom, f.fun_atom, f.arity);
-                    crate::trace_ops::on_call_breakpoints(
+                    let hit = crate::trace_ops::on_call_breakpoints(
                         env,
                         kctx.as_deref_mut(),
                         mfa,
                         false,
                         depth,
                     );
+                    if hit == crate::trace_ops::CallBreak::Reroute {
+                        match crate::beam_ops::enter_breakpoint_handler(
+                            env,
+                            pc,
+                            &mut reds,
+                            mfa,
+                            true,
+                            kctx.as_deref_mut(),
+                        ) {
+                            Ok(Some(next_pc)) => pc = next_pc,
+                            Ok(None) => pc += 1,
+                            Err(out) => return out,
+                        }
+                        continue;
+                    }
                 }
                 reds = reds.saturating_sub(1);
                 let _ = env.module.note_warmup_call(target_pc);
@@ -817,13 +832,28 @@ pub fn run_turn_with_kernel(
                 {
                     let depth = env.call_frames.len() as u32;
                     let mfa = (env.module.name_atom, f.fun_atom, f.arity);
-                    crate::trace_ops::on_call_breakpoints(
+                    let hit = crate::trace_ops::on_call_breakpoints(
                         env,
                         kctx.as_deref_mut(),
                         mfa,
                         false,
                         depth,
                     );
+                    if hit == crate::trace_ops::CallBreak::Reroute {
+                        match crate::beam_ops::enter_breakpoint_handler(
+                            env,
+                            pc,
+                            &mut reds,
+                            mfa,
+                            false,
+                            kctx.as_deref_mut(),
+                        ) {
+                            Ok(Some(next_pc)) => pc = next_pc,
+                            Ok(None) => pc += 1,
+                            Err(out) => return out,
+                        }
+                        continue;
+                    }
                 }
                 reds = reds.saturating_sub(1);
                 let _ = env.module.note_warmup_call(target_pc);
@@ -904,13 +934,29 @@ pub fn run_turn_with_kernel(
                     }
                     if crate::trace_ops::breakpoints_armed(env, kctx.as_deref()) {
                         let depth = env.call_frames.len() as u32;
-                        crate::trace_ops::on_call_breakpoints(
+                        let mfa = (ext.mod_atom, ext.fun_atom, ext.arity);
+                        let hit = crate::trace_ops::on_call_breakpoints(
                             env,
                             kctx.as_deref_mut(),
-                            (ext.mod_atom, ext.fun_atom, ext.arity),
+                            mfa,
                             true,
                             depth,
                         );
+                        if hit == crate::trace_ops::CallBreak::Reroute {
+                            match crate::beam_ops::enter_breakpoint_handler(
+                                env,
+                                pc,
+                                &mut reds,
+                                mfa,
+                                !is_tail,
+                                kctx.as_deref_mut(),
+                            ) {
+                                Ok(Some(next_pc)) => pc = next_pc,
+                                Ok(None) => pc += 1,
+                                Err(out) => return out,
+                            }
+                            continue;
+                        }
                     }
                     if target_mod_id != *env.active_mod_id
                         && let Some(cs) = env.code_server

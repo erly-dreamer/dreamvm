@@ -164,6 +164,10 @@ pub struct SessionBreakpoint {
     pub call_count: Option<Arc<CallCount>>,
     pub call_time: Option<Arc<CallProfile>>,
     pub call_memory: Option<Arc<CallProfile>>,
+    /// `erts_debug:breakpoint/2`'s mark (`ERTS_BPF_DEBUG`), which only the legacy
+    /// session's `GenericBp` carries: once the session's other classes have acted,
+    /// the call goes to the process's `error_handler:breakpoint/3` instead.
+    pub debug: bool,
 }
 
 impl SessionBreakpoint {
@@ -176,6 +180,7 @@ impl SessionBreakpoint {
             call_count: None,
             call_time: None,
             call_memory: None,
+            debug: false,
         }
     }
 
@@ -187,6 +192,7 @@ impl SessionBreakpoint {
             || self.call_count.is_some()
             || self.call_time.is_some()
             || self.call_memory.is_some()
+            || self.debug
     }
 
     fn is_empty(&self) -> bool {
@@ -195,15 +201,17 @@ impl SessionBreakpoint {
 
     /// Whether this breakpoint acts on calls of any process, traced or not.
     fn hits_every_process(&self) -> bool {
-        self.meta.is_some() || self.call_count.is_some()
+        self.meta.is_some() || self.call_count.is_some() || self.debug
     }
 
+    /// `erts_clear_all_breaks` (`ERTS_BPF_ALL`), which also drops the debug mark.
     fn clear_function_breakpoint(&mut self) {
         self.local = None;
         self.meta = None;
         self.call_count = None;
         self.call_time = None;
         self.call_memory = None;
+        self.debug = false;
     }
 }
 
@@ -382,19 +390,45 @@ impl BreakpointTable {
         functions: impl Iterator<Item = (Mfa, bool)>,
     ) -> usize {
         let breakpoint = change.classes.any();
+        self.update(change.session, functions, |bp, exported| {
+            apply_change(bp, change, exported);
+            breakpoint || exported
+        })
+    }
+
+    /// Sets or clears the legacy session's debug mark on each of `functions`
+    /// (`erts_set_debug_break`, `erts_clear_debug_break`), returning how many.
+    pub(crate) fn set_debug(
+        &self,
+        functions: impl Iterator<Item = (Mfa, bool)>,
+        on: bool,
+    ) -> usize {
+        self.update(None, functions, |bp, _| {
+            bp.debug = on;
+            true
+        })
+    }
+
+    /// Edits `session`'s breakpoint on each of `functions` with `edit`, which
+    /// answers whether the function counts as matched.
+    fn update(
+        &self,
+        session: Option<i64>,
+        functions: impl Iterator<Item = (Mfa, bool)>,
+        mut edit: impl FnMut(&mut SessionBreakpoint, bool) -> bool,
+    ) -> usize {
         let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
         let mut matched = 0;
         for (mfa, exported) in functions {
-            if breakpoint || exported {
-                matched += 1;
-            }
             let entries = table.entry(mfa).or_default();
-            let at = entries.iter().position(|b| b.session == change.session);
+            let at = entries.iter().position(|b| b.session == session);
             let mut bp = at.map_or_else(
-                || SessionBreakpoint::empty(change.session),
+                || SessionBreakpoint::empty(session),
                 |i| (*entries[i]).clone(),
             );
-            apply_change(&mut bp, change, exported);
+            if edit(&mut bp, exported) {
+                matched += 1;
+            }
             match (at, bp.is_empty()) {
                 (Some(i), true) => {
                     entries.remove(i);

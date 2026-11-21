@@ -459,11 +459,24 @@ fn profile_clock_ns() -> u64 {
         .as_nanos() as u64
 }
 
+/// What a call does once its function's breakpoints have acted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum CallBreak {
+    /// Enter the function.
+    Run,
+    /// `erts_debug:breakpoint/2` marked the function: call the process's
+    /// `error_handler:breakpoint/3` instead (`op_i_debug_breakpoint`).
+    Reroute,
+}
+
 /// Hits every session's breakpoint on the entered function `mfa`, as
 /// `do_session_breakpoint` (beam_bp.c) does for each `GenericBp`: the call
 /// trace and the `call_time` and `call_memory` profiles of a session that call
 /// traces the process, then any `meta` trace and `call_count`, which act for
-/// every process. A `global` call trace applies to external calls only.
+/// every process. A `global` call trace applies to external calls only. Only
+/// after every session has acted does a debug mark reroute the call, as
+/// `erts_generic_breakpoint` checks `ERTS_BPF_DEBUG` last.
 #[cold]
 #[inline(never)]
 pub fn on_call_breakpoints(
@@ -472,18 +485,20 @@ pub fn on_call_breakpoints(
     mfa: (u32, u32, u8),
     is_external_call: bool,
     call_depth_for_return: u32,
-) {
+) -> CallBreak {
     let Some(cs) = env.code_server else {
-        return;
+        return CallBreak::Run;
     };
     let breakpoints = cs.breakpoints_of(mfa.0, mfa.1, mfa.2);
     if breakpoints.is_empty() {
-        return;
+        return CallBreak::Run;
     }
+    let mut reroute = false;
     let traced = kctx
         .as_deref()
         .is_some_and(|kc| (*kc.gates & gate_bits::TRACE_CALLS) != 0);
     for bp in breakpoints {
+        reroute |= bp.debug;
         let entry = if traced {
             env.cold_suspended
                 .as_deref()
@@ -525,6 +540,11 @@ pub fn on_call_breakpoints(
         if entry.is_some() {
             profile_call(env, &bp, mfa, call_depth_for_return);
         }
+    }
+    if reroute {
+        CallBreak::Reroute
+    } else {
+        CallBreak::Run
     }
 }
 
@@ -3921,6 +3941,82 @@ fn eval_seq_trace_print(
         });
     }
     Ok(RawWord::atom(ATOM_TRUE))
+}
+
+/// `erts_debug:breakpoint/2` (`erts_debug_breakpoint_2` in `beam_debug.c`): sets
+/// or clears the debug mark, which reroutes a call to the process's
+/// `error_handler:breakpoint/3`, on every loaded function matching
+/// `{M, F, A}` (trailing fields may be `'_'`) except BIFs, and answers how many
+/// matched. `int:i/1` interprets a module this way.
+pub(crate) fn eval_debug_breakpoint(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
+    let atoms = env.atoms?;
+    let cs = env.code_server?;
+    let on = if env.regs[1] == RawWord::atom(ATOM_TRUE) {
+        Some(true)
+    } else if env.regs[1] == RawWord::atom(ATOM_FALSE) {
+        Some(false)
+    } else {
+        None
+    };
+    let wild = |w: RawWord| {
+        w.as_atom()
+            .is_some_and(|a| atoms.resolve(a).as_deref() == Some("_"))
+    };
+    let pattern = env
+        .heap
+        .with_turn_read(env.regs[0], |read, bw| {
+            if read.tuple_arity(bw)? != 3 {
+                return None;
+            }
+            let m_w = read.tuple_element_1based(bw, 1)?.raw();
+            let f_w = read.tuple_element_1based(bw, 2)?.raw();
+            let a_w = read.tuple_element_1based(bw, 3)?.raw();
+            let (m_atom, f_atom) = (m_w.as_atom()?, f_w.as_atom()?);
+            let arity = match otp_small(a_w) {
+                Some(n) => Some(n),
+                None if wild(a_w) => None,
+                None => return None,
+            };
+            // Once a field is `'_'`, every later one must be.
+            match (wild(m_w), wild(f_w), arity) {
+                (false, false, arity) => Some((Some(m_atom), Some(f_atom), arity)),
+                (false, true, None) => Some((Some(m_atom), None, None)),
+                (true, true, None) => Some((None, None, None)),
+                _ => None,
+            }
+        })
+        .flatten();
+    let (Some(on), Some((mod_pat, fun_pat, arity_pat))) = (on, pattern) else {
+        return Some(Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        )));
+    };
+    // An arity no function can have matches nothing.
+    let matched = match arity_pat.map(u8::try_from) {
+        Some(Err(_)) => 0,
+        arity => cs.set_debug_breakpoints(
+            mod_pat,
+            fun_pat,
+            arity.and_then(Result::ok),
+            on,
+            |(m, f, a)| {
+                atoms
+                    .with_pair_str(m, f, |m, f| {
+                        dreamvm_core_bif::canonical_bifs::is_canonical_bif(m, f, u32::from(a))
+                    })
+                    .unwrap_or(false)
+            },
+        ),
+    };
+    Some(Ok(RawWord::small(matched as i64)))
 }
 
 /// `erts_debug:get_internal_state/1` and `set_internal_state/2`, OTP's emulator
