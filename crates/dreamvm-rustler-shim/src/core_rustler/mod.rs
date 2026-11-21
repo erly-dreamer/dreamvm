@@ -25,14 +25,16 @@ use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, ResourceArc as ColdResourceArc,
 };
 use dreamvm_core_heap::etf_wire::{
-    DetachedEtfSlab, EtfDecodeOpts, EtfEncodeOpts, ExportEntries, VmIdentity,
-    decode_etf_v131_to_detached_checked, encode_etf_v131,
+    EtfContext, EtfEncodeOpts, ExportEntries, VmIdentity, encode_etf_v131,
 };
 use dreamvm_core_heap::origin_alloc::{Binary as BinaryOrigin, OriginAlloc};
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, EMPTY_TUPLE_RAW,
     IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG, IMM_PORT_TAG,
     NodeIdentityTable, RawWord, SMALL_MAX, SMALL_MIN, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+};
+use dreamvm_etf::core_wire::{
+    CoreBinaryToTermOpts, binary_to_term_to_detached_with_exports, local_hash_seed,
 };
 
 pub mod runtime;
@@ -763,31 +765,49 @@ impl<'a> Env<'a> {
         self.decode_etf_impl(data, false)
     }
 
+    /// The node table and identity this env's VM names pids, ports and references
+    /// with, as its BIFs do. An env outside a VM gets an unnamed node of its own.
+    fn etf_identity(self) -> (Arc<NodeIdentityTable>, VmIdentity) {
+        let nodes = self
+            .0
+            .ctx
+            .borrow()
+            .domain
+            .and_then(crate::__private::vm_node_table)
+            .unwrap_or_else(|| Arc::new(NodeIdentityTable::new()));
+        let (name, creation) = nodes
+            .local()
+            .unwrap_or_else(|| ("nonode@nohost".to_owned(), 0));
+        let vm_id = VmIdentity::new(self.0.atoms, &name, creation);
+        (nodes, vm_id)
+    }
+
     fn decode_etf_impl(self, data: &[u8], safe: bool) -> Option<(Term<'a>, usize)> {
         // Reject compressed ETF (`131, 80`) to match Rustler 0.37.4 `enif_binary_to_term`.
         if data.len() >= 2 && data[0] == 131 && data[1] == 80 {
             return None;
         }
-        let nodes = NodeIdentityTable::new();
-        let vm_id = VmIdentity::new(self.0.atoms, "nonode@nohost", 0);
-        let opts = EtfDecodeOpts {
+        let (nodes, vm_id) = self.etf_identity();
+        // `LOCAL_EXT` verifies against this node's incarnation, as `binary_to_term/1` does.
+        let opts = CoreBinaryToTermOpts {
             safe,
             used: true,
-            ..EtfDecodeOpts::default()
+            local_hash_seed: Some(local_hash_seed(vm_id.creation)),
+            ..CoreBinaryToTermOpts::default()
         };
         let domain = self.0.ctx.borrow().domain;
-        let cold_table = domain.map(|d| d.table.as_ref());
+        let ctx = EtfContext {
+            atoms: self.0.atoms,
+            nodes: &nodes,
+            local_id: &vm_id,
+            cold_table: domain.map(|d| d.table.as_ref()),
+        };
         // A safe decode names only active export entries of the VM this env belongs to;
         // a trusted one makes a stub entry there for any other export.
         let vm_exports = domain.and_then(crate::__private::vm_export_entries);
-        let mut etf_slab = DetachedEtfSlab::new();
-        let consumed = decode_etf_v131_to_detached_checked(
+        let (etf_slab, consumed) = binary_to_term_to_detached_with_exports(
             data,
-            &mut etf_slab,
-            self.0.atoms,
-            &nodes,
-            &vm_id,
-            cold_table,
+            ctx,
             opts,
             vm_exports.as_ref().map(|(active, make_stub)| {
                 if safe {
@@ -797,8 +817,7 @@ impl<'a> Env<'a> {
                 }
             }),
         )
-        .ok()?
-        .bytes_consumed;
+        .ok()?;
         let mut converted = Self::empty_detached_slab(self.0.atoms);
         converted.words = etf_slab.words;
         converted.bins = etf_slab.bins;
@@ -1136,8 +1155,7 @@ impl<'a> Term<'a> {
             .bridge
             .detach_to_slab(self.raw, self.env.0.atoms)
             .expect("Term::to_binary detach succeeded");
-        let nodes = NodeIdentityTable::new();
-        let vm_id = VmIdentity::new(self.env.0.atoms, "nonode@nohost", 0);
+        let (nodes, vm_id) = self.env.etf_identity();
         let bytes = slab
             .with_turn_read(&[], |read, root| {
                 encode_etf_v131(
@@ -3404,8 +3422,7 @@ impl<'a> Decoder<'a> for num_bigint::BigInt {
             .0
             .bridge
             .detach_to_slab(term.raw, term.env.0.atoms)?;
-        let nodes = NodeIdentityTable::new();
-        let vm_id = VmIdentity::new(term.env.0.atoms, "nonode@nohost", 0);
+        let (nodes, vm_id) = term.env.etf_identity();
         let etf = slab
             .with_turn_read(&[], |read, root| {
                 encode_etf_v131(

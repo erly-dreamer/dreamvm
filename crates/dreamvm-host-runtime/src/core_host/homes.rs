@@ -5476,6 +5476,7 @@ impl CoreVm {
             let lease: Option<Arc<dyn CoreVmRustlerLease>> = attach_core_rustler_vm(
                 res_key,
                 CoreVmRustlerCallbacks {
+                    nodes: Arc::clone(&nodes),
                     atoms: Arc::clone(&atoms),
                     resources: (*shared_resources).clone(),
                     is_alive: Arc::new(move |pid| dir_alive.is_alive(pid)),

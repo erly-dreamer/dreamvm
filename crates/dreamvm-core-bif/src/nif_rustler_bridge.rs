@@ -4118,6 +4118,10 @@ pub struct CoreVmRustlerCallbacks {
     /// (`erts_export_get_or_make_stub`).
     pub make_export_stub: MakeExportStubFn,
     pub local_node: Arc<dyn Fn() -> String + Send + Sync>,
+    /// The table through which the VM's BIFs name remote nodes, which also
+    /// records this node's own name and creation, so a NIF's term codec
+    /// encodes and decodes identities, `LOCAL_EXT` included, as those BIFs do.
+    pub nodes: Arc<dreamvm_core_word::NodeIdentityTable>,
 }
 
 /// Active per-VM Rustler host lease returned by [`attach_core_rustler_vm`].

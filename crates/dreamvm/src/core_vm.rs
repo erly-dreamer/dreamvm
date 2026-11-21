@@ -2160,9 +2160,11 @@ fn attach_rustler_lease_to_core_vm(
     let atoms_export = Arc::clone(atoms);
     let atoms_stub = Arc::clone(atoms);
     let stub_view = code_view.clone();
+    let nodes = Arc::clone(&code_view.current().nodes);
     let export_view = code_view;
 
     let callbacks = CoreVmRustlerCallbacks {
+        nodes,
         atoms: Arc::clone(atoms),
         resources: shared_resources.clone(),
         // A local pid word names its exact scheduler, slot, and generation.

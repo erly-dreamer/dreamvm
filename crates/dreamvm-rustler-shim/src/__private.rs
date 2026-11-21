@@ -216,6 +216,15 @@ pub(crate) fn vm_export_entries(
     })
 }
 
+/// The node table of the VM `domain` serves, when it serves one; it records that
+/// node's own name and creation beside the remote nodes its terms name.
+pub(crate) fn vm_node_table(
+    domain: &CoreResourceDomain,
+) -> Option<Arc<dreamvm_core_word::NodeIdentityTable>> {
+    lookup_attached_vm_state(domain.table.table_id())
+        .map(|state| Arc::clone(&state.callbacks.nodes))
+}
+
 fn standalone_domain_for_env(env: &CoreBifEnv<'_, '_, '_>) -> Arc<CoreResourceDomain> {
     let key = env.resources.table_id();
     let mut map = STANDALONE_DOMAINS.lock().unwrap_or_else(|e| e.into_inner());

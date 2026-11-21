@@ -4066,6 +4066,7 @@ dependencies = [
  "dreamvm-core-exec",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-etf",
  "dreamvm-resources",
  "dreamvm-rustler-macros",
  "dreamvm-test-toolchain",

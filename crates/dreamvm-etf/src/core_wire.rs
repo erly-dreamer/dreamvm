@@ -22,7 +22,7 @@ use dreamvm_core_heap::etf_wire::{
     TAG_PID_EXT, TAG_PORT_EXT, TAG_RECORD_EXT, TAG_REFERENCE_EXT, TAG_SMALL_ATOM_EXT,
     TAG_SMALL_ATOM_UTF8_EXT, TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT,
     TAG_STRING_EXT, TAG_V4_PORT_EXT, collect_iovec_marks, collect_map_pairs_iter,
-    decode_etf_fast_probe, decode_etf_v131_to_detached, decode_etf_v131_to_heap_checked,
+    decode_etf_fast_probe, decode_etf_v131_to_detached_checked, decode_etf_v131_to_heap_checked,
     encode_etf_fast_probe, encode_etf_v131_with_funs, etf_map_key_cmp, iovec_marks,
     note_iovec_payload, shift_iovec_marks,
 };
@@ -536,35 +536,51 @@ pub fn binary_to_term_to_detached_with_opts(
     ctx: EtfContext<'_>,
     opts: CoreBinaryToTermOpts,
 ) -> Result<(DetachedEtfSlab, usize), CoreEtfErr> {
-    let mut slab_out: Option<DetachedEtfSlab> = None;
+    let (mut slab, used) = binary_to_term_to_detached_with_exports(bytes, ctx, opts, None)?;
+    if opts.used {
+        let used_i64 = i64::try_from(used).map_err(|_| CoreEtfErr::SystemLimit)?;
+        let used_word = RawWord::try_from_i64(used_i64).ok_or(CoreEtfErr::SystemLimit)?;
+        let idx = slab.words.len();
+        slab.words.push(RawWord::tuple_header(2));
+        slab.words.push(slab.root);
+        slab.words.push(used_word);
+        slab.root = RawWord::direct(TAG_TUPLE, SPACE_DETACHED, idx);
+    }
+    Ok((slab, used))
+}
+
+/// Decodes the first term in ETF `bytes` into a fresh `DetachedEtfSlab` and returns it
+/// with the bytes it used, resolving `EXPORT_EXT` funs through `exports` as
+/// `binary_to_term/2` does. `opts.used` admits bytes after the term without wrapping
+/// the result, as `enif_binary_to_term` reports the size beside the term.
+///
+/// # Errors
+/// Returns [`CoreEtfErr`] if the ETF stream is malformed, violates `safe`/`used` rules, or exceeds decompression caps.
+pub fn binary_to_term_to_detached_with_exports(
+    bytes: &[u8],
+    ctx: EtfContext<'_>,
+    opts: CoreBinaryToTermOpts,
+    exports: Option<ExportEntries<'_>>,
+) -> Result<(DetachedEtfSlab, usize), CoreEtfErr> {
+    let mut slab = DetachedEtfSlab::new();
     let decoded = decode_core_dispatch(bytes, ctx.atoms, opts, |v131_bytes, decode_opts| {
-        let (slab, used) = decode_etf_v131_to_detached(
+        slab = DetachedEtfSlab::new();
+        let decoded = decode_etf_v131_to_detached_checked(
             v131_bytes,
+            &mut slab,
             ctx.atoms,
             ctx.nodes,
             ctx.local_id,
             ctx.cold_table,
             decode_opts,
+            exports,
         )?;
-        let root = slab.root;
-        slab_out = Some(slab);
         Ok(CoreDecodedTerm {
-            root,
-            bytes_consumed: used,
+            root: decoded.root,
+            bytes_consumed: decoded.bytes_consumed,
         })
     })?;
-
-    let mut slab = slab_out.ok_or(CoreEtfErr::BadArg)?;
-    if opts.used {
-        let used_i64 =
-            i64::try_from(decoded.bytes_consumed).map_err(|_| CoreEtfErr::SystemLimit)?;
-        let used_word = RawWord::try_from_i64(used_i64).ok_or(CoreEtfErr::SystemLimit)?;
-        let idx = slab.words.len();
-        slab.words.push(RawWord::tuple_header(2));
-        slab.words.push(decoded.root);
-        slab.words.push(used_word);
-        slab.root = RawWord::direct(TAG_TUPLE, SPACE_DETACHED, idx);
-    }
+    slab.root = decoded.root;
     Ok((slab, decoded.bytes_consumed))
 }
 
