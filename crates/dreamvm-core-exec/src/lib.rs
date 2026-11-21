@@ -25,6 +25,7 @@ mod erl_debugger;
 mod erl_tracer;
 mod erts_debug;
 pub mod interp;
+mod pdict_words;
 pub mod polyglot;
 pub mod programs;
 pub mod runtime;

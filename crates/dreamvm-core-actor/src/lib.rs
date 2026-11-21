@@ -1186,6 +1186,15 @@ pub struct ReturnTrace {
     pub meta_tracer: Option<RawWord>,
 }
 
+/// The linear-hash table geometry of OTP's process dictionary (`ProcDict`,
+/// erl_process_dict.c): `used_slots == 0` while it has none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PdictShape {
+    pub used_slots: u32,
+    pub size_mask: u32,
+    pub split_position: u32,
+}
+
 /// The function a session's `call_time` or `call_memory` profile charges this
 /// process's time or allocation to, and the clock or allocation count when it
 /// began (`process_breakpoint_trace_t`, beam_bp.c).
@@ -1678,6 +1687,9 @@ pub struct ColdSuspendedState {
     /// replaces `'DOWN'` in its down message. OTP keeps it on the monitor's origin.
     pub monitor_tags: Vec<(u64, DetachedTerm), OriginAlloc<Processes>>,
     pub process_dict: Vec<(RawWord, RawWord), OriginAlloc<Processes>>,
+    /// The shape OTP's process dictionary would have after the same calls,
+    /// which fixes the heap words its operations allocate.
+    pub pdict_shape: PdictShape,
     pub max_heap: kernel::MaxHeapSize,
     /// `process_flag(message_queue_data, off_heap)`.
     pub off_heap_message_queue: bool,
@@ -1777,6 +1789,7 @@ impl ColdSuspendedState {
                 monitor_reply_demonitor: Vec::new_in(OriginAlloc::new()),
                 monitor_tags: Vec::new_in(OriginAlloc::new()),
                 process_dict: Vec::new_in(OriginAlloc::new()),
+                pdict_shape: PdictShape::default(),
                 max_heap: kernel::MaxHeapSize::DEFAULT,
                 off_heap_message_queue: false,
                 min_heap_size: 233,

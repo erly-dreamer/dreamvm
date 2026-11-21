@@ -2835,18 +2835,20 @@ fn pdict_get_keys(env: &mut InterpTurnEnv<'_, '_>, value: Option<RawWord>) -> Ra
 }
 
 fn pdict_put(env: &mut InterpTurnEnv<'_, '_>, key: RawWord, val: RawWord) -> RawWord {
-    if let Some(cold) = env.cold_suspended.as_ref() {
-        for (idx, &(k, old_v)) in cold.process_dict.iter().enumerate() {
-            if eq_exact(env.heap, k, key) {
-                env.cold_suspended.as_mut().unwrap().process_dict[idx] = (key, val);
-                return old_v;
-            }
+    let found = env.cold_suspended.as_ref().and_then(|cold| {
+        cold.process_dict
+            .iter()
+            .position(|&(k, _)| eq_exact(env.heap, k, key))
+    });
+    crate::pdict_words::charge_put(env, key, val, found.is_some());
+    let dict = &mut ensure_cold_state(env.cold_suspended).process_dict;
+    match found {
+        Some(idx) => core::mem::replace(&mut dict[idx], (key, val)).1,
+        None => {
+            dict.push((key, val));
+            RawWord::atom(ATOM_UNDEFINED)
         }
     }
-    ensure_cold_state(env.cold_suspended)
-        .process_dict
-        .push((key, val));
-    RawWord::atom(ATOM_UNDEFINED)
 }
 
 fn pdict_erase_one(env: &mut InterpTurnEnv<'_, '_>, key: RawWord) -> RawWord {
@@ -2855,6 +2857,7 @@ fn pdict_erase_one(env: &mut InterpTurnEnv<'_, '_>, key: RawWord) -> RawWord {
             .iter()
             .position(|&(k, _)| eq_exact(env.heap, k, key))
     });
+    crate::pdict_words::charge_erase(env, key, found.is_some());
     if let Some(idx) = found {
         let (_, old_v) = env
             .cold_suspended
@@ -2877,6 +2880,8 @@ fn pdict_erase_all(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
         }
         None => Vec::new(),
     };
+    // The list and a `{Key, Value}` tuple for each entry.
+    crate::pdict_words::charge_erase_all(env, pairs.len(), 5 * pairs.len() as u64);
     build_kv_tuple_list(env, &pairs)
 }
 
