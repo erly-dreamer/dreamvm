@@ -7,12 +7,18 @@
 //! 143 collections where OTP made 11 over 1000 yielding BIF calls, each ending
 //! the slot.
 //!
-//! The counts are not equal. DREAM commits a BIF's whole build after allocating
-//! where OTP prechecks and collects in chunks, and OTP runs a major collection
-//! while no old heap exists. This differential pins the order of magnitude: the
-//! process grows its heap past the 233-word minimum, and collections and
-//! context switches stay within a fixed factor of OTP's. Tighten the factor as
-//! the collector converges.
+//! A process that allocates from plain Erlang code now follows OTP collection by
+//! collection: `plain_erlang_allocation_collects_exactly_like_otp` compares
+//! the traced kind and young and old block sizes of every collection.
+//!
+//! BIF churn still differs. OTP builds a BIF's result in a heap fragment when the
+//! heap is full and collects after the call (`erts_gc_after_bif_call`), so the
+//! young usage it sizes the next heap from includes the fragment and the heap
+//! steps up the size table. DREAM's young usage at those collections never
+//! passes the block: its first old heap is 376 words, one size past 233, where
+//! OTP's is 610, and its young heap stays at 233 words. Which step of DREAM's
+//! BIF result path keeps the usage inside the block is not yet established. The
+//! BIF tests pin the tightest bounds that hold today.
 
 mod support;
 
@@ -51,30 +57,72 @@ emit({Gcs, Switches, Heap}) ->
     io:format("gcs|~p~nswitches|~p~nheap|~p~n", [Gcs, Switches, Heap]).
 "#;
 
-/// Live data built by plain Erlang code: cons cells and tuples, no BIF. DREAM
-/// builds them in place in vacant young capacity; they must count toward the
-/// young cap like any other allocation, or the heap is only checked at the end
-/// of a 4,000-reduction slot (0 collections for 15,000 words where OTP makes 15).
-const KEEP_SRC: &str = r#"#!/usr/bin/env escript
+/// Each workload runs in a process spawned with `spawn/3` and no arguments, so
+/// neither VM copies an argument list onto its heap, and a GC tracer reports
+/// that process's collections alone. `statistics(garbage_collection)` would
+/// count every process on the node.
+const TRACED: &str = r#"#!/usr/bin/env escript
 %%! -noshell
+-mode(compile).
+-export([worker/0]).
 main(_) ->
-    {Pid, Ref} = spawn_monitor(fun() ->
-        erlang:garbage_collect(),
-        {G0, _, _} = erlang:statistics(garbage_collection),
-        List = keep(3000, []),
-        {G1, _, _} = erlang:statistics(garbage_collection),
-        exit({G1 - G0, length(List)})
-    end),
-    receive {'DOWN', Ref, process, Pid, {Gcs, Len}} ->
-        io:format("gcs|~p~nlen|~p~n", [Gcs, Len])
-    end.
+    [run(W) || W <- [keep, keep_big, churn, grow_then_drop, bif_churn]].
+run(W) ->
+    P = spawn(?MODULE, worker, []),
+    erlang:trace(P, true, [garbage_collection]),
+    P ! {go, W, self()},
+    R = receive {done, P, X} -> X after 60000 -> timeout end,
+    D = erlang:trace_delivered(P),
+    receive {trace_delivered, P, D} -> ok end,
+    Seq = drain([]),
+    io:format("~p_result|~p~n~p_gcs|~p~n~p_seq|~w~n", [W, R, W, length(Seq), W, Seq]).
+worker() -> receive {go, W, From} -> From ! {done, self(), body(W)} end.
+%% Live data built in place: cons cells and tuples, no BIF.
+body(keep) -> length(keep(3000, []));
+body(keep_big) -> length(keep(30000, []));
+%% Garbage only.
+body(churn) -> churn(3000);
+%% A large live heap that dies, then garbage: the young heap shrinks back.
+body(grow_then_drop) -> L = keep(20000, []), _ = length(L), churn(3000);
+body(bif_churn) ->
+    M = maps:from_list([{{k, I}, I} || I <- lists:seq(1, 3)]),
+    bif_churn(1000, M).
 keep(0, Acc) -> Acc;
 keep(N, Acc) -> keep(N - 1, [{N, N} | Acc]).
+churn(0) -> ok;
+churn(N) -> _ = mk(20, []), churn(N - 1).
+mk(0, A) -> A;
+mk(N, A) -> mk(N - 1, [{N} | A]).
+bif_churn(0, _) -> ok;
+bif_churn(N, M) -> maps:next(maps:iterator(M)), bif_churn(N - 1, M).
+drain(Acc) ->
+    receive
+        {trace, _, T, I} when T =:= gc_minor_end; T =:= gc_major_end ->
+            G = fun(K) -> proplists:get_value(K, I) end,
+            drain([{T, G(heap_block_size), G(old_heap_block_size)} | Acc]);
+        {trace, _, _, _} -> drain(Acc)
+    after 0 -> lists:reverse(Acc) end.
 "#;
 
-/// DREAM may collect this many times per OTP collection. It makes about six
-/// today; the bug it guards against made about thirteen in the main process.
-const GC_FACTOR: u64 = 8;
+fn row<'a>(lines: &'a [String], tag: &str) -> &'a str {
+    lines
+        .iter()
+        .find_map(|line| line.strip_prefix(&format!("{tag}|")))
+        .unwrap_or_else(|| panic!("no {tag} row in {lines:?}"))
+}
+
+fn traced_runs(otp: &std::path::Path) -> (Vec<String>, Vec<String>) {
+    let script = support::executable_tempfile("young-heap-traced", ".escript", TRACED);
+    let otp_out = result_lines(&run_otp_escript(otp, &script, &[]));
+    let dream_out = result_lines(&run_dream_escript(otp, &script, &[]));
+    (otp_out, dream_out)
+}
+
+/// DREAM may collect this many times per OTP collection. It makes 40 against
+/// OTP's 14 or 15; both are node-wide counts, so other processes move them by a
+/// few, and a factor of three would leave DREAM two collections of room. The
+/// bug it guards against made about thirteen times OTP's in the main process.
+const GC_FACTOR: u64 = 4;
 
 fn value(lines: &[String], tag: &str) -> u64 {
     lines
@@ -115,21 +163,51 @@ fn a_garbage_churning_process_grows_its_young_heap_and_collects_within_a_factor_
 }
 
 #[test]
-fn a_process_building_live_data_in_place_collects_when_its_heap_fills_like_otp() {
+fn plain_erlang_allocation_collects_exactly_like_otp() {
     let Some(otp) = otp_root() else {
         eprintln!("skip: requires the mise-pinned OTP");
         return;
     };
-    let script = support::executable_tempfile("young-heap-keep", ".escript", KEEP_SRC);
-    let otp_out = result_lines(&run_otp_escript(&otp, &script, &[]));
-    let dream_out = result_lines(&run_dream_escript(&otp, &script, &[]));
-    assert_eq!(value(&otp_out, "len"), 3000, "{otp_out:?}");
-    assert_eq!(value(&dream_out, "len"), 3000, "{dream_out:?}");
-    let (otp_gcs, dream_gcs) = (value(&otp_out, "gcs"), value(&dream_out, "gcs"));
-    assert!(otp_gcs >= 5, "the pinned OTP must collect: {otp_out:?}");
-    // Equal today (14 against 15); allow a factor of two either way.
+    let (otp_out, dream_out) = traced_runs(&otp);
+    for (workload, result) in [
+        ("keep", "3000"),
+        ("keep_big", "30000"),
+        ("churn", "ok"),
+        ("grow_then_drop", "ok"),
+    ] {
+        let tag = format!("{workload}_result");
+        assert_eq!(row(&otp_out, &tag), result, "{otp_out:?}");
+        assert_eq!(row(&dream_out, &tag), result, "{dream_out:?}");
+        let tag = format!("{workload}_seq");
+        assert_eq!(
+            row(&dream_out, &tag),
+            row(&otp_out, &tag),
+            "{workload}: DREAM's collections diverged from OTP's"
+        );
+    }
     assert!(
-        dream_gcs * 2 >= otp_gcs && dream_gcs <= otp_gcs * 2,
+        value(&otp_out, "churn_gcs") > 1000 && value(&otp_out, "keep_big_gcs") > 20,
+        "the pinned OTP must collect, otherwise the comparison is vacuous: {otp_out:?}"
+    );
+}
+
+#[test]
+fn bif_churn_collects_within_the_bound_its_build_protocol_allows() {
+    let Some(otp) = otp_root() else {
+        eprintln!("skip: requires the mise-pinned OTP");
+        return;
+    };
+    let (otp_out, dream_out) = traced_runs(&otp);
+    let (otp_gcs, dream_gcs) = (
+        value(&otp_out, "bif_churn_gcs"),
+        value(&dream_out, "bif_churn_gcs"),
+    );
+    assert!(otp_gcs >= 10, "the pinned OTP must collect: {otp_out:?}");
+    // OTP makes 16 collections, its heap stepping 233, 376, ... 2586 and back;
+    // DREAM's stays at 233 and makes 63 (see the module comment). It must never
+    // collect less than OTP, whose heap only grows past DREAM's.
+    assert!(
+        dream_gcs >= otp_gcs && dream_gcs <= otp_gcs * 4,
         "DREAM collected {dream_gcs} times against OTP's {otp_gcs}"
     );
 }
