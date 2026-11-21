@@ -7090,7 +7090,22 @@ fn eval_binary_to_term_core(
                 local_id: &local_vm_id,
                 cold_table: env.code_server.map(|cs| &cs.resources),
             };
-            dreamvm_etf::core_wire::binary_to_term_to_heap_with_opts(&bytes, h, etf_ctx, opts)
+            // `safe` admits only an export of loaded code or a BIF
+            // (`erts_active_export_entry`).
+            let active_export = |m: u32, f: u32, arity: u32| {
+                u8::try_from(arity).is_ok_and(|arity| {
+                    env.code_server
+                        .is_some_and(|cs| cs.resolve_export(m, f, arity).is_some())
+                        || CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_some()
+                })
+            };
+            dreamvm_etf::core_wire::binary_to_term_to_heap_with_opts(
+                &bytes,
+                h,
+                etf_ctx,
+                opts,
+                Some(&active_export),
+            )
         })
         .ok_or((BifErr::BadArg, RawWord::nil()))?;
     match decoded_res {

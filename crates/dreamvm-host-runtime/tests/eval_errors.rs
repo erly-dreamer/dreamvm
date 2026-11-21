@@ -96,3 +96,23 @@ fn an_undef_inside_an_autoloaded_module_is_a_raise() {
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn safe_binary_to_term_requires_an_active_export() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(include_bytes!("../fixtures/safe_export_probe.beam").to_vec()),
+    )
+    .expect("VM boots");
+    let result = vm
+        .node()
+        .eval_blocking::<OwnedTerm, OwnedTerm>("safe_export_probe", "run", &[], TIMEOUT)
+        .expect("probe runs");
+    assert_eq!(
+        result.decode::<(Atom, bool, bool)>().unwrap(),
+        (atom("badarg"), true, true)
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

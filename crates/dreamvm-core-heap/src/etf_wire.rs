@@ -155,6 +155,9 @@ pub struct EtfEncodeOpts {
     pub local: bool,
 }
 
+/// Whether `m:f/arity` names an active export entry in the decoding VM.
+pub type ActiveExport<'a> = &'a dyn Fn(u32, u32, u32) -> bool;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EtfDecodeOpts {
     pub safe: bool,
@@ -2547,6 +2550,23 @@ pub fn decode_etf_v131_to_heap(
     cold_table: Option<&SharedColdResourceTable>,
     opts: EtfDecodeOpts,
 ) -> Result<EtfDecoded, EtfDecodeErr> {
+    decode_etf_v131_to_heap_checked(bytes, heap, atoms, nodes, local_id, cold_table, opts, None)
+}
+
+/// [`decode_etf_v131_to_heap`] whose safe decoding (`opts.safe`) also rejects an
+/// `EXPORT_EXT` that `active_export` does not name, as `binary_to_term/2`'s `safe`
+/// requires an active export entry (`dec_term`, `erts_active_export_entry`).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_etf_v131_to_heap_checked(
+    bytes: &[u8],
+    heap: &mut HeapMut<'_>,
+    atoms: &AtomTable,
+    nodes: &NodeIdentityTable,
+    local_id: &VmIdentity,
+    cold_table: Option<&SharedColdResourceTable>,
+    opts: EtfDecodeOpts,
+    active_export: Option<ActiveExport<'_>>,
+) -> Result<EtfDecoded, EtfDecodeErr> {
     let Some((&ver, rest)) = bytes.split_first() else {
         return Err(EtfDecodeErr::Truncated);
     };
@@ -2555,7 +2575,11 @@ pub fn decode_etf_v131_to_heap(
     }
     let ckpt = HeapRollbackCheckpoint::capture(heap);
     let res = {
-        let mut arena = HeapMutArena { heap, cold_table };
+        let mut arena = HeapMutArena {
+            heap,
+            cold_table,
+            active_export,
+        };
         decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)
     };
     match res {
@@ -2599,6 +2623,22 @@ pub fn decode_etf_v131_to_detached_into(
     cold_table: Option<&SharedColdResourceTable>,
     opts: EtfDecodeOpts,
 ) -> Result<EtfDecoded, EtfDecodeErr> {
+    decode_etf_v131_to_detached_checked(bytes, slab, atoms, nodes, local_id, cold_table, opts, None)
+}
+
+/// [`decode_etf_v131_to_detached_into`] with [`decode_etf_v131_to_heap_checked`]'s
+/// safe-mode export check.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_etf_v131_to_detached_checked(
+    bytes: &[u8],
+    slab: &mut DetachedEtfSlab,
+    atoms: &AtomTable,
+    nodes: &NodeIdentityTable,
+    local_id: &VmIdentity,
+    cold_table: Option<&SharedColdResourceTable>,
+    opts: EtfDecodeOpts,
+    active_export: Option<ActiveExport<'_>>,
+) -> Result<EtfDecoded, EtfDecodeErr> {
     let Some((&ver, rest)) = bytes.split_first() else {
         return Err(EtfDecodeErr::Truncated);
     };
@@ -2609,7 +2649,11 @@ pub fn decode_etf_v131_to_detached_into(
     let saved_cold_len = slab.cold_refs.len();
     let saved_root = slab.root;
     let res = {
-        let mut arena = DetachedSlabArena { slab, cold_table };
+        let mut arena = DetachedSlabArena {
+            slab,
+            cold_table,
+            active_export,
+        };
         decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)
     };
     match res {
@@ -2644,6 +2688,7 @@ pub fn decode_dist_body_to_heap(
         let mut arena = HeapMutArena {
             heap,
             cold_table: ctx.cold_table,
+            active_export: None,
         };
         let (ctrl, used) = decode_term_body_with_arena(
             body,
@@ -2689,6 +2734,7 @@ pub fn decode_dist_body_to_detached(
     let mut arena = DetachedSlabArena {
         slab: &mut slab,
         cold_table: ctx.cold_table,
+        active_export: None,
     };
     let (ctrl, used) = decode_term_body_with_arena(
         body,
@@ -2836,11 +2882,16 @@ trait DecodeArena: RawWordSource {
     fn alloc_flatmap(&mut self, pairs: &[(RawWord, RawWord)]) -> Result<RawWord, EtfDecodeErr>;
     /// A large-map node: its header, then its words (a head's size word, then children).
     fn alloc_hamt_node(&mut self, hdr: RawWord, words: &[RawWord]) -> RawWord;
+    /// Whether safe decoding may name `m:f/arity` (`erts_active_export_entry`).
+    fn export_active(&self, _m_atom: u32, _f_atom: u32, _arity: u32) -> bool {
+        true
+    }
 }
 
 struct HeapMutArena<'a, 'h> {
     heap: &'a mut HeapMut<'h>,
     cold_table: Option<&'a SharedColdResourceTable>,
+    active_export: Option<ActiveExport<'a>>,
 }
 
 /// OTP's canonical large-map trie over `pairs` (unique keys, in map-key order).
@@ -2849,6 +2900,7 @@ pub(crate) fn build_hamt_in_heap(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawW
         &mut HeapMutArena {
             heap,
             cold_table: None,
+            active_export: None,
         },
         pairs,
     )
@@ -2867,6 +2919,11 @@ impl RawWordSource for HeapMutArena<'_, '_> {
 }
 
 impl DecodeArena for HeapMutArena<'_, '_> {
+    fn export_active(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool {
+        self.active_export
+            .is_none_or(|active| active(m_atom, f_atom, arity))
+    }
+
     fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
         self.heap.alloc_cons(head, tail)
     }
@@ -3157,6 +3214,7 @@ impl DecodeArena for HeapMutArena<'_, '_> {
 struct DetachedSlabArena<'a> {
     slab: &'a mut DetachedEtfSlab,
     cold_table: Option<&'a SharedColdResourceTable>,
+    active_export: Option<ActiveExport<'a>>,
 }
 
 impl RawWordSource for DetachedSlabArena<'_> {
@@ -3175,6 +3233,11 @@ impl RawWordSource for DetachedSlabArena<'_> {
 }
 
 impl DecodeArena for DetachedSlabArena<'_> {
+    fn export_active(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool {
+        self.active_export
+            .is_none_or(|active| active(m_atom, f_atom, arity))
+    }
+
     fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
         self.slab.alloc_obj(TAG_CONS, &[head, tail])
     }
@@ -4049,6 +4112,9 @@ fn decode_term_body_with_arena(
                     }
                     _ => return Err(EtfDecodeErr::BadArg),
                 };
+                if opts.safe && !arena.export_active(m_atom, f_atom, arity) {
+                    return Err(EtfDecodeErr::BadArg);
+                }
                 Some(arena.alloc_export_fun(m_atom, f_atom, arity))
             }
             TAG_SMALL_TUPLE_EXT | TAG_LARGE_TUPLE_EXT => {

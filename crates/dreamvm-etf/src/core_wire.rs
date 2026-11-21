@@ -11,7 +11,7 @@
 use std::io::Read;
 
 use dreamvm_core_heap::etf_wire::{
-    DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
+    ActiveExport, DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
     EXT_REF_NODE_SLOT_MASK, EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts,
     IovecMark, LocalFunEncoder, LocalFunWireMeta, MAX_ATOM_CHARACTERS, MAX_BIGINT_BYTES,
     MAX_ETF_BYTES, MAX_ETF_CONTAINERS, MAX_REF_IDS, RawWordSource, ResolveLocalFunFn, ScalarPair,
@@ -22,7 +22,7 @@ use dreamvm_core_heap::etf_wire::{
     TAG_RECORD_EXT, TAG_REFERENCE_EXT, TAG_SMALL_ATOM_EXT, TAG_SMALL_ATOM_UTF8_EXT,
     TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT, TAG_STRING_EXT, TAG_V4_PORT_EXT,
     collect_iovec_marks, collect_map_pairs_iter, decode_etf_fast_probe,
-    decode_etf_v131_to_detached, decode_etf_v131_to_heap, encode_etf_fast_probe,
+    decode_etf_v131_to_detached, decode_etf_v131_to_heap_checked, encode_etf_fast_probe,
     encode_etf_v131_with_funs, etf_map_key_cmp, iovec_marks, note_iovec_payload, shift_iovec_marks,
 };
 use dreamvm_core_heap::region::{HeapMut, pack_bytes_le_into_proc_vec};
@@ -448,7 +448,7 @@ pub fn binary_to_term_to_heap(
     heap: &mut HeapMut<'_>,
     ctx: EtfContext<'_>,
 ) -> Result<CoreDecodedTerm, CoreEtfErr> {
-    binary_to_term_to_heap_with_opts(bytes, heap, ctx, CoreBinaryToTermOpts::default())
+    binary_to_term_to_heap_with_opts(bytes, heap, ctx, CoreBinaryToTermOpts::default(), None)
 }
 
 /// Decodes ETF bytes directly into `heap` (`HeapMut`) under OTP `binary_to_term/2` options.
@@ -462,9 +462,10 @@ pub fn binary_to_term_to_heap_with_opts(
     heap: &mut HeapMut<'_>,
     ctx: EtfContext<'_>,
     opts: CoreBinaryToTermOpts,
+    active_export: Option<ActiveExport<'_>>,
 ) -> Result<CoreDecodedTerm, CoreEtfErr> {
     let decoded = decode_core_dispatch(bytes, ctx.atoms, opts, |v131_bytes, decode_opts| {
-        let res = decode_etf_v131_to_heap(
+        let res = decode_etf_v131_to_heap_checked(
             v131_bytes,
             heap,
             ctx.atoms,
@@ -472,6 +473,7 @@ pub fn binary_to_term_to_heap_with_opts(
             ctx.local_id,
             ctx.cold_table,
             decode_opts,
+            active_export,
         )?;
         Ok(CoreDecodedTerm {
             root: res.root,
