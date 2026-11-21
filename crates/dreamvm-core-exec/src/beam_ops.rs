@@ -2722,6 +2722,15 @@ fn frame_location(
         .map(|(file, line)| (file.to_owned(), line))
 }
 
+/// Whether the running code is `erlang:apply/2,3` entered with no caller: a
+/// process that starts or wakes from `hibernate/3` in it. OTP applies the
+/// function directly there, so no `erlang:apply` frame appears.
+fn is_apply_entry(env: &InterpTurnEnv<'_, '_>, fun_atom: u32) -> bool {
+    env.call_frames.is_empty()
+        && env.module.name_atom == dreamvm_core_word::ATOM_ERLANG
+        && env.atoms.is_some_and(|a| a.eq_str(fun_atom, "apply"))
+}
+
 fn build_raw_trace_tuple_capped(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
@@ -2732,6 +2741,7 @@ fn build_raw_trace_tuple_capped(
     let mut mfas: Vec<FrameDesc> = Vec::with_capacity(max_frames.min(16));
     if max_frames > 0
         && let Some(f) = env.module.function_containing_pc(pc as u32)
+        && !is_apply_entry(env, f.fun_atom)
     {
         let loc = frame_location(env.atoms, env.module, pc as u32, f.func_info_pc);
         mfas.push((env.module.name_atom, f.fun_atom, f.arity, loc));
@@ -3932,12 +3942,34 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 }
                 return res;
             }
-            ("error", 1) | ("nif_error", 1) => {
+            ("error", 1) => {
                 let reason =
                     crate::trace_ops::unwind_exception_traces(env, kctx, ATOM_ERROR, env.regs[0]);
                 return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
             }
-            ("error", 2) | ("nif_error", 2) => {
+            // `nif_error/1,2` is a BIF: its own frame tops the stacktrace, holding the
+            // BIF's arguments and the `erl_erts_errors` error_info.
+            ("nif_error", 1 | 2) => {
+                let n = arity as usize;
+                let mark = env.saved_words.len();
+                env.saved_words.extend_from_slice(&env.regs[..n].to_vec());
+                let reason =
+                    crate::trace_ops::unwind_exception_traces(env, kctx, ATOM_ERROR, env.regs[0]);
+                let bif_args = env.saved_words.split_off(mark);
+                return raise_bif_error_with_info(
+                    env,
+                    pc,
+                    *reds,
+                    reason,
+                    mod_atom,
+                    fun_atom,
+                    &bif_args,
+                    Some("erl_erts_errors"),
+                    None,
+                )
+                .map(Some);
+            }
+            ("error", 2) => {
                 let args_l = env.regs[1];
                 env.saved_words.push(args_l);
                 let reason =
@@ -7322,6 +7354,15 @@ fn eval_load_nif(
 #[inline]
 pub(crate) fn is_preloaded_module_name(name: &str) -> bool {
     dreamvm_core_code::OTP_PRELOADED_MODULES.contains(&name)
+}
+
+/// Whether `m:f/arity` is a BIF rather than a function with Erlang code.
+pub(crate) fn is_bif_export(atoms: &AtomTable, m: u32, f: u32, arity: u8) -> bool {
+    let (Some(m_str), Some(f_str)) = (atoms.resolve(m), atoms.resolve(f)) else {
+        return false;
+    };
+    CoreBifRegistry::resolve_by_names(&m_str, &f_str, arity).is_some()
+        || (m_str == "erlang" && is_erlang_runtime_builtin_export(&f_str, arity))
 }
 
 fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {

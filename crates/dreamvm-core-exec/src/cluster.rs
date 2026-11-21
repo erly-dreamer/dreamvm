@@ -6135,9 +6135,18 @@ fn eval_hibernate<'code>(
             None
         }
     };
-    let mut resolved = resolve(m_atom, f_atom, args.len());
+    // A BIF has no code to resume in: the process wakes in `erlang:apply/3`,
+    // which calls it, as OTP wakes straight into the BIF.
+    let is_bif = env.atoms.is_some_and(|a| {
+        u8::try_from(args.len()).is_ok_and(|n| crate::beam_ops::is_bif_export(a, m_atom, f_atom, n))
+    });
+    let mut resolved = if is_bif {
+        None
+    } else {
+        resolve(m_atom, f_atom, args.len())
+    };
     let mut args = args;
-    if resolved.is_none() {
+    if resolved.is_none() && !is_bif {
         if args.len() <= MAX_ARG
             && let Some(cs) = env.code_server
             && cs.has_autoload_candidate(m_atom)
@@ -6149,6 +6158,8 @@ fn eval_hibernate<'code>(
                 payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
             }));
         }
+    }
+    if resolved.is_none() {
         // OTP resumes a hibernated process with `erlang:apply(M, F, Args)`
         // (`beam_run_process`), so a missing function is only `undef` once it wakes.
         let apply = env.atoms.map(|a| a.intern("apply"));
