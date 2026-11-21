@@ -1934,7 +1934,7 @@ pub fn run_turn_with_kernel(
                 }
             }
             x if x == Opcode::BBsCreateBin as u8 => {
-                match exec_beam_bs_create_bin(env, pc, reds, insn.imm_u32() as usize) {
+                match exec_beam_bs_create_bin(env, pc, &mut reds, insn.imm_u32() as usize) {
                     Ok(next_pc) => pc = next_pc,
                     Err(out) => return out,
                 }

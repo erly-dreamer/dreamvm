@@ -5975,7 +5975,11 @@ fn eval_one_process_info_item(
             "dictionary" => crate::beam_ops::pdict_get_all(env),
             "sequential_trace_token" => crate::trace_ops::own_seq_token_word(env, kctx),
             "reductions" => {
-                let spent = kctx.turn_budget.saturating_sub(reds) as u64;
+                let overdraft = env
+                    .cold_suspended
+                    .as_ref()
+                    .map_or(0, |cold| cold.reductions_overdraft);
+                let spent = u64::from(kctx.turn_budget.saturating_sub(reds)) + overdraft;
                 RawWord::small(kctx.total_reds_base.saturating_add(spent) as i64)
             }
             "heap_size" => RawWord::small(env.heap.heap_block_words() as i64),
@@ -8025,6 +8029,9 @@ impl SchedulerShard {
             };
 
             let consumed = reduction_budget.saturating_sub(actor.hot.reds);
+            let consumed = consumed.saturating_add(
+                u32::try_from(actor.take_reductions_overdraft()).unwrap_or(u32::MAX),
+            );
             actor.hot.total_reds = actor.hot.total_reds.saturating_add(consumed as u64);
             self.dir.shards[self.sched_id as usize].stats.end_turn(
                 consumed,
@@ -8033,6 +8040,11 @@ impl SchedulerShard {
             );
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
+            if (actor.hot.gates & gate_bits::TRACE_CALLS) != 0
+                && let Some(cold) = actor.exec.cold_suspended.as_deref_mut()
+            {
+                crate::trace_ops::schedule_time_break(cold, &self.code_server, pid, false);
+            }
             if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
                 if actor.exec.heap.gc_count > prev_gc_count {
                     self.flight_ring.record(
@@ -11698,6 +11710,8 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, mut scope: Signal
     let reply = with_signal_env(actor, &mut scope, |env, kctx| {
         let result = if ask.arity == TRACE_INFO_ASK {
             crate::trace_ops::answer_trace_info(env, items_w)
+        } else if ask.arity == DEBUGGER_INSPECT_ASK {
+            crate::erl_debugger::answer_inspection(env, items_w, self_status == "suspended")
         } else {
             compute_process_info(env, kctx, pc, 0, pid, ask.arity, items_w, self_status)
         };

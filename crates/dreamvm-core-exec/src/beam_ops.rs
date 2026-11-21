@@ -18,11 +18,11 @@ use dreamvm_core_code::{
 use dreamvm_core_heap::bigint::{
     bigint_abs, bigint_add, bigint_band, bigint_bnot, bigint_bor, bigint_bsl, bigint_bsr,
     bigint_bxor, bigint_div, bigint_mul, bigint_neg, bigint_rem, bigint_sub, bigint_to_f64,
-    from_sign_and_limbs, from_u64,
+    from_sign_and_limbs,
 };
 use dreamvm_core_heap::binary::{alloc_writable_bin_raw, extract_otp_bitstring_raw};
 use dreamvm_core_heap::bs_create::{
-    BsCreateErrKind, BsCreateSeg, MAX_BS_CREATE_BYTES, bs_create_bin_ret,
+    BsCreateErr, BsCreateErrKind, BsCreateSeg, BsFailValue, MAX_BS_CREATE_BYTES, bs_create_bin_raw,
 };
 use dreamvm_core_heap::bs_match::{
     bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw, bs_start_match_raw,
@@ -2643,6 +2643,21 @@ pub fn raise_func_info_clause(
         args_list,
         None,
     )
+}
+
+/// Charges `n` reductions to the running turn. A charge past the end of the slice
+/// empties it and keeps the rest as overdraft, which still counts toward the
+/// process's reductions, as `BUMP_REDS` drives OTP's `fcalls` negative.
+pub fn charge_reductions(env: &mut InterpTurnEnv<'_, '_>, reds: &mut u32, n: u64) {
+    match u32::try_from(n) {
+        Ok(n) if n <= *reds => *reds -= n,
+        _ => {
+            let overdraft = n - u64::from(*reds);
+            *reds = 0;
+            let cold = ensure_cold_state(env.cold_suspended);
+            cold.reductions_overdraft = cold.reductions_overdraft.saturating_add(overdraft);
+        }
+    }
 }
 
 #[inline]
@@ -6131,10 +6146,11 @@ pub fn exec_beam_bs_init_writable(
     Ok(pc + 1)
 }
 
+/// `bs_create_bin`. Copying binary data charges `reds` as OTP's `BUMP_REDS` does.
 pub fn exec_beam_bs_create_bin(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
-    reds: u32,
+    reds: &mut u32,
     desc_idx: usize,
 ) -> Result<usize, TurnOutcome> {
     let Some(desc) = env.module.bs_creates.get(desc_idx) else {
@@ -6157,7 +6173,7 @@ pub fn exec_beam_bs_create_bin(
 fn finish_bs_create_bin(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
-    reds: u32,
+    reds: &mut u32,
     fail_pc: u32,
     dst: Reg16,
     seg_ops: &[BsCreateSegOp],
@@ -6235,16 +6251,19 @@ fn finish_bs_create_bin(
         segs.push(resolved);
     }
 
-    let Some((ret, ov)) = env.heap.with_heap_mut(|h| bs_create_bin_ret(h, &segs)) else {
+    let Some((ret, ov)) = env.heap.with_heap_mut(|h| bs_create_bin_raw(h, &segs)) else {
         return Err(TurnOutcome::fault(FAULT_BAD_INSN));
     };
-    match ret.into_result() {
-        Ok(mut out_bin) => {
+    drop(segs);
+    match ret {
+        Ok(created) => {
+            let mut out_bin = created.term;
             if let Some(ov_ref) = ov {
                 env.saved_words.push(out_bin);
                 gc_turn_roots(env, Some(&ov_ref), 0);
                 out_bin = env.saved_words.pop().unwrap_or(out_bin);
             }
+            charge_reductions(env, reds, created.reductions);
             write_reg16(env.regs, env.saved_words, dst, out_bin);
             Ok(pc + 1)
         }
@@ -6259,11 +6278,12 @@ fn finish_bs_create_bin(
                     BsCreateErrKind::SystemLimit => system_limit_atom(env),
                     BsCreateErrKind::BadArg => ATOM_BADARG,
                 };
-                let trace = build_bs_create_eep54_trace(env, pc, bs_err.segment_1based);
+                let cause = bs_fail_cause(env, seg_ops, bs_err);
+                let trace = build_bs_create_eep54_trace(env, pc, cause);
                 raise_or_unwind(
                     env,
                     pc,
-                    reds,
+                    *reds,
                     ATOM_ERROR,
                     RawWord::atom(reason_atom),
                     Some(trace),
@@ -6273,13 +6293,65 @@ fn finish_bs_create_bin(
     }
 }
 
+/// OTP's `{Segment, Type, Kind, Value}` cause for a failed construction
+/// (`erts_prepare_bs_construct_fail_info`, `beam_emu.c`). The value is read from
+/// the failed segment's operand again, as the error path may have collected.
+fn bs_fail_cause(
+    env: &mut InterpTurnEnv<'_, '_>,
+    seg_ops: &[BsCreateSegOp],
+    err: BsCreateErr,
+) -> RawWord {
+    let Some(atoms) = env.atoms else {
+        return RawWord::nil();
+    };
+    let op = seg_ops.iter().find(|op| op.seg() == err.segment_1based);
+    let (type_name, size_op, value_op) = match op {
+        Some(BsCreateSegOp::Integer { size, value, .. }) => ("integer", Some(*size), Some(*value)),
+        Some(BsCreateSegOp::Float { size, value, .. }) => ("float", Some(*size), Some(*value)),
+        Some(BsCreateSegOp::Binary { size, value, .. }) => ("binary", *size, Some(*value)),
+        Some(BsCreateSegOp::Append { value, .. }) => ("binary", None, Some(*value)),
+        Some(BsCreateSegOp::Utf8 { value, .. }) => ("utf8", None, Some(*value)),
+        Some(BsCreateSegOp::Utf16 { value, .. }) => ("utf16", None, Some(*value)),
+        Some(BsCreateSegOp::Utf32 { value, .. }) => ("utf32", None, Some(*value)),
+        Some(BsCreateSegOp::String { .. }) => ("string", None, None),
+        None => ("none", None, None),
+    };
+    let read = |env: &InterpTurnEnv<'_, '_>, op: Option<Op16>| {
+        op.map_or(RawWord::nil(), |op| {
+            read_op16(env.regs, env.saved_words, env.module, op)
+        })
+    };
+    let value = match err.value {
+        BsFailValue::Source => read(env, value_op),
+        BsFailValue::Size => read(env, size_op),
+        BsFailValue::Bits(bits) => alloc_i64_gc(env, i64::try_from(bits).unwrap_or(i64::MAX)),
+    };
+    env.saved_words.push(value);
+    let type_atom = RawWord::atom(atoms.intern(type_name));
+    let kind_atom = RawWord::atom(atoms.intern(err.info.atom_name()));
+    let value = env.saved_words.pop().unwrap_or(value);
+    alloc_tuple_gc(
+        env,
+        &[
+            RawWord::small(i64::from(err.segment_1based)),
+            type_atom,
+            kind_atom,
+            value,
+        ],
+    )
+}
+
+/// The raise trace for a failed construction: the top frame carries
+/// `{error_info, #{cause => Cause, function => format_bs_fail, module => erl_erts_errors}}`,
+/// as `erts_prepare_bs_construct_fail_info` attaches it.
 fn build_bs_create_eep54_trace(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
-    segment_1based: u32,
+    cause: RawWord,
 ) -> RawWord {
-    let _ = from_u64;
+    env.saved_words.push(cause);
     let base_trace = build_raw_trace_tuple(env, pc, ATOM_ERROR);
+    let cause = env.saved_words.pop().unwrap_or(cause);
     let Some(atoms) = env.atoms else {
         return base_trace;
     };
@@ -6291,30 +6363,36 @@ fn build_bs_create_eep54_trace(
             let m = read.tuple_element_1based(h, 1)?.raw();
             let f = read.tuple_element_1based(h, 2)?.raw();
             let a = read.tuple_element_1based(h, 3)?.raw();
-            Some((m, f, a, t.raw()))
+            Some([m, f, a, t.raw()])
         })
         .flatten();
-    let Some((m, f, a, rest_frames)) = head_tail else {
+    let Some(frame_words) = head_tail else {
         return base_trace;
     };
 
-    let seg_atom = RawWord::atom(atoms.intern("segment"));
-    let cause_atom = RawWord::atom(atoms.intern("cause"));
-    let module_atom = RawWord::atom(atoms.intern("module"));
-    let erts_err_atom = RawWord::atom(atoms.intern("erl_erts_errors"));
+    let keys = [
+        RawWord::atom(atoms.intern("cause")),
+        RawWord::atom(atoms.intern("function")),
+        RawWord::atom(atoms.intern("module")),
+    ];
+    let format_bs_fail = RawWord::atom(atoms.intern("format_bs_fail"));
+    let erl_erts_errors = RawWord::atom(atoms.intern("erl_erts_errors"));
     let error_info_atom = RawWord::atom(atoms.intern("error_info"));
 
-    env.saved_words.push(rest_frames);
-    let cause_tup = alloc_tuple_gc(env, &[seg_atom, RawWord::small(segment_1based as i64)]);
-    env.saved_words.push(cause_tup);
+    // Rooted across the allocations below: the frame's words, then the cause.
+    let base = env.saved_words.len();
+    env.saved_words.extend_from_slice(&frame_words);
+    env.saved_words.push(cause);
     let map_opt = env.heap.with_heap_mut(|h| {
-        let c_val = *env.saved_words.last().unwrap();
         dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(
             h,
-            &[(cause_atom, c_val), (module_atom, erts_err_atom)],
+            &[
+                (keys[0], cause),
+                (keys[1], format_bs_fail),
+                (keys[2], erl_erts_errors),
+            ],
         )
     });
-    let _ = env.saved_words.pop();
     let info_map = match map_opt {
         Some((Ok(mut m_w), ov)) => {
             if let Some(ov_ref) = ov {
@@ -6328,9 +6406,16 @@ fn build_bs_create_eep54_trace(
     };
     let info_tup = alloc_tuple_gc(env, &[error_info_atom, info_map]);
     let info_list = alloc_cons_gc(env, info_tup, RawWord::nil());
+    let [m, f, a, _] = [
+        env.saved_words[base],
+        env.saved_words[base + 1],
+        env.saved_words[base + 2],
+        env.saved_words[base + 3],
+    ];
     let top_frame = alloc_tuple_gc(env, &[m, f, a, info_list]);
-    let rest = env.saved_words.pop().unwrap_or(RawWord::nil());
+    let rest = env.saved_words[base + 3];
     let new_frames = alloc_cons_gc(env, top_frame, rest);
+    env.saved_words.truncate(base);
     alloc_tuple_gc(
         env,
         &[RawWord::CATCH_VAL, RawWord::atom(ATOM_ERROR), new_frames],
@@ -8832,7 +8917,11 @@ fn statistics_from_kernel(
     Some(match key {
         "reductions" | "exact_reductions" => {
             let finished: u64 = shards.iter().map(|s| s.stats.reductions()).sum();
-            let in_turn = u64::from(kc.turn_budget.saturating_sub(reds));
+            let overdraft = env
+                .cold_suspended
+                .as_ref()
+                .map_or(0, |cold| cold.reductions_overdraft);
+            let in_turn = u64::from(kc.turn_budget.saturating_sub(reds)) + overdraft;
             pair(env, stats.reductions(finished.saturating_add(in_turn)))
         }
         "wall_clock" => pair(env, stats.wall_clock_ms()),

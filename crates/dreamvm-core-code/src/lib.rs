@@ -1221,6 +1221,24 @@ pub enum BsCreateSegOp {
     },
 }
 
+impl BsCreateSegOp {
+    /// The segment's 1-based number in the source construction, as OTP's
+    /// failure cause names it.
+    #[must_use]
+    pub const fn seg(&self) -> u32 {
+        match *self {
+            Self::Integer { seg, .. }
+            | Self::Float { seg, .. }
+            | Self::Utf8 { seg, .. }
+            | Self::Utf16 { seg, .. }
+            | Self::Utf32 { seg, .. }
+            | Self::Binary { seg, .. }
+            | Self::String { seg, .. }
+            | Self::Append { seg, .. } => seg,
+        }
+    }
+}
+
 pub struct BsCreateBinDesc {
     pub fail_pc: u32,
     pub dst: Reg16,

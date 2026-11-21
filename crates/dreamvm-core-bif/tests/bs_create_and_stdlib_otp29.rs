@@ -19,8 +19,8 @@ use dreamvm_core_heap::binary::{
     sub_bitstring_slice_raw,
 };
 use dreamvm_core_heap::bs_create::{
-    BSF_LITTLE, BSF_NATIVE, BsCreateErr, BsCreateErrKind, BsCreateSeg, bs_create_bin_raw,
-    f64_to_f16_bits,
+    BSF_LITTLE, BSF_NATIVE, BsCreateErr, BsCreateErrKind, BsCreateSeg, BsFailInfo, BsFailValue,
+    bs_create_bin_raw, f64_to_f16_bits,
 };
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::{AllocCategory, Binary, RegionOwner};
@@ -223,7 +223,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     value: tail_sub,
                 },
             ];
-            let r1 = bs_create_bin_raw(heap, &segs).unwrap();
+            let r1 = bs_create_bin_raw(heap, &segs).unwrap().term;
             let segs_unaligned = [
                 segs[0],
                 segs[1],
@@ -236,7 +236,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     value: tail_sub,
                 },
             ];
-            let r1u = bs_create_bin_raw(heap, &segs_unaligned).unwrap();
+            let r1u = bs_create_bin_raw(heap, &segs_unaligned).unwrap().term;
             (r1, r1u)
         })
         .unwrap();
@@ -306,7 +306,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     value: RawWord::small(0x1234),
                 },
             ];
-            bs_create_bin_raw(heap, &segs).unwrap()
+            bs_create_bin_raw(heap, &segs).unwrap().term
         })
         .unwrap();
     let (got2_bytes, got2_bits) = read_bitstring_bits(&owner, res2);
@@ -414,7 +414,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     value: fm225,
                 },
             ];
-            bs_create_bin_raw(heap, &segs).unwrap()
+            bs_create_bin_raw(heap, &segs).unwrap().term
         })
         .unwrap();
     let (got3_bytes, got3_bits) = read_bitstring_bits(&owner, res3);
@@ -456,7 +456,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     value: RawWord::small(0x1D11E),
                 },
             ];
-            bs_create_bin_raw(heap, &segs).unwrap()
+            bs_create_bin_raw(heap, &segs).unwrap().term
         })
         .unwrap();
     let (got4_bytes, got4_bits) = read_bitstring_bits(&owner, res4);
@@ -487,7 +487,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     bytes: &[0xAA; 70],
                 },
             ];
-            bs_create_bin_raw(heap, &segs).unwrap()
+            bs_create_bin_raw(heap, &segs).unwrap().term
         })
         .unwrap();
     owner
@@ -511,7 +511,8 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                 sub_bitstring_slice_raw(heap, b, 0, 5).unwrap()
             };
 
-            // Segment 1 invalid integer type precedes segment 2 negative size
+            // The size pass checks every segment before any value: segment 2's negative
+            // size is reported, not segment 1's atom
             assert_eq!(
                 bs_create_bin_raw(
                     heap,
@@ -533,13 +534,15 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     ]
                 ),
                 Err(BsCreateErr {
-                    segment_1based: 1,
-                    kind: BsCreateErrKind::BadArg
+                    segment_1based: 2,
+                    kind: BsCreateErrKind::BadArg,
+                    info: BsFailInfo::Size,
+                    value: BsFailValue::Size,
                 })
             );
 
-            // Segment 2 NaN float
-            assert_eq!(
+            // A float segment writes whatever float it is given, as `erts_bs_put_float` does
+            assert!(
                 bs_create_bin_raw(
                     heap,
                     &[
@@ -555,15 +558,12 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                             value: nan_w
                         },
                     ]
-                ),
-                Err(BsCreateErr {
-                    segment_1based: 2,
-                    kind: BsCreateErrKind::BadArg
-                })
+                )
+                .is_ok()
             );
 
-            // Segment 2 Inf float & invalid float size 24
-            assert_eq!(
+            // An infinite float writes too; a 24-bit float is `invalid`, reporting the width
+            assert!(
                 bs_create_bin_raw(
                     heap,
                     &[
@@ -579,11 +579,8 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                             value: inf_w
                         },
                     ]
-                ),
-                Err(BsCreateErr {
-                    segment_1based: 2,
-                    kind: BsCreateErrKind::BadArg
-                })
+                )
+                .is_ok()
             );
             assert_eq!(
                 bs_create_bin_raw(
@@ -604,7 +601,9 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                 ),
                 Err(BsCreateErr {
                     segment_1based: 2,
-                    kind: BsCreateErrKind::BadArg
+                    kind: BsCreateErrKind::BadArg,
+                    info: BsFailInfo::Invalid,
+                    value: BsFailValue::Bits(24),
                 })
             );
 
@@ -632,7 +631,9 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                 ),
                 Err(BsCreateErr {
                     segment_1based: 3,
-                    kind: BsCreateErrKind::BadArg
+                    kind: BsCreateErrKind::BadArg,
+                    info: BsFailInfo::Type,
+                    value: BsFailValue::Source,
                 })
             );
 
@@ -663,7 +664,9 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                 ),
                 Err(BsCreateErr {
                     segment_1based: 4,
-                    kind: BsCreateErrKind::BadArg
+                    kind: BsCreateErrKind::BadArg,
+                    info: BsFailInfo::Unit,
+                    value: BsFailValue::Source,
                 })
             );
 
@@ -687,7 +690,9 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                 ),
                 Err(BsCreateErr {
                     segment_1based: 2,
-                    kind: BsCreateErrKind::SystemLimit
+                    kind: BsCreateErrKind::SystemLimit,
+                    info: BsFailInfo::Size,
+                    value: BsFailValue::Size,
                 })
             );
         })
@@ -742,7 +747,7 @@ fn bs_create_private_append_500_iteration_loop_and_zero_leak() {
                             value: RawWord::small('λ' as i64),
                         },
                     ];
-                    bs_create_bin_raw(heap, &segs).unwrap()
+                    bs_create_bin_raw(heap, &segs).unwrap().term
                 })
                 .unwrap();
             assert!(ov.is_none());
@@ -782,7 +787,7 @@ fn bs_create_private_append_500_iteration_loop_and_zero_leak() {
                         bytes: b"FORK!",
                     },
                 ];
-                bs_create_bin_raw(heap, &segs).unwrap()
+                bs_create_bin_raw(heap, &segs).unwrap().term
             })
             .unwrap();
         assert_eq!(owner.offheap_bin_count(), 2);
@@ -1323,7 +1328,7 @@ fn bs_create_and_stdlib_overflow_scratch_and_self_append() {
                     bytes: b"hi",
                 },
             ];
-            bs_create_bin_raw(heap, &segs).unwrap()
+            bs_create_bin_raw(heap, &segs).unwrap().term
         })
         .unwrap();
     assert!(ov1.is_some());
@@ -1351,7 +1356,7 @@ fn bs_create_and_stdlib_overflow_scratch_and_self_append() {
                     value: acc,
                 },
             ];
-            bs_create_bin_raw(heap, &segs).unwrap()
+            bs_create_bin_raw(heap, &segs).unwrap().term
         })
         .unwrap();
     assert!(ov2.is_none());
@@ -1580,7 +1585,8 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     value: u64_max_w,
                 }],
             )
-            .unwrap();
+            .unwrap()
+            .term;
             let b2 = bs_create_bin_raw(
                 &mut ctx.heap,
                 &[BsCreateSeg::Integer {
@@ -1591,7 +1597,8 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     value: v_68,
                 }],
             )
-            .unwrap();
+            .unwrap()
+            .term;
             let b3 = bs_create_bin_raw(
                 &mut ctx.heap,
                 &[BsCreateSeg::Integer {
@@ -1602,7 +1609,8 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     value: v_neg80,
                 }],
             )
-            .unwrap();
+            .unwrap()
+            .term;
             let b4 = bs_create_bin_raw(
                 &mut ctx.heap,
                 &[BsCreateSeg::Integer {
@@ -1613,7 +1621,8 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     value: v_neg80,
                 }],
             )
-            .unwrap();
+            .unwrap()
+            .term;
             let b5 = bs_create_bin_raw(
                 &mut ctx.heap,
                 &[BsCreateSeg::Float {
@@ -1624,7 +1633,8 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     value: plus_2p60_w,
                 }],
             )
-            .unwrap();
+            .unwrap()
+            .term;
 
             let e_pos = bs_create_bin_raw(
                 &mut ctx.heap,
@@ -1692,6 +1702,8 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
         Err(BsCreateErr {
             segment_1based: 2,
             kind: BsCreateErrKind::SystemLimit,
+            info: BsFailInfo::Size,
+            value: BsFailValue::Size,
         })
     );
     assert_eq!(
@@ -1699,6 +1711,8 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
         Err(BsCreateErr {
             segment_1based: 3,
             kind: BsCreateErrKind::BadArg,
+            info: BsFailInfo::Size,
+            value: BsFailValue::Size,
         })
     );
     assert_eq!(
@@ -1706,6 +1720,8 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
         Err(BsCreateErr {
             segment_1based: 4,
             kind: BsCreateErrKind::BadArg,
+            info: BsFailInfo::NoFloat,
+            value: BsFailValue::Source,
         })
     );
 }
@@ -1735,6 +1751,8 @@ fn remediation_h2_d2_huge_size_system_limit_without_oom() {
         Err(BsCreateErr {
             segment_1based: 1,
             kind: BsCreateErrKind::SystemLimit,
+            info: BsFailInfo::Size,
+            value: BsFailValue::Size,
         })
     );
 }
@@ -1862,9 +1880,9 @@ fn remediation_h2_d3_maps_from_list_overflow_floats_bitstrings_and_atom_order_ot
             let f_neg0 = ctx.brand_raw(r_neg0);
             let f_one_a = ctx.brand_raw(r_one_a);
             let f_one_b = ctx.brand_raw(r_one_b);
-            let bs_1_4 = ctx.brand_raw(r_bs_1_4);
-            let bs_1_3_a = ctx.brand_raw(r_bs_1_3_a);
-            let bs_1_3_b = ctx.brand_raw(r_bs_1_3_b);
+            let bs_1_4 = ctx.brand_raw(r_bs_1_4.term);
+            let bs_1_3_a = ctx.brand_raw(r_bs_1_3_a.term);
+            let bs_1_3_b = ctx.brand_raw(r_bs_1_3_b.term);
 
             let items = [
                 (bs_1_4, 50),
@@ -2114,6 +2132,8 @@ fn remediation_h2_d5_d6_malformed_subbin_empty_args_and_deep_10k_traversal() {
         Err(BsCreateErr {
             segment_1based: 1,
             kind: BsCreateErrKind::BadArg,
+            info: BsFailInfo::Type,
+            value: BsFailValue::Source,
         })
     );
     assert_eq!(io_res, Err(BifErr::BadArg));

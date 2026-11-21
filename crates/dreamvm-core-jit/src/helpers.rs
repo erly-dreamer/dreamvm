@@ -1768,7 +1768,9 @@ pub extern "C" fn rt_exec_complex(
                 exec_beam_bs_general(env, pc, reds, insn.imm_u32() as usize)
             }
             x if x == Opcode::BBsCreateBin as u8 => {
-                exec_beam_bs_create_bin(env, pc, reds, insn.imm_u32() as usize)
+                let next = exec_beam_bs_create_bin(env, pc, &mut reds, insn.imm_u32() as usize);
+                *env.reductions_left = reds;
+                next
             }
             x if x == Opcode::BBsInitWritable as u8 => exec_beam_bs_init_writable(env, pc),
             x if x == Opcode::BRecvMarker as u8 => {

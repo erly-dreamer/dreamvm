@@ -1650,6 +1650,10 @@ pub struct ColdSuspendedState {
     /// signal wakes the process, as `erts_suspend` does, so the command retries then.
     pub parked_on_busy_port: bool,
     pub last_fault_pc: u32,
+    /// Reductions charged past the end of the time slice, as OTP's `fcalls` goes
+    /// negative under `BUMP_REDS`. The scheduler adds them to the process's
+    /// reductions when the turn ends.
+    pub reductions_overdraft: u64,
     /// Monitors this process holds (OTP's origin entries in `ERTS_P_MONITORS`).
     pub outbound_monitors: Vec<OriginMonitor, OriginAlloc<Processes>>,
     pub flushed_monitors: FlushedMonitorSet,
@@ -1733,6 +1737,7 @@ impl ColdSuspendedState {
                 priority: ProcessPriority::Normal,
                 parked_on_busy_port: false,
                 last_fault_pc: 0,
+                reductions_overdraft: 0,
                 outbound_monitors: Vec::new_in(OriginAlloc::new()),
                 flushed_monitors: FlushedMonitorSet::new_in_proc(),
                 active_aliases: Vec::new_in(OriginAlloc::new()),
@@ -2398,6 +2403,15 @@ impl Actor {
 
     pub fn invalidate_reply_alias(&mut self) {
         self.hot.reply_alias_token = self.hot.reply_alias_token.wrapping_add(1);
+    }
+
+    /// Takes the reductions this turn charged past its slice
+    /// ([`ColdSuspendedState::reductions_overdraft`]).
+    pub fn take_reductions_overdraft(&mut self) -> u64 {
+        self.exec
+            .cold_suspended
+            .as_mut()
+            .map_or(0, |cold| core::mem::take(&mut cold.reductions_overdraft))
     }
 
     #[inline]

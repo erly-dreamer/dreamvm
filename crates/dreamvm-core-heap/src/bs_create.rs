@@ -9,8 +9,8 @@ use core::hint::cold_path;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
-    ERR_SENTINEL_TAG, HDR_BIG_INT, HDR_FLOAT, HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED,
+    HDR_BIG_INT, HDR_FLOAT, HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord,
+    SPACE_YOUNG, TAG_BOXED,
 };
 
 use crate::binary::{
@@ -40,29 +40,77 @@ pub const fn is_little_endian(flags: u8) -> bool {
     }
 }
 
-/// Failure category for `BsCreateBin` (`EEP-54` `{segment, N}` diagnostics).
+/// Why a construction failed: the reason it raises.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-#[repr(u8)]
 pub enum BsCreateErrKind {
-    BadArg = 1,
-    SystemLimit = 2,
+    BadArg,
+    SystemLimit,
 }
 
-impl BsCreateErrKind {
-    #[inline(always)]
-    const fn from_code(code: u8) -> Self {
-        match code {
-            2 => Self::SystemLimit,
-            _ => Self::BadArg,
+/// What a failed segment got wrong: the third element of OTP's
+/// `{Segment, Type, Kind, Value}` cause (`erts_prepare_bs_construct_fail_info`,
+/// `beam_emu.c`), which `erl_erts_errors:format_bs_fail/2` explains.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum BsFailInfo {
+    Type,
+    Size,
+    Unit,
+    Short,
+    Invalid,
+    NoFloat,
+}
+
+impl BsFailInfo {
+    /// The atom OTP names this kind with.
+    #[must_use]
+    pub const fn atom_name(self) -> &'static str {
+        match self {
+            Self::Type => "type",
+            Self::Size => "size",
+            Self::Unit => "unit",
+            Self::Short => "short",
+            Self::Invalid => "invalid",
+            Self::NoFloat => "no_float",
         }
     }
 }
 
-/// Exact `EEP-54` segment-indexed error returned by [`bs_create_bin_raw`].
+/// The cause's fourth element: the failed segment's value, its size, or a
+/// resolved width in bits (a float segment's `invalid` size).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum BsFailValue {
+    Source,
+    Size,
+    Bits(u64),
+}
+
+/// A failed construction, as `i_bs_create_bin` reports it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct BsCreateErr {
     pub segment_1based: u32,
     pub kind: BsCreateErrKind,
+    pub info: BsFailInfo,
+    pub value: BsFailValue,
+}
+
+impl BsCreateErr {
+    const fn badarg(segment_1based: u32, info: BsFailInfo, value: BsFailValue) -> Self {
+        Self {
+            segment_1based,
+            kind: BsCreateErrKind::BadArg,
+            info,
+            value,
+        }
+    }
+
+    const fn system_limit(segment_1based: u32, value: BsFailValue) -> Self {
+        Self {
+            segment_1based,
+            kind: BsCreateErrKind::SystemLimit,
+            info: BsFailInfo::Size,
+            value,
+        }
+    }
 }
 
 impl From<BsCreateErr> for HeapErr {
@@ -75,45 +123,17 @@ impl From<BsCreateErr> for HeapErr {
     }
 }
 
-/// Single-register (`8 B` in `rax`) return value for `bs_create_bin_ret`.
-/// Encodes `BsCreateErr` via `ERR_SENTINEL_TAG` (`0x7D`):
-/// `(segment_1based << 16) | (kind << 8) | ERR_SENTINEL_TAG`.
+/// A constructed bitstring and the reductions its copying costs: one per
+/// `ERL_BITS_PER_REDUCTION` bits of binary data copied (`BUMP_REDS` in
+/// `erl_bits.c`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(transparent)]
-pub struct BsCreateRet(pub u64);
-
-const _: () = assert!(core::mem::size_of::<BsCreateRet>() == 8);
-
-impl BsCreateRet {
-    #[inline(always)]
-    pub const fn ok(word: RawWord) -> Self {
-        Self(word.0)
-    }
-
-    #[inline(always)]
-    pub const fn err(err: BsCreateErr) -> Self {
-        Self(((err.segment_1based as u64) << 16) | ((err.kind as u64) << 8) | ERR_SENTINEL_TAG)
-    }
-
-    #[inline(always)]
-    pub const fn is_err(self) -> bool {
-        (self.0 & 0xFF) == ERR_SENTINEL_TAG
-    }
-
-    #[inline(always)]
-    pub const fn into_result(self) -> Result<RawWord, BsCreateErr> {
-        if (self.0 & 0xFF) == ERR_SENTINEL_TAG {
-            let kind = BsCreateErrKind::from_code(((self.0 >> 8) & 0xFF) as u8);
-            let segment_1based = (self.0 >> 16) as u32;
-            Err(BsCreateErr {
-                segment_1based,
-                kind,
-            })
-        } else {
-            Ok(RawWord(self.0))
-        }
-    }
+pub struct BsCreated {
+    pub term: RawWord,
+    pub reductions: u64,
 }
+
+/// `ERL_BITS_PER_REDUCTION` (`erl_bits.h`).
+const BITS_PER_REDUCTION: usize = 8 * 1024;
 
 /// Resolved segment descriptor for `bs_create_bin`.
 #[derive(Clone, Copy, Debug)]
@@ -387,279 +407,211 @@ fn refc_bin_id(heap: &HeapMut<'_>, raw: RawWord) -> Option<(usize, u32)> {
     Some((RawWord::header_payload(pair[0].0), pair[1].0 as u32))
 }
 
-#[inline(always)]
-fn decode_seg_bits(
+/// A dynamic segment size times its unit, in bits (`i_bs_create_bin`'s size
+/// pass): `badarg` for a negative or non-integer size, `system_limit` when the
+/// signed result does not fit a word.
+fn dynamic_size_bits(
     heap: &HeapMut<'_>,
-    size_word: RawWord,
+    size: RawWord,
     unit: u16,
     seg: u32,
 ) -> Result<usize, BsCreateErr> {
-    if let Some(sz) = size_word.as_small() {
+    if let Some(sz) = size.as_small() {
         if sz < 0 {
-            return Err(BsCreateErr {
-                segment_1based: seg,
-                kind: BsCreateErrKind::BadArg,
-            });
+            return Err(BsCreateErr::badarg(
+                seg,
+                BsFailInfo::Size,
+                BsFailValue::Size,
+            ));
         }
-        let bits_u128 = (sz as u128) * (unit as u128);
-        return usize::try_from(bits_u128)
+        let bits = (sz as u128) * u128::from(unit);
+        return usize::try_from(bits)
             .ok()
-            .filter(|&b| b <= MAX_BS_CREATE_BITS)
-            .ok_or(BsCreateErr {
-                segment_1based: seg,
-                kind: BsCreateErrKind::SystemLimit,
-            });
+            .filter(|&b| b >> 63 == 0)
+            .ok_or(BsCreateErr::system_limit(seg, BsFailValue::Size));
     }
-    if let Some((is_neg, _)) = read_heap_bigint(heap, size_word) {
-        if is_neg {
-            return Err(BsCreateErr {
-                segment_1based: seg,
-                kind: BsCreateErrKind::BadArg,
-            });
-        }
-        return if unit == 0 {
-            Ok(0)
-        } else {
-            Err(BsCreateErr {
-                segment_1based: seg,
-                kind: BsCreateErrKind::SystemLimit,
-            })
-        };
-    }
-    Err(BsCreateErr {
-        segment_1based: seg,
-        kind: BsCreateErrKind::BadArg,
-    })
-}
-
-/// Single-register (`rax`, `0` `sret` spills, `0` heap allocs on `<= 8`-segment `<= 64 B` fast path)
-/// `bs_create_bin` entrypoint.
-pub fn bs_create_bin_ret<'a>(heap: &mut HeapMut<'_>, segs: &[BsCreateSeg<'a>]) -> BsCreateRet {
-    let Some(&first) = segs.first() else {
-        return BsCreateRet::ok(alloc_binary_raw(heap, &[]));
-    };
-
-    if let BsCreateSeg::Append {
-        seg,
-        unit,
-        private,
-        value,
-    } = first
-    {
-        return bs_create_append_ret(
-            heap,
+    match read_heap_bigint(heap, size) {
+        Some((false, _)) => Err(BsCreateErr::system_limit(seg, BsFailValue::Size)),
+        _ => Err(BsCreateErr::badarg(
             seg,
-            unit,
-            private,
-            value,
-            segs.get(1..).unwrap_or(&[]),
-        );
+            BsFailInfo::Size,
+            BsFailValue::Size,
+        )),
     }
-
-    if segs.len() > INLINE_PLAN_CAP {
-        return bs_create_spill_ret(heap, segs);
-    }
-
-    let mut inline_plans = [SegPlan::String(&[]); INLINE_PLAN_CAP];
-    let mut total_bits: usize = 0;
-    for (dst_slot, &seg_desc) in inline_plans.iter_mut().zip(segs.iter()) {
-        let (plan, seg_bits, seg_num) = match plan_segment(heap, seg_desc) {
-            Ok(v) => v,
-            Err(e) => return BsCreateRet::err(e),
-        };
-        let Some(next_bits) = total_bits
-            .checked_add(seg_bits)
-            .filter(|&b| b <= MAX_BS_CREATE_BITS)
-        else {
-            return BsCreateRet::err(BsCreateErr {
-                segment_1based: seg_num,
-                kind: BsCreateErrKind::SystemLimit,
-            });
-        };
-        total_bits = next_bits;
-        *dst_slot = plan;
-    }
-
-    let plans = inline_plans.get(..segs.len()).unwrap_or(&[]);
-    materialize_plans_ret(heap, plans, total_bits)
 }
 
-/// Executes an OTP 29 `bs_create_bin` segment list against `heap`, returning either the
-/// constructed binary/bitstring (`HeapBin`, `RefcBin`, `WritableBin`, or `SubBin`) or an
-/// exact `EEP-54` segment-indexed [`BsCreateErr`].
-#[inline]
-pub fn bs_create_bin_raw<'a>(
-    heap: &mut HeapMut<'_>,
-    segs: &[BsCreateSeg<'a>],
-) -> Result<RawWord, BsCreateErr> {
-    bs_create_bin_ret(heap, segs).into_result()
+/// The Unicode scalar `value` names, if it is one.
+#[inline(always)]
+fn unicode_scalar(value: RawWord) -> Option<char> {
+    let cp = u32::try_from(value.as_small()?).ok()?;
+    char::from_u32(cp)
 }
 
-#[inline(never)]
-#[cold]
-fn bs_create_spill_ret<'a>(heap: &mut HeapMut<'_>, segs: &[BsCreateSeg<'a>]) -> BsCreateRet {
-    cold_path();
-    let mut spill_plans: Vec<SegPlan<'a>> = Vec::with_capacity(segs.len());
-    let mut total_bits: usize = 0;
-    for &seg_desc in segs {
-        let (plan, seg_bits, seg_num) = match plan_segment(heap, seg_desc) {
-            Ok(v) => v,
-            Err(e) => return BsCreateRet::err(e),
-        };
-        let Some(next_bits) = total_bits
-            .checked_add(seg_bits)
-            .filter(|&b| b <= MAX_BS_CREATE_BITS)
-        else {
-            return BsCreateRet::err(BsCreateErr {
-                segment_1based: seg_num,
-                kind: BsCreateErrKind::SystemLimit,
-            });
-        };
-        total_bits = next_bits;
-        spill_plans.push(plan);
-    }
-    materialize_plans_ret(heap, &spill_plans, total_bits)
-}
-
-fn plan_segment<'a>(
-    heap: &HeapMut<'_>,
-    seg_desc: BsCreateSeg<'a>,
-) -> Result<(SegPlan<'a>, usize, u32), BsCreateErr> {
+/// `i_bs_create_bin`'s size pass for one segment: its size in bits. It checks a
+/// dynamic size, a whole binary's type, and a `utf32` value; UTF-8 and UTF-16
+/// sizes are estimates, as OTP's are, which the value pass makes exact.
+fn segment_bits(heap: &HeapMut<'_>, seg_desc: BsCreateSeg<'_>) -> Result<usize, BsCreateErr> {
     match seg_desc {
         BsCreateSeg::Integer {
+            seg, unit, size, ..
+        }
+        | BsCreateSeg::Float {
+            seg, unit, size, ..
+        }
+        | BsCreateSeg::Binary {
             seg,
-            flags,
             unit,
-            size,
+            size: Some(size),
+            ..
+        } => dynamic_size_bits(heap, size, unit, seg),
+        BsCreateSeg::Binary {
+            seg,
+            size: None,
             value,
+            ..
+        } => inspect_bin_source(heap, value)
+            .map(|info| info.total_bits)
+            .ok_or(BsCreateErr::badarg(
+                seg,
+                BsFailInfo::Type,
+                BsFailValue::Source,
+            )),
+        BsCreateSeg::Utf8 { value, .. } => Ok(match value.as_small() {
+            Some(0..0x80) => 8,
+            Some(0x80..0x800) => 16,
+            Some(0x800..0x1_0000) => 24,
+            _ => 32,
+        }),
+        BsCreateSeg::Utf16 { value, .. } => Ok(
+            if value
+                .as_small()
+                .is_some_and(|cp| (0..0x1_0000).contains(&cp))
+            {
+                16
+            } else {
+                32
+            },
+        ),
+        BsCreateSeg::Utf32 { seg, value, .. } => unicode_scalar(value).map(|_| 32).ok_or(
+            BsCreateErr::badarg(seg, BsFailInfo::Type, BsFailValue::Source),
+        ),
+        BsCreateSeg::String { bytes, .. } => Ok(bytes.len().saturating_mul(8)),
+        BsCreateSeg::Append { .. } => Ok(0),
+    }
+}
+
+/// The error for a construction past [`MAX_BS_CREATE_BITS`], DREAM's bound on
+/// one binary: `system_limit` naming the segment that crosses it.
+fn over_cap(seg_desc: BsCreateSeg<'_>) -> BsCreateErr {
+    match seg_desc {
+        BsCreateSeg::Integer { seg, .. }
+        | BsCreateSeg::Float { seg, .. }
+        | BsCreateSeg::Binary {
+            seg, size: Some(_), ..
+        } => BsCreateErr::system_limit(seg, BsFailValue::Size),
+        BsCreateSeg::Binary { seg, .. }
+        | BsCreateSeg::Utf8 { seg, .. }
+        | BsCreateSeg::Utf16 { seg, .. }
+        | BsCreateSeg::Utf32 { seg, .. }
+        | BsCreateSeg::String { seg, .. }
+        | BsCreateSeg::Append { seg, .. } => BsCreateErr::system_limit(seg, BsFailValue::Source),
+    }
+}
+
+/// `i_bs_create_bin`'s construction pass for one segment of `bits` bits: checks
+/// its value as `erts_bs_put_*` does and plans its bytes.
+fn plan_value<'a>(
+    heap: &HeapMut<'_>,
+    seg_desc: BsCreateSeg<'a>,
+    bits: usize,
+) -> Result<SegPlan<'a>, BsCreateErr> {
+    let type_error = |seg| BsCreateErr::badarg(seg, BsFailInfo::Type, BsFailValue::Source);
+    match seg_desc {
+        BsCreateSeg::Integer {
+            seg, flags, value, ..
         } => {
-            let bits = decode_seg_bits(heap, size, unit, seg)?;
             let little = is_little_endian(flags);
             if let Some(val) = value.as_small() {
-                return Ok((SegPlan::Integer { val, bits, little }, bits, seg));
-            }
-            if read_heap_bigint(heap, value).is_some() {
-                return Ok((
-                    SegPlan::BigInt {
-                        raw: value,
-                        bits,
-                        little,
-                    },
+                Ok(SegPlan::Integer { val, bits, little })
+            } else if read_heap_bigint(heap, value).is_some() {
+                Ok(SegPlan::BigInt {
+                    raw: value,
                     bits,
-                    seg,
-                ));
+                    little,
+                })
+            } else {
+                Err(type_error(seg))
             }
-            Err(BsCreateErr {
-                segment_1based: seg,
-                kind: BsCreateErrKind::BadArg,
-            })
         }
         BsCreateSeg::Float {
-            seg,
-            flags,
-            unit,
-            size,
-            value,
+            seg, flags, value, ..
         } => {
-            let raw_bits = match decode_seg_bits(heap, size, unit, seg) {
-                Ok(b) => b,
-                Err(BsCreateErr {
-                    kind: BsCreateErrKind::SystemLimit,
-                    ..
-                }) => {
-                    return Err(BsCreateErr {
-                        segment_1based: seg,
-                        kind: BsCreateErrKind::BadArg,
-                    });
-                }
-                Err(e) => return Err(e),
-            };
-            let bits: u8 = match raw_bits {
+            let width: u8 = match bits {
                 16 => 16,
                 32 => 32,
                 64 => 64,
                 _ => {
-                    return Err(BsCreateErr {
-                        segment_1based: seg,
-                        kind: BsCreateErrKind::BadArg,
-                    });
+                    return Err(BsCreateErr::badarg(
+                        seg,
+                        BsFailInfo::Invalid,
+                        BsFailValue::Bits(bits as u64),
+                    ));
                 }
             };
-            let fval = if let Some(i) = value.as_small() {
+            let val = if let Some(i) = value.as_small() {
                 i as f64
             } else if let Some(f) = read_heap_float(heap, value) {
                 f
             } else if let Some((is_neg, limbs)) = read_heap_bigint(heap, value) {
-                bigint_limbs_to_f64(is_neg, limbs).ok_or(BsCreateErr {
-                    segment_1based: seg,
-                    kind: BsCreateErrKind::BadArg,
-                })?
+                bigint_limbs_to_f64(is_neg, limbs).ok_or(BsCreateErr::badarg(
+                    seg,
+                    BsFailInfo::NoFloat,
+                    BsFailValue::Source,
+                ))?
             } else {
-                return Err(BsCreateErr {
-                    segment_1based: seg,
-                    kind: BsCreateErrKind::BadArg,
-                });
+                return Err(type_error(seg));
             };
-            if !fval.is_finite() {
-                return Err(BsCreateErr {
-                    segment_1based: seg,
-                    kind: BsCreateErrKind::BadArg,
-                });
-            }
-            Ok((
-                SegPlan::Float {
-                    val: fval,
-                    bits,
-                    little: is_little_endian(flags),
-                },
-                bits as usize,
-                seg,
-            ))
+            Ok(SegPlan::Float {
+                val,
+                bits: width,
+                little: is_little_endian(flags),
+            })
         }
         BsCreateSeg::Utf8 { seg, value } => {
-            let ch = decode_unicode_scalar(value, seg)?;
+            let ch = unicode_scalar(value).ok_or(type_error(seg))?;
             let mut buf = [0u8; 4];
             let len = ch.encode_utf8(&mut buf).len() as u8;
-            Ok((SegPlan::Bytes4 { buf, len }, (len as usize) * 8, seg))
+            Ok(SegPlan::Bytes4 { buf, len })
         }
         BsCreateSeg::Utf16 { seg, flags, value } => {
-            let ch = decode_unicode_scalar(value, seg)?;
-            let cp = ch as u32;
+            let ch = unicode_scalar(value).ok_or(type_error(seg))?;
             let little = is_little_endian(flags);
-            let (buf, len) = if cp <= 0xFFFF {
-                let b = if little {
-                    (cp as u16).to_le_bytes()
+            let unit_bytes = |u: u16| {
+                if little {
+                    u.to_le_bytes()
                 } else {
-                    (cp as u16).to_be_bytes()
-                };
-                ([b[0], b[1], 0, 0], 2u8)
-            } else {
-                let v = cp - 0x1_0000;
-                let hi = 0xD800u16 | ((v >> 10) as u16);
-                let lo = 0xDC00u16 | ((v & 0x3FF) as u16);
-                let hb = if little {
-                    hi.to_le_bytes()
-                } else {
-                    hi.to_be_bytes()
-                };
-                let lb = if little {
-                    lo.to_le_bytes()
-                } else {
-                    lo.to_be_bytes()
-                };
-                ([hb[0], hb[1], lb[0], lb[1]], 4u8)
+                    u.to_be_bytes()
+                }
             };
-            Ok((SegPlan::Bytes4 { buf, len }, (len as usize) * 8, seg))
+            let mut units = [0u16; 2];
+            let encoded = ch.encode_utf16(&mut units);
+            let mut buf = [0u8; 4];
+            for (dst, &u) in buf.as_chunks_mut::<2>().0.iter_mut().zip(encoded.iter()) {
+                *dst = unit_bytes(u);
+            }
+            Ok(SegPlan::Bytes4 {
+                buf,
+                len: (encoded.len() * 2) as u8,
+            })
         }
         BsCreateSeg::Utf32 { seg, flags, value } => {
-            let ch = decode_unicode_scalar(value, seg)?;
-            let cp = ch as u32;
+            let cp = unicode_scalar(value).ok_or(type_error(seg))? as u32;
             let buf = if is_little_endian(flags) {
                 cp.to_le_bytes()
             } else {
                 cp.to_be_bytes()
             };
-            Ok((SegPlan::Bytes4 { buf, len: 4 }, 32, seg))
+            Ok(SegPlan::Bytes4 { buf, len: 4 })
         }
         BsCreateSeg::Binary {
             seg,
@@ -667,99 +619,141 @@ fn plan_segment<'a>(
             size,
             value,
         } => {
-            let explicit_bits = match size {
-                Some(sz_word) => Some(decode_seg_bits(heap, sz_word, unit, seg)?),
-                None => None,
-            };
-            let Some(info) = inspect_bin_source(heap, value) else {
-                return Err(BsCreateErr {
-                    segment_1based: seg,
-                    kind: BsCreateErrKind::BadArg,
-                });
-            };
-            let copy_bits = match explicit_bits {
-                Some(req_bits) => {
-                    if info.total_bits < req_bits {
-                        return Err(BsCreateErr {
-                            segment_1based: seg,
-                            kind: BsCreateErrKind::BadArg,
-                        });
-                    }
-                    req_bits
+            let info = inspect_bin_source(heap, value).ok_or(type_error(seg))?;
+            let copy_bits = if size.is_some() {
+                if info.total_bits < bits {
+                    return Err(BsCreateErr::badarg(
+                        seg,
+                        BsFailInfo::Short,
+                        BsFailValue::Source,
+                    ));
                 }
-                None => {
-                    if unit == 0 {
-                        if info.total_bits != 0 {
-                            return Err(BsCreateErr {
-                                segment_1based: seg,
-                                kind: BsCreateErrKind::BadArg,
-                            });
-                        }
-                    } else if unit > 1 && !info.total_bits.is_multiple_of(unit as usize) {
-                        return Err(BsCreateErr {
-                            segment_1based: seg,
-                            kind: BsCreateErrKind::BadArg,
-                        });
-                    }
-                    info.total_bits
+                bits
+            } else {
+                if unit > 1 && !info.total_bits.is_multiple_of(usize::from(unit)) {
+                    return Err(BsCreateErr::badarg(
+                        seg,
+                        BsFailInfo::Unit,
+                        BsFailValue::Source,
+                    ));
                 }
+                info.total_bits
             };
-            Ok((
-                SegPlan::Binary {
-                    root_bin: info.root_bin,
-                    base_bit_off: info.base_bit_off,
-                    copy_bits,
-                },
+            Ok(SegPlan::Binary {
+                root_bin: info.root_bin,
+                base_bit_off: info.base_bit_off,
                 copy_bits,
-                seg,
-            ))
+            })
         }
-        BsCreateSeg::String { seg, bytes } => {
-            let bits = bytes
-                .len()
-                .checked_mul(8)
-                .filter(|&b| b <= MAX_BS_CREATE_BITS)
-                .ok_or(BsCreateErr {
-                    segment_1based: seg,
-                    kind: BsCreateErrKind::SystemLimit,
-                })?;
-            Ok((SegPlan::String(bytes), bits, seg))
-        }
-        BsCreateSeg::Append { seg, .. } => Err(BsCreateErr {
-            segment_1based: seg,
-            kind: BsCreateErrKind::BadArg,
-        }),
+        BsCreateSeg::String { bytes, .. } => Ok(SegPlan::String(bytes)),
+        BsCreateSeg::Append { seg, .. } => Err(type_error(seg)),
     }
 }
 
-#[inline(always)]
-fn decode_unicode_scalar(value: RawWord, seg: u32) -> Result<char, BsCreateErr> {
-    let Some(cp) = value.as_small() else {
-        return Err(BsCreateErr {
-            segment_1based: seg,
-            kind: BsCreateErrKind::BadArg,
-        });
-    };
-    if !(0..=0x10_FFFF).contains(&cp) {
-        return Err(BsCreateErr {
-            segment_1based: seg,
-            kind: BsCreateErrKind::BadArg,
-        });
+/// The bits `plan` writes.
+fn plan_bits(plan: &SegPlan<'_>) -> usize {
+    match *plan {
+        SegPlan::Integer { bits, .. } | SegPlan::BigInt { bits, .. } => bits,
+        SegPlan::Float { bits, .. } => usize::from(bits),
+        SegPlan::Bytes4 { len, .. } => usize::from(len) * 8,
+        SegPlan::String(bytes) => bytes.len() * 8,
+        SegPlan::Binary { copy_bits, .. } => copy_bits,
     }
-    char::from_u32(cp as u32).ok_or(BsCreateErr {
-        segment_1based: seg,
-        kind: BsCreateErrKind::BadArg,
-    })
 }
 
-#[inline(always)]
-fn materialize_plans_ret<'a>(
+/// Executes an OTP 29 `bs_create_bin` segment list against `heap`
+/// (`i_bs_create_bin`, `bs_instrs.tab`): a size pass over every segment, then
+/// an `append`/`private_append` source check, then a construction pass that
+/// checks each value in order. Returns the bitstring (`HeapBin`, `RefcBin`,
+/// `WritableBin`, or `SubBin`) and the reductions its copying costs, or the
+/// failure OTP reports.
+pub fn bs_create_bin_raw<'a>(
     heap: &mut HeapMut<'_>,
-    plans: &[SegPlan<'a>],
+    segs: &[BsCreateSeg<'a>],
+) -> Result<BsCreated, BsCreateErr> {
+    let mut inline_sizes = [0usize; INLINE_PLAN_CAP];
+    let mut inline_plans = [SegPlan::String(&[]); INLINE_PLAN_CAP];
+    let (mut spill_sizes, mut spill_plans) = (Vec::new(), Vec::new());
+    let (sizes, plans): (&mut [usize], &mut [SegPlan<'a>]) = if segs.len() <= INLINE_PLAN_CAP {
+        (
+            &mut inline_sizes[..segs.len()],
+            &mut inline_plans[..segs.len()],
+        )
+    } else {
+        cold_path();
+        spill_sizes.resize(segs.len(), 0);
+        spill_plans.resize(segs.len(), SegPlan::String(&[]));
+        (&mut spill_sizes[..], &mut spill_plans[..])
+    };
+
+    let mut build_bits = 0usize;
+    for (slot, &seg_desc) in sizes.iter_mut().zip(segs) {
+        *slot = segment_bits(heap, seg_desc)?;
+        build_bits = build_bits.saturating_add(*slot);
+        if build_bits > MAX_BS_CREATE_BITS {
+            return Err(over_cap(seg_desc));
+        }
+    }
+
+    // `erts_bs_append_checked` and `erts_bs_private_append_checked` check the
+    // source between the passes.
+    let append = match segs.first() {
+        Some(&BsCreateSeg::Append {
+            seg, unit, value, ..
+        }) => {
+            let info = inspect_bin_source(heap, value).ok_or(BsCreateErr::badarg(
+                seg,
+                BsFailInfo::Type,
+                BsFailValue::Source,
+            ))?;
+            if unit > 1 && !info.total_bits.is_multiple_of(usize::from(unit)) {
+                return Err(BsCreateErr::badarg(
+                    seg,
+                    BsFailInfo::Unit,
+                    BsFailValue::Source,
+                ));
+            }
+            if info.total_bits.saturating_add(build_bits) > MAX_BS_CREATE_BITS {
+                return Err(BsCreateErr::system_limit(seg, BsFailValue::Source));
+            }
+            Some((value, info))
+        }
+        _ => None,
+    };
+
+    let mut total_bits = 0usize;
+    let mut reductions = 0u64;
+    let first_built = usize::from(append.is_some());
+    for ((slot, &seg_desc), &bits) in plans
+        .iter_mut()
+        .zip(segs)
+        .zip(sizes.iter())
+        .skip(first_built)
+    {
+        let plan = plan_value(heap, seg_desc, bits)?;
+        if let SegPlan::Binary { copy_bits, .. } = plan {
+            reductions += (copy_bits / BITS_PER_REDUCTION) as u64;
+        }
+        total_bits += plan_bits(&plan);
+        *slot = plan;
+    }
+    let plans = &plans[first_built..];
+
+    let term = match append {
+        Some((value, info)) => append_plans(heap, value, info, plans, total_bits, &mut reductions)?,
+        None => materialize_plans(heap, plans, total_bits)?,
+    };
+    Ok(BsCreated { term, reductions })
+}
+
+#[inline(always)]
+fn materialize_plans(
+    heap: &mut HeapMut<'_>,
+    plans: &[SegPlan<'_>],
     total_bits: usize,
-) -> BsCreateRet {
+) -> Result<RawWord, BsCreateErr> {
     if total_bits == 0 {
-        return BsCreateRet::ok(alloc_binary_raw(heap, &[]));
+        return Ok(alloc_binary_raw(heap, &[]));
     }
 
     let total_bytes = total_bits.div_ceil(8);
@@ -771,33 +765,20 @@ fn materialize_plans_ret<'a>(
                 write_plan(heap, dst, &mut bit_pos, plan);
             }
             let base_bin = alloc_binary_raw(heap, dst);
-            if total_bits.is_multiple_of(8) {
-                return BsCreateRet::ok(base_bin);
-            }
-            if let Ok(sub) = alloc_sub_bin_raw(
-                heap,
-                (total_bits & 7) as u8,
-                0,
-                base_bin,
-                0,
-                total_bits >> 3,
-            ) {
-                return BsCreateRet::ok(sub);
-            }
+            return finish_bits(heap, base_bin, total_bits);
         }
     }
-
-    materialize_offheap_plans_ret(heap, plans, total_bits, total_bytes)
+    materialize_offheap_plans(heap, plans, total_bits, total_bytes)
 }
 
 #[inline(never)]
 #[cold]
-fn materialize_offheap_plans_ret<'a>(
+fn materialize_offheap_plans(
     heap: &mut HeapMut<'_>,
-    plans: &[SegPlan<'a>],
+    plans: &[SegPlan<'_>],
     total_bits: usize,
     total_bytes: usize,
-) -> BsCreateRet {
+) -> Result<RawWord, BsCreateErr> {
     cold_path();
     let mut vec: TrackedBinVec = Vec::with_capacity_in(total_bytes, OriginAlloc::new());
     vec.resize(total_bytes, 0);
@@ -807,106 +788,47 @@ fn materialize_offheap_plans_ret<'a>(
     }
     let shared = Arc::new(TrackedBinBox::from(vec));
     let base_bin = alloc_shared_refc_bin_raw(heap, shared);
-    if total_bits.is_multiple_of(8) {
-        BsCreateRet::ok(base_bin)
-    } else {
-        match alloc_sub_bin_raw(
-            heap,
-            (total_bits & 7) as u8,
-            0,
-            base_bin,
-            0,
-            total_bits >> 3,
-        ) {
-            Ok(sub) => BsCreateRet::ok(sub),
-            Err(_) => BsCreateRet::err(BsCreateErr {
-                segment_1based: 1,
-                kind: BsCreateErrKind::BadArg,
-            }),
-        }
-    }
+    finish_bits(heap, base_bin, total_bits)
 }
 
+/// `base_bin` itself for a whole number of bytes, else a sub binary of its
+/// `total_bits`.
+fn finish_bits(
+    heap: &mut HeapMut<'_>,
+    base_bin: RawWord,
+    total_bits: usize,
+) -> Result<RawWord, BsCreateErr> {
+    if total_bits.is_multiple_of(8) {
+        return Ok(base_bin);
+    }
+    alloc_sub_bin_raw(
+        heap,
+        (total_bits & 7) as u8,
+        0,
+        base_bin,
+        0,
+        total_bits >> 3,
+    )
+    .map_err(|_| BsCreateErr::system_limit(1, BsFailValue::Source))
+}
+
+/// Appends `plans` (`added_bits` bits) to the bitstring `prefix_word`
+/// (`erts_bs_append_checked`, `erts_bs_private_append_checked`), charging the
+/// copy of the prefix to `reductions` when it moves.
 #[inline(never)]
 #[cold]
-fn bs_create_append_ret<'a>(
+fn append_plans(
     heap: &mut HeapMut<'_>,
-    seg: u32,
-    unit: u16,
-    _private: bool,
     prefix_word: RawWord,
-    rest_segs: &[BsCreateSeg<'a>],
-) -> BsCreateRet {
-    let Some(prefix_info) = inspect_bin_source(heap, prefix_word) else {
-        return BsCreateRet::err(BsCreateErr {
-            segment_1based: seg,
-            kind: BsCreateErrKind::BadArg,
-        });
-    };
-    if unit == 0 {
-        if prefix_info.total_bits != 0 {
-            return BsCreateRet::err(BsCreateErr {
-                segment_1based: seg,
-                kind: BsCreateErrKind::BadArg,
-            });
-        }
-    } else if unit > 1 && !prefix_info.total_bits.is_multiple_of(unit as usize) {
-        return BsCreateRet::err(BsCreateErr {
-            segment_1based: seg,
-            kind: BsCreateErrKind::BadArg,
-        });
-    }
-
-    let mut inline_plans = [SegPlan::String(&[]); INLINE_PLAN_CAP];
-    let mut spill_plans: Vec<SegPlan<'a>> = Vec::new();
-    let use_inline = rest_segs.len() <= INLINE_PLAN_CAP;
-    if !use_inline {
-        spill_plans.reserve(rest_segs.len());
-    }
-
-    let mut added_bits: usize = 0;
-    for (idx, &seg_desc) in rest_segs.iter().enumerate() {
-        let (plan, seg_bits, seg_num) = match plan_segment(heap, seg_desc) {
-            Ok(v) => v,
-            Err(e) => return BsCreateRet::err(e),
-        };
-        let Some(next_added) = added_bits
-            .checked_add(seg_bits)
-            .filter(|&b| b <= MAX_BS_CREATE_BITS)
-        else {
-            return BsCreateRet::err(BsCreateErr {
-                segment_1based: seg_num,
-                kind: BsCreateErrKind::SystemLimit,
-            });
-        };
-        added_bits = next_added;
-        if let Some(slot) = use_inline.then(|| inline_plans.get_mut(idx)).flatten() {
-            *slot = plan;
-        } else {
-            spill_plans.push(plan);
-        }
-    }
-
-    let Some(total_bits) = prefix_info
-        .total_bits
-        .checked_add(added_bits)
-        .filter(|&b| b <= MAX_BS_CREATE_BITS)
-    else {
-        return BsCreateRet::err(BsCreateErr {
-            segment_1based: seg,
-            kind: BsCreateErrKind::SystemLimit,
-        });
-    };
-
+    prefix_info: BinSourceInfo,
+    plans: &[SegPlan<'_>],
+    added_bits: usize,
+    reductions: &mut u64,
+) -> Result<RawWord, BsCreateErr> {
     if added_bits == 0 {
-        return BsCreateRet::ok(prefix_word);
+        return Ok(prefix_word);
     }
-
-    let plans = if use_inline {
-        inline_plans.get(..rest_segs.len()).unwrap_or(&[])
-    } else {
-        spill_plans.as_slice()
-    };
+    let total_bits = prefix_info.total_bits + added_bits;
 
     // Fast in-place `WritableBin` path when `prefix_word` owns the active append frontier!
     if let Some((hdr_byte_len, bin_id)) = refc_bin_id(heap, prefix_word)
@@ -930,6 +852,7 @@ fn bs_create_append_ret<'a>(
             let total_bytes = total_bits.div_ceil(8);
             if vec.capacity() < total_bytes {
                 vec.reserve(total_bytes.saturating_sub(vec.len()).max(vec.len()));
+                *reductions += (prefix_bits / BITS_PER_REDUCTION) as u64;
             }
             vec.resize(total_bytes, 0);
             let mut bit_pos = prefix_bits;
@@ -940,12 +863,11 @@ fn bs_create_append_ret<'a>(
                 restore.backing = Some(BinBacking::Writable(vec));
             }
             heap.note_refc_bin_young(total_bytes.saturating_sub(hdr_byte_len));
-            return BsCreateRet::ok(finish_refc_result(heap, total_bits, total_bytes, bin_id));
+            return Ok(finish_refc_result(heap, total_bits, total_bytes, bin_id));
         }
     }
 
     // Fork path: materialize a fresh `WritableBin` so subsequent loop iterations are O(1).
-    cold_path();
     let total_bytes = total_bits.div_ceil(8);
     let cap = total_bytes
         .saturating_mul(2)
@@ -962,13 +884,14 @@ fn bs_create_append_ret<'a>(
         prefix_info.base_bit_off,
         prefix_info.total_bits,
     );
+    *reductions += (prefix_info.total_bits / BITS_PER_REDUCTION) as u64;
     for &plan in plans {
         write_plan(heap, &mut vec, &mut bit_pos, plan);
     }
 
     let bin_id = heap.bins.alloc_writable(vec);
     heap.note_refc_bin_young(total_bytes);
-    BsCreateRet::ok(finish_refc_result(heap, total_bits, total_bytes, bin_id))
+    Ok(finish_refc_result(heap, total_bits, total_bytes, bin_id))
 }
 
 #[inline(always)]
