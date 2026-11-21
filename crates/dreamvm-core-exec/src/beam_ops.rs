@@ -10516,28 +10516,6 @@ fn eval_load_binary_bif(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    let loaded = match dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms) {
-        Ok(loaded) => loaded,
-        // DREAM keeps the VM up where OTP's loader would `erts_exit`; the code server
-        // sees an ordinary load error.
-        Err(dreamvm_core_code::beam_loader::BeamLoadError::AtomTableFull(_)) => {
-            let system_limit = RawWord::atom(atoms.intern("system_limit"));
-            return Ok(alloc_tuple_gc(
-                env,
-                &[RawWord::atom(ATOM_ERROR), system_limit],
-            ));
-        }
-        Err(_) => {
-            let badfile = RawWord::atom(atoms.intern("badfile"));
-            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
-        }
-    };
-    if loaded.name_atom != mod_atom {
-        let badfile = RawWord::atom(atoms.intern("badfile"));
-        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
-    }
-    drop(loaded);
-
     // The coordinator installs a new instance even for identical bytes, as ERTS does, and
     // records the outcome this re-executed call reads, after any `on_load` function.
     match cs.take_code_op_outcome(env.self_pid.0) {
@@ -10561,7 +10539,35 @@ fn eval_load_binary_bif(
         _ => {}
     }
 
-    cs.enqueue_binary_load_for(mod_atom, bytes, Some(env.self_pid.0));
+    let options = cs.load_options();
+    let loaded = match dreamvm_core_code::beam_loader::load_beam_module_with(&bytes, atoms, options)
+    {
+        Ok(loaded) => loaded,
+        // DREAM keeps the VM up where OTP's loader would `erts_exit`; the code server
+        // sees an ordinary load error.
+        Err(dreamvm_core_code::beam_loader::BeamLoadError::AtomTableFull(_)) => {
+            let system_limit = RawWord::atom(atoms.intern("system_limit"));
+            return Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(ATOM_ERROR), system_limit],
+            ));
+        }
+        Err(_) => {
+            let badfile = RawWord::atom(atoms.intern("badfile"));
+            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
+        }
+    };
+    if loaded.name_atom != mod_atom {
+        let badfile = RawWord::atom(atoms.intern("badfile"));
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
+    }
+    // The coordinator installs the module lowered here, as `prepare_loading/2` images.
+    let image = dreamvm_core_code::StagedImage::Lowered {
+        module: Box::new(loaded),
+        options,
+        bytes,
+    };
+    cs.enqueue_binary_load_for(mod_atom, image, Some(env.self_pid.0));
     *env.pc = pc as u32;
     *env.reductions_left = 0;
     *reds = 0;
@@ -10584,6 +10590,9 @@ struct PreparedBeamCold {
     /// The image, decoded again only if `finish_loading/1` runs a second time after
     /// the module was handed over.
     bytes: Vec<u8>,
+    /// The module `prepare_loading/2` lowered and the options it was lowered with, until
+    /// `finish_loading/1` installs it.
+    module: std::sync::Mutex<Option<(CodeModule, dreamvm_core_code::beam_loader::LoadOptions)>>,
 }
 
 fn eval_prepare_loading_bif(
@@ -10618,11 +10627,9 @@ fn eval_prepare_loading_bif(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    let loaded = match dreamvm_core_code::beam_loader::load_beam_module_with(
-        &bytes,
-        atoms,
-        cs.load_options(),
-    ) {
+    let options = cs.load_options();
+    let loaded = match dreamvm_core_code::beam_loader::load_beam_module_with(&bytes, atoms, options)
+    {
         Ok(loaded) => loaded,
         // DREAM keeps the VM up where OTP's loader would `erts_exit`; the code server
         // sees an ordinary load error.
@@ -10651,6 +10658,7 @@ fn eval_prepare_loading_bif(
         consumed: core::sync::atomic::AtomicBool::new(false),
         module: std::sync::Mutex::new(Some(Box::new(loaded))),
         bytes,
+        module: std::sync::Mutex::new(Some((loaded, options))),
     });
     if env.heap.young_top + 2 > env.heap.young.len() {
         gc_turn_roots(env, None, 2);
@@ -10901,21 +10909,42 @@ fn eval_finish_loading_bif(
         return Ok(alloc_tuple_gc(env, &[tag, list_restored]));
     }
 
-    let to_install: Vec<(u32, dreamvm_core_code::StagedImage)> = entries
-        .into_iter()
-        .filter_map(|(_, mod_a, _, already_active, image)| {
-            image
+    let to_install: Vec<(
+        dreamvm_core_heap::cold_resources::ColdHandleId,
+        u32,
+        &Vec<u8>,
+    )> = entries
+        .iter()
+        .filter_map(|(id, mod_a, _, already_active, bytes)| {
+            bytes
+                .as_ref()
                 .filter(|_| !already_active)
-                .map(|image| (mod_a, image))
+                .map(|b| (*id, *mod_a, b))
         })
         .collect();
     let wait_mod = to_install.last().map(|&(mod_a, _)| mod_a);
     let last = to_install.len().checked_sub(1);
-    for (i, (mod_a, image)) in to_install.into_iter().enumerate() {
+    for (i, &(id, mod_a, bytes)) in to_install.iter().enumerate() {
         let caller = (Some(i) == last).then_some(env.self_pid.0);
+        // The module `prepare_loading/2` lowered installs as is; only an image already
+        // handed over (a repeated call) is lowered again from its bytes.
+        let lowered = cs
+            .resources
+            .with_resource::<PreparedBeamCold, _>(id.slot_idx, id.generation, |p| {
+                p.module.lock().unwrap_or_else(|e| e.into_inner()).take()
+            })
+            .flatten();
+        let image = match lowered {
+            Some((module, options)) => dreamvm_core_code::StagedImage::Lowered {
+                module: Box::new(module),
+                options,
+                bytes: bytes.clone(),
+            },
+            None => dreamvm_core_code::StagedImage::Bytes(bytes.clone()),
+        };
         cs.enqueue_finish_loading(mod_a, image, caller);
     }
-    if let Some(wait_mod) = wait_mod {
+    if let Some(&(_, wait_mod, _)) = to_install.last() {
         *env.pc = pc as u32;
         *env.reductions_left = 0;
         *reds = 0;

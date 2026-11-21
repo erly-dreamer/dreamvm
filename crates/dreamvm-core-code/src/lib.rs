@@ -2720,13 +2720,13 @@ impl CodeServer {
     }
 
     pub fn enqueue_binary_load(&self, mod_atom: u32, bytes: Vec<u8>) {
-        self.enqueue_binary_load_for(mod_atom, bytes, None);
+        self.enqueue_binary_load_for(mod_atom, StagedImage::Bytes(bytes), None);
     }
 
     /// Queues an image whose installation `caller` (a pid word) waits for: the coordinator
     /// records [`CodeOpOutcome::Loaded`] for it once the image is current.
-    pub fn enqueue_binary_load_for(&self, mod_atom: u32, bytes: Vec<u8>, caller: Option<u64>) {
-        self.enqueue_staged_load((mod_atom, StagedImage::Bytes(bytes), caller, false));
+    pub fn enqueue_binary_load_for(&self, mod_atom: u32, image: StagedImage, caller: Option<u64>) {
+        self.enqueue_staged_load((mod_atom, image, caller, false));
     }
 
     /// `erlang:finish_loading/1`: an `on_load` image stays pending for `caller` to run its
