@@ -552,6 +552,7 @@ fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
             from_id_ser_b,
             1,
             Ok(pid_b),
+            None,
             &atoms_b,
             &nodes_b,
         )

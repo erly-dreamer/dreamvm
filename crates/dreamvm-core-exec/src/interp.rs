@@ -1949,6 +1949,9 @@ fn gc_turn_roots_impl(
         if let Some(tok) = cold.seq_token.as_ref() {
             seq_label_slot = Some(roots.len());
             roots.push(tok.label);
+            // A token that arrived over distribution names a remote sender, a
+            // boxed external pid on this heap.
+            roots.push(tok.sender);
         }
         // A remote group leader is a boxed external pid on this heap.
         if let Some(gl) = cold.group_leader {
@@ -1984,6 +1987,7 @@ fn gc_turn_roots_impl(
         }
         if let (Some(slot_idx), Some(tok)) = (seq_label_slot, cold.seq_token.as_mut()) {
             tok.label = roots[slot_idx];
+            tok.sender = roots[slot_idx + 1];
         }
         if let Some(slot_idx) = gl_slot {
             cold.group_leader = Some(roots[slot_idx]);

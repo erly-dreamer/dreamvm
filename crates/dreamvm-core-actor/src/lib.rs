@@ -2058,6 +2058,9 @@ impl Actor {
             if let Some(tok) = cold.seq_token.as_ref() {
                 seq_label_slot = Some(roots.len());
                 roots.push(tok.label);
+                // A token that arrived over distribution names a remote sender, a
+                // boxed external pid on this heap.
+                roots.push(tok.sender);
             }
             match cold.pending_fiber_outcome {
                 Some(crate::homes::BoundaryOutcome::Returned(w)) => roots.push(w),
@@ -2103,7 +2106,8 @@ impl Actor {
             }
             if let (Some(slot_idx), Some(tok)) = (seq_label_slot, cold.seq_token.as_mut()) {
                 tok.label = roots[slot_idx];
-                dcur = slot_idx + 1;
+                tok.sender = roots[slot_idx + 1];
+                dcur = slot_idx + 2;
             }
             match cold.pending_fiber_outcome.as_mut() {
                 Some(crate::homes::BoundaryOutcome::Returned(w)) => *w = roots[dcur],

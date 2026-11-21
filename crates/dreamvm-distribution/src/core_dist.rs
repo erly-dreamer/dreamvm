@@ -78,6 +78,17 @@ pub const DOP_PAYLOAD_EXIT2_TT: u8 = 27;
 pub const DOP_PAYLOAD_MONITOR_P_EXIT: u8 = 28;
 /// `DOP_SPAWN_REQUEST` (29): `{29, ReqRef, FromPid, GroupLeader, {Mod, Fun, Arity}, Opts}` + ArgList.
 pub const DOP_SPAWN_REQUEST: u8 = 29;
+/// A sequentially traced `DOP_SPAWN_REQUEST_TT`: the requester's token, which has
+/// advanced once for the request and once for the argument list, and the request
+/// as the receiver traces it, `{spawn_request, Ref, From, GroupLeader, MFA, Opts}`.
+#[derive(Clone, Debug)]
+pub struct InboundSpawnSeqTrace {
+    /// The token the requester sent.
+    pub token: DetachedSeqTraceToken,
+    /// The traced request message.
+    pub request: DetachedTerm,
+}
+
 /// `DOP_SPAWN_REQUEST_TT` (30): `{30, ReqRef, FromPid, GroupLeader, {Mod, Fun, Arity}, Opts, Token}` + ArgList.
 pub const DOP_SPAWN_REQUEST_TT: u8 = 30;
 /// `DOP_SPAWN_REPLY` (31): `{31, ReqRef, ToPid, Flags, Result}`.
@@ -365,6 +376,8 @@ pub enum CoreDistEvent {
         arg_list: DetachedTerm,
         /// The requester's group leader, which the child runs under.
         group_leader: DetachedTerm,
+        /// The requester's token for a `DOP_SPAWN_REQUEST_TT`.
+        seq_trace: Option<InboundSpawnSeqTrace>,
     },
     /// `DOP_SPAWN_REPLY` (31 / 32) received and delivered as `{spawn_reply, ReqRef, ok | error, Result}`.
     SpawnReply {
@@ -1455,6 +1468,7 @@ impl CoreDistPeer {
         to_id_serial: u64,
         flags: u64,
         result: Result<RawWord, u32>,
+        trace_token: Option<&DetachedTerm>,
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
@@ -1469,16 +1483,25 @@ impl CoreDistPeer {
             Ok(pid) => pid,
             Err(err_atom) => RawWord::atom(err_atom),
         };
-        let ctrl = alloc_slab_tuple(
-            &mut ctrl_slab,
-            &[
-                RawWord::small(i64::from(DOP_SPAWN_REPLY)),
-                ref_w,
-                to_w,
-                flags_w,
-                res_w,
-            ],
-        );
+        let mut fields = vec![
+            RawWord::small(i64::from(DOP_SPAWN_REPLY)),
+            ref_w,
+            to_w,
+            flags_w,
+            res_w,
+        ];
+        if let Some(token) = trace_token {
+            let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
+            let tok = token.materialize_into(&mut owner);
+            let tok_w = owner
+                .with_turn_read(tok, |read, bw| {
+                    copy_word_into_slab(read, bw.raw(), &mut ctrl_slab)
+                })
+                .ok_or(CoreDistErr::InvalidControlTuple("spawn reply token"))??;
+            fields[0] = RawWord::small(i64::from(DOP_SPAWN_REPLY_TT));
+            fields.push(tok_w);
+        }
+        let ctrl = alloc_slab_tuple(&mut ctrl_slab, &fields);
         self.encode_ctrl_only(&ctrl_slab, ctrl, false, atoms, nodes)
     }
 
@@ -2381,13 +2404,18 @@ impl CoreDistPeer {
                 }
             }
             DOP_SPAWN_REQUEST | DOP_SPAWN_REQUEST_TT => {
-                let (req_ref_w, from_w, gl_w, mfa_w, opts_w) = match (opcode, elems.as_slice()) {
-                    (DOP_SPAWN_REQUEST, [_, r, f, g, m, o])
-                    | (DOP_SPAWN_REQUEST_TT, [_, r, f, g, m, o, _]) => (*r, *f, *g, *m, *o),
-                    _ => {
-                        return Err(CoreDistErr::InvalidControlTuple("DOP_SPAWN_REQUEST arity"));
-                    }
-                };
+                let (req_ref_w, from_w, gl_w, mfa_w, opts_w, tok_w) =
+                    match (opcode, elems.as_slice()) {
+                        (DOP_SPAWN_REQUEST, [_, r, f, g, m, o]) => (*r, *f, *g, *m, *o, None),
+                        (DOP_SPAWN_REQUEST_TT, [_, r, f, g, m, o, t]) => {
+                            (*r, *f, *g, *m, *o, Some(*t))
+                        }
+                        _ => {
+                            return Err(CoreDistErr::InvalidControlTuple(
+                                "DOP_SPAWN_REQUEST arity",
+                            ));
+                        }
+                    };
                 let req_ref = read_external_ref(&slab, req_ref_w)?;
                 let (from_slot, from_id_serial) =
                     self.validate_peer_bound_pid(&slab, from_w, nodes)?;
@@ -2413,6 +2441,26 @@ impl CoreDistPeer {
                 let mut gl_slab = DetachedEtfSlab::new();
                 let gl_copy = copy_word_into_slab(&slab.as_turn_read(), gl_w, &mut gl_slab)?;
                 let group_leader = detached_slab_to_term(gl_slab, gl_copy);
+                let seq_trace =
+                    match tok_w.and_then(|t| parse_seq_token(&slab, t, dir.seq_reset_epoch())) {
+                        Some(token) => {
+                            let mut req_slab = DetachedEtfSlab::new();
+                            let mut fields = vec![RawWord::atom(atoms.intern("spawn_request"))];
+                            for w in [req_ref_w, from_w, gl_w, mfa_w, opts_w] {
+                                fields.push(copy_word_into_slab(
+                                    &slab.as_turn_read(),
+                                    w,
+                                    &mut req_slab,
+                                )?);
+                            }
+                            let request_w = alloc_slab_tuple(&mut req_slab, &fields);
+                            Some(InboundSpawnSeqTrace {
+                                token,
+                                request: detached_slab_to_term(req_slab, request_w),
+                            })
+                        }
+                        None => None,
+                    };
                 let arg_list = detached_slab_to_term(slab, arg_w);
                 Ok(Some(CoreDistEvent::SpawnRequest {
                     group_leader,
@@ -2424,6 +2472,7 @@ impl CoreDistPeer {
                     arity,
                     opts,
                     arg_list,
+                    seq_trace,
                 }))
             }
             DOP_SPAWN_REPLY | DOP_SPAWN_REPLY_TT => {

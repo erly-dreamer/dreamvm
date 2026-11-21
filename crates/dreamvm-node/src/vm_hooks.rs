@@ -62,7 +62,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dreamvm_bif_pg::core_pg::{CorePgService, set_current_core_pg_service};
 use dreamvm_core_actor::kernel::{CoreCookieReply, CoreDistStartRequest, SpawnSeqTrace};
 use dreamvm_core_actor::{
     CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm, PidSlotDirectory, SignalEnvelope,
@@ -719,7 +718,7 @@ fn unpack_proper_list_owner(owner: &RegionOwner, list_w: RawWord) -> Option<Vec<
         .flatten()
 }
 
-fn build_detached_tuple_on_fresh_owner(
+pub(crate) fn build_detached_tuple_on_fresh_owner(
     words_fn: impl FnOnce(&mut RegionOwner) -> RawWord,
 ) -> DetachedTerm {
     let mut owner = RegionOwner::with_capacity(128, 32);
@@ -737,7 +736,7 @@ fn ensure_young_words(owner: &mut RegionOwner, needed: usize) {
 }
 
 /// A seq_trace token as it crosses the wire: `{Flags, Label, Serial, From, LastCnt}`.
-fn wire_seq_token(token: &DetachedSeqTraceToken) -> DetachedTerm {
+pub(crate) fn wire_seq_token(token: &DetachedSeqTraceToken) -> DetachedTerm {
     build_detached_tuple_on_fresh_owner(|owner| {
         let label = token.label.materialize_into(owner);
         let sender = token.sender.materialize_into(owner);
@@ -756,29 +755,37 @@ fn wire_seq_token(token: &DetachedSeqTraceToken) -> DetachedTerm {
 
 /// `{seq_trace, Label, {Kind, {LastCnt, Serial}, From, To, Msg}}`, as
 /// `seq_trace_output` reports an event (`erl_trace.c`).
-fn seq_trace_event(
+pub(crate) fn seq_trace_event(
     atoms: &AtomTable,
-    token: &DetachedSeqTraceToken,
+    label: &DetachedTerm,
     kind: &str,
-    serial: u64,
-    from: RawWord,
-    to: RawWord,
+    (lastcnt, serial): (u64, u64),
+    from: &DetachedTerm,
+    to: &DetachedTerm,
     msg: &DetachedTerm,
 ) -> DetachedTerm {
     build_detached_tuple_on_fresh_owner(|owner| {
         let counters = alloc_tuple_on_owner(
             owner,
             &[
-                RawWord::small(token.lastcnt as i64),
+                RawWord::small(lastcnt as i64),
                 RawWord::small(serial as i64),
             ],
         );
+        let from_w = from.materialize_into(owner);
+        let to_w = to.materialize_into(owner);
         let msg_w = msg.materialize_into(owner);
         let info = alloc_tuple_on_owner(
             owner,
-            &[RawWord::atom(atoms.intern(kind)), counters, from, to, msg_w],
+            &[
+                RawWord::atom(atoms.intern(kind)),
+                counters,
+                from_w,
+                to_w,
+                msg_w,
+            ],
         );
-        let label = token.label.materialize_into(owner);
+        let label = label.materialize_into(owner);
         alloc_tuple_on_owner(
             owner,
             &[RawWord::atom(atoms.intern("seq_trace")), label, info],
@@ -795,7 +802,7 @@ fn alloc_local_ref_on_owner(owner: &mut RegionOwner, ref_id: u64) -> RawWord {
     RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
 }
 
-fn alloc_tuple_on_owner(owner: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
+pub(crate) fn alloc_tuple_on_owner(owner: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
     if elems.is_empty() {
         return RawWord::EMPTY_TUPLE;
     }
@@ -1687,8 +1694,15 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 });
                 let token = &seq.token;
                 for (serial, msg) in [(seq.first_serial, &request), (token.serial, &args_det)] {
-                    let event =
-                        seq_trace_event(atoms, token, "send", serial, caller_pid, node, msg);
+                    let event = seq_trace_event(
+                        atoms,
+                        &token.label,
+                        "send",
+                        (token.lastcnt, serial),
+                        &DetachedTerm::immediate(caller_pid),
+                        &DetachedTerm::immediate(node),
+                        msg,
+                    );
                     let _ = self.dir.send_signal(
                         tracer,
                         SignalEnvelope::Message {

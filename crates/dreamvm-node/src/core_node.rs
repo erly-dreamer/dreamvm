@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use dreamvm_core_actor::DetachedSeqTraceToken;
 use dreamvm_core_actor::MonitorEntry;
 use dreamvm_core_actor::kernel::{
     DetachedTerm, PendingSpawn, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope,
@@ -39,8 +40,8 @@ use dreamvm_core_word::{
     SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use dreamvm_distribution::core_dist::{
-    CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, OutboundSpawnReplyMode,
-    RemoteWireRef, core_dist_ctrl_opcode_probe, detached_slab_to_term,
+    CoreDistErr, CoreDistEvent, CoreDistPeer, CoreMonitorTarget, InboundSpawnSeqTrace,
+    OutboundSpawnReplyMode, RemoteWireRef, core_dist_ctrl_opcode_probe, detached_slab_to_term,
 };
 use erly_epmd_tokio::{
     EpmdClient, EpmdRegistration, EpmdTokioError, NodeType, OUR_DIST_HIGH, OUR_DIST_LOW,
@@ -3862,6 +3863,7 @@ fn process_inbound_rx_buf(
                     opts,
                     arg_list,
                     group_leader,
+                    seq_trace,
                 } => {
                     if shared.auto_spawn_beam_actors.load(Ordering::Acquire) {
                         handle_inbound_beam_spawn_request(
@@ -3876,6 +3878,7 @@ fn process_inbound_rx_buf(
                             opts,
                             &arg_list,
                             group_leader,
+                            seq_trace.as_ref(),
                         );
                     } else {
                         shared.push_node_event(CoreNodeEvent::SpawnRequest {
@@ -3935,22 +3938,28 @@ fn handle_inbound_beam_spawn_request(
     opts: dreamvm_distribution::core_dist::CoreSpawnOpts,
     arg_list: &DetachedTerm,
     group_leader: DetachedTerm,
+    seq_trace: Option<&InboundSpawnSeqTrace>,
 ) {
+    let refuse = |core_peer: &mut CoreDistPeer, reason: u32| {
+        let token = seq_trace.map(|seq| traced_spawn_refusal(shared, seq, reason));
+        let _ = core_peer.send_dop_spawn_reply(
+            request_ref,
+            from_slot,
+            from_id_serial,
+            0,
+            Err(reason),
+            token.as_ref(),
+            &shared.atoms,
+            &shared.nodes,
+        );
+    };
     // `erts_parse_spawn_opts` refuses before any process exists (`dist.c:2930`), and its
     // `{scheduler, N}` bound is this node's scheduler count (`erl_process.c:12361`).
     let scheduler_out_of_range = opts
         .scheduler
         .is_some_and(|n| n < 0 || n > shared.dir.num_schedulers() as i64);
     if opts.badopt || scheduler_out_of_range {
-        let _ = core_peer.send_dop_spawn_reply(
-            request_ref,
-            from_slot,
-            from_id_serial,
-            0,
-            Err(shared.atoms.intern("badopt")),
-            &shared.atoms,
-            &shared.nodes,
-        );
+        refuse(core_peer, shared.atoms.intern("badopt"));
         return;
     }
     let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(256, 64);
@@ -3973,15 +3982,7 @@ fn handle_inbound_beam_spawn_request(
         })
         .flatten();
     let Some(elems) = raw_elems else {
-        let _ = core_peer.send_dop_spawn_reply(
-            request_ref,
-            from_slot,
-            from_id_serial,
-            0,
-            Err(ATOM_BADARG),
-            &shared.atoms,
-            &shared.nodes,
-        );
+        refuse(core_peer, ATOM_BADARG);
         return;
     };
     let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
@@ -3999,15 +4000,7 @@ fn handle_inbound_beam_spawn_request(
     };
     let Some((sched_id, child_pid, slot_idx)) = reserved else {
         send_emulator_error_to_logger(shared, &group_leader, "Too many processes\n");
-        let _ = core_peer.send_dop_spawn_reply(
-            request_ref,
-            from_slot,
-            from_id_serial,
-            0,
-            Err(shared.atoms.intern("system_limit")),
-            &shared.atoms,
-            &shared.nodes,
-        );
+        refuse(core_peer, shared.atoms.intern("system_limit"));
         return;
     };
     let flags: u64 = u64::from(opts.link) | (u64::from(opts.monitor) << 1);
@@ -4018,12 +4011,14 @@ fn handle_inbound_beam_spawn_request(
         flags,
         child_pid,
     );
+    let child_seq = seq_trace.map(|seq| traced_spawn_acceptance(shared, seq, child_pid, arg_list));
     let _ = core_peer.send_dop_spawn_reply(
         request_ref,
         from_slot,
         from_id_serial,
         flags,
         Ok(child_pid),
+        child_seq.as_ref().map(|(reply_token, _)| reply_token),
         &shared.atoms,
         &shared.nodes,
     );
@@ -4051,6 +4046,173 @@ fn handle_inbound_beam_spawn_request(
         group_leader: Some(group_leader),
         trace: Vec::new(),
     });
+    if let Some((_, init)) = child_seq {
+        let _ = shared.dir.send_signal(child_pid, init);
+    }
+}
+
+/// The traced reception of a spawn request (`erl_create_process`, `dist.c`). The
+/// requester's token has advanced for the request and for the argument list, so
+/// the request is received one serial earlier.
+fn trace_spawn_request_receipt(
+    shared: &CoreSharedState,
+    seq: &InboundSpawnSeqTrace,
+    tracer: RawWord,
+    receiver: &DetachedTerm,
+) {
+    let token = &seq.token;
+    if token.flags & dreamvm_core_actor::seq_trace_flags::SEQ_RECEIVE != 0 {
+        let event = crate::vm_hooks::seq_trace_event(
+            &shared.atoms,
+            &token.label,
+            "receive",
+            (token.lastcnt, token.serial.saturating_sub(1)),
+            &token.sender,
+            receiver,
+            &seq.request,
+        );
+        let _ = shared.dir.send_signal(
+            tracer,
+            SignalEnvelope::Message {
+                from: RawWord::NIL,
+                payload: event,
+            },
+        );
+    }
+}
+
+/// `{spawn_reply, Ref, Status, Result}` for the traced request.
+fn traced_spawn_reply(
+    shared: &CoreSharedState,
+    seq: &InboundSpawnSeqTrace,
+    status: &str,
+    result: RawWord,
+) -> DetachedTerm {
+    crate::vm_hooks::build_detached_tuple_on_fresh_owner(|owner| {
+        let request = seq.request.materialize_into(owner);
+        let ref_w = owner
+            .with_turn_read(request, |read, bw| {
+                read.tuple_element_1based(bw, 2).map(|w| w.raw())
+            })
+            .flatten()
+            .unwrap_or(RawWord::NIL);
+        crate::vm_hooks::alloc_tuple_on_owner(
+            owner,
+            &[
+                RawWord::atom(shared.atoms.intern("spawn_reply")),
+                ref_w,
+                RawWord::atom(shared.atoms.intern(status)),
+                result,
+            ],
+        )
+    })
+}
+
+/// A traced refusal (`dist.c`): the request is received by the node, which then
+/// sends the error reply under its own name. Returns the reply's wire token.
+fn traced_spawn_refusal(
+    shared: &CoreSharedState,
+    seq: &InboundSpawnSeqTrace,
+    reason: u32,
+) -> DetachedTerm {
+    let node = DetachedTerm::immediate(RawWord::atom(
+        shared.atoms.intern(shared.local_name().as_str()),
+    ));
+    let token = &seq.token;
+    let received = token.serial.saturating_sub(1);
+    if let Some(tracer) = shared.dir.get_system_seq_tracer() {
+        trace_spawn_request_receipt(shared, seq, tracer, &node);
+        if token.flags & dreamvm_core_actor::seq_trace_flags::SEQ_SEND != 0 {
+            let reply = traced_spawn_reply(shared, seq, "error", RawWord::atom(reason));
+            let event = crate::vm_hooks::seq_trace_event(
+                &shared.atoms,
+                &token.label,
+                "send",
+                (received, token.serial),
+                &node,
+                &token.sender,
+                &reply,
+            );
+            let _ = shared.dir.send_signal(
+                tracer,
+                SignalEnvelope::Message {
+                    from: RawWord::NIL,
+                    payload: event,
+                },
+            );
+        }
+    }
+    crate::vm_hooks::wire_seq_token(&DetachedSeqTraceToken {
+        sender: node,
+        lastcnt: received,
+        ..token.clone()
+    })
+}
+
+/// A traced acceptance (`erl_create_process`): the child receives the request,
+/// sends its spawn reply, then receives the argument list as its first message,
+/// which leaves it holding the requester's token. Returns the reply's wire token
+/// and the signal that gives the child its token.
+fn traced_spawn_acceptance(
+    shared: &CoreSharedState,
+    seq: &InboundSpawnSeqTrace,
+    child_pid: RawWord,
+    arg_list: &DetachedTerm,
+) -> (DetachedTerm, SignalEnvelope) {
+    let child = DetachedTerm::immediate(child_pid);
+    let token = &seq.token;
+    let received = token.serial.saturating_sub(1);
+    if let Some(tracer) = shared.dir.get_system_seq_tracer() {
+        trace_spawn_request_receipt(shared, seq, tracer, &child);
+        if token.flags & dreamvm_core_actor::seq_trace_flags::SEQ_SEND != 0 {
+            let reply = traced_spawn_reply(shared, seq, "ok", child_pid);
+            let event = crate::vm_hooks::seq_trace_event(
+                &shared.atoms,
+                &token.label,
+                "send",
+                (received, token.serial),
+                &child,
+                &token.sender,
+                &reply,
+            );
+            let _ = shared.dir.send_signal(
+                tracer,
+                SignalEnvelope::Message {
+                    from: child_pid,
+                    payload: event,
+                },
+            );
+        }
+        if token.flags & dreamvm_core_actor::seq_trace_flags::SEQ_RECEIVE != 0 {
+            let event = crate::vm_hooks::seq_trace_event(
+                &shared.atoms,
+                &token.label,
+                "receive",
+                (token.lastcnt, token.serial),
+                &token.sender,
+                &child,
+                arg_list,
+            );
+            let _ = shared.dir.send_signal(
+                tracer,
+                SignalEnvelope::Message {
+                    from: child_pid,
+                    payload: event,
+                },
+            );
+        }
+    }
+    let reply_token = crate::vm_hooks::wire_seq_token(&DetachedSeqTraceToken {
+        sender: child,
+        lastcnt: received,
+        ..token.clone()
+    });
+    let init = SignalEnvelope::InitSeqToken {
+        clock: token.serial,
+        lastcnt: token.serial,
+        token: token.clone(),
+    };
+    (reply_token, init)
 }
 
 /// `erts_send_error_to_logger_str(GL, Text)` from a spawn with no current process
@@ -4394,6 +4556,7 @@ fn apply_peer_cmd(
             to_id_serial,
             flags,
             result,
+            None,
             atoms,
             nodes,
         ),
