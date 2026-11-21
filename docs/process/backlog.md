@@ -231,6 +231,18 @@ consumer without duplicating canonical identity types (`ADR 0004`).
 
 ### Correctness and parity work
 
+- **A fun decoded before its code loads is not its entry's fun.** ERTS
+  creates a decoded fun's entry at decode (`erts_put_fun_entry2`) and binds it
+  when code with that `uniq` loads, so the decoded fun is `=:=` to, and hashes
+  like, a fun that code makes afterwards. DREAM decodes a fun whose code is
+  not loaded as a wire fun carrying its entry fields (`CLOSURE_FLAG_WIRE_FUN`),
+  while the loaded code's funs carry their generation's `fun_entry_id`; term
+  order already finds them equal, but `=:=`, hashes, ETS and map keys compare
+  the different words. Calling the decoded fun through
+  `error_handler:undefined_lambda/3` loads the code and runs it, but leaves the
+  term a wire fun, so that re-bind does not close this. Closing it means
+  reserving the `(module, uniq)` entry's id at decode, before any generation
+  holds it, so decode and load mint the same words.
 - **Large-map order of local fun keys.** A map of more than 32 keys orders
   them by `erts_internal_hash`, which hashes a local fun as its entry's
   `index` and `old_uniq` and its module atom's `Eterm`
