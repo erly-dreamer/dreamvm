@@ -522,21 +522,8 @@ pub fn eval_is_function2(
         } else {
             let packed = s.get(idx + 1).map(|w| w.0).unwrap_or(0);
             let lam_idx = (packed >> 32) as usize;
-            let def_mod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-                let mod_id = packed as u32;
-                code_server.and_then(|cs| cs.get_by_id(mod_id))
-            } else {
-                let def_mod_atom = packed as u32;
-                if def_mod_atom == module.name_atom {
-                    Some(module)
-                } else {
-                    code_server
-                        .and_then(|cs| cs.get_active(def_mod_atom))
-                        .map(|a| a.as_ref())
-                }
-            };
-            def_mod
-                .and_then(|m| m.lambdas.get(lam_idx))
+            local_fun_code(code_server, module, flags, packed)
+                .and_then(|code| code.lambdas().get(lam_idx).copied())
                 .is_some_and(|l| (l.arity as i64) == expected_arity)
         }
     })
@@ -4554,13 +4541,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     )
                     .map(Some);
                 };
-                let bump = u32::try_from(n).unwrap_or(u32::MAX);
-                // The turn ends when its budget runs out; the rest is still counted.
-                let excess = bump.saturating_sub(*reds);
-                if excess > 0 {
-                    ensure_cold_state(env.cold_suspended).bumped_reductions += u64::from(excess);
-                }
-                *reds = reds.saturating_sub(bump.max(1));
+                // A bump past the slice ends the turn and still counts in full.
+                charge_reductions(env, reds, n.max(1).unsigned_abs());
                 return finish_bif_call_return(
                     env,
                     pc,
@@ -5232,47 +5214,33 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         });
     }
 
-    // The default `error_handler:undefined_function/3`: a loaded module that exports
-    // `'$handle_undefined_function'/2` answers for its missing functions, through a
-    // tail call from the handler (`call_undefined_function_handler`).
-    let default_handler = env
-        .cold_suspended
-        .as_ref()
-        .and_then(|c| c.error_handler)
-        .is_none_or(|eh| env.atoms.is_some_and(|a| a.eq_str(eh, "error_handler")));
-    if default_handler
-        && let Some(atoms) = env.atoms
-        && let Some(cs) = env.code_server
-        && cs.get_active(mod_atom).is_some()
-    {
-        let handler_atom = atoms.intern("$handle_undefined_function");
-        if cs.resolve_export(mod_atom, handler_atom, 2).is_some() {
-            let base = env.saved_words.len();
-            env.saved_words.extend_from_slice(&args_copy[..arity_u]);
-            let mut args_list = RawWord::nil();
-            for i in (0..arity_u).rev() {
-                let item = env.saved_words[base + i];
-                args_list = alloc_cons_gc(env, item, args_list);
-            }
-            env.saved_words.truncate(base);
-            env.regs[0] = RawWord::atom(fun_atom);
-            env.regs[1] = args_list;
-            return dispatch_mfa_dynamic_with_kernel(
-                env,
-                pc,
-                reds,
-                mod_atom,
-                handler_atom,
-                2,
-                is_tail,
-                kctx,
-            );
-        }
-    }
-
-    // Custom `process_flag(error_handler, CustomMod)` (e.g. `Kernel.ErrorHandler` during Elixir
-    // compilation): rewrite undefined non-`erlang` external calls to
-    // `CustomMod:undefined_function(Mod, Fun, ArgsList)`.
+    // ERTS rewrites an undefined call to `Handler:undefined_function(Mod, Fun, ArgsList)`.
+    // A custom `process_flag(error_handler, CustomMod)` (e.g. `Kernel.ErrorHandler` during
+    // Elixir compilation) gets every undefined non-`erlang` call, and so does OTP's
+    // `error_handler` once `code_server` has taken over loading: it loads a module without
+    // current code through `code:ensure_loaded/1`, consults `'$handle_undefined_function'/2`,
+    // and raises `undef`. Before that, this VM raises `undef` here with the same frame.
+    let handler = env.atoms.and_then(|atoms| {
+        let custom = env
+            .cold_suspended
+            .as_ref()
+            .and_then(|c| c.error_handler)
+            .filter(|&eh| atoms.resolve(eh).as_deref() != Some("error_handler"));
+        custom.or_else(|| {
+            env.code_server
+                .is_some_and(|cs| cs.autoload_handed_off())
+                .then(|| atoms.intern("error_handler"))
+        })
+    });
+    // ERTS raises the original `undef` when the handler has no `undefined_function/3` and
+    // none can be loaded (`call_error_handler` in `beam_common.c`).
+    let handler = handler.filter(|&eh| {
+        env.code_server.is_none_or(|cs| {
+            let undefined_function = env.atoms.map(|a| a.intern("undefined_function"));
+            undefined_function.is_some_and(|uf| cs.resolve_export(eh, uf, 3).is_some())
+                || cs.get_active(eh).is_none() && cs.may_have_code(eh)
+        })
+    });
     if !is_erlang
         && let Some(atoms) = env.atoms
         && let Some(eh_atom) = handler
@@ -6557,10 +6525,16 @@ fn finish_bs_create_bin(
         let writable = append.is_some_and(|(_, prefix)| {
             dreamvm_core_heap::bs_create::append_prefix_writable(h, prefix)
         });
-        let ret = bs_create_bin_ret(h, &segs);
-        let charge = match (append, ret.into_result().ok()) {
-            (Some((private, prefix)), Some(out)) => {
-                dreamvm_core_heap::bs_create::append_charge(h, private, writable, prefix, out)
+        let ret = bs_create_bin_raw(h, &segs);
+        let charge = match (append, ret.as_ref().ok()) {
+            (Some((private, prefix)), Some(created)) => {
+                dreamvm_core_heap::bs_create::append_charge(
+                    h,
+                    private,
+                    writable,
+                    prefix,
+                    created.term,
+                )
             }
             _ => 0,
         };
@@ -6568,9 +6542,11 @@ fn finish_bs_create_bin(
     }) else {
         return Err(TurnOutcome::fault(FAULT_BAD_INSN));
     };
+    drop(segs);
     env.heap.adjust_allocated_words(charge);
-    match ret.into_result() {
-        Ok(mut out_bin) => {
+    match ret {
+        Ok(created) => {
+            let mut out_bin = created.term;
             if let Some(ov_ref) = ov {
                 env.saved_words.push(out_bin);
                 gc_turn_roots(env, Some(&ov_ref), 0);
@@ -7515,6 +7491,66 @@ impl<F: Fn(u8, u64) -> Option<LocalFunWireMeta>> LocalFunEncoder for TurnLocalFu
     }
 }
 
+/// `term_to_binary/1` of a detached trace message, the bytes `erl_tracer`
+/// writes to a tracer port (`erl_tracer_nif.c`). A fun in the message is
+/// encoded from the module that defines it, as for any other process.
+pub(crate) fn encode_trace_message(
+    code_server: &CodeServer,
+    atoms: &AtomTable,
+    payload: &dreamvm_core_actor::kernel::DetachedTerm,
+    tracee: RawWord,
+) -> Option<Vec<u8>> {
+    let mut scratch = RegionOwner::with_capacity(16, 4);
+    let root = payload.materialize_into(&mut scratch);
+    let mut local_vm_id = code_server.local_vm_identity();
+    if local_vm_id.node_atom_id == 0 {
+        local_vm_id.node_atom_id = atoms.intern(&local_vm_id.node_name);
+    }
+    let opts = dreamvm_etf::core_wire::CoreTermToBinaryOpts {
+        local_hash_seed: local_vm_id.creation ^ 0x2905_D2EA,
+        ..dreamvm_etf::core_wire::CoreTermToBinaryOpts::default()
+    };
+    let lambda = |flags: u8, packed: u64| -> Option<LocalFunWireMeta> {
+        let lam_idx = (packed >> 32) as usize;
+        let mod_id = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+            packed as u32
+        } else {
+            code_server.active_id_of(packed as u32)?
+        };
+        let module = code_server.get_by_id(mod_id)?;
+        let lam = module.lambdas.get(lam_idx)?;
+        Some(LocalFunWireMeta {
+            mod_atom: module.name_atom,
+            arity: lam.arity,
+            uniq: module.md5,
+            index: lam.index,
+            old_index: lam.old_index as i32,
+            old_uniq: lam.old_uniq as i32,
+        })
+    };
+    let resolver = TurnLocalFuns {
+        lambda,
+        creator: code_server.boot_init.get().copied().unwrap_or(tracee),
+    };
+    scratch
+        .with_turn_read(root, |read, _| {
+            let etf_ctx = dreamvm_core_heap::etf_wire::EtfContext {
+                atoms,
+                nodes: &code_server.nodes,
+                local_id: &local_vm_id,
+                cold_table: None,
+            };
+            dreamvm_etf::core_wire::term_to_binary_with_funs(
+                read,
+                root,
+                etf_ctx,
+                opts,
+                Some(&resolver),
+            )
+        })?
+        .ok()
+}
+
 /// `measure_only` is `erlang:external_size/1,2`: the size is that of the
 /// uncompressed form, so a `compressed` option is validated and then ignored.
 /// `iovec` also reports the payloads `term_to_iovec` references.
@@ -7560,25 +7596,12 @@ fn encode_term_bytes(
     };
 
     let lambda = |flags: u8, packed: u64| -> Option<LocalFunWireMeta> {
-        let lam_idx = (packed >> 32) as usize;
-        let target_mod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            let mod_id = packed as u32;
-            cs_opt?.get_by_id(mod_id)?
-        } else {
-            let def_mod_atom = packed as u32;
-            if def_mod_atom == cur_mod.name_atom {
-                cur_mod
-            } else {
-                let cs = cs_opt?;
-                let mid = cs.active_id_of(def_mod_atom)?;
-                cs.get_by_id(mid)?
-            }
-        };
-        let lam = target_mod.lambdas.get(lam_idx)?;
+        let code = local_fun_code(cs_opt, cur_mod, flags, packed)?;
+        let lam = code.lambdas().get((packed >> 32) as usize).copied()?;
         Some(LocalFunWireMeta {
-            mod_atom: target_mod.name_atom,
+            mod_atom: code.module(),
             arity: lam.arity,
-            uniq: target_mod.md5,
+            uniq: code.md5(),
             index: lam.index,
             old_index: lam.old_index as i32,
             old_uniq: lam.old_uniq as i32,
@@ -7831,12 +7854,13 @@ fn eval_binary_to_term_core(
                 local_id: &local_vm_id,
                 cold_table: env.code_server.map(|cs| &cs.resources),
             };
-            // `safe` admits only an export of loaded code or a BIF
-            // (`erts_active_export_entry`).
+            // `safe` admits only an active export entry: loaded code's export, a BIF, or an
+            // activated stub (`erts_active_export_entry`). A trusted decode makes a stub
+            // for any other `M:F/A` (`erts_export_get_or_make_stub`).
             let active_export = |m: u32, f: u32, arity: u32| {
                 u8::try_from(arity).is_ok_and(|arity| {
                     env.code_server
-                        .is_some_and(|cs| cs.resolve_export(m, f, arity).is_some())
+                        .is_some_and(|cs| cs.export_entry_active(m, f, arity))
                         || CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_some()
                 })
             };
@@ -7857,7 +7881,10 @@ fn eval_binary_to_term_core(
                 h,
                 etf_ctx,
                 opts,
-                Some(&active_export),
+                Some(exports),
+                local_funs
+                    .as_ref()
+                    .map(|funs| funs as &dyn dreamvm_core_heap::etf_wire::LocalFunDecoder),
             )
         })
         .ok_or((BifErr::BadArg, RawWord::nil()))?;
@@ -9433,52 +9460,14 @@ fn eval_fun_info_or_to_list(
 
     // ERTS `fun_to_list_1` prints the fun with `%T`.
     if fname == "fun_to_list" {
-        let text = if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
-            let m = atoms.resolve((packed >> 32) as u32).unwrap_or_default();
-            let f = atoms.resolve(packed as u32).unwrap_or_default();
-            let ar = words.first().and_then(|w| w.as_small()).unwrap_or(0);
-            // `%T` quotes an export fun's atoms; a local fun's module prints raw.
-            let mut text = b"fun ".to_vec();
-            dreamvm_core_heap::printf_term::print_atom(&m, &mut text);
-            text.push(b':');
-            dreamvm_core_heap::printf_term::print_atom(&f, &mut text);
-            text.extend_from_slice(format!("/{ar}").as_bytes());
-            String::from_utf8(text).unwrap_or_default()
-        } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
-            let m = atoms.resolve(packed as u32).unwrap_or_default();
-            let meta0 = words.first().and_then(|w| w.as_small()).unwrap_or(0);
-            let old_idx = (meta0 as u32) as i32;
-            let old_uniq = words.get(1).and_then(|w| w.as_small()).unwrap_or(0) as u32;
-            format!("#Fun<{m}.{old_idx}.{old_uniq}>")
-        } else {
-            let lam_idx = (packed >> 32) as usize;
-            let tmod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-                env.code_server.and_then(|cs| cs.get_by_id(packed as u32))
-            } else {
-                let ma = packed as u32;
-                if ma == env.module.name_atom {
-                    Some(env.module)
-                } else {
-                    env.code_server
-                        .and_then(|cs| cs.active_id_of(ma))
-                        .and_then(|id| env.code_server?.get_by_id(id))
-                }
-            };
-            let Some(tm) = tmod else {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            };
-            let m = atoms.resolve(tm.name_atom).unwrap_or_default();
-            let (old_idx, old_uniq) = tm
-                .lambdas
-                .get(lam_idx)
-                .map_or((0, 0), |l| (l.old_index, l.old_uniq));
-            format!("#Fun<{m}.{old_idx}.{old_uniq}>")
+        let Ok(text) = render_in_turn(env, atoms, fun_w, i64::from(i32::MAX)) else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
         };
         return Ok(alloc_byte_list_gc(env, &text));
     }
@@ -9517,18 +9506,7 @@ fn eval_fun_info_or_to_list(
             )
         } else {
             let lam_idx = (packed >> 32) as usize;
-            let tmod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-                env.code_server.and_then(|cs| cs.get_by_id(packed as u32))
-            } else {
-                let ma = packed as u32;
-                if ma == env.module.name_atom {
-                    Some(env.module)
-                } else {
-                    env.code_server
-                        .and_then(|cs| cs.active_id_of(ma))
-                        .and_then(|id| env.code_server?.get_by_id(id))
-                }
-            };
+            let tmod = local_fun_code(env.code_server, env.module, flags, packed);
             let Some(tm) = tmod else {
                 return Err(raise_beam_error(
                     env,
@@ -9538,7 +9516,7 @@ fn eval_fun_info_or_to_list(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
-            let Some(&lam) = tm.lambdas.get(lam_idx) else {
+            let Some(lam) = tm.lambdas().get(lam_idx).copied() else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -9548,8 +9526,8 @@ fn eval_fun_info_or_to_list(
                 ));
             };
             (
-                RawWord::atom(tm.name_atom),
-                RawWord::atom(lam.fun_atom),
+                RawWord::atom(tm.module()),
+                local_fun_name(&tm, &lam),
                 RawWord::small(i64::from(lam.arity)),
             )
         };
@@ -9688,18 +9666,7 @@ fn eval_fun_info_or_to_list(
             }
         } else {
             let lam_idx = (packed >> 32) as usize;
-            let tmod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-                env.code_server.and_then(|cs| cs.get_by_id(packed as u32))
-            } else {
-                let ma = packed as u32;
-                if ma == env.module.name_atom {
-                    Some(env.module)
-                } else {
-                    env.code_server
-                        .and_then(|cs| cs.active_id_of(ma))
-                        .and_then(|id| env.code_server?.get_by_id(id))
-                }
-            };
+            let tmod = local_fun_code(env.code_server, env.module, flags, packed);
             let Some(tm) = tmod else {
                 return Err(raise_beam_error(
                     env,
@@ -9709,7 +9676,7 @@ fn eval_fun_info_or_to_list(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
-            let Some(&lam) = tm.lambdas.get(lam_idx) else {
+            let Some(lam) = tm.lambdas().get(lam_idx).copied() else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -9720,10 +9687,10 @@ fn eval_fun_info_or_to_list(
             };
             match ks.as_str() {
                 "pid" => fun_info_init_pid(env),
-                "module" => RawWord::atom(tm.name_atom),
+                "module" => RawWord::atom(tm.module()),
                 "new_index" => RawWord::small(i64::from(lam.index)),
                 "new_uniq" => {
-                    let md5 = tm.md5;
+                    let md5 = tm.md5();
                     let base = env.saved_words.len();
                     env.saved_words.extend_from_slice(&pairs_built);
                     let Some((bw, ov)) = env
@@ -9745,7 +9712,7 @@ fn eval_fun_info_or_to_list(
                 }
                 "index" => RawWord::small(i64::from(lam.old_index)),
                 "uniq" => RawWord::small(i64::from(lam.old_uniq)),
-                "name" => RawWord::atom(lam.fun_atom),
+                "name" => local_fun_name(&tm, &lam),
                 "arity" => RawWord::small(i64::from(lam.arity)),
                 "type" => RawWord::atom(atoms.intern("local")),
                 "env" => {
@@ -10127,11 +10094,6 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
     matches!(
         (mname, fname, arity),
         ("dreamvm_user_io", "host_write", 2)
-            | ("dreamvm_user_io", "project_init_argument", 1)
-            | ("dreamvm_user_io", "project_init_arguments", 0)
-            | ("dreamvm_user_io", "project_plain_init_arguments", 0)
-            | ("dreamvm_user_io", "request_stop", 2)
-            | ("dreamvm_user_io", "request_reboot", 0)
             | ("init", "fetch_loaded", 0)
             | ("net_kernel", "dflag_unicode_io", 1)
             | ("io", "printable_range", 0)
@@ -11155,105 +11117,9 @@ fn try_eval_host_boot_bif(
             cs.write_host_output(is_stderr, &bytes);
             Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
         }
-        ("dreamvm_user_io", "project_init_argument", 1) => {
-            let Some(flag_atom) = env.regs[0].as_atom() else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
-            let Some(flag_name) = atoms.resolve(flag_atom) else {
-                return Some(Ok(RawWord::atom(ATOM_ERROR)));
-            };
-            let Some(occurrences) = cs.get_init_arg(&flag_name) else {
-                return Some(Ok(RawWord::atom(ATOM_ERROR)));
-            };
-            let mut outer = RawWord::nil();
-            for group in occurrences.iter().rev() {
-                env.saved_words.push(outer);
-                let mut inner = RawWord::nil();
-                for val in group.iter().rev() {
-                    env.saved_words.push(inner);
-                    let s_w = alloc_charlist_gc(env, val);
-                    let prev_in = env.saved_words.pop().unwrap_or(RawWord::nil());
-                    inner = alloc_cons_gc(env, s_w, prev_in);
-                }
-                let prev_out = env.saved_words.pop().unwrap_or(RawWord::nil());
-                outer = alloc_cons_gc(env, inner, prev_out);
-            }
-            Some(Ok(alloc_tuple_gc(
-                env,
-                &[RawWord::atom(dreamvm_core_word::ATOM_OK), outer],
-            )))
-        }
-        ("dreamvm_user_io", "project_init_arguments", 0) => {
-            let all = cs.all_init_args();
-            let mut list = RawWord::nil();
-            for (flag, groups) in all.iter().rev() {
-                let flag_w = RawWord::atom(atoms.intern(flag));
-                for group in groups.iter().rev() {
-                    env.saved_words.push(list);
-                    let mut inner = RawWord::nil();
-                    for val in group.iter().rev() {
-                        env.saved_words.push(inner);
-                        let s_w = alloc_charlist_gc(env, val);
-                        let prev_in = env.saved_words.pop().unwrap_or(RawWord::nil());
-                        inner = alloc_cons_gc(env, s_w, prev_in);
-                    }
-                    let pair = alloc_tuple_gc(env, &[flag_w, inner]);
-                    let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                    list = alloc_cons_gc(env, pair, prev);
-                }
-            }
-            Some(Ok(list))
-        }
-        // OTP's `init` keeps plain arguments as the emulator's argv binaries and answers a raw
-        // `{From, get_plain_arguments}` with them; `init:get_plain_arguments/0` converts.
-        ("dreamvm_user_io", "project_plain_init_arguments", 0) => {
-            let plain = cs.plain_init_args();
-            let mut list = RawWord::nil();
-            for arg in plain.iter().rev() {
-                env.saved_words.push(list);
-                let s_w = match alloc_binary_gc(env, arg.as_bytes()) {
-                    Ok(w) => w,
-                    Err(out) => {
-                        let _ = env.saved_words.pop();
-                        return Some(Err(Err(out)));
-                    }
-                };
-                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                list = alloc_cons_gc(env, s_w, prev);
-            }
-            Some(Ok(list))
-        }
-        ("dreamvm_user_io", "request_stop", 2) => {
-            let status = if let Some(n) = env.regs[0].as_small() {
-                n.clamp(0, 255) as i32
-            } else if let Some(s) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) {
-                s.trim().parse::<i32>().unwrap_or(0).clamp(0, 255)
-            } else {
-                0
-            };
-            *env.pc = pc as u32;
-            *env.reductions_left = 0;
-            *reds = 0;
-            Some(Err(Err(TurnOutcome {
-                kind: dreamvm_core_actor::TurnKind::Trap,
-                payload: dreamvm_core_code::pack_halt_trap_payload(status),
-            })))
-        }
-        ("dreamvm_user_io", "request_reboot", 0) => {
-            *env.pc = pc as u32;
-            *env.reductions_left = 0;
-            *reds = 0;
-            Some(Err(Err(TurnOutcome {
-                kind: dreamvm_core_actor::TurnKind::Trap,
-                payload: dreamvm_core_code::pack_halt_trap_payload(0),
-            })))
-        }
+        // OTP's `code_server` fetches init's loaded modules once it has registered, and
+        // from then on loads code itself, reached through `error_handler`. A module this VM
+        // autoloaded reports the file it came from; others resolve on the code path.
         ("init", "fetch_loaded", 0) => {
             cs.hand_off_autoload();
             let loaded_atoms = cs.loaded_module_atoms();

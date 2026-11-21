@@ -3,7 +3,6 @@
 //! `erts/emulator/nifs/common/erl_tracer_nif.c`.
 
 use dreamvm_core_actor::{DetachedTerm, PidSlotDirectory};
-use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap;
 use dreamvm_core_word::RawWord;
 
@@ -164,24 +163,8 @@ fn send_to_port(
         return;
     };
     let payload = DetachedTerm::from_owner(env.heap, msg);
-    let mut scratch = RegionOwner::with_capacity(16, 4);
-    let root = payload.materialize_into(&mut scratch);
-    let identity = cs
-        .local_vm_id
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let encoded = scratch.with_turn_read(root, |read, bw| {
-        dreamvm_core_heap::etf_wire::encode_etf_v131(
-            read,
-            bw.raw(),
-            atoms,
-            &cs.nodes,
-            &identity,
-            dreamvm_core_heap::etf_wire::EtfEncodeOpts::default(),
-        )
-    });
-    if let Some(Ok(bytes)) = encoded {
+    let encoded = crate::beam_ops::encode_trace_message(cs, atoms, &payload, env.self_pid);
+    if let Some(bytes) = encoded {
         // A tracer port's own trace events would trace the tracing itself.
         let _ = subs.port_command(port, env.self_pid, Some(&bytes), 0, &mut Vec::new());
     }

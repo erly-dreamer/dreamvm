@@ -8383,10 +8383,16 @@ impl SchedulerShard {
                         other => other,
                     };
                     if receive_traced {
-                        trace_received_signal(actor, &sig, &self.dir, &self.atoms);
+                        trace_received_signal(
+                            actor,
+                            &sig,
+                            &self.dir,
+                            &self.code_server,
+                            &self.atoms,
+                        );
                     }
                     if (actor.hot.gates & gate_bits::TRACE_PROCS) != 0 {
-                        trace_link_signal(actor, &sig, &self.dir, &self.atoms);
+                        trace_link_signal(actor, &sig, &self.dir, &self.code_server, &self.atoms);
                     }
                     let folded =
                         fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel);
@@ -8549,9 +8555,14 @@ impl SchedulerShard {
                     dreamvm_core_actor::actor_trace_flags::TF_SCHED_MASK,
                     false,
                 ) {
-                    let _ = self
-                        .dir
-                        .send_signal(tracer, SignalEnvelope::Message { from: pid, payload });
+                    send_trace(
+                        &self.dir,
+                        &self.code_server,
+                        &self.atoms,
+                        tracer,
+                        pid,
+                        payload,
+                    );
                 }
             }
             // `call_time` excludes the time a call-traced process is not running
@@ -9162,7 +9173,14 @@ impl SchedulerShard {
             }
             KernelTurnEvent::TraceDeliver { tracer, payload } => {
                 if tracer.as_port().is_some() {
-                    self.write_trace_to_port(tracer, from_pid, &payload);
+                    write_trace_to_port(
+                        &self.dir,
+                        &self.code_server,
+                        &self.atoms,
+                        tracer,
+                        from_pid,
+                        &payload,
+                    );
                 } else {
                     self.route_signal(
                         tracer,
@@ -9367,34 +9385,6 @@ impl SchedulerShard {
 
     /// A trace message for a port tracer: the port driver's output callback receives the
     /// message in external format (`erts_trace_*` with a port tracer writes `term_to_binary`).
-    fn write_trace_to_port(&self, port: RawWord, tracee: RawWord, payload: &DetachedTerm) {
-        let Some(subs) = self.dir.subsystems() else {
-            return;
-        };
-        let mut scratch = RegionOwner::with_capacity(16, 4);
-        let root = payload.materialize_into(&mut scratch);
-        let identity = self
-            .code_server
-            .local_vm_id
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let encoded = scratch.with_turn_read(root, |read, bw| {
-            dreamvm_core_heap::etf_wire::encode_etf_v131(
-                read,
-                bw.raw(),
-                &self.atoms,
-                &self.code_server.nodes,
-                &identity,
-                dreamvm_core_heap::etf_wire::EtfEncodeOpts::default(),
-            )
-        });
-        if let Some(Ok(bytes)) = encoded {
-            // A tracer port's own trace events would trace the tracing itself.
-            let _ = subs.port_command(port, tracee, Some(&bytes), 0, &mut Vec::new());
-        }
-    }
-
     pub fn wake_on_load_waiters(&mut self, mod_atom: u32) {
         let mut idx = 0usize;
         while idx < self.on_load_waiters.len() {
@@ -9571,9 +9561,14 @@ impl SchedulerShard {
             dreamvm_core_actor::actor_trace_flags::TF_SCHED_MASK,
             false,
         ) {
-            let _ = self
-                .dir
-                .send_signal(tracer, SignalEnvelope::Message { from: pid, payload });
+            send_trace(
+                &self.dir,
+                &self.code_server,
+                &self.atoms,
+                tracer,
+                pid,
+                payload,
+            );
         }
     }
 
@@ -9600,12 +9595,13 @@ impl SchedulerShard {
                 dreamvm_core_actor::actor_trace_flags::TF_SCHED_MASK,
                 false,
             ) {
-                let _ = self.dir.send_signal(
+                send_trace(
+                    &self.dir,
+                    &self.code_server,
+                    &self.atoms,
                     tracer,
-                    SignalEnvelope::Message {
-                        from: actor.hot.pid,
-                        payload,
-                    },
+                    actor.hot.pid,
+                    payload,
                 );
             }
         }
@@ -9683,12 +9679,13 @@ impl SchedulerShard {
                     tflags,
                     &reason,
                 );
-                let _ = self.dir.send_signal(
+                send_trace(
+                    &self.dir,
+                    &self.code_server,
+                    &self.atoms,
                     tracer,
-                    SignalEnvelope::Message {
-                        from: pid,
-                        payload: exit_ev,
-                    },
+                    pid,
+                    exit_ev,
                 );
             }
         }
@@ -9788,9 +9785,14 @@ impl SchedulerShard {
                 dreamvm_core_actor::actor_trace_flags::TF_EXITING,
                 true,
             ) {
-                let _ = self
-                    .dir
-                    .send_signal(tracer, SignalEnvelope::Message { from: pid, payload });
+                send_trace(
+                    &self.dir,
+                    &self.code_server,
+                    &self.atoms,
+                    tracer,
+                    pid,
+                    payload,
+                );
             }
         }
         drop(actor);
@@ -12265,6 +12267,48 @@ pub(crate) fn tuple2_elements(heap: &RegionOwner, w: RawWord) -> Option<[RawWord
 /// Emits the `'receive'` trace event for a message signal about to enter the queue
 /// of a receive-traced process. An alias reply is traced only when its alias is
 /// still active, since an inactive one never reaches the queue.
+/// Sends a trace message from `tracee` to `tracer`: a process gets it as a
+/// message, a port as the external-term-format command `erl_tracer` writes to
+/// a tracer port (`erl_tracer_nif.c`).
+pub(crate) fn send_trace(
+    dir: &PidSlotDirectory,
+    code_server: &CodeServer,
+    atoms: &AtomTable,
+    tracer: RawWord,
+    tracee: RawWord,
+    payload: DetachedTerm,
+) {
+    if tracer.as_port().is_some() {
+        write_trace_to_port(dir, code_server, atoms, tracer, tracee, &payload);
+    } else {
+        let _ = dir.send_signal(
+            tracer,
+            SignalEnvelope::Message {
+                from: tracee,
+                payload,
+            },
+        );
+    }
+}
+
+fn write_trace_to_port(
+    dir: &PidSlotDirectory,
+    code_server: &CodeServer,
+    atoms: &AtomTable,
+    port: RawWord,
+    tracee: RawWord,
+    payload: &DetachedTerm,
+) {
+    let Some(subs) = dir.subsystems() else {
+        return;
+    };
+    if let Some(bytes) = crate::beam_ops::encode_trace_message(code_server, atoms, payload, tracee)
+    {
+        // A tracer port's own trace events would trace the tracing itself.
+        let _ = subs.port_command(port, tracee, Some(&bytes), 0, &mut Vec::new());
+    }
+}
+
 /// `getting_linked` and `getting_unlinked` (`erl_proc_sig_queue.c`): a process
 /// traced with `procs` reports a link signal that makes a new link, and an
 /// unlink or a linked exit it survives that removes one.
@@ -12272,6 +12316,7 @@ fn trace_link_signal(
     actor: &mut Actor,
     sig: &SignalEnvelope,
     dir: &PidSlotDirectory,
+    code_server: &CodeServer,
     atoms: &AtomTable,
 ) {
     let linked = |from: &RawWord| actor.exec.links.contains(from);
@@ -12310,7 +12355,7 @@ fn trace_link_signal(
             tflags,
             &[what_w, other],
         );
-        let _ = dir.send_signal(tracer, SignalEnvelope::Message { from: pid, payload });
+        send_trace(dir, code_server, atoms, tracer, pid, payload);
     }
 }
 
@@ -12318,6 +12363,7 @@ fn trace_received_signal(
     actor: &mut Actor,
     sig: &SignalEnvelope,
     dir: &PidSlotDirectory,
+    code_server: &CodeServer,
     atoms: &AtomTable,
 ) {
     let (sender, payload) = match sig {
@@ -12351,13 +12397,7 @@ fn trace_received_signal(
     );
     actor.hot.young_top = actor.exec.heap.young_used() as u32;
     for (tracer, det) in event {
-        let _ = dir.send_signal(
-            tracer,
-            SignalEnvelope::Message {
-                from: pid,
-                payload: det,
-            },
-        );
+        send_trace(dir, code_server, atoms, tracer, pid, det);
     }
 }
 

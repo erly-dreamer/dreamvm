@@ -15,7 +15,7 @@
 //!
 //! The last two tests send real trace messages through the driver, with
 //! `erlang:trace/3` and with `dbg:tracer(port, dbg:trace_port(ip, 0))`, and
-//! decode the frames a TCP client receives. They are known-red: see their docs.
+//! decode the frames a TCP client receives.
 
 mod support;
 
@@ -239,27 +239,16 @@ fn compare_tracer(label: &str, entry: &str) {
     );
 }
 
-/// KNOWN-RED: `erlang:trace(Pid, true, [send, 'receive', procs, {tracer, Port}])`
-/// emits no trace messages on the core runtime. The tracer port itself is
-/// recorded only for the calling process, and process tracing of another or
-/// of the calling process produces no `send` or `receive` events even with a
-/// pid tracer (`erlang:trace(self(), true, [send, {tracer, Pid}])` then
-/// `self() ! x` delivers nothing), so no frame reaches the driver. Owner:
-/// process tracing in `dreamvm-core-exec`. Writing a trace message to a tracer
-/// port (`KernelTurnEvent::TraceDeliver` with a port tracer) is wired and
-/// waits on that.
+/// A tracer port receives the process's `send`, `'receive'` and `procs` events,
+/// each as the `term_to_binary/1` frame `erl_tracer` writes to it.
 #[test]
-#[ignore = "KNOWN-RED: erlang:trace/3 emits no send/receive/procs events, so a tracer port receives nothing"]
 fn trace_messages_reach_a_tracer_port_like_pinned_otp() {
     compare_tracer("tracer port", "main");
 }
 
-/// KNOWN-RED: `dbg:tracer(port, Fun)` calls `trace:session_create/3`, which is
-/// undefined on the core runtime (trace sessions are not implemented), so the
-/// dbg server crashes before it opens the driver's client side. Owner: trace
-/// sessions in `dreamvm-core-exec`, and the process tracing above.
+/// `dbg:tracer(port, dbg:trace_port(ip, 0))` traces through a session whose
+/// tracer is `{erl_tracer, Port}`, and `dbg`'s client reads the frames back.
 #[test]
-#[ignore = "KNOWN-RED: trace:session_create/3 is undefined, so dbg:tracer(port, _) crashes"]
 fn dbg_ip_trace_round_trip_matches_pinned_otp() {
     compare_tracer("dbg ip round trip", "dbg_main");
 }
