@@ -343,6 +343,10 @@ DREAM catches unwinding panics at its native process boundaries:
   panicking `terminate` still sends a stop-with-reply's reply first.
 - A panic before initialization is acknowledged returns
   `SpawnError::InitFailed` with reason `rust_panic`.
+- A panicking `Child` factory is a failed start, as a crashing start function
+  is in OTP: `start_child` and `restart_child` return `StartFailed` with
+  `SpawnError::FactoryPanicked`, and an automatic restart counts it against the
+  restart intensity.
 
 Links, monitors, and supervisors observe the resulting exit reason. Panic
 containment requires unwinding: `Vm::start` returns `BootError::PanicAbort` when

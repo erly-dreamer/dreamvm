@@ -9,7 +9,7 @@ use std::time::Duration;
 use dreamvm_host_runtime::{
     AutoShutdown, Child, FiberExit, ProcessSpec, RestartType, Shutdown, ShutdownOutcome,
     SpawnError, SpecError, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
-    SupervisorHandle, SupervisorOperationError, SupervisorSpec, Vm, VmConfig, atom,
+    SupervisorHandle, SupervisorOperationError, SupervisorSpec, Vm, VmConfig, atom, home,
 };
 use dreamvm_nif::core_codec::OwnedTerm;
 use erly_symbols::Atom;
@@ -374,6 +374,42 @@ fn an_unrepresentably_long_shutdown_timeout_waits_for_the_child() {
         .expect("the supervisor survives the timeout and reports the stop");
     assert!(!child.is_alive());
     assert!(supervisor.is_alive());
+    drop(supervisor);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn a_panicking_child_factory_is_a_failed_start() {
+    let vm = vm();
+    let supervisor = vm
+        .node()
+        .spawn_supervisor_blocking(SupervisorSpec::new())
+        .expect("supervisor starts");
+    // supervisor.erl's `do_start_child_i/3` catches a crashing start function
+    // and reports it as `{error, Reason}`.
+    let panicking = Child::process(atom("panicking"), || -> ProcessSpec<home::AsyncTask> {
+        panic!("factory exploded")
+    });
+    let error = supervisor
+        .start_child_blocking(panicking)
+        .expect_err("the factory panics");
+    assert!(
+        matches!(
+            &error,
+            SupervisorOperationError::StartFailed {
+                source: SupervisorChildStartError::Spawn {
+                    source: SpawnError::FactoryPanicked { message },
+                },
+                ..
+            } if message.contains("factory exploded")
+        ),
+        "{error:?}"
+    );
+    assert!(supervisor.is_alive(), "the supervisor survives the panic");
+    supervisor
+        .start_child_blocking(worker("after_panic"))
+        .expect("the supervisor still starts children");
+
     drop(supervisor);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

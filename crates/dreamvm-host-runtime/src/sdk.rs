@@ -344,7 +344,8 @@ pub enum SpawnError {
         /// The exact reason term the initializer returned.
         reason: OwnedTerm,
     },
-    /// A service initializer panicked before readiness.
+    /// A service initializer, or a supervised child's factory, panicked before
+    /// readiness.
     #[error("initializer panicked: {message}")]
     FactoryPanicked {
         /// The panic message, truncated to the BEAM panic-message bound.
@@ -4330,7 +4331,18 @@ fn start_sup_entry(
         .starter
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let inst = (*guard)(node.clone(), sup_raw_pid, wait)?;
+    // supervisor.erl's `do_start_child_i/3` reports a crashing start function
+    // as a failed start, so a panicking factory must not take the supervisor down.
+    let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (*guard)(node.clone(), sup_raw_pid, wait)
+    }));
+    let inst = started.unwrap_or_else(|incident| {
+        Err(SupervisorChildStartError::Spawn {
+            source: SpawnError::FactoryPanicked {
+                message: panic_message(incident.as_ref()),
+            },
+        })
+    })?;
     tracker.record_pid(inst.handle.raw_pid());
     if let Some(ref sub) = inst.nested_tracker {
         tracker.record_sub(sub.clone());

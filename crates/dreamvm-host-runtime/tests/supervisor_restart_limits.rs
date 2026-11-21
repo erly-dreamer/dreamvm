@@ -165,3 +165,46 @@ fn auto_shutdown_stops_survivors_in_reverse_start_order() {
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn a_panicking_restart_counts_against_the_intensity() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let factory_attempts = Arc::clone(&attempts);
+    let panicky = Child::process(atom("panicky"), move || {
+        if factory_attempts.fetch_add(1, Ordering::SeqCst) > 0 {
+            panic!("restart factory exploded");
+        }
+        ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            while ctx.recv::<OwnedTerm>().await.is_some() {}
+            Ok(())
+        })
+    });
+    let supervisor = vm
+        .node()
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new()
+                .intensity(2, Duration::from_secs(60))
+                .child(panicky),
+        )
+        .expect("supervisor starts");
+    let first = running(
+        &supervisor.children_blocking().expect("which_children"),
+        "panicky",
+    );
+
+    assert!(first.exit("kill"));
+    let reason = supervisor
+        .process()
+        .wait_timeout_blocking(TIMEOUT)
+        .expect("the supervisor gives up");
+    assert_eq!(
+        reason.as_atom(),
+        Some(atom("shutdown")),
+        "a panicking restart is a failed start, not a supervisor crash"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
