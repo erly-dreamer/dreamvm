@@ -63,7 +63,7 @@ row layout, and the reduction cost model.
 
 - [Concurrency and the run loop](scheduler/concurrency-run-loop.md)
 - [Multi-scheduler runtime](scheduler/multi-scheduler-runtime.md)
-- [Scheduler migration](scheduler/scheduler-migration.md)
+- [Process placement and scheduler binding](scheduler/scheduler-migration.md)
 - [Process row end state](scheduler/process-row-endstate.md)
 - [Reduction cost model](scheduler/reduction-cost-model.md)
 

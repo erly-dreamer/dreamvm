@@ -136,18 +136,14 @@ flagged inside a row is tracked in `backlog.md`.
   signal argument instead of the option. Native-BIF exception lowering in
   `dreamvm-core-exec` drops the cause; the BIF already raises it.
 
-- **Rebinding a running process to another scheduler.** `process_flag(scheduler, N)`
-  validates and returns bindings like OTP, and `{scheduler, N}` places a new process
-  on scheduler `N`, but a process runs on the scheduler its pid names. A running
-  process that binds itself to a different scheduler keeps running where it is,
-  so its `erlang:system_info(scheduler_id)` differs from OTP's after the call.
-  Unbound processes on an offline scheduler likewise keep running there, where OTP
-  migrates them; bound ones wait as on OTP. `dream_max_heap_size_mailbox_diff`'s
-  `incoming_nonliteral_cross_home_child_is_copied_on_every_edge` binds its caller
-  to scheduler 1 this way, so it fails when the caller starts on scheduler 2.
-  The boot process starts on scheduler 2 under `+S 2`, so the six
-  `dream_debugger_inspection_diff` cases that bind it to scheduler 1 run it
-  beside their target instead of in parallel with it.
+- **Unbound processes on an offline scheduler.** When
+  `erlang:system_flag(schedulers_online, N)` takes a scheduler offline, its
+  unbound processes keep running there, where OTP migrates them to an online
+  scheduler, so their `erlang:system_info(scheduler_id)` can name an offline
+  scheduler. Bound processes wait for their scheduler as on OTP, and
+  `process_flag(scheduler, N)` moves a BEAM caller as OTP does. A Rust process
+  that runs the call through BEAM code records the binding but stays on the
+  scheduler its native side is attached to.
 
 - **Signal handling reductions.** As in OTP, the non-message signals a process
   handled since it last ran cost it `cnt / 4 + 1` reductions of its next slice,
@@ -269,7 +265,7 @@ host-capability gate.
 | c-openssl exotic crypto (Ed448, brainpool/binary curves, DSS, SRP, RSA-X9.31) | `dreamvm-bif-crypto`; ADR 0026 | The optional suite passes under `c-openssl`; stock CLI builds do not enable it. X448 has moved to the safe default. Ed448 remains optional until a stable mature Rust backend exists. |
 | **wx** (+ `observer`/`debugger`/`et`/`reltool` GUI frontends riding it) | `backlog.md` | See below. The GUI frontends ride the wx flag; the backends (`observer_backend`, `et_collector`, `reltool_server`) already auto-load and work. |
 | Native code coverage (`code:set_coverage_mode/1`, `get_coverage/2`, `reset_coverage/1`, `get_coverage_mode/0,1`) | `dreamvm-bif-erlang` `core_bifs.rs`; `dream_code_coverage_diff` | OTP's capability predicate is `code:coverage_support/0`, true only in a `BEAMASM` build (`erts/emulator/beam/erl_bif_coverage.c`). DREAM answers `false` and raises `badarg` from every other coverage function, which is what OTP's `code.erl` documents for a runtime without coverage; the `cover` module then uses its own instrumentation and matches pinned OTP live. The native `function`, `function_counters`, `line` and `line_counters` modes are a planned capability tracked by the ignored differential. |
-| Debugger support (`+D`): the inspection stops that depend on scheduler placement or signal reductions | `dreamvm-core-exec` `erl_debugger.rs`; `dream_debugger_inspection_diff` | Under `+D`, `erl_debugger` attach, line breakpoints, enumeration, suspended-process inspection, `code:get_debug_info/1` listings and run-time enabling follow `erl_debugger.c` and `beam_bif_load.c`. Five inspection shapes need `process_flag(scheduler, 1)` to move the caller and one needs OTP's per-signal reductions, both listed above; their differentials stay ignored. |
+| Debugger support (`+D`): the inspection stop that depends on signal reductions | `dreamvm-core-exec` `erl_debugger.rs`; `dream_debugger_inspection_diff` | Under `+D`, `erl_debugger` attach, line breakpoints, enumeration, suspended-process inspection, `code:get_debug_info/1` listings and run-time enabling follow `erl_debugger.c` and `beam_bif_load.c`. One inspection shape needs OTP's per-signal reductions, listed above; its differential stays ignored. |
 
 #### Packaging direction
 

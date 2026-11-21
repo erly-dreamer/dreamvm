@@ -7909,13 +7909,16 @@ impl SchedulerShard {
 
     /// The scheduler the process at `slot_idx` is bound to, when that is not
     /// this one and it can move there now: a BEAM process between turns, with
-    /// no timeout armed on this scheduler's timer wheel.
+    /// no timeout armed on this scheduler's timer wheel. A Rust process running
+    /// BEAM code keeps its scheduler, which its native side is attached to.
     fn bound_elsewhere(&self, slot_idx: u32) -> Option<u16> {
         let actor = self.slots.get(slot_idx as usize)?.as_ref()?;
         let bound = actor.exec.cold_suspended.as_ref()?.bound_scheduler;
         let dest = bound.checked_sub(1)?;
         (dest != self.sched_id
+            && actor.hot.home_tag == HomeTag::Beam
             && matches!(actor.exec.home, ExecutionHome::Beam(_))
+            && actor.hot.gates & gate_bits::SUSPENDED_CONT == 0
             && !actor.hot.active_timer.is_some())
         .then_some(dest)
     }

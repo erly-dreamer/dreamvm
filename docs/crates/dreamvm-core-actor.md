@@ -42,7 +42,13 @@ heap, and one causal message/monitor/link/alias contract.
   `AsyncFutureHome::external` backs `Node::with_process`: a caller's executor
   polls the body through its `AsyncHandle`, and dropping the home closes it.
 - **Generational `PidSlotDirectory` and causal MPSC signal kernel (`kernel`).**
-  Resolves `(home_sched, slot_idx, generation)` in `O(1)`, enforces atomic
+  Resolves `(home_sched, slot_idx, generation)` in `O(1)`. Each slot records
+  the route of its process (the scheduler running it and its index there),
+  which `process_flag(scheduler, N)` changes when it moves the process; a
+  sender queues its signal before reading the route, and an adopting
+  scheduler sets the route before draining, so no signal is stranded by a
+  move. The directory also reserves guest indices for moved processes and
+  holds each scheduler's immigrant inbox. It enforces atomic
   unconditional `exit(Pid, kill)` (`SLOT_KILLED`), transports `<= 4`-word
   terms inline in `DetachedTerm` (spilling larger DAGs to `ProcessSlab`),
   parks idle schedulers via `SeqCst` `SchedulerDoorbell`, and folds `Message`,

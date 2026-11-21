@@ -113,15 +113,12 @@ ingress drains, and a later publication keeps its own prompt. Profile delivery
 guards run first; lifecycle exclusion retains its independent notifier and
 skips this cleanup while a lifecycle request is active.
 
-`schedulers_online` gates ordinary BEAM dispatch and birth placement. Offline
-workers continue timers, ingress, finalizers and control work. Online reduction
-evacuates eligible unbound BEAM residents and pending spawn intents; explicitly
-bound residents stay parked at their selected home. Request activation updates
-the visible count, while the caller result waits for each physical home to
-finish its open slot and acknowledge its actual transition. Explicit rebinding
-uses the same complete-body transfer path. The
-[owner-transfer design](scheduler-migration.md) describes its fence, rollback,
-startup and eligibility boundaries.
+`schedulers_online` gates the dispatch of bound BEAM processes. Offline
+workers continue timers, signals and control work; explicitly bound processes
+stay parked at their selected scheduler, while unbound ones keep running.
+`process_flag(scheduler, N)` hands its caller to scheduler `N` at the end of
+its turn; [process placement and scheduler binding](scheduler-migration.md)
+describes the move and how signals follow it.
 
 Ordinary births rotate across online homes. Explicit `{scheduler, N}` options
 and process binding validate against the configured total; a positive offline

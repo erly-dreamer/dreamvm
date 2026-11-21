@@ -44,8 +44,8 @@ static placement directory are VM-wide.
 The scheduler count comes from `+S`; without an explicit value, release builds
 use the host's available parallelism. `+S N:M` creates and drives `N` physical
 schedulers with `M` initially eligible for ordinary bytecode execution. Offline
-workers continue system service; online changes evacuate eligible unbound BEAM
-residents and retain explicitly bound residents parked at their selected home. Unconfigured debug
+workers continue system service; explicitly bound processes stay parked at
+their selected scheduler while it is offline. Unconfigured debug
 test binaries use a smaller default so a workspace test run does not multiply
 its thread count by the host CPU count. `erlang:system_info(schedulers)` and
 `schedulers_online` read these per-VM values.
@@ -303,30 +303,16 @@ restores the resident without placing native execution in a BEAM lane.
 ## Scheduler binding and online changes
 
 The online count gates ordinary bytecode execution, not the existence of the
-physical worker. An offline worker keeps servicing ingress, timers, finalizers,
-queries, transfers and shutdown. Unbound ordinary BEAM residents and pending
-spawn intents move to an online owner. Explicitly bound residents retain their
-seats without bytecode dispatch until their home returns online. A running
-slot finishes its original budget before that home acknowledges the change.
+physical worker. An offline worker keeps servicing signals, timers and
+shutdown. A process bound to an offline scheduler keeps its seat without
+running until that scheduler returns online. Unbound processes on an offline
+scheduler keep running there, which differs from OTP.
 
-The VM serializes online-set requests. Activation publishes the new count;
-completion waits for physical-home acknowledgements after evacuation and
-suspension. Explicit process binding similarly nominates the original resident
-for transfer to its selected home. Zero clears binding; positive values are
-validated against total schedulers, not online schedulers. A valid offline
-binding can suspend the caller before its call returns.
-
-Movement conserves the complete Process, Task, heap, startup and terminal
-state under one owner-granted transaction. Its source retains a nonrunnable
-placeholder and preadmitted rollback while the destination validates, seats,
-restamps arrival ownership and publishes the new route. Only acknowledgement
-releases the source placeholder. No live RunLease crosses threads. Parked
-process-apply ancestry and unsupported native attachments constrain eligibility.
-
-[Owner transfer](scheduler-migration.md) describes the current implementation;
-[runtime ownership](../runtime-authority-protocols.md#movement-and-supported-scheduler-changes)
-states its cross-subsystem contract. General work stealing and optional load
-balancing are separate choices.
+`process_flag(scheduler, N)` ends the caller's turn when `N` names another
+scheduler, and the shard then hands the process to `N`. The pid keeps its
+numbers, and its `PidSlot` route tells senders which shard to notify.
+[Process placement and scheduler binding](scheduler-migration.md) describes
+placement, the move and its signal-ordering argument.
 
 ## Message and signal delivery
 

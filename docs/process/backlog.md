@@ -64,12 +64,10 @@ in `dream_code_coverage_diff` is the ignored acceptance test.
 
 Under `+D`, attach, line breakpoints, enumeration, suspended-process
 inspection, and `code:get_debug_info/1` listings follow `erl_debugger.c` and
-`beam_bif_load.c`. Six
-`dream_debugger_inspection_diff` cases stay ignored on scheduler behaviour
-outside the debugger, both listed in `docs/reference/otp-parity-gaps.md`: five
-assert that `process_flag(scheduler, 1)` moves the caller to scheduler 1, and
-one waits for the slice-end shift that OTP's signal-handling reductions
-produce.
+`beam_bif_load.c`. One
+`dream_debugger_inspection_diff` case stays ignored on scheduler behaviour
+outside the debugger, listed in `docs/reference/otp-parity-gaps.md`: it waits
+for the slice-end shift that OTP's signal-handling reductions produce.
 
 ### Record off-heap message queue data
 

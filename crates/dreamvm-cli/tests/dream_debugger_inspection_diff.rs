@@ -1,7 +1,7 @@
 //! Inspect the original suspended target's registers and logical stack.
 //!
 //! Every case runs the committed probe on the pinned OTP and on DREAM and
-//! compares their complete output. The cases still ignored name the scheduler
+//! compares their complete output. The case still ignored names the scheduler
 //! behaviour, outside the inspection BIFs, that keeps DREAM's run from matching.
 
 mod support;
@@ -165,31 +165,26 @@ fn suspended_graph_caps_use_original_copied_geometry() {
 }
 
 #[test]
-#[ignore = "KNOWN-RED: the probe asserts process_flag(scheduler, 1) runs its caller on scheduler 1; DREAM boots that process on scheduler 2 and a pid never changes scheduler"]
 fn ordinary_cross_home_loop_retains_its_actual_register_context() {
     compare("spinning_shape", true);
 }
 
 #[test]
-#[ignore = "KNOWN-RED: the probe asserts process_flag(scheduler, 1) runs its caller on scheduler 1; DREAM boots that process on scheduler 2 and a pid never changes scheduler"]
 fn external_call_context_matches_original_suspended_arguments() {
     compare("external_shape", true);
 }
 
 #[test]
-#[ignore = "KNOWN-RED: the probe asserts process_flag(scheduler, 1) runs its caller on scheduler 1; DREAM boots that process on scheduler 2 and a pid never changes scheduler"]
 fn fun_call_context_matches_original_suspended_arguments() {
     compare("fun_shape", true);
 }
 
 #[test]
-#[ignore = "KNOWN-RED: the probe asserts process_flag(scheduler, 1) runs its caller on scheduler 1; DREAM boots that process on scheduler 2 and a pid never changes scheduler"]
 fn variable_apply_context_matches_original_suspended_arguments() {
     compare("apply_shape", true);
 }
 
 #[test]
-#[ignore = "KNOWN-RED: the probe asserts process_flag(scheduler, 1) runs its caller on scheduler 1; DREAM boots that process on scheduler 2 and a pid never changes scheduler"]
 fn mixed_arity_call_context_agrees_with_the_admitted_frame() {
     compare("mixed_shape", true);
 }
