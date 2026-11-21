@@ -1898,8 +1898,14 @@ fn gc_turn_roots_impl(
     }
 
     // After `fullsweep_after` minor collections the next one is a full sweep
-    // (`GEN_GCS(p) >= MAX_GEN_GCS(p)` in erl_gc.c).
+    // (`GEN_GCS(p) >= MAX_GEN_GCS(p)` in erl_gc.c). Without an old generation and
+    // with no mature data, OTP's `minor_collection` allocates no old heap and
+    // falls back to a full sweep too.
     let full_gc = full_gc || env.heap.minor_gc_count as usize >= fullsweep_after(env);
+    let minor_fallback = !full_gc && env.heap.old_top == 0 && env.heap.young_mature_limit == 0;
+    let full_gc = full_gc || minor_fallback;
+    let stack_words = env.saved_words.len() + env.call_frames.len();
+    let min_heap = process_min_heap_size(env);
     let gc_tracers = crate::trace_ops::gc_tracers(env);
     let (start_tag, end_tag) = if full_gc {
         ("gc_major_start", "gc_major_end")
@@ -1908,6 +1914,12 @@ fn gc_turn_roots_impl(
     };
     let words_before = env.heap.young_top + env.heap.old_top;
     if !gc_tracers.is_empty() {
+        if minor_fallback {
+            // The minor collection that found no room reports its start and an
+            // empty end before the full sweep (`garbage_collect`, erl_gc.c).
+            crate::trace_ops::record_gc_trace(env, &gc_tracers, "gc_minor_start", min_free_after);
+            crate::trace_ops::record_gc_trace(env, &gc_tracers, "gc_minor_end", 0);
+        }
         crate::trace_ops::record_gc_trace(env, &gc_tracers, start_tag, min_free_after);
     }
 
@@ -1948,11 +1960,20 @@ fn gc_turn_roots_impl(
         }
     }
 
-    if full_gc {
-        env.heap.collect_full(&mut roots, overflow, shrink_to_live);
+    let usage = env.heap.young_top + overflow.map_or(0, |ov| ov.words.len());
+    if full_gc && shrink_to_live {
+        env.heap.collect_full(&mut roots, overflow, true);
+        env.ic_table.fill(0);
+    } else if full_gc {
+        let young_words = full_sweep_young_words(env.heap, usage, stack_words, min_heap);
+        env.heap
+            .collect_full_sized(&mut roots, overflow, young_words);
         env.ic_table.fill(0);
     } else {
-        env.heap.collect_minor(&mut roots, overflow);
+        let need = min_free_after + S_RESERVED;
+        let young_words = heap_size_at_least(stack_words + usage.max(need), min_heap);
+        env.heap
+            .collect_minor_sized(&mut roots, overflow, young_words);
     }
 
     env.regs[..window].copy_from_slice(&roots[..window]);
@@ -1982,10 +2003,17 @@ fn gc_turn_roots_impl(
         }
     }
 
-    let needed = env.heap.young_top + min_free_after;
-    if needed > env.heap.young.len() {
-        let next_cap = next_otp_heap_size(needed);
-        env.heap.young.resize(next_cap, RawWord(0));
+    if !shrink_to_live {
+        let need_after = env.heap.young_top + min_free_after + S_RESERVED + stack_words;
+        let words = if full_gc {
+            let system_min_heap = crate::beam_ops::system_min_heap_size(env);
+            young_words_after_full_sweep(env.heap, need_after, min_heap, system_min_heap)
+        } else {
+            young_words_after_minor(env.heap, need_after, min_heap)
+        };
+        if let Some(words) = words {
+            env.heap.resize_young(words);
+        }
     }
     if let Some(since) = msacc_since {
         dreamvm_core_actor::kernel::msacc_turn::record_gc(since.elapsed());
@@ -1994,6 +2022,107 @@ fn gc_turn_roots_impl(
         let reclaimed = words_before.saturating_sub(env.heap.young_top + env.heap.old_top);
         crate::trace_ops::record_gc_trace(env, &gc_tracers, end_tag, reclaimed);
     }
+}
+
+/// Words OTP keeps free on top of a collection's need (`S_RESERVED`, erl_vm.h).
+const S_RESERVED: usize = 1;
+
+/// The heap size table's size for `words`, but at least `min_heap`
+/// (`next_heap_size`, erl_gc.c).
+fn heap_size_at_least(words: usize, min_heap: usize) -> usize {
+    next_otp_heap_size(words).max(min_heap)
+}
+
+/// The size after `words` in the heap size table (`erts_next_heap_size(words, 1)`).
+fn heap_size_step_after(words: usize) -> usize {
+    next_otp_heap_size(words.saturating_add(1))
+}
+
+/// The young block a full sweep copies every live word into, as `major_collection`
+/// (erl_gc.c) sizes it: room for the young and old data and the stack, one size
+/// step larger when the last full sweep left the block more than 75% used.
+fn full_sweep_young_words(
+    heap: &mut RegionOwner,
+    young_usage: usize,
+    stack_words: usize,
+    min_heap: usize,
+) -> usize {
+    let words = heap_size_at_least(
+        stack_words + young_usage + heap.old_top + S_RESERVED,
+        min_heap,
+    );
+    let grow = core::mem::take(&mut heap.grow_at_next_full);
+    if grow && words == heap.young.len() {
+        heap_size_step_after(words).max(min_heap)
+    } else {
+        words
+    }
+}
+
+/// The young block size after a minor collection whose survivors and the next
+/// allocation need `need_after` words, or `None` to keep it
+/// (`minor_collection`, erl_gc.c). Only a large, mostly empty block shrinks, and
+/// never far below the old generation.
+fn young_words_after_minor(
+    heap: &RegionOwner,
+    need_after: usize,
+    min_heap: usize,
+) -> Option<usize> {
+    let size = heap.young.len();
+    let old_size = heap.old.len();
+    if size > 3000 && 4 * need_after < size && (size > 8000 || size > old_size) {
+        let mut wanted = 3 * need_after;
+        if wanted * 9 < old_size {
+            wanted = wanted.max(old_size / 8);
+        }
+        let wanted = if wanted < min_heap {
+            min_heap
+        } else {
+            heap_size_at_least(wanted, min_heap)
+        };
+        (wanted < size).then_some(wanted)
+    } else if need_after > size {
+        Some(heap_size_at_least(need_after, min_heap))
+    } else {
+        None
+    }
+}
+
+/// The young block size after a full sweep, or `None` to keep it
+/// (`adjust_after_fullsweep`, erl_gc.c). A block more than 75% used grows at the
+/// next full sweep instead; one less than 25% used, and above the system minimum
+/// (`H_MIN_SIZE`), shrinks to twice the need.
+fn young_words_after_full_sweep(
+    heap: &mut RegionOwner,
+    need_after: usize,
+    min_heap: usize,
+    system_min_heap: usize,
+) -> Option<usize> {
+    let size = heap.young.len();
+    if size < need_after {
+        Some(heap_size_at_least(need_after, min_heap))
+    } else if 3 * size < 4 * need_after {
+        heap.grow_at_next_full = true;
+        None
+    } else if 4 * need_after < size && size > system_min_heap {
+        let wanted = 2 * need_after;
+        let words = if wanted < min_heap {
+            min_heap
+        } else {
+            heap_size_at_least(wanted, min_heap)
+        };
+        (words < size).then_some(words)
+    } else {
+        None
+    }
+}
+
+/// This process's `min_heap_size`, or the system's when it never set one.
+fn process_min_heap_size(env: &InterpTurnEnv<'_, '_>) -> usize {
+    env.cold_suspended.as_ref().map_or_else(
+        || crate::beam_ops::system_min_heap_size(env),
+        |cold| cold.min_heap_size as usize,
+    )
 }
 
 /// This process's `fullsweep_after` setting.

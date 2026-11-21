@@ -1074,11 +1074,9 @@ pub struct RegionOwner {
     pub minor_gc_count: u32,
     /// Every collection this heap has run, minor and full; never reset.
     pub gc_count: u64,
-    /// Words allocated on `young` before its last collection, past what the
-    /// one before kept (OTP's `erts_adjust_memory_break` sums, erl_gc.c).
-    pub allocated_before_gc: u64,
-    /// `young_top` as the last collection left it (OTP's `high_water`).
-    pub young_high_water: usize,
+    /// A full sweep found the young block more than 75% used, so the next full
+    /// sweep grows it one size step (`F_HEAP_GROW` in erl_gc.c).
+    pub grow_at_next_full: bool,
 }
 
 fn alloc_zeroed_proc_vec(len: usize) -> ProcWordVec {
@@ -1114,31 +1112,15 @@ impl RegionOwner {
             needs_gc: false,
             minor_gc_count: 0,
             gc_count: 0,
-            allocated_before_gc: 0,
-            young_high_water: 0,
+            grow_at_next_full: false,
         }
     }
 
-    /// Words this heap has allocated since it was created, as `call_memory`
-    /// counts them (`get_allocated_words`, beam_bp.c): what each collection
-    /// found allocated since the one before, plus what has come since.
-    #[inline]
-    pub fn allocated_words(&self) -> u64 {
-        self.allocated_before_gc + self.young_top.saturating_sub(self.young_high_water) as u64
-    }
-
-    /// Adds `words` (or with a negative count, takes them away) to what
-    /// [`Self::allocated_words`] reports, for an operation whose heap
-    /// allocation on OTP differs from DREAM's.
-    pub fn adjust_allocated_words(&mut self, words: i64) {
-        self.allocated_before_gc = self.allocated_before_gc.saturating_add_signed(words);
-    }
-
-    /// Counts the words allocated since the previous collection as one leaves
-    /// `survivors` words on `young`.
-    fn note_collected_allocation(&mut self, survivors: usize) {
-        self.allocated_before_gc += self.young_top.saturating_sub(self.young_high_water) as u64;
-        self.young_high_water = survivors;
+    /// Resizes the young block to `words`, which must hold its live data.
+    pub fn resize_young(&mut self, words: usize) {
+        debug_assert!(words >= self.young_top);
+        self.young.resize(words.max(self.young_top), RawWord(0));
+        self.young.shrink_to_fit();
     }
 
     #[inline(always)]
@@ -1403,6 +1385,18 @@ impl RegionOwner {
         roots: &mut [RawWord],
         overflow: Option<&OverflowScratch>,
     ) -> MinorGcStats {
+        let young_words = self.young.len();
+        self.collect_minor_sized(roots, overflow, young_words)
+    }
+
+    /// [`Self::collect_minor`] into a young block of `young_words`, grown to hold
+    /// every young survivor if it is smaller.
+    pub fn collect_minor_sized(
+        &mut self,
+        roots: &mut [RawWord],
+        overflow: Option<&OverflowScratch>,
+        young_words: usize,
+    ) -> MinorGcStats {
         self.bins.begin_minor_gc();
         self.cold.begin_minor_gc();
         let track_cold = !self.cold.is_empty();
@@ -1411,10 +1405,8 @@ impl RegionOwner {
             &mut self.spare_young,
             Vec::new_in(OriginAlloc::<Processes>::new()),
         );
-        let min_cap = self.young.len().max(16);
-        if to_space.len() < min_cap {
-            to_space.resize(min_cap, RawWord(0));
-        }
+        let survivors_max = self.young_top + overflow.map_or(0, |ov| ov.words.len());
+        to_space.resize(young_words.max(survivors_max).max(16), RawWord(0));
 
         let mut to_top: usize = 0;
         let mut old_scan: usize = self.old_top;
@@ -1605,18 +1597,37 @@ impl RegionOwner {
         overflow: Option<&OverflowScratch>,
         shrink_to_live: bool,
     ) -> MinorGcStats {
+        let young_words = (!shrink_to_live).then_some(self.young.len());
+        self.collect_full_with(roots, overflow, young_words)
+    }
+
+    /// A full sweep into a young block of `young_words`, grown to hold every
+    /// survivor if it is smaller.
+    pub fn collect_full_sized(
+        &mut self,
+        roots: &mut [RawWord],
+        overflow: Option<&OverflowScratch>,
+        young_words: usize,
+    ) -> MinorGcStats {
+        self.collect_full_with(roots, overflow, Some(young_words))
+    }
+
+    /// `young_words: None` shrinks the young block to the live data (hibernation).
+    fn collect_full_with(
+        &mut self,
+        roots: &mut [RawWord],
+        overflow: Option<&OverflowScratch>,
+        young_words: Option<usize>,
+    ) -> MinorGcStats {
+        let shrink_to_live = young_words.is_none();
         self.bins.reset_all_marks_for_full_gc();
         self.cold.reset_all_marks_for_full_gc();
         let track_cold = !self.cold.is_empty();
 
         let ov_words = overflow.map_or(0, |ov| ov.words.len());
-        let init_cap = if shrink_to_live {
-            (roots.len() * 4 + 16).max(16)
-        } else {
-            self.young
-                .len()
-                .max(self.young_top + self.old_top + ov_words)
-                .max(16)
+        let init_cap = match young_words {
+            None => (roots.len() * 4 + 16).max(16),
+            Some(words) => words.max(self.young_top + self.old_top + ov_words).max(16),
         };
         let mut to_space: ProcWordVec = Vec::with_capacity_in(init_cap, OriginAlloc::new());
         to_space.resize(init_cap, RawWord(0));
@@ -1723,7 +1734,9 @@ impl RegionOwner {
         self.note_collected_allocation(to_top);
         self.young = to_space;
         self.young_top = to_top;
-        self.young_mature_limit = 0;
+        // Every survivor of a full sweep is mature: the next minor collection
+        // promotes it (`p->high_water = HEAP_TOP(p)` in erl_gc.c `major_collection`).
+        self.young_mature_limit = to_top;
         self.old_top = 0;
         self.bin_vheap_young = surviving_vheap_young;
         self.bin_vheap_old = 0;
