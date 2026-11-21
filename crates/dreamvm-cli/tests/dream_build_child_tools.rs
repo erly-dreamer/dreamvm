@@ -232,10 +232,16 @@ fn generated_application_keeps_mix_help_and_child_tools_self_contained() {
         return;
     };
     let upstream_mix = tool_bin(&elixir_root, "mix");
+    // The generated tool ran with an empty environment, so in the C locale, where
+    // OTP resolves the native name encoding to latin1 and Elixir warns about it.
+    // Pinned Mix keeps the host PATH it needs but runs in the same locale.
     let expected_help = Command::new(&upstream_mix)
         .arg("--help")
         .current_dir(&runtime)
         .env("HOME", runtime.join(".home"))
+        .env_remove("LC_ALL")
+        .env_remove("LC_CTYPE")
+        .env_remove("LANG")
         .output()
         .expect("run pinned Mix help");
     assert_eq!(actual_help.status.code(), expected_help.status.code());

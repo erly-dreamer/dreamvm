@@ -48,8 +48,8 @@ fn dream_elixir_e_preserves_string_literals() {
         "DREAM elixir string-literal eval",
     );
 
-    // System Elixir emits a locale-dependent latin1 native-encoding warning
-    // to stderr when the shell locale is not UTF-8; DREAM's launcher does not.
+    // Elixir emits a locale-dependent latin1 native-encoding warning to stderr
+    // when the shell locale is not UTF-8, under OTP and DREAM alike.
     // That warning is environment noise outside this test's contract (a string
     // literal in `-e` survives to stdout), so normalize it out before the
     // stderr differential -- a genuine DREAM error on stderr still fails here.

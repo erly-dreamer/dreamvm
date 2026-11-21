@@ -380,12 +380,21 @@ fn run_core_node_inner(
     }
     // An assembled executable's bundled application ebins reach the code server
     // too, below every explicit path and above OTP: as the first `-pa` group they
-    // come last among the `-pa` paths.
+    // come last among the `-pa` paths. An `elixir` profile's embedded Elixir
+    // applications follow them, so `Elixir.Application` and the rest load from
+    // `erl` as well as from the `elixir` launcher.
     let bundled_ebins: Vec<String> = bundle
         .applications()
         .applications()
         .iter()
-        .map(|application| application.ebin_dir().to_string_lossy().into_owned())
+        .map(|application| application.ebin_dir().to_path_buf())
+        .chain(
+            bundle
+                .elixir_archive()
+                .into_iter()
+                .flat_map(|elixir| elixir.lib_ebin_dirs()),
+        )
+        .map(|ebin| ebin.to_string_lossy().into_owned())
         .collect();
     if !bundled_ebins.is_empty() {
         boot_args.splice(0..0, std::iter::once("-pa".to_owned()).chain(bundled_ebins));
