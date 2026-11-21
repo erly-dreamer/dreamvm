@@ -1354,3 +1354,101 @@ fn small_frames_never_pass_an_earlier_fragmented_message() {
     let bodies: Vec<&[u8]> = order.iter().map(|w| &w[4..]).collect();
     assert_eq!(bodies, [&[][..], &[1], &[2], &[3], &[4]]);
 }
+
+/// The opcode of the one event a decoded frame produced.
+fn single_event_opcode(events: &[CoreDistEvent]) -> Option<u8> {
+    match events {
+        [CoreDistEvent::Delivered { opcode, .. } | CoreDistEvent::TargetNotFound { opcode }] => {
+            Some(*opcode)
+        }
+        _ => None,
+    }
+}
+
+/// `dist.c` (`erts_net_message`) binds a control message's source to the carrying
+/// connection by node name: a source pid of another node is an invalid message,
+/// while one of the peer's earlier incarnation is accepted. A `DOP_LINK` to a pid
+/// of this node's earlier incarnation is answered with a `noproc` exit.
+#[test]
+fn link_sources_bind_to_the_peer_name_and_stale_targets_answer_noproc() {
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_a = PidSlotDirectory::new(
+        1,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+    let dir_b = PidSlotDirectory::new(
+        1,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+    let dflags = DFlags::default();
+    let id_b = VmIdentity::new(&atoms_b, "beta@localhost", 7);
+    let mut peer_b = CoreDistPeer::new(id_b, "alpha@localhost", 1, dflags, &atoms_b, &nodes_b);
+    let (_, pid_a, _) = dir_a.reserve_pid_on(0);
+    let (_, pid_b, _) = dir_b.reserve_pid_on(0);
+    let _actor_b = make_actor(pid_b);
+    let (_, gen_b, lid_b) = pid_b.as_pid().unwrap();
+    let id_ser_b = (u64::from(gen_b) << 32) | u64::from(lid_b);
+
+    // A sender whose frames claim `gamma`, carried by beta's connection to alpha.
+    let sender = |name: &str, creation: u32| {
+        CoreDistPeer::new(
+            VmIdentity::new(&atoms_a, name, creation),
+            "beta@localhost",
+            7,
+            dflags,
+            &atoms_a,
+            &nodes_a,
+        )
+    };
+    let mut spoof = sender("gamma@localhost", 1);
+    let beta_on_a = spoof.peer_slot;
+    spoof
+        .send_dop_link(pid_a, beta_on_a, id_ser_b, &atoms_a, &nodes_a)
+        .unwrap();
+    let refused = peer_b.feed_wire_bytes(&spoof.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b);
+    assert!(
+        matches!(
+            refused,
+            Err(CoreDistErr::PeerSourceMismatch { ref expected, ref actual })
+                if expected == "alpha@localhost" && actual == "gamma@localhost"
+        ),
+        "a source of another node must be refused: {refused:?}"
+    );
+
+    // alpha's earlier incarnation is still alpha.
+    let mut earlier = sender("alpha@localhost", 2);
+    earlier
+        .send_dop_link(pid_a, earlier.peer_slot, id_ser_b, &atoms_a, &nodes_a)
+        .unwrap();
+    let accepted = peer_b
+        .feed_wire_bytes(&earlier.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .expect("a source of the peer's earlier incarnation is accepted");
+    assert_eq!(single_event_opcode(&accepted.events), Some(DOP_LINK));
+
+    // A link to beta's earlier incarnation (creation 6) names no process.
+    let mut current = sender("alpha@localhost", 1);
+    let beta_earlier = nodes_a.intern("beta@localhost", 6);
+    current
+        .send_dop_link(pid_a, beta_earlier, id_ser_b, &atoms_a, &nodes_a)
+        .unwrap();
+    let stale = peer_b
+        .feed_wire_bytes(&current.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .expect("a stale link target keeps the connection");
+    assert_eq!(single_event_opcode(&stale.events), Some(DOP_LINK));
+    assert!(matches!(
+        stale.events.as_slice(),
+        [CoreDistEvent::TargetNotFound { .. }]
+    ));
+    let answer = current
+        .feed_wire_bytes(&peer_b.drain_wire_bytes(), &atoms_a, &nodes_a, &dir_a)
+        .expect("decode the noproc answer");
+    assert_eq!(answer.frames_decoded, 1);
+    assert_eq!(single_event_opcode(&answer.events), Some(DOP_PAYLOAD_EXIT));
+}

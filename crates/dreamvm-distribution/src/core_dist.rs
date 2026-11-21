@@ -1057,6 +1057,7 @@ impl CoreDistPeer {
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
         let mut ctrl_slab = DetachedEtfSlab::new();
+        let from_local_pid = copy_word_into_slab(remote_src, from_local_pid, &mut ctrl_slab)?;
         let to_w = copy_word_into_slab(remote_src, to_remote_pid, &mut ctrl_slab)?;
         if self.negotiated_dflags.contains(DFlag::ExitPayload) {
             let ctrl = if let Some((tok_src, tok)) = trace_token {
@@ -1293,6 +1294,7 @@ impl CoreDistPeer {
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
         let mut ctrl_slab = DetachedEtfSlab::new();
+        let from_proc = copy_word_into_slab(reason_src, from_proc, &mut ctrl_slab)?;
         let watcher_w =
             alloc_external_pid_into_slab(&mut ctrl_slab, watcher_slot, watcher_id_serial);
         let ref_w = alloc_external_ref_into_slab(&mut ctrl_slab, remote_ref)?;
@@ -1903,6 +1905,13 @@ impl CoreDistPeer {
                 };
                 let (from_slot, from_id_serial) =
                     self.validate_peer_bound_pid(&slab, from_w, nodes)?;
+                if self.is_previous_incarnation_pid(&slab, to_pid, nodes) {
+                    // An old incarnation of this node: `dist.c` answers `noproc`.
+                    let noproc = RawWord::atom(self.atoms_id.noproc);
+                    let src = slab.as_turn_read();
+                    self.send_dop_exit(to_pid, &src, from_w, &src, noproc, None, atoms, nodes)?;
+                    return Ok(Some(CoreDistEvent::TargetNotFound { opcode }));
+                }
                 if to_pid.as_pid().is_none() {
                     return Err(CoreDistErr::NonLocalTarget);
                 }
@@ -1990,6 +1999,9 @@ impl CoreDistPeer {
                 let unlink_id = read_slab_u64(&slab, id_w)
                     .ok_or(CoreDistErr::InvalidControlTuple("unlink_id"))?;
                 let (_, from_id_serial) = self.validate_peer_bound_pid(&slab, from_w, nodes)?;
+                if to_pid.as_pid().is_none() {
+                    return Err(CoreDistErr::NonLocalTarget);
+                }
                 let key = (to_pid.0, from_id_serial);
                 // The local `unlink/1` already removed the process's own link.
                 if self.pending_unlinks.get(&key).copied() == Some(unlink_id) {
@@ -2249,6 +2261,19 @@ impl CoreDistPeer {
                     }
                 } else if to_proc.as_pid().is_some() {
                     (to_proc, None)
+                } else if self.is_previous_incarnation_pid(&slab, to_proc, nodes) {
+                    // An old incarnation of this node: `dist.c` answers `noproc`.
+                    self.send_dop_monitor_p_exit(
+                        to_proc,
+                        watcher_slot,
+                        watcher_id_serial,
+                        remote_ref,
+                        &slab.as_turn_read(),
+                        RawWord::atom(self.atoms_id.noproc),
+                        atoms,
+                        nodes,
+                    )?;
+                    return Ok(Some(CoreDistEvent::TargetNotFound { opcode }));
                 } else {
                     return Err(CoreDistErr::NonLocalTarget);
                 };
@@ -2602,8 +2627,11 @@ impl CoreDistPeer {
                 } else {
                     from_raw
                 };
-                let alias_ref = read_slab_local_ref_id(&slab, alias_w)
-                    .ok_or(CoreDistErr::InvalidControlTuple("local alias ref"))?;
+                let Some(alias_ref) = read_slab_local_ref_id(&slab, alias_w) else {
+                    // `dist.c` accepts any reference and drops one no local alias has.
+                    read_external_ref(&slab, alias_w)?;
+                    return Ok(Some(CoreDistEvent::TargetNotFound { opcode }));
+                };
                 let pay_w = payload_word.ok_or(CoreDistErr::InvalidControlTuple(
                     "missing DOP_ALIAS_SEND payload",
                 ))?;
@@ -2648,8 +2676,11 @@ impl CoreDistPeer {
                 let is_exit = (flags & ALTACT_FLG_EXIT) != 0;
 
                 if (flags & ALTACT_FLG_ALIAS) != 0 {
-                    let alias_ref = read_slab_local_ref_id(&slab, to_w)
-                        .ok_or(CoreDistErr::InvalidControlTuple("altact alias ref"))?;
+                    let Some(alias_ref) = read_slab_local_ref_id(&slab, to_w) else {
+                        // `dist.c` accepts any reference and drops one no local alias has.
+                        read_external_ref(&slab, to_w)?;
+                        return Ok(Some(CoreDistEvent::TargetNotFound { opcode }));
+                    };
                     let payload = detached_slab_to_term(slab, pay_w);
                     if dir.send_alias_reply_with_seq(from_w, alias_ref, payload, prio, seq_token) {
                         return Ok(Some(CoreDistEvent::Delivered {
@@ -2718,6 +2749,20 @@ impl CoreDistPeer {
         }
     }
 
+    /// Whether `word` is a pid of this node's name from another incarnation, which
+    /// `dist.c` (`erts_net_message`) treats as naming no live process.
+    fn is_previous_incarnation_pid(
+        &self,
+        slab: &DetachedEtfSlab,
+        word: RawWord,
+        nodes: &NodeIdentityTable,
+    ) -> bool {
+        read_external_pid_parts(&slab.as_turn_read(), word)
+            .ok()
+            .and_then(|(slot, _)| nodes.resolve(slot))
+            .is_some_and(|(name, _)| name == self.local_id.node_name)
+    }
+
     fn validate_peer_bound_pid(
         &self,
         slab: &DetachedEtfSlab,
@@ -2728,7 +2773,10 @@ impl CoreDistPeer {
         if slot == self.peer_slot {
             return Ok((slot, id_serial));
         }
-        let (node_name, creation) = nodes
+        // `dist.c` binds a source to the connection by node name alone
+        // (`external_pid_dist_entry(from) == dep`): a pid of the peer's earlier
+        // incarnation, such as one answering for a process that is gone, is accepted.
+        let (node_name, _) = nodes
             .resolve(slot)
             .ok_or(CoreDistErr::UnknownNodeSlot(slot.0))?;
         if node_name != self.peer_node {
@@ -2736,11 +2784,6 @@ impl CoreDistPeer {
                 expected: self.peer_node.clone(),
                 actual: node_name,
             });
-        }
-        if creation != self.peer_creation {
-            return Err(CoreDistErr::InvalidControlTuple(
-                "peer pid creation mismatch",
-            ));
         }
         Ok((slot, id_serial))
     }

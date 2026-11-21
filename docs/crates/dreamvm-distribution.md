@@ -48,6 +48,12 @@ arbitration, reconnect policy, and multi-peer coordination live in
   which `SignalEnvelope::RemoteLinked`, `RemoteUnlinked` and `RemoteExit` add,
   remove and act through; the exit carries the remote pid the
   `{'EXIT', Pid, Reason}` message names.
+- **Connection-bound identities**: as `dist.c` (`erts_net_message`) does, a
+  control message's source must be a pid of the peer's node name, from any of
+  its incarnations; another node's source is `PeerSourceMismatch` and ends the
+  connection. A target of this node's name with another creation names no live
+  process: `DOP_LINK` and `DOP_MONITOR_P` answer `noproc`, and sends, alias sends
+  and exit signals to it are dropped, with the connection kept.
 - **Ordered outbound queue**: `FairPeerTxQueue` writes heartbeat ticks and
   unlink acknowledgements first and every other frame in the order it was
   queued, a fragmented message's frames together, so each sender's signals reach

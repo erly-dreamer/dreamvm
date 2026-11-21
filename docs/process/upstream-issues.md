@@ -767,3 +767,23 @@ not the state `raise_exception` expects. That is read from the source, not
 confirmed under a debugger. DREAM raises the emulator loop's `undef`, and its
 differential checks that case against DREAM's own expectation because OTP
 offers no oracle (`dream_erts_debug_breakpoint_diff`).
+
+### `DOP_UNLINK_ID` tests the source where it means the target for an old incarnation
+
+- **Project / module:** `erlang/otp`, `erts/emulator/beam/dist.c::erts_net_message`
+  (`DOP_UNLINK_ID` and `DOP_UNLINK_ID_ACK`)
+- **Found while:** matching DREAM's handling of identities from a node's
+  previous incarnation against OTP's receiver.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+`DOP_LINK`, `DOP_MONITOR_P`, `DOP_DEMONITOR_P` and `DOP_EXIT2` treat a target
+pid of this node's name with another creation as an old incarnation and answer
+`noproc` or drop the signal. The unlink cases instead test
+`is_external_pid(to) && erts_this_dist_entry == external_pid_dist_entry(from)`.
+`from` has just been checked to belong to the carrying connection, so this
+condition never holds. An unlink of an old-incarnation pid then falls through
+to `is_not_internal_pid(to)` and is reported as an invalid distribution
+message, which ends the connection. The condition presumably meant `to`.
+
+DREAM follows the released behavior and ends the connection in both cases.
