@@ -5137,8 +5137,10 @@ mod message_copy_tests {
         );
     }
 
-    /// A two-byte window over a 56-byte heap binary: DREAM copies the window and the
-    /// whole original, 12 words; OTP copies the window's bits, 3.
+    /// A sub-binary over a heap binary larger than it, which a copy measures at OTP's
+    /// heap-bits size: here a two-byte window over 56 bytes, 12 words to OTP's 3.
+    /// DREAM extracts such regions when it makes them, so in practice this is a short
+    /// bitstring over its own bytes, three words over OTP's.
     #[test]
     fn a_small_window_over_a_heap_binary_charges_no_surplus() {
         let mut sender = RegionOwner::with_capacity(16, 0);

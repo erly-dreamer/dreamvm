@@ -145,6 +145,19 @@ flagged inside a row is tracked in `backlog.md`.
   that runs the call through BEAM code records the binding but stays on the
   scheduler its native side is attached to.
 
+- **Small bitstrings take three more heap words.** OTP keeps a bitstring of
+  at most 64 bytes on the heap as one heap-bits object, a header and a size
+  word before its data (`heap_bits_size`, `erl_bits.h`). DREAM's heap binary
+  holds whole bytes only, so a bitstring whose length is not a multiple of 8
+  is a four-word sub-binary over a heap binary of its own bytes: three words
+  more than OTP's in `heap_size`, `total_heap_size`, `memory` and the
+  collections they decide. The sub-binary refers only to that exact binary,
+  so it keeps nothing larger alive: every region taken from a binary, whether
+  by matching, `binary_part/3`, `split_binary/2` or `list_to_bitstring/1`, is
+  extracted as OTP's `erts_build_sub_bitstring` extracts it, and
+  `binary:referenced_byte_size/1` agrees. Whole-byte binaries have OTP's
+  size. Closing this needs a heap binary that carries a bit length.
+
 - **Signal handling reductions.** As in OTP, the non-message signals a process
   handled since it last ran cost it `cnt / 4 + 1` reductions of its next slice,
   counted per signal as `erts_proc_sig_handle_incoming` counts them

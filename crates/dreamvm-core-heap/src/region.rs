@@ -1720,10 +1720,11 @@ impl RegionOwner {
         // A measured copy can be smaller in OTP, and then charges no surplus, when it
         // holds one of the terms DREAM stores larger: an external fun decoded from the
         // external format (a heap closure here, its export entry's literal fun in OTP,
-        // which a copy does not count); a sub-binary of at most 64 bytes over a binary
-        // on the heap (OTP copies only the window's bits, DREAM the window and its
-        // whole original); or a heap binary over 64 bytes, which only a rescued literal
-        // puts in a message (OTP's is off-heap, eight words).
+        // which a copy does not count); a bitstring of at most 64 bytes whose length is
+        // not whole bytes, a sub-binary over a heap binary of its own bytes here and one
+        // heap-bits object in OTP (see `otp-parity-gaps.md`); or a heap binary over 64
+        // bytes, which only a rescued literal puts in a message (OTP's is off-heap,
+        // eight words).
         let surplus = match otp_surplus {
             Some(surplus) => surplus,
             None => self.otp_copy_words(root).saturating_sub(words),
