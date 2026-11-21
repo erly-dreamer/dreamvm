@@ -5,7 +5,7 @@
 //! `erl_db_util.c` and reads the spec where it sits in the process heap.
 //! [`CompiledMatchSpec`] and [`CompiledTraceMatchSpec`] compile a spec that
 //! passed them and run it against an ETS object or a trace event's arguments
-//! without copying the subject. [`test`] is `erlang:match_spec_test/3`.
+//! without copying the subject. [`test()`] is `erlang:match_spec_test/3`.
 
 mod bif;
 mod compile;

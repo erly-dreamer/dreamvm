@@ -90,15 +90,24 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
 - **ETS engines.** `ets` provides a 16-shard `ShardedEtsSet`, and `ets_full`
   implements all four OTP table modes (`Set`, `OrderedSet`, `Bag`,
   `DuplicateBag`) in `SPACE_DETACHED` `DetachedRow` slabs with `update_element`,
-  `update_counter`, key-bound `OrderedSet` continuations, and the
-  `DirectMatchSpec` bytecode compiler and evaluator.
-- **Match-specification checks (`match_spec`).** A port of the compile-time
-  checks in OTP's `erl_db_util.c` over an owned term model, with OTP's error
-  texts, trace-event permissions, variable renumbering and nesting limit.
-  `checked_spec` runs them in front of every `ets_full` table and trace
-  compilation. The same model's reference evaluator runs
-  `erlang:match_spec_test/3`, whose process-facing host lives in
-  `dreamvm-core-bif`.
+  `update_counter`, key-bound `OrderedSet` continuations, and select scans
+  that run `match_spec` programs over rows without copying them.
+- **Match specifications (`match_spec`).** The one match-spec authority for
+  ETS, tracing and `erlang:match_spec_test/3`. `lint` ports the compile-time
+  checks in OTP's `erl_db_util.c` over the spec in the process heap, with
+  OTP's error texts, trace-event permissions, variable renumbering and
+  nesting limit. `CompiledMatchSpec` and `CompiledTraceMatchSpec` compile a
+  linted spec into a program with a literal slab and per-spec variable slots,
+  and run it with `db_prog_match`'s semantics: every guard BIF, OTP's
+  evaluation order, `'EXIT'` for a failing body call, and the trace forms. The
+  process a spec runs in is a `Host` (`self()`, `node/0,1`, the sequential
+  trace token, `{display, _}`, `{caller}`); `dreamvm-core-bif` supplies the
+  `match_spec_test/3` host, `dreamvm-ets` and `dreamvm-core-exec` the ETS and
+  trace-event hosts. Forms DREAM cannot run (`{process_dump}` and
+  `{current_stacktrace}` values, trace-flag changes, `get_seq_token` with an
+  active token) raise `notsup` from `match_spec_test/3` and leave a trace
+  event reported as a plain match; `{silent, _}` has no runtime flag to set
+  yet.
 - **Zero-AST streaming ETF and distribution wire engine (`etf_wire`).**
   Single-pass `v131` External Term Format encoder and decoder operating directly
   over `TurnRead<'_, '_>`, `&HeapMut<'_>`, and `SPACE_DETACHED`
@@ -145,7 +154,7 @@ Synchronous and sans-I/O.
 - `tests/bigint_and_compare_otp29.rs`: `BigInt` arithmetic/bitwise parity and
   OTP 29 total/arithmetic term ordering differentials against `erl`.
 - `tests/cold_resources_and_ets_otp29.rs`: `ColdResourceTable`, 4-mode ETS,
-  `update_counter`, and `DirectMatchSpec` differential parity against OTP 29.
+  `update_counter`, and match-spec differential parity against OTP 29.
 - `tests/cold_custody.rs`: last-custody retirement, explicit retire then custody
   drop retiring once, minor/promotion/full GC sweeps, heap drop, heap-to-heap,
   detached-row and read-back carriers, and Rust-holder identity.
