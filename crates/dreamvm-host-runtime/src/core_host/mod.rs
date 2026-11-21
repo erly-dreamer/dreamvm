@@ -11,7 +11,6 @@ pub mod homes;
 pub mod native_pool;
 
 pub use dreamvm_core_actor::GenCallFrom;
-#[cfg(feature = "beam")]
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::region::TurnRead;
 use dreamvm_core_word::{
