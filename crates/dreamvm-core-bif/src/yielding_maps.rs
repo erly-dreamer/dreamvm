@@ -8,7 +8,8 @@
 
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw};
-use dreamvm_core_heap::hamt::{HamtWalk, map_put_raw};
+use dreamvm_core_heap::hamt::{HamtWalk, alloc_hamt_from_pairs, map_put_raw};
+use dreamvm_core_heap::hamt_merge::{HamtMerge, MAP_MERGE_ITERATIONS_PER_RED, MergeSlice};
 use dreamvm_core_heap::region::HeapMut;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{
@@ -60,9 +61,6 @@ const MAP_LIST_ITERATIONS_PER_RED: u64 = 15;
 fn from_list_tenths_per_pair(n: u64) -> u64 {
     114 + 14 * u64::from(n.max(1).ilog2())
 }
-
-/// `maps:merge/2` bills a reduction for every few associations it puts.
-const MERGE_PUTS_PER_RED: u64 = 3;
 
 /// Reductions for `used` iterations, at least one.
 fn reductions(used: u64, per_red: u64) -> u32 {
@@ -370,15 +368,13 @@ impl CoreYieldingBif for MapList {
     }
 }
 
-/// `maps:merge(Map1, Map2)` where either map is a hash trie: puts each of
-/// `Map2`'s associations into `Map1`. Its roots are the map built so far and
-/// `Map2`.
+/// `maps:merge(Map1, Map2)` where either map is a hash trie, merged as OTP
+/// merges tries (`hashmap_merge`), a flatmap first made a trie as OTP's
+/// `map_merge_mixed` does. Its roots are the two tries, then the words the
+/// merge in progress holds.
 pub struct Merge {
-    walk: Option<HamtWalk>,
+    merge: HamtMerge,
 }
-
-const MERGED: usize = 0;
-const SOURCE: usize = 1;
 
 /// Whether a `maps:merge/2` of the maps `m1` and `m2` continues in slices.
 #[must_use]
@@ -386,11 +382,33 @@ pub fn merge_builds_in_slices(heap: &HeapMut<'_>, m1: RawWord, m2: RawWord) -> b
     is_hamt(heap, m1) || is_hamt(heap, m2)
 }
 
+/// `map` as a trie, and its size.
+fn as_trie(heap: &mut HeapMut<'_>, map: RawWord) -> Result<(RawWord, usize), BifErr> {
+    if is_hamt(heap, map) {
+        let tail = heap.object_tail(map, TAG_BOXED).ok_or(BifErr::BadMap)?;
+        let size = dreamvm_core_heap::hamt::hamt_head_size(tail).ok_or(BifErr::BadMap)?;
+        return Ok((map, size));
+    }
+    let pairs = crate::stdlib_ext::collect_map_pairs_in_heap(heap, map)?;
+    Ok((alloc_hamt_from_pairs(heap, &pairs), pairs.len()))
+}
+
 impl Merge {
-    /// Continues `maps:merge(m1, m2)` in slices; both are maps.
-    pub fn start<'call>(heap: &HeapMut<'_>, m1: RawWord, m2: RawWord) -> BifRet<'call> {
-        let walk = is_hamt(heap, m2).then(HamtWalk::new);
-        yield_core_bif(Box::new(Self { walk }), proc_words(&[m1, m2]))
+    /// Continues `maps:merge(m1, m2)` in slices; both are maps, and neither
+    /// is empty.
+    pub fn start<'call>(ctx: &mut BifCtx<'call>, m1: RawWord, m2: RawWord) -> BifRet<'call> {
+        let (a, size_a) = match as_trie(&mut ctx.heap, m1) {
+            Ok(t) => t,
+            Err(err) => return BifRet::err(err),
+        };
+        let (b, size_b) = match as_trie(&mut ctx.heap, m2) {
+            Ok(t) => t,
+            Err(err) => return BifRet::err(err),
+        };
+        let merge = HamtMerge::new(a, b, size_a, size_b);
+        let mut roots = proc_words(&[a, b]);
+        roots.extend(merge.words());
+        yield_core_bif(Box::new(Self { merge }), roots)
     }
 }
 
@@ -403,48 +421,30 @@ impl CoreYieldingBif for Merge {
         roots: &mut ProcWordVec,
         reductions_budget: u32,
     ) -> CoreYieldStep {
-        let source = roots[SOURCE];
-        let budget = u64::from(reductions_budget) * MERGE_PUTS_PER_RED;
-        let mut put = 0u64;
-        let mut pairs = Vec::new();
-        loop {
-            pairs.clear();
-            let more = match &mut self.walk {
-                Some(walk) => walk
-                    .next_node(&ctx.heap, source, |k, v| pairs.push((k, v)))
-                    .map_err(|_| BifErr::BadMap),
-                // A flatmap source has at most 32 associations, put at once.
-                None => crate::stdlib_ext::collect_map_pairs_in_heap(&ctx.heap, source).map(|p| {
-                    pairs = p;
-                    false
-                }),
-            };
-            let more = match more {
-                Ok(more) => more,
-                Err(err) => {
-                    return CoreYieldStep::Failed {
-                        err,
-                        culprit: source,
-                        reductions: reductions(put, MERGE_PUTS_PER_RED),
-                    };
-                }
-            };
-            for &(k, v) in &pairs {
-                if !put_into(&mut ctx.heap, roots, MERGED, k, v) {
-                    return bad_arg(reductions(put, MERGE_PUTS_PER_RED));
-                }
-                put += 1;
-            }
-            let reductions = reductions(put, MERGE_PUTS_PER_RED);
-            if !more {
-                return CoreYieldStep::Complete {
-                    result: roots[MERGED],
-                    reductions,
+        // A collection between slices moved the words the merge holds.
+        self.merge.set_words(&roots[MERGE_WORDS..]);
+        let iterations = u64::from(reductions_budget) * MAP_MERGE_ITERATIONS_PER_RED;
+        let (slice, used) = match self.merge.run(&mut ctx.heap, iterations) {
+            Ok(done) => done,
+            Err(_) => {
+                return CoreYieldStep::Failed {
+                    err: BifErr::BadMap,
+                    culprit: roots[0],
+                    reductions: reductions_budget,
                 };
             }
-            if put >= budget {
-                return CoreYieldStep::BudgetExhausted { reductions };
+        };
+        let reductions = u32::try_from(used / MAP_MERGE_ITERATIONS_PER_RED).unwrap_or(u32::MAX);
+        match slice {
+            MergeSlice::Done(result) => CoreYieldStep::Complete { result, reductions },
+            MergeSlice::Paused => {
+                roots.truncate(MERGE_WORDS);
+                roots.extend(self.merge.words());
+                CoreYieldStep::BudgetExhausted { reductions }
             }
         }
     }
 }
+
+/// Where a merge's own words start in its roots, after the two tries.
+const MERGE_WORDS: usize = 2;

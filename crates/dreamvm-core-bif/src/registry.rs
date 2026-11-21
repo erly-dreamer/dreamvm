@@ -1704,7 +1704,7 @@ fn cbif_maps_merge<'call>(
         return BifRet::err(BifErr::BadMap);
     }
     if crate::yielding_maps::merge_builds_in_slices(&env.ctx.heap, m1, m2) {
-        return crate::yielding_maps::Merge::start(&env.ctx.heap, m1, m2);
+        return crate::yielding_maps::Merge::start(env.ctx, m1, m2);
     }
     let merged = {
         let read = env.turn_read();

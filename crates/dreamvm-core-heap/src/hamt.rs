@@ -159,7 +159,7 @@ pub fn hamt_get_in_heap(
 }
 
 #[inline(always)]
-fn hamt_keys_eq_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool {
+pub(crate) fn hamt_keys_eq_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool {
     if ((a.0 | b.0) & 0b110) == 0 {
         a == b
     } else {
@@ -257,7 +257,7 @@ pub struct HamtWalk {
 const OTP_PATH_ELEM_BITS: u32 = 4;
 
 impl HamtWalk {
-    /// A walk from the trie's root node.
+    /// A walk from the trie's first leaf.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -332,9 +332,10 @@ impl HamtWalk {
         Some(path)
     }
 
-    /// Visits the leaves of the next pending node of the trie `root`; `false`
-    /// once the walk is complete. `Err` reports a malformed trie.
-    pub fn next_node(
+    /// Visits up to `max` more leaves of the trie `root`, in order, and
+    /// returns how many it visited; fewer than `max` only once the walk is
+    /// done. `Err` reports a malformed trie.
+    pub fn next_leaves(
         &mut self,
         heap: &HeapMut<'_>,
         root: RawWord,
@@ -391,36 +392,38 @@ impl HamtWalk {
                     break;
                 }
                 leaf(k, v);
+                visited += 1;
+                self.steps[d] += 1;
             } else {
-                let mut sub = path;
-                let depth = usize::from(path.len);
-                *sub.steps.get_mut(depth).ok_or(HeapErr::BadMap)? = i as u8;
-                sub.len += 1;
-                self.pending.push(sub);
+                if d >= HAMT_MAX_PATH {
+                    return Err(HeapErr::BadMap);
+                }
+                nodes[d + 1] = child;
+                self.steps[d + 1] = 0;
+                self.depth += 1;
             }
         }
-        Ok(true)
+        Ok(visited)
     }
 }
 
-/// The children of the trie node `node`.
+pub(crate) fn is_leaf(w: RawWord) -> bool {
+    (w.0 & TAG_MASK) == TAG_CONS || w.as_overflow_ref().map(|(t, _)| t) == Some(TAG_CONS)
+}
+
+/// The children of the trie node `node`: slots after a head's size word, or
+/// after an inner or collision node's header.
 pub fn hamt_children<'h>(heap: &'h HeapMut<'_>, node: RawWord) -> Result<&'h [RawWord], HeapErr> {
     let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
     let hdr = tail.first().ok_or(HeapErr::BadMap)?.0;
     if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
         return Err(HeapErr::BadMap);
     }
-    tail.get(1..1 + RawWord::hamt_child_len(hdr))
+    tail.get(RawWord::hamt_children_offset(hdr)..RawWord::hamt_node_words(hdr))
         .ok_or(HeapErr::BadMap)
 }
 
-impl Default for HamtWalk {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Allocates an empty HAMT root node (`bitmap = 0`, 1 word).
+/// Allocates an empty trie head (size `0`, no children), the start of a promotion.
 pub fn alloc_empty_hamt_raw(heap: &mut HeapMut<'_>) -> RawWord {
     alloc_hamt_node(heap, RawWord::hamt_head_header(0), &[RawWord::small(0)])
 }
@@ -603,18 +606,9 @@ fn hamt_insert_rec(
                 core::cmp::Ordering::Greater => {}
             }
         }
-        // OTP keeps a collision node's leaves in term order, so a map lists
-        // them the same way whatever order its keys were put in.
-        let mut at = updated.len();
-        for (i, slot) in updated.iter().enumerate() {
-            let leaf_key = read_leaf_kv(heap, *slot)?.0;
-            if crate::compare::beam_cmp_in_heap(heap, key, leaf_key, true).is_lt() {
-                at = i;
-                break;
-            }
-        }
         updated.insert(at, heap.alloc_cons(key, val));
-        return Ok((alloc_hamt_collision_node(heap, &updated), true));
+        let hdr = RawWord::hamt_collision_header(updated.len());
+        return Ok(Some((alloc_hamt_node(heap, hdr, &updated), true)));
     }
 
     let bitmap = RawWord::hamt_bitmap(hdr);
@@ -821,21 +815,11 @@ fn merge_two_leaves(
     h2: u64,
     shift: u32,
 ) -> RawWord {
-    if shift >= 30 && ((h1 >> 30) & 0x3) == ((h2 >> 30) & 0x3) {
-        let l1 = heap.alloc_cons(k1, v1);
-        let l2 = heap.alloc_cons(k2, v2);
-        let leaves = if crate::compare::beam_cmp_in_heap(heap, k2, k1, true).is_lt() {
-            [l2, l1]
-        } else {
-            [l1, l2]
-        };
-        return alloc_hamt_collision_node(heap, &leaves);
-    }
-    let idx1 = h1.unbounded_shr(shift) & 0x1F;
-    let idx2 = h2.unbounded_shr(shift) & 0x1F;
-    if idx1 == idx2 {
-        let child = merge_two_leaves(heap, k1, v1, h1, k2, v2, h2, shift + 5);
-        return alloc_hamt_bitmap_node(heap, 2, 1u32 << idx1, &[child]);
+    let mut chain = Vec::new();
+    let mut shift = shift;
+    while shift < 64 && (h1.unbounded_shr(shift) & 0xF) == (h2.unbounded_shr(shift) & 0xF) {
+        chain.push(1u16 << (h1.unbounded_shr(shift) & 0xF));
+        shift += 4;
     }
     let l1 = heap.alloc_cons(k1, v1);
     let l2 = heap.alloc_cons(k2, v2);
@@ -859,7 +843,10 @@ fn merge_two_leaves(
     node
 }
 
-fn read_leaf_kv(heap: &HeapMut<'_>, leaf: RawWord) -> Result<(RawWord, RawWord), HeapErr> {
+pub(crate) fn read_leaf_kv(
+    heap: &HeapMut<'_>,
+    leaf: RawWord,
+) -> Result<(RawWord, RawWord), HeapErr> {
     let Some(pair) = heap.object_tail(leaf, TAG_CONS).and_then(|s| s.get(..2)) else {
         return Err(HeapErr::BadMap);
     };
@@ -867,7 +854,7 @@ fn read_leaf_kv(heap: &HeapMut<'_>, leaf: RawWord) -> Result<(RawWord, RawWord),
 }
 
 /// Allocates a trie node: its header, then its words (a head's size word, then children).
-fn alloc_hamt_node(heap: &mut HeapMut<'_>, hdr: RawWord, words: &[RawWord]) -> RawWord {
+pub(crate) fn alloc_hamt_node(heap: &mut HeapMut<'_>, hdr: RawWord, words: &[RawWord]) -> RawWord {
     let any_overflow = words.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
     let total = 1 + words.len();
     let top = heap.young_top;
