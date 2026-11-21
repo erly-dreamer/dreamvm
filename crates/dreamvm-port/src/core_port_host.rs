@@ -806,6 +806,7 @@ impl CorePortHost {
     ///
     /// # Errors
     /// Returns [`CorePortErr`] if the arguments or options are invalid or spawning the port fails.
+    #[allow(clippy::too_many_arguments)]
     pub fn open_port_raw(
         &self,
         sched_home: u16,
@@ -1392,13 +1393,8 @@ impl CorePortHost {
         traces: &mut Vec<PortTrace>,
     ) -> Result<(), CorePortErr> {
         self.in_call(traces, |host| {
-            self.table.port_close_msg(
-                port,
-                caller_pid,
-                self.atoms.normal,
-                self.atoms.closed,
-                host,
-            )
+            self.table
+                .port_close_msg(port, caller_pid, self.atoms.normal, self.atoms.closed, host)
         })?;
         if let Ok(mut g) = self.metas.lock() {
             g.remove(&port.0);
@@ -1849,7 +1845,16 @@ fn deliver_framed_item(
         }
         FramedInboundItem::Line { eol, bytes } => {
             record_extra_input(metas, port, bytes.len());
-            deliver_port_line_data(table, trap_host, owner, port, eol, &bytes, binary_mode, atoms);
+            deliver_port_line_data(
+                table,
+                trap_host,
+                owner,
+                port,
+                eol,
+                &bytes,
+                binary_mode,
+                atoms,
+            );
         }
     }
 }

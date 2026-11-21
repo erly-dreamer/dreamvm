@@ -1237,7 +1237,10 @@ pub fn alloc_trace_ts(owner: &mut RegionOwner, dir: &PidSlotDirectory, kind: Tra
             RawWord::small((seq / 1_000_000) as i64),
             RawWord::small((seq % 1_000_000) as i64),
         ],
-        TraceTs::StrictMonotonic => vec![RawWord::small((seq * 10) as i64), RawWord::small(seq as i64)],
+        TraceTs::StrictMonotonic => vec![
+            RawWord::small((seq * 10) as i64),
+            RawWord::small(seq as i64),
+        ],
     };
     ensure_proc_vec_space(&mut owner.young, owner.young_top, 1 + elems.len());
     let idx = owner.young_top;

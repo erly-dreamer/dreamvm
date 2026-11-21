@@ -96,7 +96,9 @@ heap, and one causal message/monitor/link/alias contract.
   `port_connect`, `port_close`, bidirectional links, and `erlang:monitor(port,
   Port | Name)` whose `'DOWN'` carries the port or `{Name, Node}`) plus readiness
   token registration and owner-targeted wakeups for nonblocking socket and file
-  I/O traps.
+  I/O traps. Each port carries its tracer per trace session (`port_trace`):
+  the `ports`, `send`, and `'receive'` events of `erlang:trace(Port, ...)`,
+  built only for a traced port.
 - **Same-scheduler fast paths and flight recording (`ActorTable`, `observability`).**
   Uses `[Option<Actor>]::get_disjoint_mut` for zero-slab same-scheduler sends
   and exposes lock-free `FlightRing` (`FlightKind`) event capture.

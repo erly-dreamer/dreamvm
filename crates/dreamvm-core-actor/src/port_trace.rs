@@ -161,7 +161,9 @@ impl PortTraceEvent {
             };
             // `trace_port_send` names a receiver that no longer exists.
             let what = match self.args.get(1) {
-                Some(DetachedTerm::Immediate(to)) if self.what == ATOM_SEND && !dir.is_alive(*to) => {
+                Some(DetachedTerm::Immediate(to))
+                    if self.what == ATOM_SEND && !dir.is_alive(*to) =>
+                {
                     ATOM_SEND_TO_NON_EXISTING_PROCESS
                 }
                 _ => self.what,
@@ -228,9 +230,11 @@ pub fn data_message(port: RawWord, format: PortPacketFormat, bytes: &[u8]) -> De
             word(port),
             tuple_term(&[word(RawWord::atom(ATOM_DATA)), binary_term(bytes)]),
         ]),
-        PortPacketFormat::TcpPacket => {
-            tuple_term(&[word(RawWord::atom(ATOM_TCP)), word(port), binary_term(bytes)])
-        }
+        PortPacketFormat::TcpPacket => tuple_term(&[
+            word(RawWord::atom(ATOM_TCP)),
+            word(port),
+            binary_term(bytes),
+        ]),
     }
 }
 

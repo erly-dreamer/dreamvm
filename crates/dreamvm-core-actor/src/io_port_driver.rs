@@ -30,11 +30,11 @@ use dreamvm_core_word::{
 };
 
 use crate::Actor;
-use crate::port_trace::{self, PortTraceEvent, PortTracer};
 use crate::kernel::{
     DetachedTerm, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope,
     flush_monitor_down_from_mailbox, read_local_ref_id,
 };
+use crate::port_trace::{self, PortTraceEvent, PortTracer};
 
 /// Hard VM-wide port table ceiling (`SystemLimit`).
 pub const MAX_PORTS: usize = 65_536;
@@ -1352,9 +1352,19 @@ fn trace_receive(
     caller: RawWord,
     request: impl FnOnce() -> DetachedTerm,
 ) {
-    trace(host, port, tracers, port_trace::flags::RECEIVE, port_trace::ATOM_RECEIVE, || {
-        vec![port_trace::tuple_term(&[port_trace::word(caller), request()])]
-    });
+    trace(
+        host,
+        port,
+        tracers,
+        port_trace::flags::RECEIVE,
+        port_trace::ATOM_RECEIVE,
+        || {
+            vec![port_trace::tuple_term(&[
+                port_trace::word(caller),
+                request(),
+            ])]
+        },
+    );
 }
 
 /// `trace_port_send`: `{trace, Port, send, Msg, To}`.
@@ -1365,9 +1375,14 @@ fn trace_send(
     to: RawWord,
     msg: impl FnOnce() -> DetachedTerm,
 ) {
-    trace(host, port, tracers, port_trace::flags::SEND, port_trace::ATOM_SEND, || {
-        vec![msg(), port_trace::word(to)]
-    });
+    trace(
+        host,
+        port,
+        tracers,
+        port_trace::flags::SEND,
+        port_trace::ATOM_SEND,
+        || vec![msg(), port_trace::word(to)],
+    );
 }
 
 /// `{connect, NewOwner}`, the request `port_sig_connect` reports.
@@ -1387,7 +1402,9 @@ fn deliver_data(
     format: PortPacketFormat,
     data: &[u8],
 ) {
-    trace_send(host, port, tracers, owner, || port_trace::data_message(port, format, data));
+    trace_send(host, port, tracers, owner, || {
+        port_trace::data_message(port, format, data)
+    });
     host.deliver_port_data(owner, port, format, data);
 }
 
@@ -1847,9 +1864,14 @@ impl PortTable {
             let owner_home = owner_pid.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
             host.complete_io_trap(tid, port, owner_pid, owner_home);
         }
-        trace(host, port, &tracers, port_trace::flags::PORTS, port_trace::ATOM_CLOSED, || {
-            vec![reason.clone()]
-        });
+        trace(
+            host,
+            port,
+            &tracers,
+            port_trace::flags::PORTS,
+            port_trace::ATOM_CLOSED,
+            || vec![reason.clone()],
+        );
         for linked_raw in links {
             host.deliver_port_exit_term(RawWord(linked_raw), port, reason);
         }
@@ -1923,9 +1945,14 @@ impl PortTable {
             let owner_home = owner_pid.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
             host.complete_io_trap(tid, port, owner_pid, owner_home);
         }
-        trace(host, port, &tracers, port_trace::flags::PORTS, port_trace::ATOM_CLOSED, || {
-            vec![port_trace::word(RawWord::atom(atom_normal))]
-        });
+        trace(
+            host,
+            port,
+            &tracers,
+            port_trace::flags::PORTS,
+            port_trace::ATOM_CLOSED,
+            || vec![port_trace::word(RawWord::atom(atom_normal))],
+        );
         trace_send(host, port, &tracers, caller_pid, || {
             port_trace::word(RawWord::atom(atom_closed))
         });
@@ -2377,18 +2404,31 @@ impl PortTable {
             let (staged_packets, format, had_active) =
                 Self::collect_active_inbound_locked(&mut inner);
             slot.sync_probe(&inner);
-            (newly_linked, staged_packets, format, had_active, inner.tracers.clone())
+            (
+                newly_linked,
+                staged_packets,
+                format,
+                had_active,
+                inner.tracers.clone(),
+            )
         };
 
         if newly_linked {
             host.deliver_port_link(new_owner_pid, port);
-            trace(host, port, &tracers, port_trace::flags::PORTS, port_trace::ATOM_GETTING_LINKED, || {
-                vec![port_trace::word(new_owner_pid)]
-            });
+            trace(
+                host,
+                port,
+                &tracers,
+                port_trace::flags::PORTS,
+                port_trace::ATOM_GETTING_LINKED,
+                || vec![port_trace::word(new_owner_pid)],
+            );
         }
         // `port_sig_connect` reports the request and, for the BIF, the
         // `{Port, connected}` reply it does not send.
-        trace_receive(host, port, &tracers, caller_pid, || connect_request(new_owner_pid));
+        trace_receive(host, port, &tracers, caller_pid, || {
+            connect_request(new_owner_pid)
+        });
         trace_send(host, port, &tracers, caller_pid, || {
             port_trace::tuple_term(&[
                 port_trace::word(port),
@@ -2440,7 +2480,9 @@ impl PortTable {
             (staged, format, had_active, inner.tracers.clone())
         };
 
-        trace_receive(host, port, &tracers, caller_pid, || connect_request(new_owner_pid));
+        trace_receive(host, port, &tracers, caller_pid, || {
+            connect_request(new_owner_pid)
+        });
         trace_send(host, port, &tracers, caller_pid, || {
             port_trace::tuple_term(&[
                 port_trace::word(port),
@@ -2490,7 +2532,14 @@ impl PortTable {
             let (staged_packets, format, _) = Self::collect_active_inbound_locked(&mut inner);
             slot.sync_probe(&inner);
             let tracers = inner.tracers.clone();
-            (owner_pid, owner_home, had_buffered, staged_packets, format, tracers)
+            (
+                owner_pid,
+                owner_home,
+                had_buffered,
+                staged_packets,
+                format,
+                tracers,
+            )
         };
 
         let delivered = staged_packets.len();
@@ -2670,9 +2719,14 @@ impl PortTable {
         };
         host.deliver_port_link(pid, port);
         // `port_link`: only a new link is reported.
-        trace(host, port, &tracers, port_trace::flags::PORTS, port_trace::ATOM_GETTING_LINKED, || {
-            vec![port_trace::word(pid)]
-        });
+        trace(
+            host,
+            port,
+            &tracers,
+            port_trace::flags::PORTS,
+            port_trace::ATOM_GETTING_LINKED,
+            || vec![port_trace::word(pid)],
+        );
         Ok(())
     }
 
@@ -2702,9 +2756,14 @@ impl PortTable {
         }
         host.deliver_port_unlink(pid, port);
         // `port_unlink`: only a removed link is reported.
-        trace(host, port, &tracers, port_trace::flags::PORTS, port_trace::ATOM_GETTING_UNLINKED, || {
-            vec![port_trace::word(pid)]
-        });
+        trace(
+            host,
+            port,
+            &tracers,
+            port_trace::flags::PORTS,
+            port_trace::ATOM_GETTING_UNLINKED,
+            || vec![port_trace::word(pid)],
+        );
         Ok(())
     }
 
@@ -2808,7 +2867,8 @@ impl PortTable {
         if !inner.alive || inner.generation != generation {
             return None;
         }
-        let res = port_trace::set_tracing(&mut inner.tracers, session, on, mask, tracer, tracer_alive);
+        let res =
+            port_trace::set_tracing(&mut inner.tracers, session, on, mask, tracer, tracer_alive);
         slot.sync_probe(&inner);
         Some(res)
     }

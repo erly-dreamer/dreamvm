@@ -204,7 +204,10 @@ impl TraceRegistry {
 
     /// The tracing a session gives a new port, if any.
     pub fn new_ports_of(&self, session: Option<i64>) -> Option<PortTracer> {
-        self.new_ports.iter().find(|t| t.session == session).copied()
+        self.new_ports
+            .iter()
+            .find(|t| t.session == session)
+            .copied()
     }
 
     /// Every receiver of `busy_port` (or `busy_dist_port`) monitor events.

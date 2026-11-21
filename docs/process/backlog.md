@@ -77,10 +77,8 @@ instrumentation in the executors. The ignored `planned_*` tests in
 
 ### Close the remaining port link and backend gaps
 
-`dream_port_lifecycle_diff` still fails the `traces` probe of the link cohort:
-`erlang:trace(Port, true, [ports, ..])` and `trace_delivered/1` belong to the
-trace re-port. `process_info(Pid, monitored_by)` and `monitors` for another
-process are still empty lists. The `dream_inet_deliver_port_diff`,
+`process_info(Pid, monitored_by)` and `monitors` for another process are
+still empty lists. The `dream_inet_deliver_port_diff`,
 `dream_inet_reuseport_diff` and `dream_inet_controlling_process_flush_diff`
 probes open sockets through `gen_udp_socket` because DREAM seeds
 `inet_backend = socket`, where OTP defaults to the inet driver.
@@ -126,12 +124,13 @@ What the work needs, found while reading `prim_inet.erl`:
   `dream_inet_controlling_process_flush_diff` and the `gen_tcp`/`gen_udp`
   corpus pass against OTP.
 
-### Fix port tracing and spawn driver names
+### Open spawn driver names
 
-`dream_port_trace_lifecycle_diff` compares port tracing against the pinned OTP
-and is `#[ignore]`d as known-red: `open_port({spawn, "tcp_inet"}, ..)` runs the
-name as an OS command instead of opening OTP's driver, and `erlang:trace/3`
-rejects ports and `new_ports`. Fix both, then remove the `ignore`.
+`dream_port_trace_lifecycle_diff::port_tracer_lifecycle_matches_pinned_otp` is
+`#[ignore]`d as known-red: `open_port({spawn, "tcp_inet"}, ..)` runs the name
+as an OS command instead of opening OTP's driver. Port tracing itself matches
+OTP (`port_trace_events_match_pinned_otp`). Remove the `ignore` once the
+`tcp_inet` driver opens by name.
 
 <a id="1-the-interop-buildout"></a>
 
@@ -223,8 +222,8 @@ map under `docs/perf/`.
   - maintain smoke tests for `observer_cli` and `etop`;
   - qualify the optional custom meta callback ABI against pinned OTP before
     extending the mandatory `enabled/3` and `trace/5` contract;
-  - implement concrete port trace targets and event behavior for accepted
-    `ports`, `running_procs`, `running_ports`, and `scheduler_id` flags;
+  - implement event behavior for the accepted `running_procs`,
+    `running_ports`, and `scheduler_id` flags;
   - keep process trace-session state ordered across explicit, `new`, spawn, and
     link inheritance, match-spec `silent` updates, and session destruction per
     [`beam-observability-surface.md`](../design/observability/beam-observability-surface.md)

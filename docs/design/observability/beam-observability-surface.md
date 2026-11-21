@@ -240,9 +240,10 @@ backlog](../../process/backlog.md). The limits that affect this design are:
   process and built-in `erl_tracer` tuple replacements target the triggering
   event too. Removal of the originating association during evaluation remains
   unqualified and is an explicit refusal instead of stale-destination delivery.
-- A concrete port trace target is accepted but does not install live port
-  tracing. The `ports`, `running_procs`, `running_ports`, and `scheduler_id`
-  flags are stored and read back without their corresponding event behavior.
+- A traced port reports its `ports`, `send`, and `'receive'` events, and
+  `new_ports` defaults reach every port opened afterwards. The `running_procs`,
+  `running_ports`, and `scheduler_id` flags are stored and read back without
+  their corresponding event behavior.
 - Custom meta tracer modules use the mandatory `enabled/3` and `trace/5`
   callbacks. The optional meta callback ABI has no accepted compatibility
   proof yet.

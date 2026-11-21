@@ -1688,7 +1688,13 @@ fn eval_erlang_trace(
                     crate::beam_ops::EmulatorLogLevel::Error,
                     "** can only have one tracer per process\n",
                 );
-                Err(raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG)))
+                Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ))
             }
             None => Err(raise_beam_error(
                 env,
@@ -1716,12 +1722,11 @@ fn eval_erlang_trace(
         let names_ports = matches!(spec, "ports" | "existing_ports" | "new_ports");
         let names_procs = matches!(spec, "processes" | "existing_processes" | "new_processes");
         let has_modifiers = otp_mask & flags::TRACEE_MODIFIER_FLAGS != 0;
-        let mut procs =
-            otp_mask & (flags::PROCESS_TRACEE_FLAGS & !flags::TRACEE_MODIFIER_FLAGS) != 0
-                && !names_ports;
-        let mut ports =
-            otp_mask & (flags::PORT_TRACEE_FLAGS & !flags::TRACEE_MODIFIER_FLAGS) != 0
-                && !names_procs;
+        let mut procs = otp_mask & (flags::PROCESS_TRACEE_FLAGS & !flags::TRACEE_MODIFIER_FLAGS)
+            != 0
+            && !names_ports;
+        let mut ports = otp_mask & (flags::PORT_TRACEE_FLAGS & !flags::TRACEE_MODIFIER_FLAGS) != 0
+            && !names_procs;
         if has_modifiers {
             procs |= !names_ports;
             ports |= !names_procs;
@@ -1752,7 +1757,10 @@ fn eval_erlang_trace(
             matches += pids.len() as i64;
         }
         if existing && ports {
-            let live = kctx.dir.subsystems().map_or_else(Vec::new, |s| s.live_ports());
+            let live = kctx
+                .dir
+                .subsystems()
+                .map_or_else(Vec::new, |s| s.live_ports());
             for port in live {
                 if let Some(Ok(())) = set_port_trace(kctx, port) {
                     matches += 1;
@@ -1765,11 +1773,11 @@ fn eval_erlang_trace(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .change_new_ports(
-                session,
-                how,
-                otp_mask & flags::PORT_TRACEE_FLAGS,
-                port_tracer,
-            );
+                    session,
+                    how,
+                    otp_mask & flags::PORT_TRACEE_FLAGS,
+                    port_tracer,
+                );
         }
         return Ok(RawWord::small(matches));
     }

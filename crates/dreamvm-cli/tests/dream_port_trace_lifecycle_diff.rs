@@ -8,16 +8,10 @@
 //! and pid identities are reduced to shapes so the two runtimes compare term
 //! for term. The `tcp_inet` driver performs no socket traffic.
 //!
-//! KNOWN-RED, two divergences on the core runtime:
-//!
-//! - `erlang:open_port({spawn, "tcp_inet"}, ..)` runs `tcp_inet` as an OS
-//!   command (`/bin/sh: tcp_inet: command not found`) instead of opening
-//!   OTP's driver of that name. Owner: `dreamvm-port` / `dreamvm-host-runtime`.
-//! - `erlang:trace/3` on a Port or on `new_ports` and `erlang:trace_info/2`
-//!   for `new_ports` or a Port raise `badarg`, so no port trace event is ever
-//!   delivered. Owner: the trace operations in `dreamvm-core-exec`.
-//!
-//! Remove the `ignore` when both are fixed.
+//! KNOWN-RED on the core runtime: `erlang:open_port({spawn, "tcp_inet"}, ..)`
+//! runs `tcp_inet` as an OS command (`/bin/sh: tcp_inet: command not found`)
+//! instead of opening OTP's driver of that name. Owner: the `tcp_inet` core
+//! port driver in `dreamvm-port`. Remove the `ignore` when it opens by name.
 //!
 //! `port_trace_events_match_pinned_otp` traces a `/bin/cat` port instead, so it
 //! runs without `tcp_inet`: every `ports`, `send` and `'receive'` event of a
@@ -81,7 +75,7 @@ main() ->
 "#;
 
 #[test]
-#[ignore = "KNOWN-RED: spawn driver names (tcp_inet) and port tracing (erlang:trace on ports/new_ports) are not implemented on the core runtime"]
+#[ignore = "KNOWN-RED: open_port({spawn, \"tcp_inet\"}, ..) runs an OS command instead of the tcp_inet driver"]
 fn port_tracer_lifecycle_matches_pinned_otp() {
     let Some(otp_root) = otp_root() else {
         return;

@@ -14,10 +14,10 @@ use dreamvm_core_actor::trace_registry::{ProfileTimestamp, ShardControl};
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
-    FlightRing, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OutboundMsg,
-    PendingSpawn, PidSlotDirectory, ServiceHome, ServiceHomeObj, SignalEnvelope, SignalFoldResult,
-    SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal, ThreadBridge, ThreadCtx,
-    ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
+    FlightRing, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OriginMonitor,
+    OutboundMsg, PendingSpawn, PidSlotDirectory, ServiceHome, ServiceHomeObj, SignalEnvelope,
+    SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal, ThreadBridge,
+    ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
     TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id, fold_signal_into_actor,
     gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
 };
@@ -813,10 +813,9 @@ fn eval_link_bif(
     };
     if target.as_port().is_some() {
         let mut traces = Vec::new();
-        let res = kctx
-            .dir
-            .subsystems()
-            .map_or(Err(ATOM_BADARG), |s| s.link_port(target, env.self_pid, &mut traces));
+        let res = kctx.dir.subsystems().map_or(Err(ATOM_BADARG), |s| {
+            s.link_port(target, env.self_pid, &mut traces)
+        });
         crate::trace_ops::push_port_traces(kctx, traces);
         return match res {
             Ok(()) => {
@@ -1299,7 +1298,13 @@ pub fn try_eval_kernel_bif<'code>(
                 let mon_ref_id = alloc_kernel_ref_id();
                 let Some(port) = port else {
                     return Some(Ok(enqueue_named_noproc_down(
-                        env, kctx, mon_ref_id, ATOM_PORT, name, false,
+                        env,
+                        kctx,
+                        mon_ref_id,
+                        RawWord::atom(dreamvm_core_word::ATOM_DOWN),
+                        ATOM_PORT,
+                        name,
+                        false,
                     )));
                 };
                 if let Some(subs) = kctx.dir.subsystems()
@@ -1633,50 +1638,16 @@ pub fn try_eval_kernel_bif<'code>(
                 if let Some(cold) = env.cold_suspended.as_mut() {
                     cold.active_aliases.retain(|&r| r != mon_ref_id);
                 }
-                let node_atom = {
-                    let cur = kctx.dir.local_node_atom();
-                    if cur != 0 {
-                        cur
-                    } else {
-                        env.atoms
-                            .map_or(ATOM_UNDEFINED, |a| a.intern("nonode@nohost"))
-                    }
-                };
                 let down_tag = tag_word.unwrap_or(RawWord::atom(dreamvm_core_word::ATOM_DOWN));
-                env.saved_words.push(down_tag);
-                let name_obj = alloc_tuple_gc(
+                return Some(Ok(enqueue_named_noproc_down(
                     env,
-                    &[RawWord::atom(named_target_atom), RawWord::atom(node_atom)],
-                );
-                env.saved_words.push(name_obj);
-                if env.heap.young_top + 8 > env.heap.young.len() {
-                    gc_turn_roots(env, None, 8);
-                }
-                let popped_obj = env.saved_words.pop().unwrap_or(name_obj);
-                let down_tag = env.saved_words.pop().unwrap_or(down_tag);
-                let top = env.heap.young_top;
-                env.heap.young[top] = RawWord::local_ref_header();
-                env.heap.young[top + 1] = RawWord(mon_ref_id);
-                let ref_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
-                env.heap.young[top + 2] = RawWord::tuple_header(5);
-                env.heap.young[top + 3] = down_tag;
-                env.heap.young[top + 4] = ref_w;
-                env.heap.young[top + 5] = RawWord::atom(ATOM_PROCESS);
-                env.heap.young[top + 6] = popped_obj;
-                env.heap.young[top + 7] = RawWord::atom(kctx.dir.atom_noproc);
-                let down_t = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2);
-                env.heap.young_top = top + 8;
-                if alias_prio {
-                    env.mailbox.push_priority(
-                        *env.msg_head,
-                        env.prio_save_cursor,
-                        env.save_cursor,
-                        down_t,
-                    );
-                } else {
-                    env.mailbox.push_back(down_t);
-                }
-                return Some(Ok(ref_w));
+                    kctx,
+                    mon_ref_id,
+                    down_tag,
+                    ATOM_PROCESS,
+                    named_target_atom,
+                    alias_prio,
+                )));
             }
             let ref_w = alloc_local_ref_gc(env, mon_ref_id);
             Some(Ok(ref_w))
@@ -5651,28 +5622,33 @@ fn enqueue_named_noproc_down(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &KernelTurnCtx<'_>,
     mon_ref_id: u64,
+    down_tag: RawWord,
     kind: u32,
     name: u32,
     priority: bool,
 ) -> RawWord {
-    let name_obj = alloc_tuple_gc(
-        env,
-        &[
-            RawWord::atom(name),
-            RawWord::atom(kctx.dir.local_node_atom()),
-        ],
-    );
+    let node_atom = match kctx.dir.local_node_atom() {
+        0 => env
+            .atoms
+            .map_or(ATOM_UNDEFINED, |a| a.intern("nonode@nohost")),
+        node => node,
+    };
+    // `down_tag` may be a heap term (`{tag, Tag}`), so it stays rooted across both
+    // allocations.
+    env.saved_words.push(down_tag);
+    let name_obj = alloc_tuple_gc(env, &[RawWord::atom(name), RawWord::atom(node_atom)]);
     env.saved_words.push(name_obj);
     if env.heap.young_top + 8 > env.heap.young.len() {
         gc_turn_roots(env, None, 8);
     }
     let name_obj = env.saved_words.pop().unwrap_or(name_obj);
+    let down_tag = env.saved_words.pop().unwrap_or(down_tag);
     let top = env.heap.young_top;
     env.heap.young[top] = RawWord::local_ref_header();
     env.heap.young[top + 1] = RawWord(mon_ref_id);
     let ref_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
     env.heap.young[top + 2] = RawWord::tuple_header(5);
-    env.heap.young[top + 3] = RawWord::atom(dreamvm_core_word::ATOM_DOWN);
+    env.heap.young[top + 3] = down_tag;
     env.heap.young[top + 4] = ref_w;
     env.heap.young[top + 5] = RawWord::atom(kind);
     env.heap.young[top + 6] = name_obj;

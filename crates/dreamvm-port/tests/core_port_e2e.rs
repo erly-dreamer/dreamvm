@@ -332,7 +332,8 @@ fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
             )
             .expect("spawn nouse_stdio");
         assert_eq!(
-            host.port_command(port_34, owner_pid, b"fd34", 0, &mut Vec::new()).unwrap(),
+            host.port_command(port_34, owner_pid, b"fd34", 0, &mut Vec::new())
+                .unwrap(),
             PortCmdResult::SyncOk
         );
         let fd34_msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 1, Duration::from_secs(2));
