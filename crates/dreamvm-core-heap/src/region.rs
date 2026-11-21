@@ -1717,6 +1717,9 @@ impl RegionOwner {
         free_before: usize,
         in_fragment: bool,
     ) {
+        // An external fun decoded from the external format is a heap closure here and
+        // its export entry's literal fun in OTP, which a copy does not count, so a
+        // measured copy can be smaller in OTP. It charges no surplus.
         let surplus = match otp_surplus {
             Some(surplus) => surplus,
             None => self.otp_copy_words(root).saturating_sub(words),

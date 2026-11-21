@@ -5110,4 +5110,30 @@ mod message_copy_tests {
         assert_eq!((dst.fragment_words, dst.young.len()), (2, 3 + 2));
         assert_eq!(dst.fragment_otp_words(), 3);
     }
+
+    /// An external fun decoded from the external format is a heap closure here; OTP's
+    /// is its export entry's literal fun, which a copy does not count.
+    #[test]
+    fn a_decoded_external_fun_charges_no_surplus() {
+        let mut sender = RegionOwner::with_capacity(16, 0);
+        let (fun, _) = sender
+            .with_heap_mut(|heap| {
+                heap.alloc_closure(
+                    dreamvm_core_word::CLOSURE_FLAG_EXT_FUN,
+                    (1 << 32) | 2,
+                    &[RawWord::small(0)],
+                )
+            })
+            .expect("room for the fun");
+        let message = DetachedTerm::from_owner(&mut sender, fun);
+        let words = message.heap_words();
+        let mut receiver = RegionOwner::with_capacity(words + 1, 0);
+        message.materialize_message(&mut receiver, 0);
+        assert_eq!(receiver.young_top, words);
+        assert_eq!(
+            receiver.young_otp_words(),
+            words,
+            "no surplus and no underflow"
+        );
+    }
 }
