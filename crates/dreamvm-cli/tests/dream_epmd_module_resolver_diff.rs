@@ -236,3 +236,63 @@ fn custom_epmd_module_resolves_dials_like_otp() {
          DREAM stderr: {dream_err:?}",
     );
 }
+
+/// `net_kernel` killed in the middle of its start, while the `epmd_module` is
+/// registering the node, takes its half-started distribution with it: the start
+/// fails, the VM is not alive, and a later `net_kernel:start/1` succeeds.
+#[test]
+fn net_kernel_killed_mid_start_releases_its_node_like_otp() {
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+    let directory = support::tempdir("epmd-module-killed-start");
+    std::fs::write(
+        directory.join("address_resolver_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("address_resolver_probe"),
+    )
+    .expect("write resolver probe");
+    let script = "Me=self(), \
+         ok=application:set_env(kernel,epmd_module,address_resolver_probe), \
+         ok=application:set_env(kernel,resolver_observer,Me), \
+         ok=application:set_env(kernel,resolver_register,block), \
+         spawn(fun() -> Me ! {first, net_kernel:start([stuck_probe,shortnames])} end), \
+         K=receive {register_node,Pid} -> Pid after 10000 -> exit(no_register) end, \
+         Registering=(K=:=whereis(net_kernel)), \
+         exit(K,kill), \
+         First=receive {first,R} -> element(1,R) after 10000 -> first_timeout end, \
+         AliveAfterKill=is_alive(), \
+         ok=application:unset_env(kernel,resolver_register), \
+         Second=element(1,net_kernel:start([stuck_probe,shortnames])), \
+         Named=(hd(string:split(atom_to_list(node()),\"@\"))=:=\"stuck_probe\"), \
+         ok=net_kernel:stop(), \
+         io:format(\"STUCK=~w~n\",[{Registering,First,AliveAfterKill,Second,Named,is_alive()}]), \
+         halt().";
+    let run = |label: &str, mut cmd: Command| {
+        cmd.current_dir(&directory)
+            .args(["-noshell", "-pa", ".", "-eval", script]);
+        let out = checked_output(label, &mut cmd, Duration::from_secs(45));
+        let line = out
+            .stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("STUCK=").map(str::to_owned));
+        (line, out.stderr)
+    };
+    let (otp, otp_err) = run("OTP killed start", Command::new(otp_root.join("bin/erl")));
+    assert_eq!(
+        otp.as_deref(),
+        Some("{true,error,false,ok,true,false}"),
+        "OTP sanity: a net_kernel killed mid-start no longer behaves as pinned.\nstderr: {otp_err:?}"
+    );
+    let mut dream_cmd = Command::new(support::dream_bin());
+    dream_cmd
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .arg("erl");
+    let (dream, dream_err) = run("DREAM killed start", dream_cmd);
+    assert_eq!(
+        dream, otp,
+        "DREAM kept a half-started node after its net_kernel was killed mid-start.\n\
+         DREAM stderr: {dream_err:?}"
+    );
+}

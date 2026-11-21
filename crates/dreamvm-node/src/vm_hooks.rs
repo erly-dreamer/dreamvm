@@ -574,6 +574,10 @@ impl DistSlot {
         started: Result<StartedNode, NodeStartError>,
     ) {
         let mut state = lock_dist(&self.state);
+        if state.starting != Some(caller_pid) {
+            // The `net_kernel` that asked died while the node was starting.
+            return;
+        }
         state.starting = None;
         let started = match started {
             Ok(started) => started,
@@ -638,6 +642,10 @@ impl DistSlot {
         prepared: Result<PreparedNode, NodeStartError>,
     ) {
         let mut state = lock_dist(&self.state);
+        if state.starting != Some(caller_pid) {
+            // The `net_kernel` that asked died while the node was being prepared.
+            return;
+        }
         let reply = match prepared {
             Ok(prepared) => {
                 let node_atom = self.atoms.intern(prepared.node.local_name().as_str());
@@ -1035,9 +1043,17 @@ impl CoreSubsystemHooks for NodeVmHooks {
         reason: &DetachedTerm,
         seq_token: Option<&DetachedSeqTraceToken>,
     ) {
-        lock_dist(&self.dist.state)
-            .node_monitors
-            .retain(|&(pid, _)| pid != dead_pid);
+        {
+            let mut state = lock_dist(&self.dist.state);
+            state.node_monitors.retain(|&(pid, _)| pid != dead_pid);
+            if state.starting == Some(dead_pid) {
+                // The `net_kernel` bringing a node up died before publishing it, as
+                // OTP's half-started distribution dies with its `net_kernel`: the
+                // listener and EPMD lease close, and a later start begins afresh.
+                state.starting = None;
+                state.pending = None;
+            }
+        }
         if let Some(node) = self.node() {
             node.notify_local_process_exit(dead_pid, reason.clone(), seq_token.cloned());
         }
@@ -1783,13 +1799,8 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 self.dist.reply(caller_pid, reply_ref_id, DistReply::Ok);
                 return Ok(());
             }
-            if let Some(owner) = state.starting {
-                if self.dir.is_alive(owner) {
-                    return Err(atoms.intern("already_started"));
-                }
-                // Its `net_kernel` died mid-start: nothing will publish or release
-                // the node it was binding, so this start replaces it.
-                state.pending = None;
+            if state.starting.is_some() {
+                return Err(atoms.intern("already_started"));
             }
             if self.dist.bringup.is_none() || self.tokio_handle.is_none() {
                 return Err(atoms.intern("not_supported"));

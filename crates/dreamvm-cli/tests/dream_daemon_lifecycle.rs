@@ -277,7 +277,27 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
     );
 }
 
-/// Spawn the daemon as a real long-lived process, let it come up, send SIGTERM,
+/// Whether the health probe at `addr` answers `/readyz` with `200`.
+#[cfg(unix)]
+fn readyz_ok(addr: &str) -> bool {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let Ok(mut stream) =
+        TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(100))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut response = String::new();
+    stream
+        .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .is_ok()
+        && stream.read_to_string(&mut response).is_ok()
+        && response.starts_with("HTTP/1.1 200")
+}
+
+/// Spawn the daemon as a real long-lived process, wait for readiness, send SIGTERM,
 /// and assert it exits cleanly (orderly shutdown). Unix-only (uses /bin/kill).
 #[cfg(unix)]
 #[test]
@@ -290,19 +310,31 @@ fn daemon_boots_then_shuts_down_cleanly_on_sigterm() {
     // No node name -> non-distributed mode: boots the substrate and idles until
     // signalled, with no EPMD dependency (keeps the test hermetic). The seeders
     // and config resolution still run on this path.
+    let probe = format!("127.0.0.1:{}", dreamvm_test_toolchain::free_port());
     let mut child = Command::new(&bin)
-        .arg("daemon")
+        .args(["daemon", "--healthz-addr", &probe])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn daemon");
 
-    // Give it a moment to boot and reach the idle wait.
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(
-        child.try_wait().expect("try_wait").is_none(),
-        "daemon must still be running before the signal"
-    );
+    // Signal only once the daemon reports readiness: a SIGTERM during boot
+    // cancels the boot instead of running the orderly serve-loop shutdown.
+    let ready_by = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "daemon must still be running before the signal"
+        );
+        if readyz_ok(&probe) {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_by,
+            "daemon never published readiness"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     // Send SIGTERM via /bin/kill (no extra crate dependency).
     let pid = child.id().to_string();

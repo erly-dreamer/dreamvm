@@ -281,10 +281,12 @@ fn run_core_node_inner(
 
     let mut boot_flags = boot_init_flags;
     let mut post_boot_flags = final_init_flags;
-    // OTP's `erl_epmd` finds EPMD through the `-epmd_port` init flag, which erlexec
-    // derives from `ERL_EPMD_PORT` (`erl_epmd:get_epmd_port/0`), and takes a fixed
-    // listen port without EPMD from `-erl_epmd_port` (`erl_epmd_node_listen_port/0`),
-    // which is how DREAM's `ERL_DIST_PORT` reaches it.
+    // OTP's `erl_epmd` finds EPMD through the `-epmd_port` init flag
+    // (`erl_epmd:get_epmd_port/0`), which erlexec adds from `ERL_EPMD_PORT`
+    // (`erts/etc/common/erlexec.c`, `add_epmd_port/0`). It takes a fixed listen
+    // port without EPMD from `-erl_epmd_port` (`erl_epmd_node_listen_port/0`),
+    // which is how DREAM's `ERL_DIST_PORT` extension (no erlexec counterpart)
+    // reaches it.
     let epmd_port = epmd_port_override.or(config.dist.epmd.map(|addr| addr.port()));
     let derived = [
         ("epmd_port", epmd_port),

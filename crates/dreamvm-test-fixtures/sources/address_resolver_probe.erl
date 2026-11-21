@@ -15,8 +15,16 @@ start_link() ->
 listen_port_please(_Name, _Host) ->
     {ok, 0}.
 
+%% `resolver_register` set to `block` holds registration until the process is
+%% killed, so a test can stop `net_kernel` in the middle of its start.
 register_node(_Name, _Port, _Family) ->
-    {ok, 1}.
+    case application:get_env(kernel, resolver_register) of
+        {ok, block} ->
+            notify({register_node, self()}),
+            receive after infinity -> ok end;
+        _ ->
+            {ok, 1}
+    end.
 
 address_please(Name, Host, Family) ->
     notify({address_please, self(), Name, Host, Family}),

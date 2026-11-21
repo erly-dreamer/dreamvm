@@ -7,12 +7,12 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-21T06:27:01Z"
-git_commit       = "b8e5c2db16d1827fbb6ae768bb08ab6f530f24d3"
+generated_at     = "2026-11-21T06:49:05Z"
+git_commit       = "faab3e3c4b883dde0490d746dd1a87d6f71f5a66"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
-address_resolver_probe = "f45de8aef13409dccd97478593194da71e2acdf8491f65e28a84e9806b39ca8a"
+address_resolver_probe = "a0f0f93c863c5ddfa74296fc4a24fa8992e04601b27a6bf937d16cc4ddcf7a66"
 apply_intercept_dispatch_test = "170b0185c5348e54690e1453c49504328cb5547276b954b894a1163a0ddb4767"
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
 auth_initialization_order = "c1d22afb66daa3b24225d0a7a8d772c86981f6f49ffda4be6e4f8b9535a5d9b3"
