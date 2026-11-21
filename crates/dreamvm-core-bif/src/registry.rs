@@ -1237,6 +1237,7 @@ impl<'turn> BrandHelper<'turn> for BrandWord<'turn> {
 }
 
 fn flatten_iolist(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
+    use dreamvm_core_heap::binary::read_binary_bytes_any_offset;
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(mut cur) = stack.pop() {
@@ -1258,14 +1259,15 @@ fn flatten_iolist(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
             } else if h.tag() == TAG_CONS {
                 cur = h;
             } else {
-                let bv = read_binary(read, read.brand(h))?;
-                out.extend_from_slice(bv.as_slice());
+                // A byte-sized binary may sit at any bit offset.
+                let bytes = read_binary_bytes_any_offset(read, read.brand(h))?;
+                out.extend_from_slice(&bytes);
                 cur = RawWord::nil();
             }
         }
         if !cur.is_nil() {
-            let bv = read_binary(read, read.brand(cur))?;
-            out.extend_from_slice(bv.as_slice());
+            let bytes = read_binary_bytes_any_offset(read, read.brand(cur))?;
+            out.extend_from_slice(&bytes);
         }
     }
     Some(out)
