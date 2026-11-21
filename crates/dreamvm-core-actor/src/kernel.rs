@@ -435,7 +435,7 @@ impl DetachedTerm {
 
     /// The words materializing `self` allocates on a heap at most: a slab can also
     /// hold objects its root does not reach. Copies of literals out of an area being
-    /// released come on top ([`LiteralRescue`]).
+    /// released come on top.
     #[must_use]
     pub fn heap_words(&self) -> usize {
         match self {

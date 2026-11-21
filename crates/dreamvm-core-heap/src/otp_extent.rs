@@ -87,7 +87,7 @@ impl OtpExtent {
 /// keeps such a message's fragments with the message, outside `MBUF_SIZE`, until a
 /// receive moves exactly that message's fragments to the process
 /// (`erts_save_message_in_proc`, erl_message.c). A collection absorbs every fragment,
-/// so it [clears](Self::clear) them all. Boxed, as only an off-heap queue uses it.
+/// so it clears them all. Boxed, as only an off-heap queue uses it.
 #[derive(Debug, Default)]
 pub struct QueuedFragments(Option<Box<QueuedShares>>);
 
