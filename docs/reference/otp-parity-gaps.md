@@ -294,6 +294,11 @@ Not parity gaps, but durable ownership boundaries:
   `erts_internal:create_dist_channel/3` returns `badarg` as OTP does when no
   true `net_kernel` runs. `crates/dreamvm-cli/tests/dream_dist_bif_diff.rs`
   compares all of it with the pinned OTP.
+- SCTP through the classic inet driver: DREAM links in `tcp_inet` and
+  `udp_inet` but not `sctp_inet`, so `gen_sctp:open/0,1,2` answers
+  `{error, eprotonosupport}` and `open_port({spawn_driver, "sctp_inet"}, _)`
+  raises `badarg`. That is what OTP does on a host whose kernel lacks SCTP; on
+  a host with SCTP, OTP opens the socket.
 - C-BEAM internal observability: `runnable_ports`, lock counting,
   DTrace/SystemTap (ADR 0016).
 - Ephemeral mid-turn GC status: OTP's `process_info(Pid, status)` can observe
