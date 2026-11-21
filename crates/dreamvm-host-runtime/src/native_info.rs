@@ -24,7 +24,9 @@ use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifRet, BifVal};
 use dreamvm_core_word::RawWord;
 
-use dreamvm_nif::imports::{BeamImportRegistration, registered_imports};
+use dreamvm_nif::imports::BeamImportRegistration;
+#[cfg(feature = "beam")]
+use dreamvm_nif::imports::registered_imports;
 
 #[cfg(feature = "beam")]
 use crate::core_host::lookup_atom_existing;

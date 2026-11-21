@@ -1048,14 +1048,15 @@ mod tests {
             }))
             .unwrap();
         let target = process.pid();
-        let (armed, armed_rx) = std::sync::mpsc::channel();
         let (reason, reason_rx) = std::sync::mpsc::channel();
         let observer = vm
             .node()
             .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
                 let _monitor = context.monitor(&target).unwrap();
                 context.ready();
-                armed.send(()).unwrap();
+                // Signals between one pair of processes stay ordered, so the
+                // fault this send triggers reaches the monitor, never `noproc`.
+                context.send(&target, ()).await.unwrap();
                 while let Some(delivery) = context.recv::<()>().await {
                     if let Delivery::Down { reason: source, .. } = delivery {
                         reason.send(source.decode::<(Atom, String)>()).unwrap();
@@ -1065,8 +1066,6 @@ mod tests {
                 Ok(())
             }))
             .unwrap();
-        armed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        process.send_blocking(()).unwrap();
         let value = reason_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
