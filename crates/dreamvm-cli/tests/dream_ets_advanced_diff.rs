@@ -23,7 +23,8 @@
 //!   (regression lock for the missing-NIF gap), failure atomicity, and
 //!   keypos/out-of-range badarg.
 //! - `new/2`: atom-only names and the `{heir, Pid}` shorthand's silent
-//!   ownership transfer.
+//!   ownership transfer. An owner's exit passes its tables to their heirs
+//!   before its links and monitors fire.
 //! - `select_replace/2`: atomic CAS via match-spec, key-change badarg,
 //!   `ordered_set` + `bag` behaviour.
 //! - `select/3` + `match/3` + `match_object/3` continuation drain (paged to
@@ -129,6 +130,33 @@ table_creation() ->
         after 3000 ->
             create_timeout
         end
+    end),
+    %% The owner's exit hands the table over before its links and monitors
+    %% fire, so the heir's 'ETS-TRANSFER' precedes the owner's 'EXIT' and 'DOWN'.
+    p("heir_transfer_precedes_exit_signals", fun() ->
+        Parent = self(),
+        spawn(fun() ->
+            process_flag(trap_exit, true),
+            Heir = self(),
+            Owner = spawn(fun() ->
+                T = ets:new(t, [public, {heir, Heir, gift}]),
+                Heir ! {table_ready, T},
+                receive stop -> ok end
+            end),
+            link(Owner),
+            Monitor = monitor(process, Owner),
+            receive {table_ready, T} -> ok end,
+            Owner ! stop,
+            Tag = fun
+                ({'ETS-TRANSFER', Tab, From, gift}) when Tab =:= T, From =:= Owner -> ets_transfer;
+                ({'EXIT', From, normal}) when From =:= Owner -> exit;
+                ({'DOWN', Ref, process, From, normal}) when Ref =:= Monitor, From =:= Owner -> down;
+                (Other) -> {other, Other}
+            end,
+            Order = [receive M -> Tag(M) after 3000 -> timeout end || _ <- [1, 2, 3]],
+            Parent ! {heir_order, Order, ets:info(T, owner) =:= Heir}
+        end),
+        receive {heir_order, Order, Owned} -> {Order, Owned} after 10000 -> heir_timeout end
     end).
 
 %% ---- update_counter/3,4 ----

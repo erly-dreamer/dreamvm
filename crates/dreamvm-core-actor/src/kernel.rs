@@ -2015,6 +2015,14 @@ pub trait CoreSubsystemHooks: Send + Sync {
     /// Sends the notices [`Self::on_exit_close_ports`] returned.
     fn deliver_port_notices(&self, notices: Vec<PortNotice>) {}
 
+    /// Settles the ETS tables `dead_pid` owned or fixed: each owned table passes to a live
+    /// heir, which is sent `'ETS-TRANSFER'`, or is deleted. The scheduler calls it once the
+    /// process is dead and before its links and monitors are signalled, as
+    /// `erts_continue_exit_process` runs `erts_db_process_exiting` before either: whoever
+    /// observes the exit finds the heir owning the table, and the heir receives
+    /// `'ETS-TRANSFER'` before the process's `'EXIT'` and `'DOWN'`.
+    fn on_exit_release_tables(&self, dead_pid: RawWord) {}
+
     /// A process has exited with `reason`. `seq_token` is the `seq_trace` token it
     /// held, which its link exits to other nodes carry.
     fn on_actor_exit(

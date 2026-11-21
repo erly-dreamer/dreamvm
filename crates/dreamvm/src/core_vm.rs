@@ -2393,6 +2393,10 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         self.port_host.deliver_port_notices(notices);
     }
 
+    fn on_exit_release_tables(&self, dead_pid: RawWord) {
+        let _ = self.ets_registry.notify_owner_exit(dead_pid);
+    }
+
     fn drain_resource_finalizers(
         &self,
         table: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
@@ -2412,7 +2416,6 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         reason: &DetachedTerm,
         seq_token: Option<&dreamvm_core_actor::DetachedSeqTraceToken>,
     ) {
-        let _ = self.ets_registry.notify_owner_exit(dead_pid);
         let _ = self.file_registry.on_process_exit(dead_pid);
         let _ = self.socket_registry.on_process_exit(dead_pid);
         self.port_host.on_process_exit(dead_pid);

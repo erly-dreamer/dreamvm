@@ -10341,6 +10341,10 @@ impl SchedulerShard {
             }
         });
         self.dir.begin_exit(pid);
+        // Tables pass to their heirs before the exit is signalled (`on_exit_release_tables`).
+        if let Some(subs) = self.dir.subsystems() {
+            subs.on_exit_release_tables(pid);
+        }
         for linked_pid in links {
             let _ = self.dir.send_signal(
                 linked_pid,
