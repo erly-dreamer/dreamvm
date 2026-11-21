@@ -4264,6 +4264,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             let mut mon_tag: Option<DetachedTerm> = None;
             let mut reply_mode: u8 = 0; // 0 = yes, 1 = no, 2 = error_only, 3 = success_only
             let mut reply_tag = RawWord::atom(atoms.intern("spawn_reply"));
+            let mut mon_tag: Option<DetachedTerm> = None;
             let mut mem_opts = SpawnMemOpts::default();
             let mut y_cap = kctx.default_young_cap;
             let mut min_heap = crate::beam_ops::system_min_heap_size(env);
@@ -4313,15 +4314,13 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                         reply_tag = v_w;
                     }
                     Some("monitor") => {
+                        // `{monitor, [{tag, Tag}]}`: the `DOWN` message leads with `Tag`.
                         let Some(tag) = spawn_monitor_tag(env, atoms, v_w) else {
                             bad_opt = true;
                             continue;
                         };
-                        // `{tag, Tag}` replaces `'DOWN'` in the monitor's message.
-                        if let Some(tag) = tag {
-                            mon_tag = Some(DetachedTerm::from_owner(env.heap, tag));
-                        }
                         do_mon = true;
+                        mon_tag = tag.map(|t| DetachedTerm::from_owner(env.heap, t));
                     }
                     Some("max_heap_size") => {
                         let base = crate::beam_ops::system_max_heap_size(env);
@@ -4416,13 +4415,11 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 det_args.push(DetachedTerm::from_owner_sharing_literals(env.heap, a));
             }
             let initial_monitor = if do_mon {
-                ensure_cold_state(env.cold_suspended)
-                    .outbound_monitors
+                let cold = ensure_cold_state(env.cold_suspended);
+                cold.outbound_monitors
                     .push(OriginMonitor::by_id(req_ref_id, child_pid));
                 if let Some(tag) = mon_tag {
-                    ensure_cold_state(env.cold_suspended)
-                        .monitor_tags
-                        .push((req_ref_id, tag));
+                    cold.monitor_tags.push((req_ref_id, tag));
                 }
                 Some(MonitorEntry::pid(req_ref_id, env.self_pid))
             } else {
