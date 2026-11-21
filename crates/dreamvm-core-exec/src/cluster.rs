@@ -9577,23 +9577,12 @@ impl SchedulerShard {
                 } else if let Some(autoload_mod) =
                     dreamvm_core_code::unpack_autoload_trap_payload(outcome.payload)
                 {
-                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
-                        actor.hot.status = ActorStatus::WaitingRecv;
-                    }
-                    if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
-                        self.sync_pid_slot_telemetry(actor, slot_idx);
-                    }
+                    self.park_on_code_op(slot_idx);
                     self.autoload_waiters.push((autoload_mod, slot_idx));
                 } else if let Some(lbin_mod) =
                     dreamvm_core_code::unpack_load_binary_trap_payload(outcome.payload)
                 {
-                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
-                        actor.hot.status = ActorStatus::WaitingRecv;
-                        actor.cold_mut().parked_on_code_op = true;
-                    }
-                    if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
-                        self.sync_pid_slot_telemetry(actor, slot_idx);
-                    }
+                    self.park_on_code_op(slot_idx);
                     self.load_binary_waiters.push((lbin_mod, slot_idx));
                 } else if outcome.payload == crate::beam_ops::DIRTY_NIF_WAIT_TRAP {
                     // `DirtyNifDone` wakes a parked caller; a job that finished during
@@ -9637,12 +9626,7 @@ impl SchedulerShard {
                     dreamvm_core_code::unpack_on_load_trap_payload(outcome.payload)
                     && self.code_server.has_pending_on_load(wait_mod)
                 {
-                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
-                        actor.hot.status = ActorStatus::WaitingRecv;
-                    }
-                    if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
-                        self.sync_pid_slot_telemetry(actor, slot_idx);
-                    }
+                    self.park_on_code_op(slot_idx);
                     self.on_load_waiters.push((wait_mod, slot_idx));
                 } else {
                     if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
@@ -10050,8 +10034,31 @@ impl SchedulerShard {
         self.dir.send_signal(target_pid, sig)
     }
 
-    /// A trace message for a port tracer: the port driver's output callback receives the
-    /// message in external format (`erts_trace_*` with a port tracer writes `term_to_binary`).
+    /// Parks the process at `slot_idx` until the code coordinator answers its autoload,
+    /// load, or `on_load` wait, which only [`Actor::wake_from_park`] ends
+    /// (`parked_on_code_op`). The caller then adds it to that wait's waiters. A parked
+    /// process does not run again until woken, which takes it off its list, so it
+    /// waits on one list at most once.
+    fn park_on_code_op(&mut self, slot_idx: u32) {
+        debug_assert!(
+            ![
+                &self.autoload_waiters,
+                &self.load_binary_waiters,
+                &self.on_load_waiters,
+            ]
+            .iter()
+            .any(|waiters| waiters.iter().any(|&(_, s)| s == slot_idx)),
+            "a process waiting on the code coordinator parked again"
+        );
+        if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+            actor.hot.status = ActorStatus::WaitingRecv;
+            actor.cold_mut().parked_on_code_op = true;
+        }
+        if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
+            self.sync_pid_slot_telemetry(actor, slot_idx);
+        }
+    }
+
     pub fn wake_on_load_waiters(&mut self, mod_atom: u32) {
         let mut idx = 0usize;
         while idx < self.on_load_waiters.len() {

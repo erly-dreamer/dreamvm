@@ -6,8 +6,11 @@
 //! function mails the caller while it is parked, fails, and a second load
 //! succeeds. The mail must not resume the call early: re-run before its answer
 //! existed, it staged the load again, and that duplicate's answer was then
-//! taken as the second load's. `dream_code_load_caller_mail_diff` checks the
-//! expected answers against pinned OTP.
+//! taken as the second load's. Before the second load's `on_load` succeeds,
+//! another process calls into the module and gets mail while it waits: it
+//! resumes once, after `on_load` succeeds, with its mail still queued.
+//! `dream_code_load_caller_mail_diff` checks the expected answers against
+//! pinned OTP.
 
 use std::time::Duration;
 

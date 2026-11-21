@@ -5,7 +5,9 @@
 //! messages do not end (`code_server:call/1`). The probe loads a module whose
 //! `on_load` function mails the loading process and then fails, then loads it
 //! again with one that succeeds. Each load runs `on_load` once and returns its own
-//! answer.
+//! answer. While the second load's `on_load` runs, another process calls into the
+//! module, which OTP's `error_handler` answers through `code_server` once `on_load`
+//! succeeds; mail to that caller meanwhile stays queued.
 
 mod support;
 

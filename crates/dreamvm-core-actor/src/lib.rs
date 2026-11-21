@@ -1987,12 +1987,12 @@ pub struct ColdSuspendedState {
     /// Parked by a `port_command` or `Port !` on a busy port: only the port's resume
     /// signal wakes the process, as `erts_suspend` does, so the command retries then.
     pub parked_on_busy_port: bool,
-    /// Parked until the code coordinator answers its load, purge, delete, or
-    /// `on_load` finish. Only the coordinator's [`Actor::wake_from_park`] resumes
-    /// it: a message arriving meanwhile would re-run the call before its answer
-    /// exists and stage the operation again. OTP's caller waits for
-    /// `code_server`'s reply in a receive that other messages do not end
-    /// (`code_server:call/1`).
+    /// Parked until the code coordinator answers its autoload, load, purge, or
+    /// delete, or the `on_load` it waits on finishes. Only the coordinator's
+    /// [`Actor::wake_from_park`] resumes it: a message arriving meanwhile would
+    /// re-run the call before its answer exists, stage the operation again, and
+    /// wait twice. OTP's caller waits for `code_server`'s reply in a receive that
+    /// other messages do not end (`code_server:call/1`).
     pub parked_on_code_op: bool,
     pub last_fault_pc: u32,
     /// The fault code a process that faulted stopped with, which a monitor set up

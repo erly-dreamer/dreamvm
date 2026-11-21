@@ -208,7 +208,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // receiver's next schedule-in. Source: sources/received_fragment_collection.erl.
     "received_fragment_collection",
     // A loading process that on_load mails while it waits gets one load and its
-    // own answer. Sources: sources/code_load_caller_mail{,_target}.erl.
+    // own answer; so does a caller waiting on that on_load. Sources:
+    // sources/code_load_caller_mail{,_target}.erl.
     "code_load_caller_mail",
     "code_load_caller_mail_target",
     // `erts_debug:breakpoint/2` differential: the probe (its own error handler)
