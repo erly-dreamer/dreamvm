@@ -1265,17 +1265,6 @@ fn impl_erlang_system_flag_2<'call>(
             }
             call.return_atom_str("true")
         }
-        "trace_control_word" => {
-            let Some(n) = args
-                .get(1)
-                .and_then(|t| t.as_i64())
-                .filter(|&n| (0..=i64::from(u32::MAX)).contains(&n))
-            else {
-                return call.raise(CompatExceptionSpec::Badarg);
-            };
-            let _ = n;
-            call.return_i64(0)
-        }
         "cpu_topology" => call.return_atom_str("undefined"),
         "time_offset" => call.return_atom_str("final"),
         "internal_cpu_topology" => call.raise(CompatExceptionSpec::Badarg),

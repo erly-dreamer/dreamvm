@@ -2412,6 +2412,27 @@ fn eval_trace_info(
         ));
     };
 
+    let subj_name = subj.as_atom().and_then(|a| atoms.resolve(a));
+    // No `on_load` pattern is kept, so every item reads `false`
+    // (`trace_info_on_load`, erl_bif_trace.c).
+    if subj_name.as_deref() == Some("on_load") {
+        return Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_FALSE)]));
+    }
+    // The tracing new processes start with: none is kept, so no flags and no
+    // tracer (`trace_info_pid`).
+    if matches!(subj_name.as_deref(), Some("new" | "new_processes")) {
+        return match item_name.as_str() {
+            "flags" | "tracer" => Ok(alloc_tuple_gc(env, &[item, RawWord::nil()])),
+            _ => Err(raise_bif_cause(
+                env,
+                pc,
+                reds,
+                RawWord::atom(ATOM_BADARG),
+                None,
+            )),
+        };
+    }
+
     // A port, or the tracing new ports start with (`trace_info_pid`).
     let port_entry = if subj.as_port().is_some() {
         let Some(tracers) = kctx.dir.subsystems().and_then(|s| s.port_tracing(subj)) else {
@@ -3305,6 +3326,15 @@ fn eval_system_flag(
             Some(Ok(prev_w))
         }
         "cpu_topology" => {
+            crate::beam_ops::report_emulator_log(
+                env,
+                kctx,
+                crate::beam_ops::EmulatorLogLevel::Warning,
+                "A call to erlang:system_flag(cpu_topology, _) was made.\n\
+                 The cpu_topology argument is deprecated and scheduled\n\
+                 for removal in Erlang/OTP 18. For more information\n\
+                 see the erlang:system_flag/2 documentation.\n",
+            );
             let parsed = env
                 .heap
                 .with_turn_read(val_w, |read, bw| {
@@ -3313,12 +3343,18 @@ fn eval_system_flag(
                 .ok_or(dreamvm_core_code::cpu_topology::InvalidCpuTopology)
                 .and_then(|r| r);
             let Ok(next_opt) = parsed else {
-                return Some(Err(raise_beam_error(
+                // `system_flag(cpu_topology, T)` is `set_cpu_topology(T)`, which
+                // raises with its own frame (`badarg_with_info`, erlang.erl).
+                return Some(Err(crate::beam_ops::raise_bif_error_with_info(
                     env,
                     pc,
                     reds,
-                    ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
+                    atoms.intern("erlang"),
+                    atoms.intern("set_cpu_topology"),
+                    &[val_w],
+                    Some("erl_erts_errors"),
+                    None,
                 )));
             };
             let prev_defined = env.code_server.and_then(|cs| {
@@ -3591,9 +3627,28 @@ fn eval_system_flag(
                 ATOM_FALSE
             })))
         }
-        // The one OTP flag DREAM has not implemented falls through to the
-        // stub, which is a gap.
-        "trace_control_word" => None,
+        // A 32-bit word; the previous one is returned (`erts_set_trace_control_word`).
+        "trace_control_word" => {
+            let Some(word) = val_w.as_small().and_then(|n| u32::try_from(n).ok()) else {
+                let args = [flag_w, val_w];
+                return Some(Err(crate::beam_ops::raise_bif_error_with_info(
+                    env,
+                    pc,
+                    reds,
+                    RawWord::atom(ATOM_BADARG),
+                    atoms.intern("erlang"),
+                    atoms.intern("system_flag"),
+                    &args,
+                    Some("erl_erts_errors"),
+                    None,
+                )));
+            };
+            let previous = kctx
+                .dir
+                .trace_control_word
+                .swap(word, core::sync::atomic::Ordering::Relaxed);
+            Some(Ok(RawWord::small(i64::from(previous))))
+        }
         _ => badopt(env),
     }
 }

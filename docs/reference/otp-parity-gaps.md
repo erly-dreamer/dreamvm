@@ -178,7 +178,7 @@ each row; where one already exists it is named.
 | Functions | State needed | Existing differential |
 |---|---|---|
 | `term_to_iovec/1,2` segmentation | OTP also returns a binary of 64 bytes or more, when byte-aligned, as its own segment that shares the source's backing; DREAM returns one segment holding the whole encoding. The concatenation is identical. The scattered `local` hash differs from the flat one in OTP only | `dream_local_ext_diff` (its segment-size rows) |
-| `system_flag/2` for `trace_control_word` | the trace control word | `dream_system_flag_surface_diff` covers the other flags |
+| Match-spec `get_tcw` and `set_tcw` | reading and setting the trace control word from a trace match spec; `system_flag(trace_control_word, N)` and `system_info(trace_control_word)` keep the word | `dream_error_info_rest_diff` |
 | `match_spec_test/3` | the ETS and trace match-spec linter with OTP's warning and error text, and the trace-spec runner | `dream_ets_match_spec_nesting_diff` |
 
 `list_to_port/1` and `list_to_ref/1` accept the strings that `port_to_list/1`

@@ -8067,6 +8067,11 @@ fn eval_system_info(
         | "io_thread"
         | "dynamic_trace"
         | "dynamic_trace_probes" => bool_word(false),
+        "trace_control_word" => RawWord::small(i64::from(kctx.map_or(0, |k| {
+            k.dir
+                .trace_control_word
+                .load(core::sync::atomic::Ordering::Relaxed)
+        }))),
         // `{sequential_tracer, Tracer | false}` (`erts_get_system_seq_tracer`).
         "sequential_tracer" => {
             let tracer = kctx

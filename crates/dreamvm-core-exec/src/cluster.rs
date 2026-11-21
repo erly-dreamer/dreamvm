@@ -1316,6 +1316,17 @@ pub fn try_eval_kernel_bif<'code>(
         ("spawn_opt", 2) => {
             let fun_w = env.regs[0];
             let opts_w = env.regs[1];
+            // `erlang:spawn_opt/2` takes a fun before it reads the options
+            // (`badarg_with_info([F, O])`, erlang.erl).
+            if !is_callable_fun(env.heap, fun_w) {
+                return Some(Err(crate::beam_ops::raise_bif_cause(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_BADARG),
+                    None,
+                )));
+            }
             let Some((do_link, do_mon, mem_opts, y_cap)) = parse_spawn_opts(
                 env,
                 opts_w,
@@ -1427,6 +1438,90 @@ pub fn try_eval_kernel_bif<'code>(
         ("monitor", 2) | ("monitor", 3) => {
             let kind = env.regs[0];
             let raw_target = env.regs[1];
+            // `monitor_3` parses the options before `monitor` looks at the type (bif.c).
+            let mut alias_mode: u8 = 0; // 0 = none, 1 = explicit_unalias, 2 = demonitor, 3 = reply_demonitor
+            let mut alias_prio = false;
+            if arity == 3 {
+                let Some(opts) = unpack_proper_list(env.heap, env.regs[2]) else {
+                    return Some(Err(crate::beam_ops::raise_bif_cause(
+                        env,
+                        pc,
+                        *reds,
+                        RawWord::atom(ATOM_BADARG),
+                        Some("badopt"),
+                    )));
+                };
+                for opt in opts {
+                    if let Some(a_name) = env
+                        .atoms
+                        .and_then(|a| opt.as_atom().and_then(|id| a.resolve(id)))
+                    {
+                        if a_name.as_str() == "priority" {
+                            alias_prio = true;
+                            continue;
+                        }
+                        return Some(Err(crate::beam_ops::raise_bif_cause(
+                            env,
+                            pc,
+                            *reds,
+                            RawWord::atom(ATOM_BADARG),
+                            Some("badopt"),
+                        )));
+                    }
+                    let kv = env
+                        .heap
+                        .with_turn_read(opt, |read, bw| {
+                            if read.tuple_arity(bw)? != 2 {
+                                return None;
+                            }
+                            let k = read.tuple_element_1based(bw, 1)?.as_atom()?;
+                            let v = read.tuple_element_1based(bw, 2)?.raw();
+                            Some((k, v))
+                        })
+                        .flatten();
+                    let Some((k_atom, v_word)) = kv else {
+                        return Some(Err(crate::beam_ops::raise_bif_cause(
+                            env,
+                            pc,
+                            *reds,
+                            RawWord::atom(ATOM_BADARG),
+                            Some("badopt"),
+                        )));
+                    };
+                    let k_str = env.atoms.and_then(|a| a.resolve(k_atom));
+                    match k_str.as_deref() {
+                        Some("alias") => {
+                            let v_str = env
+                                .atoms
+                                .and_then(|a| v_word.as_atom().and_then(|id| a.resolve(id)));
+                            alias_mode = match v_str.as_deref() {
+                                Some("explicit_unalias") => 1,
+                                Some("demonitor") => 2,
+                                Some("reply_demonitor") => 3,
+                                _ => {
+                                    return Some(Err(crate::beam_ops::raise_bif_cause(
+                                        env,
+                                        pc,
+                                        *reds,
+                                        RawWord::atom(ATOM_BADARG),
+                                        Some("badopt"),
+                                    )));
+                                }
+                            };
+                        }
+                        Some("tag") => {}
+                        _ => {
+                            return Some(Err(crate::beam_ops::raise_bif_cause(
+                                env,
+                                pc,
+                                *reds,
+                                RawWord::atom(ATOM_BADARG),
+                                Some("badopt"),
+                            )));
+                        }
+                    }
+                }
+            }
             let kind_str = env
                 .atoms
                 .and_then(|a| kind.as_atom().and_then(|id| a.resolve(id)));
@@ -1526,6 +1621,25 @@ pub fn try_eval_kernel_bif<'code>(
                     }
                 }
             }
+            if kind_str.as_deref() == Some("time_offset") {
+                // The monitor reports a change of the time offset, which only
+                // `multi_time_warp` makes; DREAM's offset never changes.
+                if raw_target
+                    .as_atom()
+                    .and_then(|id| env.atoms?.resolve(id))
+                    .as_deref()
+                    != Some("clock_service")
+                {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )));
+                }
+                return Some(Ok(alloc_local_ref_gc(env, alloc_kernel_ref_id())));
+            }
             if kind != RawWord::atom(ATOM_PROCESS) {
                 return Some(Err(crate::beam_ops::raise_bif_cause(
                     env,
@@ -1534,91 +1648,6 @@ pub fn try_eval_kernel_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                     Some("badtype"),
                 )));
-            }
-            let mut alias_mode: u8 = 0; // 0 = none, 1 = explicit_unalias, 2 = demonitor, 3 = reply_demonitor
-            let mut alias_prio = false;
-            // `{tag, Tag}`: the term that replaces `'DOWN'` in the down message.
-            let mut tag_word: Option<RawWord> = None;
-            if arity == 3 {
-                let Some(opts) = unpack_proper_list(env.heap, env.regs[2]) else {
-                    return Some(Err(crate::beam_ops::raise_bif_cause(
-                        env,
-                        pc,
-                        *reds,
-                        RawWord::atom(ATOM_BADARG),
-                        Some("badopt"),
-                    )));
-                };
-                for opt in opts {
-                    if let Some(a_name) = env
-                        .atoms
-                        .and_then(|a| opt.as_atom().and_then(|id| a.resolve(id)))
-                    {
-                        if a_name.as_str() == "priority" {
-                            alias_prio = true;
-                            continue;
-                        }
-                        return Some(Err(crate::beam_ops::raise_bif_cause(
-                            env,
-                            pc,
-                            *reds,
-                            RawWord::atom(ATOM_BADARG),
-                            Some("badopt"),
-                        )));
-                    }
-                    let kv = env
-                        .heap
-                        .with_turn_read(opt, |read, bw| {
-                            if read.tuple_arity(bw)? != 2 {
-                                return None;
-                            }
-                            let k = read.tuple_element_1based(bw, 1)?.as_atom()?;
-                            let v = read.tuple_element_1based(bw, 2)?.raw();
-                            Some((k, v))
-                        })
-                        .flatten();
-                    let Some((k_atom, v_word)) = kv else {
-                        return Some(Err(crate::beam_ops::raise_bif_cause(
-                            env,
-                            pc,
-                            *reds,
-                            RawWord::atom(ATOM_BADARG),
-                            Some("badopt"),
-                        )));
-                    };
-                    let k_str = env.atoms.and_then(|a| a.resolve(k_atom));
-                    match k_str.as_deref() {
-                        Some("alias") => {
-                            let v_str = env
-                                .atoms
-                                .and_then(|a| v_word.as_atom().and_then(|id| a.resolve(id)));
-                            alias_mode = match v_str.as_deref() {
-                                Some("explicit_unalias") => 1,
-                                Some("demonitor") => 2,
-                                Some("reply_demonitor") => 3,
-                                _ => {
-                                    return Some(Err(crate::beam_ops::raise_bif_cause(
-                                        env,
-                                        pc,
-                                        *reds,
-                                        RawWord::atom(ATOM_BADARG),
-                                        Some("badopt"),
-                                    )));
-                                }
-                            };
-                        }
-                        Some("tag") => tag_word = Some(v_word),
-                        _ => {
-                            return Some(Err(crate::beam_ops::raise_bif_cause(
-                                env,
-                                pc,
-                                *reds,
-                                RawWord::atom(ATOM_BADARG),
-                                Some("badopt"),
-                            )));
-                        }
-                    }
-                }
             }
             let alloc_mon_or_alias_ref_id = |self_pid: RawWord,
                                              cold_suspended: &mut Option<

@@ -2378,6 +2378,8 @@ pub struct PidSlotDirectory {
     pub trace_registry: Mutex<crate::trace_registry::TraceRegistry>,
     /// Mirror of the registry's monitor flags for emit sites.
     pub monitor_flags: crate::trace_registry::MonitorFlags,
+    /// `system_flag(trace_control_word, N)` (`erts_set_trace_control_word`).
+    pub trace_control_word: AtomicU32,
     seq_reset_epoch: AtomicU64,
     virtual_clock_ms: AtomicU64,
     use_real_time: AtomicBool,
@@ -2425,6 +2427,7 @@ impl PidSlotDirectory {
             system_seq_tracer: RwLock::new(None),
             trace_registry: Mutex::new(crate::trace_registry::TraceRegistry::default()),
             monitor_flags: crate::trace_registry::MonitorFlags::default(),
+            trace_control_word: AtomicU32::new(0),
             seq_reset_epoch: AtomicU64::new(1),
             virtual_clock_ms: AtomicU64::new(0),
             use_real_time: AtomicBool::new(false),
