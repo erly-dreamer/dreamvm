@@ -54,6 +54,9 @@ main(_) ->
         [{I + 0.5, I} || I <- Seq(4)] ++ [{1 bsl (60 + I), I} || I <- Seq(4)] ++
         [{[I, I], I} || I <- Seq(4)] ++ [{"s" ++ integer_to_list(I), I} || I <- Seq(4)] ++
         [{<<I:12>>, I} || I <- Seq(4)] ++ [{{}, empty}, {[], nil}, {#{}, map}] ++
+        %% OTP's small-integer edges: past them OTP stores (and hashes) a bignum.
+        [{1 bsl 59 - 1, max_small}, {1 bsl 59, min_big}, {-(1 bsl 59), min_small},
+         {-(1 bsl 59) - 1, neg_big}, {1 bsl 60 - 1, wide}] ++
         [{#{I => I}, I} || I <- Seq(4)]),
     Inner = fun(B) -> maps:from_list([{B + I, I} || I <- Seq(40)]) end,
     Nested = [{nested_keys, maps:from_list([{Inner(B * 100), B} || B <- Seq(35)])},

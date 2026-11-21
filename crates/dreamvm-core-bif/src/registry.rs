@@ -1580,6 +1580,16 @@ fn cbif_maps_put<'call>(
         env.bad_culprit = map;
         return BifRet::err(BifErr::BadMap);
     }
+    // A trie places any key by its hash, so it needs no ordering pass.
+    let is_hamt = env
+        .ctx
+        .heap
+        .object_tail(map, TAG_BOXED)
+        .and_then(|t| t.first())
+        .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_HAMT_NODE);
+    if is_hamt {
+        return BifRet::from_heap_result(map_put_raw(&mut env.ctx.heap, map, key, val));
+    }
     if !key.is_direct_ptr() {
         let all_imm = {
             let read = env.turn_read();
@@ -1598,6 +1608,10 @@ fn cbif_maps_put<'call>(
             .iter()
             .position(|(k, _)| term_eq_exact(&read, *k, key))
         {
+            if pairs[pos].1 == val {
+                // OTP returns the map itself when the key already holds this value.
+                return BifRet::ok(args[2]);
+            }
             pairs[pos].1 = val;
         } else {
             pairs.push((key, val));

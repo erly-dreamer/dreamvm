@@ -1043,8 +1043,15 @@ impl<'a> LowerCtx<'a> {
                     let vw = self.materialize_etf_term(v)?;
                     kv.push((kw, vw));
                 }
+                // Both representations take their pairs in map-key order; OTP rejects a
+                // literal map with a repeated key.
+                if !self.sort_lit_map_pairs(&mut kv) {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op: "LitT",
+                        detail: "literal map repeats a key",
+                    });
+                }
                 if kv.len() <= FLATMAP_LITERAL_LIMIT {
-                    self.sort_lit_map_pairs(&mut kv);
                     let keys: Vec<RawWord> = kv.iter().map(|(k, _)| *k).collect();
                     let vals: Vec<RawWord> = kv.iter().map(|(_, v)| *v).collect();
                     let flags = compute_key_tuple_flags(&keys);
@@ -1082,13 +1089,22 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn sort_lit_map_pairs(&self, kv: &mut [(RawWord, RawWord)]) {
+    /// Sorts literal map pairs into map-key order; `false` when two keys are equal.
+    fn sort_lit_map_pairs(&self, kv: &mut [(RawWord, RawWord)]) -> bool {
+        if kv.len() < 2 {
+            return true;
+        }
         let lit_arc: Arc<[RawWord]> = Arc::from(self.lit_words.as_slice());
         let owner = RegionOwner::with_literals(8, 8, lit_arc);
         let atoms = self.atoms;
-        let _ = owner.with_turn_read(RawWord::nil(), |read, _| {
-            kv.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(read, Some(atoms), *ka, *kb));
-        });
+        owner
+            .with_turn_read(RawWord::nil(), |read, _| {
+                kv.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(read, Some(atoms), *ka, *kb));
+                kv.windows(2).all(|w| {
+                    flatmap_key_cmp(read, Some(atoms), w[0].0, w[1].0) != core::cmp::Ordering::Equal
+                })
+            })
+            .unwrap_or(true)
     }
 
     fn materialize_large_hamt_literal(&mut self, kv: &[(RawWord, RawWord)]) -> RawWord {

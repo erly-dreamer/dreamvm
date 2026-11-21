@@ -1637,12 +1637,14 @@ pub fn bif_erts_internal_map_next<'call>(
             };
             let key = cell[0];
             cur = cell[1];
-            if let Some(&(_, v)) = pairs
+            // OTP raises `badarg` for an ordered iterator key the map lacks.
+            let Some(&(_, v)) = pairs
                 .iter()
                 .find(|&&(k, _)| heap_term_eq_exact(&ctx.heap, k, key))
-            {
-                chunk_pairs.push((key, v));
-            }
+            else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            chunk_pairs.push((key, v));
         }
         // Validate remaining tail if exhausted before hitting chunk limit
         if !cur.is_nil() && !is_cons_word(cur) {

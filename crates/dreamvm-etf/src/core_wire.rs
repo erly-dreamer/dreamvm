@@ -1427,6 +1427,11 @@ fn encode_term_body_core(
                                 pairs.sort_by(|(ka, _), (kb, _)| {
                                     etf_map_key_cmp(src, Some(ctx.atoms), *ka, *kb)
                                 });
+                            } else if (hdr & HDR_SUBTAG_MASK) == HDR_HAMT_NODE {
+                                // OTP's encoder stacks each node's children in slot order
+                                // and pops them, writing a large map in reverse iteration
+                                // order (`enc_term_int`, `external.c`).
+                                pairs.reverse();
                             }
                             out.push(TAG_MAP_EXT);
                             out.extend_from_slice(&len32.to_be_bytes());

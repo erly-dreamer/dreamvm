@@ -78,6 +78,10 @@ fn cbif_maps_update<'call>(
             env.bad_culprit = key_w;
             return BifRet::err(BifErr::BadKey);
         };
+        if pairs[pos].1 == val_v.raw() {
+            // OTP returns the map itself when the key already holds this value.
+            return BifRet::ok(*map_v);
+        }
         pairs[pos].1 = val_v.raw();
         pairs
     };

@@ -9,7 +9,7 @@
 //! deterministically but not as on OTP, which promises nothing across VMs either.
 
 use dreamvm_core_word::{
-    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_SUBTAG_MASK, NIL_RAW,
+    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_SUBTAG_MASK, NIL_RAW,
     RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
@@ -56,10 +56,18 @@ pub(crate) const fn ihash_mix64(input: u64) -> u64 {
     hash
 }
 
-/// Whether OTP stores `w` as an immediate. DREAM's empty tuple is immediate, OTP's boxed.
+/// OTP's small-integer range (`MIN_SMALL..=MAX_SMALL`, 60 bits on a 64-bit word); DREAM's
+/// smalls are one bit wider, and OTP stores the rest as one-digit bignums.
+const OTP_MAX_SMALL: i64 = (1 << 59) - 1;
+const OTP_MIN_SMALL: i64 = -(1 << 59);
+
+/// Whether OTP stores `w` as an immediate. DREAM's empty tuple is immediate, OTP's boxed,
+/// and so are integers outside OTP's small range.
 #[inline]
 fn is_otp_immediate(w: RawWord) -> bool {
-    is_immediate_word(w) && w.0 != EMPTY_TUPLE_RAW
+    is_immediate_word(w)
+        && w.0 != EMPTY_TUPLE_RAW
+        && w.as_small().is_none_or(|v| (OTP_MIN_SMALL..=OTP_MAX_SMALL).contains(&v))
 }
 
 /// The OTP `Eterm` of an immediate DREAM word.
@@ -214,6 +222,13 @@ impl InternalHash {
             self.mix_beta(0);
             return None;
         }
+        if let Some(v) = term.as_small() {
+            // Outside OTP's small range: a one-digit bignum.
+            let kind = if v < 0 { TYPE_NEG_BIGNUM } else { TYPE_POS_BIGNUM };
+            self.mix_alpha_2f32(kind, 1);
+            self.mix_beta(v.unsigned_abs());
+            return None;
+        }
         if is_cons_like(term) {
             return self.hash_list(src, stack, term);
         }
@@ -283,14 +298,13 @@ impl InternalHash {
             _ => {
                 // References, funs and other VM-local objects: their header and first
                 // payload word identify them within this VM.
-                let kind = if hdr & HDR_SUBTAG_MASK == HDR_BIG_INT {
-                    TYPE_POS_BIGNUM
-                } else if hdr & HDR_SUBTAG_MASK == HDR_FLOAT {
-                    TYPE_FLOAT
-                } else if term.tag() == TAG_BOXED && tail.len() > 1 {
-                    TYPE_LOCAL_REF
-                } else {
-                    TYPE_LOCAL_FUN
+                // Chosen by header, not by pointer tag, so a term hashes the same in
+                // overflow scratch and after a collection moves it.
+                let kind = match hdr & HDR_SUBTAG_MASK {
+                    HDR_BIG_INT => TYPE_POS_BIGNUM,
+                    HDR_FLOAT => TYPE_FLOAT,
+                    HDR_CLOSURE => TYPE_LOCAL_FUN,
+                    _ => TYPE_LOCAL_REF,
                 };
                 self.mix_alpha_2f32(kind, hdr);
                 self.mix_beta(tail.get(1).map_or(0, |w| w.0));
@@ -366,12 +380,16 @@ impl InternalHash {
             return;
         };
         if RawWord::is_hamt_collision(hdr.0) {
-            // OTP hashes a collision node as the tuple of `[K|V]` cells it is.
-            let len = RawWord::header_payload(hdr.0);
+            // OTP hashes a collision node as the tuple of `[K|V]` cells it is: every
+            // element but the last pushed, then the last continued with directly.
+            let len = RawWord::hamt_child_len(hdr.0);
             self.mix_alpha(TYPE_TUPLE);
             self.mix_beta(len as u64);
-            for &leaf in tail.get(1..1 + len).unwrap_or(&[]) {
-                self.push_term(stack, leaf);
+            if let Some((&last, rest)) = tail.get(1..1 + len).and_then(|l| l.split_last()) {
+                for &leaf in rest {
+                    self.push_term(stack, leaf);
+                }
+                stack.push(Pending::Term(last));
             }
             return;
         }
@@ -393,7 +411,7 @@ impl InternalHash {
         }
         let children = RawWord::hamt_children_offset(hdr.0)..RawWord::hamt_node_words(hdr.0);
         for &slot in tail.get(children).unwrap_or(&[]) {
-            if slot.tag() == TAG_CONS {
+            if is_cons_like(slot) {
                 let Some(cell) = src.read_tail(slot, TAG_CONS).and_then(|c| c.get(..2)) else {
                     continue;
                 };
