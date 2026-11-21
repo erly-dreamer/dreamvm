@@ -825,6 +825,21 @@ mod tests {
     use crate::region::RegionOwner;
 
     #[test]
+    fn call_memory_counts_an_extracted_bitstring_as_one_otp_bitstring() {
+        let mut owner = RegionOwner::with_capacity(256, 256);
+        let (b, _) = owner
+            .with_heap_mut(|h| alloc_binary_raw(h, &[1, 2, 3, 4]))
+            .unwrap();
+        let before = owner.otp_allocated_words();
+        // A 29-bit tail at bit 3 is a 2-word copy and a 4-word sub-binary in
+        // DREAM, one 3-word heap bitstring on OTP (`heap_bits_size`).
+        let _ = owner
+            .with_heap_mut(|h| extract_otp_bitstring_raw(h, b, 3, 29))
+            .unwrap();
+        assert_eq!(owner.otp_allocated_words() - before, 3);
+    }
+
+    #[test]
     fn subslice_range_subbin_and_writable_bin_bs_append_preserve_zero_copy() {
         let mut owner = RegionOwner::with_capacity(256, 256);
         let payload: Vec<u8> = (0..120u8).collect();

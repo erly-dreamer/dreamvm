@@ -407,6 +407,61 @@ fn refc_bin_id(heap: &HeapMut<'_>, raw: RawWord) -> Option<(usize, u32)> {
     Some((RawWord::header_payload(pair[0].0), pair[1].0 as u32))
 }
 
+/// Whether `prefix` is writable in OTP's sense, so an append extends it: it
+/// is the latest result of an append, whose binary still ends where it does.
+/// It refers to that binary directly, or through a sub-binary from its start
+/// when its bits end inside a byte.
+pub fn append_prefix_writable(heap: &HeapMut<'_>, prefix: RawWord) -> bool {
+    let refc = match heap
+        .object_tail(prefix, TAG_BOXED)
+        .and_then(|t| t.first_chunk::<3>())
+    {
+        Some(&[hdr, orig, byte_off]) if (hdr.0 & HDR_SUBTAG_MASK) == HDR_SUB_BIN => {
+            if byte_off.0 != 0 {
+                return false;
+            }
+            orig
+        }
+        _ => prefix,
+    };
+    refc_bin_id(heap, refc).is_some_and(|(byte_len, id)| {
+        matches!(
+            heap.bins.slots.get(id as usize).and_then(|slot| slot.backing.as_ref()),
+            Some(BinBacking::Writable(vec)) if vec.len() == byte_len
+        )
+    })
+}
+
+/// How many more heap words OTP's append allocated for `result` than DREAM
+/// did (`erts_bs_append_checked` and `erts_bs_private_append_checked`,
+/// erl_bits.c). A prefix that is not writable is copied into a new writable
+/// binary, an `ErlSubBits` and its `BinRef` (`ERL_REFC_BITS_SIZE`, 8 words);
+/// a writable one gets a new 5-word `ErlSubBits` from `bs_append` and is
+/// extended in place by `bs_private_append`. DREAM builds a 2-word reference,
+/// with a 4-word sub-binary when the bits end inside a byte.
+pub fn append_charge(
+    heap: &HeapMut<'_>,
+    private: bool,
+    prefix_writable: bool,
+    prefix: RawWord,
+    result: RawWord,
+) -> i64 {
+    if result == prefix {
+        return 0;
+    }
+    let dream = match heap.object_tail(result, TAG_BOXED).and_then(|t| t.first()) {
+        Some(hdr) if (hdr.0 & HDR_SUBTAG_MASK) == HDR_SUB_BIN => 2 + 4,
+        Some(hdr) if (hdr.0 & HDR_SUBTAG_MASK) == HDR_REFC_BIN => 2,
+        _ => return 0,
+    };
+    let otp = match (prefix_writable, private) {
+        (false, _) => 8,
+        (true, false) => 5,
+        (true, true) => 0,
+    };
+    otp - dream
+}
+
 /// A dynamic segment size times its unit, in bits (`i_bs_create_bin`'s size
 /// pass): `badarg` for a negative or non-integer size, `system_limit` when the
 /// signed result does not fit a word.

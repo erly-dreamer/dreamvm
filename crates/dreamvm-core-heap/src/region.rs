@@ -177,6 +177,14 @@ pub struct OffHeapBinTable {
 }
 
 impl OffHeapBinTable {
+    /// Whether binary `id` is a growable buffer appends write into.
+    pub fn is_writable(&self, id: u32) -> bool {
+        self.slots
+            .get(id as usize)
+            .and_then(|slot| slot.backing.as_ref())
+            .is_some_and(|backing| matches!(backing, BinBacking::Writable(_)))
+    }
+
     pub fn new() -> Self {
         Self {
             slots: Vec::new_in(OriginAlloc::new()),
@@ -779,8 +787,9 @@ impl<'a, 'turn> TurnRead<'a, 'turn> {
 #[derive(Clone, Debug)]
 pub struct AllocationCount {
     /// Words allocated before the last collection, past what the one before it
-    /// kept.
-    pub before_gc: u64,
+    /// kept, with every recount applied; a recount can take more away than has
+    /// been counted yet, so it is signed.
+    pub before_gc: i64,
     /// `young_top` as the last collection left it (OTP's `high_water`).
     pub high_water: usize,
     /// Where on `young` the objects not yet recounted in OTP's layout begin.
@@ -811,65 +820,104 @@ const fn otp_bitstring_words(bits: u64) -> i64 {
     }
 }
 
-/// How many more words the binaries among the objects in `words` take on OTP
-/// than in DREAM's layout; `base` is where `words` starts on `young`, if it is
-/// there. A slice of another bitstring is copied onto the heap when it fits,
-/// else it is an `ErlSubBits` (`erts_extracted_bitstring_size`, erl_bits.h);
-/// a match context is an `ErlSubBits` too. DREAM builds a bitstring that ends
-/// inside a byte as a binary with a sub-binary over it, which OTP builds as one
-/// bitstring.
-fn otp_layout_delta(words: &[RawWord], base: Option<usize>) -> i64 {
-    let mut delta = 0;
-    let mut at = 0;
-    // The binary just before, as `(young index, OTP words counted for it)`.
-    let mut last_binary: Option<(usize, i64)> = None;
-    while let Some(&word) = words.get(at) {
-        if (word.0 & TAG_MASK) != TAG_HEADER {
-            at += 2;
-            last_binary = None;
-            continue;
-        }
-        let Some(layout) = decode_header_layout(word.0) else {
-            break;
-        };
-        let dream = layout.total_words as i64;
-        let mut binary = None;
-        let otp = match word.0 & HDR_SUBTAG_MASK {
-            HDR_HEAP_BIN | HDR_REFC_BIN => {
-                let otp = otp_bitstring_words(RawWord::header_payload(word.0) as u64 * 8);
-                binary = base.map(|base| (base + at, otp));
-                Some(otp)
+/// Where a run of objects being recounted lies.
+#[derive(Clone, Copy)]
+enum RecountSpace {
+    /// On `young`, from this index.
+    Young(usize),
+    /// In an `OverflowScratch`, from its start.
+    Overflow,
+}
+
+/// The binary just recounted, which a sub-binary right after may complete.
+#[derive(Clone, Copy)]
+struct RecountedBinary {
+    /// A pointer to it, as the sub-binary's `orig` holds it.
+    word: RawWord,
+    /// The OTP words counted for it.
+    otp: i64,
+    /// Whether appends are growing it.
+    writable: bool,
+}
+
+/// How many more words the binaries among recounted objects take on OTP than
+/// in DREAM's layout. A slice of another bitstring is copied onto the heap
+/// when it fits, else it is an `ErlSubBits` (`erts_extracted_bitstring_size`,
+/// erl_bits.h); a match context is an `ErlSubBits` too. DREAM builds a
+/// bitstring that ends inside a byte as a binary with a sub-binary over it,
+/// which OTP builds as one bitstring, even when the sub-binary went to
+/// overflow scratch after the binary. A binary that appends are growing is
+/// left as DREAM counts it, with its sub-binary: the append that made it
+/// charges OTP's words.
+#[derive(Default)]
+struct LayoutRecount {
+    delta: i64,
+    last_binary: Option<RecountedBinary>,
+}
+
+impl LayoutRecount {
+    fn scan(&mut self, words: &[RawWord], space: RecountSpace, writable: impl Fn(u32) -> bool) {
+        let mut at = 0;
+        while let Some(&word) = words.get(at) {
+            if (word.0 & TAG_MASK) != TAG_HEADER {
+                at += 2;
+                self.last_binary = None;
+                continue;
             }
-            HDR_SUB_BIN => match (words.get(at + 1), words.get(at + 2), words.get(at + 3)) {
-                (Some(&orig), Some(&byte_off), Some(&len)) => {
-                    let (rem_bits, _) = RawWord::sub_bin_rem_bits(word.0);
-                    let bits = len.0 * 8 + u64::from(rem_bits);
-                    let built_whole = last_binary.filter(|&(index, _)| {
-                        rem_bits != 0
-                            && byte_off.0 == 0
-                            && orig.tag() == TAG_BOXED
-                            && orig.ptr_space() == SPACE_YOUNG
-                            && orig.ptr_index() == index
+            let Some(layout) = decode_header_layout(word.0) else {
+                break;
+            };
+            let dream = layout.total_words as i64;
+            let pointer = match space {
+                RecountSpace::Young(base) => RawWord::direct(TAG_BOXED, SPACE_YOUNG, base + at),
+                RecountSpace::Overflow => RawWord::overflow_ref(TAG_BOXED, at),
+            };
+            let mut binary = None;
+            let otp = match word.0 & HDR_SUBTAG_MASK {
+                HDR_REFC_BIN if words.get(at + 1).is_some_and(|id| writable(id.0 as u32)) => {
+                    binary = Some(RecountedBinary {
+                        word: pointer,
+                        otp: dream,
+                        writable: true,
                     });
-                    Some(match built_whole {
-                        // The pair is one OTP bitstring, its binary already counted.
-                        Some((_, binary_otp)) => otp_bitstring_words(bits) - binary_otp,
-                        None if bits <= OTP_ONHEAP_BITS_LIMIT => otp_heap_bits_words(bits),
-                        None => OTP_SUB_BITS_WORDS,
-                    })
+                    Some(dream)
                 }
+                HDR_HEAP_BIN | HDR_REFC_BIN => {
+                    let otp = otp_bitstring_words(RawWord::header_payload(word.0) as u64 * 8);
+                    binary = Some(RecountedBinary {
+                        word: pointer,
+                        otp,
+                        writable: false,
+                    });
+                    Some(otp)
+                }
+                HDR_SUB_BIN => match (words.get(at + 1), words.get(at + 2), words.get(at + 3)) {
+                    (Some(&orig), Some(&byte_off), Some(&len)) => {
+                        let (rem_bits, _) = RawWord::sub_bin_rem_bits(word.0);
+                        let bits = len.0 * 8 + u64::from(rem_bits);
+                        let built_whole = self
+                            .last_binary
+                            .filter(|b| rem_bits != 0 && byte_off.0 == 0 && orig == b.word);
+                        Some(match built_whole {
+                            Some(b) if b.writable => dream,
+                            // The pair is one OTP bitstring, its binary already counted.
+                            Some(b) => otp_bitstring_words(bits) - b.otp,
+                            None if bits <= OTP_ONHEAP_BITS_LIMIT => otp_heap_bits_words(bits),
+                            None => OTP_SUB_BITS_WORDS,
+                        })
+                    }
+                    _ => None,
+                },
+                HDR_MATCH_CTX => Some(OTP_SUB_BITS_WORDS),
                 _ => None,
-            },
-            HDR_MATCH_CTX => Some(OTP_SUB_BITS_WORDS),
-            _ => None,
-        };
-        if let Some(otp) = otp {
-            delta += otp - dream;
+            };
+            if let Some(otp) = otp {
+                self.delta += otp - dream;
+            }
+            self.last_binary = binary;
+            at += layout.total_words.max(1);
         }
-        last_binary = binary;
-        at += layout.total_words.max(1);
     }
-    delta
 }
 
 /// Typed runtime error codes shared across heap data engines and BIF wrappers.
@@ -1246,13 +1294,17 @@ pub struct RegionOwner {
     /// The old binary virtual heap, in bytes (`bin_old_vheap_sz`).
     pub bin_old_vheap_limit: usize,
     pub needs_gc: bool,
-    /// Minor collections since the last full sweep (`GEN_GCS` in erl_gc.c).
-    pub minor_gc_count: u32,
-    /// Every collection this heap has run, minor and full; never reset.
-    pub gc_count: u64,
+    /// Minor collections since the last full sweep (`GEN_GCS`, a `Uint16` in
+    /// erl_process.h).
+    pub minor_gc_count: u16,
+    /// Every collection this heap has run, minor and full, wrapping; never reset.
+    pub gc_count: u32,
     /// The heap words allocated since `call_memory` first read this heap,
     /// counted only from then on.
     pub allocation_count: Option<Box<AllocationCount>>,
+    /// A full sweep found the young block more than 75% used, so the next full
+    /// sweep grows it one size step (`F_HEAP_GROW` in erl_gc.c).
+    pub grow_at_next_full: bool,
 }
 
 fn alloc_zeroed_proc_vec(len: usize) -> ProcWordVec {
@@ -1291,6 +1343,7 @@ impl RegionOwner {
             minor_gc_count: 0,
             gc_count: 0,
             allocation_count: None,
+            grow_at_next_full: false,
         }
     }
 
@@ -1308,10 +1361,14 @@ impl RegionOwner {
             })
         });
         let from = count.recount_from.min(top);
-        let delta = otp_layout_delta(&self.young[from..top], Some(from));
-        count.before_gc = count.before_gc.saturating_add_signed(delta);
+        let bins = &self.bins;
+        let mut recount = LayoutRecount::default();
+        recount.scan(&self.young[from..top], RecountSpace::Young(from), |id| {
+            bins.is_writable(id)
+        });
+        count.before_gc += recount.delta;
         count.recount_from = top;
-        count.before_gc + top.saturating_sub(count.high_water) as u64
+        (count.before_gc + top.saturating_sub(count.high_water) as i64).max(0) as u64
     }
 
     /// Adds `words` (or with a negative count, takes them away) to what
@@ -1319,7 +1376,7 @@ impl RegionOwner {
     /// allocation on OTP differs from DREAM's.
     pub fn adjust_allocated_words(&mut self, words: i64) {
         if let Some(count) = self.allocation_count.as_mut() {
-            count.before_gc = count.before_gc.saturating_add_signed(words);
+            count.before_gc += words;
         }
     }
 
@@ -1331,12 +1388,119 @@ impl RegionOwner {
         if let Some(count) = self.allocation_count.as_mut() {
             let from = count.recount_from.min(top);
             let spilled = overflow.map_or(&[][..], |ov| &ov.words[..]);
-            let delta = otp_layout_delta(&self.young[from..top], Some(from))
-                + otp_layout_delta(spilled, None);
+            let bins = &self.bins;
+            let mut recount = LayoutRecount::default();
+            recount.scan(&self.young[from..top], RecountSpace::Young(from), |id| {
+                bins.is_writable(id)
+            });
+            recount.scan(spilled, RecountSpace::Overflow, |id| bins.is_writable(id));
+            let delta = recount.delta;
             let fresh = top.saturating_sub(count.high_water) + spilled.len();
-            count.before_gc = (count.before_gc + fresh as u64).saturating_add_signed(delta);
+            count.before_gc += fresh as i64 + delta;
             count.high_water = survivors;
             count.recount_from = survivors;
+        }
+    }
+
+    /// Resizes the heap block to `words`, which must hold its live data. Only a
+    /// collection, which leaves no fragments, resizes the block.
+    pub fn resize_young(&mut self, words: usize) {
+        debug_assert!(words >= self.young_top);
+        debug_assert_eq!(self.fragment_words, 0);
+        self.young.resize(words.max(self.young_top), RawWord(0));
+        self.young.shrink_to_fit();
+    }
+
+    /// The heap block size, `HEAP_SIZE`: `young` less its fragments.
+    #[inline(always)]
+    pub fn heap_block_words(&self) -> usize {
+        self.young.len() - self.fragment_words
+    }
+
+    /// Words used in the heap block, `HTOP - HEAP_START`.
+    #[inline(always)]
+    pub fn heap_top_words(&self) -> usize {
+        self.young_top.saturating_sub(self.fragment_words)
+    }
+
+    /// Free heap-block words below its last `reserved` words, which hold the stack
+    /// (and any redzone) in OTP's layout.
+    #[inline(always)]
+    pub fn heap_free_words(&self, reserved: usize) -> usize {
+        self.young
+            .len()
+            .saturating_sub(reserved)
+            .saturating_sub(self.young_top)
+    }
+
+    /// Makes room for `words` at `young_top`: in the heap block when that many are
+    /// free, otherwise in a new heap fragment (`HAlloc` falling back to
+    /// `erts_heap_alloc`, erl_process.h and erl_message.c). The caller then bumps
+    /// `young_top` by `words`.
+    #[inline]
+    pub fn reserve_young(&mut self, words: usize) {
+        if self.heap_free_words(0) < words {
+            cold_path();
+            self.reserve_fragment(words);
+        }
+    }
+
+    /// Bump-allocates `words` as [`Self::reserve_young`] places them, returning the
+    /// first word's index.
+    #[inline]
+    pub fn alloc_young(&mut self, words: usize) -> usize {
+        self.reserve_young(words);
+        let idx = self.young_top;
+        self.young_top += words;
+        idx
+    }
+
+    /// Adds a heap fragment of `words` at `young_top` (`new_message_buffer`,
+    /// erl_message.c), which the next collection absorbs. The caller then bumps
+    /// `young_top` by `words`; the heap block keeps its free space.
+    pub fn reserve_fragment(&mut self, words: usize) {
+        let len = self.young.len() + words;
+        self.young.resize(len, RawWord(0));
+        self.fragment_words += words;
+    }
+
+    /// Marks the current young allocation point.
+    #[must_use]
+    pub fn young_mark(&self) -> YoungMark {
+        YoungMark {
+            top: self.young_top,
+            len: self.young.len(),
+            capacity: self.young.capacity(),
+            fragment_words: self.fragment_words,
+            bin_vheap_young: self.bin_vheap_young,
+            needs_gc: self.needs_gc,
+            gc_count: self.gc_count,
+        }
+    }
+
+    /// Discards everything allocated on the young generation since `mark`, heap words
+    /// and fragments alike, unless a collection has run since. Nothing may still refer
+    /// to those words. Returns whether it rewound.
+    pub fn rewind_young(&mut self, mark: YoungMark) -> bool {
+        if self.gc_count != mark.gc_count {
+            return false;
+        }
+        self.young_top = mark.top;
+        self.young.truncate(mark.len);
+        self.young.shrink_to(mark.capacity);
+        self.fragment_words = mark.fragment_words;
+        self.bin_vheap_young = mark.bin_vheap_young;
+        self.needs_gc = mark.needs_gc;
+        true
+    }
+
+    /// Makes room for a `words`-word message copy as `erts_try_alloc_message_on_heap`
+    /// (erl_message.c) places it: on the heap only when more than `words` are free
+    /// below `reserved` (the receiver's stack and redzone, `HEAP_LIMIT`), otherwise
+    /// in a heap fragment. The caller then bumps `young_top` by `words`.
+    pub fn reserve_message(&mut self, words: usize, reserved: usize) {
+        if words != 0 && self.heap_free_words(reserved) <= words {
+            self.reserve_fragment(words);
         }
     }
 
@@ -1819,7 +1983,7 @@ impl RegionOwner {
         stats.surviving_bin_vheap_young = surviving_vheap_young;
 
         self.bin_vheap_young = surviving_vheap_young;
-        self.needs_gc = self.bin_vheap_young >= self.bin_vheap_limit;
+        self.needs_gc = self.bin_vheap_young > self.bin_vheap_limit;
         self.note_collected_allocation(to_top, overflow);
         self.spare_young = core::mem::replace(&mut self.young, to_space);
         self.young_top = to_top;
@@ -2285,12 +2449,18 @@ mod tests {
     use std::collections::HashSet;
     use std::rc::Rc;
 
+    fn recount_delta(words: &[RawWord], space: RecountSpace) -> i64 {
+        let mut recount = LayoutRecount::default();
+        recount.scan(words, space, |_| false);
+        recount.delta
+    }
+
     #[test]
     fn binaries_recount_in_otp_layout() {
         // A 1-byte heap binary is 2 DREAM words and 3 OTP ones; a cons cell
         // between objects counts the same on both.
         let one_byte = [RawWord::heap_bin_header(1), RawWord(7)];
-        assert_eq!(otp_layout_delta(&one_byte, None), 1);
+        assert_eq!(recount_delta(&one_byte, RecountSpace::Overflow), 1);
         let with_cons = [
             RawWord::nil(),
             RawWord::nil(),
@@ -2298,12 +2468,10 @@ mod tests {
             RawWord(0),
             RawWord(0),
         ];
-        assert_eq!(otp_layout_delta(&with_cons, None), 4 - 3);
+        assert_eq!(recount_delta(&with_cons, RecountSpace::Overflow), 4 - 3);
         // A refc binary is a `BinRef` and an `ErlSubBits` on OTP.
-        assert_eq!(
-            otp_layout_delta(&[RawWord::refc_bin_header(100), RawWord(0)], None),
-            8 - 2
-        );
+        let refc = [RawWord::refc_bin_header(100), RawWord(0)];
+        assert_eq!(recount_delta(&refc, RecountSpace::Overflow), 8 - 2);
         // `<<N:3>>`: a 1-byte binary and a 3-bit sub-binary over it, one OTP
         // bitstring of 3 words.
         let built = [
@@ -2314,7 +2482,7 @@ mod tests {
             RawWord(0),
             RawWord(0),
         ];
-        assert_eq!(otp_layout_delta(&built, Some(40)), 3 - 6);
+        assert_eq!(recount_delta(&built, RecountSpace::Young(40)), 3 - 6);
     }
 
     #[test]

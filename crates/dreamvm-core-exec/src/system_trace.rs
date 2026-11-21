@@ -569,9 +569,21 @@ fn session_create(
     } else if tracer_w.as_pid().is_some() || tracer_w.as_port().is_some() {
         Some(SessionTracer::Local(tracer_w))
     } else {
+        // `{erl_tracer, Pid | Port}` is the default tracer module sending to a
+        // local process or port: the same as naming it, and `trace_info` reads it
+        // back as that (`erts_tracer_to_term`).
+        let erl_tracer = atoms.intern("erl_tracer");
         tuple2(env.heap, tracer_w)
             .filter(|[module, _]| module.as_atom().is_some())
-            .map(|_| SessionTracer::Module(DetachedTerm::from_owner(env.heap, tracer_w)))
+            .map(|[module, state]| {
+                if module.as_atom() == Some(erl_tracer)
+                    && (state.as_pid().is_some() || state.as_port().is_some())
+                {
+                    SessionTracer::Local(state)
+                } else {
+                    SessionTracer::Module(DetachedTerm::from_owner(env.heap, tracer_w))
+                }
+            })
     };
     let (Some(name_atom), Some(tracer), true) = (name.as_atom(), tracer, opts.is_nil()) else {
         return badarg(

@@ -6432,6 +6432,9 @@ pub fn exec_beam_bs_init_writable(
         gc_turn_roots(env, Some(&ov_ref), 0);
         bin_w = env.saved_words.pop().unwrap_or(bin_w);
     }
+    // OTP's writable binary is an `ErlSubBits` and a `BinRef` (8 words) where
+    // DREAM's reference is 2 (`erts_bs_init_writable`, erl_bits.c).
+    env.heap.adjust_allocated_words(8 - 2);
     env.regs[0] = bin_w;
     Ok(pc + 1)
 }
@@ -6541,13 +6544,33 @@ fn finish_bs_create_bin(
         segs.push(resolved);
     }
 
-    let Some((ret, ov)) = env.heap.with_heap_mut(|h| bs_create_bin_raw(h, &segs)) else {
+    // `call_memory` charges an append OTP's words for it.
+    let append = match segs.first() {
+        Some(&BsCreateSeg::Append { private, value, .. })
+            if env.heap.allocation_count.is_some() =>
+        {
+            Some((private, value))
+        }
+        _ => None,
+    };
+    let Some(((ret, charge), ov)) = env.heap.with_heap_mut(|h| {
+        let writable = append.is_some_and(|(_, prefix)| {
+            dreamvm_core_heap::bs_create::append_prefix_writable(h, prefix)
+        });
+        let ret = bs_create_bin_ret(h, &segs);
+        let charge = match (append, ret.into_result().ok()) {
+            (Some((private, prefix)), Some(out)) => {
+                dreamvm_core_heap::bs_create::append_charge(h, private, writable, prefix, out)
+            }
+            _ => 0,
+        };
+        (ret, charge)
+    }) else {
         return Err(TurnOutcome::fault(FAULT_BAD_INSN));
     };
-    drop(segs);
-    match ret {
-        Ok(created) => {
-            let mut out_bin = created.term;
+    env.heap.adjust_allocated_words(charge);
+    match ret.into_result() {
+        Ok(mut out_bin) => {
             if let Some(ov_ref) = ov {
                 env.saved_words.push(out_bin);
                 gc_turn_roots(env, Some(&ov_ref), 0);
