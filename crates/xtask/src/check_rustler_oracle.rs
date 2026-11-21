@@ -137,6 +137,7 @@ pub(crate) fn cmd_check_rustler_oracle(args: &[String]) -> Result<(), String> {
     let stock_serde = oracle_lines.next().unwrap_or_default();
     let stock_resource_generation = oracle_lines.next().unwrap_or_default();
     let stock_dirty_vm = oracle_lines.next().unwrap_or_default();
+    let stock_signal_order = oracle_lines.next().unwrap_or_default();
     let stock_rustler_logger = oracle_lines.next().unwrap_or_default();
     if !expected.starts_with("PORTED_NIF=")
         || stock_subbinary != "PORTED_NIF_SUBBINARY=128/1048576/128"
@@ -148,6 +149,7 @@ pub(crate) fn cmd_check_rustler_oracle(args: &[String]) -> Result<(), String> {
         || !stock_serde.starts_with("PORTED_NIF_SERDE=")
         || !stock_resource_generation.starts_with("PORTED_NIF_RESOURCE_GENERATION=")
         || !stock_dirty_vm.starts_with("PORTED_NIF_DIRTY_VM=")
+        || !stock_signal_order.starts_with("PORTED_NIF_SIGNAL_ORDER=")
         || !stock_rustler_logger.starts_with("PORTED_NIF_RUSTLER_LOGGER=")
         || oracle_lines.next().is_some()
     {
