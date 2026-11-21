@@ -833,9 +833,8 @@ enum DecodedPath {
 fn decode_codepoint_list(
     ctx: &BifCtx<'_>,
     root: RawWord,
-    allow_binary: bool,
 ) -> Result<(Vec<u32>, Option<Vec<u8>>), BifErr> {
-    if allow_binary {
+    {
         let read = ctx.heap.as_turn_read();
         if let Some(view) = read_binary(&read, read.brand(root)) {
             let s = bin_view_slice(&view);
@@ -881,18 +880,7 @@ fn decode_codepoint_list(
             stack.push((hd.raw(), depth + 1, false));
             continue;
         }
-        let read = ctx.heap.as_turn_read();
-        if let Some(view) = read_binary(&read, read.brand(w)) {
-            let slice = bin_view_slice(&view);
-            let text = core::str::from_utf8(slice).map_err(|_| BifErr::BadArg)?;
-            for ch in text.chars() {
-                if cps.len() >= MAX_FILE_PATH_BYTES {
-                    return Err(BifErr::SystemLimit);
-                }
-                cps.push(u32::from(ch));
-            }
-            continue;
-        }
+        // `erts_native_filename_need`: a name list holds only characters and sublists.
         return Err(BifErr::BadArg);
     }
     Ok((cps, None))
@@ -947,7 +935,7 @@ fn decode_path_arg(
     if is_immediate_word(w) {
         return Ok(DecodedPath::BadPath);
     }
-    let (cps, raw_bin) = match decode_codepoint_list(ctx, w, true) {
+    let (cps, raw_bin) = match decode_codepoint_list(ctx, w) {
         Ok(pair) => pair,
         Err(BifErr::BadArg) => return Ok(DecodedPath::BadPath),
         Err(e) => return Err(e),
@@ -3407,7 +3395,7 @@ pub fn cbif_prim_file_internal_name2native_1<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArg);
     }
     let enc = crate::encoding::resolve_native_name_encoding();
-    let (cps, raw_bin) = match decode_codepoint_list(env.ctx, name_v.raw(), true) {
+    let (cps, raw_bin) = match decode_codepoint_list(env.ctx, name_v.raw()) {
         Ok(v) => v,
         Err(e) => return BifRet::err(e),
     };
@@ -3483,15 +3471,12 @@ pub fn cbif_prim_file_is_translatable_1<'ctx, 'call, 'vm>(
     let [arg] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let enc = crate::encoding::resolve_native_name_encoding();
-    let ok = match enc {
-        crate::NativeNameEncoding::Utf8 => {
-            if let Some(bytes) = read_bin_bytes(&env.ctx.heap, arg.raw()) {
-                core::str::from_utf8(&bytes).is_ok()
-            } else {
-                decode_codepoint_list(env.ctx, arg.raw(), false).is_ok()
-            }
-        }
+    // `prim_file_is_translatable_1`: a binary only, valid UTF-8 unless names are latin1.
+    let Some(bytes) = read_bin_bytes(&env.ctx.heap, arg.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let ok = match crate::encoding::resolve_native_name_encoding() {
+        crate::NativeNameEncoding::Utf8 => core::str::from_utf8(&bytes).is_ok(),
         crate::NativeNameEncoding::Latin1 => true,
     };
     let atom = if ok { ATOM_TRUE } else { ATOM_FALSE };
