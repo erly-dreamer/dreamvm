@@ -6275,14 +6275,16 @@ pub fn cbif_prim_net_getservbyport_2<'ctx, 'call, 'vm>(
     let [port_v, proto_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(port) = read_int_i64(&env.ctx.heap, port_v.raw()).and_then(|v| u16::try_from(v).ok())
+    // `enet_getservbyport`: a port that is not an unsigned int is `einval`, and
+    // `htons` keeps its low 16 bits.
+    let Some(port) = read_int_i64(&env.ctx.heap, port_v.raw()).and_then(|v| u32::try_from(v).ok())
     else {
-        return BifRet::err(BifErr::BadArg);
+        return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
     let Ok(proto_b) = read_string_bytes(env.ctx, proto_v.raw(), 64) else {
         return BifRet::err(BifErr::BadArg);
     };
-    match inet_drv_getservbyport(port, &proto_b) {
+    match inet_drv_getservbyport(port as u16, &proto_b) {
         Some(bytes) => match alloc_charlist(env.ctx, &bytes) {
             Ok(w) => alloc_ok_tuple(env.ctx, w),
             Err(e) => BifRet::err(e),
