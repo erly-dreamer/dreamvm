@@ -1535,13 +1535,6 @@ impl CoreDreamNode {
         self.with_visibility(false)
     }
 
-    /// Whether this node takes its name from its first peer
-    /// (`erts_internal:dynamic_node_name/0`), named yet or not.
-    #[must_use]
-    pub fn has_dynamic_name(&self) -> bool {
-        self.shared.dynamic_name.load(Ordering::Acquire)
-    }
-
     /// Whether this dynamic node still waits for a peer to name it.
     #[must_use]
     pub fn awaits_dynamic_name(&self) -> bool {

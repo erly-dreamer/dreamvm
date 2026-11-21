@@ -1074,10 +1074,6 @@ impl CoreSubsystemHooks for NodeVmHooks {
         ))
     }
 
-    fn dist_dynamic_node_name(&self) -> bool {
-        self.node().is_some_and(|node| node.has_dynamic_name())
-    }
-
     fn dist_longnames(&self) -> Option<bool> {
         self.dist.longnames()
     }

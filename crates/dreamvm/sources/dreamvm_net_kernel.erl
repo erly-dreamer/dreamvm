@@ -78,6 +78,13 @@ init(#{name := Name,
             %% cookie, as `net_kernel` syncs it once the node is named
             %% (`net_kernel.erl:2611`, `net_kernel.erl:2668`).
             auth:sync_cookie(),
+            %% A dynamic name, which implies `dist_listen` false, is recorded
+            %% for `is_alive/0` as `start_protos_no_listen/4` does
+            %% (`net_kernel.erl:2604`).
+            _ = case Name of
+                    undefined -> erts_internal:dynamic_node_name(true);
+                    _ -> ok
+                end,
             case Supervisor of
                 net_sup_dynamic -> {ok, dynamic};
                 _ -> {ok, static}
@@ -88,8 +95,11 @@ init(#{name := Name,
             %% reported (`net_kernel:start_protos/4`, `net_kernel.erl:2589`).
             report_start_error(CleanHalt, Reason),
             case CleanHalt of
-                true -> halt(1);
-                false -> {stop, {error, badarg}}
+                true ->
+                    halt(1);
+                false ->
+                    ok = erts_internal:dynamic_node_name(false),
+                    {stop, {error, badarg}}
             end
     end;
 init(bare) ->
@@ -404,11 +414,12 @@ handshake_cookie(Node) ->
             end
     end.
 
+%% `net_kernel:terminate/2` (`net_kernel.erl:1376`) clears the dynamic name.
 terminate(_Reason, dynamic) ->
     _ = dreamvm_internal:stop_distribution(),
-    ok;
+    erts_internal:dynamic_node_name(false);
 terminate(_Reason, _State) ->
-    ok.
+    erts_internal:dynamic_node_name(false).
 
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.

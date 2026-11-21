@@ -2158,15 +2158,6 @@ pub trait CoreSubsystemHooks: Send + Sync {
         None
     }
 
-    /// `erts_internal:dynamic_node_name/0`: whether the running node takes its
-    /// name from its first peer.
-    fn dist_dynamic_node_name(&self) -> bool {
-        if let Some(delegate) = self.dist_delegate() {
-            return delegate.dist_dynamic_node_name();
-        }
-        false
-    }
-
     /// What a remote monitor `mon_ref_id` watches, as `process_info(_, monitors)`
     /// lists it: the remote pid, or `{Name, Node}` for one made by name. `None`
     /// when no such monitor is armed.

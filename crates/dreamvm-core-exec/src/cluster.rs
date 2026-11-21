@@ -2702,10 +2702,6 @@ pub fn try_eval_kernel_bif<'code>(
             fname == "cancel_timer",
             arity,
         )),
-        ("is_alive", 0) => {
-            let alive = kctx.dir.subsystems().is_some_and(|s| s.dist_is_alive());
-            Some(Ok(bool_word(alive)))
-        }
         // `setnode_2` (`dist.c`): a 32-bit creation, a node-name atom other than
         // `nonode@nohost`, a node that is not alive and a registered `net_kernel`, or
         // `badarg`. The remaining state names a node without any transport, which
@@ -4558,17 +4554,6 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 Err(err_atom) => Some(Ok(RawWord::atom(err_atom))),
             }
         }
-        ("dynamic_node_name", 0) => Some(Ok(RawWord::atom(
-            if kctx
-                .dir
-                .subsystems()
-                .is_some_and(|s| s.dist_dynamic_node_name())
-            {
-                ATOM_TRUE
-            } else {
-                ATOM_FALSE
-            },
-        ))),
         _ => None,
     }
 }

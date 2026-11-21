@@ -10734,7 +10734,6 @@ pub fn is_native_bif_mfa_with_cs(
                     | ("purge_module", 2)
                     | ("spawn_request", 4)
                     | ("dist_spawn_request", 4)
-                    | ("dynamic_node_name", 0)
             ))
         || (m == "dreamvm_internal"
             && matches!(
