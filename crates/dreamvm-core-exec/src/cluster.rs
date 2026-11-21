@@ -7524,10 +7524,10 @@ impl SchedulerShard {
             let mut self_term: Option<DetachedTerm> = None;
             let prev_gc_count = actor.exec.heap.gc_count;
 
-            let global_lits = self.code_server.global_literals();
-            if !Arc::ptr_eq(&actor.exec.heap.lit, global_lits) {
-                actor.exec.heap.lit = Arc::clone(global_lits);
-            }
+            actor
+                .exec
+                .heap
+                .adopt_literals(self.code_server.global_literals());
 
             let active_beam_oversized = match &actor.exec.home {
                 ExecutionHome::Beam(beam) => match self.code_server.get_by_id(beam.active_mod_id) {
