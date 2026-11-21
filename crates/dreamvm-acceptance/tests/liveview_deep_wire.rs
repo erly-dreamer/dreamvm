@@ -90,7 +90,7 @@ async fn read_until(
         if pred(&text) {
             return text.into_owned();
         }
-        eprintln!("{label}: skipped frame: {text}");
+        eprintln!("{label}: not the awaited frame: {text}");
     }
     panic!("{label}: no matching frame within {budget}-frame budget");
 }
