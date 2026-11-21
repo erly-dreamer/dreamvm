@@ -2081,6 +2081,19 @@ impl CodeModule {
         }
     }
 
+    /// The `{Module, Function, Arity}` a process executing at `pc` is in, as
+    /// `process_info(Pid, current_function)` reports it. A spawn of a native function
+    /// runs from a one-call trampoline, and is in that function, as an OTP process is.
+    pub fn current_mfa(&self, pc: u32) -> Option<(u32, u32, u8)> {
+        if let Some(f) = self.function_containing_pc(pc) {
+            return Some((self.name_atom, f.fun_atom, f.arity));
+        }
+        match (&self.functions[..], &self.ext_calls[..]) {
+            ([], [call]) => Some((call.mod_atom, call.fun_atom, call.arity)),
+            _ => None,
+        }
+    }
+
     pub fn function_containing_pc(&self, pc: u32) -> Option<&FunctionDesc> {
         if self.functions_are_sorted() {
             let idx = self.functions.partition_point(|f| f.func_info_pc <= pc);

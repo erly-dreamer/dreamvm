@@ -6917,22 +6917,13 @@ fn eval_one_process_info_item(
                             RawWord::small(3),
                         ],
                     )
-                } else if let Some((m, f, a)) = stopped_bif {
+                } else if let Some((m, f, a)) = env.module.current_mfa(pc as u32) {
                     alloc_tuple_gc(
                         env,
                         &[
                             RawWord::atom(m),
                             RawWord::atom(f),
                             RawWord::small(i64::from(a)),
-                        ],
-                    )
-                } else if let Some(f) = env.module.function_containing_pc(pc as u32) {
-                    alloc_tuple_gc(
-                        env,
-                        &[
-                            RawWord::atom(env.module.name_atom),
-                            RawWord::atom(f.fun_atom),
-                            RawWord::small(f.arity as i64),
                         ],
                     )
                 } else {
@@ -8041,11 +8032,18 @@ impl SchedulerShard {
                 {
                     let module = Arc::clone(mod_arc);
                     Ok(self.new_spawned_beam_actor(&req, module, mod_id, entry_pc, args))
+                } else if let Some(arity) = arity {
+                    // Without current code the child calls `M:F/A` from a trampoline, so
+                    // `error_handler` loads the module or the child exits `undef`, as OTP's
+                    // child does from `erlang:apply/3`. Its current function is the spawned
+                    // MFA meanwhile (`erl_create_process` sets `p->current` to it).
+                    let tramp = Arc::new(CodeModule::new_ext_call_trampoline(
+                        mod_atom, fun_atom, arity,
+                    ));
+                    Ok(self.new_spawned_beam_actor(&req, tramp, u32::MAX, 0, args))
                 } else {
-                    // OTP's child runs `erlang:apply(M, F, Args)` (`erl_create_process` in
-                    // `erl_process.c` starts it at `beam_run_process`). With no such function,
-                    // or more arguments than any function takes, `apply/3` exits the child
-                    // with `undef`, or `system_limit` for a list too long for the registers.
+                    // More arguments than any function takes: `apply/3` exits the child with
+                    // `system_limit` for a list too long for the registers, or `undef`.
                     Ok(self.new_spawned_apply_actor(&req, mod_atom, fun_atom, args))
                 }
             }
@@ -8488,11 +8486,11 @@ impl SchedulerShard {
                 .code_server
                 .get_by_id(beam.active_mod_id)
                 .unwrap_or(&beam.module);
-            if let Some(f) = m.function_containing_pc(actor.hot.pc) {
+            if let Some((m_atom, f_atom, arity)) = m.current_mfa(actor.hot.pc) {
                 (1u64 << 63)
-                    | ((f.arity as u64) << 48)
-                    | (((m.name_atom as u64) & 0xFF_FFFF) << 24)
-                    | ((f.fun_atom as u64) & 0xFF_FFFF)
+                    | (u64::from(arity) << 48)
+                    | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
+                    | (u64::from(f_atom) & 0xFF_FFFF)
             } else {
                 0
             }
