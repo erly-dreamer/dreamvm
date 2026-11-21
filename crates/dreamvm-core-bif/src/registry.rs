@@ -3589,3 +3589,36 @@ fn cbif_ets_all<'call>(
     }
     BifRet::ok(BifVal::from_raw_unchecked_call(list))
 }
+
+#[cfg(test)]
+mod phash2_iteration_tests {
+    use super::phash2_iterations;
+    use crate::RegionOwnerBifExt;
+    use dreamvm_core_heap::region::RegionOwner;
+    use dreamvm_core_word::RawWord;
+
+    /// An immediate is one visit, whatever the heap holds at the index its bits
+    /// would name if it were a pointer.
+    #[test]
+    fn immediates_count_once_whatever_the_heap_holds() {
+        let mut owner = RegionOwner::with_capacity(8192, 64);
+        owner
+            .with_bif_ctx(|ctx| {
+                // Words a walk that read immediates as pointers would take for tuples.
+                let fake = [RawWord::tuple_header(2); 512];
+                for _ in 0..8 {
+                    ctx.heap.alloc_tuple(&fake);
+                }
+                for value in [0, 1, 10, 330, 4095, 1 << 40] {
+                    assert_eq!(phash2_iterations(&ctx.heap, RawWord::small(value)), 1);
+                }
+                assert_eq!(phash2_iterations(&ctx.heap, RawWord::atom(1)), 1);
+                assert_eq!(phash2_iterations(&ctx.heap, RawWord::nil()), 1);
+                // `[1000, 2000]`: the list, two cells, and each non-byte head.
+                let tail = ctx.heap.alloc_cons(RawWord::small(2000), RawWord::nil());
+                let list = ctx.heap.alloc_cons(RawWord::small(1000), tail);
+                assert_eq!(phash2_iterations(&ctx.heap, list), 5);
+            })
+            .expect("bif context");
+    }
+}
