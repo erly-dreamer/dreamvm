@@ -13,7 +13,7 @@ erly-symbols = { workspace = true }
 dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-bif = { path = "../dreamvm-core-bif" }
-dreamvm-core-actor = { workspace = true, default-features = false, features = ["native-processes"] }
+dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-os-signal = { workspace = true }

@@ -34,7 +34,7 @@ test-observability = ["beam"]
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
-dreamvm-core-actor = { workspace = true, default-features = false, features = ["native-processes"] }
+dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
 dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-exec = { workspace = true, optional = true }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", optional = true }
