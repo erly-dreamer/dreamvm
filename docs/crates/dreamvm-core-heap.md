@@ -20,9 +20,33 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   zero-sized `std::alloc::Allocator` tagging `Vec` and `Box` backing buffers to
   `Processes`, `Ets`, `Code`, or `Binary` (`OriginStats`), recording live bytes,
   peak bytes, and alloc/dealloc counts without global allocator hooks.
+- **Global literal pool (`literal_pool`).** `LiteralPool` is one VM's
+  append-only `SPACE_LITERAL` arena: every module's literals and every
+  `persistent_term` binding, addressed by plain index. Readers hold immutable
+  `Arc<[RawWord]>` snapshots, each a prefix of the arena, so a longer snapshot
+  answers every index a shorter one does. An append costs its own words; it is
+  published into a new snapshot (`O(pool)`) only when a reader needs it
+  (`covering`), or at once for a module load. Nothing is reclaimed yet.
+- **`persistent_term` table (`persistent_term`).** `CorePersistentTermTable`
+  copies each put's key and value into the pool with OTP's `copy_literals`
+  rules (runtime sharing kept, every literal occurrence copied flat, off-heap
+  binaries stored inline as module literals are). `get/1,2` return the stored
+  literal itself; `get/0` builds fresh pairs, flat-copies keys and shares
+  values. A caller whose snapshot is too short reads through a covering one and
+  adopts it when its heap scope ends (`HeapMut::request_literals`). Equal puts
+  keep the original binding; `info/0` reports OTP's table and literal-area
+  bytes. A replaced or erased binding stays in the pool, with its cold-handle
+  custody, until literal-area release exists. `app_env::AppEnvTable` is the
+  copying `{App, Key}` table for the fallback application environment, which
+  OTP keeps in ETS.
+- **OTP-layout term sizes (`otp_size`).** `otp_heap_words` counts a term in
+  OTP's heap layout, flat (`erts_debug:flat_size/1`), shared without literals
+  (`size_shared/1`), or as a `copy_literals` area (`persistent_term` memory).
 - **Generational region ownership and Cheney GC (`region`).** `RegionOwner`
   holds contiguous `Young`, `Old`, and shared `Literal` (`Arc<[RawWord]>`)
-  spaces, `OffHeapBinTable`, and `bin_vheap` accounting. `HeapMut` uses
+  spaces; it adopts a literal snapshot only if longer than its own
+  (`adopt_literals`), and neither minor nor full collection copies a
+  `SPACE_LITERAL` word, `OffHeapBinTable`, and `bin_vheap` accounting. `HeapMut` uses
   `std::mem::DropGuard` transactional young allocation with mid-turn
   `OverflowScratch` fallback (`TAG_OVERFLOW`), `TurnRead<'a, 'turn>` branded
   read views, and 4-phase Cheney copying Minor GC (`collect_minor`) with
@@ -81,7 +105,7 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   off-heap binary rules, and dropped with the heap. `alloc_cold_handle_in_heap`
   registers the carrier; `alloc_untracked_cold_handle_in_heap` is only for
   unshared tables that retire explicitly. `copy_term_from`, `DetachedRow`
-  (ETS rows and `persistent_term` snapshots, `cold_refs`), `DetachedEtfSlab`,
+  (ETS rows, `cold_refs`), a `persistent_term` binding's carriers, `DetachedEtfSlab`,
   and a table `ResourceArc` carry custody. ETF decode resolves an encoded cold
   handle through `EtfContext::cold_table` only while the slot generation is
   alive and yields a plain reference otherwise (`erts_magic_ref_lookup_bin`).
@@ -156,7 +180,10 @@ Synchronous and sans-I/O.
 - `tests/bigint_and_compare_otp29.rs`: `BigInt` arithmetic/bitwise parity and
   OTP 29 total/arithmetic term ordering differentials against `erl`.
 - `tests/cold_resources_and_ets_otp29.rs`: `ColdResourceTable`, 4-mode ETS,
-  `update_counter`, and match-spec differential parity against OTP 29.
+  `update_counter`, and `DirectMatchSpec` differential parity against OTP 29.
+- Unit tests in `literal_pool` and `persistent_term`: lazy publication and
+  prefix snapshots, lookup identity and covering adoption, equal-put identity,
+  OTP `info/0` sizes, and `get/0` key copies with shared values.
 - `tests/cold_custody.rs`: last-custody retirement, explicit retire then custody
   drop retiring once, minor/promotion/full GC sweeps, heap drop, heap-to-heap,
   detached-row and read-back carriers, and Rust-holder identity.

@@ -11,6 +11,14 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+`persistent_term` values are now literals, as on OTP: `put/2` copies the key and
+value once into the VM's global literal pool, and `get/1,2` return that stored
+object, so repeated reads in any process are `erts_debug:same/2` and allocate
+nothing. `get/0` copies keys and shares values, and `info/0` reports OTP's
+memory figure. Module literals share the same append-only pool, and loading a
+module no longer copies the pool twice. Replaced and erased bindings are not
+reclaimed yet.
+
 An embedded VM can run as a distributed Erlang node. `dreamvm_native::distribution`
 adds `NamedVm`, which boots a VM under a node name, registers it with EPMD,
 and accepts connections from Erlang, Elixir, and DREAM nodes, and `VmCluster`,
