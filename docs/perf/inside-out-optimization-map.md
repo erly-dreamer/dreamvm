@@ -90,6 +90,57 @@ Every workload and subsystem advances monotonically through four passes:
 | `lists_reverse` (`256`-elem, `200K`) | n/a | `7.222 B` ins (`1,352.9 ns/op`) | `0.895 B` ins (`812.7 ns/op`) | `8.07x` ins / `1.66x` wall | `Pass 1` | Implement `lists:reverse/2` as a direct `v2` `CoreBifRegistration` copying `2 * N` words straight into `RegionOwner::young` |
 | `elixir -e` hello: background tier-up | n/a | about `0.6 B` ins of Cranelift on the `dream-jit` thread when tier-up compiles land before exit; timing-dependent, wall-neutral | n/a (BeamAsm compiles at load) | n/a | `Pass 1` | Defer background tier-up for a short window (reductions or milliseconds) after boot, or run the `dream-jit` thread at lower priority, so short-lived VMs stop compiling modules they will not run again |
 
+#### Module admission bound
+
+`dreamvm-core-jit` lowers a whole module into one Cranelift function, with a
+`br_table` dispatch over every entry point, so register allocation sees the
+whole module at once. A module over `JIT_MODULE_INSN_LIMIT` (12,000 loaded
+instructions) is not compiled and stays interpreted; `admits` gates every
+tier-up claim and the choice between native and interpreted turns.
+
+Compile cost by module size, measured 2026-11-21 in a release build with
+`instructions:u` (compile run minus a load-only run), one module per process:
+
+| Module | Instructions | Compile `instructions:u` | Per instruction | Wall |
+| --- | ---: | ---: | ---: | ---: |
+| `Elixir.BadBooleanError` | 100 | 0.113 B | 1.13 M | 9 ms |
+| `pg` | 1,001 | 1.266 B | 1.26 M | 114 ms |
+| `elixir_module` | 1,995 | 2.677 B | 1.34 M | 282 ms |
+| `shell_docs` | 2,993 | 4.096 B | 1.37 M | 462 ms |
+| `erl_pp` | 4,997 | 6.954 B | 1.39 M | 685 ms |
+| `erl_scan` | 6,462 | 10.156 B | 1.57 M | 1,041 ms |
+| `beam_ssa_type` | 7,947 | 13.205 B | 1.66 M | 1,195 ms |
+| `beam_ssa_codegen` | 9,421 | 19.847 B | 2.11 M | 1,541 ms |
+| `beam_ssa_opt` | 11,087 | 25.260 B | 2.28 M | 2,060 ms |
+| `xmerl_sax_parser_utf16be` | 13,621 | 46.863 B | 3.44 M | 3,564 ms |
+| `erl_lint` | 17,364 | 52.179 B | 3.00 M | 4,056 ms |
+| `unicode_util` | 21,668 | 232.467 B | 10.73 M | 13,199 ms |
+
+The cost per instruction is near flat to about 8,000 instructions and then
+climbs. A test build, with debug assertions and the Cranelift verifier,
+multiplies it again: `unicode_util` took about 192 s there. Of 842 OTP
+(`stdlib`, `kernel`, `compiler`, `ssl`, `public_key`, `crypto`, `inets`, `ssh`,
+`asn1`, `xmerl`, `syntax_tools`, `tools`) and Elixir modules, the median is 662
+instructions and the 99th percentile 13,636. The 13 over the bound are compiler
+passes (`v3_core`, `erl_lint`, `asn1ct_check`), generated parsers and tables
+(`unicode_util`, `elixir_parser`, `erl_parse`, the xmerl SAX parsers,
+`xmerl_scan`, `xmerl_xsd`) and `Elixir.Module.Types.Descr`. The largest ordinary
+runtime modules stay under it: `Elixir.Enum` (9,318), `erl_eval` (8,121),
+`Elixir.String.Unicode` (7,620), `string` (7,324) and `lists` (6,648). Every
+`perf-counters.sh` and `perf-subsystems.sh` row has the same `instructions:u`
+before and after the bound to within 0.7%, so no module they tier up crosses
+it.
+
+Replay: `crates/dreamvm-core-jit/tests/compile_size_curve.rs` (ignored)
+documents the command.
+
+Candidate tournament: per-function compile units. Compiling each function as
+its own Cranelift function would bound regalloc2's input by the largest
+function rather than the module, and could admit the excluded modules. The
+question is whether the cross-function local-call and return dispatch it needs
+costs less on ordinary modules than it saves. The stop condition is no
+`instructions:u` gain on the `Ring 2` rows with the bound lifted.
+
 Boot-cost measurements count every thread, so `instructions:u` on a short run
 includes whichever background JIT compiles finish before exit. Compare boot
 paths on the scheduler threads only (`perf stat --per-thread`, or a `perf
@@ -142,7 +193,7 @@ and `Pass 1` rows above:
 | `P1` | `Ring 1` | `map_get_general` (`dreamvm-core-heap`) and `exec_put_map` (`dreamvm-core-exec`) dump the entire 32-way `HAMT` via `collect_map_pairs` whenever a key is a pointer (`Binary` or `Tuple`), `etf_term_hash32` allocates a heap `Vec` per hash, and `erlang:map_size/1` walks pairs instead of reading the header count in `O(1)`. | Probe `HDR_HAMT_NODE` in `O(log_32 N)` via 5-bit hash slices, binary-search `HDR_FLATMAP` binary keys, use a `[RawWord; 16]` stack worklist in `etf_term_hash32`, route `exec_put_map` through `hamt::map_put_raw`, and read `FlatMap` arity or `HAMT` `count_hint` in `O(1)`. |
 | `P2` | `Ring 5` | `#[rustler::nif]` still routes through transitional `NifCallTermDocument` staging and per-call OS thread creation on dirty NIFs, while `serde_impl` constructs structs via `N` repeated `map_put` copies (`O(N^2)`), `collect_map_pairs`, and per-field `String` allocation. | Cut `#[rustler::nif]` directly over to `run_core_nif`, emit one bulk `alloc_flatmap_pairs_raw` with borrowed `FlatMap` slices and `AtomTable` `&str` views in `serde_impl`, and execute dirty NIFs on a persistent bounded worker pool. |
 | `P3` | `Ring 3` | Unconditional round-robin spawn placement, missing same-shard signal bypass, spurious Shard-0 `doorbell.notify()` calls on cross-shard sends, a global `bif_timers` `Mutex<HashMap>` scanned twice per turn, `4`-word immediate-only `InlineWords`, and immediate `Condvar` parking. | Widen `InlineWords` to `[RawWord; 16]` with relative `SPACE_DETACHED` pointers, fold same-shard signals directly, spawn locally when `run_queue.len() <= 1`, shard BIF timers per scheduler with an `AtomicU64` earliest deadline, remove the Shard-0 wake bug, and add bounded micro-spin plus lazy `PidSlot` MFA updates. |
-| `P4` | `Ring 2` | `with_synced_env` resizes frame `Vec`s on helper callouts (it now syncs only `X0..X5`; `X6..` stay in the scheduler's `XRegFile`); `rt_call_bif_site` skips `try_eval_jit_core_bif_fast`; `compiler.rs` omits inline `BRem`/`BDiv`/`BBsl`/`BBsr`, core guard BIFs, multi-key `BGetMapElements`, `BPutMapExact`, `BBsSetPosition`, and modules above `8,192` instructions. | Inline `BRem`/`BDiv`/`BBsl`/`BBsr` and core guard BIFs, wire `try_eval_jit_core_bif_fast` into `rt_call_bif_site`, emit looped IC probes for multi-key `BGetMapElements`, add `rt_put_map_exact_1` and inline `BBsGetPosition`/`BBsSetPosition`, and compile large Elixir modules per function. |
+| `P4` | `Ring 2` | `with_synced_env` resizes frame `Vec`s on helper callouts (it now syncs only `X0..X5`; `X6..` stay in the scheduler's `XRegFile`); `rt_call_bif_site` skips `try_eval_jit_core_bif_fast`; `compiler.rs` omits inline `BRem`/`BDiv`/`BBsl`/`BBsr`, core guard BIFs, multi-key `BGetMapElements`, `BPutMapExact`, `BBsSetPosition`, and modules above `JIT_MODULE_INSN_LIMIT` (12,000 instructions). | Inline `BRem`/`BDiv`/`BBsl`/`BBsr` and core guard BIFs, wire `try_eval_jit_core_bif_fast` into `rt_call_bif_site`, emit looped IC probes for multi-key `BGetMapElements`, add `rt_put_map_exact_1` and inline `BBsGetPosition`/`BBsSetPosition`, and compile large Elixir modules per function. |
 | `P5` | `Ring 0` | Freshly spawned actors eagerly zero-fault `spare_young` (`2,048 B` unused on idle processes), `young` (`2,048 B`), and `MailboxQueue(8)` (`ActorExec.x_ext` is now right-sized and empty while a process's register window fits in `ActorHot::x`), round `slots` to powers of two, and allocate `RegionOwner` twice in `build_closure_actor`. | Keep `spare_young` and `MailboxQueue` lazy until first use, start unhinted `young` at `64` to `128` words, move `ic_table` to `CodeModule`, and pass `temp_heap` directly into `Actor::new_beam_with_heap`. |
 | `P6` | `Ring 1` | `beam_loader` sets `preserve_pos: true` on `bs_get_tail`, punting tail binary loops to `rt_exec_complex`; `emit_inline_bs_start_match` rejects `HDR_SUB_BIN` and `HDR_MATCH_CTX` (`64 B` allocated per iteration); `binary:matches/2` and `binary:split/3` clone `Vec<u8>` without SIMD search. | Accept `HDR_SUB_BIN` and reuse `HDR_MATCH_CTX` cursors in place in `emit_inline_bs_start_match`, support `preserve_pos` in `emit_inline_bs_get_binary_all`, and run `memchr::memmem::Finder` over borrowed `TurnRead` byte slices. |
 | `P7` | `Ring 0` | Nursery `young` stays pinned at `233` words after mature data promotes to `Old`, Minor GC allocates a temporary `roots: Vec` while scanning dead `X` registers and deep old `Y` stacks, and `BCons` re-checks `young_limit` immediately after `BTestHeap`. | Apply generational nursery headroom (`max(min_free, (young + old / 4) * 3)`), pass `&mut [&mut [RawWord]]` root slices in place to `collect_minor`, maintain a `young_stack_watermark`, pass exact `live` arities from JIT, and track `block_verified_slack` after `BTestHeap`. |

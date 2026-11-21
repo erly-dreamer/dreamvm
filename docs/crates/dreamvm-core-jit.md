@@ -54,6 +54,13 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   included, would wait for it (a `receive ... after 500` once waited five
   seconds). Turns keep interpreting the module until its native entry is
   published; `compiled_module_count` waits for queued compiles to finish.
+  A module over `JIT_MODULE_INSN_LIMIT` (12,000 loaded instructions) is never
+  compiled: a whole module lowers to one Cranelift function, whose compile
+  cost climbs steeply past that size, and only compiler passes and generated
+  parsers and tables such as `unicode_util` are larger. `admits` gates every
+  tier-up claim, and `get_or_compile` refuses such a module with
+  `JitCompileError::NotAdmitted`. The curve is in
+  `docs/perf/inside-out-optimization-map.md`.
 
 ## Out of scope
 
