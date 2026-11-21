@@ -8529,10 +8529,15 @@ impl SchedulerShard {
             return Ok(actor);
         }
 
-        // A decoded fun that no loaded code matched names its module and uniq. The child
-        // runs `erlang:apply(Fun, [])`, as every OTP spawn does, so the call finds that
-        // code, or the error handler loads it, or the child exits as OTP's does.
-        if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
+        // A fun with no loaded generation (decoded without matching code, or of purged
+        // code) starts at `erlang:apply(Fun, [])`, as every OTP spawn does, so the call
+        // finds its code, or the error handler loads it, or the child exits as OTP's does.
+        let has_mod_id = (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0;
+        let generation = has_mod_id
+            .then(|| self.code_server.fun_generation(packed as u32))
+            .flatten()
+            .map(|(id, _)| id);
+        if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 || (has_mod_id && generation.is_none()) {
             let apply = Arc::new(CodeModule::new_ext_call_trampoline(
                 dreamvm_core_word::ATOM_ERLANG,
                 self.atoms.intern("apply"),
@@ -8552,10 +8557,7 @@ impl SchedulerShard {
         }
 
         let lam_idx = (packed >> 32) as usize;
-        let mod_id = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            let Some((id, _)) = self.code_server.fun_generation(packed as u32) else {
-                return Err(DetachedTerm::immediate(RawWord::atom(ATOM_BADFUN)));
-            };
+        let mod_id = if let Some(id) = generation {
             id
         } else {
             let def_mod_atom = packed as u32;

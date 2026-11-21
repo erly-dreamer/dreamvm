@@ -23,7 +23,12 @@ run() ->
             {absent_spawned, spawned(Absent)},
             {absent_no_handler, no_handler(Absent)},
             {foreign_call, outcome(fun() -> Foreign() end)},
-            {target_unloaded, erlang:module_loaded(undefined_lambda_target)}],
+            {target_unloaded, erlang:module_loaded(undefined_lambda_target)},
+            {target_spawned, scratch(fun() ->
+                                         Exit = spawned(binary_to_term(Bin)),
+                                         {Exit, erlang:module_loaded(undefined_lambda_target)}
+                                 end)}],
+    unload_target(),
     Target = binary_to_term(Bin),
     Rows ++ [{target_call, outcome(fun() -> Target() end)},
              {target_loaded, erlang:module_loaded(undefined_lambda_target)}].
@@ -37,10 +42,22 @@ target_fun_binary() ->
                                end),
     Bin = receive {bin, B} -> B end,
     receive {'DOWN', Ref, process, Pid, _} -> ok end,
-    true = code:delete(undefined_lambda_target),
-    true = code:purge(undefined_lambda_target) orelse true,
-    false = erlang:module_loaded(undefined_lambda_target),
+    unload_target(),
     Bin.
+
+unload_target() ->
+    true = code:delete(undefined_lambda_target),
+    _ = code:purge(undefined_lambda_target),
+    false = erlang:module_loaded(undefined_lambda_target).
+
+%% Runs `Thunk` in a process of its own, so no target fun stays on this
+%% process's heap to block the next purge.
+scratch(Thunk) ->
+    Self = self(),
+    {Pid, Ref} = spawn_monitor(fun() -> Self ! {scratch, Thunk()} end),
+    receive {scratch, Result} -> ok end,
+    receive {'DOWN', Ref, process, Pid, _} -> ok end,
+    Result.
 
 rename(Bin, Name) ->
     binary:replace(Bin, <<"undefined_lambda_target">>, Name, [global]).
