@@ -229,30 +229,107 @@ pub fn hamt_get_in_heap_with_hash(
     }
 }
 
-/// A hash trie walked a node at a time across slices, in the order the
-/// maps BIFs list it: each node's leaves last child first, then
-/// its subnodes first child first.
+/// The most child steps from a trie's head to a leaf: sixteen 4-bit levels
+/// of a 64-bit hash, then a collision node.
+pub const HAMT_MAX_PATH: usize = 17;
+
+/// A hash trie walked a few leaves at a time across slices, in OTP's
+/// iteration order (`hashmap_iterator_next`): depth first, each node's
+/// children in slot order, a subnode entered at its slot. A backward walk
+/// (`hashmap_iterator_prev`) takes each node's children last first.
 ///
-/// Pending nodes are kept as child-index paths from the trie's root, which
-/// stays rooted, so the walk itself holds no heap words.
+/// The walk keeps only the slot steps from the trie's head to its next
+/// leaf, counted from the end of each node when backward, as the integer
+/// path of OTP's `erts_internal:map_next/3` counts them. The trie stays
+/// rooted by its caller, so the walk holds no heap words; each slice
+/// descends again from the head.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HamtWalk {
-    pending: Vec<NodePath>,
+    /// `steps[..depth]` are the slots entered from the head; `steps[depth]`
+    /// is the next slot to visit in the node they reach.
+    steps: [u8; HAMT_MAX_PATH + 1],
+    depth: u8,
+    backward: bool,
+    done: bool,
 }
 
-/// The child indices from a trie's root to one of its nodes.
-#[derive(Clone, Copy, Default)]
-struct NodePath {
-    len: u8,
-    steps: [u8; 8],
-}
+/// Bits a level takes in OTP's `map_next` path (`PATH_ELEM_SIZE`).
+const OTP_PATH_ELEM_BITS: u32 = 4;
 
 impl HamtWalk {
     /// A walk from the trie's root node.
     #[must_use]
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A walk from the trie's last leaf towards its first.
+    #[must_use]
+    pub fn backward() -> Self {
         Self {
-            pending: vec![NodePath::default()],
+            backward: true,
+            ..Self::default()
         }
+    }
+
+    /// Whether every leaf has been visited.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// The index of slot `step` of a node with `len` children.
+    fn slot(&self, len: usize, step: u8) -> Option<usize> {
+        let step = usize::from(step);
+        (step < len).then(|| if self.backward { len - 1 - step } else { step })
+    }
+
+    /// A walk resuming at the leaf OTP's `map_next` path `path` names in the
+    /// trie `root`: from the head, each level's slot is the path's next 4
+    /// bits, lowest first, until a slot holds a leaf. `Err` when a slot is
+    /// past its node's children.
+    pub fn at_otp_path(
+        heap: &HeapMut<'_>,
+        root: RawWord,
+        mut path: u128,
+        backward: bool,
+    ) -> Result<Self, HeapErr> {
+        let mut walk = Self {
+            backward,
+            ..Self::default()
+        };
+        let mut node = root;
+        loop {
+            let d = usize::from(walk.depth);
+            let step = (path & 0xF) as u8;
+            path >>= OTP_PATH_ELEM_BITS;
+            let children = hamt_children(heap, node)?;
+            let idx = walk.slot(children.len(), step).ok_or(HeapErr::BadMap)?;
+            walk.steps[d] = step;
+            let child = children[idx];
+            if is_leaf(child) {
+                return Ok(walk);
+            }
+            if d >= HAMT_MAX_PATH {
+                return Err(HeapErr::BadMap);
+            }
+            node = child;
+            walk.depth += 1;
+        }
+    }
+
+    /// OTP's `map_next` path to the walk's next leaf, after [`Self::settle`];
+    /// `None` if a slot does not fit its 4 bits.
+    #[must_use]
+    pub fn otp_path(&self) -> Option<u128> {
+        let mut path = 0u128;
+        for (d, &step) in self.steps[..=usize::from(self.depth)].iter().enumerate() {
+            if step > 0xF {
+                return None;
+            }
+            path |= u128::from(step) << (OTP_PATH_ELEM_BITS * d as u32);
+        }
+        Some(path)
     }
 
     /// Visits the leaves of the next pending node of the trie `root`; `false`
@@ -261,21 +338,58 @@ impl HamtWalk {
         &mut self,
         heap: &HeapMut<'_>,
         root: RawWord,
+        max: usize,
+        leaf: impl FnMut(RawWord, RawWord),
+    ) -> Result<usize, HeapErr> {
+        self.run(heap, root, max, false, leaf)
+    }
+
+    /// Moves the walk onto its next leaf without visiting it, so that
+    /// [`Self::otp_path`] names that leaf, or finishes the walk.
+    pub fn settle(&mut self, heap: &HeapMut<'_>, root: RawWord) -> Result<(), HeapErr> {
+        self.run(heap, root, usize::MAX, true, |_, _| {})
+            .map(|_| ())
+    }
+
+    fn run(
+        &mut self,
+        heap: &HeapMut<'_>,
+        root: RawWord,
+        max: usize,
+        stop_at_leaf: bool,
         mut leaf: impl FnMut(RawWord, RawWord),
-    ) -> Result<bool, HeapErr> {
-        let Some(path) = self.pending.pop() else {
-            return Ok(false);
-        };
-        let mut node = root;
-        for &step in &path.steps[..usize::from(path.len)] {
-            node = *hamt_children(heap, node)?
-                .get(usize::from(step))
-                .ok_or(HeapErr::BadMap)?;
+    ) -> Result<usize, HeapErr> {
+        if self.done {
+            return Ok(0);
         }
-        // Subnodes are pushed last first, so the first is visited next.
-        let children = hamt_children(heap, node)?;
-        for (i, &child) in children.iter().enumerate().rev() {
+        let mut nodes = [RawWord::nil(); HAMT_MAX_PATH + 1];
+        nodes[0] = root;
+        for d in 0..usize::from(self.depth) {
+            let children = hamt_children(heap, nodes[d])?;
+            let idx = self
+                .slot(children.len(), self.steps[d])
+                .ok_or(HeapErr::BadMap)?;
+            nodes[d + 1] = children[idx];
+        }
+        let mut visited = 0;
+        while visited < max {
+            let d = usize::from(self.depth);
+            let children = hamt_children(heap, nodes[d])?;
+            let Some(idx) = self.slot(children.len(), self.steps[d]) else {
+                // This node is finished; continue after it in its parent.
+                if d == 0 {
+                    self.done = true;
+                    break;
+                }
+                self.depth -= 1;
+                self.steps[d - 1] += 1;
+                continue;
+            };
+            let child = children[idx];
             if let Some(&[k, v]) = heap.object_tail(child, TAG_CONS).and_then(|c| c.get(..2)) {
+                if stop_at_leaf {
+                    break;
+                }
                 leaf(k, v);
             } else {
                 let mut sub = path;

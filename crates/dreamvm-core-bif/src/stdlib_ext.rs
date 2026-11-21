@@ -1507,11 +1507,29 @@ pub fn bif_erts_internal_map_next<'call>(
     }
 
     let map = map_val.raw();
-    let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map) else {
-        return BifRet::err(BifErr::BadArg);
+    let is_trie = crate::yielding_maps::is_hamt(&ctx.heap, map);
+    let ordered = is_iter_mode && (pos_val.raw().is_nil() || is_cons_word(pos_val.raw()));
+    if is_trie && !ordered {
+        return trie_map_next(
+            ctx,
+            pos_val.raw(),
+            map,
+            is_iter_mode,
+            action_raw,
+            none_atom_id,
+        );
+    }
+    // A trie is read by key below, never collected whole.
+    let pairs = if is_trie {
+        Vec::new()
+    } else {
+        match collect_map_pairs_in_heap(&ctx.heap, map) {
+            Ok(pairs) => pairs,
+            Err(_) => return BifRet::err(BifErr::BadArg),
+        }
     };
 
-    if is_iter_mode && (pos_val.raw().is_nil() || is_cons_word(pos_val.raw())) {
+    if ordered {
         let mut cur = pos_val.raw();
         let mut chunk_pairs: Vec<(RawWord, RawWord)> = Vec::with_capacity(MAP_NEXT_CHUNK_SIZE);
         while is_cons_word(cur) && chunk_pairs.len() < MAP_NEXT_CHUNK_SIZE {
@@ -1521,10 +1539,15 @@ pub fn bif_erts_internal_map_next<'call>(
             let key = cell[0];
             cur = cell[1];
             // OTP raises `badarg` for an ordered iterator key the map lacks.
-            let Some(&(_, v)) = pairs
-                .iter()
-                .find(|&&(k, _)| heap_term_eq_exact(&ctx.heap, k, key))
-            else {
+            let found = if is_trie {
+                dreamvm_core_heap::hamt::hamt_get_in_heap(&ctx.heap, map, key).ok()
+            } else {
+                pairs
+                    .iter()
+                    .find(|&&(k, _)| heap_term_eq_exact(&ctx.heap, k, key))
+                    .map(|&(_, v)| v)
+            };
+            let Some(v) = found else {
                 return BifRet::err(BifErr::BadArg);
             };
             chunk_pairs.push((key, v));
@@ -1607,6 +1630,82 @@ pub fn bif_erts_internal_map_next<'call>(
         }
     }
     BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+}
+
+/// `erts_internal:map_next/3` over a hash trie, from OTP's integer path
+/// (`erts_internal_map_next_3`): each level's slot in 4 bits, lowest level
+/// first, counted from the end of each node in list mode, which walks the
+/// trie backward so that prepending builds the list in iteration order.
+fn trie_map_next<'call>(
+    ctx: &mut BifCtx<'call>,
+    pos: RawWord,
+    map: RawWord,
+    is_iter_mode: bool,
+    acc_in: RawWord,
+    none_atom_id: u32,
+) -> BifRet<'call> {
+    use dreamvm_core_heap::hamt::HamtWalk;
+    let Some(path) = otp_map_path(&ctx.heap, pos) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Ok(mut walk) = HamtWalk::at_otp_path(&ctx.heap, map, path, !is_iter_mode) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let mut pairs = Vec::with_capacity(MAP_NEXT_CHUNK_SIZE);
+    if walk
+        .next_leaves(&ctx.heap, map, MAP_NEXT_CHUNK_SIZE, |k, v| {
+            pairs.push((k, v))
+        })
+        .and_then(|_| walk.settle(&ctx.heap, map))
+        .is_err()
+    {
+        return BifRet::err(BifErr::BadMap);
+    }
+    let next = if walk.is_done() {
+        None
+    } else {
+        let Some(path) = walk.otp_path() else {
+            return BifRet::err(BifErr::SystemLimit);
+        };
+        Some(dreamvm_core_heap::bigint::from_u128(&mut ctx.heap, path))
+    };
+    if is_iter_mode {
+        let mut acc = match next {
+            Some(path) => ctx.heap.alloc_cons(path, map),
+            None => RawWord::atom(none_atom_id),
+        };
+        for &(k, v) in pairs.iter().rev() {
+            acc = ctx.heap.alloc_tuple(&[k, v, acc]);
+        }
+        return BifRet::ok(BifVal::from_raw_unchecked_call(acc));
+    }
+    let mut acc = acc_in;
+    for &(k, v) in &pairs {
+        let tup = ctx.heap.alloc_tuple2(k, v);
+        acc = ctx.heap.alloc_cons(tup, acc);
+    }
+    if let Some(path) = next {
+        acc = ctx.heap.alloc_cons(map, acc);
+        acc = ctx.heap.alloc_cons(path, acc);
+    }
+    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+}
+
+/// The non-negative integer `pos` as a `map_next` path; a trie is never so
+/// deep that its path needs more than the low 128 bits.
+fn otp_map_path(heap: &HeapMut<'_>, pos: RawWord) -> Option<u128> {
+    if let Some(small) = pos.as_small() {
+        return u128::try_from(small).ok();
+    }
+    let tail = heap.object_tail(pos, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT || RawWord::big_int_is_negative(hdr) {
+        return None;
+    }
+    let limbs = tail.get(1..1 + RawWord::header_payload(hdr))?;
+    let low = u128::from(limbs.first()?.0);
+    let high = limbs.get(1).map_or(0, |w| u128::from(w.0));
+    Some(low | (high << 64))
 }
 
 // ============================================================================
