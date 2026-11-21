@@ -1231,10 +1231,13 @@ fn phash2_iterations(heap: &dreamvm_core_heap::region::HeapMut<'_>, term: RawWor
             }
             t = tail;
         }
-        if t.is_nil() || t.tag() == TAG_CONS {
+        // Only a tuple or a boxed term has a header to read; an immediate
+        // leaf costs its visit alone.
+        let ptr_tag = t.as_overflow_ref().map_or(t.tag(), |(orig, _)| orig);
+        if !matches!(ptr_tag, TAG_TUPLE | TAG_BOXED) {
             continue;
         }
-        let Some(tail) = heap.object_tail(t, t.tag()) else {
+        let Some(tail) = heap.object_tail(t, ptr_tag) else {
             continue;
         };
         let Some(&hdr) = tail.first() else {
