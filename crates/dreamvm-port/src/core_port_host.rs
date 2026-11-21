@@ -109,6 +109,8 @@ pub struct CorePortAtoms {
     pub spawn_executable: u32,
     /// `"spawn_driver"`
     pub spawn_driver: u32,
+    /// `"fd"`
+    pub fd: u32,
     /// `"busy_limits_port"`
     pub busy_limits_port: u32,
     /// `"busy_limits_msgq"`
@@ -160,6 +162,7 @@ impl CorePortAtoms {
             spawn: atoms.intern("spawn"),
             spawn_executable: atoms.intern("spawn_executable"),
             spawn_driver: atoms.intern("spawn_driver"),
+            fd: atoms.intern("fd"),
             busy_limits_port: atoms.intern("busy_limits_port"),
             busy_limits_msgq: atoms.intern("busy_limits_msgq"),
             disabled: atoms.intern("disabled"),
@@ -262,6 +265,13 @@ pub enum CorePortOpenName {
     Spawn(String),
     /// `{spawn_executable, Path}` executed directly without shell interpolation.
     SpawnExecutable(String),
+    /// `{fd, In, Out}`: the VM's own inherited descriptors, with no child process.
+    Fd {
+        /// The descriptor the port reads.
+        input: i64,
+        /// The descriptor `port_command` writes.
+        output: i64,
+    },
     /// Linked-in in-memory file driver (`ram_file_drv`), backing `file:open(Data, [ram, ...])`.
     /// Carries the full open command, which is also the port's `name`.
     RamFile(String),
@@ -271,11 +281,15 @@ pub enum CorePortOpenName {
 }
 
 impl CorePortOpenName {
-    /// The command the port was opened with, which is also its `name`.
+    /// The port's `name`: the command it was opened with, or `"In/Out"` for an
+    /// `{fd, In, Out}` port.
     #[must_use]
-    pub fn command(&self) -> &str {
+    pub fn command(&self) -> String {
         match self {
-            Self::Spawn(c) | Self::SpawnExecutable(c) | Self::RamFile(c) | Self::TraceIp(c) => c,
+            Self::Spawn(c) | Self::SpawnExecutable(c) | Self::RamFile(c) | Self::TraceIp(c) => {
+                c.clone()
+            }
+            Self::Fd { input, output } => format!("{input}/{output}"),
         }
     }
 }
@@ -594,7 +608,7 @@ impl OsSpawnPortDriver {
         writable: bool,
         ebadf_atom: u32,
         stdin: Option<std::fs::File>,
-        child: Child,
+        child: Option<Child>,
     ) -> Self {
         Self {
             driver_name,
@@ -603,7 +617,7 @@ impl OsSpawnPortDriver {
             writable,
             ebadf_atom,
             stdin: Mutex::new(stdin.map(Arc::new)),
-            child: Mutex::new(Some(child)),
+            child: Mutex::new(child),
             drain: std::sync::OnceLock::new(),
             draining: AtomicBool::new(false),
             drain_wanted: AtomicBool::new(false),
@@ -893,7 +907,7 @@ impl CorePortHost {
     ) -> Result<RawWord, CorePortErr> {
         let (name, opts) =
             parse_core_open_port_args(src, name_word, opts_word, atoms, &self.atoms)?;
-        let command = name.command().to_owned();
+        let command = name.command();
         let port = self.open_port(sched_home, owner_pid, name, opts)?;
         // A port that inherits `new_ports` tracing reports its opening
         // (`erts_open_driver`) and then its link to the opener (`open_port/2`).
@@ -1020,6 +1034,9 @@ impl CorePortHost {
                     "spawn", cmd_str, cmd, sched_home, owner_pid, table_cfg, &opts,
                 )
             }
+            CorePortOpenName::Fd { input, output } => {
+                self.open_fd_port(input, output, sched_home, owner_pid, table_cfg, &opts)
+            }
             CorePortOpenName::SpawnExecutable(path) => {
                 if path.is_empty() {
                     return Err(CorePortErr::BadArg);
@@ -1068,6 +1085,100 @@ impl CorePortHost {
                 extra_input_msgs: 0,
             },
         );
+    }
+
+    /// `open_port({fd, In, Out}, Opts)`: a port over the VM's own descriptors, as
+    /// the `fd` driver opens one (`sys_drivers.c` `fd_start`). `peer`'s
+    /// `standard_io` connection is `{fd, 0, 1}`. Only the standard streams can be
+    /// taken without `unsafe`, so `In` must be 0 and `Out` 1 or 2; any other
+    /// descriptor is refused with `badarg` rather than served differently.
+    fn open_fd_port(
+        &self,
+        input: i64,
+        output: i64,
+        sched_home: u16,
+        owner_pid: RawWord,
+        table_cfg: CoreActorPortConfig,
+        opts: &CorePortOpenOpts,
+    ) -> Result<RawWord, CorePortErr> {
+        use std::os::fd::AsFd;
+        let unsupported = || CorePortErr::Io(std::io::Error::from(ErrorKind::Unsupported));
+        let reader = if opts.read {
+            if input != 0 {
+                return Err(unsupported());
+            }
+            Some(std::fs::File::from(
+                std::io::stdin().as_fd().try_clone_to_owned()?,
+            ))
+        } else {
+            None
+        };
+        let writer = if opts.write {
+            let fd = match output {
+                1 => std::io::stdout().as_fd().try_clone_to_owned()?,
+                2 => std::io::stderr().as_fd().try_clone_to_owned()?,
+                _ => return Err(unsupported()),
+            };
+            Some(std::fs::File::from(fd))
+        } else {
+            None
+        };
+        let drv = Arc::new(OsSpawnPortDriver::new(
+            "fd",
+            0,
+            opts.write,
+            self.atoms.ebadf,
+            writer,
+            None,
+        ));
+        let drv_handle = Arc::clone(&drv);
+        let port = self.table.open_port(
+            sched_home,
+            owner_pid,
+            PortDriverKind::Custom(Box::new(OsSpawnDriverRef(drv))),
+            table_cfg,
+            self.trap_host.as_ref(),
+        )?;
+        // There is no child, so no exit status; the port's name is `"In/Out"`.
+        let opts = CorePortOpenOpts {
+            exit_status: false,
+            ..opts.clone()
+        };
+        let name_label = CorePortOpenName::Fd { input, output }.command();
+        self.record_meta(port, name_label.clone(), None, &opts);
+        let Some(reader) = reader else {
+            return Ok(port);
+        };
+        let table = Arc::clone(&self.table);
+        let trap_host = Arc::clone(&self.trap_host);
+        let metas = Arc::clone(&self.metas);
+        let atoms = self.atoms;
+        let max_pkt_bytes = self.max_buffer_bytes;
+        let meta = PortRuntimeMeta {
+            name_label,
+            os_pid: None,
+            framing: opts.framing,
+            binary_mode: opts.binary_mode,
+            exit_status: false,
+            eof: opts.eof,
+            extra_input_bytes: 0,
+            extra_input_msgs: 0,
+        };
+        std::thread::spawn(move || {
+            run_os_port_reader_loop(
+                port,
+                owner_pid,
+                Some(reader),
+                drv_handle,
+                table,
+                trap_host,
+                metas,
+                atoms,
+                meta,
+                max_pkt_bytes,
+            );
+        });
+        Ok(port)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1215,7 +1326,7 @@ impl CorePortHost {
             opts.write,
             self.atoms.ebadf,
             stdin_file,
-            child,
+            Some(child),
         ));
         let drv_handle = Arc::clone(&drv);
         let port = match self.table.open_port(
@@ -2329,6 +2440,17 @@ pub fn parse_core_open_port_args(
     }
 
     let name_elems = read_tuple_elems(src, name_word).ok_or(CorePortErr::BadArg)?;
+    if let [kind, input, output] = name_elems
+        && kind.as_atom() == Some(port_atoms.fd)
+    {
+        let (Some(input), Some(output)) = (input.as_small(), output.as_small()) else {
+            return Err(CorePortErr::BadArg);
+        };
+        if saw_argv {
+            return Err(CorePortErr::BadArg);
+        }
+        return Ok((CorePortOpenName::Fd { input, output }, opts));
+    }
     if name_elems.len() != 2 {
         return Err(CorePortErr::BadArg);
     }

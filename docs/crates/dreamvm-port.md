@@ -21,7 +21,10 @@ execution and in-VM linked-in drivers over
 - **`CorePortHost` and `CorePortErr` (`core_port_host`)**:
   - Opens `{spawn, Command}` (`/bin/sh -c`), `{spawn_executable, Path}` (direct
     exec with `args`, `arg0`, `cd`, `env`, `use_stdio` / `nouse_stdio` fd `3`/`4`
-    mapping, and `stderr_to_stdout`), `{fd, In, Out}`, and the linked-in drivers
+    mapping, and `stderr_to_stdout`), `{fd, In, Out}` (the VM's own descriptors,
+    named `"In/Out"`; only `In = 0` and `Out = 1 | 2` are supported, since other
+    descriptors cannot be taken without `unsafe`, and they raise `badarg` where OTP
+    opens them), and the linked-in drivers
     `ram_file_drv` and `trace_ip_drv` by `{spawn, Command}` or
     `{spawn_driver, Name}`. A `{spawn, Command}` whose first word names a
     linked-in driver opens that driver; the port's `name` is the whole command.

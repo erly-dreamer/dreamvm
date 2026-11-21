@@ -799,3 +799,68 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
         }
     }
 }
+
+/// `open_port({fd, In, Out}, Opts)` opens the `fd` driver over the VM's own
+/// descriptors (`peer`'s `standard_io` control channel is `{fd, 0, 1}`): a port
+/// named `"In/Out"` with no OS process. Only the standard streams can be taken
+/// without `unsafe`, so another descriptor is refused rather than served.
+#[test]
+fn fd_port_opens_over_the_standard_streams_only() {
+    let atoms = AtomTable::with_bootstrap();
+    let dir = PidSlotDirectory::new(
+        1,
+        atoms.intern("kill"),
+        atoms.intern("killed"),
+        atoms.intern("noproc"),
+    );
+    let host = CorePortHost::new(Arc::clone(&dir), &atoms, 64, 65536);
+    let (_, owner_pid, _) = dir.reserve_pid_on(0);
+    let _owner = make_actor(owner_pid);
+
+    let mut slab = DetachedEtfSlab::new();
+    let mut fd_name = |input: i64, output: i64| {
+        let idx = slab.words.len();
+        slab.words.push(RawWord::tuple_header(3));
+        slab.words.push(RawWord::atom(host.atoms.fd));
+        slab.words.push(RawWord::small(input));
+        slab.words.push(RawWord::small(output));
+        RawWord::direct(TAG_TUPLE, SPACE_DETACHED, idx)
+    };
+    let standard = fd_name(0, 1);
+    let other = fd_name(7, 9);
+    // `[out]`: the port only writes, so it does not read the test's stdin.
+    let opts = {
+        let idx = slab.words.len();
+        slab.words.push(RawWord::atom(atoms.intern("out")));
+        slab.words.push(RawWord::NIL);
+        RawWord::direct(TAG_CONS, SPACE_DETACHED, idx)
+    };
+
+    let port = host
+        .open_port_raw(
+            0,
+            owner_pid,
+            &slab.as_turn_read(),
+            standard,
+            opts,
+            &atoms,
+            &mut Vec::new(),
+        )
+        .expect("open_port({fd, 0, 1}, [out])");
+    assert_eq!(
+        host.port_name_and_os_pid(port),
+        Some(("0/1".to_owned(), None))
+    );
+    assert!(
+        host.open_port_raw(
+            0,
+            owner_pid,
+            &slab.as_turn_read(),
+            other,
+            opts,
+            &atoms,
+            &mut Vec::new()
+        )
+        .is_err()
+    );
+}
