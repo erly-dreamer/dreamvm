@@ -66,6 +66,30 @@ does, would fix both. DREAM reads these addresses itself; see
 
 ## Erlang/OTP
 
+### Converting `-2^59` as a float yields a non-canonical bignum
+
+- **Project / module:** `erlang/otp`, `erts/emulator/beam/erl_bif_guard.c`
+  (`double_to_integer`)
+- **Found while:** aligning DREAM's small-integer range with OTP's 60 bits.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+`double_to_integer` keeps a float as a small only when
+`x > (double) (MIN_SMALL - 1)`. `MIN_SMALL - 1` is not representable and rounds
+to `-2^59`, which is `MIN_SMALL` itself, so `-576460752303423488.0` fails the
+strict test and becomes a one-limb bignum:
+
+```erlang
+R = round(-576460752303423488.0), S = -576460752303423488,
+{R =:= S, R == S, erts_debug:flat_size(R), R + 0 =:= S}.
+%% {false,false,2,false}, while term_to_binary(R) =:= term_to_binary(S)
+```
+
+`round/1`, `trunc/1`, `floor/1` and `ceil/1` share it. The value is numerically
+`MIN_SMALL` but compares unequal to it. DREAM returns the canonical small, so
+these comparisons answer `true` there; this is a deliberate divergence from a
+term OTP itself never builds from integer arithmetic.
+
 ### `erlang:match_spec_test/3` crashes the emulator on two trace-dialect inputs
 
 - **Project / module:** `erlang/otp`, `erts/emulator/beam/erl_db_util.c`

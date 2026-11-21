@@ -1817,8 +1817,8 @@ fn eval_erlang_op_bif(
                     }
                 }
             };
-            const TWO_POW_60: f64 = 1_152_921_504_606_846_976.0;
-            if v >= (SMALL_MIN as f64) && v < TWO_POW_60 {
+            // `SMALL_MIN` is -2^59, so its negation is the first value past `SMALL_MAX`.
+            if v >= (SMALL_MIN as f64) && v < -(SMALL_MIN as f64) {
                 Ok(RawWord::small(v as i64))
             } else {
                 alloc_f64_int_bigint(env, v)
@@ -5962,7 +5962,9 @@ pub fn exec_beam_bs_general(
                 write_reg16(env.regs, env.saved_words, *dst, RawWord::small(0));
                 return Ok(pc + 1);
             }
-            if nbits > 60 {
+            // A field wider than 59 bits may hold a value past OTP's small range
+            // (an unsigned 60-bit field reaches 2^60 - 1), so it takes the bignum path.
+            if nbits > 59 {
                 let ctx_op = *ctx;
                 let dst_reg = *dst;
                 let is_signed = *signed;
