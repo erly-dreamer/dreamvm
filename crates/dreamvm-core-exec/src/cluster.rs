@@ -2891,8 +2891,13 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
                 None => Err(atoms.intern("not_supported")),
             };
             Some(Ok(match bound {
-                Ok(port) => alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), RawWord::small(i64::from(port))]),
-                Err(reason) => alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), RawWord::atom(reason)]),
+                Ok(port) => alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(ATOM_OK), RawWord::small(i64::from(port))],
+                ),
+                Err(reason) => {
+                    alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), RawWord::atom(reason)])
+                }
             }))
         }
         // `dreamvm_net_kernel:init/1` once the `epmd_module`'s `register_node/3`
@@ -2915,7 +2920,9 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
             };
             Some(Ok(match published {
                 Ok(()) => RawWord::atom(ATOM_OK),
-                Err(reason) => alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), RawWord::atom(reason)]),
+                Err(reason) => {
+                    alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), RawWord::atom(reason)])
+                }
             }))
         }
         // `dreamvm_net_kernel`'s answer to a handshake's cookie request:

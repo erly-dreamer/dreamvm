@@ -79,6 +79,6 @@ pub use core_node::*;
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 pub use link_fault::{LinkFaultController, LinkFaultMode};
 pub use vm_hooks::{
-    BootNode, BoundNode, NodeBringup, NodeStartError, NodeStartOptions, NodeVmHooks, PreparedNode,
-    NodeVmIdentity, NodeVmParts, StartedNode,
+    BootNode, BoundNode, NodeBringup, NodeStartError, NodeStartOptions, NodeVmHooks,
+    NodeVmIdentity, NodeVmParts, PreparedNode, StartedNode,
 };

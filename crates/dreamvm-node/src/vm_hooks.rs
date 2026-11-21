@@ -459,7 +459,10 @@ impl DistSlot {
                 DistReply::Ok => RawWord::atom(ATOM_OK),
                 DistReply::Listen(node_atom) => alloc_tuple_on_owner(
                     owner,
-                    &[RawWord::atom(atoms.intern("listen")), RawWord::atom(node_atom)],
+                    &[
+                        RawWord::atom(atoms.intern("listen")),
+                        RawWord::atom(node_atom),
+                    ],
                 ),
                 DistReply::Connected(up) => RawWord::atom(if up { ATOM_TRUE } else { ATOM_FALSE }),
                 DistReply::InfoMsg(text) => {
@@ -1673,20 +1676,10 @@ impl CoreSubsystemHooks for NodeVmHooks {
         rt.spawn(async move {
             if options.listen {
                 let prepared = bringup.prepare(options).await;
-                slot.finish_prepare(
-                    caller_pid,
-                    reply_ref_id,
-                    request.longnames,
-                    prepared,
-                );
+                slot.finish_prepare(caller_pid, reply_ref_id, request.longnames, prepared);
             } else {
                 let started = bringup.start_outbound(options).await;
-                slot.finish_start(
-                    caller_pid,
-                    reply_ref_id,
-                    request.longnames,
-                    started,
-                );
+                slot.finish_start(caller_pid, reply_ref_id, request.longnames, started);
             }
         });
         Ok(())
