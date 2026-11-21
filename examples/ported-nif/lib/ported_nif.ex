@@ -1046,24 +1046,91 @@ defmodule PortedNif do
     message = {message_kept, released_once?(base + 2)}
     send(receiver, :stop)
 
-    table = :ets.new(:ported_nif_gc_counted, [:set, :public])
-    :ok = insert_gc_counted(table)
-    true = :erlang.garbage_collect()
-    ets_kept = kept?(base + 2)
-    true = :ets.delete(table, :resource)
-    ets = {ets_kept, released_once?(base + 3)}
-    true = :ets.delete(table)
-
     :ok = put_gc_counted()
     true = :erlang.garbage_collect()
-    persistent_kept = kept?(base + 3)
+    persistent_kept = kept?(base + 2)
     true = :persistent_term.erase({__MODULE__, :gc_counted})
-    persistent_term = {persistent_kept, released_once?(base + 4)}
+    persistent_term = {persistent_kept, released_once?(base + 3)}
 
-    outcome = {:resource_gc, gc, message, ets, persistent_term}
-    expected = {:resource_gc, true, {true, true}, {true, true}, {true, true}}
+    # Every way a row or table leaves ETS lets go of the resource it held.
+    ets =
+      Enum.map(ets_release_paths(), fn {name, setup, release} ->
+        {name, ets_releases?(setup, release)}
+      end)
+
+    outcome = {:resource_gc, gc, message, persistent_term, ets}
+
+    expected =
+      {:resource_gc, true, {true, true}, {true, true},
+       Enum.map(ets, fn {name, _} -> {name, {true, true}} end)}
+
     ^expected = outcome
     outcome
+  end
+
+  defp ets_release_paths do
+    row = fn type ->
+      fn -> insert_gc_counted(:ets.new(:ported_nif_gc_counted, [type, :public])) end
+    end
+
+    object = fn table -> hd(:ets.lookup(table, :resource)) end
+
+    [
+      {:delete, row.(:set), &:ets.delete(&1, :resource)},
+      {:delete_object, row.(:set), &:ets.delete_object(&1, object.(&1))},
+      {:bag_delete_object, row.(:bag), &:ets.delete_object(&1, object.(&1))},
+      {:ordered_set_delete, row.(:ordered_set), &:ets.delete(&1, :resource)},
+      {:delete_all_objects, row.(:set), &:ets.delete_all_objects/1},
+      {:select_delete, row.(:set),
+       &(1 = :ets.select_delete(&1, [{{:resource, :_}, [], [true]}]))},
+      {:take, row.(:set), &:ets.take(&1, :resource)},
+      {:overwrite, row.(:set), &:ets.insert(&1, {:resource, :plain})},
+      {:table_delete, row.(:set), &:ets.delete/1},
+      {:owner_exit, &ets_owner_with_gc_counted/0, &stop_ets_owner/1}
+    ]
+  end
+
+  # Whether the row `setup` made keeps its resource until `release` runs, and
+  # then lets go of it exactly once.
+  defp ets_releases?(setup, release) do
+    base = Native.gc_counted_destroyed()
+    held = setup.()
+    true = :erlang.garbage_collect()
+    kept = kept?(base)
+    _ = release.(held)
+    true = :erlang.garbage_collect()
+    {kept, released_once?(base + 1)}
+  end
+
+  defp ets_owner_with_gc_counted do
+    caller = self()
+
+    owner =
+      spawn(fn ->
+        insert_gc_counted(:ets.new(:ported_nif_gc_counted, [:set, :public]))
+        send(caller, {:ets_owner_ready, self()})
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    receive do
+      {:ets_owner_ready, ^owner} -> owner
+    after
+      5_000 -> raise "ETS owner did not start"
+    end
+  end
+
+  defp stop_ets_owner(owner) do
+    monitor = Process.monitor(owner)
+    send(owner, :stop)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^owner, :normal} -> :ok
+    after
+      5_000 -> raise "ETS owner did not exit"
+    end
   end
 
   defp drop_gc_counted do
@@ -1078,7 +1145,7 @@ defmodule PortedNif do
 
   defp insert_gc_counted(table) do
     true = :ets.insert(table, {:resource, Native.gc_counted_new()})
-    :ok
+    table
   end
 
   defp put_gc_counted do
