@@ -146,7 +146,17 @@ remote pid or `{Name, Node}` routes through the installed distribution hooks
   uncaught exception ends the process; `apply_caught` returns it as
   `EvalError::Raised`. Mail a home had set aside goes back to the mailbox
   first (`tests/same_pid_apply_unread.rs`). On a native VM `apply` returns
-  `EvalError::Unavailable`.
+  `EvalError::Unavailable`. A caught apply catches BEAM exceptions only; a
+  `max_heap_size` kill ends the process (`try_resume_suspended_continuation`
+  in core-exec). An async apply dropped while its `ApplyBeam` command is
+  queued is withdrawn; dropped while it runs, an external body's process is
+  killed at once, because its BEAM code cannot be abandoned
+  (`tests/same_pid_apply_lifecycle.rs`).
+- **Async timers.** `sleep`, `recv_timeout`, and `call` time each wait on its
+  own scheduler-wheel deadline (`AsyncFutureHome::settle_sleeps` in
+  core-actor), keeping one wheel timer per process for the earliest one. A
+  dropped wait stops its timer, so it cannot end a later one early
+  (`tests/async_effect_cancellation.rs`).
 - **Signals.** `trap_signal` subscribes the process; each OS signal arrives as
   a `{'$dreamvm_signal', Name}` message that classifies as `Delivery::Signal`.
   It fails with `TrapSignalError::NotOwner` unless the VM owns OS signals, and
@@ -168,7 +178,8 @@ records one. Without distribution a remote pid is
 `HostTimerService` (one `dream-host-timers` thread): delays round up to whole
 milliseconds, the destination resolves when the timer fires, and
 `cancel_timer` and `read_timer` reject another VM's reference as
-`ForeignTimer`. `ServiceMonitors` sends a service's monitor and exit signals
+`ForeignTimer`, and report a timer whose destination pid has exited as gone,
+as OTP cancels it at exit. `ServiceMonitors` sends a service's monitor and exit signals
 during its turn and demonitors what remains when it exits.
 
 ### Typed services (`src/sdk.rs`: `TypedGenServer`, `ServiceSpec`, `ServiceStart`)
@@ -183,7 +194,9 @@ during its turn and demonitors what remains when it exits.
   owning scheduler's turn and must stay short and nonblocking.
 - An unknown call stops the service with `{bad_call, Request}`. A cast or info
   that does not decode is dropped. A callback panic exits with
-  `{rust_panic, Message}`. `StopWithReply` runs `terminate` before the reply
+  `{rust_panic, Message}`. `terminate` runs on a stop a callback returns and
+  on `sys:terminate`; an exit signal, including VM shutdown, ends the service
+  without it, as a `gen_server` that does not trap exits. `StopWithReply` runs `terminate` before the reply
   is sent, and a panicking `terminate` still replies.
 - Deferred replies: return `NoReply`, take the `ReplyTo` with
   `ServiceContext::take_reply_to`, and answer with `Node::reply`. A reply
@@ -422,10 +435,8 @@ stop.
   sequences behind `erlang:unique_integer/0,1` and `erlang:now/0`. Each VM
   still gets OTP's per-instance guarantees, unique and strictly increasing
   values, but not a sequence of its own. This is not an isolation boundary.
-- Process effects from Rust contexts and service monitors reach local pids
-  only.
-- `VmConfig::scheduler_topology` applies only the total; the online count is
-  not passed to the VM.
+- Timers from Rust contexts (`send_after`, `start_timer`) take local
+  destinations only.
 - `compile_and_load` has no `epp` or file context: no includes and no source
   chunks.
 - Rust supervisors have no `simple_one_for_one` and no `{M, F, A}` children;

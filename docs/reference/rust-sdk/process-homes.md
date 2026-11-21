@@ -168,8 +168,10 @@ than the service's own pid.
 A call that matches none of the listed request types stops the service with
 `{bad_call, Request}`, as an Erlang `gen_server` without a matching clause
 crashes. A cast or info message that does not decode as the declared `Cast` or
-`Info` type is dropped. `terminate` runs when a callback stops the service and
-when the VM shuts it down.
+`Info` type is dropped. `terminate` runs when a callback stops the service or
+`sys:terminate/2` does. An exit signal, such as a supervisor's `shutdown`, a
+`kill`, or the VM shutting the service down, ends it without `terminate`, as it
+ends an Erlang `gen_server` that does not trap exits.
 
 A service whose working state is large while it waits can implement
 `TypedHibernate` and start with `ServiceSpec::hibernating_typed`. It swaps the

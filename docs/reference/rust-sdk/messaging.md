@@ -469,6 +469,10 @@ then the delay:
 - `read_timer(&timer)` returns the remaining `Duration`; and
 - `cancel_timer(&timer)` removes the timer and returns the time that was left.
 
+Both return `None` once the timer fired or was cancelled. As in OTP, a timer
+addressed to a pid is cancelled when that process exits; one addressed to a
+registered name is not.
+
 ```rust
 # use dreamvm_native::prelude::*;
 # use std::time::Duration;

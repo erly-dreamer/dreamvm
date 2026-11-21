@@ -249,10 +249,11 @@ fn drive_home_turn(
             match poll_res {
                 Poll::Ready(ret_val) => TurnOutcome::completed(ret_val),
                 Poll::Pending => {
-                    let answered = pdict_answered || slept;
-                    if apply_req.is_some() || (answered && !fh.is_external()) {
-                        TurnOutcome::YIELD
-                    } else if fh.has_buffered_inbound() && !fh.is_external() {
+                    // A scheduler-polled body runs again for what this turn
+                    // answered; an external one is woken instead.
+                    let repoll =
+                        (pdict_answered || slept || fh.has_buffered_inbound()) && !fh.is_external();
+                    if apply_req.is_some() || repoll {
                         TurnOutcome::YIELD
                     } else {
                         TurnOutcome::WAITING_RECV

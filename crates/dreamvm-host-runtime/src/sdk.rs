@@ -865,6 +865,11 @@ impl AsyncCtx {
     /// It resolves as `erlang:apply/3` does: a loaded or BIF export, or a module
     /// autoloaded from the code path.
     ///
+    /// Dropped before the scheduler starts it, the call never runs. Once its
+    /// BEAM code runs as this process it cannot be abandoned halfway, so a
+    /// [`Node::with_process`] body that drops it then ends the process with
+    /// `kill`.
+    ///
     /// # Errors
     ///
     /// Returns [`EvalError`] if BEAM execution is unavailable or codec conversion fails.
@@ -991,7 +996,9 @@ impl AsyncCtx {
     /// Calls `M:F(Args)` as this process, catching BEAM exceptions.
     ///
     /// It resolves as `erlang:apply/3` does: a loaded or BIF export, or a module
-    /// autoloaded from the code path.
+    /// autoloaded from the code path. It catches what an Erlang `try` catches; a
+    /// `max_heap_size` kill or an exit signal still ends the process. Dropping
+    /// it behaves as for [`Self::apply`].
     ///
     /// # Errors
     ///

@@ -134,6 +134,14 @@ Erlang process. `apply_caught` returns it instead, as
 thread waits while its scheduler runs the BEAM code as that process. When an
 uncaught exception ends the process, `apply` returns `EvalError::VmStopped`.
 
+`apply_caught` catches what a `try` catches in Erlang. A `max_heap_size` kill
+or an exit signal still ends the process, without returning to Rust.
+
+An async `apply` future dropped before the scheduler starts it never runs. Once
+the BEAM code runs as the process it cannot be abandoned halfway, so a
+`with_process` body that drops the future then, for example in a `select!`, ends
+the process with `kill`.
+
 ## Call a service as your Rust process
 
 A process context's `call` makes an OTP `gen_server:call` from that process's
