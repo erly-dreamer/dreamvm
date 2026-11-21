@@ -1,36 +1,47 @@
 %% DREAM's boot-time extensions to an OTP boot.
 %%
-%% The launcher passes `-s dreamvm_boot start App...` ahead of the command
+%% The launcher passes `-s dreamvm_boot start App...` (an `erl`-family tool) or
+%% `-s dreamvm_boot daemon App...` (`dreamvm daemon`) ahead of the command
 %% line's own `-s`, `-run` and `-eval` instructions, so OTP's `init` runs it
 %% after the boot script (`init:start_em/1`), exactly as it runs any `-s`:
 %% a failure here is a boot failure, reported by `init` itself.
 %%
-%% `start/1` first spawns a watcher that tells the runtime when `init` reports
+%% Both first spawn a watcher that tells the runtime when `init` reports
 %% `started`, after the remaining start instructions, so the launcher's
 %% readiness follows OTP's boot. A `-sname`/`-name` boot whose kernel started
 %% no `net_sup` gets the bare `net_kernel`, which binds and registers the node
-%% through the `epmd_module` as `net_sup` would have. It then adds the
-%% `dream_ring_buffer` logger handler when `logger` runs, which routes every
-%% event into the Rust ring buffer and `tracing` bridge alongside OTP's own
-%% `default` handler, then starts the `dream.toml [boot] start_apps` and
-%% `--start` applications in order with their dependencies.
+%% through the `epmd_module` as `net_sup` would have. They then start the
+%% `dream.toml [boot] start_apps` and `--start` applications in order with
+%% their dependencies. `daemon` also adds the `dream_ring_buffer` logger
+%% handler when `logger` runs, which routes every event into the Rust ring
+%% buffer and `tracing` bridge alongside OTP's own `default` handler. An
+%% `erl`-family tool leaves it out, so its log output is OTP's alone.
 -module(dreamvm_boot).
--export([start/0, start/1, await_started/0]).
+-export([start/0, start/1, daemon/0, daemon/1, await_started/0]).
 
-%% `init` calls `start/0` for `-s dreamvm_boot start` with no applications.
+%% `init` calls `start/0` and `daemon/0` for an instruction with no applications.
 start() ->
     start([]).
 
 start(Applications) ->
+    boot(Applications, false).
+
+daemon() ->
+    daemon([]).
+
+daemon(Applications) ->
+    boot(Applications, true).
+
+boot(Applications, RingBuffer) ->
     _ = spawn(fun announce_started/0),
     case whereis(net_kernel) =:= undefined andalso named_boot() of
         true -> _ = dreamvm_net_kernel:start_link();
         false -> ok
     end,
     %% A boot script without `kernel` (`-boot` of a custom script) has no logger.
-    case whereis(logger) of
-        undefined -> ok;
-        _ -> ok = logger:add_handler(dream_ring_buffer, dreamvm_log_handler, #{})
+    case RingBuffer andalso whereis(logger) =/= undefined of
+        true -> ok = logger:add_handler(dream_ring_buffer, dreamvm_log_handler, #{});
+        false -> ok
     end,
     lists:foreach(fun ensure_started/1, Applications).
 

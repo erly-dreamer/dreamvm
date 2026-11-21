@@ -338,13 +338,13 @@ fn run_core_node_inner(
         );
     }
     // DREAM's boot extensions run after OTP's boot script, before the command line's own
-    // `-s`, `-run` and `-eval` instructions: `dreamvm_boot:start/1` adds the
-    // `dream_ring_buffer` logger handler and starts the `dream.toml [boot] start_apps` and
-    // `--start` applications.
+    // `-s`, `-run` and `-eval` instructions: `dreamvm_boot` starts the `dream.toml [boot]
+    // start_apps` and `--start` applications, and for `dreamvm daemon` adds the
+    // `dream_ring_buffer` logger handler. An `erl`-family tool's log output stays OTP's.
     let mut flag = vec![
         "-s".to_owned(),
         "dreamvm_boot".to_owned(),
-        "start".to_owned(),
+        if daemon { "daemon" } else { "start" }.to_owned(),
     ];
     for app in config.boot.start_apps.iter().chain(&args.start) {
         if !flag[3..].contains(app) {
