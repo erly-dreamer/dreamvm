@@ -173,7 +173,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Exact +fnuw/+fnui/+fnue warning, ordering, and trap-settlement consumer.
     "gc_stress",
     // Native-boundary attribution fixture. Its add_loop/2 body reaches the static
-    // counters:add/3 BIF through CallExt while retaining a local self-tail loop.
+    // counters:add/3 through CallExt while retaining a local self-tail loop.
     "subsys_counters",
     // A compiler-emitted allocate_heap request larger than the default young heap.
     // Returns the live list length together with OTP-observable heap sizing and GC

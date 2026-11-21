@@ -70,7 +70,6 @@ const NOT_PROBED: &[(&str, &str)] = &[
 /// implements. Every export of these is probed, imported or not.
 const NATIVE_MODULES: &[&str] = &[
     "atomics",
-    "counters",
     "erl_tracer",
     "erlang",
     "erts_internal",

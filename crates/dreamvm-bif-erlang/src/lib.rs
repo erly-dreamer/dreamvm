@@ -1,5 +1,5 @@
-//! Core `erlang`, `erts_internal`, `code`, `os`, `re`, `zlib`, `atomics`,
-//! `counters`, and `prim_buffer` BIF implementations on `dreamvm-core-bif`.
+//! Core `erlang`, `erts_internal`, `code`, `os`, `re`, `zlib`, `atomics`, and
+//! `prim_buffer` BIF implementations on `dreamvm-core-bif`.
 //!
 //! Loaded BEAM modules call these built-in functions directly:
 //!

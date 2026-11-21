@@ -3,8 +3,8 @@
 Layer: 6 (see `crates/xtask/src/check_layers.rs`)
 
 `dreamvm-bif-erlang` implements native BEAM built-in functions for `erlang`,
-`erts_internal`, `code`, `os`, `re`, `zlib`, `atomics`, `counters`, and
-`prim_buffer` on `dreamvm-core-bif` (`src/core_bifs.rs`), alongside terminal
+`erts_internal`, `code`, `os`, `re`, `zlib`, `atomics`, and `prim_buffer` on
+`dreamvm-core-bif` (`src/core_bifs.rs`), alongside terminal
 mode restoration helpers (`src/prim_tty.rs`) and the canonical OTP C-BIF
 membership table (`dreamvm_core_bif::canonical_bifs`, re-exported).
 
@@ -25,13 +25,10 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   and runtime introspection leaves), `erts_internal`, `code` (chunk/module
   inspection via `erly-beam-format` and `dreamvm-core-code`), `os` (`getenv`,
   `putenv`, `unsetenv`, `getpid`, `type`, `version`, `system_time`, `timestamp`,
-  `cmd`), `re`, `zlib`, `atomics`, `counters`, and `prim_buffer`. An
-  `atomics` or `counters` array carries its OTP magic binary's `orig_size`
-  (`erts_create_magic_binary_x`), which its references charge to the binary
-  virtual heap and `info/1` reports as `memory`; a `write_concurrency` array's
-  size follows the VM's scheduler count (`ATOMICS_PER_COUNTER` in
-  `erl_bif_counters.c`), so `counters:new/2` is a raw BIF reading it from
-  `CoreBifEnv`.
+  `cmd`), `re`, `zlib`, `atomics`, and `prim_buffer`. `counters` is OTP's own
+  `counters.erl` over `atomics` and the `erts_internal:counters_*` BIFs of its
+  `write_concurrency` backend (`erl_bif_counters.c`): signed 64-bit cells that
+  wrap, with each thread adding into its own stripe and `get` summing them.
 - **`src/stateless.rs`**: the `stateless_bif!` macro that registers a compat
   stateless function as a `CoreBifRegistration` and declares the entry point a
   link anchor retains. The three modules below use it.

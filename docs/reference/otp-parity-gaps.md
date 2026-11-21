@@ -98,6 +98,21 @@ flagged inside a row is tracked in `backlog.md`.
   not on DREAM. `binary:referenced_byte_size/1` and the virtual binary heap
   already use the resource's OTP allocation size on both.
 
+- **`counters:info/1` reports DREAM's own `write_concurrency` memory.** OTP
+  sizes a `write_concurrency` array as one 64-bit atomic per scheduler plus a
+  base value for each counter (`erl_bif_counters.c`), so its `memory` grows with
+  `erlang:system_info(schedulers)`. DREAM's `erts_internal:counters_new/1` has
+  no scheduler count to size by: it keeps a fixed 16 add stripes and reports
+  their size. `size`, the values, the wrap and every error match OTP
+  (`dream_counters_write_concurrency_diff`). Closing the gap means handing the
+  VM's scheduler count to the BIF and striping per scheduler.
+
+- **Some export stubs are not made.** OTP creates a staged export stub for an
+  `M:F/A` nothing exports when `erlang:make_fun/3` runs or a distribution
+  message carries the fun. DREAM makes stubs only for a loaded module's imports
+  and for trusted `binary_to_term/1,2` decodes, so a later `safe` decode of such
+  a fun can be `badarg` on DREAM where OTP accepts it.
+
 - **References decoded with a third id print DREAM's own parts.** A reference
   that arrives through `binary_to_term/1` or distribution keeps its three wire
   ids, but `ref_to_list/1` and `erts_internal:term_to_string/1,2` print the
@@ -217,7 +232,7 @@ and `ref_to_list/1` print for this node: channel `0`, a port number below
 and other channels' external identifiers.
 
 The sweep also lists missing `erts_internal` exports that no OTP module
-imports (`counters_*`, `ets_raw_*`, `term_type/1`, `term_to_string/1,2`, and
+imports (`ets_raw_*`, `term_type/1`, `term_to_string/1,2`, and
 similar). They are emulator plumbing, not part of the standard surface, and the
 sweep does not count them.
 
