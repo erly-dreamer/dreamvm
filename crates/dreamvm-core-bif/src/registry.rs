@@ -353,6 +353,13 @@ pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[
         arity: 2,
         func: cbif_maps_get_2,
     },
+    // `maps_is_key_2` (erl_map.c), which `erlang:is_map_key/2` calls.
+    CoreBifEntry {
+        module: "maps",
+        name: "is_key",
+        arity: 2,
+        func: cbif_erlang_is_map_key,
+    },
     CoreBifEntry {
         module: "maps",
         name: "get",

@@ -4,7 +4,9 @@
 //! pinned `erlc` and run on OTP and on DREAM. Every printed line must match
 //! byte for byte. The corpus covers:
 //!
-//! - `maps:is_key/2`, `erlang:is_map_key/2`, `maps:get/2,3`,
+//! - `maps:is_key/2` called directly (which erlc compiles to the guard BIF)
+//!   and dynamically (`apply/3`, an external fun, `Mod:Fun`, and its
+//!   `{badmap, M}` error), `erlang:is_map_key/2`, `maps:get/2,3`,
 //!   `erlang:map_get/2`, `maps:find/2`, a `#{Key := _}` match, and
 //!   `sets:is_element/2` on version-2 sets built two ways;
 //! - keys `1`, `1.0`, `0`, `0.0`, `-0.0`, bignums and their float images,

@@ -64,7 +64,37 @@ main() ->
     literal_keys_in_hamt(),
     maps_built_differently(),
     overlay_removes(),
+    dynamic_queries(),
     ok.
+
+%% ------------------------------------------------------- dynamic dispatch
+
+%% erlc turns a direct `maps:is_key/2` into the `is_map_key` guard BIF, so
+%% only a dynamic call reaches the `maps:is_key/2` BIF itself: `apply/3`, a
+%% `fun maps:is_key/2` and a variable `Mod:Fun` call, on a flat and a HAMT map
+%% and on a non-map, whose `{badmap, M}` names `maps:is_key/2` and its error
+%% info.
+dynamic_queries() ->
+    Mod = id(maps),
+    Fun = id(is_key),
+    Ext = fun maps:is_key/2,
+    Hamt = maps:from_list([{N, N} || N <- lists:seq(1, 40)]),
+    Rows = [{K, M} || M <- [#{a => 1}, Hamt, not_a_map, [a]], K <- [a, 7, 99]],
+    lists:foreach(
+      fun({K, M}) ->
+              io:format("DYN ~0p ~0p~n",
+                        [K, [dyn(fun() -> apply(maps, is_key, [K, M]) end),
+                             dyn(fun() -> Ext(K, M) end),
+                             dyn(fun() -> Mod:Fun(K, M) end)]])
+      end, Rows).
+
+dyn(F) ->
+    try F()
+    catch C:R:St -> {C, R, [{M, Fn, A, [I || {error_info, _} = I <- L]}
+                            || {M, Fn, A, L} <- lists:sublist(St, 1)]}
+    end.
+
+id(X) -> X.
 
 %% ---------------------------------------------------------------- equality
 
