@@ -7808,15 +7808,9 @@ fn eval_binary_to_term_core(
                 local_id: &local_vm_id,
                 cold_table: env.code_server.map(|cs| &cs.resources),
             };
-            // `safe` admits only an active export entry: loaded code's export, a BIF, or an
-            // activated stub (`erts_active_export_entry`). A trusted decode makes a stub
-            // for any other `M:F/A` (`erts_export_get_or_make_stub`).
-            let active_export = |m: u32, f: u32, arity: u32| {
-                u8::try_from(arity).is_ok_and(|arity| {
-                    env.code_server
-                        .is_some_and(|cs| cs.export_entry_active(m, f, arity))
-                        || CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_some()
-                })
+            let code = TurnDecodeCode {
+                atoms,
+                code_server: env.code_server,
             };
             let make_stub = |m: u32, f: u32, arity: u32| {
                 if let (Some(cs), Ok(arity)) = (env.code_server, u8::try_from(arity))
@@ -7835,10 +7829,7 @@ fn eval_binary_to_term_core(
                 h,
                 etf_ctx,
                 opts,
-                Some(exports),
-                local_funs
-                    .as_ref()
-                    .map(|funs| funs as &dyn dreamvm_core_heap::etf_wire::LocalFunDecoder),
+                Some(&code),
             )
         })
         .ok_or((BifErr::BadArg, RawWord::nil()))?;
@@ -7863,6 +7854,32 @@ fn eval_binary_to_term_core(
                 _ => Err((BifErr::BadArg, RawWord::nil())),
             }
         }
+    }
+}
+
+/// The code `binary_to_term` consults while decoding.
+struct TurnDecodeCode<'a> {
+    atoms: &'a AtomTable,
+    code_server: Option<&'a CodeServer>,
+}
+
+impl dreamvm_core_heap::etf_wire::DecodeCode for TurnDecodeCode<'_> {
+    /// `safe` admits only an export of loaded code or a BIF (`erts_active_export_entry`).
+    fn active_export(&self, m: u32, f: u32, arity: u32) -> bool {
+        u8::try_from(arity).is_ok_and(|arity| {
+            self.code_server
+                .is_some_and(|cs| cs.resolve_export(m, f, arity).is_some())
+                || CoreBifRegistry::resolve_atoms(self.atoms, m, f, arity).is_some()
+        })
+    }
+
+    /// A decoded fun of loaded code is the local fun `make_fun` built.
+    fn local_fun(&self, m: u32, index: u32, arity: u8, uniq: &[u8; 16]) -> Option<(u8, u64)> {
+        let (mod_id, lam_idx) = self.code_server?.find_fun(m, index, arity, uniq)?;
+        Some((
+            CLOSURE_FLAG_HAS_MOD_ID,
+            u64::from(mod_id) | (u64::from(lam_idx) << 32),
+        ))
     }
 }
 

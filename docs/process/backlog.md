@@ -250,10 +250,10 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   local references onto OTP's layout on encode and back on decode; the decoder
   can then reject this node's oversized first word as `dec_term` does
   (`dream_identity_provenance_lifecycle_diff`'s oversized reference row).
-- **Decoded funs resolve to loaded code.** `binary_to_term/1` builds a wire fun
-  even when the module instance with that MD5 is loaded, so a round-tripped
-  local fun is not `=:=` the original as it is in OTP, which resolves the fun
-  entry while decoding (`dream_identity_provenance_lifecycle_diff`).
+- **Funs decoded outside `binary_to_term`.** Distribution receive and a NIF's
+  `enif_binary_to_term` keep a fun of loaded code as a wire fun, which runs
+  but is not `=:=` the local fun; `binary_to_term/1,2` resolves it as OTP's
+  `dec_term` does. Give those decoders the code server's `DecodeCode`.
 - **Trace-session handle parity.** Validate `trace_session_create/3` name,
   tracer, and options, use monotonic weak identity and true Erlang reference
   semantics for strong handles, and scope handles explicitly per VM.

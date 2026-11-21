@@ -3239,6 +3239,37 @@ impl CodeServer {
         self.module_atoms_by_id.get(mod_id as usize).copied()
     }
 
+    /// The local fun `(mod_id, lam_idx)` that a fun of `module`'s lambda `index` of `arity`
+    /// names in the instance whose MD5 is `md5`, as ERTS keys its fun table
+    /// (`fun_cmp`). Current, old, pending and purged instances all answer.
+    pub fn find_fun(
+        &self,
+        module: u32,
+        index: u32,
+        arity: u8,
+        md5: &[u8; 16],
+    ) -> Option<(u32, u32)> {
+        let lambda_of = |lambdas: &[LambdaDesc]| {
+            lambdas
+                .iter()
+                .position(|l| l.index == index && l.arity == arity)
+                .and_then(|i| u32::try_from(i).ok())
+        };
+        let slot = self.slots.get(&module);
+        let live = slot
+            .into_iter()
+            .flat_map(|s| [&s.curr, &s.old, &s.pending])
+            .flatten()
+            .find(|(_, m)| m.md5 == *md5)
+            .and_then(|(id, m)| Some((*id, lambda_of(&m.lambdas)?)));
+        live.or_else(|| {
+            self.retired_funs
+                .iter()
+                .find(|(_, r)| r.name_atom == module && r.md5 == *md5)
+                .and_then(|(&id, r)| Some((id, lambda_of(&r.lambdas)?)))
+        })
+    }
+
     /// Lambda `lam_idx` of instance `mod_id`, whether or not that instance still has code.
     pub fn fun_lambda(&self, mod_id: u32, lam_idx: usize) -> Option<FunLambda> {
         if let Some(module) = self.get_by_id(mod_id) {

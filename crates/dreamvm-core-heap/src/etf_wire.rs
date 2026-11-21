@@ -163,20 +163,23 @@ pub struct EtfEncodeOpts {
     pub local: bool,
 }
 
-/// Finds or makes a VM's export entry for `m:f/arity` (atom indices), as a trusted decode
-/// does (`erts_export_get_or_make_stub`).
-pub type SharedExportStubMaker = std::sync::Arc<dyn Fn(u32, u32, u32) + Send + Sync>;
-
-/// How a decode resolves an `EXPORT_EXT` fun against the decoding VM's export table
-/// (`dec_term` in `external.c`).
-#[derive(Clone, Copy)]
-pub enum ExportEntries<'a> {
-    /// `binary_to_term/2` with `safe`: only an active export entry decodes
-    /// (`erts_active_export_entry`); any other `M:F/A` is `badarg`.
-    Active(&'a dyn Fn(u32, u32, u32) -> bool),
-    /// A trusted decode finds or makes the entry (`erts_export_get_or_make_stub`).
-    MakeStub(&'a dyn Fn(u32, u32, u32)),
+/// Whether `m:f/arity` names an active export entry in the decoding VM.
+/// The loaded code a decoder consults, as `dec_term` consults ERTS's export and fun
+/// tables.
+pub trait DecodeCode {
+    /// Whether `m:f/arity` names an export of loaded code or a BIF
+    /// (`erts_active_export_entry`); safe decoding admits only those.
+    fn active_export(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool;
+    /// The closure `(flags, packed)` of the loaded local fun that a `NEW_FUN_EXT` of
+    /// module `m_atom`, lambda `index`, `arity` and MD5 `uniq` names
+    /// (`erts_fun_entry_get_or_make_stub`), so a decoded fun is the fun it was. `None`
+    /// keeps the wire fun, which resolves when it is called.
+    fn local_fun(&self, m_atom: u32, index: u32, arity: u8, uniq: &[u8; 16]) -> Option<(u8, u64)>;
 }
+
+/// The code a decode consults, if any; without it every export is active and every fun
+/// stays a wire fun.
+pub type ActiveExport<'a> = &'a dyn DecodeCode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EtfDecodeOpts {
@@ -2956,8 +2959,9 @@ impl RawWordSource for HeapMutArena<'_, '_> {
 }
 
 impl DecodeArena for HeapMutArena<'_, '_> {
-    fn export_entry(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool {
-        resolve_export_entry(self.exports, m_atom, f_atom, arity)
+    fn export_active(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool {
+        self.active_export
+            .is_none_or(|code| code.active_export(m_atom, f_atom, arity))
     }
 
     fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
@@ -3115,11 +3119,11 @@ impl DecodeArena for HeapMutArena<'_, '_> {
         creator_pid: RawWord,
         free_vars: &[RawWord],
     ) -> RawWord {
-        if let Some(local) = self
-            .local_funs
-            .and_then(|funs| funs.local_fun(m_atom, index, arity, uniq, old_uniq, free_vars.len()))
+        if let Some((flags, packed)) = self
+            .active_export
+            .and_then(|code| code.local_fun(m_atom, index, arity, uniq))
         {
-            return self.heap.alloc_closure(local.0, local.1, free_vars);
+            return self.heap.alloc_closure(flags, packed, free_vars);
         }
         let uniq_bin = self.alloc_heap_bin(uniq);
         let packed = (u64::from(index) << 32) | u64::from(m_atom);
@@ -3246,8 +3250,9 @@ impl RawWordSource for DetachedSlabArena<'_> {
 }
 
 impl DecodeArena for DetachedSlabArena<'_> {
-    fn export_entry(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool {
-        resolve_export_entry(self.exports, m_atom, f_atom, arity)
+    fn export_active(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool {
+        self.active_export
+            .is_none_or(|code| code.active_export(m_atom, f_atom, arity))
     }
 
     fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
@@ -3352,6 +3357,18 @@ impl DecodeArena for DetachedSlabArena<'_> {
         creator_pid: RawWord,
         free_vars: &[RawWord],
     ) -> RawWord {
+        if let Some((flags, packed)) = self
+            .active_export
+            .and_then(|code| code.local_fun(m_atom, index, arity, uniq))
+        {
+            let idx = self.slab.words.len();
+            self.slab
+                .words
+                .push(RawWord::closure_header(free_vars.len(), flags));
+            self.slab.words.push(RawWord(packed));
+            self.slab.words.extend_from_slice(free_vars);
+            return RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx);
+        }
         let uniq_bin = self.alloc_heap_bin(uniq);
         let packed = (u64::from(index) << 32) | u64::from(m_atom);
         let meta0 = RawWord::small((i64::from(arity) << 32) | i64::from(old_index as u32));
