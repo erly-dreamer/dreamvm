@@ -95,7 +95,7 @@ build_map(N, Seed, Acc) -> build_map(N - 1, Seed, maps:put({k, N}, N + Seed, Acc
 
 lists_suite(Seed) ->
     L0 = ?MODULE:id([Seed + 1, Seed + 2, Seed + 3, Seed + 4]),
-    R1 = lists:reverse(L0),
+    R1 = lists:reverse(L0, []),
     R2 = lists:reverse(R1, [Seed + 99, Seed + 100]),
     MExactFalse = case lists:member(?MODULE:id(1), ?MODULE:id([1.0, 2, 3])) of
         false -> 11;

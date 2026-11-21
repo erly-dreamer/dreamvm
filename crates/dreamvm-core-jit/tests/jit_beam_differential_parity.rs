@@ -385,7 +385,7 @@ core_bifs_ets_and_cross_mod(Seed) ->
     VAlpha = ets:lookup_element(Tab, alpha, 2),
     AddSeed = fun(V) -> V + Seed * 5 end,
     Cross = AddSeed(cross_loop(50, Seed, 0)),
-    Rev = lists:reverse([Seed, VAlpha, Cross]),
+    Rev = lists:reverse([Seed, VAlpha, Cross], []),
     Bin = binary:copy(erlang:iolist_to_binary([<<"jit:">>, Seed + 65]), 3),
     Caught = try (1.0 / ?MODULE:id(0.0)) of
         _ -> 0
