@@ -601,6 +601,29 @@ pub fn check_tagged_tuple(heap: &RegionOwner, val: RawWord, arity: u32, tag_atom
     .unwrap_or(false)
 }
 
+/// Allocates the external pid `slot`/`packed_id_serial` names on the young heap.
+pub fn alloc_external_pid_gc(
+    env: &mut InterpTurnEnv<'_, '_>,
+    slot: dreamvm_core_word::NodeSlot,
+    packed_id_serial: u64,
+) -> RawWord {
+    if env.heap.young_top + 2 > env.heap.young.len() {
+        gc_turn_roots(env, None, 2);
+    }
+    let top = env.heap.young_top;
+    env.heap.young[top] = RawWord(
+        dreamvm_core_word::HeaderWord::new(
+            dreamvm_core_word::HeaderSubtag::ExternalId,
+            dreamvm_core_heap::etf_wire::EXT_KIND_PID,
+            u64::from(slot.0),
+        )
+        .0,
+    );
+    env.heap.young[top + 1] = RawWord(packed_id_serial);
+    env.heap.young_top = top + 2;
+    RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+}
+
 #[inline]
 pub fn alloc_float_gc(env: &mut InterpTurnEnv<'_, '_>, val: f64) -> RawWord {
     if env.heap.young_top + 2 > env.heap.young.len() {

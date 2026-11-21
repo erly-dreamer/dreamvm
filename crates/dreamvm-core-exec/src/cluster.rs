@@ -427,6 +427,28 @@ fn unpack_socket_mon_sentinel(w: RawWord) -> Option<(u32, u32)> {
     }
 }
 
+/// The remote link `w` names when it is an external pid.
+fn remote_link_of(heap: &RegionOwner, w: RawWord) -> Option<dreamvm_core_actor::RemoteLink> {
+    if w.tag() != TAG_BOXED {
+        return None;
+    }
+    heap.with_turn_read(w, |read, _| {
+        let s = read.space_slice(w.0);
+        let hdr = s.get(w.ptr_index())?.0;
+        if (hdr & HDR_SUBTAG_MASK) != dreamvm_core_word::HDR_EXTERNAL_ID
+            || dreamvm_core_word::HeaderWord(hdr).flags() & 0b11
+                != dreamvm_core_heap::etf_wire::EXT_KIND_PID
+        {
+            return None;
+        }
+        Some(dreamvm_core_actor::RemoteLink {
+            slot: dreamvm_core_word::NodeSlot(RawWord::header_payload(hdr) as u32),
+            id_serial: s.get(w.ptr_index() + 1)?.0,
+        })
+    })
+    .flatten()
+}
+
 fn external_id_kind_of(heap: &RegionOwner, w: RawWord) -> Option<u8> {
     if w.tag() != TAG_BOXED {
         return None;
@@ -1179,7 +1201,7 @@ fn eval_link_bif(
         push_link_exit_noproc(env, target, kctx.dir.atom_noproc, priority);
         return Ok(RawWord::atom(ATOM_TRUE));
     }
-    if external_id_kind_of(env.heap, target) == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID) {
+    if let Some(link) = remote_link_of(env.heap, target) {
         if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms)
             && let Err(err_a) =
                 subs.dist_link_remote(env.self_pid, target, *kctx.trap_exit, env.heap, atoms)
@@ -1191,6 +1213,10 @@ fn eval_link_bif(
                 ATOM_ERROR,
                 RawWord::atom(err_a),
             ));
+        }
+        let links = &mut ensure_cold_state(env.cold_suspended).remote_links;
+        if !links.contains(&link) {
+            links.push(link);
         }
         set_prio(env);
         return Ok(RawWord::atom(ATOM_TRUE));
@@ -1588,9 +1614,10 @@ pub fn try_eval_kernel_bif<'code>(
                 kctx.links.retain(|&w| w != target);
                 return Some(Ok(RawWord::atom(ATOM_TRUE)));
             }
-            if external_id_kind_of(env.heap, target)
-                == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
-            {
+            if let Some(link) = remote_link_of(env.heap, target) {
+                if let Some(cold) = env.cold_suspended.as_mut() {
+                    cold.remote_links.retain(|&l| l != link);
+                }
                 if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                     let _ = subs.dist_unlink_remote(env.self_pid, target, env.heap, atoms);
                 }
@@ -6177,7 +6204,19 @@ fn eval_one_process_info_item(
                         .any(|&r| r & ALIAS_PRIORITY_FLAG != 0)
             })),
             "links" => {
+                let remote: Vec<dreamvm_core_actor::RemoteLink> = env
+                    .cold_suspended
+                    .as_ref()
+                    .map(|c| c.remote_links.to_vec())
+                    .unwrap_or_default();
                 let mut list = RawWord::nil();
+                for link in remote.into_iter().rev() {
+                    env.saved_words.push(list);
+                    let pid =
+                        crate::beam_ops::alloc_external_pid_gc(env, link.slot, link.id_serial);
+                    let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+                    list = alloc_cons_gc(env, pid, tail);
+                }
                 for &lp in kctx.links.iter().rev() {
                     list = alloc_cons_gc(env, lp, list);
                 }

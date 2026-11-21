@@ -802,3 +802,73 @@ fn dream_daemon_unknown_plus_flag_warns_and_boots() {
         .assert()
         .success();
 }
+
+/// Two daemons that start no kernel (no boot script, no applications) still
+/// reach each other: each brings its node up natively after boot, and resolves
+/// its peers through its own EPMD lookup, since no `net_kernel` setup process
+/// exists to ask the `epmd_module`.
+#[cfg(unix)]
+#[test]
+fn kernel_less_named_daemons_connect_to_each_other() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+    let epmd_port = dreamvm_test_toolchain::free_port();
+    let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(&otp_root, epmd_port)
+        .expect("start private epmd");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
+    let pid = std::process::id();
+    let names = [
+        format!("kless_a{pid}@127.0.0.1"),
+        format!("kless_b{pid}@127.0.0.1"),
+    ];
+    let mut daemons: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let probe = format!("127.0.0.1:{}", dreamvm_test_toolchain::free_port());
+            let child = Command::new(&bin)
+                .args(["daemon", "--name", name, "--cookie", "klesscookie"])
+                .args(["--healthz-addr", &probe])
+                .env("ERL_EPMD_PORT", epmd_port.to_string())
+                .env("RUST_LOG", "off")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn daemon");
+            (child, probe)
+        })
+        .collect();
+    let ready_by = Instant::now() + Duration::from_secs(30);
+    for (_, probe) in &daemons {
+        while !readyz_ok(probe) {
+            assert!(
+                Instant::now() < ready_by,
+                "daemon never published readiness"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let eval = format!(
+        "io:format(\"PING=~p~n\",[rpc:call('{}',net_adm,ping,['{}'])]), halt().",
+        names[0], names[1]
+    );
+    let out = Command::new(otp_root.join("bin/erl"))
+        .args(["-noshell", "-name", &format!("kless_client{pid}@127.0.0.1")])
+        .args(["-setcookie", "klesscookie", "-eval", &eval])
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .output()
+        .expect("run OTP client");
+    for (child, _) in &mut daemons {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|l| l.trim() == "PING=pong"),
+        "kernel-less daemons must connect to each other; client stdout: {stdout}"
+    );
+}

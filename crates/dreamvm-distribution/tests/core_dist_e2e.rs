@@ -241,15 +241,22 @@ fn two_node_fragmented_256kib_send_monitor_and_nodedown_zero_leak() {
     let (_, pid_a2, _) = dir_a.reserve_pid_on(0);
     let mut actor_a2 = make_actor(pid_a2);
     actor_a2.hot.trap_exit = true;
+    // What `link/1` to the remote pid records locally.
+    let remote_b1 = dreamvm_core_actor::RemoteLink {
+        slot: peer_a_to_b.peer_slot,
+        id_serial: (u64::from(serial_b1) << 32) | u64::from(lid_b1),
+    };
     actor_a2
         .exec
-        .links
-        .push(peer_a_to_b.peer_link_word(&atoms_a));
+        .cold_suspended
+        .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
+        .remote_links
+        .push(remote_b1);
     peer_a_to_b
         .send_dop_link(
             pid_a2,
-            peer_a_to_b.peer_slot,
-            (u64::from(serial_b1) << 32) | u64::from(lid_b1),
+            remote_b1.slot,
+            remote_b1.id_serial,
             &atoms_a,
             &nodes_a,
         )

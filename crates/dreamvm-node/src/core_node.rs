@@ -4287,7 +4287,6 @@ fn handle_inbound_beam_spawn_request(
         &shared.nodes,
     );
     let peer_word = core_peer.peer_link_word(&shared.atoms);
-    let initial_link = opts.link.then_some(peer_word);
     let initial_monitor = mon_tag.map(|tag| MonitorEntry::pid(tag, peer_word));
     shared.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
         pid: child_pid,
@@ -4297,7 +4296,7 @@ fn handle_inbound_beam_spawn_request(
             fun_atom: function_atom,
             args: det_args,
         },
-        initial_link,
+        initial_link: None,
         initial_monitor,
         young_cap: 233,
         old_cap: 0,
@@ -4311,6 +4310,19 @@ fn handle_inbound_beam_spawn_request(
         trace: Vec::new(),
         seq_token: child_seq.map(|(_, init)| init),
     });
+    if opts.link {
+        // Drained before the child's first turn, so the link to its remote
+        // requester exists from the start, as `spawn_request`'s `link` makes it.
+        let _ = shared.dir.send_signal(
+            child_pid,
+            SignalEnvelope::RemoteLinked {
+                link: dreamvm_core_actor::RemoteLink {
+                    slot: from_slot,
+                    id_serial: from_id_serial,
+                },
+            },
+        );
+    }
 }
 
 /// The traced reception of a spawn request (`erl_create_process`, `dist.c`). The

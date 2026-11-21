@@ -8,7 +8,10 @@
 //! `exit(Pid, Reason)` sent from there (`DOP_EXIT2`), and once per link when the
 //! connection goes down (`noconnection`). In every case `From` is the remote
 //! pid, as `erl_proc_sig_queue.c` builds the message from the signal's sender
-//! (`dist.c` passes the remote pid in each case).
+//! (`dist.c` passes the remote pid in each case). Each link is to that one remote
+//! pid: `link/1` to a remote pid records it, `process_info(_, links)` lists it,
+//! `unlink/1` removes it, and a process another node spawns linked lists its
+//! remote parent.
 //!
 //! DREAM named the peer *node* there instead, so code that matches the sender
 //! against the pid it linked to never recognised the exit. `ct_master` is the
@@ -120,6 +123,25 @@ fn probe_eval_src(uname: &str, peer_node: &str, cookie: &str) -> String {
              A=spawn_link(P, fun() -> receive after 200 -> exit(first) end end), \
              B=spawn_link(P, fun() -> receive after 600 -> exit(second) end end), \
              [Exit(A), Exit(B)] end)), \
+         Pr(\"plain_link\", Run(fun() -> \
+             Q=spawn(P, fun() -> receive go -> exit(gone) end end), true=link(Q), \
+             {{links,L1}}=process_info(self(),links), Q ! go, R=Exit(Q), \
+             {{links,L2}}=process_info(self(),links), \
+             {{lists:member(Q,L1),R,lists:member(Q,L2)}} end)), \
+         Pr(\"plain_link_untrapped\", Run(fun() -> \
+             {{W,M}}=spawn_monitor(fun() -> \
+                 Q=spawn(P, fun() -> receive go -> exit(gone) end end), true=link(Q), \
+                 Q ! go, receive after 5000 -> survived end end), \
+             receive {{'DOWN',M,process,W,Why}} -> Why after 6000 -> no_down end end)), \
+         Pr(\"unlinked\", Run(fun() -> \
+             Q=spawn(P, fun() -> receive go -> exit(gone) end end), true=link(Q), \
+             true=unlink(Q), {{links,L}}=process_info(self(),links), Q ! go, \
+             {{lists:member(Q,L),receive {{'EXIT',_,gone}} -> exited after 1000 -> quiet end}} end)), \
+         Pr(\"peer_spawn_link\", Run(fun() -> Here=node(), \
+             erpc:call(P, fun() -> process_flag(trap_exit,true), Me=self(), \
+                 C=spawn_link(Here, fun() -> {{links,L}}=process_info(self(),links), \
+                     exit({{child_links_parent,lists:member(Me,L)}}) end), \
+                 receive {{'EXIT',C,Why}} -> Why after 5000 -> no_exit end end) end)), \
          Pr(\"noconnection\", Run(fun() -> \
              A=spawn_link(P, fun() -> receive after infinity -> ok end end), \
              B=spawn_link(P, fun() -> receive after infinity -> ok end end), \
@@ -141,6 +163,10 @@ const EXPECTED: &[&str] = &[
     "linked_reason|{true,boom}",
     "explicit|{true,remote_explicit}",
     "second_link_survives|[{true,first},{true,second}]",
+    "plain_link|{true,{true,gone},false}",
+    "plain_link_untrapped|gone",
+    "unlinked|{false,quiet}",
+    "peer_spawn_link|{child_links_parent,true}",
     "noconnection|{true,[noconnection,noconnection]}",
     "after_reconnect|{true,again}",
 ];

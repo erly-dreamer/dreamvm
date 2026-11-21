@@ -43,10 +43,11 @@ arbitration, reconnect policy, and multi-peer coordination live in
   historical
   [reference-index run](../perf/runs/inbound-monitor-reference-index-2026-10-19.md)),
   and modern `UNLINK_ID` acknowledgements so peer disconnect or local process
-  exit synthesizes exact `noconnection` and `noproc` signals. A remote exit
-  reaches the local process as `SignalEnvelope::RemoteExit`, which carries the
-  remote pid the `{'EXIT', Pid, Reason}` message names beside the peer's
-  link-set entry.
+  exit synthesizes exact `noconnection` and `noproc` signals. A local process
+  keeps each link to a remote pid as a `RemoteLink` (node slot and packed id),
+  which `SignalEnvelope::RemoteLinked`, `RemoteUnlinked` and `RemoteExit` add,
+  remove and act through; the exit carries the remote pid the
+  `{'EXIT', Pid, Reason}` message names.
 - **Ordered outbound queue**: `FairPeerTxQueue` writes heartbeat ticks and
   unlink acknowledgements first and every other frame in the order it was
   queued, a fragmented message's frames together, so each sender's signals reach

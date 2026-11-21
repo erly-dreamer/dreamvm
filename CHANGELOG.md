@@ -47,7 +47,11 @@ same path: kernel's own `net_sup` binds and registers the node, so a custom
 OTP's `register/listen error` and halts with status 1. `ERL_EPMD_PORT` now
 reaches `erl` as the `-epmd_port` init flag, as erlexec passes it.
 
-An exit signal from another node now names the remote process. A process that
+A link to a process on another node is now kept for that process: `link/1` to
+a remote pid takes effect (its exit used to be lost, so a linked caller neither
+received `{'EXIT', Pid, Reason}` nor died), `process_info(Pid, links)` lists
+each remote pid, and `unlink/1` removes it. An exit signal from another node
+now names the remote process. A process that
 traps exits receives `{'EXIT', RemotePid, Reason}` when a linked process there
 exits, when one sends it `exit/2`, and once per link when the connection goes
 down; it used to receive the peer's node name in place of the pid, which left

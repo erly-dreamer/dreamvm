@@ -1728,6 +1728,19 @@ pub struct ColdSuspendedState {
     pub pending_service_step: Option<crate::homes::ServiceTurnStep>,
     /// A same-pid apply's outcome, handed to the fiber on its next turn.
     pub pending_fiber_outcome: Option<crate::homes::BoundaryOutcome>,
+    /// Links to processes on other nodes, one per remote pid, as OTP keeps one
+    /// link per pair (`process_info(_, links)` lists each).
+    pub remote_links: Vec<RemoteLink, OriginAlloc<Processes>>,
+}
+
+/// A link to a process on another node: the remote pid's node slot and packed
+/// id and serial, which name it as an external pid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteLink {
+    /// The remote pid's node slot.
+    pub slot: dreamvm_core_word::NodeSlot,
+    /// The remote pid's packed id and serial.
+    pub id_serial: u64,
 }
 
 impl ColdSuspendedState {
@@ -1781,6 +1794,7 @@ impl ColdSuspendedState {
                 suspend_timer_left: None,
                 pending_service_step: None,
                 pending_fiber_outcome: None,
+                remote_links: Vec::new_in(OriginAlloc::new()),
             },
             OriginAlloc::new(),
         )

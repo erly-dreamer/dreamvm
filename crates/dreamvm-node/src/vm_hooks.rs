@@ -72,9 +72,9 @@ use dreamvm_core_actor::{
 use dreamvm_core_heap::etf_wire::{EXT_KIND_PID, VmIdentity};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_DOWN, ATOM_ERROR, ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_OK, ATOM_PROCESS,
-    ATOM_TRUE, AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable,
-    NodeSlot, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
+    ATOM_BADARG, ATOM_DOWN, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_PROCESS, ATOM_TRUE, AtomTable,
+    HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable, NodeSlot, RawWord,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
 };
 use dreamvm_distribution::core_dist::{CoreMonitorTarget, OutboundSpawnReplyMode, RemoteWireRef};
 use erly_symbols::NodeName;
@@ -156,6 +156,15 @@ pub struct PreparedNode {
     /// The ports to try when the `epmd_module` and kernel leave the choice open
     /// (`listen_port_please/2` answers `0` and no `inet_dist_listen_min` is set).
     pub default_ports: (u16, u16),
+}
+
+/// How an installed node finds where a peer listens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeerResolution {
+    /// Through `net_kernel`'s `epmd_module`, as `inet_tcp_dist` setup does.
+    NetKernel,
+    /// Through the node's own EPMD lookup, for a node no kernel runs.
+    Native,
 }
 
 /// A [`PreparedNode`] while `net_kernel` binds and registers it.
@@ -588,14 +597,20 @@ impl DistSlot {
                 return;
             }
         };
-        self.install(&mut state, started, longnames);
+        self.install(&mut state, started, longnames, PeerResolution::NetKernel);
         drop(state);
         self.reply(caller_pid, ref_id, DistReply::Ok);
     }
 
     /// Makes `started` this VM's node: `node()` and new pids name it, and its
     /// `monitor_nodes` subscribers hear it come up.
-    fn install(&self, state: &mut DistState, started: StartedNode, longnames: bool) {
+    fn install(
+        &self,
+        state: &mut DistState,
+        started: StartedNode,
+        longnames: bool,
+        resolution: PeerResolution,
+    ) {
         let name = started.node.local_name().as_str().to_owned();
         if let Some(previous) = self.atoms.resolve(self.dir.local_node_atom()) {
             state.known_before.insert(previous);
@@ -620,9 +635,11 @@ impl DistSlot {
         started.node.set_cookie_resolver(
             Arc::clone(&self.net_kernel_requests) as Arc<dyn CoreCookieResolver>
         );
-        started
-            .node
-            .set_peer_resolver(Arc::clone(&self.net_kernel_requests) as Arc<dyn CorePeerResolver>);
+        if resolution == PeerResolution::NetKernel {
+            started.node.set_peer_resolver(
+                Arc::clone(&self.net_kernel_requests) as Arc<dyn CorePeerResolver>
+            );
+        }
         for &(pid, opts) in &state.node_monitors {
             let _ = started.node.monitor_nodes(pid, true, opts);
         }
@@ -740,7 +757,10 @@ impl NodeVmHooks {
         let NodeStartError(text) = match bringup.register(prepared).await {
             Ok(started) => {
                 let mut state = lock_dist(&self.dist.state);
-                self.dist.install(&mut state, started, longnames);
+                // No kernel runs `net_kernel`'s setup processes here, so the
+                // node resolves its peers natively, as it registered.
+                self.dist
+                    .install(&mut state, started, longnames, PeerResolution::Native);
                 return Ok(());
             }
             Err(error) => error,
@@ -1529,36 +1549,24 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 return Err(noconn);
             }
         }
-        // The link's `noconnection` exit when the connection is never made: an
-        // `{'EXIT', Pid, noconnection}` message for a trapping caller, the exit
-        // signal itself otherwise.
+        // The link's `noconnection` exit when the connection is never made. The
+        // caller recorded the link, so the exit acts through it: trapped as
+        // `{'EXIT', Pid, noconnection}`, or taking the caller down.
         let dir = Arc::clone(&self.dir);
         let pid_det = DetachedTerm::from_owner(heap, remote_pid_word);
-        let peer_atom = atoms.intern(peer.as_str());
         let to = peer.clone();
         self.on_connection(&peer, move |node| {
             if node.is_some_and(|n| n.link(&to, caller_pid, to_slot, remote_id_serial).is_ok()) {
                 return;
             }
-            let signal = if trap_exit {
-                let payload = build_detached_tuple_on_fresh_owner(|owner| {
-                    let pid_w = pid_det.materialize_into(owner);
-                    alloc_tuple_on_owner(
-                        owner,
-                        &[RawWord::atom(ATOM_EXIT_UPPER), pid_w, RawWord::atom(noconn)],
-                    )
-                });
-                SignalEnvelope::Message {
-                    from: RawWord::atom(peer_atom),
-                    payload,
-                }
-            } else {
-                SignalEnvelope::Exit {
-                    from: RawWord::atom(peer_atom),
-                    reason: DetachedTerm::immediate(RawWord::atom(noconn)),
-                    linked: false,
-                    direct_kill: false,
-                }
+            let signal = SignalEnvelope::RemoteExit {
+                link: dreamvm_core_actor::RemoteLink {
+                    slot: to_slot,
+                    id_serial: remote_id_serial,
+                },
+                sender: pid_det,
+                reason: DetachedTerm::immediate(RawWord::atom(noconn)),
+                linked: true,
             };
             let _ = dir.send_signal(caller_pid, signal);
         });
@@ -1888,7 +1896,8 @@ impl CoreSubsystemHooks for NodeVmHooks {
                     node: prepared.node,
                     runtime,
                 };
-                self.dist.install(&mut state, started, longnames);
+                self.dist
+                    .install(&mut state, started, longnames, PeerResolution::NetKernel);
                 Ok(())
             }
             Err(error) => {
