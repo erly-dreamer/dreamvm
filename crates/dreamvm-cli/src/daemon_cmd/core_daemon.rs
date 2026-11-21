@@ -583,9 +583,16 @@ fn build_core_daemon_code_path(
     {
         Some(OtpSource::OnDisk(root))
     } else if needs_otp_libs {
-        resolve_otp_source(args, bundle)
-            .ok()
-            .or_else(|| discover_otp_root_auto().map(OtpSource::OnDisk))
+        // A boot that needs OTP and finds none fails with the resolution error rather
+        // than booting a VM with no `init` to run its start instructions.
+        match resolve_otp_source(args, bundle) {
+            Ok(source) => Some(source),
+            Err(error) => Some(
+                discover_otp_root_auto()
+                    .map(OtpSource::OnDisk)
+                    .ok_or(error)?,
+            ),
+        }
     } else {
         None
     };
