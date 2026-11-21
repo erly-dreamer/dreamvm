@@ -606,7 +606,33 @@ impl CoreVm {
     }
 
     /// Configures `init:get_argument/1`, `init:get_arguments/0`, and `init:get_plain_arguments/0`.
-    pub fn set_init_args(&self, flags: Vec<(String, Vec<Vec<String>>)>, plain_args: Vec<String>) {
+    ///
+    /// As `erl` does, a `root` flag without a `bindir` flag gains `bindir` right after it:
+    /// the root's `erts-<vsn>/bin`, or for the embedded OTP root a cache directory holding
+    /// its `inet_gethost` port program (see [`dreamvm_core_code::otp_bindir`]). Kernel runs
+    /// that program to resolve the host name while `inet_db` starts.
+    pub fn set_init_args(
+        &self,
+        mut flags: Vec<(String, Vec<Vec<String>>)>,
+        plain_args: Vec<String>,
+    ) {
+        if !flags.iter().any(|(name, _)| name == "bindir")
+            && let Some(at) = flags.iter().position(|(name, _)| name == "root")
+            && let Some(root) = flags[at].1.first().and_then(|values| values.first())
+        {
+            let code_path = self.code_path.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(bindir) =
+                dreamvm_core_code::otp_bindir(Path::new(root), code_path.embedded_otp_archive())
+            {
+                flags.insert(
+                    at + 1,
+                    (
+                        "bindir".to_owned(),
+                        vec![vec![bindir.to_string_lossy().into_owned()]],
+                    ),
+                );
+            }
+        }
         self.shared_cs.set_init_args(flags, plain_args);
     }
 

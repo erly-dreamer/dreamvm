@@ -832,27 +832,7 @@ fn assemble_core_init_args(
     if !root_already_set {
         pairs.insert(0, ("-root".to_owned(), vec![otp_root_str.to_owned()]));
     }
-    // OTP's `erl` script passes `-bindir $ROOTDIR/erts-$VSN/bin`; kernel finds
-    // its port programs there (`inet_gethost_native:do_open_port/2`).
-    let bindir_already_set = pairs
-        .iter()
-        .any(|(name, _)| name.trim_start_matches(['-', '+']) == "bindir");
-    let bindir = std::path::Path::new(otp_root_str)
-        .join(format!("erts-{}", dreamvm_config::PINNED_ERTS_VERSION))
-        .join("bin");
-    if !bindir_already_set && bindir.is_dir() {
-        let after_root = pairs
-            .iter()
-            .position(|(name, _)| name.trim_start_matches(['-', '+']) == "root")
-            .map_or(0, |at| at + 1);
-        pairs.insert(
-            after_root,
-            (
-                "-bindir".to_owned(),
-                vec![bindir.to_string_lossy().into_owned()],
-            ),
-        );
-    }
+    // `erl` passes `-bindir` after `-root`; `CoreVm::set_init_args` adds it there.
     let progname_already_set = pairs
         .iter()
         .any(|(name, _)| name.trim_start_matches(['-', '+']) == "progname");

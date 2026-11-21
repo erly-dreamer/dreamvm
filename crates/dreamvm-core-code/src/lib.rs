@@ -39,8 +39,8 @@ pub use boot::{
 };
 pub(crate) use bundle::archive_entry;
 pub use bundle::{
-    app_descriptor, application_bundle, artifacts, boot, code_path, embedded, ez_archive,
-    runtime_bundle,
+    app_descriptor, application_bundle, artifacts, boot, code_path, embedded, erts_bindir,
+    ez_archive, runtime_bundle,
 };
 pub use code_path::{
     CodePath, CodePathSources, ModuleReadError, ModuleReadErrorKind, ModuleSourceKind,
@@ -50,6 +50,7 @@ pub use embedded::{
     EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive, EmbeddedFileMetadata,
     EmbeddedFileType,
 };
+pub use erts_bindir::otp_bindir;
 pub use runtime_bundle::{
     RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeBundleProvenance,
     RuntimeProfile, RuntimeProfileParseError,

@@ -199,8 +199,9 @@ const APP_SUBDIRS: [&str; 3] = ["include", "priv", "proper_ext"];
 ///
 /// The archive contains every application's flat `ebin`, its recursive
 /// [`APP_SUBDIRS`] (non-native `priv` files only), release and named-boot
-/// artifacts, install attribution, and the supplied repository license
-/// directory. Native shared objects stay excluded. Entries are ordered lexically
+/// artifacts, the `erts-<vsn>/bin/inet_gethost` port program (mode 0755),
+/// install attribution, and the supplied repository license directory. Other
+/// native executables and shared objects stay excluded. Entries are ordered lexically
 /// and use ZIP's stable default metadata; the policy changes only the method of
 /// its selected BEAM entries.
 pub(crate) fn pack_tree(
@@ -265,6 +266,27 @@ pub(crate) fn pack_tree(
                 {
                     add_file(&mut zip, root, &file, &BTreeSet::new())?;
                 }
+            }
+        }
+
+        // erts-<vsn>/bin/inet_gethost: the port program `inet_gethost_native` runs from
+        // `init:get_argument(bindir)`. The runtime writes it to disk to execute it.
+        for erts in sorted_dir(root)? {
+            let is_erts = erts
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("erts-"));
+            let program = erts.join("bin").join("inet_gethost");
+            if is_erts && program.is_file() {
+                let name = program
+                    .strip_prefix(root)
+                    .expect("program is under root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let options = zip::write::FileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .unix_permissions(0o755);
+                zip.start_file(name, options)?;
+                zip.write_all(&std::fs::read(&program)?)?;
             }
         }
 

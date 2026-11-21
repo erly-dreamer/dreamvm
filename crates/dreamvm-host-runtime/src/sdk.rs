@@ -6761,7 +6761,8 @@ pub struct LimitError {
 
 /// The flags `erlexec` puts before the user's: `-root`, `-bindir`, and
 /// `-progname`, then `-home` when `HOME` is set. `root` is the installation
-/// whose `lib` holds `kernel`; OTP's code server reads it at startup.
+/// whose `lib` holds `kernel`; OTP's code server reads it at startup. `bindir`
+/// is [`dreamvm_core_code::otp_bindir`], where kernel finds `inet_gethost`.
 #[cfg(feature = "beam")]
 fn erlexec_flags(
     code_path: &CodePath,
@@ -6776,22 +6777,15 @@ fn erlexec_flags(
             .flatten()
     });
     if let Some(root) = root {
-        let bindir = std::fs::read_dir(&root).ok().and_then(|entries| {
-            entries.flatten().map(|e| e.path()).find(|path| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("erts-"))
-                    && path.join("bin").is_dir()
-            })
-        });
+        let bindir = dreamvm_core_code::otp_bindir(&root, code_path.embedded_otp_archive());
         flags.push((
             Atom::known("root"),
             vec![root.to_string_lossy().into_owned()],
         ));
-        if let Some(erts) = bindir {
+        if let Some(bindir) = bindir {
             flags.push((
                 Atom::known("bindir"),
-                vec![erts.join("bin").to_string_lossy().into_owned()],
+                vec![bindir.to_string_lossy().into_owned()],
             ));
         }
         flags.push((Atom::known("progname"), vec!["erl".to_owned()]));
