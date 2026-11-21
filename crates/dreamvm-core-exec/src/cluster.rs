@@ -568,7 +568,7 @@ fn send_to_port_or_badsig(
         && owner == port_owner
     {
         if cmd_w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("close") {
-            let profile = crate::trace_ops::PortCallProfile::of(kctx, port);
+            let profile = crate::trace_ops::before_port_signal(env, kctx, port);
             let _ = subs.port_close(port, owner, true, &mut crate::trace_ops::port_traces(kctx));
             if let Some(profile) = profile {
                 profile.report(env, kctx, None);
@@ -598,7 +598,7 @@ fn send_to_port_or_badsig(
                     } else {
                         0
                     };
-                    let profile = crate::trace_ops::PortCallProfile::of(kctx, port);
+                    let profile = crate::trace_ops::before_port_signal(env, kctx, port);
                     let res = subs.port_command(
                         port,
                         env.self_pid,
@@ -630,7 +630,7 @@ fn send_to_port_or_badsig(
                     }
                 }
                 Some("connect") => {
-                    let profile = crate::trace_ops::PortCallProfile::of(kctx, port);
+                    let profile = crate::trace_ops::before_port_signal(env, kctx, port);
                     handled_valid = subs
                         .port_connect(
                             port,
@@ -1167,9 +1167,8 @@ fn eval_link_bif(
     };
     if target.as_port().is_some() {
         // Only a new link reaches the port (`erts_port_link`).
-        let profile = (!kctx.links.contains(&target))
-            .then(|| crate::trace_ops::PortCallProfile::of(kctx, target))
-            .flatten();
+        let new_link = !kctx.links.contains(&target);
+        let profile = crate::trace_ops::before_port_signal(env, kctx, target).filter(|_| new_link);
         let res = kctx.dir.subsystems().map_or(Err(ATOM_BADARG), |s| {
             s.link_port(
                 target,
@@ -1373,7 +1372,7 @@ fn eval_send_exit_signal_bif(
         // included; the port host turns `kill` into an immediate `killed`.
         if let Some(subs) = kctx.dir.subsystems() {
             let reason = DetachedTerm::from_owner(env.heap, reason);
-            let profile = crate::trace_ops::PortCallProfile::of(kctx, target);
+            let profile = crate::trace_ops::before_port_signal(env, kctx, target);
             let _ = subs.port_exit(
                 target,
                 env.self_pid,
@@ -1712,11 +1711,9 @@ pub fn try_eval_kernel_bif<'code>(
             }
             if target.as_port().is_some() {
                 // Only an existing link sends the port an unlink (`erts_port_unlink`).
-                let profile = kctx
-                    .links
-                    .contains(&target)
-                    .then(|| crate::trace_ops::PortCallProfile::of(kctx, target))
-                    .flatten();
+                let linked = kctx.links.contains(&target);
+                let profile =
+                    crate::trace_ops::before_port_signal(env, kctx, target).filter(|_| linked);
                 if let Some(subs) = kctx.dir.subsystems() {
                     let _ = subs.unlink_port(
                         target,
@@ -1896,7 +1893,7 @@ pub fn try_eval_kernel_bif<'code>(
                         false,
                     )));
                 };
-                let profile = crate::trace_ops::PortCallProfile::of(kctx, port);
+                let profile = crate::trace_ops::before_port_signal(env, kctx, port);
                 if let Some(subs) = kctx.dir.subsystems()
                     && subs.monitor_port(port, env.self_pid, mon_ref_id, name)
                 {
@@ -2274,7 +2271,7 @@ pub fn try_eval_kernel_bif<'code>(
                         monitor_ref: mon_ref_id,
                     });
                 } else if target.as_port().is_some() {
-                    let profile = crate::trace_ops::PortCallProfile::of(kctx, target);
+                    let profile = crate::trace_ops::before_port_signal(env, kctx, target);
                     if let Some(subs) = kctx.dir.subsystems() {
                         let _ = subs.demonitor_port(target, env.self_pid, mon_ref_id);
                     }
@@ -2739,10 +2736,9 @@ fn halt_options(env: &InterpTurnEnv<'_, '_>, opts: RawWord) -> Option<(bool, Opt
         } else if key == RawWord::atom(flush) && value == RawWord::atom(ATOM_FALSE) {
             options.0 = false;
         } else if key == RawWord::atom(flush_timeout) {
-            // `term_to_Uint32` on a 64-bit emulator: any non-negative small,
-            // truncated to 32 bits.
-            let n = value.as_small().filter(|&n| n >= 0)?;
-            options.1 = Some(n as u32);
+            // `term_to_Uint32` on a 64-bit emulator reads a `Uint` and truncates it.
+            let timeout = u64::try_from(value.as_small()?).ok()?;
+            options.1 = Some(timeout as u32);
         } else {
             return None;
         }
@@ -3610,9 +3606,10 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             Some(Ok(RawWord::atom(ATOM_OK)))
         }
         ("processes_next", 1) => {
-            let pids = kctx.dir.all_live_pids();
-            let limit = pids.len() as i64;
-            let Some(cursor) = env.regs[0].as_small().filter(|&v| v >= 0 && v <= limit) else {
+            // The first call returns the whole live snapshot and a positive cursor; any later
+            // cursor is exhausted, however many processes have exited since (init's
+            // `kill_all_pids/2` kills them while iterating).
+            let Some(cursor) = env.regs[0].as_small().filter(|&v| v >= 0) else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -4614,7 +4611,7 @@ pub fn try_eval_port_bif<'code>(
             }
             // A busy port suspends the caller before the iodata is checked.
             let bytes = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[1]);
-            let profile = crate::trace_ops::PortCallProfile::of(kctx, port_w);
+            let profile = crate::trace_ops::before_port_signal(env, kctx, port_w);
             let res = subs.port_command(
                 port_w,
                 env.self_pid,
@@ -4658,8 +4655,9 @@ pub fn try_eval_port_bif<'code>(
                 },
                 None => env.regs[0],
             };
-            kctx.links.retain(|&w| w != port_w);
-            let profile = crate::trace_ops::PortCallProfile::of(kctx, port_w);
+            // The caller stays linked: the port's exit signal reaches it like any
+            // other linked process, as `{'EXIT', Port, normal}` when it traps exits.
+            let profile = crate::trace_ops::before_port_signal(env, kctx, port_w);
             let res = subs.port_close(
                 port_w,
                 env.self_pid,
@@ -4685,7 +4683,7 @@ pub fn try_eval_port_bif<'code>(
                 },
                 None => env.regs[0],
             };
-            let profile = crate::trace_ops::PortCallProfile::of(kctx, port_w);
+            let profile = crate::trace_ops::before_port_signal(env, kctx, port_w);
             let res = subs.port_connect(
                 port_w,
                 env.self_pid,
@@ -4721,7 +4719,7 @@ pub fn try_eval_port_bif<'code>(
             let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[2]) else {
                 return Some(port_err(env, ATOM_BADARG));
             };
-            let profile = crate::trace_ops::PortCallProfile::of(kctx, port_w);
+            let profile = crate::trace_ops::before_port_signal(env, kctx, port_w);
             let res = subs.port_control(
                 port_w,
                 env.self_pid,
@@ -4770,7 +4768,7 @@ pub fn try_eval_port_bif<'code>(
             };
             let bytes =
                 crate::beam_ops::collect_iodata_turn(env.heap, env.regs[2]).unwrap_or_default();
-            let profile = crate::trace_ops::PortCallProfile::of(kctx, port_w);
+            let profile = crate::trace_ops::before_port_signal(env, kctx, port_w);
             let res = subs.port_call(port_w, cmd, &bytes);
             if let Some(profile) = profile {
                 profile.report(env, kctx, Some(pc));
@@ -4833,7 +4831,7 @@ pub fn try_eval_port_bif<'code>(
             };
             // The port answers an info request in line whatever the item, a bad
             // one included (`erts_port_info`).
-            if let Some(profile) = crate::trace_ops::PortCallProfile::of(kctx, port_w) {
+            if let Some(profile) = crate::trace_ops::before_port_signal(env, kctx, port_w) {
                 profile.report(env, kctx, Some(pc));
             }
             let item_opt = if arity == 2 {
@@ -5999,6 +5997,44 @@ pub(crate) const PROCESS_INFO_WAIT_TRAP: u64 = u64::from_be_bytes(*b"PINFWAIT");
 /// `trace_info(Pid, Item)` rather than `process_info/1,2`.
 pub(crate) const TRACE_INFO_ASK: u8 = 0;
 
+/// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks for an
+/// `erl_debugger` inspection of a suspended process.
+pub(crate) const DEBUGGER_INSPECT_ASK: u8 = u8::MAX;
+
+/// Asks the BEAM process `target` to answer `items` between its turns, after every
+/// signal this process sent it earlier, and parks this process as a trap until the
+/// reply arrives. The parked call re-runs (a dynamic `apply` restoring its own
+/// registers first) and takes the reply from `process_info_reply`.
+pub(crate) fn park_on_target_answer(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    target: RawWord,
+    items: DetachedTerm,
+    arity: u8,
+) -> Result<usize, TurnOutcome> {
+    let cold = ensure_cold_state(env.cold_suspended);
+    if cold.process_info_wait.is_none() {
+        cold.process_info_wait = Some(target);
+        kctx.events.push(KernelTurnEvent::TargetRequest {
+            target,
+            signal: SignalEnvelope::ProcessInfoRequest {
+                requester: env.self_pid,
+                items,
+                arity,
+            },
+            dead_reply: None,
+        });
+    }
+    *env.pc = pc as u32;
+    *env.reductions_left = reds;
+    Err(TurnOutcome {
+        kind: dreamvm_core_actor::TurnKind::Trap,
+        payload: PROCESS_INFO_WAIT_TRAP,
+    })
+}
+
 /// The items `process_info/2` knows (`pi_arg2ix`, erl_bif_info.c).
 const PROCESS_INFO_ITEMS: &[&str] = &[
     "registered_name",
@@ -6065,36 +6101,6 @@ fn process_info_items_valid(env: &InterpTurnEnv<'_, '_>, items: RawWord) -> bool
         return unpack_proper_list(env.heap, items).is_some_and(|l| l.into_iter().all(one));
     }
     one(items)
-}
-
-fn eval_process_info(
-    env: &mut InterpTurnEnv<'_, '_>,
-    kctx: &mut KernelTurnCtx<'_>,
-    pc: usize,
-    reds: u32,
-    target: RawWord,
-    items: DetachedTerm,
-    arity: u8,
-) -> Result<usize, TurnOutcome> {
-    let cold = ensure_cold_state(env.cold_suspended);
-    if cold.process_info_wait.is_none() {
-        cold.process_info_wait = Some(target);
-        kctx.events.push(KernelTurnEvent::TargetRequest {
-            target,
-            signal: SignalEnvelope::ProcessInfoRequest {
-                requester: env.self_pid,
-                items,
-                arity,
-            },
-            dead_reply: None,
-        });
-    }
-    *env.pc = pc as u32;
-    *env.reductions_left = reds;
-    Err(TurnOutcome {
-        kind: dreamvm_core_actor::TurnKind::Trap,
-        payload: PROCESS_INFO_WAIT_TRAP,
-    })
 }
 
 fn eval_process_info(
@@ -6448,12 +6454,12 @@ fn eval_one_process_info_item(
             "dictionary" => crate::beam_ops::pdict_get_all(env),
             "sequential_trace_token" => crate::trace_ops::own_seq_token_word(env, kctx),
             "reductions" => {
-                let spent = kctx.turn_budget.saturating_sub(reds) as u64;
-                let bumped = env
+                let overdraft = env
                     .cold_suspended
                     .as_ref()
-                    .map_or(0, |c| c.bumped_reductions);
-                RawWord::small(kctx.total_reds_base.saturating_add(spent + bumped) as i64)
+                    .map_or(0, |cold| cold.reductions_overdraft);
+                let spent = u64::from(kctx.turn_budget.saturating_sub(reds)) + overdraft;
+                RawWord::small(kctx.total_reds_base.saturating_add(spent) as i64)
             }
             "heap_size" => RawWord::small(env.heap.heap_block_words() as i64),
             // The heap block, the old heap block and the fragments (`process_info_aux`,
@@ -7842,9 +7848,6 @@ impl SchedulerShard {
                     ensure_cold_state(&mut actor.exec.cold_suspended).bound_scheduler =
                         req.mem_opts.bound_scheduler;
                 }
-                if initial_call.is_some() {
-                    ensure_cold_state(&mut actor.exec.cold_suspended).initial_call = initial_call;
-                }
                 if req.mem_opts.system {
                     ensure_cold_state(&mut actor.exec.cold_suspended).system_process = true;
                 }
@@ -7983,13 +7986,13 @@ impl SchedulerShard {
         if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
             return None;
         }
-        let module = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            self.code_server.get_arc_by_id(packed as u32)?
+        let mod_id = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+            packed as u32
         } else {
-            let id = self.code_server.active_id_of(packed as u32)?;
-            self.code_server.get_arc_by_id(id)?
+            self.code_server.active_id_of(packed as u32)?
         };
-        let lam = module.lambdas.get((packed >> 32) as usize)?;
+        let code = self.code_server.fun_code(mod_id)?;
+        let lam = *code.lambdas().get((packed >> 32) as usize)?;
         if usize::from(lam.arity) == args_det.len() {
             return None;
         }
@@ -7998,7 +8001,11 @@ impl SchedulerShard {
             .map(|d| d.materialize_into(&mut heap))
             .collect();
         // Room for the list's cells, so none spills where the copy would not see it.
-        ensure_proc_vec_space(&mut heap.young, heap.young_top, 2 * words.len() + 16);
+        dreamvm_core_heap::region::ensure_proc_vec_space(
+            &mut heap.young,
+            heap.young_top,
+            2 * words.len() + 16,
+        );
         let (list, _) = heap.with_heap_mut(|h| {
             let mut list = RawWord::nil();
             for &w in words.iter().rev() {
@@ -8799,32 +8806,32 @@ impl SchedulerShard {
             self.outbox = legacy_msgs;
         }
 
-        // The turn's implicit collections ran before its other events, after any
-        // explicit collection's trace events.
-        let (gc_traces, after) = match self.slots.get_mut(slot_idx as usize) {
-            Some(Some(actor)) => {
-                actor
-                    .exec
-                    .cold_suspended
-                    .as_mut()
-                    .map_or_else(Default::default, |cold| {
-                        let after = core::mem::take(&mut cold.gc_traces_after_event);
-                        (
-                            crate::trace_ops::take_gc_traces(cold, &self.atoms, pid),
-                            after,
-                        )
-                    })
-            }
-            _ => Default::default(),
+        // Collections the turn made after its last queued trace event: their
+        // trace events follow it (a trace event queued later took the earlier
+        // ones along), and lead a turn that queued none.
+        let gc_traces = match self.slots.get_mut(slot_idx as usize) {
+            Some(Some(actor)) => actor
+                .exec
+                .cold_suspended
+                .as_mut()
+                .map_or_else(Vec::new, |cold| {
+                    crate::trace_ops::take_gc_traces(cold, &self.atoms, pid)
+                }),
+            _ => Vec::new(),
         };
         let mut events = core::mem::take(&mut self.turn_events);
-        let at = after.min(events.len());
-        events.splice(
-            at..at,
-            gc_traces
-                .into_iter()
-                .map(|(tracer, payload)| KernelTurnEvent::TraceDeliver { tracer, payload }),
-        );
+        if !gc_traces.is_empty() {
+            let at = events
+                .iter()
+                .rposition(|e| matches!(e, KernelTurnEvent::TraceDeliver { .. }))
+                .map_or(0, |i| i + 1);
+            events.splice(
+                at..at,
+                gc_traces
+                    .into_iter()
+                    .map(|(tracer, payload)| KernelTurnEvent::TraceDeliver { tracer, payload }),
+            );
+        }
 
         // Flush ordered `KernelTurnEvent`s BEFORE actor exit signals so causal FIFO holds!
         for ev in events.drain(..) {
@@ -12303,6 +12310,31 @@ pub(crate) fn tuple2_elements(heap: &RegionOwner, w: RawWord) -> Option<[RawWord
 /// Sends a trace message from `tracee` to `tracer`: a process gets it as a
 /// message, a port as the external-term-format command `erl_tracer` writes to
 /// a tracer port (`erl_tracer_nif.c`).
+/// Writes the turn's queued trace messages for the tracer port `port` now,
+/// keeping the turn's other events queued in order. See
+/// [`crate::trace_ops::before_port_signal`].
+pub(crate) fn deliver_queued_port_traces(
+    env: &InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    port: RawWord,
+) {
+    let queued = |e: &KernelTurnEvent| matches!(e, KernelTurnEvent::TraceDeliver { tracer, .. } if *tracer == port);
+    if !kctx.events.iter().any(queued) {
+        return;
+    }
+    let (Some(code_server), Some(atoms)) = (env.code_server, env.atoms) else {
+        return;
+    };
+    for event in std::mem::take(kctx.events) {
+        match event {
+            KernelTurnEvent::TraceDeliver { tracer, payload } if tracer == port => {
+                send_trace(kctx.dir, code_server, atoms, tracer, env.self_pid, payload);
+            }
+            other => kctx.events.push(other),
+        }
+    }
+}
+
 pub(crate) fn send_trace(
     dir: &PidSlotDirectory,
     code_server: &CodeServer,
@@ -12514,28 +12546,8 @@ fn with_signal_env<R>(
             total_reds_base: actor.hot.total_reds,
             turn_budget: 0,
         };
-        let result = if ask.arity == TRACE_INFO_ASK {
-            crate::trace_ops::answer_trace_info(&mut env, scope.dir, items_w)
-        } else {
-            compute_process_info(
-                &mut env,
-                &mut kctx,
-                pc,
-                0,
-                pid,
-                ask.arity,
-                items_w,
-                self_status,
-            )
-        };
-        let reply = match result {
-            Some(r) => {
-                let tup = alloc_tuple_gc(&mut env, &[RawWord::atom(ATOM_OK), r]);
-                DetachedTerm::from_owner(env.heap, tup)
-            }
-            None => DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
-        };
-        (reply, env.x_window)
+        let out = f(&mut env, &mut kctx);
+        (out, env.x_window)
     };
     scope
         .xregs
@@ -12574,7 +12586,7 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, mut scope: Signal
     let items_w = ask.items.materialize_into(&mut actor.exec.heap);
     let reply = with_signal_env(actor, &mut scope, |env, kctx| {
         let result = if ask.arity == TRACE_INFO_ASK {
-            crate::trace_ops::answer_trace_info(env, items_w)
+            crate::trace_ops::answer_trace_info(env, kctx.dir, items_w)
         } else if ask.arity == DEBUGGER_INSPECT_ASK {
             crate::erl_debugger::answer_inspection(env, items_w, self_status == "suspended")
         } else {
@@ -12626,6 +12638,37 @@ fn initial_call_word(
             RawWord::small(i64::from(a)),
         ],
     )
+}
+
+/// Runs another process's `garbage_collect` request on this BEAM process between its
+/// turns, as OTP's system task does (`erts_proc_sys_task`, erl_process.c), with the
+/// collection sizing, trace events and `max_heap_size` check of its own collections.
+/// Returns the words reclaimed, whether `max_heap_size` killed the process, and the
+/// trace events to deliver.
+fn collect_on_request(
+    actor: &mut Actor,
+    major: bool,
+    mut scope: SignalScope<'_>,
+) -> Option<(usize, bool, Vec<KernelTurnEvent>)> {
+    let ((reclaimed, killed), events) = with_signal_env(actor, &mut scope, |env, kctx| {
+        let before = env.heap.young_top + env.heap.old_top;
+        crate::trace_ops::run_gc_with_trace(env, Some(kctx), |e| {
+            if major {
+                gc_turn_roots_full(e, 0, false);
+            } else {
+                gc_turn_roots(e, None, 0);
+            }
+        });
+        let after = env.heap.young_top + env.heap.old_top;
+        (before.saturating_sub(after), exceeds_max_heap_kill(env))
+    })?;
+    Some((reclaimed, killed, events))
+}
+
+/// `process_info(_, total_heap_size)`: the heap block and its fragments plus the old
+/// heap block (`process_info_aux`, erl_bif_info.c).
+fn total_heap_words(heap: &RegionOwner) -> usize {
+    heap.young.len() + heap.old.len()
 }
 
 /// Writes a scheduled BEAM process's stack dump for `process_display/2`.

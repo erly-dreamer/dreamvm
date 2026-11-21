@@ -21,6 +21,7 @@ use std::os::unix::process::ExitStatusExt;
 
 use crate::inet::{CodeServerSource, InetHost, InetProto};
 use crate::ram_file::{RamFilePort, RamReply};
+use crate::trace_file::{TraceFileDriver, TraceFileStartError};
 use crate::trace_ip::TraceIpDriver;
 use dreamvm_core_actor::io_port_driver::{
     ActiveMode, DEFAULT_HIGH_WATERMARK, DEFAULT_LOW_WATERMARK, DeferredIoTrapHost,
@@ -283,6 +284,9 @@ pub enum CorePortOpenName {
     /// Linked-in `runtime_tools` trace port (`trace_ip_drv`), backing `dbg:trace_port(ip, _)`.
     /// Carries the full open command (`"trace_ip_drv <Port> <QueueSize> <Flags>"`).
     TraceIp(String),
+    /// Linked-in `runtime_tools` trace file (`trace_file_drv`), backing
+    /// `dbg:trace_port(file, _)`, with the full open command.
+    TraceFile(String),
     /// Linked-in classic socket driver (`tcp_inet` / `udp_inet`), backing `prim_inet`,
     /// with the full open command.
     Inet(InetProto, String),
@@ -298,6 +302,7 @@ impl CorePortOpenName {
             | Self::SpawnExecutable(c)
             | Self::RamFile(c)
             | Self::TraceIp(c)
+            | Self::TraceFile(c)
             | Self::Inet(_, c) => c.clone(),
             Self::Fd { input, output } => format!("{input}/{output}"),
         }
@@ -834,6 +839,8 @@ pub struct CorePortHost {
     environment: Arc<EnvStore>,
     /// The `tcp_inet` / `udp_inet` drivers' shared state.
     inet: Arc<InetHost>,
+    /// For drivers that name a POSIX error when they end their port.
+    atom_table: Arc<AtomTable>,
 }
 
 impl CorePortHost {
@@ -871,6 +878,7 @@ impl CorePortHost {
             ram_files: Mutex::new(HashMap::new()),
             environment: Arc::new(EnvStore::from_host()),
             inet,
+            atom_table: Arc::clone(atoms),
         }
     }
 
@@ -1052,6 +1060,24 @@ impl CorePortHost {
                     table_cfg,
                     self.trap_host.as_ref(),
                 )?;
+                self.record_meta(port, command, None, &opts);
+                Ok(port)
+            }
+            CorePortOpenName::TraceFile(command) => {
+                let driver = TraceFileDriver::start(&command, Arc::clone(&self.atom_table))
+                    .map_err(|err| match err {
+                        TraceFileStartError::BadArg => CorePortErr::BadArg,
+                        TraceFileStartError::Io(err) => CorePortErr::Io(err),
+                    })?;
+                let port = self.table.open_port(
+                    sched_home,
+                    owner_pid,
+                    PortDriverKind::Custom(Box::new(driver.clone())),
+                    table_cfg,
+                    self.trap_host.as_ref(),
+                )?;
+                let host: Weak<DirectoryIoTrapHost> = Arc::downgrade(&self.trap_host);
+                driver.attach(port, Arc::downgrade(&self.table), host);
                 self.record_meta(port, command, None, &opts);
                 Ok(port)
             }
@@ -2570,6 +2596,7 @@ fn resolve_linked_in_driver(command: &str) -> Option<CorePortOpenName> {
     match command.split(' ').next()? {
         "ram_file_drv" => Some(CorePortOpenName::RamFile(command.to_owned())),
         "trace_ip_drv" => Some(CorePortOpenName::TraceIp(command.to_owned())),
+        "trace_file_drv" => Some(CorePortOpenName::TraceFile(command.to_owned())),
         "tcp_inet" => Some(CorePortOpenName::Inet(InetProto::Tcp, command.to_owned())),
         "udp_inet" => Some(CorePortOpenName::Inet(InetProto::Udp, command.to_owned())),
         _ => None,

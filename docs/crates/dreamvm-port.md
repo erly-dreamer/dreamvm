@@ -6,7 +6,7 @@ Layer: 7
 
 `dreamvm-port` implements Erlang ports for DREAM: OS child processes, inherited
 file descriptors, stream/packet/line framing, and the built-in `ram_file_drv`,
-`trace_ip_drv`, `tcp_inet` and `udp_inet` drivers.
+`trace_ip_drv`, `trace_file_drv`, `tcp_inet` and `udp_inet` drivers.
 
 The `socket` module's NIF lives in [`dreamvm-bif-inet`](dreamvm-bif-inet.md).
 `dreamvm-port` owns generic OS port
@@ -25,7 +25,7 @@ execution and in-VM linked-in drivers over
     named `"In/Out"`; only `In = 0` and `Out = 1 | 2` are supported, since other
     descriptors cannot be taken without `unsafe`, and they raise `badarg` where OTP
     opens them), and the linked-in drivers
-    `ram_file_drv` and `trace_ip_drv` by `{spawn, Command}` or
+    `ram_file_drv`, `trace_ip_drv` and `trace_file_drv` by `{spawn, Command}` or
     `{spawn_driver, Name}`, and `tcp_inet` / `udp_inet` by `{spawn_driver, Name}`.
     A `{spawn, Command}` whose first word names a
     linked-in driver opens that driver; the port's `name` is the whole command.
@@ -119,6 +119,25 @@ execution and in-VM linked-in drivers over
     port another `trace_ip_drv` port holds make `open_port` raise `error:einval`.
   - The pinned OTP loads this driver through `erl_ddll`; DREAM links it in, so a
     failed `erl_ddll:load_driver/2` is ignored as `dbg` already does.
+- **`TraceFileDriver` (`trace_file`)**:
+  - Implements `runtime_tools`' `trace_file_drv` (`dbg:trace_port(file, _)`),
+    linked in like `trace_ip_drv`. The start command is
+    `"trace_file_drv n <Filename>"`, or `"trace_file_drv w <Size> <Cnt> <Time>
+    <Tail> n <Filename>"` for a wrapping log, scanned as the C driver's
+    `sscanf` does. Each message is written as `<<0, Size:32, Term/binary>>`
+    through the C driver's 64 KiB buffer, which is written out when it fills,
+    on `port_control(Port, $f, [])` (answering `[0]`), on a move to the next
+    file, and on close.
+  - A wrapping log counts its files through `0..=Cnt` at byte `Tail` of the
+    name, moves on when the file reaches `Size` bytes or every `Time`
+    milliseconds (a timer thread), and from the `Cnt`th move deletes the oldest
+    file each time, as `wrap_file` does.
+  - A failed write ends the port with the POSIX error. A failed timed move or
+    flush ends it from another thread, since the table may hold the port's
+    lock while it calls the driver.
+  - An existing special file is refused with `einval`, where OTP opens it:
+    the open runs in the calling process's turn, and a FIFO would block a
+    scheduler thread.
 - **`OsReadFraming` (`read_framing`)**:
   - Fallibly prepares raw, 1/2/4-byte big-endian packet, and CRLF-aware
     `{eol | noeol, Line}` framed chunks from incremental OS reads.
@@ -140,7 +159,11 @@ decode against) and `dreamvm-core-actor`.
   packet/line framing boundaries.
 - `dream_ram_file_diff` and `dream_trace_ip_drv_diff` in `dreamvm-cli` compare both
   linked-in drivers with the pinned OTP, including the raw `port_command/2`
-  protocol and the trace frames. The pinned `ram_file_drv` has no compress,
+  protocol and the trace frames. `dream_trace_builtin_module_diff` reads
+  `trace_file_drv` output back through `dbg:trace_client/3`, plain and wrapping,
+  and checks event order for a tracer on another scheduler. Unit tests in
+  `src/trace_file.rs` cover the start command scan, the file counter and the
+  wrap ring. The pinned `ram_file_drv` has no compress,
   uncompress or uuencode commands (they are commented out in the C source).
 - `tests/core_port_e2e.rs` exercises live OS child processes, stdin/stdout
   framing, `exit_status`, `nouse_stdio` fd `3`/`4`, backpressure watermarks,

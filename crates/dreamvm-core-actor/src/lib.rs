@@ -141,7 +141,7 @@ pub use kernel::{
     PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_PRIORITY_MESSAGES,
     PROC_FLAG_SUSPENDED, PROC_FLAG_SYSTEM, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn,
     PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
-    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, SuspendSignal,
+    SignalEnvelope, SignalFoldResult, SlabCustody, SpawnMemOpts, SpawnTarget, SuspendSignal,
     alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
     enqueue_down_object_tuple_ext, enqueue_down_ref_tuple, enqueue_down_typed_tuple,
     enqueue_exit_tuple, enqueue_exit_tuple_ext, flush_monitor_down_from_mailbox,
@@ -1033,9 +1033,11 @@ pub fn apply_inherited_trace(
 #[derive(Clone, Copy, Debug)]
 pub struct PendingGcTrace {
     pub tracer: RawWord,
-    pub trace_flags: u32,
     pub tag: u32,
     pub info: [u64; 12],
+    /// Read when the collection reported it, so a later message keeps its place
+    /// among the process's other trace events.
+    pub stamp: Option<TraceStamp>,
 }
 
 /// A monitor held by the observing process.
@@ -1398,34 +1400,58 @@ pub enum TraceTs {
 /// `{MegaSecs, Secs, MicroSecs}`, `erlang:monotonic_time(nanosecond)`, or that
 /// time paired with the next `erlang:unique_integer([monotonic])`.
 pub fn alloc_trace_ts(owner: &mut RegionOwner, kind: TraceTs) -> RawWord {
-    use dreamvm_core_heap::clock;
-    use dreamvm_core_word::{SPACE_YOUNG, TAG_TUPLE};
-    let monotonic_ns = || {
-        RawWord::small(
-            i64::try_from(clock::core_monotonic_epoch().elapsed().as_nanos()).unwrap_or(i64::MAX),
-        )
-    };
-    let elems = match kind {
-        TraceTs::Monotonic => return monotonic_ns(),
-        TraceTs::Now => {
-            let us = clock::erlang_now_us();
-            vec![
+    TraceStamp::take(kind).alloc(owner)
+}
+
+/// A trace timestamp read when its event happened, for an event whose message
+/// is built later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceStamp {
+    /// `erlang:now/0` in microseconds.
+    Now(i64),
+    /// `erlang:monotonic_time(nanosecond)`.
+    Monotonic(i64),
+    /// The monotonic time and the `erlang:unique_integer([monotonic])` drawn
+    /// with it.
+    StrictMonotonic(i64, i64),
+}
+
+impl TraceStamp {
+    /// Reads the clocks for a timestamp of `kind`.
+    #[must_use]
+    pub fn take(kind: TraceTs) -> Self {
+        use dreamvm_core_heap::clock;
+        let monotonic_ns = || {
+            i64::try_from(clock::core_monotonic_epoch().elapsed().as_nanos()).unwrap_or(i64::MAX)
+        };
+        match kind {
+            TraceTs::Now => Self::Now(clock::erlang_now_us()),
+            TraceTs::Monotonic => Self::Monotonic(monotonic_ns()),
+            TraceTs::StrictMonotonic => {
+                Self::StrictMonotonic(monotonic_ns(), clock::next_monotonic_unique())
+            }
+        }
+    }
+
+    /// The timestamp term on `owner`'s young heap.
+    pub fn alloc(self, owner: &mut RegionOwner) -> RawWord {
+        use dreamvm_core_word::{SPACE_YOUNG, TAG_TUPLE};
+        let elems = match self {
+            Self::Monotonic(ns) => return RawWord::small(ns),
+            Self::Now(us) => vec![
                 RawWord::small(us / 1_000_000_000_000),
                 RawWord::small(us / 1_000_000 % 1_000_000),
                 RawWord::small(us % 1_000_000),
-            ]
-        }
-        TraceTs::StrictMonotonic => vec![
-            monotonic_ns(),
-            RawWord::small(clock::next_monotonic_unique()),
-        ],
-    };
-    owner.reserve_young(1 + elems.len());
-    let idx = owner.young_top;
-    owner.young[idx] = RawWord::tuple_header(elems.len());
-    owner.young[idx + 1..=idx + elems.len()].copy_from_slice(&elems);
-    owner.young_top = idx + 1 + elems.len();
-    RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+            ],
+            Self::StrictMonotonic(ns, unique) => vec![RawWord::small(ns), RawWord::small(unique)],
+        };
+        owner.reserve_young(1 + elems.len());
+        let idx = owner.young_top;
+        owner.young[idx] = RawWord::tuple_header(elems.len());
+        owner.young[idx + 1..=idx + elems.len()].copy_from_slice(&elems);
+        owner.young_top = idx + 1 + elems.len();
+        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+    }
 }
 
 const FLUSHED_SMALL_CAP: usize = 16;
@@ -1674,12 +1700,6 @@ pub struct ColdSuspendedState {
     /// The process woke from `hibernate/3` into a BIF through `erlang:apply/3`,
     /// which OTP runs directly, so that apply adds no stack frame.
     pub woke_into_bif: bool,
-    /// `{Module, Function, Arity}` the process was spawned with: a fun spawn is
-    /// `erlang:apply/2`, as OTP's child runs `erlang:apply(Fun, [])`.
-    pub initial_call: Option<(u32, u32, u8)>,
-    /// Reductions `bump_reductions/1` charged beyond what the turn had left, which
-    /// `process_info(_, reductions)` still counts.
-    pub bumped_reductions: u64,
     /// Spawned by `erts_internal:spawn_system_process/3`.
     pub system_process: bool,
     /// Monitor aliases made with `{alias, explicit_unalias}`: they outlive the
@@ -1749,9 +1769,6 @@ pub struct ColdSuspendedState {
     /// Garbage-collection trace events recorded during this turn's collections,
     /// sent with the turn's other signals.
     pub pending_gc_traces: Vec<PendingGcTrace, OriginAlloc<Processes>>,
-    /// How many of this turn's events precede [`Self::pending_gc_traces`]: an explicit
-    /// collection sends its trace events in turn order, so later ones follow them.
-    pub gc_traces_after_event: usize,
     /// Collections are delayed: a heap check that would collect gets a heap fragment
     /// for its need instead (`F_DISABLE_GC`, `delay_garbage_collection` in erl_gc.c).
     pub gc_delayed: bool,
@@ -1800,8 +1817,6 @@ impl ColdSuspendedState {
                 bound_scheduler: 0,
                 priority: ProcessPriority::Normal,
                 woke_into_bif: false,
-                initial_call: None,
-                bumped_reductions: 0,
                 system_process: false,
                 explicit_unalias_aliases: Vec::new_in(OriginAlloc::new()),
                 parked_on_busy_port: false,
@@ -1840,7 +1855,6 @@ impl ColdSuspendedState {
                 tracer_entries_made: 0,
                 legacy_tracer_made: 0,
                 pending_gc_traces: Vec::new_in(OriginAlloc::new()),
-                gc_traces_after_event: 0,
                 gc_delayed: false,
                 max_heap_reached: None,
                 process_info_wait: None,

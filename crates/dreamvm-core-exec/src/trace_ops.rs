@@ -78,7 +78,8 @@ fn session_entry(
     }
 }
 
-fn alloc_ts_on_owner(owner: &mut RegionOwner, trace_flags: u32) -> Option<RawWord> {
+/// The timestamp `trace_flags` ask for, read now.
+fn take_trace_stamp(trace_flags: u32) -> Option<dreamvm_core_actor::TraceStamp> {
     use dreamvm_core_actor::TraceTs;
     let kind = if (trace_flags & actor_trace_flags::TF_TS_NOW) != 0 {
         TraceTs::Now
@@ -89,7 +90,7 @@ fn alloc_ts_on_owner(owner: &mut RegionOwner, trace_flags: u32) -> Option<RawWor
     } else {
         return None;
     };
-    Some(dreamvm_core_actor::alloc_trace_ts(owner, kind))
+    Some(dreamvm_core_actor::TraceStamp::take(kind))
 }
 
 pub(crate) fn build_trace_detached_on_owner(
@@ -99,7 +100,19 @@ pub(crate) fn build_trace_detached_on_owner(
     trace_flags: u32,
     tag_and_rest: &[RawWord],
 ) -> DetachedTerm {
-    let ts_opt = alloc_ts_on_owner(owner, trace_flags);
+    let stamp = take_trace_stamp(trace_flags);
+    build_stamped_trace(owner, atoms, tracee_pid, stamp, tag_and_rest)
+}
+
+/// `{trace, Pid, Tag, ...}`, or `{trace_ts, ..., Ts}` with `stamp`.
+fn build_stamped_trace(
+    owner: &mut RegionOwner,
+    atoms: &AtomTable,
+    tracee_pid: RawWord,
+    stamp: Option<dreamvm_core_actor::TraceStamp>,
+    tag_and_rest: &[RawWord],
+) -> DetachedTerm {
+    let ts_opt = stamp.map(|s| s.alloc(owner));
     let head_atom = if ts_opt.is_some() {
         atoms.intern("trace_ts")
     } else {
@@ -163,6 +176,7 @@ pub fn emit_proc_trace_event(
             trace_flags,
             &[tag_w, data_word],
         );
+        flush_gc_traces(env, kctx.events);
         kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: tracer_pid,
             payload: det,
@@ -251,7 +265,7 @@ pub(crate) fn profile_message(
     let mut owner = RegionOwner::with_capacity(16, 0);
     let where_w = match mfa {
         Some((m, f, a)) => {
-            ensure_proc_vec_space(&mut owner.young, owner.young_top, 4);
+            owner.reserve_young(4);
             let idx = owner.young_top;
             owner.young[idx] = RawWord::tuple_header(3);
             owner.young[idx + 1] = RawWord::atom(m);
@@ -271,7 +285,7 @@ pub(crate) fn profile_message(
         },
     );
     let status = atoms.intern(if active { "active" } else { "inactive" });
-    ensure_proc_vec_space(&mut owner.young, owner.young_top, 6);
+    owner.reserve_young(6);
     let idx = owner.young_top;
     owner.young[idx] = RawWord::tuple_header(5);
     owner.young[idx + 1] = RawWord::atom(atoms.intern("profile"));
@@ -291,10 +305,23 @@ pub struct PortCallProfile {
     port: RawWord,
 }
 
+/// Readies `port` for a signal the running process is about to run on it in
+/// line. The turn's queued trace messages for `port` as a tracer go first, as
+/// one sender's port signals arrive in order in OTP. The result is the profile
+/// report to make once the signal has run.
+pub fn before_port_signal(
+    env: &InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    port: RawWord,
+) -> Option<PortCallProfile> {
+    crate::cluster::deliver_queued_port_traces(env, kctx, port);
+    PortCallProfile::of(kctx, port)
+}
+
 impl PortCallProfile {
     /// The report to make once a signal reaches `port`, when a profile wants
     /// one and `port` is open. Read before the signal, which may close it.
-    pub fn of(kctx: &KernelTurnCtx<'_>, port: RawWord) -> Option<Self> {
+    fn of(kctx: &KernelTurnCtx<'_>, port: RawWord) -> Option<Self> {
         if !kctx
             .dir
             .profiles_port_calls
@@ -475,6 +502,19 @@ pub fn monitor_busy_port(kctx: &mut KernelTurnCtx<'_>, pid: RawWord, port: RawWo
     }
 }
 
+/// Moves the GC trace events the process's collections recorded so far into
+/// the turn's events, ahead of a trace event about to be queued, so its trace
+/// messages leave in the order it generated them.
+fn flush_gc_traces(env: &mut InterpTurnEnv<'_, '_>, events: &mut Vec<KernelTurnEvent>) {
+    if let (Some(atoms), Some(cold)) = (env.atoms, env.cold_suspended.as_mut())
+        && !cold.pending_gc_traces.is_empty()
+    {
+        for (tracer, payload) in take_gc_traces(cold, atoms, env.self_pid) {
+            events.push(KernelTurnEvent::TraceDeliver { tracer, payload });
+        }
+    }
+}
+
 /// Runs `gc_fn(env)`, an explicit collection, and queues the GC trace events it
 /// recorded with this turn's other events.
 pub fn run_gc_with_trace(
@@ -483,12 +523,8 @@ pub fn run_gc_with_trace(
     gc_fn: impl FnOnce(&mut InterpTurnEnv<'_, '_>),
 ) {
     gc_fn(env);
-    if let (Some(kc), Some(atoms), Some(cold)) = (kctx, env.atoms, env.cold_suspended.as_mut()) {
-        for (tracer, payload) in take_gc_traces(cold, atoms, env.self_pid) {
-            kc.events
-                .push(KernelTurnEvent::TraceDeliver { tracer, payload });
-        }
-        cold.gc_traces_after_event = kc.events.len();
+    if let Some(kc) = kctx {
+        flush_gc_traces(env, kc.events);
     }
 }
 
@@ -537,9 +573,9 @@ pub(crate) fn record_gc_trace_info(
         cold.pending_gc_traces
             .push(dreamvm_core_actor::PendingGcTrace {
                 tracer,
-                trace_flags,
                 tag,
                 info,
+                stamp: take_trace_stamp(trace_flags),
             });
     }
 }
@@ -578,11 +614,11 @@ pub fn take_gc_traces(
             scratch.young_top = top + 5;
             list = RawWord::direct(TAG_CONS, SPACE_YOUNG, top + 3);
         }
-        let payload = build_trace_detached_on_owner(
+        let payload = build_stamped_trace(
             &mut scratch,
             atoms,
             tracee,
-            ev.trace_flags,
+            ev.stamp,
             &[RawWord::atom(ev.tag), list],
         );
         out.push((ev.tracer, payload));
@@ -1073,6 +1109,7 @@ fn trace_call_for_session(
                 &[call_atom, mfa_tup],
             )
         };
+        flush_gc_traces(env, kctx.events);
         kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: tracer_pid,
             payload: det,
@@ -1165,6 +1202,7 @@ pub fn on_return_traced(
                 trace_flags,
                 &[ret_from_atom, mfa_tup, ret_now],
             );
+            flush_gc_traces(env, kctx.events);
             kctx.events.push(KernelTurnEvent::TraceDeliver {
                 tracer: tracer_pid,
                 payload: det,
@@ -1195,6 +1233,7 @@ pub fn on_return_traced(
                 trace_flags,
                 &[RawWord::atom(atoms.intern("return_to")), where_w],
             );
+            flush_gc_traces(env, kctx.events);
             kctx.events.push(KernelTurnEvent::TraceDeliver {
                 tracer: tracer_pid,
                 payload: det,
@@ -1307,6 +1346,7 @@ pub fn unwind_exception_traces(
             trace_flags,
             &[exc_from_atom, mfa_reloc, exc_pair],
         );
+        flush_gc_traces(env, kc.events);
         kc.events.push(KernelTurnEvent::TraceDeliver {
             tracer: tracer_pid,
             payload: det,
@@ -1472,6 +1512,7 @@ pub fn emit_send_trace(
         fields.extend(extra);
         let det =
             build_trace_detached_on_owner(env.heap, atoms, env.self_pid, trace_flags, &fields);
+        flush_gc_traces(env, kctx.events);
         kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: tracer_pid,
             payload: det,
@@ -1673,6 +1714,7 @@ pub fn prepare_seq_send(
             recv_id,
             msg_word,
         );
+        flush_gc_traces(env, kctx.events);
         kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: seq_tracer,
             payload: ev_det,
@@ -1804,6 +1846,7 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
                 env.self_pid,
                 msg_reloc,
             );
+            flush_gc_traces(env, kc.events);
             kc.events.push(KernelTurnEvent::TraceDeliver {
                 tracer: seq_tracer,
                 payload: ev_det,
@@ -1960,6 +2003,7 @@ pub fn emit_spawn_seq_trace(
                 child_pid,
                 req_tup_final,
             );
+            flush_gc_traces(env, kctx.events);
             kctx.events.push(KernelTurnEvent::TraceDeliver {
                 tracer: seq_tracer,
                 payload: ev1,
@@ -1977,6 +2021,7 @@ pub fn emit_spawn_seq_trace(
                 child_pid,
                 req_tup_final,
             );
+            flush_gc_traces(env, kctx.events);
             kctx.events.push(KernelTurnEvent::TraceDeliver {
                 tracer: seq_tracer,
                 payload: ev2,
@@ -1994,6 +2039,7 @@ pub fn emit_spawn_seq_trace(
                 env.self_pid,
                 reply_tup,
             );
+            flush_gc_traces(env, kctx.events);
             kctx.events.push(KernelTurnEvent::TraceDeliver {
                 tracer: seq_tracer,
                 payload: ev3,
@@ -2011,6 +2057,7 @@ pub fn emit_spawn_seq_trace(
                 env.self_pid,
                 reply_tup,
             );
+            flush_gc_traces(env, kctx.events);
             kctx.events.push(KernelTurnEvent::TraceDeliver {
                 tracer: seq_tracer,
                 payload: ev4,
@@ -4316,6 +4363,7 @@ fn eval_seq_trace_print(
             RawWord::nil(),
             msg_w,
         );
+        flush_gc_traces(env, kctx.events);
         kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: seq_tracer,
             payload: ev_det,
