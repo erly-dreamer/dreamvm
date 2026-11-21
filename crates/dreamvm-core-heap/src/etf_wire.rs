@@ -678,6 +678,22 @@ struct BitstringData<'a> {
     bit_len: usize,
 }
 
+/// The content of a heap, refc, or sub binary and its length in bits.
+///
+/// Bytes run most significant bit first; a partial last byte keeps its bits in
+/// the high end and zeroes the rest.
+pub fn read_bitstring<'a>(
+    src: &'a impl RawWordSource,
+    w: RawWord,
+) -> Option<(std::borrow::Cow<'a, [u8]>, usize)> {
+    let data = read_bitstring_data(src, w)?;
+    let bytes = match data.bytes {
+        BitstringBytes::Borrowed(s) => std::borrow::Cow::Borrowed(s),
+        BitstringBytes::Owned(v) => std::borrow::Cow::Owned(v),
+    };
+    Some((bytes, data.bit_len))
+}
+
 fn read_bitstring_data<'a>(src: &'a impl RawWordSource, w: RawWord) -> Option<BitstringData<'a>> {
     let tail = src.read_tail(w, TAG_BOXED)?;
     let hdr = tail.first()?.0;

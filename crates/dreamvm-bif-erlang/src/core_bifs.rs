@@ -4661,7 +4661,8 @@ register_erl_cbif!(
     "erlang",
     "is_builtin",
     3,
-    true,
+    1,
+    true
 );
 register_erl_cbif!(
     cbif_display_string_1,

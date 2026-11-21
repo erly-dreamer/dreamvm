@@ -23,6 +23,7 @@ pub mod polyglot;
 pub mod programs;
 pub mod runtime;
 pub mod system_trace;
+mod term_print;
 pub mod trace_ops;
 
 pub use cluster::{

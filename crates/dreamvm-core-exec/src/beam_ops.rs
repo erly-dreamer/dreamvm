@@ -63,9 +63,8 @@ const BIF_SLOT_ERL_BIN2ATOM: usize = 0x7FFF_0003;
 const BIF_SLOT_ERL_EXTSIZE: usize = 0x7FFF_0004;
 const BIF_SLOT_ERL_T2IOV: usize = 0x7FFF_0005;
 const BIF_SLOT_ERL_ID_TO_LIST: usize = 0x7FFF_0006;
-const BIF_SLOT_TERM_TO_STRING: usize = 0x7FFF_0007;
-const BIF_SLOT_ERL_DISPLAY: usize = 0x7FFF_0008;
-const BIF_SLOT_ERL_MAKE_FUN: usize = 0x7FFF_0009;
+const BIF_SLOT_ERL_DISPLAY: usize = 0x7FFF_0007;
+const BIF_SLOT_ERTS_TERM_TO_STRING: usize = 0x7FFF_0008;
 
 #[inline(always)]
 fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
@@ -102,6 +101,7 @@ fn resolve_special_bif_slot(
                 ("pid_to_list" | "port_to_list" | "ref_to_list", 1) => {
                     Some(BIF_SLOT_ERL_ID_TO_LIST)
                 }
+                ("display", 1) => Some(BIF_SLOT_ERL_DISPLAY),
                 _ => None,
             })
         {
@@ -119,19 +119,15 @@ fn resolve_special_bif_slot(
     {
         return None;
     }
-    if arity == 3 && is_erlang_atom(atoms, mod_atom) && atoms.eq_str(fun_atom, "make_fun") {
-        return Some(BIF_SLOT_ERL_MAKE_FUN);
-    }
-    // `term_to_string/1` is `term_to_string(Term, undefined)` in `erts_internal.erl`. Its
-    // local call cannot reach a native stub, so both arities run here.
-    if (arity == 1 || arity == 2)
-        && atoms
-            .with_pair_str(mod_atom, fun_atom, |mname, fname| {
-                (mname, fname) == ("erts_internal", "term_to_string")
-            })
-            .unwrap_or(false)
+    // `term_to_string/1` is `term_to_string(T, undefined)` in `erts_internal.erl`; taking
+    // it here too keeps that local call off the module's `nif_error` stub for arity 2.
+    if atoms
+        .with_pair_str(mod_atom, fun_atom, |mname, fname| {
+            (mname, fname) == ("erts_internal", "term_to_string") && matches!(arity, 1 | 2)
+        })
+        .unwrap_or(false)
     {
-        return Some(BIF_SLOT_TERM_TO_STRING);
+        return Some(BIF_SLOT_ERTS_TERM_TO_STRING);
     }
     CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)
 }
@@ -1393,6 +1389,8 @@ pub fn try_eval_core_bif_ic(
             let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
             eval_core_bif_slot(env, atoms, raw_slot, args_raw)
         }
+        BIF_SLOT_ERL_DISPLAY => Some(eval_display(env, atoms, args_raw[0])),
+        BIF_SLOT_ERTS_TERM_TO_STRING => Some(eval_term_to_string(env, atoms, args_raw)),
         BIF_SLOT_ERL_BIN2ATOM => {
             if env
                 .code_server
@@ -4516,7 +4514,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                                 k,
                                 &format!(
                                     "Module {} must be purged before deleting",
-                                    erts_print_atom(&name)
+                                    crate::term_print::erts_print_atom(&name)
                                 ),
                             );
                         }
@@ -7122,13 +7120,9 @@ fn parse_core_term_to_binary_opts(
     Some(opts)
 }
 
-/// `pid_to_list/1`, `port_to_list/1` and `ref_to_list/1` of a remote identity.
-///
-/// OTP prints the channel number of a remote node as the index of its node-name atom
-/// (`dist_entry_channel_no`, `erl_node_container_utils.h:100`; `erl_printf_term.c:497`):
-/// `<Channel.Number.Serial>`, `#Port<Channel.Number>` and `#Ref<Channel.N2.N1.N0>`.
-/// Returns `None` for local identities and for a mismatched argument, which keep the
-/// registry implementation and its `badarg`.
+/// `pid_to_list/1`, `port_to_list/1` and `ref_to_list/1` of a remote identity, as the
+/// term printer spells it. Returns `None` for local identities and for a mismatched
+/// argument, which keep the registry implementation and its `badarg`.
 fn format_external_identity(
     env: &InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
@@ -7140,48 +7134,64 @@ fn format_external_identity(
         "port_to_list" => dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT,
         _ => dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF,
     };
-    if external_id_kind(env.heap, arg)? != want {
+    if arg.tag() != TAG_BOXED {
         return None;
     }
-    env.heap
+    let nodes = env.code_server.map(|cs| cs.nodes.as_ref());
+    let (kind, text) = env
+        .heap
         .with_turn_read(arg, |read, _| {
             let words = read.space_slice(arg.0).get(arg.ptr_index()..)?;
-            external_identity_text(env.code_server?, atoms, words)
+            crate::term_print::external_identity_text(atoms, nodes, words)
         })
-        .flatten()
+        .flatten()?;
+    (kind == want).then_some(text)
 }
 
-/// The `%T` and `*_to_list/1` spelling of the remote pid, port, or reference whose boxed
-/// words are `words`. Its channel is the node name's atom index (`dist_entry_channel_no`).
-fn external_identity_text(cs: &CodeServer, atoms: &AtomTable, words: &[RawWord]) -> Option<String> {
-    let hdr = dreamvm_core_word::HeaderWord(words.first()?.0);
-    if hdr.subtag_raw() != dreamvm_core_word::HDR_EXTERNAL_ID {
-        return None;
+/// `erlang:display/1` (`bif.c` `display_1`): `erts_printf("%.*T\n", INT_MAX, Term)` on
+/// standard output. On Unix ERTS writes a CR before each LF it prints there
+/// (`erts_printf_add_cr_to_stdout`, `sys/unix/sys.c`), and it ignores the write's result,
+/// so a closed stream still returns `true`.
+fn eval_display(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    term: RawWord,
+) -> Result<RawWord, CoreBifFailure> {
+    use std::io::Write as _;
+    let text = crate::term_print::print_in_turn(env, atoms, term, crate::term_print::UNBOUNDED)
+        .map_err(|_| CoreBifFailure::Fast(BifErr::BadArg, term))?;
+    let mut line = Vec::with_capacity(text.len() + 2);
+    for byte in text.into_iter().chain([b'\n']) {
+        if byte == b'\n' {
+            line.push(b'\r');
+        }
+        line.push(byte);
     }
-    let kind = hdr.flags() & 0b11;
-    let w1 = words.get(1)?.0;
-    let ref_parts = dreamvm_core_word::erly_bridge::external_ref_parts(words);
-    let slot = match ref_parts {
-        Some((slot, _, _)) => slot,
-        None => dreamvm_core_word::NodeSlot(hdr.payload() as u32),
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(&line).and_then(|()| stdout.flush());
+    Ok(RawWord::atom(ATOM_TRUE))
+}
+
+/// `erts_internal:term_to_string/1,2` (`bif.c` `erts_internal_term_to_string_2`): the
+/// printer's bytes as a list of integers, under a limit that is a small integer strictly
+/// between 1 and `INT_MAX`, or `undefined` (the arity-one default) for `INT_MAX`.
+fn eval_term_to_string(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    args_raw: &[RawWord],
+) -> Result<RawWord, CoreBifFailure> {
+    let limit = args_raw
+        .get(1)
+        .copied()
+        .unwrap_or(RawWord::atom(ATOM_UNDEFINED));
+    let precision = match limit.as_small() {
+        Some(n) if 1 < n && n < crate::term_print::UNBOUNDED => n,
+        _ if limit == RawWord::atom(ATOM_UNDEFINED) => crate::term_print::UNBOUNDED,
+        _ => return Err(CoreBifFailure::Fast(BifErr::BadArg, limit)),
     };
-    let (node_name, _creation) = cs.nodes.resolve(slot)?;
-    let channel = atoms.intern(&node_name);
-    Some(match (kind, ref_parts) {
-        (dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID, _) => {
-            format!("<{channel}.{}.{}>", w1 as u32, w1 >> 32)
-        }
-        (dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT, _) => format!("#Port<{channel}.{w1}>"),
-        (_, Some((_, ids, len))) => {
-            let mut text = format!("#Ref<{channel}");
-            for id in ids.iter().take(len).rev() {
-                text.push_str(&format!(".{id}"));
-            }
-            text.push('>');
-            text
-        }
-        _ => return None,
-    })
+    let text = crate::term_print::print_in_turn(env, atoms, args_raw[0], precision)
+        .map_err(|_| CoreBifFailure::Fast(BifErr::BadArg, args_raw[0]))?;
+    Ok(alloc_ascii_charlist_gc(env, &text))
 }
 
 /// Encodes `args_raw[0]` with the options in `args_raw[1]` (when `arity == 2`) as
@@ -7555,13 +7565,10 @@ fn eval_binary_to_term_core(
     }
 }
 
-fn alloc_ascii_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -> RawWord {
-    alloc_byte_list_gc(env, s.as_bytes())
-}
-
-fn alloc_byte_list_gc(env: &mut InterpTurnEnv<'_, '_>, bytes: &[u8]) -> RawWord {
+/// A list of the byte values of `s`.
+fn alloc_ascii_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: impl AsRef<[u8]>) -> RawWord {
     let mut list = RawWord::nil();
-    for &b in bytes.iter().rev() {
+    for &b in s.as_ref().iter().rev() {
         list = alloc_cons_gc(env, RawWord::small(i64::from(b)), list);
     }
     list
@@ -9099,7 +9106,9 @@ fn eval_fun_info_or_to_list(
 
     // ERTS `fun_to_list_1` prints the fun with `%T`.
     if fname == "fun_to_list" {
-        let Ok(text) = render_in_turn(env, atoms, fun_w, i64::from(i32::MAX)) else {
+        let Ok(text) =
+            crate::term_print::print_in_turn(env, atoms, fun_w, crate::term_print::UNBOUNDED)
+        else {
             return Err(raise_beam_error(
                 env,
                 pc,
@@ -10576,40 +10585,6 @@ fn alloc_i64_gc(env: &mut InterpTurnEnv<'_, '_>, val: i64) -> RawWord {
         w = env.saved_words.pop().unwrap_or(w);
     }
     w
-}
-
-/// An atom as ERTS `%T` prints it (`erl_printf_term.c`): bare when it starts with a Latin-1
-/// lowercase letter and continues with Latin-1 alphanumerics or `_`, otherwise quoted.
-pub(crate) fn erts_print_atom(name: &str) -> String {
-    let lower =
-        |c: char| c.is_ascii_lowercase() || ('\u{df}'..='\u{ff}').contains(&c) && c != '\u{f7}';
-    let upper =
-        |c: char| c.is_ascii_uppercase() || ('\u{c0}'..='\u{de}').contains(&c) && c != '\u{d7}';
-    let mut chars = name.chars();
-    let bare = chars.next().is_some_and(lower)
-        && chars.all(|c| c.is_ascii_digit() || lower(c) || upper(c) || c == '_');
-    if bare {
-        return name.to_owned();
-    }
-    let mut out = String::from("'");
-    for c in name.chars() {
-        match c {
-            '\'' => out.push_str("\\'"),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\u{c}' => out.push_str("\\f"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{b}' => out.push_str("\\v"),
-            c if (c as u32) < 32 || (128..=159).contains(&(c as u32)) => {
-                out.push_str(&format!("\\{:03o}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
-    out
 }
 
 /// Sends an emulator error event to the system logger, like OTP's

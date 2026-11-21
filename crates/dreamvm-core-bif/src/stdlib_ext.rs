@@ -342,7 +342,9 @@ fn alloc_bigint_in_heap(heap: &mut HeapMut<'_>, is_neg: bool, limbs: &[RawWord])
     RawWord::overflow_ref(TAG_BOXED, idx)
 }
 
-fn format_bigint_bytes(is_neg: bool, raw_limbs: &[RawWord], base: u32) -> Vec<u8> {
+/// The digits of a bignum in `base` (`2..=36`, upper-case letters), with a leading `-` when
+/// `is_neg`, as `integer_to_list/2` and the ERTS term printer write it.
+pub fn format_bigint_bytes(is_neg: bool, raw_limbs: &[RawWord], base: u32) -> Vec<u8> {
     let mut work: Vec<u64> = raw_limbs.iter().map(|w| w.0).collect();
     while work.last() == Some(&0) {
         work.pop();
