@@ -13,6 +13,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 
 fn otp_erl() -> Option<PathBuf> {
     support::otp_root().map(|root| support::tool_bin(&root, "erl"))
@@ -104,11 +105,8 @@ fn run_kernel_config(binary: &Path, prefix: &[&str], configs: &[&str], flags: &[
     let epmd_port = dreamvm_test_toolchain::free_port();
     let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(root, epmd_port)
         .expect("start private epmd for synchronization");
-    let mut command = Command::new("timeout");
-    command
-        .args(["--signal=KILL", "20s"])
-        .arg(binary)
-        .args(prefix);
+    let mut command = Command::new(binary);
+    command.args(prefix);
     let node_name = directory
         .file_name()
         .unwrap()
@@ -129,9 +127,15 @@ fn run_kernel_config(binary: &Path, prefix: &[&str], configs: &[&str], flags: &[
         .env("RUST_LOG", "off")
         .env("DREAM_LOG", "off")
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .current_dir(&directory)
-        .output()
-        .expect("run bounded kernel configuration launcher")
+        .current_dir(&directory);
+    // A launcher that keeps waiting is part of the contract here: the deadline kills its
+    // process group, and the caller sees the `SIGKILL`.
+    let run = support::run_bounded(command, Duration::from_secs(20));
+    Output {
+        status: run.status,
+        stdout: run.stdout.into_bytes(),
+        stderr: run.stderr.into_bytes(),
+    }
 }
 
 fn assert_kernel_ready(configs: &[&str], flags: &[&str]) {
@@ -200,25 +204,24 @@ fn file_epmd_value_validation_precedes_init_argument_conflict() {
         let path = directory.join("kernel.config");
         std::fs::write(&path, "[{kernel,[{epmd_module,42}]}].")
             .expect("write invalid module configuration");
-        let output = Command::new("timeout")
-            .args(["--signal=KILL", "20s"])
-            .arg(&binary)
-            .args(prefix)
-            .args(["+S", "2:2", "-noshell", "-sname", "kernel_config_probe"])
-            .arg("-config")
-            .arg(path)
-            .args([
-                "-epmd_module",
-                "erl_epmd",
-                "-eval",
-                "io:format(\"CONFIG_READY~n\"),halt().",
-            ])
-            .env("ERL_EPMD_PORT", port.to_string())
-            .env("RUST_LOG", "off")
-            .env("DREAM_LOG", "off")
-            .current_dir(&directory)
-            .output()
-            .expect("run bounded named launcher");
+        let output = support::output_bounded(
+            Command::new(&binary)
+                .args(prefix)
+                .args(["+S", "2:2", "-noshell", "-sname", "kernel_config_probe"])
+                .arg("-config")
+                .arg(path)
+                .args([
+                    "-epmd_module",
+                    "erl_epmd",
+                    "-eval",
+                    "io:format(\"CONFIG_READY~n\"),halt().",
+                ])
+                .env("ERL_EPMD_PORT", port.to_string())
+                .env("RUST_LOG", "off")
+                .env("DREAM_LOG", "off")
+                .current_dir(&directory),
+            Duration::from_secs(20),
+        );
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -253,20 +256,19 @@ fn assert_unnamed_registrar(config: &str, flags: &[&str], expression: &str, expe
         let directory = support::tempdir("inert-epmd-config");
         let path = directory.join("kernel.config");
         std::fs::write(&path, config).unwrap();
-        let output = Command::new("timeout")
-            .args(["--signal=KILL", "20s"])
-            .arg(&binary)
-            .args(prefix)
-            .args(["+S", "2:2", "-noshell"])
-            .arg("-config")
-            .arg(path)
-            .args(flags)
-            .args(["-eval", expression])
-            .env("ERL_EPMD_PORT", port.to_string())
-            .env("RUST_LOG", "off")
-            .current_dir(&directory)
-            .output()
-            .unwrap();
+        let output = support::output_bounded(
+            Command::new(&binary)
+                .args(prefix)
+                .args(["+S", "2:2", "-noshell"])
+                .arg("-config")
+                .arg(path)
+                .args(flags)
+                .args(["-eval", expression])
+                .env("ERL_EPMD_PORT", port.to_string())
+                .env("RUST_LOG", "off")
+                .current_dir(&directory),
+            Duration::from_secs(20),
+        );
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -536,18 +538,17 @@ fn on_demand_custom_registrar_matches_otp_reference() {
     );
     for (binary, prefix) in [(otp, &[][..]), (support::dream_bin(), &["erl"][..])] {
         let expression = format!("{common}{reference}{end}");
-        let output = Command::new("timeout")
-            .args(["--signal=KILL", "20s"])
-            .arg(&binary)
-            .args(prefix)
-            .args(["+S", "2:2", "-noshell", "-pa"])
-            .arg(&directory)
-            .args(["-eval", &expression])
-            .env("RUST_LOG", "off")
-            .env("DREAM_LOG", "off")
-            .current_dir(&directory)
-            .output()
-            .unwrap();
+        let output = support::output_bounded(
+            Command::new(&binary)
+                .args(prefix)
+                .args(["+S", "2:2", "-noshell", "-pa"])
+                .arg(&directory)
+                .args(["-eval", &expression])
+                .env("RUST_LOG", "off")
+                .env("DREAM_LOG", "off")
+                .current_dir(&directory),
+            Duration::from_secs(20),
+        );
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -781,28 +782,27 @@ fn sync_startup_uses_real_mandatory_and_optional_peer_readiness() {
             let expression = format!(
                 r#"Me=self(),put(sync_original,Me),self()!sync_unread,{{ok,[Peer]}}=application:get_env(kernel,{key}),true=lists:member(Peer,nodes()),Me=self(),Me=get(sync_original),receive sync_unread -> ok end,io:format("SYNC_PEER_READY~n"),halt()."#
             );
-            let output = Command::new("timeout")
-                .args(["--signal=KILL", "20s"])
-                .arg(&binary)
-                .args(prefix)
-                .args(["+S", "2:2", "-noshell", "-sname"])
-                .arg(format!("target_{name}"))
-                .args([
-                    "-setcookie",
-                    "sync_policy_cookie",
-                    "-kernel",
-                    "sync_nodes_timeout",
-                    "infinity",
-                ])
-                .arg(&key)
-                .arg(&nodes)
-                .args(["-eval", &expression])
-                .env("ERL_EPMD_PORT", port.to_string())
-                .env("DREAM_LOG", "off")
-                .env("RUST_LOG", "off")
-                .current_dir(&directory)
-                .output()
-                .expect("original peer synchronization");
+            let output = support::output_bounded(
+                Command::new(&binary)
+                    .args(prefix)
+                    .args(["+S", "2:2", "-noshell", "-sname"])
+                    .arg(format!("target_{name}"))
+                    .args([
+                        "-setcookie",
+                        "sync_policy_cookie",
+                        "-kernel",
+                        "sync_nodes_timeout",
+                        "infinity",
+                    ])
+                    .arg(&key)
+                    .arg(&nodes)
+                    .args(["-eval", &expression])
+                    .env("ERL_EPMD_PORT", port.to_string())
+                    .env("DREAM_LOG", "off")
+                    .env("RUST_LOG", "off")
+                    .current_dir(&directory),
+                Duration::from_secs(20),
+            );
             let text = format!(
                 "{}{}",
                 String::from_utf8_lossy(&output.stdout),
@@ -1092,16 +1092,15 @@ fn original_kernel_child_preserves_structured_sync_failures() {
         (support::dream_bin(), &["erl"][..]),
     ] {
         let directory = support::tempdir("kernel-sync-child");
-        let output = Command::new("timeout")
-            .args(["--signal=KILL", "15s"])
-            .arg(&binary)
-            .args(prefix)
-            .args(["+S", "2:2", "-noshell", "-eval", expression])
-            .current_dir(&directory)
-            .env("RUST_LOG", "off")
-            .env("DREAM_LOG", "off")
-            .output()
-            .expect("run original supervised kernel child");
+        let output = support::output_bounded(
+            Command::new(&binary)
+                .args(prefix)
+                .args(["+S", "2:2", "-noshell", "-eval", expression])
+                .current_dir(&directory)
+                .env("RUST_LOG", "off")
+                .env("DREAM_LOG", "off"),
+            Duration::from_secs(15),
+        );
         assert!(
             output.status.success(),
             "{} failed: stdout={} stderr={}",
