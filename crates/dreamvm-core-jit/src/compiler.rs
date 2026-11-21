@@ -4253,6 +4253,16 @@ impl JitEngine {
         let module = code_server
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
+        self.get_or_compile_module(mod_id, module)
+    }
+
+    /// Compiles `module` (registered as `mod_id`) unless it already is, and
+    /// publishes its native entry so interpreter turns switch to it.
+    fn get_or_compile_module(
+        &mut self,
+        mod_id: u32,
+        module: &CodeModule,
+    ) -> Result<Arc<CompiledModule>, JitCompileError> {
         if let Some(existing) = self.compiled_by_id.get(&mod_id) {
             if module
                 .module_rx_entry_ptr
@@ -4823,20 +4833,102 @@ impl JitEngine {
 /// Thread-safe multi-scheduler Cranelift JIT service:
 /// - Hot turns borrow `CompiledModule` directly from `CodeModule::jit_keepalive_ref()` with **zero**
 ///   locks and **zero** `Arc` reference-count operations across all `<N>` OS scheduler threads.
-/// - `Mutex<JitEngine>` is acquired **only** on the one-time cold `try_claim_warmup_compile()` CAS!
+/// - A module that wins its one-time `try_claim_cluster_tierup()` CAS is compiled on the engine's
+///   `dream-jit` thread, never on a scheduler: compiling can take far longer than a time slice,
+///   and every process on that scheduler, timers included, would wait for it. Turns keep
+///   interpreting the module until its native entry is published.
 #[derive(Clone)]
 pub struct SharedJitEngine {
     inner: Arc<Mutex<JitEngine>>,
+    compiles: Arc<BackgroundCompiles>,
+}
+
+/// The `dream-jit` thread's queue, and how many queued modules it has not finished.
+struct BackgroundCompiles {
+    queue: std::sync::mpsc::Sender<(u32, Arc<CodeModule>)>,
+    pending: Mutex<usize>,
+    settled: std::sync::Condvar,
+}
+
+impl BackgroundCompiles {
+    fn finish_one(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = pending.saturating_sub(1);
+        self.settled.notify_all();
+    }
+}
+
+/// Counts a dequeued compile as finished even if compiling it panics.
+struct FinishOnDrop<'a>(&'a BackgroundCompiles);
+
+impl Drop for FinishOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.finish_one();
+    }
 }
 
 impl SharedJitEngine {
     pub fn new(want_disasm: bool) -> Result<Self, JitCompileError> {
-        Ok(Self {
-            inner: Arc::new(Mutex::new(JitEngine::new(want_disasm)?)),
-        })
+        let inner = Arc::new(Mutex::new(JitEngine::new(want_disasm)?));
+        let (queue, jobs) = std::sync::mpsc::channel::<(u32, Arc<CodeModule>)>();
+        let compiles = Arc::new(BackgroundCompiles {
+            queue,
+            pending: Mutex::new(0),
+            settled: std::sync::Condvar::new(),
+        });
+        // The thread holds the queue state weakly, so dropping the last engine
+        // handle drops the sender and ends the thread.
+        let engine = Arc::clone(&inner);
+        let state = Arc::downgrade(&compiles);
+        std::thread::Builder::new()
+            .name("dream-jit".to_owned())
+            .spawn(move || {
+                for (mod_id, module) in jobs {
+                    let Some(state) = state.upgrade() else { break };
+                    let _finished = FinishOnDrop(&state);
+                    let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
+                    // A module the compiler refuses stays interpreted.
+                    let _ = eng.get_or_compile_module(mod_id, &module);
+                }
+            })
+            .map_err(|e| JitCompileError::CodegenError(format!("spawn dream-jit: {e}")))?;
+        Ok(Self { inner, compiles })
     }
 
+    /// Queues `mod_id` for the `dream-jit` thread; the caller has already won
+    /// the module's tier-up claim.
+    fn compile_in_background(&self, cs: &CodeServer, mod_id: u32) {
+        let Some(module) = cs.get_arc_by_id(mod_id) else {
+            return;
+        };
+        *self
+            .compiles
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) += 1;
+        if self
+            .compiles
+            .queue
+            .send((mod_id, Arc::clone(module)))
+            .is_err()
+        {
+            self.compiles.finish_one();
+        }
+    }
+
+    /// The number of compiled modules once every queued compile has finished.
     pub fn compiled_module_count(&self) -> usize {
+        let pending = self
+            .compiles
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let settled = self
+            .compiles
+            .settled
+            .wait_while(pending, |n| *n > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        drop(settled);
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4875,9 +4967,9 @@ impl SharedJitEngine {
         &self,
         reduction_budget: u32,
     ) -> dreamvm_core_exec::cluster::CustomBeamFactory {
-        let shared = Arc::clone(&self.inner);
+        let shared = self.clone();
         Arc::new(move || {
-            let shared_c = Arc::clone(&shared);
+            let shared_c = shared.clone();
             Box::new(
                 move |actor: &mut Actor,
                       cs: &CodeServer,
@@ -4901,8 +4993,7 @@ impl SharedJitEngine {
                             return TurnOutcome::fault(FAULT_BAD_PC);
                         };
                         if active_mod.try_claim_cluster_tierup() {
-                            let mut eng = shared_c.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = eng.get_or_compile(cs, active_mod_id);
+                            shared_c.compile_in_background(cs, active_mod_id);
                         }
 
                         let compiled_opt = if active_mod
@@ -4986,12 +5077,10 @@ impl SharedJitEngine {
                             if let Some(post_mod) = cs.get_by_id(post_id)
                                 && post_mod.try_claim_cluster_tierup()
                             {
-                                let mut eng = shared_c.lock().unwrap_or_else(|e| e.into_inner());
-                                let _ = eng.get_or_compile(cs, post_id);
+                                shared_c.compile_in_background(cs, post_id);
                             }
                             if active_mod.try_claim_cluster_tierup() {
-                                let mut eng = shared_c.lock().unwrap_or_else(|e| e.into_inner());
-                                let _ = eng.get_or_compile(cs, active_mod_id);
+                                shared_c.compile_in_background(cs, active_mod_id);
                             }
                             return out;
                         };
