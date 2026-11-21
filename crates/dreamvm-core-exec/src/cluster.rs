@@ -6796,7 +6796,10 @@ fn spawn_trace(
                 .clone();
             defaults
                 .into_iter()
-                .filter(|t| dir.is_alive_or_open(t.tracer))
+                .filter(|t| {
+                    dreamvm_core_actor::trace_registry::is_module_tracer(t.tracer)
+                        || dir.is_alive_or_open(t.tracer)
+                })
                 .collect()
         } else {
             Vec::new()
@@ -9172,7 +9175,16 @@ impl SchedulerShard {
                 );
             }
             KernelTurnEvent::TraceDeliver { tracer, payload } => {
-                if tracer.as_port().is_some() {
+                if dreamvm_core_actor::trace_registry::is_module_tracer(tracer) {
+                    crate::tracer_module::deliver(
+                        &self.dir,
+                        &self.code_server,
+                        &self.atoms,
+                        tracer,
+                        from_pid,
+                        &payload,
+                    );
+                } else if tracer.as_port().is_some() {
                     write_trace_to_port(
                         &self.dir,
                         &self.code_server,
@@ -12278,7 +12290,9 @@ pub(crate) fn send_trace(
     tracee: RawWord,
     payload: DetachedTerm,
 ) {
-    if tracer.as_port().is_some() {
+    if dreamvm_core_actor::trace_registry::is_module_tracer(tracer) {
+        crate::tracer_module::deliver(dir, code_server, atoms, tracer, tracee, &payload);
+    } else if tracer.as_port().is_some() {
         write_trace_to_port(dir, code_server, atoms, tracer, tracee, &payload);
     } else {
         let _ = dir.send_signal(
@@ -12479,8 +12493,28 @@ fn with_signal_env<R>(
             total_reds_base: actor.hot.total_reds,
             turn_budget: 0,
         };
-        let out = f(&mut env, &mut kctx);
-        (out, env.x_window)
+        let result = if ask.arity == TRACE_INFO_ASK {
+            crate::trace_ops::answer_trace_info(&mut env, scope.dir, items_w)
+        } else {
+            compute_process_info(
+                &mut env,
+                &mut kctx,
+                pc,
+                0,
+                pid,
+                ask.arity,
+                items_w,
+                self_status,
+            )
+        };
+        let reply = match result {
+            Some(r) => {
+                let tup = alloc_tuple_gc(&mut env, &[RawWord::atom(ATOM_OK), r]);
+                DetachedTerm::from_owner(env.heap, tup)
+            }
+            None => DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
+        };
+        (reply, env.x_window)
     };
     scope
         .xregs

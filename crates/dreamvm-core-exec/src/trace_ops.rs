@@ -29,6 +29,7 @@ use crate::beam_ops::{
 };
 use crate::cluster::{KernelTurnCtx, KernelTurnEvent};
 use crate::interp::{InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full};
+use dreamvm_core_actor::trace_registry::is_module_tracer;
 
 /// OTP's 64-bit small integers span `-2^59 ..= 2^59 - 1` (60 bits); DREAM's own smalls
 /// are wider, so `seq_trace` counters check OTP's range explicitly.
@@ -578,11 +579,42 @@ fn meta_call(
     let Some(tracer) = meta.tracer() else {
         return;
     };
-    if !kctx.dir.is_alive_or_open(tracer) {
+    if dreamvm_core_actor::trace_registry::is_module_tracer(tracer) {
+        // A tracer module answers `enabled/3` itself (`erts_call_trace`).
+        let entry = kctx
+            .dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .module_tracer(tracer)
+            .cloned();
+        let (Some(entry), Some(cs), Some(atoms)) = (entry, env.code_server, env.atoms) else {
+            return;
+        };
+        use crate::tracer_module::{Family, Verdict, enabled};
+        match enabled(
+            cs,
+            atoms,
+            &entry,
+            Family::Call,
+            "trace_status",
+            env.self_pid,
+        ) {
+            Verdict::Remove => {
+                meta.remove_tracer();
+                return;
+            }
+            _ if enabled(cs, atoms, &entry, Family::Call, "call", env.self_pid)
+                != Verdict::Trace =>
+            {
+                return;
+            }
+            _ => {}
+        }
+    } else if !kctx.dir.is_alive_or_open(tracer) {
         meta.remove_tracer();
         return;
-    }
-    if tracer == env.self_pid {
+    } else if tracer == env.self_pid {
         return;
     }
     trace_call_for_session(
@@ -1914,11 +1946,15 @@ pub fn try_eval_trace_or_reg_bif<'code>(
         }
         ("erlang", "trace_pattern", 2) => {
             let args = [env.regs[0], env.regs[1], RawWord::nil()];
-            Some(eval_trace_pattern(env, pc, *reds, false, None, args))
+            Some(eval_trace_pattern(
+                env, kctx.dir, pc, *reds, false, None, args,
+            ))
         }
         ("erlang" | "erts_internal", "trace_pattern", 3) => {
             let args = [env.regs[0], env.regs[1], env.regs[2]];
-            Some(eval_trace_pattern(env, pc, *reds, true, None, args))
+            Some(eval_trace_pattern(
+                env, kctx.dir, pc, *reds, true, None, args,
+            ))
         }
         ("erts_internal", "trace_pattern", 4) => {
             let Some((weak_id, tracer)) =
@@ -1935,6 +1971,7 @@ pub fn try_eval_trace_or_reg_bif<'code>(
             let args = [env.regs[1], env.regs[2], env.regs[3]];
             Some(eval_trace_pattern(
                 env,
+                kctx.dir,
                 pc,
                 *reds,
                 true,
@@ -2322,8 +2359,35 @@ fn eval_erlang_trace(
                 explicit_tracer = Some(v_word);
             }
             (Some("tracer"), 3) => {
-                if v_word.as_pid().is_some() {
-                    explicit_tracer = Some(v_word);
+                // `{tracer, Module, State}` (`erts_term_to_tracer`): `erl_tracer`'s
+                // state is a process or port, any other module a tracer module.
+                let state = env
+                    .heap
+                    .with_turn_read(item, |read, bw| {
+                        read.tuple_element_1based(bw, 3).map(|e| e.raw())
+                    })
+                    .flatten()
+                    .unwrap_or(RawWord::nil());
+                let module = v_word.as_atom();
+                if module == Some(atoms.intern("erl_tracer")) {
+                    if state.as_pid().is_some() || state.as_port().is_some() {
+                        explicit_tracer = Some(state);
+                    }
+                } else if let Some(module) =
+                    module.filter(|&m| crate::tracer_module::is_tracer_module(atoms, m))
+                {
+                    let state = DetachedTerm::from_owner(env.heap, state);
+                    explicit_tracer = Some(crate::tracer_module::intern(
+                        kctx.dir, session, false, module, state,
+                    ));
+                } else {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    ));
                 }
             }
             _ => {
@@ -2358,7 +2422,34 @@ fn eval_erlang_trace(
     // `trace()`: without `{tracer, _}`, a session traces to its own tracer, and a
     // tracer-less session (or the legacy one) to the caller.
     let explicit_tracer = explicit_tracer.or(session_arg.and_then(|(_, tr)| tr));
+    // `start_trace`: a tracee whose active tracer differs from `{tracer, _}`
+    // keeps it while that tracer is in use; otherwise the caller's tracing
+    // replaces it. Returns whether `target` was traced.
     let set_trace = |env: &mut InterpTurnEnv<'_, '_>, kctx: &mut KernelTurnCtx<'_>, target| {
+        let current = kctx
+            .dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracee(session, target);
+        if how
+            && let (Some(new), Some(current)) = (explicit_tracer, current)
+            && current.flags != 0
+            && current.tracer != new
+            && env.code_server.is_some_and(|cs| {
+                crate::tracer_module::in_use(kctx.dir, cs, atoms, current.tracer, target)
+            })
+        {
+            return false;
+        }
+        let effective = explicit_tracer
+            .or(current.map(|c| c.tracer))
+            .unwrap_or(env.self_pid);
+        kctx.dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_tracee(session, target, how, mask, effective);
         if target == env.self_pid {
             let cold = ensure_cold_state(env.cold_suspended);
             apply_trace_flags(
@@ -2379,6 +2470,7 @@ fn eval_erlang_trace(
                 explicit_tracer,
             });
         }
+        true
     };
 
     // `start_trace` on a port; `trace()` turned on defaults to the caller as tracer.
@@ -2421,7 +2513,21 @@ fn eval_erlang_trace(
         if target_w != env.self_pid && !kctx.dir.is_alive(target_w) {
             return Ok(RawWord::small(0));
         }
-        set_trace(env, kctx, target_w);
+        if !set_trace(env, kctx, target_w) {
+            crate::beam_ops::report_emulator_log(
+                env,
+                kctx,
+                crate::beam_ops::EmulatorLogLevel::Error,
+                "** can only have one tracer per process\n",
+            );
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        }
         return Ok(RawWord::small(1));
     }
 
@@ -2463,9 +2569,10 @@ fn eval_erlang_trace(
         if existing && procs {
             let pids = kctx.dir.all_live_pids();
             for &pid in &pids {
-                set_trace(env, kctx, pid);
+                if set_trace(env, kctx, pid) {
+                    matches += 1;
+                }
             }
-            matches += pids.len() as i64;
         }
         if existing && ports {
             let live = kctx
@@ -2767,6 +2874,7 @@ fn eval_session_trace(
 /// matched function (`erts_set_trace_pattern`).
 fn eval_trace_pattern(
     env: &mut InterpTurnEnv<'_, '_>,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
     pc: usize,
     reds: u32,
     has_flag_list: bool,
@@ -2806,7 +2914,7 @@ fn eval_trace_pattern(
         // Only the legacy session, which has no tracer of its own, takes a
         // `{meta, Tracer}` or `{meta, TracerModule, TracerState}` flag.
         let ok = if session.is_none() && fl.as_atom().is_none() && fl.is_direct_ptr() {
-            match meta_tracer_of(env, atoms, fl) {
+            match meta_tracer_of(env, dir, session.map(|(id, _)| id), atoms, fl) {
                 Some(tracer) => {
                     meta_tracer = tracer;
                     classes.meta = true;
@@ -2986,35 +3094,51 @@ fn eval_trace_pattern(
 /// term. `erl_tracer` is the only tracer module.
 fn meta_tracer_of(
     env: &mut InterpTurnEnv<'_, '_>,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    session: Option<i64>,
     atoms: &AtomTable,
     flag: RawWord,
 ) -> Option<RawWord> {
     let meta = atoms.intern("meta");
     let erl_tracer = atoms.intern("erl_tracer");
-    env.heap
+    let parts = env
+        .heap
         .with_turn_read(flag, |read, bw| {
-            let local = |w: RawWord| w.as_pid().is_some() || w.as_port().is_some();
             if read.tuple_element_1based(bw, 1)?.as_atom()? != meta {
                 return None;
             }
-            match read.tuple_arity(bw)? {
-                2 => Some(read.tuple_element_1based(bw, 2)?.raw()).filter(|&w| local(w)),
-                3 if read.tuple_element_1based(bw, 2)?.as_atom()? == erl_tracer => {
-                    // `trace_info(MFA, meta)` reads the state back as given, and
-                    // `erl_tracer:enabled/3` removes one that is no live local
-                    // process or port at its first event. A compound state is
-                    // kept as removed already.
-                    let state = read.tuple_element_1based(bw, 3)?.raw();
-                    Some(if state.is_direct_ptr() {
-                        RawWord::nil()
-                    } else {
-                        state
-                    })
-                }
-                _ => None,
-            }
+            let arity = read.tuple_arity(bw)?;
+            let second = read.tuple_element_1based(bw, 2)?.raw();
+            let third = (arity == 3)
+                .then(|| read.tuple_element_1based(bw, 3).map(|e| e.raw()))
+                .flatten();
+            Some((arity, second, third))
         })
-        .flatten()
+        .flatten()?;
+    let local = |w: RawWord| w.as_pid().is_some() || w.as_port().is_some();
+    match parts {
+        (2, tracer, _) => Some(tracer).filter(|&w| local(w)),
+        // `trace_info(MFA, meta)` reads the state back as given, and
+        // `erl_tracer:enabled/3` removes one that is no live local process or
+        // port at its first event. A compound state is kept as removed already.
+        (3, module, Some(state)) if module.as_atom() == Some(erl_tracer) => {
+            Some(if state.is_direct_ptr() {
+                RawWord::nil()
+            } else {
+                state
+            })
+        }
+        (3, module, Some(state)) => {
+            let module = module
+                .as_atom()
+                .filter(|&m| crate::tracer_module::is_tracer_module(atoms, m))?;
+            let state = DetachedTerm::from_owner(env.heap, state);
+            Some(crate::tracer_module::intern(
+                dir, session, true, module, state,
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// `erlang:match_spec_test(Against, Spec, Type)`: lints the spec with OTP's messages and
@@ -3124,6 +3248,7 @@ fn eval_match_spec_test(
 /// `trace_info_pid` reports them: no flags and `[]` for an untraced process.
 pub(crate) fn own_trace_info(
     env: &mut InterpTurnEnv<'_, '_>,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
     atoms: &AtomTable,
     session: Option<i64>,
     item: &str,
@@ -3134,9 +3259,25 @@ pub(crate) fn own_trace_info(
         .and_then(|c| session_entry(c, session))
         .unwrap_or((0, RawWord::nil()));
     if item == "tracer" {
-        return tracer;
+        return tracer_term(env, dir, tracer);
     }
     trace_flag_list(env, atoms, tflags)
+}
+
+/// A tracer as `trace_info` reads it back: a process or port, or a tracer
+/// module's `{Module, State}` (`erts_tracer_to_term`).
+fn tracer_term(
+    env: &mut InterpTurnEnv<'_, '_>,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    tracer: RawWord,
+) -> RawWord {
+    if !dreamvm_core_actor::trace_registry::is_module_tracer(tracer) {
+        return tracer;
+    }
+    match crate::tracer_module::tracer_term(dir, env.heap, tracer) {
+        Some((module, state)) => alloc_tuple_gc(env, &[RawWord::atom(module), state]),
+        None => RawWord::nil(),
+    }
 }
 
 /// `tflags` as the list `trace_info(_, flags)` returns.
@@ -3183,12 +3324,16 @@ fn trace_flag_list(env: &mut InterpTurnEnv<'_, '_>, atoms: &AtomTable, tflags: u
 
 /// A process's answer to another's `trace_info(Pid, Item)`: the request is
 /// `{Item, Session | undefined}`.
-pub(crate) fn answer_trace_info(env: &mut InterpTurnEnv<'_, '_>, ask: RawWord) -> Option<RawWord> {
+pub(crate) fn answer_trace_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    ask: RawWord,
+) -> Option<RawWord> {
     let atoms = env.atoms?;
     let [item, session_w] = crate::cluster::tuple2_elements(env.heap, ask)?;
     let item_name = atoms.resolve(item.as_atom()?)?;
     let session = session_w.as_small();
-    Some(own_trace_info(env, atoms, session, &item_name))
+    Some(own_trace_info(env, dir, atoms, session, &item_name))
 }
 
 /// The list `[{Key, Value}, ...]` of `rows` in order, keeping every value
@@ -3351,6 +3496,7 @@ fn on_load_trace_info(
 /// (`function_is_traced`).
 fn function_trace_info(
     env: &mut InterpTurnEnv<'_, '_>,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
     atoms: &AtomTable,
     bp: Option<&dreamvm_core_code::breakpoints::SessionBreakpoint>,
     item: &str,
@@ -3384,7 +3530,13 @@ fn function_trace_info(
         "match_spec" => call.map_or(false_w, |(spec, _)| match_spec_term(env, spec)),
         // An `erl_tracer` tracer reads back as its state; one that has gone as
         // `[]`, for backward compatibility.
-        "meta" => meta.map_or(false_w, |m| m.tracer().unwrap_or(RawWord::nil())),
+        "meta" => match meta {
+            Some(m) => match m.tracer() {
+                Some(tracer) => tracer_term(env, dir, tracer),
+                None => RawWord::nil(),
+            },
+            None => false_w,
+        },
         "meta_match_spec" => meta.map_or(false_w, |m| match_spec_term(env, &m.spec)),
         "call_count" => count.map_or(false_w, |c| RawWord::small(c.count() as i64)),
         "call_time" => time.map_or(false_w, |p| profile_term(env, p, false)),
@@ -3407,6 +3559,12 @@ fn function_trace_info(
             let call_memory = memory.map_or(false_w, |p| profile_term(env, p, true));
             env.saved_words.push(call_memory);
             let call_time = time.map_or(false_w, |p| profile_term(env, p, false));
+            env.saved_words.push(call_time);
+            let meta_term = match meta.and_then(|m| m.tracer()) {
+                Some(tracer) => tracer_term(env, dir, tracer),
+                None => false_w,
+            };
+            let call_time = env.saved_words.pop().unwrap_or(call_time);
             let [match_spec, meta_ms, call_memory] = [
                 env.saved_words[base],
                 env.saved_words[base + 1],
@@ -3419,7 +3577,7 @@ fn function_trace_info(
                 &[
                     ("traced", traced(call)),
                     ("match_spec", match_spec),
-                    ("meta", meta.and_then(|m| m.tracer()).unwrap_or(false_w)),
+                    ("meta", meta_term),
                     ("meta_match_spec", meta_ms),
                     ("call_memory", call_memory),
                     ("call_time", call_time),
@@ -3521,7 +3679,7 @@ fn eval_trace_info(
             .iter()
             .find(|t| t.session == session)
             .copied()
-            .filter(|t| kctx.dir.is_alive_or_open(t.tracer));
+            .filter(|t| is_module_tracer(t.tracer) || kctx.dir.is_alive_or_open(t.tracer));
         return match item_name.as_str() {
             "flags" => {
                 let list = trace_flag_list(env, atoms, entry.map_or(0, |t| t.flags));
@@ -3560,7 +3718,8 @@ fn eval_trace_info(
     };
     if let Some(entry) = port_entry {
         // A tracer that has exited traces nothing (`erts_is_tracer_ref_proc_enabled`).
-        let entry = entry.filter(|t| kctx.dir.is_alive_or_open(t.tracer));
+        let entry =
+            entry.filter(|t| is_module_tracer(t.tracer) || kctx.dir.is_alive_or_open(t.tracer));
         let value = match item_name.as_str() {
             "flags" => {
                 // `build_trace_flags_term` conses the flags in its own order.
@@ -3596,7 +3755,7 @@ fn eval_trace_info(
             ));
         }
         if subj == env.self_pid {
-            let value = own_trace_info(env, atoms, session, &item_name);
+            let value = own_trace_info(env, kctx.dir, atoms, session, &item_name);
             return Ok(alloc_tuple_gc(env, &[item, value]));
         }
         if !kctx.dir.is_alive(subj) {
@@ -3675,7 +3834,7 @@ fn eval_trace_info(
         else {
             return Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_UNDEFINED)]));
         };
-        let value = function_trace_info(env, atoms, bp.as_deref(), &item_name);
+        let value = function_trace_info(env, kctx.dir, atoms, bp.as_deref(), &item_name);
         return Ok(alloc_tuple_gc(env, &[item, value]));
     }
 

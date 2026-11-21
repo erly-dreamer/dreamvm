@@ -123,10 +123,129 @@ pub struct TraceRegistry {
     /// The tracing each session gives a new process (`trace(new_processes, ...)`),
     /// in process trace flag bits.
     pub new_procs: Vec<crate::InheritedTracer>,
+    /// Every `{TracerModule, TracerState}` tracer in use, which a trace
+    /// association names by its handle ([`module_tracer_handle`]).
+    pub module_tracers: Vec<ModuleTracer>,
+    /// Each session's tracer of each process, as `trace/3` callers set it, for
+    /// the conflict check of a later call (`start_trace`, erl_bif_trace.c).
+    pub tracees: Vec<TraceeTracer>,
     next_weak_id: i64,
 }
 
+/// A tracer module and its state, as `{tracer, Module, State}` or
+/// `{meta, Module, State}` gives them, within one session. A process or meta
+/// trace refers to it by a handle a small integer encodes, so a process or
+/// port tracer stays a plain pid or port.
+#[derive(Clone, Debug)]
+pub struct ModuleTracer {
+    pub session: Option<i64>,
+    /// A meta trace's tracer, which no process trace association owns.
+    pub meta: bool,
+    pub module: u32,
+    pub state: DetachedTerm,
+}
+
+/// A process's tracer in a session, with the flags `trace/3` callers set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceeTracer {
+    pub session: Option<i64>,
+    pub tracee: RawWord,
+    pub tracer: RawWord,
+    pub flags: u32,
+}
+
+/// The handle of the tracer module at `index` of [`TraceRegistry::module_tracers`].
+pub fn module_tracer_handle(index: usize) -> RawWord {
+    RawWord::small(index as i64)
+}
+
+/// Whether `tracer` is a tracer-module handle rather than a pid or port.
+#[inline(always)]
+pub fn is_module_tracer(tracer: RawWord) -> bool {
+    tracer.as_small().is_some()
+}
+
 impl TraceRegistry {
+    /// The tracer module `handle` names.
+    pub fn module_tracer(&self, handle: RawWord) -> Option<&ModuleTracer> {
+        let index = usize::try_from(handle.as_small()?).ok()?;
+        self.module_tracers.get(index)
+    }
+
+    /// The handle of `tracer`, the one already in use when `same_state` says an
+    /// entry of the same session, kind and module holds an equal state: OTP
+    /// compares tracers by value (`ERTS_TRACER_COMPARE`).
+    pub fn intern_module_tracer(
+        &mut self,
+        tracer: ModuleTracer,
+        same_state: impl Fn(&DetachedTerm) -> bool,
+    ) -> RawWord {
+        let found = self.module_tracers.iter().position(|t| {
+            t.session == tracer.session
+                && t.meta == tracer.meta
+                && t.module == tracer.module
+                && same_state(&t.state)
+        });
+        let index = found.unwrap_or_else(|| {
+            self.module_tracers.push(tracer);
+            self.module_tracers.len() - 1
+        });
+        module_tracer_handle(index)
+    }
+
+    /// `tracee`'s tracer in `session`, and the flags it has.
+    pub fn tracee(&self, session: Option<i64>, tracee: RawWord) -> Option<TraceeTracer> {
+        self.tracees
+            .iter()
+            .find(|t| t.session == session && t.tracee == tracee)
+            .copied()
+    }
+
+    /// Records a `trace/3` change to `tracee` in `session`: with `how`, `tracer`
+    /// traces it for `mask` from now on; without, it stops for `mask`.
+    pub fn note_tracee(
+        &mut self,
+        session: Option<i64>,
+        tracee: RawWord,
+        how: bool,
+        mask: u32,
+        tracer: RawWord,
+    ) {
+        let at = self
+            .tracees
+            .iter()
+            .position(|t| t.session == session && t.tracee == tracee);
+        match (at, how) {
+            (Some(i), true) => {
+                let entry = &mut self.tracees[i];
+                entry.flags = if entry.tracer == tracer {
+                    entry.flags | mask
+                } else {
+                    mask
+                };
+                entry.tracer = tracer;
+            }
+            (Some(i), false) => {
+                self.tracees[i].flags &= !mask;
+                if self.tracees[i].flags == 0 {
+                    self.tracees.swap_remove(i);
+                }
+            }
+            (None, true) if mask != 0 => self.tracees.push(TraceeTracer {
+                session,
+                tracee,
+                tracer,
+                flags: mask,
+            }),
+            _ => {}
+        }
+    }
+
+    /// Forgets a destroyed session's tracees.
+    pub fn forget_tracees(&mut self, session: i64) {
+        self.tracees.retain(|t| t.session != Some(session));
+    }
+
     /// Registers a session and returns its weak id.
     pub fn create_session(
         &mut self,

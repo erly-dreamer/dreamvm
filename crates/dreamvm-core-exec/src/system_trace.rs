@@ -189,9 +189,32 @@ pub(crate) fn lookup_session(
         .trace_registry
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let tracer = match &registry.session_mut(name_atom, weak_id)?.tracer {
-        SessionTracer::Local(tr) => Some(*tr),
-        SessionTracer::None | SessionTracer::Module(_) => None,
+    let tracer = registry.session_mut(name_atom, weak_id)?.tracer.clone();
+    drop(registry);
+    let tracer = match tracer {
+        SessionTracer::Local(tr) => Some(tr),
+        SessionTracer::None => None,
+        // A `{Module, State}` session tracer is a tracer module of the session.
+        SessionTracer::Module(term) => {
+            let mut scratch = dreamvm_core_heap::RegionOwner::with_capacity(64, 0);
+            let tuple = term.materialize_into(&mut scratch);
+            let (module, state) = scratch
+                .with_turn_read(tuple, |read, bw| {
+                    Some((
+                        read.tuple_element_1based(bw, 1)?.as_atom()?,
+                        read.tuple_element_1based(bw, 2)?.raw(),
+                    ))
+                })
+                .flatten()?;
+            let state = DetachedTerm::from_owner(&mut scratch, state);
+            Some(crate::tracer_module::intern(
+                kctx.dir,
+                Some(weak_id),
+                false,
+                module,
+                state,
+            ))
+        }
     };
     Some((weak_id, tracer))
 }
@@ -656,6 +679,11 @@ fn session_destroy(
         if let Some(cs) = env.code_server {
             cs.clear_session_breakpoints(weak_id);
         }
+        kctx.dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget_tracees(weak_id);
     }
     Ok(RawWord::atom(if destroyed {
         ATOM_TRUE

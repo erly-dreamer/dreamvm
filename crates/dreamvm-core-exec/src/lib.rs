@@ -31,6 +31,7 @@ pub mod programs;
 pub mod runtime;
 pub mod system_trace;
 pub mod trace_ops;
+mod tracer_module;
 
 pub use cluster::{
     CodeOnLoadFailure, CodeServerView, CompletedActorRecord, KernelTurnCtx, KernelTurnEvent,
