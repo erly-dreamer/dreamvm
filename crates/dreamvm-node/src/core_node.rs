@@ -1125,6 +1125,7 @@ struct CoreSharedState {
     auto_spawn_beam_actors: AtomicBool,
     /// The VM's local-closure resolver, handed to every connection's encoder.
     local_funs: std::sync::RwLock<Option<dreamvm_core_heap::etf_wire::SharedLocalFunResolver>>,
+    export_stubs: std::sync::RwLock<Option<dreamvm_core_heap::etf_wire::SharedExportStubMaker>>,
     cookie_resolver: RwLock<Option<Arc<dyn CoreCookieResolver>>>,
     /// Resolves a dial's peer address in place of this node's own EPMD lookup.
     peer_resolver: RwLock<Option<Arc<dyn CorePeerResolver>>>,
@@ -1410,6 +1411,7 @@ impl CoreDreamNode {
             max_tx_queue_bytes: AtomicUsize::new(DEFAULT_MAX_TX_QUEUE_BYTES),
             auto_spawn_beam_actors: AtomicBool::new(false),
             local_funs: std::sync::RwLock::new(None),
+            export_stubs: std::sync::RwLock::new(None),
             cookie_resolver: RwLock::new(None),
             peer_resolver: RwLock::new(None),
             system_logger: std::sync::RwLock::new(None),
@@ -1676,6 +1678,17 @@ impl CoreDreamNode {
             .local_funs
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
+    }
+
+    /// Lets connections record each received external fun in the VM's export table: a
+    /// decoded `fun M:F/A` makes its export stub, which the next code change activates
+    /// (`erts_export_get_or_make_stub`).
+    pub fn set_export_stub_maker(&self, maker: dreamvm_core_heap::etf_wire::SharedExportStubMaker) {
+        *self
+            .shared
+            .export_stubs
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(maker);
     }
 
     /// Asks `resolver` for the cookie of every handshake from now on, as OTP's
@@ -3571,6 +3584,11 @@ fn admit_connected_peer(
     );
     core_peer.framer.local_funs = shared
         .local_funs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    core_peer.export_stubs = shared
+        .export_stubs
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();

@@ -14,7 +14,7 @@ use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_code::CLOSURE_FLAG_HAS_MOD_ID;
 use dreamvm_core_exec::cluster::CodeServerView;
 use dreamvm_core_heap::etf_wire::{
-    LocalFunEncoder, LocalFunWireMeta, SharedLocalFunResolver, VmIdentity,
+    LocalFunEncoder, LocalFunWireMeta, SharedExportStubMaker, SharedLocalFunResolver, VmIdentity,
 };
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 
@@ -33,6 +33,8 @@ pub struct DistributionParts {
     pub identity: VmIdentityCell,
     /// Describes a local fun for `NEW_FUN_EXT` on the wire.
     pub local_fun_resolver: SharedLocalFunResolver,
+    /// Records a received external fun in the VM's export table.
+    pub export_stub_maker: SharedExportStubMaker,
     /// Finds the process `erlang:system_logger/1` names.
     pub system_logger: SystemLoggerLookup,
     /// The Tokio runtime the VM's network work runs on.
@@ -129,6 +131,20 @@ pub fn system_logger(
             _ if configured == 0 => dir.whereis_name(logger_atom),
             w if w.as_pid().is_some() => Some(w),
             w => w.as_atom().and_then(|name| dir.whereis_name(name)),
+        }
+    })
+}
+
+/// Stages an export stub in `code`'s export table for `m:f/arity` (atom indices) that no
+/// loaded module exports and no public BIF provides (`erts_export_get_or_make_stub`).
+#[must_use]
+pub fn export_stub_maker(code: CodeServerView, atoms: Arc<AtomTable>) -> SharedExportStubMaker {
+    Arc::new(move |m, f, arity| {
+        if let Ok(arity) = u8::try_from(arity)
+            && dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms(&atoms, m, f, arity)
+                .is_none()
+        {
+            code.current().make_export_stub(m, f, arity);
         }
     })
 }

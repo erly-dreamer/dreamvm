@@ -309,6 +309,7 @@ async fn attach(
     }
     node.enable_auto_beam_spawn();
     node.set_local_fun_resolver(parts.local_fun_resolver);
+    node.set_export_stub_maker(parts.export_stub_maker);
     node.set_system_logger(parts.system_logger);
 
     let node = Arc::new(node);

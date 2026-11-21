@@ -155,6 +155,10 @@ pub struct EtfEncodeOpts {
     pub local: bool,
 }
 
+/// Finds or makes a VM's export entry for `m:f/arity` (atom indices), as a trusted decode
+/// does (`erts_export_get_or_make_stub`).
+pub type SharedExportStubMaker = std::sync::Arc<dyn Fn(u32, u32, u32) + Send + Sync>;
+
 /// How a decode resolves an `EXPORT_EXT` fun against the decoding VM's export table
 /// (`dec_term` in `external.c`).
 #[derive(Clone, Copy)]
@@ -2680,6 +2684,9 @@ pub fn decode_etf_v131_to_detached_checked(
 
 /// Decodes a distribution message body (without `131`, resolving `ATOM_CACHE_REF` via `attab`)
 /// directly into `HeapMut<'_>`.
+///
+/// A distribution decode makes a stub for each `EXPORT_EXT` through `exports`, as OTP's
+/// `dec_term` does for a decode that is not `safe`.
 pub fn decode_dist_body_to_heap(
     body: &[u8],
     attab: &[u32],
@@ -2687,13 +2694,14 @@ pub fn decode_dist_body_to_heap(
     heap: &mut HeapMut<'_>,
     ctx: EtfContext<'_>,
     opts: EtfDecodeOpts,
+    exports: Option<ExportEntries<'_>>,
 ) -> Result<(RawWord, Option<RawWord>), EtfDecodeErr> {
     let ckpt = HeapRollbackCheckpoint::capture(heap);
     let res = (|| {
         let mut arena = HeapMutArena {
             heap,
             cold_table: ctx.cold_table,
-            exports: None,
+            exports,
         };
         let (ctrl, used) = decode_term_body_with_arena(
             body,
@@ -2728,18 +2736,22 @@ pub fn decode_dist_body_to_heap(
 
 /// Decodes a distribution message body (without `131`, resolving `ATOM_CACHE_REF` via `attab`)
 /// directly into a `SPACE_DETACHED` `DetachedEtfSlab`.
+///
+/// A distribution decode makes a stub for each `EXPORT_EXT` through `exports`, as OTP's
+/// `dec_term` does for a decode that is not `safe`.
 pub fn decode_dist_body_to_detached(
     body: &[u8],
     attab: &[u32],
     has_payload: bool,
     ctx: EtfContext<'_>,
     opts: EtfDecodeOpts,
+    exports: Option<ExportEntries<'_>>,
 ) -> Result<(DetachedEtfSlab, RawWord, Option<RawWord>), EtfDecodeErr> {
     let mut slab = DetachedEtfSlab::new();
     let mut arena = DetachedSlabArena {
         slab: &mut slab,
         cold_table: ctx.cold_table,
-        exports: None,
+        exports,
     };
     let (ctrl, used) = decode_term_body_with_arena(
         body,
@@ -4932,7 +4944,7 @@ impl CompletedDistFrame {
         ctx: EtfContext<'_>,
         opts: EtfDecodeOpts,
     ) -> Result<(DetachedEtfSlab, RawWord, Option<RawWord>), EtfDecodeErr> {
-        decode_dist_body_to_detached(&self.body, &self.attab, has_payload, ctx, opts)
+        decode_dist_body_to_detached(&self.body, &self.attab, has_payload, ctx, opts, None)
     }
 
     pub fn decode_to_heap(
@@ -4942,7 +4954,7 @@ impl CompletedDistFrame {
         ctx: EtfContext<'_>,
         opts: EtfDecodeOpts,
     ) -> Result<(RawWord, Option<RawWord>), EtfDecodeErr> {
-        decode_dist_body_to_heap(&self.body, &self.attab, has_payload, heap, ctx, opts)
+        decode_dist_body_to_heap(&self.body, &self.attab, has_payload, heap, ctx, opts, None)
     }
 }
 

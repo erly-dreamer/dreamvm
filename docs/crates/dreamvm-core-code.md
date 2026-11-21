@@ -63,7 +63,8 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   for an `M:F/A` nothing exports is staged, as OTP places it in the staging
   export table, and the next code change (a load, `on_load` commit, delete, or
   purge) makes it active. Loading stages a stub for each import. Trusted
-  `binary_to_term` decodes, including a Rustler NIF's, make stubs, and a `safe`
+  `binary_to_term` decodes, including a Rustler NIF's, `erlang:make_fun/3`, and
+  a distribution message carrying the fun make stubs, and a `safe`
   decode admits only an active entry or a public BIF, so a fresh `safe` decode
   of a private NIF's export is `badarg` until code that names it has loaded.
 - **Function breakpoints (`breakpoints`).** One record per trace session on

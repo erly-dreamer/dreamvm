@@ -19,9 +19,9 @@ use dreamvm_core_actor::kernel::{
 use dreamvm_core_heap::etf_wire::{
     CompletedDistFrame, DIST_FRAG_CONT_TAG, DIST_FRAG_HEADER_TAG, DIST_FRAGMENT_SIZE,
     DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EtfContext, EtfDecodeErr, EtfDecodeOpts,
-    EtfEncodeErr, EtfEncodeOpts, FragmentFramer, FragmentReassembler, MAX_ETF_BYTES, RawWordSource,
-    ScalarPair, TAG_INTEGER_EXT, TAG_LARGE_TUPLE_EXT, TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT,
-    VmIdentity, decode_dist_body_to_detached,
+    EtfEncodeErr, EtfEncodeOpts, ExportEntries, FragmentFramer, FragmentReassembler, MAX_ETF_BYTES,
+    RawWordSource, ScalarPair, SharedExportStubMaker, TAG_INTEGER_EXT, TAG_LARGE_TUPLE_EXT,
+    TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT, VmIdentity, decode_dist_body_to_detached,
 };
 use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::{BinBacking, TurnRead, alloc_tracked_bin_box};
@@ -670,6 +670,9 @@ pub struct CoreDistPeer {
     pub tx_queue: FairPeerTxQueue,
     /// Reject unknown atoms on inbound `DIST_HEADER` / payload terms when `true`.
     pub safe_mode: bool,
+    /// The VM's export table: a received external fun makes its export stub there, as
+    /// OTP's distribution decode does (`erts_export_get_or_make_stub`).
+    pub export_stubs: Option<SharedExportStubMaker>,
     /// Aggregate byte ceiling across all concurrent in-flight `'E'`/`'F'` fragment streams on this peer.
     pub max_peer_frag_bytes: usize,
     /// Partial inbound TCP/TLS frame tail buffer.
@@ -734,6 +737,7 @@ impl CoreDistPeer {
             reassembler: FragmentReassembler::new(),
             tx_queue: FairPeerTxQueue::new(),
             safe_mode: false,
+            export_stubs: None,
             max_peer_frag_bytes: DEFAULT_MAX_PEER_FRAG_BYTES,
             rx_tail: Vec::new(),
             inflight_seq_bytes: HashMap::new(),
@@ -1873,6 +1877,9 @@ impl CoreDistPeer {
                 safe: self.safe_mode,
                 ..EtfDecodeOpts::default()
             },
+            self.export_stubs
+                .as_deref()
+                .map(|make_stub| ExportEntries::MakeStub(make_stub)),
         )?;
 
         let elems = read_slab_tuple_elems(&slab, ctrl_word)

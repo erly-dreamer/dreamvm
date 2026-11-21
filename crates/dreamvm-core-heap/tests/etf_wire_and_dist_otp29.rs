@@ -1883,6 +1883,7 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
                     heap,
                     ctx,
                     EtfDecodeOpts::default(),
+                    None,
                 )
                 .unwrap();
                 assert!(etf_term_eq_exact(heap, decoded_ctrl, big_ctrl));

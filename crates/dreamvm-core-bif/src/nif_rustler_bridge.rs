@@ -4098,7 +4098,7 @@ pub type WhereisLookupFn = Arc<dyn Fn(&str) -> Option<RawWord> + Send + Sync>;
 pub type ActiveExportFn = Arc<dyn Fn(u32, u32, u32) -> bool + Send + Sync>;
 
 /// Finds or makes a VM's export entry for `m:f/arity` (atom indices).
-pub type MakeExportStubFn = Arc<dyn Fn(u32, u32, u32) + Send + Sync>;
+pub type MakeExportStubFn = dreamvm_core_heap::etf_wire::SharedExportStubMaker;
 
 /// Process-liveness, name-resolution, and detached-slab delivery callbacks supplied
 /// by `CoreVm` to a linked `rustler` compatibility runtime.

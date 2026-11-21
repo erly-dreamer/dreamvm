@@ -65,6 +65,7 @@ const BIF_SLOT_ERL_T2IOV: usize = 0x7FFF_0005;
 const BIF_SLOT_ERL_ID_TO_LIST: usize = 0x7FFF_0006;
 const BIF_SLOT_TERM_TO_STRING: usize = 0x7FFF_0007;
 const BIF_SLOT_ERL_DISPLAY: usize = 0x7FFF_0008;
+const BIF_SLOT_ERL_MAKE_FUN: usize = 0x7FFF_0009;
 
 #[inline(always)]
 fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
@@ -117,6 +118,9 @@ fn resolve_special_bif_slot(
         .unwrap_or(false)
     {
         return None;
+    }
+    if arity == 3 && is_erlang_atom(atoms, mod_atom) && atoms.eq_str(fun_atom, "make_fun") {
+        return Some(BIF_SLOT_ERL_MAKE_FUN);
     }
     // `term_to_string/1` is `term_to_string(Term, undefined)` in `erts_internal.erl`. Its
     // local call cannot reach a native stub, so both arities run here.
@@ -1356,6 +1360,23 @@ pub fn try_eval_core_bif_ic(
             eval_binary_to_term_core(env, atoms, arity, args_raw)
                 .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
         ),
+        BIF_SLOT_ERL_MAKE_FUN => {
+            let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
+            let made = eval_core_bif_slot(env, atoms, raw_slot, args_raw)?;
+            // `make_fun_3` finds or makes the export entry (`erts_export_get_or_make_stub`).
+            if made.is_ok()
+                && let (Some(cs), Some(m), Some(f), Some(Ok(a))) = (
+                    env.code_server,
+                    args_raw[0].as_atom(),
+                    args_raw[1].as_atom(),
+                    args_raw[2].as_small().map(u8::try_from),
+                )
+                && CoreBifRegistry::resolve_atoms(atoms, m, f, a).is_none()
+            {
+                cs.make_export_stub(m, f, a);
+            }
+            Some(made)
+        }
         BIF_SLOT_ERL_DISPLAY => {
             Some(eval_display(env, atoms, args_raw[0]).map_err(|(e, c)| CoreBifFailure::Fast(e, c)))
         }
