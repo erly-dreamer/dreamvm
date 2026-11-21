@@ -231,6 +231,20 @@ consumer without duplicating canonical identity types (`ADR 0004`).
 
 ### Correctness and parity work
 
+- **Large-map order of local fun keys.** A map of more than 32 keys orders
+  them by `erts_internal_hash`, which hashes a local fun as its entry's
+  `index` and `old_uniq` and its module atom's `Eterm`
+  (`erl_term_hashing.c`). DREAM's `otp_map_hash` (`etf_wire/otp_hash.rs`)
+  hashes the closure's generation word instead: consistent with `=:=`, but
+  not OTP's value. Its callers, the HAMT build, lookup, insert, remove and
+  merge paths in `hamt.rs`, `hamt_build.rs`, `hamt_merge.rs` and ETF decode,
+  take a bare `RawWordSource` without the VM's `AtomTable`, so none of them
+  can reach the fun identity table. Even with it, a module atom's `Eterm` is
+  OTP's atom-table index, which DREAM reproduces only for the atoms OTP has at
+  start-up, so only funs of those modules could match. The fix threads the
+  fun table to these sites and mixes OTP's fields; a differential needs a
+  fun of an OTP module (`fun lists:reverse/1` is external, so a local fun an
+  OTP module returns) as a large-map key.
 - **Bounded diagnostic rendering.** Bound formatting of huge failing ETF terms
   in Common Test / CLI stderr without truncating the underlying Erlang
   exception value.
