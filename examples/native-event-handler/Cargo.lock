@@ -1073,6 +1073,7 @@ version = "0.8.0-dev"
 name = "dreamvm-test-toolchain"
 version = "0.8.0-dev"
 dependencies = [
+ "rustix",
  "thiserror",
 ]
 
