@@ -5121,10 +5121,10 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
 
     // ERTS rewrites an undefined call to `Handler:undefined_function(Mod, Fun, ArgsList)`.
     // A custom `process_flag(error_handler, CustomMod)` (e.g. `Kernel.ErrorHandler` during
-    // Elixir compilation) gets every undefined non-`erlang` call. OTP's `error_handler` gets
-    // calls into a module without current code once `code_server` has taken over loading,
-    // and loads it through `code:ensure_loaded/1`; a missing function of loaded code raises
-    // `undef` here with the same frame.
+    // Elixir compilation) gets every undefined non-`erlang` call, and so does OTP's
+    // `error_handler` once `code_server` has taken over loading: it loads a module without
+    // current code through `code:ensure_loaded/1`, consults `'$handle_undefined_function'/2`,
+    // and raises `undef`. Before that, this VM raises `undef` here with the same frame.
     let handler = env.atoms.and_then(|atoms| {
         let custom = env
             .cold_suspended
@@ -5133,8 +5133,17 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             .filter(|&eh| atoms.resolve(eh).as_deref() != Some("error_handler"));
         custom.or_else(|| {
             env.code_server
-                .is_some_and(|cs| cs.autoload_handed_off() && cs.get_active(mod_atom).is_none())
+                .is_some_and(|cs| cs.autoload_handed_off())
                 .then(|| atoms.intern("error_handler"))
+        })
+    });
+    // ERTS raises the original `undef` when the handler has no `undefined_function/3` and
+    // none can be loaded (`call_error_handler` in `beam_common.c`).
+    let handler = handler.filter(|&eh| {
+        env.code_server.is_none_or(|cs| {
+            let undefined_function = env.atoms.map(|a| a.intern("undefined_function"));
+            undefined_function.is_some_and(|uf| cs.resolve_export(eh, uf, 3).is_some())
+                || cs.get_active(eh).is_none() && cs.may_have_code(eh)
         })
     });
     if !is_erlang
