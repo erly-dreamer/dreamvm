@@ -706,6 +706,8 @@ spends about two thirds of its samples in Cranelift codegen, mostly regalloc2
 and ISLE lowering. DREAM's own lowering is under 1% and the interpreter about
 6%. Most of the cold-versus-warm compile difference is that first use: DREAM
 compiles each of OTP's compiler modules to native code when it is first called.
+Cranelift accounts for about 80% of the cold gap to OTP; the rest is slower
+steady-state compile work and VM boot.
 
 | Run (release, loaded host) | DREAM | OTP 29.0.5 |
 |---|---|---|
