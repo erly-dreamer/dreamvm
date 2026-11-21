@@ -94,9 +94,17 @@ Every workload and subsystem advances monotonically through four passes:
 
 `dreamvm-core-jit` lowers a whole module into one Cranelift function, with a
 `br_table` dispatch over every entry point, so register allocation sees the
-whole module at once. A module over `JIT_MODULE_INSN_LIMIT` (12,000 loaded
-instructions) is not compiled and stays interpreted; `admits` gates every
-tier-up claim and the choice between native and interpreted turns.
+whole module at once. `JIT_MODULE_INSN_LIMIT` (12,000 loaded instructions) is
+the compiler's hard bound: `get_or_compile` refuses a larger module with
+`NotAdmitted`, and the eager drivers the dual-engine test harness uses, which
+compile whatever module a turn enters, keep such a module interpreted. The
+production tiered path is stricter. `CodeModule::try_claim_cluster_tierup`
+claims a background compile only for a module of at most 2,048 instructions,
+and above 192 instructions only after the module has been entered four times
+per instruction. So in a running VM no module over 2,048 instructions runs
+native, and a turn that enters an interpreted module interprets it for the
+rest of its slice. The scheduler's turn start also skips native entry for a
+module over 8,192 instructions, a check the 2,048 cap now makes redundant.
 
 Compile cost by module size, measured 2026-11-21 in a release build with
 `instructions:u` (compile run minus a load-only run), one module per process:
@@ -126,10 +134,12 @@ passes (`v3_core`, `erl_lint`, `asn1ct_check`), generated parsers and tables
 (`unicode_util`, `elixir_parser`, `erl_parse`, the xmerl SAX parsers,
 `xmerl_scan`, `xmerl_xsd`) and `Elixir.Module.Types.Descr`. The largest ordinary
 runtime modules stay under it: `Elixir.Enum` (9,318), `erl_eval` (8,121),
-`Elixir.String.Unicode` (7,620), `string` (7,324) and `lists` (6,648). Every
-`perf-counters.sh` and `perf-subsystems.sh` row has the same `instructions:u`
-before and after the bound to within 0.7%, so no module they tier up crosses
-it.
+`Elixir.String.Unicode` (7,620), `string` (7,324) and `lists` (6,648). They are
+under the compiler's bound but over the production tier-up cap, so today they
+run interpreted. Every `perf-counters.sh` and `perf-subsystems.sh` row has the
+same `instructions:u` before and after the 12,000 bound to within 0.7%, as
+expected: those rows run the production tiered path, whose 2,048-instruction
+cap already excluded every module the bound refuses.
 
 Replay: `crates/dreamvm-core-jit/tests/compile_size_curve.rs` (ignored)
 documents the command.

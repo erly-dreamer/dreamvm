@@ -58,8 +58,12 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   compiled: a whole module lowers to one Cranelift function, whose compile
   cost climbs steeply past that size, and only compiler passes and generated
   parsers and tables such as `unicode_util` are larger. `admits` gates every
-  tier-up claim, and `get_or_compile` refuses such a module with
-  `JitCompileError::NotAdmitted`. The curve is in
+  compile, and `get_or_compile` refuses such a module with
+  `JitCompileError::NotAdmitted`. `SharedJitEngine`'s tiered path is
+  stricter: `CodeModule::try_claim_cluster_tierup` in `dreamvm-core-code`
+  claims only a module of at most 2,048 instructions, and above 192 only
+  after four module entries per instruction, so larger modules such as
+  `lists` and `erl_eval` stay interpreted in a running VM. The curve is in
   `docs/perf/inside-out-optimization-map.md`.
 
 ## Out of scope
