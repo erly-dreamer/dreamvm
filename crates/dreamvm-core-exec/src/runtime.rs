@@ -203,6 +203,7 @@ pub fn poll_actor_turn_with_code(
         _ => TurnOutcome::YIELD,
     };
 
+    actor.bill_unpaid_collections();
     let consumed = reduction_budget.saturating_sub(actor.hot.reds);
     let consumed = consumed
         .saturating_add(u32::try_from(actor.take_reductions_overdraft()).unwrap_or(u32::MAX));

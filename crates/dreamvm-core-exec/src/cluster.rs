@@ -8931,13 +8931,10 @@ impl SchedulerShard {
                 // reductions in a scheduling of its own, which `erts_schedule` still
                 // adds to its reductions before scheduling it out.
                 if actor.hot.status != ActorStatus::Runnable {
-                    let cnt = core::mem::take(&mut actor.exec.signal_cnt);
-                    if cnt != 0 {
-                        actor.hot.total_reds = actor
-                            .hot
-                            .total_reds
-                            .saturating_add(u64::from(cnt / SIG_REDS_CNT_FACTOR + 1));
-                    }
+                    let slice = CONTEXT_REDS as u32;
+                    let (left, past) = bill_between_turns(actor, slice);
+                    let spent = u64::from(slice - left).saturating_add(past);
+                    actor.hot.total_reds = actor.hot.total_reds.saturating_add(spent);
                 }
             }
             // Signals behind the one that ended the process are answered as
@@ -9074,13 +9071,15 @@ impl SchedulerShard {
                     actor.hot.pc as u64,
                 );
             }
-            // `erts_schedule` takes the reductions the signals handled since the
-            // last turn cost out of this slice (`reds -= sig_reds`), so they count
-            // toward the process's reductions too.
-            actor.hot.reds = match core::mem::take(&mut actor.exec.signal_cnt) {
-                0 => reduction_budget,
-                cnt => reduction_budget.saturating_sub(cnt / SIG_REDS_CNT_FACTOR + 1),
-            };
+            // `erts_schedule` takes what the signals and system tasks handled
+            // since the last turn cost out of this slice, so they count toward the
+            // process's reductions too.
+            let (reds, past) = bill_between_turns(actor, reduction_budget);
+            actor.hot.reds = reds;
+            if past != 0 {
+                let cold = actor.cold_mut();
+                cold.reductions_overdraft = cold.reductions_overdraft.saturating_add(past);
+            }
             if (actor_gates & gate_bits::TRACE_RUNNING) != 0 {
                 for (tracer, payload) in sched_traces(
                     actor,
@@ -9142,6 +9141,40 @@ impl SchedulerShard {
                 heap.refresh_literals(self.code_server.literal_pool());
             }
 
+            // A process that gave up its last turn for a collection runs it before its
+            // code, and gives up the slice without running when the collection took
+            // all of it (`ERTS_IS_GC_DESIRED` in `erts_schedule`, erl_process.c).
+            let mut collected_out = None;
+            if actor.hot.reds != 0 && gc_desired_at_schedule_in(actor) {
+                let mut scope = SignalScope {
+                    xregs: &mut self.xregs,
+                    fregs: &mut self.fregs,
+                    code_server: &self.code_server,
+                    atoms: &self.atoms,
+                    dir: &self.dir,
+                    timer_wheel: &mut self.timer_wheel,
+                    outbox: &mut self.outbox,
+                    young_cap: self.default_young_cap,
+                    old_cap: self.default_old_cap,
+                };
+                if let Some((killed, events)) = with_signal_env(actor, &mut scope, |env, kctx| {
+                    crate::trace_ops::run_gc_with_trace(env, Some(kctx), |e| {
+                        crate::interp::gc_on_schedule_in(e);
+                    });
+                    exceeds_max_heap_kill(env)
+                }) {
+                    self.turn_events.extend(events);
+                    actor.hot.young_top = actor.exec.heap.young_used() as u32;
+                    actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
+                    actor.bill_unpaid_collections();
+                    if killed {
+                        collected_out = Some(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+                    } else if actor.hot.reds == 0 {
+                        collected_out = Some(TurnOutcome::YIELD);
+                    }
+                }
+            }
+
             let active_beam_oversized = match &actor.exec.home {
                 ExecutionHome::Beam(beam) => match self.code_server.get_by_id(beam.active_mod_id) {
                     Some(m) => m.insns.len() > 8_192,
@@ -9149,7 +9182,9 @@ impl SchedulerShard {
                 },
                 _ => false,
             };
-            let outcome = if matches!(actor.exec.home, ExecutionHome::Beam(_))
+            let outcome = if let Some(outcome) = collected_out {
+                outcome
+            } else if matches!(actor.exec.home, ExecutionHome::Beam(_))
                 && (actor.hot.gates & gate_bits::JIT_EXCLUDE) == 0
                 // Every process's calls hit `meta` and `call_count` breakpoints at
                 // interpreter call seams only.
@@ -9296,6 +9331,7 @@ impl SchedulerShard {
                 });
                 report
             });
+            actor.bill_unpaid_collections();
             let consumed = reduction_budget.saturating_sub(actor.hot.reds);
             let consumed = consumed.saturating_add(
                 u32::try_from(actor.take_reductions_overdraft()).unwrap_or(u32::MAX),
@@ -13217,9 +13253,59 @@ fn detached_list(args: &[DetachedTerm], code_server: &CodeServer) -> DetachedTer
     DetachedTerm::from_owner_sharing_literals(&mut heap, list)
 }
 
+/// Whether this BEAM process collects as it is scheduled in, before it runs:
+/// its parked call gave up the turn to return through
+/// `erlang:bif_return_trap/2`, and its heap fragments exceed the heap block's
+/// free words or its binaries its virtual heap (`ERTS_IS_GC_DESIRED`,
+/// erl_gc.h).
+///
+/// OTP checks every process it schedules in. DREAM's other collections that
+/// OTP would run there happen at the process's next heap test instead: its
+/// heap fragments also hold the unread messages, which OTP's test leaves out.
+fn gc_desired_at_schedule_in(actor: &Actor) -> bool {
+    let (ExecutionHome::Beam(beam), Some(cold)) =
+        (&actor.exec.home, actor.exec.cold_suspended.as_ref())
+    else {
+        return false;
+    };
+    if cold.gc_delayed || !cold.parked_bif.as_ref().is_some_and(|p| p.collect_first) {
+        return false;
+    }
+    let heap = &actor.exec.heap;
+    heap.needs_gc
+        || heap.heap_free_words(dreamvm_core_actor::stack_words(
+            &beam.saved_words,
+            &beam.call_frames,
+        )) < heap.fragment_words
+}
+
 /// OTP's `ERTS_SIG_REDS_CNT_FACTOR` (erl_proc_sig_queue.c): signal handling
 /// counts work in quarter reductions.
 const SIG_REDS_CNT_FACTOR: u32 = 4;
+
+/// Bills what the signals and system tasks handled since the process last ran
+/// cost to a slice of `budget`, as `erts_schedule` (erl_process.c) does before
+/// the process runs: the signals' `cnt / 4 + 1`, then the requested collections
+/// (`scheduler_gc_proc`), at most what is left, then the literal-copying
+/// collections, which can run past the slice (`erts_copy_literals_gc`). Returns
+/// the reductions left and those billed past the slice.
+fn bill_between_turns(actor: &mut Actor, budget: u32) -> (u32, u64) {
+    let signals = match core::mem::take(&mut actor.exec.signal_cnt) {
+        0 => 0,
+        cnt => cnt / SIG_REDS_CNT_FACTOR + 1,
+    };
+    let collections = core::mem::take(&mut actor.exec.heap.gc_reductions);
+    let left = budget.saturating_sub(signals).saturating_sub(collections);
+    let copies = actor
+        .exec
+        .cold_suspended
+        .as_mut()
+        .map_or(0, |cold| core::mem::take(&mut cold.literal_copy_reds));
+    (
+        left.saturating_sub(copies),
+        u64::from(copies.saturating_sub(left)),
+    )
+}
 
 /// What handling `sig` adds to `cnt` in OTP's `erts_proc_sig_handle_incoming`
 /// (erl_proc_sig_queue.c), including the one every handled non-message signal
@@ -13505,20 +13591,20 @@ fn answer_copy_literals(
                     CopyLiteralsPhase::Init => {
                         copy_unread_message_literals(env, &area, off_heap_queue);
                         if copy_literals_check_reds(env) > CONTEXT_REDS {
-                            (replies.check_gc, true)
+                            (replies.check_gc, Some(0))
                         } else if needs_gc(env) {
-                            (replies.need_gc, true)
+                            (replies.need_gc, Some(0))
                         } else {
-                            (replies.ok, true)
+                            (replies.ok, Some(0))
                         }
                     }
-                    CopyLiteralsPhase::CheckGc if !needs_gc(env) => (replies.ok, true),
+                    CopyLiteralsPhase::CheckGc if !needs_gc(env) => (replies.ok, Some(0)),
                     CopyLiteralsPhase::CheckGc | CopyLiteralsPhase::NeedGc => {
-                        let mut survived = true;
+                        let mut copied = None;
                         crate::trace_ops::run_gc_with_trace(env, Some(kctx), |e| {
-                            survived = crate::interp::gc_copy_literal_area(e, &area);
+                            copied = crate::interp::gc_copy_literal_area(e, &area);
                         });
-                        (replies.ok, survived)
+                        (replies.ok, copied)
                     }
                 };
                 // Nothing here names a freed range now, so the newest snapshot is safe.
@@ -13526,7 +13612,14 @@ fn answer_copy_literals(
                 answer
             });
             match answered {
-                Some(((reply, survived), events)) => (reply, survived, events),
+                Some(((reply, copied), events)) => {
+                    let survived = copied.is_some();
+                    if let Some(reds) = copied {
+                        let cold = actor.cold_mut();
+                        cold.literal_copy_reds = cold.literal_copy_reds.saturating_add(reds);
+                    }
+                    (reply, survived, events)
+                }
                 None => (not_beam, true, Vec::new()),
             }
         }

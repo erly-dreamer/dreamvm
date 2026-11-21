@@ -4074,6 +4074,7 @@ fn park_or_finish_yielding_bif(
                     call_pc: pc as u32,
                     is_tail,
                     charges_return: is_tail,
+                    collect_first: matches!(unfinished, YieldedSlices::GaveUp),
                 });
             *env.pc = pc as u32;
             // A call that gave up the turn leaves the rest of it unspent, as
@@ -4105,6 +4106,7 @@ pub(crate) fn resume_parked_bif(
         call_pc,
         is_tail,
         charges_return,
+        collect_first: _,
     } = env.cold_suspended.as_mut()?.parked_bif.take()?;
     let work = *work
         .downcast::<Box<dyn dreamvm_core_bif::compat_v1_shim::CoreYieldingBif>>()

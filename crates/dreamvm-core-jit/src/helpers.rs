@@ -572,6 +572,15 @@ fn with_synced_env<R>(
         ctx.call_depth = beam.call_frames.len() as u32;
         ctx.catch_depth = beam.catch_frames.len() as u32;
         actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
+        // The native code reloads `reds` after the callout, so a collection's
+        // cost reaches its next reduction check.
+        if ctx.rust_env.exec.heap.gc_reductions != 0 {
+            dreamvm_core_exec::interp::bill_collections(
+                &mut ctx.rust_env.exec.heap,
+                &mut actor.reds,
+                &mut ctx.rust_env.exec.cold_suspended,
+            );
+        }
         let force_slow = ctx.rust_env.exec.heap.needs_gc
             || ctx
                 .rust_env

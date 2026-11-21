@@ -152,23 +152,30 @@ flagged inside a row is tracked in `backlog.md`.
   charged them (`erts_schedule`, `erl_process.c`). DREAM handles every pending
   signal at once, where OTP stops near `ERTS_SIG_HANDLE_REDS_MAX_PREFERED`
   reductions and handles the rest in later slices, and it charges nothing for
-  the system tasks (`garbage_collect`, `check_process_code`, literal copying)
-  that OTP runs in the same scheduling.
+  the `check_process_code` system task that OTP runs in the same scheduling.
 
-- **Collections cost no reductions.** OTP charges a collection
-  `moved_live_words / 10` reductions plus its resize cost (`gc_cost` in
-  `erl_gc.c`), capped at what is left of the slice, so a large collection can
-  end a slice; DREAM charges nothing. A traced `term_to_binary/1` of
-  `lists:seq(1, 1000000)` shows it: after the call returns through
-  `erlang:bif_return_trap/2`, OTP runs the collection that was held back while
-  the encoding trapped (a minor, then a major of the 2,000,273-word heap) and
-  that ends the slice, so a second `out`/`in` pair at `bif_return_trap` follows;
-  DREAM runs one minor collection there and goes on. The reduction corpora
-  (`dream_etf_reductions_diff`, `dream_yielding_bif_reductions_diff`) give their
-  processes heaps large enough that no collection falls inside a measured call,
-  and `dream_term_to_binary_trap_diff` compares the distinct trace events, not
-  their counts. Closing the gap means billing `gc_cost` at each collection and
-  ending the turn when it exhausts the slice.
+- **Collections at schedule-in, and the cost of exceptions.** As in OTP, a
+  collection bills its process `gc_cost` (`erl_gc.c`) out of the running
+  slice, at most what is left of it; a collection another process requests
+  bills the next slice the same way, and the copy of a released literal area
+  bills it past its end (`dream_gc_reductions_diff`). OTP also collects any
+  process it schedules in whose heap fragments or binaries call for it
+  (`ERTS_IS_GC_DESIRED` in `erts_schedule`, `erl_process.c`). DREAM does so
+  only before a call that returns through `erlang:bif_return_trap/2`
+  (`ERTS_BIF_YIELD_RETURN`), because its heap fragments also hold the unread
+  messages that OTP's test leaves out. Its other collections happen at the
+  process's next heap test or receive, so their cost lands later in that
+  slice. A requested collection or literal copy runs at once while a call
+  that OTP runs with collection off (`erts_set_gc_state`) is parked, where
+  OTP defers it until the call returns. A hibernated process that copies
+  literals is not compacted again or billed for it. An exception builds its
+  whole symbolic stacktrace, file names included, as it is raised, where OTP
+  keeps a raw `StackTrace` of a few words and builds the list only when the
+  catch asks for it (`save_stacktrace`, `beam_common.c`). A loop that raises
+  and catches exceptions therefore collects about eight times as often as
+  OTP's, each collection with a stacktrace live, and spends about three times
+  OTP's reductions: `dream_reduction_model_diff`'s `tailerror` row (OTP 3013
+  per 1000 calls, DREAM about 9000).
 
 - **`max_heap_size` accounting and kill points.** The settings, the `killed`
   exit, the logged report's shape, and the collection-time checks follow

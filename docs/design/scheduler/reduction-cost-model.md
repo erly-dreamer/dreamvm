@@ -296,35 +296,41 @@ source neither bumps reductions nor yields.
 
 ## Garbage collection
 
-`dreamvm_gc::gc_cost` implements OTP's live-word formula:
+`dreamvm_core_heap::gc_cost` implements OTP's formula (`gc_cost` in
+`erl_gc.c`):
 
 ```text
 max(1, live_words / 10 + resize_words / 100)
 ```
 
-Ordinary Minor charges semantic surviving young words, including retained
-message fragments, and actual promotions. Full charges semantic surviving
-young words and retained message fragments. Minor's resize term is the
-surviving contiguous young heap when the modeled heap is adjusted; Full's is
-its full surviving size when adjusted. Stack and reserve affect the sizing
-decision but are not moved-word charges. The modeled Full transition retains
-OTP's deferred growth request and applies it to the next matching replacement.
-`GcStats` remains a physical diagnostic and is not a substitute for this debit.
-Hibernate uses the semantic post-collection heap census from
-`RegionSetGcCommit`, subtracts roots excluded from that collection, and adds
-the stopped stack and reserved words captured in
-`ProcessRegionCollectionCapacity`. It passes this final size as both arguments
-to match OTP's exact-size compaction shape. `hibernate/0` retains its
-current stopped stack; `hibernate/3` retains the one `CP_SIZE` sentinel word
-selected by OTP's `stop = hend - CP_SIZE` transition. These inputs follow the
-pinned OTP 29.0.5 `erl_gc.c::garbage_collect_hibernate`,
-`erl_vm.h::CP_SIZE`/`S_RESERVED`, and `bif.c::hibernate_3` paths.
+A minor collection's live words are the young words it kept plus the mature
+words it moved to the old heap; a full sweep's are everything it kept. The
+resize term is the young heap used when the block was resized after a minor
+collection, and the whole live size when a full sweep resized it. Hibernation
+passes its compacted block, the live data plus `S_RESERVED` and the stopped
+stack, as both arguments (`garbage_collect_hibernate`). A delayed collection,
+or one `max_heap_size` refuses, costs nothing; the refused process dies.
 
-Collection during Service spends the original allowance. If that debit
-exhausts it, ordinary execution reaches its authored call or return checkpoint
-before logical schedule-out and pending signal publication. Retained bodies
-wait for their guarded admission before resuming. Collection after a closed
-turn retains its direct public charge without granting a new budget.
+`interp::gc_turn_roots_impl` returns the cost, and the process's
+`RegionOwner::gc_reductions` holds it until the running slice takes it, at most
+what is left, as OTP's `erts_garbage_collect_nobump` and `BUMP_REDS` take it
+from `fcalls`. The interpreter takes it before its next instruction, JIT code
+when the helper that collected returns, and the scheduler at the end of the
+turn. A collection that takes the rest of the slice leaves OTP's `fcalls` at
+zero, and the process runs on to its next call, whose reduction takes it below
+zero before the process yields. DREAM's call yields when it takes the budget to
+zero, so `bill_collections` leaves one reduction for that call and bills it as
+overdraft.
+
+Between turns, the scheduler bills what the signals cost, then the collections
+other processes requested (`scheduler_gc_proc`), at most what is left, then
+the literal-copying collections (`erts_garbage_collect_literals`: the full
+sweep, plus `gc_cost` of the young heap and the whole area), which can run
+past the slice. A process that does not run after them is billed against a
+slice of its own. A call that gave up its turn to return through
+`erlang:bif_return_trap/2` is collected as the process is scheduled in, before
+it runs, and the process gives up the slice without running when that took all
+of it (`ERTS_IS_GC_DESIRED` in `erts_schedule`).
 
 A thread-local allocation-pressure flag can end an instruction slice before
 the 4,000-reduction budget is spent. The scheduler arms it from the process's

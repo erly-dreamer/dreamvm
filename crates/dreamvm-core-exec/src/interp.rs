@@ -229,6 +229,9 @@ pub fn run_turn_with_kernel(
     }
 
     loop {
+        if env.heap.gc_reductions != 0 {
+            bill_collections(env.heap, &mut reds, env.cold_suspended);
+        }
         if reds == 0 {
             *env.pc = pc as u32;
             *env.reductions_left = 0;
@@ -2049,6 +2052,8 @@ pub enum GcCaller {
     Signal,
 }
 
+/// A collection the running code needs to allocate `min_free_after` words.
+/// Its cost waits in [`RegionOwner::gc_reductions`] for [`bill_collections`].
 #[inline(never)]
 #[cold]
 pub fn gc_turn_roots(
@@ -2056,9 +2061,12 @@ pub fn gc_turn_roots(
     overflow: Option<&OverflowScratch>,
     min_free_after: usize,
 ) {
-    gc_turn_roots_impl(env, overflow, min_free_after, false, false, GcCaller::Code);
+    let cost = gc_turn_roots_impl(env, overflow, min_free_after, false, false, GcCaller::Code);
+    add_gc_reductions(env.heap, cost);
 }
 
+/// A full sweep the running code asked for, or hibernation's when
+/// `shrink_to_live` is set; billed as [`gc_turn_roots`] is.
 #[inline(never)]
 #[cold]
 pub fn gc_turn_roots_full(
@@ -2066,7 +2074,7 @@ pub fn gc_turn_roots_full(
     min_free_after: usize,
     shrink_to_live: bool,
 ) {
-    gc_turn_roots_impl(
+    let cost = gc_turn_roots_impl(
         env,
         None,
         min_free_after,
@@ -2074,16 +2082,62 @@ pub fn gc_turn_roots_full(
         shrink_to_live,
         GcCaller::Code,
     );
+    add_gc_reductions(env.heap, cost);
 }
 
 /// A collection another process requested with `garbage_collect/1,2`, full
-/// when `major` is set.
+/// when `major` is set. The scheduler bills it to the process's next slice,
+/// as OTP's system task does (`scheduler_gc_proc`, erl_process.c).
 #[inline(never)]
 #[cold]
 pub fn gc_on_request(env: &mut InterpTurnEnv<'_, '_>, major: bool) {
-    gc_turn_roots_impl(env, None, 0, major, false, GcCaller::Signal);
+    let cost = gc_turn_roots_impl(env, None, 0, major, false, GcCaller::Signal);
+    add_gc_reductions(env.heap, cost);
 }
 
+/// The collection OTP runs when it schedules in a process whose heap fragments
+/// or binaries call for one (`ERTS_IS_GC_DESIRED` in `erts_schedule`,
+/// erl_process.c), billed to the slice about to start.
+#[cold]
+pub fn gc_on_schedule_in(env: &mut InterpTurnEnv<'_, '_>) {
+    let cost = gc_turn_roots_impl(env, None, 0, false, false, GcCaller::Signal);
+    add_gc_reductions(env.heap, cost);
+}
+
+fn add_gc_reductions(heap: &mut RegionOwner, cost: u32) {
+    heap.gc_reductions = heap.gc_reductions.saturating_add(cost);
+}
+
+/// Takes what the process's collections cost ([`RegionOwner::gc_reductions`])
+/// from `reds`, the running slice's remaining reductions, as OTP's
+/// `erts_garbage_collect_nobump` and `BUMP_REDS` take them from `fcalls`: at
+/// most what is left. A collection that takes all of it leaves OTP's `fcalls`
+/// at zero, and the process runs on to its next call, whose reduction takes
+/// `fcalls` below zero before it yields. A call here yields when it takes
+/// `reds` to zero, so one reduction is left for that call and billed as
+/// overdraft.
+#[cold]
+pub fn bill_collections(
+    heap: &mut RegionOwner,
+    reds: &mut u32,
+    cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
+) {
+    let cost = core::mem::take(&mut heap.gc_reductions);
+    if *reds == 0 {
+        return;
+    }
+    if cost < *reds {
+        *reds -= cost;
+    } else {
+        *reds = 1;
+        let cold = crate::beam_ops::ensure_cold_state(cold);
+        cold.reductions_overdraft = cold.reductions_overdraft.saturating_add(1);
+    }
+}
+
+/// Runs a collection and returns what it cost the process (`gc_cost`,
+/// erl_gc.c), or zero when it did not run: a delayed collection, or one
+/// `max_heap_size` refused.
 fn gc_turn_roots_impl(
     env: &mut InterpTurnEnv<'_, '_>,
     overflow: Option<&OverflowScratch>,
@@ -2091,7 +2145,7 @@ fn gc_turn_roots_impl(
     full_gc: bool,
     shrink_to_live: bool,
     caller: GcCaller,
-) {
+) -> u32 {
     cold_path();
     // A delayed collection satisfies the need in a heap fragment
     // (`delay_garbage_collection`); spilled overflow still needs a collection.
@@ -2102,7 +2156,7 @@ fn gc_turn_roots_impl(
             .is_some_and(|cold| cold.gc_delayed)
     {
         env.heap.reserve_fragment(min_free_after);
-        return;
+        return 0;
     }
     // A collection a system monitor watches is timed from here
     // (`garbage_collect`, erl_gc.c); hibernation is not watched.
@@ -2156,7 +2210,7 @@ fn gc_turn_roots_impl(
                 reached,
                 min_free_after,
             ) {
-                return;
+                return 0;
             }
         }
         minor_fallback = !old_generation_takes_mature(env.heap, usage);
@@ -2201,7 +2255,7 @@ fn gc_turn_roots_impl(
                 reached,
                 min_free_after,
             ) {
-                return;
+                return 0;
             }
         }
     }
@@ -2213,6 +2267,7 @@ fn gc_turn_roots_impl(
 
     // Microstate accounting counts the collection as `gc` time of this turn.
     let msacc_since = dreamvm_core_actor::kernel::msacc_turn::armed().then(std::time::Instant::now);
+    let old_top_before = env.heap.old_top;
     let mut roots = GcRoots::gather(env);
     let uncharged = roots.uncharged();
 
@@ -2250,7 +2305,20 @@ fn gc_turn_roots_impl(
     heap.bin_vheap_limit = next_vheap_size(heap.bin_vheap_young, heap.bin_vheap_limit, min_vheap);
     heap.needs_gc = heap.bin_vheap_young > heap.bin_vheap_limit;
 
-    if !shrink_to_live {
+    // OTP's cost counts the words the collection left live, the mature data a
+    // minor one moved to the old heap included, and the words a resize of the
+    // block moved after it (`minor_collection`, `major_collection` and
+    // `garbage_collect_hibernate`, erl_gc.c).
+    let live_after = if full_gc {
+        env.heap.young_top + env.heap.old_top
+    } else {
+        env.heap.young_top + (env.heap.old_top - old_top_before)
+    };
+    let cost = if shrink_to_live {
+        // The block is the live data, the reserve and the stack, charged twice.
+        let final_size = live_after + S_RESERVED + stack_words;
+        dreamvm_core_heap::gc_cost(final_size, final_size)
+    } else {
         let need_after = env.heap.young_top + min_free_after + S_RESERVED + stack_words;
         let words = if full_gc {
             let system_min_heap = crate::beam_ops::system_min_heap_size(env);
@@ -2258,10 +2326,18 @@ fn gc_turn_roots_impl(
         } else {
             young_words_after_minor(env.heap, need_after, min_heap)
         };
-        if let Some(words) = words {
+        let resized = if let Some(words) = words {
             env.heap.resize_young(words);
-        }
-    }
+            if full_gc {
+                live_after
+            } else {
+                env.heap.young_top
+            }
+        } else {
+            0
+        };
+        dreamvm_core_heap::gc_cost(live_after, resized)
+    };
     if let Some(since) = msacc_since {
         dreamvm_core_actor::kernel::msacc_turn::record_gc(since.elapsed());
     }
@@ -2275,6 +2351,7 @@ fn gc_turn_roots_impl(
     if monitored {
         record_monitored_gc(env, stack_words, monitor, gc_since);
     }
+    cost
 }
 
 /// Checks a finished collection against the system monitor limits
@@ -2442,17 +2519,24 @@ impl GcRoots {
 /// `erts_garbage_collect_literals` (erl_gc.c): a full sweep, then a copy of everything
 /// the process names in `area` onto a fresh old heap of OTP's next heap size for the
 /// whole area. The copies are charged to the process: the `max_heap_size` check counts
-/// that old heap before it is allocated. Returns `false`, having copied nothing, when
+/// that old heap before it is allocated. Returns `None`, having copied nothing, when
 /// that check says the process must be killed.
-pub fn gc_copy_literal_area(env: &mut InterpTurnEnv<'_, '_>, area: &ActiveLiteralArea) -> bool {
-    gc_turn_roots_impl(env, None, 0, true, false, GcCaller::Signal);
+///
+/// Otherwise it returns the reductions the copy costs: the full sweep's, plus a
+/// tenth of the young heap and the whole area (`gc_cost`). OTP bills them to the
+/// process's next slice without bounding them by it (`erts_copy_literals_gc`).
+pub fn gc_copy_literal_area(
+    env: &mut InterpTurnEnv<'_, '_>,
+    area: &ActiveLiteralArea,
+) -> Option<u32> {
+    let sweep_cost = gc_turn_roots_impl(env, None, 0, true, false, GcCaller::Signal);
     if env
         .cold_suspended
         .as_ref()
         .is_some_and(|cold| cold.max_heap_reached.is_some())
     {
         // The major collection itself was refused.
-        return false;
+        return None;
     }
     let old_block_words = dreamvm_core_code::otp_next_heap_size(area.otp_words);
     if let Some(cold) = env.cold_suspended.as_ref()
@@ -2468,7 +2552,7 @@ pub fn gc_copy_literal_area(env: &mut InterpTurnEnv<'_, '_>, area: &ActiveLitera
             total = total.saturating_add(bin_bytes / core::mem::size_of::<RawWord>());
         }
         if total as u64 > cold.max_heap.size {
-            return false;
+            return None;
         }
     }
     let mut roots = GcRoots::gather(env);
@@ -2476,7 +2560,8 @@ pub fn gc_copy_literal_area(env: &mut InterpTurnEnv<'_, '_>, area: &ActiveLitera
         .copy_literal_area(&mut roots.words, area, old_block_words);
     roots.scatter(env);
     env.ic_table.fill(0);
-    true
+    let copy_cost = dreamvm_core_heap::gc_cost(env.heap.heap_top_words() + area.otp_words, 0);
+    Some(sweep_cost.saturating_add(copy_cost))
 }
 
 /// What a minor collection would bring the heap to, as `minor_collection` (erl_gc.c)

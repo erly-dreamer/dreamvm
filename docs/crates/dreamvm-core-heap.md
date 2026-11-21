@@ -113,8 +113,10 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   off the process's heap. Each off-heap binary charges its size in whole words
   (`vheap_charge`), and `next_vheap_size` resizes the young
   (`bin_vheap_limit`) and old (`bin_old_vheap_limit`) binary virtual heaps from
-  `BIN_VH_MIN_SIZE` (`DEFAULT_BIN_VHEAP_LIMIT`). The collection policy itself
-  (when to collect, block sizes, `max_heap_size`) lives in
+  `BIN_VH_MIN_SIZE` (`DEFAULT_BIN_VHEAP_LIMIT`). `gc_cost` is OTP's reduction
+  cost of a collection, and `gc_reductions` holds what the collections since
+  the scheduler last billed them cost. The collection policy itself (when to
+  collect, block sizes, `max_heap_size`, billing) lives in
   `dreamvm-core-exec`'s `gc_turn_roots`.
 - **FlatMaps and HAMTs (`flatmap`, `hamt`).** OTP's flatmap layout
   (`<= 32` entries): a `HDR_FLATMAP` header carrying the key flags, the keys as

@@ -77,6 +77,23 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   loader expands it (`call_light_bif | deallocate | return`). A BIF reached
   through `apply`, a fun or an export pays neither, and a heavy BIF pays no
   entry (`finish_bif_call_return`, `dispatch_mfa_dynamic_with_kernel`).
+- **Collection reductions (`interp::gc_turn_roots`, `bill_collections`).**
+  A collection costs its process OTP's `gc_cost` (`erl_gc.c`): a tenth of the
+  live words it left, the mature words a minor collection moved included, plus
+  a hundredth of the words a resize of the block moved; hibernation's is
+  `gc_cost(final, final)` of the compacted block. The cost waits in
+  `RegionOwner::gc_reductions` until the running slice takes it, at most what
+  is left: the interpreter at its next instruction, JIT code when a helper
+  returns, the scheduler at the end of the turn. A collection that takes the
+  rest leaves one reduction, billed as overdraft, for the call at which the
+  process then yields, as OTP's `fcalls` reaches zero and its next call takes
+  it below. The scheduler bills requested collections (`scheduler_gc_proc`) to
+  the next slice after the signals handled before it, and literal copies
+  (`erts_copy_literals_gc`) past its end when they exceed it. A call that gave
+  up its turn to return through `erlang:bif_return_trap/2` is collected as the
+  process is next scheduled in (`ERTS_IS_GC_DESIRED` in `erts_schedule`), and
+  the process gives up that slice without running when the collection took
+  all of it.
 - **Multi-scheduler cluster, `SimDriver`, and `RealDriver` (`cluster`, `runtime`).**
   `MultiSchedulerPool` drives `N` OS scheduler threads over `PidSlotDirectory`,
   `SignalEnvelope`, `DetachedTerm`, and `SchedulerDoorbell`, preserving causal

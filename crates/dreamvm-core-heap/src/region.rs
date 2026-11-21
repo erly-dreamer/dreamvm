@@ -1283,6 +1283,16 @@ impl Default for MaxHeapSize {
     }
 }
 
+/// The reductions a collection costs the process that ran it, OTP's
+/// `gc_cost` (erl_gc.c): a tenth of the live words it left, plus a hundredth of
+/// the words a resize of the heap block moved, at least one and at most
+/// `INT_MAX`.
+#[must_use]
+pub fn gc_cost(live_words: usize, resize_words: usize) -> u32 {
+    let reds = (live_words / 10).saturating_add(resize_words / 100);
+    reds.clamp(1, i32::MAX as usize) as u32
+}
+
 /// The binary virtual heap a collection leaves for `used` bytes of surviving
 /// binaries in a `limit`-byte heap, at least `min` (`next_vheap_size`, erl_gc.c):
 /// above 75% use it grows by the golden ratio, below 25% it halves.
@@ -1360,6 +1370,9 @@ pub struct RegionOwner {
     pub minor_gc_count: u16,
     /// Every collection this heap has run, minor and full, wrapping; never reset.
     pub gc_count: u32,
+    /// What the collections run since the scheduler last billed them cost in
+    /// reductions ([`gc_cost`]), for it to take from the process's slice.
+    pub gc_reductions: u32,
     /// The heap words allocated since `call_memory` first read this heap,
     /// counted only from then on.
     pub allocation_count: Option<Box<AllocationCount>>,
@@ -1398,6 +1411,7 @@ impl RegionOwner {
             needs_gc: false,
             minor_gc_count: 0,
             gc_count: 0,
+            gc_reductions: 0,
             allocation_count: None,
             grow_at_next_full: false,
         }
@@ -2556,6 +2570,14 @@ mod tests {
     use dreamvm_core_word::{ATOM_OK, TAG_OVERFLOW};
     use std::collections::HashSet;
     use std::rc::Rc;
+
+    #[test]
+    fn gc_cost_follows_otp_floor_and_ceiling() {
+        assert_eq!(gc_cost(0, 0), 1);
+        assert_eq!(gc_cost(100, 100), 11);
+        assert_eq!(gc_cost(2_000_273, 0), 200_027);
+        assert_eq!(gc_cost(usize::MAX, usize::MAX), i32::MAX as u32);
+    }
 
     fn recount_delta(words: &[RawWord], space: RecountSpace) -> i64 {
         let mut recount = LayoutRecount::default();

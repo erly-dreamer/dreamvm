@@ -1890,6 +1890,11 @@ pub struct ParkedBif {
     /// as a static tail call to a BIF does; a call through `apply`, a fun or
     /// an export does not.
     pub charges_return: bool,
+    /// Whether the call gave up its turn to return through
+    /// `erlang:bif_return_trap/2` because a collection is due, which runs as
+    /// the process is next scheduled in, before the call returns
+    /// (`ERTS_BIF_YIELD_RETURN`, bif.h).
+    pub collect_first: bool,
 }
 
 impl ParkedBif {
@@ -1987,6 +1992,11 @@ pub struct ColdSuspendedState {
     /// negative under `BUMP_REDS`. The scheduler adds them to the process's
     /// reductions when the turn ends.
     pub reductions_overdraft: u64,
+    /// What the literal-copying collections run since the process last ran
+    /// cost in reductions. OTP takes them from the next slice without bounding
+    /// them by it (`erts_copy_literals_gc`, beam_bif_load.c), so what the slice
+    /// cannot pay is billed past it.
+    pub literal_copy_reds: u32,
     /// Monitors this process holds (OTP's origin entries in `ERTS_P_MONITORS`).
     pub outbound_monitors: Vec<OriginMonitor, OriginAlloc<Processes>>,
     pub flushed_monitors: FlushedMonitorSet,
@@ -2112,6 +2122,7 @@ impl ColdSuspendedState {
                 parked_on_busy_port: false,
                 last_fault_pc: 0,
                 reductions_overdraft: 0,
+                literal_copy_reds: 0,
                 outbound_monitors: Vec::new_in(OriginAlloc::new()),
                 flushed_monitors: FlushedMonitorSet::new_in_proc(),
                 active_aliases: Vec::new_in(OriginAlloc::new()),
@@ -2735,11 +2746,20 @@ impl Actor {
             MinorGcStats::default()
         });
         if referenced {
+            let mut reds = 0;
             self.with_all_roots(|heap, roots| {
                 let stats = heap.collect_full(roots, None, false);
+                let live = heap.young_top + heap.old_top;
                 heap.copy_literal_area(roots, area, old_block_words);
+                // The full sweep's cost and the copy's, as
+                // `erts_garbage_collect_literals` (erl_gc.c) adds them.
+                reds = dreamvm_core_heap::gc_cost(live, 0).saturating_add(
+                    dreamvm_core_heap::gc_cost(heap.heap_top_words() + area.otp_words, 0),
+                );
                 stats
             });
+            let cold = self.cold_mut();
+            cold.literal_copy_reds = cold.literal_copy_reds.saturating_add(reds);
         }
     }
 
@@ -2867,6 +2887,14 @@ impl Actor {
 
     pub fn invalidate_reply_alias(&mut self) {
         self.hot.reply_alias_token = self.hot.reply_alias_token.wrapping_add(1);
+    }
+
+    /// Takes what this process's collections cost and its slice has not paid
+    /// ([`RegionOwner::gc_reductions`]) from what is left of the slice, at most
+    /// all of it, as OTP's `BUMP_REDS` leaves `fcalls` at zero (bif.h).
+    pub fn bill_unpaid_collections(&mut self) {
+        let cost = core::mem::take(&mut self.exec.heap.gc_reductions);
+        self.hot.reds = self.hot.reds.saturating_sub(cost);
     }
 
     /// Takes the reductions this turn charged past its slice
@@ -3475,6 +3503,7 @@ mod tests {
             call_pc: 0,
             is_tail: false,
             charges_return: false,
+            collect_first: false,
         });
 
         actor.collect_minor_all(None);

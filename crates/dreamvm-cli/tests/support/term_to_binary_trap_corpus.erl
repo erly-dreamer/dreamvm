@@ -4,8 +4,10 @@
 %% OTP's erts_term_to_binary_int traps to erts_internal:term_to_binary_trap/1
 %% when its budget runs out, and term_to_binary_trap_1 returns through
 %% erlang:bif_return_trap/2 when a collection is due after it: here the result
-%% overruns the binary virtual heap. The probe prints the distinct
-%% {Event, MFA} pairs, and whether every out has its in.
+%% overruns the binary virtual heap. That collection runs as the process is
+%% next scheduled in, and its cost ends that slice too, so the process leaves
+%% bif_return_trap twice. The probe prints the distinct {Event, MFA} pairs,
+%% whether every out has its in, and how many outs are in bif_return_trap.
 -module(term_to_binary_trap_corpus).
 -export([main/0]).
 
@@ -16,8 +18,9 @@ main() ->
               Events = run(F),
               Outs = [M || {out, M} <- Events],
               Ins = [M || {in, M} <- Events],
-              io:format("T2BTRAP ~w ~w ~w~n",
-                        [Name, lists:usort(Events), Outs =:= Ins])
+              Returns = [M || {erlang, bif_return_trap, 2} = M <- Outs],
+              io:format("T2BTRAP ~w ~w ~w ~w~n",
+                        [Name, lists:usort(Events), Outs =:= Ins, length(Returns)])
       end,
       [{term_to_binary, fun() -> term_to_binary(Big) end},
        {term_to_binary_opts, fun() -> term_to_binary(Big, [{minor_version, 1}]) end},
