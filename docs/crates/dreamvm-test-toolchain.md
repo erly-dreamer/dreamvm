@@ -28,9 +28,18 @@ rather than a reason to skip. `require_canonical_beam` reuses that flavor when
 `DREAM_OTP_ROOT` is still useful for targeted compatibility work and is held
 to the same pin.
 
+`run_bounded`, `output_bounded` and `spawn_bounded` run a command the test
+builds in its own process group, drain its output from the start, and kill the
+whole group when the command exits or at its wall-clock bound, so no VM a leg
+started outlives it. A process that leaves the group, such as a daemon that
+calls `setsid`, survives that kill and can hold the output pipes open; the
+drains get `DRAIN_GRACE` (2 seconds) more, after which the run returns what it
+read and its `stderr` ends with a line naming the pipe still open. Dropping a
+`BoundedChild` without waiting kills its group and reaps it.
+
 This is test infrastructure and is excluded from the production layer graph.
-It does not compile source, generate fixtures, launch DREAM, or silently skip
-tests. The consuming test decides whether an unavailable external tool is an
+It does not compile source, generate fixtures, choose what to launch, or
+silently skip tests. The consuming test decides whether an unavailable external tool is an
 optional local prerequisite or a release failure.
 
 Run its focused checks with:

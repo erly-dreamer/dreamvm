@@ -1,9 +1,22 @@
 //! Bounded child processes: a test's child and every process it starts run in
 //! one process group, which is killed when the child exits or at its wall-clock
 //! bound, so no VM a leg started outlives the leg.
+//!
+//! A process that leaves the group (`setsid`, a daemon's double fork) is not
+//! killed with it and can keep the child's output pipes open. The drains get
+//! [`DRAIN_GRACE`] after the group is killed; a pipe still open then is left to
+//! its drain thread, and the run keeps what it had read and says so on stderr.
 
+use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// How long the output drains may run on after the child ends or is killed.
+/// Its group is dead by then, so only a process that left the group still
+/// holds a pipe once this passes.
+pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// What a bounded child produced. `stdout` and `stderr` are lossy UTF-8.
 pub struct Run {
@@ -31,13 +44,64 @@ impl Run {
     }
 }
 
+/// One output pipe, read by its own thread into a buffer the waiter can take
+/// whether or not the thread has finished.
+struct Drain {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    thread: JoinHandle<std::io::Result<()>>,
+}
+
+impl Drain {
+    fn start(mut pipe: impl Read + Send + 'static) -> Self {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&bytes);
+        let thread = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => sink
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        });
+        Self { bytes, thread }
+    }
+
+    /// What the pipe carried, once its writers close or at `deadline`. `None`
+    /// for the flag when the pipe closed; `Some` when it was still open and the
+    /// drain thread was left to finish on its own.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the pipe cannot be read.
+    fn finish(self, deadline: Instant) -> (String, bool) {
+        while !self.thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let held_open = !self.thread.is_finished();
+        if !held_open {
+            self.thread
+                .join()
+                .expect("join drain thread")
+                .expect("drain bounded output");
+        }
+        let bytes = std::mem::take(&mut *self.bytes.lock().unwrap_or_else(PoisonError::into_inner));
+        (String::from_utf8_lossy(&bytes).into_owned(), held_open)
+    }
+}
+
 /// A spawned child in its own process group whose pipes are drained from the
-/// moment it starts. Dropping it kills the whole group.
+/// moment it starts. Dropping it kills the whole group and reaps the child.
 pub struct BoundedChild {
     child: Child,
     start: Instant,
-    stdout: Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>,
-    stderr: Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+    stdout: Option<Drain>,
+    stderr: Option<Drain>,
     group: rustix::process::Pid,
     armed: bool,
 }
@@ -54,7 +118,9 @@ impl BoundedChild {
 
     /// Poll every 10 ms until the child exits or `wall` passes. On exit the
     /// rest of its process group is killed; on the deadline the whole group is
-    /// killed and the child reaped. The drains are joined either way.
+    /// killed and the child reaped. The drains are then given [`DRAIN_GRACE`];
+    /// a pipe a process outside the group still holds is left open, and
+    /// `stderr` ends with a line naming it.
     ///
     /// # Panics
     ///
@@ -75,17 +141,27 @@ impl BoundedChild {
                 None => std::thread::sleep(Duration::from_millis(10)),
             }
         };
-        let drained = |handle: Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>| {
-            let bytes = handle
-                .expect("drain started at spawn")
-                .join()
-                .expect("join drain thread")
-                .expect("drain bounded output");
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        let stdout = drained(self.stdout.take());
-        let stderr = drained(self.stderr.take());
         self.armed = false;
+        let deadline = Instant::now() + DRAIN_GRACE;
+        let (stdout, stdout_open) = self
+            .stdout
+            .take()
+            .expect("drain started at spawn")
+            .finish(deadline);
+        let (mut stderr, stderr_open) = self
+            .stderr
+            .take()
+            .expect("drain started at spawn")
+            .finish(deadline);
+        for (name, open) in [("stdout", stdout_open), ("stderr", stderr_open)] {
+            if open {
+                stderr.push_str(&format!(
+                    "\n[bounded: {name} was still open {DRAIN_GRACE:?} after the child ended; \
+                     a process outside its group holds it, and what it writes later is not \
+                     captured]\n"
+                ));
+            }
+        }
         Run {
             status,
             stdout,
@@ -100,6 +176,8 @@ impl Drop for BoundedChild {
     fn drop(&mut self) {
         if self.armed {
             self.kill_group();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }
@@ -111,7 +189,6 @@ impl Drop for BoundedChild {
 ///
 /// Panics when `cmd` cannot be spawned.
 pub fn spawn_bounded(cmd: &mut Command) -> BoundedChild {
-    use std::io::Read;
     use std::os::unix::process::CommandExt;
 
     cmd.process_group(0);
@@ -124,18 +201,8 @@ pub fn spawn_bounded(cmd: &mut Command) -> BoundedChild {
         .expect("spawn bounded command");
     let group = rustix::process::Pid::from_raw(child.id() as i32)
         .expect("a spawned command has a positive pid");
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let stdout = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    });
-    let stderr = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    });
+    let stdout = Drain::start(child.stdout.take().expect("piped stdout"));
+    let stderr = Drain::start(child.stderr.take().expect("piped stderr"));
     BoundedChild {
         child,
         start,
@@ -170,5 +237,63 @@ pub fn output_bounded(cmd: &mut Command, wall: Duration) -> std::process::Output
         status: run.status,
         stdout: run.stdout.into_bytes(),
         stderr: run.stderr.into_bytes(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A child whose daemonized descendant leaves the group holding stdout ends
+    /// its run soon after it exits, with the output it wrote and a note.
+    #[test]
+    fn a_descendant_outside_the_group_cannot_hold_the_run_open() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "setsid sleep 60 & echo $!; echo started"]);
+        let run = run_bounded(cmd, Duration::from_secs(20));
+        let mut lines = run.stdout.lines();
+        let escaped: i32 = lines
+            .next()
+            .and_then(|pid| pid.parse().ok())
+            .unwrap_or_else(|| panic!("the escaped pid on stdout: {}", run.combined()));
+        let escaped = rustix::process::Pid::from_raw(escaped).expect("a positive pid");
+        let _ = rustix::process::kill_process(escaped, rustix::process::Signal::KILL);
+        assert_eq!(lines.next(), Some("started"), "{}", run.combined());
+        assert!(!run.timed_out);
+        assert!(
+            run.elapsed < Duration::from_secs(10),
+            "the run waited {:?} on a pipe it does not own",
+            run.elapsed
+        );
+        assert!(
+            run.stderr.contains("[bounded: stdout was still open"),
+            "{}",
+            run.combined()
+        );
+    }
+
+    /// Dropping a child that was never waited on kills and reaps it.
+    #[test]
+    fn dropping_an_unwaited_child_reaps_it() {
+        let child = spawn_bounded(Command::new("sleep").arg("60"));
+        let pid = rustix::process::Pid::from_raw(child.id() as i32).expect("a positive pid");
+        drop(child);
+        // A reaped child is no longer this process's to wait for.
+        assert_eq!(
+            rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG).err(),
+            Some(rustix::io::Errno::CHILD)
+        );
+    }
+
+    #[test]
+    fn a_run_keeps_both_streams() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2"]);
+        let run = run_bounded(cmd, Duration::from_secs(20));
+        assert_eq!(
+            (run.stdout.as_str(), run.stderr.as_str()),
+            ("out\n", "err\n")
+        );
+        assert_eq!(run.code(), 0);
     }
 }
