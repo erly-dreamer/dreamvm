@@ -372,8 +372,8 @@ pub enum CoreDistEvent {
         arity: u8,
         /// Parsed spawn options.
         opts: CoreSpawnOpts,
-        /// Decoded argument list (`DetachedTerm`).
-        arg_list: DetachedTerm,
+        /// Decoded argument list (`DetachedTerm`), boxed to keep this rare event small.
+        arg_list: Box<DetachedTerm>,
         /// The requester's group leader, which the child runs under.
         group_leader: DetachedTerm,
         /// The requester's token for a `DOP_SPAWN_REQUEST_TT`.
@@ -2475,7 +2475,7 @@ impl CoreDistPeer {
                     function_atom,
                     arity,
                     opts,
-                    arg_list,
+                    arg_list: Box::new(arg_list),
                     seq_trace,
                 }))
             }

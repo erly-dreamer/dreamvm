@@ -604,8 +604,8 @@ pub enum CoreNodeEvent {
         arity: u8,
         /// Parsed spawn options.
         opts: dreamvm_distribution::core_dist::CoreSpawnOpts,
-        /// Decoded argument list.
-        arg_list: DetachedTerm,
+        /// Decoded argument list, boxed to keep this rare event small.
+        arg_list: Box<DetachedTerm>,
         /// The requester's group leader.
         group_leader: DetachedTerm,
     },

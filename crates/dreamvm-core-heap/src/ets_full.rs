@@ -3063,7 +3063,7 @@ fn copy_detached_subdag(
                     out
                 } else {
                     let obj = &src.words[s_idx..s_idx + layout.total_words];
-                    if let Some((slot, generation)) = cold_handle_key(&obj) {
+                    if let Some((slot, generation)) = cold_handle_key(obj) {
                         for cold in row_cold_carriers(src, slot, generation) {
                             push_cold_carrier(cold_refs, cold);
                         }
@@ -3365,11 +3365,7 @@ impl CompiledMatchSpec {
         atoms: &AtomTable,
         ms_word: RawWord,
     ) -> Result<Self, HeapErr> {
-        let mut const_words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
-        const_words.push(RawWord::nil());
-        let mut const_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
-        let mut const_cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
-        let mut const_memo: HashMap<u64, RawWord> = HashMap::new();
+        let mut consts = ConstPool::new();
 
         let mut raw_clauses = Vec::new();
         let mut cur = ms_word;
@@ -3398,16 +3394,7 @@ impl CompiledMatchSpec {
                 (tail[1], tail[2], tail[3])
             };
             let mut bound_mask = [false; MAX_MATCH_VAR + 1];
-            let head = compile_pat_from_heap(
-                heap,
-                atoms,
-                h_w,
-                &mut bound_mask,
-                &mut const_words,
-                &mut const_bins,
-                &mut const_cold,
-                &mut const_memo,
-            )?;
+            let head = compile_pat_from_heap(heap, atoms, h_w, &mut bound_mask, &mut consts)?;
             let bound_vars_sorted = bound_mask
                 .iter()
                 .enumerate()
@@ -3428,10 +3415,7 @@ impl CompiledMatchSpec {
                     atoms,
                     gw,
                     &bound_mask,
-                    &mut const_words,
-                    &mut const_bins,
-                    &mut const_cold,
-                    &mut const_memo,
+                    &mut consts,
                 )?);
                 g_cur = gt;
             }
@@ -3449,10 +3433,7 @@ impl CompiledMatchSpec {
                     atoms,
                     bw,
                     &bound_mask,
-                    &mut const_words,
-                    &mut const_bins,
-                    &mut const_cold,
-                    &mut const_memo,
+                    &mut consts,
                 )?);
                 b_cur = bt;
             }
@@ -3461,17 +3442,9 @@ impl CompiledMatchSpec {
             }
             compiled.push(CompiledClause { head, guards, body });
         }
-
-        const_words.shrink_to_fit();
-        const_bins.shrink_to_fit();
         Ok(Self {
             clauses: compiled,
-            consts: DetachedRow {
-                words: const_words,
-                shared_bins: const_bins,
-                cold_refs: const_cold,
-                root: RawWord::nil(),
-            },
+            consts: consts.into_row(),
         })
     }
 
@@ -3481,34 +3454,16 @@ impl CompiledMatchSpec {
         atoms: &AtomTable,
         pat_word: RawWord,
     ) -> Result<Self, HeapErr> {
-        let mut const_words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
-        const_words.push(RawWord::nil());
-        let mut const_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
-        let mut const_cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
-        let mut const_memo: HashMap<u64, RawWord> = HashMap::new();
+        let mut consts = ConstPool::new();
         let mut bound_mask = [false; MAX_MATCH_VAR + 1];
-        let head = compile_pat_from_heap(
-            heap,
-            atoms,
-            pat_word,
-            &mut bound_mask,
-            &mut const_words,
-            &mut const_bins,
-            &mut const_cold,
-            &mut const_memo,
-        )?;
+        let head = compile_pat_from_heap(heap, atoms, pat_word, &mut bound_mask, &mut consts)?;
         Ok(Self {
             clauses: vec![CompiledClause {
                 head,
                 guards: Vec::new(),
                 body: vec![CompiledExpr::WholeRow],
             }],
-            consts: DetachedRow {
-                words: const_words,
-                shared_bins: const_bins,
-                cold_refs: const_cold,
-                root: RawWord::nil(),
-            },
+            consts: consts.into_row(),
         })
     }
 
@@ -3700,15 +3655,45 @@ fn parse_match_var_atom(name: &str) -> Option<u8> {
     }
 }
 
+/// The literal pool a match spec compiles into: the detached words, binaries, and cold-handle
+/// custody of its constants, with a memo so a shared subterm is copied once.
+struct ConstPool {
+    words: EtsWordVec,
+    bins: EtsBinVec,
+    cold: EtsColdVec,
+    memo: HashMap<u64, RawWord>,
+}
+
+impl ConstPool {
+    fn new() -> Self {
+        let mut words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
+        words.push(RawWord::nil());
+        Self {
+            words,
+            bins: Vec::new_in(OriginAlloc::new()),
+            cold: Vec::new_in(OriginAlloc::new()),
+            memo: HashMap::new(),
+        }
+    }
+
+    fn into_row(mut self) -> DetachedRow {
+        self.words.shrink_to_fit();
+        self.bins.shrink_to_fit();
+        DetachedRow {
+            words: self.words,
+            shared_bins: self.bins,
+            cold_refs: self.cold,
+            root: RawWord::nil(),
+        }
+    }
+}
+
 fn compile_pat_from_heap(
     heap: &mut HeapMut<'_>,
     atoms: &AtomTable,
     word: RawWord,
     bound: &mut [bool; MAX_MATCH_VAR + 1],
-    const_words: &mut EtsWordVec,
-    const_bins: &mut EtsBinVec,
-    const_cold: &mut EtsColdVec,
-    const_memo: &mut HashMap<u64, RawWord>,
+    consts: &mut ConstPool,
 ) -> Result<CompiledPat, HeapErr> {
     if word.0 == NIL_RAW {
         return Ok(CompiledPat::Nil);
@@ -3733,26 +3718,8 @@ fn compile_pat_from_heap(
             .and_then(|s| s.get(..2))
             .map(|p| (p[0], p[1]))
             .ok_or(HeapErr::BadArg)?;
-        let h = compile_pat_from_heap(
-            heap,
-            atoms,
-            pair.0,
-            bound,
-            const_words,
-            const_bins,
-            const_cold,
-            const_memo,
-        )?;
-        let t = compile_pat_from_heap(
-            heap,
-            atoms,
-            pair.1,
-            bound,
-            const_words,
-            const_bins,
-            const_cold,
-            const_memo,
-        )?;
+        let h = compile_pat_from_heap(heap, atoms, pair.0, bound, consts)?;
+        let t = compile_pat_from_heap(heap, atoms, pair.1, bound, consts)?;
         return Ok(CompiledPat::Cons(Box::new(h), Box::new(t)));
     }
     if heap.ptr_tag(word) == Some(TAG_TUPLE) {
@@ -3767,16 +3734,7 @@ fn compile_pat_from_heap(
         };
         let mut out = Vec::with_capacity(elems.len());
         for e in elems {
-            out.push(compile_pat_from_heap(
-                heap,
-                atoms,
-                e,
-                bound,
-                const_words,
-                const_bins,
-                const_cold,
-                const_memo,
-            )?);
+            out.push(compile_pat_from_heap(heap, atoms, e, bound, consts)?);
         }
         return Ok(CompiledPat::Tuple(out));
     }
@@ -3784,10 +3742,10 @@ fn compile_pat_from_heap(
         heap,
         word,
         SPACE_LITERAL,
-        const_words,
-        const_bins,
-        const_cold,
-        const_memo,
+        &mut consts.words,
+        &mut consts.bins,
+        &mut consts.cold,
+        &mut consts.memo,
     )?;
     Ok(CompiledPat::Literal(lit))
 }
@@ -3797,10 +3755,7 @@ fn compile_expr_from_heap(
     atoms: &AtomTable,
     word: RawWord,
     bound: &[bool; MAX_MATCH_VAR + 1],
-    const_words: &mut EtsWordVec,
-    const_bins: &mut EtsBinVec,
-    const_cold: &mut EtsColdVec,
-    const_memo: &mut HashMap<u64, RawWord>,
+    consts: &mut ConstPool,
 ) -> Result<CompiledExpr, HeapErr> {
     if word.0 == NIL_RAW {
         return Ok(CompiledExpr::Nil);
@@ -3831,26 +3786,8 @@ fn compile_expr_from_heap(
             .and_then(|s| s.get(..2))
             .map(|p| (p[0], p[1]))
             .ok_or(HeapErr::BadArg)?;
-        let h = compile_expr_from_heap(
-            heap,
-            atoms,
-            pair.0,
-            bound,
-            const_words,
-            const_bins,
-            const_cold,
-            const_memo,
-        )?;
-        let t = compile_expr_from_heap(
-            heap,
-            atoms,
-            pair.1,
-            bound,
-            const_words,
-            const_bins,
-            const_cold,
-            const_memo,
-        )?;
+        let h = compile_expr_from_heap(heap, atoms, pair.0, bound, consts)?;
+        let t = compile_expr_from_heap(heap, atoms, pair.1, bound, consts)?;
         return Ok(CompiledExpr::MakeCons(Box::new(h), Box::new(t)));
     }
     if heap.ptr_tag(word) == Some(TAG_TUPLE) {
@@ -3880,16 +3817,7 @@ fn compile_expr_from_heap(
             };
             let mut out = Vec::with_capacity(inner_elems.len());
             for e in inner_elems {
-                out.push(compile_expr_from_heap(
-                    heap,
-                    atoms,
-                    e,
-                    bound,
-                    const_words,
-                    const_bins,
-                    const_cold,
-                    const_memo,
-                )?);
+                out.push(compile_expr_from_heap(heap, atoms, e, bound, consts)?);
             }
             return Ok(CompiledExpr::MakeTuple(out));
         }
@@ -3903,10 +3831,10 @@ fn compile_expr_from_heap(
                 heap,
                 elems[1],
                 SPACE_LITERAL,
-                const_words,
-                const_bins,
-                const_cold,
-                const_memo,
+                &mut consts.words,
+                &mut consts.bins,
+                &mut consts.cold,
+                &mut consts.memo,
             )?;
             return Ok(CompiledExpr::Const(lit));
         }
@@ -3931,16 +3859,7 @@ fn compile_expr_from_heap(
                 "bnot" => UnaryOp::Bnot,
                 _ => return Err(HeapErr::BadArg),
             };
-            let a = compile_expr_from_heap(
-                heap,
-                atoms,
-                elems[1],
-                bound,
-                const_words,
-                const_bins,
-                const_cold,
-                const_memo,
-            )?;
+            let a = compile_expr_from_heap(heap, atoms, elems[1], bound, consts)?;
             return Ok(CompiledExpr::Unary(op, Box::new(a)));
         }
         if elems.len() == 3 {
@@ -3972,26 +3891,8 @@ fn compile_expr_from_heap(
                 "map_get" => BinaryOp::MapGet,
                 _ => return Err(HeapErr::BadArg),
             };
-            let a = compile_expr_from_heap(
-                heap,
-                atoms,
-                elems[1],
-                bound,
-                const_words,
-                const_bins,
-                const_cold,
-                const_memo,
-            )?;
-            let b = compile_expr_from_heap(
-                heap,
-                atoms,
-                elems[2],
-                bound,
-                const_words,
-                const_bins,
-                const_cold,
-                const_memo,
-            )?;
+            let a = compile_expr_from_heap(heap, atoms, elems[1], bound, consts)?;
+            let b = compile_expr_from_heap(heap, atoms, elems[2], bound, consts)?;
             return Ok(CompiledExpr::Binary(op, Box::new(a), Box::new(b)));
         }
         return Err(HeapErr::BadArg);
@@ -4000,10 +3901,10 @@ fn compile_expr_from_heap(
         heap,
         word,
         SPACE_LITERAL,
-        const_words,
-        const_bins,
-        const_cold,
-        const_memo,
+        &mut consts.words,
+        &mut consts.bins,
+        &mut consts.cold,
+        &mut consts.memo,
     )?;
     Ok(CompiledExpr::Const(lit))
 }
@@ -4655,11 +4556,7 @@ impl CompiledTraceMatchSpec {
         atoms: &AtomTable,
         ms_word: RawWord,
     ) -> Result<Self, HeapErr> {
-        let mut const_words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
-        const_words.push(RawWord::nil());
-        let mut const_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
-        let mut const_cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
-        let mut const_memo: HashMap<u64, RawWord> = HashMap::new();
+        let mut consts = ConstPool::new();
 
         let mut raw_clauses = Vec::new();
         let mut cur = ms_word;
@@ -4690,16 +4587,7 @@ impl CompiledTraceMatchSpec {
                 (tail[1], tail[2], tail[3])
             };
             let mut bound_mask = [false; MAX_MATCH_VAR + 1];
-            let head = compile_pat_from_heap(
-                heap,
-                atoms,
-                h_w,
-                &mut bound_mask,
-                &mut const_words,
-                &mut const_bins,
-                &mut const_cold,
-                &mut const_memo,
-            )?;
+            let head = compile_pat_from_heap(heap, atoms, h_w, &mut bound_mask, &mut consts)?;
 
             let mut guards = Vec::new();
             let mut g_cur = g_w;
@@ -4716,10 +4604,7 @@ impl CompiledTraceMatchSpec {
                     atoms,
                     gw,
                     &bound_mask,
-                    &mut const_words,
-                    &mut const_bins,
-                    &mut const_cold,
-                    &mut const_memo,
+                    &mut consts,
                 )?);
                 g_cur = gt;
             }
@@ -4735,31 +4620,15 @@ impl CompiledTraceMatchSpec {
                     (pair[0], pair[1])
                 };
                 b_cur = bt;
-                let action = compile_trace_action_from_heap(
-                    heap,
-                    atoms,
-                    bw,
-                    &bound_mask,
-                    &mut const_words,
-                    &mut const_bins,
-                    &mut const_cold,
-                    &mut const_memo,
-                )?;
+                let action =
+                    compile_trace_action_from_heap(heap, atoms, bw, &bound_mask, &mut consts)?;
                 body.push(action);
             }
             compiled.push(CompiledTraceClause { head, guards, body });
         }
-
-        const_words.shrink_to_fit();
-        const_bins.shrink_to_fit();
         Ok(Self {
             clauses: compiled,
-            consts: DetachedRow {
-                words: const_words,
-                shared_bins: const_bins,
-                cold_refs: const_cold,
-                root: RawWord::nil(),
-            },
+            consts: consts.into_row(),
         })
     }
 
@@ -4874,10 +4743,7 @@ fn compile_trace_action_from_heap(
     atoms: &AtomTable,
     word: RawWord,
     bound: &[bool; MAX_MATCH_VAR + 1],
-    const_words: &mut EtsWordVec,
-    const_bins: &mut EtsBinVec,
-    const_cold: &mut EtsColdVec,
-    const_memo: &mut HashMap<u64, RawWord>,
+    consts: &mut ConstPool,
 ) -> Result<TraceBodyAction, HeapErr> {
     if heap.ptr_tag(word) == Some(TAG_TUPLE) {
         let tup_elems = {
@@ -4900,31 +4766,13 @@ fn compile_trace_action_from_heap(
                 ("caller", 1) => return Ok(TraceBodyAction::Caller),
                 ("silent", 2) => return Ok(TraceBodyAction::Caller),
                 ("message", 2) => {
-                    let expr = compile_expr_from_heap(
-                        heap,
-                        atoms,
-                        tup_elems[1],
-                        bound,
-                        const_words,
-                        const_bins,
-                        const_cold,
-                        const_memo,
-                    )?;
+                    let expr = compile_expr_from_heap(heap, atoms, tup_elems[1], bound, consts)?;
                     return Ok(TraceBodyAction::Message(expr));
                 }
                 _ => {}
             }
         }
     }
-    let expr = compile_expr_from_heap(
-        heap,
-        atoms,
-        word,
-        bound,
-        const_words,
-        const_bins,
-        const_cold,
-        const_memo,
-    )?;
+    let expr = compile_expr_from_heap(heap, atoms, word, bound, consts)?;
     Ok(TraceBodyAction::Expr(expr))
 }

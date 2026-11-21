@@ -343,7 +343,6 @@ pub enum CompatExceptionSpec {
 pub enum CompatExceptionReason {
     None,
     Raw(RawWord),
-    Detached(DetachedTermSlab),
     Badfield {
         module_atom: u32,
         record_atom: u32,
@@ -362,7 +361,6 @@ impl fmt::Debug for CompatExceptionReason {
         match self {
             Self::None => f.write_str("None"),
             Self::Raw(w) => write!(f, "Raw(0x{:016x})", w.0),
-            Self::Detached(slab) => write!(f, "Detached(root=0x{:016x})", slab.root.0),
             Self::Badfield {
                 module_atom,
                 record_atom,

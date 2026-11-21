@@ -880,9 +880,6 @@ fn materialize_cold_exception_in_heap(
 
     let reason_word = match reason {
         CompatExceptionReason::Raw(w) => w,
-        CompatExceptionReason::Detached(slab) => slab
-            .copy_into_heap(&mut ctx.heap)
-            .unwrap_or(RawWord::atom(ATOM_BADARG)),
         CompatExceptionReason::Badfield {
             module_atom,
             record_atom,
