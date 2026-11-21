@@ -10,7 +10,9 @@
 //! to release it if an engine incorrectly parks. The queued-match row proves a
 //! receive selects a matching message before it validates the timeout. The
 //! maximum accepted value uses the same wakeup. A regression therefore finishes
-//! in milliseconds instead of waiting almost fifty days.
+//! in milliseconds instead of waiting almost fifty days. Absolute BIF timers
+//! accept a past or far-future time inside the monotonic clock's range and
+//! reject one before its start or past its end.
 
 mod support;
 
@@ -24,7 +26,8 @@ const WALL: Duration = Duration::from_secs(30);
 const EXPECTED: &str = "[{negative,timeout_value},{noninteger,timeout_value},\
 {over_32,timeout_value},{bigint,timeout_value},\
 {queued_match_precedes_invalid,matched},{max_32,accepted},\
-{bif_timers_wider,true}]";
+{bif_timers_wider,true},\
+{abs_timer_bounds,[accepted,accepted,badarg,badarg,badarg]}]";
 
 fn compact_term(output: &str) -> String {
     output

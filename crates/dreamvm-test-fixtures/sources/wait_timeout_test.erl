@@ -14,7 +14,8 @@
 %%   - timeout_bound_report/0: invalid timeout classes raise once no message
 %%     matches, a queued match wins before timeout validation, the accepted
 %%     maximum is released by a short wake timer, and BIF timers prove that
-%%     their separate timeout domain remains wider.
+%%     their separate timeout domain remains wider, and absolute BIF timers
+%%     stay inside the monotonic clock's range.
 -module(wait_timeout_test).
 -export([poll/0, block/0, timeout_bound_report/0]).
 -compile({no_inline, [id/1, classify_timeout/1]}).
@@ -44,7 +45,8 @@ timeout_bound_report() ->
         {bigint, classify_timeout(id(1 bsl 80))},
         {queued_match_precedes_invalid, queued_match_precedes_invalid()},
         {max_32, classify_timeout(id((1 bsl 32) - 1))},
-        {bif_timers_wider, bif_timers_wider()}
+        {bif_timers_wider, bif_timers_wider()},
+        {abs_timer_bounds, abs_timer_bounds()}
     ].
 
 queued_match_precedes_invalid() ->
@@ -84,5 +86,29 @@ bif_timers_wider() ->
         is_reference(StartRef) andalso
         is_integer(SendRemaining) andalso
         is_integer(StartRemaining).
+
+%% An absolute BIF timer must name a time inside the monotonic clock's range
+%% (`parse_timeout_pos`): a past time after the clock's start fires at once,
+%% while a time before the start or past its end raises badarg. The rows are
+%% relative to `monotonic_time/1`, so they hold whatever the clock's origin.
+abs_timer_bounds() ->
+    Now = erlang:monotonic_time(millisecond),
+    [abs_timer(send_after, Now - 10),
+     abs_timer(start_timer, Now + (1 bsl 42)),
+     abs_timer(send_after, Now + 9223372036000),
+     abs_timer(start_timer, Now - (1 bsl 40)),
+     abs_timer(send_after, not_a_time)].
+
+abs_timer(Bif, Time) ->
+    try erlang:Bif(id(Time), self(), abs_timer_probe, [{abs, true}]) of
+        Ref ->
+            _ = erlang:cancel_timer(Ref),
+            receive {timeout, Ref, abs_timer_probe} -> ok; abs_timer_probe -> ok
+            after 0 -> ok
+            end,
+            accepted
+    catch
+        error:badarg -> badarg
+    end.
 
 id(Value) -> Value.

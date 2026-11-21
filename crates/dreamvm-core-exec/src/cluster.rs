@@ -4421,10 +4421,16 @@ fn eval_start_or_send_timer_bif<'code>(
     let Some(raw_time) = time_w.as_small() else {
         return fail(env, Some("time"));
     };
-    // A relative time may reach the end of the monotonic clock
-    // (`parse_timeout_pos`), unlike a `receive ... after`, which stops at 32 bits.
+    // `parse_timeout_pos`: a time must fall inside the monotonic clock's range,
+    // unlike a `receive ... after`, which stops at 32 bits. The timer clock and
+    // `erlang:monotonic_time/1` count from one epoch, which is where OTP's internal
+    // clock stands at `ERTS_MONOTONIC_BEGIN`, so an absolute time maps to
+    // `[BEGIN, END]` as `0 ..= END - BEGIN` and a relative one also spends the
+    // time already elapsed.
+    let span_ms = MONOTONIC_END_MS - MONOTONIC_BEGIN_MS;
     let now_ms = i64::try_from(kctx.dir.current_clock_ms()).unwrap_or(i64::MAX);
-    if !abs && !(0..=MONOTONIC_END_MS - MONOTONIC_BEGIN_MS - now_ms).contains(&raw_time) {
+    let max_ms = if abs { span_ms } else { span_ms - now_ms };
+    if !(0..=max_ms).contains(&raw_time) {
         return fail(env, Some("time"));
     }
     if dest_w.as_pid().is_none() && dest_w.as_atom().is_none() {
