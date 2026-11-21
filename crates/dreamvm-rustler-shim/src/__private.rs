@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::panic::RefUnwindSafe;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use dreamvm_core_bif::compat_v1_shim::{ExcClass, raise_cold_raw};
+use dreamvm_core_bif::compat_v1_shim::{ExcClass, await_dirty_bif_ret, raise_cold_raw};
 use dreamvm_core_bif::nif_rustler_bridge::{
     CoreRustlerRuntimeAdapter, CoreVmRustlerCallbacks, CoreVmRustlerLease, DetachedTermSlab,
 };
@@ -14,8 +14,9 @@ use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_word::{ATOM_ERROR, RawWord};
 
 use crate::core_rustler::runtime::{
-    CoreModuleNifLoader, CoreProcessHost, CoreResourceDomain, DirtyCallOpts, DirtyResumeStatus,
-    run_core_nif_with_exception, run_dirty_core_nif,
+    CoreModuleNifLoader, CoreProcessHost, CoreResourceDomain, DirtyCallOpts, DirtyCoreNifOutcome,
+    DirtyResumeStatus, resume_dirty_core_nif_on_caller, run_core_nif_with_exception,
+    run_dirty_core_nif, spawn_dirty_core_nif,
 };
 use crate::{Encoder, Env, Error, NifResult, OwnedBinary, Resource, Return, SchedulerFlags, Term};
 
@@ -155,6 +156,36 @@ impl NifReturnable for Return<'_> {
 struct AttachedCoreVmState {
     domain: Arc<CoreResourceDomain>,
     callbacks: CoreVmRustlerCallbacks,
+    /// The dirty job of each caller parked on one, keyed by its pid word.
+    dirty_calls: Mutex<HashMap<RawWord, DirtyCall>>,
+}
+
+/// A caller's dirty NIF job: still running off the scheduler, or finished with
+/// an outcome its re-run call takes.
+enum DirtyCall {
+    Running,
+    Finished(DirtyCoreNifOutcome),
+}
+
+impl AttachedCoreVmState {
+    /// Records a finished job and wakes its parked caller. A caller that exited
+    /// meanwhile has no entry, and its outcome is dropped here with the
+    /// resource and binary references it held.
+    fn finish_dirty_call(&self, caller: RawWord, outcome: DirtyCoreNifOutcome) {
+        let discarded = {
+            let mut calls = self.dirty_calls.lock().unwrap_or_else(|e| e.into_inner());
+            match calls.get_mut(&caller) {
+                Some(call @ DirtyCall::Running) => {
+                    *call = DirtyCall::Finished(outcome);
+                    None
+                }
+                _ => Some(outcome),
+            }
+        };
+        if discarded.is_none() {
+            let _ = (self.callbacks.dirty_done)(caller);
+        }
+    }
 }
 
 static ATTACHED_VM_HOSTS: LazyLock<Mutex<HashMap<usize, Weak<AttachedCoreVmState>>>> =
@@ -291,29 +322,75 @@ where
                 run_core_nif_with_exception(env.ctx, &domain, None, args, &mut raised_out, nif_fn)
             }
         },
-        SchedulerFlags::DirtyCpu | SchedulerFlags::DirtyIo => {
-            let caller_pid = env.self_pid.as_pid().map(|_| env.self_pid);
-            let caller_alive = match (&vm_opt, caller_pid) {
-                (Some(vm_state), Some(pid)) => (vm_state.callbacks.is_alive)(pid),
-                _ => true,
-            };
-            let status = run_dirty_core_nif(
-                DirtyCallOpts {
-                    flags: schedule,
-                    caller_pid,
-                    caller_alive_on_resume: caller_alive,
-                },
-                env.ctx,
-                &domain,
-                args,
-                &mut raised_out,
-                nif_fn,
-            );
-            match status {
-                DirtyResumeStatus::Delivered(r) => r,
-                DirtyResumeStatus::CallerDeadDiscarded => BifRet::err(BifErr::BadArg),
+        SchedulerFlags::DirtyCpu | SchedulerFlags::DirtyIo => match &vm_opt {
+            // The caller parks while its job runs off the scheduler, and the stub
+            // re-runs on completion to take the result.
+            Some(vm_state) if env.self_pid.as_pid().is_some() => {
+                let caller = env.self_pid;
+                let finished = {
+                    let mut calls = vm_state
+                        .dirty_calls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match calls.remove(&caller) {
+                        Some(DirtyCall::Finished(outcome)) => Some(outcome),
+                        Some(DirtyCall::Running) => {
+                            calls.insert(caller, DirtyCall::Running);
+                            return await_dirty_bif_ret();
+                        }
+                        None => {
+                            calls.insert(caller, DirtyCall::Running);
+                            None
+                        }
+                    }
+                };
+                let Some(outcome) = finished else {
+                    let state = Arc::clone(vm_state);
+                    let _ = spawn_dirty_core_nif(
+                        schedule,
+                        env.ctx,
+                        &domain,
+                        Some(caller),
+                        args,
+                        nif_fn,
+                        move |outcome| state.finish_dirty_call(caller, outcome),
+                    );
+                    return await_dirty_bif_ret();
+                };
+                match resume_dirty_core_nif_on_caller(
+                    env.ctx,
+                    &domain,
+                    true,
+                    outcome,
+                    &mut raised_out,
+                ) {
+                    DirtyResumeStatus::Delivered(r) => r,
+                    DirtyResumeStatus::CallerDeadDiscarded => {
+                        unreachable!("a re-run call has a live caller")
+                    }
+                }
             }
-        }
+            // A host without BEAM schedulers runs the job to completion here.
+            _ => {
+                let caller_pid = env.self_pid.as_pid().map(|_| env.self_pid);
+                let status = run_dirty_core_nif(
+                    DirtyCallOpts {
+                        flags: schedule,
+                        caller_pid,
+                        caller_alive_on_resume: true,
+                    },
+                    env.ctx,
+                    &domain,
+                    args,
+                    &mut raised_out,
+                    nif_fn,
+                );
+                match status {
+                    DirtyResumeStatus::Delivered(r) => r,
+                    DirtyResumeStatus::CallerDeadDiscarded => BifRet::err(BifErr::BadArg),
+                }
+            }
+        },
     };
 
     if domain.has_pending_callbacks() {
@@ -455,6 +532,14 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
     }
 
     fn on_actor_exit(&self, dead_pid: RawWord) {
+        // A running job finds no entry and drops its outcome when it finishes.
+        let finished = self
+            .state
+            .dirty_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&dead_pid);
+        drop(finished);
         self.state.domain.notify_process_exit(dead_pid);
         let _ = self.state.domain.drain_callbacks();
     }
@@ -483,7 +568,11 @@ fn attach_core_rustler_vm_impl(
         send_cb(target_pid, slab)
     })));
 
-    let state = Arc::new(AttachedCoreVmState { domain, callbacks });
+    let state = Arc::new(AttachedCoreVmState {
+        domain,
+        callbacks,
+        dirty_calls: Mutex::new(HashMap::new()),
+    });
     ATTACHED_VM_HOSTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

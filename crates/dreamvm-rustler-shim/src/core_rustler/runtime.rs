@@ -1104,21 +1104,24 @@ pub enum DirtyResumeStatus<'call> {
 }
 
 /// Detach `args` from `ctx` on the scheduler thread and spawn a `DirtyCpu` or `DirtyIo`
-/// worker thread executing `nif_fn` over a worker-local `DetachedArena`.
+/// worker thread executing `nif_fn` over a worker-local `DetachedArena`. The worker
+/// hands its outcome to `complete`; the scheduler thread does not wait for it.
 ///
 /// # Panics
 ///
 /// Panics if `flags` is `SchedulerFlags::Normal` or if OS thread creation fails.
-pub fn spawn_dirty_core_nif<'call, F>(
+pub fn spawn_dirty_core_nif<'call, F, C>(
     flags: SchedulerFlags,
     ctx: &mut BifCtx<'call>,
     domain: &Arc<CoreResourceDomain>,
     caller_pid: Option<RawWord>,
     args: &[BifVal<'call>],
     nif_fn: F,
-) -> JoinHandle<DirtyCoreNifOutcome>
+    complete: C,
+) -> JoinHandle<()>
 where
     F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
+    C: FnOnce(DirtyCoreNifOutcome) + Send + 'static,
 {
     let thread_tag = match flags {
         SchedulerFlags::DirtyCpu => "dream-dirty-cpu",
@@ -1154,9 +1157,10 @@ where
         .spawn(move || {
             let _caught = CaughtDispatch::new();
             let Ok(arg_slabs) = detached_args else {
-                return DirtyCoreNifOutcome::BadArg;
+                complete(DirtyCoreNifOutcome::BadArg);
+                return;
             };
-            with_core_resource_domain(&domain, || {
+            let outcome = with_core_resource_domain(&domain, || {
                 dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
                     let mut worker_arena = DetachedArena::with_atoms_and_resources(
                         Arc::clone(&domain.atoms),
@@ -1276,7 +1280,8 @@ where
                     worker_arena.clear();
                     out
                 })
-            })
+            });
+            complete(outcome);
         })
         .expect("spawning dirty NIF worker thread succeeded")
 }
@@ -1350,7 +1355,9 @@ pub struct DirtyCallOpts {
     pub caller_alive_on_resume: bool,
 }
 
-/// Convenience end-to-end helper running a dirty NIF on a worker thread and resuming on `ctx`.
+/// Run a dirty NIF on a worker thread and resume it on `ctx`, blocking the calling
+/// thread until the worker finishes. Only a host without BEAM schedulers may block
+/// this way; an attached VM parks the caller instead.
 pub fn run_dirty_core_nif<'call, F>(
     opts: DirtyCallOpts,
     ctx: &mut BifCtx<'call>,
@@ -1362,8 +1369,20 @@ pub fn run_dirty_core_nif<'call, F>(
 where
     F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
 {
-    let handle = spawn_dirty_core_nif(opts.flags, ctx, domain, opts.caller_pid, args, nif_fn);
-    let outcome = handle.join().unwrap_or(DirtyCoreNifOutcome::Panicked);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = spawn_dirty_core_nif(
+        opts.flags,
+        ctx,
+        domain,
+        opts.caller_pid,
+        args,
+        nif_fn,
+        move |outcome| {
+            let _ = sender.send(outcome);
+        },
+    );
+    let outcome = receiver.recv().unwrap_or(DirtyCoreNifOutcome::Panicked);
+    let _ = handle.join();
     resume_dirty_core_nif_on_caller(
         ctx,
         domain,

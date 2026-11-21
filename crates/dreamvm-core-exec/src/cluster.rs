@@ -7040,6 +7040,13 @@ impl SchedulerShard {
                     }
                 }
             }
+            if term_reason.is_some()
+                && !batch.is_empty()
+                && let Some(Some(ps)) = self.slot_arcs.get(idx)
+            {
+                // `batch` is reversed, so popping yields arrival order.
+                ps.return_unfolded(core::iter::from_fn(|| batch.pop()));
+            }
             batch.clear();
             if self.drain_signals.capacity() < batch.capacity() {
                 self.drain_signals = batch;
@@ -7509,6 +7516,25 @@ impl SchedulerShard {
                         self.sync_pid_slot_telemetry(actor, slot_idx);
                     }
                     self.load_binary_waiters.push((lbin_mod, slot_idx));
+                } else if outcome.payload == crate::beam_ops::DIRTY_NIF_WAIT_TRAP {
+                    // `DirtyNifDone` wakes a parked caller; a job that finished during
+                    // the parking turn left its completion for this check.
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                        let done = actor
+                            .exec
+                            .cold_suspended
+                            .as_mut()
+                            .is_some_and(|c| core::mem::take(&mut c.dirty_nif_done));
+                        if done {
+                            actor.hot.status = ActorStatus::Runnable;
+                            self.run_queue.push_back(slot_idx);
+                        } else {
+                            actor.hot.status = ActorStatus::WaitingRecv;
+                        }
+                    }
+                    if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
+                        self.sync_pid_slot_telemetry(actor, slot_idx);
+                    }
                 } else if outcome.payload == PROCESS_INFO_WAIT_TRAP {
                     // The reply's fold makes the process runnable again; a reply
                     // folded already leaves it runnable now.

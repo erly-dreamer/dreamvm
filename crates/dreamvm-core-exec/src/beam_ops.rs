@@ -820,6 +820,9 @@ pub enum CoreBifFailure {
         reason: RawWord,
         is_nif_error: bool,
     },
+    /// A dirty NIF job is running for this call: park, then re-run the call.
+    /// Only a NIF stub (`nif_start`) reaches a dirty NIF.
+    AwaitDirty,
 }
 
 fn alloc_ascii_charlist_in_heap(heap: &mut dreamvm_core_heap::HeapMut<'_>, s: &str) -> RawWord {
@@ -990,6 +993,8 @@ fn eval_core_bif_slot(
                         return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                     };
                     match *cold {
+                        BifColdOutcome::NotHandled => return None,
+                        BifColdOutcome::AwaitDirty => return Some(Err(CoreBifFailure::AwaitDirty)),
                         BifColdOutcome::Exception {
                             class,
                             reason_detached_or_raw,
@@ -1074,6 +1079,7 @@ fn eval_core_bif_slot(
                 is_nif_error,
             }))
         }
+        Err(CoreBifFailure::AwaitDirty) => Some(Err(CoreBifFailure::AwaitDirty)),
     }
 }
 
@@ -1142,6 +1148,10 @@ pub fn try_eval_jit_core_bif_fast(
                     return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                 };
                 match *cold {
+                    BifColdOutcome::NotHandled => return None,
+                    BifColdOutcome::AwaitDirty => {
+                        unreachable!("a dirty NIF is reached only through its NIF stub")
+                    }
                     BifColdOutcome::Exception {
                         class,
                         reason_detached_or_raw,
@@ -1226,6 +1236,7 @@ pub fn finish_jit_core_bif_failure(
                 gc_turn_roots(env, Some(&ov), 0);
                 *reason = env.saved_words.pop().unwrap_or(*reason);
             }
+            CoreBifFailure::AwaitDirty => {}
         }
     }
     *env.reductions_left = env.reductions_left.saturating_sub(1);
@@ -1397,6 +1408,9 @@ pub fn eval_bif_site_with_kernel(
                 } else {
                     Err(reason)
                 }
+            }
+            Err(CoreBifFailure::AwaitDirty) => {
+                unreachable!("a dirty NIF is reached only through its NIF stub")
             }
         };
     }
@@ -3485,6 +3499,9 @@ fn raise_core_bif_failure(
     arity_u: usize,
 ) -> Result<Option<usize>, TurnOutcome> {
     match failure {
+        CoreBifFailure::AwaitDirty => {
+            unreachable!("a dirty NIF is reached only through its NIF stub")
+        }
         CoreBifFailure::Fast(err, culprit) => {
             let base = env.saved_words.len();
             env.saved_words.extend_from_slice(&args_copy[..arity_u]);
@@ -3532,6 +3549,9 @@ fn raise_core_bif_failure(
         }
     }
 }
+
+/// Trap payload of a process parked on its own running dirty NIF job.
+pub(crate) const DIRTY_NIF_WAIT_TRAP: u64 = u64::from_be_bytes(*b"DIRTYNIF");
 
 /// Evaluates `nif_start` (`Opcode::BNop` with `flags == 1`) at the entry of a `.beam` NIF stub.
 /// If a public or `PrivateNif` `CoreBifRegistry` entry exists for `(module.name_atom, fun_atom, arity)`,
@@ -3582,6 +3602,17 @@ pub fn eval_nif_start_with_kernel(
 
     *reds = reds.saturating_sub(1 + dreamvm_core_bif::registry::take_extra_reductions());
     match core_res {
+        // The process parks off the scheduler while its dirty job runs, so other
+        // processes, signals, and exits proceed (`erl_nif.c` `schedule_dirty_*`).
+        // The stub re-runs on completion and takes the job's result.
+        Err(CoreBifFailure::AwaitDirty) => {
+            *env.pc = pc as u32;
+            *env.reductions_left = *reds;
+            Err(TurnOutcome {
+                kind: dreamvm_core_actor::TurnKind::Trap,
+                payload: DIRTY_NIF_WAIT_TRAP,
+            })
+        }
         Ok(val) => {
             if exceeds_max_heap_kill(env) {
                 *env.pc = pc as u32;

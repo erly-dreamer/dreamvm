@@ -617,6 +617,9 @@ pub enum SignalEnvelope {
     ProcessInfoReply {
         result: DetachedTerm,
     },
+    /// A dirty NIF job this process started has finished off the scheduler. The
+    /// process re-runs the parked call, which takes the job's result.
+    DirtyNifDone,
     PollHome,
 }
 
@@ -965,6 +968,19 @@ impl PidSlot {
     }
 
     #[inline]
+    /// Puts back, ahead of later arrivals, signals a drain took that the owner
+    /// stopped folding because one of them ended it. Its exit then answers them in
+    /// arrival order with the rest of the queue (`erts_proc_sig_handle_exit`).
+    pub fn return_unfolded(&self, unfolded: impl IntoIterator<Item = SignalEnvelope>) {
+        let mut guard = self.inbox.lock().unwrap();
+        let later = core::mem::replace(&mut *guard, Vec::new_in(OriginAlloc::new()));
+        guard.extend(unfolded);
+        guard.extend(later);
+        if !guard.is_empty() {
+            self.has_signals.store(true, Ordering::Release);
+        }
+    }
+
     pub fn drain_into(&self, out: &mut Vec<SignalEnvelope, OriginAlloc<Processes>>) {
         if !self.has_signals.load(Ordering::Acquire) {
             return;
@@ -3004,6 +3020,7 @@ impl PidSlotDirectory {
                 | SignalEnvelope::SetGroupLeader { .. }
                 | SignalEnvelope::AliasExit { .. }
                 | SignalEnvelope::ProcessInfoReply { .. }
+                | SignalEnvelope::DirtyNifDone
                 | SignalEnvelope::Suspend(
                     SuspendSignal::Demonitor { .. } | SuspendSignal::SuspendeeGone { .. },
                 )
@@ -3903,6 +3920,24 @@ pub fn fold_signal_into_actor(
             );
             if woke {
                 actor.hot.status = ActorStatus::Runnable;
+            }
+            SignalFoldResult::KeepRunning { woke }
+        }
+        SignalEnvelope::DirtyNifDone => {
+            // A parked caller re-runs now. One still finishing the turn that
+            // started the job keeps the completion for its park to observe.
+            let woke = matches!(
+                actor.hot.status,
+                ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
+            );
+            if woke {
+                actor.hot.status = ActorStatus::Runnable;
+            } else {
+                actor
+                    .exec
+                    .cold_suspended
+                    .get_or_insert_with(crate::ColdSuspendedState::new_empty)
+                    .dirty_nif_done = true;
             }
             SignalFoldResult::KeepRunning { woke }
         }

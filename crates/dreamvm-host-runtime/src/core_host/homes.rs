@@ -5326,6 +5326,7 @@ impl CoreVm {
             let dir_whereis = Arc::clone(&dir);
             let atoms_whereis = Arc::clone(&atoms);
             let dir_send = Arc::clone(&dir);
+            let dir_dirty = Arc::clone(&dir);
             let node_str = node_atom.as_str().to_owned();
             let res_key = shared_resources.table_id();
             let lease: Option<Arc<dyn CoreVmRustlerLease>> = attach_core_rustler_vm(
@@ -5349,6 +5350,9 @@ impl CoreVm {
                                 payload: det,
                             },
                         )
+                    }),
+                    dirty_done: Arc::new(move |pid| {
+                        dir_dirty.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
                     }),
                     local_node: Arc::new(move || node_str.clone()),
                 },

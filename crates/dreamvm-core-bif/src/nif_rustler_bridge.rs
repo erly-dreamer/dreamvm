@@ -4101,6 +4101,8 @@ pub struct CoreVmRustlerCallbacks {
     pub is_alive: Arc<dyn Fn(RawWord) -> bool + Send + Sync>,
     pub whereis: WhereisLookupFn,
     pub send_slab: Arc<dyn Fn(RawWord, DetachedTermSlab) -> bool + Send + Sync>,
+    /// Wakes a process parked on its dirty NIF job; `false` when it is gone.
+    pub dirty_done: Arc<dyn Fn(RawWord) -> bool + Send + Sync>,
     pub local_node: Arc<dyn Fn() -> String + Send + Sync>,
 }
 

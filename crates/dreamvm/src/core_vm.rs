@@ -2216,6 +2216,7 @@ fn attach_rustler_lease_to_core_vm(
     let lits_send = Arc::clone(shared_lits);
     let dir_node = Arc::clone(dir);
     let atoms_node = Arc::clone(atoms);
+    let dir_dirty = Arc::clone(dir);
 
     let callbacks = CoreVmRustlerCallbacks {
         atoms: Arc::clone(atoms),
@@ -2279,6 +2280,9 @@ fn attach_rustler_lease_to_core_vm(
                 },
             );
             true
+        }),
+        dirty_done: Arc::new(move |pid| {
+            dir_dirty.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
         }),
         local_node: Arc::new(move || {
             atoms_node

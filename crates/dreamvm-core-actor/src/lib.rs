@@ -1510,6 +1510,8 @@ pub struct ColdSuspendedState {
     pub process_info_wait: Option<RawWord>,
     /// That reply, once it arrives, for the re-run call to take.
     pub process_info_reply: Option<DetachedTerm>,
+    /// A dirty NIF job finished before this process parked on it.
+    pub dirty_nif_done: bool,
     /// Suspender side of `suspend_process/1,2`: each suspendee and this process's
     /// outstanding suspend count on it (`ERTS_MON_TYPE_SUSPEND` origin monitors).
     pub suspendees: Vec<(RawWord, u32), OriginAlloc<Processes>>,
@@ -1563,6 +1565,7 @@ impl ColdSuspendedState {
                 pending_gc_traces: Vec::new_in(OriginAlloc::new()),
                 process_info_wait: None,
                 process_info_reply: None,
+                dirty_nif_done: false,
                 suspendees: Vec::new_in(OriginAlloc::new()),
                 suspended_by: Vec::new_in(OriginAlloc::new()),
                 suspend_prior_status: ActorStatus::Runnable,

@@ -108,6 +108,14 @@ pub fn take_pending_cold_outcome() -> Option<Box<BifColdOutcome>> {
     PENDING_COLD_OUTCOME.with(|cell| cell.borrow_mut().take())
 }
 
+/// Returns the outcome that parks the caller on its running dirty NIF job
+/// ([`BifColdOutcome::AwaitDirty`]).
+#[must_use]
+pub fn await_dirty_bif_ret<'call>() -> BifRet<'call> {
+    stash_pending_cold_outcome(Box::new(BifColdOutcome::AwaitDirty));
+    CompatOutcome::cold_bif_ret()
+}
+
 #[cold]
 #[inline(never)]
 fn stash_pending_cold_outcome(cold: Box<BifColdOutcome>) {
@@ -432,6 +440,9 @@ pub enum BifColdOutcome {
         spec: Option<CompatExceptionSpec>,
     },
     Yield(Box<dyn CoreYieldingBif>),
+    /// The call started a dirty NIF job off the scheduler. The caller parks until
+    /// the job signals completion, then the same call runs again to take its result.
+    AwaitDirty,
 }
 
 impl fmt::Debug for BifColdOutcome {
@@ -450,6 +461,7 @@ impl fmt::Debug for BifColdOutcome {
                 .field("spec", spec)
                 .finish(),
             Self::Yield(_) => f.write_str("Yield(<CoreYieldingBif>)"),
+            Self::AwaitDirty => f.write_str("AwaitDirty"),
         }
     }
 }
