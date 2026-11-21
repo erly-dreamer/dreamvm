@@ -3173,6 +3173,20 @@ impl CodeServer {
         )
     }
 
+    /// Every session's breakpoint on a current function, newest first, or
+    /// `None` when no such function is loaded.
+    pub fn function_breakpoints(
+        &self,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+    ) -> Option<Vec<Arc<breakpoints::SessionBreakpoint>>> {
+        let slot = self.slots.get(&mod_atom)?;
+        let (_, curr_mod) = slot.curr.as_ref()?;
+        curr_mod.find_function(fun_atom, arity)?;
+        Some(self.breakpoints.of_function((mod_atom, fun_atom, arity)))
+    }
+
     /// Per-module `ModuleEpoch` value (`0` if `curr` is `None`, e.g. uninstalled or `delete_module`).
     #[inline]
     pub fn module_epoch_of(&self, name_atom: u32) -> u64 {

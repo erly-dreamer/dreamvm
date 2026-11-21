@@ -86,6 +86,13 @@ releases the finished round and starts the next, and
 and answers with its pid, or cleans a port at once. Only the cleaner may send
 that signal; any other caller gets `notsup`.
 
+`trace:session_info/1` lists the sessions that trace a process, a port or a
+function, or that have an event class on (`send`, `'receive'`,
+`new_processes`, `new_ports`, `on_load`, or `all` of them), oldest session
+first and the legacy one last, as `trace_info` answers without a session. A
+function's list gives its local breakpoints' sessions, then its `global`
+one's. Another process answers for itself, as it does for `trace_info/2`.
+
 `erlang:trace_delivered/1` returns a fresh reference, then posts a barrier to
 every scheduler, as OTP's `trace_delivered_1` does. Each scheduler
 acknowledges between turns, after the trace messages of every turn it already

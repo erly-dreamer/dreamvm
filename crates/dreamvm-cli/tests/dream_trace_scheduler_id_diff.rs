@@ -31,6 +31,7 @@ main() ->
                   true = port_command(Port, <<"x">>),
                   receive {Port, {data, _}} -> ok end,
                   erlang:garbage_collect(),
+                  Me ! done,
                   receive stop -> ok end
               end),
     1 = erlang:trace(P, true, [send, call, procs, garbage_collection, scheduler_id, strict_monotonic_timestamp]),
@@ -40,8 +41,11 @@ main() ->
     Sched = receive {sched, S} -> S end,
     Port = receive {port, Pt} -> Pt end,
     1 = erlang:trace(Port, true, ['receive', scheduler_id]),
-    timer:sleep(100),
+    receive done -> ok end,
+    MRef = erlang:monitor(process, P),
     P ! stop,
+    %% The exit event and the DOWN both come from P, so the DOWN follows it.
+    receive {'DOWN', MRef, process, P, _} -> ok end,
     Msgs = collect([]),
     [line(atom_to_list(element(3, M)), shape(M, Sched)) || M <- Msgs, element(2, M) =:= P],
     line("port_flags", erlang:trace_info(Port, flags)),

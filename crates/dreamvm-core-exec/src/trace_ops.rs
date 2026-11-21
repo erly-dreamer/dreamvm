@@ -2453,6 +2453,13 @@ pub fn try_eval_trace_or_reg_bif<'code>(
                 args,
             ))
         }
+        // `trace:session_info/1`: which sessions trace something.
+        ("erts_internal", "trace_info", 3)
+            if env.regs[0].as_atom() == env.atoms.map(|a| a.intern("any")) =>
+        {
+            let (what, key) = (env.regs[1], env.regs[2]);
+            Some(eval_session_info(env, kctx, pc, *reds, what, key))
+        }
         ("erts_internal", "trace_info", 3) if is_event_atom(env, env.regs[1]) => {
             let session = if env.regs[0].as_atom() == env.atoms.map(|a| a.intern("legacy")) {
                 None
@@ -2702,6 +2709,7 @@ fn trace_flag_mask(name: &str) -> u32 {
         "arity" => tf::TF_ARITY,
         "return_to" => tf::TF_RETURN_TO,
         "silent" => tf::TF_SILENT,
+        "scheduler_id" => tf::TF_SCHED_NO,
         "procs" => tf::TF_PROCS,
         "exiting" => tf::TF_EXITING,
         "send" => tf::TF_SEND,
@@ -2779,40 +2787,11 @@ fn eval_erlang_trace(
                 ));
             };
             otp_mask |= bit;
-            match name.as_str() {
-                "call" => mask |= actor_trace_flags::TF_CALL,
-                "arity" => mask |= actor_trace_flags::TF_ARITY,
-                "return_to" => mask |= actor_trace_flags::TF_RETURN_TO,
-                "procs" => mask |= actor_trace_flags::TF_PROCS,
-                "exiting" => mask |= actor_trace_flags::TF_EXITING,
-                "send" => mask |= actor_trace_flags::TF_SEND,
-                "receive" => mask |= actor_trace_flags::TF_RECEIVE,
-                "garbage_collection" => mask |= actor_trace_flags::TF_GARBAGE_COLLECTION,
-                "running" => mask |= actor_trace_flags::TF_RUNNING,
-                "running_procs" => mask |= actor_trace_flags::TF_RUNNING_PROCS,
-                "set_on_spawn" => mask |= actor_trace_flags::TF_SET_ON_SPAWN,
-                "set_on_first_spawn" => mask |= actor_trace_flags::TF_SET_ON_FIRST_SPAWN,
-                "set_on_link" => mask |= actor_trace_flags::TF_SET_ON_LINK,
-                "set_on_first_link" => mask |= actor_trace_flags::TF_SET_ON_FIRST_LINK,
-                "timestamp" => {
-                    mask = (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_NOW;
-                }
-                "monotonic_timestamp" => {
-                    mask = (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_MONO;
-                }
-                "strict_monotonic_timestamp" => {
-                    mask =
-                        (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_STRICT;
-                }
-                "all" => {
-                    mask |= actor_trace_flags::TF_ACTIVE_MASK
-                        | actor_trace_flags::TF_INHERIT_MASK
-                        | actor_trace_flags::TF_TS_NOW;
-                }
-                "silent" => mask |= actor_trace_flags::TF_SILENT,
-                "ports" | "running_ports" => {}
-                "scheduler_id" => mask |= actor_trace_flags::TF_SCHED_NO,
-                _ => unreachable!("validated by flags::flag_from_atom"),
+            let flag = trace_flag_mask(name.as_str());
+            if (flag & actor_trace_flags::TF_TS_MASK) != 0 && name != "all" {
+                mask = (mask & !actor_trace_flags::TF_TS_MASK) | flag;
+            } else {
+                mask |= flag;
             }
             continue;
         }
@@ -3835,8 +3814,273 @@ pub(crate) fn answer_trace_info(
     let atoms = env.atoms?;
     let [item, session_w] = crate::cluster::tuple2_elements(env.heap, ask)?;
     let item_name = atoms.resolve(item.as_atom()?)?;
+    if item_name == "session" {
+        return Some(own_sessions(env, dir, atoms));
+    }
     let session = session_w.as_small();
     Some(own_trace_info(env, dir, atoms, session, &item_name))
+}
+
+/// A session's weak reference `{Name, WeakId}`, `{legacy, default}` for the
+/// legacy one (`erts_make_trace_session_weak_ref`).
+fn session_weak_ref(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    name_atom: Option<u32>,
+    weak_id: Option<i64>,
+) -> RawWord {
+    let (name, id) = match weak_id {
+        None => (
+            atoms.intern("legacy"),
+            RawWord::atom(atoms.intern("default")),
+        ),
+        Some(id) => (name_atom.unwrap_or(0), RawWord::small(id)),
+    };
+    alloc_tuple_gc(env, &[RawWord::atom(name), id])
+}
+
+/// The list of `sessions`' weak references, in order.
+fn session_list(
+    env: &mut InterpTurnEnv<'_, '_>,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    atoms: &AtomTable,
+    sessions: &[Option<i64>],
+) -> RawWord {
+    let names: Vec<Option<u32>> = {
+        let registry = dir.trace_registry.lock().unwrap_or_else(|e| e.into_inner());
+        sessions
+            .iter()
+            .map(|s| {
+                s.and_then(|id| {
+                    registry
+                        .sessions
+                        .iter()
+                        .find(|t| t.weak_id == id)
+                        .map(|t| t.name_atom)
+                })
+            })
+            .collect()
+    };
+    let mut list = RawWord::nil();
+    for (&session, &name) in sessions.iter().zip(&names).rev() {
+        env.saved_words.push(list);
+        let weak = session_weak_ref(env, atoms, name, session);
+        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, weak, tail);
+    }
+    list
+}
+
+/// The sessions tracing the running process, oldest tracer entry first
+/// (`build_trace_sessions_term` over its newest-first tracer refs).
+fn own_sessions(
+    env: &mut InterpTurnEnv<'_, '_>,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    atoms: &AtomTable,
+) -> RawWord {
+    let mut sessions: Vec<Option<i64>> = env
+        .cold_suspended
+        .as_deref()
+        .map(|c| {
+            dreamvm_core_actor::tracers_with(c, u32::MAX)
+                .map(|(s, _, _)| s)
+                .collect()
+        })
+        .unwrap_or_default();
+    sessions.reverse();
+    session_list(env, dir, atoms, &sessions)
+}
+
+/// `erts_internal:trace_info(any, What, session)` (`trace:session_info/1`):
+/// the sessions tracing `What`, as `trace_info` answers without a session
+/// (`trace_info_sessions`, `trace_info_pid` and `trace_info_func_sessions`,
+/// erl_bif_trace.c).
+fn eval_session_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    what: RawWord,
+    key: RawWord,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let Some(atoms) = env.atoms else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let is_session_key = key == RawWord::atom(atoms.intern("session"));
+    let badarg = |env: &mut InterpTurnEnv<'_, '_>| {
+        Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ))
+    };
+    let answer =
+        |env: &mut InterpTurnEnv<'_, '_>, list: RawWord| Ok(alloc_tuple_gc(env, &[key, list]));
+    if let Some(name) = what.as_atom().and_then(|a| atoms.resolve(a)) {
+        if !is_session_key {
+            return badarg(env);
+        }
+        // The legacy session first, then the newest down to the oldest, consed
+        // into a list that reads oldest first, legacy last.
+        let sessions: Option<Vec<Option<i64>>> = {
+            let registry = kctx
+                .dir
+                .trace_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let all = registry
+                .sessions
+                .iter()
+                .map(|s| Some(s.weak_id))
+                .chain(core::iter::once(None));
+            let on_load = |s: Option<i64>| {
+                env.code_server
+                    .is_some_and(|cs| cs.on_load_request(s).is_on)
+            };
+            let new_procs = |s: Option<i64>| {
+                registry
+                    .new_procs
+                    .iter()
+                    .any(|t| t.session == s && t.flags != 0)
+            };
+            match name.as_str() {
+                "any" => Some(all.collect()),
+                "on_load" => Some(all.filter(|&s| on_load(s)).collect()),
+                "send" => Some(all.filter(|&s| registry.send_tracing_on(s)).collect()),
+                "receive" => Some(
+                    all.filter(|&s| registry.event_pattern(s, true).is_on())
+                        .collect(),
+                ),
+                "new" | "new_processes" => Some(all.filter(|&s| new_procs(s)).collect()),
+                "new_ports" => Some(
+                    all.filter(|&s| registry.new_ports_of(s).is_some_and(|t| t.flags != 0))
+                        .collect(),
+                ),
+                _ => None,
+            }
+        };
+        let Some(sessions) = sessions else {
+            return Err(raise_bif_cause(
+                env,
+                pc,
+                reds,
+                RawWord::atom(ATOM_BADARG),
+                Some("badopt"),
+            ));
+        };
+        let list = session_list(env, kctx.dir, atoms, &sessions);
+        return answer(env, list);
+    }
+    if what.as_pid().is_some() {
+        if !is_session_key {
+            return badarg(env);
+        }
+        if what == env.self_pid {
+            let list = own_sessions(env, kctx.dir, atoms);
+            return answer(env, list);
+        }
+        if !kctx.dir.is_alive(what) {
+            return Ok(RawWord::atom(ATOM_UNDEFINED));
+        }
+        // The process answers from its own state (`trace_info_tracee`).
+        if let Some(reply) = env
+            .cold_suspended
+            .as_mut()
+            .and_then(|c| c.process_info_reply.take())
+        {
+            let reply_w = reply.materialize_into(env.heap);
+            return match crate::cluster::tuple2_elements(env.heap, reply_w) {
+                Some([_, list]) => answer(env, list),
+                None if reply_w == RawWord::atom(ATOM_UNDEFINED) => Ok(reply_w),
+                None => answer(env, RawWord::nil()),
+            };
+        }
+        let ask = alloc_tuple_gc(env, &[key, RawWord::atom(atoms.intern("any"))]);
+        let items = DetachedTerm::from_owner(env.heap, ask);
+        return Err(crate::cluster::park_on_target_answer(
+            env,
+            kctx,
+            pc,
+            reds,
+            what,
+            items,
+            crate::cluster::TRACE_INFO_ASK,
+        ));
+    }
+    if what.as_port().is_some() {
+        let Some(tracers) = kctx.dir.subsystems().and_then(|s| s.port_tracing(what)) else {
+            return Ok(RawWord::atom(ATOM_UNDEFINED));
+        };
+        if !is_session_key {
+            return badarg(env);
+        }
+        let sessions: Vec<Option<i64>> = tracers
+            .iter()
+            .filter(|t| is_module_tracer(t.tracer) || kctx.dir.is_alive_or_open(t.tracer))
+            .map(|t| t.session)
+            .collect();
+        let list = session_list(env, kctx.dir, atoms, &sessions);
+        return answer(env, list);
+    }
+    if what.tag() == TAG_TUPLE || what == RawWord::EMPTY_TUPLE {
+        let mfa = env
+            .heap
+            .with_turn_read(what, |read, bw| {
+                if read.tuple_arity(bw)? != 3 {
+                    return None;
+                }
+                Some((
+                    read.tuple_element_1based(bw, 1)?.as_atom()?,
+                    read.tuple_element_1based(bw, 2)?.as_atom()?,
+                    read.tuple_element_1based(bw, 3)?.raw().as_small()?,
+                ))
+            })
+            .flatten();
+        let (Some((m, f, a)), true) = (mfa, is_session_key) else {
+            return badarg(env);
+        };
+        let Some(per_session) = u8::try_from(a)
+            .ok()
+            .and_then(|a| env.code_server?.function_breakpoints(m, f, a))
+        else {
+            return answer(env, RawWord::atom(ATOM_UNDEFINED));
+        };
+        // Local breakpoints first, then the export entry's `global` ones, each
+        // oldest first (`function_traced_by_sessions`).
+        let mut sessions: Vec<Option<i64>> = Vec::new();
+        for global in [false, true] {
+            sessions.extend(per_session.iter().rev().filter_map(|bp| {
+                let has = if global {
+                    bp.global.is_some()
+                } else {
+                    bp.local.is_some()
+                        || bp.meta.is_some()
+                        || bp.call_count.is_some()
+                        || bp.call_time.is_some()
+                        || bp.call_memory.is_some()
+                        || bp.debug
+                };
+                has.then_some(bp.session)
+            }));
+        }
+        let list = session_list(env, kctx.dir, atoms, &sessions);
+        return answer(env, list);
+    }
+    Err(raise_bif_cause(
+        env,
+        pc,
+        reds,
+        RawWord::atom(ATOM_BADARG),
+        Some("badopt"),
+    ))
 }
 
 /// The list `[{Key, Value}, ...]` of `rows` in order, keeping every value
