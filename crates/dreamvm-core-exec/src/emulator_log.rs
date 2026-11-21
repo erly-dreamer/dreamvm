@@ -7,9 +7,8 @@
 //! running when the scheduler builds them, so the terms are built on a scratch
 //! heap and sent detached.
 
-use dreamvm_core_actor::{Actor, DetachedTerm, ExecutionHome, MaxHeapSize};
+use dreamvm_core_actor::{Actor, DetachedTerm, MaxHeapSize};
 use dreamvm_core_heap::RegionOwner;
-use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, AtomTable, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
 };
@@ -29,7 +28,7 @@ impl Scratch {
     }
 
     fn push(&mut self, words: &[RawWord]) -> usize {
-        ensure_proc_vec_space(&mut self.heap.young, self.heap.young_top, words.len());
+        self.heap.reserve_young(words.len());
         let idx = self.heap.young_top;
         self.heap.young[idx..idx + words.len()].copy_from_slice(words);
         self.heap.young_top = idx + words.len();
@@ -58,11 +57,7 @@ impl Scratch {
 
     fn map(&mut self, pairs: &[(RawWord, RawWord)]) -> RawWord {
         // Enough room that the builder never spills: header, keys tuple, values.
-        ensure_proc_vec_space(
-            &mut self.heap.young,
-            self.heap.young_top,
-            2 * pairs.len() + 4,
-        );
+        self.heap.reserve_young(2 * pairs.len() + 4);
         match self
             .heap
             .with_heap_mut(|h| dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, pairs))
@@ -109,12 +104,12 @@ pub(crate) fn gc_info_values(heap: &RegionOwner, stack_words: usize) -> [usize; 
     let bin_words = |bytes: usize| bytes / core::mem::size_of::<RawWord>();
     [
         heap.old.len(),
-        heap.young.len(),
-        0,
+        heap.heap_block_words(),
+        heap.fragment_words,
         heap.young_mature_limit,
         stack_words,
         heap.old_top,
-        heap.young_top,
+        heap.heap_top_words(),
         bin_words(heap.bin_vheap_young),
         bin_words(heap.bin_vheap_limit),
         bin_words(heap.bin_vheap_old),
@@ -129,10 +124,7 @@ pub(crate) fn max_heap_size_report(
     atoms: &AtomTable,
 ) -> DetachedTerm {
     let heap = &actor.exec.heap;
-    let stack_words = match &actor.exec.home {
-        ExecutionHome::Beam(beam) => beam.saved_words.len() + beam.call_frames.len(),
-        _ => 0,
-    };
+    let stack_words = actor.stack_words();
     let total = max_heap_total_words(heap, stack_words);
     let gc_info = GC_INFO_KEYS
         .into_iter()

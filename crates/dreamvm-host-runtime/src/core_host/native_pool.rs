@@ -24,7 +24,6 @@ use dreamvm_core_actor::{
     TimerToken, TurnKind, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
     fold_signal_into_actor, rust_panic_exit_reason,
 };
-use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
     ATOM_DOWN, ATOM_NORMAL, ATOM_OK, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
@@ -678,11 +677,7 @@ fn drive_home_turn(
                         }));
                         let req_w = req_payload.materialize_into(&mut actor.exec.heap);
                         let alias_w = alloc_local_ref_on_owner(&mut actor.exec.heap, alias_ref);
-                        ensure_proc_vec_space(
-                            &mut actor.exec.heap.young,
-                            actor.exec.heap.young_top,
-                            7,
-                        );
+                        actor.exec.heap.reserve_young(7);
                         let from_idx = actor.exec.heap.young_top;
                         actor.exec.heap.young[from_idx] = RawWord::tuple_header(2);
                         actor.exec.heap.young[from_idx + 1] = pid;

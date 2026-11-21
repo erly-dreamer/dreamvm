@@ -1060,6 +1060,26 @@ impl<'m> LowerState<'m> {
         }
     }
 
+    /// Loads the stack's words in OTP's layout, `actor.y_top + ctx.call_depth` plus the
+    /// process's bottom continuation pointer, which heap checks count against the heap
+    /// block (`dreamvm_core_actor::stack_words`).
+    fn emit_stack_words(&self, bx: &mut FunctionBuilder<'_>) -> Value {
+        let y_top = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_actor,
+            OFF_ACTOR_Y_TOP,
+        );
+        let depth = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_CALL_DEPTH,
+        );
+        let frames = bx.ins().iadd(y_top, depth);
+        bx.ins().iadd_imm(frames, 1)
+    }
+
     /// Pushes a BEAM `CallFrame` inline into pre-extended `ctx.call_frames_ptr` slack,
     /// calling `rt_push_beam_frame` only when `call_depth >= call_frames_cap`.
     fn emit_push_beam_frame_inline(&mut self, bx: &mut FunctionBuilder<'_>, ret_pc: u32) {
@@ -2324,8 +2344,12 @@ impl<'m> LowerState<'m> {
                     );
                     let y_overflow = bx.ins().icmp(IntCC::UnsignedGreaterThan, new_y64, y_cap64);
 
+                    // The frame and the heap words come out of one block, checked
+                    // before the stack grows (`emit_allocate_heap`).
                     let cur_htop = bx.use_var(self.var_young_top);
-                    let next_htop = bx.ins().iadd_imm(cur_htop, heap_need as i64);
+                    let stack = self.emit_stack_words(bx);
+                    let used = bx.ins().iadd(cur_htop, stack);
+                    let next_htop = bx.ins().iadd_imm(used, (stack_need + heap_need) as i64);
                     let h_lim = bx.ins().load(
                         types::I32,
                         MemFlags::trusted(),
@@ -2413,7 +2437,9 @@ impl<'m> LowerState<'m> {
                 let heap_need = insn.a16() as u32;
                 let live_plus_one = (insn.b16() as u64) + 1;
                 let cur_ytop = bx.use_var(self.var_young_top);
-                let next_ytop = bx.ins().iadd_imm(cur_ytop, heap_need as i64);
+                let stack = self.emit_stack_words(bx);
+                let used = bx.ins().iadd(cur_ytop, stack);
+                let next_ytop = bx.ins().iadd_imm(used, heap_need as i64);
                 let limit = bx.ins().load(
                     types::I32,
                     MemFlags::trusted(),
@@ -4491,7 +4517,7 @@ impl JitEngine {
                         {
                             0
                         } else {
-                            actor.exec.heap.young.len() as u32
+                            actor.exec.heap.young_alloc_limit() as u32
                         };
                         actor.hot.y_top = beam.saved_words.len() as u32;
                         o
@@ -4527,7 +4553,7 @@ impl JitEngine {
                 {
                     0
                 } else {
-                    actor.exec.heap.young.len() as u32
+                    actor.exec.heap.young_alloc_limit() as u32
                 };
 
                 let raw_pair = {
@@ -4763,7 +4789,7 @@ impl JitEngine {
                     {
                         0
                     } else {
-                        actor.exec.heap.young.len() as u32
+                        actor.exec.heap.young_alloc_limit() as u32
                     };
                     actor.hot.y_top = match &actor.exec.home {
                         ExecutionHome::Beam(b) => b.saved_words.len() as u32,
@@ -5098,7 +5124,7 @@ impl SharedJitEngine {
                         {
                             0
                         } else {
-                            actor.exec.heap.young.len() as u32
+                            actor.exec.heap.young_alloc_limit() as u32
                         };
                         actor.hot.y_top = match &actor.exec.home {
                             ExecutionHome::Beam(b) => b.saved_words.len() as u32,

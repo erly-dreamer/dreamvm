@@ -1374,7 +1374,6 @@ pub enum TraceTs {
 /// time paired with the next `erlang:unique_integer([monotonic])`.
 pub fn alloc_trace_ts(owner: &mut RegionOwner, kind: TraceTs) -> RawWord {
     use dreamvm_core_heap::clock;
-    use dreamvm_core_heap::region::ensure_proc_vec_space;
     use dreamvm_core_word::{SPACE_YOUNG, TAG_TUPLE};
     let monotonic_ns = || {
         RawWord::small(
@@ -1396,7 +1395,7 @@ pub fn alloc_trace_ts(owner: &mut RegionOwner, kind: TraceTs) -> RawWord {
             RawWord::small(clock::next_monotonic_unique()),
         ],
     };
-    ensure_proc_vec_space(&mut owner.young, owner.young_top, 1 + elems.len());
+    owner.reserve_young(1 + elems.len());
     let idx = owner.young_top;
     owner.young[idx] = RawWord::tuple_header(elems.len());
     owner.young[idx + 1..=idx + elems.len()].copy_from_slice(&elems);
@@ -1956,6 +1955,16 @@ impl ProcessEffect {
     }
 }
 
+/// The words a BEAM stack of `saved_words` and `call_frames` occupies at the end of
+/// its heap block in OTP's layout: the saved `Y` registers, one continuation pointer
+/// per frame, and the `beam_normal_exit` pointer every process starts with
+/// (`erl_create_process`, erl_process.c).
+#[inline(always)]
+#[must_use]
+pub fn stack_words(saved_words: &[RawWord], call_frames: &[CallFrame]) -> usize {
+    saved_words.len() + call_frames.len() + 1
+}
+
 impl Actor {
     /// Whether this process runs or would return into the code with module id `mod_id`, as
     /// ERTS's `check_process_code` scans a process: the running code, its call and catch
@@ -1993,7 +2002,7 @@ impl Actor {
     pub fn set_group_leader(&mut self, leader: &DetachedTerm) {
         let leader_w = leader.materialize_into(&mut self.exec.heap);
         self.hot.young_top = self.exec.heap.young_used() as u32;
-        self.hot.young_limit = self.exec.heap.young_capacity() as u32;
+        self.hot.young_limit = self.exec.heap.young_alloc_limit() as u32;
         self.exec
             .cold_suspended
             .get_or_insert_with(ColdSuspendedState::new_empty)
@@ -2202,6 +2211,24 @@ impl Actor {
         INLINE_X_REGS + self.exec.x_ext.len()
     }
 
+    /// The words a BEAM process's stack occupies at the end of its heap block in
+    /// OTP's layout; see [`stack_words`].
+    #[must_use]
+    pub fn stack_words(&self) -> usize {
+        match &self.exec.home {
+            ExecutionHome::Beam(beam) => stack_words(&beam.saved_words, &beam.call_frames),
+            _ => 0,
+        }
+    }
+
+    /// Delivers `payload` as a message onto this process's heap, or into a heap
+    /// fragment when it does not fit above the stack and redzone
+    /// (`erts_try_alloc_message_on_heap`, erl_message.c).
+    pub fn materialize_message(&mut self, payload: DetachedTerm) -> RawWord {
+        let reserved = self.stack_words() + dreamvm_core_heap::region::S_REDZONE;
+        payload.materialize_message(&mut self.exec.heap, reserved)
+    }
+
     /// Widens the saved window to at least `window` registers (`nil`-filled).
     pub fn reserve_x_regs(&mut self, window: usize) {
         let window = window.min(MAX_X_REGS);
@@ -2332,7 +2359,7 @@ impl Actor {
             }
         }
         self.hot.young_top = self.exec.heap.young_used() as u32;
-        self.hot.young_limit = self.exec.heap.young_capacity() as u32;
+        self.hot.young_limit = self.exec.heap.young_alloc_limit() as u32;
         stats
     }
 
@@ -2733,7 +2760,7 @@ impl ActorTable {
             .heap
             .copy_term_from(&mut sender.exec.heap, payload);
         receiver.hot.young_top = receiver.exec.heap.young_used() as u32;
-        receiver.hot.young_limit = receiver.exec.heap.young_capacity() as u32;
+        receiver.hot.young_limit = receiver.exec.heap.young_alloc_limit() as u32;
         receiver.exec.mailbox.push_back(copied);
         receiver.wake_on_message(wheel)
     }

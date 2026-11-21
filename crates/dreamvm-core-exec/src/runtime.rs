@@ -196,7 +196,7 @@ pub fn poll_actor_turn_with_code(
     let consumed = reduction_budget.saturating_sub(actor.hot.reds);
     actor.hot.total_reds = actor.hot.total_reds.saturating_add(consumed as u64);
     actor.hot.young_top = actor.exec.heap.young_used() as u32;
-    actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+    actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
 
     match outcome.view() {
         TurnOutcomeView::Completed(val) => {

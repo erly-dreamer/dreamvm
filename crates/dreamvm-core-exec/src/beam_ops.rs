@@ -4281,7 +4281,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 *reds = reds.saturating_sub(1);
                 crate::trace_ops::run_gc_with_trace(env, kctx.as_deref_mut(), |e| {
                     e.live_x_regs().fill(RawWord::nil());
-                    gc_turn_roots_full(e, 0, true);
+                    gc_turn_roots_full(e, 0, false);
                 });
                 if exceeds_max_heap_kill(env) {
                     *env.pc = pc as u32;

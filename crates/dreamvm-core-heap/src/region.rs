@@ -23,6 +23,14 @@ use crate::origin_alloc::{Binary, OriginAlloc, Processes};
 const NO_FREE_BIN: u32 = u32::MAX;
 pub const DEFAULT_BIN_VHEAP_LIMIT: usize = 64 * 1024;
 
+/// Stack words below the stack top that runtime code leaves to the emulator,
+/// `S_REDZONE` (erl_vm.h), as OTP's x86-64 native-stack JIT (`[jit:ns]`) sets it.
+pub const S_REDZONE: usize = 3;
+
+/// Words OTP keeps free between a process's heap top and its stack, `S_RESERVED`
+/// (erl_vm.h): one continuation pointer (`CP_SIZE`) plus the redzone.
+pub const S_RESERVED: usize = 1 + S_REDZONE;
+
 pub type ProcWordVec = Vec<RawWord, OriginAlloc<Processes>>;
 pub type TrackedBinVec = Vec<u8, OriginAlloc<Binary>>;
 
@@ -1055,10 +1063,38 @@ impl Default for MaxHeapSize {
     }
 }
 
+/// A young-generation allocation point that [`RegionOwner::rewind_young`] returns to.
+#[derive(Clone, Copy, Debug)]
+pub struct YoungMark {
+    top: usize,
+    len: usize,
+    fragment_words: usize,
+    bin_vheap_young: usize,
+    needs_gc: bool,
+    gc_count: u64,
+}
+
+/// The young block a full sweep copies into.
+#[derive(Clone, Copy)]
+enum FullSweepBlock {
+    /// A block of this many words, grown to hold every survivor if smaller.
+    Words(usize),
+    /// A block of exactly the survivors plus `extra_words`.
+    Live { extra_words: usize },
+}
+
 /// Generational per-actor memory owner backed by `Vec<RawWord, OriginAlloc<Processes>>`.
+///
+/// `young` holds the process's heap block (OTP `HEAP_SIZE`) and the heap fragments
+/// (`MBUF_SIZE`) that data which did not fit the block went into. `young_top` bumps over
+/// both, so heap and fragment words interleave below it; `fragment_words` counts the
+/// fragment words, and the block is the rest of `young`. A collection absorbs every
+/// fragment into a new block of exactly the size OTP picks.
 pub struct RegionOwner {
     pub young: ProcWordVec,
     pub young_top: usize,
+    /// Words of `young[..young_top]` that sit in heap fragments rather than the block.
+    pub fragment_words: usize,
     pub young_mature_limit: usize,
     pub spare_young: ProcWordVec,
     pub old: ProcWordVec,
@@ -1104,6 +1140,7 @@ impl RegionOwner {
         Self {
             young: alloc_zeroed_proc_vec(young_cap),
             young_top: 0,
+            fragment_words: 0,
             young_mature_limit: 0,
             spare_young: alloc_zeroed_proc_vec(young_cap),
             old: alloc_zeroed_proc_vec(old_cap),
@@ -1123,33 +1160,104 @@ impl RegionOwner {
         }
     }
 
-    /// Words this heap has allocated since it was created, as `call_memory`
-    /// counts them (`get_allocated_words`, beam_bp.c): what each collection
-    /// found allocated since the one before, plus what has come since.
-    #[inline]
-    pub fn allocated_words(&self) -> u64 {
-        self.allocated_before_gc + self.young_top.saturating_sub(self.young_high_water) as u64
-    }
-
-    /// Adds `words` (or with a negative count, takes them away) to what
-    /// [`Self::allocated_words`] reports, for an operation whose heap
-    /// allocation on OTP differs from DREAM's.
-    pub fn adjust_allocated_words(&mut self, words: i64) {
-        self.allocated_before_gc = self.allocated_before_gc.saturating_add_signed(words);
-    }
-
-    /// Counts the words allocated since the previous collection as one leaves
-    /// `survivors` words on `young`.
-    fn note_collected_allocation(&mut self, survivors: usize) {
-        self.allocated_before_gc += self.young_top.saturating_sub(self.young_high_water) as u64;
-        self.young_high_water = survivors;
-    }
-
-    /// Resizes the young block to `words`, which must hold its live data.
+    /// Resizes the heap block to `words`, which must hold its live data. Only a
+    /// collection, which leaves no fragments, resizes the block.
     pub fn resize_young(&mut self, words: usize) {
         debug_assert!(words >= self.young_top);
+        debug_assert_eq!(self.fragment_words, 0);
         self.young.resize(words.max(self.young_top), RawWord(0));
         self.young.shrink_to_fit();
+    }
+
+    /// The heap block size, `HEAP_SIZE`: `young` less its fragments.
+    #[inline(always)]
+    pub fn heap_block_words(&self) -> usize {
+        self.young.len() - self.fragment_words
+    }
+
+    /// Words used in the heap block, `HTOP - HEAP_START`.
+    #[inline(always)]
+    pub fn heap_top_words(&self) -> usize {
+        self.young_top.saturating_sub(self.fragment_words)
+    }
+
+    /// Free heap-block words below its last `reserved` words, which hold the stack
+    /// (and any redzone) in OTP's layout.
+    #[inline(always)]
+    pub fn heap_free_words(&self, reserved: usize) -> usize {
+        self.young
+            .len()
+            .saturating_sub(reserved)
+            .saturating_sub(self.young_top)
+    }
+
+    /// Makes room for `words` at `young_top`: in the heap block when that many are
+    /// free, otherwise in a new heap fragment (`HAlloc` falling back to
+    /// `erts_heap_alloc`, erl_process.h and erl_message.c). The caller then bumps
+    /// `young_top` by `words`.
+    #[inline]
+    pub fn reserve_young(&mut self, words: usize) {
+        if self.heap_free_words(0) < words {
+            cold_path();
+            self.reserve_fragment(words);
+        }
+    }
+
+    /// Bump-allocates `words` as [`Self::reserve_young`] places them, returning the
+    /// first word's index.
+    #[inline]
+    pub fn alloc_young(&mut self, words: usize) -> usize {
+        self.reserve_young(words);
+        let idx = self.young_top;
+        self.young_top += words;
+        idx
+    }
+
+    /// Adds a heap fragment of `words` at `young_top` (`new_message_buffer`,
+    /// erl_message.c), which the next collection absorbs. The caller then bumps
+    /// `young_top` by `words`; the heap block keeps its free space.
+    pub fn reserve_fragment(&mut self, words: usize) {
+        let len = self.young.len() + words;
+        self.young.resize(len, RawWord(0));
+        self.fragment_words += words;
+    }
+
+    /// Marks the current young allocation point.
+    #[must_use]
+    pub fn young_mark(&self) -> YoungMark {
+        YoungMark {
+            top: self.young_top,
+            len: self.young.len(),
+            fragment_words: self.fragment_words,
+            bin_vheap_young: self.bin_vheap_young,
+            needs_gc: self.needs_gc,
+            gc_count: self.gc_count,
+        }
+    }
+
+    /// Discards everything allocated on the young generation since `mark`, heap words
+    /// and fragments alike, unless a collection has run since. Nothing may still refer
+    /// to those words. Returns whether it rewound.
+    pub fn rewind_young(&mut self, mark: YoungMark) -> bool {
+        if self.gc_count != mark.gc_count {
+            return false;
+        }
+        self.young_top = mark.top;
+        self.young.truncate(mark.len);
+        self.fragment_words = mark.fragment_words;
+        self.bin_vheap_young = mark.bin_vheap_young;
+        self.needs_gc = mark.needs_gc;
+        true
+    }
+
+    /// Makes room for a `words`-word message copy as `erts_try_alloc_message_on_heap`
+    /// (erl_message.c) places it: on the heap only when more than `words` are free
+    /// below `reserved` (the receiver's stack and redzone, `HEAP_LIMIT`), otherwise
+    /// in a heap fragment. The caller then bumps `young_top` by `words`.
+    pub fn reserve_message(&mut self, words: usize, reserved: usize) {
+        if words != 0 && self.heap_free_words(reserved) <= words {
+            self.reserve_fragment(words);
+        }
     }
 
     #[inline(always)]
@@ -1157,9 +1265,18 @@ impl RegionOwner {
         self.young_top
     }
 
+    /// The bump limit compiled code checks before also counting the stack: `young`'s
+    /// end less [`S_RESERVED`].
     #[inline(always)]
-    pub fn young_capacity(&self) -> usize {
-        self.young.len()
+    pub fn young_alloc_limit(&self) -> usize {
+        self.young.len().saturating_sub(S_RESERVED)
+    }
+
+    /// Whether `need` more words leave fewer than [`S_RESERVED`] free between the heap
+    /// top and a stack of `stack_words` (`emit_gc_test`, beam/jit/x86/instr_common.cpp).
+    #[inline(always)]
+    pub fn heap_lacks(&self, need: usize, stack_words: usize) -> bool {
+        self.heap_free_words(stack_words + S_RESERVED) < need
     }
 
     #[inline(always)]
@@ -1435,7 +1552,7 @@ impl RegionOwner {
             Vec::new_in(OriginAlloc::<Processes>::new()),
         );
         let survivors_max = self.young_top + overflow.map_or(0, |ov| ov.words.len());
-        to_space.resize(young_words.max(survivors_max).max(16), RawWord(0));
+        to_space.resize(young_words.max(survivors_max), RawWord(0));
 
         let mut to_top: usize = 0;
         let mut old_scan: usize = self.old_top;
@@ -1609,6 +1726,7 @@ impl RegionOwner {
         self.note_collected_allocation(to_top);
         self.spare_young = core::mem::replace(&mut self.young, to_space);
         self.young_top = to_top;
+        self.fragment_words = 0;
         self.young_mature_limit = to_top;
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
         self.gc_count = self.gc_count.saturating_add(1);
@@ -1626,8 +1744,12 @@ impl RegionOwner {
         overflow: Option<&OverflowScratch>,
         shrink_to_live: bool,
     ) -> MinorGcStats {
-        let young_words = (!shrink_to_live).then_some(self.young.len());
-        self.collect_full_with(roots, overflow, young_words)
+        let block = if shrink_to_live {
+            FullSweepBlock::Live { extra_words: 0 }
+        } else {
+            FullSweepBlock::Words(self.young.len())
+        };
+        self.collect_full_with(roots, overflow, block)
     }
 
     /// A full sweep into a young block of `young_words`, grown to hold every
@@ -1638,25 +1760,34 @@ impl RegionOwner {
         overflow: Option<&OverflowScratch>,
         young_words: usize,
     ) -> MinorGcStats {
-        self.collect_full_with(roots, overflow, Some(young_words))
+        self.collect_full_with(roots, overflow, FullSweepBlock::Words(young_words))
     }
 
-    /// `young_words: None` shrinks the young block to the live data (hibernation).
+    /// A full sweep into a block of exactly the live data plus `extra_words`, as
+    /// hibernation compacts the heap (`garbage_collect_hibernate`, erl_gc.c).
+    pub fn collect_hibernate(
+        &mut self,
+        roots: &mut [RawWord],
+        overflow: Option<&OverflowScratch>,
+        extra_words: usize,
+    ) -> MinorGcStats {
+        self.collect_full_with(roots, overflow, FullSweepBlock::Live { extra_words })
+    }
+
     fn collect_full_with(
         &mut self,
         roots: &mut [RawWord],
         overflow: Option<&OverflowScratch>,
-        young_words: Option<usize>,
+        block: FullSweepBlock,
     ) -> MinorGcStats {
-        let shrink_to_live = young_words.is_none();
         self.bins.reset_all_marks_for_full_gc();
         self.cold.reset_all_marks_for_full_gc();
         let track_cold = !self.cold.is_empty();
 
         let ov_words = overflow.map_or(0, |ov| ov.words.len());
-        let init_cap = match young_words {
-            None => (roots.len() * 4 + 16).max(16),
-            Some(words) => words.max(self.young_top + self.old_top + ov_words).max(16),
+        let init_cap = match block {
+            FullSweepBlock::Live { .. } => roots.len() * 4 + 16,
+            FullSweepBlock::Words(words) => words.max(self.young_top + self.old_top + ov_words),
         };
         let mut to_space: ProcWordVec = Vec::with_capacity_in(init_cap, OriginAlloc::new());
         to_space.resize(init_cap, RawWord(0));
@@ -1746,12 +1877,8 @@ impl RegionOwner {
         stats.swept_cold_handles = self.cold.sweep_unmarked_young();
         stats.surviving_bin_vheap_young = surviving_vheap_young;
 
-        if shrink_to_live {
-            let target_len = to_top.max(16);
-            to_space.truncate(target_len);
-            if to_space.len() < target_len {
-                to_space.resize(target_len, RawWord(0));
-            }
+        if let FullSweepBlock::Live { extra_words } = block {
+            to_space.resize(to_top + extra_words, RawWord(0));
             to_space.shrink_to_fit();
             self.spare_young.clear();
             self.spare_young.resize(16, RawWord(0));
@@ -1764,6 +1891,7 @@ impl RegionOwner {
         self.note_collected_allocation(to_top);
         self.young = to_space;
         self.young_top = to_top;
+        self.fragment_words = 0;
         // Every survivor of a full sweep is mature: the next minor collection
         // promotes it (`p->high_water = HEAP_TOP(p)` in erl_gc.c `major_collection`).
         self.young_mature_limit = to_top;
@@ -1942,13 +2070,6 @@ pub fn ensure_proc_vec_space(buf: &mut ProcWordVec, top: usize, add: usize) {
     }
 }
 
-fn alloc_raw_slice_on_young_growable(dst: &mut RegionOwner, len: usize) -> usize {
-    ensure_proc_vec_space(&mut dst.young, dst.young_top, len);
-    let idx = dst.young_top;
-    dst.young_top += len;
-    idx
-}
-
 fn copy_dag_rec(
     dst: &mut RegionOwner,
     src: &mut RegionOwner,
@@ -1971,7 +2092,7 @@ fn copy_dag_rec(
         let (h, t) = read_src_pair(src, word);
         let h2 = copy_dag_rec(dst, src, h, share_literals, memo);
         let t2 = copy_dag_rec(dst, src, t, share_literals, memo);
-        let dst_idx = alloc_raw_slice_on_young_growable(dst, 2);
+        let dst_idx = dst.alloc_young(2);
         dst.young[dst_idx] = h2;
         dst.young[dst_idx + 1] = t2;
         let out = RawWord::direct(TAG_CONS, SPACE_YOUNG, dst_idx);
@@ -1990,7 +2111,7 @@ fn copy_dag_rec(
             .expect("valid source off-heap binary");
         let dst_bin_id = dst.bins.alloc_shared_arc(shared);
         dst.note_refc_bin_young(byte_len);
-        let dst_idx = alloc_raw_slice_on_young_growable(dst, 2);
+        let dst_idx = dst.alloc_young(2);
         dst.young[dst_idx] = hdr;
         dst.young[dst_idx + 1] = RawWord(dst_bin_id as u64);
         let out = RawWord::direct(ptr_tag, SPACE_YOUNG, dst_idx);
@@ -2015,7 +2136,7 @@ fn copy_dag_rec(
             scratch_words.push(w);
         }
     }
-    let dst_idx = alloc_raw_slice_on_young_growable(dst, layout.total_words);
+    let dst_idx = dst.alloc_young(layout.total_words);
     dst.young[dst_idx..dst_idx + layout.total_words].copy_from_slice(&scratch_words);
     let out = RawWord::direct(ptr_tag, SPACE_YOUNG, dst_idx);
     memo.insert(word.0, out);

@@ -37,7 +37,7 @@ use dreamvm_core_code::{
 use dreamvm_core_exec::cluster::{MultiSchedulerPool, SimCluster};
 use dreamvm_core_heap::binary::alloc_binary_raw;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
-use dreamvm_core_heap::region::{RegionOwner, ensure_proc_vec_space};
+use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::erly_bridge::{
     erly_pid_to_local_raw_word, local_raw_word_to_erly_pid, resolve_erly_atom,
 };
@@ -598,7 +598,7 @@ impl HostTimerService {
             let ref_id = Self::ref_key(&entry.timer_ref);
             let ref_w = alloc_local_ref_on_owner(&mut temp, ref_id);
             let timeout_atom = self.atoms.intern("timeout");
-            ensure_proc_vec_space(&mut temp.young, temp.young_top, 4);
+            temp.reserve_young(4);
             let idx = temp.young_top;
             temp.young[idx] = RawWord::tuple_header(3);
             temp.young[idx + 1] = RawWord::atom(timeout_atom);
@@ -1819,11 +1819,7 @@ impl CoreThreadCtx<'_> {
             .map_err(CallError::Encode)?;
         let tag_w = alloc_local_ref_on_owner(&mut self.raw_ctx.local_heap, tag_ref_id);
         let atom_gen_call = self.inner.atoms.intern("$gen_call");
-        ensure_proc_vec_space(
-            &mut self.raw_ctx.local_heap.young,
-            self.raw_ctx.local_heap.young_top,
-            7,
-        );
+        self.raw_ctx.local_heap.reserve_young(7);
         let from_idx = self.raw_ctx.local_heap.young_top;
         self.raw_ctx.local_heap.young[from_idx] = RawWord::tuple_header(2);
         self.raw_ctx.local_heap.young[from_idx + 1] = self.raw_ctx.self_pid();
@@ -2287,13 +2283,7 @@ fn slab_to_raw_word_on_owner(owner: &mut RegionOwner, slab: &DetachedTermSlab) -
                 owner.young_top = saved_top;
                 owner.bin_vheap_young = saved_vheap;
                 owner.needs_gc = saved_gc;
-                let needed = owner
-                    .young
-                    .len()
-                    .saturating_sub(saved_top)
-                    .saturating_add(ov.words.len())
-                    .saturating_add(64);
-                ensure_proc_vec_space(&mut owner.young, saved_top, needed);
+                owner.reserve_fragment(ov.words.len() + 64);
             }
             (None, None) => return None,
         }
@@ -2387,7 +2377,7 @@ impl StackfulFiberDriver {
                 let (bin_w, _) = heap
                     .with_heap_mut(|h| alloc_binary_raw(h, &msg_bytes))
                     .unwrap_or((RawWord::nil(), None));
-                ensure_proc_vec_space(&mut heap.young, heap.young_top, 3);
+                heap.reserve_young(3);
                 let idx = heap.young_top;
                 heap.young[idx] = RawWord::tuple_header(2);
                 heap.young[idx + 1] = tag;
@@ -2741,7 +2731,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                             let msg_w = slab_to_raw_word_on_owner(&mut temp, &payload)
                                 .ok_or(SendError::VmStopped)?;
                             let cast_atom = self.inner.atoms.intern("$gen_cast");
-                            ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
+                            temp.reserve_young(3);
                             let idx = temp.young_top;
                             temp.young[idx] = RawWord::tuple_header(2);
                             temp.young[idx + 1] = RawWord::atom(cast_atom);
@@ -2764,7 +2754,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                             } else {
                                 tag_w
                             };
-                            ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
+                            temp.reserve_young(3);
                             let idx = temp.young_top;
                             temp.young[idx] = RawWord::tuple_header(2);
                             temp.young[idx + 1] = actual_tag_w;
@@ -2829,7 +2819,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         };
                         let tag_w = alloc_local_ref_on_owner(&mut temp, tag_ref_id);
                         let atom_gen_call = self.inner.atoms.intern("$gen_call");
-                        ensure_proc_vec_space(&mut temp.young, temp.young_top, 7);
+                        temp.reserve_young(7);
                         let from_idx = temp.young_top;
                         temp.young[from_idx] = RawWord::tuple_header(2);
                         temp.young[from_idx + 1] = raw_ctx.self_pid;
@@ -3584,7 +3574,7 @@ impl CoreNode {
                 .encode_on(msg, &mut temp)
                 .map_err(SendError::Encode)?;
             let cast_atom = self.inner.atoms.intern("$gen_cast");
-            ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
+            temp.reserve_young(3);
             let idx = temp.young_top;
             temp.young[idx] = RawWord::tuple_header(2);
             temp.young[idx + 1] = RawWord::atom(cast_atom);

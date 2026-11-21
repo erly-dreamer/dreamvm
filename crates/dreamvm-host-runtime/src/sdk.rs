@@ -18,7 +18,7 @@ use dreamvm_core_code::{
     ApplicationBundle, CodePath, RuntimeBundle, beam_loader::load_beam_module,
 };
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, Code, Ets, Processes};
-use dreamvm_core_heap::region::{RegionOwner, ensure_proc_vec_space};
+use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
     ATOM_NORMAL, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
     TAG_TUPLE, erly_bridge::erly_pid_to_local_raw_word,
@@ -2285,7 +2285,7 @@ fn reply_client(inner: &crate::homes::CoreNodeInner, to: &ReplyTo) -> Option<Raw
 
 /// `{Tag, Reply}` on `heap`, detached for sending.
 fn reply_message(heap: &mut RegionOwner, tag: RawWord, reply: RawWord) -> DetachedTerm {
-    ensure_proc_vec_space(&mut heap.young, heap.young_top, 3);
+    heap.reserve_young(3);
     let idx = heap.young_top;
     heap.young[idx] = RawWord::tuple_header(2);
     heap.young[idx + 1] = tag;
@@ -5468,7 +5468,7 @@ impl Node {
             .map_err(SendError::Encode)?;
         // Echo the caller's exact tag; `gen:call` waits for `{[alias | Mref], Reply}`.
         let tag_w = to.tag.materialize_into(&mut temp);
-        ensure_proc_vec_space(&mut temp.young, temp.young_top, 3);
+        temp.reserve_young(3);
         let idx = temp.young_top;
         temp.young[idx] = RawWord::tuple_header(2);
         temp.young[idx + 1] = tag_w;
@@ -7315,7 +7315,7 @@ fn detached_to_slab(det: &DetachedTerm) -> Option<DetachedTermSlab> {
 
 /// Allocates the tuple `elems` on `owner`'s young heap.
 fn alloc_tuple_on_owner(owner: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
-    ensure_proc_vec_space(&mut owner.young, owner.young_top, elems.len() + 1);
+    owner.reserve_young(elems.len() + 1);
     let idx = owner.young_top;
     owner.young[idx] = RawWord::tuple_header(elems.len());
     owner.young[idx + 1..idx + 1 + elems.len()].copy_from_slice(elems);
@@ -7338,13 +7338,7 @@ pub(crate) fn copy_slab_onto_owner(
                 owner.young_top = saved_top;
                 owner.bin_vheap_young = saved_vheap;
                 owner.needs_gc = saved_gc;
-                let needed = owner
-                    .young
-                    .len()
-                    .saturating_sub(saved_top)
-                    .saturating_add(ov.words.len())
-                    .saturating_add(64);
-                ensure_proc_vec_space(&mut owner.young, saved_top, needed);
+                owner.reserve_fragment(ov.words.len() + 64);
             }
             (None, None) => return None,
         }

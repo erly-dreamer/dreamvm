@@ -663,17 +663,7 @@ fn materialize_slab_into_owner(
                 owner.young_top = saved_top;
                 owner.bin_vheap_young = saved_vheap;
                 owner.needs_gc = saved_gc;
-                let needed = owner
-                    .young
-                    .len()
-                    .saturating_sub(saved_top)
-                    .saturating_add(ov.words.len())
-                    .saturating_add(64);
-                dreamvm_core_heap::region::ensure_proc_vec_space(
-                    &mut owner.young,
-                    saved_top,
-                    needed,
-                );
+                owner.reserve_fragment(ov.words.len() + 64);
             }
             (None, None) => return None,
         }

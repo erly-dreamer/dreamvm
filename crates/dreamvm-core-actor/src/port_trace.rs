@@ -9,7 +9,6 @@
 
 use std::sync::Mutex;
 
-use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, RegionOwner};
 use dreamvm_core_word::{RawWord, SPACE_DETACHED, SPACE_YOUNG, TAG_TUPLE, static_atom};
 
@@ -213,7 +212,7 @@ pub struct PortTrace {
 }
 
 fn push_tuple(owner: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
-    ensure_proc_vec_space(&mut owner.young, owner.young_top, 1 + elems.len());
+    owner.reserve_young(1 + elems.len());
     let idx = owner.young_top;
     owner.young[idx] = RawWord::tuple_header(elems.len());
     owner.young[idx + 1..=idx + elems.len()].copy_from_slice(elems);

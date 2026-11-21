@@ -36,7 +36,7 @@ use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_heap::etf_wire::{
     EtfDecodeOpts, EtfEncodeOpts, VmIdentity, decode_etf_v131_to_heap, encode_etf_v131,
 };
-use dreamvm_core_heap::region::{RegionOwner, ensure_proc_vec_space};
+use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
     ATOM_NORMAL, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_BOXED, TAG_TUPLE,
     erly_bridge::erly_pid_to_local_raw_word,
@@ -1650,13 +1650,7 @@ pub(crate) fn term_into_heap(
                 heap.young_top = top;
                 heap.bin_vheap_young = vheap;
                 heap.needs_gc = needs_gc;
-                let needed = heap
-                    .young
-                    .len()
-                    .saturating_sub(top)
-                    .saturating_add(overflow.words.len())
-                    .saturating_add(64);
-                ensure_proc_vec_space(&mut heap.young, top, needed);
+                heap.reserve_fragment(overflow.words.len() + 64);
             }
         }
     }
@@ -1705,7 +1699,7 @@ pub(crate) fn owned_term(
 }
 
 fn alloc_tuple(heap: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
-    ensure_proc_vec_space(&mut heap.young, heap.young_top, elems.len() + 1);
+    heap.reserve_young(elems.len() + 1);
     let idx = heap.young_top;
     heap.young[idx] = RawWord::tuple_header(elems.len());
     heap.young[idx + 1..idx + 1 + elems.len()].copy_from_slice(elems);

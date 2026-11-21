@@ -16,7 +16,6 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_heap::cold_resources::{ColdRef, SharedColdResourceTable, cold_handle_key};
-use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{
     OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
 };
@@ -129,11 +128,9 @@ pub fn read_local_ref_id(heap: &RegionOwner, w: RawWord) -> Option<u64> {
 
 #[inline]
 pub fn alloc_local_ref_on_owner(owner: &mut RegionOwner, ref_id: u64) -> RawWord {
-    ensure_proc_vec_space(&mut owner.young, owner.young_top, 2);
-    let idx = owner.young_top;
+    let idx = owner.alloc_young(2);
     owner.young[idx] = RawWord::local_ref_header();
     owner.young[idx + 1] = RawWord(ref_id);
-    owner.young_top = idx + 2;
     RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
 }
 
@@ -292,8 +289,9 @@ impl DetachedTerm {
         }
     }
 
-    /// Deep-copies `word` out of `src` into a self-contained `DetachedTerm`, literals
-    /// included, as OTP's `copy_struct` does for signals such as exit reasons.
+    /// Deep-copies `word` out of `src` into a self-contained `DetachedTerm`, as OTP
+    /// copies a term between processes (`copy_struct`, copy.c): every edge to a shared
+    /// subterm gets its own copy, since OTP builds without sharing-preserving copy.
     pub fn from_owner(src: &mut RegionOwner, word: RawWord) -> Self {
         Self::detach(src, word, false)
     }
@@ -368,18 +366,10 @@ impl DetachedTerm {
             }
         }
 
-        let mut out = SlabBuilder {
-            words: Vec::with_capacity_in(16, OriginAlloc::new()),
-            shared_bins: Vec::new_in(OriginAlloc::new()),
-            custody: SlabCustody::default(),
-            memo: HashMap::new(),
-            share_literals,
-            shares_literal: false,
-        };
-        let root = copy_owner_to_slab_rec(src, word, &mut out);
-        if out.shares_literal {
-            out.custody.set_literals(&src.lit);
-        }
+        let mut words: ProcWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
+        let mut shared_bins: ProcBinVec = Vec::new_in(OriginAlloc::new());
+        let mut cold_refs = ColdCarriers::default();
+        let root = copy_owner_to_slab_rec(src, word, &mut words, &mut shared_bins, &mut cold_refs);
         Self::Slab(ProcessSlab {
             words: out.words,
             shared_bins: out.shared_bins,
@@ -395,10 +385,8 @@ impl DetachedTerm {
             Self::Immediate(w) => *w,
             Self::InlineWords { root, len, words } => {
                 let count = (*len as usize).min(4);
-                ensure_proc_vec_space(&mut dst.young, dst.young_top, count);
-                let base = dst.young_top;
+                let base = dst.alloc_young(count);
                 dst.young[base..base + count].copy_from_slice(&words[..count]);
-                dst.young_top = base + count;
                 rebase_inline_word(*root, base)
             }
             Self::Slab(slab) => {
@@ -412,6 +400,24 @@ impl DetachedTerm {
                 copy_slab_to_owner_rec(dst, slab, slab.root, &mut memo)
             }
         }
+    }
+
+    /// The words materializing `self` allocates on a heap.
+    #[must_use]
+    pub fn heap_words(&self) -> usize {
+        match self {
+            Self::Immediate(_) => 0,
+            Self::InlineWords { len, .. } => (*len as usize).min(4),
+            Self::Slab(slab) => slab.words.len(),
+        }
+    }
+
+    /// Delivers `self` as a message to a receiver whose heap block ends in `reserved`
+    /// words of stack and redzone: on its heap when the copy fits strictly, otherwise
+    /// in a heap fragment (`erts_try_alloc_message_on_heap`, erl_message.c).
+    pub fn materialize_message(self, dst: &mut RegionOwner, reserved: usize) -> RawWord {
+        dst.reserve_message(self.heap_words(), reserved);
+        self.materialize_owned(dst)
     }
 
     /// Delivers `self` onto `dst.young` like [`Self::materialize_into`], moving the slab's
@@ -454,58 +460,31 @@ fn read_owner_word(src: &RegionOwner, ptr: RawWord, off: usize) -> RawWord {
     }
 }
 
-/// The slab [`copy_owner_to_slab_rec`] builds, and how it treats literals.
-struct SlabBuilder {
-    words: ProcWordVec,
-    shared_bins: ProcBinVec,
-    custody: SlabCustody,
-    memo: HashMap<u64, RawWord>,
-    /// Keep `SPACE_LITERAL` pointers instead of copying what they name.
-    share_literals: bool,
-    /// The slab holds at least one shared literal pointer.
-    shares_literal: bool,
-}
-
-impl SlabBuilder {
-    #[inline]
-    fn shares(&self, word: RawWord) -> bool {
-        self.share_literals && word.ptr_space() == SPACE_LITERAL
-    }
-}
-
-fn copy_owner_to_slab_rec(src: &mut RegionOwner, word: RawWord, out: &mut SlabBuilder) -> RawWord {
+fn copy_owner_to_slab_rec(
+    src: &mut RegionOwner,
+    word: RawWord,
+    words: &mut ProcWordVec,
+    shared_bins: &mut ProcBinVec,
+    cold_refs: &mut ColdCarriers,
+) -> RawWord {
     if !word.is_direct_ptr() {
         return word;
     }
-    if out.shares(word) {
-        out.shares_literal = true;
-        return word;
-    }
-    if let Some(&cached) = out.memo.get(&word.0) {
-        return cached;
-    }
     let ptr_tag = word.tag();
     if ptr_tag == TAG_CONS {
-        let mut spine: Vec<(RawWord, RawWord)> = Vec::new();
+        let mut heads: Vec<RawWord> = Vec::new();
         let mut cur = word;
-        while cur.is_direct_ptr()
-            && cur.tag() == TAG_CONS
-            && !out.shares(cur)
-            && !out.memo.contains_key(&cur.0)
-        {
+        while cur.is_direct_ptr() && cur.tag() == TAG_CONS {
             let h = read_owner_word(src, cur, 0);
-            let t = read_owner_word(src, cur, 1);
-            let h2 = copy_owner_to_slab_rec(src, h, out);
-            spine.push((cur, h2));
-            cur = t;
+            heads.push(copy_owner_to_slab_rec(src, h, words, shared_bins, cold_refs));
+            cur = read_owner_word(src, cur, 1);
         }
-        let mut acc = copy_owner_to_slab_rec(src, cur, out);
-        for (orig_w, h2) in spine.into_iter().rev() {
-            let dst_idx = out.words.len();
-            out.words.push(h2);
-            out.words.push(acc);
+        let mut acc = copy_owner_to_slab_rec(src, cur, words, shared_bins, cold_refs);
+        for h2 in heads.into_iter().rev() {
+            let dst_idx = words.len();
+            words.push(h2);
+            words.push(acc);
             acc = RawWord::direct(TAG_CONS, SPACE_DETACHED, dst_idx);
-            out.memo.insert(orig_w.0, acc);
         }
         return acc;
     }
@@ -519,14 +498,12 @@ fn copy_owner_to_slab_rec(src: &mut RegionOwner, word: RawWord, out: &mut SlabBu
             .bins
             .freeze_to_shared(src_bin_id, byte_len)
             .expect("valid off-heap binary in DetachedTerm::from_owner");
-        let slab_bin_id = out.shared_bins.len() as u32;
-        out.shared_bins.push(arc);
-        let dst_idx = out.words.len();
-        out.words.push(RawWord::refc_bin_header(byte_len));
-        out.words.push(RawWord(slab_bin_id as u64));
-        let copy = RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
-        out.memo.insert(word.0, copy);
-        return copy;
+        let slab_bin_id = shared_bins.len() as u32;
+        shared_bins.push(arc);
+        let dst_idx = words.len();
+        words.push(RawWord::refc_bin_header(byte_len));
+        words.push(RawWord(slab_bin_id as u64));
+        return RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
     }
 
     if layout.total_words == 2
@@ -540,16 +517,14 @@ fn copy_owner_to_slab_rec(src: &mut RegionOwner, word: RawWord, out: &mut SlabBu
     for off in 0..layout.total_words {
         let w = read_owner_word(src, word, off);
         if off >= layout.traced_start && off < layout.traced_end {
-            staged.push(copy_owner_to_slab_rec(src, w, out));
+            staged.push(copy_owner_to_slab_rec(src, w, words, shared_bins, cold_refs));
         } else {
             staged.push(w);
         }
     }
-    let dst_idx = out.words.len();
-    out.words.extend_from_slice(&staged);
-    let copy = RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
-    out.memo.insert(word.0, copy);
-    copy
+    let dst_idx = words.len();
+    words.extend_from_slice(&staged);
+    RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx)
 }
 
 fn copy_slab_to_owner_rec(
@@ -582,13 +557,11 @@ fn copy_slab_to_owner_rec(
             cur = slab.words[c_idx + 1];
         }
         let mut acc = copy_slab_to_owner_rec(dst, slab, cur, memo);
-        ensure_proc_vec_space(&mut dst.young, dst.young_top, spine.len().saturating_mul(2));
+        dst.reserve_young(spine.len().saturating_mul(2));
         for (orig_w, h) in spine.into_iter().rev() {
-            ensure_proc_vec_space(&mut dst.young, dst.young_top, 2);
-            let base = dst.young_top;
+            let base = dst.alloc_young(2);
             dst.young[base] = h;
             dst.young[base + 1] = acc;
-            dst.young_top = base + 2;
             acc = RawWord::direct(TAG_CONS, SPACE_YOUNG, base);
             memo.insert(orig_w.0, acc);
         }
@@ -603,11 +576,9 @@ fn copy_slab_to_owner_rec(
         let arc = Arc::clone(&slab.shared_bins[slab_bin_id]);
         let dst_bin_id = dst.bins.alloc_shared_arc(arc);
         dst.note_refc_bin_young(byte_len);
-        ensure_proc_vec_space(&mut dst.young, dst.young_top, 2);
-        let base = dst.young_top;
+        let base = dst.alloc_young(2);
         dst.young[base] = RawWord::refc_bin_header(byte_len);
         dst.young[base + 1] = RawWord(dst_bin_id as u64);
-        dst.young_top = base + 2;
         let out = RawWord::direct(TAG_BOXED, SPACE_YOUNG, base);
         memo.insert(word.0, out);
         return out;
@@ -622,10 +593,8 @@ fn copy_slab_to_owner_rec(
             staged.push(w);
         }
     }
-    ensure_proc_vec_space(&mut dst.young, dst.young_top, layout.total_words);
-    let base = dst.young_top;
+    let base = dst.alloc_young(layout.total_words);
     dst.young[base..base + layout.total_words].copy_from_slice(&staged);
-    dst.young_top = base + layout.total_words;
     let out = RawWord::direct(ptr_tag, SPACE_YOUNG, base);
     memo.insert(word.0, out);
     out
@@ -3263,7 +3232,7 @@ impl PidSlotDirectory {
     ) {
         let mut scratch = RegionOwner::with_capacity(16, 0);
         let tag_w = tag.materialize_into(&mut scratch);
-        ensure_proc_vec_space(&mut scratch.young, scratch.young_top, 3);
+        scratch.reserve_young(3);
         let idx = scratch.young_top;
         scratch.young[idx] = RawWord::tuple_header(2);
         scratch.young[idx + 1] = tag_w;
@@ -3653,13 +3622,13 @@ pub fn enqueue_exit_tuple_ext(
     wheel: &mut LocalTimerWheel,
 ) -> bool {
     let elems = [RawWord::atom(ATOM_EXIT_UPPER), from_pid, reason_word];
-    ensure_proc_vec_space(&mut actor.exec.heap.young, actor.exec.heap.young_top, 4);
+    actor.exec.heap.reserve_young(4);
     let idx = actor.exec.heap.young_top;
     actor.exec.heap.young[idx] = RawWord::tuple_header(3);
     actor.exec.heap.young[idx + 1..idx + 4].copy_from_slice(&elems);
     actor.exec.heap.young_top = idx + 4;
     actor.hot.young_top = actor.exec.heap.young_top as u32;
-    actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+    actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
     let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
     if priority {
         actor.exec.mailbox.push_priority_with_seq(
@@ -3736,11 +3705,7 @@ pub fn enqueue_down_typed_tuple(
     let tag_word = tag.map_or(RawWord::atom(ATOM_DOWN), |t| {
         t.materialize_into(&mut observer.exec.heap)
     });
-    ensure_proc_vec_space(
-        &mut observer.exec.heap.young,
-        observer.exec.heap.young_top,
-        8,
-    );
+    observer.exec.heap.reserve_young(8);
     let ref_word = alloc_local_ref_on_owner(&mut observer.exec.heap, mon_ref_id);
     let elems = [
         tag_word,
@@ -3754,7 +3719,7 @@ pub fn enqueue_down_typed_tuple(
     observer.exec.heap.young[idx + 1..idx + 6].copy_from_slice(&elems);
     observer.exec.heap.young_top = idx + 6;
     observer.hot.young_top = observer.exec.heap.young_top as u32;
-    observer.hot.young_limit = observer.exec.heap.young_capacity() as u32;
+    observer.hot.young_limit = observer.exec.heap.young_alloc_limit() as u32;
     let down_tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
     if priority {
         observer.exec.mailbox.push_priority(
@@ -3908,9 +3873,9 @@ pub fn fold_signal_into_actor(
 
     match sig {
         SignalEnvelope::Message { payload, .. } => {
-            let msg_word = payload.materialize_owned(&mut actor.exec.heap);
+            let msg_word = actor.materialize_message(payload);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
-            actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+            actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
             actor.exec.mailbox.push_back(msg_word);
             let woke = actor.wake_on_message(wheel);
             SignalFoldResult::KeepRunning { woke }
@@ -3918,9 +3883,9 @@ pub fn fold_signal_into_actor(
         SignalEnvelope::TracedMessage {
             payload, seq_token, ..
         } => {
-            let msg_word = payload.materialize_owned(&mut actor.exec.heap);
+            let msg_word = actor.materialize_message(payload);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
-            actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+            actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
             actor
                 .exec
                 .mailbox
@@ -3948,9 +3913,9 @@ pub fn fold_signal_into_actor(
                     },
                 );
             }
-            let msg_word = payload.materialize_owned(&mut actor.exec.heap);
+            let msg_word = actor.materialize_message(payload);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
-            actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+            actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
             if priority_send && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
                 actor.exec.mailbox.push_priority_with_seq(
                     actor.hot.msg_head,
@@ -4042,7 +4007,7 @@ pub fn fold_signal_into_actor(
             let reason_word = reason.materialize_into(&mut actor.exec.heap);
             let dead_obj = if named_target_atom != 0 {
                 let node_atom = dir.local_node_atom();
-                ensure_proc_vec_space(&mut actor.exec.heap.young, actor.exec.heap.young_top, 3);
+                actor.exec.heap.reserve_young(3);
                 let idx = actor.exec.heap.young_top;
                 actor.exec.heap.young[idx] = RawWord::tuple_header(2);
                 actor.exec.heap.young[idx + 1] = RawWord::atom(named_target_atom);
@@ -4350,17 +4315,17 @@ pub fn send_tagged_reply(
     tag: DetachedTerm,
     value: RawWord,
 ) {
-    let tag_w = tag.materialize_into(&mut actor.exec.heap);
-    ensure_proc_vec_space(&mut actor.exec.heap.young, actor.exec.heap.young_top, 3);
-    let idx = actor.exec.heap.young_top;
-    actor.exec.heap.young[idx] = RawWord::tuple_header(2);
-    actor.exec.heap.young[idx + 1] = tag_w;
-    actor.exec.heap.young[idx + 2] = value;
-    actor.exec.heap.young_top = idx + 3;
-    actor.hot.young_top = actor.exec.heap.young_top as u32;
-    actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+    // The reply is built off the sender's heap in OTP, so its words here are scratch.
+    let heap = &mut actor.exec.heap;
+    let mark = heap.young_mark();
+    let tag_w = tag.materialize_into(heap);
+    let idx = heap.alloc_young(3);
+    heap.young[idx] = RawWord::tuple_header(2);
+    heap.young[idx + 1] = tag_w;
+    heap.young[idx + 2] = value;
     let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-    let payload = DetachedTerm::from_owner(&mut actor.exec.heap, tup);
+    let payload = DetachedTerm::from_owner(heap, tup);
+    heap.rewind_young(mark);
     let _ = dir.send_signal(
         to,
         SignalEnvelope::Message {
@@ -4414,7 +4379,7 @@ pub fn install_seq_token(
         let label_w = token.label.materialize_into(&mut actor.exec.heap);
         let sender_w = token.sender.materialize_into(&mut actor.exec.heap);
         actor.hot.young_top = actor.exec.heap.young_used() as u32;
-        actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+        actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
         actor.hot.gates |= gate_bits::SEQ_CAUSAL;
         let cold = actor
             .exec

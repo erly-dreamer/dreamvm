@@ -573,7 +573,7 @@ fn with_synced_env<R>(
         actor.young_limit = if force_slow {
             0
         } else {
-            ctx.rust_env.exec.heap.young.len() as u32
+            ctx.rust_env.exec.heap.young_alloc_limit() as u32
         };
         actor.y_top = beam.saved_words.len() as u32;
         beam.active_mod_id = active_id;
@@ -614,7 +614,7 @@ pub extern "C" fn rt_gc_alloc(
             env.clear_x_regs_from((live_plus_one - 1) as usize);
         }
         let hn = need_words as usize;
-        if (hn > 0 && env.heap.young_top + hn > env.heap.young.len()) || env.heap.needs_gc {
+        if env.heap_lacks(hn) {
             gc_turn_roots(env, None, hn);
         }
         exceeds_max_heap_kill(env)
@@ -637,15 +637,15 @@ pub extern "C" fn rt_allocate_stack_heap(
         let sn = stack_need as usize;
         let hn = (packed_live_and_heap & 0xFFFF_FFFF) as usize;
         let live_plus_one = packed_live_and_heap >> 32;
-        if sn > 0 {
-            env.saved_words
-                .resize(env.saved_words.len() + sn, RawWord::nil());
-        }
-        if (hn > 0 && env.heap.young_top + hn > env.heap.young.len()) || env.heap.needs_gc {
+        if env.heap_lacks(sn + hn) {
             if live_plus_one > 0 {
                 env.clear_x_regs_from((live_plus_one - 1) as usize);
             }
-            gc_turn_roots(env, None, hn);
+            gc_turn_roots(env, None, sn + hn);
+        }
+        if sn > 0 {
+            env.saved_words
+                .resize(env.saved_words.len() + sn, RawWord::nil());
         }
         exceeds_max_heap_kill(env)
     });
@@ -798,7 +798,7 @@ pub extern "C" fn rt_call_ext(
                     actor.young_limit = if ctx.rust_env.exec.heap.needs_gc {
                         0
                     } else {
-                        ctx.rust_env.exec.heap.young.len() as u32
+                        ctx.rust_env.exec.heap.young_alloc_limit() as u32
                     };
                     let young_ptr = ctx.rust_env.exec.heap.young.as_mut_ptr().cast_const();
                     let old_ptr = ctx.rust_env.exec.heap.old.as_ptr();

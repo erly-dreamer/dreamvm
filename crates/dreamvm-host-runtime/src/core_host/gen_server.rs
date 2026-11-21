@@ -10,7 +10,7 @@ use dreamvm_core_actor::{
     rust_panic_exit_reason,
 };
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
-use dreamvm_core_heap::region::{HeapMut, RegionOwner, ensure_proc_vec_space};
+use dreamvm_core_heap::region::{HeapMut, RegionOwner};
 use dreamvm_core_word::{
     AtomTable, HDR_SUBTAG_MASK, HDR_TUPLE, NodeIdentityTable, RawWord, TAG_TUPLE,
 };
@@ -75,10 +75,7 @@ pub(crate) fn encode_nif_on_owner<T: NifBeamEncode>(
         owner.young_top = saved_young_top;
         owner.bin_vheap_young = saved_bin_vheap;
         owner.needs_gc = saved_needs_gc;
-        let needed = (owner.young.len().saturating_sub(saved_young_top))
-            .saturating_add(ov.words.len())
-            .saturating_add(64);
-        ensure_proc_vec_space(&mut owner.young, saved_young_top, needed);
+        owner.reserve_fragment(ov.words.len() + 64);
         let mut retry_err: Option<CoreEncodeError> = None;
         let retry_out = owner.with_heap_mut(|h: &mut HeapMut<'_>| {
             let mut sink = HeapMutSink::new(h, atoms);

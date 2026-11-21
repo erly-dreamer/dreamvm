@@ -27,7 +27,6 @@ use std::task::Wake;
 use std::time::{Duration, Instant};
 
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
-use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{RegionOwner, TurnRead};
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, BrandWord, HDR_FLATMAP, HDR_SUBTAG_MASK, HDR_TUPLE,
@@ -131,7 +130,7 @@ impl<'a, 'turn> BeamDecode<'a, 'turn> for bool {
 impl BeamEncode for f64 {
     #[inline]
     fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord {
-        ensure_proc_vec_space(&mut owner.young, owner.young_top, 2);
+        owner.reserve_young(2);
         let idx = owner.young_top;
         owner.young[idx] = RawWord::float_header();
         owner.young[idx + 1] = RawWord(self.to_bits());
@@ -172,7 +171,7 @@ impl<A: BeamEncode, B: BeamEncode> BeamEncode for (A, B) {
     fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord {
         let wa = self.0.encode_to_owner(owner);
         let wb = self.1.encode_to_owner(owner);
-        ensure_proc_vec_space(&mut owner.young, owner.young_top, 3);
+        owner.reserve_young(3);
         let idx = owner.young_top;
         owner.young[idx] = RawWord::tuple_header(2);
         owner.young[idx + 1] = wa;
@@ -206,7 +205,7 @@ impl<A: BeamEncode, B: BeamEncode, C: BeamEncode> BeamEncode for (A, B, C) {
         let wa = self.0.encode_to_owner(owner);
         let wb = self.1.encode_to_owner(owner);
         let wc = self.2.encode_to_owner(owner);
-        ensure_proc_vec_space(&mut owner.young, owner.young_top, 4);
+        owner.reserve_young(4);
         let idx = owner.young_top;
         owner.young[idx] = RawWord::tuple_header(3);
         owner.young[idx + 1] = wa;
@@ -247,7 +246,7 @@ impl<T: BeamEncode> BeamEncode for Vec<T> {
             encoded.push(item.encode_to_owner(owner));
         }
         let mut list = RawWord::nil();
-        ensure_proc_vec_space(&mut owner.young, owner.young_top, encoded.len() * 2);
+        owner.reserve_young(encoded.len() * 2);
         for w in encoded.into_iter().rev() {
             let idx = owner.young_top;
             owner.young[idx] = w;
@@ -1032,7 +1031,7 @@ impl GenCallFrom {
     /// current turn.
     pub fn reply_term(&self, heap: &mut RegionOwner, reply: RawWord) -> DetachedTerm {
         let tag_w = self.tag.materialize_into(heap);
-        ensure_proc_vec_space(&mut heap.young, heap.young_top, 3);
+        heap.reserve_young(3);
         let idx = heap.young_top;
         heap.young[idx] = RawWord::tuple_header(2);
         heap.young[idx + 1] = tag_w;
@@ -1228,7 +1227,7 @@ pub fn rust_panic_exit_reason(
     let message = dreamvm_resources::native_panic::truncate_panic_message(message);
     // Reserve the binary and the tuple up front so neither spills to overflow.
     let bin_words = 2 + message.len().div_ceil(8);
-    ensure_proc_vec_space(&mut heap.young, heap.young_top, bin_words + 3);
+    heap.reserve_young(bin_words + 3);
     let bin = heap
         .with_heap_mut(|h| alloc_binary_raw(h, message.as_bytes()))
         .map_or(RawWord::nil(), |(word, _)| word);
@@ -1824,7 +1823,7 @@ mod gen_call_from_tests {
     }
 
     fn cons(heap: &mut RegionOwner, head: RawWord, tail: RawWord) -> RawWord {
-        ensure_proc_vec_space(&mut heap.young, heap.young_top, 2);
+        heap.reserve_young(2);
         let idx = heap.young_top;
         heap.young[idx] = head;
         heap.young[idx + 1] = tail;

@@ -50,7 +50,7 @@ use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     HeapMut, OffHeapBinTable, RegionOwner, TurnRead, compute_flatmap_flags, decode_header_layout,
-    ensure_proc_vec_space, pack_bytes_le_into_slice,
+    pack_bytes_le_into_slice,
 };
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
 use dreamvm_core_word::erly_bridge::{
@@ -3032,7 +3032,7 @@ fn copy_turn_read_to_slab(
             let pair = src_slice
                 .get(idx..idx + 2)
                 .ok_or(CoreEncodeError::SystemLimit)?;
-            ensure_proc_vec_space(&mut owner.young, owner.young_top, 2);
+            owner.reserve_young(2);
             let dst = owner.young_top;
             owner.young[dst] = pair[0];
             owner.young[dst + 1] = pair[1];
@@ -3052,7 +3052,7 @@ fn copy_turn_read_to_slab(
             {
                 owner.cold.insert(cold);
             }
-            ensure_proc_vec_space(&mut owner.young, owner.young_top, layout.total_words);
+            owner.reserve_young(layout.total_words);
             let dst = owner.young_top;
             owner.young[dst..dst + layout.total_words].copy_from_slice(obj);
             owner.young_top = dst + layout.total_words;

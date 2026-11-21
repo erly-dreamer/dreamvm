@@ -15,10 +15,7 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_code::breakpoints::{BreakClasses, BreakOp, BreakpointChange, TraceMatch};
 use dreamvm_core_heap::RegionOwner;
-use dreamvm_core_heap::ets_full::DetachedRow;
-use dreamvm_core_heap::match_spec::{CompiledTraceMatchSpec, Host, LocalProcess, Permissions};
-use dreamvm_core_heap::region::HeapErr;
-use dreamvm_core_heap::region::ensure_proc_vec_space;
+use dreamvm_core_heap::ets_full::{CompiledTraceMatchSpec, DetachedRow};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomTable,
     RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
@@ -106,7 +103,7 @@ pub(crate) fn build_trace_detached_on_owner(
         atoms.intern("trace")
     };
     let arity = 2 + tag_and_rest.len() + usize::from(ts_opt.is_some());
-    ensure_proc_vec_space(&mut owner.young, owner.young_top, 1 + arity);
+    owner.reserve_young(1 + arity);
     let idx = owner.young_top;
     owner.young[idx] = RawWord::tuple_header(arity);
     owner.young[idx + 1] = RawWord::atom(head_atom);
@@ -379,7 +376,7 @@ pub(crate) fn record_gc_trace(
     let Some(atoms) = env.atoms else {
         return;
     };
-    let stack_words = env.saved_words.len() + env.call_frames.len();
+    let stack_words = env.stack_words();
     let mut info = [0u64; 12];
     info[0] = word_size as u64;
     for (slot, value) in info[1..]
@@ -417,7 +414,7 @@ pub fn take_gc_traces(
     for ev in pending {
         let keys = core::iter::once("wordsize").chain(crate::emulator_log::GC_INFO_KEYS);
         let pairs: Vec<(u32, u64)> = keys.map(|k| atoms.intern(k)).zip(ev.info).collect();
-        ensure_proc_vec_space(&mut scratch.young, scratch.young_top, pairs.len() * 5);
+        scratch.reserve_young(pairs.len() * 5);
         let mut list = RawWord::nil();
         for &(key, value) in pairs.iter().rev() {
             let top = scratch.young_top;
@@ -1184,7 +1181,7 @@ fn build_seq_trace_event_detached(
 ) -> DetachedTerm {
     let seq_trace_atom = RawWord::atom(atoms.intern("seq_trace"));
     let kind_atom = RawWord::atom(atoms.intern(kind_name));
-    ensure_proc_vec_space(&mut owner.young, owner.young_top, 13);
+    owner.reserve_young(13);
     let ser_idx = owner.young_top;
     owner.young[ser_idx] = RawWord::tuple_header(2);
     owner.young[ser_idx + 1] = seq_counter_word(lastcnt);
@@ -1355,7 +1352,7 @@ pub fn eval_event_ms_on_heap(
     args: &[RawWord],
     process: &LocalProcess,
 ) -> Option<Option<RawWord>> {
-    ensure_proc_vec_space(&mut heap.young, heap.young_top, 2 * args.len() + 1024);
+    heap.reserve_young(2 * args.len() + 1024);
     let mut list = RawWord::nil();
     for &arg in args.iter().rev() {
         let idx = heap.young_top;
@@ -1971,7 +1968,7 @@ pub fn try_eval_trace_or_reg_bif<'code>(
             run_gc_with_trace(env, Some(kctx), |e| {
                 e.live_x_regs().fill(RawWord::nil());
                 if is_major {
-                    gc_turn_roots_full(e, 0, true);
+                    gc_turn_roots_full(e, 0, false);
                 } else {
                     gc_turn_roots(e, None, 0);
                 }
