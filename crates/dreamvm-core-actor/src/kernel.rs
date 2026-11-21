@@ -1578,6 +1578,11 @@ pub struct CoreDistStartRequest {
     pub listen: bool,
 }
 
+/// What a send hook answers when the sender must suspend and re-run the send
+/// once its destination resumes it with `PollHome`: a busy port or a busy
+/// distribution connection (`busy_dist_port`).
+pub const ERR_SENDER_SUSPENDED: u32 = u32::MAX;
+
 /// The requester's side of a sequentially traced distributed spawn
 /// (`dsig_send_spawn_request`, `dist.c`): the request is presented as two sends,
 /// `{spawn_request, Ref, From, GroupLeader, MFA, Opts}` at `first_serial` and the

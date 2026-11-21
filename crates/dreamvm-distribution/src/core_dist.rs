@@ -507,41 +507,40 @@ pub fn core_dist_ctrl_opcode_probe(body: &[u8]) -> ScalarPair {
 }
 
 // ============================================================================
-// 3-Tier Fair Outbound Frame Queue (`PeerTxQueue`)
+// Outbound Frame Queue (`FairPeerTxQueue`)
 // ============================================================================
 
-/// 3-tier fair outbound scheduler preventing `>64 KiB` streams from starving ticks & control RPCs.
+/// The outbound frames of one connection, in the order they are written.
 ///
-/// - Lane 0: heartbeat ticks (`[0, 0, 0, 0]`) and `DOP_UNLINK_ID_ACK`
-/// - Lane 1: single-frame control & small sends (`<= 64 KiB`)
-/// - Lane 2: multi-fragment `'E'`/`'F'` streams scheduled round-robin (1 fragment per quantum)
+/// Heartbeat ticks and `DOP_UNLINK_ID_ACK` go first. Every other frame keeps the
+/// order it was queued in, with a fragmented message's frames contiguous: OTP's
+/// dist queue is FIFO (`erts_dsig_send`), and a sender's signals must reach the
+/// peer in the order it sent them, so a later small message never passes an
+/// earlier large one.
 #[derive(Default)]
 pub struct FairPeerTxQueue {
     lane0_urgent: VecDeque<Vec<u8>>,
-    lane1_control_small: VecDeque<Vec<u8>>,
-    lane2_streams: VecDeque<VecDeque<Vec<u8>>>,
+    ordered: VecDeque<Vec<u8>>,
     total_queued_bytes: usize,
 }
 
 impl FairPeerTxQueue {
-    /// Creates an empty 3-tier outbound queue.
+    /// Creates an empty outbound queue.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Total queued length-prefixed wire bytes across all lanes.
+    /// Total queued length-prefixed wire bytes.
     pub fn queued_bytes(&self) -> usize {
         self.total_queued_bytes
     }
 
-    /// Returns `true` when all lanes are empty.
+    /// Returns `true` when nothing is queued.
     pub fn is_empty(&self) -> bool {
-        self.lane0_urgent.is_empty()
-            && self.lane1_control_small.is_empty()
-            && self.lane2_streams.is_empty()
+        self.lane0_urgent.is_empty() && self.ordered.is_empty()
     }
 
-    /// Enqueues a 4-byte heartbeat tick `[0, 0, 0, 0]` into Lane 0 (highest priority).
+    /// Enqueues an urgent frame body ahead of ordinary traffic.
     pub fn push_urgent_frame(&mut self, raw_frame_body: &[u8]) {
         let mut wire = Vec::with_capacity(4 + raw_frame_body.len());
         wire.extend_from_slice(&(raw_frame_body.len() as u32).to_be_bytes());
@@ -550,14 +549,15 @@ impl FairPeerTxQueue {
         self.lane0_urgent.push_back(wire);
     }
 
-    /// Enqueues a raw 4-byte heartbeat tick directly (`[0, 0, 0, 0]`) into Lane 0.
+    /// Enqueues a raw 4-byte heartbeat tick (`[0, 0, 0, 0]`) ahead of ordinary traffic.
     pub fn push_tick(&mut self) {
         self.total_queued_bytes = self.total_queued_bytes.saturating_add(4);
         self.lane0_urgent
             .push_back(FragmentFramer::encode_heartbeat_tick().to_vec());
     }
 
-    /// Enqueues `frames` (produced by `FragmentFramer::encode_dist_frames`) into Lane 1 or Lane 2.
+    /// Enqueues `frames` (produced by `FragmentFramer::encode_dist_frames`), ahead of
+    /// ordinary traffic when `urgent` and the message is a single frame.
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if a frame length exceeds `u32::MAX`.
@@ -566,23 +566,7 @@ impl FairPeerTxQueue {
         frames: Vec<Vec<u8>>,
         urgent: bool,
     ) -> Result<(), CoreDistErr> {
-        if frames.len() <= 1 {
-            for frame in frames {
-                let len32 = u32::try_from(frame.len())
-                    .map_err(|_| CoreDistErr::Encode(EtfEncodeErr::SystemLimit))?;
-                let mut wire = Vec::with_capacity(4 + frame.len());
-                wire.extend_from_slice(&len32.to_be_bytes());
-                wire.extend_from_slice(&frame);
-                self.total_queued_bytes = self.total_queued_bytes.saturating_add(wire.len());
-                if urgent {
-                    self.lane0_urgent.push_back(wire);
-                } else {
-                    self.lane1_control_small.push_back(wire);
-                }
-            }
-            return Ok(());
-        }
-        let mut stream = VecDeque::with_capacity(frames.len());
+        let urgent = urgent && frames.len() <= 1;
         for frame in frames {
             let len32 = u32::try_from(frame.len())
                 .map_err(|_| CoreDistErr::Encode(EtfEncodeErr::SystemLimit))?;
@@ -590,34 +574,26 @@ impl FairPeerTxQueue {
             wire.extend_from_slice(&len32.to_be_bytes());
             wire.extend_from_slice(&frame);
             self.total_queued_bytes = self.total_queued_bytes.saturating_add(wire.len());
-            stream.push_back(wire);
+            if urgent {
+                self.lane0_urgent.push_back(wire);
+            } else {
+                self.ordered.push_back(wire);
+            }
         }
-        self.lane2_streams.push_back(stream);
         Ok(())
     }
 
-    /// Pops the next fair length-prefixed wire frame (`Lane 0 -> Lane 1 -> round-robin Lane 2`).
+    /// Pops the next length-prefixed wire frame: urgent frames first, then in order.
     pub fn pop_next_wire_frame(&mut self) -> Option<Vec<u8>> {
-        if let Some(w) = self.lane0_urgent.pop_front() {
-            self.total_queued_bytes = self.total_queued_bytes.saturating_sub(w.len());
-            return Some(w);
-        }
-        if let Some(w) = self.lane1_control_small.pop_front() {
-            self.total_queued_bytes = self.total_queued_bytes.saturating_sub(w.len());
-            return Some(w);
-        }
-        let mut stream = self.lane2_streams.pop_front()?;
-        let frame = stream.pop_front();
-        if !stream.is_empty() {
-            self.lane2_streams.push_back(stream);
-        }
-        if let Some(ref w) = frame {
-            self.total_queued_bytes = self.total_queued_bytes.saturating_sub(w.len());
-        }
-        frame
+        let frame = self
+            .lane0_urgent
+            .pop_front()
+            .or_else(|| self.ordered.pop_front())?;
+        self.total_queued_bytes = self.total_queued_bytes.saturating_sub(frame.len());
+        Some(frame)
     }
 
-    /// Drains all currently queued wire frames in fair interleaved order.
+    /// Drains all currently queued wire frames in write order.
     pub fn drain_all_wire_bytes(&mut self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.total_queued_bytes);
         while let Some(frame) = self.pop_next_wire_frame() {
@@ -671,7 +647,7 @@ struct DistInboundMonitor {
 }
 
 /// Zero-AST per-peer distribution engine combining `FragmentFramer` (`OutAtomCache`),
-/// `FragmentReassembler` (`InAtomCache`), 3-tier `FairPeerTxQueue`, and remote
+/// `FragmentReassembler` (`InAtomCache`), ordered `FairPeerTxQueue`, and remote
 /// link/monitor state machines directly over [`PidSlotDirectory`].
 pub struct CoreDistPeer {
     /// Local node identity snapshot.
@@ -690,7 +666,7 @@ pub struct CoreDistPeer {
     pub framer: FragmentFramer,
     /// Incremental `InAtomCache` + `DFLAG_FRAGMENTS` reassembler.
     pub reassembler: FragmentReassembler,
-    /// 3-tier fair outbound wire queue.
+    /// Outbound wire queue: ticks first, then send order.
     pub tx_queue: FairPeerTxQueue,
     /// Reject unknown atoms on inbound `DIST_HEADER` / payload terms when `true`.
     pub safe_mode: bool,
@@ -811,7 +787,7 @@ impl CoreDistPeer {
         self.tx_queue.push_tick();
     }
 
-    /// Pops the next fair length-prefixed wire frame (`Lane 0 -> Lane 1 -> round-robin Lane 2`).
+    /// Pops the next length-prefixed wire frame: ticks first, then send order.
     pub fn pop_next_wire_frame(&mut self) -> Option<Vec<u8>> {
         self.tx_queue.pop_next_wire_frame()
     }

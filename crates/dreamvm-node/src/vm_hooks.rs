@@ -62,7 +62,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dreamvm_core_actor::kernel::{CoreCookieReply, CoreDistStartRequest, SpawnSeqTrace};
+use dreamvm_core_actor::kernel::{
+    CoreCookieReply, CoreDistStartRequest, ERR_SENDER_SUSPENDED, SpawnSeqTrace,
+};
 use dreamvm_core_actor::{
     CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm, PidSlotDirectory, SignalEnvelope,
     alloc_kernel_ref_id,
@@ -79,7 +81,7 @@ use erly_symbols::NodeName;
 
 use crate::core_node::{
     CoreCookieResolver, CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts,
-    CoreNodeError, CoreNodeTypeOpt, CoreNodesKind,
+    CoreNodeError, CoreNodeTypeOpt, CoreNodesKind, TxAdmission,
 };
 use crate::{EpmdLease, EpmdOwnership};
 
@@ -607,6 +609,59 @@ impl NodeVmHooks {
 }
 
 impl NodeVmHooks {
+    /// A send to a busy connection (`erts_dsig_prepare` / `erts_dsig_send`):
+    /// `nosuspend` refuses it, and otherwise the sender suspends, reporting
+    /// `busy_dist_port` to the system monitors, and re-runs the send once the
+    /// connection drains. `None` when the connection is not busy.
+    fn busy_status(
+        &self,
+        node: &CoreDreamNode,
+        peer: &NodeName,
+        caller_pid: RawWord,
+        nosuspend: bool,
+    ) -> Option<Result<&'static str, u32>> {
+        if !node.is_busy(peer) {
+            return None;
+        }
+        if nosuspend {
+            return Some(Ok("nosuspend"));
+        }
+        if !node.suspend_if_busy(peer, caller_pid) {
+            return None;
+        }
+        self.report_busy_dist_port(caller_pid, peer);
+        Some(Err(ERR_SENDER_SUSPENDED))
+    }
+
+    /// `{monitor, Pid, busy_dist_port, Node}` to each `busy_dist_port` system
+    /// monitor. DREAM's connections have no controller port, so the event names
+    /// the peer node where OTP names the connection's port.
+    fn report_busy_dist_port(&self, pid: RawWord, peer: &NodeName) {
+        use dreamvm_core_actor::port_trace::{tuple_term, word};
+        use dreamvm_core_actor::trace_registry::MONITOR_BUSY_DIST_PORT;
+        if self.dir.monitor_flags.get() & MONITOR_BUSY_DIST_PORT == 0 {
+            return;
+        }
+        let receivers = self
+            .dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .busy_receivers(true);
+        let node = RawWord::atom(self.dist.atoms.intern(peer.as_str()));
+        for receiver in receivers {
+            let payload = tuple_term(&[
+                word(RawWord::atom(self.dist.atoms.intern("monitor"))),
+                word(pid),
+                word(RawWord::atom(self.dist.atoms.intern("busy_dist_port"))),
+                word(node),
+            ]);
+            let _ = self
+                .dir
+                .send_signal(receiver, SignalEnvelope::Message { from: pid, payload });
+        }
+    }
+
     /// Whether signals to `peer` go out now: connected, with nothing queued
     /// ahead of them behind an auto-connect.
     fn is_up(&self, node: &CoreDreamNode, peer: &NodeName) -> bool {
@@ -1085,7 +1140,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
 
     fn dist_send_remote_pid(
         &self,
-        _caller_pid: RawWord,
+        caller_pid: RawWord,
         remote_pid_word: RawWord,
         msg_word: RawWord,
         noconnect: bool,
@@ -1111,14 +1166,34 @@ impl CoreSubsystemHooks for NodeVmHooks {
             let to = peer.clone();
             self.on_connection(&peer, move |node| {
                 if let Some(node) = node {
-                    let _ = node.send_detached_to_pid(&to, to_slot, remote_id_serial, det, tok);
+                    let _ = node.send_detached_to_pid_with(
+                        &to,
+                        to_slot,
+                        remote_id_serial,
+                        det,
+                        tok,
+                        TxAdmission::Admit,
+                    );
                 }
             });
             return Ok("ok");
         }
-        match node.send_detached_to_pid(&peer, to_slot, remote_id_serial, det, tok) {
+        if let Some(status) = self.busy_status(&node, &peer, caller_pid, nosuspend) {
+            return status;
+        }
+        match node.send_detached_to_pid_with(
+            &peer,
+            to_slot,
+            remote_id_serial,
+            det,
+            tok,
+            TxAdmission::Admit,
+        ) {
             Ok(()) => Ok("ok"),
-            Err(CoreNodeError::TxQueueFull { .. }) if nosuspend => Ok("nosuspend"),
+            // The command queue filled between the check and the send.
+            Err(CoreNodeError::TxQueueFull { .. }) => self
+                .busy_status(&node, &peer, caller_pid, nosuspend)
+                .unwrap_or(Ok("ok")),
             Err(_) => Ok("ok"),
         }
     }
@@ -1150,14 +1225,27 @@ impl CoreSubsystemHooks for NodeVmHooks {
             let to = peer.clone();
             self.on_connection(&peer, move |node| {
                 if let Some(node) = node {
-                    let _ = node.alias_send(&to, caller_pid, wire_ref, det, tok);
+                    let _ = node.alias_send_with(
+                        &to,
+                        caller_pid,
+                        wire_ref,
+                        det,
+                        tok,
+                        TxAdmission::Admit,
+                    );
                 }
             });
             return Ok("ok");
         }
-        match node.alias_send(&peer, caller_pid, wire_ref, det, tok) {
+        if let Some(status) = self.busy_status(&node, &peer, caller_pid, nosuspend) {
+            return status;
+        }
+        match node.alias_send_with(&peer, caller_pid, wire_ref, det, tok, TxAdmission::Admit) {
             Ok(()) => Ok("ok"),
-            Err(CoreNodeError::TxQueueFull { .. }) if nosuspend => Ok("nosuspend"),
+            // The command queue filled between the check and the send.
+            Err(CoreNodeError::TxQueueFull { .. }) => self
+                .busy_status(&node, &peer, caller_pid, nosuspend)
+                .unwrap_or(Ok("ok")),
             Err(_) => Ok("ok"),
         }
     }
@@ -1192,14 +1280,28 @@ impl CoreSubsystemHooks for NodeVmHooks {
             let to = peer.clone();
             self.on_connection(&peer, move |node| {
                 if let Some(node) = node {
-                    let _ = node.reg_send_detached(&to, caller_pid, reg_atom, det, tok);
+                    let _ = node.reg_send_detached_with(
+                        &to,
+                        caller_pid,
+                        reg_atom,
+                        det,
+                        tok,
+                        TxAdmission::Admit,
+                    );
                 }
             });
             return Ok("ok");
         }
-        match node.reg_send_detached(&peer, caller_pid, reg_atom, det, tok) {
+        if let Some(status) = self.busy_status(&node, &peer, caller_pid, nosuspend) {
+            return status;
+        }
+        match node.reg_send_detached_with(&peer, caller_pid, reg_atom, det, tok, TxAdmission::Admit)
+        {
             Ok(()) => Ok("ok"),
-            Err(CoreNodeError::TxQueueFull { .. }) if nosuspend => Ok("nosuspend"),
+            // The command queue filled between the check and the send.
+            Err(CoreNodeError::TxQueueFull { .. }) => self
+                .busy_status(&node, &peer, caller_pid, nosuspend)
+                .unwrap_or(Ok("ok")),
             Err(_) => Ok("ok"),
         }
     }

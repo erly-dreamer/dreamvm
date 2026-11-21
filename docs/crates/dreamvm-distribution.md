@@ -44,9 +44,10 @@ arbitration, reconnect policy, and multi-peer coordination live in
   [reference-index run](../perf/runs/inbound-monitor-reference-index-2026-10-19.md)),
   and modern `UNLINK_ID` acknowledgements so peer disconnect or local process
   exit synthesizes exact `noconnection` and `noproc` signals.
-- **Fair 3-tier outbound queue**: `FairPeerTxQueue` schedules urgent control
-  signals, normal traffic, and fragmented large payloads under configurable byte
-  watermarks without head-of-line starvation.
+- **Ordered outbound queue**: `FairPeerTxQueue` writes heartbeat ticks and
+  unlink acknowledgements first and every other frame in the order it was
+  queued, a fragmented message's frames together, so each sender's signals reach
+  the peer in send order as OTP's FIFO dist queue delivers them.
 
 ### TLS Configuration and CN/SAN Pinning
 

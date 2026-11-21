@@ -1329,3 +1329,19 @@ fn peer_fragment_aggregate_cap_and_nodedown_eviction() {
     assert_eq!(peer_b.reassembler.inflight_count(), 0);
     assert_eq!(peer_b.inflight_fragment_bytes(), 0);
 }
+
+/// A sender's signals reach the peer in send order: a small message queued after
+/// a fragmented one is written after all of its fragments, as OTP's FIFO dist
+/// queue writes them; only heartbeat ticks go first.
+#[test]
+fn small_frames_never_pass_an_earlier_fragmented_message() {
+    let mut queue = dreamvm_distribution::core_dist::FairPeerTxQueue::new();
+    queue
+        .push_dist_frames(vec![vec![1], vec![2], vec![3]], false)
+        .unwrap();
+    queue.push_dist_frames(vec![vec![4]], false).unwrap();
+    queue.push_tick();
+    let order: Vec<Vec<u8>> = std::iter::from_fn(|| queue.pop_next_wire_frame()).collect();
+    let bodies: Vec<&[u8]> = order.iter().map(|w| &w[4..]).collect();
+    assert_eq!(bodies, [&[][..], &[1], &[2], &[3], &[4]]);
+}

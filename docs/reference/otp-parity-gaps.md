@@ -143,6 +143,18 @@ flagged inside a row is tracked in `backlog.md`.
   owner always brings a transport with the name, so that one state raises
   `notsup`; every other call answers OTP's `badarg`.
 
+- **`busy_dist_port` names the node.** A sender that suspends on a busy
+  distribution connection reports `{monitor, Pid, busy_dist_port, Node}` where
+  OTP names the connection's controller port, because DREAM's connections are
+  native and have no port. How often the event fires depends on when the
+  connection drains, as in OTP.
+
+- **Sequential trace tokens on local `'DOWN'` and `'EXIT'` messages.** A
+  receiver holding a token loses it when it receives a local monitor `'DOWN'`,
+  where OTP keeps it, and a trapping linked receiver does not take the dying
+  process's token from the `{'EXIT', ...}` message
+  (`dream_seq_trace_send_reset_diff`).
+
 - **Emulator reports without a logger.** When no logger process is running,
   DREAM drops emulator reports such as `Too many processes`, where OTP prints
   `(no logger present) unexpected logger message` to stderr.

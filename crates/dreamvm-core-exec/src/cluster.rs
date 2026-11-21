@@ -281,11 +281,50 @@ fn external_id_kind_of(heap: &RegionOwner, w: RawWord) -> Option<u8> {
     .flatten()
 }
 
+/// The trace state before a remote send. A send that suspends on a busy
+/// connection runs again once resumed, so it must not have traced or advanced
+/// the sender's `seq_trace` clock the first time; OTP traces it once.
+struct SendTraceMark {
+    events: usize,
+    seq: Option<(Option<dreamvm_core_actor::ActorSeqToken>, u64, u64)>,
+}
+
+impl SendTraceMark {
+    fn take(env: &InterpTurnEnv<'_, '_>, kctx: &KernelTurnCtx<'_>) -> Self {
+        Self {
+            events: kctx.events.len(),
+            seq: env
+                .cold_suspended
+                .as_ref()
+                .map(|c| (c.seq_token, c.seq_trace_clock, c.seq_trace_lastcnt)),
+        }
+    }
+
+    fn unless_suspended(
+        self,
+        env: &mut InterpTurnEnv<'_, '_>,
+        kctx: &mut KernelTurnCtx<'_>,
+        sent: Result<&'static str, u32>,
+    ) -> Result<&'static str, u32> {
+        if sent == Err(ERR_PORT_BUSY_PARK) {
+            kctx.events.truncate(self.events);
+            if let (Some((token, clock, lastcnt)), Some(cold)) =
+                (self.seq, env.cold_suspended.as_mut())
+            {
+                cold.seq_token = token;
+                cold.seq_trace_clock = clock;
+                cold.seq_trace_lastcnt = lastcnt;
+            }
+        }
+        sent
+    }
+}
+
 /// The error `emit_beam_send` answers when a send to a busy port parked nothing: the
 /// sender must suspend and re-execute the send once the port resumes it
 /// (`ERTS_PORT_OP_BUSY` in `do_send`, `bif.c`). Callers that can park use
 /// [`park_on_busy_port`]; the rest never see it because they do not send to ports.
-pub const ERR_PORT_BUSY_PARK: u32 = u32::MAX;
+pub const ERR_PORT_BUSY_PARK: u32 = dreamvm_core_actor::kernel::ERR_SENDER_SUSPENDED;
 
 /// Parks the running process until its busy port resumes it, then re-runs the instruction at
 /// `pc`. The port holds the process on its busy-waiter list.
@@ -550,12 +589,13 @@ pub fn emit_beam_send_with_opts(
             }
             return Ok("ok");
         }
+        let before = SendTraceMark::take(env, kctx);
         if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0 {
             crate::trace_ops::emit_send_trace(env, kctx, dst, msg);
         }
         let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
         if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
-            return subs.dist_send_remote_reg(
+            let sent = subs.dist_send_remote_reg(
                 env.self_pid,
                 reg_atom,
                 node_atom,
@@ -566,10 +606,12 @@ pub fn emit_beam_send_with_opts(
                 env.heap,
                 atoms,
             );
+            return before.unless_suspended(env, kctx, sent);
         }
         return Ok("ok");
     }
     if let Some(ext_kind) = external_id_kind_of(env.heap, dst) {
+        let before = SendTraceMark::take(env, kctx);
         if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0
             && ext_kind != dreamvm_core_heap::etf_wire::EXT_KIND_PORT
         {
@@ -578,7 +620,7 @@ pub fn emit_beam_send_with_opts(
         if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_PID {
             let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
             if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
-                return subs.dist_send_remote_pid(
+                let sent = subs.dist_send_remote_pid(
                     env.self_pid,
                     dst,
                     msg,
@@ -588,13 +630,14 @@ pub fn emit_beam_send_with_opts(
                     env.heap,
                     atoms,
                 );
+                return before.unless_suspended(env, kctx, sent);
             }
             return Ok("ok");
         }
         if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_REF {
             let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
             if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
-                return subs.dist_send_remote_alias(
+                let sent = subs.dist_send_remote_alias(
                     env.self_pid,
                     dst,
                     msg,
@@ -604,6 +647,7 @@ pub fn emit_beam_send_with_opts(
                     env.heap,
                     atoms,
                 );
+                return before.unless_suspended(env, kctx, sent);
             }
             return Ok("ok");
         }

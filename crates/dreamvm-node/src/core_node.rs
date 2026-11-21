@@ -5,7 +5,7 @@
 //! [`CoreDreamNode`] and [`CoreDistributionRuntime`] re-host DREAM's node
 //! coordination onto:
 //! - [`CoreDistPeer`] (`OutAtomCache`,
-//!   `InAtomCache`, `64 KiB` `DFLAG_FRAGMENTS`, 3-tier `FairPeerTxQueue`, and direct
+//!   `InAtomCache`, `64 KiB` `DFLAG_FRAGMENTS`, ordered `FairPeerTxQueue`, and direct
 //!   `SignalEnvelope` routing into [`PidSlotDirectory`]),
 //! - `erly_erldist`'s 5-step OTP 29 distribution handshake (`Framing::Packet2` on
 //!   TCP, `Framing::Packet4` on TLS) plus `net_ticktime` keepalive/timeout,
@@ -685,6 +685,20 @@ pub struct CorePeerHandle {
     pending_cmd_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<QueuedPeerCmd>,
+    /// Processes suspended on this busy connection, resumed once it drains.
+    busy_senders: Arc<Mutex<Vec<RawWord>>>,
+}
+
+/// How a command counts against a connection's `max_tx_queue_bytes`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxAdmission {
+    /// Not counted (control traffic).
+    Uncounted,
+    /// Counted, and refused with `TxQueueFull` while the connection is busy.
+    Refuse,
+    /// Counted and queued even while busy: a BEAM sender suspends instead, as
+    /// OTP queues the message and then suspends on `busy_dist_port`.
+    Admit,
 }
 
 impl CorePeerHandle {
@@ -745,6 +759,45 @@ impl CorePeerHandle {
     }
 
     fn enqueue_cmd(&self, cmd: CorePeerCmd, check_backpressure: bool) -> Result<(), CoreNodeError> {
+        let admission = if check_backpressure {
+            TxAdmission::Refuse
+        } else {
+            TxAdmission::Uncounted
+        };
+        self.enqueue_with(cmd, admission)
+    }
+
+    /// Whether senders must suspend: the queued bytes reached `max_tx_queue_bytes`
+    /// or the command queue is full (`ERTS_DE_QFLG_BUSY`).
+    fn is_busy(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && (!core_node_can_admit_tx(self.tx_queued_bytes(), self.max_tx_queue_bytes)
+                || self.cmd_tx.capacity() == 0)
+    }
+
+    /// Suspends `pid` on this connection if it is busy, returning whether it did.
+    fn suspend_if_busy(&self, pid: RawWord) -> bool {
+        if !self.is_busy() {
+            return false;
+        }
+        let mut waiters = self.busy_senders.lock().unwrap_or_else(|e| e.into_inner());
+        if !waiters.contains(&pid) {
+            waiters.push(pid);
+        }
+        drop(waiters);
+        // The connection may have drained between the check and the registration.
+        if self.is_busy() {
+            return true;
+        }
+        self.busy_senders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&p| p != pid);
+        false
+    }
+
+    fn enqueue_with(&self, cmd: CorePeerCmd, admission: TxAdmission) -> Result<(), CoreNodeError> {
+        let check_backpressure = admission != TxAdmission::Uncounted;
         if self.closed.load(Ordering::Acquire) {
             return Err(CoreNodeError::NotConnected {
                 peer: self.peer_name.clone(),
@@ -762,7 +815,9 @@ impl CorePeerHandle {
             self.pending_cmd_bytes.load(Ordering::Acquire)
         };
         let queued = prev_pending.saturating_add(self.wire_tx_bytes.load(Ordering::Acquire));
-        if check_backpressure && !core_node_can_admit_tx(queued, self.max_tx_queue_bytes) {
+        if admission == TxAdmission::Refuse
+            && !core_node_can_admit_tx(queued, self.max_tx_queue_bytes)
+        {
             if est_bytes > 0 {
                 self.pending_cmd_bytes
                     .fetch_sub(est_bytes, Ordering::AcqRel);
@@ -1430,6 +1485,20 @@ impl CoreDreamNode {
         self.connect_timeout = connect;
         self.handshake_timeout = handshake;
         self
+    }
+
+    /// Suspends `pid` on the connection to `peer` while it is busy (OTP's
+    /// `busy_dist_port`), returning whether it did. The connection resumes it
+    /// with `PollHome` once it drains or goes down.
+    pub(crate) fn suspend_if_busy(&self, peer: &NodeName, pid: RawWord) -> bool {
+        self.get_peer_handle(peer)
+            .is_ok_and(|handle| handle.suspend_if_busy(pid))
+    }
+
+    /// Whether the connection to `peer` is busy.
+    pub(crate) fn is_busy(&self, peer: &NodeName) -> bool {
+        self.get_peer_handle(peer)
+            .is_ok_and(|handle| handle.is_busy())
     }
 
     /// Local node name.
@@ -2295,15 +2364,35 @@ impl CoreDreamNode {
         payload: DetachedTerm,
         trace_token: Option<DetachedTerm>,
     ) -> Result<(), CoreNodeError> {
+        self.send_detached_to_pid_with(
+            peer,
+            to_slot,
+            remote_id_serial,
+            payload,
+            trace_token,
+            TxAdmission::Refuse,
+        )
+    }
+
+    /// [`Self::send_detached_to_pid`] with an explicit [`TxAdmission`].
+    pub(crate) fn send_detached_to_pid_with(
+        &self,
+        peer: &NodeName,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        payload: DetachedTerm,
+        trace_token: Option<DetachedTerm>,
+        admission: TxAdmission,
+    ) -> Result<(), CoreNodeError> {
         let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_cmd(
+        handle.enqueue_with(
             CorePeerCmd::SendPid {
                 to_slot,
                 remote_id_serial,
                 payload,
                 trace_token,
             },
-            true,
+            admission,
         )
     }
 
@@ -2340,15 +2429,35 @@ impl CoreDreamNode {
         payload: DetachedTerm,
         trace_token: Option<DetachedTerm>,
     ) -> Result<(), CoreNodeError> {
+        self.reg_send_detached_with(
+            peer,
+            from_local_pid,
+            to_name_atom,
+            payload,
+            trace_token,
+            TxAdmission::Refuse,
+        )
+    }
+
+    /// [`Self::reg_send_detached`] with an explicit [`TxAdmission`].
+    pub(crate) fn reg_send_detached_with(
+        &self,
+        peer: &NodeName,
+        from_local_pid: RawWord,
+        to_name_atom: u32,
+        payload: DetachedTerm,
+        trace_token: Option<DetachedTerm>,
+        admission: TxAdmission,
+    ) -> Result<(), CoreNodeError> {
         let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_cmd(
+        handle.enqueue_with(
             CorePeerCmd::RegSend {
                 from_local_pid,
                 to_name_atom,
                 payload,
                 trace_token,
             },
-            true,
+            admission,
         )
     }
 
@@ -2526,15 +2635,35 @@ impl CoreDreamNode {
         payload: DetachedTerm,
         trace_token: Option<DetachedTerm>,
     ) -> Result<(), CoreNodeError> {
+        self.alias_send_with(
+            peer,
+            from_local_pid,
+            remote_alias_ref,
+            payload,
+            trace_token,
+            TxAdmission::Refuse,
+        )
+    }
+
+    /// [`Self::alias_send`] with an explicit [`TxAdmission`].
+    pub(crate) fn alias_send_with(
+        &self,
+        peer: &NodeName,
+        from_local_pid: RawWord,
+        remote_alias_ref: RemoteWireRef,
+        payload: DetachedTerm,
+        trace_token: Option<DetachedTerm>,
+        admission: TxAdmission,
+    ) -> Result<(), CoreNodeError> {
         let handle = self.get_peer_handle(peer)?;
-        handle.enqueue_cmd(
+        handle.enqueue_with(
             CorePeerCmd::AliasSend {
                 from_local_pid,
                 remote_alias_ref,
                 payload,
                 trace_token,
             },
-            true,
+            admission,
         )
     }
 
@@ -3368,6 +3497,7 @@ fn admit_connected_peer(
     let wire_tx_bytes = Arc::new(AtomicUsize::new(0));
     let pending_cmd_bytes = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicBool::new(false));
+    let busy_senders = Arc::new(Mutex::new(Vec::new()));
     let (cmd_tx, cmd_rx) = mpsc::channel(MAX_PEER_CMD_QUEUE);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
@@ -3384,6 +3514,7 @@ fn admit_connected_peer(
         pending_cmd_bytes: Arc::clone(&pending_cmd_bytes),
         closed: Arc::clone(&closed),
         cmd_tx,
+        busy_senders: Arc::clone(&busy_senders),
     };
 
     let decision = {
@@ -3424,6 +3555,7 @@ fn admit_connected_peer(
                     wire_tx_bytes,
                     pending_cmd_bytes,
                     closed,
+                    busy_senders,
                     net_ticktime,
                     tick_intensity,
                 )
@@ -3504,9 +3636,27 @@ async fn run_core_peer_task(
     wire_tx_bytes: Arc<AtomicUsize>,
     pending_cmd_bytes: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
+    busy_senders: Arc<Mutex<Vec<RawWord>>>,
     mut net_ticktime: Duration,
     mut tick_intensity: u32,
 ) {
+    // Resumes the senders suspended on this connection once it is no longer busy,
+    // or when it goes down (`erts_resume_processes` from the dist entry's queue).
+    let resume_senders = |all: bool| {
+        let mut waiters = busy_senders.lock().unwrap_or_else(|e| e.into_inner());
+        if waiters.is_empty() {
+            return;
+        }
+        let queued = wire_tx_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(pending_cmd_bytes.load(Ordering::Acquire));
+        let max = shared.max_tx_queue_bytes.load(Ordering::Acquire);
+        if all || core_node_can_admit_tx(queued, max) {
+            for pid in waiters.drain(..) {
+                let _ = shared.dir.send_signal(pid, SignalEnvelope::PollHome);
+            }
+        }
+    };
     let (mut rd, mut wr) = stream.into_split();
     let mut rx_buf: Vec<u8> = remainder;
     let mut read_scratch = vec![0u8; 64 * 1024];
@@ -3542,6 +3692,7 @@ async fn run_core_peer_task(
             shutdown_done,
         )
         .await;
+        resume_senders(true);
         return;
     }
 
@@ -3556,6 +3707,7 @@ async fn run_core_peer_task(
             }
         }
         update_tx_gauge(&core_peer, &pending_tx, pending_tx_off, &wire_tx_bytes);
+        resume_senders(false);
 
         // Enforce tick emission, silence timeout, and write-stall timeout at the top of every
         // iteration so continuous read or command traffic cannot starve timer enforcement.
@@ -3751,6 +3903,8 @@ async fn run_core_peer_task(
         shutdown_done,
     )
     .await;
+
+    resume_senders(true);
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -36,7 +36,7 @@
 //! # Main entry points
 //!
 //! - [`CoreDistPeer`], [`CoreDistEvent`], and [`CoreDistErr`]: per-connection
-//!   atom caches, fragmentation, 3-tier outbound priority queue, link/monitor
+//!   atom caches, fragmentation, ordered outbound queue, link/monitor
 //!   tables, and direct `PidSlotDirectory` signal delivery.
 //! - [`DistTlsConfig`] and [`PeerVerifyMode`]: PEM certificate loading and
 //!   mutual/one-way TLS configuration for `-proto_dist inet_tls`.
