@@ -46,16 +46,13 @@ run(Peer, Opts, {Previous, Serial}) ->
             {spawn_reply, Ref, error, Reason} -> {none, {refused, Reason}}
         after 5000 -> error(spawn_reply_timeout) end,
         seq_trace:set_token([]),
-        LocalTracer ! {dump, Parent},
-        Local = receive {events, LocalEvents} -> LocalEvents
-                after 5000 -> error(local_trace_timeout) end,
-        RemoteTracer ! {dump, Parent},
-        Remote = receive {events, RemoteEvents} -> RemoteEvents
-                 after 5000 -> error(remote_trace_timeout) end,
+        Expected = expected(Opts, Previous, Serial),
+        {_, ExpectedLocal, ExpectedRemote} = Expected,
+        Local = dump(LocalTracer, Parent, length(ExpectedLocal), local_trace_timeout),
+        Remote = dump(RemoteTracer, Parent, length(ExpectedRemote), remote_trace_timeout),
         Roles = [{Parent, parent}, {Child, child}, {Leader, group_leader},
                  {Ref, request_ref}, {node(), requester_node}, {Peer, target_node}],
         Result = normalize({Outcome, Local, Remote}, Roles),
-        Expected = expected(Opts, Previous, Serial),
         case Result of
             Expected -> Result;
             _ -> error({spawn_seq_mismatch, Expected, Result})
@@ -72,10 +69,38 @@ child(Parent) ->
     Token = seq_trace:get_token(),
     Parent ! {child_token, self(), Token}.
 
+%% A traced process's `seq_trace` event and a later request from another
+%% process reach the tracer as signals from different senders, which OTP orders
+%% only per sender. So a dump names how many events the expected stream holds:
+%% the tracer answers once it has them, with anything else already queued, or
+%% after a bound, so a missing or extra event still shows as a mismatch.
 tracer(Events) ->
     receive
         {seq_trace, Label, Event} -> tracer([{Label, Event} | Events]);
-        {dump, From} -> From ! {events, lists:reverse(Events)}, tracer([])
+        {dump, From, Count} -> await_events(Count, Events, From)
+    end.
+
+await_events(Count, Events, From) when length(Events) >= Count ->
+    reply_events(drain(Events), From);
+await_events(Count, Events, From) ->
+    receive
+        {seq_trace, Label, Event} -> await_events(Count, [{Label, Event} | Events], From)
+    after 5000 -> reply_events(Events, From)
+    end.
+
+drain(Events) ->
+    receive {seq_trace, Label, Event} -> drain([{Label, Event} | Events])
+    after 0 -> Events
+    end.
+
+reply_events(Events, From) ->
+    From ! {events, lists:reverse(Events)},
+    tracer([]).
+
+dump(Tracer, From, Count, Timeout) ->
+    Tracer ! {dump, From, Count},
+    receive {events, Events} -> Events
+    after 10000 -> error(Timeout)
     end.
 
 normalize(Term, Roles) ->
@@ -145,16 +170,14 @@ run_graph(Peer) ->
         receive {after_reply, Parent} -> ok
         after 5000 -> error(after_reply_timeout) end,
         seq_trace:set_token([]),
-        LocalTracer ! {dump, Parent},
-        Local = receive {events, LocalEvents} -> LocalEvents
-                after 5000 -> error(graph_local_trace_timeout) end,
-        RemoteTracer ! {dump, Parent},
-        Remote = receive {events, RemoteEvents} -> RemoteEvents
-                 after 5000 -> error(graph_remote_trace_timeout) end,
+        Expected = expected_graph(Label),
+        {_, ExpectedLocal, ExpectedRemote} = Expected,
+        Local = dump(LocalTracer, Parent, length(ExpectedLocal), graph_local_trace_timeout),
+        Remote = dump(RemoteTracer, Parent, length(ExpectedRemote),
+                      graph_remote_trace_timeout),
         Roles = [{Parent, parent}, {Child, child}, {Leader, group_leader},
                  {Ref, request_ref}, {node(), requester_node}, {Peer, target_node}],
         Result = normalize({{child_token, Token}, Local, Remote}, Roles),
-        Expected = expected_graph(Label),
         case Result of
             Expected -> Result;
             _ -> error({spawn_graph_seq_mismatch, Expected, Result})
