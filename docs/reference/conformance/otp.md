@@ -20,7 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6836 cases. **5872 actually compared**, of which 4373 agree with C BEAM. 74 suites are fully compared and fully agreeing.
+268 suites, 6836 cases. **5872 actually compared**, of which 4376 agree with C BEAM. 74 suites are fully compared and fully agreeing.
 
 **964 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -267,7 +267,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 74 | 74 | 0 | 0 |
 | `rand_SUITE.erl` | `lib/stdlib/test/rand_SUITE.erl` | 33 | 33 | 17 | 16 | 0 |
 | `random_SUITE.erl` | `lib/stdlib/test/random_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
-| `re_SUITE.erl` | `lib/stdlib/test/re_SUITE.erl` | 39 | 38 | 16 | 22 | 1 |
+| `re_SUITE.erl` | `lib/stdlib/test/re_SUITE.erl` | 39 | 38 | 19 | 19 | 1 |
 | `records_SUITE.erl` | `lib/stdlib/test/records_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
 | `select_SUITE.erl` | `lib/stdlib/test/select_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `sets_SUITE.erl` | `lib/stdlib/test/sets_SUITE.erl` | 23 | 23 | 23 | 0 | 0 |
@@ -14274,46 +14274,6 @@ they are expected to run.
 Loud rather than silent: every one of them raises `badarg` naming the
 construct, so a caller learns the pattern was refused instead of getting a
 wrong match.
-- **`replace_return`** — ADDRESS. Three `re:replace/4` and `re:split/3` argument and encoding gaps.
-
-`replace_with_fun`: a `fun((binary()) -> iodata())` replacement raises
-`badarg` with `*** argument 3: not a valid replacement`, where OTP calls it
-once per match. Same shape as the `binary:replace/3,4` fun row the parity
-register already carries, and it needs the same thing: a native body that can
-call back into a fun.
-
-`replace_return`: without the `unicode` option DREAM re-encodes the subject.
-`re:replace("ABC\305abcdABCabcdA", "a(?<FOO>bcd)", "X", [global,{return,binary}])`
-is `<<"ABC",197,"XABCXA">>` on OTP and `<<"ABCÅXABCXA"/utf8>>` here, so a
-latin-1 byte comes back as two UTF-8 bytes. The `unicode` variants of the same
-call agree, so this is the non-unicode path specifically.
-
-`split_options`: `re:split/3` refuses a character list carrying codepoints
-above 255 as the subject (`*** argument 1: not an iodata term`) where OTP
-accepts it against a unicode-compiled pattern.
-
-ADDRESS. The first is a missing capability, the second is a wrong answer, and
-the third is an over-strict argument check.
-- **`replace_with_fun`** — ADDRESS. Three `re:replace/4` and `re:split/3` argument and encoding gaps.
-
-`replace_with_fun`: a `fun((binary()) -> iodata())` replacement raises
-`badarg` with `*** argument 3: not a valid replacement`, where OTP calls it
-once per match. Same shape as the `binary:replace/3,4` fun row the parity
-register already carries, and it needs the same thing: a native body that can
-call back into a fun.
-
-`replace_return`: without the `unicode` option DREAM re-encodes the subject.
-`re:replace("ABC\305abcdABCabcdA", "a(?<FOO>bcd)", "X", [global,{return,binary}])`
-is `<<"ABC",197,"XABCXA">>` on OTP and `<<"ABCÅXABCXA"/utf8>>` here, so a
-latin-1 byte comes back as two UTF-8 bytes. The `unicode` variants of the same
-call agree, so this is the non-unicode path specifically.
-
-`split_options`: `re:split/3` refuses a character list carrying codepoints
-above 255 as the subject (`*** argument 1: not an iodata term`) where OTP
-accepts it against a unicode-compiled pattern.
-
-ADDRESS. The first is a missing capability, the second is a wrong answer, and
-the third is an over-strict argument check.
 - **`split_autogen`** — FEATURE-FLAG. The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
 PCRE2-backed: the engine identifies itself as
 `<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
@@ -14334,26 +14294,6 @@ they are expected to run.
 Loud rather than silent: every one of them raises `badarg` naming the
 construct, so a caller learns the pattern was refused instead of getting a
 wrong match.
-- **`split_options`** — ADDRESS. Three `re:replace/4` and `re:split/3` argument and encoding gaps.
-
-`replace_with_fun`: a `fun((binary()) -> iodata())` replacement raises
-`badarg` with `*** argument 3: not a valid replacement`, where OTP calls it
-once per match. Same shape as the `binary:replace/3,4` fun row the parity
-register already carries, and it needs the same thing: a native body that can
-call back into a fun.
-
-`replace_return`: without the `unicode` option DREAM re-encodes the subject.
-`re:replace("ABC\305abcdABCabcdA", "a(?<FOO>bcd)", "X", [global,{return,binary}])`
-is `<<"ABC",197,"XABCXA">>` on OTP and `<<"ABCÅXABCXA"/utf8>>` here, so a
-latin-1 byte comes back as two UTF-8 bytes. The `unicode` variants of the same
-call agree, so this is the non-unicode path specifically.
-
-`split_options`: `re:split/3` refuses a character list carrying codepoints
-above 255 as the subject (`*** argument 1: not an iodata term`) where OTP
-accepts it against a unicode-compiled pattern.
-
-ADDRESS. The first is a missing capability, the second is a wrong answer, and
-the third is an over-strict argument check.
 - **`sub_binaries`** — ADDRESS. Captured binaries do not reference the subject. The case matches against a
 4096-byte binary and asserts `binary:referenced_byte_size(B) =:= 4096` for each
 `{capture, _, binary}` result, which is how OTP proves the capture is a

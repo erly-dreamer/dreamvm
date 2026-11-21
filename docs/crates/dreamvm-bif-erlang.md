@@ -90,7 +90,11 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
 `src/re.rs`, `src/re_selected.rs`, and optional `src/re_pcre2.rs` (`c-pcre2`
 feature) back OTP's `re:version/0`, `re:compile/1,2`, `re:inspect/2`,
 `re:import/1`, `re:run/2,3`, and `re:internal_run/4` leaves while loaded OTP
-`re.beam` drives `re:grun/3`, `re:replace/3,4`, and `re:split/2,3`:
+`re.beam` drives `re:grun/3`, `re:replace/3,4`, and `re:split/2,3`. A global
+`re:run/3` traps to `re:grun/3` as OTP's `re_run` does, compiling an inline
+pattern first, so `re.erl` drives the match loop through `re:internal_run/4`.
+A run bills the subject it scans, 128 bytes a reduction, where OTP bills
+sixteen PCRE loop iterations a reduction; it does not yield mid-match.
 
 - **Default pure-Rust engine (`fancy-regex`)**: translates PCRE syntax (`\Q..\E`,
   `\g{name}`, literal `[` in character classes for `prim_tty` ANSI patterns,

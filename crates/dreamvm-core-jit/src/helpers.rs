@@ -809,8 +809,9 @@ pub extern "C" fn rt_call_ext(
                     let lit_ptr = ctx.rust_env.exec.heap.lit.as_ptr();
                     ctx.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
                     ctx.cached_refc_bin_id = u64::MAX;
-                    actor.reds = actor.reds.saturating_sub(
-                        1 + dreamvm_core_exec::beam_ops::take_bif_extra_reductions(),
+                    dreamvm_core_exec::beam_ops::charge_bif_call(
+                        &mut actor.reds,
+                        &mut ctx.rust_env.exec.cold_suspended,
                     );
                     if actor.reds == 0 {
                         actor.pc = (pc + 1) as u32;
@@ -825,8 +826,9 @@ pub extern "C" fn rt_call_ext(
                         env.saved_words.push(w);
                         dreamvm_core_exec::interp::gc_turn_roots(env, None, 0);
                         w = env.saved_words.pop().unwrap_or(w);
-                        *env.reductions_left = env.reductions_left.saturating_sub(
-                            1 + dreamvm_core_exec::beam_ops::take_bif_extra_reductions(),
+                        dreamvm_core_exec::beam_ops::charge_bif_call(
+                            env.reductions_left,
+                            env.cold_suspended,
                         );
                         w
                     });

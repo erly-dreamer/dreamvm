@@ -106,11 +106,11 @@ name = "re_SUITE.erl"
 "re_version" = "failed"
 "replace_autogen" = "failed"
 "replace_input_types" = "ok"
-"replace_return" = "failed"
-"replace_with_fun" = "failed"
+"replace_return" = "ok"
+"replace_with_fun" = "ok"
 "run_options" = "ok"
 "split_autogen" = "failed"
-"split_options" = "failed"
+"split_options" = "ok"
 "split_specials" = "ok"
 "sub_binaries" = "failed"
 "subject_is_sub_binary" = "ok"
@@ -145,7 +145,7 @@ failed:{{badmatch,error},[{re_SUITE,combined_options,1,[{file,"re_SUITE.erl"},{l
 failed:{{badmatch,{error,{"{newline,cr|any}is not supported by the DREAM regex engine; use{newline,lf|crlf|anycrlf}",0}}},[{re_SUITE,ctest,5,[{file,"re_SUITE.erl"},{line,469}]},{re_SUITE,compile_options,1,[{file,"re_SUITE.erl"},{line,124}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re_SUITE,ctest,469},{re_SUITE,compile_options,124},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "error_info" = """
-failed:{test_case_failed,{9,errors}},[{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed:{test_case_failed,{8,errors}},[{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "import" = """
 failed:{{badmatch,nomatch},[{re_SUITE,import_do,2,[{file,"re_SUITE.erl"},{line,1197}]},{re_SUITE,import,1,[{file,"re_SUITE.erl"},{line,1184}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re_SUITE,import_do,1197},{re_SUITE,import,1184},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
@@ -187,22 +187,13 @@ failed:{{badmatch,nomatch},[{re_SUITE,re_infinite_loop,1,[{file,"re_SUITE.erl"},
 failed:{{badmatch,nomatch},[{re_SUITE,re_version,1,[{file,"re_SUITE.erl"},{line,244}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re_SUITE,re_version,244},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "replace_autogen" = """
-failed:{badarg,[{re,replace,[[97,98,99,100,9,10,13,12,7,27,57,59,36,92,63,99,97,120,121,122],"abcd\\\\t\\\\n\\\\r\\\\f\\\\a\\\\e\\\\071\\\\x3b\\\\$\\\\\\\\\\\\?caxyz","LhLxq&\\\\1Bx\\\\1FJ",[]],[{error_info,#{module => erl_stdlib_errors}}]},{re_testoutput1_replacement_test,run0,0,[{file,"re_testoutput1_replacement_test.erl"},{line,115}]},{re_testoutput1_replacement_test,run,0,[{file,"re_testoutput1_replacement_test.erl"},{line,27}]},{re_SUITE,replace_autogen,1,[{file,"re_SUITE.erl"},{line,373}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re,replace},{re_testoutput1_replacement_test,run0,115},{re_testoutput1_replacement_test,run,27},{re_SUITE,replace_autogen,373},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"replace_return" = """
-failed:{{badmatch,<<"ABCÅXABCXA"/utf8>>},[{re_SUITE,replacetest,5,[{file,"re_SUITE.erl"},{line,490}]},{re_SUITE,replace_return,1,[{file,"re_SUITE.erl"},{line,424}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re_SUITE,replacetest,490},{re_SUITE,replace_return,424},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"replace_with_fun" = """
-failed:{badarg,[{re,replace,["abcd",".",#Fun<>,[global,{return,binary}]],[{error_info,#{module => erl_stdlib_errors}}]},{re_SUITE,replace_with_fun,1,[{file,"re_SUITE.erl"},{line,412}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re,replace},{re_SUITE,replace_with_fun,412},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed:{badarg,[{re,replace,[[97,98,99,100,9,10,13,12,7,27,57,59,36,92,63,99,97,120,121,122],"abcd\\\\t\\\\n\\\\r\\\\f\\\\a\\\\e\\\\071\\\\x3b\\\\$\\\\\\\\\\\\?caxyz","LhLxq&\\\\1Bx\\\\1FJ",[]],[{file,"re.erl"},{line,1991},{error_info,#{module => erl_stdlib_errors}}]},{re_testoutput1_replacement_test,run0,0,[{file,"re_testoutput1_replacement_test.erl"},{line,115}]},{re_testoutput1_replacement_test,run,0,[{file,"re_testoutput1_replacement_test.erl"},{line,27}]},{re_SUITE,replace_autogen,1,[{file,"re_SUITE.erl"},{line,373}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re,replace,1991},{re_testoutput1_replacement_test,run0,115},{re_testoutput1_replacement_test,run,27},{re_SUITE,replace_autogen,373},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "split_autogen" = """
-failed:{badarg,[{re,split,[[97,98,99,100,9,10,13,12,7,27,57,59,36,92,63,99,97,120,121,122],"abcd\\\\t\\\\n\\\\r\\\\f\\\\a\\\\e\\\\071\\\\x3b\\\\$\\\\\\\\\\\\?caxyz",[trim]],[{error_info,#{module => erl_stdlib_errors}}]},{re_testoutput1_split_test,run0,0,[{file,"re_testoutput1_split_test.erl"},{line,125}]},{re_testoutput1_split_test,run,0,[{file,"re_testoutput1_split_test.erl"},{line,30}]},{re_SUITE,split_autogen,1,[{file,"re_SUITE.erl"},{line,520}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re,split},{re_testoutput1_split_test,run0,125},{re_testoutput1_split_test,run,30},{re_SUITE,split_autogen,520},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"split_options" = """
-failed:{badarg,[{re,split,[[967,32,98,32,99,32,100],{re_pattern,1,1,0,#Ref<>},[{parts,2},group,{return,list}]],[{error_info,#{module => erl_stdlib_errors}}]},{re_SUITE,splittest,4,[{file,"re_SUITE.erl"},{line,500}]},{re_SUITE,split_options,1,[{file,"re_SUITE.erl"},{line,537}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re,split},{re_SUITE,splittest,500},{re_SUITE,split_options,537},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed:{badarg,[{re,split,[[97,98,99,100,9,10,13,12,7,27,57,59,36,92,63,99,97,120,121,122],"abcd\\\\t\\\\n\\\\r\\\\f\\\\a\\\\e\\\\071\\\\x3b\\\\$\\\\\\\\\\\\?caxyz",[trim]],[{file,"re.erl"},{line,1991},{error_info,#{module => erl_stdlib_errors}}]},{re_testoutput1_split_test,run0,0,[{file,"re_testoutput1_split_test.erl"},{line,125}]},{re_testoutput1_split_test,run,0,[{file,"re_testoutput1_split_test.erl"},{line,30}]},{re_SUITE,split_autogen,1,[{file,"re_SUITE.erl"},{line,520}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re,split,1991},{re_testoutput1_split_test,run0,125},{re_testoutput1_split_test,run,30},{re_SUITE,split_autogen,520},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "sub_binaries" = """
-failed:{{badmatch,288},[{re_SUITE,sub_binaries,1,[{file,"re_SUITE.erl"},{line,1009}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re_SUITE,sub_binaries,1009},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed:{{badmatch,160},[{re_SUITE,sub_binaries,1,[{file,"re_SUITE.erl"},{line,1009}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re_SUITE,sub_binaries,1009},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "yield_on_subject_validation" = """
 failed:{{badmatch,false},[{re_SUITE,yield_on_subject_validation,1,[{file,"re_SUITE.erl"},{line,286}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re_SUITE,yield_on_subject_validation,286},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
@@ -303,7 +294,7 @@ otp_reason = """
 ok
 """
 dream_reason = """
-failed:{test_case_failed,{9,errors}},[{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed:{test_case_failed,{8,errors}},[{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 classification = "ADDRESS"
 note = """
@@ -712,7 +703,7 @@ otp_reason = """
 ok
 """
 dream_reason = """
-failed:{badarg,[{re,replace,[[97,98,99,100,9,10,13,12,7,27,57,59,36,92,63,99,97,120,121,122],"abcd\\\\t\\\\n\\\\r\\\\f\\\\a\\\\e\\\\071\\\\x3b\\\\$\\\\\\\\\\\\?caxyz","LhLxq&\\\\1Bx\\\\1FJ",[]],[{error_info,#{module => erl_stdlib_errors}}]},{re_testoutput1_replacement_test,run0,0,[{file,"re_testoutput1_replacement_test.erl"},{line,115}]},{re_testoutput1_replacement_test,run,0,[{file,"re_testoutput1_replacement_test.erl"},{li ...
+failed:{badarg,[{re,replace,[[97,98,99,100,9,10,13,12,7,27,57,59,36,92,63,99,97,120,121,122],"abcd\\\\t\\\\n\\\\r\\\\f\\\\a\\\\e\\\\071\\\\x3b\\\\$\\\\\\\\\\\\?caxyz","LhLxq&\\\\1Bx\\\\1FJ",[]],[{file,"re.erl"},{line,1991},{error_info,#{module => erl_stdlib_errors}}]},{re_testoutput1_replacement_test,run0,0,[{file,"re_testoutput1_replacement_test.erl"},{line,115}]},{re_testoutput1_replacement_test,run,0,[{file,"re_testoutput ...
 """
 classification = "FEATURE-FLAG"
 note = """
@@ -736,74 +727,6 @@ they are expected to run.
 Loud rather than silent: every one of them raises `badarg` naming the
 construct, so a caller learns the pattern was refused instead of getting a
 wrong match.
-"""
-
-[[suite.divergence]]
-case = "replace_return"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{{badmatch,<<"ABCÅXABCXA"/utf8>>},[{re_SUITE,replacetest,5,[{file,"re_SUITE.erl"},{line,490}]},{re_SUITE,replace_return,1,[{file,"re_SUITE.erl"},{line,424}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re_SUITE,replacetest, ...
-"""
-classification = "ADDRESS"
-note = """
-Three `re:replace/4` and `re:split/3` argument and encoding gaps.
-
-`replace_with_fun`: a `fun((binary()) -> iodata())` replacement raises
-`badarg` with `*** argument 3: not a valid replacement`, where OTP calls it
-once per match. Same shape as the `binary:replace/3,4` fun row the parity
-register already carries, and it needs the same thing: a native body that can
-call back into a fun.
-
-`replace_return`: without the `unicode` option DREAM re-encodes the subject.
-`re:replace("ABC\\305abcdABCabcdA", "a(?<FOO>bcd)", "X", [global,{return,binary}])`
-is `<<"ABC",197,"XABCXA">>` on OTP and `<<"ABCÅXABCXA"/utf8>>` here, so a
-latin-1 byte comes back as two UTF-8 bytes. The `unicode` variants of the same
-call agree, so this is the non-unicode path specifically.
-
-`split_options`: `re:split/3` refuses a character list carrying codepoints
-above 255 as the subject (`*** argument 1: not an iodata term`) where OTP
-accepts it against a unicode-compiled pattern.
-
-ADDRESS. The first is a missing capability, the second is a wrong answer, and
-the third is an over-strict argument check.
-"""
-
-[[suite.divergence]]
-case = "replace_with_fun"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{badarg,[{re,replace,["abcd",".",#Fun<>,[global,{return,binary}]],[{error_info,#{module => erl_stdlib_errors}}]},{re_SUITE,replace_with_fun,1,[{file,"re_SUITE.erl"},{line,412}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{r ...
-"""
-classification = "ADDRESS"
-note = """
-Three `re:replace/4` and `re:split/3` argument and encoding gaps.
-
-`replace_with_fun`: a `fun((binary()) -> iodata())` replacement raises
-`badarg` with `*** argument 3: not a valid replacement`, where OTP calls it
-once per match. Same shape as the `binary:replace/3,4` fun row the parity
-register already carries, and it needs the same thing: a native body that can
-call back into a fun.
-
-`replace_return`: without the `unicode` option DREAM re-encodes the subject.
-`re:replace("ABC\\305abcdABCabcdA", "a(?<FOO>bcd)", "X", [global,{return,binary}])`
-is `<<"ABC",197,"XABCXA">>` on OTP and `<<"ABCÅXABCXA"/utf8>>` here, so a
-latin-1 byte comes back as two UTF-8 bytes. The `unicode` variants of the same
-call agree, so this is the non-unicode path specifically.
-
-`split_options`: `re:split/3` refuses a character list carrying codepoints
-above 255 as the subject (`*** argument 1: not an iodata term`) where OTP
-accepts it against a unicode-compiled pattern.
-
-ADDRESS. The first is a missing capability, the second is a wrong answer, and
-the third is an over-strict argument check.
 """
 
 [[suite.divergence]]
@@ -814,7 +737,7 @@ otp_reason = """
 ok
 """
 dream_reason = """
-failed:{badarg,[{re,split,[[97,98,99,100,9,10,13,12,7,27,57,59,36,92,63,99,97,120,121,122],"abcd\\\\t\\\\n\\\\r\\\\f\\\\a\\\\e\\\\071\\\\x3b\\\\$\\\\\\\\\\\\?caxyz",[trim]],[{error_info,#{module => erl_stdlib_errors}}]},{re_testoutput1_split_test,run0,0,[{file,"re_testoutput1_split_test.erl"},{line,125}]},{re_testoutput1_split_test,run,0,[{file,"re_testoutput1_split_test.erl"},{line,30}]},{re_SUITE,split_autogen,1,[{file ...
+failed:{badarg,[{re,split,[[97,98,99,100,9,10,13,12,7,27,57,59,36,92,63,99,97,120,121,122],"abcd\\\\t\\\\n\\\\r\\\\f\\\\a\\\\e\\\\071\\\\x3b\\\\$\\\\\\\\\\\\?caxyz",[trim]],[{file,"re.erl"},{line,1991},{error_info,#{module => erl_stdlib_errors}}]},{re_testoutput1_split_test,run0,0,[{file,"re_testoutput1_split_test.erl"},{line,125}]},{re_testoutput1_split_test,run,0,[{file,"re_testoutput1_split_test.erl"},{line,30}]},{re_ ...
 """
 classification = "FEATURE-FLAG"
 note = """
@@ -841,40 +764,6 @@ wrong match.
 """
 
 [[suite.divergence]]
-case = "split_options"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{badarg,[{re,split,[[967,32,98,32,99,32,100],{re_pattern,1,1,0,#Ref<>},[{parts,2},group,{return,list}]],[{error_info,#{module => erl_stdlib_errors}}]},{re_SUITE,splittest,4,[{file,"re_SUITE.erl"},{line,500}]},{re_SUITE,split_options,1,[{file,"re_SUITE.erl"},{line,537}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"}, ...
-"""
-classification = "ADDRESS"
-note = """
-Three `re:replace/4` and `re:split/3` argument and encoding gaps.
-
-`replace_with_fun`: a `fun((binary()) -> iodata())` replacement raises
-`badarg` with `*** argument 3: not a valid replacement`, where OTP calls it
-once per match. Same shape as the `binary:replace/3,4` fun row the parity
-register already carries, and it needs the same thing: a native body that can
-call back into a fun.
-
-`replace_return`: without the `unicode` option DREAM re-encodes the subject.
-`re:replace("ABC\\305abcdABCabcdA", "a(?<FOO>bcd)", "X", [global,{return,binary}])`
-is `<<"ABC",197,"XABCXA">>` on OTP and `<<"ABCÅXABCXA"/utf8>>` here, so a
-latin-1 byte comes back as two UTF-8 bytes. The `unicode` variants of the same
-call agree, so this is the non-unicode path specifically.
-
-`split_options`: `re:split/3` refuses a character list carrying codepoints
-above 255 as the subject (`*** argument 1: not an iodata term`) where OTP
-accepts it against a unicode-compiled pattern.
-
-ADDRESS. The first is a missing capability, the second is a wrong answer, and
-the third is an over-strict argument check.
-"""
-
-[[suite.divergence]]
 case = "sub_binaries"
 otp = "ok"
 dream = "failed"
@@ -882,7 +771,7 @@ otp_reason = """
 ok
 """
 dream_reason = """
-failed:{{badmatch,288},[{re_SUITE,sub_binaries,1,[{file,"re_SUITE.erl"},{line,1009}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re_SUITE,sub_binaries,1009},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_se ...
+failed:{{badmatch,160},[{re_SUITE,sub_binaries,1,[{file,"re_SUITE.erl"},{line,1009}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{re_SUITE,sub_binaries,1009},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_se ...
 """
 classification = "ADDRESS"
 note = """

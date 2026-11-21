@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use adler::{Adler32, adler32_slice};
 use chrono::{Datelike as _, Local, TimeZone as _, Timelike as _, Utc};
 use dreamvm_core_bif::compat_v1_shim::{
-    CompatBifArgs, CompatBuilt, CompatExceptionSpec, CompatNativeCall, CompatOutcome,
-    CompatTermRef, CompatV1BifKind, dispatch_v1_as_core_bif,
+    CompatBifArgs, CompatBuildErr, CompatBuilt, CompatExceptionSpec, CompatNativeBuild,
+    CompatNativeCall, CompatOutcome, CompatTermRef, CompatV1BifKind, dispatch_v1_as_core_bif,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
@@ -2122,21 +2122,29 @@ fn inspect_compiled_mp(pat_term: CompatTermRef<'_>) -> Option<Result<InspectedMp
     Some(Ok((prog, nsub, uni != 0)))
 }
 
+/// `{re_pattern, Captures, Unicode, CRLF, Program}`, as `re:compile/2` returns it.
+fn build_mp<'call>(
+    b: &mut CompatNativeBuild<'_, 'call>,
+    program: Arc<CompiledRegex>,
+) -> Result<CompatBuilt<'call>, CompatBuildErr> {
+    let nsub = program.engine.nsub();
+    let uni = i64::from(program.flags.unicode);
+    let crlf = i64::from(program.engine.crlf(program.flags.newline));
+    let tag = b.atom_str("re_pattern")?;
+    let ns = b.i64(nsub)?;
+    let uw = b.i64(uni)?;
+    let cw = b.i64(crlf)?;
+    let res = b.resource(CoreRegexRes { program })?;
+    b.tuple(&[tag, ns, uw, cw, res])
+}
+
 fn build_mp_tuple<'call>(
     call: &mut CompatNativeCall<'call>,
     program: Arc<CompiledRegex>,
     wrap_ok: bool,
 ) -> CompatOutcome<'call> {
-    let nsub = program.engine.nsub();
-    let uni = i64::from(program.flags.unicode);
-    let crlf = i64::from(program.engine.crlf(program.flags.newline));
     call.return_built(|b| {
-        let tag = b.atom_str("re_pattern")?;
-        let ns = b.i64(nsub)?;
-        let uw = b.i64(uni)?;
-        let cw = b.i64(crlf)?;
-        let res = b.resource(CoreRegexRes { program })?;
-        let mp = b.tuple(&[tag, ns, uw, cw, res])?;
+        let mp = build_mp(b, program)?;
         if wrap_ok {
             let ok = b.atom_str("ok")?;
             b.tuple(&[ok, mp])
@@ -2470,6 +2478,46 @@ fn run_single_or_global<'call>(
         }
     }
 
+    if ropts.global && !is_internal {
+        // OTP's `re_run` hands a global run to `re:grun/3`, which drives
+        // `re:internal_run/4` match by match (`loopexec` in re.erl): a
+        // precompiled pattern with `{Options, false}`, an inline one compiled
+        // first, with `{Options, NeedClean, Pattern}` for its exceptions.
+        let Some(opts_t) = args.get(2) else {
+            return call.raise(CompatExceptionSpec::Badarg);
+        };
+        let precompiled = count_cap.is_some();
+        let state = if precompiled {
+            call.build(|b| {
+                let need_clean = b.atom_str("false")?;
+                b.tuple(&[CompatBuilt::from_bif_val(opts_t.bif_val()), need_clean])
+            })
+        } else {
+            call.build(|b| {
+                let need_clean = b.atom_str(if ropts.compile_only_opt {
+                    "true"
+                } else {
+                    "false"
+                })?;
+                b.tuple(&[
+                    CompatBuilt::from_bif_val(opts_t.bif_val()),
+                    need_clean,
+                    CompatBuilt::from_bif_val(pat_t.bif_val()),
+                ])
+            })
+        };
+        let mp = if precompiled {
+            Ok(pat_t.raw())
+        } else {
+            call.build(|b| build_mp(b, compiled_program.clone()))
+                .map(CompatBuilt::raw)
+        };
+        let (Ok(state), Ok(mp)) = (state, mp) else {
+            return call.raise(CompatExceptionSpec::SystemLimit);
+        };
+        return call.trap_to("re", "grun", &[subj_t.raw(), mp, state.raw()]);
+    }
+
     let Some(subject) = read_re_bytes(subj_t, unicode_mode) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
@@ -2489,169 +2537,6 @@ fn run_single_or_global<'call>(
     } else {
         None
     };
-
-    if ropts.global && !is_internal {
-        let mut all_matches: Vec<Vec<crate::re::selected::Capture>> = Vec::new();
-        let mut any_match = false;
-        let mut cur_offset = ropts.offset;
-        let mut first_iter = true;
-        // One `re:internal_run` of the global loop (`loopexec` in re.erl).
-        let run_once = |opts: &RunOptions| {
-            compiled_program.with_variant(opts.notbol, opts.noteol, false, opts.anchored, |eng| {
-                let Some(engine) = eng else {
-                    return Ok(RunResult::Nomatch);
-                };
-                if opts.notempty || opts.notempty_atstart {
-                    compiled_program.with_variant(
-                        opts.notbol,
-                        opts.noteol,
-                        true,
-                        opts.anchored || (opts.notempty_atstart && !opts.notempty),
-                        |ne| {
-                            run_engine(
-                                engine,
-                                ne,
-                                &subject,
-                                subject_str,
-                                match_unicode,
-                                opts,
-                                count_cap,
-                            )
-                        },
-                    )?
-                } else {
-                    run_engine(
-                        engine,
-                        None,
-                        &subject,
-                        subject_str,
-                        match_unicode,
-                        opts,
-                        count_cap,
-                    )
-                }
-            })
-        };
-        // The whole match's span, for the loop's own bookkeeping.
-        let span_of = |opts: &RunOptions| -> Result<Option<(usize, usize)>, ()> {
-            let mut probe = opts.clone();
-            probe.capture_spec = CaptureSpec::First;
-            probe.capture_type = CaptureType::Index;
-            match run_once(&probe) {
-                Ok(Ok(RunResult::Captures { matches, .. })) => {
-                    Ok(matches.first().and_then(|v| v.first()).and_then(|c| c.span))
-                }
-                Ok(Ok(RunResult::Nomatch)) => Ok(None),
-                _ => Err(()),
-            }
-        };
-        // `forward/5`: one character on, or two for a CRLF when that is the newline.
-        let crlf = compiled_program.engine.crlf(compiled_program.flags.newline);
-        let forward = |at: usize| -> usize {
-            if crlf && subject.get(at..at + 2) == Some(b"\r\n") {
-                return at + 2;
-            }
-            at + subject_str
-                .and_then(|s| s.get(at..))
-                .and_then(|tail| tail.chars().next())
-                .map_or(1, char::len_utf8)
-        };
-        loop {
-            if cur_offset > subject.len() {
-                break;
-            }
-            let mut step_opts = ropts.clone();
-            step_opts.global = false;
-            step_opts.offset = cur_offset;
-            if !first_iter {
-                step_opts.notbol = true;
-            }
-            let Ok(full_span) = span_of(&step_opts) else {
-                return call.raise(CompatExceptionSpec::Badarg);
-            };
-            let Some((m_start, m_end)) = full_span else {
-                break;
-            };
-            any_match = true;
-            let step_res = run_once(&step_opts);
-            match step_res {
-                Ok(Ok(mut run_res)) => {
-                    annotate_list_conversion(&mut run_res, &subject, unicode_mode);
-                    if let RunResult::Captures { mut matches, .. } = run_res
-                        && let Some(row) = matches.pop()
-                    {
-                        all_matches.push(row);
-                    }
-                }
-                _ => return call.raise(CompatExceptionSpec::Badarg),
-            }
-            first_iter = false;
-            if m_start == m_end {
-                if ropts.anchored {
-                    break;
-                }
-                // `loopexec`: an empty match is retried from the same start, anchored
-                // and not empty there; a retry equal to the first match adds nothing.
-                let mut retry_opts = step_opts.clone();
-                retry_opts.notempty_atstart = true;
-                retry_opts.anchored = true;
-                let Ok(retry_span) = span_of(&retry_opts) else {
-                    return call.raise(CompatExceptionSpec::Badarg);
-                };
-                let retry_step = match retry_span {
-                    Some((r_start, r_end)) if (r_start, r_end) != (m_start, m_end) => {
-                        match run_once(&retry_opts) {
-                            Ok(Ok(mut run_res)) => {
-                                annotate_list_conversion(&mut run_res, &subject, unicode_mode);
-                                if let RunResult::Captures { mut matches, .. } = run_res
-                                    && let Some(row) = matches.pop()
-                                {
-                                    all_matches.push(row);
-                                }
-                            }
-                            _ => return call.raise(CompatExceptionSpec::Badarg),
-                        }
-                        r_end - r_start
-                    }
-                    _ => 0,
-                };
-                cur_offset = if retry_step > 0 {
-                    m_start + retry_step
-                } else if cur_offset == m_end || m_start == subject.len() {
-                    forward(m_start)
-                } else {
-                    m_start
-                };
-            } else {
-                cur_offset = m_end;
-            }
-        }
-        if !any_match {
-            return call.return_atom_str("nomatch");
-        }
-        if matches!(ropts.capture_spec, CaptureSpec::None) || all_matches.is_empty() {
-            return call.return_atom_str("match");
-        }
-        let mut built_rows = Vec::with_capacity(all_matches.len());
-        for row in &all_matches {
-            let mut built_caps = Vec::with_capacity(row.len());
-            for cap in row {
-                let Ok(c_w) = build_capture_val(call, &subject, unicode_mode, cap) else {
-                    return call.raise(CompatExceptionSpec::SystemLimit);
-                };
-                built_caps.push(c_w);
-            }
-            let Ok(row_w) = call.builder().proper_list(&built_caps) else {
-                return call.raise(CompatExceptionSpec::SystemLimit);
-            };
-            built_rows.push(row_w);
-        }
-        return call.return_built(|b| {
-            let m_a = b.atom_str("match")?;
-            let outer = b.proper_list(&built_rows)?;
-            b.tuple(&[m_a, outer])
-        });
-    }
 
     let single_res =
         compiled_program.with_variant(ropts.notbol, ropts.noteol, false, ropts.anchored, |eng| {
@@ -2689,6 +2574,10 @@ fn run_single_or_global<'call>(
             }
         });
 
+    if let Ok(Ok(run)) = &single_res {
+        let scanned = re_scan_reductions(run, &subject, ropts.offset);
+        dreamvm_core_bif::registry::charge_reductions(1 + scanned);
+    }
     match single_res {
         Ok(Ok(RunResult::Nomatch)) => call.return_atom_str("nomatch"),
         Ok(Ok(RunResult::Match)) => call.return_atom_str("match"),
@@ -2715,6 +2604,30 @@ fn run_single_or_global<'call>(
         }
         _ => call.raise(CompatExceptionSpec::Badarg),
     }
+}
+
+/// Subject bytes a regex run scans per reduction.
+///
+/// OTP bills the PCRE loop iterations a run spends, sixteen a reduction
+/// (`LOOP_FACTOR` in `erl_bif_re.c`); this engine counts none, so a run bills
+/// the subject it scanned: from its offset to the end of its last capture, or
+/// to the end of the subject when it finds nothing.
+const RE_SCAN_BYTES_PER_REDUCTION: usize = 128;
+
+/// The reductions a run that answered `run` from `offset` bills beyond the call.
+fn re_scan_reductions(run: &RunResult, subject: &[u8], offset: usize) -> u32 {
+    let scanned = match run {
+        RunResult::Nomatch => subject.len().saturating_sub(offset),
+        RunResult::Match => 0,
+        RunResult::Captures { matches, .. } => matches
+            .iter()
+            .flatten()
+            .filter_map(|capture| capture.span.map(|(_, end)| end))
+            .max()
+            .unwrap_or(offset)
+            .saturating_sub(offset),
+    };
+    u32::try_from(scanned / RE_SCAN_BYTES_PER_REDUCTION).unwrap_or(u32::MAX)
 }
 
 fn impl_re_run_2<'call>(

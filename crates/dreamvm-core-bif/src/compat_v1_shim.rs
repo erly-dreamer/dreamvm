@@ -507,6 +507,14 @@ pub enum BifColdOutcome {
     },
     /// [`decline_call`]: run the function's Erlang definition instead.
     NotHandled,
+    /// Continue as a call to the Erlang function `module:function` with
+    /// `args`, which returns to the BIF's caller (OTP's `BIF_TRAP` to an
+    /// export such as `re:grun/3`).
+    Trap {
+        module: &'static str,
+        function: &'static str,
+        args: ProcWordVec,
+    },
     /// The call started a dirty NIF job off the scheduler. The caller parks until
     /// the job signals completion, then the same call runs again to take its result.
     AwaitDirty,
@@ -528,6 +536,9 @@ impl fmt::Debug for BifColdOutcome {
                 .field("spec", spec)
                 .finish(),
             Self::NotHandled => f.write_str("NotHandled"),
+            Self::Trap {
+                module, function, ..
+            } => write!(f, "Trap({module}:{function})"),
             Self::Yield { roots, .. } => {
                 write!(f, "Yield(<CoreYieldingBif>, {} roots)", roots.len())
             }
@@ -3264,6 +3275,25 @@ impl<'call> CompatNativeCall<'call> {
             },
             culprit_idx: None,
             spec: Some(CompatExceptionSpec::UserRaise),
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    /// Continues the call as `module:function(args...)`, an Erlang function
+    /// that returns to this BIF's caller (OTP's `BIF_TRAP`).
+    pub fn trap_to(
+        &mut self,
+        module: &'static str,
+        function: &'static str,
+        args: &[RawWord],
+    ) -> CompatOutcome<'call> {
+        let mut words = ProcWordVec::with_capacity_in(args.len(), OriginAlloc::new());
+        words.extend_from_slice(args);
+        self.frame.set_cold_outcome(BifColdOutcome::Trap {
+            module,
+            function,
+            args: words,
         })
     }
 

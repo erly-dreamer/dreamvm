@@ -42,6 +42,11 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   and the answers of an emulator without lock counting or an interpreter loop
   (`lcnt_*`, `interpreter_size/0`, `disassemble/1`). They register in
   `oracle_bifs`' table beside `same/2`, `flat_size/1` and `size_shared/1`.
+- **BIFs that continue in Erlang code (`CompatNativeCall::trap_to`).** A BIF
+  that OTP finishes in an Erlang function (`BIF_TRAP` to an export) returns
+  `BifColdOutcome::Trap` with that function and its arguments; the runtime
+  calls it through the export in the BIF's place, so it returns to the BIF's
+  caller. A global `re:run/3` continues in `re:grun/3` this way.
 - **Map BIFs that build in slices (`yielding_maps`).** `maps:from_list/1` and
   `maps:from_keys/2` over more than 32 elements, `maps:merge/2` when either
   map is a hash trie, and `maps:keys/1` and `maps:values/1` of a hash trie

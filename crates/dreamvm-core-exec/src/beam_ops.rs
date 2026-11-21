@@ -952,6 +952,32 @@ pub enum CoreBifFailure {
     /// A dirty NIF job is running for this call: park, then re-run the call.
     /// Only a NIF stub (`nif_start`) reaches a dirty NIF.
     AwaitDirty,
+    /// The BIF continues as a call to an Erlang function that returns to its
+    /// caller (OTP's `BIF_TRAP` to an export).
+    Trap(Box<BifTrap>),
+}
+
+/// The Erlang call a trapping BIF continues as.
+pub struct BifTrap {
+    /// `{Module, Function, Arity}` atoms of the export.
+    mfa: (u32, u32, u8),
+    /// Its arguments.
+    args: dreamvm_core_heap::ProcWordVec,
+}
+
+/// Continues a BIF call at `pc` as its trap: a call through the export, so
+/// call trace and `save_calls` see it, that returns to the BIF's caller.
+fn trap_to_export(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    trap: BifTrap,
+    is_tail: bool,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<Option<usize>, TurnOutcome> {
+    let (m, f, a) = trap.mfa;
+    env.regs[..trap.args.len()].copy_from_slice(&trap.args);
+    dispatch_mfa_dynamic_with_kernel(env, pc, reds, m, f, a, is_tail, kctx)
 }
 
 impl core::fmt::Debug for CoreBifFailure {
@@ -973,6 +999,7 @@ impl core::fmt::Debug for CoreBifFailure {
                 .field("roots", &bif.roots.len())
                 .finish(),
             Self::AwaitDirty => f.write_str("AwaitDirty"),
+            Self::Trap(trap) => f.debug_tuple("Trap").field(&trap.mfa).finish(),
         }
     }
 }
@@ -1195,6 +1222,17 @@ fn eval_core_bif_slot(
                 match *cold {
                     BifColdOutcome::NotHandled => return None,
                     BifColdOutcome::AwaitDirty => return Some(Err(CoreBifFailure::AwaitDirty)),
+                    BifColdOutcome::Trap {
+                        module,
+                        function,
+                        args,
+                    } => {
+                        let arity = u8::try_from(args.len()).unwrap_or(u8::MAX);
+                        return Some(Err(CoreBifFailure::Trap(Box::new(BifTrap {
+                            mfa: (atoms.intern(module), atoms.intern(function), arity),
+                            args,
+                        }))));
+                    }
                     BifColdOutcome::Exception {
                         class,
                         reason_detached_or_raw,
@@ -1251,6 +1289,16 @@ fn eval_core_bif_slot(
             }
             Some(Err(CoreBifFailure::Yield(bif)))
         }
+        Err(CoreBifFailure::Trap(mut trap)) => {
+            if let Some(ov) = overflow {
+                let base = env.saved_words.len();
+                env.saved_words.extend_from_slice(&trap.args);
+                gc_turn_roots(env, Some(&ov), 0);
+                trap.args.copy_from_slice(&env.saved_words[base..]);
+                env.saved_words.truncate(base);
+            }
+            Some(Err(CoreBifFailure::Trap(trap)))
+        }
         Err(CoreBifFailure::Fast(err, mut culprit)) => {
             if let Some(ov) = overflow {
                 env.saved_words.push(culprit);
@@ -1283,6 +1331,25 @@ fn eval_core_bif_slot(
 #[inline(always)]
 pub fn take_bif_extra_reductions() -> u32 {
     dreamvm_core_bif::registry::take_extra_reductions()
+}
+
+/// Charges the BIF call that just returned to the turn's `reds`: its own
+/// reduction and those its body billed. Past the end of the slice the rest is
+/// overdraft on `cold`, as OTP's `BUMP_REDS` drives `fcalls` negative.
+#[inline(always)]
+pub fn charge_bif_call(
+    reds: &mut u32,
+    cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
+) {
+    let total = 1 + take_bif_extra_reductions();
+    if total <= *reds {
+        *reds -= total;
+    } else {
+        let overdraft = u64::from(total - *reds);
+        *reds = 0;
+        let cold = ensure_cold_state(cold);
+        cold.reductions_overdraft = cold.reductions_overdraft.saturating_add(overdraft);
+    }
 }
 
 /// Whether a BIF whose result went into a heap fragment collects at once: the
@@ -1383,9 +1450,9 @@ pub fn try_eval_jit_core_bif_fast(
                             spec,
                         )));
                     }
-                    // The general call path reruns it and can park it; a
-                    // yielding BIF starts its work without side effects.
-                    BifColdOutcome::Yield { .. } => return None,
+                    // The general call path reruns it and can park or trap
+                    // it; such a BIF starts its work without side effects.
+                    BifColdOutcome::Yield { .. } | BifColdOutcome::Trap { .. } => return None,
                 }
             }
             match ret.into_result() {
@@ -1436,8 +1503,10 @@ pub fn finish_jit_core_bif_failure(
                 gc_turn_roots(env, Some(&ov), 0);
                 *reason = env.saved_words.pop().unwrap_or(*reason);
             }
-            CoreBifFailure::Yield(_) => {
-                unreachable!("the fast path leaves a yielding BIF to the general call path")
+            CoreBifFailure::Yield(_) | CoreBifFailure::Trap(_) => {
+                unreachable!(
+                    "the fast path leaves a yielding or trapping BIF to the general call path"
+                )
             }
             CoreBifFailure::AwaitDirty => {}
         }
@@ -1621,6 +1690,7 @@ pub fn eval_bif_site_with_kernel(
         return match core_res {
             Ok(val) => Ok(val),
             Err(CoreBifFailure::Yield(_)) => unreachable!("finished inline"),
+            Err(CoreBifFailure::Trap(_)) => unreachable!("no guard BIF traps to Erlang code"),
             Err(CoreBifFailure::Fast(err, culprit)) => {
                 if site.fail_pc != NO_FAIL_PC {
                     Err(RawWord::atom(ATOM_BADARG))
@@ -3908,8 +3978,8 @@ fn finish_yielding_inline(
 /// before the process's next instruction, as OTP's `BIF_TRAP` does, so that
 /// other processes run in between.
 ///
-/// `mfa` is the `{Module, Function, Arity}` a `running` trace reports while
-/// the call is parked.
+/// `mfa` is the BIF's `{Module, Function, Arity}`; while the call is parked
+/// the process is in its trap export (`ParkedBif::trap_mfa`).
 fn park_or_finish_yielding_bif(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
@@ -4236,8 +4306,8 @@ fn raise_core_bif_failure(
     arity_u: usize,
 ) -> Result<Option<usize>, TurnOutcome> {
     match failure {
-        CoreBifFailure::Yield(_) => {
-            unreachable!("a caller parks or finishes a yielding BIF before raising")
+        CoreBifFailure::Yield(_) | CoreBifFailure::Trap(_) => {
+            unreachable!("a caller parks, finishes or traps a yielding BIF before raising")
         }
         CoreBifFailure::AwaitDirty => {
             unreachable!("a dirty NIF is reached only through its NIF stub")
@@ -4344,11 +4414,12 @@ pub fn eval_nif_start_with_kernel(
         return Ok(Some(pc + 1));
     };
 
-    *reds = reds.saturating_sub(1 + dreamvm_core_bif::registry::take_extra_reductions());
+    charge_bif_call(reds, env.cold_suspended);
     match core_res {
         Err(CoreBifFailure::Yield(bif)) => {
             park_or_finish_yielding_bif(env, pc, reds, (mod_atom, fun_atom, arity), true, bif, kctx)
         }
+        Err(CoreBifFailure::Trap(trap)) => trap_to_export(env, pc, reds, *trap, true, kctx),
         // The process parks off the scheduler while its dirty job runs, so other
         // processes, signals, and exits proceed (`erl_nif.c` `schedule_dirty_*`).
         // The stub re-runs on completion and takes the job's result.
@@ -4469,7 +4540,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         if let Some(core_res) =
             try_eval_core_bif_ic(env, mod_atom, fun_atom, arity, args_slice, bif_ic)
         {
-            *reds = reds.saturating_sub(1 + dreamvm_core_bif::registry::take_extra_reductions());
+            charge_bif_call(reds, env.cold_suspended);
             return match core_res {
                 Ok(val) => {
                     if exceeds_max_heap_kill(env) {
@@ -4482,6 +4553,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(CoreBifFailure::Yield(bif)) => {
                     let mfa = (mod_atom, fun_atom, arity);
                     park_or_finish_yielding_bif(env, pc, reds, mfa, is_tail, bif, kctx)
+                }
+                Err(CoreBifFailure::Trap(trap)) => {
+                    trap_to_export(env, pc, reds, *trap, is_tail, kctx)
                 }
                 Err(failure) => raise_core_bif_failure(
                     env, pc, *reds, failure, mod_atom, fun_atom, args_slice, arity_u,
@@ -5518,7 +5592,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             args_copy.as_slice(),
             effective_ic,
         ) {
-            *reds = reds.saturating_sub(1 + dreamvm_core_bif::registry::take_extra_reductions());
+            charge_bif_call(reds, env.cold_suspended);
             return match core_res {
                 Ok(val) => {
                     if exceeds_max_heap_kill(env) {
@@ -5531,6 +5605,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(CoreBifFailure::Yield(bif)) => {
                     let mfa = (mod_atom, fun_atom, arity);
                     park_or_finish_yielding_bif(env, pc, reds, mfa, is_tail, bif, kctx)
+                }
+                Err(CoreBifFailure::Trap(trap)) => {
+                    trap_to_export(env, pc, reds, *trap, is_tail, kctx)
                 }
                 Err(failure) => raise_core_bif_failure(
                     env,

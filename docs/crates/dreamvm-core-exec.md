@@ -48,6 +48,14 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   `erts_internal:binary_to_term_trap/1`), or the BIF itself for one that traps
   to its own export (`maps:from_list/1`). A `running` trace reports it in the
   `out` and `in` events, and `process_info(_, current_function)` returns it.
+- **BIFs that trap to Erlang code (`beam_ops::trap_to_export`).** A
+  `CoreBifFailure::Trap` continues the call as a call to the named export with
+  the BIF's trap arguments, tail or not as the BIF call was, so call trace and
+  the export's own reductions see it as OTP does. The JIT fast path leaves such
+  a BIF to the general call path. Every BIF call site charges its reductions
+  through `charge_bif_call`: what a call bills past the end of the slice is
+  kept as overdraft on the process, as `BUMP_REDS` drives OTP's `fcalls`
+  negative.
   `binary_to_term/1,2` (`yielding_b2t`) decodes a binary whose work could
   exceed 64 reductions into a detached slab in such slices and copies the
   term onto the heap at the end, so a collection while it is parked has
