@@ -534,6 +534,10 @@ pub(crate) fn impl_wcswidth_1<'call>(
     let mut width = 0usize;
     for chunk in bytes.as_chunks::<4>().0 {
         let cp = u32::from_ne_bytes(*chunk);
+        // glibc's `wcswidth(s, n)` ends at the first `L'\0'` within `n`.
+        if cp == 0 {
+            break;
+        }
         match wcwidth(cp) {
             Some(w) => width += w,
             None => return call.return_error_atom("not_printable"),
@@ -588,10 +592,13 @@ pub(crate) fn impl_setupterm_nif_0<'call>(
 
 /// The full name of a termcap code (`tgetnum`, `tgetflag` take termcap codes).
 fn termcap_full_name(code: &str) -> Option<&'static str> {
-    terminfo::names::TERMCAP
-        .entries()
-        .find(|(_, c)| **c == code)
-        .map(|(full, _)| *full)
+    use crate::prim_tty_caps::{BOOLEAN, NUMBER, STRING};
+    BOOLEAN
+        .iter()
+        .chain(NUMBER)
+        .chain(STRING)
+        .find(|(_, c, _)| *c == code)
+        .map(|&(_, _, full)| full)
 }
 
 pub(crate) fn impl_tigetnum_nif_1<'call>(
@@ -633,10 +640,9 @@ pub(crate) fn impl_tigetstr_nif_1<'call>(
     };
     // `tigetstr` takes a terminfo name; `(char *) -1` marks a name that is
     // not a string capability.
-    let Some(full) = terminfo::names::ALIASES
-        .get(name.as_str())
-        .copied()
-        .filter(|full| is_string_capability(full))
+    let Some(&(_, _, full)) = crate::prim_tty_caps::STRING
+        .iter()
+        .find(|(n, _, _)| *n == name.as_str())
     else {
         return badarg(call);
     };
@@ -647,12 +653,6 @@ pub(crate) fn impl_tigetstr_nif_1<'call>(
         Some(value) => call.return_ok_built(|b| b.bytes(&value)),
         None => call.return_atom_str("false"),
     }
-}
-
-/// Whether `full` names a standard string capability. (`terminfo`'s
-/// `STRING_INDEX` keys carry literal quotes, so search the values.)
-fn is_string_capability(full: &str) -> bool {
-    terminfo::names::STRING.values().any(|name| *name == full)
 }
 
 /// Removes `$<delay>` padding: with no output speed set, `tputs` emits none.
@@ -726,20 +726,15 @@ pub(crate) fn impl_tinfo_nif_0<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    use terminfo::names::{BOOLEAN, NUMBER, STRING, TERMCAP, TERMINFO as SHORT};
+    use crate::prim_tty_caps::{BOOLEAN, NUMBER, STRING};
 
     fn table<'call>(
         b: &mut dreamvm_core_bif::compat_v1_shim::CompatNativeBuild<'_, 'call>,
-        names: &phf::Map<u16, &'static str>,
+        caps: &[(&str, &str, &str)],
     ) -> Result<CompatBuilt<'call>, dreamvm_core_bif::compat_v1_shim::CompatBuildErr> {
         // `tty_tinfo_make_map` conses in table order, so the list is reversed.
-        let mut entries = Vec::with_capacity(names.len());
-        for index in (0..names.len() as u16).rev() {
-            let Some(full) = names.get(&index) else {
-                continue;
-            };
-            let name = SHORT.get(full).copied().unwrap_or(full);
-            let code = TERMCAP.get(full).copied().unwrap_or("");
+        let mut entries = Vec::with_capacity(caps.len());
+        for &(name, code, full) in caps.iter().rev() {
             let pairs = [
                 (b.atom_str("name")?, b.string_charlist(name)?),
                 (b.atom_str("code")?, b.string_charlist(code)?),
@@ -752,9 +747,9 @@ pub(crate) fn impl_tinfo_nif_0<'call>(
 
     call.return_built(|b| {
         let pairs = [
-            (b.atom_str("bool")?, table(b, &BOOLEAN)?),
-            (b.atom_str("num")?, table(b, &NUMBER)?),
-            (b.atom_str("str")?, table(b, &STRING)?),
+            (b.atom_str("bool")?, table(b, BOOLEAN)?),
+            (b.atom_str("num")?, table(b, NUMBER)?),
+            (b.atom_str("str")?, table(b, STRING)?),
         ];
         b.map_from_pairs(&pairs)
     })
@@ -902,9 +897,17 @@ mod tests {
     }
 
     #[test]
-    fn string_capabilities_resolve_by_terminfo_name() {
-        assert!(is_string_capability("key_up"));
-        assert!(!is_string_capability("columns"));
+    fn capabilities_resolve_through_the_ncurses_tables() {
+        let string = |name: &str| {
+            crate::prim_tty_caps::STRING
+                .iter()
+                .find(|(n, _, _)| *n == name)
+                .map(|&(_, _, full)| full)
+        };
+        assert_eq!(string("kcuu1"), Some("key_up"));
+        assert_eq!(string("cols"), None);
         assert_eq!(termcap_full_name("co"), Some("columns"));
+        // ncurses keeps obsolete termcap capabilities under an `OT` name.
+        assert_eq!(termcap_full_name("kn"), Some("number_of_function_keys"));
     }
 }

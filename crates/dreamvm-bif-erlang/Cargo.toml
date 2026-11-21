@@ -28,7 +28,6 @@ dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
 dreamvm-os-signal = { workspace = true }
 terminfo = "0.9"
-phf = "0.11"
 unicode-width = "0.2"
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-beam-format = { workspace = true }

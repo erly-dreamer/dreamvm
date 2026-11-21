@@ -1208,7 +1208,6 @@ dependencies = [
  "libc",
  "libz-sys",
  "pcre2",
- "phf",
  "rustix",
  "serde",
  "terminfo",

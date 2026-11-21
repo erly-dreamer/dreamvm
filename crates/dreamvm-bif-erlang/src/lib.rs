@@ -29,6 +29,7 @@ mod local_zone;
 mod locale_ffi;
 mod os_info;
 pub mod prim_tty;
+mod prim_tty_caps;
 pub mod prim_tty_nif;
 mod re;
 mod term_conversions;
