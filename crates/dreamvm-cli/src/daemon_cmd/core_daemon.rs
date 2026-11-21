@@ -179,6 +179,9 @@ fn run_core_node_inner(
     )
     .map_err(DaemonError::load)?;
     seed_vm_settings(vm.vm_context().settings(), &vm_flags);
+    if let Some(bytes) = vm_flags.dist_buf_busy_limit {
+        vm.dir().set_dist_buf_busy_limit(bytes as usize);
+    }
     // `+D` turns debugger support on; `+Dibpl` sets line-breakpoint
     // instrumentation for modules loaded from then on (`erl_init.c`).
     let debugger = &vm.code_server().debugger;

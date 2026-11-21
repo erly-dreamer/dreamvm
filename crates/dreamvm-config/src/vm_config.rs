@@ -1057,8 +1057,9 @@ pub struct VmFlags {
     /// OTP default: 1 024 KB (1 048 576 bytes), the `ERTS_DE_BUSY_LIMIT`
     /// constant. Governs when the dist sender backs off due to buffer
     /// pressure. The `+zdbbl` flag value is in KB; DREAM stores it in bytes
-    /// (multiplied by 1 024 at parse time). Not yet wired into the dist
-    /// layer; surfaced via `erlang:system_info(dist_buf_busy_limit)`.
+    /// (multiplied by 1 024 at parse time). A distribution connection whose
+    /// queued output reaches it is busy and suspends its senders; it is
+    /// reported by `erlang:system_info(dist_buf_busy_limit)`.
     pub dist_buf_busy_limit: Option<u64>,
 
     /// `+SDio <N>`, dirty I/O scheduler count.

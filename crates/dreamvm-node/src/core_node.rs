@@ -67,8 +67,6 @@ use crate::{EpmdLease, EpmdStartError};
 // Constants & Safety Bounds
 // ============================================================================
 
-/// Default bounded per-peer outbound wire queue cap (`1 MiB`, matching `+zdbbl`).
-pub const DEFAULT_MAX_TX_QUEUE_BYTES: usize = 1024 * 1024;
 /// Default OTP `net_ticktime` duration (`60s`).
 pub const DEFAULT_NET_TICKTIME: Duration = Duration::from_secs(60);
 /// Default OTP tick intensity divisor (`4` ticks per `net_ticktime`).
@@ -1387,6 +1385,7 @@ impl CoreDreamNode {
                 "cookie must not contain NUL bytes".to_owned(),
             ));
         }
+        let dist_buf_busy_limit = dir.dist_buf_busy_limit();
         let shared = Arc::new(CoreSharedState {
             local_name: RwLock::new(local_name),
             dynamic_name: AtomicBool::new(false),
@@ -1410,7 +1409,7 @@ impl CoreDreamNode {
             next_conn_id: AtomicU64::new(1),
             net_ticktime: Mutex::new(DEFAULT_NET_TICKTIME),
             tick_intensity: AtomicU64::new(u64::from(DEFAULT_TICK_INTENSITY)),
-            max_tx_queue_bytes: AtomicUsize::new(DEFAULT_MAX_TX_QUEUE_BYTES),
+            max_tx_queue_bytes: AtomicUsize::new(dist_buf_busy_limit),
             auto_spawn_beam_actors: AtomicBool::new(false),
             local_funs: std::sync::RwLock::new(None),
             export_stubs: std::sync::RwLock::new(None),

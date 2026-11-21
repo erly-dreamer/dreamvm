@@ -2708,6 +2708,9 @@ impl MultiSchedulingBlockers {
     }
 }
 
+/// OTP's default `+zdbbl` (`ERTS_DE_BUSY_LIMIT`, 1024 KB).
+pub const DEFAULT_DIST_BUF_BUSY_LIMIT: usize = 1024 * 1024;
+
 /// Shared multi-scheduler generational `PidSlot` directory.
 pub struct PidSlotDirectory {
     pub shards: Vec<SchedulerShardDir>,
@@ -2721,6 +2724,8 @@ pub struct PidSlotDirectory {
     /// Reserved local process ids, including native Rust processes.
     pub live_actors: AtomicUsize,
     process_limit: AtomicU32,
+    /// `+zdbbl` in bytes: the queued output at which a distribution connection is busy.
+    dist_buf_busy_limit: AtomicUsize,
     /// Registered type atoms of native children started from BEAM, keyed by the full
     /// pid word so a reused slot never inherits a name. Only native spawns touch it.
     native_type_names: Mutex<HashMap<u64, u32>>,
@@ -2781,6 +2786,7 @@ impl PidSlotDirectory {
             rr_cursor: AtomicUsize::new(0),
             live_actors: AtomicUsize::new(0),
             process_limit: AtomicU32::new(ProcessLimit::DEFAULT.table_size()),
+            dist_buf_busy_limit: AtomicUsize::new(DEFAULT_DIST_BUF_BUSY_LIMIT),
             native_type_names: Mutex::new(HashMap::new()),
             atom_kill,
             atom_killed,
@@ -3241,6 +3247,18 @@ impl PidSlotDirectory {
     pub fn set_process_limit(&self, limit: ProcessLimit) {
         self.process_limit
             .store(limit.table_size(), Ordering::Relaxed);
+    }
+
+    /// Sets `+zdbbl`, in bytes, for distribution connections set up from then on.
+    pub fn set_dist_buf_busy_limit(&self, bytes: usize) {
+        self.dist_buf_busy_limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// `erlang:system_info(dist_buf_busy_limit)`: the queued output, in bytes, at
+    /// which a distribution connection is busy and its senders suspend.
+    #[must_use]
+    pub fn dist_buf_busy_limit(&self) -> usize {
+        self.dist_buf_busy_limit.load(Ordering::Relaxed)
     }
 
     /// The configured process-table capacity.

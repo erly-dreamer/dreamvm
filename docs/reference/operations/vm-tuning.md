@@ -338,9 +338,13 @@ memory usage during the burst. The OTP source is `ERTS_DE_BUSY_LIMIT` in
 `erts/emulator/beam/dist.h`.
 
 DREAM: the flag value (in KB) is parsed into bytes and applied to each
-distribution channel's outgoing queue. A sender is marked busy at the limit
-and resumed after the queue drains below half the limit. The active value is
-readable through `erlang:system_info(dist_buf_busy_limit)`.
+distribution connection set up after boot. A sender that queues output at or
+beyond the limit suspends, as under OTP's `inet_tcp_dist` controller port, and
+resumes once the queue drains below the limit; `erlang:send/3` with
+`nosuspend` refuses instead. A `busy_dist_port` system monitor receives
+`{monitor, Pid, busy_dist_port, Node}`: a DREAM connection has no controller
+port, so the event names the peer node where OTP names the port. The active
+value is readable through `erlang:system_info(dist_buf_busy_limit)`.
 
 **vm.args**
 
