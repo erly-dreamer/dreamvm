@@ -934,11 +934,7 @@ fn init_flag_groups(boot_args: &[String]) -> (Vec<InitFlagGroup>, Vec<String>) {
     (groups, Vec::new())
 }
 
-fn append_init_flag_group(
-    list: &mut Vec<InitFlagGroup>,
-    key: &str,
-    vals: Vec<String>,
-) {
+fn append_init_flag_group(list: &mut Vec<InitFlagGroup>, key: &str, vals: Vec<String>) {
     if let Some((_, groups)) = list.iter_mut().find(|(k, _)| k == key) {
         groups.push(vals);
     } else {
