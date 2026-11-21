@@ -61,9 +61,21 @@ heap, and one causal message/monitor/link/alias contract.
   module literal or persistent term is the sender's object and costs the
   receiver no heap. The slab's `SlabCustody` box holds the sender's literal
   snapshot beside its cold-handle carriers, and materializing the slab makes
-  the receiver adopt that snapshot. `DetachedTerm::from_owner` still copies
-  literals, for exit reasons and the other signals OTP copies with
+  the receiver adopt that snapshot if it is newer. While a literal area is being
+  released, or for a slab whose snapshot predates the last reclaim,
+  materializing copies each shared literal that lies in the area, in a freed
+  range, or in a block born after the snapshot out of the slab's own snapshot
+  (`LiteralRescue`), so a receiver never takes a pointer into an area its sender
+  shared just before copying its own references out. `DetachedTerm::from_owner`
+  still copies literals, for exit reasons and the other signals OTP copies with
   `copy_struct`. Both stay within the 64-byte `DetachedTerm`.
+- **System-task signals (`CopyLiterals`, `GarbageCollect`).** The literal-area
+  collector's copy request (`CopyLiteralsPhase` `Init`, `CheckGc`, `NeedGc`, with
+  the prebuilt `CopyLiteralsReplies`) and another process's `garbage_collect`
+  request travel as signals, so the target handles them in order after the
+  requester's earlier signals. A BEAM target answers between its turns in
+  `dreamvm-core-exec`; another home answers `ok` or `true` from the fold, and an
+  exited one `ok` or `false`, as OTP answers for a process that is gone.
 - **Cross-process `process_info` (`ProcessInfoRequest`, `ProcessInfoReply`).**
   A request for another BEAM process is a signal the target answers from its
   own state between turns, ordered after every signal the requester sent it

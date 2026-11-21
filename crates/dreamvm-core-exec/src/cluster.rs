@@ -8501,7 +8501,7 @@ impl SchedulerShard {
                                 actor,
                                 requester,
                                 phase,
-                                replies,
+                                *replies,
                                 ProcessInfoScope {
                                     xregs: &mut self.xregs,
                                     fregs: &mut self.fregs,
@@ -12929,7 +12929,7 @@ fn answer_copy_literals(
     actor: &mut Actor,
     requester: RawWord,
     phase: CopyLiteralsPhase,
-    replies: Box<CopyLiteralsReplies>,
+    replies: CopyLiteralsReplies,
     scope: ProcessInfoScope<'_>,
 ) -> bool {
     let pid = actor.hot.pid;
@@ -12943,7 +12943,6 @@ fn answer_copy_literals(
     let (reply, survived) = match pool.active_area() {
         None => (replies.ok, true),
         Some(area) => {
-            let replies = *replies;
             let not_beam = replies.ok.clone();
             with_between_turns_env(actor, scope, |env| {
                 let needs_gc = |env: &InterpTurnEnv<'_, '_>| {

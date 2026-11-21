@@ -22,14 +22,18 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   `BadArity`, `BadMap`, `BadKey`, `SystemLimit`) alongside `ERR_SENTINEL_TAG`
   (`0x7D`). `BifCtx<'call>` exposes `split_young_for_write` and core fast-path
   primitives (`bif_hd`, `bif_tl`, `bif_ok_tuple`, `bif_update_map_exact`,
-  `bif_sub_binary_slice`, `bif_bs_get_u32_be`, `bif_ws_mask_xor4`).
+  `bif_sub_binary_slice`, `bif_bs_get_u32_be`, `bif_ws_mask_xor4`). A BIF's
+  heap carries the version of its literal snapshot (`HeapMut::lit_version`), so a
+  lookup that hands out a newer literal asks the owner to adopt a newer snapshot.
 - **Static BIF dispatch registries and `BifIC` targets (`registry`, `stdlib_ext`).**
   `CoreBifRegistry`, `ExtStdlibBifRegistry`, `BifDeclaration`, and
   `Bif1Id`/`Bif2Id`/`Bif3Id` provide zero-`dyn` typed dispatch for `erlang`,
   `lists`, `maps`, `binary`, `ets`, `persistent_term` (`persistent_term_bifs`),
   and `erts_internal` (`map_next/3`) BIFs invoked by interpreter and JIT
   `BifIC` sites, alongside the Rustler scheduler-context TLS marker
-  (`scheduler_thread`).
+  (`scheduler_thread`). The `persistent_term` BIFs retire a replaced or erased
+  binding's literal block through `CorePersistentTermTable`; the scheduler sends
+  the literal-area collector its notice after the BIF's turn.
 - **`erts_debug` term BIFs (`erts_debug`).** `map_info/1`, `copy_shared/2`,
   `unaligned_bitstring/2` and `dist_ext_to_term/2` over the caller's heap,
   and the answers of an emulator without lock counting or an interpreter loop

@@ -15,12 +15,21 @@ residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 value once into the VM's global literal pool, and `get/1,2` return that stored
 object, so repeated reads in any process are `erts_debug:same/2` and allocate
 nothing. `get/0` copies keys and shares values, and `info/0` reports OTP's
-memory figure. Module literals share the same append-only pool, and loading a
-module no longer copies the pool twice. Replaced and erased bindings are not
-reclaimed yet. A local message and a spawn's arguments now share literals with
-the sender, as on OTP: a sent module literal or persistent term arrives as the
-same object, and `erts_debug:size_shared/1` of a received message no longer
-counts its literals.
+memory figure. Module literals share the same pool, and loading a module no
+longer copies the pool twice. A local message and a spawn's arguments now share
+literals with the sender, as on OTP: a sent module literal or persistent term
+arrives as the same object, and `erts_debug:size_shared/1` of a received message
+no longer counts its literals.
+
+Replaced and erased `persistent_term` bindings and purged modules now give their
+literals back, through OTP's own literal-area collector: DREAM starts
+`erts_literal_area_collector` at boot and implements its
+`release_area_switch/0` and `send_copy_request/3`. Before an area is freed,
+every process that still holds one of its literals gets its own copy, so the
+values it holds keep their contents and sharing, and the copy counts toward its
+heap and `max_heap_size` as on OTP. Code reloading no longer leaks each old
+instance's literals. `erlang:garbage_collect/1,2` on another process now collects
+that process rather than the caller.
 
 An embedded VM can run as a distributed Erlang node. `dreamvm_native::distribution`
 adds `NamedVm`, which boots a VM under a node name, registers it with EPMD,

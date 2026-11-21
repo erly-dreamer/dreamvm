@@ -21,32 +21,67 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   `Processes`, `Ets`, `Code`, or `Binary` (`OriginStats`), recording live bytes,
   peak bytes, and alloc/dealloc counts without global allocator hooks.
 - **Global literal pool (`literal_pool`).** `LiteralPool` is one VM's
-  append-only `SPACE_LITERAL` arena: every module's literals and every
-  `persistent_term` binding, addressed by plain index. Readers hold immutable
-  `Arc<[RawWord]>` snapshots, each a prefix of the arena, so a longer snapshot
-  answers every index a shorter one does. An append costs its own words; it is
-  published into a new snapshot (`O(pool)`) only when a reader needs it
-  (`covering`), or at once for a module load. Nothing is reclaimed yet.
+  `SPACE_LITERAL` arena: every module's literals and every `persistent_term`
+  binding, each one self-contained block addressed by plain index. Readers hold
+  immutable `LiteralSnapshot`s, each carrying the pool version it was published
+  at; a heap moves only to a newer one (`adopt_literals`, or `refresh_literals`,
+  one atomic load per turn). An insert costs its own words and is published, an
+  `O(pool)` copy, only when a reader needs it (`covering`), or at once for a
+  module load. A retired block (an erased or replaced binding, a purged module or
+  a failed `on_load`) waits in a FIFO release queue, owing the collector one
+  `copy_literals` message (`take_notifications`), as `erts_queue_release_literals`
+  does; a binding with an immediate value is freed at once (`release_now`).
+  `switch_area` is `release_area_switch/0`: it frees the area whose copies are
+  complete and makes the next one active (`active_area`). Freed ranges merge with
+  free neighbours and are reused best-fit; a free range at the end shrinks the
+  arena; freeing a block drops its cold-handle carriers.
+- **Literal reuse and snapshot safety (`literal_pool`).** Reuse writes the arena,
+  never a published snapshot, so a snapshot held by a heap or a message stays the
+  valid view of its holder's pointers until dropped. Between two snapshots only
+  freed ranges differ, and no heap names one: every process copied its
+  references out before the area was freed, and a heap adopts the newest
+  snapshot after its copy. A message in flight is the one holder that can still
+  carry such a pointer, if its sender shared a literal just before copying its own
+  references out (OTP closes that window with a thread progress wait and by copying
+  active-area literals in sends). The receiver checks instead: while an area is
+  active, or for a message whose snapshot predates the last reclaim
+  (`needs_release_check`, one atomic load), `release_hazards` names each pointer
+  in the active area, in a freed range, or in a block born after the message's
+  snapshot, and the receiver copies those words out of the message's own snapshot.
+  Publication stays `O(pool)`: readers index one contiguous slice, and segmenting
+  it would change every literal reader, the JIT included.
+- **Copy-literals collection (`literal_release`).** The copies OTP's
+  `erts_garbage_collect_literals` and `handle_cla` make.
+  `references_literal_area` follows live data from a process's roots, where OTP
+  scans whole heaps, so a dead reference never makes a DREAM process collect.
+  `copy_literal_area`, after the caller's full sweep, copies everything the roots
+  and young heap name in the area onto a fresh old heap of OTP's next heap size
+  for the whole area, sharing each copy among its referrers.
+  `copy_message_literals` gives each reference in an unread message a flat copy of
+  its own on the old heap, as OTP copies into the message's heap fragments; a copy
+  is newer than the message, so the young heap is no place for it. A binary too
+  large for a heap binary, stored inline in the pool, becomes an off-heap binary
+  again, sharing one payload per block (`LiteralBinCache`); one on the old heap
+  counts toward neither virtual binary heap until a full sweep, as on OTP.
+  `shift_literal_block` places a block built from `0` at its pool base.
 - **`persistent_term` table (`persistent_term`).** `CorePersistentTermTable`
-  copies each put's key and value into the pool with OTP's `copy_literals`
+  copies each put's key and value into one pool block with OTP's `copy_literals`
   rules (runtime sharing kept, every literal occurrence copied flat, off-heap
   binaries stored inline as module literals are). `get/1,2` return the stored
   literal itself; `get/0` builds fresh pairs, flat-copies keys and shares
-  values. A caller whose snapshot is too short reads through a covering one and
-  adopts it when its heap scope ends (`HeapMut::request_literals`). Equal puts
-  keep the original binding; `info/0` reports OTP's table and literal-area
-  bytes. A replaced or erased binding stays in the pool, with its cold-handle
-  custody, until literal-area release exists. `app_env::AppEnvTable` is the
+  values. A caller whose snapshot is older than the table's reads through a
+  covering one and adopts it when its heap scope ends (`HeapMut::request_literals`).
+  Equal puts keep the original binding; `info/0` reports OTP's table and
+  literal-area bytes. Replacing or erasing a binding retires its block, as
+  `delete_tuple` does, with its cold-handle custody until the block is freed.
+  `app_env::AppEnvTable` is the
   copying `{App, Key}` table for the fallback application environment, which
   OTP keeps in ETS.
 - **Generational region ownership and Cheney GC (`region`).** `RegionOwner`
-  holds contiguous `Young`, `Old`, and shared `Literal` (`Arc<[RawWord]>`)
-  spaces, `OffHeapBinTable`, and `bin_vheap` accounting. It adopts a literal
-  snapshot only if longer than its own (`adopt_literals`), and neither minor
-  nor full collection copies a `SPACE_LITERAL` word. `OverflowScratch` is
-  a BIF's spill for results that outgrow the young space mid-call; its
-  `TAG_OVERFLOW` words are readable only through that call's `HeapMut` and a
-  collection materializes them, so it is not a heap fragment. `HeapMut` uses
+  holds contiguous `Young`, `Old`, and shared `Literal` (`LiteralSnapshot`)
+  spaces; it adopts a literal snapshot only if newer than its own
+  (`adopt_literals`), and neither minor nor full collection copies a
+  `SPACE_LITERAL` word, `OffHeapBinTable`, and `bin_vheap` accounting. `HeapMut` uses
   `std::mem::DropGuard` transactional young allocation with mid-turn
   `OverflowScratch` fallback (`TAG_OVERFLOW`), `TurnRead<'a, 'turn>` branded
   read views, and 4-phase Cheney copying Minor GC (`collect_minor`) with
@@ -124,7 +159,8 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   node, then ids from the most significant. Nodes compare by name, then
   creation, through the node table attached to the VM's `AtomTable`.
 - **Term sizes in OTP's layout (`term_size`).** `otp_term_words` counts the
-  words a term occupies in OTP's 64-bit layout as `size_object`
+  words a term occupies in OTP's 64-bit layout (a literal binary above 64
+  bytes, stored inline in the pool, counts as OTP's off-heap binary) as `size_object`
   (`erts_debug:flat_size/1`), `size_shared` (`erts_debug:size_shared/1`), or
   `size_object_litopt` (the words a send copies, literals and external funs
   excluded), or a `copy_literals` area (`persistent_term` memory, each literal
@@ -241,9 +277,12 @@ Synchronous and sans-I/O.
   OTP 29 total/arithmetic term ordering differentials against `erl`.
 - `tests/cold_resources_and_ets_otp29.rs`: `ColdResourceTable`, 4-mode ETS,
   `update_counter`, and match-spec differential parity against OTP 29.
-- Unit tests in `literal_pool` and `persistent_term`: lazy publication and
-  prefix snapshots, lookup identity and covering adoption, equal-put identity,
-  OTP `info/0` sizes, and `get/0` key copies with shared values.
+- Unit tests in `literal_pool`, `literal_release` and `persistent_term`: lazy
+  publication and snapshot versions, the release queue, reclaim, best-fit reuse,
+  merging and tail shrinking, the hazards a stale snapshot sees, area copies that
+  share and turn large binaries off-heap, flat message copies, lookup identity and
+  covering adoption, equal-put identity, OTP `info/0` sizes, and `get/0` key
+  copies with shared values.
 - `tests/cold_custody.rs`: last-custody retirement, explicit retire then custody
   drop retiring once, minor/promotion/full GC sweeps, heap drop, heap-to-heap,
   detached-row and read-back carriers, and Rust-holder identity.

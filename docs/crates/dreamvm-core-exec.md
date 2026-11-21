@@ -59,6 +59,27 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   link, monitor, and exit effects go through one `push_process_effect`, and
   `process_flag(trap_exit, _)` publishes the new flag to the pid slot at once,
   so a Rust home resuming in the same turn sees it.
+- **Literal-area release (`cluster`, `interp`).** The first
+  `erts_literal_area_collector:start/0` system process (the boot relay starts
+  it, as `erl_init.c` does) is the VM's collector, reported by
+  `erts_internal:is_system_process/1`. At the end of a turn that retired literal
+  areas, before the turn's other effects, the scheduler sends it one
+  `copy_literals` message per area. `release_area_switch/0` and
+  `send_copy_request/3` follow `beam_bif_load.c`: only the collector may call
+  them (`notsup`), the switch frees the finished area and activates the next, and
+  a copy request to a process that is gone is answered `ok` at once. A BEAM
+  process answers a request between its turns over its whole state
+  (`with_between_turns_env`): `init` copies what unread messages name in the area
+  as `handle_cla` does and answers `need_gc` if live data still names it, or
+  `check_gc` above OTP's scan budget; `check_gc` and `need_gc` run
+  `gc_copy_literal_area`, a traced major collection, OTP's `max_heap_size` check
+  with the area's old heap counted (a refusal kills the process `killed`), then
+  the copy. The process then adopts the newest literal snapshot.
+- **Remote collection (`cluster`).** `erlang:garbage_collect/1,2` and
+  `erts_internal:request_system_task/3` for another process send it a
+  `GarbageCollect` signal; it collects minor or major between its turns, kills
+  itself if that leaves it over a killing `max_heap_size`, and replies
+  `{garbage_collect, ReqId, true}`.
 - **Tracing, causal `seq_trace`, and process registry (`trace_ops`).** Implements
   `erlang:trace/3`, `erlang:trace_pattern/2,3`, `erlang:trace_info/2`,
   `erlang:seq_trace/2`, `erlang:seq_trace_info/1`, `erlang:seq_trace_print/1,2`
@@ -161,3 +182,8 @@ free.
   (suspend counts, asynchronous replies, paused timers, exit cleanup), and
   `dream_trace_observability_diff` (system monitor, system profile, sessions,
   `seq_trace`, and `trace_delivered`).
+- `dream_max_heap_size_policy_diff` (the `persistent_*` release rows) and
+  `dream_code_reload_literal_release_diff` (a process holding a purged module's
+  literals) cover literal-area release against pinned OTP;
+  `crates/dreamvm/tests/literal_area_reclaim.rs` checks that reload cycles
+  through the real collector leave the literal arena its size.
