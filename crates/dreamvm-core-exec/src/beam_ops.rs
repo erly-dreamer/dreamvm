@@ -64,6 +64,7 @@ const BIF_SLOT_ERL_EXTSIZE: usize = 0x7FFF_0004;
 const BIF_SLOT_ERL_T2IOV: usize = 0x7FFF_0005;
 const BIF_SLOT_ERL_ID_TO_LIST: usize = 0x7FFF_0006;
 const BIF_SLOT_TERM_TO_STRING: usize = 0x7FFF_0007;
+const BIF_SLOT_ERL_DISPLAY: usize = 0x7FFF_0008;
 
 #[inline(always)]
 fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
@@ -92,6 +93,7 @@ fn resolve_special_bif_slot(
         if (arity == 1 || arity == 2)
             && let Some(Some(special)) = atoms.with_str(fun_atom, |fname| match (fname, arity) {
                 ("term_to_binary", 1 | 2) => Some(BIF_SLOT_ERL_T2B),
+                ("display", 1) => Some(BIF_SLOT_ERL_DISPLAY),
                 ("external_size", 1 | 2) => Some(BIF_SLOT_ERL_EXTSIZE),
                 ("term_to_iovec", 1 | 2) => Some(BIF_SLOT_ERL_T2IOV),
                 ("binary_to_term", 1 | 2) => Some(BIF_SLOT_ERL_B2T),
@@ -1343,6 +1345,9 @@ pub fn try_eval_core_bif_ic(
             eval_binary_to_term_core(env, atoms, arity, args_raw)
                 .map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
         ),
+        BIF_SLOT_ERL_DISPLAY => {
+            Some(eval_display(env, atoms, args_raw[0]).map_err(|(e, c)| CoreBifFailure::Fast(e, c)))
+        }
         BIF_SLOT_TERM_TO_STRING => Some(
             eval_term_to_string(env, atoms, args_raw).map_err(|(e, c)| CoreBifFailure::Fast(e, c)),
         ),
@@ -8764,49 +8769,18 @@ fn eval_fun_info_or_to_list(
         ));
     };
 
+    // ERTS `fun_to_list_1` prints the fun with `%T`.
     if fname == "fun_to_list" {
-        let text = if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
-            let m = atoms.resolve((packed >> 32) as u32).unwrap_or_default();
-            let f = atoms.resolve(packed as u32).unwrap_or_default();
-            let ar = words.first().and_then(|w| w.as_small()).unwrap_or(0);
-            format!("fun {m}:{f}/{ar}")
-        } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
-            let m = atoms.resolve(packed as u32).unwrap_or_default();
-            let meta0 = words.first().and_then(|w| w.as_small()).unwrap_or(0);
-            let old_idx = (meta0 as u32) as i32;
-            let old_uniq = words.get(1).and_then(|w| w.as_small()).unwrap_or(0) as u32;
-            format!("#Fun<{m}.{old_idx}.{old_uniq}>")
-        } else {
-            let lam_idx = (packed >> 32) as usize;
-            let tmod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-                env.code_server.and_then(|cs| cs.get_by_id(packed as u32))
-            } else {
-                let ma = packed as u32;
-                if ma == env.module.name_atom {
-                    Some(env.module)
-                } else {
-                    env.code_server
-                        .and_then(|cs| cs.active_id_of(ma))
-                        .and_then(|id| env.code_server?.get_by_id(id))
-                }
-            };
-            let Some(tm) = tmod else {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            };
-            let m = atoms.resolve(tm.name_atom).unwrap_or_default();
-            let (old_idx, old_uniq) = tm
-                .lambdas
-                .get(lam_idx)
-                .map_or((0, 0), |l| (l.old_index, l.old_uniq));
-            format!("#Fun<{m}.{old_idx}.{old_uniq}>")
+        let Ok(text) = render_in_turn(env, atoms, fun_w, i64::from(i32::MAX)) else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
         };
-        return Ok(alloc_ascii_charlist_gc(env, &text));
+        return Ok(alloc_byte_list_gc(env, &text));
     }
 
     if fname == "fun_info_mfa" {
@@ -11764,20 +11738,52 @@ fn eval_term_to_string(
         None if limit.as_atom() == Some(ATOM_UNDEFINED) => i64::from(i32::MAX),
         _ => return Err(badarg),
     };
+    let bytes = render_in_turn(env, atoms, args_raw[0], precision).map_err(|_| badarg)?;
+    Ok(alloc_byte_list_gc(env, &bytes))
+}
+
+/// `erlang:display/1` (`bif.c` `display_1`): `erts_printf("%.*T\n", INT_MAX, Term)` on
+/// standard output. ERTS on Unix writes a CR before each LF it prints there
+/// (`erts_printf_add_cr_to_stdout`, set in `erts_sys_pre_init`), and it ignores the
+/// write's result, so a closed stream still returns `true`.
+fn eval_display(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    term: RawWord,
+) -> Result<RawWord, (BifErr, RawWord)> {
+    use std::io::Write as _;
+    let text = render_in_turn(env, atoms, term, i64::from(i32::MAX))
+        .map_err(|_| (BifErr::BadArg, RawWord::nil()))?;
+    let mut line = Vec::with_capacity(text.len() + 2);
+    for byte in text.into_iter().chain(*b"\n") {
+        if byte == b'\n' && cfg!(unix) {
+            line.push(b'\r');
+        }
+        line.push(byte);
+    }
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(&line).and_then(|()| stdout.flush());
+    Ok(RawWord::atom(ATOM_TRUE))
+}
+
+/// `term` printed by the ERTS `%T` printer under `precision`, with this turn's node table
+/// and loaded modules supplying remote channels and local fun entries.
+fn render_in_turn(
+    env: &InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    term: RawWord,
+    precision: i64,
+) -> Result<Vec<u8>, dreamvm_core_bif::term_printer::Unprintable> {
     let host = TurnPrinterHost {
         code_server: env.code_server,
         module: env.module,
         atoms,
     };
-    let term = args_raw[0];
-    let bytes = env
-        .heap
+    env.heap
         .with_turn_read(term, |read, _| {
             dreamvm_core_bif::term_printer::render_term(read, atoms, &host, term, precision)
         })
-        .ok_or(badarg)?
-        .map_err(|_| badarg)?;
-    Ok(alloc_byte_list_gc(env, &bytes))
+        .unwrap_or(Err(dreamvm_core_bif::term_printer::Unprintable))
 }
 
 /// What `%T` needs from the running VM: remote-node channels and local fun entries.

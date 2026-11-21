@@ -1043,115 +1043,6 @@ fn impl_erlang_is_builtin_3<'call>(
     call.return_atom_str(if yes { "true" } else { "false" })
 }
 
-/// An atom as `erlang:display/1` prints it (`print_atom_name` in
-/// `erl_printf_term.c`): bare when it starts with a Latin-1 lowercase letter and
-/// continues with Latin-1 alphanumerics or `_`, quoted otherwise, with control
-/// characters escaped.
-fn display_atom(name: &str) -> String {
-    fn lower(c: char) -> bool {
-        c.is_ascii_lowercase() || (('\u{df}'..='\u{ff}').contains(&c) && c != '\u{f7}')
-    }
-    fn upper(c: char) -> bool {
-        c.is_ascii_uppercase() || (('\u{c0}'..='\u{de}').contains(&c) && c != '\u{d7}')
-    }
-    let mut chars = name.chars();
-    let bare = chars.next().is_some_and(lower)
-        && chars.all(|c| c.is_ascii_digit() || lower(c) || upper(c) || c == '_');
-    if bare {
-        return name.to_owned();
-    }
-    let mut out = String::with_capacity(name.len() + 2);
-    out.push('\'');
-    for c in name.chars() {
-        match c {
-            '\'' => out.push_str("\\'"),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\u{c}' => out.push_str("\\f"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{b}' => out.push_str("\\v"),
-            c if (c as u32) < 32 || (128..=159).contains(&(c as u32)) => {
-                out.push_str(&format!("\\{:03o}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
-    out
-}
-
-fn format_term_simple(term: CompatTermRef<'_>, depth: usize) -> String {
-    if depth > 16 {
-        return "...".to_owned();
-    }
-    if term.is_nil() {
-        return "[]".to_owned();
-    }
-    if let Some(a) = term.as_atom_str() {
-        return display_atom(&a);
-    }
-    if let Some(i) = term.as_i64() {
-        return i.to_string();
-    }
-    if let Some(f) = term.as_f64() {
-        return format!("{f:?}");
-    }
-    if let Some(bytes) = term.as_aligned_bytes() {
-        return match std::str::from_utf8(&bytes) {
-            Ok(s) => format!("<<\"{s}\">>"),
-            Err(_) => format!("<<{} bytes>>", bytes.len()),
-        };
-    }
-    if let Some(arity) = term.tuple_len() {
-        let mut parts = Vec::with_capacity(arity);
-        for i in 0..arity {
-            if let Some(e) = term.tuple_element(i) {
-                parts.push(format_term_simple(e, depth + 1));
-            }
-        }
-        return format!("{{{}}}", parts.join(","));
-    }
-    if let Some(elems) = term
-        .try_fold_list(Vec::new(), |mut acc, item| {
-            acc.push(item);
-            Ok::<_, ()>(acc)
-        })
-        .ok()
-        .flatten()
-    {
-        if !elems.is_empty()
-            && elems
-                .iter()
-                .all(|e| e.as_i64().is_some_and(|c| (32..=126).contains(&c)))
-        {
-            let s: String = elems
-                .iter()
-                .filter_map(|e| e.as_i64().map(|c| (c as u8) as char))
-                .collect();
-            return format!("\"{s}\"");
-        }
-        let parts: Vec<String> = elems
-            .into_iter()
-            .map(|e| format_term_simple(e, depth + 1))
-            .collect();
-        return format!("[{}]", parts.join(","));
-    }
-    "#Term".to_owned()
-}
-
-fn impl_erlang_display_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    if let Some(t) = args.get(0) {
-        let line = format_term_simple(t, 0);
-        let _ = writeln!(std::io::stdout(), "{line}");
-    }
-    call.return_atom_str("true")
-}
-
 fn impl_erlang_display_string_1<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
@@ -4822,14 +4713,6 @@ register_erl_cbif!(
     true,
 );
 register_erl_cbif!(
-    cbif_display_1,
-    impl_erlang_display_1,
-    "erlang",
-    "display",
-    1,
-    true,
-);
-register_erl_cbif!(
     cbif_display_string_1,
     impl_erlang_display_string_1,
     "erlang",
@@ -5680,7 +5563,6 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_adler32_combine_3 as *const (),
         cbif_iolist_to_iovec_1 as *const (),
         cbif_is_builtin_3 as *const (),
-        cbif_display_1 as *const (),
         cbif_display_string_1 as *const (),
         cbif_display_string_2 as *const (),
         cbif_system_flag_2 as *const (),
