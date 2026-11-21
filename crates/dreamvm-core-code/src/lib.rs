@@ -2057,6 +2057,8 @@ pub struct CodeServerShared {
     /// [`CodeServer::set_export_redirect`]).
     export_redirect: std::sync::OnceLock<ExportRedirect>,
     nif_on_load: std::sync::RwLock<Option<NifOnLoadFn>>,
+    /// Packages whose NIF surface DREAM served for a successful `load_nif/2`.
+    observed_nif_interceptions: std::sync::Mutex<std::collections::BTreeSet<&'static str>>,
     trace_patterns: std::sync::RwLock<HashMap<(u32, u32, u8), TracePatternEntry>>,
     has_trace_patterns: core::sync::atomic::AtomicBool,
     call_counters: std::sync::RwLock<HashMap<(u32, u32, u8), CallCounter>>,
@@ -2225,6 +2227,7 @@ impl CodeServer {
                 real_application_controller: core::sync::atomic::AtomicBool::new(false),
                 export_redirect: std::sync::OnceLock::new(),
                 nif_on_load: std::sync::RwLock::new(None),
+                observed_nif_interceptions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
                 trace_patterns: std::sync::RwLock::new(HashMap::new()),
                 has_trace_patterns: core::sync::atomic::AtomicBool::new(false),
                 call_counters: std::sync::RwLock::new(HashMap::new()),
@@ -2575,6 +2578,28 @@ impl CodeServer {
             load_info,
             predecessor_has_nif,
         )
+    }
+
+    /// Records that `load_nif/2` succeeded through `interception`, whose native
+    /// kernels serve the package instead of its shared library.
+    pub fn observe_nif_interception(
+        &self,
+        interception: &'static nif_interception::NifInterception,
+    ) {
+        self.observed_nif_interceptions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(interception.package);
+    }
+
+    /// The packages [`Self::observe_nif_interception`] recorded, sorted by name.
+    pub fn observed_nif_interceptions(&self) -> Vec<&'static str> {
+        self.observed_nif_interceptions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect()
     }
 
     pub fn set_virtual_fs(&self, reader: VirtualReadFn, stat: VirtualStatFn) {

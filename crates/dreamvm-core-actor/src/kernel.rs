@@ -21,9 +21,9 @@ use dreamvm_core_heap::{
     OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
 };
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_PROCESS, AtomTable, HDR_COLD_HANDLE,
-    HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD,
-    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
+    ATOM_BADARG, ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_PORT, ATOM_PROCESS, AtomTable,
+    HDR_COLD_HANDLE, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED,
+    SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::io_port_driver::{PortCmdResult, PortNotice};
@@ -968,19 +968,6 @@ impl PidSlot {
     }
 
     #[inline]
-    /// Puts back, ahead of later arrivals, signals a drain took that the owner
-    /// stopped folding because one of them ended it. Its exit then answers them in
-    /// arrival order with the rest of the queue (`erts_proc_sig_handle_exit`).
-    pub fn return_unfolded(&self, unfolded: impl IntoIterator<Item = SignalEnvelope>) {
-        let mut guard = self.inbox.lock().unwrap();
-        let later = core::mem::replace(&mut *guard, Vec::new_in(OriginAlloc::new()));
-        guard.extend(unfolded);
-        guard.extend(later);
-        if !guard.is_empty() {
-            self.has_signals.store(true, Ordering::Release);
-        }
-    }
-
     pub fn drain_into(&self, out: &mut Vec<SignalEnvelope, OriginAlloc<Processes>>) {
         if !self.has_signals.load(Ordering::Acquire) {
             return;
@@ -2942,7 +2929,7 @@ impl PidSlotDirectory {
     /// `erts_proc_sig_handle_exit` (`erl_proc_sig_queue.c`): a monitor request gets
     /// `DOWN` and a link request an exit signal, both with reason `noproc`; messages
     /// and everything else are discarded.
-    fn answer_signals_after_exit(
+    pub fn answer_signals_after_exit(
         &self,
         pid: RawWord,
         residual: Vec<SignalEnvelope, OriginAlloc<Processes>>,

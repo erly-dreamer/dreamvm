@@ -6979,6 +6979,8 @@ impl SchedulerShard {
             (s, k)
         };
         let mut term_reason: Option<DetachedTerm> = None;
+        let mut unfolded: Vec<SignalEnvelope, OriginAlloc<Processes>> =
+            Vec::new_in(OriginAlloc::new());
         let mut any_woke = false;
         if has_sigs {
             let mut batch =
@@ -7040,12 +7042,12 @@ impl SchedulerShard {
                     }
                 }
             }
-            if term_reason.is_some()
-                && !batch.is_empty()
-                && let Some(Some(ps)) = self.slot_arcs.get(idx)
-            {
-                // `batch` is reversed, so popping yields arrival order.
-                ps.return_unfolded(core::iter::from_fn(|| batch.pop()));
+            // Signals behind the one that ended the process are answered as
+            // signals to an exited process (`erts_proc_sig_handle_exit`).
+            if term_reason.is_some() {
+                while let Some(sig) = batch.pop() {
+                    unfolded.push(sig);
+                }
             }
             batch.clear();
             if self.drain_signals.capacity() < batch.capacity() {
@@ -7061,7 +7063,17 @@ impl SchedulerShard {
             term_reason = Some(DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed)));
         }
         if let Some(reason) = term_reason {
-            self.terminate_actor(slot_idx, false, None, None, reason);
+            let pid = self
+                .slots
+                .get(idx)
+                .and_then(Option::as_ref)
+                .map(|actor| actor.hot.pid);
+            self.terminate_actor(slot_idx, None, None, reason);
+            if let Some(pid) = pid
+                && !unfolded.is_empty()
+            {
+                self.dir.answer_signals_after_exit(pid, unfolded);
+            }
         } else {
             if let Some(Some(actor)) = self.slots.get(idx) {
                 self.sync_pid_slot_telemetry(actor, slot_idx);
