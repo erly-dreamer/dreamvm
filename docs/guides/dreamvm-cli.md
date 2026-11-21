@@ -113,6 +113,11 @@ can pass its existing VM arguments through untranslated:
 dreamvm daemon -- -name api@127.0.0.1 -setcookie local-dev -config releases/0.1.0/sys
 ```
 
+The daemon never reads standard input: it boots as `erl -noinput` does, so it
+keeps serving when started with input closed or redirected from `/dev/null`.
+Pass `--shell` for an interactive Erlang shell, or an explicit `-user`,
+`-noshell`, or `-oldshell` after `--` to choose the user process yourself.
+
 After readiness, `SIGTERM` and `SIGINT` begin a graceful shutdown; a second
 signal terminates immediately.
 

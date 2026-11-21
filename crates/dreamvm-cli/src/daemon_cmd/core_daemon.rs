@@ -182,11 +182,16 @@ fn run_core_node_inner(
     seed_vm_settings(vm.vm_context().settings(), &vm_flags);
     vm.configure_code_path(code_path.clone());
 
+    let daemon = !launch_state.erlexec_prepared;
     let (boot_init_flags, final_init_flags, plain_args, peer_cookies, is_hidden, custom_user_mod) =
-        assemble_core_init_args(&args, effective_vm_args, &otp_root_str)?;
+        assemble_core_init_args(
+            &args,
+            effective_vm_args,
+            &otp_root_str,
+            daemon && !args.shell,
+        )?;
 
     let tokio_handle = runtime.handle().clone();
-    let daemon = !launch_state.erlexec_prepared;
     let break_mode = vm_flags.break_mode;
     let (_operator_signals, _break_handler) = match vm.os_signals() {
         Some(owner) => {
@@ -299,6 +304,23 @@ fn run_core_node_inner(
     {
         append_init_flag_group(&mut boot_flags, "setcookie", vec![cookie.clone()]);
         append_init_flag_group(&mut post_boot_flags, "setcookie", vec![cookie.clone()]);
+    }
+    // Kernel starts `net_sup` only from the `-name` / `-sname` init flag
+    // (`erl_distribution:start_link/0`), so a name configured another way
+    // (`--name`, `DREAM_NODE`, `dream.toml`) reaches it as that flag. Its
+    // `net_kernel` then exists while `kernel_config` waits for `sync_nodes_*`.
+    if let Some(node) = &config.node
+        && !boot_flags
+            .iter()
+            .any(|(key, _)| key == "name" || key == "sname")
+    {
+        let key = if config.node_name_mode.is_long() {
+            "name"
+        } else {
+            "sname"
+        };
+        append_init_flag_group(&mut boot_flags, key, vec![node.clone()]);
+        append_init_flag_group(&mut post_boot_flags, key, vec![node.clone()]);
     }
     vm.set_init_args(boot_flags, plain_args.clone());
 
@@ -787,6 +809,7 @@ fn assemble_core_init_args(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
     otp_root_str: &str,
+    no_input: bool,
 ) -> Result<CoreInitArgsParts, DaemonError> {
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
     let mut plain_args: Vec<String> = Vec::new();
@@ -886,6 +909,25 @@ fn assemble_core_init_args(
                 vec![home.to_string_lossy().into_owned()],
             ),
         );
+    }
+
+    // A daemon without `--shell` never reads its standard input: it boots as
+    // `erl -noinput` does (erlexec records `-noshell -noinput`), so kernel's
+    // `user_sup` starts `user_drv` without an Eshell that would halt the node
+    // on end of input. An explicit user-control flag keeps its own selection.
+    let explicit_user_mode = pairs.iter().any(|(name, _)| {
+        matches!(
+            name.trim_start_matches(['-', '+']),
+            "user" | "nouser" | "noshell" | "noinput" | "oldshell" | "master"
+        )
+    });
+    if no_input && !explicit_user_mode {
+        let after_home = pairs
+            .iter()
+            .position(|(name, _)| name.trim_start_matches(['-', '+']) == "home")
+            .map_or(0, |at| at + 1);
+        pairs.insert(after_home, ("-noinput".to_owned(), Vec::new()));
+        pairs.insert(after_home, ("-noshell".to_owned(), Vec::new()));
     }
 
     let is_hidden = pairs

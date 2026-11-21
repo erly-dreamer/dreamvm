@@ -16,6 +16,13 @@ adds `NamedVm`, which boots a VM under a node name, registers it with EPMD,
 and accepts connections from Erlang, Elixir, and DREAM nodes, and `VmCluster`,
 which starts several connected named VMs in one process over a private EPMD.
 
+`dreamvm daemon` no longer halts when its standard input closes. Without
+`--shell` it boots as `erl -noinput`, so kernel no longer starts an Eshell that
+exited on end of input under a service manager. A node named with `--name`,
+`DREAM_NODE` or `dream.toml` now reaches kernel as the `-name` / `-sname` init
+flag, so OTP's `net_sup` runs during kernel startup and `sync_nodes_mandatory`
+and `sync_nodes_optional` peers can connect while kernel waits for them.
+
 OTP's own `pg.beam` now serves every `pg` scope, distributed or not. The native
 `pg` service that took over its host arities on distributed VMs (the
 `dreamvm-bif-pg` crate) and `dreamvm-host-runtime`'s Rust-side `CorePgHost`
