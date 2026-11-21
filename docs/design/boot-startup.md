@@ -77,10 +77,12 @@ Rust supplies what ERTS supplies around `init`:
   else `$HOME/.cache`, else the temporary directory) holding the pinned
   `inet_gethost` port program the build packs into the OTP archive, so
   `inet_gethost_native` resolves hosts as it does under an installed OTP.
-- **DREAM extensions.** `-s dreamvm_boot start App...` precedes the command
-  line's own start instructions. It adds the `dream_ring_buffer` logger
-  handler and starts the `dream.toml [boot] start_apps` and `--start`
-  applications. A watcher it spawns reports when `init` reaches `started`;
+- **DREAM extensions.** `-s dreamvm_boot start App...` (`daemon App...` for
+  `dreamvm daemon`) precedes the command line's own start instructions. It
+  starts the `dream.toml [boot] start_apps` and `--start` applications; the
+  daemon form also adds the `dream_ring_buffer` logger handler, whose
+  `tracing` bridge would otherwise repeat an OTP-compatible launcher's log
+  output on stderr. A watcher it spawns reports when `init` reaches `started`;
   health readiness and `sd_notify` `READY=1` follow it.
 - **Distribution.** Rust prepares the node and its EPMD before boot; kernel's
   `net_sup` and its `net_kernel` child bind, register and name it. Once `init`

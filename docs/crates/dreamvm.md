@@ -31,9 +31,10 @@ dedicated BEAM interpreter stacks).
   `CoreBifRegistration` entries retained.
 - `Vm::boot_through_init` boots OTP: it starts `erts_code_purger` and runs
   `erl_init:start(init, BootArgs)`, so OTP's `init:boot/1` runs the boot script,
-  `-s`/`-run`/`-eval` and `.erlang`. `dreamvm_boot:start/1` is DREAM's
-  boot-time extension, which the launcher passes as the first `-s`: it adds the
-  `dream_ring_buffer` logger handler and starts `dream.toml` applications.
+  `-s`/`-run`/`-eval` and `.erlang`. `dreamvm_boot` is DREAM's boot-time
+  extension, which the launcher passes as the first `-s`: `start/1` starts
+  `dream.toml` applications, and `daemon/1`, for `dreamvm daemon`, also adds
+  the `dream_ring_buffer` logger handler.
 - `Vm::load_file` and `Vm::load_bytes` lower `.beam` modules into `CodeModule`
   records via [`dreamvm-core-code`](dreamvm-core-code.md) and publish them into
   the VM's `CodeServer`.
