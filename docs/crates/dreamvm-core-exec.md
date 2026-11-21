@@ -51,6 +51,11 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   term onto the heap at the end, so a collection while it is parked has
   nothing of it to trace. It bills OTP's units (`external.c`), inflating a
   compressed binary first and paying for that over its first slices.
+- **BIF call reductions.** A direct call to a light BIF charges its entry; a
+  tail call to one also charges the calling function's `return`, as OTP's
+  loader expands it (`call_light_bif | deallocate | return`). A BIF reached
+  through `apply`, a fun or an export pays neither, and a heavy BIF pays no
+  entry (`finish_bif_call_return`, `dispatch_mfa_dynamic_with_kernel`).
 - **Multi-scheduler cluster, `SimDriver`, and `RealDriver` (`cluster`, `runtime`).**
   `MultiSchedulerPool` drives `N` OS scheduler threads over `PidSlotDirectory`,
   `SignalEnvelope`, `DetachedTerm`, and `SchedulerDoorbell`, preserving causal

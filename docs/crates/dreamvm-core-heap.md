@@ -136,7 +136,14 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   `hashmap_delete` does; `term_cmp::map_size` reads the head's size word. Every
   single-key operation on a trie, lookup included, walks it by hash for any key,
   so loops that grow or shrink a large map stay `O(N log N)` whatever the keys
-  are.
+  are. Three cursors work a trie in slices while its
+  caller keeps their heap words rooted: `hamt::HamtWalk` visits leaves in
+  OTP's order, forward or backward, and encodes and seeks OTP's
+  `erts_internal:map_next/3` integer path; `hamt_merge::HamtMerge` is OTP's
+  structural `hashmap_merge` at eight loop iterations a reduction; and
+  `hamt_build::HamtBulk` collects a list's distinct pairs (a later value
+  replacing an earlier one) and builds the canonical trie bottom up, as
+  `hashmap_from_validated_list` does.
   Every flat map stores its keys in OTP's flat-map key order
   (`term_cmp::flatmap_key_cmp`, `compare::flatmap_key_cmp_in_heap`: two atoms
   by atom index, anything else by exact term order), whether it was built by a
