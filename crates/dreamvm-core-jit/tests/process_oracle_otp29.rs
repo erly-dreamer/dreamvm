@@ -288,7 +288,7 @@ normal_exit_trapping_mailbox_len() ->
                     let exit_etf = detached_to_etf(
                         &rec.exit_reason,
                         &harness.atoms,
-                        harness.code_server.global_literals(),
+                        &harness.code_server.global_literals(),
                     );
                     assert_eq!(exit_etf, parse_term_notation("killed").unwrap());
                 }

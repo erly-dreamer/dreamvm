@@ -317,7 +317,7 @@ impl CoreVm {
 
         let cs = Arc::new(cs);
         let shared_cs = Arc::clone(&cs);
-        let shared_lits = cs.global_literals().clone();
+        let shared_lits = cs.global_literals();
         let ets_registry = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
             Arc::clone(&atoms),
         ));
@@ -622,19 +622,6 @@ impl CoreVm {
         self.shared_cs.set_init_args(flags, plain_args);
     }
 
-    /// Seeds `init:get_configfd/1` with the configuration already read from
-    /// each `-configfd` descriptor, as OTP's `application_controller` stores it
-    /// with `init:set_configfd/2`, so boot does not read a descriptor twice.
-    pub fn set_config_descriptors(&self, configs: impl IntoIterator<Item = (i32, EtfTerm)>) {
-        let mut owner =
-            RegionOwner::with_literals(128, 32, self.shared_cs.global_literals().clone());
-        for (descriptor, config) in configs {
-            let value = etf_to_raw_word_on_owner(&mut owner, &self.atoms, &config);
-            let key = RawWord::small(i64::from(descriptor));
-            let _ = owner.with_heap_mut(|h| self.shared_cs.config_descriptors.put(h, key, value));
-        }
-    }
-
     /// Replaces the [`CodePath`] used for lazy `.beam` autoloading and virtual archive reads.
     pub fn configure_code_path(&mut self, path: CodePath) {
         let initial_dirs: Vec<String> = path
@@ -830,7 +817,7 @@ impl CoreVm {
         let val_etf = EtfTerm::Atom(
             Atom::from_utf8(enc_str.as_bytes()).unwrap_or_else(|_| Atom::known("unicode")),
         );
-        let mut owner = RegionOwner::with_literals(128, 32, cs.global_literals().clone());
+        let mut owner = RegionOwner::with_literals(128, 32, cs.global_literals());
         let kw = etf_to_raw_word_on_owner(&mut owner, atoms, &key_etf);
         let vw = etf_to_raw_word_on_owner(&mut owner, atoms, &val_etf);
         let _ = owner.with_heap_mut(|h| self.shared_cs.persistent_terms.put(h, kw, vw));
@@ -861,7 +848,8 @@ impl CoreVm {
     }
 
     /// Boots the VM the way ERTS does (`erl_init.c`): OTP's preloaded modules, the system code
-    /// purger, then the boot process running `erl_init:start(init, BootArgs)`, which hands
+    /// purger and literal-area collector, then the boot process running
+    /// `erl_init:start(init, BootArgs)`, which hands
     /// `boot_args` (the command-line flags, in order) to OTP's `init:boot/1`. `init` then runs
     /// the boot script, `-s`/`-run`/`-eval` and the `.erlang` file itself.
     ///
@@ -870,8 +858,13 @@ impl CoreVm {
     /// Returns [`CoreVmError`] if the boot support modules cannot be loaded.
     pub fn boot_through_init(&mut self, boot_args: &[String]) -> Result<RawWord, CoreVmError> {
         self.preload_boot_support_modules()?;
+        // System processes in `erl_init.c`'s order.
         let _ = self.spawn_system_process("erts_code_purger", "start", true, &[]);
-        // The cleaner that finishes destroyed trace sessions (`erl_init.c`).
+        // The collector that releases retired literal areas.
+        let collector =
+            self.spawn_system_process("erts_literal_area_collector", "start", true, &[]);
+        let _ = self.shared_cs.literal_area_collector.set(collector);
+        // The cleaner that finishes destroyed trace sessions.
         let cleaner = self.spawn_system_process("erts_trace_cleaner", "start", true, &[]);
         self.dir()
             .trace_cleaner
@@ -970,7 +963,7 @@ impl CoreVm {
         let cs = self.code_server();
         let det_args: Vec<DetachedTerm> = args
             .iter()
-            .map(|t| etf_to_detached(&self.atoms, cs.global_literals(), t))
+            .map(|t| etf_to_detached(&self.atoms, &cs.global_literals(), t))
             .collect();
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => sim.spawn_beam_mfa(module, function, &det_args),
@@ -1002,7 +995,7 @@ impl CoreVm {
         let cs = self.code_server();
         let det_args: Vec<DetachedTerm> = args
             .iter()
-            .map(|t| etf_to_detached(&self.atoms, cs.global_literals(), t))
+            .map(|t| etf_to_detached(&self.atoms, &cs.global_literals(), t))
             .collect();
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
@@ -1268,7 +1261,7 @@ impl CoreVm {
             };
         };
         let cs_arc = self.code_server();
-        let lits = cs_arc.global_literals();
+        let lits = &cs_arc.global_literals();
         let atoms = &self.atoms;
         let cs = Some(&*cs_arc);
         if let Some(ret) = &rec.normal_return {
@@ -1944,7 +1937,7 @@ fn raw_word_to_etf_with_code(
 // ============================================================================
 
 fn seed_core_boot_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
-    let mut owner = RegionOwner::with_literals(128, 32, cs.global_literals().clone());
+    let mut owner = RegionOwner::with_literals(128, 32, cs.global_literals());
     let pairs = [(
         EtfTerm::Atom(
             Atom::from_utf8(b"erl_prim_loader").unwrap_or_else(|_| Atom::known("undefined")),

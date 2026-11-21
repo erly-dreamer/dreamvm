@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{CodeModule, CodeServer};
 use dreamvm_core_heap::binary::{read_binary, read_bits_be_u64};
+use dreamvm_core_heap::literal_pool::LiteralSnapshot;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
 use dreamvm_core_heap::{AllocCategory, Code, TurnRead};
@@ -81,13 +82,19 @@ fn loader_oracle_otp29_matches_all_8_fixtures_including_relocated_space_literal_
             let module = server
                 .get_active(atoms.intern(mod_name))
                 .unwrap_or_else(|| panic!("{mod_name} must be active in CodeServer"));
-            verify_fixture(fixture, module, &atoms, expected);
+            verify_fixture(fixture, module, &server.global_literals(), &atoms, expected);
         }
     }
     assert_eq!(Code::live_bytes(), baseline_code);
 }
 
-fn verify_fixture(fixture: &str, module: &CodeModule, atoms: &AtomTable, expected: &toml::Value) {
+fn verify_fixture(
+    fixture: &str,
+    module: &CodeModule,
+    literals: &LiteralSnapshot,
+    atoms: &AtomTable,
+    expected: &toml::Value,
+) {
     assert_eq!(
         atoms.resolve(module.name_atom).as_deref(),
         Some(str_field(expected, "module", fixture)),
@@ -203,7 +210,8 @@ fn verify_fixture(fixture: &str, module: &CodeModule, atoms: &AtomTable, expecte
     }
 
     // 5. `SPACE_LITERAL` canonical term projection (`attributes`, `compile_info`, and `literals`!).
-    let owner = RegionOwner::with_literals(8, 8, module.literal_pool.clone());
+    // The code server's snapshot holds every loaded module's literals.
+    let owner = RegionOwner::with_literals(8, 8, literals.clone());
     owner
         .with_turn_read(RawWord::nil(), |read, _| {
             let attr_term = raw_word_to_etf_lit(read, atoms, module.attributes_lit);

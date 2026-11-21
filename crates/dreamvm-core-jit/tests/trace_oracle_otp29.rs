@@ -214,7 +214,7 @@ fn compile_ms_term(harness: &MicroCoreHarness, ms_term: &Term) -> Arc<CompiledTr
     let dummy_mod = Arc::new(CodeModule::new(
         1,
         &[],
-        harness.code_server.global_literals().clone(),
+        harness.code_server.global_literals(),
         &[],
         0,
     ));

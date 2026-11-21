@@ -275,7 +275,7 @@ impl MicroCoreHarness {
         );
         let det_args: Vec<DetachedTerm> = args
             .iter()
-            .map(|t| etf_to_detached(&self.atoms, self.code_server.global_literals(), t))
+            .map(|t| etf_to_detached(&self.atoms, &self.code_server.global_literals(), t))
             .collect();
         let pid = cluster.spawn_beam_mfa(mod_name, fun_name, &det_args);
         let max_turns = 25_000usize;
@@ -303,7 +303,7 @@ impl MicroCoreHarness {
         );
         let det_args: Vec<DetachedTerm> = args
             .iter()
-            .map(|t| etf_to_detached(&self.atoms, self.code_server.global_literals(), t))
+            .map(|t| etf_to_detached(&self.atoms, &self.code_server.global_literals(), t))
             .collect();
         let pid = cluster.spawn_beam_mfa(mod_name, fun_name, &det_args);
         let max_turns = 25_000usize;
@@ -385,7 +385,7 @@ impl MicroCoreHarness {
         let rec = cluster.completed_record(pid).unwrap_or_else(|| {
             panic!("scheduled actor {mod_name}:{fun_name} did not terminate within turn budget")
         });
-        let lits = self.code_server.global_literals();
+        let lits = &self.code_server.global_literals();
         if let Some(ret) = &rec.normal_return {
             DualExecOutcome::Value(detached_to_etf_with_code(
                 ret,

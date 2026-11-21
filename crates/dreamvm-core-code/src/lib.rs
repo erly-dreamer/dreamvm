@@ -1699,8 +1699,9 @@ pub struct CodeModule {
     pub flags: AtomicU8,
     pub on_load_entry_pc: Option<u32>,
     pub insns: Box<[Insn], OriginAlloc<Code>>,
-    /// The words the module's `SPACE_LITERAL` pointers index: its own literals until it
-    /// loads, then the VM pool snapshot that first holds them.
+    /// The module's own literals until it loads. After that, a pool snapshot to start a
+    /// heap from, which may not hold the module's literals yet: read them through
+    /// [`CodeServer::global_literals`].
     pub literal_pool: LiteralSnapshot,
     /// The VM pool block holding the module's literals once loaded, which purging the
     /// module retires.
@@ -2322,8 +2323,15 @@ pub struct CodeServer {
     /// The module each id was allocated for; it survives the id's purge.
     module_atoms_by_id: Vec<u32>,
     pending_on_load_count: usize,
-    /// The literal pool snapshot that resolves every module this version holds.
-    global_lit_arc: LiteralSnapshot,
+    /// The literal pool version that resolves every module this version holds. Loading
+    /// a module does not publish its literals; the first reader that needs them does
+    /// ([`Self::global_literals`]), so loads between two turns share one publication.
+    global_lit_version: u64,
+    /// Export entries of the active code beyond the current exports: `M:F/A` stubs a
+    /// trusted decode or a loaded module's imports created, and the exports of
+    /// generations that are no longer current (`export.c` keeps every entry). Shared
+    /// between versions until a code change adds to it.
+    active_export_stubs: Arc<std::collections::HashSet<(u32, u32, u8)>>,
     pub shared: Arc<CodeServerShared>,
 }
 
@@ -2354,6 +2362,11 @@ fn retire_generation(
     else {
         return;
     };
+    // OTP queues the retired code's literal area for the collector (`purge_module`); a
+    // failed `on_load` module is purged the same way (`prepare_on_load`).
+    if let Some(base) = module.literal_block {
+        shared.literals.retire(base);
+    }
     if !module.lambdas.is_empty() {
         let retired = RetiredLambdas {
             module: module.name_atom,
@@ -2426,7 +2439,7 @@ impl CodeServer {
     pub fn with_node_table(nodes: Arc<dreamvm_core_word::NodeIdentityTable>) -> Self {
         nodes.set_local("nonode@nohost", 0);
         let literals = Arc::new(dreamvm_core_heap::literal_pool::LiteralPool::new());
-        let global_lit_arc = literals.snapshot();
+        let global_lit_version = literals.version();
         let mod_gen_epochs: Box<[AtomicU64]> = (0..MAX_MODULE_GENERATIONS)
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
@@ -2439,7 +2452,7 @@ impl CodeServer {
             module_atoms_by_id: Vec::new(),
             pending_on_load_count: 0,
             active_export_stubs: Arc::default(),
-            global_lit_arc,
+            global_lit_version,
             shared: Arc::new(CodeServerShared {
                 mod_gen_epochs,
                 ets: dreamvm_core_heap::ets::EtsRegistry::new(),
@@ -3187,28 +3200,25 @@ impl CodeServer {
                 .is_some_and(|s| s.pending.is_some())
     }
 
+    /// A literal snapshot that resolves every module this version holds, publishing the
+    /// pool if a module loaded since the last publication.
+    #[must_use]
+    pub fn global_literals(&self) -> LiteralSnapshot {
+        self.shared.literals.covering(self.global_lit_version)
+    }
+
+    /// The literal pool version [`Self::global_literals`] resolves: a heap at least this
+    /// new can run every module this version holds.
     #[inline(always)]
-    pub fn global_literals(&self) -> &LiteralSnapshot {
-        &self.global_lit_arc
+    #[must_use]
+    pub fn literal_version(&self) -> u64 {
+        self.global_lit_version
     }
 
     /// The VM's literal pool, which module literals and `persistent_term` bindings share.
     #[inline(always)]
     pub fn literal_pool(&self) -> &LiteralPool {
         &self.shared.literals
-    }
-
-    /// Retires the literal block of the module `mod_id` names, if it still holds one.
-    fn retire_module_literals(
-        modules_by_id: &[Option<Arc<CodeModule>>],
-        literals: &LiteralPool,
-        mod_id: u32,
-    ) {
-        if let Some(Some(module)) = modules_by_id.get(mod_id as usize)
-            && let Some(base) = module.literal_block
-        {
-            literals.retire(base);
-        }
     }
 
     pub fn get_active(&self, name_atom: u32) -> Option<&Arc<CodeModule>> {
@@ -3573,13 +3583,7 @@ impl CodeServer {
         };
         slot.on_load_owner_pid = None;
         self.pending_on_load_count = self.pending_on_load_count.saturating_sub(1);
-        // A failed `on_load` module is purged like old code (`purge_module(_,
-        // prepare_on_load)`): its `on_load` code may have handed its literals out, so the
-        // collector releases them.
-        Self::retire_module_literals(&self.modules_by_id, &self.shared.literals, pend_id);
-        if let Some(entry) = self.modules_by_id.get_mut(pend_id as usize) {
-            *entry = None;
-        }
+        retire_generation(&mut self.modules_by_id, &self.shared, pend_id);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(pend_id as usize) {
             ge.store(0, Ordering::Release);
@@ -3754,11 +3758,7 @@ impl CodeServer {
             return false;
         };
         let killed = kill_lingering(old_id);
-        // OTP queues the purged code's literal area for the collector (`purge_module`).
-        Self::retire_module_literals(&self.modules_by_id, &self.shared.literals, old_id);
-        if let Some(entry) = self.modules_by_id.get_mut(old_id as usize) {
-            *entry = None;
-        }
+        retire_generation(&mut self.modules_by_id, &self.shared, old_id);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
             ge.store(0, Ordering::Release);
@@ -3792,13 +3792,13 @@ impl CodeServer {
         }
     }
 
-    /// Inserts `module`'s literals into the global pool as one block, rebasing its
-    /// `SPACE_LITERAL` pointers onto it, and publishes the pool so the module's code can
-    /// run.
+    /// Inserts `module`'s literals into the global pool as one block and rebases its
+    /// `SPACE_LITERAL` pointers onto it. The block is published when a reader first
+    /// needs it: a process adopts [`Self::global_literals`] before it runs code of this
+    /// version, so it never sees an unpublished module's literal pointer.
     fn relocate_module_literals(&mut self, module: &mut CodeModule, mod_id: u32) {
         if module.literal_pool.len() <= 1 {
-            self.global_lit_arc = self.shared.literals.publish();
-            module.literal_pool = self.global_lit_arc.clone();
+            module.literal_pool = self.shared.literals.snapshot();
             return;
         }
         let otp_words = module_literal_area_words(module);
@@ -3832,8 +3832,10 @@ impl CodeServer {
         for rec in module.record_defs.iter_mut() {
             rec.keys_lit_word = shift_lit_ptr(rec.keys_lit_word, delta);
         }
-        self.global_lit_arc = self.shared.literals.publish();
-        module.literal_pool = self.global_lit_arc.clone();
+        self.global_lit_version = self.global_lit_version.max(block.version);
+        // A starting snapshot only: a heap made from it adopts `global_literals` before
+        // it runs the module.
+        module.literal_pool = self.shared.literals.snapshot();
     }
 }
 

@@ -7695,7 +7695,7 @@ impl SchedulerShard {
         actor
             .exec
             .heap
-            .adopt_literals(self.code_server.global_literals());
+            .adopt_literals(&self.code_server.global_literals());
         if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
             beam.active_mod_id = active_mod_id;
         }
@@ -7743,7 +7743,7 @@ impl SchedulerShard {
             3,
         ));
         let mut actor = Actor::new_beam(pid, apply, young_cap, old_cap);
-        actor.exec.heap.lit = self.code_server.global_literals().clone();
+        actor.exec.heap.lit = self.code_server.global_literals();
         if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
             beam.active_mod_id = u32::MAX;
         }
@@ -7795,8 +7795,7 @@ impl SchedulerShard {
             return;
         }
         if let SpawnTarget::BeamClosure { fun, .. } = &req.target {
-            let mut probe =
-                RegionOwner::with_literals(32, 8, self.code_server.global_literals().clone());
+            let mut probe = RegionOwner::with_literals(32, 8, self.code_server.global_literals());
             let fw = fun.materialize_into(&mut probe);
             let ext_mod = probe
                 .with_turn_read(fw, |read, _| {
@@ -7887,7 +7886,7 @@ impl SchedulerShard {
                     actor
                         .exec
                         .heap
-                        .adopt_literals(self.code_server.global_literals());
+                        .adopt_literals(&self.code_server.global_literals());
                     if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
                         beam.active_mod_id = mod_id;
                     }
@@ -8082,8 +8081,7 @@ impl SchedulerShard {
         args_det: &[DetachedTerm],
         young_cap: usize,
     ) -> Option<[DetachedTerm; 2]> {
-        let mut heap =
-            RegionOwner::with_literals(young_cap, 0, self.code_server.global_literals().clone());
+        let mut heap = RegionOwner::with_literals(young_cap, 0, self.code_server.global_literals());
         let fun_w = fun_det.materialize_into(&mut heap);
         let (flags, packed) = heap
             .with_turn_read(fun_w, |read, _| {
@@ -8137,11 +8135,8 @@ impl SchedulerShard {
         young_cap: usize,
         old_cap: usize,
     ) -> Result<Actor, DetachedTerm> {
-        let mut temp_heap = RegionOwner::with_literals(
-            young_cap,
-            old_cap,
-            self.code_server.global_literals().clone(),
-        );
+        let mut temp_heap =
+            RegionOwner::with_literals(young_cap, old_cap, self.code_server.global_literals());
         let fun_w = fun_det.materialize_into(&mut temp_heap);
         let decoded = temp_heap
             .with_turn_read(fun_w, |read, _| {
@@ -8759,11 +8754,15 @@ impl SchedulerShard {
             let mut self_term: Option<DetachedTerm> = None;
             let prev_gc_count = actor.exec.heap.gc_count;
 
-            // The newest pool snapshot: modules loaded and areas freed since the last turn.
-            actor
-                .exec
-                .heap
-                .refresh_literals(self.code_server.literal_pool());
+            // A snapshot that holds every module this turn's code view can run, published
+            // here if one loaded since the last publication; otherwise the newest one, for
+            // areas freed since the last turn.
+            let heap = &mut actor.exec.heap;
+            if heap.lit.version() < self.code_server.literal_version() {
+                heap.adopt_literals(&self.code_server.global_literals());
+            } else {
+                heap.refresh_literals(self.code_server.literal_pool());
+            }
 
             let active_beam_oversized = match &actor.exec.home {
                 ExecutionHome::Beam(beam) => match self.code_server.get_by_id(beam.active_mod_id) {
@@ -10990,7 +10989,7 @@ impl SimCluster {
         actor
             .exec
             .heap
-            .adopt_literals(self.code_server.global_literals());
+            .adopt_literals(&self.code_server.global_literals());
         if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
             beam.active_mod_id = pend_id;
         }

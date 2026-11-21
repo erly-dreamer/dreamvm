@@ -670,7 +670,7 @@ fn enter_same_pid_beam_apply(
     actor
         .exec
         .heap
-        .adopt_literals(code_server.global_literals());
+        .adopt_literals(&code_server.global_literals());
     actor.reserve_x_regs(args.len());
     for (i, &arg) in args.iter().enumerate() {
         actor.set_reg(i, arg);

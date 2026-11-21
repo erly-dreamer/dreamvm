@@ -26,8 +26,9 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   immutable `LiteralSnapshot`s, each carrying the pool version it was published
   at; a heap moves only to a newer one (`adopt_literals`, or `refresh_literals`,
   one atomic load per turn). An insert costs its own words and is published, an
-  `O(pool)` copy, only when a reader needs it (`covering`), or at once for a
-  module load. A retired block (an erased or replaced binding, a purged module or
+  `O(pool)` copy, only when a reader needs it (`covering`); a module load waits for
+  the first turn that runs a code version holding it, so loads between turns share
+  one publication. A retired block (an erased or replaced binding, a purged module or
   a failed `on_load`) waits in a FIFO release queue, owing the collector one
   `copy_literals` message (`take_notifications`), as `erts_queue_release_literals`
   does; a binding with an immediate value skips the collector and is freed once
@@ -50,7 +51,7 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   in the active area, in a freed range, or in a block born after the message's
   snapshot, and the receiver copies those words out of the message's own snapshot.
   Publication stays `O(pool)`: readers index one contiguous slice, and segmenting
-  it would change every literal reader, the JIT included.
+  it would change every literal reader, the JIT included (parked in the backlog).
 - **Copy-literals collection (`literal_release`).** The copies OTP's
   `erts_garbage_collect_literals` and `handle_cla` make.
   `references_literal_area` follows live data from a process's roots, where OTP
@@ -80,9 +81,12 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   OTP keeps in ETS.
 - **Generational region ownership and Cheney GC (`region`).** `RegionOwner`
   holds contiguous `Young`, `Old`, and shared `Literal` (`LiteralSnapshot`)
-  spaces; it adopts a literal snapshot only if newer than its own
-  (`adopt_literals`), and neither minor nor full collection copies a
-  `SPACE_LITERAL` word, `OffHeapBinTable`, and `bin_vheap` accounting. `HeapMut` uses
+  spaces, `OffHeapBinTable`, and `bin_vheap` accounting. It adopts a literal
+  snapshot only if newer than its own (`adopt_literals`), and neither minor
+  nor full collection copies a `SPACE_LITERAL` word. `OverflowScratch` is
+  a BIF's spill for results that outgrow the young space mid-call; its
+  `TAG_OVERFLOW` words are readable only through that call's `HeapMut` and a
+  collection materializes them, so it is not a heap fragment. `HeapMut` uses
   `std::mem::DropGuard` transactional young allocation with mid-turn
   `OverflowScratch` fallback (`TAG_OVERFLOW`), `TurnRead<'a, 'turn>` branded
   read views, and 4-phase Cheney copying Minor GC (`collect_minor`) with

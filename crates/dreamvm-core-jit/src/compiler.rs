@@ -4440,7 +4440,7 @@ impl JitEngine {
         actor
             .exec
             .heap
-            .adopt_literals(code_server.global_literals());
+            .adopt_literals(&code_server.global_literals());
         if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
             beam.active_mod_id = start_mod_id;
         }

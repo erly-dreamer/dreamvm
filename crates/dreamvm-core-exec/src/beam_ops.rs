@@ -163,6 +163,35 @@ fn classify_host_intercept(
                 (fname, arity),
                 ("release_area_switch", 0) | ("send_copy_request", 3)
             )),
+            "erts_trace_cleaner" => Some(matches!(
+                (fname, arity),
+                ("check", 0) | ("send_trace_clean_signal", 1)
+            )),
+            "erl_ddll" => Some(matches!(
+                (fname, arity),
+                ("loaded_drivers", 0)
+                    | ("info", 2)
+                    | ("try_load", 3)
+                    | ("try_unload", 2)
+                    | ("monitor", 2)
+                    | ("demonitor", 1)
+                    | ("format_error_int", 1)
+            )),
+            "erl_debugger" => Some(matches!(
+                (fname, arity),
+                ("supported", 0)
+                    | ("instrumentations", 0)
+                    | ("toggle_instrumentations", 1)
+                    | ("register", 1)
+                    | ("unregister", 2)
+                    | ("whereis", 0)
+                    | ("breakpoint", 3)
+                    | ("breakpoints", 1 | 3)
+                    | ("xregs_count", 1)
+                    | ("peek_xreg", 3)
+                    | ("stack_frames", 2)
+                    | ("peek_stack_frame_slot", 4)
+            )),
             "net_kernel" => Some(matches!(
                 (fname, arity),
                 ("dflag_unicode_io", 1)
@@ -4442,16 +4471,11 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 *reds = 0;
                 return finish_bif_call_return(env, pc, 0, RawWord::atom(ATOM_TRUE), is_tail, kctx);
             }
-            // Another process collects as a system task (`erlang:garbage_collect/2`).
-            ("garbage_collect", 1)
-                if env.regs[0] != env.self_pid && env.regs[0].as_pid().is_some() =>
+            // Another process's collection is a system task request, which
+            // `erlang:garbage_collect/1` in erlang.erl sends and awaits.
+            ("garbage_collect", 0) | ("garbage_collect", 1)
+                if arity == 0 || env.regs[0] == env.self_pid =>
             {
-                env.regs[1] = RawWord::nil();
-                return dispatch_mfa_with_ic_kernel(
-                    env, pc, reds, mod_atom, fun_atom, 2, is_tail, None, kctx,
-                );
-            }
-            ("garbage_collect", 0) | ("garbage_collect", 1) => {
                 *reds = reds.saturating_sub(1);
                 crate::trace_ops::run_gc_with_trace(env, kctx.as_deref_mut(), |e| {
                     e.live_x_regs().fill(RawWord::nil());
@@ -6799,7 +6823,7 @@ pub fn execute_beam_mfa(
     actor
         .exec
         .heap
-        .adopt_literals(code_server.global_literals());
+        .adopt_literals(&code_server.global_literals());
     if let dreamvm_core_actor::ExecutionHome::Beam(beam) = &mut actor.exec.home {
         beam.active_mod_id = mod_id;
     }

@@ -18,8 +18,9 @@
 //! snapshots only reclaimed ranges differ, and no heap holds a pointer into one.
 //!
 //! An insert costs its own words. It is published into a new snapshot, an
-//! `O(pool)` copy, only when a reader needs it ([`LiteralPool::covering`]), or at
-//! once for a module load.
+//! `O(pool)` copy, only when a reader needs it ([`LiteralPool::covering`]): a module
+//! load's literals when a process first runs a code version holding the module, so
+//! loads between two turns share one publication.
 //!
 //! # Release
 //!
