@@ -25,7 +25,7 @@ use dreamvm_core_word::{
     ATOM_ERROR, AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN,
     EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
     HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HeaderWord, RawWord, SMALL_MAX,
-    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term};
 use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort, Ref as EtfRef};
@@ -666,7 +666,7 @@ fn alloc_bigint_in_heap(heap: &mut HeapMut<'_>, is_neg: bool, digits_le: &[u8]) 
         if !is_neg && mag <= SMALL_MAX as u64 {
             return RawWord::small(mag as i64);
         }
-        if is_neg && mag <= (1u64 << 60) {
+        if is_neg && mag <= SMALL_MIN.unsigned_abs() {
             return RawWord::small((mag as i64).wrapping_neg());
         }
     }

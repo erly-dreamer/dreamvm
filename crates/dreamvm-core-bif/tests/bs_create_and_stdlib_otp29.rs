@@ -1441,18 +1441,18 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
         .unwrap_or_else(|e| e.into_inner());
     let mut owner = RegionOwner::with_capacity(4096, 256);
 
-    // 1. Exact i61 boundary + multi-limb HDR_BIG_INT roundtrips across bases 2, 10, 16, 36.
-    let (small_min_w, plus_2p60_w, minus_2p60_m1_w, u64_max_w, big128_dec, neg100_hex, bad_tail) =
+    // 1. Exact small-integer boundary + multi-limb HDR_BIG_INT roundtrips across bases 2, 10, 16, 36.
+    let (small_min_w, plus_2p59_w, minus_2p59_m1_w, u64_max_w, big128_dec, neg100_hex, bad_tail) =
         owner
             .with_bif_ctx(|ctx| {
-                let b_smin = ctx.binary(b"-1152921504606846976"); // -(1 << 60) == SMALL_MIN
+                let b_smin = ctx.binary(b"-576460752303423488"); // -(1 << 59) == SMALL_MIN
                 let smin = bif_binary_to_integer(ctx, b_smin).into_result().unwrap();
 
-                let b_p60 = ctx.binary(b"1152921504606846976"); // +(1 << 60) == SMALL_MAX + 1 -> HDR_BIG_INT!
-                let p60 = bif_binary_to_integer(ctx, b_p60).into_result().unwrap();
+                let b_p59 = ctx.binary(b"576460752303423488"); // +(1 << 59) == SMALL_MAX + 1 -> HDR_BIG_INT!
+                let p59 = bif_binary_to_integer(ctx, b_p59).into_result().unwrap();
 
-                let b_m60_1 = ctx.binary(b"-1152921504606846977"); // -(1 << 60) - 1 -> HDR_BIG_INT!
-                let m60_1 = bif_binary_to_integer(ctx, b_m60_1).into_result().unwrap();
+                let b_m59_1 = ctx.binary(b"-576460752303423489"); // -(1 << 59) - 1 -> HDR_BIG_INT!
+                let m59_1 = bif_binary_to_integer(ctx, b_m59_1).into_result().unwrap();
 
                 let b_u64 = ctx.binary(b"FFFFFFFFFFFFFFFF");
                 let u64_max = bif_binary_to_integer_base(ctx, b_u64, BifVal::small(16))
@@ -1501,8 +1501,8 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
 
                 (
                     smin.raw(),
-                    p60.raw(),
-                    m60_1.raw(),
+                    p59.raw(),
+                    m59_1.raw(),
                     u64_max.raw(),
                     big128_b10,
                     neg100_b16,
@@ -1514,12 +1514,12 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
 
     assert_eq!(small_min_w.as_small(), Some(SMALL_MIN));
     assert!(
-        plus_2p60_w.as_small().is_none(),
-        "+(1<<60) must be HDR_BIG_INT"
+        plus_2p59_w.as_small().is_none(),
+        "+(1<<59) == SMALL_MAX + 1 must be HDR_BIG_INT"
     );
     assert!(
-        minus_2p60_m1_w.as_small().is_none(),
-        "-(1<<60)-1 must be HDR_BIG_INT"
+        minus_2p59_m1_w.as_small().is_none(),
+        "-(1<<59)-1 == SMALL_MIN - 1 must be HDR_BIG_INT"
     );
     assert_eq!(bad_tail, Err(BifErr::BadArg));
 
@@ -1548,7 +1548,7 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
          B2 = <<(Id(16#F123456789ABCDEF0)):68/little>>, \
          B3 = <<(Id(-(1 bsl 80))):96>>, \
          B4 = <<(Id(-(1 bsl 80))):96/little>>, \
-         B5 = <<(Id(1 bsl 60)):64/float>>, \
+         B5 = <<(Id(1 bsl 59)):64/float>>, \
          Fmt = fun(Bin) -> lists:join(\",\", [integer_to_list(X) || <<X:8>> <= Bin]) end, \
          Nib = fun(Bin) -> lists:join(\",\", [integer_to_list(X) || <<X:4>> <= Bin]) end, \
          io:format(\"~s|~s|~s|~s|~s\", [Fmt(B1), Nib(B2), Fmt(B3), Fmt(B4), Fmt(B5)]), halt().",
@@ -1637,7 +1637,7 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     flags: 0,
                     unit: 1,
                     size: RawWord::small(64),
-                    value: plus_2p60_w,
+                    value: plus_2p59_w,
                 }],
                 &mut 0,
             )

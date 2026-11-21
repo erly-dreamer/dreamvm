@@ -204,7 +204,7 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
 
     let (root, ov) = owner
         .with_heap_mut(|heap| {
-            // Integers across Small/i32/i61/BigInt boundaries
+            // Integers across Small/i32/small-integer/BigInt boundaries
             let nums = [
                 RawWord::small(0),
                 RawWord::small(1),
@@ -215,10 +215,10 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
                 RawWord::small(i64::from(i32::MAX)),
                 RawWord::small(SMALL_MIN),
                 RawWord::small(SMALL_MAX),
-                alloc_bigint_in_heap(heap, false, &[1u64 << 60]), // +(1 << 60)
-                alloc_bigint_in_heap(heap, true, &[(1u64 << 60) + 1]), // -(1 << 60) - 1
-                alloc_bigint_in_heap(heap, false, &[0, 0, 0, 1 << 8]), // 2^200
-                alloc_bigint_in_heap(heap, true, &[12345, 0, 0, 1 << 8]), // -(2^200 + 12345)
+                alloc_bigint_in_heap(heap, false, &[SMALL_MIN.unsigned_abs()]), // SMALL_MAX + 1
+                alloc_bigint_in_heap(heap, true, &[SMALL_MIN.unsigned_abs() + 1]), // SMALL_MIN - 1
+                alloc_bigint_in_heap(heap, false, &[0, 0, 0, 1 << 8]),          // 2^200
+                alloc_bigint_in_heap(heap, true, &[12345, 0, 0, 1 << 8]),       // -(2^200 + 12345)
             ];
             let mut big_limbs_300 = vec![0u64; 36]; // 288 bytes -> LARGE_BIG_EXT (111)!
             big_limbs_300[0] = 0xDEAD_BEEF_CAFE_BABEu64;
@@ -446,11 +446,12 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
         })
         .unwrap();
 
-    // Verify OTP -> DREAM canonicalization of -(1<<60) vs +(1<<60) and -0.0 vs +0.0!
-    let otp_neg_2_60 = eval_erl_hex("term_to_binary(-(1 bsl 60))");
-    let otp_pos_2_60 = eval_erl_hex("term_to_binary(1 bsl 60)");
+    // Verify OTP -> DREAM canonicalization of -(1<<59) (SMALL_MIN) vs +(1<<59) (SMALL_MAX + 1)
+    // and -0.0 vs +0.0!
+    let otp_neg_2_59 = eval_erl_hex("term_to_binary(-(1 bsl 59))");
+    let otp_pos_2_59 = eval_erl_hex("term_to_binary(1 bsl 59)");
     let (s_neg, _) = decode_etf_v131_to_detached(
-        &otp_neg_2_60,
+        &otp_neg_2_59,
         &atoms,
         &nodes,
         &local_id,
@@ -461,7 +462,7 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
     assert_eq!(s_neg.root, RawWord::small(SMALL_MIN));
 
     let (s_pos, _) = decode_etf_v131_to_detached(
-        &otp_pos_2_60,
+        &otp_pos_2_59,
         &atoms,
         &nodes,
         &local_id,

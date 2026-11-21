@@ -5855,10 +5855,7 @@ pub fn exec_beam_bs_get_binary(
         rem
     } else {
         let sz_w = read_op16(env.regs, env.saved_words, env.module, desc.size);
-        let Some(sz) = sz_w
-            .as_small()
-            .filter(|&n| n >= 0)
-        else {
+        let Some(sz) = sz_w.as_small().filter(|&n| n >= 0) else {
             return if desc.fail_pc != NO_FAIL_PC {
                 Ok(desc.fail_pc as usize)
             } else {
@@ -5919,10 +5916,7 @@ pub fn exec_beam_bs_general(
             let Some((_, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
                 return Ok(fail_pc as usize);
             };
-            let Some(sz) = sz_w
-                .as_small()
-                .filter(|&n| n >= 0)
-            else {
+            let Some(sz) = sz_w.as_small().filter(|&n| n >= 0) else {
                 return if fail_pc != NO_FAIL_PC {
                     Ok(fail_pc as usize)
                 } else {
@@ -5951,10 +5945,7 @@ pub fn exec_beam_bs_general(
             let Some((orig, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
                 return Ok(fail_pc as usize);
             };
-            let Some(sz) = sz_w
-                .as_small()
-                .filter(|&n| n >= 0)
-            else {
+            let Some(sz) = sz_w.as_small().filter(|&n| n >= 0) else {
                 return if fail_pc != NO_FAIL_PC {
                     Ok(fail_pc as usize)
                 } else {
@@ -6089,10 +6080,7 @@ pub fn exec_beam_bs_general(
             let Some((orig, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
                 return Ok(fail_pc as usize);
             };
-            let Some(sz) = sz_w
-                .as_small()
-                .filter(|&n| n >= 0)
-            else {
+            let Some(sz) = sz_w.as_small().filter(|&n| n >= 0) else {
                 return Ok(fail_pc as usize);
             };
             let Some(nbits) = (sz as u64).checked_mul(*unit as u64) else {

@@ -15,7 +15,7 @@ use dreamvm_core_heap::origin_alloc::{AllocCategory, Ets};
 use dreamvm_core_heap::region::{HeapMut, RegionOwner};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLOAT,
-    HDR_LOCAL_REF, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    HDR_LOCAL_REF, HDR_SUBTAG_MASK, RawWord, SMALL_MAX, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use dreamvm_ets::core_rehost::{
     AccessMode, CORE_ETS_BIF_TABLE, CORE_ETS_COMPAT_BIF_TABLE, CoreEtsBifEnv, CoreEtsBifFn,
@@ -766,8 +766,8 @@ fn select_replace_lookup_element_4_and_update_counter_bigint() {
         Err(BifErr::BadArg)
     );
 
-    // 3) update_counter/3,4 threshold & BigInt i61 <-> BigInt promotion/demotion.
-    let big_start: i128 = (1_i128 << 60) - 5; // fits in signed i61 (small int max is (1<<60)-1)
+    // 3) update_counter/3,4 threshold & small int <-> BigInt promotion/demotion.
+    let big_start: i128 = i128::from(SMALL_MAX) - 4; // still a small int, 4 below SMALL_MAX
     vm.call(owner, "insert", 2, |h, _| {
         let start = from_i128(h, big_start);
         let row = h.alloc_tuple(&[RawWord::small(10), start, RawWord::small(0)]);
@@ -775,7 +775,7 @@ fn select_replace_lookup_element_4_and_update_counter_bigint() {
     })
     .unwrap();
 
-    // Promote past i61 max into BigInt.
+    // Promote past SMALL_MAX into BigInt.
     let promoted = vm
         .call(owner, "update_counter", 3, |h, _| {
             let op = h.alloc_tuple2(RawWord::small(2), RawWord::small(20));
@@ -784,7 +784,7 @@ fn select_replace_lookup_element_4_and_update_counter_bigint() {
         .unwrap();
     assert_eq!(vm.decode(promoted), (big_start + 20).to_string());
 
-    // Demote back below i61 max -> becomes small int again.
+    // Demote back below SMALL_MAX -> becomes small int again.
     let demoted = vm
         .call(owner, "update_counter", 3, |h, _| {
             let op = h.alloc_tuple2(RawWord::small(2), RawWord::small(-30));

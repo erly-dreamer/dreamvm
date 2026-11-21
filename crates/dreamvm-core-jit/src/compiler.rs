@@ -4,7 +4,7 @@
 //! over `dreamvm-core-code`'s 64-bit `BytecodeStream` (`Insn(u64)`), implementing:
 //! - Register-pinned SSA state (`young_top`, `reds`, `X[0..5]`, and XMM `FR[0..15]`),
 //! - Branchless `space_ptrs[(w & 0x18)]` direct heap/literal reads across `Young`/`Old`/`Literal`,
-//! - Inline 61-bit `Small` `sadd_overflow`/`ssub_overflow`/`smul_overflow` & bitwise fast paths,
+//! - Inline 60-bit `Small` `sadd_overflow`/`ssub_overflow`/`smul_overflow` & bitwise fast paths,
 //! - Inline `Young` bump-pointer `Cons` / `Tuple2` / `Tuple` / `Float` allocations,
 //! - Inline `MapKeyIC` (`decode_ic`) `FlatMap` struct field loads,
 //! - Intra-module zero-frame `BCallOnly` tail-call SSA loops and `DenseInt` `br_table` switches,
@@ -507,6 +507,16 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
     }
 
     (is_leader, is_dispatch)
+}
+
+/// Whether a tagged small-integer result `res` overflowed (`ovf`) or left OTP's
+/// 60-bit small range. A tagged small is its value shifted left by three, so in range
+/// the word's top three bits agree, and shifting it left one and back keeps it.
+fn small_result_out_of_range(bx: &mut FunctionBuilder<'_>, res: Value, ovf: Value) -> Value {
+    let shifted = bx.ins().ishl_imm(res, 1);
+    let back = bx.ins().sshr_imm(shifted, 1);
+    let wide = bx.ins().icmp(IntCC::NotEqual, back, res);
+    bx.ins().bor(ovf, wide)
 }
 
 fn lower_module_body(bx: &mut FunctionBuilder<'_>, module: &CodeModule) -> (usize, usize) {
@@ -2209,6 +2219,7 @@ impl<'m> LowerState<'m> {
                 } else {
                     bx.ins().ssub_overflow(lhs, rhs)
                 };
+                let ovf = small_result_out_of_range(bx, res, ovf);
                 self.write_x(bx, insn.a(), res);
                 bx.ins().brif(ovf, fault_blk, &[], cont_blk, &[]);
 
@@ -3221,6 +3232,7 @@ impl<'m> LowerState<'m> {
                         let lhs_unshifted = bx.ins().sshr_imm(lhs, 3);
                         bx.ins().smul_overflow(lhs_unshifted, rhs)
                     };
+                    let ovf = small_result_out_of_range(bx, res, ovf);
                     let ok_store_blk = bx.create_block();
                     bx.ins().brif(ovf, slow_blk, &[], ok_store_blk, &[]);
                     bx.switch_to_block(ok_store_blk);
@@ -3276,6 +3288,7 @@ impl<'m> LowerState<'m> {
                 } else {
                     let z = bx.ins().iconst(types::I64, 0);
                     let (res, ovf) = bx.ins().ssub_overflow(z, arg);
+                    let ovf = small_result_out_of_range(bx, res, ovf);
                     let ok_blk = bx.create_block();
                     bx.ins().brif(ovf, slow_blk, &[], ok_blk, &[]);
                     bx.switch_to_block(ok_blk);

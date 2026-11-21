@@ -1292,13 +1292,13 @@ fn otp29_referenced_byte_size_match_ctx_i61_boundaries_cross_frame_and_keepguard
                         std::borrow::Cow::Borrowed(s) if s.len() == 126 && s[0] == 0xAB
                     ));
 
-                    // 2. Asymmetric `i61` Small vs Boxed `HDR_BIG_INT` boundary (`-(1<<60)` vs `+(1<<60)`):
-                    let (min_small, min_minus_1, max_small, plus_2p60, i64_min, i64_max, u64_max) = {
+                    // 2. Asymmetric small-integer vs Boxed `HDR_BIG_INT` boundary (`-(1<<59)` vs `+(1<<59)`):
+                    let (min_small, min_minus_1, max_small, max_plus_1, i64_min, i64_max, u64_max) = {
                         let mut b = call.builder();
-                        let min_small = b.i64(SMALL_MIN).unwrap(); // -(1 << 60) -> TAG_SMALL
-                        let min_minus_1 = b.i64(SMALL_MIN - 1).unwrap(); // -(1 << 60) - 1 -> TAG_BOXED
-                        let max_small = b.i64(SMALL_MAX).unwrap(); // (1 << 60) - 1 -> TAG_SMALL
-                        let plus_2p60 = b.i64(1i64 << 60).unwrap(); // +(1 << 60) -> TAG_BOXED!
+                        let min_small = b.i64(SMALL_MIN).unwrap(); // -(1 << 59) -> TAG_SMALL
+                        let min_minus_1 = b.i64(SMALL_MIN - 1).unwrap(); // -(1 << 59) - 1 -> TAG_BOXED
+                        let max_small = b.i64(SMALL_MAX).unwrap(); // (1 << 59) - 1 -> TAG_SMALL
+                        let max_plus_1 = b.i64(SMALL_MAX + 1).unwrap(); // +(1 << 59) -> TAG_BOXED!
                         let i64_min = b.i64(i64::MIN).unwrap();
                         let i64_max = b.i64(i64::MAX).unwrap();
                         let u64_max = b.u64(u64::MAX).unwrap();
@@ -1306,7 +1306,7 @@ fn otp29_referenced_byte_size_match_ctx_i61_boundaries_cross_frame_and_keepguard
                             min_small,
                             min_minus_1,
                             max_small,
-                            plus_2p60,
+                            max_plus_1,
                             i64_min,
                             i64_max,
                             u64_max,
@@ -1316,11 +1316,14 @@ fn otp29_referenced_byte_size_match_ctx_i61_boundaries_cross_frame_and_keepguard
                     assert_eq!(min_small.raw().tag(), TAG_SMALL);
                     assert_eq!(max_small.raw().tag(), TAG_SMALL);
                     assert_eq!(min_minus_1.raw().tag(), TAG_BOXED);
-                    assert_eq!(plus_2p60.raw().tag(), TAG_BOXED);
+                    assert_eq!(max_plus_1.raw().tag(), TAG_BOXED);
                     assert_eq!(call.term_ref(min_small).as_i64(), Some(SMALL_MIN));
                     assert_eq!(call.term_ref(min_minus_1).as_i64(), Some(SMALL_MIN - 1));
-                    assert_eq!(call.term_ref(plus_2p60).as_i64(), Some(1i64 << 60));
-                    assert_eq!(call.term_ref(plus_2p60).as_u64(), Some(1u64 << 60));
+                    assert_eq!(call.term_ref(max_plus_1).as_i64(), Some(SMALL_MAX + 1));
+                    assert_eq!(
+                        call.term_ref(max_plus_1).as_u64(),
+                        Some((SMALL_MAX + 1).unsigned_abs())
+                    );
                     assert_eq!(call.term_ref(i64_min).as_i64(), Some(i64::MIN));
                     assert_eq!(call.term_ref(i64_max).as_i64(), Some(i64::MAX));
                     assert_eq!(call.term_ref(u64_max).as_u64(), Some(u64::MAX));

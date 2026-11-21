@@ -179,7 +179,10 @@ pub fn step_fast_insn(
             if ((lhs | rhs) & TAG_MASK) != TAG_SMALL {
                 return TurnOutcome::fault(FAULT_BAD_ARITH);
             }
-            let Some(sum) = (lhs as i64).checked_add(rhs as i64) else {
+            let Some(sum) = (lhs as i64)
+                .checked_add(rhs as i64)
+                .filter(|&w| in_small_range(w))
+            else {
                 return TurnOutcome::fault(FAULT_BAD_ARITH);
             };
             regs[insn.a()] = RawWord(sum as u64);
@@ -193,6 +196,11 @@ pub fn step_fast_insn(
         }
         _ => TurnOutcome::fault(FAULT_BAD_INSN),
     }
+}
+
+/// Whether the tagged small word `w` holds a value inside OTP's small range.
+fn in_small_range(w: i64) -> bool {
+    RawWord::try_from_i64(w >> 3).is_some()
 }
 
 /// Single-loop bytecode interpreter executing until completion, wait, trap, fault,
@@ -253,7 +261,10 @@ pub fn run_turn_with_kernel(
                     *env.pc = pc as u32;
                     return TurnOutcome::fault(FAULT_BAD_ARITH);
                 }
-                let Some(sum) = (lhs as i64).checked_add(rhs as i64) else {
+                let Some(sum) = (lhs as i64)
+                    .checked_add(rhs as i64)
+                    .filter(|&w| in_small_range(w))
+                else {
                     *env.pc = pc as u32;
                     return TurnOutcome::fault(FAULT_BAD_ARITH);
                 };
@@ -267,7 +278,10 @@ pub fn run_turn_with_kernel(
                     *env.pc = pc as u32;
                     return TurnOutcome::fault(FAULT_BAD_ARITH);
                 }
-                let Some(diff) = (lhs as i64).checked_sub(rhs as i64) else {
+                let Some(diff) = (lhs as i64)
+                    .checked_sub(rhs as i64)
+                    .filter(|&w| in_small_range(w))
+                else {
                     *env.pc = pc as u32;
                     return TurnOutcome::fault(FAULT_BAD_ARITH);
                 };

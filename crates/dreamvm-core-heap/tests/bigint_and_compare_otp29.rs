@@ -69,7 +69,10 @@ fn assert_canonical_int(owner: &RegionOwner, w: RawWord, expected_i128: Option<i
             if view.limb_count() == 1 {
                 let mag = view.limb(0);
                 if view.is_negative {
-                    assert!(mag > (1u64 << 60), "non-canonical neg BigInt {mag}");
+                    assert!(
+                        mag > SMALL_MIN.unsigned_abs(),
+                        "non-canonical neg BigInt {mag}"
+                    );
                 } else {
                     assert!(mag > SMALL_MAX as u64, "non-canonical pos BigInt {mag}");
                 }
@@ -125,7 +128,8 @@ fn bigint_canonical_small_boundaries_and_demotion() {
             let neg_max_plus_1 = bigint_neg(heap, max_plus_1).unwrap();
             let neg_zero = from_sign_and_limbs(heap, true, &[0, 0, 0]);
             let trailing_zeros = from_sign_and_limbs(heap, false, &[42, 0, 0]);
-            let canonical_small_min = from_sign_and_limbs(heap, true, &[1u64 << 60, 0]);
+            let canonical_small_min =
+                from_sign_and_limbs(heap, true, &[SMALL_MIN.unsigned_abs(), 0]);
 
             // Small * Small overflow -> BigInt, then div back to Small!
             let sq = bigint_mul(heap, s_max, s_max).unwrap();
@@ -178,7 +182,7 @@ fn bigint_randomized_i128_and_knuth_d_multilimb_properties() {
     let mut owner = RegionOwner::with_capacity(4096, 4096);
 
     for iter in 0..400 {
-        // Focus half the cases near `i61`/`i64`/`i128` boundaries and half across full `i128`.
+        // Focus half the cases near small-integer/`i64`/`i128` boundaries and half across full `i128`.
         let a: i128 = match iter % 4 {
             0 => (rng.next() as i64) as i128,
             1 => (rng.next_i128()) >> 10,
@@ -329,10 +333,10 @@ fn bigint_twos_complement_bitwise_and_shifts() {
             let r1 = bigint_band(heap, RawWord::small(-17), RawWord::small(30)).unwrap();
             assert_eq!(r1, RawWord::small(14));
 
-            // `(-1 bsl 70) bsr 10 == -(1 << 60) == SMALL_MIN` (must demote back to Small!)
+            // `(-1 bsl 70) bsr 11 == -(1 << 59) == SMALL_MIN` (must demote back to Small!)
             let neg1_shl70 = bigint_bsl_i64(heap, RawWord::small(-1), 70).unwrap();
             assert_eq!(neg1_shl70.tag(), TAG_BOXED);
-            let demoted_min = bigint_bsr_i64(heap, neg1_shl70, 10).unwrap();
+            let demoted_min = bigint_bsr_i64(heap, neg1_shl70, 11).unwrap();
             assert_eq!(demoted_min, RawWord::small(SMALL_MIN));
 
             // `-5 bsr 1 == -3`, `-5 bsr 100 == -1`, `5 bsr 100 == 0`
@@ -814,7 +818,7 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
                  (1 bsl 58) + 1 == float(1 bsl 58), \
                  (1 bsl 58) + 1 > float(1 bsl 58), \
                  -17 band 30, \
-                 (-1 bsl 70) bsr 10, \
+                 (-1 bsl 70) bsr 11, \
                  #{1 => a} < #{1.0 => a}, \
                  #{1 => 1} == #{1 => 1.0}, \
                  #{1 => 1} =:= #{1 => 1.0}, \
@@ -847,7 +851,7 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
                 .with_heap_mut(|h| {
                     let b = bigint_band(h, RawWord::small(-17), RawWord::small(30)).unwrap();
                     let s1 = bigint_bsl_i64(h, RawWord::small(-1), 70).unwrap();
-                    let s2 = bigint_bsr_i64(h, s1, 10).unwrap();
+                    let s2 = bigint_bsr_i64(h, s1, 11).unwrap();
                     (b, s2)
                 })
                 .unwrap();

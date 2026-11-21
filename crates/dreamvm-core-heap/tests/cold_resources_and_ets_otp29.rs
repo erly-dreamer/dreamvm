@@ -680,7 +680,7 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
          S1 = lists:sort(ets:select(T, [{{'$1', '$2', '$3'}, [{is_integer, '$2'}, {'>', '$2', 15}, {'=:=', {map_get, k, '$3'}, 200}], [{{'$1', {'+', '$2', 1}}}]}])), \
          SC = ets:select_count(T, [{{'$1', '$2', '_'}, [{'>=', '$2', 10}, {'=<', '$2', 25}], [true]}]), \
          SD = ets:select_delete(T, [{{'$1', '$2', '_'}, [{'==', '$2', 30}], [true]}]), \
-         ets:insert(T, {big, (1 bsl 60) - 1}), \
+         ets:insert(T, {big, (1 bsl 59) - 1}), \
          U1 = ets:update_counter(T, big, {2, 5}), \
          U2 = ets:update_counter(T, big, {2, -10}), \
          U3 = ets:update_counter(T, a, {2, 15, 20, 0}), \
@@ -689,7 +689,7 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
     );
     assert_eq!(
         erl_out,
-        "[{b,26}]|2|1|1152921504606846980|1152921504606846970|0|99"
+        "[{b,26}]|2|1|576460752303423492|576460752303423482|0|99"
     );
 
     {
@@ -814,7 +814,7 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
                 }
                 assert_eq!(seen.len(), 2);
 
-                // update_counter: Small probe, i61 -> BigInt promotion, BigInt -> Small demotion, Threshold
+                // update_counter: Small probe, small int -> BigInt promotion, BigInt -> Small demotion, Threshold
                 assert_eq!(
                     tab.update_counter_small_probe(a_a, 2, 5),
                     Some(RawWord::small(15))

@@ -279,10 +279,20 @@ ets_suite(Seed) ->
                 Some(oracle[idx]),
                 "c9_bif_suite:{fun_name}(7) diverged from OTP 29!"
             );
-            if fun_name == "maps_suite" || fun_name == "phash2_suite" {
+            if fun_name == "maps_suite" {
                 assert!(
                     actor.exec.heap.minor_gc_count >= 2,
                     "{fun_name} with young_cap=32 must exercise Minor GC"
+                );
+            }
+            // `phash2_suite`'s integers past 2^59 are bignums, as in OTP. Their
+            // survivors outgrow the old heap and its last collection is a full
+            // sweep, which resets `minor_gc_count` (`GEN_GCS`), so count every
+            // collection instead.
+            if fun_name == "phash2_suite" {
+                assert!(
+                    actor.exec.heap.gc_count >= 2,
+                    "{fun_name} with young_cap=32 must exercise GC"
                 );
             }
         }
