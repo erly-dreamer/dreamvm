@@ -133,7 +133,9 @@ flagged inside a row is tracked in `backlog.md`.
   process that binds itself to a different scheduler keeps running where it is,
   so its `erlang:system_info(scheduler_id)` differs from OTP's after the call.
   Unbound processes on an offline scheduler likewise keep running there, where OTP
-  migrates them; bound ones wait as on OTP.
+  migrates them; bound ones wait as on OTP. `dream_max_heap_size_mailbox_diff`'s
+  `incoming_nonliteral_cross_home_child_is_copied_on_every_edge` binds its caller
+  to scheduler 1 this way, so it fails when the caller starts on scheduler 2.
 
 - **Signal handling charges no reductions.** OTP spends part of a process's
   next slice on the signals it handles when it is scheduled in (`erts_schedule`
