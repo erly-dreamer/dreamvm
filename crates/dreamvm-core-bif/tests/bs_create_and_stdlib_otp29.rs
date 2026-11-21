@@ -1318,8 +1318,8 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
         assert_eq!(drained[&i], i * 100);
     }
 
-    // Verify all 22 extended BIFs resolve & dispatch cleanly via `ExtStdlibBifRegistry`!
-    assert_eq!(EXT_STDLIB_BIF_TABLE.len(), 22);
+    // Verify all 25 extended BIFs resolve & dispatch cleanly via `ExtStdlibBifRegistry`!
+    assert_eq!(EXT_STDLIB_BIF_TABLE.len(), 25);
     for entry in EXT_STDLIB_BIF_TABLE {
         let m_atom = atoms.intern(entry.module);
         let f_atom = atoms.intern(entry.name);
