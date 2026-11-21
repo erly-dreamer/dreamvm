@@ -122,9 +122,7 @@ fn opt(env: &mut InterpTurnEnv<'_, '_>, key: RawWord) -> Option<RawWord> {
 }
 
 fn monotonic_ns() -> i64 {
-    dreamvm_core_heap::clock::core_monotonic_epoch()
-        .elapsed()
-        .as_nanos() as i64
+    dreamvm_core_heap::clock::monotonic_time_ns()
 }
 
 /// `{MegaSecs, Secs, MicroSecs}` for `us` microseconds.

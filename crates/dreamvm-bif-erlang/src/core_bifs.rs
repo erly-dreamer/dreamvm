@@ -276,9 +276,7 @@ fn return_scaled_time<'call>(
 }
 
 fn monotonic_ns() -> i128 {
-    dreamvm_core_heap::clock::core_monotonic_epoch()
-        .elapsed()
-        .as_nanos() as i128
+    i128::from(dreamvm_core_heap::clock::monotonic_time_ns())
 }
 
 fn system_ns() -> i128 {
@@ -293,6 +291,20 @@ fn impl_erlang_monotonic_time_0<'call>(
     _args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
     call.return_i64(monotonic_ns() as i64)
+}
+
+/// `os:perf_counter/0`: the OS performance counter in nanoseconds
+/// (`erts_sys_perf_counter`, `CLOCK_MONOTONIC` on Linux), not Erlang monotonic time.
+fn impl_os_perf_counter_0<'call>(
+    call: &mut CompatNativeCall<'call>,
+    _args: CompatBifArgs<'call>,
+) -> CompatOutcome<'call> {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    call.return_i64(
+        now.tv_sec
+            .saturating_mul(1_000_000_000)
+            .saturating_add(now.tv_nsec),
+    )
 }
 
 fn impl_erlang_monotonic_time_1<'call>(
@@ -4231,7 +4243,7 @@ register_erl_cbif!(
 );
 register_erl_cbif!(
     cbif_os_perf_counter_0,
-    impl_erlang_monotonic_time_0,
+    impl_os_perf_counter_0,
     "os",
     "perf_counter",
     0,

@@ -46,6 +46,19 @@ pub mod clock {
         *CORE_MONOTONIC_EPOCH
     }
 
+    /// Erlang monotonic time when the VM starts, in nanoseconds, as OTP reports it
+    /// on a 64-bit build (`ERTS_MONOTONIC_TIME_START_EXTERNAL`, erl_time.h): the
+    /// `erlang:system_info(start_time)` that every OTP node shares.
+    pub const MONOTONIC_START_NS: i64 = -576_460_752_000_000_000;
+
+    /// `erlang:monotonic_time/0` in nanoseconds: OTP's start plus the time since
+    /// [`core_monotonic_epoch`].
+    pub fn monotonic_time_ns() -> i64 {
+        let elapsed =
+            i64::try_from(core_monotonic_epoch().elapsed().as_nanos()).unwrap_or(i64::MAX);
+        MONOTONIC_START_NS.saturating_add(elapsed)
+    }
+
     /// The next value of the VM's strictly increasing unique-integer sequence, shared by
     /// `erlang:unique_integer([monotonic | _])` and the NIF `enif_make_unique_integer`.
     pub fn next_monotonic_unique() -> i64 {

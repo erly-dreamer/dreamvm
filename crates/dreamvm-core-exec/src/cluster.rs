@@ -5028,21 +5028,27 @@ fn eval_start_or_send_timer_bif<'code>(
         return fail(env, Some("time"));
     };
     // `parse_timeout_pos`: a time must fall inside the monotonic clock's range,
-    // unlike a `receive ... after`, which stops at 32 bits. The timer clock and
-    // `erlang:monotonic_time/1` count from one epoch, which is where OTP's internal
-    // clock stands at `ERTS_MONOTONIC_BEGIN`, so an absolute time maps to
-    // `[BEGIN, END]` as `0 ..= END - BEGIN` and a relative one also spends the
-    // time already elapsed.
+    // unlike a `receive ... after`, which stops at 32 bits. The timer clock counts
+    // from the VM's start, where Erlang monotonic time is `start_time` and OTP's
+    // internal clock stands at `ERTS_MONOTONIC_BEGIN`. An absolute time is Erlang
+    // monotonic milliseconds, so it maps to the timer clock less `start_time` and
+    // must land in `0 ..= END - BEGIN`; a relative one also spends the time
+    // already elapsed.
     let span_ms = MONOTONIC_SPAN_MS;
     let now_ms = i64::try_from(kctx.dir.current_clock_ms()).unwrap_or(i64::MAX);
-    let max_ms = if abs { span_ms } else { span_ms - now_ms };
-    if !(0..=max_ms).contains(&raw_time) {
+    let start_ms = dreamvm_core_heap::clock::MONOTONIC_START_NS / 1_000_000;
+    let (clock_ms, max_ms) = if abs {
+        (raw_time.saturating_sub(start_ms), span_ms)
+    } else {
+        (raw_time, span_ms - now_ms)
+    };
+    if !(0..=max_ms).contains(&clock_ms) {
         return fail(env, Some("time"));
     }
     if dest_w.as_pid().is_none() && dest_w.as_atom().is_none() {
         return fail(env, None);
     }
-    let delay_ms = raw_time.max(0) as u64;
+    let delay_ms = clock_ms as u64;
     let ref_id = dreamvm_core_word::alloc_ref_id();
 
     env.saved_words.push(dest_w);

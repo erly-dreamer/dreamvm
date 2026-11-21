@@ -1502,9 +1502,7 @@ impl TraceStamp {
     #[must_use]
     pub fn take(kind: TraceTs) -> Self {
         use dreamvm_core_heap::clock;
-        let monotonic_ns = || {
-            i64::try_from(clock::core_monotonic_epoch().elapsed().as_nanos()).unwrap_or(i64::MAX)
-        };
+        let monotonic_ns = clock::monotonic_time_ns;
         match kind {
             TraceTs::Now => Self::Now(clock::erlang_now_us()),
             TraceTs::Monotonic => Self::Monotonic(monotonic_ns()),

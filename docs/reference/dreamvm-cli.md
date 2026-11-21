@@ -419,7 +419,10 @@ error could never host a child node.
 The runtime defaults to `+C multi_time_warp`. Use `+C no_time_warp` or
 `+C single_time_warp` to choose a different clock policy at startup. Each VM
 owns its clock policy; starting another VM does not change it. Monotonic time,
-system time, and the published time offset come from the same clock. Startup
+system time, and the published time offset come from the same clock. As on a
+64-bit OTP node, Erlang monotonic time starts at
+`erlang:system_info(start_time)`, `-576460752000000000` nanoseconds, and an
+absolute timer may be set anywhere up to `erlang:system_info(end_time)`. Startup
 reports an error if the host clock cannot be qualified.
 
 The consequence is that an unrecognised flag starts a VM instead of failing.

@@ -8973,10 +8973,14 @@ fn eval_system_info(
         }
         // Erlang monotonic time counts native nanoseconds from the VM's clock
         // epoch, so it starts at zero and ends at the largest native value.
-        "start_time" => RawWord::small(0),
+        "start_time" => alloc_i64_gc(env, dreamvm_core_heap::clock::MONOTONIC_START_NS),
         // The last monotonic time the timer clock reaches: `start_time` plus the span
         // from `ERTS_MONOTONIC_BEGIN` to `ERTS_MONOTONIC_END`, in nanoseconds.
-        "end_time" => alloc_i64_gc(env, crate::cluster::MONOTONIC_SPAN_MS * 1_000_000),
+        "end_time" => alloc_i64_gc(
+            env,
+            dreamvm_core_heap::clock::MONOTONIC_START_NS
+                + crate::cluster::MONOTONIC_SPAN_MS * 1_000_000,
+        ),
         "time_warp_mode" => RawWord::atom(atoms.intern("no_time_warp")),
         "time_offset" => RawWord::atom(atoms.intern("final")),
         "heap_type" => RawWord::atom(atoms.intern("private")),
