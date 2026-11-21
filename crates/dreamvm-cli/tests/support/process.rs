@@ -197,3 +197,20 @@ pub fn timeout_scale() -> f64 {
         .filter(|scale| scale.is_finite() && *scale > 0.0)
         .unwrap_or(if cfg!(debug_assertions) { 10.0 } else { 1.0 })
 }
+
+/// Runs `cmd` in its own process group, as [`run_bounded`] does, and returns
+/// its output once it exits; panics if it outlives `wall`, after killing the
+/// whole group, so no VM it started is left running.
+pub fn output_bounded(cmd: &mut Command, wall: Duration) -> std::process::Output {
+    let run = spawn_bounded(cmd).wait(wall);
+    assert!(
+        !run.timed_out,
+        "command outlived {wall:?} and was killed:\n{}",
+        run.combined()
+    );
+    std::process::Output {
+        status: run.status,
+        stdout: run.stdout.into_bytes(),
+        stderr: run.stderr.into_bytes(),
+    }
+}

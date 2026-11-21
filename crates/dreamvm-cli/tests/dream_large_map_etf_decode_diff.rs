@@ -20,8 +20,8 @@ fn original_large_map_argument_decodes_from_the_same_valid_etf() {
     let mut script = b"#!/usr/bin/env escript\n%%! +S 1:1 -noshell\n".to_vec();
     script.extend_from_slice(dreamvm_test_fixtures::fixture_bytes("maps_yielding"));
     let script = support::executable_tempfile("maps-yielding", ".escript", script);
-    let run = |leg: &str, command: &mut Command| {
-        let output = command.output().expect("run bounded real map ETF control");
+    let run = |leg: &str, wall: std::time::Duration, command: &mut Command| {
+        let output = support::output_bounded(command, wall);
         assert!(
             output.status.success(),
             "{operation} control failed on {leg}: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -38,9 +38,8 @@ fn original_large_map_argument_decodes_from_the_same_valid_etf() {
     // preparation, map operation completion, fairness or throughput.
     let expected = run(
         "the pinned OTP",
-        Command::new("timeout")
-            .args(["--kill-after=5s", "60s"])
-            .arg(support::tool_bin(&otp, "escript"))
+        std::time::Duration::from_secs(60),
+        Command::new(support::tool_bin(&otp, "escript"))
             .arg(&script)
             .arg("save")
             .arg(operation)
@@ -55,9 +54,8 @@ fn original_large_map_argument_decodes_from_the_same_valid_etf() {
     );
     let actual = run(
         "DREAM",
-        Command::new("timeout")
-            .args(["--kill-after=5s", "60s"])
-            .arg(env!("CARGO_BIN_EXE_dreamvm"))
+        std::time::Duration::from_secs(60),
+        Command::new(env!("CARGO_BIN_EXE_dreamvm"))
             .arg("escript")
             .arg(&script)
             .arg("decode_map")
@@ -78,8 +76,8 @@ fn assert_large_map_yielding_schedule_matches_otp(operation: &str) {
     let mut script = b"#!/usr/bin/env escript\n%%! +S 1:1 -noshell\n".to_vec();
     script.extend_from_slice(dreamvm_test_fixtures::fixture_bytes("maps_yielding"));
     let script = support::executable_tempfile("maps-yielding", ".escript", script);
-    let run = |leg: &str, command: &mut Command| {
-        let output = command.output().expect("run bounded real map ETF control");
+    let run = |leg: &str, wall: std::time::Duration, command: &mut Command| {
+        let output = support::output_bounded(command, wall);
         assert!(
             output.status.success(),
             "{operation} control failed on {leg}: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -91,9 +89,8 @@ fn assert_large_map_yielding_schedule_matches_otp(operation: &str) {
     };
     let expected = run(
         "the pinned OTP",
-        Command::new("timeout")
-            .args(["--kill-after=5s", "45s"])
-            .arg(support::tool_bin(&otp, "escript"))
+        std::time::Duration::from_secs(45),
+        Command::new(support::tool_bin(&otp, "escript"))
             .arg(&script)
             .arg("save")
             .arg(operation)
@@ -108,9 +105,8 @@ fn assert_large_map_yielding_schedule_matches_otp(operation: &str) {
     );
     let actual = run(
         "DREAM",
-        Command::new("timeout")
-            .args(["--kill-after=5s", "45s"])
-            .arg(env!("CARGO_BIN_EXE_dreamvm"))
+        std::time::Duration::from_secs(45),
+        Command::new(env!("CARGO_BIN_EXE_dreamvm"))
             .arg("escript")
             .arg(&script)
             .arg("load")

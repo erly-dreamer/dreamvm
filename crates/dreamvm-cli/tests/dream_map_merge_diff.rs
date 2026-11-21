@@ -24,7 +24,7 @@ fn maps_merge_of_tries_matches_otp_including_reductions() {
     );
     let eval = format!("{MODULE}:main(), halt().");
     let run = |command: &mut Command| {
-        let output = command.output().expect("run the map merge probe");
+        let output = support::output_bounded(command, std::time::Duration::from_secs(60));
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(
             output.status.success(),
@@ -48,6 +48,7 @@ fn maps_merge_of_tries_matches_otp_including_reductions() {
         "the pinned OTP merges every case: {expected}"
     );
     let actual = run(Command::new(support::dream_bin())
+        .env("DREAM_OTP_ROOT", otp.root())
         .arg("erl")
         .args(["-noshell", "-pa"])
         .arg(&*dir)

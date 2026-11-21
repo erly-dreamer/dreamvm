@@ -32,7 +32,7 @@ fn a_sibling_runs_and_collects_while_a_large_map_bif_is_parked_like_otp() {
     );
     let eval = format!("{MODULE}:main(), halt().");
     let run = |command: &mut Command| {
-        let output = command.output().expect("run the interleave probe");
+        let output = support::output_bounded(command, std::time::Duration::from_secs(75));
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(
             output.status.success(),
@@ -54,6 +54,7 @@ fn a_sibling_runs_and_collects_while_a_large_map_bif_is_parked_like_otp() {
         "the pinned OTP must yield inside every call: {expected}"
     );
     let actual = run(Command::new(support::dream_bin())
+        .env("DREAM_OTP_ROOT", otp.root())
         .arg("erl")
         .args(["-noshell", "-pa"])
         .arg(&*dir)

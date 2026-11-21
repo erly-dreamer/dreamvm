@@ -31,7 +31,7 @@ fn whole_byte_binaries_at_a_bit_offset_are_iodata_like_otp() {
         return;
     };
     let run = |command: &mut Command| {
-        let output = command.output().expect("run the bit offset probe");
+        let output = support::output_bounded(command, std::time::Duration::from_secs(30));
         assert!(
             output.status.success(),
             "probe failed: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -48,6 +48,8 @@ fn whole_byte_binaries_at_a_bit_offset_are_iodata_like_otp() {
         10,
         "OTP oracle output: {expected}"
     );
-    let actual = run(Command::new(support::dream_bin()).args(["erl", "-noshell", "-eval", EVAL]));
+    let actual = run(Command::new(support::dream_bin())
+        .env("DREAM_OTP_ROOT", otp.root())
+        .args(["erl", "-noshell", "-eval", EVAL]));
     assert_eq!(actual, expected);
 }
