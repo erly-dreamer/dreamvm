@@ -155,6 +155,21 @@ flagged inside a row is tracked in `backlog.md`.
   the system tasks (`garbage_collect`, `check_process_code`, literal copying)
   that OTP runs in the same scheduling.
 
+- **Collections cost no reductions.** OTP charges a collection
+  `moved_live_words / 10` reductions plus its resize cost (`gc_cost` in
+  `erl_gc.c`), capped at what is left of the slice, so a large collection can
+  end a slice; DREAM charges nothing. A traced `term_to_binary/1` of
+  `lists:seq(1, 1000000)` shows it: after the call returns through
+  `erlang:bif_return_trap/2`, OTP runs the collection that was held back while
+  the encoding trapped (a minor, then a major of the 2,000,273-word heap) and
+  that ends the slice, so a second `out`/`in` pair at `bif_return_trap` follows;
+  DREAM runs one minor collection there and goes on. The reduction corpora
+  (`dream_etf_reductions_diff`, `dream_yielding_bif_reductions_diff`) give their
+  processes heaps large enough that no collection falls inside a measured call,
+  and `dream_term_to_binary_trap_diff` compares the distinct trace events, not
+  their counts. Closing the gap means billing `gc_cost` at each collection and
+  ending the turn when it exhausts the slice.
+
 - **`max_heap_size` accounting and kill points.** The settings, the `killed`
   exit, the logged report's shape, and the collection-time checks follow
   `erl_gc.c` (`dream_max_heap_size_flag_diff`). A breach with `kill => false`
