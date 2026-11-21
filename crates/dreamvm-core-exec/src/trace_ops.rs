@@ -399,6 +399,134 @@ impl PortCallProfile {
     }
 }
 
+/// Whether a loaded erlang.beam exports `erlang:Fname/Arity`, so its own
+/// wrapper runs.
+fn erlang_beam_exports(env: &InterpTurnEnv<'_, '_>, fname: &str, arity: u8) -> bool {
+    let (Some(cs), Some(atoms)) = (env.code_server, env.atoms) else {
+        return false;
+    };
+    cs.resolve_export(atoms.intern("erlang"), atoms.intern(fname), arity)
+        .is_some()
+}
+
+/// erlang.erl's `trace/3` and `trace_pattern/2,3` for a VM that has not loaded
+/// erlang.beam: `ensure_tracer_module_loaded`, then the internal BIF, whose
+/// errors name the `erlang` function and keep their cause, as
+/// `error_with_inherited_info` re-raises them.
+fn eval_native_trace_wrapper(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: &mut u32,
+    fname: &str,
+    arity: u8,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let flag = match (fname, arity) {
+        ("trace", _) => Some(("tracer", env.regs[2])),
+        (_, 3) => Some(("meta", env.regs[2])),
+        _ => None,
+    };
+    if let Some((flag, flags_w)) = flag
+        && let Some(outcome) = ensure_tracer_module_loaded(env, pc, reds, flag, flags_w)
+    {
+        return Err(outcome);
+    }
+    let (Some(atoms), reds_now) = (env.atoms, *reds) else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            *reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    env.raising_bif = Some((atoms.intern("erlang"), atoms.intern(fname), arity));
+    let result = if fname == "trace" {
+        eval_erlang_trace(env, kctx, pc, reds_now, None)
+    } else {
+        let flags_w = if arity == 3 {
+            env.regs[2]
+        } else {
+            RawWord::nil()
+        };
+        let (mfa, ms) = (env.regs[0], env.regs[1]);
+        if is_event_atom(env, mfa) {
+            eval_event_pattern(env, kctx, pc, reds_now, None, mfa, ms, flags_w)
+        } else {
+            eval_trace_pattern(env, kctx.dir, pc, reds_now, None, [mfa, ms, flags_w])
+        }
+    };
+    env.raising_bif = None;
+    result
+}
+
+/// erlang.erl's `ensure_tracer_module_loaded(Flag, FlagList)`: a `{Flag,
+/// Module, State}` tracer module that is not loaded is loaded by calling its
+/// `enabled/3`, which raises `undef` when it cannot be. `Some` is the turn's
+/// outcome: the autoload trap that runs the call again once the module is
+/// loaded, or the `undef`.
+fn ensure_tracer_module_loaded(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    flag: &str,
+    flags_w: RawWord,
+) -> Option<Result<usize, TurnOutcome>> {
+    let (cs, atoms) = (env.code_server?, env.atoms?);
+    let flag_atom = RawWord::atom(atoms.intern(flag));
+    // `lists:keyfind(Flag, 1, FlagList)`: the first tuple keyed by `Flag`.
+    let found = unpack_proper_list(env.heap, flags_w)?
+        .into_iter()
+        .find_map(|item| {
+            env.heap
+                .with_turn_read(item, |read, bw| {
+                    let n = read.tuple_arity(bw)?;
+                    let key = read.tuple_element_1based(bw, 1)?.raw();
+                    (n >= 1 && key == flag_atom).then(|| {
+                        (n == 3).then(|| {
+                            (
+                                read.tuple_element_1based(bw, 2).map(|e| e.raw()),
+                                read.tuple_element_1based(bw, 3).map(|e| e.raw()),
+                            )
+                        })
+                    })
+                })
+                .flatten()
+        })?;
+    let (Some(module_w), Some(state)) = found? else {
+        return None;
+    };
+    let module = module_w.as_atom()?;
+    if cs.get_active(module).is_some() {
+        return None;
+    }
+    let enabled = atoms.intern("enabled");
+    if cs.has_autoload_candidate(module) {
+        *env.pc = pc as u32;
+        *env.reductions_left = 0;
+        *reds = 0;
+        return Some(Err(TurnOutcome {
+            kind: dreamvm_core_actor::TurnKind::Trap,
+            payload: dreamvm_core_code::pack_autoload_trap_payload(module),
+        }));
+    }
+    let args = [
+        RawWord::atom(atoms.intern("trace_status")),
+        env.self_pid,
+        state,
+    ];
+    Some(raise_bif_error_with_frame(
+        env,
+        pc,
+        *reds,
+        RawWord::atom(ATOM_UNDEF),
+        module,
+        enabled,
+        &args,
+        None,
+    ))
+}
+
 /// A traced call's argument as the tracer and the match spec see it. The
 /// compiler's match-context reuse can leave a live match context in an
 /// argument register; OTP publishes the bitstring of its unconsumed bits
@@ -2390,8 +2518,14 @@ pub fn try_eval_trace_or_reg_bif<'code>(
         ("erlang", "registered", 0) => Some(eval_registered(env, kctx)),
         // `erlang:trace/3` and `erlang:trace_pattern/2,3` run erlang.erl's own
         // wrappers, which load a `{tracer | meta, Module, State}` module first
-        // (`ensure_tracer_module_loaded`) and then call these.
+        // (`ensure_tracer_module_loaded`) and then call these. A VM without
+        // erlang.beam runs the same wrappers natively.
         ("erts_internal", "trace", 3) => Some(eval_erlang_trace(env, kctx, pc, *reds, None)),
+        ("erlang", "trace", 3) | ("erlang", "trace_pattern", 2 | 3)
+            if !erlang_beam_exports(env, fname, arity) =>
+        {
+            Some(eval_native_trace_wrapper(env, kctx, pc, reds, fname, arity))
+        }
         ("erts_internal", "trace", 4) => Some(eval_session_trace(env, kctx, pc, *reds)),
         ("erts_internal", "trace_pattern", 3) if is_event_atom(env, env.regs[0]) => {
             Some(eval_event_pattern(
