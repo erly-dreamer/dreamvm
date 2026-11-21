@@ -191,7 +191,7 @@ impl<'a> TermSource<'a> for Term {
     }
 }
 
-/// Compute the full 32-bit OTP `make_hash2` word and visited-node count.
+/// Compute the full 32-bit OTP `make_hash2` word and its trap iteration count.
 pub fn make_hash2(term: &Term) -> Result<HashOutcome, HashError> {
     erly_term_hash::make_hash2(term)
 }
