@@ -2193,6 +2193,10 @@ pub struct CodeServerShared {
     /// Set once OTP's `code_server` has fetched init's loaded modules: from then on it,
     /// reached through `error_handler`, loads code, as in ERTS.
     autoload_handed_off: core::sync::atomic::AtomicBool,
+    /// Set by [`CodeServer::keep_autoload`].
+    autoload_kept: core::sync::atomic::AtomicBool,
+    /// Set once OTP's `code_server` has fetched init's loaded modules.
+    code_server_started: core::sync::atomic::AtomicBool,
     /// Lambda tables of purged generations, by module id. They grow with each purge of a
     /// module that defines funs; see the crate scope doc.
     retired_lambdas: std::sync::RwLock<HashMap<u32, Arc<RetiredLambdas>>>,
@@ -2433,6 +2437,8 @@ impl CodeServer {
                 autoloader: std::sync::RwLock::new(None),
                 autoload_paths: std::sync::RwLock::new(HashMap::new()),
                 autoload_handed_off: core::sync::atomic::AtomicBool::new(false),
+                autoload_kept: core::sync::atomic::AtomicBool::new(false),
+                code_server_started: core::sync::atomic::AtomicBool::new(false),
                 retired_lambdas: std::sync::RwLock::new(HashMap::new()),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 failed_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),
@@ -2542,11 +2548,36 @@ impl CodeServer {
             .cloned()
     }
 
-    /// Hands code loading to OTP's `code_server`, as `init:fetch_loaded/0` does in ERTS.
+    /// Hands code loading to OTP's `code_server`, as `init:fetch_loaded/0` does in ERTS,
+    /// unless [`Self::keep_autoload`] kept it with this VM.
     pub fn hand_off_autoload(&self) {
         self.shared
-            .autoload_handed_off
+            .code_server_started
             .store(true, core::sync::atomic::Ordering::Release);
+        if !self
+            .shared
+            .autoload_kept
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            self.shared
+                .autoload_handed_off
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Keeps code loading with this VM after `code_server` starts: for an embedder whose
+    /// `init` surrogate does not boot OTP's `init`, which is what loads code before then.
+    pub fn keep_autoload(&self) {
+        self.shared
+            .autoload_kept
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether OTP's `code_server` has started (fetched init's loaded modules).
+    pub fn code_server_started(&self) -> bool {
+        self.shared
+            .code_server_started
+            .load(core::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether OTP's `code_server` loads code (see [`Self::hand_off_autoload`]).

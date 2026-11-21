@@ -5146,6 +5146,8 @@ impl CoreVm {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
             install_host_code_path_hooks(&mut cs, &cp);
+            // The `init` surrogate boots no OTP `init`, so this VM stays the code loader.
+            cs.keep_autoload();
             seed_host_persistent_terms(&cs, &atoms);
             for d in initial_dirs {
                 cs.add_dynamic_code_path(d, false);

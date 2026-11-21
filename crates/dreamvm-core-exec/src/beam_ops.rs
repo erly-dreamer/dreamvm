@@ -145,6 +145,9 @@ fn classify_host_intercept(
                 Some(true)
             }
             "application" => None,
+            // Decided per call (`runtime_host_intercept`): only a VM without a running
+            // `code_server` answers `code:ensure_loaded/1` itself.
+            "code" if is_code_api_without_code_server(fname, arity) => None,
             "code" => Some(
                 matches!((fname, arity), ("is_module_native", 1))
                     || is_host_boot_bif_name("code", fname, arity),
@@ -230,7 +233,7 @@ pub fn is_ext_call_native_bif(
                     }
                     None => {
                         bic.store_raw_state(BIF_IC_NOT_FOUND);
-                        !code_server.is_some_and(|cs| cs.has_real_application_controller())
+                        runtime_host_intercept(code_server, a, ext.mod_atom)
                     }
                 };
             }
@@ -244,7 +247,34 @@ pub fn is_ext_call_native_bif(
     }
     match classify_host_intercept(a, ext.mod_atom, ext.fun_atom, ext.arity) {
         Some(flag) => flag,
-        None => !code_server.is_some_and(|cs| cs.has_real_application_controller()),
+        None => runtime_host_intercept(code_server, a, ext.mod_atom),
+    }
+}
+
+/// The `code` calls an embedded VM without OTP's `code_server` answers itself: what its boot
+/// driver and `on_load` functions such as crypto's need before, or without, kernel.
+fn is_code_api_without_code_server(fname: &str, arity: u8) -> bool {
+    matches!(
+        (fname, arity),
+        ("ensure_loaded", 1) | ("priv_dir", 1) | ("lib_dir", 0 | 1) | ("root_dir", 0)
+    )
+}
+
+/// The per-call intercepts: `application` without OTP's `application_controller`, and
+/// [`is_code_api_without_code_server`] calls without OTP's `code_server`, as in an embedded
+/// VM that boots neither.
+fn runtime_host_intercept(
+    code_server: Option<&CodeServer>,
+    atoms: &AtomTable,
+    mod_atom: u32,
+) -> bool {
+    let Some(cs) = code_server else {
+        return true;
+    };
+    if atoms.eq_str(mod_atom, "code") {
+        !cs.code_server_started()
+    } else {
+        !cs.has_real_application_controller()
     }
 }
 
@@ -5114,7 +5144,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     {
         let undef_fn_atom = atoms.intern("undefined_function");
         if let Some(cs) = env.code_server {
-            if cs.get_active(eh_atom).is_none() && cs.has_autoload_candidate(eh_atom) {
+            // The handler itself must be resident to take the call; this VM loads it even
+            // after `code_server` has taken over loading, which would need the handler.
+            if cs.get_active(eh_atom).is_none() && cs.may_have_code(eh_atom) {
                 env.regs[..arity_u].copy_from_slice(&args_copy[..arity_u]);
                 *env.pc = pc as u32;
                 *env.reductions_left = 0;
@@ -9833,6 +9865,9 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
             | ("init", "fetch_loaded", 0)
             | ("net_kernel", "dflag_unicode_io", 1)
             | ("io", "printable_range", 0)
+            | ("code", "ensure_loaded", 1)
+            | ("code", "root_dir" | "lib_dir", 0)
+            | ("code", "lib_dir" | "priv_dir", 1)
             | ("code", "get_debug_info", 1)
             | ("code", "get_mode", 0)
             | ("application", "load", 1 | 2)
@@ -9871,7 +9906,11 @@ fn is_host_boot_bif_effective(
         return false;
     }
     if let Some(cs) = code_server {
-        if mname == "application" && cs.has_real_application_controller() {
+        if mname == "application" && cs.has_real_application_controller()
+            || mname == "code"
+                && is_code_api_without_code_server(fname, arity)
+                && cs.code_server_started()
+        {
             return false;
         }
         if matches!(mname, "file" | "prim_file") {
@@ -10770,7 +10809,11 @@ fn try_eval_host_boot_bif(
     }
     let atoms = env.atoms?;
     let cs = env.code_server?;
-    if mname == "application" && cs.has_real_application_controller() {
+    if mname == "application" && cs.has_real_application_controller()
+        || mname == "code"
+            && is_code_api_without_code_server(fname, arity)
+            && cs.code_server_started()
+    {
         return None;
     }
     if matches!(mname, "file" | "prim_file") {
@@ -10888,6 +10931,105 @@ fn try_eval_host_boot_bif(
                 PrintableRange::Latin1 => "latin1",
             });
             Some(Ok(RawWord::atom(a)))
+        }
+        // OTP `beam_bif_load.c` `code_get_debug_info_1`: `badarg` for a non-atom or
+        // an unloaded module, `none` without a debug table, and `[]` for a debug
+        // table when debugger support (`+D`) is off, which is the only mode here.
+        // An embedded VM that boots no `code_server` (the host runtime without kernel,
+        // or its boot driver before kernel) still answers `code:ensure_loaded/1`.
+        ("code", "ensure_loaded", 1) => {
+            // A non-atom falls through to `code.erl`, whose `is_atom/1` guard owns the
+            // `function_clause` and its frame.
+            let m_atom = env.regs[0].as_atom()?;
+            if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() {
+                let mod_tag = RawWord::atom(atoms.intern("module"));
+                return Some(Ok(alloc_tuple_gc(env, &[mod_tag, RawWord::atom(m_atom)])));
+            }
+            if cs.has_autoload_candidate(m_atom) {
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                *reds = 0;
+                return Some(Err(Err(TurnOutcome {
+                    kind: dreamvm_core_actor::TurnKind::Trap,
+                    payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
+                })));
+            }
+            if atoms.resolve(m_atom).is_some_and(|s| {
+                is_preloaded_module_name(&s) || is_pure_native_bif_module(Some(cs), m_atom, &s)
+            }) {
+                let mod_tag = RawWord::atom(atoms.intern("module"));
+                return Some(Ok(alloc_tuple_gc(env, &[mod_tag, RawWord::atom(m_atom)])));
+            }
+            let reason = if cs.on_load_failed(m_atom) {
+                "on_load_failure"
+            } else {
+                "nofile"
+            };
+            let reason = RawWord::atom(atoms.intern(reason));
+            Some(Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(ATOM_ERROR), reason],
+            )))
+        }
+        ("code", "root_dir" | "lib_dir", 0) => {
+            let root = cs
+                .get_init_arg("root")
+                .and_then(|v| v.into_iter().next())
+                .and_then(|g| g.into_iter().next())
+                .unwrap_or_else(|| "/".to_owned());
+            let dir = if fname == "lib_dir" {
+                format!("{}/lib", root.trim_end_matches('/'))
+            } else {
+                root
+            };
+            Some(Ok(alloc_charlist_gc(env, &dir)))
+        }
+        ("code", "lib_dir" | "priv_dir", 1) => {
+            let Some(app_atom) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let app_name = atoms.resolve(app_atom).unwrap_or_default();
+            let versioned_prefix = format!("{app_name}-");
+            let found = cs.dynamic_code_paths().into_iter().find_map(|p| {
+                let norm = p.trim_end_matches('/');
+                let parent = norm.strip_suffix("/ebin")?;
+                let (_, dir_name) = parent.rsplit_once('/')?;
+                if dir_name == app_name || dir_name.starts_with(&versioned_prefix) {
+                    Some(parent.to_owned())
+                } else {
+                    None
+                }
+            });
+            let base = found.or_else(|| {
+                if app_name == "elixir" {
+                    cs.get_init_arg("elixir_root")
+                        .and_then(|v| v.into_iter().next())
+                        .and_then(|g| g.into_iter().next())
+                        .map(|r| format!("{}/elixir", r.trim_end_matches('/')))
+                } else {
+                    None
+                }
+            });
+            if let Some(dir) = base {
+                let out = if fname == "priv_dir" {
+                    format!("{dir}/priv")
+                } else {
+                    dir
+                };
+                Some(Ok(alloc_charlist_gc(env, &out)))
+            } else {
+                let bad_name = RawWord::atom(atoms.intern("bad_name"));
+                Some(Ok(alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(ATOM_ERROR), bad_name],
+                )))
+            }
         }
         ("code", "get_debug_info", 1) => {
             // `Some(Some(list))` for a debug table, `Some(None)` for none.
