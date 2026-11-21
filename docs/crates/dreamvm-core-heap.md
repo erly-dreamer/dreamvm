@@ -191,7 +191,59 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   `size_object_litopt` (the words a send copies, literals and external funs
   excluded), or a `copy_literals` area (`persistent_term` memory, each literal
   occurrence flat), stopping at a caller's limit; `otp_terms_words` counts
-  several roots together.
+  several roots together. `otp_object_words` is one object's OTP size when its
+  header decides it, and `otp_terms_words` reads those sizes from it: a float,
+  bignum, heap or off-heap binary, map node, native record, local fun,
+  reference or magic reference (OTP's three-word `ErtsMRefThing`), or external
+  identity (four words for a pid or port, five for a reference, six for one of
+  four or five ids). `otp_extra_words` gives one object's words beyond DREAM's
+  layout, for the collector.
+- **OTP-size heap accounting (`otp_extent`).** Some DREAM objects are smaller
+  than OTP's: a flatmap or heap binary has no size word, an off-heap binary
+  reference is two words to OTP's eight, a reference or magic reference two to
+  three, and an external identity two to four or more. `RegionOwner` is the one
+  authority on OTP's heap sizes and writes no padding to the heap. Beside the
+  physical words it keeps, in `OtpExtent`, OTP's surplus for each region, each
+  object counted once in the region that holds it:
+  - the heap fragments', charged by `charge_fragment_surplus`, of which
+    `queue_fragment_words` marks the part an off-heap queue's unread messages
+    hold until `receive_queued` moves a received message's share into
+    `MBUF_SIZE`;
+  - the heap block's, charged by `charge_heap_surplus` for message copies placed
+    on it;
+  - the old heap's, which a copy-literals collection sets and a minor
+    collection's promotions add to.
+
+  A collection clears the young surpluses and measures what it copies again; a
+  full sweep also clears the old heap's. A rewind to a `YoungMark` restores the
+  young surpluses with the words (`rewind_young`). OTP's mature size is
+  measured on demand below `young_mature_limit`, which leaves out what only an
+  off-heap queue's unread messages reach, since OTP keeps those messages in
+  fragments. The readers (`fragment_otp_words`, `queued_otp_words`,
+  `young_otp_words`, `heap_top_otp_words`, `old_heap_words`,
+  `mature_otp_words`, `mature_fits_otp`, `total_heap_otp_words`) feed every
+  OTP-visible size:
+  - the minor collection's promote-or-sweep check, the fragment GC-desire tests,
+    and the next block's usage;
+  - `garbage_collection_info`, `total_heap_size` and `memory`;
+  - the `max_heap_size` report.
+
+  `place_message_as_otp` places a delivered message as OTP's
+  `erts_try_alloc_message_on_heap` places OTP's copy. It takes the words the
+  copy wrote, which a slab holding objects its root does not reach (a
+  distribution message decoded with its control message) exceeds, and OTP's
+  surplus, which the copy counts object by object with `otp_object_words`. An
+  object whose OTP size depends on more than its header leaves the copy to be
+  measured with `otp_copy_words`. The message goes on the heap block when OTP's
+  copy fits strictly and into a fragment otherwise. A copy that fit only because
+  DREAM's objects are smaller is counted as a fragment, and one that went into a
+  fragment that OTP's would not need is counted on the heap. A copy can be
+  smaller in OTP, and then charges no surplus, when it holds a term DREAM stores
+  larger: an external fun decoded from the external format (a heap closure here,
+  its export entry's literal fun in OTP), a bitstring of at most 64 bytes whose
+  length is not whole bytes (a sub-binary over a heap binary of its own bytes
+  here, one heap-bits object in OTP), or a heap binary over 64 bytes, which only
+  a rescued literal puts in a message.
 - **Cold resources and `SPACE_DETACHED` ETS (`cold_resources`, `ets`, `ets_full`).**
   `ColdResourceTable` and `SharedColdResourceTable` manage generational
   `HDR_COLD_HANDLE` slots for `ResourceArc<T>` (`KeepGuard` deferred
@@ -327,6 +379,9 @@ Synchronous and sans-I/O.
   OTP 29 total/arithmetic term ordering differentials against `erl`.
 - `tests/cold_resources_and_ets_otp29.rs`: `ColdResourceTable`, 4-mode ETS,
   `update_counter`, and match-spec differential parity against OTP 29.
+- Unit tests in `otp_extent`: surpluses counted once per region, on-demand
+  mature sizes, `otp_object_words` against `otp_copy_words`, and message
+  placement on a roomy heap and in a fragment.
 - Unit tests in `literal_pool`, `literal_release` and `persistent_term`: lazy
   publication and snapshot versions, the release queue, reclaim, best-fit reuse,
   merging and tail shrinking, the hazards a stale snapshot sees, area copies that
