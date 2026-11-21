@@ -11,15 +11,17 @@ use std::sync::Arc;
 
 use dreamvm_core_bif::BifCtx;
 use dreamvm_core_bif::BifErr;
-use dreamvm_core_bif::compat_v1_shim::{CoreYieldStep, CoreYieldingBif};
-use dreamvm_core_heap::cold_resources::ColdResourceTable;
+use dreamvm_core_bif::compat_v1_shim::{CoreYieldStep, CoreYieldingBif, LiveExports};
+use dreamvm_core_heap::cold_resources::{ColdResourceTable, SharedColdResourceTable};
 use dreamvm_core_heap::etf_wire::{
     DecodeSlice, DetachedEtfSlab, ETF_DECODE_UNITS_PER_REDUCTION, EtfContext, EtfDecodeCursor,
-    VmIdentity, decode_etf_body_slice_to_detached,
+    ExportEntries, VmIdentity, decode_etf_body_slice_to_detached,
 };
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
-use dreamvm_etf::core_wire::{CoreEtfErr, PreparedBinaryToTerm, used_word};
+use dreamvm_etf::core_wire::{
+    CoreEtfErr, PreparedBinaryToTerm, decode_prepared_to_heap, used_word,
+};
 
 /// The most work, in units, a call decodes without giving up the turn: 64
 /// reductions, so a call no larger overruns its slice by no more than that.
@@ -49,10 +51,15 @@ pub(crate) struct BinaryToTerm {
     prepared: PreparedBinaryToTerm<'static>,
     /// Whether the result is `{Term, BytesUsed}`.
     used: bool,
+    /// `safe`: an `EXPORT_EXT` must name an active entry; otherwise the
+    /// decode makes a stub for it.
+    safe: bool,
     cursor: EtfDecodeCursor,
     slab: DetachedEtfSlab,
     nodes: Arc<NodeIdentityTable>,
     local_id: VmIdentity,
+    /// The VM's resource table, which resolves encoded cold handles.
+    cold_table: Option<SharedColdResourceTable>,
     /// The units of [`PreparedBinaryToTerm::units`] the slices so far have
     /// paid. The preparation ran when the call started; the slices bill it
     /// in turn, as OTP inflates a compressed binary over its first slices.
@@ -65,16 +72,20 @@ impl BinaryToTerm {
     pub(crate) fn new(
         prepared: PreparedBinaryToTerm<'_>,
         used: bool,
+        safe: bool,
         nodes: Arc<NodeIdentityTable>,
         local_id: VmIdentity,
+        cold_table: Option<SharedColdResourceTable>,
     ) -> Self {
         Self {
             prepared: prepared.into_owned(),
             used,
+            safe,
             cursor: EtfDecodeCursor::default(),
             slab: DetachedEtfSlab::new(),
             nodes,
             local_id,
+            cold_table,
             prepare_paid: 0,
             billed_units: 0,
         }
@@ -87,6 +98,37 @@ impl BinaryToTerm {
         let reductions = total / per - self.billed_units / per;
         self.billed_units = total;
         u32::try_from(reductions).unwrap_or(u32::MAX)
+    }
+
+    /// Decodes the whole term straight onto the heap in this slice.
+    fn decode_to_heap(
+        &self,
+        ctx: &mut BifCtx<'_>,
+        atoms: &AtomTable,
+        exports: Option<LiveExports<'_>>,
+    ) -> CoreYieldStep {
+        let ectx = EtfContext {
+            atoms,
+            nodes: &self.nodes,
+            local_id: &self.local_id,
+            cold_table: self.cold_table.as_ref(),
+        };
+        match decode_prepared_to_heap(
+            &self.prepared,
+            &mut ctx.heap,
+            ectx,
+            self.used,
+            self.entries(exports),
+            exports.and_then(|e| e.local_funs),
+        ) {
+            Ok((decoded, units)) => CoreYieldStep::Complete {
+                result: decoded.root,
+                reductions: decode_reductions(units),
+            },
+            // Billed as far as the preparation, as OTP bills a failed decode
+            // for the work it did.
+            Err(err) => Self::fail(&err, decode_reductions(self.prepared.units)),
+        }
     }
 
     fn fail(err: &CoreEtfErr, reductions: u32) -> CoreYieldStep {
@@ -112,7 +154,49 @@ impl CoreYieldingBif for BinaryToTerm {
         _roots: &mut ProcWordVec,
         reductions_budget: u32,
     ) -> CoreYieldStep {
+        self.slice(ctx, atoms, reductions_budget, None)
+    }
+
+    fn step_with_exports(
+        &mut self,
+        ctx: &mut BifCtx<'_>,
+        atoms: &AtomTable,
+        _resources: &mut ColdResourceTable,
+        _roots: &mut ProcWordVec,
+        reductions_budget: u32,
+        exports: LiveExports<'_>,
+    ) -> CoreYieldStep {
+        self.slice(ctx, atoms, reductions_budget, Some(exports))
+    }
+}
+
+impl BinaryToTerm {
+    /// How this decode resolves `EXPORT_EXT` against `exports`.
+    fn entries<'a>(&self, exports: Option<LiveExports<'a>>) -> Option<ExportEntries<'a>> {
+        exports.map(|e| {
+            if self.safe {
+                ExportEntries::Active(e.active)
+            } else {
+                ExportEntries::MakeStub(e.make_stub)
+            }
+        })
+    }
+
+    /// One slice, resolving exports against the code loaded now.
+    fn slice(
+        &mut self,
+        ctx: &mut BifCtx<'_>,
+        atoms: &AtomTable,
+        reductions_budget: u32,
+        exports: Option<LiveExports<'_>>,
+    ) -> CoreYieldStep {
         let mut budget = u64::from(reductions_budget) * ETF_DECODE_UNITS_PER_REDUCTION;
+        // A decode the slice's budget certainly covers needs no slab.
+        if self.billed_units == 0
+            && self.prepared.units + decode_units_bound(self.prepared.v131.len()) <= budget
+        {
+            return self.decode_to_heap(ctx, atoms, exports);
+        }
         let owed = self.prepared.units - self.prepare_paid;
         if owed > 0 {
             let pay = owed.min(budget);
@@ -129,15 +213,19 @@ impl CoreYieldingBif for BinaryToTerm {
             atoms,
             nodes: &self.nodes,
             local_id: &self.local_id,
+            cold_table: self.cold_table.as_ref(),
         };
         // `prepare_binary_to_term` checked the version byte.
         let body = self.prepared.v131.get(1..).unwrap_or_default();
+        let entries = self.entries(exports);
         let slice = decode_etf_body_slice_to_detached(
             body,
             &mut self.cursor,
             &mut self.slab,
             ectx,
             self.prepared.opts,
+            entries,
+            exports.and_then(|e| e.local_funs),
             limit,
         );
         let reductions = self.bill();
