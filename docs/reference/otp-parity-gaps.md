@@ -83,14 +83,43 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
-- **Boot does not start the dirty-process signal handlers.** `erl_init.c` starts
-  `erts_code_purger`, `erts_literal_area_collector`, three
+- **Boot does not start the dirty-process signal handlers.** `erl_start`
+  (`erl_init.c`) starts `init` first, then `erts_code_purger` and
+  `erts_literal_area_collector` at high priority, three
   `erts_dirty_process_signal_handler` processes (normal, high and max priority)
-  and then `erts_trace_cleaner`. DREAM starts the other three in that order but
-  not the handlers, so every pid allocated after the literal-area collector,
-  `erts_trace_cleaner`'s and `init`'s included, is three serials lower than on
-  OTP. Closing the gap means starting the handler processes, which also need
-  the dirty-scheduler signal requests they serve.
+  and `erts_trace_cleaner` at normal priority. DREAM starts the others in that
+  order and at those priorities but not the handlers, so every process started
+  after the literal-area collector, `erts_trace_cleaner` included, takes the
+  pid OTP gives the process started three before it.
+  `dream_boot_process_order_diff` compares the order and priorities. Closing
+  the gap means starting the handler processes, which also need the
+  dirty-scheduler signal requests they serve.
+
+- **Pid numbers follow the scheduler a process runs on.** OTP numbers local
+  pids in allocation order, so `init` is `<0.0.0>` and the processes boot
+  starts follow it as `<0.1.0>`, `<0.2.0>` and so on. A DREAM pid names the
+  scheduler that owns the process and its slot there, and its serial starts at
+  1: with one scheduler `init` is `<0.0.1>` and the purger `<0.1.1>`; with
+  several, pids placed round-robin spread over the number field (`<0.0.1>`,
+  `<0.0.16385>`, ...), and term order follows creation order only while each
+  scheduler takes one process in turn. Pid text, `pid_to_list/1` and the term
+  order of pids created on different schedulers therefore differ from OTP's.
+  Closing the gap means an OTP-shaped pid number and serial that do not encode
+  the owning scheduler, which the scheduler routing described in ADR 0014
+  relies on.
+
+- **`process_info(Pid, parent)` is always `undefined`.** OTP reports the pid of
+  the process that spawned `Pid` (`init` for the processes boot starts); only
+  `init` has no parent. DREAM records no spawner. Closing the gap means keeping
+  the spawning pid on every local spawn path and reporting it.
+
+- **Boot processes take `user` as their group leader.** On OTP `init` is its
+  own group leader and the processes boot starts inherit it. DREAM starts its
+  native I/O servers before `init` and gives `init` and the system processes
+  `user` as their group leader. Closing the gap means starting boot's
+  processes with `init` as their group leader, as `erl_first_process_otp` and
+  `erl_system_process_otp` do, and handing `user` to the processes `init`
+  starts.
 
 - **`erts_debug:size_shared/1` of a large map.** OTP's `size_shared` counts a
   large map's trie above its `flat_size` (216 against 148 words for 40 integer

@@ -844,28 +844,22 @@ impl CoreVm {
         Ok(())
     }
 
-    /// Boots the VM the way ERTS does (`erl_init.c`): OTP's preloaded modules, the system code
-    /// purger and literal-area collector, then the boot process running
-    /// `erl_init:start(init, BootArgs)`, which hands
-    /// `boot_args` (the command-line flags, in order) to OTP's `init:boot/1`. `init` then runs
+    /// Boots the VM the way ERTS does (`erl_start` in `erl_init.c`): OTP's preloaded modules,
+    /// then the boot process running `erl_init:start(init, BootArgs)`, which hands `boot_args`
+    /// (the command-line flags, in order) to OTP's `init:boot/1`, then the system code purger
+    /// and literal-area collector at high priority and the trace cleaner. `init` then runs
     /// the boot script, `-s`/`-run`/`-eval` and the `.erlang` file itself.
+    ///
+    /// OTP also starts three dirty-process signal handlers before the trace cleaner; DREAM
+    /// starts none.
     ///
     /// # Errors
     ///
     /// Returns [`CoreVmError`] if the boot support modules cannot be loaded.
     pub fn boot_through_init(&mut self, boot_args: &[String]) -> Result<RawWord, CoreVmError> {
+        use dreamvm_core_actor::ProcessPriority::{High, Normal};
+
         self.preload_boot_support_modules()?;
-        // System processes in `erl_init.c`'s order.
-        let _ = self.spawn_system_process("erts_code_purger", "start", true, &[]);
-        // The collector that releases retired literal areas.
-        let collector =
-            self.spawn_system_process("erts_literal_area_collector", "start", true, &[]);
-        let _ = self.shared_cs.literal_area_collector.set(collector);
-        // The cleaner that finishes destroyed trace sessions.
-        let cleaner = self.spawn_system_process("erts_trace_cleaner", "start", true, &[]);
-        self.dir()
-            .trace_cleaner
-            .store(cleaner.0, std::sync::atomic::Ordering::Release);
         let args = EtfTerm::List {
             elements: boot_args
                 .iter()
@@ -873,37 +867,56 @@ impl CoreVm {
                 .collect(),
             tail: Box::new(EtfTerm::Nil),
         };
-        Ok(self.spawn_system_process(
-            "erl_init",
-            "start",
-            false,
-            &[EtfTerm::Atom(Atom::known("init")), args],
-        ))
+        // `erl_first_process_otp`: the first process, which becomes `init`.
+        let init = self.spawn_init_process(&[EtfTerm::Atom(Atom::known("init")), args]);
+        // `erl_system_process_otp`, in `erl_start`'s order.
+        let _ = self.spawn_system_process("erts_code_purger", High);
+        // The collector that releases retired literal areas.
+        let collector = self.spawn_system_process("erts_literal_area_collector", High);
+        let _ = self.shared_cs.literal_area_collector.set(collector);
+        // The cleaner that finishes destroyed trace sessions.
+        let cleaner = self.spawn_system_process("erts_trace_cleaner", Normal);
+        self.dir()
+            .trace_cleaner
+            .store(cleaner.0, std::sync::atomic::Ordering::Release);
+        Ok(init)
     }
 
-    /// Spawns one of the processes `erl_init.c` starts, which report the
-    /// function they were started with as their `initial_call`. A `system` one
-    /// is started by `erl_system_process_otp` and takes no arguments.
+    /// `erl_first_process_otp`: `erl_init:start/2` with `args`.
+    fn spawn_init_process(&mut self, args: &[EtfTerm]) -> RawWord {
+        let pid = self.spawn_background_beam_mfa("erl_init", "start", args);
+        self.set_boot_initial_call(pid, "erl_init", "start", args.len());
+        pid
+    }
+
+    /// `erl_system_process_otp`: `module:start()` as a system process at `priority`.
     fn spawn_system_process(
         &mut self,
         module: &str,
-        function: &str,
-        system: bool,
-        args: &[EtfTerm],
+        priority: dreamvm_core_actor::ProcessPriority,
     ) -> RawWord {
-        let pid = if system {
-            self.spawn_background_system_mfa(module, function)
-        } else {
-            self.spawn_background_beam_mfa(module, function, args)
+        let pid = match &mut self.cluster {
+            CoreClusterBackend::Single(sim) => {
+                sim.spawn_system_beam_mfa(module, "start", &[], priority)
+            }
+            CoreClusterBackend::Multi(pool) => {
+                pool.spawn_system_beam_mfa(module, "start", &[], priority)
+            }
         };
-        if let (Ok(arity), Some(slot)) = (u8::try_from(args.len()), self.dir().slot_for_pid(pid)) {
+        self.set_boot_initial_call(pid, module, "start", 0);
+        pid
+    }
+
+    /// The processes `erl_start` starts report the function they were started
+    /// with as their `initial_call`.
+    fn set_boot_initial_call(&self, pid: RawWord, module: &str, function: &str, arity: usize) {
+        if let (Ok(arity), Some(slot)) = (u8::try_from(arity), self.dir().slot_for_pid(pid)) {
             slot.set_initial_call(
                 self.atoms.intern(module),
                 self.atoms.intern(function),
                 arity,
             );
         }
-        pid
     }
 
     /// Ensures the headless OTP kernel I/O and boot servers (`user`, `standard_error`,
@@ -965,15 +978,6 @@ impl CoreVm {
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => sim.spawn_beam_mfa(module, function, &det_args),
             CoreClusterBackend::Multi(pool) => pool.spawn_beam_mfa(module, function, &det_args),
-        }
-    }
-
-    /// [`Self::spawn_background_beam_mfa`] for a system process
-    /// (`erl_system_process_otp`).
-    fn spawn_background_system_mfa(&mut self, module: &str, function: &str) -> RawWord {
-        match &mut self.cluster {
-            CoreClusterBackend::Single(sim) => sim.spawn_system_beam_mfa(module, function, &[]),
-            CoreClusterBackend::Multi(pool) => pool.spawn_system_beam_mfa(module, function, &[]),
         }
     }
 

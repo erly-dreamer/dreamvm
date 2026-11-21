@@ -10766,15 +10766,17 @@ impl SimCluster {
     }
 
     /// Spawns one of the system processes boot starts (`erl_system_process_otp`),
-    /// which `erts_internal:is_system_process/1` reports.
+    /// which `erts_internal:is_system_process/1` reports, at `priority`.
     pub fn spawn_system_beam_mfa(
         &mut self,
         mod_name: &str,
         fun_name: &str,
         args: &[DetachedTerm],
+        priority: dreamvm_core_actor::ProcessPriority,
     ) -> RawWord {
         let mem_opts = SpawnMemOpts {
             system: true,
+            priority,
             ..SpawnMemOpts::default()
         };
         self.spawn_beam_mfa_with(mod_name, fun_name, args, mem_opts)
@@ -12179,15 +12181,17 @@ impl MultiSchedulerPool {
     }
 
     /// Spawns one of the system processes boot starts (`erl_system_process_otp`),
-    /// which `erts_internal:is_system_process/1` reports.
+    /// which `erts_internal:is_system_process/1` reports, at `priority`.
     pub fn spawn_system_beam_mfa(
         &self,
         mod_name: &str,
         fun_name: &str,
         args: &[DetachedTerm],
+        priority: dreamvm_core_actor::ProcessPriority,
     ) -> RawWord {
         let mem_opts = SpawnMemOpts {
             system: true,
+            priority,
             ..SpawnMemOpts::default()
         };
         self.spawn_beam_mfa_with(mod_name, fun_name, args, mem_opts)
