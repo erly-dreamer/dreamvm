@@ -3,9 +3,9 @@
 //! before every attempt), and `auto_shutdown` stops the surviving children in
 //! reverse start order before the supervisor exits with `shutdown`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
@@ -33,29 +33,57 @@ fn stoppable(id: &str) -> Child {
     })
 }
 
-/// Reports every monitored process's `DOWN`, in arrival order.
+/// Reports every monitored process's `DOWN`, in arrival order. Returns once
+/// the monitors are in place: they are queued with the observer's sends, so a
+/// marker sent to itself arrives after every monitor has reached its target.
 fn observe(node: &Node, targets: &[&ProcessHandle]) -> mpsc::Receiver<(Pid, Option<String>)> {
     let pids: Vec<Pid> = targets.iter().map(|handle| handle.pid()).collect();
     let (tx, rx) = mpsc::channel();
+    let (armed_tx, armed_rx) = mpsc::channel();
     node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
         for pid in &pids {
             ctx.monitor(pid).expect("monitor a local pid");
         }
-        ctx.ready();
+        ctx.send(ctx.self_pid(), atom("armed"))
+            .await
+            .expect("send the marker to itself");
         while let Some(delivery) = ctx.recv::<OwnedTerm>().await {
-            if let Delivery::Down {
-                object: DownObject::Pid(pid),
-                reason_atom,
-                ..
-            } = delivery
-            {
-                let _ = tx.send((pid, reason_atom));
+            match delivery {
+                Delivery::Info(ref t) if t.as_atom() == Some(atom("armed")) => {
+                    let _ = armed_tx.send(());
+                }
+                Delivery::Down {
+                    object: DownObject::Pid(pid),
+                    reason_atom,
+                    ..
+                } => {
+                    let _ = tx.send((pid, reason_atom));
+                }
+                _ => {}
             }
         }
         Ok(())
     }))
     .expect("observer starts");
+    armed_rx
+        .recv_timeout(TIMEOUT)
+        .expect("the observer's monitors are in place");
     rx
+}
+
+/// Collects `count` `DOWN`s by pid. Monitor signals from different processes
+/// have no defined order, so the reasons are compared without one.
+fn reasons(
+    downs: &mpsc::Receiver<(Pid, Option<String>)>,
+    count: usize,
+) -> HashMap<Pid, Option<String>> {
+    (0..count)
+        .map(|_| downs.recv_timeout(TIMEOUT).expect("DOWN"))
+        .collect()
+}
+
+fn shutdown_reason() -> Option<String> {
+    Some("shutdown".to_owned())
 }
 
 fn running(children: &[SupervisorChild], id: &str) -> ProcessHandle {
@@ -102,36 +130,52 @@ fn failed_restarts_exhaust_the_intensity_and_stop_the_tree() {
     let downs = observe(vm.node(), &[&stable, supervisor.process()]);
 
     assert!(first_flaky.exit("kill"));
-    let reason = supervisor
-        .process()
-        .wait_timeout_blocking(TIMEOUT)
-        .expect("the supervisor gives up");
-    assert_eq!(reason.as_atom(), Some(atom("shutdown")));
+    assert_eq!(
+        reasons(&downs, 2),
+        HashMap::from([
+            (stable.pid(), shutdown_reason()),
+            (supervisor.pid(), shutdown_reason()),
+        ]),
+        "the surviving child is stopped and the supervisor exits with shutdown"
+    );
     // Intensity 2 allows two restart attempts; the third restart is refused
     // before it starts anything.
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
-    assert_eq!(
-        downs.recv_timeout(TIMEOUT).expect("stable child DOWN"),
-        (stable.pid(), Some("shutdown".to_owned())),
-        "the surviving child is stopped before the supervisor exits"
-    );
-    assert_eq!(
-        downs.recv_timeout(TIMEOUT).expect("supervisor DOWN").0,
-        supervisor.pid()
-    );
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// A child that traps exits and records its id when its supervisor stops it.
+fn logging(id: &'static str, log: &Arc<Mutex<Vec<&'static str>>>) -> Child {
+    let log = Arc::clone(log);
+    Child::process(atom(id), move || {
+        let log = Arc::clone(&log);
+        ProcessSpec::async_task(move |mut ctx| async move {
+            ctx.ready();
+            while let Some(delivery) = ctx.recv::<OwnedTerm>().await {
+                if let Delivery::Exit { .. } = delivery {
+                    log.lock().expect("log").push(id);
+                    return Err(FiberExit::stop("shutdown"));
+                }
+            }
+            Ok(())
+        })
+        .trap_exit(true)
+    })
+    .shutdown(Shutdown::Timeout(TIMEOUT))
 }
 
 #[test]
 fn auto_shutdown_stops_survivors_in_reverse_start_order() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let log = Arc::new(Mutex::new(Vec::new()));
     let supervisor = vm
         .node()
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .auto_shutdown(AutoShutdown::AnySignificant)
-                .child(stoppable("timed").shutdown(Shutdown::Timeout(TIMEOUT)))
+                .child(logging("first", &log))
+                .child(logging("second", &log))
                 .child(stoppable("brutal").shutdown(Shutdown::BrutalKill))
                 .child(
                     stoppable("trigger")
@@ -141,27 +185,28 @@ fn auto_shutdown_stops_survivors_in_reverse_start_order() {
         )
         .expect("supervisor starts");
     let children = supervisor.children_blocking().expect("which_children");
-    let [timed, brutal, trigger] = ["timed", "brutal", "trigger"].map(|id| running(&children, id));
+    let [first, second, brutal, trigger] =
+        ["first", "second", "brutal", "trigger"].map(|id| running(&children, id));
     let downs = observe(
         vm.node(),
-        &[&timed, &brutal, &trigger, supervisor.process()],
+        &[&first, &second, &brutal, &trigger, supervisor.process()],
     );
 
     trigger
         .send_blocking(atom("stop"))
         .expect("stop the trigger");
-    let observed: Vec<(Pid, Option<String>)> = (0..4)
-        .map(|_| downs.recv_timeout(TIMEOUT).expect("DOWN"))
-        .collect();
     assert_eq!(
-        observed,
-        [
+        reasons(&downs, 5),
+        HashMap::from([
             (trigger.pid(), Some("normal".to_owned())),
             (brutal.pid(), Some("killed".to_owned())),
-            (timed.pid(), Some("shutdown".to_owned())),
-            (supervisor.pid(), Some("shutdown".to_owned())),
-        ]
+            (second.pid(), shutdown_reason()),
+            (first.pid(), shutdown_reason()),
+            (supervisor.pid(), shutdown_reason()),
+        ])
     );
+    // Each child is stopped only after the one started after it has exited.
+    assert_eq!(*log.lock().expect("log"), ["second", "first"]);
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
@@ -194,14 +239,12 @@ fn a_panicking_restart_counts_against_the_intensity() {
         "panicky",
     );
 
+    let downs = observe(vm.node(), &[supervisor.process()]);
+
     assert!(first.exit("kill"));
-    let reason = supervisor
-        .process()
-        .wait_timeout_blocking(TIMEOUT)
-        .expect("the supervisor gives up");
     assert_eq!(
-        reason.as_atom(),
-        Some(atom("shutdown")),
+        downs.recv_timeout(TIMEOUT).expect("supervisor DOWN"),
+        (supervisor.pid(), shutdown_reason()),
         "a panicking restart is a failed start, not a supervisor crash"
     );
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
