@@ -676,6 +676,68 @@ mod tests {
     use crate::flatmap::flatmap_or_hamt_get_in_heap;
     use crate::region::RegionOwner;
 
+    /// Whether two tries have the same nodes, leaf for leaf.
+    fn same_trie(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool {
+        if is_leaf_word(a) || is_leaf_word(b) {
+            return is_leaf_word(a)
+                && is_leaf_word(b)
+                && read_leaf_kv(heap, a).ok() == read_leaf_kv(heap, b).ok();
+        }
+        let (Some(ta), Some(tb)) = (
+            heap.object_tail(a, TAG_BOXED),
+            heap.object_tail(b, TAG_BOXED),
+        ) else {
+            return false;
+        };
+        let hdr = ta[0].0;
+        if hdr != tb[0].0 {
+            return false;
+        }
+        let offset = RawWord::hamt_children_offset(hdr);
+        let words = RawWord::hamt_node_words(hdr);
+        let (ca, cb) = (ta[offset..words].to_vec(), tb[offset..words].to_vec());
+        ta[1..offset] == tb[1..offset] && ca.iter().zip(&cb).all(|(&x, &y)| same_trie(heap, x, y))
+    }
+
+    fn trie_of(heap: &mut HeapMut<'_>, keys: impl Iterator<Item = i64>) -> RawWord {
+        let mut trie = alloc_empty_hamt_raw(heap);
+        for k in keys {
+            trie = hamt_insert_raw(heap, trie, RawWord::small(k), RawWord::small(-k)).unwrap();
+        }
+        trie
+    }
+
+    #[test]
+    fn removal_leaves_the_trie_built_without_the_key() {
+        let mut owner = RegionOwner::with_capacity(1 << 20, 1 << 10);
+        owner
+            .with_heap_mut(|heap| {
+                let keys = 1..=300i64;
+                let full = trie_of(heap, keys.clone());
+                assert_eq!(
+                    hamt_remove_raw(heap, full, RawWord::small(301)).unwrap(),
+                    None
+                );
+                for gone in [1, 2, 17, 64, 150, 299, 300] {
+                    let removed = hamt_remove_raw(heap, full, RawWord::small(gone))
+                        .unwrap()
+                        .expect("present key");
+                    let rebuilt = trie_of(heap, keys.clone().filter(|&k| k != gone));
+                    assert!(same_trie(heap, removed, rebuilt), "removing {gone}");
+                }
+                // Removing every key but 33 collapses each emptied branch on the way.
+                let mut trie = full;
+                for k in 34..=300 {
+                    trie = hamt_remove_raw(heap, trie, RawWord::small(k))
+                        .unwrap()
+                        .unwrap();
+                }
+                let rebuilt = trie_of(heap, 1..=33);
+                assert!(same_trie(heap, trie, rebuilt));
+            })
+            .unwrap();
+    }
+
     #[test]
     fn flatmap_32_promotes_seamlessly_to_hamt_33_and_survives_minor_gc() {
         let mut owner = RegionOwner::with_capacity(256, 512);
