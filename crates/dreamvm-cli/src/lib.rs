@@ -2260,6 +2260,12 @@ fn cmd_run(
     // 4. Resolve the target to a concrete .beam file: an explicit path if it
     //    exists, otherwise a module name looked up on the code search path
     //    (`-pa` / `-pz` / `ERL_LIBS`), the way `erl` resolves modules.
+    let boot_args = daemon_cmd::run_boot_args(
+        &code_sources.bundle,
+        &code_sources.pa,
+        &vm_config.code_paths,
+        &code_sources.pz,
+    );
     let mut code_path = build_code_path(code_sources.pa, vm_config.code_paths.clone());
     // `-pz` is appended strictly last (after the OTP boot ebins added by
     // `augment_run_code_path_with_otp_libs`), matching OTP's `add_pa_pz/3`.
@@ -2316,6 +2322,7 @@ fn cmd_run(
         &args,
         code_path,
         &code_sources.bundle,
+        boot_args,
         core_engine::default_engine_mode(),
     )
 }

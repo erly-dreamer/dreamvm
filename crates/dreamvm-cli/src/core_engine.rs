@@ -14,7 +14,9 @@ use dreamvm_host_runtime::{AttachedVm, NativeChildAttachment, VmNativeChildren};
 use dreamvm_node::{BootNode, NodeBringup, NodeVmHooks, NodeVmIdentity, NodeVmParts, PreparedNode};
 
 use crate::daemon_cmd::DistBringup;
-use crate::{EXIT_EXCEPTION, EXIT_INTERNAL, EXIT_LOAD_ERROR, EXIT_SUCCESS, RunTarget, daemon_cmd};
+use crate::{
+    EXIT_EXCEPTION, EXIT_INTERNAL, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE, RunTarget, daemon_cmd,
+};
 
 /// Execution tier selected for [`CoreVm`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +299,7 @@ pub(crate) fn run_cmd_on_core_vm(
     args: &[erly_etf::Term],
     code_path: CodePath,
     bundle: &RuntimeBundle,
+    boot_args: Option<Vec<String>>,
     mode: CoreEngineMode,
 ) -> ExitCode {
     std::thread::scope(|s| {
@@ -306,7 +309,8 @@ pub(crate) fn run_cmd_on_core_vm(
             .spawn_scoped(s, || {
                 dreamvm_alloc::use_thread_caches();
                 run_cmd_on_core_vm_inner(
-                    run_target, resolved, module, function, arity, args, code_path, bundle, mode,
+                    run_target, resolved, module, function, arity, args, code_path, bundle,
+                    boot_args, mode,
                 )
             }) {
             Ok(h) => match h.join() {
@@ -331,6 +335,7 @@ fn run_cmd_on_core_vm_inner(
     args: &[erly_etf::Term],
     mut code_path: CodePath,
     bundle: &RuntimeBundle,
+    boot_args: Option<Vec<String>>,
     mode: CoreEngineMode,
 ) -> ExitCode {
     let Ok(arity_u8) = u8::try_from(arity) else {
@@ -405,36 +410,40 @@ fn run_cmd_on_core_vm_inner(
         }
     }
 
-    // With an OTP runtime the function runs on a booted node, as under `erl -noshell`, so
-    // OTP's `code_server` and the kernel services are there; without one, on the minimal
-    // stand-ins `ensure_kernel_io` starts.
-    let booted = match daemon_cmd::run_boot_args(bundle) {
-        Some(boot_args) => vm
-            .boot_through_init(&boot_args)
-            .and_then(|_| vm.run_scheduled_etf("dreamvm_boot", "await_started", &[])),
-        None => vm
-            .ensure_kernel_io()
-            .map(|()| CoreExecOutcome::Value(erly_etf::Term::Nil)),
+    // With an OTP runtime the function runs on a booted node, where `init` runs `-run` and
+    // `-eval` (`dreamvm_boot:run_entry/0`), so OTP's `code_server` and the kernel services
+    // are there; without one, on the minimal stand-ins `ensure_kernel_io` starts.
+    let outcome = match boot_args {
+        Some(boot_args) => match vm.boot_through_init(&boot_args) {
+            Ok(_) => {
+                let atom = |name: &str| {
+                    erly_symbols::Atom::from_utf8(name.as_bytes()).map(erly_etf::Term::Atom)
+                };
+                let (Ok(module_atom), Ok(function_atom)) = (atom(module), atom(function)) else {
+                    eprintln!("error: {module}:{function} is not a valid atom pair");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                let entry_args = erly_etf::Term::List {
+                    elements: args.to_vec(),
+                    tail: Box::new(erly_etf::Term::Nil),
+                };
+                vm.run_scheduled_etf(
+                    "dreamvm_boot",
+                    "call_entry",
+                    &[module_atom, function_atom, entry_args],
+                )
+            }
+            Err(err) => Err(err),
+        },
+        None => match vm.ensure_kernel_io() {
+            Ok(()) => vm.run_scheduled_etf(module, function, args),
+            Err(err) => {
+                eprintln!("error: kernel I/O initialization failed: {err}");
+                return ExitCode::from(EXIT_INTERNAL);
+            }
+        },
     };
-    match booted {
-        Ok(CoreExecOutcome::Value(_)) => {}
-        Ok(CoreExecOutcome::Halted(code)) => {
-            return ExitCode::from(daemon_cmd::halt_code_for_exit(&vm, code));
-        }
-        Ok(CoreExecOutcome::Exception { class, reason }) => {
-            eprintln!(
-                "error: boot failed: {class}:{}",
-                erly_dialect::Dialect::Erlang.term(&reason)
-            );
-            return ExitCode::from(EXIT_INTERNAL);
-        }
-        Err(err) => {
-            eprintln!("error: kernel I/O initialization failed: {err}");
-            return ExitCode::from(EXIT_INTERNAL);
-        }
-    }
-
-    match vm.run_scheduled_etf(module, function, args) {
+    match outcome {
         Ok(CoreExecOutcome::Value(result)) => {
             if let Some(rendered) =
                 crate::result_format::pretty_format_result(&mut vm, &result, bundle.otp_archive())

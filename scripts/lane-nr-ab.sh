@@ -32,9 +32,9 @@ row() { # $1=label, rest=run args
   fi
 }
 
-row callext    "$D/jit_callext_a.beam" "jit_callext_a:run/2" "${CALLEXT_N:-5000000}" 0 --pa "$D"
+row callext    "$D/jit_callext_a.beam" "jit_callext_a:run/2" "${CALLEXT_N:-5000000}" 0 --pz "$D"
 row fib35      "$D/fib.beam" "fib:fib/1" 35
 row mutual32   "$D/rec_mutual.beam" "rec_mutual:mf/1" 32
 row sieve16000 "$D/sieve.beam" "sieve:run/1" 16000
 row ring       "$D/ring.beam" "ring:run/2" 1000 50000
-row pingpong   "$D/ping_pong_bench.beam" "ping_pong_bench:run/1" 100000
+row pingpong   "$D/ping_pong_bench.beam" "ping_pong_bench:run/1" 100000 --pz "$D"

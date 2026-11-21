@@ -28,10 +28,10 @@
 #                   (not digit-count) since it is a plain integer.
 #     * gen_server ping-pong -- spawn gen_server, loop N times calling
 #       increment/1, then get_count/1 + stop/1. Exercises cross-module lazy
-#       loading (g1_counter + OTP gen_server stack). DREAM prepends its fixture
-#       dirs with --pa; OTP appends them with -pz so the flat directory's
-#       kernel-colliding probes cannot shadow OTP's own modules. The gen_server
-#       stack is loaded lazily by DREAM's D1b ensure_module_loaded hook.
+#       loading (g1_counter + OTP gen_server stack). Both VMs append the fixture
+#       dirs (DREAM --pz, OTP -pz) so the flat directory's kernel-colliding
+#       probes cannot shadow OTP's own modules. The gen_server stack loads
+#       lazily through OTP's code server.
 #     * mutual    -- rec_mutual:mf/1, fib-like MUTUAL (SCC) recursion (S3d).
 #     * tailchain -- jit_tailchain:run/1, a 2-function mutual TAIL cycle (native tail-cycle SCC).
 #     * callext   -- jit_callext_a:run/2, cross-module call_ext per iteration (S7).
@@ -237,14 +237,14 @@ erl_fib()     { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
 
 # gen_server ping-pong: spawn a gen_server-backed counter (g1_counter), loop
 # GENSERVER_N times calling increment/1, then get_count/1, then stop/1.
-# Returns the final count (= GENSERVER_N). DREAM prepends the fixtures flat dir
-# (for g1_counter.beam + ping_pong_bench.beam) and the otp subdir (for
-# gen_server, gen, proc_lib, etc.). OTP appends both so its kernel modules keep
-# precedence over the flat directory's deliberately colliding probes. The
+# Returns the final count (= GENSERVER_N). Both VMs append the fixtures flat dir
+# (for g1_counter.beam + ping_pong_bench.beam) and the otp subdir, so OTP's own
+# kernel modules keep precedence over the flat directory's deliberately
+# colliding probes. The
 # result is the integer GENSERVER_N on both VMs; compared verbatim.
 dream_genserver() { "$DREAM_BIN" run "$FIXTURES/ping_pong_bench.beam" \
                       'ping_pong_bench:run/1' "$GENSERVER_N" \
-                      --pa "$FIXTURES" --pa "$FIXTURES/otp"; }
+                      --pz "$FIXTURES" --pz "$FIXTURES/otp"; }
 erl_genserver()   { mise exec -- erl -noshell \
                       -pz "$FIXTURES" -pz "$FIXTURES/otp" -eval "
   T1 = erlang:monotonic_time(microsecond),
@@ -281,13 +281,13 @@ erl_tailchain()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
 
 # cross-module CallExt loop: jit_callext_a:run/2 -- a self-tail loop whose body
 # makes ONE cross-module call_ext into jit_callext_b:add/2 per iteration (S7).
-# run(N,0)=sum(1..N); fixnum for N up to ~1.5e9. --pa lets DREAM lazy-load the
+# run(N,0)=sum(1..N); fixnum for N up to ~1.5e9. --pz lets DREAM lazy-load the
 # jit_callext_b callee. The loop runs NATIVE end-to-end (raw CallExt hot state
 # landed 2026-07-08; the 2026-07-10 epoch-inline profile shows jit_run_2_1 at
 # 66% with no per-iteration shim) -- this row now measures native cross-module
 # call quality plus the scheduler region re-entry seam.
 dream_callext() { "$DREAM_BIN" run "$FIXTURES/jit_callext_a.beam" 'jit_callext_a:run/2' \
-                    "$CALLEXT_N" 0 --pa "$FIXTURES"; }
+                    "$CALLEXT_N" 0 --pz "$FIXTURES"; }
 erl_callext()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = jit_callext_a:run($CALLEXT_N, 0),

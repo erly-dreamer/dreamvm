@@ -366,39 +366,7 @@ fn run_core_node_inner(
     {
         insert_before_start_flags(&mut boot_args, &["-setcookie".to_owned(), cookie.clone()]);
     }
-    // `dream.toml [code] paths` reach OTP's code server as a `-pa` group below the command
-    // line's own: `init` puts the last `-pa` group first (`init:path_flags/1`), so this
-    // group leads the boot arguments.
-    let toml_paths: Vec<String> = config
-        .code_paths
-        .iter()
-        .filter(|dir| dir.is_dir())
-        .map(|dir| dir.to_string_lossy().into_owned())
-        .collect();
-    if !toml_paths.is_empty() {
-        boot_args.splice(0..0, std::iter::once("-pa".to_owned()).chain(toml_paths));
-    }
-    // An assembled executable's bundled application ebins reach the code server
-    // too, below every explicit path and above OTP: as the first `-pa` group they
-    // come last among the `-pa` paths. An `elixir` profile's embedded Elixir
-    // applications follow them, so `Elixir.Application` and the rest load from
-    // `erl` as well as from the `elixir` launcher.
-    let bundled_ebins: Vec<String> = bundle
-        .applications()
-        .applications()
-        .iter()
-        .map(|application| application.ebin_dir().to_path_buf())
-        .chain(
-            bundle
-                .elixir_archive()
-                .into_iter()
-                .flat_map(|elixir| elixir.lib_ebin_dirs()),
-        )
-        .map(|ebin| ebin.to_string_lossy().into_owned())
-        .collect();
-    if !bundled_ebins.is_empty() {
-        boot_args.splice(0..0, std::iter::once("-pa".to_owned()).chain(bundled_ebins));
-    }
+    boot_args.splice(0..0, code_server_path_groups(&config.code_paths, &bundle));
 
     let health_ready = ReadyFlag::new();
     if config.health.enabled
@@ -919,9 +887,17 @@ fn assemble_core_init_args(
     })
 }
 
-/// `init:boot/1` arguments for `dreamvm run`, which boots OTP without a shell or `.erlang`
-/// before applying its function, or `None` without an OTP runtime to boot.
-pub(crate) fn run_boot_args(bundle: &RuntimeBundle) -> Option<Vec<String>> {
+/// `init:boot/1` arguments for `dreamvm run`, which boots OTP without a shell or `.erlang`,
+/// or `None` without an OTP runtime to boot. Its code path reaches OTP's code server as
+/// `erl -pa`/`-pz` would put it: `pa` first, in order, then `dream.toml [code] paths` and
+/// the bundled ebins, then OTP, then `pz`. The last start instruction runs the entry
+/// function where `init` runs `-run` and `-eval` (`dreamvm_boot:run_entry/0`).
+pub(crate) fn run_boot_args(
+    bundle: &RuntimeBundle,
+    pa: &[PathBuf],
+    code_paths: &[PathBuf],
+    pz: &[PathBuf],
+) -> Option<Vec<String>> {
     let (_, embedded, on_disk) = super::discover_otp_ebins_for_core_vm(None, bundle);
     let root = match (embedded, on_disk) {
         (Some(_), _) => EMBEDDED_OTP_ROOT.to_owned(),
@@ -929,7 +905,19 @@ pub(crate) fn run_boot_args(bundle: &RuntimeBundle) -> Option<Vec<String>> {
         (None, None) => return None,
     };
     let bindir = boot_bindir(&root, bundle).to_string_lossy().into_owned();
-    Some(vec![
+    let path_text = |dir: &PathBuf| dir.to_string_lossy().into_owned();
+    let mut boot_args = code_server_path_groups(code_paths, bundle);
+    // The code server adds a group's directories to the front one by one
+    // (`code_server:add_pa_pz/3`), so the highest-precedence one goes last.
+    if !pa.is_empty() {
+        boot_args.push("-pa".to_owned());
+        boot_args.extend(pa.iter().rev().map(path_text));
+    }
+    if !pz.is_empty() {
+        boot_args.push("-pz".to_owned());
+        boot_args.extend(pz.iter().map(path_text));
+    }
+    boot_args.extend([
         "-root".to_owned(),
         root.clone(),
         "-bindir".to_owned(),
@@ -942,7 +930,45 @@ pub(crate) fn run_boot_args(bundle: &RuntimeBundle) -> Option<Vec<String>> {
         "-s".to_owned(),
         "dreamvm_boot".to_owned(),
         "start".to_owned(),
-    ])
+        "-s".to_owned(),
+        "dreamvm_boot".to_owned(),
+        "run_entry".to_owned(),
+    ]);
+    Some(boot_args)
+}
+
+/// The `-pa` groups that put `dream.toml [code] paths` and an assembled executable's
+/// bundled application ebins on OTP's code server path, below the command line's own
+/// paths and above OTP. `init` puts the last `-pa` group first (`init:path_flags/1`),
+/// so these lead the boot arguments: the bundled ebins, and an `elixir` profile's
+/// embedded Elixir applications after them, come last among the `-pa` paths.
+pub(crate) fn code_server_path_groups(
+    code_paths: &[PathBuf],
+    bundle: &RuntimeBundle,
+) -> Vec<String> {
+    let bundled_ebins: Vec<String> = bundle
+        .applications()
+        .applications()
+        .iter()
+        .map(|application| application.ebin_dir().to_path_buf())
+        .chain(
+            bundle
+                .elixir_archive()
+                .into_iter()
+                .flat_map(|elixir| elixir.lib_ebin_dirs()),
+        )
+        .map(|ebin| ebin.to_string_lossy().into_owned())
+        .collect();
+    let toml_paths: Vec<String> = code_paths
+        .iter()
+        .filter(|dir| dir.is_dir())
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .collect();
+    [bundled_ebins, toml_paths]
+        .into_iter()
+        .filter(|group| !group.is_empty())
+        .flat_map(|group| std::iter::once("-pa".to_owned()).chain(group))
+        .collect()
 }
 
 /// The `-bindir` `erl` passes: `erts-<vsn>/bin` under the OTP root, or for the embedded root

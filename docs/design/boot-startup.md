@@ -93,8 +93,10 @@ Rust supplies what ERTS supplies around `init`:
 The embedded host runtime keeps its scriptless `dreamvm_host_init` surrogate
 (see [`dreamvm-host-runtime`](../crates/dreamvm-host-runtime.md)); its
 convergence on this boot is tracked in the backlog. `dreamvm run` boots `init`
-the same way before it runs its function, and runs it over
-`dreamvm_user_io`'s stand-ins only when no OTP root is available.
+the same way, passing its code path as `-pa`/`-pz` groups, and ends the start
+instructions with `-s dreamvm_boot run_entry`: its function runs in `init`'s boot
+process as an `-eval` would, and `dreamvm_boot:call_entry/3` relays the result.
+It runs over `dreamvm_user_io`'s stand-ins only when no OTP root is available.
 
 The maintained `cold_start_integrated` bench rows boot through `init:boot/1`
 to an `-eval` halt. The CLI process wall time before and after the cutover

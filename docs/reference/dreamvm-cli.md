@@ -66,9 +66,10 @@ generated source tree follows that ecosystem's normal conventions.
 
 `dreamvm run` loads a `.beam` file or resolves a module on the code path, calls
 one exported function, and prints its return value using Erlang term syntax.
-It starts the non-interactive kernel I/O servers and assigns the registered
-`user` process as the entry's group leader before publication. Ordinary I/O
-requests and spawned children use those same servers.
+With an OTP runtime it boots OTP as `erl -noshell` does and calls the function
+where `erl -run` and `-eval` would: in `init`'s boot process, after the boot
+script, with the registered `user` process as its group leader. Ordinary I/O
+requests and spawned children use the same kernel I/O servers.
 
 A headless OTP boot initializes the standard-error encoding through the ordinary
 `io` request path before user startup completes. Native-only I/O bootstrap does
@@ -87,7 +88,10 @@ $ dreamvm run example.beam example:handle/1 '{ok,[1,2,3]}'
 ```
 
 Use `--pa DIR` to prepend an `ebin` directory to the code path and `--pz DIR`
-to append one. Both options may be repeated. `ERL_LIBS` and `[code].paths` in
+to append one, as `erl -pa` and `-pz` do: modules the function calls load from
+them on first use. Both options may be repeated, and the first `--pa` directory
+given comes first. A directory with modules named like OTP's belongs on `--pz`,
+so it cannot shadow the modules OTP boots. `ERL_LIBS` and `[code].paths` in
 [`dream.toml`](dream-toml-schema.md) can also supply code paths. Like `daemon`,
 `run` reads `dream.toml` from the current directory when `--config` is omitted;
 pass `--config FILE` to name another one.

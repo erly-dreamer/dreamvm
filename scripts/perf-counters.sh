@@ -160,9 +160,9 @@ row() {
     # correctness: one plain run each, compare answers
     local d_ans c_ans
     d_ans="$("$DREAM_CLI_BIN" run "$@" 2>/dev/null | tail -1)" || d_ans="DREAM-RUN-FAILED"
-    # Append the broad fixture directories so a fixture whose module name
-    # matches OTP (for example `global`) cannot shadow the runtime's own copy
-    # during kernel boot.
+    # Both VMs append the broad fixture directories so a fixture whose module
+    # name matches OTP (for example `global`) cannot shadow the runtime's own
+    # copy during kernel boot.
     c_ans="$("$ERL" +S 1:1 +sbwt none -noshell -pz "$FIXTURES" -pz "$FIXTURES/otp" -eval \
         "io:format(\"~p~n\", [$otp_expr]), erlang:halt(0)." 2>/dev/null | tail -1)" \
         || c_ans="OTP-RUN-FAILED"
@@ -212,46 +212,46 @@ row() {
 if want_row fib; then
     row fib \
         "fib:fib($FIB_N)" \
-        "$FIXTURES/fib.beam" fib:fib/1 "$FIB_N" --pa "$FIXTURES"
+        "$FIXTURES/fib.beam" fib:fib/1 "$FIB_N" --pz "$FIXTURES"
 fi
 
 if want_row mutual; then
     row mutual \
         "rec_mutual:mf($MUTUAL_N)" \
-        "$FIXTURES/rec_mutual.beam" rec_mutual:mf/1 "$MUTUAL_N" --pa "$FIXTURES"
+        "$FIXTURES/rec_mutual.beam" rec_mutual:mf/1 "$MUTUAL_N" --pz "$FIXTURES"
 fi
 
 if want_row tailchain; then
     row tailchain \
         "jit_tailchain:run($TAILCHAIN_N)" \
-        "$FIXTURES/jit_tailchain.beam" jit_tailchain:run/1 "$TAILCHAIN_N" --pa "$FIXTURES"
+        "$FIXTURES/jit_tailchain.beam" jit_tailchain:run/1 "$TAILCHAIN_N" --pz "$FIXTURES"
 fi
 
 if want_row ring; then
     row ring \
         "ring:run($RING_N, $RING_K)" \
-        "$FIXTURES/ring.beam" ring:run/2 "$RING_N" "$RING_K" --pa "$FIXTURES"
+        "$FIXTURES/ring.beam" ring:run/2 "$RING_N" "$RING_K" --pz "$FIXTURES"
 fi
 
 if want_row gen_server; then
     row gen_server \
         "ping_pong_bench:run($GENSERVER_N)" \
         "$FIXTURES/ping_pong_bench.beam" ping_pong_bench:run/1 "$GENSERVER_N" \
-        --pa "$FIXTURES" --pa "$FIXTURES/otp"
+        --pz "$FIXTURES" --pz "$FIXTURES/otp"
 fi
 
 if want_row callext; then
     row callext \
         "jit_callext_a:run($CALLEXT_N, 0)" \
         "$FIXTURES/jit_callext_a.beam" jit_callext_a:run/2 "$CALLEXT_N" 0 \
-        --pa "$FIXTURES"
+        --pz "$FIXTURES"
 fi
 
 if want_row callext_bif; then
     row callext_bif \
         "callext_bif_loop:run($CALLEXT_BIF_N, [0])" \
         "$FIXTURES/callext_bif_loop.beam" callext_bif_loop:run/2 \
-        "$CALLEXT_BIF_N" "[0]" --pa "$FIXTURES"
+        "$CALLEXT_BIF_N" "[0]" --pz "$FIXTURES"
 fi
 
 echo

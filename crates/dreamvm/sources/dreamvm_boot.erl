@@ -16,8 +16,14 @@
 %% handler when `logger` runs, which routes every event into the Rust ring
 %% buffer and `tracing` bridge alongside OTP's own `default` handler. An
 %% `erl`-family tool leaves it out, so its log output is OTP's alone.
+%%
+%% `dreamvm run` ends the start instructions with `-s dreamvm_boot run_entry`, so
+%% its entry function runs where `init` runs `-run` and `-eval`: in init's boot
+%% process, after the instructions before it and before `init` reports
+%% `started`. The runtime starts `call_entry/3`, which hands the entry to that
+%% process and returns its result.
 -module(dreamvm_boot).
--export([start/0, start/1, daemon/0, daemon/1, await_started/0]).
+-export([start/0, start/1, daemon/0, daemon/1, await_started/0, run_entry/0, call_entry/3]).
 
 %% `init` calls `start/0` and `daemon/0` for an instruction with no applications.
 start() ->
@@ -64,6 +70,51 @@ await_started() ->
                 started -> ok;
                 ok -> receive {init, started} -> ok end
             end
+    end.
+
+%% Runs `dreamvm run`'s entry in init's boot process (`init:start_em/1`). The
+%% caller registers itself until it has the boot process, so the entry runs with
+%% no name of DREAM's registered.
+run_entry() ->
+    Caller = await_registered(dreamvm_run_caller),
+    Caller ! {dreamvm_run_entry, self()},
+    receive
+        {dreamvm_run, Caller, Module, Function, Args} ->
+            Result =
+                try
+                    {value, apply(Module, Function, Args)}
+                catch
+                    Class:Reason:Stacktrace -> {raise, Class, Reason, Stacktrace}
+                end,
+            Caller ! {dreamvm_run_result, self(), Result},
+            ok
+    end.
+
+%% Hands the entry to `run_entry/0` and returns or raises what it did.
+call_entry(Module, Function, Args) ->
+    true = register(dreamvm_run_caller, self()),
+    Boot = receive {dreamvm_run_entry, Pid} -> Pid end,
+    true = unregister(dreamvm_run_caller),
+    Monitor = monitor(process, Boot),
+    Boot ! {dreamvm_run, self(), Module, Function, Args},
+    receive
+        {dreamvm_run_result, Boot, {value, Value}} ->
+            demonitor(Monitor, [flush]),
+            Value;
+        {dreamvm_run_result, Boot, {raise, Class, Reason, Stacktrace}} ->
+            demonitor(Monitor, [flush]),
+            erlang:raise(Class, Reason, Stacktrace);
+        {'DOWN', Monitor, process, Boot, Reason} ->
+            exit(Reason)
+    end.
+
+await_registered(Name) ->
+    case whereis(Name) of
+        undefined ->
+            receive after 1 -> ok end,
+            await_registered(Name);
+        Pid ->
+            Pid
     end.
 
 ensure_started(Application) ->
