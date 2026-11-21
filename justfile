@@ -466,7 +466,7 @@ _acceptance-suite:
     # process alias as an exit/2 target -> ALTACT_SIG exit). OTP 29.0.1 oracle:
     # {exit_named_probe, true, custom_named_reason} / {exit_alias_probe, true,
     # custom_alias_reason}. Now GREEN.
-    sweep_step "cross-node exit named/alias" 'cargo test -p dreamvm-acceptance --test cross_node_exit_named_alias_diff --no-fail-fast -- cross_node_exit_named_alias_matches_cbeam --ignored --show-output --test-threads=1'
+    sweep_step "cross-node exit named/alias/priority kill" 'cargo test -p dreamvm-acceptance --test cross_node_exit_named_alias_diff --no-fail-fast -- --ignored --show-output --test-threads=1'
     sweep_step "global converge under churn" 'cargo test -p dreamvm-acceptance --test global_converge --no-fail-fast -- global_cluster_survives_dist_churn_and_converges_when_gap_closes --ignored --show-output --test-threads=1'
     sweep_report "acceptance-suite"
 

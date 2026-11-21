@@ -2242,25 +2242,8 @@ impl CoreDistPeer {
                 };
                 let (from_slot, from_id_serial) =
                     self.validate_peer_bound_pid(&slab, from_w, nodes)?;
-                let direct_kill = reason_w.as_atom() == Some(self.atoms_id.kill);
-                let exit_from = self.peer_link_word(atoms);
-                let reason = detached_slab_to_term(slab, reason_w);
-                let signal = if direct_kill {
-                    SignalEnvelope::Exit {
-                        from: exit_from,
-                        reason,
-                        linked: false,
-                        direct_kill,
-                        seq_token: None,
-                    }
-                } else {
-                    SignalEnvelope::RemoteExit {
-                        link: remote_link(from_slot, from_id_serial),
-                        sender: detached_external_pid(from_slot, from_id_serial),
-                        reason,
-                        linked: false,
-                    }
-                };
+                let signal =
+                    self.remote_exit2_signal(slab, reason_w, from_slot, from_id_serial, atoms);
                 if dir.send_signal(to_pid, signal) {
                     Ok(Some(CoreDistEvent::Delivered {
                         opcode,
@@ -2757,18 +2740,11 @@ impl CoreDistPeer {
                 };
 
                 if is_exit {
-                    // `exit/2` from the remote sender, as `DOP_EXIT2` delivers it.
+                    // `exit/2` from the remote sender, as `DOP_EXIT2` delivers it: both
+                    // reach `erts_proc_sig_send_dist_exit`.
                     let (slot, id_serial) = self.validate_peer_bound_pid(&slab, from_raw, nodes)?;
-                    let reason = detached_slab_to_term(slab, pay_w);
-                    if dir.send_signal(
-                        target_pid,
-                        SignalEnvelope::RemoteExit {
-                            link: remote_link(slot, id_serial),
-                            sender: detached_external_pid(slot, id_serial),
-                            reason,
-                            linked: false,
-                        },
-                    ) {
+                    let signal = self.remote_exit2_signal(slab, pay_w, slot, id_serial, atoms);
+                    if dir.send_signal(target_pid, signal) {
                         Ok(Some(CoreDistEvent::Delivered {
                             opcode,
                             target_pid: Some(target_pid),
@@ -2815,6 +2791,38 @@ impl CoreDistPeer {
             .ok()
             .and_then(|(slot, _)| nodes.resolve(slot))
             .is_some_and(|(name, _)| name == self.local_id.node_name)
+    }
+
+    /// The signal an explicit remote `exit/2` (`DOP_EXIT2`, or a pid-target
+    /// `DOP_ALTACT_SIG_SEND` exit) delivers: `kill` is untrappable and the
+    /// receiver dies with `killed`; any other reason names the remote sender
+    /// (`handle_exit_signal`, `erl_proc_sig_queue.c`).
+    fn remote_exit2_signal(
+        &self,
+        slab: DetachedEtfSlab,
+        reason_w: RawWord,
+        from_slot: NodeSlot,
+        from_id_serial: u64,
+        atoms: &AtomTable,
+    ) -> SignalEnvelope {
+        let direct_kill = reason_w.as_atom() == Some(self.atoms_id.kill);
+        let reason = detached_slab_to_term(slab, reason_w);
+        if direct_kill {
+            SignalEnvelope::Exit {
+                from: self.peer_link_word(atoms),
+                reason,
+                linked: false,
+                direct_kill,
+                seq_token: None,
+            }
+        } else {
+            SignalEnvelope::RemoteExit {
+                link: remote_link(from_slot, from_id_serial),
+                sender: detached_external_pid(from_slot, from_id_serial),
+                reason,
+                linked: false,
+            }
+        }
     }
 
     fn validate_peer_bound_pid(

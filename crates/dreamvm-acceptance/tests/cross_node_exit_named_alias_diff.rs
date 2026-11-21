@@ -11,7 +11,7 @@
 //!
 //! # What it drives
 //!
-//! Two legs, each a remote `erlang:exit/2`:
+//! Two legs, each a remote `erlang:exit/2`, and a priority `kill` test:
 //!
 //!   - `exit_named_probe`: the exiting node does `exit(Child, custom_named_reason)`
 //!     at a trap_exit process spawned + name-registered on the peer. The remote
@@ -24,6 +24,12 @@
 //!     as its target in OTP 24+; a `{Name, Node}` tuple instead raises badarg --
 //!     verified against OTP 29.0.5 -- which is why the "named" leg resolves the
 //!     name to a pid rather than passing a name tuple to exit/2.)
+//!
+//!   - `cross_node_priority_kill_matches_cbeam`: the exiting node does
+//!     `exit_signal(Target, kill, [priority])` at a trapping pid, a non-trapping
+//!     pid and a trapping priority alias on the peer, each linked to a watcher.
+//!     From an OTP node this is a `DOP_ALTACT_SIG_SEND` exit; `kill` stays
+//!     untrappable and the watcher sees `killed`.
 //!
 //! Each leg runs with host = DREAM (peer = C BEAM) AND host = C BEAM (peer =
 //! DREAM), and DREAM's result is asserted EQUAL to the C BEAM oracle in both
@@ -245,6 +251,54 @@ fn cross_node_exit_named_alias_matches_cbeam() {
          (the DOP_EXIT2 routed through the alias + From-pid identity round-trip + reason). \
          DREAM={dream_alias:?} CBEAM={cbeam_alias:?}"
     );
+
+    drop(lab);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Cross-node `exit_signal(Target, kill, [priority])`, both directions: from an
+/// OTP node this is a `DOP_ALTACT_SIG_SEND` exit (`erts_dsig_send_exit2`), and
+/// `kill` stays untrappable through it. A trapping and a non-trapping pid and a
+/// trapping priority alias each die with `killed`, which the process linked to
+/// the victim sees.
+///
+/// OTP 29.0.5 oracle: `{kill_probe, Trap, Via, killed}` for every leg.
+#[test]
+#[ignore = "2-node DREAM + real C BEAM peer daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
+fn cross_node_priority_kill_matches_cbeam() {
+    let Some((lab, scratch)) = boot_lab() else {
+        return;
+    };
+
+    let legs = [
+        ("kill_pid_trap_probe", "true", "pid"),
+        ("kill_pid_notrap_probe", "false", "pid"),
+        ("kill_alias_trap_probe", "true", "alias"),
+    ];
+    let mut results = Vec::new();
+    for (fun, trap, via) in legs {
+        let dream_host = drive(&lab, DREAM_NODE, fun, &[CBEAM_NODE]);
+        let cbeam_host = drive(&lab, CBEAM_NODE, fun, &[DREAM_NODE]);
+        println!("{fun}: DREAM-exits/C-target = {dream_host}; C-exits/DREAM-target = {cbeam_host}");
+        let oracle = format!(
+            "Tuple([{}])",
+            ["kill_probe", trap, via, "killed"]
+                .map(|atom| format!("Atom(Atom {{ inner: \"{atom}\" }})"))
+                .join(", ")
+        );
+        results.push((fun, oracle, dream_host, cbeam_host));
+    }
+    for (fun, oracle, dream_host, cbeam_host) in &results {
+        assert_eq!(
+            dream_host, oracle,
+            "{fun} with the C BEAM victim (the oracle) must die with `killed`"
+        );
+        assert_eq!(
+            cbeam_host, dream_host,
+            "{fun}: a DREAM victim of an OTP node's `exit_signal(_, kill, [priority])` must \
+             match the C BEAM victim exactly"
+        );
+    }
 
     drop(lab);
     let _ = std::fs::remove_dir_all(&scratch);

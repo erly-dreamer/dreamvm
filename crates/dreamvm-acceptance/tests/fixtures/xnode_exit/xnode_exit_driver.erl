@@ -29,7 +29,9 @@
 -module(xnode_exit_driver).
 
 -export([start_responder/0, responder/0, named_child/1, alias_child/1,
-         connect_peer/1, exit_named_probe/1, exit_alias_probe/1]).
+         kill_watcher/4, kill_victim/4,
+         connect_peer/1, exit_named_probe/1, exit_alias_probe/1,
+         kill_pid_trap_probe/1, kill_pid_notrap_probe/1, kill_alias_trap_probe/1]).
 
 %% Force a dist connection to `Peer` and report `pong`/`pang`. Driven from the
 %% real OTP node by the harness to deterministically establish the
@@ -65,6 +67,9 @@ responder() ->
             responder();
         {make_alias_child, Reporter, Tag} ->
             spawn(?MODULE, alias_child, [{Reporter, Tag}]),
+            responder();
+        {spawn_kill_pair, Reporter, Tag, Trap, Via} ->
+            spawn(?MODULE, kill_watcher, [Reporter, Tag, Trap, Via]),
             responder();
         stop ->
             ok;
@@ -145,5 +150,63 @@ exit_alias_probe(Peer) ->
                     {exit_alias_probe, FromOk, Reason}
             after 8000 ->
                 {exit_alias_probe, false, timeout}
+            end
+    end.
+
+%% A trap_exit watcher linked to a `kill_victim`. It reports the reason the
+%% victim died with, as a process linked to it sees that reason.
+kill_watcher(Reporter, Tag, Trap, Via) ->
+    process_flag(trap_exit, true),
+    Victim = spawn_link(?MODULE, kill_victim, [Reporter, Tag, Trap, Via]),
+    receive
+        {'EXIT', Victim, Reason} ->
+            Reporter ! {kill_watch, Tag, Reason}
+    after 8000 ->
+        Reporter ! {kill_watch, Tag, timeout}
+    end.
+
+%% The victim of a remote `kill`: trapping exits or not as `Trap` says, it hands
+%% the remote probe its pid or a fresh priority alias. A trapped `kill` would
+%% arrive as a message, and the victim then exits with `survived`.
+kill_victim(Reporter, Tag, Trap, Via) ->
+    process_flag(trap_exit, Trap),
+    Target = case Via of
+                 pid -> self();
+                 alias -> alias([priority])
+             end,
+    Reporter ! {kill_victim, Tag, Target},
+    receive
+        _ -> exit(survived)
+    after 8000 ->
+        exit(timeout)
+    end.
+
+%% Legs 3-5 -- cross-node `exit_signal(Target, kill, [priority])`.
+%%
+%% With the `priority` option an OTP sender emits `DOP_ALTACT_SIG_SEND` with
+%% the exit and priority flags (and the alias flag for an alias target)
+%% (`erts_dsig_send_exit2`, dist.c). Its receiver handles it as any other exit
+%% signal (`erts_proc_sig_send_dist_exit` -> `handle_exit_signal`,
+%% erl_proc_sig_queue.c): `kill` is untrappable, the victim dies with `killed`,
+%% and the process linked to it sees `killed`.
+%%
+%% OTP 29.0.5 oracle: `{kill_probe, Trap, Via, killed}` for every leg.
+kill_pid_trap_probe(Peer) -> kill_probe(Peer, true, pid).
+kill_pid_notrap_probe(Peer) -> kill_probe(Peer, false, pid).
+kill_alias_trap_probe(Peer) -> kill_probe(Peer, true, alias).
+
+kill_probe(Peer, Trap, Via) ->
+    Tag = make_ref(),
+    {responder, Peer} ! {spawn_kill_pair, self(), Tag, Trap, Via},
+    case (receive {kill_victim, Tag, T} -> T after 5000 -> no_victim end) of
+        no_victim ->
+            {kill_probe, Trap, Via, no_victim};
+        Target ->
+            true = erlang:exit_signal(Target, kill, [priority]),
+            receive
+                {kill_watch, Tag, Reason} ->
+                    {kill_probe, Trap, Via, Reason}
+            after 8000 ->
+                {kill_probe, Trap, Via, timeout}
             end
     end.
