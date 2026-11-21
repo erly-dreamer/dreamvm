@@ -97,6 +97,7 @@ pub mod ets_full;
 pub mod flatmap;
 #[forbid(unsafe_code)]
 pub mod hamt;
+pub mod hamt_build;
 pub mod hamt_merge;
 #[forbid(unsafe_code)]
 pub mod literal_pool;

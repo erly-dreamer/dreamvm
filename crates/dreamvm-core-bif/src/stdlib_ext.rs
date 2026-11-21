@@ -1993,7 +1993,7 @@ fn cbif_maps_from_list_1<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     if crate::yielding_maps::list_builds_in_slices(&env.ctx.heap, a0.raw()) {
-        return crate::yielding_maps::FromList::start(env.ctx, a0.raw());
+        return crate::yielding_maps::FromList::start(a0.raw());
     }
     bif_maps_from_list(env.ctx, Some(env.atoms), a0)
 }

@@ -76,7 +76,20 @@ fn cbif_maps_update<'call>(
         pairs[pos].1 = val_v.raw();
         pairs
     };
-    match build_sorted_map(env, &updated) {
+    let is_flatmap = {
+        let read = env.turn_read();
+        read.space_slice(map_w.0)
+            .get(map_w.ptr_index())
+            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_FLATMAP)
+    };
+    let rebuilt = if is_flatmap {
+        // The key set is unchanged, so the new version shares the keys tuple, as on OTP.
+        let vals: Vec<RawWord> = updated.iter().map(|(_, v)| *v).collect();
+        alloc_flatmap_sharing_keys(&mut env.ctx.heap, map_w, &vals)
+    } else {
+        build_sorted_map(env, &updated)
+    };
+    match rebuilt {
         Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
         Err(_) => BifRet::err(BifErr::SystemLimit),
     }
@@ -137,7 +150,7 @@ fn cbif_maps_from_keys<'call>(
     };
     let val_w = val_v.raw();
     if yielding_maps::list_builds_in_slices(&env.ctx.heap, keys_v.raw()) {
-        return yielding_maps::FromList::start_keys(env.ctx, keys_v.raw(), val_w);
+        return yielding_maps::FromList::start_keys(keys_v.raw(), val_w);
     }
     let pairs = {
         let read = env.turn_read();
