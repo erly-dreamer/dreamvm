@@ -21,7 +21,7 @@ use dreamvm_core_heap::bigint::{
     from_i64, from_i128, from_u64, from_u128, to_i64_in_heap, to_i128_in_heap,
 };
 use dreamvm_core_heap::binary::{
-    ON_HEAP_BIN_LIMIT, alloc_binary_raw, binary_resource_in_heap, sub_binary_slice_raw,
+    ON_HEAP_BIN_LIMIT, alloc_binary_raw, binary_resource_in_heap, extract_otp_bitstring_raw,
     sub_bitstring_slice_raw,
 };
 use dreamvm_core_heap::cold_resources::{
@@ -1876,17 +1876,15 @@ impl<'a> NifBinary<'a> {
         let end = offset.checked_add(length).ok_or(NifError::BadArg)?;
         let sub_slice = self.bytes.get(offset..end).ok_or(NifError::BadArg)?;
         let env = self.term.env;
+        // `enif_make_sub_binary` builds through `erts_build_sub_bitstring`: a window
+        // of at most `ERL_ONHEAP_BINARY_LIMIT` bytes is copied onto the heap, and only
+        // a larger one keeps the parent binary alive.
         let sub_raw = {
             let mut st = env.0.state.borrow_mut();
-            match sub_binary_slice_raw(&mut st.heap, self.term.raw, offset, length) {
-                Ok(raw) => raw,
-                Err(_) => {
-                    let bit_off = offset.checked_mul(8).ok_or(NifError::BadArg)?;
-                    let bit_len = length.checked_mul(8).ok_or(NifError::BadArg)?;
-                    sub_bitstring_slice_raw(&mut st.heap, self.term.raw, bit_off, bit_len)
-                        .map_err(NifError::from_heap_err)?
-                }
-            }
+            let bit_off = offset.checked_mul(8).ok_or(NifError::BadArg)?;
+            let bit_len = length.checked_mul(8).ok_or(NifError::BadArg)?;
+            extract_otp_bitstring_raw(&mut st.heap, self.term.raw, bit_off, bit_len)
+                .map_err(NifError::from_heap_err)?
         };
         Ok(Self {
             bytes: sub_slice,

@@ -777,11 +777,12 @@ impl CoreResourceStagingTx {
         }
     }
 
+    /// Opens `T` for the loading library. OTP's `enif_open_resource_type` with
+    /// `ERL_NIF_RT_CREATE` looks only among committed types, so opening the same
+    /// name again during one load succeeds and the later opening is the type the
+    /// load commits.
     pub(crate) fn register_type<T: Resource>(&mut self) -> Result<(), ResourceInitError> {
         let meta = RegisteredTypeMeta::of::<T>();
-        if self.staged.contains_key(&meta.type_id) {
-            return Err(ResourceInitError);
-        }
         self.staged.insert(meta.type_id, meta);
         Ok(())
     }
