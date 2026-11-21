@@ -1470,7 +1470,7 @@ fn ordered_page(
             None,
             2,
             usize::MAX,
-            &mut found,
+            Some(&mut found),
             &mut got,
         )
         .unwrap();

@@ -229,11 +229,14 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   starts from the stack while its top holds the continuation key, descends
   from a partly bound key as `find_prev_from_pb_key` and
   `find_next_from_pb_key` do, and leaves the stack on the path to the object
-  after the last one it visited. Other selects clear the stack, as an OTP
-  traversal that runs off the end of the table leaves it; OTP's full
-  `select/2` and `select_count/2` over a partly bound key instead stop beside
-  the key's range and leave the stack there, which this store does not yet
-  follow.
+  after the last one it visited. Full selects (`select/2`, `select_reverse/2`,
+  `select_count/2`, `match/2`, `match_object/2`) take the same walk: a bound
+  key is looked up without the stack, and a partly bound one is walked from
+  beside its range to the first key beyond it in OTP's 1000-object rounds,
+  leaving the stack where `db_select_tree_common` and
+  `db_select_count_tree_common` do. A select over unbound keys and the other
+  whole-table walks clear the stack, as an OTP traversal that runs off the end
+  of the table leaves it.
 - **The ERTS `%T` term printer (`term_printer`).** `render_term` transcribes
   `print_term` in OTP's `erl_printf_term.c` over any `TermSource`: one shared
   precision counter, OTP's atom quoting, printable string and binary forms,

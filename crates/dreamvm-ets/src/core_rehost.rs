@@ -914,7 +914,8 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        Ok(self.table.select_in_heap(heap, &ms, &self.process(caller)))
+        let heads = ms_heads(heap, ms_word);
+        self.select_all(heap, atoms, caller, &ms, &heads, false)
     }
 
     /// `ets:select_reverse/2`.
@@ -933,12 +934,8 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        let list = self.table.select_in_heap(heap, &ms, &self.process(caller));
-        if self.table_type == TableType::OrderedSet {
-            reverse_cons_list(heap, list)
-        } else {
-            Ok(list)
-        }
+        let heads = ms_heads(heap, ms_word);
+        self.select_all(heap, atoms, caller, &ms, &heads, true)
     }
 
     /// `ets:select_count/2`.
@@ -957,7 +954,13 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        Ok(self.table.select_count(&ms, &self.process(caller)))
+        let heads = ms_heads(heap, ms_word);
+        let host = self.process(caller);
+        let mut got = 0;
+        if self.ordered_select_by_key(heap, atoms, &host, &ms, &heads, false, None, &mut got)? {
+            return Ok(got);
+        }
+        Ok(self.table.select_count(&ms, &host))
     }
 
     /// `ets:select_delete/2` and `ets:internal_select_delete/2`.
@@ -1083,7 +1086,7 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let ms = compile_pattern_ms(heap, atoms, pattern, "$$")?;
-        Ok(self.table.select_in_heap(heap, &ms, &self.process(caller)))
+        self.select_all(heap, atoms, caller, &ms, &[pattern], false)
     }
 
     /// `ets:match_object/2`.
@@ -1101,7 +1104,121 @@ impl CoreEtsTable {
         if !self.can_read(caller) {
             return Err(HeapErr::BadArg);
         }
-        self.table.match_object_in_heap(heap, atoms, pattern)
+        let ms = CompiledMatchSpec::compile_match_object_from_heap(heap, atoms, pattern)?;
+        self.select_all(heap, atoms, caller, &ms, &[pattern], false)
+    }
+
+    /// `db_select_tree_common` or a whole-table select: every match of `ms`, whose
+    /// match heads are `heads`, in key order, or descending for `reverse` over an
+    /// ordered table.
+    fn select_all(
+        &self,
+        heap: &mut HeapMut<'_>,
+        atoms: &AtomTable,
+        caller: RawWord,
+        ms: &CompiledMatchSpec,
+        heads: &[RawWord],
+        reverse: bool,
+    ) -> Result<RawWord, HeapErr> {
+        let host = self.process(caller);
+        let mut found = Vec::new();
+        let mut got = 0;
+        if self.ordered_select_by_key(
+            heap,
+            atoms,
+            &host,
+            ms,
+            heads,
+            reverse,
+            Some(&mut found),
+            &mut got,
+        )? {
+            // The walk visits the objects in the opposite order to the result's.
+            found.reverse();
+            return Ok(list_from_slice(heap, &found));
+        }
+        let list = self.table.select_in_heap(heap, ms, &host);
+        if reverse && self.table_type == TableType::OrderedSet {
+            reverse_cons_list(heap, list)
+        } else {
+            Ok(list)
+        }
+    }
+
+    /// The full select of an ordered table whose match heads bound its keys
+    /// (`db_select_tree_common`, or `db_select_count_tree_common` without
+    /// `found`), keeping its matches in visit order as
+    /// [`EtsTable::ordered_select_walk`] does. `false` when the heads leave the
+    /// keys unbound, for a select of the whole table.
+    ///
+    /// A bound key is looked up. A partly bound one is walked from beside its
+    /// range (`find_next_from_pb_key`, or `find_prev_from_pb_key` in `reverse`)
+    /// toward the other end of it, which stops the walk, in rounds of
+    /// `SELECT_ROUND` objects. OTP traps between the rounds and resumes without
+    /// the end condition (`db_select_continue_tree`), until a round ends short or
+    /// on a key past it. The walk leaves the static stack where OTP's does.
+    #[allow(clippy::too_many_arguments)]
+    fn ordered_select_by_key(
+        &self,
+        heap: &mut HeapMut<'_>,
+        atoms: &AtomTable,
+        host: &LocalProcess,
+        ms: &CompiledMatchSpec,
+        heads: &[RawWord],
+        reverse: bool,
+        mut found: Option<&mut Vec<RawWord>>,
+        got: &mut usize,
+    ) -> Result<bool, HeapErr> {
+        if self.table_type != TableType::OrderedSet {
+            return Ok(false);
+        }
+        let (from, end) = match ordered_key_bounds(heap, atoms, heads, self.keypos_1based) {
+            KeyBounds::Unbound => return Ok(false),
+            KeyBounds::Impossible => return Ok(true),
+            KeyBounds::Bound(key) => {
+                self.table
+                    .ordered_select_key(heap, ms, host, key, found, got)?;
+                return Ok(true);
+            }
+            KeyBounds::Partly { least, most } if reverse => (least, most),
+            KeyBounds::Partly { least, most } => (most, least),
+        };
+        let backward = !reverse;
+        let mut walk = self.table.ordered_select_walk(
+            heap,
+            ms,
+            host,
+            WalkFrom::PartlyBound(from),
+            backward,
+            Some(end),
+            0,
+            SELECT_ROUND,
+            found.as_deref_mut(),
+            got,
+        )?;
+        let past_end = if backward {
+            core::cmp::Ordering::Greater
+        } else {
+            core::cmp::Ordering::Less
+        };
+        while walk.exhausted
+            && let Some(last) = walk.last
+            && cmp_partly_bound(&*heap, end, &*heap, last, atoms) != past_end
+        {
+            walk = self.table.ordered_select_walk(
+                heap,
+                ms,
+                host,
+                WalkFrom::After(last),
+                backward,
+                None,
+                0,
+                SELECT_ROUND,
+                found.as_deref_mut(),
+                got,
+            )?;
+        }
+        Ok(true)
     }
 
     /// `ets:match_delete/2`.
@@ -2561,9 +2678,14 @@ impl CoreEtsRegistry {
         let (from, end) = match bounds {
             KeyBounds::Impossible => return Ok(eot),
             KeyBounds::Bound(key) => {
-                table
-                    .table
-                    .ordered_select_key(heap, &ms, &host, key, &mut found)?;
+                table.table.ordered_select_key(
+                    heap,
+                    &ms,
+                    &host,
+                    key,
+                    Some(&mut found),
+                    &mut got,
+                )?;
                 if found.is_empty() {
                     return Ok(eot);
                 }
@@ -2585,7 +2707,7 @@ impl CoreEtsRegistry {
             end,
             chunk,
             SELECT_ROUND,
-            &mut found,
+            Some(&mut found),
             &mut got,
         )?;
         if walk.exhausted
@@ -2658,7 +2780,7 @@ impl CoreEtsRegistry {
                 None,
                 chunk,
                 SELECT_ROUND,
-                &mut found,
+                Some(&mut found),
                 &mut got,
             )?;
             found.reverse();

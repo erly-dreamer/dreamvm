@@ -498,6 +498,20 @@ ordered_set() ->
         [ets:insert(T, {{b, N}, v}) || N <- [1, 2]],
         ets:select(T, [{{{a, '$1'}, '_'}, [], ['$1']}])
     end),
+    %% A partly bound key range longer than one 1000-object select round.
+    p("os_partial_key_rounds", fun() ->
+        T = ets:new(t, [ordered_set]),
+        true = ets:insert(T, [{{a, N}, v} || N <- lists:seq(1, 2500)]),
+        true = ets:insert(T, [{{b, N}, v} || N <- lists:seq(1, 10)]),
+        true = ets:insert(T, [{N, v} || N <- lists:seq(1, 10)]),
+        Head = {{a, '$1'}, '_'},
+        Sel = ets:select(T, [{Head, [], ['$1']}]),
+        Rev = ets:select_reverse(T, [{Head, [], ['$1']}]),
+        {length(Sel), Sel =:= lists:seq(1, 2500), Rev =:= lists:reverse(Sel),
+         ets:select_count(T, [{Head, [{'>', '$1', 1500}], [true]}]),
+         length(ets:match_object(T, {{a, '_'}, '_'})),
+         length(ets:match(T, {{b, '$1'}, '_'}))}
+    end),
     p("os_range_select", fun() ->
         T = ets:new(t, [ordered_set]),
         [ets:insert(T, {N, v}) || N <- lists:seq(1, 20)],

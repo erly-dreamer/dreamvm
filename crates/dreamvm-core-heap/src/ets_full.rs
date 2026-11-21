@@ -4,7 +4,7 @@
 //! `update_counter` with `i61 <-> BigInt` promotion/demotion, key-bound `OrderedSet`
 //! continuations, and select scans with [`crate::match_spec`]'s compiled specs.
 
-use crate::match_spec::{CompiledMatchSpec, Host, ScanState};
+use crate::match_spec::{CompiledMatchSpec, Host, RowMatch, ScanState};
 use core::cmp::Ordering;
 use core::hint::cold_path;
 use std::collections::HashMap;
@@ -2959,8 +2959,10 @@ impl EtsTable {
     }
 
     /// One pass of `erl_db_tree.c`'s select over an ordered table (`traverse_forward`
-    /// or, `backward`, `traverse_backwards`) from `from`, appending each match to
-    /// `found` in visit order. A visited key beyond `end_condition` (a partly
+    /// or, `backward`, `traverse_backwards`) from `from`, appending each match's
+    /// value to `found` in visit order and counting it in `got`. Without `found`
+    /// the pass counts only the matches whose value is `true`, as
+    /// `doit_select_count` does. A visited key beyond `end_condition` (a partly
     /// bound key) stops the pass, as `doit_select` does, and with a `chunk` so
     /// does `got` reaching it (`doit_select_chunk`). The pass visits at most
     /// `budget` objects, OTP's `max` before a select traps. It walks on the
@@ -2978,7 +2980,7 @@ impl EtsTable {
         end_condition: Option<RawWord>,
         chunk: usize,
         budget: usize,
-        found: &mut Vec<RawWord>,
+        mut found: Option<&mut Vec<RawWord>>,
         got: &mut usize,
     ) -> Result<OrderedWalk, HeapErr> {
         let EtsStorage::OrderedSet(store) = &self.storage else {
@@ -3032,8 +3034,7 @@ impl EtsTable {
                 }
             }
             if let Some(m) = ms.run_row(&entry.row, &mut scan, atoms, host) {
-                found.push(ms.value_to_heap(&entry.row, &scan, &m, heap));
-                *got += 1;
+                take_match(ms, &entry.row, &scan, &m, heap, found.as_deref_mut(), got);
             }
             visits += 1;
             if visits >= budget {
@@ -3051,14 +3052,17 @@ impl EtsTable {
         Ok(OrderedWalk { last, exhausted })
     }
 
-    /// Matches the object of an ordered table whose key is `key`, if any.
+    /// Matches the object of an ordered table whose key is `key`, if any, as
+    /// `find_node` finds it without the static stack. A match's value goes to
+    /// `found`; without it, a match whose value is `true` is counted in `got`.
     pub fn ordered_select_key(
         &self,
         heap: &mut HeapMut<'_>,
         ms: &CompiledMatchSpec,
         host: &dyn Host,
         key: RawWord,
-        found: &mut Vec<RawWord>,
+        found: Option<&mut Vec<RawWord>>,
+        got: &mut usize,
     ) -> Result<(), HeapErr> {
         let EtsStorage::OrderedSet(store) = &self.storage else {
             return Err(HeapErr::BadArg);
@@ -3069,7 +3073,7 @@ impl EtsTable {
             let row = &guard.entries[i].row;
             let mut scan = ScanState::new();
             if let Some(m) = ms.run_row(row, &mut scan, atoms, host) {
-                found.push(ms.value_to_heap(row, &scan, &m, heap));
+                take_match(ms, row, &scan, &m, heap, found, got);
             }
         }
         Ok(())
@@ -3553,6 +3557,26 @@ fn can_match_step<'a, S: TermSource<'a>>(
             let c = term_cmp_named(src, a, src, b, atoms);
             (c == toward, c != Ordering::Equal)
         }
+    }
+}
+
+/// Keeps an ordered select's match: its value goes to `found` and counts in
+/// `got`, or without `found` it counts when the value is `true`.
+fn take_match(
+    ms: &CompiledMatchSpec,
+    row: &DetachedRow,
+    scan: &ScanState,
+    m: &RowMatch,
+    heap: &mut HeapMut<'_>,
+    found: Option<&mut Vec<RawWord>>,
+    got: &mut usize,
+) {
+    match found {
+        Some(found) => {
+            found.push(ms.value_to_heap(row, scan, m, heap));
+            *got += 1;
+        }
+        None => *got += usize::from(CompiledMatchSpec::is_true(m)),
     }
 }
 
