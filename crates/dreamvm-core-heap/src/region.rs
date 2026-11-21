@@ -54,6 +54,9 @@ pub type TrackedBinVec = Vec<u8, OriginAlloc<Binary>>;
 pub struct TrackedBinBox {
     bytes: Box<[u8], OriginAlloc<Binary>>,
     resource: Option<ColdRef>,
+    /// The allocation `binary:referenced_byte_size/1` reports: OTP's `orig_size`,
+    /// which a writable binary keeps when it is pinned, at least the length.
+    orig_size: usize,
 }
 
 impl TrackedBinBox {
@@ -92,16 +95,26 @@ impl TrackedBinBox {
     pub fn prefix(&self, len: usize) -> Option<Self> {
         Some(Self {
             resource: self.resource.clone(),
+            orig_size: self.orig_size.max(len),
             ..alloc_tracked_bin_box(self.bytes.get(..len)?)
         })
+    }
+
+    /// The allocation size `binary:referenced_byte_size/1` reports.
+    #[inline]
+    #[must_use]
+    pub fn orig_size(&self) -> usize {
+        self.orig_size
     }
 }
 
 impl From<TrackedBinVec> for TrackedBinBox {
     fn from(bytes: TrackedBinVec) -> Self {
+        let orig_size = bytes.len();
         Self {
             bytes: bytes.into_boxed_slice(),
             resource: None,
+            orig_size,
         }
     }
 }
@@ -165,6 +178,9 @@ impl BinBacking {
 
 pub struct BinSlot {
     pub backing: Option<BinBacking>,
+    /// For a `Writable` backing, OTP's `apparent_size`: the bytes its writers
+    /// have claimed, which pinning the binary shrinks it to.
+    pub apparent: usize,
     pub next_free: u32,
     pub in_old: bool,
     pub marked_young: bool,
@@ -193,10 +209,15 @@ impl OffHeapBinTable {
     }
 
     fn insert_backing(&mut self, backing: BinBacking) -> u32 {
+        let apparent = match &backing {
+            BinBacking::Writable(vec) => vec.len(),
+            BinBacking::Shared(_) => 0,
+        };
         let free_idx = self.free_head;
         if let Some(slot) = self.slots.get_mut(free_idx as usize) {
             self.free_head = slot.next_free;
             slot.backing = Some(backing);
+            slot.apparent = apparent;
             slot.next_free = NO_FREE_BIN;
             slot.in_old = false;
             slot.marked_young = false;
@@ -205,6 +226,7 @@ impl OffHeapBinTable {
             let idx = self.slots.len() as u32;
             self.slots.push(BinSlot {
                 backing: Some(backing),
+                apparent,
                 next_free: NO_FREE_BIN,
                 in_old: false,
                 marked_young: false,
@@ -221,8 +243,17 @@ impl OffHeapBinTable {
         self.insert_backing(BinBacking::Shared(arc))
     }
 
+    /// A writable binary whose writers have claimed its current bytes.
     pub fn alloc_writable(&mut self, bytes: TrackedBinVec) -> u32 {
         self.insert_backing(BinBacking::Writable(bytes))
+    }
+
+    /// Records that a writer of writable binary `id` has claimed `bytes` bytes
+    /// (OTP's `apparent_size`).
+    pub fn set_apparent(&mut self, id: u32, bytes: usize) {
+        if let Some(slot) = self.slots.get_mut(id as usize) {
+            slot.apparent = bytes;
+        }
     }
 
     #[inline(always)]
@@ -233,6 +264,9 @@ impl OffHeapBinTable {
 
     /// Freezes a `Writable` buffer into `Shared(Arc<TrackedBinBox>)` when sent across actors,
     /// returning a cloned `Arc` handle with zero subsequent copies.
+    ///
+    /// Freezing pins the binary as `erts_pin_writable_binary` does: it keeps its
+    /// allocation unless shrinking it to its apparent size saves 8 bytes or more.
     pub fn freeze_to_shared(&mut self, id: u32, byte_len: usize) -> Option<Arc<TrackedBinBox>> {
         let slot = self.slots.get_mut(id as usize)?;
         match slot.backing.as_ref()? {
@@ -245,7 +279,16 @@ impl OffHeapBinTable {
             }
             BinBacking::Writable(vec) => {
                 let prefix = vec.get(..byte_len)?;
-                let shared = Arc::new(alloc_tracked_bin_box(prefix));
+                let capacity = vec.capacity();
+                let pinned = if capacity.saturating_sub(slot.apparent) >= 8 {
+                    slot.apparent
+                } else {
+                    capacity
+                };
+                let shared = Arc::new(TrackedBinBox {
+                    orig_size: pinned.max(byte_len),
+                    ..alloc_tracked_bin_box(prefix)
+                });
                 if byte_len == vec.len() {
                     slot.backing = Some(BinBacking::Shared(Arc::clone(&shared)));
                 }
@@ -315,9 +358,20 @@ impl OffHeapBinTable {
         newly_old.then(|| Self::slot_charged_bytes(slot, byte_len))
     }
 
-    /// The bytes binary `id`, whose heap object holds `byte_len` bytes, reports as its
-    /// referenced size and charges to a virtual binary heap: a resource binary's OTP
-    /// magic-binary size, else `byte_len`.
+    /// The allocation binary `id` reports to `binary:referenced_byte_size/1`:
+    /// a resource binary's magic-binary size, a writable binary's capacity, else
+    /// the allocation it was made or pinned with.
+    pub fn referenced_bytes(&self, id: u32, byte_len: usize) -> usize {
+        match self.slots.get(id as usize).and_then(|s| s.backing.as_ref()) {
+            Some(BinBacking::Shared(shared)) if shared.resource().is_some() => shared.vheap_bytes(),
+            Some(BinBacking::Shared(shared)) => shared.orig_size().max(byte_len),
+            Some(BinBacking::Writable(vec)) => vec.capacity().max(byte_len),
+            None => byte_len,
+        }
+    }
+
+    /// The bytes binary `id`, whose heap object holds `byte_len` bytes, charges to a
+    /// virtual binary heap: a resource binary's OTP magic-binary size, else `byte_len`.
     #[inline]
     pub fn charged_bytes(&self, id: u32, byte_len: usize) -> usize {
         self.slots

@@ -367,7 +367,7 @@ impl CoreVm {
                 Arc::clone(&dir),
                 &atoms,
                 Arc::new(move || port_code.current()),
-                65_536,
+                dreamvm_core_exec::beam_ops::default_port_limit(),
                 64 * 1024 * 1024,
             )
             .with_environment(Arc::clone(vm_context.env())),
@@ -857,9 +857,9 @@ impl CoreVm {
     /// Returns [`CoreVmError`] if the boot support modules cannot be loaded.
     pub fn boot_through_init(&mut self, boot_args: &[String]) -> Result<RawWord, CoreVmError> {
         self.preload_boot_support_modules()?;
-        let _ = self.spawn_system_process("erts_code_purger", "start", &[]);
+        let _ = self.spawn_system_process("erts_code_purger", "start", true, &[]);
         // The cleaner that finishes destroyed trace sessions (`erl_init.c`).
-        let cleaner = self.spawn_system_process("erts_trace_cleaner", "start", &[]);
+        let cleaner = self.spawn_system_process("erts_trace_cleaner", "start", true, &[]);
         self.dir()
             .trace_cleaner
             .store(cleaner.0, std::sync::atomic::Ordering::Release);
@@ -873,15 +873,26 @@ impl CoreVm {
         Ok(self.spawn_system_process(
             "erl_init",
             "start",
+            false,
             &[EtfTerm::Atom(Atom::known("init")), args],
         ))
     }
 
     /// Spawns one of the processes `erl_init.c` starts, which report the
-    /// function they were started with as their `initial_call`
-    /// (`erl_system_process_otp`).
-    fn spawn_system_process(&mut self, module: &str, function: &str, args: &[EtfTerm]) -> RawWord {
-        let pid = self.spawn_background_beam_mfa(module, function, args);
+    /// function they were started with as their `initial_call`. A `system` one
+    /// is started by `erl_system_process_otp` and takes no arguments.
+    fn spawn_system_process(
+        &mut self,
+        module: &str,
+        function: &str,
+        system: bool,
+        args: &[EtfTerm],
+    ) -> RawWord {
+        let pid = if system {
+            self.spawn_background_system_mfa(module, function)
+        } else {
+            self.spawn_background_beam_mfa(module, function, args)
+        };
         if let (Ok(arity), Some(slot)) = (u8::try_from(args.len()), self.dir().slot_for_pid(pid)) {
             slot.set_initial_call(
                 self.atoms.intern(module),
@@ -951,6 +962,15 @@ impl CoreVm {
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => sim.spawn_beam_mfa(module, function, &det_args),
             CoreClusterBackend::Multi(pool) => pool.spawn_beam_mfa(module, function, &det_args),
+        }
+    }
+
+    /// [`Self::spawn_background_beam_mfa`] for a system process
+    /// (`erl_system_process_otp`).
+    fn spawn_background_system_mfa(&mut self, module: &str, function: &str) -> RawWord {
+        match &mut self.cluster {
+            CoreClusterBackend::Single(sim) => sim.spawn_system_beam_mfa(module, function, &[]),
+            CoreClusterBackend::Multi(pool) => pool.spawn_system_beam_mfa(module, function, &[]),
         }
     }
 

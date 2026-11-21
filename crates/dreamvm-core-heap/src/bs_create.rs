@@ -123,17 +123,19 @@ impl From<BsCreateErr> for HeapErr {
     }
 }
 
-/// A constructed bitstring and the reductions its copying costs: one per
-/// `ERL_BITS_PER_REDUCTION` bits of binary data copied (`BUMP_REDS` in
-/// `erl_bits.c`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct BsCreated {
-    pub term: RawWord,
-    pub reductions: u64,
-}
-
-/// `ERL_BITS_PER_REDUCTION` (`erl_bits.h`).
+/// `ERL_BITS_PER_REDUCTION` (`erl_bits.h`): copying this many bits costs one
+/// reduction (`BUMP_REDS`).
 const BITS_PER_REDUCTION: usize = 8 * 1024;
+
+/// `GROW_PROC_BIN_SIZE` (`erl_bits.c`): the allocation a writable binary that
+/// must hold `size` bytes grows to.
+fn grow_proc_bin_size(size: usize) -> usize {
+    if size > 1 << 24 {
+        (size as f64 * 1.2) as usize
+    } else {
+        size.saturating_mul(2)
+    }
+}
 
 /// Resolved segment descriptor for `bs_create_bin`.
 #[derive(Clone, Copy, Debug)]
@@ -495,6 +497,23 @@ fn dynamic_size_bits(
     }
 }
 
+/// Whether the JIT's size pass estimates `value` as one UTF-16 unit: its tagged
+/// word compares below `make_small(0x10000)` unsigned. That holds for a small
+/// below `0x10000` and for immediates with small tagged words (`[]`, atoms with
+/// small indices, local pids and ports); a negative small or a boxed term
+/// estimates as two units.
+fn utf16_estimate_is_short(value: RawWord) -> bool {
+    const SMALL_0X10000: u64 = (0x1_0000 << 4) | 0xF;
+    if let Some(v) = value.as_small() {
+        return (0..0x1_0000).contains(&v);
+    }
+    if let Some(index) = value.as_atom() {
+        // `make_atom(index)`: the index above the 6-bit atom tag.
+        return ((u64::from(index) << 6) | 0xB) < SMALL_0X10000;
+    }
+    value.is_nil() || value.as_pid().is_some() || value.as_port().is_some()
+}
+
 /// The Unicode scalar `value` names, if it is one.
 #[inline(always)]
 fn unicode_scalar(value: RawWord) -> Option<char> {
@@ -531,22 +550,22 @@ fn segment_bits(heap: &HeapMut<'_>, seg_desc: BsCreateSeg<'_>) -> Result<usize, 
                 BsFailInfo::Type,
                 BsFailValue::Source,
             )),
-        BsCreateSeg::Utf8 { value, .. } => Ok(match value.as_small() {
-            Some(0..0x80) => 8,
-            Some(0x80..0x800) => 16,
-            Some(0x800..0x1_0000) => 24,
-            _ => 32,
+        // The JIT's size pass (`emit_i_bs_create_bin`) checks a UTF-8 value
+        // and sizes it exactly.
+        BsCreateSeg::Utf8 { seg, value } => unicode_scalar(value)
+            .map(|ch| ch.len_utf8() * 8)
+            .ok_or(BsCreateErr::badarg(
+                seg,
+                BsFailInfo::Type,
+                BsFailValue::Source,
+            )),
+        // A UTF-16 value is only estimated, from its tagged word; the value pass
+        // checks it.
+        BsCreateSeg::Utf16 { value, .. } => Ok(if utf16_estimate_is_short(value) {
+            16
+        } else {
+            32
         }),
-        BsCreateSeg::Utf16 { value, .. } => Ok(
-            if value
-                .as_small()
-                .is_some_and(|cp| (0..0x1_0000).contains(&cp))
-            {
-                16
-            } else {
-                32
-            },
-        ),
         BsCreateSeg::Utf32 { seg, value, .. } => unicode_scalar(value).map(|_| 32).ok_or(
             BsCreateErr::badarg(seg, BsFailInfo::Type, BsFailValue::Source),
         ),
@@ -717,15 +736,18 @@ fn plan_bits(plan: &SegPlan<'_>) -> usize {
 }
 
 /// Executes an OTP 29 `bs_create_bin` segment list against `heap`
-/// (`i_bs_create_bin`, `bs_instrs.tab`): a size pass over every segment, then
-/// an `append`/`private_append` source check, then a construction pass that
-/// checks each value in order. Returns the bitstring (`HeapBin`, `RefcBin`,
-/// `WritableBin`, or `SubBin`) and the reductions its copying costs, or the
-/// failure OTP reports.
+/// (`i_bs_create_bin`, `bs_instrs.tab`, and the JIT's `emit_i_bs_create_bin`):
+/// a size pass over every segment, then the `append`/`private_append` step,
+/// then a construction pass that checks each value in order. Returns the
+/// bitstring (`HeapBin`, `RefcBin`, `WritableBin`, or `SubBin`) or the failure
+/// OTP reports, and adds the reductions its copying costs to `reductions`
+/// either way: an append copies or grows its source before a later segment
+/// can fail.
 pub fn bs_create_bin_raw<'a>(
     heap: &mut HeapMut<'_>,
     segs: &[BsCreateSeg<'a>],
-) -> Result<BsCreated, BsCreateErr> {
+    reductions: &mut u64,
+) -> Result<RawWord, BsCreateErr> {
     let mut inline_sizes = [0usize; INLINE_PLAN_CAP];
     let mut inline_plans = [SegPlan::String(&[]); INLINE_PLAN_CAP];
     let (mut spill_sizes, mut spill_plans) = (Vec::new(), Vec::new());
@@ -750,34 +772,19 @@ pub fn bs_create_bin_raw<'a>(
         }
     }
 
-    // `erts_bs_append_checked` and `erts_bs_private_append_checked` check the
-    // source between the passes.
     let append = match segs.first() {
         Some(&BsCreateSeg::Append {
-            seg, unit, value, ..
-        }) => {
-            let info = inspect_bin_source(heap, value).ok_or(BsCreateErr::badarg(
-                seg,
-                BsFailInfo::Type,
-                BsFailValue::Source,
-            ))?;
-            if unit > 1 && !info.total_bits.is_multiple_of(usize::from(unit)) {
-                return Err(BsCreateErr::badarg(
-                    seg,
-                    BsFailInfo::Unit,
-                    BsFailValue::Source,
-                ));
-            }
-            if info.total_bits.saturating_add(build_bits) > MAX_BS_CREATE_BITS {
-                return Err(BsCreateErr::system_limit(seg, BsFailValue::Source));
-            }
-            Some((value, info))
-        }
+            seg,
+            unit,
+            private,
+            value,
+        }) => Some(prepare_append(
+            heap, seg, unit, private, value, build_bits, reductions,
+        )?),
         _ => None,
     };
 
     let mut total_bits = 0usize;
-    let mut reductions = 0u64;
     let first_built = usize::from(append.is_some());
     for ((slot, &seg_desc), &bits) in plans
         .iter_mut()
@@ -787,18 +794,170 @@ pub fn bs_create_bin_raw<'a>(
     {
         let plan = plan_value(heap, seg_desc, bits)?;
         if let SegPlan::Binary { copy_bits, .. } = plan {
-            reductions += (copy_bits / BITS_PER_REDUCTION) as u64;
+            *reductions += (copy_bits / BITS_PER_REDUCTION) as u64;
         }
         total_bits += plan_bits(&plan);
         *slot = plan;
     }
     let plans = &plans[first_built..];
 
-    let term = match append {
-        Some((value, info)) => append_plans(heap, value, info, plans, total_bits, &mut reductions)?,
-        None => materialize_plans(heap, plans, total_bits)?,
+    match append {
+        Some(target) => append_plans(heap, target, plans, total_bits),
+        None => materialize_plans(heap, plans, total_bits),
+    }
+}
+
+/// Where an append writes.
+#[derive(Clone, Copy)]
+enum AppendTarget {
+    /// Nothing is appended: the source is the result.
+    Unchanged(RawWord),
+    /// The source is the writable binary `bin_id`'s frontier, with room
+    /// already made for the construction.
+    InPlace { info: BinSourceInfo, bin_id: u32 },
+    /// A new writable binary of `capacity` bytes, the source copied first.
+    Fork {
+        info: BinSourceInfo,
+        capacity: usize,
+    },
+}
+
+/// The append step between the passes (`erts_bs_append_checked`,
+/// `erts_bs_private_append_checked`): checks the source's type and unit, and
+/// makes room for `build_bits` more bits. A writable source grows in place by
+/// `GROW_PROC_BIN_SIZE` and claims the bytes; any other source is copied into a
+/// new writable binary, of at least 256 bytes for an `append`.
+fn prepare_append(
+    heap: &mut HeapMut<'_>,
+    seg: u32,
+    unit: u16,
+    private: bool,
+    value: RawWord,
+    build_bits: usize,
+    reductions: &mut u64,
+) -> Result<AppendTarget, BsCreateErr> {
+    let info = inspect_bin_source(heap, value).ok_or(BsCreateErr::badarg(
+        seg,
+        BsFailInfo::Type,
+        BsFailValue::Source,
+    ))?;
+    if unit > 1 && !info.total_bits.is_multiple_of(usize::from(unit)) {
+        return Err(BsCreateErr::badarg(
+            seg,
+            BsFailInfo::Unit,
+            BsFailValue::Source,
+        ));
+    }
+    let used_bits = info.total_bits.saturating_add(build_bits);
+    if used_bits > MAX_BS_CREATE_BITS {
+        return Err(BsCreateErr::system_limit(seg, BsFailValue::Source));
+    }
+    let frontier = refc_bin_id(heap, value).and_then(|(hdr_byte_len, bin_id)| {
+        let slot = heap.bins.slots.get(bin_id as usize)?;
+        let Some(BinBacking::Writable(vec)) = slot.backing.as_ref() else {
+            return None;
+        };
+        (hdr_byte_len == vec.len()).then_some(bin_id)
+    });
+    if build_bits == 0 {
+        // A private append claims the source's bytes even when it adds none.
+        if private && let Some(bin_id) = frontier {
+            heap.bins.set_apparent(bin_id, info.total_bits.div_ceil(8));
+        }
+        return Ok(AppendTarget::Unchanged(value));
+    }
+    let used_bytes = used_bits.div_ceil(8);
+    if let Some(bin_id) = frontier
+        && let Some(slot) = heap.bins.slots.get_mut(bin_id as usize)
+        && let Some(BinBacking::Writable(vec)) = slot.backing.as_mut()
+    {
+        if vec.capacity() < used_bytes {
+            vec.reserve_exact(grow_proc_bin_size(used_bytes) - vec.len());
+            *reductions += (info.total_bits / BITS_PER_REDUCTION) as u64;
+        }
+        slot.apparent = used_bytes;
+        return Ok(AppendTarget::InPlace { info, bin_id });
+    }
+    *reductions += (info.total_bits / BITS_PER_REDUCTION) as u64;
+    let grown = grow_proc_bin_size(used_bytes);
+    Ok(AppendTarget::Fork {
+        info,
+        capacity: if private { grown } else { grown.max(256) },
+    })
+}
+
+/// Writes `plans` (`added_bits` bits) after the append source.
+#[inline(never)]
+#[cold]
+fn append_plans(
+    heap: &mut HeapMut<'_>,
+    target: AppendTarget,
+    plans: &[SegPlan<'_>],
+    added_bits: usize,
+) -> Result<RawWord, BsCreateErr> {
+    let (info, fork_capacity) = match target {
+        AppendTarget::Unchanged(source) => return Ok(source),
+        AppendTarget::InPlace { info, bin_id } => {
+            // A segment reading the source itself is copied out first.
+            let self_aliased = plans.iter().any(|p| {
+                matches!(
+                    p,
+                    SegPlan::Binary { root_bin, .. }
+                        if refc_bin_id(heap, *root_bin).map(|(_, id)| id) == Some(bin_id)
+                )
+            });
+            if !self_aliased
+                && let Some(slot) = heap.bins.slots.get_mut(bin_id as usize)
+                && let Some(BinBacking::Writable(mut vec)) = slot.backing.take()
+            {
+                let total_bits = info.total_bits + added_bits;
+                let total_bytes = total_bits.div_ceil(8);
+                let prefix_bytes = vec.len();
+                if vec.capacity() < total_bytes {
+                    vec.reserve_exact(grow_proc_bin_size(total_bytes) - prefix_bytes);
+                }
+                vec.resize(total_bytes, 0);
+                let mut bit_pos = info.total_bits;
+                for &plan in plans {
+                    write_plan(heap, &mut vec, &mut bit_pos, plan);
+                }
+                if let Some(restore) = heap.bins.slots.get_mut(bin_id as usize) {
+                    restore.backing = Some(BinBacking::Writable(vec));
+                }
+                heap.note_refc_bin_young(total_bytes.saturating_sub(prefix_bytes));
+                return Ok(finish_refc_result(heap, total_bits, total_bytes, bin_id));
+            }
+            let capacity = heap
+                .bins
+                .slots
+                .get(bin_id as usize)
+                .and_then(|s| s.backing.as_ref())
+                .map_or(0, BinBacking::byte_capacity);
+            (info, capacity)
+        }
+        AppendTarget::Fork { info, capacity } => (info, capacity),
     };
-    Ok(BsCreated { term, reductions })
+
+    let total_bits = info.total_bits + added_bits;
+    let total_bytes = total_bits.div_ceil(8);
+    let mut vec: TrackedBinVec =
+        Vec::with_capacity_in(fork_capacity.max(total_bytes), OriginAlloc::new());
+    vec.resize(total_bytes, 0);
+    let mut bit_pos = 0usize;
+    write_binary_bits(
+        heap,
+        &mut vec,
+        &mut bit_pos,
+        info.root_bin,
+        info.base_bit_off,
+        info.total_bits,
+    );
+    for &plan in plans {
+        write_plan(heap, &mut vec, &mut bit_pos, plan);
+    }
+    let bin_id = heap.bins.alloc_writable(vec);
+    heap.note_refc_bin_young(total_bytes);
+    Ok(finish_refc_result(heap, total_bits, total_bytes, bin_id))
 }
 
 #[inline(always)]
@@ -865,88 +1024,6 @@ fn finish_bits(
         total_bits >> 3,
     )
     .map_err(|_| BsCreateErr::system_limit(1, BsFailValue::Source))
-}
-
-/// Appends `plans` (`added_bits` bits) to the bitstring `prefix_word`
-/// (`erts_bs_append_checked`, `erts_bs_private_append_checked`), charging the
-/// copy of the prefix to `reductions` when it moves.
-#[inline(never)]
-#[cold]
-fn append_plans(
-    heap: &mut HeapMut<'_>,
-    prefix_word: RawWord,
-    prefix_info: BinSourceInfo,
-    plans: &[SegPlan<'_>],
-    added_bits: usize,
-    reductions: &mut u64,
-) -> Result<RawWord, BsCreateErr> {
-    if added_bits == 0 {
-        return Ok(prefix_word);
-    }
-    let total_bits = prefix_info.total_bits + added_bits;
-
-    // Fast in-place `WritableBin` path when `prefix_word` owns the active append frontier!
-    if let Some((hdr_byte_len, bin_id)) = refc_bin_id(heap, prefix_word)
-        && let Some(slot) = heap.bins.slots.get(bin_id as usize)
-        && let Some(BinBacking::Writable(vec_ro)) = slot.backing.as_ref()
-        && hdr_byte_len == vec_ro.len()
-    {
-        let self_aliased = plans.iter().any(|p| {
-            matches!(
-                p,
-                SegPlan::Binary { root_bin, .. }
-                    if refc_bin_id(heap, *root_bin).map(|(_, id)| id) == Some(bin_id)
-            )
-        });
-
-        if !self_aliased
-            && let Some(slot_mut) = heap.bins.slots.get_mut(bin_id as usize)
-            && let Some(BinBacking::Writable(mut vec)) = slot_mut.backing.take()
-        {
-            let prefix_bits = hdr_byte_len * 8;
-            let total_bytes = total_bits.div_ceil(8);
-            if vec.capacity() < total_bytes {
-                vec.reserve(total_bytes.saturating_sub(vec.len()).max(vec.len()));
-                *reductions += (prefix_bits / BITS_PER_REDUCTION) as u64;
-            }
-            vec.resize(total_bytes, 0);
-            let mut bit_pos = prefix_bits;
-            for &plan in plans {
-                write_plan(heap, &mut vec, &mut bit_pos, plan);
-            }
-            if let Some(restore) = heap.bins.slots.get_mut(bin_id as usize) {
-                restore.backing = Some(BinBacking::Writable(vec));
-            }
-            heap.note_refc_bin_young(total_bytes.saturating_sub(hdr_byte_len));
-            return Ok(finish_refc_result(heap, total_bits, total_bytes, bin_id));
-        }
-    }
-
-    // Fork path: materialize a fresh `WritableBin` so subsequent loop iterations are O(1).
-    let total_bytes = total_bits.div_ceil(8);
-    let cap = total_bytes
-        .saturating_mul(2)
-        .clamp(128, MAX_BS_CREATE_BYTES.max(total_bytes));
-    let mut vec: TrackedBinVec = Vec::with_capacity_in(cap, OriginAlloc::new());
-    vec.resize(total_bytes, 0);
-
-    let mut bit_pos = 0usize;
-    write_binary_bits(
-        heap,
-        &mut vec,
-        &mut bit_pos,
-        prefix_info.root_bin,
-        prefix_info.base_bit_off,
-        prefix_info.total_bits,
-    );
-    *reductions += (prefix_info.total_bits / BITS_PER_REDUCTION) as u64;
-    for &plan in plans {
-        write_plan(heap, &mut vec, &mut bit_pos, plan);
-    }
-
-    let bin_id = heap.bins.alloc_writable(vec);
-    heap.note_refc_bin_young(total_bytes);
-    Ok(finish_refc_result(heap, total_bits, total_bytes, bin_id))
 }
 
 #[inline(always)]

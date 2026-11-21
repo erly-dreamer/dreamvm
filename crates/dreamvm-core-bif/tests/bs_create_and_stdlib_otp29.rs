@@ -223,7 +223,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     value: tail_sub,
                 },
             ];
-            let r1 = bs_create_bin_raw(heap, &segs).unwrap().term;
+            let r1 = bs_create_bin_raw(heap, &segs, &mut 0).unwrap();
             let segs_unaligned = [
                 segs[0],
                 segs[1],
@@ -236,7 +236,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     value: tail_sub,
                 },
             ];
-            let r1u = bs_create_bin_raw(heap, &segs_unaligned).unwrap().term;
+            let r1u = bs_create_bin_raw(heap, &segs_unaligned, &mut 0).unwrap();
             (r1, r1u)
         })
         .unwrap();
@@ -306,7 +306,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     value: RawWord::small(0x1234),
                 },
             ];
-            bs_create_bin_raw(heap, &segs).unwrap().term
+            bs_create_bin_raw(heap, &segs, &mut 0).unwrap()
         })
         .unwrap();
     let (got2_bytes, got2_bits) = read_bitstring_bits(&owner, res2);
@@ -414,7 +414,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     value: fm225,
                 },
             ];
-            bs_create_bin_raw(heap, &segs).unwrap().term
+            bs_create_bin_raw(heap, &segs, &mut 0).unwrap()
         })
         .unwrap();
     let (got3_bytes, got3_bits) = read_bitstring_bits(&owner, res3);
@@ -456,7 +456,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     value: RawWord::small(0x1D11E),
                 },
             ];
-            bs_create_bin_raw(heap, &segs).unwrap().term
+            bs_create_bin_raw(heap, &segs, &mut 0).unwrap()
         })
         .unwrap();
     let (got4_bytes, got4_bits) = read_bitstring_bits(&owner, res4);
@@ -487,7 +487,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     bytes: &[0xAA; 70],
                 },
             ];
-            bs_create_bin_raw(heap, &segs).unwrap().term
+            bs_create_bin_raw(heap, &segs, &mut 0).unwrap()
         })
         .unwrap();
     owner
@@ -531,7 +531,8 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                             size: RawWord::small(-1),
                             value: RawWord::small(0)
                         },
-                    ]
+                    ],
+                    &mut 0
                 ),
                 Err(BsCreateErr {
                     segment_1based: 2,
@@ -557,7 +558,8 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                             size: RawWord::small(64),
                             value: nan_w
                         },
-                    ]
+                    ],
+                    &mut 0
                 )
                 .is_ok()
             );
@@ -578,7 +580,8 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                             size: RawWord::small(16),
                             value: inf_w
                         },
-                    ]
+                    ],
+                    &mut 0
                 )
                 .is_ok()
             );
@@ -597,7 +600,8 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                             size: RawWord::small(24),
                             value: RawWord::small(1)
                         },
-                    ]
+                    ],
+                    &mut 0
                 ),
                 Err(BsCreateErr {
                     segment_1based: 2,
@@ -627,7 +631,8 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                             seg: 3,
                             value: RawWord::small(0xD800)
                         },
-                    ]
+                    ],
+                    &mut 0
                 ),
                 Err(BsCreateErr {
                     segment_1based: 3,
@@ -660,7 +665,8 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                             size: None,
                             value: bit5
                         },
-                    ]
+                    ],
+                    &mut 0
                 ),
                 Err(BsCreateErr {
                     segment_1based: 4,
@@ -686,7 +692,8 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                             size: RawWord::small(1 << 50),
                             value: RawWord::small(0)
                         },
-                    ]
+                    ],
+                    &mut 0
                 ),
                 Err(BsCreateErr {
                     segment_1based: 2,
@@ -747,7 +754,7 @@ fn bs_create_private_append_500_iteration_loop_and_zero_leak() {
                             value: RawWord::small('λ' as i64),
                         },
                     ];
-                    bs_create_bin_raw(heap, &segs).unwrap().term
+                    bs_create_bin_raw(heap, &segs, &mut 0).unwrap()
                 })
                 .unwrap();
             assert!(ov.is_none());
@@ -787,7 +794,7 @@ fn bs_create_private_append_500_iteration_loop_and_zero_leak() {
                         bytes: b"FORK!",
                     },
                 ];
-                bs_create_bin_raw(heap, &segs).unwrap().term
+                bs_create_bin_raw(heap, &segs, &mut 0).unwrap()
             })
             .unwrap();
         assert_eq!(owner.offheap_bin_count(), 2);
@@ -1328,7 +1335,7 @@ fn bs_create_and_stdlib_overflow_scratch_and_self_append() {
                     bytes: b"hi",
                 },
             ];
-            bs_create_bin_raw(heap, &segs).unwrap().term
+            bs_create_bin_raw(heap, &segs, &mut 0).unwrap()
         })
         .unwrap();
     assert!(ov1.is_some());
@@ -1356,7 +1363,7 @@ fn bs_create_and_stdlib_overflow_scratch_and_self_append() {
                     value: acc,
                 },
             ];
-            bs_create_bin_raw(heap, &segs).unwrap().term
+            bs_create_bin_raw(heap, &segs, &mut 0).unwrap()
         })
         .unwrap();
     assert!(ov2.is_none());
@@ -1584,9 +1591,9 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     size: RawWord::small(64),
                     value: u64_max_w,
                 }],
+                &mut 0,
             )
-            .unwrap()
-            .term;
+            .unwrap();
             let b2 = bs_create_bin_raw(
                 &mut ctx.heap,
                 &[BsCreateSeg::Integer {
@@ -1596,9 +1603,9 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     size: RawWord::small(68),
                     value: v_68,
                 }],
+                &mut 0,
             )
-            .unwrap()
-            .term;
+            .unwrap();
             let b3 = bs_create_bin_raw(
                 &mut ctx.heap,
                 &[BsCreateSeg::Integer {
@@ -1608,9 +1615,9 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     size: RawWord::small(96),
                     value: v_neg80,
                 }],
+                &mut 0,
             )
-            .unwrap()
-            .term;
+            .unwrap();
             let b4 = bs_create_bin_raw(
                 &mut ctx.heap,
                 &[BsCreateSeg::Integer {
@@ -1620,9 +1627,9 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     size: RawWord::small(96),
                     value: v_neg80,
                 }],
+                &mut 0,
             )
-            .unwrap()
-            .term;
+            .unwrap();
             let b5 = bs_create_bin_raw(
                 &mut ctx.heap,
                 &[BsCreateSeg::Float {
@@ -1632,9 +1639,9 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     size: RawWord::small(64),
                     value: plus_2p60_w,
                 }],
+                &mut 0,
             )
-            .unwrap()
-            .term;
+            .unwrap();
 
             let e_pos = bs_create_bin_raw(
                 &mut ctx.heap,
@@ -1645,6 +1652,7 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     size: v_pos70,
                     value: RawWord::small(0),
                 }],
+                &mut 0,
             );
             let e_neg = bs_create_bin_raw(
                 &mut ctx.heap,
@@ -1655,6 +1663,7 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     size: v_neg80,
                     value: RawWord::small(0),
                 }],
+                &mut 0,
             );
             let e_fovf = bs_create_bin_raw(
                 &mut ctx.heap,
@@ -1665,6 +1674,7 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
                     size: RawWord::small(64),
                     value: v_pos1024,
                 }],
+                &mut 0,
             );
             (b1, b2, b3, b4, b5, e_pos, e_neg, e_fovf)
         })
@@ -1741,6 +1751,7 @@ fn remediation_h2_d2_huge_size_system_limit_without_oom() {
                     size: RawWord::small(1i64 << 50),
                     value: RawWord::small(0),
                 }],
+                &mut 0,
             )
         })
         .unwrap()
@@ -1852,6 +1863,7 @@ fn remediation_h2_d3_maps_from_list_overflow_floats_bitstrings_and_atom_order_ot
                     size: RawWord::small(4),
                     value: RawWord::small(1),
                 }],
+                &mut 0,
             )
             .unwrap();
             let r_bs_1_3_a = bs_create_bin_raw(
@@ -1863,6 +1875,7 @@ fn remediation_h2_d3_maps_from_list_overflow_floats_bitstrings_and_atom_order_ot
                     size: RawWord::small(3),
                     value: RawWord::small(1),
                 }],
+                &mut 0,
             )
             .unwrap();
             let r_bs_1_3_b = bs_create_bin_raw(
@@ -1874,15 +1887,16 @@ fn remediation_h2_d3_maps_from_list_overflow_floats_bitstrings_and_atom_order_ot
                     size: RawWord::small(3),
                     value: RawWord::small(1),
                 }],
+                &mut 0,
             )
             .unwrap();
             let f_pos0 = ctx.brand_raw(r_pos0);
             let f_neg0 = ctx.brand_raw(r_neg0);
             let f_one_a = ctx.brand_raw(r_one_a);
             let f_one_b = ctx.brand_raw(r_one_b);
-            let bs_1_4 = ctx.brand_raw(r_bs_1_4.term);
-            let bs_1_3_a = ctx.brand_raw(r_bs_1_3_a.term);
-            let bs_1_3_b = ctx.brand_raw(r_bs_1_3_b.term);
+            let bs_1_4 = ctx.brand_raw(r_bs_1_4);
+            let bs_1_3_a = ctx.brand_raw(r_bs_1_3_a);
+            let bs_1_3_b = ctx.brand_raw(r_bs_1_3_b);
 
             let items = [
                 (bs_1_4, 50),
@@ -2114,6 +2128,7 @@ fn remediation_h2_d5_d6_malformed_subbin_empty_args_and_deep_10k_traversal() {
                     size: None,
                     value: bad_sub,
                 }],
+                &mut 0,
             );
             let bad_sub_bv = ctx.brand_raw(bad_sub);
             let r2 = bif_iolist_size(ctx, bad_sub_bv)

@@ -5456,7 +5456,7 @@ impl CoreVm {
                     Arc::clone(&dir),
                     &atoms,
                     Arc::new(move || port_code.current()),
-                    65_536,
+                    dreamvm_core_exec::beam_ops::default_port_limit(),
                     64 * 1024 * 1024,
                 )
                 .with_environment(Arc::clone(&env_store)),

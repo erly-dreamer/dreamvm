@@ -1246,7 +1246,7 @@ const ATOMICS_REF_HEADER: usize = 16;
 const COUNTERS_REF_HEADER: usize = 8;
 
 /// `orig_size` of an `atomics` array of `len` cells (`erts_internal_atomics_new_2`), which
-/// `counters:new/2` also creates without `write_concurrency`.
+/// is also `counters.erl`'s default backend.
 const fn atomics_orig_size(len: usize) -> usize {
     magic_bin_size(ATOMICS_REF_HEADER + len * 8)
 }
@@ -1567,7 +1567,7 @@ impl Default for CounterCacheBlock {
 /// backend of OTP's `counters.erl`. Counters are signed 64-bit and wrap.
 struct CoreCountersRes {
     len: usize,
-    /// The OTP magic binary's `orig_size`, which `counters:info/1` reports as `memory`.
+    /// The OTP magic binary's `orig_size`, which `counters_info/1` reports as `memory`.
     orig_size: usize,
     blocks_per_stripe: usize,
     retired: AtomicBool,
@@ -1575,7 +1575,8 @@ struct CoreCountersRes {
 }
 
 impl CoreCountersRes {
-    fn try_new(len: usize) -> Option<Arc<Self>> {
+    fn try_new(len: usize, schedulers: usize) -> Option<Arc<Self>> {
+        let orig_size = write_concurrency_orig_size(len, schedulers)?;
         let blocks_per_stripe = len.div_ceil(8);
         let total_blocks = blocks_per_stripe.checked_mul(COUNTER_WC_STRIPES)?;
         let mut blocks = Vec::new();
@@ -1627,12 +1628,6 @@ impl CoreCountersRes {
         self.cell(stripe, idx)
             .store(val.wrapping_sub(others), Ordering::Relaxed);
         Some(())
-    }
-
-    /// `counters_info/1`'s `memory`: the magic binary's `orig_size`, the
-    /// `CountersRef` arity word plus its cache lines.
-    fn memory(&self) -> usize {
-        magic_bin_size(COUNTERS_REF_HEADER + self.blocks.len() * 64)
     }
 }
 
@@ -1758,42 +1753,69 @@ fn with_counters<R>(
     })
 }
 
-fn impl_erts_internal_counters_new_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    // `term_to_UWord`: a positive integer too large for a word is a system limit,
-    // anything else that is not a non-negative integer is `badarg`.
-    let Some(term) = args.get(0) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+/// A word as `term_to_UWord` reads it, or the error OTP's caller raises:
+/// `system_limit` for a positive integer wider than a word, `badarg` for
+/// anything that is not a non-negative integer.
+fn counters_uword(
+    env: &CoreBifEnv<'_, '_, '_>,
+    v: BifVal<'_>,
+) -> Result<u64, dreamvm_core_bif::BifErr> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_heap::bigint::read_bigint_view;
+
+    let raw = v.raw();
+    if let Some(s) = raw.as_small() {
+        return u64::try_from(s).map_err(|_| BifErr::BadArg);
+    }
+    let read = env.turn_read();
+    match read_bigint_view(&read, read.brand(raw)) {
+        Some(big) if !big.is_negative && big.limb_count() == 1 => Ok(big.limb(0)),
+        Some(big) if !big.is_negative => Err(BifErr::SystemLimit),
+        _ => Err(BifErr::BadArg),
+    }
+}
+
+/// `erts_internal:counters_new/1`. A raw BIF because the array's `orig_size`,
+/// which its reference charges and `counters_info/1` reports, depends on the
+/// VM's scheduler count.
+fn cbif_erts_internal_counters_new_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_heap::cold_resources::{ResourceDtor, alloc_cold_handle_in_heap};
+
+    let [size_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    let size = match term.as_u64() {
-        Some(0) => return call.raise(CompatExceptionSpec::Badarg),
-        Some(size) => size,
-        None => match term.as_integer_sign_magnitude() {
-            Some((false, _)) => return call.raise(CompatExceptionSpec::SystemLimit),
-            _ => return call.raise(CompatExceptionSpec::Badarg),
-        },
+    let size = match counters_uword(env, *size_v) {
+        Ok(0) => return BifRet::err(BifErr::BadArg),
+        Ok(size) => size,
+        Err(err) => return BifRet::err(err),
     };
-    // OTP's guard, `cnt > ERTS_UWORD_MAX / (sizeof(erts_atomic64_t)*2*ATOMICS_PER_COUNTER)`,
-    // with this array's stripe count.
-    if size > u64::MAX / (8 * 2 * COUNTER_WC_STRIPES as u64) {
-        return call.raise(CompatExceptionSpec::SystemLimit);
+    // OTP's guard, `cnt > ERTS_UWORD_MAX / (sizeof(erts_atomic64_t)*2*ATOMICS_PER_COUNTER)`.
+    let atomics_per_counter = env.schedulers as u64 + 1;
+    if size > u64::MAX / (8 * 2 * atomics_per_counter) {
+        return BifRet::err(BifErr::SystemLimit);
     }
     // An array this host cannot allocate is refused rather than aborting the VM.
     let Some(arc) = usize::try_from(size)
         .ok()
-        .and_then(CoreCountersRes::try_new)
+        .and_then(|len| CoreCountersRes::try_new(len, env.schedulers))
     else {
-        return call.raise(CompatExceptionSpec::SystemLimit);
+        return BifRet::err(BifErr::SystemLimit);
     };
-    call.return_built(|b| {
-        b.resource_with_dtor(CountersSlot(arc), |any| {
-            if let Some(slot) = any.downcast_ref::<CountersSlot>() {
-                slot.0.retired.store(true, Ordering::Release);
-            }
-        })
-    })
+    let orig_size = arc.orig_size;
+    let dtor: ResourceDtor = Box::new(|any| {
+        if let Some(slot) = any.downcast_ref::<CountersSlot>() {
+            slot.0.retired.store(true, Ordering::Release);
+        }
+    });
+    let (cold, _holder) =
+        env.resources
+            .alloc_resource_arc(Arc::new(CountersSlot(arc)), Some(dtor), orig_size);
+    let handle = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
+    BifRet::ok(env.ctx.brand_raw(handle))
 }
 
 fn cbif_erts_internal_counters_get_2<'call>(
@@ -1861,7 +1883,7 @@ fn impl_erts_internal_counters_info_1<'call>(
 ) -> CompatOutcome<'call> {
     let Some((len, memory)) = args
         .get(0)
-        .and_then(|r| r.with_resource::<CountersSlot, _>(|s| (s.0.len, s.0.memory())))
+        .and_then(|r| r.with_resource::<CountersSlot, _>(|s| (s.0.len, s.0.orig_size)))
     else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
@@ -4631,14 +4653,20 @@ register_erl_cbif!(
     true,
 );
 
-register_erl_cbif!(
-    cbif_erts_internal_counters_new_1,
-    impl_erts_internal_counters_new_1,
-    "erts_internal",
-    "counters_new",
-    1,
-    true,
-);
+inventory::submit! {
+    CoreBifRegistration {
+        module: "erts_internal",
+        function: "counters_new",
+        arity: 1,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_erts_internal_counters_new_1,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_erts_internal_counters_new_1"),
+    }
+}
 inventory::submit! {
     CoreBifRegistration {
         module: "erts_internal",
@@ -5079,6 +5107,23 @@ fn impl_erlang_list_to_bitstring_1<'call>(
     if root.is_nil() {
         let empty = alloc_binary_raw(&mut env.ctx.heap, &[]);
         return BifRet::ok(env.ctx.brand_raw(empty));
+    }
+    // `[Bitstring]` is that bitstring itself, not a copy (`list_to_bitstring_bif`).
+    if let Some(&[head, tail]) = env
+        .ctx
+        .heap
+        .object_tail(root, dreamvm_core_word::TAG_CONS)
+        .and_then(|c| c.first_chunk::<2>())
+        && tail.is_nil()
+        && !env
+            .ctx
+            .heap
+            .object_tail(head, TAG_BOXED)
+            .and_then(|t| t.first())
+            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_MATCH_CTX)
+        && unwrap_bit_window_in_heap(&env.ctx.heap, head).is_some()
+    {
+        return BifRet::ok(env.ctx.brand_raw(head));
     }
 
     enum Work {

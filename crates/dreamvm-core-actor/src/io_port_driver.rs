@@ -36,8 +36,8 @@ use crate::kernel::{
 };
 use crate::port_trace::{self, PortTraceEvent, PortTracer};
 
-/// Hard VM-wide port table ceiling (`SystemLimit`).
-pub const MAX_PORTS: usize = 65_536;
+/// Hard VM-wide port table ceiling (`SystemLimit`), OTP's `ERTS_PTAB_MAX_SIZE`.
+pub const MAX_PORTS: usize = 1 << 27;
 /// Hard per-port buffered output/inbound byte ceiling (`SystemLimit`, 64 MiB).
 pub const MAX_PORT_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 /// Default OTP `inet_drv`-compatible high-watermark (bytes).

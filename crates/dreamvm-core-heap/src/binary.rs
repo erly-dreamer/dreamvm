@@ -92,19 +92,29 @@ pub fn alloc_shared_refc_bin_raw(heap: &mut HeapMut<'_>, shared: Arc<TrackedBinB
     alloc_refc_header(heap, byte_len, bin_id)
 }
 
-/// Allocates a uniquely-owned `WritableBin` (`Vec<u8, OriginAlloc<Binary>>`) for `bs_append` loops.
+/// Allocates a uniquely-owned `WritableBin` (`Vec<u8, OriginAlloc<Binary>>`) holding
+/// `initial`, with an allocation of `min_capacity` bytes or more.
 pub fn alloc_writable_bin_raw(
     heap: &mut HeapMut<'_>,
     initial: &[u8],
     min_capacity: usize,
 ) -> RawWord {
-    let cap = min_capacity.max(initial.len()).max(64);
+    let cap = min_capacity.max(initial.len());
     let mut vec: TrackedBinVec = Vec::with_capacity_in(cap, OriginAlloc::new());
     vec.extend_from_slice(initial);
     let byte_len = vec.len();
     let bin_id = heap.bins.alloc_writable(vec);
     heap.note_refc_bin_young(byte_len);
     alloc_refc_header(heap, byte_len, bin_id)
+}
+
+/// `bs_init_writable`: an empty writable binary of `size` bytes, all of them
+/// claimed (`erts_bs_init_writable` sets the apparent size to the allocation).
+pub fn alloc_init_writable_raw(heap: &mut HeapMut<'_>, size: usize) -> RawWord {
+    let vec: TrackedBinVec = Vec::with_capacity_in(size, OriginAlloc::new());
+    let bin_id = heap.bins.alloc_writable(vec);
+    heap.bins.set_apparent(bin_id, size);
+    alloc_refc_header(heap, 0, bin_id)
 }
 
 #[inline(always)]
@@ -506,7 +516,7 @@ pub fn bitstring_referenced_byte_size_raw(
         HDR_REFC_BIN => {
             let byte_len = RawWord::header_payload(orig_hdr);
             Ok(orig_tail.get(1).map_or(byte_len, |id| {
-                heap.bins.charged_bytes(id.0 as u32, byte_len)
+                heap.bins.referenced_bytes(id.0 as u32, byte_len)
             }))
         }
         HDR_HEAP_BIN => Ok(bit_len >> 3),

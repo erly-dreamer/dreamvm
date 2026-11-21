@@ -100,10 +100,16 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   BIF, decoded from ETF, or loaded as a literal.
 - **Binaries, `BsCreateBin`, and bit-syntax matching (`binary`, `bs_create`, `bs_match`).**
   Inline `HeapBin` (`<= 64` bytes), shared `RefcBin` (`Arc<TrackedBinBox>` under
-  `OriginAlloc<Binary>`), growable `WritableBin` (`bs_append`), zero-copy
+  `OriginAlloc<Binary>`), growable `WritableBin` (`bs_append`) with OTP's
+  allocation schedule (`GROW_PROC_BIN_SIZE`, a 256-byte floor for a fresh
+  `append`, `bs_init_writable`'s size hint, an apparent size that pinning on
+  send or ETS insert shrinks to, and `binary:referenced_byte_size/1` reporting
+  the allocation), zero-copy
   `SubBin` windows using `[u8]::subslice_range`, multi-segment `BsCreateBin`
-  construction across integer, float, binary, and UTF-8/16/32 segments with
-  explicit `MAX_BS_CREATE_BYTES` bounds, and 4-word inline `HDR_MATCH_CTX`
+  construction across integer, float, binary, and UTF-8/16/32 segments, in the
+  JIT's order (a size pass, the append step, then a value pass) with its
+  `{Segment, Type, Kind, Value}` failure causes and `BUMP_REDS` copy charges,
+  and explicit `MAX_BS_CREATE_BYTES` bounds, and 4-word inline `HDR_MATCH_CTX`
   (`bs_start_match_raw`, `bs_get_u8_raw`, `bs_get_u16_be_raw`,
   `bs_get_u32_be_raw`, `bs_test_tail_raw`).
 - **Inline `BigInt` and OTP 29 comparison (`bigint`, `compare`, `term_cmp`).**

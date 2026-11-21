@@ -20,7 +20,7 @@ use dreamvm_core_heap::bigint::{
     bigint_bxor, bigint_div, bigint_mul, bigint_neg, bigint_rem, bigint_sub, bigint_to_f64,
     from_sign_and_limbs,
 };
-use dreamvm_core_heap::binary::{alloc_writable_bin_raw, extract_otp_bitstring_raw};
+use dreamvm_core_heap::binary::{alloc_init_writable_raw, extract_otp_bitstring_raw};
 use dreamvm_core_heap::bs_create::{
     BsCreateErr, BsCreateErrKind, BsCreateSeg, BsFailValue, MAX_BS_CREATE_BYTES, bs_create_bin_raw,
 };
@@ -2764,6 +2764,27 @@ pub fn raise_func_info_clause(
         args_list,
         None,
     )
+}
+
+/// The port table size of a node started without `+Q`, as OTP sizes it
+/// (`erts_init_io`, `erts_ptab_init_table`): at least `ERTS_DEFAULT_MAX_PORTS`
+/// (65536), raised to the process's open-file limit, within `ERTS_MIN_PORTS`
+/// and `ERTS_MAX_PORTS`, rounded up to a power of two.
+#[must_use]
+pub fn default_port_limit() -> usize {
+    const PTAB_MAX_SIZE: usize = 1 << 27;
+    #[cfg(unix)]
+    let max_files = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+        .current
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    #[cfg(not(unix))]
+    let max_files = 0;
+    max_files
+        .max(1 << 16)
+        .clamp(1024, PTAB_MAX_SIZE - 1)
+        .next_power_of_two()
+        .min(PTAB_MAX_SIZE)
 }
 
 /// Charges `n` reductions to the running turn. A charge past the end of the slice
@@ -6416,15 +6437,13 @@ pub fn exec_beam_bs_init_writable(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
 ) -> Result<usize, TurnOutcome> {
-    let hint_w = env.regs[0];
-    let cap = match hint_w.as_small() {
-        Some(n) if (0..=MAX_BS_CREATE_BYTES as i64).contains(&n) => (n as usize).max(256),
-        _ => 256,
+    // `erts_bs_init_writable`: a non-negative small hint is the size, anything
+    // else 1024 bytes. A hint past DREAM's binary bound takes the default too.
+    let size = match env.regs[0].as_small() {
+        Some(n) if (0..=MAX_BS_CREATE_BYTES as i64).contains(&n) => n as usize,
+        _ => 1024,
     };
-    let Some((mut bin_w, ov)) = env
-        .heap
-        .with_heap_mut(|h| alloc_writable_bin_raw(h, &[], cap))
-    else {
+    let Some((mut bin_w, ov)) = env.heap.with_heap_mut(|h| alloc_init_writable_raw(h, size)) else {
         return Err(TurnOutcome::fault(FAULT_BAD_INSN));
     };
     if let Some(ov_ref) = ov {
@@ -6544,47 +6563,22 @@ fn finish_bs_create_bin(
         segs.push(resolved);
     }
 
-    // `call_memory` charges an append OTP's words for it.
-    let append = match segs.first() {
-        Some(&BsCreateSeg::Append { private, value, .. })
-            if env.heap.allocation_count.is_some() =>
-        {
-            Some((private, value))
-        }
-        _ => None,
-    };
-    let Some(((ret, charge), ov)) = env.heap.with_heap_mut(|h| {
-        let writable = append.is_some_and(|(_, prefix)| {
-            dreamvm_core_heap::bs_create::append_prefix_writable(h, prefix)
-        });
-        let ret = bs_create_bin_raw(h, &segs);
-        let charge = match (append, ret.as_ref().ok()) {
-            (Some((private, prefix)), Some(created)) => {
-                dreamvm_core_heap::bs_create::append_charge(
-                    h,
-                    private,
-                    writable,
-                    prefix,
-                    created.term,
-                )
-            }
-            _ => 0,
-        };
-        (ret, charge)
-    }) else {
+    let mut copy_reductions = 0u64;
+    let Some((ret, ov)) = env
+        .heap
+        .with_heap_mut(|h| bs_create_bin_raw(h, &segs, &mut copy_reductions))
+    else {
         return Err(TurnOutcome::fault(FAULT_BAD_INSN));
     };
     drop(segs);
-    env.heap.adjust_allocated_words(charge);
+    charge_reductions(env, reds, copy_reductions);
     match ret {
-        Ok(created) => {
-            let mut out_bin = created.term;
+        Ok(mut out_bin) => {
             if let Some(ov_ref) = ov {
                 env.saved_words.push(out_bin);
                 gc_turn_roots(env, Some(&ov_ref), 0);
                 out_bin = env.saved_words.pop().unwrap_or(out_bin);
             }
-            charge_reductions(env, reds, created.reductions);
             write_reg16(env.regs, env.saved_words, dst, out_bin);
             Ok(pc + 1)
         }
@@ -8861,7 +8855,8 @@ fn eval_system_info(
                 .map_or(0, |s| s.live_ports().len() as i64),
         ),
         "ethread_used_tse" => RawWord::small(0),
-        "port_limit" | "ets_limit" => RawWord::small(65_536),
+        "port_limit" => RawWord::small(default_port_limit() as i64),
+        "ets_limit" => RawWord::small(65_536),
         "ets_count" => RawWord::small(0),
         "process_count" => RawWord::small(kctx.map_or(1, |k| k.dir.process_count().max(1) as i64)),
         "process_limit" => RawWord::small(i64::from(
