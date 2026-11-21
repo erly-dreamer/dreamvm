@@ -2419,6 +2419,15 @@ pub fn try_eval_kernel_bif<'code>(
             }
             if target_pid == env.self_pid {
                 ensure_cold_state(env.cold_suspended).group_leader = Some(gl_pid);
+            } else if !kctx.dir.is_alive(target_pid) {
+                // A target that no longer exists is `badarg` (`group_leader_2`).
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
             } else {
                 let det = DetachedTerm::from_owner(env.heap, gl_pid);
                 let _ = kctx
@@ -3447,6 +3456,9 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 return Some(Ok(RawWord::atom(ATOM_TRUE)));
             }
             if target_pid.as_pid().is_some() {
+                if !kctx.dir.is_alive(target_pid) {
+                    return Some(Ok(RawWord::atom(ATOM_BADARG)));
+                }
                 let det = DetachedTerm::from_owner(env.heap, gl_pid);
                 let _ = kctx
                     .dir
@@ -3470,15 +3482,21 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             }
+            let mut status = ATOM_TRUE;
             if target_pid == env.self_pid {
                 ensure_cold_state(env.cold_suspended).group_leader = Some(gl_pid);
             } else if target_pid.as_pid().is_some() {
-                let det = DetachedTerm::from_owner(env.heap, gl_pid);
-                let _ = kctx
-                    .dir
-                    .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det });
+                if kctx.dir.is_alive(target_pid) {
+                    let det = DetachedTerm::from_owner(env.heap, gl_pid);
+                    let _ = kctx
+                        .dir
+                        .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det });
+                } else {
+                    // The reply to a group leader change of a process that is gone.
+                    status = ATOM_BADARG;
+                }
             }
-            let reply = alloc_tuple_gc(env, &[ref_w, RawWord::atom(ATOM_TRUE)]);
+            let reply = alloc_tuple_gc(env, &[ref_w, RawWord::atom(status)]);
             env.mailbox.push_back(reply);
             Some(Ok(RawWord::atom(ATOM_OK)))
         }
