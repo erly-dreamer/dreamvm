@@ -98,21 +98,6 @@ flagged inside a row is tracked in `backlog.md`.
   not on DREAM. `binary:referenced_byte_size/1` and the virtual binary heap
   already use the resource's OTP allocation size on both.
 
-- **`counters:info/1` reports DREAM's own `write_concurrency` memory.** OTP
-  sizes a `write_concurrency` array as one 64-bit atomic per scheduler plus a
-  base value for each counter (`erl_bif_counters.c`), so its `memory` grows with
-  `erlang:system_info(schedulers)`. DREAM's `erts_internal:counters_new/1` has
-  no scheduler count to size by: it keeps a fixed 16 add stripes and reports
-  their size. `size`, the values, the wrap and every error match OTP
-  (`dream_counters_write_concurrency_diff`). Closing the gap means handing the
-  VM's scheduler count to the BIF and striping per scheduler.
-
-- **Some export stubs are not made.** OTP creates a staged export stub for an
-  `M:F/A` nothing exports when `erlang:make_fun/3` runs or a distribution
-  message carries the fun. DREAM makes stubs only for a loaded module's imports
-  and for trusted `binary_to_term/1,2` decodes, so a later `safe` decode of such
-  a fun can be `badarg` on DREAM where OTP accepts it.
-
 - **References decoded with a third id print DREAM's own parts.** A reference
   that arrives through `binary_to_term/1` or distribution keeps its three wire
   ids, but `ref_to_list/1` and `erts_internal:term_to_string/1,2` print the
@@ -246,6 +231,7 @@ of each surface matches pinned OTP:
 | Port tracing edge cases | A port keeps the entry of a tracer that has exited. OTP drops that entry at the port's next event of a flag the entry traces, so a later `trace(Port, true, Flags)` by another tracer leaves only `Flags`; DREAM keeps the union with the old flags. A port's events for a call wait for the end of the caller's turn when the caller already sent its tracer a signal earlier in that turn, and data the port reads back meanwhile can reach the tracer first. Two ports that trace each other differ too: OTP writes each trace frame to the other port as a command it traces in turn, and the pair livelocks, while DREAM does not trace a tracer port's own frame write. | `dream_port_trace_lifecycle_diff` |
 | `system_monitor` `long_gc`, `long_schedule`, `large_heap`, and `long_message_queue` events | The settings are stored and read back exactly, but no event is emitted. | |
 | `save_calls` call history | `process_flag(save_calls, N)` and `process_info(Pid, last_calls)` switch, answer and fail as on OTP, but no call is recorded: `last_calls` is `[]` while the flag is on, where OTP lists the saved `{M, F, A}`, `send`, `'receive'` and `timeout` entries (`save_calls`, erl_trace.c). | `dream_save_calls_diff` |
+| Time warp modes and time offset monitors | Whatever clock policy `+C` selects, `system_info(time_warp_mode)` answers `no_time_warp` and `system_flag(time_offset, finalize)` answers `final`, where OTP 29 answers `multi_time_warp` and `volatile` by default and `single_time_warp` and `preliminary` under `+C single_time_warp`. A time offset monitor never receives `{'CHANGE', Ref, time_offset, clock_service, Offset}`, so finalizing a single time warp delivers nothing. The monitors are not recorded on the process either: `process_info(Pid, monitors)` omits `{time_offset, clock_service}` and `demonitor(Ref, [info])` answers `false`. | `dream_time_offset_monitor_diff` (`no_time_warp`) |
 | `process_display/2` output | It prints DREAM's own frames: instruction-index addresses, `y` registers, and compound terms shown by shape. OTP leaves the format unspecified. | `dream_process_suspend_resume_diff` (return values) |
 
 ### VERIFY: behavior still to prove
