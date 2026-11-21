@@ -112,6 +112,11 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   and exact `f64` conversion. `compare` and `term_cmp` implement iterative,
   stack-bounded OTP 29 exact (`=:=`), arithmetic (`==`), and total term ordering
   (`Number < Atom < Reference < Fun < Port < Pid < Tuple < Map < Nil < List < Bitstring`).
+  Pids, ports and references order as `erts_cmp` orders them across local and
+  remote nodes, in the numbers their wire forms carry: pids by serial, number,
+  then node; ports by number locally and by node across nodes; references by
+  node, then ids from the most significant. Nodes compare by name, then
+  creation, through the node table attached to the VM's `AtomTable`.
 - **Term sizes in OTP's layout (`term_size`).** `otp_term_words` counts the
   words a term occupies in OTP's 64-bit layout as `size_object`
   (`erts_debug:flat_size/1`), `size_shared` (`erts_debug:size_shared/1`), or
