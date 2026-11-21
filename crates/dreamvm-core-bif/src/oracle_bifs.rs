@@ -153,6 +153,12 @@ pub static ORACLE_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
         arity: 2,
         func: cbif_erts_internal_list_to_integer_2,
     },
+    CoreBifEntry {
+        module: "erts_internal",
+        name: "binary_to_integer",
+        arity: 2,
+        func: cbif_erts_internal_binary_to_integer_2,
+    },
     // --- `erts_debug:*` ---
     CoreBifEntry {
         module: "erts_debug",
@@ -1287,6 +1293,56 @@ fn mul_add_limbs(limbs: &mut Vec<u64>, base: u64, digit: u64) {
     if carry > 0 {
         limbs.push(carry as u64);
     }
+}
+
+/// `digits_per_small_lookup` (`big.c`, 64-bit): the most base-`b` digits that
+/// always fit in an OTP small, for `b` in `2..=36`.
+const DIGITS_PER_SMALL: [u8; 35] = [
+    59, 37, 29, 25, 22, 21, 19, 18, 17, 17, 16, 15, 15, 15, 14, 14, 14, 13, 13, 13, 13, 13, 12, 12,
+    12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11,
+];
+
+/// `erts_internal:binary_to_integer(Binary, Base)` (`chars_to_integer` in `big.c`):
+/// the integer, `big` when it may not fit a small (the caller parses it in
+/// Erlang), or `badarg`.
+fn cbif_erts_internal_binary_to_integer_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let atom = |env: &CoreBifEnv<'_, 'call, '_>, name: &str| {
+        BifRet::ok(BifVal::atom(env.atoms.intern(name)))
+    };
+    let Some(base) = args[1].as_small().filter(|b| (2..=36).contains(b)) else {
+        return atom(env, "badarg");
+    };
+    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, args[0].raw()) else {
+        return atom(env, "badarg");
+    };
+    let (neg, digits) = match bytes.split_first() {
+        None => return atom(env, "badarg"),
+        Some((b'-', rest)) => (true, rest),
+        Some((b'+', rest)) => (false, rest),
+        Some(_) => (false, &bytes[..]),
+    };
+    if digits.is_empty() {
+        return atom(env, "badarg");
+    }
+    let digits = match digits.iter().position(|&b| b != b'0') {
+        None => return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(0))),
+        Some(first) => &digits[first..],
+    };
+    if digits.len() > usize::from(DIGITS_PER_SMALL[(base - 2) as usize]) {
+        return atom(env, "big");
+    }
+    let mut value: i64 = 0;
+    for &b in digits {
+        let Some(d) = (b as char).to_digit(base as u32) else {
+            return atom(env, "badarg");
+        };
+        value = value * base + i64::from(d);
+    }
+    let value = if neg { -value } else { value };
+    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(value)))
 }
 
 fn cbif_erts_internal_list_to_integer_2<'call>(
