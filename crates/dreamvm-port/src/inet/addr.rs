@@ -139,6 +139,11 @@ pub(crate) fn encode(addr: &SocketAddrAny, out: &mut Vec<u8>) -> Option<()> {
 
 fn local_path(addr: &SocketAddrAny) -> Option<Vec<u8>> {
     let unix = SocketAddrUnix::try_from(addr.clone()).ok()?;
+    // An unnamed socket (the kernel reports only the family) has an empty path;
+    // rustix spells it as an empty abstract name.
+    if unix.is_unnamed() || unix.abstract_name() == Some(&[]) {
+        return Some(Vec::new());
+    }
     if let Some(name) = unix.abstract_name() {
         let mut path = vec![0];
         path.extend_from_slice(name);
