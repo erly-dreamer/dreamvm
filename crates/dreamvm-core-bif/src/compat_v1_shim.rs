@@ -3999,7 +3999,8 @@ pub fn raise_cold_raw<'call>(class: ExcClass, reason_raw: RawWord) -> BifRet<'ca
 
 /// Declines the call: the interpreter then runs the function's Erlang definition, so a
 /// native fast path can handle the common arguments and leave every other case, and
-/// its exact exceptions, to OTP's own module.
+/// its exact exceptions, to OTP's own module. The function must be listed in
+/// [`crate::registry::CoreBifRegistry::declines_to_erlang`], so the loader keeps its entry.
 #[cold]
 #[inline(never)]
 pub fn decline_call<'call>() -> BifRet<'call> {

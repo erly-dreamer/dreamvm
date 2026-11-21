@@ -605,10 +605,18 @@ impl<'a> LowerCtx<'a> {
         // Patch NIF stub entries (`crypto:hash_nif/2`, `zstd:*_nif`, `zlib:*_nif`, `re:*`, etc.)
         // to `BCallExtOnly` so intra-module local calls (`BCall`/`BCallOnly`) and local funs
         // (`fun compress_stream_nif/3`) dispatch directly to `CoreBifRegistry` in both Interp & JIT.
-        if self.atoms.resolve(self.mod_atom).as_deref() != Some("erlang") {
+        // A fast path that declines some calls keeps the Erlang entry those calls run.
+        let module_name = self.atoms.resolve(self.mod_atom);
+        if module_name.as_deref() != Some("erlang") {
             let mod_atom = self.mod_atom;
             for fd in &functions {
+                let declines = module_name.as_deref().is_some_and(|m| {
+                    self.atoms.resolve(fd.fun_atom).is_some_and(|f| {
+                        dreamvm_core_bif::CoreBifRegistry::declines_to_erlang(m, &f, fd.arity)
+                    })
+                });
                 if on_load_entry_pc != Some(fd.entry_pc)
+                    && !declines
                     && dreamvm_core_bif::CoreBifRegistry::resolve_atoms(
                         self.atoms,
                         mod_atom,

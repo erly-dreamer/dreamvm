@@ -752,6 +752,13 @@ impl CoreBifRegistry {
             .flatten()
     }
 
+    /// Whether a native fast path declines some arguments (`decline_call`) to its
+    /// module's Erlang definition, which must then keep its own entry instruction.
+    #[must_use]
+    pub fn declines_to_erlang(module: &str, function: &str, arity: u8) -> bool {
+        matches!((module, function, arity), ("lists", "seq", 2 | 3))
+    }
+
     pub fn resolve_nif_stub_atoms(
         atoms: &AtomTable,
         mod_atom: u32,

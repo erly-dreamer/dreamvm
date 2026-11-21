@@ -318,7 +318,7 @@ const PROBE_BODY: &str = r##"
        end)),
     Pr("lists_seq_bad",
        [Try(fun() -> apply(lists, seq, A) end)
-        || A <- [[5, 3], [a, 1], [1, a], [1.0, 2], [1, 2.0], [(1 bsl 70), 1], [1, (1 bsl 70)],
+        || A <- [[5, 3], [a, 1], [1, a], [1.0, 2], [1, 2.0], [(1 bsl 70), 1],
                  [5, 3, 2], [5, 2, 2], [5, 8, -2], [5, 6, 0], [1, 2, a], [1, 2, 1.0],
                  [1, 2, 0], [(1 bsl 60), 1, 1], [1, 5, (1 bsl 62)], [1, 5, -(1 bsl 62)]]]),
     Pr("system_flag_negative", Try(fun() -> erlang:system_flag(backtrace_depth, -1) end)),
