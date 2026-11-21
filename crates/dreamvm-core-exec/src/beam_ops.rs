@@ -7236,21 +7236,34 @@ fn eval_binary_to_term_core(
                 local_id: &local_vm_id,
                 cold_table: env.code_server.map(|cs| &cs.resources),
             };
-            // `safe` admits only an export of loaded code or a BIF
-            // (`erts_active_export_entry`).
+            // `safe` admits only an active export entry: loaded code's export, a BIF, or an
+            // activated stub (`erts_active_export_entry`). A trusted decode makes a stub
+            // for any other `M:F/A` (`erts_export_get_or_make_stub`).
             let active_export = |m: u32, f: u32, arity: u32| {
                 u8::try_from(arity).is_ok_and(|arity| {
                     env.code_server
-                        .is_some_and(|cs| cs.resolve_export(m, f, arity).is_some())
+                        .is_some_and(|cs| cs.export_entry_active(m, f, arity))
                         || CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_some()
                 })
+            };
+            let make_stub = |m: u32, f: u32, arity: u32| {
+                if let (Some(cs), Ok(arity)) = (env.code_server, u8::try_from(arity))
+                    && CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_none()
+                {
+                    cs.make_export_stub(m, f, arity);
+                }
+            };
+            let exports = if opts.safe {
+                dreamvm_core_heap::etf_wire::ExportEntries::Active(&active_export)
+            } else {
+                dreamvm_core_heap::etf_wire::ExportEntries::MakeStub(&make_stub)
             };
             dreamvm_etf::core_wire::binary_to_term_to_heap_with_opts(
                 &bytes,
                 h,
                 etf_ctx,
                 opts,
-                Some(&active_export),
+                Some(exports),
             )
         })
         .ok_or((BifErr::BadArg, RawWord::nil()))?;

@@ -4097,6 +4097,9 @@ pub type WhereisLookupFn = Arc<dyn Fn(&str) -> Option<RawWord> + Send + Sync>;
 /// Whether `m:f/arity` (atom indices) names an active export entry of a VM.
 pub type ActiveExportFn = Arc<dyn Fn(u32, u32, u32) -> bool + Send + Sync>;
 
+/// Finds or makes a VM's export entry for `m:f/arity` (atom indices).
+pub type MakeExportStubFn = Arc<dyn Fn(u32, u32, u32) + Send + Sync>;
+
 /// Process-liveness, name-resolution, and detached-slab delivery callbacks supplied
 /// by `CoreVm` to a linked `rustler` compatibility runtime.
 #[doc(hidden)]
@@ -4108,9 +4111,12 @@ pub struct CoreVmRustlerCallbacks {
     pub send_slab: Arc<dyn Fn(RawWord, DetachedTermSlab) -> bool + Send + Sync>,
     /// Wakes a process parked on its dirty NIF job; `false` when it is gone.
     pub dirty_done: Arc<dyn Fn(RawWord) -> bool + Send + Sync>,
-    /// Whether `m:f/arity` (atom indices) is an active export of loaded code or a
-    /// BIF, as safe term decoding requires (`erts_active_export_entry`).
+    /// Whether `m:f/arity` (atom indices) is an active export entry of loaded code, a
+    /// BIF, or an activated stub, as safe term decoding requires (`erts_active_export_entry`).
     pub active_export: ActiveExportFn,
+    /// Stages an export stub for `m:f/arity`, as a trusted decode does
+    /// (`erts_export_get_or_make_stub`).
+    pub make_export_stub: MakeExportStubFn,
     pub local_node: Arc<dyn Fn() -> String + Send + Sync>,
 }
 

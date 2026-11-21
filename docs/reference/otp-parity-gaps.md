@@ -98,6 +98,12 @@ flagged inside a row is tracked in `backlog.md`.
   not on DREAM. `binary:referenced_byte_size/1` and the virtual binary heap
   already use the resource's OTP allocation size on both.
 
+- **Some export stubs are not made.** OTP creates a staged export stub for an
+  `M:F/A` nothing exports when `erlang:make_fun/3` runs or a distribution
+  message carries the fun. DREAM makes stubs only for a loaded module's imports
+  and for trusted `binary_to_term/1,2` decodes, so a later `safe` decode of such
+  a fun can be `badarg` on DREAM where OTP accepts it.
+
 - **References decoded with a third id print DREAM's own parts.** A reference
   that arrives through `binary_to_term/1` or distribution keeps its three wire
   ids, but `ref_to_list/1` and `erts_internal:term_to_string/1,2` print the

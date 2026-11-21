@@ -57,6 +57,15 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `persistent_term` table; copy-on-write `CodeServer` versions keep only the
   snapshot that resolves their modules (`global_literals`), so cloning a version
   copies no literal words.
+- **Export entries and stubs.** `export_entry_active` is OTP's
+  `erts_active_export_entry` for loaded code: an export of a `curr` module, or
+  an active stub. `make_export_stub` is `erts_export_get_or_make_stub`: a stub
+  for an `M:F/A` nothing exports is staged, as OTP places it in the staging
+  export table, and the next code change (a load, `on_load` commit, delete, or
+  purge) makes it active. Loading stages a stub for each import. Trusted
+  `binary_to_term` decodes, including a Rustler NIF's, make stubs, and a `safe`
+  decode admits only an active entry or a public BIF, so a fresh `safe` decode
+  of a private NIF's export is `badarg` until code that names it has loaded.
 - **Function breakpoints (`breakpoints`).** One record per trace session on
   each loaded function, as OTP's `GenericBp`: the `global` and `local` call
   traces with their match specifications, a `meta` trace with its tracer, and

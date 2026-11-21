@@ -11,19 +11,20 @@
 use std::io::Read;
 
 use dreamvm_core_heap::etf_wire::{
-    ActiveExport, DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
+    DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
     EXT_REF_NODE_SLOT_MASK, EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts,
-    IovecMark, LocalFunEncoder, LocalFunWireMeta, MAX_ATOM_CHARACTERS, MAX_BIGINT_BYTES,
-    MAX_ETF_BYTES, MAX_ETF_CONTAINERS, MAX_REF_IDS, RawWordSource, ResolveLocalFunFn, ScalarPair,
-    TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT, TAG_BIT_BINARY_EXT, TAG_EXPORT_EXT,
-    TAG_FLOAT_EXT, TAG_INTEGER_EXT, TAG_LARGE_BIG_EXT, TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT,
-    TAG_MAP_EXT, TAG_NEW_FLOAT_EXT, TAG_NEW_FUN_EXT, TAG_NEW_PID_EXT, TAG_NEW_PORT_EXT,
-    TAG_NEW_REFERENCE_EXT, TAG_NEWER_REFERENCE_EXT, TAG_NIL_EXT, TAG_PID_EXT, TAG_PORT_EXT,
-    TAG_RECORD_EXT, TAG_REFERENCE_EXT, TAG_SMALL_ATOM_EXT, TAG_SMALL_ATOM_UTF8_EXT,
-    TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT, TAG_STRING_EXT, TAG_V4_PORT_EXT,
-    collect_iovec_marks, collect_map_pairs_iter, decode_etf_fast_probe,
-    decode_etf_v131_to_detached, decode_etf_v131_to_heap_checked, encode_etf_fast_probe,
-    encode_etf_v131_with_funs, etf_map_key_cmp, iovec_marks, note_iovec_payload, shift_iovec_marks,
+    ExportEntries, IovecMark, LocalFunEncoder, LocalFunWireMeta, MAX_ATOM_CHARACTERS,
+    MAX_BIGINT_BYTES, MAX_ETF_BYTES, MAX_ETF_CONTAINERS, MAX_REF_IDS, RawWordSource,
+    ResolveLocalFunFn, ScalarPair, TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT,
+    TAG_BIT_BINARY_EXT, TAG_EXPORT_EXT, TAG_FLOAT_EXT, TAG_INTEGER_EXT, TAG_LARGE_BIG_EXT,
+    TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT, TAG_MAP_EXT, TAG_NEW_FLOAT_EXT, TAG_NEW_FUN_EXT,
+    TAG_NEW_PID_EXT, TAG_NEW_PORT_EXT, TAG_NEW_REFERENCE_EXT, TAG_NEWER_REFERENCE_EXT, TAG_NIL_EXT,
+    TAG_PID_EXT, TAG_PORT_EXT, TAG_RECORD_EXT, TAG_REFERENCE_EXT, TAG_SMALL_ATOM_EXT,
+    TAG_SMALL_ATOM_UTF8_EXT, TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT,
+    TAG_STRING_EXT, TAG_V4_PORT_EXT, collect_iovec_marks, collect_map_pairs_iter,
+    decode_etf_fast_probe, decode_etf_v131_to_detached, decode_etf_v131_to_heap_checked,
+    encode_etf_fast_probe, encode_etf_v131_with_funs, etf_map_key_cmp, iovec_marks,
+    note_iovec_payload, shift_iovec_marks,
 };
 use dreamvm_core_heap::region::{HeapMut, pack_bytes_le_into_proc_vec};
 use dreamvm_core_word::{
@@ -462,7 +463,7 @@ pub fn binary_to_term_to_heap_with_opts(
     heap: &mut HeapMut<'_>,
     ctx: EtfContext<'_>,
     opts: CoreBinaryToTermOpts,
-    active_export: Option<ActiveExport<'_>>,
+    exports: Option<ExportEntries<'_>>,
 ) -> Result<CoreDecodedTerm, CoreEtfErr> {
     let decoded = decode_core_dispatch(bytes, ctx.atoms, opts, |v131_bytes, decode_opts| {
         let res = decode_etf_v131_to_heap_checked(
@@ -473,7 +474,7 @@ pub fn binary_to_term_to_heap_with_opts(
             ctx.local_id,
             ctx.cold_table,
             decode_opts,
-            active_export,
+            exports,
         )?;
         Ok(CoreDecodedTerm {
             root: res.root,

@@ -2107,6 +2107,9 @@ pub struct CodeServerShared {
     /// Exports of one module answered by another, set once per VM (see
     /// [`CodeServer::set_export_redirect`]).
     export_redirect: std::sync::OnceLock<ExportRedirect>,
+    /// Export stubs made since the last code change, OTP's staging export table. The next
+    /// code change makes them active ([`CodeServer::export_entry_active`]).
+    staged_export_stubs: std::sync::Mutex<std::collections::HashSet<(u32, u32, u8)>>,
     nif_on_load: std::sync::RwLock<Option<NifOnLoadFn>>,
     /// Packages whose NIF surface DREAM served for a successful `load_nif/2`.
     observed_nif_interceptions: std::sync::Mutex<std::collections::BTreeSet<&'static str>>,
@@ -2225,6 +2228,10 @@ pub struct CodeServer {
     pending_on_load_count: usize,
     /// The literal pool snapshot that resolves every module this version holds.
     global_lit_arc: Arc<[RawWord]>,
+    /// Export stubs of the active code: `M:F/A` entries no loaded module exports, which a
+    /// trusted decode or a loaded module's imports created (`export.c` stub entries).
+    /// Shared between versions until a code change adds to it.
+    active_export_stubs: Arc<std::collections::HashSet<(u32, u32, u8)>>,
     pub shared: Arc<CodeServerShared>,
 }
 
@@ -2287,6 +2294,7 @@ impl CodeServer {
             modules_by_id: Vec::new(),
             module_atoms_by_id: Vec::new(),
             pending_on_load_count: 0,
+            active_export_stubs: Arc::default(),
             global_lit_arc,
             shared: Arc::new(CodeServerShared {
                 mod_gen_epochs,
@@ -2307,6 +2315,7 @@ impl CodeServer {
                 }),
                 real_application_controller: core::sync::atomic::AtomicBool::new(false),
                 export_redirect: std::sync::OnceLock::new(),
+                staged_export_stubs: std::sync::Mutex::new(std::collections::HashSet::new()),
                 nif_on_load: std::sync::RwLock::new(None),
                 observed_nif_interceptions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
                 breakpoints: breakpoints::BreakpointTable::default(),
@@ -3043,6 +3052,43 @@ impl CodeServer {
         }
     }
 
+    /// Whether `M:F/A` has an active export entry (`erts_active_export_entry`): an export
+    /// of loaded code, or a stub that a trusted decode or an import created before the
+    /// last code change. A built-in function's entry is the caller's to check.
+    #[must_use]
+    pub fn export_entry_active(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> bool {
+        self.resolve_export(mod_atom, fun_atom, arity).is_some()
+            || self
+                .active_export_stubs
+                .contains(&(mod_atom, fun_atom, arity))
+    }
+
+    /// Finds or makes the export entry for `M:F/A` (`erts_export_get_or_make_stub`). A new
+    /// stub is staged and becomes active with the next code change, as OTP places stub
+    /// entries in the staging export table.
+    pub fn make_export_stub(&self, mod_atom: u32, fun_atom: u32, arity: u8) {
+        if !self.export_entry_active(mod_atom, fun_atom, arity) {
+            self.staged_export_stubs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((mod_atom, fun_atom, arity));
+        }
+    }
+
+    /// Activates the staged export stubs, as committing the staging code index does.
+    fn commit_export_stubs(&mut self) {
+        let staged = core::mem::take(
+            &mut *self
+                .shared
+                .staged_export_stubs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if !staged.is_empty() {
+            Arc::make_mut(&mut self.active_export_stubs).extend(staged);
+        }
+    }
+
     /// Resolves `(mod_atom, fun_atom, arity)` to `(mod_id, entry_pc)` for public `curr` callers.
     pub fn resolve_export(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> Option<(u32, u32)> {
         let mod_atom = self.redirected_module(mod_atom, fun_atom, arity);
@@ -3129,6 +3175,14 @@ impl CodeServer {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&name_atom);
         }
+        // Loading creates an export entry for each import (`beam_load.c`); OTP commits them
+        // with the code at `finish_loading`.
+        for import in module.imports_table.iter() {
+            if let Ok(arity) = u8::try_from(import.arity) {
+                self.make_export_stub(import.mod_atom, import.fun_atom, arity);
+            }
+        }
+        self.commit_export_stubs();
         let mod_id = self.modules_by_id.len() as u32;
         self.relocate_module_literals(&mut module, mod_id);
 
@@ -3158,6 +3212,7 @@ impl CodeServer {
     /// Commits a staged `pending` module (`curr -> old`, `pending -> curr`), clearing
     /// `MODULE_FLAG_ON_LOAD_PENDING` and bumping both `vm_epoch` and `ModuleEpoch`.
     pub fn commit_on_load(&mut self, name_atom: u32) -> Result<Arc<CodeModule>, CodeLoadError> {
+        self.commit_export_stubs();
         let Some(slot) = self.slots.get_mut(&name_atom) else {
             return Err(CodeLoadError::NoPendingOnLoad);
         };
@@ -3317,6 +3372,7 @@ impl CodeServer {
     /// (`undefined`), and `Err(CodeLoadError::NotPurged)` that `old` is still occupied. A module
     /// that was loaded once keeps its entry, so deleting it again after a purge is `Ok(true)`.
     pub fn delete_module(&mut self, name_atom: u32) -> Result<bool, CodeLoadError> {
+        self.commit_export_stubs();
         // A refused delete leaves the code, and so its breakpoints, in place.
         if self.slots.get(&name_atom).is_some_and(|s| s.old.is_none()) {
             self.forget_breakpoints(name_atom);
@@ -3345,6 +3401,7 @@ impl CodeServer {
 
     /// OTP `code:soft_purge/1`: purges `old` iff `any_lingering(old_mod_id)` returns `false`.
     pub fn soft_purge(&mut self, name_atom: u32, any_lingering: impl FnOnce(u32) -> bool) -> bool {
+        self.commit_export_stubs();
         let Some(slot) = self.slots.get_mut(&name_atom) else {
             return true;
         };
@@ -3372,6 +3429,7 @@ impl CodeServer {
     /// process holding `old_mod_id` with reason `:killed`, drops `old`, and returns `true` iff
     /// at least one lingering process was killed.
     pub fn purge(&mut self, name_atom: u32, kill_lingering: impl FnOnce(u32) -> usize) -> bool {
+        self.commit_export_stubs();
         let Some(slot) = self.slots.get_mut(&name_atom) else {
             return false;
         };
@@ -3526,6 +3584,20 @@ fn shift_lit_ptr(w: RawWord, delta: usize) -> RawWord {
 mod tests {
     use super::*;
     use dreamvm_core_heap::AllocCategory;
+
+    #[test]
+    fn an_export_stub_activates_with_the_next_code_change() {
+        let mut cs = CodeServer::new();
+        let (m, f, a) = (7_001, 7_002, 1);
+        cs.make_export_stub(m, f, a);
+        assert!(
+            !cs.export_entry_active(m, f, a),
+            "a new stub stays staged until code changes"
+        );
+        let _ = cs.delete_module(7_003);
+        assert!(cs.export_entry_active(m, f, a));
+        assert!(!cs.export_entry_active(m, f, a + 1));
+    }
 
     #[test]
     fn code_module_jump_tables_and_drop_guard_on_load_rollback() {

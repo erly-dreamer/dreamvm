@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use dreamvm_core_bif::compat_v1_shim::{ExcClass, await_dirty_bif_ret, raise_cold_raw};
 use dreamvm_core_bif::nif_rustler_bridge::{
     ActiveExportFn, CoreRustlerRuntimeAdapter, CoreVmRustlerCallbacks, CoreVmRustlerLease,
-    DetachedTermSlab,
+    DetachedTermSlab, MakeExportStubFn,
 };
 use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv, RegionOwnerBifExt as _};
 use dreamvm_core_heap::RegionOwner;
@@ -203,10 +203,17 @@ fn lookup_attached_vm_state(resources_key: usize) -> Option<Arc<AttachedCoreVmSt
         .and_then(Weak::upgrade)
 }
 
-/// The active-export check of the VM `domain` serves, when it serves one.
-pub(crate) fn vm_active_export(domain: &CoreResourceDomain) -> Option<ActiveExportFn> {
-    lookup_attached_vm_state(domain.table.table_id())
-        .map(|state| Arc::clone(&state.callbacks.active_export))
+/// The export-table callbacks of the VM `domain` serves, when it serves one: its
+/// active-entry check and its stub maker.
+pub(crate) fn vm_export_entries(
+    domain: &CoreResourceDomain,
+) -> Option<(ActiveExportFn, MakeExportStubFn)> {
+    lookup_attached_vm_state(domain.table.table_id()).map(|state| {
+        (
+            Arc::clone(&state.callbacks.active_export),
+            Arc::clone(&state.callbacks.make_export_stub),
+        )
+    })
 }
 
 fn standalone_domain_for_env(env: &CoreBifEnv<'_, '_, '_>) -> Arc<CoreResourceDomain> {

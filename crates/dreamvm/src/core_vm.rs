@@ -2267,6 +2267,9 @@ fn attach_rustler_lease_to_core_vm(
     let atoms_node = Arc::clone(atoms);
     let dir_dirty = Arc::clone(dir);
     let atoms_export = Arc::clone(atoms);
+    let atoms_stub = Arc::clone(atoms);
+    let stub_view = code_view.clone();
+    let export_view = code_view;
 
     let callbacks = CoreVmRustlerCallbacks {
         atoms: Arc::clone(atoms),
@@ -2311,7 +2314,7 @@ fn attach_rustler_lease_to_core_vm(
         }),
         active_export: Arc::new(move |m, f, arity| {
             u8::try_from(arity).is_ok_and(|arity| {
-                code_view.current().resolve_export(m, f, arity).is_some()
+                export_view.current().export_entry_active(m, f, arity)
                     || dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms(
                         &atoms_export,
                         m,
@@ -2320,6 +2323,19 @@ fn attach_rustler_lease_to_core_vm(
                     )
                     .is_some()
             })
+        }),
+        make_export_stub: Arc::new(move |m, f, arity| {
+            if let Ok(arity) = u8::try_from(arity)
+                && dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms(
+                    &atoms_stub,
+                    m,
+                    f,
+                    arity,
+                )
+                .is_none()
+            {
+                stub_view.current().make_export_stub(m, f, arity);
+            }
         }),
         dirty_done: Arc::new(move |pid| {
             dir_dirty.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)

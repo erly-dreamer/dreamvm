@@ -25,7 +25,7 @@ use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, ResourceArc as ColdResourceArc,
 };
 use dreamvm_core_heap::etf_wire::{
-    ActiveExport, DetachedEtfSlab, EtfDecodeOpts, EtfEncodeOpts, VmIdentity,
+    DetachedEtfSlab, EtfDecodeOpts, EtfEncodeOpts, ExportEntries, VmIdentity,
     decode_etf_v131_to_detached_checked, encode_etf_v131,
 };
 use dreamvm_core_heap::origin_alloc::{Binary as BinaryOrigin, OriginAlloc};
@@ -777,10 +777,9 @@ impl<'a> Env<'a> {
         };
         let domain = self.0.ctx.borrow().domain;
         let cold_table = domain.map(|d| d.table.as_ref());
-        // Safe decoding names only active exports of the VM this env belongs to.
-        let active_export = domain
-            .filter(|_| safe)
-            .and_then(crate::__private::vm_active_export);
+        // A safe decode names only active export entries of the VM this env belongs to;
+        // a trusted one makes a stub entry there for any other export.
+        let vm_exports = domain.and_then(crate::__private::vm_export_entries);
         let mut etf_slab = DetachedEtfSlab::new();
         let consumed = decode_etf_v131_to_detached_checked(
             data,
@@ -790,9 +789,13 @@ impl<'a> Env<'a> {
             &vm_id,
             cold_table,
             opts,
-            active_export
-                .as_deref()
-                .map(|active| active as ActiveExport<'_>),
+            vm_exports.as_ref().map(|(active, make_stub)| {
+                if safe {
+                    ExportEntries::Active(active.as_ref())
+                } else {
+                    ExportEntries::MakeStub(make_stub.as_ref())
+                }
+            }),
         )
         .ok()?
         .bytes_consumed;
