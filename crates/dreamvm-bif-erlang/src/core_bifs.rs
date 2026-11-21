@@ -876,18 +876,6 @@ fn impl_os_set_signal_2<'call>(
 // 3. Checksums, Display, Memory, System Flag, & `code:*` Coverage
 // ============================================================================
 
-fn impl_erlang_md5_1<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(bytes) = args.get(0).and_then(flatten_iodata_ref) else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    let mut ctx = Md5Context::new();
-    ctx.feed(&bytes);
-    call.return_bytes(&ctx.finalize())
-}
-
 fn impl_erlang_md5_init_0<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
@@ -4450,7 +4438,55 @@ register_erl_cbif!(
 );
 
 // Checksums, IO, Memory, System Flag, `code`
-register_erl_cbif!(cbif_md5_1, impl_erlang_md5_1, "erlang", "md5", 1, true,);
+/// `erlang:md5/1`: OTP sums the iodata in slices (`md5_1` in
+/// `erl_bif_chksum.c`), four bytes a reduction in whole 64-byte blocks.
+fn cbif_md5_1<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    let Some(&data) = args.first() else {
+        return BifRet::err(dreamvm_core_bif::BifErr::BadArg);
+    };
+    dreamvm_core_bif::yielding_iodata::checksum_bif(
+        env.ctx,
+        data.raw(),
+        Md5Sum(Md5Context::new()),
+        || Md5Sum(Md5Context::new()),
+    )
+}
+
+inventory::submit! {
+    CoreBifRegistration {
+        module: "erlang",
+        function: "md5",
+        arity: 1,
+        // `md5_1` bills its own work.
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_md5_1,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_md5_1"),
+    }
+}
+
+/// MD5 as OTP's `md5_1` slices it.
+struct Md5Sum(Md5Context);
+
+impl dreamvm_core_bif::yielding_iodata::Checksum for Md5Sum {
+    fn slice_bytes(reductions: u32) -> usize {
+        // One MD5 round (4 bytes) a reduction, rounded down to whole blocks.
+        (4 * reductions as usize) & !0x3f
+    }
+    fn final_reductions(bytes: usize) -> u32 {
+        // The last slice bills the bytes it summed (`BUMP_REDS(BIF_P, res)`).
+        u32::try_from(bytes).unwrap_or(u32::MAX)
+    }
+    fn update(&mut self, bytes: &[u8]) {
+        self.0.feed(bytes);
+    }
+    fn finish(&mut self, heap: &mut dreamvm_core_heap::region::HeapMut<'_>) -> RawWord {
+        dreamvm_core_heap::binary::alloc_binary_raw(heap, &self.0.finalize())
+    }
+}
 register_erl_cbif!(
     cbif_md5_init_0,
     impl_erlang_md5_init_0,
