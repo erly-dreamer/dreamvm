@@ -641,6 +641,9 @@ fn session_destroy(
     drop(registry);
     if destroyed {
         clear_session_on_all_processes(env, kctx, weak_id);
+        if let Some(cs) = env.code_server {
+            cs.clear_session_breakpoints(weak_id);
+        }
     }
     Ok(RawWord::atom(if destroyed {
         ATOM_TRUE

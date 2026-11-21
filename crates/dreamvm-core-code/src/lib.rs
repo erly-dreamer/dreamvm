@@ -1955,9 +1955,12 @@ impl CodeModule {
     }
 }
 
-/// Active call-trace pattern entry installed by `erlang:trace_pattern/2,3`.
+/// One trace session's call-trace pattern on a function: the legacy session's
+/// (`None`) from `erlang:trace_pattern/2,3`, another's from `trace:function/4`.
+/// OTP keeps one generic breakpoint per session (`GenericBp`, `beam_bp.c`).
 #[derive(Clone)]
 pub struct TracePatternEntry {
+    pub session: Option<i64>,
     pub spec: Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>,
     pub local_scope: bool,
 }
@@ -1976,9 +1979,11 @@ pub enum CallCountOp {
     Stop,
 }
 
-/// A function's `call_count` breakpoint (`erts_set_call_count_bif`, `beam_bp.c`).
+/// A session's `call_count` breakpoint on a function (`erts_set_call_count_bif`,
+/// `beam_bp.c`).
 #[derive(Debug)]
 struct CallCounter {
+    session: Option<i64>,
     count: core::sync::atomic::AtomicU64,
     paused: core::sync::atomic::AtomicBool,
 }
@@ -2059,9 +2064,9 @@ pub struct CodeServerShared {
     nif_on_load: std::sync::RwLock<Option<NifOnLoadFn>>,
     /// Packages whose NIF surface DREAM served for a successful `load_nif/2`.
     observed_nif_interceptions: std::sync::Mutex<std::collections::BTreeSet<&'static str>>,
-    trace_patterns: std::sync::RwLock<HashMap<(u32, u32, u8), TracePatternEntry>>,
+    trace_patterns: std::sync::RwLock<HashMap<(u32, u32, u8), Vec<TracePatternEntry>>>,
     has_trace_patterns: core::sync::atomic::AtomicBool,
-    call_counters: std::sync::RwLock<HashMap<(u32, u32, u8), CallCounter>>,
+    call_counters: std::sync::RwLock<HashMap<(u32, u32, u8), Vec<CallCounter>>>,
     has_call_counters: core::sync::atomic::AtomicBool,
     autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
     failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
@@ -2717,10 +2722,13 @@ impl CodeServer {
         self.has_trace_patterns.load(Ordering::Acquire)
     }
 
-    /// Installs or removes a call-trace pattern across all loaded `curr` modules matching
-    /// `(mod_pat, fun_pat, arity_pat)`, returning the number of matched functions.
+    /// Installs or removes `session`'s call-trace pattern across all loaded `curr`
+    /// modules matching `(mod_pat, fun_pat, arity_pat)`, returning the number of
+    /// matched functions.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_trace_pattern(
         &self,
+        session: Option<i64>,
         mod_pat: Option<u32>,
         fun_pat: Option<u32>,
         arity_pat: Option<u8>,
@@ -2748,15 +2756,16 @@ impl CodeServer {
                 }
                 matched += 1;
                 let key = (m_atom, f.fun_atom, f.arity);
+                let entries = guard.entry(key).or_default();
+                entries.retain(|e| e.session != session);
                 if let Some(s) = spec.as_ref() {
-                    guard.insert(
-                        key,
-                        TracePatternEntry {
-                            spec: Arc::clone(s),
-                            local_scope,
-                        },
-                    );
-                } else {
+                    entries.push(TracePatternEntry {
+                        session,
+                        spec: Arc::clone(s),
+                        local_scope,
+                    });
+                }
+                if entries.is_empty() {
                     guard.remove(&key);
                 }
             }
@@ -2768,11 +2777,12 @@ impl CodeServer {
         matched
     }
 
-    /// Applies `op` to the `call_count` breakpoints of every function in a loaded
-    /// `curr` module matching `(mod_pat, fun_pat, arity_pat)`, local or exported,
-    /// returning the number of matched functions.
+    /// Applies `op` to `session`'s `call_count` breakpoints of every function in a
+    /// loaded `curr` module matching `(mod_pat, fun_pat, arity_pat)`, local or
+    /// exported, returning the number of matched functions.
     pub fn set_call_count(
         &self,
+        session: Option<i64>,
         mod_pat: Option<u32>,
         fun_pat: Option<u32>,
         arity_pat: Option<u8>,
@@ -2795,36 +2805,62 @@ impl CodeServer {
                 }
                 matched += 1;
                 let key = (m_atom, f.fun_atom, f.arity);
+                let entries = counters.entry(key).or_default();
+                let own = entries.iter().find(|c| c.session == session);
                 match op {
                     CallCountOp::Start => {
-                        counters.insert(
-                            key,
-                            CallCounter {
-                                count: core::sync::atomic::AtomicU64::new(0),
-                                paused: core::sync::atomic::AtomicBool::new(false),
-                            },
-                        );
+                        entries.retain(|c| c.session != session);
+                        entries.push(CallCounter {
+                            session,
+                            count: core::sync::atomic::AtomicU64::new(0),
+                            paused: core::sync::atomic::AtomicBool::new(false),
+                        });
                     }
                     CallCountOp::Restart => {
-                        if let Some(c) = counters.get(&key) {
+                        if let Some(c) = own {
                             c.count.store(0, Ordering::Relaxed);
                             c.paused.store(false, Ordering::Relaxed);
                         }
                     }
                     CallCountOp::Pause => {
-                        if let Some(c) = counters.get(&key) {
+                        if let Some(c) = own {
                             c.paused.store(true, Ordering::Relaxed);
                         }
                     }
                     CallCountOp::Stop => {
-                        counters.remove(&key);
+                        entries.retain(|c| c.session != session);
                     }
+                }
+                if entries.is_empty() {
+                    counters.remove(&key);
                 }
             }
         }
         self.has_call_counters
             .store(!counters.is_empty(), Ordering::Release);
         matched
+    }
+
+    /// Drops a destroyed session's call-trace patterns and `call_count`
+    /// breakpoints.
+    pub fn clear_session_breakpoints(&self, session: i64) {
+        let mut patterns = self.trace_patterns.write().unwrap();
+        patterns.retain(|_, entries| {
+            entries.retain(|e| e.session != Some(session));
+            !entries.is_empty()
+        });
+        self.has_trace_patterns
+            .store(!patterns.is_empty(), Ordering::Release);
+        drop(patterns);
+        let mut counters = self.call_counters.write().unwrap();
+        counters.retain(|_, entries| {
+            entries.retain(|c| c.session != Some(session));
+            !entries.is_empty()
+        });
+        self.has_call_counters
+            .store(!counters.is_empty(), Ordering::Release);
+        drop(counters);
+        self.bump_trace_barrier_shared();
     }
 
     /// Drops every call-trace pattern and `call_count` breakpoint on `module`.
@@ -2854,47 +2890,61 @@ impl CodeServer {
         if !self.has_call_counters() {
             return;
         }
-        if let Some(c) = self
+        if let Some(entries) = self
             .call_counters
             .read()
             .unwrap()
             .get(&(mod_atom, fun_atom, arity))
-            && !c.paused.load(Ordering::Relaxed)
         {
-            c.count.fetch_add(1, Ordering::Relaxed);
+            for c in entries {
+                if !c.paused.load(Ordering::Relaxed) {
+                    c.count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
-    /// `trace_info(MFA, call_count)`: `None` when the function has no breakpoint,
-    /// else its count (a paused counter keeps its value).
-    pub fn call_count_of(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> Option<u64> {
+    /// `trace_info(MFA, call_count)` for `session`: `None` when the function has
+    /// no breakpoint of that session, else its count (a paused counter keeps its
+    /// value).
+    pub fn call_count_of(
+        &self,
+        session: Option<i64>,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+    ) -> Option<u64> {
         self.call_counters
             .read()
             .unwrap()
-            .get(&(mod_atom, fun_atom, arity))
+            .get(&(mod_atom, fun_atom, arity))?
+            .iter()
+            .find(|c| c.session == session)
             .map(|c| c.count.load(Ordering::Relaxed))
     }
 
+    /// The sessions' call-trace patterns that apply to this call of
+    /// `(mod_atom, fun_atom, arity)`: a `global` pattern applies to external
+    /// calls only.
     #[inline]
-    pub fn lookup_trace_pattern(
+    pub fn lookup_trace_patterns(
         &self,
         mod_atom: u32,
         fun_atom: u32,
         arity: u8,
         is_external_call: bool,
-    ) -> Option<(
-        Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>,
-        bool,
-    )> {
+    ) -> Vec<TracePatternEntry> {
         if !self.has_any_trace_patterns() {
-            return None;
+            return Vec::new();
         }
         let guard = self.trace_patterns.read().unwrap();
-        let entry = guard.get(&(mod_atom, fun_atom, arity))?;
-        if !entry.local_scope && !is_external_call {
-            return None;
-        }
-        Some((Arc::clone(&entry.spec), entry.local_scope))
+        guard
+            .get(&(mod_atom, fun_atom, arity))
+            .into_iter()
+            .flatten()
+            .filter(|e| e.local_scope || is_external_call)
+            .cloned()
+            .collect()
     }
 
     /// Queries `(mod_atom, fun_atom, arity)` for `erlang:trace_info/2`:
@@ -2903,6 +2953,7 @@ impl CodeServer {
     /// `Some(false)` = `global`, `None` = `false`).
     pub fn trace_pattern_info(
         &self,
+        session: Option<i64>,
         mod_atom: u32,
         fun_atom: u32,
         arity: u8,
@@ -2911,11 +2962,10 @@ impl CodeServer {
         let (_, curr_mod) = slot.curr.as_ref()?;
         curr_mod.find_function(fun_atom, arity)?;
         let guard = self.trace_patterns.read().unwrap();
-        if let Some(entry) = guard.get(&(mod_atom, fun_atom, arity)) {
-            Some((Some(entry.local_scope), true))
-        } else {
-            Some((None, false))
-        }
+        let entry = guard
+            .get(&(mod_atom, fun_atom, arity))
+            .and_then(|entries| entries.iter().find(|e| e.session == session));
+        Some(entry.map_or((None, false), |e| (Some(e.local_scope), true)))
     }
 
     /// Per-module `ModuleEpoch` value (`0` if `curr` is `None`, e.g. uninstalled or `delete_module`).

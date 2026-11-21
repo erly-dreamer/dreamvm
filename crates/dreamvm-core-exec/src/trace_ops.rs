@@ -358,23 +358,48 @@ pub fn on_call_traced(
     is_external_call: bool,
     call_depth_for_return: u32,
 ) {
-    let (Some(cs), Some(atoms)) = (env.code_server, env.atoms) else {
+    let Some(cs) = env.code_server else {
         return;
     };
-    let Some((spec, local_pattern)) =
-        cs.lookup_trace_pattern(mod_atom, fun_atom, arity, is_external_call)
-    else {
+    let patterns = cs.lookup_trace_patterns(mod_atom, fun_atom, arity, is_external_call);
+    if patterns.is_empty() {
         return;
-    };
-    // Function patterns here are the legacy session's; a dynamic session's own
-    // function patterns are not stored yet, so its call tracing reports nothing.
-    let Some((_, trace_flags, tracer_pid)) = own_tracers(env, actor_trace_flags::TF_CALL)
-        .into_iter()
-        .find(|&(session, _, _)| session.is_none())
-    else {
-        return;
-    };
+    }
+    // Each session's pattern reports to that session's tracer of this process.
+    let tracers = own_tracers(env, actor_trace_flags::TF_CALL);
+    for pattern in patterns {
+        let Some(&(_, trace_flags, tracer)) = tracers
+            .iter()
+            .find(|&&(session, _, _)| session == pattern.session)
+        else {
+            continue;
+        };
+        trace_call_for_session(
+            env,
+            kctx,
+            &pattern,
+            trace_flags,
+            tracer,
+            (mod_atom, fun_atom, arity),
+            call_depth_for_return,
+        );
+    }
+}
 
+/// One session's `call` event for a call of `mfa`, and its return hook.
+fn trace_call_for_session(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pattern: &dreamvm_core_code::TracePatternEntry,
+    trace_flags: u32,
+    tracer_pid: RawWord,
+    (mod_atom, fun_atom, arity): (u32, u32, u8),
+    call_depth_for_return: u32,
+) {
+    let Some(atoms) = env.atoms else {
+        return;
+    };
+    let (spec, local_pattern) = (&pattern.spec, pattern.local_scope);
     let arity_u = (arity as usize).min(env.regs.len());
     let saved_mark = env.saved_words.len();
     let mut args_list = RawWord::nil();
@@ -463,7 +488,7 @@ pub fn on_call_traced(
         ensure_cold_state(env.cold_suspended)
             .return_trace_frames
             .push(ReturnTraceHook {
-                session: None,
+                session: pattern.session,
                 call_depth: call_depth_for_return,
                 mod_atom,
                 fun_atom,
@@ -1372,9 +1397,34 @@ pub fn try_eval_trace_or_reg_bif<'code>(
                 env.regs[3],
             ))
         }
-        ("erlang", "trace_pattern", 2) => Some(eval_trace_pattern(env, pc, *reds, false)),
+        ("erlang", "trace_pattern", 2) => {
+            let args = [env.regs[0], env.regs[1], RawWord::nil()];
+            Some(eval_trace_pattern(env, pc, *reds, false, None, args))
+        }
         ("erlang" | "erts_internal", "trace_pattern", 3) => {
-            Some(eval_trace_pattern(env, pc, *reds, true))
+            let args = [env.regs[0], env.regs[1], env.regs[2]];
+            Some(eval_trace_pattern(env, pc, *reds, true, None, args))
+        }
+        ("erts_internal", "trace_pattern", 4) => {
+            let Some((weak_id, _)) = crate::system_trace::lookup_session(env, kctx, env.regs[0])
+            else {
+                return Some(Err(raise_session_badarg(
+                    env,
+                    pc,
+                    *reds,
+                    "trace_pattern",
+                    4,
+                )));
+            };
+            let args = [env.regs[1], env.regs[2], env.regs[3]];
+            Some(eval_trace_pattern(
+                env,
+                pc,
+                *reds,
+                true,
+                Some(weak_id),
+                args,
+            ))
         }
         ("erts_internal", "trace_info", 3) if is_event_atom(env, env.regs[1]) => {
             let session = if env.regs[0].as_atom() == env.atoms.map(|a| a.intern("legacy")) {
@@ -1406,7 +1456,24 @@ pub fn try_eval_trace_or_reg_bif<'code>(
             env.regs[0],
             env.regs[1],
         )),
-        ("erlang", "trace_info", 2) => Some(eval_trace_info(env, kctx, pc, *reds)),
+        ("erlang", "trace_info", 2) => {
+            let (subj, item) = (env.regs[0], env.regs[1]);
+            Some(eval_trace_info(env, kctx, pc, *reds, None, subj, item))
+        }
+        ("erts_internal", "trace_info", 3) => {
+            let session = if env.regs[0].as_atom() == env.atoms.map(|a| a.intern("legacy")) {
+                None
+            } else {
+                match crate::system_trace::lookup_session(env, kctx, env.regs[0]) {
+                    Some((weak_id, _)) => Some(weak_id),
+                    None => {
+                        return Some(Err(raise_session_badarg(env, pc, *reds, "trace_info", 3)));
+                    }
+                }
+            };
+            let (subj, item) = (env.regs[1], env.regs[2]);
+            Some(eval_trace_info(env, kctx, pc, *reds, session, subj, item))
+        }
         ("erlang", "seq_trace", 2) => Some(eval_seq_trace(env, kctx, pc, *reds)),
         ("erlang", "seq_trace_info", 1) => Some(eval_seq_trace_info(env, kctx, pc, *reds)),
         ("erlang", "seq_trace_print", 1) => Some(eval_seq_trace_print(env, kctx, false)),
@@ -2100,14 +2167,18 @@ fn eval_session_trace(
     eval_erlang_trace(env, kctx, pc, reds, Some((weak_id, tracer)))
 }
 
+/// `erts_internal:trace_pattern/3,4` for `session` (the legacy session for
+/// `None`). `args` are the call's `MFA`, `MatchSpec` and flag list (`[]` for
+/// `erlang:trace_pattern/2`).
 fn eval_trace_pattern(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
     reds: u32,
     has_flag_list: bool,
+    session: Option<i64>,
+    args: [RawWord; 3],
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
-    let mfa_w = env.regs[0];
-    let ms_w = env.regs[1];
+    let [mfa_w, ms_w, flags_w] = args;
     let (Some(cs), Some(atoms)) = (env.code_server, env.atoms) else {
         return Err(raise_beam_error(
             env,
@@ -2123,7 +2194,7 @@ fn eval_trace_pattern(
     let mut call_trace = false;
     let (mut saw_local, mut saw_global) = (false, false);
     if has_flag_list {
-        let Some(flags) = unpack_proper_list(env.heap, env.regs[2]) else {
+        let Some(flags) = unpack_proper_list(env.heap, flags_w) else {
             return Err(raise_bif_cause(
                 env,
                 pc,
@@ -2292,24 +2363,27 @@ fn eval_trace_pattern(
     };
 
     if let Some(op) = count_op {
-        let matched = cs.set_call_count(mod_pat, fun_pat, arity_pat, op);
+        let matched = cs.set_call_count(session, mod_pat, fun_pat, arity_pat, op);
         if !call_trace {
             return Ok(RawWord::small(matched as i64));
         }
     }
 
-    let matched = cs.set_trace_pattern(mod_pat, fun_pat, arity_pat, local_scope, spec_opt);
+    let matched = cs.set_trace_pattern(session, mod_pat, fun_pat, arity_pat, local_scope, spec_opt);
     Ok(RawWord::small(matched as i64))
 }
 
+/// `erts_internal:trace_info/3` for `session` (the legacy session for `None`):
+/// `Item` of a process, a port, `new_ports` or a function.
 fn eval_trace_info(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
     reds: u32,
+    session: Option<i64>,
+    subj: RawWord,
+    item: RawWord,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
-    let subj = env.regs[0];
-    let item = env.regs[1];
     let Some(atoms) = env.atoms else {
         return Err(raise_beam_error(
             env,
@@ -2343,14 +2417,14 @@ fn eval_trace_info(
         let Some(tracers) = kctx.dir.subsystems().and_then(|s| s.port_tracing(subj)) else {
             return Ok(RawWord::atom(ATOM_UNDEFINED));
         };
-        Some(tracers.into_iter().find(|t| t.session.is_none()))
+        Some(tracers.into_iter().find(|t| t.session == session))
     } else if subj.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("new_ports") {
         Some(
             kctx.dir
                 .trace_registry
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .new_ports_of(None),
+                .new_ports_of(session),
         )
     } else {
         None
@@ -2388,7 +2462,8 @@ fn eval_trace_info(
         let (tflags, tracer) = if subj == env.self_pid {
             env.cold_suspended
                 .as_ref()
-                .map_or((0, None), |c| (c.trace_flags, c.tracer_pid))
+                .and_then(|c| session_entry(c, session))
+                .map_or((0, None), |(flags, tracer)| (flags, Some(tracer)))
         } else {
             (0, None)
         };
@@ -2489,7 +2564,7 @@ fn eval_trace_info(
                 RawWord::atom(ATOM_BADARG),
             ));
         }
-        let Some((traced_opt, has_ms)) = cs.trace_pattern_info(m, f, a) else {
+        let Some((traced_opt, has_ms)) = cs.trace_pattern_info(session, m, f, a) else {
             return Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_UNDEFINED)]));
         };
         return match item_name.as_str() {
@@ -2511,14 +2586,14 @@ fn eval_trace_info(
             }
             "call_count" => {
                 let v = cs
-                    .call_count_of(m, f, a)
+                    .call_count_of(session, m, f, a)
                     .map_or(RawWord::atom(ATOM_FALSE), |n| RawWord::small(n as i64));
                 Ok(alloc_tuple_gc(env, &[item, v]))
             }
             // Every item in `trace_info/2` order, or `false` when the function has
             // no trace and no breakpoint (`function_is_traced`, erl_bif_trace.c).
             "all" => {
-                let count = cs.call_count_of(m, f, a);
+                let count = cs.call_count_of(session, m, f, a);
                 if traced_opt.is_none() && count.is_none() {
                     return Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_FALSE)]));
                 }

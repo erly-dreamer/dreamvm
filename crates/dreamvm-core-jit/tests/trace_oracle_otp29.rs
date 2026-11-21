@@ -282,6 +282,7 @@ fn replay_matchspec_dual(ms_term: Term) -> Vec<String> {
     let f_atom = harness.atoms.intern("classify");
     let spec = compile_ms_term(&harness, &ms_term);
     let matched = harness.code_server.set_trace_pattern(
+        None,
         Some(m_atom),
         Some(f_atom),
         Some(1),
@@ -530,6 +531,7 @@ fn exception_trace_caught_and_uncaught_match_otp29() {
     let spec = compile_ms_term(&harness, &ms_exc);
     assert_eq!(
         harness.code_server.set_trace_pattern(
+            None,
             Some(m_atom),
             Some(f_atom),
             Some(1),
