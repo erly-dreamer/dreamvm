@@ -12,7 +12,7 @@ use dreamvm_core_word::{
 };
 
 use crate::binary::unwrap_bit_window_in_heap;
-use crate::region::HeapMut;
+use crate::region::{HeapMut, decode_header_layout};
 
 /// The largest binary OTP keeps on a process heap (`ERL_ONHEAP_BINARY_LIMIT`).
 const ONHEAP_BINARY_LIMIT: usize = 64;
@@ -206,10 +206,10 @@ pub fn otp_terms_words(
 /// bignum, heap or off-heap binary, map node, native record, local fun, reference,
 /// magic reference or external identity (erl_term.h, erl_bits.h, erl_map.h). A
 /// local reference and a magic reference are three words, an external pid or port
-/// four and an external reference five, or six with four or five ids. None of these
-/// is smaller in OTP than in DREAM. `None` for a sub-binary, an external fun and
-/// a binary too large for a process heap, whose size depends on what they refer to,
-/// and for a header that is not a boxed object's.
+/// four, and an external reference four with one id, five with two or three, and six
+/// with four or five. None of these is smaller in OTP than in DREAM. `None` for a
+/// sub-binary, an external fun and a binary too large for a process heap, whose size
+/// depends on what they refer to, and for a header that is not a boxed object's.
 #[must_use]
 pub fn otp_object_words(hdr: u64) -> Option<usize> {
     let payload = RawWord::header_payload(hdr);
@@ -226,15 +226,13 @@ pub fn otp_object_words(hdr: u64) -> Option<usize> {
         }
         HDR_LOCAL_REF | HDR_COLD_HANDLE => 3,
         // `EXTERNAL_THING_HEAD_SIZE` (3) and the data: a pid's or port's 64 bits, a
-        // reference's `ids / 2 + 1` words, which for the four or five ids DREAM keeps
-        // in its wide layout is three.
+        // reference's `ids / 2 + 1` words, its 32-bit id count and the ids
+        // (`dec_term`, external.c).
         HDR_EXTERNAL_ID => {
             if HeaderWord(hdr).flags() & 0b11 != dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF {
                 4
-            } else if dreamvm_core_word::erly_bridge::external_id_words(hdr) > 2 {
-                6
             } else {
-                5
+                4 + dreamvm_core_word::erly_bridge::external_ref_id_count(hdr) / 2
             }
         }
         _ => return None,
@@ -242,15 +240,15 @@ pub fn otp_object_words(hdr: u64) -> Option<usize> {
 }
 
 /// The words OTP's layout of the heap object with header `hdr` takes beyond DREAM's
-/// (`decode_header_layout`): OTP's flatmap and heap bits carry a size word, its
-/// off-heap binary is an `ErlSubBits` over a `BinRef` (eight words against two),
-/// its sub-binary a five-word `ErlSubBits`, and its refs and magic refs three words
-/// (erl_map.h, erl_bits.h, erl_term.h).
+/// (`decode_header_layout`): [`otp_object_words`] less DREAM's words, and one for a
+/// sub-binary, which OTP keeps as a five-word `ErlSubBits` (erl_bits.h). Zero for
+/// an object OTP does not keep on a process heap, such as an external fun.
 #[must_use]
 pub fn otp_extra_words(hdr: u64) -> u32 {
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_FLATMAP | HDR_HEAP_BIN | HDR_SUB_BIN | HDR_LOCAL_REF | HDR_COLD_HANDLE => 1,
-        HDR_REFC_BIN => 6,
+    let extra = match (otp_object_words(hdr), decode_header_layout(hdr)) {
+        (Some(otp), Some(layout)) => otp.saturating_sub(layout.total_words),
+        _ if hdr & HDR_SUBTAG_MASK == HDR_SUB_BIN => 1,
         _ => 0,
-    }
+    };
+    u32::try_from(extra).unwrap_or(u32::MAX)
 }

@@ -2,8 +2,9 @@
 //!
 //! Some of DREAM's heap objects are smaller than OTP's, which programs can observe
 //! through heap sizes. A flatmap or heap binary has no size word, an off-heap binary
-//! reference is two words where OTP has eight (an `ErlSubBits` over a `BinRef`), and
-//! a reference or magic reference is two words where OTP has three. OTP's heap sizes
+//! reference is two words where OTP has eight (an `ErlSubBits` over a `BinRef`), a
+//! reference or magic reference is two words where OTP has three, and an external
+//! pid, port or reference is two to four words where OTP has four to six. OTP's heap sizes
 //! are visible to programs: `process_info` and `garbage_collection_info` report them,
 //! `max_heap_size` limits them, and they decide whether a minor collection promotes
 //! or falls back to a full sweep, and how large the next heap block is.
@@ -327,7 +328,7 @@ mod tests {
             "ERTS_REF_THING_SIZE"
         );
         // External identities are an `ExternalThing`: a pid four words, a reference
-        // five, or six with the four or five ids of DREAM's wide layout.
+        // four with one id, five with two or three, six with four or five.
         let external = |flags: u64| dreamvm_core_word::HDR_EXTERNAL_ID | (flags << 7);
         let wide_ref = external(2 | (5 << 2) | (1 << 5));
         assert_eq!(
@@ -336,10 +337,47 @@ mod tests {
         );
         assert_eq!(crate::term_size::otp_object_words(external(0)), Some(4));
         assert_eq!(crate::term_size::otp_object_words(external(2)), Some(5));
+        assert_eq!(crate::term_size::otp_object_words(external(2 | (1 << 2))), Some(4));
+        assert_eq!(crate::term_size::otp_object_words(external(2 | (2 << 2))), Some(5));
+        assert_eq!(
+            crate::term_size::otp_object_words(external(2 | (4 << 2) | (1 << 5))),
+            Some(6)
+        );
         assert_eq!(crate::term_size::otp_object_words(wide_ref), Some(6));
         // The tuple's four words and three references at OTP's three.
         assert_eq!(heap.otp_copy_words(tuple), words + 3);
         assert_eq!(heap.otp_copy_words(tuple), 4 + 3 * 3);
+    }
+
+    #[test]
+    fn surviving_and_promoted_external_identities_count_at_otp_size() {
+        let mut heap = RegionOwner::with_capacity(64, 0);
+        let external = |flags: u64| RawWord(dreamvm_core_word::HDR_EXTERNAL_ID | (flags << 7));
+        // An external pid, a one-id reference and a five-id one: two, two and four
+        // words here, four, four and six in OTP.
+        heap.young[..12].copy_from_slice(&[
+            RawWord::tuple_header(3),
+            RawWord::direct(TAG_BOXED, SPACE_YOUNG, 4),
+            RawWord::direct(TAG_BOXED, SPACE_YOUNG, 6),
+            RawWord::direct(TAG_BOXED, SPACE_YOUNG, 8),
+            external(0),
+            RawWord(1),
+            external(2 | (1 << 2)),
+            RawWord(1),
+            external(2 | (5 << 2) | (1 << 5)),
+            RawWord(1),
+            RawWord(2),
+            RawWord(3),
+        ]);
+        heap.young_top = 12;
+        let mut roots = [RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0)];
+        heap.collect_full(&mut roots, None, false);
+        assert_eq!(heap.young_mature_limit, 12);
+        assert_eq!(heap.mature_otp_words(), 4 + 4 + 4 + 6);
+
+        heap.collect_minor(&mut roots, None);
+        assert_eq!(roots[0].ptr_space(), SPACE_OLD);
+        assert_eq!(heap.old_heap_words(), 4 + 4 + 4 + 6);
     }
 
     #[test]

@@ -55,6 +55,22 @@ pub const fn external_id_words(hdr: u64) -> usize {
     }
 }
 
+/// The id count of an external reference with header `hdr`, in either layout. The
+/// compact layout's length of zero, which `dreamvm-core-heap` writes, means three.
+#[inline]
+#[must_use]
+pub const fn external_ref_id_count(hdr: u64) -> usize {
+    let flags = HeaderWord(hdr).flags();
+    let len = ((flags >> EXT_REF_LEN_SHIFT) & EXT_REF_LEN_MASK) as usize;
+    if flags & EXT_REF_FLAG_WIDE != 0 {
+        len
+    } else if len == 0 || len > 3 {
+        3
+    } else {
+        len
+    }
+}
+
 /// The node slot and ids (zero-padded to five) of an external reference in either
 /// layout, with its id count. `None` for anything that is not one.
 #[must_use]
@@ -85,12 +101,10 @@ pub fn external_ref_parts(words: &[RawWord]) -> Option<(NodeSlot, [u32; REF_MAX_
     }
     let payload = hdr.payload() as u64;
     ids[2] = (payload >> 17) as u32;
-    // The compact layout from `dreamvm-core-heap` carries no length (three ids).
-    let len = if len_field == 0 { 3 } else { len_field.min(3) };
     Some((
         NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32),
         ids,
-        len,
+        external_ref_id_count(hdr.0),
     ))
 }
 
