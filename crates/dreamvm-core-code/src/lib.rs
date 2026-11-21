@@ -1961,7 +1961,7 @@ impl CodeModule {
 #[derive(Clone)]
 pub struct TracePatternEntry {
     pub session: Option<i64>,
-    pub spec: Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>,
+    pub spec: Arc<dreamvm_core_heap::match_spec::CompiledTraceMatchSpec>,
     /// The match specification as given, which `trace_info(MFA, match_spec)`
     /// reads back (`MatchSetGetSource`, erl_bif_trace.c); `None` for `true` and
     /// `[]`, which read back as `[]`.
@@ -2738,7 +2738,7 @@ impl CodeServer {
         fun_pat: Option<u32>,
         arity_pat: Option<u8>,
         local_scope: bool,
-        spec: Option<Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>>,
+        spec: Option<Arc<dreamvm_core_heap::match_spec::CompiledTraceMatchSpec>>,
         source: Option<dreamvm_core_heap::ets_full::DetachedRow>,
     ) -> usize {
         let source = source.map(Arc::new);

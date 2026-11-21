@@ -18,11 +18,9 @@ use dreamvm_core_heap::etf_wire::{
     VmIdentity, decode_etf_v131_to_heap, encode_etf_v131_with_funs,
 };
 use dreamvm_core_heap::ets::{ETS_TID_REF_FLAG, EtsRegistry};
-use dreamvm_core_heap::ets_full::{CompiledMatchSpec, CounterOp, EtsTableType};
-use dreamvm_core_heap::flatmap::{
-    alloc_flatmap_keys, alloc_flatmap_sharing_keys, alloc_flatmap_with_descriptor_raw,
-    flatmap_keys_word, share_literal_keys,
-};
+use dreamvm_core_heap::ets_full::{CounterOp, EtsTableType};
+use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
+use dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw;
 use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs, hamt_head_size, map_put_raw};
 use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
 use dreamvm_core_heap::region::{HeapErr, TurnRead, compute_flatmap_flags};
@@ -2846,6 +2844,15 @@ fn cbif_ets_update_element<'call>(
     }
 }
 
+/// The calling process, for the `{self}` and `node()` of a table match spec. This
+/// table path has no node table, so `node()` reads as an unnamed node.
+fn ets_process(env: &CoreBifEnv<'_, '_, '_>) -> LocalProcess {
+    LocalProcess {
+        self_pid: env.self_pid,
+        node: env.atoms.intern("nonode@nohost"),
+    }
+}
+
 fn cbif_ets_select<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -2858,7 +2865,8 @@ fn cbif_ets_select<'call>(
         Ok(ms) => ms,
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    let out = table.select_in_heap(&mut env.ctx.heap, &ms);
+    let process = ets_process(env);
+    let out = table.select_in_heap(&mut env.ctx.heap, &ms, &process);
     BifRet::ok(BifVal::from_raw_unchecked_call(out))
 }
 
@@ -2874,7 +2882,8 @@ fn cbif_ets_select_count<'call>(
         Ok(ms) => ms,
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    let count = table.select_count(&ms);
+    let process = ets_process(env);
+    let count = table.select_count(&ms, &process);
     let out = from_u64(&mut env.ctx.heap, count as u64);
     BifRet::ok(BifVal::from_raw_unchecked_call(out))
 }
@@ -2891,7 +2900,8 @@ fn cbif_ets_select_delete<'call>(
         Ok(ms) => ms,
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    let deleted = table.select_delete(&ms);
+    let process = ets_process(env);
+    let deleted = table.select_delete(&ms, &process);
     let out = from_u64(&mut env.ctx.heap, deleted as u64);
     BifRet::ok(BifVal::from_raw_unchecked_call(out))
 }
@@ -2928,7 +2938,8 @@ fn cbif_ets_match<'call>(
         Ok(ms) => ms,
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    let out = table.select_in_heap(&mut env.ctx.heap, &ms);
+    let process = ets_process(env);
+    let out = table.select_in_heap(&mut env.ctx.heap, &ms, &process);
     BifRet::ok(BifVal::from_raw_unchecked_call(out))
 }
 
@@ -2952,7 +2963,8 @@ fn cbif_ets_match_delete<'call>(
         Ok(ms) => ms,
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    let _ = table.select_delete(&ms);
+    let process = ets_process(env);
+    let _ = table.select_delete(&ms, &process);
     BifRet::ok(BifVal::atom(ATOM_TRUE))
 }
 

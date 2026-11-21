@@ -14,9 +14,8 @@ use dreamvm_core_heap::cold_resources::{
     read_cold_handle, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_exact, beam_eq_exact_in_heap};
-use dreamvm_core_heap::ets_full::{
-    CompiledMatchSpec, CounterOp, EtsTable, EtsTableType, SelectStep, hash_term_exact,
-};
+use dreamvm_core_heap::ets_full::{CounterOp, EtsTable, EtsTableType, SelectStep, hash_term_exact};
+use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::{AllocCategory, Binary, Ets, HeapErr, HeapMut, Processes, RegionOwner};
@@ -58,6 +57,13 @@ fn run_erl(eval: &str) -> String {
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
+
+
+/// These specs use neither `{self}` nor `node()`.
+const NO_PROCESS: LocalProcess = LocalProcess {
+    self_pid: RawWord::nil(),
+    node: 0,
+};
 
 #[test]
 fn cold_resource_table_handles_downcast_magic_ref_and_cr8_1500_chain_plus_panic_isolation() {
@@ -741,7 +747,7 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
 
                 let ms = CompiledMatchSpec::compile_from_heap(heap, &atoms, ms_word).unwrap();
                 let young_before = heap.young_top;
-                let res = tab.select_in_heap(heap, &ms);
+                let res = tab.select_in_heap(heap, &ms, &NO_PROCESS);
                 let items = collect_list_words(heap, res);
                 assert_eq!(items.len(), 1);
                 let row_tail = heap
@@ -763,7 +769,7 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
                 let c_ms_word = heap.alloc_cons(c_clause, RawWord::nil());
                 let c_ms = CompiledMatchSpec::compile_from_heap(heap, &atoms, c_ms_word).unwrap();
                 let y0 = heap.young_top;
-                assert_eq!(tab.select_count(&c_ms), 2);
+                assert_eq!(tab.select_count(&c_ms, &NO_PROCESS), 2);
                 assert_eq!(heap.young_top, y0);
 
                 // Non-matching select allocates ZERO Young words!
@@ -773,7 +779,7 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
                 let miss_ms =
                     CompiledMatchSpec::compile_from_heap(heap, &atoms, miss_ms_word).unwrap();
                 let y1 = heap.young_top;
-                assert_eq!(tab.select_in_heap(heap, &miss_ms), RawWord::nil());
+                assert_eq!(tab.select_in_heap(heap, &miss_ms, &NO_PROCESS), RawWord::nil());
                 assert_eq!(heap.young_top, y1);
 
                 // select_delete where $2 == 30
@@ -782,7 +788,7 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
                 let d_clause = heap.alloc_tuple(&[pat2, d_guards, c_body]);
                 let d_ms_word = heap.alloc_cons(d_clause, RawWord::nil());
                 let d_ms = CompiledMatchSpec::compile_from_heap(heap, &atoms, d_ms_word).unwrap();
-                assert_eq!(tab.select_delete(&d_ms), 1);
+                assert_eq!(tab.select_delete(&d_ms, &NO_PROCESS), 1);
                 assert_eq!(tab.len(), 2);
 
                 // select with limit=1 Continuation
@@ -794,7 +800,7 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
                     CompiledMatchSpec::compile_from_heap(heap, &atoms, all_ms_word).unwrap(),
                 );
                 let mut seen = Vec::new();
-                let mut step = tab.select_limit_in_heap(heap, all_ms, 1).unwrap();
+                let mut step = tab.select_limit_in_heap(heap, all_ms, 1, &NO_PROCESS).unwrap();
                 loop {
                     match step {
                         SelectStep::EndOfTable => break,
@@ -802,7 +808,7 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
                             let ws = collect_list_words(heap, batch);
                             assert_eq!(ws.len(), 1);
                             seen.extend(ws);
-                            step = tab.select_continue_in_heap(heap, &mut cont).unwrap();
+                            step = tab.select_continue_in_heap(heap, &mut cont, &NO_PROCESS).unwrap();
                         }
                     }
                 }
@@ -1017,7 +1023,7 @@ fn ets_full_match_spec_all_guards_repeated_var_bindings_match_object_and_set_tom
                 let clause = heap.alloc_tuple(&[pat, guards, body]);
                 let ms_w = heap.alloc_cons(clause, RawWord::nil());
                 let ms = CompiledMatchSpec::compile_from_heap(heap, &atoms, ms_w).unwrap();
-                let sel_list = tab.select_in_heap(heap, &ms);
+                let sel_list = tab.select_in_heap(heap, &ms, &NO_PROCESS);
                 let selected = collect_list_words(heap, sel_list);
                 assert_eq!(selected.len(), 1);
                 let inner_bindings = collect_list_words(heap, selected[0]);
@@ -1237,7 +1243,7 @@ fn ets_ordered_set_select_continuation_is_key_bound_under_concurrent_mutations()
                     t1.insert_in_heap(heap, r).unwrap();
                 }
                 let SelectStep::Batch(b1_w, mut c1) =
-                    t1.select_limit_in_heap(heap, Arc::clone(&ms), 2).unwrap()
+                    t1.select_limit_in_heap(heap, Arc::clone(&ms), 2, &NO_PROCESS).unwrap()
                 else {
                     panic!("expected batch 1");
                 };
@@ -1248,7 +1254,7 @@ fn ets_ordered_set_select_continuation_is_key_bound_under_concurrent_mutations()
                 assert!(t1.delete_key_in_heap(heap, RawWord::small(10)));
                 assert!(t1.delete_key_in_heap(heap, RawWord::small(20)));
                 let SelectStep::Batch(b2_w, mut c2) =
-                    t1.select_continue_in_heap(heap, &mut c1).unwrap()
+                    t1.select_continue_in_heap(heap, &mut c1, &NO_PROCESS).unwrap()
                 else {
                     panic!("expected batch 2");
                 };
@@ -1257,13 +1263,13 @@ fn ets_ordered_set_select_continuation_is_key_bound_under_concurrent_mutations()
                     vec![RawWord::small(30), RawWord::small(40)]
                 );
                 let SelectStep::Batch(b3_w, mut c3) =
-                    t1.select_continue_in_heap(heap, &mut c2).unwrap()
+                    t1.select_continue_in_heap(heap, &mut c2, &NO_PROCESS).unwrap()
                 else {
                     panic!("expected batch 3");
                 };
                 assert_eq!(collect_list_words(heap, b3_w), vec![RawWord::small(50)]);
                 assert!(matches!(
-                    t1.select_continue_in_heap(heap, &mut c3).unwrap(),
+                    t1.select_continue_in_heap(heap, &mut c3, &NO_PROCESS).unwrap(),
                     SelectStep::EndOfTable
                 ));
 
@@ -1282,7 +1288,7 @@ fn ets_ordered_set_select_continuation_is_key_bound_under_concurrent_mutations()
                     Arc::new(CompiledMatchSpec::compile_from_heap(heap, &atoms, ms2_w).unwrap());
 
                 let SelectStep::Batch(i1_w, mut ic1) =
-                    t2.select_limit_in_heap(heap, ms2, 2).unwrap()
+                    t2.select_limit_in_heap(heap, ms2, 2, &NO_PROCESS).unwrap()
                 else {
                     panic!("expected batch i1");
                 };
@@ -1296,7 +1302,7 @@ fn ets_ordered_set_select_continuation_is_key_bound_under_concurrent_mutations()
                     t2.insert_in_heap(heap, r).unwrap();
                 }
                 let SelectStep::Batch(i2_w, mut ic2) =
-                    t2.select_continue_in_heap(heap, &mut ic1).unwrap()
+                    t2.select_continue_in_heap(heap, &mut ic1, &NO_PROCESS).unwrap()
                 else {
                     panic!("expected batch i2");
                 };
@@ -1305,13 +1311,13 @@ fn ets_ordered_set_select_continuation_is_key_bound_under_concurrent_mutations()
                     vec![RawWord::small(25), RawWord::small(30)]
                 );
                 let SelectStep::Batch(i3_w, mut ic3) =
-                    t2.select_continue_in_heap(heap, &mut ic2).unwrap()
+                    t2.select_continue_in_heap(heap, &mut ic2, &NO_PROCESS).unwrap()
                 else {
                     panic!("expected batch i3");
                 };
                 assert_eq!(collect_list_words(heap, i3_w), vec![RawWord::small(40)]);
                 assert!(matches!(
-                    t2.select_continue_in_heap(heap, &mut ic3).unwrap(),
+                    t2.select_continue_in_heap(heap, &mut ic3, &NO_PROCESS).unwrap(),
                     SelectStep::EndOfTable
                 ));
             })
@@ -1369,7 +1375,7 @@ fn ets_match_spec_guard_tuples_body_exit_leading_zero_vars_and_4limb_bigint_ops_
         };
         let select_vec =
             |heap: &mut HeapMut<'_>, tab: &EtsTable, ms: &CompiledMatchSpec| -> Vec<RawWord> {
-                let list_w = tab.select_in_heap(heap, ms);
+                let list_w = tab.select_in_heap(heap, ms, &NO_PROCESS);
                 collect_list_words(heap, list_w)
             };
 
@@ -1424,7 +1430,7 @@ fn ets_match_spec_guard_tuples_body_exit_leading_zero_vars_and_4limb_bigint_ops_
 
                 let ms_del =
                     compile_clause(heap, pat_g1, &[], &[div_zero, RawWord::atom(ATOM_TRUE)]);
-                assert_eq!(tab.select_delete(&ms_del), 1);
+                assert_eq!(tab.select_delete(&ms_del, &NO_PROCESS), 1);
                 assert!(tab.is_empty());
 
                 // 3. Leading-zero `$01`, `$00` are literal atoms while `$0` is a valid variable

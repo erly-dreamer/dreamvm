@@ -15,7 +15,7 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_code::CallCountOp;
 use dreamvm_core_heap::RegionOwner;
-use dreamvm_core_heap::ets_full::{CompiledTraceMatchSpec, Permissions};
+use dreamvm_core_heap::match_spec::{CompiledTraceMatchSpec, LocalProcess, Permissions};
 use dreamvm_core_heap::region::HeapErr;
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_word::{
@@ -511,9 +511,10 @@ fn trace_call_for_session(
     }
     env.saved_words.push(args_list);
 
+    let process = trace_process(env.self_pid, kctx.dir.local_node_atom(), atoms);
     let outcome = env
         .heap
-        .with_heap_mut(|h| spec.evaluate(args_list, h, Some(atoms), RawWord::atom(ATOM_UNDEFINED)));
+        .with_heap_mut(|h| spec.evaluate(args_list, h, Some(atoms), &process));
     let Some((matched_out, ov)) = outcome else {
         env.saved_words.truncate(saved_mark);
         return;
@@ -929,7 +930,8 @@ pub fn emit_send_trace(
                 let args = alloc_cons_gc(env, msg, RawWord::nil());
                 let to = env.saved_words[base + 1];
                 let args = alloc_cons_gc(env, to, args);
-                match eval_event_ms_in_turn(env, atoms, &ms.compiled, args) {
+                let process = trace_process(env.self_pid, kctx.dir.local_node_atom(), atoms);
+                match eval_event_ms_in_turn(env, atoms, &ms.compiled, args, &process) {
                     None => continue,
                     Some(extra) => extra,
                 }
@@ -948,6 +950,18 @@ pub fn emit_send_trace(
     env.saved_words.truncate(base);
 }
 
+/// The traced process, for the `{self}` and `node()` of a trace match spec.
+fn trace_process(self_pid: RawWord, node_atom: u32, atoms: &AtomTable) -> LocalProcess {
+    LocalProcess {
+        self_pid,
+        node: if node_atom == 0 {
+            atoms.intern("nonode@nohost")
+        } else {
+            node_atom
+        },
+    }
+}
+
 /// Runs a message-event match spec over `args`: `None` when it does not match,
 /// otherwise the `{message, X}` term to append, if any.
 fn eval_event_ms_in_turn(
@@ -955,10 +969,11 @@ fn eval_event_ms_in_turn(
     atoms: &AtomTable,
     spec: &CompiledTraceMatchSpec,
     args: RawWord,
+    process: &LocalProcess,
 ) -> Option<Option<RawWord>> {
     let (outcome, ov) = env
         .heap
-        .with_heap_mut(|h| spec.evaluate(args, h, Some(atoms), RawWord::atom(ATOM_UNDEFINED)))?;
+        .with_heap_mut(|h| spec.evaluate(args, h, Some(atoms), process))?;
     let mut message = outcome.message;
     if let Some(ov_ref) = ov {
         if let Some(m) = message {
@@ -980,6 +995,7 @@ pub fn eval_event_ms_on_heap(
     atoms: &AtomTable,
     spec: &CompiledTraceMatchSpec,
     args: &[RawWord],
+    process: &LocalProcess,
 ) -> Option<Option<RawWord>> {
     ensure_proc_vec_space(&mut heap.young, heap.young_top, 2 * args.len() + 1024);
     let mut list = RawWord::nil();
@@ -991,7 +1007,7 @@ pub fn eval_event_ms_on_heap(
         list = RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_YOUNG, idx);
     }
     let (outcome, ov) =
-        heap.with_heap_mut(|h| spec.evaluate(list, h, Some(atoms), RawWord::atom(ATOM_UNDEFINED)))?;
+        heap.with_heap_mut(|h| spec.evaluate(list, h, Some(atoms), process))?;
     let message = if ov.is_some() { None } else { outcome.message };
     outcome.matched.then_some(message)
 }
@@ -1036,7 +1052,8 @@ pub fn build_receive_trace(
                 } else {
                     RawWord::atom(ATOM_UNDEFINED)
                 };
-                match eval_event_ms_on_heap(heap, atoms, &ms.compiled, &[node, sender, msg_word]) {
+                let process = trace_process(pid, dir.local_node_atom(), atoms);
+                match eval_event_ms_on_heap(heap, atoms, &ms.compiled, &[node, sender, msg_word], &process) {
                     None => continue,
                     Some(extra) => extra,
                 }
@@ -2533,7 +2550,7 @@ fn eval_match_spec_test(
     reds: u32,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
     use dreamvm_core_bif::match_spec::{
-        MatchSpecTestError, ProcessView, SeqTokenView, match_spec_test,
+        MatchSpecTestError, ProcessView, match_spec_test,
     };
     use std::io::Write as _;
 
@@ -2555,7 +2572,7 @@ fn eval_match_spec_test(
         .cold_suspended
         .as_ref()
         .and_then(|c| c.seq_token)
-        .map(|t| SeqTokenView {
+        .map(|t| dreamvm_core_heap::match_spec::SeqToken {
             label: t.label,
             last_count: t.lastcnt as i64,
             serial: t.serial as i64,
@@ -2573,22 +2590,7 @@ fn eval_match_spec_test(
             .collect(),
         });
     let code_server = env.code_server;
-    let remote_node_of = |heap: &dreamvm_core_heap::HeapMut<'_>, w: RawWord| -> Option<u32> {
-        let hdr = heap
-            .object_tail(w, dreamvm_core_word::TAG_BOXED)?
-            .first()?
-            .0;
-        if (hdr & dreamvm_core_word::HDR_SUBTAG_MASK) != dreamvm_core_word::HDR_EXTERNAL_ID {
-            return None;
-        }
-        let payload = RawWord::header_payload(hdr) as u64;
-        let slot = if dreamvm_core_word::HeaderWord(hdr).flags() & 0b11
-            == dreamvm_core_heap::etf_wire::EXT_KIND_REF
-        {
-            (payload & dreamvm_core_heap::etf_wire::EXT_REF_NODE_SLOT_MASK) as u32
-        } else {
-            payload as u32
-        };
+    let node_in_slot = |slot: u32| -> Option<u32> {
         let (name, _) = code_server?
             .nodes
             .resolve(dreamvm_core_word::NodeSlot(slot))?;
@@ -2600,7 +2602,7 @@ fn eval_match_spec_test(
     let view = ProcessView {
         self_pid: env.self_pid,
         node_atom,
-        remote_node_of: &remote_node_of,
+        node_in_slot: &node_in_slot,
         seq_token,
         display: &display,
     };

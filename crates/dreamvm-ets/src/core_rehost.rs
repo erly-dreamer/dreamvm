@@ -16,9 +16,9 @@ use dreamvm_core_heap::bigint::from_u64;
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::ets::ETS_TID_REF_FLAG;
 use dreamvm_core_heap::ets_full::{
-    CompiledMatchSpec, CounterOp, DetachedRow, EtsTable, EtsTableType, SelectContinuation,
-    SelectStep,
+    CounterOp, DetachedRow, EtsTable, EtsTableType, SelectContinuation, SelectStep,
 };
+use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Ets};
 use dreamvm_core_heap::region::{HeapErr, HeapMut};
 use dreamvm_core_word::{
@@ -210,6 +210,14 @@ pub struct CoreEtsTable {
 }
 
 impl CoreEtsTable {
+    /// The calling process, for the `{self}` and `node()` of a match spec.
+    fn process(&self, caller: RawWord) -> LocalProcess {
+        LocalProcess {
+            self_pid: caller,
+            node: self.node_atom,
+        }
+    }
+
     #[inline(always)]
     fn record_ets_delta<R>(&self, f: impl FnOnce() -> R) -> R {
         let before = Ets::live_bytes();
@@ -877,7 +885,7 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        Ok(self.table.select_in_heap(heap, &ms))
+        Ok(self.table.select_in_heap(heap, &ms, &self.process(caller)))
     }
 
     /// `ets:select_reverse/2`.
@@ -896,7 +904,7 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        let list = self.table.select_in_heap(heap, &ms);
+        let list = self.table.select_in_heap(heap, &ms, &self.process(caller));
         if self.table_type == TableType::OrderedSet {
             reverse_cons_list(heap, list)
         } else {
@@ -920,7 +928,7 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        Ok(self.table.select_count(&ms))
+        Ok(self.table.select_count(&ms, &self.process(caller)))
     }
 
     /// `ets:select_delete/2` and `ets:internal_select_delete/2`.
@@ -939,7 +947,7 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        Ok(self.record_ets_delta(|| self.table.select_delete(&ms)))
+        Ok(self.record_ets_delta(|| self.table.select_delete(&ms, &self.process(caller))))
     }
 
     /// `ets:select_replace/2` — atomic match-and-replace preserving the key at `keypos_1based`.
@@ -970,7 +978,7 @@ impl CoreEtsTable {
         }
 
         if self.table_type != TableType::DuplicateBag {
-            let new_list = self.table.select_in_heap(heap, &ms);
+            let new_list = self.table.select_in_heap(heap, &ms, &self.process(caller));
             let new_rows = collect_validated_tuple_list(heap, new_list, self.keypos_1based)?;
             let count = new_rows.len();
             self.record_ets_delta(|| -> Result<(), HeapErr> {
@@ -984,7 +992,7 @@ impl CoreEtsTable {
 
         let pair_ms_word = build_select_replace_pair_ms(heap, atoms, ms_word)?;
         let pair_ms = CompiledMatchSpec::compile_from_heap(heap, atoms, pair_ms_word)?;
-        let matched_pairs_list = self.table.select_in_heap(heap, &pair_ms);
+        let matched_pairs_list = self.table.select_in_heap(heap, &pair_ms, &self.process(caller));
         let pairs = collect_proper_list(heap, matched_pairs_list)?;
         if pairs.is_empty() {
             return Ok(0);
@@ -1044,7 +1052,7 @@ impl CoreEtsTable {
             return Err(HeapErr::BadArg);
         }
         let ms = compile_pattern_ms(heap, atoms, pattern, "$$")?;
-        Ok(self.table.select_in_heap(heap, &ms))
+        Ok(self.table.select_in_heap(heap, &ms, &self.process(caller)))
     }
 
     /// `ets:match_object/2`.
@@ -1087,7 +1095,7 @@ impl CoreEtsTable {
             heap.alloc_cons(clause, RawWord::nil())
         };
         let ms = CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)?;
-        let _ = self.record_ets_delta(|| self.table.select_delete(&ms));
+        let _ = self.record_ets_delta(|| self.table.select_delete(&ms, &self.process(caller)));
         Ok(())
     }
 
@@ -2414,6 +2422,7 @@ impl CoreEtsRegistry {
     pub fn match_spec_run_r_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
+        caller: RawWord,
         atoms: &AtomTable,
         list_word: RawWord,
         cms_word: RawWord,
@@ -2443,7 +2452,14 @@ impl CoreEtsRegistry {
             let wrapped = heap.alloc_tuple(&[item]);
             eval_tab.delete_all_objects();
             eval_tab.insert_in_heap(heap, wrapped)?;
-            let res_list = eval_tab.select_in_heap(heap, &runner_ms);
+            let res_list = eval_tab.select_in_heap(
+                heap,
+                &runner_ms,
+                &LocalProcess {
+                    self_pid: caller,
+                    node: atoms.intern("nonode@nohost"),
+                },
+            );
             if let Some(pair) = heap.object_tail(res_list, TAG_CONS)
                 && let Some(&val) = pair.first()
             {
@@ -2475,7 +2491,7 @@ impl CoreEtsRegistry {
         }
         self.sync_atoms(atoms);
 
-        match table.table.select_limit_in_heap(heap, ms, limit)? {
+        match table.table.select_limit_in_heap(heap, ms, limit, &table.process(caller))? {
             SelectStep::EndOfTable => Ok(end_of_table_word(atoms)),
             SelectStep::Batch(list_w, cont) => {
                 self.finish_forward_select_step(heap, atoms, &table, list_w, cont, limit)
@@ -2507,10 +2523,10 @@ impl CoreEtsRegistry {
         self.sync_atoms(atoms);
 
         if table.table_type == TableType::OrderedSet {
-            return self.step_ordered_reverse_in_heap(heap, atoms, &table, ms, None, limit);
+            return self.step_ordered_reverse_in_heap(heap, atoms, &table, caller, ms, None, limit);
         }
 
-        match table.table.select_limit_in_heap(heap, ms, limit)? {
+        match table.table.select_limit_in_heap(heap, ms, limit, &table.process(caller))? {
             SelectStep::EndOfTable => Ok(end_of_table_word(atoms)),
             SelectStep::Batch(list_w, cont) => {
                 self.finish_forward_select_step(heap, atoms, &table, list_w, cont, limit)
@@ -2549,7 +2565,7 @@ impl CoreEtsRegistry {
                     return Ok(end_of_table_word(atoms));
                 }
                 let limit = *limit;
-                match table.table.select_continue_in_heap(heap, &mut next_cont)? {
+                match table.table.select_continue_in_heap(heap, &mut next_cont, &table.process(caller))? {
                     SelectStep::EndOfTable => Ok(end_of_table_word(atoms)),
                     SelectStep::Batch(list_w, updated) => {
                         let page_len = cons_list_len(heap, list_w);
@@ -2583,6 +2599,7 @@ impl CoreEtsRegistry {
                     heap,
                     atoms,
                     &table,
+                    caller,
                     Arc::clone(ms),
                     last_key.as_ref(),
                     *limit,
@@ -2615,6 +2632,7 @@ impl CoreEtsRegistry {
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
         table: &CoreEtsTable,
+        caller: RawWord,
         ms: Arc<CompiledMatchSpec>,
         anchor: Option<&DetachedRow>,
         limit: usize,
@@ -2650,7 +2668,7 @@ impl CoreEtsRegistry {
             {
                 eval_tab.delete_all_objects();
                 eval_tab.insert_in_heap(heap, row_w)?;
-                let res_list = eval_tab.select_in_heap(heap, &ms);
+                let res_list = eval_tab.select_in_heap(heap, &ms, &table.process(caller));
                 if let Some(res_pair) = heap.object_tail(res_list, TAG_CONS)
                     && let Some(&val_w) = res_pair.first()
                 {
@@ -3174,11 +3192,7 @@ fn parse_match_var_name(name: &str) -> Option<u8> {
         return None;
     }
     let val: usize = rest.parse().ok()?;
-    if val <= dreamvm_core_heap::ets_full::MAX_MATCH_VAR {
-        Some(val as u8)
-    } else {
-        None
-    }
+    u8::try_from(val).ok()
 }
 
 fn pattern_has_no_match_vars(heap: &HeapMut<'_>, atoms: &AtomTable, w: RawWord) -> bool {
@@ -4103,6 +4117,7 @@ pub fn ets_bif_match_spec_run_r<'call>(
     };
     BifRet::from_heap_result(env.ets.match_spec_run_r_in_heap(
         &mut env.ctx.heap,
+        env.self_pid,
         env.atoms,
         list_arg.raw(),
         cms_arg.raw(),

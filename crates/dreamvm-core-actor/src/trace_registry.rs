@@ -73,7 +73,7 @@ pub enum EventPattern {
 #[derive(Clone)]
 pub struct EventMatchSpec {
     pub source: DetachedTerm,
-    pub compiled: Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>,
+    pub compiled: Arc<dreamvm_core_heap::match_spec::CompiledTraceMatchSpec>,
 }
 
 impl core::fmt::Debug for EventMatchSpec {
