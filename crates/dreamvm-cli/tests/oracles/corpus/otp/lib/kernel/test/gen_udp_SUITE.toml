@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 878
+budget_secs = 1007
 
 [[suite]]
 name = "gen_udp_SUITE.erl"
@@ -95,7 +95,7 @@ name = "gen_udp_SUITE.erl"
 "connect" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
-"implicit_inet6" = "skipped"
+"implicit_inet6" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "local_abstract" = "ok"
@@ -105,7 +105,7 @@ name = "gen_udp_SUITE.erl"
 "local_fdopen_unbound" = "ok"
 "local_unbound" = "ok"
 "max_buffer_size" = "ok"
-"open_fd" = "failed"
+"open_fd" = "ok"
 "otp_17492" = "ok"
 "otp_18323_open" = "ok"
 "otp_18323_opts_processing" = "ok"
@@ -162,12 +162,6 @@ name = "gen_udp_SUITE.erl"
 # readable reason at all. An absent reason is never a difference.
 
 [suite.dream_reason]
-"implicit_inet6" = """
-skipped: "Got link local IPv6 address: fe80::5b2f:ac69:da2d:f17b"
-"""
-"open_fd" = """
-failed:{test_case_failed,[[91,[[123,["udp",44,"#Port<pid>",44,[123,["127",44,"0",44,"0",44,"1"],125],44,"46300",44,[91,["68",44,"101",44,"116",44,"32",44,"103",44,"246",44,"114",44,"32",44,"111",44,"110",44,"116",44,"32",44,"110",44,"228",44,"114",44,"32",44,"107",44,"110",44,"111",44,"112",44,"112",44,"97",44,"114",44,"32",44,"98",44,"114",44,"105",44,"115",44,"116",44,"97",44,"46",44,"32",44,"86",44,"97",44,"114",44,"102",44,"246",44,"114",44,"32",44,"115",44,"107",44,"117",44,"108",44,"108",44,"101",44,"32",44,"97",44,"110",44,"110",44,"97",44,"114",44,"115",44,"32",44,"118",44,"229",44,"114",44,"101",44,"110",44,"32",44,"116",44,"118",44,"101",44,"107",44,"97",44,"63"],93]],125]],93]]},[{gen_udp_SUITE,do_open_fd,1321},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
 "otp_19332" = """
 skipped: "Is not running in a Docker"
 """
@@ -199,48 +193,6 @@ skipped: "No link local address"
 # whole text.
 
 [[suite.divergence]]
-case = "implicit_inet6"
-otp = "ok"
-dream = "skipped"
-otp_reason = """
-ok
-"""
-dream_reason = """
-skipped: "Got link local IPv6 address: fe80::5b2f:ac69:da2d:f17b"
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "open_fd"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{test_case_failed,[[91,[[123,["udp",44,"#Port<pid>",44,[123,["127",44,"0",44,"0",44,"1"],125],44,"46300",44,[91,["68",44,"101",44,"116",44,"32",44,"103",44,"246",44,"114",44,"32",44,"111",44,"110",44,"116",44,"32",44,"110",44,"228",44,"114",44,"32",44,"107",44,"110",44,"111",44,"112",44,"112",44,"97",44,"114",44,"32",44,"98",44,"114",44,"105",44,"115",44,"116",44,"97",44,"46",44,"32",44,"86 ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
 case = "read_packets"
 otp = "ok"
 dream = "failed"
@@ -252,13 +204,12 @@ failed: testcase_aborted_or_killed,unknown_location
 """
 classification = "ADDRESS"
 note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
+The case sends 30000 datagrams and counts how many the receiving port
+delivers per read with `{read_packets, N}`, tracing the port's sends; DREAM's
+run is aborted by the timetrap before it reports.
 
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
+ADDRESS. udp_inet's read_packets batching, or the port send tracing the case
+observes it through, does not finish as OTP's does.
 """
 
 [[suite.divergence]]
@@ -273,11 +224,10 @@ failed: testcase_aborted_or_killed,unknown_location
 """
 classification = "ADDRESS"
 note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
+The case starts a peer node with `-kernel inet_default_udp_options` and
+reads the resulting buffer and recbuf over rpc; DREAM's run is aborted by the
+timetrap before it reports.
 
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
+ADDRESS. The peer start with kernel options, or the default options it applies
+to udp_inet, does not complete as OTP's does.
 """

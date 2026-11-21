@@ -83,11 +83,11 @@ name = "inet_SUITE.erl"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "gethostnative_debug_level" = "skipped"
-"gethostnative_parallell" = "skipped"
+"gethostnative_parallell" = "ok"
 "gethostnative_soft_restart" = "skipped"
-"getif" = "failed"
-"getif_ifr_name_overflow" = "failed"
-"getifaddrs" = "failed"
+"getif" = "ok"
+"getif_ifr_name_overflow" = "ok"
+"getifaddrs" = "ok"
 "getservbyname_overflow" = "ok"
 "host_and_addr" = "skipped"
 "hosts_file_quirks" = "ok"
@@ -104,7 +104,7 @@ name = "inet_SUITE.erl"
 "parse_strict_address" = "ok"
 "simple_bind_to_device" = "skipped"
 "simple_bind_to_device_open" = "skipped"
-"simple_netns" = "failed"
+"simple_netns" = "ok"
 "simple_netns_open" = "ok"
 "socknames_sctp" = "skipped"
 "socknames_tcp" = "ok"
@@ -116,7 +116,7 @@ name = "inet_SUITE.erl"
 "t_gethostbyname" = "skipped"
 "t_gethostbyname_empty" = "ok"
 "t_gethostbyname_v6" = "skipped"
-"t_gethostnative" = "failed"
+"t_gethostnative" = "ok"
 
 # What DREAM SAID about each case it did not pass, normalised.
 #
@@ -143,20 +143,8 @@ name = "inet_SUITE.erl"
 "gethostnative_debug_level" = """
 auto_skipped:{require_failed,{not_available,test_hosts}}
 """
-"gethostnative_parallell" = """
-skipped: "Not running native gethostbyname"
-"""
 "gethostnative_soft_restart" = """
 auto_skipped:{require_failed,{not_available,test_hosts}}
-"""
-"getif" = """
-failed:{function_clause,[{inet,do_getiflist2,[inet,#Ref<>],[{file,"inet.erl"},{line,1990}]},{inet,inet_withsocket,2,[{file,"inet.erl"},{line,2399}]},{inet_SUITE,do_getif2,2,[{file,"inet_SUITE.erl"},{line,1751}]},{inet_SUITE,do_getif,2,[{file,"inet_SUITE.erl"},{line,1721}]},{inet_SUITE,getif,1,[{file,"inet_SUITE.erl"},{line,1659}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet,do_getiflist2,1990},{inet,inet_withsocket,2399},{inet_SUITE,do_getif2,1751},{inet_SUITE,do_getif,1721},{inet_SUITE,getif,1659},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"getif_ifr_name_overflow" = """
-failed:{{badmatch,{error,einval}},[{inet_SUITE,do_getif_ifr_name_overflow,1,[{file,"inet_SUITE.erl"},{line,1809}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet_SUITE,do_getif_ifr_name_overflow,1809},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"getifaddrs" = """
-failed:{function_clause,[{prim_inet,getifaddrs,[#Ref<>],[{file,"prim_inet.erl"},{line,1108}]},{inet,inet_withsocket,2,[{file,"inet.erl"},{line,2399}]},{inet_SUITE,do_getifaddrs2,1,[{file,"inet_SUITE.erl"},{line,1846}]},{inet_SUITE,do_getifaddrs,1,[{file,"inet_SUITE.erl"},{line,1827}]},{inet_SUITE,getifaddrs,1,[{file,"inet_SUITE.erl"},{line,1822}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{prim_inet,getifaddrs,1108},{inet,inet_withsocket,2399},{inet_SUITE,do_getifaddrs2,1846},{inet_SUITE,do_getifaddrs,1827},{inet_SUITE,getifaddrs,1822},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "host_and_addr" = """
 auto_skipped:{require_failed,{not_available,test_hosts}}
@@ -165,16 +153,13 @@ auto_skipped:{require_failed,{not_available,test_hosts}}
 auto_skipped:{require_failed,{not_available,test_host_ipv4_only}}
 """
 "parse_address" = """
-failed:{{badmatch,{error,einval}},[{inet_SUITE,t_parse_address,3,[{file,"inet_SUITE.erl"},{line,936}]},{inet_SUITE,parse_address,1,[{file,"inet_SUITE.erl"},{line,914}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet_SUITE,t_parse_address,936},{inet_SUITE,parse_address,914},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed:{{badmatch,{error,einval}},[{inet_SUITE,t_parse_address,3,[{file,"inet_SUITE.erl"},{line,936}]},{inet_SUITE,parse_address,1,[{file,"inet_SUITE.erl"},{line,918}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet_SUITE,t_parse_address,936},{inet_SUITE,parse_address,918},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "simple_bind_to_device" = """
 skipped: "insufficient capabilities,CAP_NET_RAW not granted"
 """
 "simple_bind_to_device_open" = """
 skipped: "insufficient capabilities,CAP_NET_RAW not granted"
-"""
-"simple_netns" = """
-failed:{{badmatch,{ok,[]}},[{inet_SUITE,jog_netns_opt,1,[{file,"inet_SUITE.erl"},{line,2319}]},{inet_SUITE,simple_netns,1,[{file,"inet_SUITE.erl"},{line,2298}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet_SUITE,jog_netns_opt,2319},{inet_SUITE,simple_netns,2298},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "socknames_sctp" = """
 skipped: not_implemented_yet
@@ -197,9 +182,6 @@ auto_skipped:{require_failed,{not_available,test_host_ipv4_only}}
 "t_gethostbyname_v6" = """
 auto_skipped:{require_failed,{not_available,test_host_ipv6_only}}
 """
-"t_gethostnative" = """
-failed:{could_not_start_server,inet_gethost_native},[{inet_gethost_native,ensure_started,570},{inet_gethost_native,getit,517},{inet_SUITE,t_gethostnative,1081},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
@@ -219,109 +201,6 @@ failed:{could_not_start_server,inet_gethost_native},[{inet_gethost_native,ensure
 # whole text.
 
 [[suite.divergence]]
-case = "gethostnative_parallell"
-otp = "ok"
-dream = "skipped"
-otp_reason = """
-ok
-"""
-dream_reason = """
-skipped: "Not running native gethostbyname"
-"""
-classification = "VERIFY"
-note = """
-The native host resolver is not there. `t_gethostnative` fails with
-`{could_not_start_server, inet_gethost_native}` and `gethostnative_parallell`
-skips with `"Not running native gethostbyname"`, which is the suite's own gate
-when that server is absent.
-
-`inet_gethost_native` is C BEAM's external `inet_gethost` port program, and
-DREAM resolves names in Rust rather than by spawning it. That makes the two
-rows a question about which of these the project owns: the RESOLUTION
-behaviour, which is parity surface, or the port program's existence, which is
-an implementation detail no `.beam` file should depend on.
-
-VERIFY. What is known: DREAM resolves hosts through its own path, and the
-neighbouring resolver cases in this suite pass. What is not known, and what
-settles this, is whether anything observable through `inet`'s documented API
-differs when the native server is absent; if nothing does, these become an
-intentional deviation rather than a gap.
-"""
-
-[[suite.divergence]]
-case = "getif"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{function_clause,[{inet,do_getiflist2,[inet,#Ref<>],[{file,"inet.erl"},{line,1990}]},{inet,inet_withsocket,2,[{file,"inet.erl"},{line,2399}]},{inet_SUITE,do_getif2,2,[{file,"inet_SUITE.erl"},{line,1751}]},{inet_SUITE,do_getif,2,[{file,"inet_SUITE.erl"},{line,1721}]},{inet_SUITE,getif,1,[{file,"inet_SUITE.erl"},{line,1659}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_ ...
-"""
-classification = "ADDRESS"
-note = """
-`prim_inet` has no implementation for the interface enumeration these cases
-need. `getifaddrs` dies on `no function clause matching
-prim_inet:getifaddrs(#Ref<...>)` (`prim_inet.erl:1108`) and `getif` on
-`inet:do_getiflist2(inet, #Ref<...>)` (`inet.erl:1990`). Both are the clause
-that handles a socket-like handle: DREAM is passing something the upstream
-module has no clause for, so the failure is at the boundary between DREAM's
-`inet` shim and OTP's own `inet` and `prim_inet` code, not inside either.
-
-ADDRESS. `inet:getifaddrs/0` is how a program finds its own addresses, so this
-is reachable from ordinary code rather than only from the suite.
-"""
-
-[[suite.divergence]]
-case = "getif_ifr_name_overflow"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{{badmatch,{error,einval}},[{inet_SUITE,do_getif_ifr_name_overflow,1,[{file,"inet_SUITE.erl"},{line,1809}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet_SUITE,do_getif_ifr_name_overflow,1809},{test_server,ts_tc,1799},{t ...
-"""
-classification = "ADDRESS"
-note = """
-Three separate `inet` option and address gaps that share only the module.
-
-`parse_address` gets `{error, einval}` where OTP parses the address
-(`inet_SUITE.erl:936`), so an address literal DREAM rejects is one OTP accepts.
-`getif_ifr_name_overflow` gets the same `{error, einval}` for the
-oversize-interface-name case it is probing. `simple_netns` gets `{ok, []}`
-where the case wants the `netns` option echoed back
-(`inet_SUITE.erl:2319`), so the option is accepted and then not reported.
-
-ADDRESS, and the first of the three is the one that matters outside the suite:
-`inet:parse_address/1` is ordinary user-facing API.
-"""
-
-[[suite.divergence]]
-case = "getifaddrs"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{function_clause,[{prim_inet,getifaddrs,[#Ref<>],[{file,"prim_inet.erl"},{line,1108}]},{inet,inet_withsocket,2,[{file,"inet.erl"},{line,2399}]},{inet_SUITE,do_getifaddrs2,1,[{file,"inet_SUITE.erl"},{line,1846}]},{inet_SUITE,do_getifaddrs,1,[{file,"inet_SUITE.erl"},{line,1827}]},{inet_SUITE,getifaddrs,1,[{file,"inet_SUITE.erl"},{line,1822}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{li ...
-"""
-classification = "ADDRESS"
-note = """
-`prim_inet` has no implementation for the interface enumeration these cases
-need. `getifaddrs` dies on `no function clause matching
-prim_inet:getifaddrs(#Ref<...>)` (`prim_inet.erl:1108`) and `getif` on
-`inet:do_getiflist2(inet, #Ref<...>)` (`inet.erl:1990`). Both are the clause
-that handles a socket-like handle: DREAM is passing something the upstream
-module has no clause for, so the failure is at the boundary between DREAM's
-`inet` shim and OTP's own `inet` and `prim_inet` code, not inside either.
-
-ADDRESS. `inet:getifaddrs/0` is how a program finds its own addresses, so this
-is reachable from ordinary code rather than only from the suite.
-"""
-
-[[suite.divergence]]
 case = "parse_address"
 otp = "ok"
 dream = "failed"
@@ -329,7 +208,7 @@ otp_reason = """
 ok
 """
 dream_reason = """
-failed:{{badmatch,{error,einval}},[{inet_SUITE,t_parse_address,3,[{file,"inet_SUITE.erl"},{line,936}]},{inet_SUITE,parse_address,1,[{file,"inet_SUITE.erl"},{line,914}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet_SUITE,t_pars ...
+failed:{{badmatch,{error,einval}},[{inet_SUITE,t_parse_address,3,[{file,"inet_SUITE.erl"},{line,936}]},{inet_SUITE,parse_address,1,[{file,"inet_SUITE.erl"},{line,918}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet_SUITE,t_pars ...
 """
 classification = "ADDRESS"
 note = """
@@ -344,59 +223,4 @@ where the case wants the `netns` option echoed back
 
 ADDRESS, and the first of the three is the one that matters outside the suite:
 `inet:parse_address/1` is ordinary user-facing API.
-"""
-
-[[suite.divergence]]
-case = "simple_netns"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{{badmatch,{ok,[]}},[{inet_SUITE,jog_netns_opt,1,[{file,"inet_SUITE.erl"},{line,2319}]},{inet_SUITE,simple_netns,1,[{file,"inet_SUITE.erl"},{line,2298}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{inet_SUITE,jog_netns_opt, ...
-"""
-classification = "ADDRESS"
-note = """
-Three separate `inet` option and address gaps that share only the module.
-
-`parse_address` gets `{error, einval}` where OTP parses the address
-(`inet_SUITE.erl:936`), so an address literal DREAM rejects is one OTP accepts.
-`getif_ifr_name_overflow` gets the same `{error, einval}` for the
-oversize-interface-name case it is probing. `simple_netns` gets `{ok, []}`
-where the case wants the `netns` option echoed back
-(`inet_SUITE.erl:2319`), so the option is accepted and then not reported.
-
-ADDRESS, and the first of the three is the one that matters outside the suite:
-`inet:parse_address/1` is ordinary user-facing API.
-"""
-
-[[suite.divergence]]
-case = "t_gethostnative"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{could_not_start_server,inet_gethost_native},[{inet_gethost_native,ensure_started,570},{inet_gethost_native,getit,517},{inet_SUITE,t_gethostnative,1081},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-classification = "VERIFY"
-note = """
-The native host resolver is not there. `t_gethostnative` fails with
-`{could_not_start_server, inet_gethost_native}` and `gethostnative_parallell`
-skips with `"Not running native gethostbyname"`, which is the suite's own gate
-when that server is absent.
-
-`inet_gethost_native` is C BEAM's external `inet_gethost` port program, and
-DREAM resolves names in Rust rather than by spawning it. That makes the two
-rows a question about which of these the project owns: the RESOLUTION
-behaviour, which is parity surface, or the port program's existence, which is
-an implementation detail no `.beam` file should depend on.
-
-VERIFY. What is known: DREAM resolves hosts through its own path, and the
-neighbouring resolver cases in this suite pass. What is not known, and what
-settles this, is whether anything observable through `inet`'s documented API
-differs when the native server is absent; if nothing does, these become an
-intentional deviation rather than a gap.
 """

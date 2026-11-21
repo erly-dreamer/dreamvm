@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 235
+budget_secs = 255
 
 [[suite]]
 name = "gen_tcp_api_SUITE.erl"
@@ -80,10 +80,10 @@ name = "gen_tcp_api_SUITE.erl"
 "t_accept_timeout" = "ok"
 "t_connect_bad" = "ok"
 "t_connect_src_port" = "ok"
-"t_connect_timeout" = "failed"
+"t_connect_timeout" = "ok"
 "t_fdconnect" = "skipped"
 "t_fdopen" = "ok"
-"t_implicit_inet6" = "skipped"
+"t_implicit_inet6" = "ok"
 "t_local_abstract" = "ok"
 "t_local_basic" = "ok"
 "t_local_fdopen" = "ok"
@@ -128,76 +128,9 @@ name = "gen_tcp_api_SUITE.erl"
 # readable reason at all. An absent reason is never a difference.
 
 [suite.dream_reason]
-"t_connect_timeout" = """
-failed:{could_not_start_server,inet_gethost_native},[{inet_gethost_native,ensure_started,570},{inet_gethost_native,getit,517},{inet,gethostbyname_tm_native,3813},{gen_tcp_api_SUITE,unused_ip,2024},{gen_tcp_api_SUITE,do_connect_timeout,406},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
-"""
 "t_fdconnect" = """
 skipped: "failed loading util nif lib"
 """
-"t_implicit_inet6" = """
-skipped: "Listen failed: einval"
-"""
 "t_simple_link_local_sockaddr_in_send_recv" = """
 skipped: "No link local address: no_address"
-"""
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-#
-# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
-# engines failed, or both skipped, for two different reasons --
-# `otp_reason` and `dream_reason` are the two answers. Same verdict is
-# not agreement: `{undef,...}` where the reference says
-# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
-# verdict.
-#
-# Reasons are normalised before they are compared and recorded: pids,
-# refs, ports, funs, filesystem paths and node names are replaced by
-# their class, because the harness varies those between the two runs by
-# construction. Everything else is the engine speaking and is kept. A
-# reason ending in ` ...` is cut for length; the comparison used the
-# whole text.
-
-[[suite.divergence]]
-case = "t_connect_timeout"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{could_not_start_server,inet_gethost_native},[{inet_gethost_native,ensure_started,570},{inet_gethost_native,getit,517},{inet,gethostbyname_tm_native,3813},{gen_tcp_api_SUITE,unused_ip,2024},{gen_tcp_api_SUITE,do_connect_timeout,406},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
-"""
-classification = "ADDRESS"
-note = """
-The case expects a connection attempt to time out, but under DREAM `gen_tcp:connect` receives an immediate `econnrefused` instead, causing the test suite helper to skip the case with `"Not tested -- got error econnrefused"`.
-
-ADDRESS. Like the other `gen_tcp_api_SUITE` rows, TCP socket option handling and connection state transitions differ from C BEAM.
-"""
-
-[[suite.divergence]]
-case = "t_implicit_inet6"
-otp = "ok"
-dream = "skipped"
-otp_reason = """
-ok
-"""
-dream_reason = """
-skipped: "Listen failed: einval"
-"""
-classification = "ADDRESS"
-note = """
-Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
-not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
-`t_local_fdopen`, `t_local_fdopen_listen`), three with
-`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
-`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
-`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
-the case wants the source port it asked for, so a bound source port is being
-ignored rather than refused.
-
-ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
-are both the address family, and they line up with the `prim_inet:open/3,4`
-DEFERRED row the register already carries; `t_connect_src_port` does not, and
-is the one silent wrong answer here.
 """

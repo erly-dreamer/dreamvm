@@ -20,7 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6836 cases. **5872 actually compared**, of which 4363 agree with C BEAM. 74 suites are fully compared and fully agreeing.
+268 suites, 6836 cases. **5872 actually compared**, of which 4373 agree with C BEAM. 74 suites are fully compared and fully agreeing.
 
 **964 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -159,16 +159,16 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `file_SUITE.erl` | `lib/kernel/test/file_SUITE.erl` | 95 | 92 | 83 | 9 | 3 |
 | `file_name_SUITE.erl` | `lib/kernel/test/file_name_SUITE.erl` | 7 | 7 | 6 | 1 | 0 |
 | `gen_sctp_SUITE.erl` | `lib/kernel/test/gen_sctp_SUITE.erl` | 39 | 2 | 0 | 2 | 37 |
-| `gen_tcp_api_SUITE.erl` | `lib/kernel/test/gen_tcp_api_SUITE.erl` | 34 | 32 | 30 | 2 | 2 |
+| `gen_tcp_api_SUITE.erl` | `lib/kernel/test/gen_tcp_api_SUITE.erl` | 34 | 32 | 32 | 0 | 2 |
 | `gen_tcp_echo_SUITE.erl` | `lib/kernel/test/gen_tcp_echo_SUITE.erl` | 40 | 40 | 40 | 0 | 0 |
 | `gen_tcp_misc_SUITE.erl` (did not finish) | `lib/kernel/test/gen_tcp_misc_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
 | `gen_tcp_socket_SUITE.erl` | `lib/kernel/test/gen_tcp_socket_SUITE.erl` | 40 | 40 | 4 | 36 | 0 |
-| `gen_udp_SUITE.erl` | `lib/kernel/test/gen_udp_SUITE.erl` | 51 | 49 | 45 | 4 | 2 |
+| `gen_udp_SUITE.erl` | `lib/kernel/test/gen_udp_SUITE.erl` | 51 | 49 | 47 | 2 | 2 |
 | `global_SUITE.erl` (did not finish) | `lib/kernel/test/global_SUITE.erl` | 15 | 0 | 0 | 0 | 15 |
 | `global_group_SUITE.erl` | `lib/kernel/test/global_group_SUITE.erl` | 12 | 12 | 6 | 6 | 0 |
 | `group_SUITE.erl` | `lib/kernel/test/group_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `heart_SUITE.erl` | `lib/kernel/test/heart_SUITE.erl` | 14 | 14 | 8 | 6 | 0 |
-| `inet_SUITE.erl` | `lib/kernel/test/inet_SUITE.erl` | 40 | 27 | 20 | 7 | 13 |
+| `inet_SUITE.erl` | `lib/kernel/test/inet_SUITE.erl` | 40 | 27 | 26 | 1 | 13 |
 | `inet_res_SUITE.erl` | `lib/kernel/test/inet_res_SUITE.erl` | 28 | 17 | 17 | 0 | 11 |
 | `inet_sockopt_SUITE.erl` | `lib/kernel/test/inet_sockopt_SUITE.erl` | 22 | 20 | 16 | 4 | 2 |
 | `init_SUITE.erl` (did not finish) | `lib/kernel/test/init_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
@@ -7518,27 +7518,6 @@ option list is a socket that exists, so association peel-off is further along
 than open, and the divergence there is which options come back rather than
 whether SCTP works.
 
-### `gen_tcp_api_SUITE.erl`
-
-`lib/kernel/test/gen_tcp_api_SUITE.erl`
-
-- **`t_connect_timeout`** — ADDRESS. The case expects a connection attempt to time out, but under DREAM `gen_tcp:connect` receives an immediate `econnrefused` instead, causing the test suite helper to skip the case with `"Not tested — got error econnrefused"`.
-
-ADDRESS. Like the other `gen_tcp_api_SUITE` rows, TCP socket option handling and connection state transitions differ from C BEAM.
-- **`t_implicit_inet6`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
-not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
-`t_local_fdopen`, `t_local_fdopen_listen`), three with
-`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
-`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
-`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
-the case wants the source port it asked for, so a bound source port is being
-ignored rather than refused.
-
-ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
-are both the address family, and they line up with the `prim_inet:open/3,4`
-DEFERRED row the register already carries; `t_connect_src_port` does not, and
-is the one silent wrong answer here.
-
 ### `gen_tcp_socket_SUITE.erl`
 
 `lib/kernel/test/gen_tcp_socket_SUITE.erl`
@@ -7872,34 +7851,18 @@ semantics in either direction. `gen_tcp_socket` is the `socket`-backed
 
 `lib/kernel/test/gen_udp_SUITE.erl`
 
-- **`implicit_inet6`** — ADDRESS. `gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
+- **`read_packets`** — ADDRESS. The case sends 30000 datagrams and counts how many the receiving port
+delivers per read with `{read_packets, N}`, tracing the port's sends; DREAM's
+run is aborted by the timetrap before it reports.
 
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-- **`open_fd`** — ADDRESS. `gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
+ADDRESS. udp_inet's read_packets batching, or the port send tracing the case
+observes it through, does not finish as OTP's does.
+- **`t_kernel_options`** — ADDRESS. The case starts a peer node with `-kernel inet_default_udp_options` and
+reads the resulting buffer and recbuf over rpc; DREAM's run is aborted by the
+timetrap before it reports.
 
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-- **`read_packets`** — ADDRESS. `gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-- **`t_kernel_options`** — ADDRESS. `gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
+ADDRESS. The peer start with kernel options, or the default options it applies
+to udp_inet, does not complete as OTP's does.
 
 ### `global_group_SUITE.erl`
 
@@ -8060,53 +8023,6 @@ ADDRESS. `heart` exists to restart a node that has stopped responding, so a
 
 `lib/kernel/test/inet_SUITE.erl`
 
-- **`gethostnative_parallell`** — VERIFY. The native host resolver is not there. `t_gethostnative` fails with
-`{could_not_start_server, inet_gethost_native}` and `gethostnative_parallell`
-skips with `"Not running native gethostbyname"`, which is the suite's own gate
-when that server is absent.
-
-`inet_gethost_native` is C BEAM's external `inet_gethost` port program, and
-DREAM resolves names in Rust rather than by spawning it. That makes the two
-rows a question about which of these the project owns: the RESOLUTION
-behaviour, which is parity surface, or the port program's existence, which is
-an implementation detail no `.beam` file should depend on.
-
-VERIFY. What is known: DREAM resolves hosts through its own path, and the
-neighbouring resolver cases in this suite pass. What is not known, and what
-settles this, is whether anything observable through `inet`'s documented API
-differs when the native server is absent; if nothing does, these become an
-intentional deviation rather than a gap.
-- **`getif`** — ADDRESS. `prim_inet` has no implementation for the interface enumeration these cases
-need. `getifaddrs` dies on `no function clause matching
-prim_inet:getifaddrs(#Ref<...>)` (`prim_inet.erl:1108`) and `getif` on
-`inet:do_getiflist2(inet, #Ref<...>)` (`inet.erl:1990`). Both are the clause
-that handles a socket-like handle: DREAM is passing something the upstream
-module has no clause for, so the failure is at the boundary between DREAM's
-`inet` shim and OTP's own `inet` and `prim_inet` code, not inside either.
-
-ADDRESS. `inet:getifaddrs/0` is how a program finds its own addresses, so this
-is reachable from ordinary code rather than only from the suite.
-- **`getif_ifr_name_overflow`** — ADDRESS. Three separate `inet` option and address gaps that share only the module.
-
-`parse_address` gets `{error, einval}` where OTP parses the address
-(`inet_SUITE.erl:936`), so an address literal DREAM rejects is one OTP accepts.
-`getif_ifr_name_overflow` gets the same `{error, einval}` for the
-oversize-interface-name case it is probing. `simple_netns` gets `{ok, []}`
-where the case wants the `netns` option echoed back
-(`inet_SUITE.erl:2319`), so the option is accepted and then not reported.
-
-ADDRESS, and the first of the three is the one that matters outside the suite:
-`inet:parse_address/1` is ordinary user-facing API.
-- **`getifaddrs`** — ADDRESS. `prim_inet` has no implementation for the interface enumeration these cases
-need. `getifaddrs` dies on `no function clause matching
-prim_inet:getifaddrs(#Ref<...>)` (`prim_inet.erl:1108`) and `getif` on
-`inet:do_getiflist2(inet, #Ref<...>)` (`inet.erl:1990`). Both are the clause
-that handles a socket-like handle: DREAM is passing something the upstream
-module has no clause for, so the failure is at the boundary between DREAM's
-`inet` shim and OTP's own `inet` and `prim_inet` code, not inside either.
-
-ADDRESS. `inet:getifaddrs/0` is how a program finds its own addresses, so this
-is reachable from ordinary code rather than only from the suite.
 - **`parse_address`** — ADDRESS. Three separate `inet` option and address gaps that share only the module.
 
 `parse_address` gets `{error, einval}` where OTP parses the address
@@ -8118,33 +8034,6 @@ where the case wants the `netns` option echoed back
 
 ADDRESS, and the first of the three is the one that matters outside the suite:
 `inet:parse_address/1` is ordinary user-facing API.
-- **`simple_netns`** — ADDRESS. Three separate `inet` option and address gaps that share only the module.
-
-`parse_address` gets `{error, einval}` where OTP parses the address
-(`inet_SUITE.erl:936`), so an address literal DREAM rejects is one OTP accepts.
-`getif_ifr_name_overflow` gets the same `{error, einval}` for the
-oversize-interface-name case it is probing. `simple_netns` gets `{ok, []}`
-where the case wants the `netns` option echoed back
-(`inet_SUITE.erl:2319`), so the option is accepted and then not reported.
-
-ADDRESS, and the first of the three is the one that matters outside the suite:
-`inet:parse_address/1` is ordinary user-facing API.
-- **`t_gethostnative`** — VERIFY. The native host resolver is not there. `t_gethostnative` fails with
-`{could_not_start_server, inet_gethost_native}` and `gethostnative_parallell`
-skips with `"Not running native gethostbyname"`, which is the suite's own gate
-when that server is absent.
-
-`inet_gethost_native` is C BEAM's external `inet_gethost` port program, and
-DREAM resolves names in Rust rather than by spawning it. That makes the two
-rows a question about which of these the project owns: the RESOLUTION
-behaviour, which is parity surface, or the port program's existence, which is
-an implementation detail no `.beam` file should depend on.
-
-VERIFY. What is known: DREAM resolves hosts through its own path, and the
-neighbouring resolver cases in this suite pass. What is not known, and what
-settles this, is whether anything observable through `inet`'s documented API
-differs when the native server is absent; if nothing does, these become an
-intentional deviation rather than a gap.
 
 ### `inet_sockopt_SUITE.erl`
 
