@@ -1711,7 +1711,20 @@ pub fn run_turn_with_kernel(
                     }
                     Err(ERR_PORT_BUSY_PARK) => return park_on_busy_port(env, pc, reds),
                     Err(atom_err) => {
-                        match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(atom_err)) {
+                        // The `send` instruction fails as the `erlang:send/2` BIF does: its
+                        // frame, with both arguments, tops the stacktrace.
+                        let send = env.atoms.map_or(0, |a| a.intern("send"));
+                        match crate::beam_ops::raise_bif_error_with_info(
+                            env,
+                            pc,
+                            reds,
+                            RawWord::atom(atom_err),
+                            dreamvm_core_word::ATOM_ERLANG,
+                            send,
+                            &[dst_pid, msg],
+                            Some("erl_erts_errors"),
+                            None,
+                        ) {
                             Ok(next_pc) => pc = next_pc,
                             Err(out) => return out,
                         }
