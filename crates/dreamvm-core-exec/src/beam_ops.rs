@@ -11956,11 +11956,11 @@ impl dreamvm_core_heap::term_printer::TermPrinterHost for TurnPrinterHost<'_> {
         flags: u8,
         packed: u64,
     ) -> Option<dreamvm_core_heap::term_printer::LocalFunIdentity> {
-        // A purged generation's fun still prints its entry.
-        let target = local_fun_code(self.code_server, self.module, flags, packed)?;
-        let lambda = target.lambdas().get((packed >> 32) as usize)?;
+        // A purged generation's lambdas stay readable, so its funs still print.
+        let code = local_fun_code(self.code_server, self.module, flags, packed)?;
+        let lambda = code.lambdas().get((packed >> 32) as usize)?;
         Some(dreamvm_core_heap::term_printer::LocalFunIdentity {
-            module_atom: target.module(),
+            module_atom: code.module(),
             old_index: lambda.old_index as i32,
             old_uniq: lambda.old_uniq as i32,
         })
