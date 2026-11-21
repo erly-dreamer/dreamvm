@@ -445,8 +445,14 @@ impl DetachedTerm {
     /// words of stack and redzone: on its heap when the copy fits strictly, otherwise
     /// in a heap fragment (`erts_try_alloc_message_on_heap`, erl_message.c).
     pub fn materialize_message(self, dst: &mut RegionOwner, reserved: usize) -> RawWord {
-        dst.reserve_message(self.heap_words(), reserved);
-        self.materialize_owned(dst)
+        let words = self.heap_words();
+        let fragments = dst.fragment_words;
+        let free_before = dst.heap_free_words(reserved);
+        dst.reserve_message(words, reserved);
+        let in_fragment = dst.fragment_words != fragments;
+        let root = self.materialize_owned(dst);
+        dst.place_message_as_otp(root, words, free_before, in_fragment);
+        root
     }
 
     /// Delivers `self` onto `dst.young` like [`Self::materialize_into`], moving the slab's
