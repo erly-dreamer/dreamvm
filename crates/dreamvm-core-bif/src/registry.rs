@@ -1214,26 +1214,17 @@ fn cbif_erlang_iolist_to_binary<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let root = args[0].raw();
-    let bytes_opt = {
+    {
+        // OTP returns a binary argument itself.
         let read = env.turn_read();
-        // OTP returns any binary argument itself, including one at a bit offset.
-        let top = BrandWord::from_raw_unchecked_call_raw(&read, root);
-        if read_binary(&read, top).is_some() || read_binary_bytes_any_offset(&read, top).is_some() {
+        if read_binary(&read, BrandWord::from_raw_unchecked_call_raw(&read, root)).is_some() {
             return BifRet::ok(args[0]);
         }
-        if root.is_nil() {
-            Some(Vec::new())
-        } else if root.tag() == TAG_CONS {
-            flatten_iolist(&read, root)
-        } else {
-            None
-        }
-    };
-    let Some(bytes) = bytes_opt else {
+    }
+    if !root.is_nil() && root.tag() != TAG_CONS {
         return BifRet::err(BifErr::BadArg);
-    };
-    let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+    }
+    crate::yielding_iodata::list_to_binary(env.ctx, root)
 }
 
 trait BrandHelper<'turn> {
@@ -1245,43 +1236,6 @@ impl<'turn> BrandHelper<'turn> for BrandWord<'turn> {
     fn from_raw_unchecked_call_raw(read: &TurnRead<'_, 'turn>, raw: RawWord) -> BrandWord<'turn> {
         read.brand(raw)
     }
-}
-
-fn flatten_iolist(read: &TurnRead<'_, '_>, root: RawWord) -> Option<Vec<u8>> {
-    use dreamvm_core_heap::binary::read_binary_bytes_any_offset;
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(mut cur) = stack.pop() {
-        while cur.tag() == TAG_CONS {
-            let (head, tail) = read.as_cons(read.brand(cur))?;
-            let h = head.raw();
-            let t = tail.raw();
-            if !t.is_nil() {
-                stack.push(t);
-            }
-            if let Some(b) = h.as_small() {
-                if !(0..=255).contains(&b) {
-                    return None;
-                }
-                out.push(b as u8);
-                cur = RawWord::nil();
-            } else if h.is_nil() {
-                cur = RawWord::nil();
-            } else if h.tag() == TAG_CONS {
-                cur = h;
-            } else {
-                // A byte-sized binary may sit at any bit offset.
-                let bytes = read_binary_bytes_any_offset(read, read.brand(h))?;
-                out.extend_from_slice(&bytes);
-                cur = RawWord::nil();
-            }
-        }
-        if !cur.is_nil() {
-            let bytes = read_binary_bytes_any_offset(read, read.brand(cur))?;
-            out.extend_from_slice(&bytes);
-        }
-    }
-    Some(out)
 }
 
 // ============================================================================

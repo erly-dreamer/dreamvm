@@ -794,62 +794,15 @@ fn cbif_erlang_make_tuple_3<'call>(
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
 }
 
-fn flatten_iolist_in_heap(heap: &HeapMut<'_>, root: RawWord) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(mut cur) = stack.pop() {
-        while (cur.0 & TAG_MASK) == TAG_CONS {
-            let pair = heap.object_tail(cur, TAG_CONS)?.get(..2)?;
-            let h = pair[0];
-            let t = pair[1];
-            if !t.is_nil() {
-                stack.push(t);
-            }
-            if let Some(b) = h.as_small() {
-                if !(0..=255).contains(&b) {
-                    return None;
-                }
-                out.push(b as u8);
-                cur = RawWord::nil();
-            } else if h.is_nil() {
-                cur = RawWord::nil();
-            } else if (h.0 & TAG_MASK) == TAG_CONS {
-                cur = h;
-            } else {
-                let bytes = read_whole_binary_bytes(heap, h)?;
-                out.extend_from_slice(&bytes);
-                cur = RawWord::nil();
-            }
-        }
-        if !cur.is_nil() {
-            let bytes = read_whole_binary_bytes(heap, cur)?;
-            out.extend_from_slice(&bytes);
-        }
-    }
-    Some(out)
-}
-
 fn cbif_erlang_list_to_binary_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let root = args[0].raw();
-    if root.is_nil() {
-        let b = alloc_binary_raw(&mut env.ctx.heap, &[]);
-        return BifRet::ok(BifVal::from_raw_unchecked_call(b));
-    }
-    if (root.0 & TAG_MASK) != TAG_CONS {
+    if !root.is_nil() && (root.0 & TAG_MASK) != TAG_CONS {
         return BifRet::err(BifErr::BadArg);
     }
-    // A list of one binary is that binary, not a copy.
-    if let Some((bin, _)) = sole_binary(&env.ctx.heap, root) {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(bin));
-    }
-    let Some(bytes) = flatten_iolist_in_heap(&env.ctx.heap, root) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let b = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-    BifRet::ok(BifVal::from_raw_unchecked_call(b))
+    crate::yielding_iodata::list_to_binary(env.ctx, root)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
