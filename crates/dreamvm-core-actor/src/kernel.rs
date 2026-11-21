@@ -1017,6 +1017,10 @@ pub struct PidSlot {
     pub max_heap_packed: AtomicU64,
     /// The owner's `message_queue_data` is `off_heap`, for foreign `process_info`.
     pub off_heap_message_queue: AtomicBool,
+    /// The `{M, F, A}` the process was spawned with, as `(M << 32) | F` and
+    /// `A`; `0` for one started from a fun or by the VM itself.
+    initial_call_mf: AtomicU64,
+    initial_call_arity: AtomicU32,
 }
 
 impl PidSlot {
@@ -1033,7 +1037,31 @@ impl PidSlot {
             proc_flags_bits: AtomicU32::new(0),
             max_heap_packed: AtomicU64::new(MaxHeapSize::DEFAULT.pack()),
             off_heap_message_queue: AtomicBool::new(false),
+            initial_call_mf: AtomicU64::new(0),
+            initial_call_arity: AtomicU32::new(0),
         }
+    }
+
+    /// Records the `{M, F, A}` a process starts in (`p->u.initial`,
+    /// `erl_create_process`).
+    pub fn set_initial_call(&self, module: u32, function: u32, arity: u8) {
+        self.initial_call_mf.store(
+            (u64::from(module) << 32) | u64::from(function),
+            Ordering::Release,
+        );
+        self.initial_call_arity
+            .store(u32::from(arity), Ordering::Release);
+    }
+
+    /// `process_info(Pid, initial_call)`: the recorded `{M, F, A}`, or `None`
+    /// for a process started from a fun (OTP reports `{erlang, apply, 2}`).
+    #[must_use]
+    pub fn initial_call(&self) -> Option<(u32, u32, u8)> {
+        let mf = self.initial_call_mf.load(Ordering::Acquire);
+        (mf != 0).then(|| {
+            let arity = self.initial_call_arity.load(Ordering::Acquire);
+            ((mf >> 32) as u32, mf as u32, arity as u8)
+        })
     }
 
     /// The native kind and park state the owning scheduler last published, or
@@ -1065,6 +1093,8 @@ impl PidSlot {
             q.clear();
         }
         self.cur_mfa_packed.store(0, Ordering::Relaxed);
+        self.initial_call_mf.store(0, Ordering::Relaxed);
+        self.initial_call_arity.store(0, Ordering::Relaxed);
         self.total_heap_words.store(0, Ordering::Relaxed);
         self.minor_gc_count.store(0, Ordering::Relaxed);
         self.msg_queue_len.store(0, Ordering::Relaxed);

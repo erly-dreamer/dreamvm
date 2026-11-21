@@ -3446,6 +3446,13 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             for a in raw_args {
                 det_args.push(DetachedTerm::from_owner_sharing_literals(env.heap, a));
             }
+            // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`.
+            if let (Ok(arity), Some(slot)) = (
+                u8::try_from(det_args.len()),
+                kctx.dir.slot_for_pid(child_pid),
+            ) {
+                slot.set_initial_call(m_atom, f_atom, arity);
+            }
             kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
                 pid: child_pid,
                 slot_idx,
@@ -4167,6 +4174,13 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 &trace,
             );
             let reply_tag = env.saved_words.pop().unwrap_or(reply_tag);
+            // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`.
+            if let (Ok(arity), Some(slot)) = (
+                u8::try_from(det_args.len()),
+                kctx.dir.slot_for_pid(child_pid),
+            ) {
+                slot.set_initial_call(m_atom, f_atom, arity);
+            }
             kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
                 pid: child_pid,
                 slot_idx,
@@ -5604,6 +5618,13 @@ fn spawn_mfa_with_opts(
     );
     args_reloc = env.saved_words.pop().unwrap_or(args_reloc);
     let ret_word = env.saved_words.pop().unwrap_or(ret_word);
+    // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`.
+    if let (Ok(arity), Some(slot)) = (
+        u8::try_from(det_args.len()),
+        kctx.dir.slot_for_pid(child_pid),
+    ) {
+        slot.set_initial_call(m_atom, f_atom, arity);
+    }
     kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
         pid: child_pid,
         slot_idx,
@@ -6638,36 +6659,7 @@ fn eval_one_process_info_item(
                 list
             }
             "status" => RawWord::atom(atoms.intern(self_status)),
-            "initial_call" => {
-                if let Some((m, f, a)) = env.cold_suspended.as_ref().and_then(|c| c.initial_call) {
-                    alloc_tuple_gc(
-                        env,
-                        &[
-                            RawWord::atom(m),
-                            RawWord::atom(f),
-                            RawWord::small(i64::from(a)),
-                        ],
-                    )
-                } else if let Some(f) = env.module.function_containing_pc(pc as u32) {
-                    alloc_tuple_gc(
-                        env,
-                        &[
-                            RawWord::atom(env.module.name_atom),
-                            RawWord::atom(f.fun_atom),
-                            RawWord::small(f.arity as i64),
-                        ],
-                    )
-                } else {
-                    alloc_tuple_gc(
-                        env,
-                        &[
-                            RawWord::atom(atoms.intern("erlang")),
-                            RawWord::atom(atoms.intern("apply")),
-                            RawWord::small(2),
-                        ],
-                    )
-                }
-            }
+            "initial_call" => initial_call_word(env, kctx.dir, target, atoms),
             "backtrace" => crate::beam_ops::alloc_binary_gc(env, b"").unwrap_or(RawWord::nil()),
             "memory" => {
                 let stack_w = env.stack_words();
@@ -6693,21 +6685,11 @@ fn eval_one_process_info_item(
     } else {
         let slot = kctx.dir.slot_for_pid(target)?;
         match key_str {
-            "current_function" | "initial_call" => {
+            "initial_call" => initial_call_word(env, kctx.dir, target, atoms),
+            "current_function" => {
                 let packed = slot.cur_mfa_packed.load(Ordering::Acquire);
                 if packed == 0 {
-                    if key_str == "initial_call" {
-                        alloc_tuple_gc(
-                            env,
-                            &[
-                                RawWord::atom(atoms.intern("erlang")),
-                                RawWord::atom(atoms.intern("apply")),
-                                RawWord::small(2),
-                            ],
-                        )
-                    } else {
-                        RawWord::atom(ATOM_UNDEFINED)
-                    }
+                    RawWord::atom(ATOM_UNDEFINED)
                 } else {
                     let ar = ((packed >> 48) & 0xFF) as i64;
                     let m = ((packed >> 24) & 0xFF_FFFF) as u32;
@@ -7645,22 +7627,6 @@ impl SchedulerShard {
         }
         let slot_idx = req.slot_idx;
         self.ensure_slot_len(slot_idx);
-
-        let initial_call = match &req.target {
-            SpawnTarget::BeamMfa {
-                mod_atom,
-                fun_atom,
-                args,
-            } => u8::try_from(args.len())
-                .ok()
-                .map(|arity| (*mod_atom, *fun_atom, arity)),
-            SpawnTarget::BeamClosure { .. } => Some((
-                dreamvm_core_word::ATOM_ERLANG,
-                self.atoms.intern("apply"),
-                2,
-            )),
-            _ => None,
-        };
         let built = match req.target {
             SpawnTarget::BeamMfa {
                 mod_atom,
@@ -12545,39 +12511,26 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, mut scope: Signal
     );
 }
 
-/// Runs another process's `garbage_collect` request on this BEAM process between its
-/// turns, as OTP's system task does (`erts_proc_sys_task`, erl_process.c), with the
-/// collection sizing, trace events and `max_heap_size` check of its own collections.
-/// Returns the words reclaimed, whether `max_heap_size` killed the process, and the
-/// trace events to deliver.
-fn collect_on_request(
-    actor: &mut Actor,
-    major: bool,
-    mut scope: SignalScope<'_>,
-) -> Option<(usize, bool, Vec<KernelTurnEvent>)> {
-    let ((reclaimed, killed), events) = with_signal_env(actor, &mut scope, |env, kctx| {
-        let before = env.heap.young_top + env.heap.old_top;
-        crate::trace_ops::run_gc_with_trace(env, Some(kctx), |e| {
-            if major {
-                gc_turn_roots_full(e, 0, false);
-            } else {
-                gc_turn_roots(e, None, 0);
-            }
-        });
-        let after = env.heap.young_top + env.heap.old_top;
-        (before.saturating_sub(after), exceeds_max_heap_kill(env))
-    })?;
-    // The events go out now, not at the process's next turn.
-    if let Some(cold) = actor.exec.cold_suspended.as_mut() {
-        cold.gc_traces_after_event = 0;
-    }
-    Some((reclaimed, killed, events))
-}
-
-/// `process_info(_, total_heap_size)`: the heap block and its fragments plus the old
-/// heap block (`process_info_aux`, erl_bif_info.c).
-fn total_heap_words(heap: &RegionOwner) -> usize {
-    heap.young.len() + heap.old.len()
+/// `process_info(Pid, initial_call)`: the `{M, F, A}` the process was spawned
+/// with, or `{erlang, apply, 2}` for one started from a fun or by the VM.
+fn initial_call_word(
+    env: &mut InterpTurnEnv<'_, '_>,
+    dir: &PidSlotDirectory,
+    pid: RawWord,
+    atoms: &AtomTable,
+) -> RawWord {
+    let (m, f, a) = dir
+        .slot_for_pid(pid)
+        .and_then(|slot| slot.initial_call())
+        .unwrap_or_else(|| (atoms.intern("erlang"), atoms.intern("apply"), 2));
+    alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(m),
+            RawWord::atom(f),
+            RawWord::small(i64::from(a)),
+        ],
+    )
 }
 
 /// Writes a scheduled BEAM process's stack dump for `process_display/2`.
