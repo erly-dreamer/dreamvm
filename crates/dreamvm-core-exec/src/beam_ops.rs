@@ -11290,6 +11290,11 @@ fn eval_prepare_loading_bif(
         let badfile = RawWord::atom(atoms.intern("badfile"));
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
     }
+    tracing::trace!(
+        target: "dreamvm_code_server::load",
+        module = %atoms.resolve(mod_atom).unwrap_or_default(),
+        "module prepared"
+    );
     let raw_sha256 = loaded.raw_sha256;
     let has_on_load = loaded.on_load_entry_pc.is_some();
     let handle = cs.resources.alloc_resource(PreparedBeamCold {

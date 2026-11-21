@@ -125,7 +125,7 @@ fn loaded_modules(log: &std::path::Path) -> Vec<String> {
         .filter_map(|event| {
             let fields = event.get("fields")?;
             if event.get("target")?.as_str()? == "dreamvm_code_server::load"
-                && fields.get("message")?.as_str()? == "module loaded"
+                && fields.get("message")?.as_str()? == "module prepared"
             {
                 fields.get("module")?.as_str().map(str::to_owned)
             } else {
@@ -136,7 +136,7 @@ fn loaded_modules(log: &std::path::Path) -> Vec<String> {
 }
 
 /// The stock executable's production raw-archive path boots cleanly and records
-/// module loads under `dreamvm_code_server::load`.
+/// each module it prepares under `dreamvm_code_server::load`.
 #[test]
 #[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -- --ignored` or `just acceptance`"]
 fn embedded_raw_archive_boot_records_module_loads() {

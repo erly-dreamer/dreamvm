@@ -8,6 +8,7 @@ license.workspace = true
 description = "Single-loop BEAM interpreter and multi-scheduler polyglot actor runtime"
 
 [dependencies]
+tracing = { workspace = true }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
