@@ -102,7 +102,10 @@ fn monitor_user_tags_match_otp() {
     let expected = [
         ("exit_down", "exit_down={{'DOWN',subscribe},normal}"),
         ("noproc_down", "noproc_down={peer_gone,noproc}"),
-        ("named_down", "named_down={named,nobody_registered_here,noproc}"),
+        (
+            "named_down",
+            "named_down={named,nobody_registered_here,noproc}",
+        ),
         ("flush", "flush={false,gone}"),
         ("plain_down", "plain_down={'DOWN',normal}"),
     ];
@@ -114,6 +117,9 @@ fn monitor_user_tags_match_otp() {
         );
         let dream_line = result_line(&dream_stdout, label)
             .unwrap_or_else(|| panic!("DREAM did not emit {label}:\n{dream_stdout}"));
-        assert_eq!(dream_line, want, "monitor/3 tag diverged from OTP for {label}");
+        assert_eq!(
+            dream_line, want,
+            "monitor/3 tag diverged from OTP for {label}"
+        );
     }
 }

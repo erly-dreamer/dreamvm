@@ -194,7 +194,7 @@ pub(crate) enum CoreDistAttachment {
 
 /// The subsystems installed on the CLI's VM, kept for the VM's lifetime.
 pub(crate) struct CoreVmSubsystems {
-    /// Distribution and `pg`.
+    /// Distribution.
     pub(crate) node: Arc<NodeVmHooks>,
     /// The `dreamvm:spawn_native/2,3` host of the native `os_mon` workers.
     _native_children: NativeChildAttachment,
@@ -218,7 +218,7 @@ impl NodeVmIdentity for CoreVmNodeIdentity {
     }
 }
 
-/// Installs [`NodeVmHooks`] (distribution and `pg`) and the
+/// Installs [`NodeVmHooks`] (distribution) and the
 /// `dreamvm:spawn_native/2,3` host for registered Rust children and native `os_mon`
 /// workers onto `vm`.
 pub(crate) fn install_core_vm_subsystems(

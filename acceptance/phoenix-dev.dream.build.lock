@@ -1137,21 +1137,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-bif-pg"
-version = "0.8.0-dev"
-dependencies = [
- "dreamvm-core-actor",
- "dreamvm-core-bif",
- "dreamvm-core-heap",
- "dreamvm-core-word",
- "erly-etf",
- "erly-node-substrate",
- "erly-pg-host-core",
- "erly-symbols",
- "inventory",
-]
-
-[[package]]
 name = "dreamvm-bif-zstd"
 version = "0.8.0-dev"
 dependencies = [
@@ -1184,7 +1169,6 @@ dependencies = [
  "dreamvm-alloc",
  "dreamvm-bif-erlang",
  "dreamvm-bif-inet",
- "dreamvm-bif-pg",
  "dreamvm-build",
  "dreamvm-config",
  "dreamvm-core-actor",
@@ -1314,6 +1298,7 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-etf",
  "dreamvm-resources",
+ "rustix",
 ]
 
 [[package]]
@@ -1501,6 +1486,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-distribution",
+ "dreamvm-host-runtime",
  "erly-epmd-host-tokio",
  "erly-epmd-tokio",
  "erly-erldist",

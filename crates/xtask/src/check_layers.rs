@@ -26,7 +26,8 @@ use cargo_metadata::{DependencyKind, MetadataCommand};
 ///          (`dreamvm-config`), logging (`dreamvm-logging`), and VM facade
 ///          (`dreamvm`).
 /// Layer 8: Cranelift JIT and W^X loader (`dreamvm-core-jit`), distribution
-///          wire engine (`dreamvm-distribution`), application builder (`dreamvm-build`), and polyglot host runtime
+///          wire engine (`dreamvm-distribution`), application builder
+///          (`dreamvm-build`), and polyglot host runtime
 ///          (`dreamvm-host-runtime`).
 /// Layer 9: distributed node coordinator (`dreamvm-node`), cluster reload
 ///          coordinator (`dreamvm-code-server-cluster`), and CLI binary

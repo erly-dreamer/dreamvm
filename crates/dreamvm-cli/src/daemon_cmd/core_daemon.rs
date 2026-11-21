@@ -223,7 +223,7 @@ fn run_core_node_inner(
         && config.dist.effective_epmd_module() != "erl_epmd"
     {
         return Err(DaemonError::usage(format!(
-            "selected pg startup with custom BEAM epmd_module {} is not \
+            "distribution startup with custom BEAM epmd_module {} is not \
              supported by configured distribution; use erl_epmd or ERL_DIST_PORT",
             config.dist.effective_epmd_module()
         )));

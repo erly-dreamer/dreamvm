@@ -1,6 +1,6 @@
 //! A VM's distribution hooks: the `erlang` distribution BIFs, remote signals,
-//! `net_kernel:start/1,2` and `pg`, answered by the [`CoreDreamNode`] the VM
-//! runs as.
+//! and `net_kernel:start/1,2`, answered by the [`CoreDreamNode`] the VM runs
+//! as.
 //!
 //! [`NodeVmHooks`] is the one set of upper-layer subsystem hooks a distributed
 //! VM installs. It works for any VM that exposes its pid directory, atom table,
@@ -62,7 +62,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dreamvm_core_actor::kernel::CoreDistStartRequest;
+use dreamvm_core_actor::kernel::{CoreCookieReply, CoreDistStartRequest};
 use dreamvm_core_actor::{
     CoreSubsystemHooks, DetachedTerm, PidSlotDirectory, SignalEnvelope, alloc_kernel_ref_id,
 };
@@ -266,6 +266,15 @@ impl NodeVmHooks {
             },
             None => DistState::default(),
         };
+        let auth_cookies = Arc::new(AuthCookies {
+            pending: Mutex::new(HashMap::new()),
+            next_request: AtomicU64::new(1),
+            dir: Arc::clone(&parts.dir),
+            atoms: Arc::clone(&parts.atoms),
+        });
+        if let Some(node) = &state.node {
+            node.set_cookie_resolver(Arc::clone(&auth_cookies) as Arc<dyn CoreCookieResolver>);
+        }
         Self {
             dir: Arc::clone(&parts.dir),
             dist: Arc::new(DistSlot {

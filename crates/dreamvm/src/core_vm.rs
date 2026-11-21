@@ -487,8 +487,8 @@ impl CoreVm {
         &self.port_host
     }
 
-    /// Installs upper-layer subsystem hooks (such as `CorePgService` and
-    /// `CoreDreamNode`) for the rest of this VM's life.
+    /// Installs upper-layer subsystem hooks (such as `CoreDreamNode`'s
+    /// distribution hooks) for the rest of this VM's life.
     ///
     /// # Errors
     ///
@@ -2336,7 +2336,7 @@ struct CoreVmSubsystems {
     rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
     atoms: Arc<AtomTable>,
     resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
-    /// Upper-layer hooks, such as pg and distribution, installed at most once
+    /// Upper-layer hooks, such as distribution, installed at most once
     /// so every process exit reads them without a lock.
     ext_hooks: std::sync::OnceLock<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
     /// Set once this VM claims the process's OS signals.
