@@ -9386,9 +9386,11 @@ impl SimCluster {
         while let Some((mod_atom, bytes, caller)) = self.code_server.pop_staged_binary_load() {
             progressed = true;
             let mut moved_to_on_load = false;
-            if let Ok(code_mod) =
-                dreamvm_core_code::beam_loader::load_beam_module(&bytes, &self.atoms)
-            {
+            if let Ok(code_mod) = dreamvm_core_code::beam_loader::load_beam_module_with(
+                &bytes,
+                &self.atoms,
+                self.code_server.load_options(),
+            ) {
                 if self.code_server.old_id_of(mod_atom).is_some() {
                     let _ = self.soft_purge(&self.atoms.resolve(mod_atom).unwrap_or_default());
                 }
@@ -9491,7 +9493,11 @@ impl SimCluster {
             };
             let mut moved_to_on_load = false;
             if let Some(bytes) = self.code_server.fetch_autoload_bytes(mod_atom, &mod_name) {
-                match dreamvm_core_code::beam_loader::load_beam_module(&bytes, &self.atoms) {
+                match dreamvm_core_code::beam_loader::load_beam_module_with(
+                    &bytes,
+                    &self.atoms,
+                    self.code_server.load_options(),
+                ) {
                     Ok(code_mod) => {
                         if code_mod.name_atom != mod_atom {
                             self.code_server.mark_autoload_failed(mod_atom);
@@ -10880,7 +10886,11 @@ fn pool_service_code_traps(
     // 2. Commit any staged `code:load_binary/3` / `erlang:load_module/2` payloads.
     while let Some((mod_atom, bytes, caller)) = working_cs.pop_staged_binary_load() {
         let mut moved_to_on_load = false;
-        if let Ok(code_mod) = dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms) {
+        if let Ok(code_mod) = dreamvm_core_code::beam_loader::load_beam_module_with(
+            &bytes,
+            atoms,
+            working_cs.load_options(),
+        ) {
             if working_cs.old_id_of(mod_atom).is_some() {
                 let _ = Arc::make_mut(&mut working_cs).purge(mod_atom, |_| 0);
             }
@@ -10982,7 +10992,11 @@ fn pool_service_code_traps(
         };
         let mut moved_to_on_load = false;
         if let Some(bytes) = working_cs.fetch_autoload_bytes(mod_atom, &mod_name) {
-            match dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms) {
+            match dreamvm_core_code::beam_loader::load_beam_module_with(
+                &bytes,
+                atoms,
+                working_cs.load_options(),
+            ) {
                 Ok(code_mod) => {
                     if code_mod.name_atom != mod_atom {
                         working_cs.mark_autoload_failed(mod_atom);

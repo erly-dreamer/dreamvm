@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 
 use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
-use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_code::beam_loader::load_beam_module_with;
 use dreamvm_core_code::{CodePath, CodeServer, EmbeddedFileType, HostWriteFn};
 use dreamvm_core_exec::{MultiSchedulerPool, SimCluster};
 use dreamvm_core_heap::TurnRead;
@@ -689,9 +689,12 @@ impl CoreVm {
     ///
     /// Returns [`CoreVmError`] if bytecode validation or `-on_load` execution fails.
     pub fn load_bytes(&mut self, bytes: &[u8], label: &str) -> Result<String, CoreVmError> {
-        let code_mod = load_beam_module(bytes, &self.atoms).map_err(|e| CoreVmError::BeamLoad {
-            label: label.to_owned(),
-            detail: format!("{e:?}"),
+        let options = self.code_server().load_options();
+        let code_mod = load_beam_module_with(bytes, &self.atoms, options).map_err(|e| {
+            CoreVmError::BeamLoad {
+                label: label.to_owned(),
+                detail: format!("{e:?}"),
+            }
         })?;
         let mod_name = self
             .atoms

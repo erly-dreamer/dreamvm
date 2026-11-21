@@ -57,6 +57,20 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `persistent_term` table; copy-on-write `CodeServer` versions keep only the
   snapshot that resolves their modules (`global_literals`), so cloning a version
   copies no literal words.
+- **Function breakpoints (`breakpoints`).** One record per trace session on
+  each loaded function, as OTP's `GenericBp`: the `global` and `local` call
+  traces with their match specifications, a `meta` trace with its tracer, and
+  the `call_count`, `call_time` and `call_memory` profiles. `CodeServer`
+  applies each `trace_pattern` change to the matched functions and publishes
+  whether any breakpoint exists and whether one acts on every process.
+- **Debugger support (`debugger`, `breakpoints::LineBreakpoints`).** The
+  `erl_debugger` flags of `erl_debugger.c` (`+D` support and `+Dibpl` line
+  instrumentation) and the registered debugger live on the code server. A
+  module loaded while both are on records each `debug_line` marker as a
+  `BDebugLine` site followed by an `erts_internal:breakpoint/4` call and a
+  `BDebugLineRestore`, as OTP's loader instruments `i_debug_line`; armed
+  `(module, line)` breakpoints sit beside the function breakpoints and are
+  forgotten with them when the module is reloaded or deleted.
 - **Category attribution.** Module instruction slices and metadata tables are
   allocated via `OriginAlloc<Code>`.
 

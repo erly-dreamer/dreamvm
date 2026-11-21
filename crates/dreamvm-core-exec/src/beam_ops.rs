@@ -165,6 +165,7 @@ fn classify_host_intercept(
                     | ("unregister", 2)
                     | ("whereis", 0)
                     | ("breakpoint", 3)
+                    | ("breakpoints", 1 | 3)
             )),
             "net_kernel" => Some(matches!(
                 (fname, arity),

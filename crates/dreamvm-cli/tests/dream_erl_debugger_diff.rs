@@ -16,11 +16,9 @@
 //!   `+beam_debug_info`, with `cover:compile_beam/1`, and plainly.
 //!
 //! Without `+D` (the default) pinned OTP reports `erl_debugger:supported() ==
-//! false` and raises `undef` from every other `erl_debugger` BIF; DREAM supports
-//! exactly that configuration, and the first test compares it live through the
-//! committed fixtures' entry points. The `+D` cases are a planned capability
-//! and stay known-red: `dreamvm_debugger_inspection_diff.rs` shares the same
-//! dependency.
+//! false` and raises `undef` from every other `erl_debugger` BIF; the first test
+//! compares that through the committed fixtures' entry points, and the others
+//! compare the same entry points under `+D`.
 
 mod support;
 
@@ -78,8 +76,7 @@ fn fixture_entry_points_without_debugger_support_match_pinned_otp() {
 }
 
 #[test]
-#[ignore = "PLANNED CAPABILITY: debugger support (+D): attach, suspend and resume"]
-fn planned_attach_hit_suspend_resume_and_registration_match_pinned_otp() {
+fn attach_hit_suspend_resume_and_registration_match_pinned_otp() {
     compare(
         "erl_debugger attach",
         &["+D"],
@@ -94,8 +91,7 @@ fn planned_attach_hit_suspend_resume_and_registration_match_pinned_otp() {
 }
 
 #[test]
-#[ignore = "PLANNED CAPABILITY: debugger support (+D): line breakpoint auto-hit"]
-fn planned_line_breakpoint_auto_hit_matches_pinned_otp() {
+fn line_breakpoint_auto_hit_matches_pinned_otp() {
     compare(
         "erl_debugger auto-hit",
         &["+D"],
@@ -109,8 +105,7 @@ fn planned_line_breakpoint_auto_hit_matches_pinned_otp() {
 }
 
 #[test]
-#[ignore = "PLANNED CAPABILITY: debugger support (+D): breakpoint enumeration and line verdicts"]
-fn planned_breakpoint_enumeration_and_line_verdicts_match_pinned_otp() {
+fn breakpoint_enumeration_and_line_verdicts_match_pinned_otp() {
     compare(
         "erl_debugger enumeration",
         &["+D"],

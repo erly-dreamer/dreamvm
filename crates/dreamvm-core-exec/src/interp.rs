@@ -1694,6 +1694,58 @@ pub fn run_turn_with_kernel(
                 *env.save_cursor = 0;
                 pc += 1;
             }
+            x if x == Opcode::BDebugLine as u8 => {
+                // `i_enabled_line_breakpoint` (`instrs.tab`): an armed line saves
+                // its live X registers in a Y frame and calls
+                // `erts_internal:breakpoint(M, F, A, Line)` (the next insn);
+                // otherwise both are skipped. The breakpoint function itself
+                // is never stopped in (`erts_line_breakpoint_hit__prepare_call`).
+                let live = insn.a16() as usize;
+                let hit = env
+                    .module
+                    .debug_line_at(pc as u32)
+                    .filter(|&line| {
+                        env.code_server
+                            .is_some_and(|cs| cs.line_breakpoint_armed(env.module.name_atom, line))
+                    })
+                    .and_then(|line| {
+                        let f = env.module.function_containing_pc(pc as u32)?;
+                        let atoms = env.atoms?;
+                        let in_handler = atoms.resolve(env.module.name_atom).as_deref()
+                            == Some("erts_internal")
+                            && atoms.resolve(f.fun_atom).as_deref() == Some("breakpoint")
+                            && f.arity == 4;
+                        (!in_handler).then_some((f.fun_atom, f.arity, line))
+                    });
+                if let Some((fun_atom, arity, line)) = hit
+                    && live <= env.regs.len()
+                {
+                    for i in (0..live).rev() {
+                        let x = env.regs[i];
+                        env.saved_words.push(x);
+                    }
+                    env.regs[0] = RawWord::atom(env.module.name_atom);
+                    env.regs[1] = RawWord::atom(fun_atom);
+                    env.regs[2] = RawWord::small(i64::from(arity));
+                    env.regs[3] = RawWord::small(i64::from(line));
+                    pc += 1;
+                } else {
+                    pc += 3;
+                }
+            }
+            x if x == Opcode::BDebugLineRestore as u8 => {
+                // `i_line_breakpoint_cleanup`: Y(i) holds X(i).
+                let live = insn.a16() as usize;
+                let top = env.saved_words.len();
+                if live > top || live > env.regs.len() {
+                    return TurnOutcome::fault(FAULT_BAD_INSN);
+                }
+                for i in 0..live {
+                    env.regs[i] = env.saved_words[top - 1 - i];
+                }
+                env.saved_words.truncate(top - live);
+                pc += 1;
+            }
             x if x == Opcode::BNop as u8 => {
                 if insn.flags_u8() == 1 {
                     match crate::beam_ops::eval_nif_start_with_kernel(

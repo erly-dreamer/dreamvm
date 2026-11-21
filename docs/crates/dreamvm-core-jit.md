@@ -41,6 +41,10 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   cross-module `24`-byte `ExportIC` native calls with `ModuleEpoch` hot-reload
   invalidation, and promotes hot functions from interpreter execution via
   lock-free `AtomicU8` `FuncJitSlot` call-count warmup thresholds.
+  A module loaded with line-breakpoint instrumentation (`+D`, see
+  `dreamvm-core-code`) is never tiered up: its `debug_line` sites make the
+  `erts_internal:breakpoint/4` call in the interpreter, so it stays
+  interpreted. Modules loaded without `+D` carry no sites and tier up as usual.
   `SharedJitEngine` compiles a module that wins its tier-up claim on its own
   `dream-jit` thread, never on a scheduler thread: a compile can last far
   longer than a time slice, and every process on that scheduler, its timers

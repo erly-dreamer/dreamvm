@@ -31,12 +31,12 @@ use sha2::Digest;
 
 use crate::{
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsBinaryDesc, BsCreateBinDesc,
-    BsCreateSegOp, BsGeneralDesc, BsGeneralOp, BsTailDesc, CodeModule, DisasmFunDesc, ExportIC,
-    ExtCallDesc, FunLabelDesc, FuncJitSlot, FunctionDesc, ImportDesc, Insn, JumpTableDesc,
-    LambdaDesc, LineSpanEntry, MAX_ARG, MAX_X_REGS, MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC,
-    NO_FAIL_PC24, NUM_F_REGS, NativeRecordOp, Op16, Opcode, RecordDefDesc, RecvMarkerTable, Reg16,
-    TaggedTupleDesc, TupleBuildDesc, TypeTestKind, UpdateRecordDesc, alloc_code_slice,
-    alloc_code_vec_with,
+    BsCreateSegOp, BsGeneralDesc, BsGeneralOp, BsTailDesc, CodeModule, DebugLineSite,
+    DisasmFunDesc, ExportIC, ExtCallDesc, FunLabelDesc, FuncJitSlot, FunctionDesc, ImportDesc,
+    Insn, JumpTableDesc, LambdaDesc, LineSpanEntry, MAX_ARG, MAX_X_REGS, MakeFunDesc, MapKeyIC,
+    MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24, NUM_F_REGS, NativeRecordOp, Op16, Opcode, RecordDefDesc,
+    RecvMarkerTable, Reg16, TaggedTupleDesc, TupleBuildDesc, TypeTestKind, UpdateRecordDesc,
+    alloc_code_slice, alloc_code_vec_with,
 };
 
 const FLATMAP_LITERAL_LIMIT: usize = 32;
@@ -163,9 +163,27 @@ pub fn probe_beam_module_meta(bytes: &[u8]) -> Result<(String, [u8; 16]), BeamLo
     Ok((mod_name, parsed.module_md5()))
 }
 
+/// How a module is lowered at load time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadOptions {
+    /// Instrument each `debug_line` of kind `line` for line breakpoints, as
+    /// OTP's loader does while debugger support and its line-breakpoint
+    /// instrumentation are on (`instrumenting_line_breakpoints` in `ops.tab`).
+    pub line_breakpoints: bool,
+}
+
 /// Parses and lowers a compiled OTP 29 `.beam` binary into an immutable `CodeModule`
 /// accounted under `OriginAlloc<Code>` with `LitT` materialized in `SPACE_LITERAL`.
 pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, BeamLoadError> {
+    load_beam_module_with(bytes, atoms, LoadOptions::default())
+}
+
+/// [`load_beam_module`] with explicit [`LoadOptions`].
+pub fn load_beam_module_with(
+    bytes: &[u8],
+    atoms: &AtomTable,
+    options: LoadOptions,
+) -> Result<CodeModule, BeamLoadError> {
     let raw_sha256: [u8; 32] = sha2::Sha256::digest(bytes).into();
     let decoded;
     let container = if bytes.starts_with(b"\x1f\x8b") {
@@ -214,7 +232,7 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
                 let lbl = extract_u32(insn.args.first(), "label", "id")?;
                 label_to_pc.insert(lbl, scan_pc);
             } else {
-                let count = insn_word_count(insn)?;
+                let count = insn_word_count(insn, options)?;
                 scan_pc = scan_pc
                     .checked_add(count as u32)
                     .ok_or(BeamLoadError::PcOverflow)?;
@@ -313,6 +331,7 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
 
     // Pass 2: Materialize `SPACE_LITERAL` values and lower instructions + side-tables.
     let mut ctx = LowerCtx::new(mod_atom, atoms, &label_to_pc);
+    ctx.line_breakpoints = options.line_breakpoints;
     for t in &lit_terms {
         let w = ctx.materialize_etf_term(t)?;
         ctx.lit_table_roots.push(w);
@@ -447,12 +466,15 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
                 }
             }
 
+            if insn.op.name == "debug_line" {
+                ctx.debug_line = resolved_loc.map_or(0, |(_, line)| line);
+            }
             let before = ctx.insns.len();
             ctx.lower_one(insn, func_idx)?;
             let emitted = ctx.insns.len() - before;
             debug_assert_eq!(
                 emitted,
-                insn_word_count(insn)?,
+                insn_word_count(insn, options)?,
                 "Pass 1 / Pass 2 PC mismatch on opcode {}",
                 insn.op.name
             );
@@ -480,9 +502,17 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
     ))
 }
 
+/// Whether a `debug_line` is a line marker rather than a function entry.
+fn is_debug_line_marker(insn: &DisasmInsn) -> bool {
+    matches!(insn.args.first(), Some(Operand::Atom(Some(kind))) if kind.as_str() != "entry")
+}
+
 /// Exact number of `Insn` words emitted for a single `erly_beam_disasm::Instruction`.
-fn insn_word_count(insn: &DisasmInsn) -> Result<usize, BeamLoadError> {
+fn insn_word_count(insn: &DisasmInsn, options: LoadOptions) -> Result<usize, BeamLoadError> {
     match insn.op.name {
+        // An instrumented line marker is `BDebugLine`, the `erts_internal:breakpoint/4`
+        // call, and `BDebugLineRestore`.
+        "debug_line" if options.line_breakpoints && is_debug_line_marker(insn) => Ok(3),
         "label" | "line" | "executable_line" | "debug_line" | "int_code_end" => Ok(0),
         "init_yregs" => {
             let Some(Operand::List(items)) = insn.args.first() else {
@@ -558,6 +588,11 @@ struct LowerCtx<'a> {
     native_record_ops: Vec<NativeRecordOp>,
     /// Running [`CodeModule::x_regs_needed`] bound.
     x_regs_needed: u32,
+    /// [`LoadOptions::line_breakpoints`].
+    line_breakpoints: bool,
+    /// The line of the `debug_line` being lowered.
+    debug_line: u32,
+    debug_line_sites: Vec<DebugLineSite>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -591,6 +626,9 @@ impl<'a> LowerCtx<'a> {
             record_defs: Vec::new(),
             native_record_ops: Vec::new(),
             x_regs_needed: 0,
+            line_breakpoints: false,
+            debug_line: 0,
+            debug_line_sites: Vec::new(),
         }
     }
 
@@ -716,6 +754,8 @@ impl<'a> LowerCtx<'a> {
             attributes_lit: meta.attributes_lit,
             compile_info_lit: meta.compile_info_lit,
             has_debug_table: meta.has_debug_table,
+            line_breakpoints_instrumented: self.line_breakpoints,
+            debug_line_sites: alloc_code_slice(&self.debug_line_sites),
             lit_table_roots: alloc_code_slice(&self.lit_table_roots),
             imports_table: alloc_code_slice(&meta.imports_table),
             exports_table: alloc_code_slice(&meta.exports_table),
@@ -1265,6 +1305,31 @@ impl<'a> LowerCtx<'a> {
         self.note_x_regs(op, args);
 
         match op {
+            "debug_line" if self.line_breakpoints && is_debug_line_marker(insn) => {
+                let live = extract_u32(args.get(3), op, "live")?;
+                let live16 = u16::try_from(live).map_err(|_| BeamLoadError::MalformedOperand {
+                    op: "debug_line",
+                    detail: "live register count out of range",
+                })?;
+                self.x_regs_needed = self.x_regs_needed.max(live.max(4)).min(MAX_X_REGS as u32);
+                let pc = self.insns.len() as u32;
+                self.debug_line_sites.push(DebugLineSite {
+                    pc,
+                    line: self.debug_line,
+                });
+                let (m, f) = (
+                    self.atoms.intern("erts_internal"),
+                    self.atoms.intern("breakpoint"),
+                );
+                let ext_idx = self.intern_ext_call(m, f, 4);
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BDebugLine, 0, live16, 0));
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BCallExt, 4, 0, ext_idx));
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BDebugLineRestore, 0, live16, 0));
+            }
+
             "label" | "line" | "executable_line" | "debug_line" | "int_code_end" => {}
 
             "func_info" => {

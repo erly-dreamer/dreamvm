@@ -366,6 +366,14 @@ pub enum Opcode {
     BNativeRecord = 0x9E,
 
     BUnimplemented = 0x9F,
+    /// An instrumented `debug_line` (`i_debug_line`): `a16` is its live X count.
+    /// Unarmed, it skips the breakpoint call after it; armed, it saves the live X
+    /// registers in a Y frame and loads `x0..x3` with `M, F, A, Line` for the
+    /// `erts_internal:breakpoint/4` call that follows (`beam_bp.c`).
+    BDebugLine = 0xA0,
+    /// Restores the X registers a [`Opcode::BDebugLine`] saved and drops their Y
+    /// frame (`i_line_breakpoint_cleanup`); `a16` is the live X count.
+    BDebugLineRestore = 0xA1,
 }
 
 /// `pc24` sentinel on `BBsStartMatch4` indicating `no_fail` (type-verified bitstring input).
@@ -1443,6 +1451,7 @@ pub fn is_kernel_bif_stub(module: &str, function: &str, arity: u8) -> bool {
             | ("erl_debugger", "unregister", 2)
             | ("erl_debugger", "whereis", 0)
             | ("erl_debugger", "breakpoint", 3)
+            | ("erl_debugger", "breakpoints", 1 | 3)
     )
 }
 
@@ -1579,6 +1588,14 @@ pub enum ExportLookup {
     Undef,
 }
 
+/// One instrumented `debug_line` of a module: where its [`Opcode::BDebugLine`]
+/// is and which source line it marks (`0` when the line table has none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DebugLineSite {
+    pub pc: u32,
+    pub line: u32,
+}
+
 /// Sparse PC -> `(file_idx, line)` entry decoded from a `.beam` `"Line"` chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LineSpanEntry {
@@ -1628,6 +1645,11 @@ pub struct CodeModule {
     /// Whether the `.beam` carried a valid `"DbgB"` debug-information chunk
     /// (`erlc +beam_debug_info`); the decoded table is not retained.
     pub has_debug_table: bool,
+    /// Whether the module was loaded with line-breakpoint instrumentation on
+    /// (`+D` with `+Dibpl true`), OTP's `debugger_flags` snapshot.
+    pub line_breakpoints_instrumented: bool,
+    /// Each instrumented `debug_line`'s [`Opcode::BDebugLine`] pc and line, in pc order.
+    pub debug_line_sites: Box<[DebugLineSite], OriginAlloc<Code>>,
     pub lit_table_roots: Box<[RawWord], OriginAlloc<Code>>,
     pub imports_table: Box<[ImportDesc], OriginAlloc<Code>>,
     pub exports_table: Box<[FunLabelDesc], OriginAlloc<Code>>,
@@ -1715,6 +1737,8 @@ impl CodeModule {
             attributes_lit: RawWord::nil(),
             compile_info_lit: RawWord::nil(),
             has_debug_table: false,
+            line_breakpoints_instrumented: false,
+            debug_line_sites: alloc_code_slice(&[]),
             lit_table_roots: alloc_code_slice(&[]),
             imports_table: alloc_code_slice(&[]),
             exports_table: alloc_code_slice(&[]),
@@ -1814,7 +1838,11 @@ impl CodeModule {
     /// Atomically claims compilation (`CAS(8 -> 9)`) for any function slot at `JIT_WARMUP_THRESHOLD`.
     #[inline]
     pub fn try_claim_warmup_compile(&self) -> bool {
-        if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0 {
+        // Line-breakpoint sites run only in the interpreter, which makes the
+        // breakpoint call; an instrumented module stays interpreted.
+        if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0
+            || !self.debug_line_sites.is_empty()
+        {
             return false;
         }
         for slot in &*self.func_jit_slots {
@@ -1959,6 +1987,26 @@ impl CodeModule {
     }
 
     /// Resolves the `{file, line}` active at `pc` bounded to the enclosing function's `min_pc`.
+    /// The source line of the instrumented `debug_line` at `pc`.
+    pub fn debug_line_at(&self, pc: u32) -> Option<u32> {
+        let i = self
+            .debug_line_sites
+            .binary_search_by_key(&pc, |site| site.pc)
+            .ok()?;
+        Some(self.debug_line_sites[i].line)
+    }
+
+    /// Whether `line` has an instrumented `debug_line`, where a line breakpoint
+    /// can be set.
+    pub fn has_debug_line(&self, line: u32) -> bool {
+        self.debug_line_sites.iter().any(|site| site.line == line)
+    }
+
+    /// Whether any code of the module carries `line` in its line table.
+    pub fn has_line(&self, line: u32) -> bool {
+        self.line_spans.iter().any(|span| span.line == line)
+    }
+
     pub fn location_at_pc(&self, pc: u32, min_pc: u32) -> Option<(&str, u32)> {
         if self.line_spans.is_empty() {
             return None;
@@ -2062,6 +2110,7 @@ pub struct CodeServerShared {
     /// Packages whose NIF surface DREAM served for a successful `load_nif/2`.
     observed_nif_interceptions: std::sync::Mutex<std::collections::BTreeSet<&'static str>>,
     breakpoints: breakpoints::BreakpointTable,
+    line_breakpoints: breakpoints::LineBreakpoints,
     /// `erl_debugger` support flags and the registered debugger.
     pub debugger: debugger::DebuggerSupport,
     autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
@@ -2233,6 +2282,7 @@ impl CodeServer {
                 nif_on_load: std::sync::RwLock::new(None),
                 observed_nif_interceptions: std::sync::Mutex::new(std::collections::BTreeSet::new()),
                 breakpoints: breakpoints::BreakpointTable::default(),
+                line_breakpoints: breakpoints::LineBreakpoints::default(),
                 debugger: debugger::DebuggerSupport::default(),
                 autoloader: std::sync::RwLock::new(None),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
@@ -2786,6 +2836,27 @@ impl CodeServer {
     /// Drops every breakpoint on `module`.
     fn forget_breakpoints(&self, module: u32) {
         self.breakpoints.retain(|&(m, _, _), _| m != module);
+        self.line_breakpoints.forget(module);
+    }
+
+    /// Arms or disarms the line breakpoint on `line` of `module`
+    /// (`erl_debugger:breakpoint/3`).
+    pub fn set_line_breakpoint(&self, module: u32, line: u32, on: bool) {
+        self.line_breakpoints.set(module, line, on);
+    }
+
+    /// Whether `line` of `module` has an armed line breakpoint.
+    #[inline]
+    pub fn line_breakpoint_armed(&self, module: u32, line: u32) -> bool {
+        self.line_breakpoints.is_armed(module, line)
+    }
+
+    /// How a module loaded now is lowered: with line-breakpoint instrumentation
+    /// while debugger support and its line breakpoints are on.
+    pub fn load_options(&self) -> beam_loader::LoadOptions {
+        beam_loader::LoadOptions {
+            line_breakpoints: self.debugger.enabled() && self.debugger.line_breakpoints(),
+        }
     }
 
     /// Every session's breakpoint on `(mod_atom, fun_atom, arity)`.

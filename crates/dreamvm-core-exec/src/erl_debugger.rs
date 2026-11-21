@@ -38,6 +38,7 @@ pub fn try_eval_erl_debugger_bif(
                 | ("unregister", 2)
                 | ("whereis", 0)
                 | ("breakpoint", 3)
+                | ("breakpoints", 1 | 3)
         ),
         "erts_internal" => (fname, arity) == ("notify_breakpoint_hit", 3),
         _ => false,
@@ -74,6 +75,8 @@ pub fn try_eval_erl_debugger_bif(
             _ => RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
         }),
         ("breakpoint", 3) => breakpoint(env, &call),
+        ("breakpoints", 1) => breakpoints_of_module(env, &call),
+        ("breakpoints", 3) => breakpoints_of_function(env, &call),
         _ => notify_breakpoint_hit(env, kctx, &call),
     })
 }
@@ -197,34 +200,169 @@ fn session_id() -> u32 {
     (x ^ (x >> 31)) as u32
 }
 
-/// `erl_debugger:breakpoint(Module, Line, Enable)`.
+/// `erl_debugger:breakpoint(Module, Line, Enable)`: arms or disarms the line
+/// breakpoint on every instrumented `debug_line` of `Line`, or answers why it
+/// cannot (`erl_debugger_breakpoint_3`).
 fn breakpoint(env: &mut InterpTurnEnv<'_, '_>, call: &Call<'_>) -> BifResult {
-    let (module, line, enable) = (env.regs[0], env.regs[1], env.regs[2]);
+    let (module, line_term, enable) = (env.regs[0], env.regs[1], env.regs[2]);
     let Some(module_atom) = module.as_atom() else {
         return call.badarg(env);
     };
-    // OTP narrows the line to a C int before it tests it.
-    if !line.as_small().is_some_and(|l| (l as i32) > 0) {
+    // OTP narrows the line to a C int for the search and reports the original term.
+    let Some(line) = line_term.as_small().map(|l| l as i32).filter(|&l| l > 0) else {
         return call.badarg(env);
-    }
+    };
+    let line = line as u32;
     if enable != RawWord::atom(ATOM_TRUE) && enable != RawWord::atom(ATOM_FALSE) {
         return call.badarg(env);
     }
-    let Some(atoms) = env.atoms else {
+    let (Some(atoms), Some(cs)) = (env.atoms, env.code_server) else {
         return call.badarg(env);
     };
-    let loaded = env
-        .code_server
-        .and_then(|cs| cs.get_active(module_atom))
-        .is_some();
-    let (kind, source) = if loaded {
-        ("unsupported", module)
-    } else {
-        ("badkey", module)
+    let verdict = match cs.get_active(module_atom) {
+        None => Err(("badkey", module)),
+        Some(m) if !m.line_breakpoints_instrumented => Err(("unsupported", module)),
+        Some(m) if m.has_debug_line(line) => Ok(()),
+        Some(m) if m.has_line(line) => Err(("unsupported", line_term)),
+        Some(_) => Err(("badkey", line_term)),
     };
-    let kind = RawWord::atom(atoms.intern(kind));
-    let reason = alloc_tuple_gc(env, &[kind, source]);
-    Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), reason]))
+    match verdict {
+        Ok(()) => {
+            cs.set_line_breakpoint(module_atom, line, enable == RawWord::atom(ATOM_TRUE));
+            Ok(RawWord::atom(ATOM_OK))
+        }
+        Err((kind, source)) => {
+            let kind = RawWord::atom(atoms.intern(kind));
+            let reason = alloc_tuple_gc(env, &[kind, source]);
+            Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), reason]))
+        }
+    }
+}
+
+/// `erl_debugger:breakpoints(Module)`: `{ok, #{{F, A} => #{Line => Armed}}}`
+/// over every function, or `{error, badkey}` for a module that is not loaded.
+fn breakpoints_of_module(env: &mut InterpTurnEnv<'_, '_>, call: &Call<'_>) -> BifResult {
+    let Some(module_atom) = env.regs[0].as_atom() else {
+        return call.badarg(env);
+    };
+    let (Some(atoms), Some(cs)) = (env.atoms, env.code_server) else {
+        return call.badarg(env);
+    };
+    let Some(module) = cs.get_active(module_atom).cloned() else {
+        let badkey = RawWord::atom(atoms.intern("badkey"));
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badkey]));
+    };
+    // Every finished pair stays on `saved_words`, where a collection moves it.
+    let base = env.saved_words.len();
+    for idx in 0..module.functions.len() {
+        let f = module.functions[idx];
+        let lines = function_breakpoints(env, &module, idx);
+        env.saved_words.push(lines);
+        let key = alloc_tuple_gc(
+            env,
+            &[
+                RawWord::atom(f.fun_atom),
+                RawWord::small(i64::from(f.arity)),
+            ],
+        );
+        let lines = env.saved_words.pop().unwrap_or(lines);
+        env.saved_words.push(key);
+        env.saved_words.push(lines);
+    }
+    let map = alloc_map_gc(env, base);
+    Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), map]))
+}
+
+/// `erl_debugger:breakpoints(Module, Function, Arity)`: `{ok, #{Line => Armed}}`,
+/// or `{error, {badkey, Module | {Function, Arity}}}`.
+fn breakpoints_of_function(env: &mut InterpTurnEnv<'_, '_>, call: &Call<'_>) -> BifResult {
+    let (module, fun, arity) = (env.regs[0], env.regs[1], env.regs[2]);
+    let (Some(module_atom), Some(fun_atom), Some(arity_val)) =
+        (module.as_atom(), fun.as_atom(), arity.as_small())
+    else {
+        return call.badarg(env);
+    };
+    let (Some(atoms), Some(cs)) = (env.atoms, env.code_server) else {
+        return call.badarg(env);
+    };
+    let badkey = RawWord::atom(atoms.intern("badkey"));
+    let Some(m) = cs.get_active(module_atom).cloned() else {
+        let reason = alloc_tuple_gc(env, &[badkey, module]);
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), reason]));
+    };
+    let found = m
+        .functions
+        .iter()
+        .position(|f| f.fun_atom == fun_atom && i64::from(f.arity) == arity_val);
+    match found {
+        Some(idx) => {
+            let lines = function_breakpoints(env, &m, idx);
+            Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), lines]))
+        }
+        None => {
+            let fa = alloc_tuple_gc(env, &[fun, arity]);
+            let reason = alloc_tuple_gc(env, &[badkey, fa]);
+            Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), reason]))
+        }
+    }
+}
+
+/// `#{Line => Armed}` over the instrumented `debug_line`s of function `idx`
+/// (`build_breakpoints_info_for_fun`).
+fn function_breakpoints(
+    env: &mut InterpTurnEnv<'_, '_>,
+    module: &dreamvm_core_code::CodeModule,
+    idx: usize,
+) -> RawWord {
+    let start = module.functions[idx].func_info_pc;
+    let end = module
+        .functions
+        .get(idx + 1)
+        .map_or(u32::MAX, |next| next.func_info_pc);
+    let mut lines: Vec<u32> = module
+        .debug_line_sites
+        .iter()
+        .filter(|site| site.pc >= start && site.pc < end && site.line > 0)
+        .map(|site| site.line)
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    let armed = |line: u32| {
+        env.code_server
+            .is_some_and(|cs| cs.line_breakpoint_armed(module.name_atom, line))
+    };
+    let base = env.saved_words.len();
+    for line in lines {
+        let status = bool_word(armed(line));
+        env.saved_words.push(RawWord::small(i64::from(line)));
+        env.saved_words.push(status);
+    }
+    alloc_map_gc(env, base)
+}
+
+/// A map of the `(key, value)` pairs parked in `env.saved_words[base..]`, which
+/// it pops; a flatmap up to 32 keys, a trie beyond.
+fn alloc_map_gc(env: &mut InterpTurnEnv<'_, '_>, base: usize) -> RawWord {
+    let flat: Vec<RawWord> = env.saved_words[base..].to_vec();
+    env.saved_words.truncate(base);
+    let mut pairs: Vec<(RawWord, RawWord)> = flat
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[k, v]| (k, v))
+        .collect();
+    if pairs.len() <= 32 {
+        return crate::beam_ops::alloc_flatmap_gc(env, &pairs);
+    }
+    let atoms = env.atoms;
+    env.heap
+        .with_heap_mut(|h| {
+            pairs.sort_by(|a, b| {
+                dreamvm_core_heap::compare::flatmap_key_cmp_in_heap(h, atoms, a.0, b.0)
+            });
+            dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, &pairs)
+        })
+        .map_or(RawWord::nil(), |(map, _)| map)
 }
 
 /// `erts_internal:notify_breakpoint_hit({M, F, A}, Line, Resume)`: sends
