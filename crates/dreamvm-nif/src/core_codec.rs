@@ -313,7 +313,7 @@ impl CachedAtomKey {
 
 /// Lock-free 1-slot `KeyTuple` field-offset inline cache for decoding Rust
 /// structs from BEAM `FlatMap`s / Elixir `%Struct{}` maps without hashing,
-/// falling back to 32-way `HAMT` lookup when map arity exceeds 32 keys.
+/// falling back to `HAMT` lookup when map arity exceeds 32 keys.
 pub struct FlatMapFieldCache {
     packed: AtomicU64,
 }

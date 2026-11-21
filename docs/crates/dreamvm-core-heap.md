@@ -27,12 +27,18 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   `OverflowScratch` fallback (`TAG_OVERFLOW`), `TurnRead<'a, 'turn>` branded
   read views, and 4-phase Cheney copying Minor GC (`collect_minor`) with
   survivor promotion and non-recursive DAG relocation.
-- **FlatMaps and 32-way HAMTs (`flatmap`, `hamt`).** `FlatMap` + `KeyTuple`
+- **FlatMaps and HAMTs (`flatmap`, `hamt`).** `FlatMap` + `KeyTuple`
   (`<= 32` entries) with `x86_64` safe SSE4.1 atom-key scanning
   (`find_atom_key_simd_sse41`), 1-slot `MapKeyIC`, and XMM
-  `update_map_exact_raw`. Maps exceeding 32 keys promote seamlessly into
-  32-way bitmap-compressed `HAMT` nodes (`popcnt`, `u32::lowest_one`,
-  `u32::isolate_lowest_one`) with path-copy persistence and collision nodes.
+  `update_map_exact_raw`. Maps exceeding 32 keys promote into OTP's large-map
+  trie: 16-way bitmap-compressed nodes keyed by OTP's 64-bit
+  `erts_internal_hash` (`etf_wire/otp_hash.rs`), with OTP's head (`2 + n`
+  words, the size as a small integer), inner (`1 + n`) and collision (`1 + n`,
+  leaves in term order) node layouts and `[K|V]` leaves. The trie is canonical,
+  so its shape, iteration order (`etf_wire::collect_map_pairs_iter`), ETF byte
+  order and `erts_debug:flat_size/1` match OTP. `hamt::alloc_hamt_from_pairs`
+  builds one directly; `hamt_insert_raw` path-copies; `term_cmp::map_size`
+  reads the head's size word.
   Every flat map stores its keys in OTP's flat-map key order
   (`term_cmp::flatmap_key_cmp`, `compare::flatmap_key_cmp_in_heap`: two atoms
   by atom index, anything else by exact term order), whether it was built by a

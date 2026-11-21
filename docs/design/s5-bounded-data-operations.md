@@ -255,7 +255,7 @@ the binary search family at its loop factor (`erl_bif_binary.c:1470-1535`).
 | --- | --- | --- | --- | --- |
 | R1 | Everything a relation reads is immutable while it reads: process direct and cold objects, activated literal Fragments, persistent map stores, binary windows. | Process storage moves or mutates only through `&mut RegionSetOwner` (S2 J1). Literal state is immutable after activation (`ActivatedModuleLiteralState`, `crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs:192-200`). Resident maps use Direct Flat or HAMT nodes; literal Areas and detached Store semantic forests retain immutable owners. A writable binary's published window stays fixed while later epochs append past it (`ResidentBinaryLeaseDescriptor`, `storage.rs:694-706`). | Yes | S2 segment for the borrow |
 | R2 | A relation allocates nothing in the heap and runs inside one segment borrow. | The kernel is a function of `&RegionSetSegment` and `&mut RelationStack`; the borrow checker ends it before any `owner_mut` (S2 4.1). | By construction | Existing S2 segment |
-| R3 | Map field order is canonical per representation. Production flat maps are canonical at build; HAMT iteration order is a function of the key set. | `FlatMapPhysicalOrder::RetainedLifecycleOrder` is test-only (`storage.rs:869-877`). The HAMT preserves OTP iteration and collision order (ADR 0049, "Every valid BEAM graph remains admissible"). | Yes | Property test 8.3 |
+| R3 | Map field order is canonical per representation. Flat maps store keys in OTP's flat-map key order at build; a HAMT's shape and iteration order are a function of its key set, the same as on OTP. | Every flat-map builder sorts by `term_cmp::flatmap_key_cmp`. The HAMT uses OTP's 64-bit `erts_internal_hash` (`etf_wire/otp_hash.rs`) and OTP's 16-way head, inner and collision nodes (`hamt.rs`). Each leaf sits at the shallowest level where its hash nibble is unshared, as OTP's insert and delete keep it, and collision leaves are in term order. Iteration is OTP's depth-first slot order (`etf_wire::collect_map_pairs_iter`). Atom keys hash by atom index, so they match OTP for the boot atoms DREAM interns in OTP's order. | Yes | `dream_large_map_order_diff`, `dream_flat_size_diff` |
 | R4 | Terms are acyclic. | Construction writes only words that already exist (S2 J6). `update_record` copies (`crates/dreamvm-interp/src/dispatch/records.rs:755-761`); no in-place tuple update exists. | Yes | Debug assertion, property test |
 | R5 | OTP relations charge no reductions beyond the instruction or BIF call. | `CMP_EQ` and `eq()` touch no `FCALLS` (`erl_bif_op.c:118`, `utils.c:1125`). | No: compound paths charge engine work | Part A |
 | F1 | Storage moves only through a named set of mover entry points. | Growth and collection replace the handle under `&mut self` (`collection.rs:222-294`); moving installs do likewise (S2 J1). Each is reached from a `ProcessTermScope` method in gc `heap/collection.rs`, `scope_install.rs` or `scope_build.rs`. | Yes | Part B adds one check per entry point |
@@ -703,10 +703,10 @@ Only `deterministic` sorts retained raw pairs with the synchronous relation
 consumer, under the same fence rather than a resident map snapshot. Flat-map
 sort work is charged when OTP uses its real encoding context; the existing
 simple encoder keeps its one-reduction completion.
-Ordinary HAMT bytes depend on the runtime's private routing hash. Pinned OTP
-specifies no representation guarantee for that mode. Deterministic bytes
-remain exact differential controls, while ordinary tests prove real BEAM
-roundtrip equality, wire geometry and the original physical-provider walk.
+Ordinary HAMT bytes follow OTP's trie: OTP stacks each node's children in slot
+order and pops them, so a large map is written in reverse iteration order. With
+OTP's map hash (R3), ordinary and deterministic bytes are both exact
+differential controls for keys whose hashes are portable.
 
 Deterministic sorting follows pinned OTP's `utils.c` quicksort branch, cutoff and
 YCF work rules. Its pivot seed includes the temporary pair allocation and
@@ -722,10 +722,9 @@ bytes and source-correct selected work and trap rules.
 
 Internal map work counts newly entered actual bitmap containers, excluding
 the logical head already charged by its term visit. Provider heads, collisions
-and checkpoint rejoin lookups add no OTP debit. DREAM's routing hash explicitly
-has no cross-VM OTP bit contract, so a fixed same-input HAMT-node reduction
-total is not established. This is a qualified current-physical-work rule,
-not a fabricated OTP topology or a global exact-reduction claim. Stable
+and checkpoint rejoin lookups add no OTP debit. The trie topology is OTP's (R3), but
+the per-node reduction totals have not been measured against OTP. This is a
+qualified current-physical-work rule, not a global exact-reduction claim. Stable
 oracle cases remain exact, and resumed physical-provider tests count each
 internal bitmap once without charging checkpoint replay.
 
@@ -1253,7 +1252,7 @@ Do not restore a whole-heap walk in the ordinary stock consumer.
 | BinRefs and binary vheap | The original process-owned BinRef shell counts once, independently of payload sharing; retained payload credit and its young/old generation remain separate quantities |
 | Magic refs, resources, local/external funs, match contexts and native records | `TermBuildNode::allocation_words`, `shared_copy_size` and the owning term/GC contracts identify current shell/zero-charge conventions; geometry must establish the retained extent and source purpose for each, including extensions without an OTP type counterpart |
 | Flat-map containers and keys tuples | Count each actual container and original keys tuple once; a replacing point update can share keys, while equal key sequences alone do not prove the same keys allocation |
-| HAMT heads, internal nodes, collision shells and entries | Physical-event formulas give OTP-shaped extents for the nodes visited, but current routing does not prove the pinned OTP topology; both routing and original shared process ownership must be established |
+| HAMT heads, internal nodes, collision shells and entries | OTP's node extents (`2 + n` head, `1 + n` inner and collision, 2-word `[K|V]` leaves) over OTP's topology (R3); original shared process ownership must still be established |
 | Literal areas and private implementation records | Literal seats/area bodies contribute no process heap words after Part E; map-origin bookkeeping and other implementation bytes acquire no invented OTP charge |
 
 The replacement is committed semantic occupancy owned by the same

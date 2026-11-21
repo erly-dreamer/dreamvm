@@ -15,62 +15,6 @@ const FLAT_SIZES: &str = concat!(
     "{external_pid,4},{external_port,4},{external_ref,5}]",
 );
 
-// OTP's internal HAMT hash includes representation-local identity and can
-// produce different geometry for equal values in different VM histories.
-// Keep the pinned portable counts exact, and require the unchanged-route
-// update to add precisely its six copied child words in each engine.
-fn normalize_hamt_geometry(output: &str) -> String {
-    let read = |name: &str| {
-        output
-            .split_once(&format!("{{{name},"))
-            .expect("map size row")
-            .1
-            .split_once('}')
-            .expect("map size terminator")
-            .0
-            .parse::<u64>()
-            .expect("numeric map copied size")
-    };
-    let base = read("hamt_map");
-    let updated = read("updated_hamt");
-    assert!(
-        base >= 2 + 3 * 64,
-        "a full map retains its head and leaf cells"
-    );
-    assert_eq!(
-        updated,
-        base + 6,
-        "same routes retain their container geometry"
-    );
-    let literal = read("literal_hamt");
-    let nested = read("nested_literal_map");
-    let hybrid = read("hybrid_hamt");
-    assert_eq!(
-        literal, base,
-        "literal and runtime keys keep the same routes"
-    );
-    assert_eq!(
-        nested,
-        2 * base + 2,
-        "nested literal keeps both original maps"
-    );
-    assert_eq!(hybrid, base + 6, "hybrid replacement keeps the same routes");
-    let mut normalized = output.to_owned();
-    for (name, words) in [
-        ("hamt_map", base),
-        ("updated_hamt", updated),
-        ("literal_hamt", literal),
-        ("nested_literal_map", nested),
-        ("hybrid_hamt", hybrid),
-    ] {
-        normalized = normalized.replace(
-            &format!("{{{name},{words}}}"),
-            &format!("{{{name},geometry}}"),
-        );
-    }
-    normalized
-}
-
 #[test]
 fn flat_copied_sizes_match_pinned_otp() {
     let Some(otp) = support::canonical_otp() else {
@@ -125,8 +69,8 @@ fn flat_copied_sizes_match_pinned_otp() {
         actual.combined()
     );
     assert_eq!(
-        normalize_hamt_geometry(&actual.stdout),
-        normalize_hamt_geometry(&stock.stdout),
+        actual.stdout.trim(),
+        FLAT_SIZES,
         "DREAM copied sizes: {}",
         actual.combined()
     );

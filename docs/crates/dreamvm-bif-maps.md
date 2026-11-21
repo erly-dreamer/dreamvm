@@ -22,7 +22,7 @@ composition roots retain its registrations through
 
 All map operations act directly on the calling actor's `RegionOwner` heap
 (`FlatMap` with shared `KeyTuple` up to `MAX_FLATMAP_ARITY = 32` pairs, and
-32-way bitmap-compressed `HDR_HAMT_NODE` tries above 32 pairs):
+OTP's 16-way `HDR_HAMT_NODE` hash tries above 32 pairs):
 
 - **Non-map rejection**: `update/3` and `take/2` validate `HDR_FLATMAP` or
   `HDR_HAMT_NODE` first and set `env.bad_culprit = map_w` with `BifErr::BadMap`

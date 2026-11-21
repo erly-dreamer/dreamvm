@@ -11,8 +11,8 @@
 //!   4-phase Cheney copying Minor GC + `OverflowScratch` DAG relocation.
 //! - `flatmap` (`#[forbid(unsafe_code)]`): `FlatMap` + `KeyTuple`, 100% safe SSE4.1 value-SIMD
 //!   atom scan (`find_atom_key_simd_sse41`), 1-slot `MapKeyIC`, and XMM `update_map_exact_raw`.
-//! - `hamt` (`#[forbid(unsafe_code)]`): 32-way bitmap-compressed `HAMT` (`popcnt`, `lowest_one`,
-//!   `isolate_lowest_one`) + seamless `FlatMap(32) -> HAMT(33)` promotion.
+//! - `hamt` (`#[forbid(unsafe_code)]`): OTP's large-map hash trie (16-way nodes over the
+//!   64-bit `erts_internal_hash`) and `FlatMap(32) -> HAMT(33)` promotion.
 //! - `binary` (`#[forbid(unsafe_code)]`): `HeapBin`, `RefcBin`, `WritableBin` (`bs_append`), and
 //!   4-word `SubBin` with Rust `1.98` `[u8]::subslice_range` zero-`unsafe` windowing.
 //! - `bs_match` (`#[forbid(unsafe_code)]`): 4-word inline `HDR_MATCH_CTX` (`0` `ColdSlot`s).
