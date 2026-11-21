@@ -2702,6 +2702,15 @@ pub fn try_eval_kernel_bif<'code>(
             fname == "cancel_timer",
             arity,
         )),
+        // `is_alive/0` is erlang.erl's `node() =/= nonode@nohost orelse
+        // erts_internal:dynamic_node_name()`, which a loaded erlang.beam runs. A VM
+        // without OTP's code runs no `net_kernel` to set the dynamic-name switch,
+        // so only its node name decides.
+        ("is_alive", 0) if !crate::trace_ops::erlang_beam_exports(env, "is_alive", 0) => {
+            let node = kctx.dir.local_node_atom();
+            let unnamed = node == 0 || env.atoms.is_some_and(|a| a.intern("nonode@nohost") == node);
+            Some(Ok(bool_word(!unnamed)))
+        }
         // `setnode_2` (`dist.c`): a 32-bit creation, a node-name atom other than
         // `nonode@nohost`, a node that is not alive and a registered `net_kernel`, or
         // `badarg`. The remaining state names a node without any transport, which

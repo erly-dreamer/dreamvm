@@ -401,7 +401,7 @@ impl PortCallProfile {
 
 /// Whether a loaded erlang.beam exports `erlang:Fname/Arity`, so its own
 /// wrapper runs.
-fn erlang_beam_exports(env: &InterpTurnEnv<'_, '_>, fname: &str, arity: u8) -> bool {
+pub(crate) fn erlang_beam_exports(env: &InterpTurnEnv<'_, '_>, fname: &str, arity: u8) -> bool {
     let (Some(cs), Some(atoms)) = (env.code_server, env.atoms) else {
         return false;
     };
