@@ -14,7 +14,9 @@ use dreamvm_core_word::{
 
 use super::lint::{Dialect, variable_of};
 use super::print::{list_items, tuple_elems};
-use crate::ets_full::{DetachedRow, EtsBinVec, EtsWordVec, TermSource, copy_heap_to_slab_iter};
+use crate::ets_full::{
+    DetachedRow, EtsBinVec, EtsColdVec, EtsWordVec, TermSource, copy_heap_to_slab_iter,
+};
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{HeapErr, HeapMut};
 
@@ -30,7 +32,8 @@ pub(crate) enum Pat {
     /// A constant in the program's literal slab, matched with `=:=`.
     Literal(RawWord),
     Tuple(Vec<Pat>),
-    Cons(Box<Pat>, Box<Pat>),
+    /// A list of these element patterns, ending in the tail pattern.
+    List(Vec<Pat>, Box<Pat>),
     /// A map with at least these literal keys, whose values match these patterns.
     Map(Vec<(RawWord, Pat)>),
 }
@@ -46,7 +49,8 @@ pub(crate) enum Expr {
     Const(RawWord),
     /// `{{E1, ...}}`: elements are evaluated last to first.
     Tuple(Vec<Expr>),
-    Cons(Box<Expr>, Box<Expr>),
+    /// A list of these elements, evaluated first to last, then the tail.
+    List(Vec<Expr>, Box<Expr>),
     /// `#{K => V, ...}` in the source map's order. A flatmap evaluates its values
     /// and then its keys, each last to first; a larger map evaluates its pairs
     /// last to first, each key before its value.
@@ -281,6 +285,7 @@ impl Program {
             consts: DetachedRow {
                 words,
                 shared_bins: Vec::new_in(OriginAlloc::new()),
+                cold_refs: Vec::new_in(OriginAlloc::new()),
                 root: RawWord::nil(),
             },
         }
@@ -315,6 +320,7 @@ pub(crate) fn compile(
         slots: &slots,
         words: Vec::with_capacity_in(16, OriginAlloc::new()),
         bins: Vec::new_in(OriginAlloc::new()),
+        cold: Vec::new_in(OriginAlloc::new()),
         memo: HashMap::new(),
     };
     compiler.words.push(RawWord::nil());
@@ -327,9 +333,7 @@ pub(crate) fn compile(
                     .into_iter()
                     .map(|a| compiler.pattern(heap, a))
                     .collect::<Result<Vec<_>, _>>()?;
-                pats.into_iter()
-                    .rev()
-                    .fold(Pat::Nil, |tail, p| Pat::Cons(Box::new(p), Box::new(tail)))
+                Pat::List(pats, Box::new(Pat::Nil))
             }
             _ => compiler.pattern(heap, head)?,
         };
@@ -340,6 +344,7 @@ pub(crate) fn compile(
     let Compiler {
         mut words,
         mut bins,
+        cold,
         ..
     } = compiler;
     words.shrink_to_fit();
@@ -350,6 +355,7 @@ pub(crate) fn compile(
         consts: DetachedRow {
             words,
             shared_bins: bins,
+            cold_refs: cold,
             root: RawWord::nil(),
         },
     })
@@ -375,11 +381,14 @@ pub(crate) fn compile_match_object(
         slots: &slots,
         words: Vec::with_capacity_in(16, OriginAlloc::new()),
         bins: Vec::new_in(OriginAlloc::new()),
+        cold: Vec::new_in(OriginAlloc::new()),
         memo: HashMap::new(),
     };
     compiler.words.push(RawWord::nil());
     let head = compiler.pattern(heap, pattern)?;
-    let Compiler { words, bins, .. } = compiler;
+    let Compiler {
+        words, bins, cold, ..
+    } = compiler;
     Ok(Program {
         clauses: vec![Clause {
             head,
@@ -390,6 +399,7 @@ pub(crate) fn compile_match_object(
         consts: DetachedRow {
             words,
             shared_bins: bins,
+            cold_refs: cold,
             root: RawWord::nil(),
         },
     })
@@ -429,6 +439,7 @@ struct Compiler<'a> {
     slots: &'a HashMap<u32, u32>,
     words: EtsWordVec,
     bins: EtsBinVec,
+    cold: EtsColdVec,
     memo: HashMap<u64, RawWord>,
 }
 
@@ -440,6 +451,7 @@ impl Compiler<'_> {
             SPACE_LITERAL,
             &mut self.words,
             &mut self.bins,
+            &mut self.cold,
             &mut self.memo,
         )
     }
@@ -469,14 +481,12 @@ impl Compiler<'_> {
         }
         match heap.ptr_tag(w) {
             Some(TAG_CONS) => {
-                let cell = heap
-                    .object_tail(w, TAG_CONS)
-                    .and_then(|c| c.get(..2))
-                    .map(|c| (c[0], c[1]))
-                    .ok_or(HeapErr::BadArg)?;
-                let head = self.pattern(heap, cell.0)?;
-                let tail = self.pattern(heap, cell.1)?;
-                Ok(Pat::Cons(Box::new(head), Box::new(tail)))
+                let (items, tail) = list_items(&*heap, w);
+                let pats = items
+                    .into_iter()
+                    .map(|e| self.pattern(heap, e))
+                    .collect::<Result<_, _>>()?;
+                Ok(Pat::List(pats, Box::new(self.pattern(heap, tail)?)))
             }
             Some(TAG_TUPLE) => {
                 let elems = tuple_elems(&*heap, w).ok_or(HeapErr::BadArg)?;
@@ -541,14 +551,9 @@ impl Compiler<'_> {
         }
         match heap.ptr_tag(w) {
             Some(TAG_CONS) => {
-                let cell = heap
-                    .object_tail(w, TAG_CONS)
-                    .and_then(|c| c.get(..2))
-                    .map(|c| (c[0], c[1]))
-                    .ok_or(HeapErr::BadArg)?;
-                let head = self.expr(heap, cell.0)?;
-                let tail = self.expr(heap, cell.1)?;
-                Ok(Expr::Cons(Box::new(head), Box::new(tail)))
+                let (items, tail) = list_items(&*heap, w);
+                let exprs = self.exprs(heap, &items)?;
+                Ok(Expr::List(exprs, Box::new(self.expr(heap, tail)?)))
             }
             Some(TAG_TUPLE) => {
                 let elems = tuple_elems(&*heap, w).ok_or(HeapErr::BadArg)?;

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
-    ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, HDR_CLOSURE, HDR_COLD_HANDLE,
+    ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
     HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
     HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, RawWord,
     SPACE_DETACHED, SPACE_LITERAL, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
@@ -28,12 +28,13 @@ use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 
 use super::compile::{Bif, Clause, Expr, Form, Pat, Program};
 use super::lint::{Dialect, is_otp_small};
-use super::print::{list_items, print_term, tuple_elems};
+use super::print::{list_items, print_term};
 use super::{Host, SeqToken};
 use crate::bigint::OwnedBigInt;
+use crate::cold_resources::ColdRef;
 use crate::compare::{collect_map_pairs, extract_bitstring};
 use crate::ets_full::{
-    CmpSrc, DetachedRow, EtsBinVec, EtsWordVec, TermSource, copy_heap_to_slab_iter,
+    CmpSrc, DetachedRow, EtsBinVec, EtsColdVec, EtsWordVec, TermSource, copy_heap_to_slab_iter,
     copy_term_source_to_heap, map_lookup_exact, term_cmp_cross, term_eq_exact_cross,
 };
 use crate::origin_alloc::OriginAlloc;
@@ -70,6 +71,8 @@ type Call = Result<RawWord, Bad>;
 pub(crate) struct Scratch {
     words: EtsWordVec,
     bins: EtsBinVec,
+    /// Custody of the cold handles values copied in from a heap hold.
+    cold: EtsColdVec,
 }
 
 impl Scratch {
@@ -77,12 +80,14 @@ impl Scratch {
         Self {
             words: Vec::new_in(OriginAlloc::new()),
             bins: Vec::new_in(OriginAlloc::new()),
+            cold: Vec::new_in(OriginAlloc::new()),
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.words.clear();
         self.bins.clear();
+        self.cold.clear();
     }
 
     fn cons(&mut self, h: RawWord, t: RawWord) -> RawWord {
@@ -106,6 +111,17 @@ impl Scratch {
         let idx = self.words.len();
         self.words.push(RawWord::float_header());
         self.words.push(RawWord(f.to_bits()));
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
+    }
+
+    /// A binary of at most `ON_HEAP_BIN_LIMIT` bytes, held in the scratch words.
+    fn heap_bin(&mut self, bytes: &[u8]) -> RawWord {
+        let idx = self.words.len();
+        self.words.push(RawWord::heap_bin_header(bytes.len()));
+        let start = self.words.len();
+        self.words
+            .resize(start + bytes.len().div_ceil(8), RawWord(0));
+        crate::region::pack_bytes_le_into_slice(&mut self.words[start..], bytes);
         RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
     }
 
@@ -157,6 +173,27 @@ impl<'a> TermSource<'a> for EvalSource<'a> {
     #[inline(always)]
     fn refc_slice(self, word: RawWord, bin_id: u32, byte_len: usize) -> Option<&'a [u8]> {
         self.bins(word)?.get(bin_id as usize)?.get(..byte_len)
+    }
+
+    fn each_cold_carrier(
+        self,
+        word: RawWord,
+        slot_idx: u32,
+        generation: u32,
+        f: &mut dyn FnMut(&ColdRef),
+    ) {
+        let cold = match word.ptr_space() {
+            SPACE_DETACHED => &self.row.cold_refs,
+            SPACE_LITERAL => &self.consts.cold_refs,
+            SPACE_YOUNG => &self.scratch.cold,
+            _ => return,
+        };
+        cold.iter()
+            .filter(|c| {
+                let id = c.id();
+                id.slot_idx == slot_idx && id.generation == generation
+            })
+            .for_each(f);
     }
 
     fn refc_arc_or_copy(
@@ -343,10 +380,16 @@ impl State<'_, '_> {
                 let values = self.eval_reversed(elems)?;
                 Ok(self.scratch.tuple(&values))
             }
-            Expr::Cons(h, t) => {
-                let head = self.eval(h)?;
-                let tail = self.eval(t)?;
-                Ok(self.scratch.cons(head, tail))
+            Expr::List(items, tail) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(self.eval(item)?);
+                }
+                let mut list = self.eval(tail)?;
+                for &v in values.iter().rev() {
+                    list = self.scratch.cons(v, list);
+                }
+                Ok(list)
             }
             Expr::Map { flat, pairs } => self.map(*flat, pairs),
             Expr::And(args) | Expr::Or(args) => {
@@ -379,11 +422,23 @@ impl State<'_, '_> {
                 self.eval(last)
             }
             Expr::Call(bif, args) => {
-                let values = self.eval_reversed(args)?;
-                let result = self.bif(*bif, &values);
+                // A guard BIF takes at most three arguments.
+                let mut values = [RawWord::nil(); 3];
+                for (slot, e) in values.iter_mut().zip(args).rev() {
+                    *slot = self.eval(e)?;
+                }
+                let result = self.bif(*bif, &values[..args.len()]);
                 self.settle(result)
             }
-            Expr::Form(form, args) => self.form(*form, args),
+            Expr::Form(form, args) => {
+                let result = self.form(*form, args);
+                match result {
+                    // A live run cannot stop on a form DREAM cannot perform: the
+                    // form fails as a call would, and the rest of the body runs.
+                    Err(Stop::Unsupported(_)) if self.run.mode == Mode::Live => self.failed(),
+                    other => other,
+                }
+            }
         }
     }
 
@@ -449,6 +504,7 @@ impl State<'_, '_> {
                     SPACE_YOUNG,
                     &mut scratch.words,
                     &mut scratch.bins,
+                    &mut scratch.cold,
                     &mut HashMap::new(),
                 )
             })
@@ -661,12 +717,24 @@ impl State<'_, '_> {
         Ok(RawWord::atom(node))
     }
 
-    fn tuple_elems(&self, w: RawWord) -> Option<Vec<RawWord>> {
+    /// The elements of the tuple `w`, read in place.
+    fn tuple_elems(&self, w: RawWord) -> Option<&[RawWord]> {
         if w.0 == RawWord::EMPTY_TUPLE.0 {
-            return Some(Vec::new());
+            return Some(&[]);
         }
         let tail = self.src().object_tail(w, TAG_TUPLE)?;
-        ((tail.first()?.0 & HDR_SUBTAG_MASK) == HDR_TUPLE).then(|| tuple_elems(self.src(), w))?
+        let hdr = tail.first()?.0;
+        if hdr & HDR_SUBTAG_MASK != HDR_TUPLE {
+            return None;
+        }
+        tail.get(1..=RawWord::header_payload(hdr))
+    }
+
+    fn is_integer(&self, w: RawWord) -> bool {
+        w.as_small().is_some()
+            || self
+                .header(w)
+                .is_some_and(|h| h & HDR_SUBTAG_MASK == HDR_BIG_INT)
     }
 
     fn is_map(&self, w: RawWord) -> bool {
@@ -692,7 +760,7 @@ impl State<'_, '_> {
         match bif {
             Bif::IsAtom => Ok(boolean(x.as_atom().is_some())),
             Bif::IsFloat => Ok(boolean(self.float_of(x).is_some())),
-            Bif::IsInteger => Ok(boolean(self.int(x).is_some())),
+            Bif::IsInteger => Ok(boolean(self.is_integer(x))),
             Bif::IsIntegerRange => {
                 let (Some(lo), Some(hi)) = (self.int(y), self.int(args[2])) else {
                     return Err(Bad::Error);
@@ -704,7 +772,7 @@ impl State<'_, '_> {
             Bif::IsList => Ok(boolean(
                 x.is_nil() || self.src().ptr_tag(x) == Some(TAG_CONS),
             )),
-            Bif::IsNumber => Ok(boolean(self.int(x).is_some() || self.float_of(x).is_some())),
+            Bif::IsNumber => Ok(boolean(self.is_integer(x) || self.float_of(x).is_some())),
             Bif::IsPid => Ok(boolean(self.id_kind(x) == Some(IdKind::Pid))),
             Bif::IsPort => Ok(boolean(self.id_kind(x) == Some(IdKind::Port))),
             Bif::IsReference => Ok(boolean(self.id_kind(x) == Some(IdKind::Ref))),
@@ -835,7 +903,7 @@ impl State<'_, '_> {
             }
             Bif::BinaryPart => {
                 let (start, len) = if args.len() == 2 {
-                    match self.tuple_elems(y).as_deref() {
+                    match self.tuple_elems(y) {
                         Some(&[start, len]) => (start, len),
                         _ => return Err(Bad::Error),
                     }
@@ -992,6 +1060,9 @@ impl State<'_, '_> {
                 .map(|i| (slice.read_bits_msb(i * 8, 8) >> 56) as u8)
                 .collect()
         };
+        if bytes.len() <= crate::binary::ON_HEAP_BIN_LIMIT {
+            return Ok(self.scratch.heap_bin(&bytes));
+        }
         self.build(&[], |heap, _| {
             Ok(crate::binary::alloc_binary_raw(heap, &bytes))
         })
@@ -1119,18 +1190,25 @@ pub(crate) fn match_pattern(
                     true
                 }
             }
-            Pat::Cons(hp, tp) => {
-                if (cur_val.0 & TAG_MASK) != TAG_CONS {
-                    false
-                } else {
-                    let idx = cur_val.ptr_index();
+            Pat::List(pats, tp) => {
+                let mut heads = Vec::with_capacity(pats.len());
+                let mut rest = cur_val;
+                for _ in pats {
+                    if (rest.0 & TAG_MASK) != TAG_CONS {
+                        return false;
+                    }
+                    let idx = rest.ptr_index();
                     let Some(pair) = row.words.get(idx..idx + 2) else {
                         return false;
                     };
-                    stack.push((tp, pair[1]));
-                    stack.push((hp, pair[0]));
-                    true
+                    heads.push(pair[0]);
+                    rest = pair[1];
                 }
+                stack.push((tp, rest));
+                for (p, &v) in pats.iter().zip(&heads).rev() {
+                    stack.push((p, v));
+                }
+                true
             }
             Pat::Map(pairs) => {
                 let is_map = row
@@ -1193,6 +1271,7 @@ pub(crate) fn copy_in(
         SPACE_YOUNG,
         &mut scratch.words,
         &mut scratch.bins,
+        &mut scratch.cold,
         &mut HashMap::new(),
     )
 }
