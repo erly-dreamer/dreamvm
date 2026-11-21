@@ -2025,6 +2025,26 @@ fn eval_register(
     let Some(name_atom) = name_w.as_atom().filter(|&a| a != ATOM_UNDEFINED) else {
         return raise_reg_badarg(env, pc, reds, "register", &[name_w, pid_w]);
     };
+    // `register_2` reports a process that already has a name as `registered_name`.
+    if pid_w.as_pid().is_some()
+        && kctx.dir.registered_name_of(pid_w).is_some()
+        && kctx.dir.whereis_name(name_atom).is_none()
+    {
+        let (erl_a, reg_a) = env
+            .atoms
+            .map_or((0, 0), |a| (a.intern("erlang"), a.intern("register")));
+        return Err(crate::beam_ops::raise_bif_error_with_info(
+            env,
+            pc,
+            reds,
+            RawWord::atom(ATOM_BADARG),
+            erl_a,
+            reg_a,
+            &[name_w, pid_w],
+            Some("erl_erts_errors"),
+            Some("registered_name"),
+        ));
+    }
     if (pid_w.as_pid().is_none() && pid_w.as_port().is_none())
         || !kctx.dir.register_name(name_atom, pid_w)
     {
