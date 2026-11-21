@@ -1151,7 +1151,13 @@ fn eval_send_exit_signal_bif(
         // `erts_deliver_port_exit` (io.c): the port terminates with `Reason`, `normal`
         // included; the port host turns `kill` into an immediate `killed`.
         if let Some(subs) = kctx.dir.subsystems() {
-            let _ = subs.port_exit(target, &DetachedTerm::from_owner(env.heap, reason));
+            let reason = DetachedTerm::from_owner(env.heap, reason);
+            let _ = subs.port_exit(
+                target,
+                env.self_pid,
+                &reason,
+                &mut crate::trace_ops::port_traces(kctx),
+            );
         }
         return Ok(RawWord::atom(ATOM_TRUE));
     }
@@ -4173,7 +4179,14 @@ pub fn try_eval_port_bif<'code>(
             let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[2]) else {
                 return Some(port_err(env, ATOM_BADARG));
             };
-            match subs.port_control(port_w, env.self_pid, cmd, &bytes) {
+            let res = subs.port_control(
+                port_w,
+                env.self_pid,
+                cmd,
+                &bytes,
+                &mut crate::trace_ops::port_traces(kctx),
+            );
+            match res {
                 Ok(out_bytes) if subs.port_control_returns_binary(port_w) => {
                     match crate::beam_ops::alloc_binary_gc(env, &out_bytes) {
                         Ok(bin) => Some(Ok(bin)),
@@ -4300,6 +4313,13 @@ fn extract_local_ref_id(heap: &RegionOwner, w: RawWord) -> Option<u64> {
     .flatten()
 }
 
+/// The last millisecond of OTP's internal monotonic clock on a 64-bit build with
+/// a nanosecond time unit (`ERTS_MONOTONIC_END` in `erl_time.h`).
+const MONOTONIC_END_MS: i64 = 9_223_372_036_000;
+/// The internal monotonic clock starts one time unit, one second, past zero
+/// (`ERTS_MONOTONIC_BEGIN`), so that much of its range is already spent.
+const MONOTONIC_BEGIN_MS: i64 = 1_000;
+
 fn eval_start_or_send_timer_bif<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -4345,7 +4365,10 @@ fn eval_start_or_send_timer_bif<'code>(
     let Some(raw_time) = time_w.as_small() else {
         return fail(env, Some("time"));
     };
-    if !abs && !(0..=4_294_967_295).contains(&raw_time) {
+    // A relative time may reach the end of the monotonic clock
+    // (`parse_timeout_pos`), unlike a `receive ... after`, which stops at 32 bits.
+    let now_ms = i64::try_from(kctx.dir.current_clock_ms()).unwrap_or(i64::MAX);
+    if !abs && !(0..=MONOTONIC_END_MS - MONOTONIC_BEGIN_MS - now_ms).contains(&raw_time) {
         return fail(env, Some("time"));
     }
     if dest_w.as_pid().is_none() && dest_w.as_atom().is_none() {
