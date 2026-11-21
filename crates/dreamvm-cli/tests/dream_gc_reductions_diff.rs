@@ -5,9 +5,10 @@
 //! The probe (`gc_reductions_corpus:main/0`) measures a process's reductions
 //! across a collection it asks for, major and minor, across hibernation,
 //! across a collection another process asks for, and across the copy of a
-//! released `persistent_term` value it holds. Each keeps a few thousand words
-//! live, so the cost is hundreds of reductions; DREAM's terms are not all
-//! OTP's size, so each row may differ by a fiftieth.
+//! released `persistent_term` value it holds. It runs each case with a few
+//! thousand words live and with none, and prints the difference, so the calls
+//! and signals around the collection cancel and the rows must be OTP's
+//! exactly.
 
 mod support;
 
@@ -65,16 +66,11 @@ fn collections_cost_otps_reductions() {
     assert_eq!(expected.len(), 6, "the pinned OTP printed every case");
     assert!(
         expected.iter().all(|(_, reds)| *reds >= 150),
-        "the pinned OTP's collections dominate each case: {expected:?}"
+        "the pinned OTP's collections cost each case hundreds of reductions: {expected:?}"
     );
-    let actual = rows(&actual.stdout);
-    let cases = |rows: &[(String, i64)]| rows.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>();
-    assert_eq!(cases(&actual), cases(&expected), "DREAM printed every case");
-    let wrong: Vec<_> = expected
-        .iter()
-        .zip(&actual)
-        .filter(|((_, otp), (_, dream))| (dream - otp).abs() > otp / 50)
-        .map(|((case, otp), (_, dream))| format!("{case}: OTP {otp}, DREAM {dream}"))
-        .collect();
-    assert!(wrong.is_empty(), "collection reductions differ: {wrong:#?}");
+    assert_eq!(
+        rows(&actual.stdout),
+        expected,
+        "collection reductions differ from the pinned OTP's"
+    );
 }
