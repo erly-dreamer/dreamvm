@@ -2110,24 +2110,18 @@ fn binary_matches_impl<'call>(
     let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, env.resources, pat_w) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some((mut cur, end)) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj.len(), opts_opt)
+    let Some((start, end)) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj.len(), opts_opt)
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    let mut found = Vec::new();
-    while let Some((pos, len)) = find_next_match(&subj, cur, end, &pats) {
-        found.push((pos, len));
-        cur = pos + len;
-    }
-    let mut acc = RawWord::nil();
-    for &(pos, len) in found.iter().rev() {
-        let tup = env
-            .ctx
-            .heap
-            .alloc_tuple2(RawWord::small(pos as i64), RawWord::small(len as i64));
-        acc = env.ctx.heap.alloc_cons(tup, acc);
-    }
-    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+    crate::yielding_binary::BinarySearch::start(
+        env.ctx,
+        subj_w,
+        pats,
+        crate::yielding_binary::SearchKind::Matches,
+        start,
+        end,
+    )
 }
 
 fn cbif_binary_matches_2<'call>(
@@ -2186,34 +2180,18 @@ fn binary_split_impl<'call>(
             }
         }
     }
-    let mut part_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut seg_start = 0usize;
-    let mut search_pos = scope.0;
-    while let Some((pos, len)) = find_next_match(&subj, search_pos, scope.1, &pats) {
-        part_ranges.push((seg_start, pos - seg_start));
-        seg_start = pos + len;
-        search_pos = seg_start;
-        if !global {
-            break;
-        }
-    }
-    part_ranges.push((seg_start, subj.len() - seg_start));
-    if trim_all {
-        part_ranges.retain(|&(_, len)| len > 0);
-    } else if trim {
-        while part_ranges.last().is_some_and(|&(_, len)| len == 0) {
-            part_ranges.pop();
-        }
-    }
-    let mut acc = RawWord::nil();
-    for &(off, len) in part_ranges.iter().rev() {
-        let Ok(part_w) = extract_otp_bitstring_raw(&mut env.ctx.heap, subj_w, off * 8, len * 8)
-        else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        acc = env.ctx.heap.alloc_cons(part_w, acc);
-    }
-    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+    crate::yielding_binary::BinarySearch::start(
+        env.ctx,
+        subj_w,
+        pats,
+        crate::yielding_binary::SearchKind::Split {
+            global,
+            trim,
+            trim_all,
+        },
+        scope.0,
+        scope.1,
+    )
 }
 
 fn cbif_binary_split_2<'call>(
