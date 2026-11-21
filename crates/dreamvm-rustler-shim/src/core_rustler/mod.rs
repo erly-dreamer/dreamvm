@@ -1133,10 +1133,14 @@ impl<'a> Term<'a> {
     /// Borrow a registered Rustler resource of type `T` for the duration of `'a`.
     pub fn try_get_resource<T: Resource>(&self) -> Option<&'a T> {
         let cold = self.env.0.bridge.decode_cold_resource(self.raw).ok()?;
-        let expected_domain = self.env.0.ctx.borrow().domain_id;
-        if cold.domain_id != expected_domain || cold.type_id != TypeId::of::<T>() {
+        let ctx = self.env.0.ctx.borrow();
+        if cold.domain_id != ctx.domain_id
+            || cold.type_id != TypeId::of::<T>()
+            || !ctx.domain.is_some_and(|d| d.is_current_type_instance(&cold))
+        {
             return None;
         }
+        drop(ctx);
         let pinned = self.env.0.arc_pins.pin_any(Arc::clone(&cold.holder));
         pinned
             .downcast_ref::<runtime::CoreResHolder<T>>()
@@ -3494,10 +3498,14 @@ impl<T: Resource> Encoder for ResourceArc<T> {
 impl<'a, T: Resource + 'a> Decoder<'a> for ResourceArc<T> {
     fn decode(term: Term<'a>) -> NifResult<Self> {
         let cold = term.env.0.bridge.decode_cold_resource(term.raw)?;
-        let expected_domain = term.env.0.ctx.borrow().domain_id;
-        if cold.domain_id != expected_domain || cold.type_id != TypeId::of::<T>() {
+        let ctx = term.env.0.ctx.borrow();
+        if cold.domain_id != ctx.domain_id
+            || cold.type_id != TypeId::of::<T>()
+            || !ctx.domain.is_some_and(|d| d.is_current_type_instance(&cold))
+        {
             return Err(Error::BadArg);
         }
+        drop(ctx);
         if cold.handle().map(|h| h.kind) != Some(ColdKind::Resource) {
             return Err(Error::BadArg);
         }

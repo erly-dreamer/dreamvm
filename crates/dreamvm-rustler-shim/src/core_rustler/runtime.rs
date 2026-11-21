@@ -85,6 +85,8 @@ fn with_core_resource_callback<R>(body: impl FnOnce() -> R) -> R {
 pub struct CoreErasedResource {
     pub(crate) domain_id: u64,
     pub(crate) type_id: TypeId,
+    /// The registration of `type_id` that created this resource.
+    pub(crate) type_instance: u64,
     pub(crate) holder: Arc<dyn Any + Send + Sync>,
 }
 
@@ -132,15 +134,23 @@ fn run_typed_down<'a, T: Resource>(
     }
 }
 
+/// Each registration of a resource type is a type of its own, as each
+/// `enif_open_resource_type(..., ERL_NIF_RT_CREATE)` is in OTP: a library loaded
+/// again after its predecessor was purged opens new types, and a resource made
+/// by the purged library's type is not one of them.
+static NEXT_TYPE_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Copy)]
 struct RegisteredTypeMeta {
     type_id: TypeId,
+    instance: u64,
 }
 
 impl RegisteredTypeMeta {
     fn of<T: Resource>() -> Self {
         Self {
             type_id: TypeId::of::<T>(),
+            instance: NEXT_TYPE_INSTANCE.fetch_add(1, AtomicOrd::Relaxed),
         }
     }
 }
@@ -238,6 +248,16 @@ impl CoreResourceDomain {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(meta.type_id, meta);
+    }
+
+    /// Whether `resource` was made by the registration of its type that is current
+    /// in this domain.
+    pub(crate) fn is_current_type_instance(&self, resource: &CoreErasedResource) -> bool {
+        self.registered_types
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&resource.type_id)
+            .is_some_and(|meta| meta.instance == resource.type_instance)
     }
 
     /// Return `true` when resource type `T` has been committed in this domain.
@@ -425,12 +445,18 @@ impl CoreResourceDomain {
     }
 
     pub(crate) fn alloc_resource_arc<T: Resource>(self: &Arc<Self>, data: T) -> ResourceArc<T> {
-        let is_registered = self.is_resource_type_registered::<T>();
-        assert!(
-            is_registered,
-            "ResourceArc::new requires `{}` to be registered in CoreResourceDomain",
-            core::any::type_name::<T>()
-        );
+        let type_instance = self
+            .registered_types
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&TypeId::of::<T>())
+            .map(|meta| meta.instance)
+            .unwrap_or_else(|| {
+                panic!(
+                    "ResourceArc::new requires `{}` to be registered in CoreResourceDomain",
+                    core::any::type_name::<T>()
+                )
+            });
         let typed = Arc::new(CoreResHolder {
             value: Some(data),
             domain: Arc::downgrade(self),
@@ -439,6 +465,7 @@ impl CoreResourceDomain {
         let erased = Arc::new(CoreErasedResource {
             domain_id: self.domain_id,
             type_id: TypeId::of::<T>(),
+            type_instance,
             holder: dyn_holder,
         });
         let (_id, cold) =
