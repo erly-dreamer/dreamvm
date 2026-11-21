@@ -1593,7 +1593,16 @@ pub fn try_eval_kernel_bif<'code>(
     arity: u8,
 ) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
     match (fname, arity) {
-        ("process_flag", 2) => Some(eval_process_flag(env, kctx, pc, *reds)),
+        ("process_flag", 2) => {
+            let sensitive = env.regs[0] == RawWord::atom(env.atoms?.intern("sensitive"));
+            let result = eval_process_flag(env, kctx, pc, *reds);
+            // Setting `sensitive` spends the slice, so the process is scheduled
+            // out before it runs on (`BIF_RET2(old_value, CONTEXT_REDS)`, bif.c).
+            if sensitive && result.is_ok() {
+                crate::beam_ops::charge_reductions(env, reds, CONTEXT_REDS as u64);
+            }
+            Some(result)
+        }
         ("process_info", 1) | ("process_info", 2) => {
             Some(eval_process_info(env, kctx, pc, reds, arity))
         }
@@ -6201,7 +6210,26 @@ fn eval_process_flag(
             }
             Ok(message_queue_data_atom(atoms, was_off_heap))
         }
-        "sensitive" | "async_dist" => {
+        "sensitive" => {
+            let on = if val_w == RawWord::atom(ATOM_TRUE) {
+                true
+            } else if val_w == RawWord::atom(ATOM_FALSE) {
+                false
+            } else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let cold = ensure_cold_state(env.cold_suspended);
+            let was = core::mem::replace(&mut cold.sensitive, on);
+            dreamvm_core_actor::refresh_trace_gates(kctx.gates, cold);
+            Ok(bool_word(was))
+        }
+        "async_dist" => {
             if val_w != RawWord::atom(ATOM_TRUE) && val_w != RawWord::atom(ATOM_FALSE) {
                 return Err(raise_beam_error(
                     env,
@@ -6592,6 +6620,10 @@ fn compute_process_info(
         // so far stay rooted in `saved_words` and are re-read after every
         // evaluation: items at `base..base + n`, pairs after them.
         let n = item_list.len();
+        // OTP reads `messages` first, and for a sensitive process records an
+        // empty queue that `message_queue_len` then reports (`process_info_aux`).
+        let hidden_queue =
+            is_sensitive(env) && item_list.contains(&RawWord::atom(atoms.intern("messages")));
         let base = env.saved_words.len();
         env.saved_words.extend_from_slice(&item_list);
         for idx in 0..n {
@@ -6602,6 +6634,9 @@ fn compute_process_info(
             }
             let pair = kw.as_atom().and_then(|ka| {
                 let ks = atoms.resolve(ka)?;
+                if hidden_queue && ks == "message_queue_len" {
+                    return Some(alloc_tuple_gc(env, &[kw, RawWord::small(0)]));
+                }
                 eval_one_process_info_item(
                     env,
                     kctx,
@@ -6653,7 +6688,8 @@ fn eval_dict_tuple_process_info_item(
             Some(read.tuple_element_1based(bw, 2)?.raw())
         })
         .flatten()?;
-    let val = if target == env.self_pid {
+    // A sensitive process hides its dictionary (`ERTS_PI_IX_DICTIONARY_LOOKUP`).
+    let val = if target == env.self_pid && !is_sensitive(env) {
         crate::beam_ops::pdict_get_one(env, dict_key)
     } else {
         RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED)
@@ -6665,6 +6701,11 @@ fn eval_dict_tuple_process_info_item(
     let key_tup = alloc_tuple_gc(env, &[dict_atom, dk]);
     let v_reloc = env.saved_words.pop().unwrap_or(val);
     Some(alloc_tuple_gc(env, &[key_tup, v_reloc]))
+}
+
+/// `process_flag(sensitive, true)` is set on the running process.
+fn is_sensitive(env: &InterpTurnEnv<'_, '_>) -> bool {
+    env.cold_suspended.as_deref().is_some_and(|c| c.sensitive)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6709,6 +6750,10 @@ fn eval_one_process_info_item(
         && !(kctx.answering_for_rust_home && BEAM_EXECUTION_ITEMS.contains(&key_str));
     let val_w = if own_state {
         match key_str {
+            // A sensitive process shows no messages, dictionary or stack
+            // (erl_bif_info.c).
+            "dictionary" if is_sensitive(env) => RawWord::nil(),
+            "messages" if is_sensitive(env) => RawWord::nil(),
             "dictionary" => crate::beam_ops::pdict_get_all(env),
             "sequential_trace_token" => crate::trace_ops::own_seq_token_word(env, kctx),
             "reductions" => {

@@ -159,3 +159,92 @@ fn dream_sensitive_flag_suppresses_trace_and_scrubs_process_info_like_otp() {
          DREAM output:\n{dream}\n---\nOTP output:\n{otp}"
     );
 }
+
+/// The rest of `sensitive` (bif.c, beam_bp.c, erl_trace.c, erl_bif_info.c):
+/// `process_flag/2` answers the old value and spends the slice; the session
+/// flags still read back while the process makes no event and its breakpoints
+/// count nothing; `message_queue_len` reads 0 beside `messages`; tracing
+/// resumes once the flag is cleared; and no sequential trace message concerns
+/// a sensitive process.
+const MORE_PROBE_SRC: &str = r#"-module(dream_sensitive_more_probe).
+-export([main/0, f/0, seq/0]).
+f() -> ok.
+line(L, V) -> io:format("~s -> ~0p~n", [L, V]).
+drain(Acc) -> receive M -> drain([M | Acc]) after 200 -> lists:reverse(Acc) end.
+main() ->
+    Me = self(),
+    line("ret1", process_flag(sensitive, false)),
+    {reductions, R0} = process_info(self(), reductions),
+    line("ret2", process_flag(sensitive, true)),
+    {reductions, R1} = process_info(self(), reductions),
+    line("bump", R1 - R0 >= 4000),
+    line("ret3", process_flag(sensitive, true)),
+    line("ret4", process_flag(sensitive, false)),
+    P = spawn(fun() ->
+                  put(k, v),
+                  process_flag(sensitive, true),
+                  receive go -> ok end,
+                  ?MODULE:f(),
+                  Me ! from_p,
+                  receive back -> ok end,
+                  process_flag(sensitive, false),
+                  ?MODULE:f(),
+                  Me ! again,
+                  receive stop -> ok end
+              end),
+    1 = erlang:trace(P, true, [call, send, 'receive', procs]),
+    erlang:trace_pattern({?MODULE, f, 0}, true, [local]),
+    erlang:trace_pattern({?MODULE, f, 0}, true, [call_count]),
+    timer:sleep(20),
+    line("flags_while_sensitive", erlang:trace_info(P, flags)),
+    line("trace_item", process_info(P, trace)),
+    P ! {m1}, P ! go,
+    receive from_p -> ok end,
+    line("other_view", process_info(P, [messages, dictionary, {dictionary, k}, message_queue_len, last_calls])),
+    line("count_while", erlang:trace_info({?MODULE, f, 0}, call_count)),
+    P ! back,
+    receive again -> ok end,
+    line("count_after", erlang:trace_info({?MODULE, f, 0}, call_count)),
+    Evs = [element(3, E) || E <- drain([]), is_tuple(E), element(1, E) =:= trace],
+    line("events", Evs),
+    P ! stop,
+    seq(),
+    halt(0).
+
+seq() ->
+    Me = self(),
+    seq_trace:set_system_tracer(Me),
+    Sink = spawn(fun() -> receive _ -> ok end, receive _ -> ok end end),
+    [spawn(fun() ->
+         process_flag(sensitive, S),
+         seq_trace:set_token(label, 7), seq_trace:set_token(send, true), seq_trace:set_token(print, true),
+         Sink ! {hi, S},
+         seq_trace:print(7, {printed, S}),
+         Me ! {done, S}
+     end) || S <- [true, false]],
+    timer:sleep(200),
+    Ms = lists:sort([case M of {seq_trace, 7, {K, _, _, _, Msg}} -> {K, Msg}; {seq_trace, 7, {K, _, _, _, Msg}, _} -> {K, Msg}; {done, S} -> {done, S}; Other -> Other end || M <- element(2, process_info(self(), messages)), element(1, M) =/= trace]),
+    line("seq_trace", Ms).
+"#;
+
+#[test]
+fn sensitive_flag_details_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let code_dir = tempdir("sensitive-flag-more");
+    support::erlc(
+        &otp_root.join("bin").join("erlc"),
+        &code_dir,
+        &[("dream_sensitive_more_probe", MORE_PROBE_SRC)],
+    );
+    support::assert_erl_eval_matches_otp(
+        "sensitive flag details",
+        &otp_root,
+        &code_dir,
+        &[],
+        "dream_sensitive_more_probe:main().",
+        &[],
+        12,
+    );
+}

@@ -551,6 +551,12 @@ fn published_arg(env: &mut InterpTurnEnv<'_, '_>, arg: RawWord) -> RawWord {
     }
 }
 
+/// No sequential trace message concerns a sensitive process
+/// (`seq_trace_output_generic`, erl_trace.c).
+fn seq_trace_hidden(env: &InterpTurnEnv<'_, '_>) -> bool {
+    env.cold_suspended.as_deref().is_some_and(|c| c.sensitive)
+}
+
 /// What a spawned process runs, as its spawn trace events name it.
 #[derive(Clone, Copy)]
 pub enum SpawnedCode {
@@ -851,6 +857,11 @@ pub fn on_call_breakpoints(
     let Some(cs) = env.code_server else {
         return CallBreak::Run;
     };
+    // A sensitive process passes every breakpoint untouched, counts and debug
+    // marks included (`erts_generic_breakpoint`, beam_bp.c).
+    if env.cold_suspended.as_deref().is_some_and(|c| c.sensitive) {
+        return CallBreak::Run;
+    }
     let breakpoints = cs.breakpoints_of(mfa.0, mfa.1, mfa.2);
     if breakpoints.is_empty() {
         return CallBreak::Run;
@@ -2128,7 +2139,7 @@ pub fn prepare_seq_send(
         && let Some(seq_tracer) = kctx
             .dir
             .get_system_seq_tracer()
-            .filter(|&tr| tr != env.self_pid)
+            .filter(|&tr| tr != env.self_pid && !seq_trace_hidden(env))
     {
         let recv_id = if dst_word.as_pid().is_some() {
             dst_word
@@ -2184,6 +2195,7 @@ pub fn prepare_seq_spawn_request(
         return None;
     }
     let cur_ep = sync_actor_seq_epoch(env.cold_suspended, kctx.gates, kctx.dir);
+    let sensitive = seq_trace_hidden(env);
     let cold = env.cold_suspended.as_mut()?;
     let mut tok = cold.seq_token?;
     let first_serial = cold.seq_trace_clock.wrapping_add(1);
@@ -2192,7 +2204,7 @@ pub fn prepare_seq_spawn_request(
     tok.lastcnt = cold.seq_trace_lastcnt;
     tok.sender = env.self_pid;
     cold.seq_token = Some(tok);
-    let tracer = ((tok.flags & SEQ_SEND) != 0)
+    let tracer = ((tok.flags & SEQ_SEND) != 0 && !sensitive)
         .then(|| kctx.dir.get_system_seq_tracer())
         .flatten()
         .filter(|&tr| tr != env.self_pid);
@@ -2269,7 +2281,7 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
             && let Some(seq_tracer) = kc
                 .dir
                 .get_system_seq_tracer()
-                .filter(|&tr| tr != env.self_pid)
+                .filter(|&tr| tr != env.self_pid && !seq_trace_hidden(env))
         {
             let ev_det = build_seq_trace_event_detached(
                 env.heap,
@@ -2425,7 +2437,7 @@ pub fn emit_spawn_seq_trace(
     if let Some(seq_tracer) = kctx
         .dir
         .get_system_seq_tracer()
-        .filter(|&tr| tr != env.self_pid)
+        .filter(|&tr| tr != env.self_pid && !seq_trace_hidden(env))
     {
         if (parent_tok.flags & SEQ_SEND) != 0 {
             let ev1 = build_seq_trace_event_detached(
@@ -4017,7 +4029,7 @@ fn own_sessions(
         .cold_suspended
         .as_deref()
         .map(|c| {
-            dreamvm_core_actor::tracers_with(c, u32::MAX)
+            dreamvm_core_actor::tracer_entries(c, u32::MAX)
                 .map(|(s, _, _)| s)
                 .collect()
         })
@@ -5048,7 +5060,7 @@ fn eval_seq_trace_print(
         && let Some(seq_tracer) = kctx
             .dir
             .get_system_seq_tracer()
-            .filter(|&tr| tr != env.self_pid)
+            .filter(|&tr| tr != env.self_pid && !seq_trace_hidden(env))
     {
         let ev_det = build_seq_trace_event_detached(
             env.heap,

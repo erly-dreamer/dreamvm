@@ -1449,10 +1449,19 @@ pub fn apply_trace_flags(
         }
     }
 
-    let all_flags = cold
-        .session_tracers
-        .iter()
-        .fold(cold.trace_flags, |acc, t| acc | t.flags);
+    refresh_trace_gates(gates, cold);
+}
+
+/// Sets the trace gates of `gates` from the union of every session's flags on
+/// the process, none while it is `sensitive` (`erts_sum_all_trace_flags`).
+pub fn refresh_trace_gates(gates: &mut u32, cold: &ColdSuspendedState) {
+    let all_flags = if cold.sensitive {
+        0
+    } else {
+        cold.session_tracers
+            .iter()
+            .fold(cold.trace_flags, |acc, t| acc | t.flags)
+    };
     let mut g = *gates
         & !(gate_bits::TRACE_CALLS
             | gate_bits::TRACE_PROCS
@@ -1503,6 +1512,17 @@ fn update_trace_entry(
 
 /// Every session tracing `cold` for `bit`, legacy first, as `(session, flags, tracer)`.
 pub fn tracers_with(
+    cold: &ColdSuspendedState,
+    bit: u32,
+) -> impl Iterator<Item = (Option<i64>, u32, RawWord)> + '_ {
+    // A sensitive process makes no trace message (`ERTS_IS_P_TRACED_FL` reads
+    // only `F_SENSITIVE`).
+    tracer_entries(cold, bit).filter(|_| !cold.sensitive)
+}
+
+/// Every tracer entry with a flag of `bit`, sensitive or not, as
+/// `trace:session_info/1` lists them.
+pub fn tracer_entries(
     cold: &ColdSuspendedState,
     bit: u32,
 ) -> impl Iterator<Item = (Option<i64>, u32, RawWord)> + '_ {
@@ -1903,6 +1923,10 @@ pub struct ColdSuspendedState {
     /// Tracer entries made so far, the legacy session's included; orders the
     /// legacy entry among the sessions'.
     pub tracer_entries_made: u32,
+    /// `process_flag(sensitive, true)`: the process is traced by no session
+    /// and hides its messages, dictionary and stack (`F_SENSITIVE`), while
+    /// its sessions keep their flags for `trace_info` to read back.
+    pub sensitive: bool,
     /// When the legacy session's entry was made.
     pub legacy_tracer_made: u32,
     /// Garbage-collection trace events recorded during this turn's collections,
@@ -1992,6 +2016,7 @@ impl ColdSuspendedState {
                 prio_monitors: Vec::new_in(OriginAlloc::new()),
                 session_tracers: Vec::new_in(OriginAlloc::new()),
                 tracer_entries_made: 0,
+                sensitive: false,
                 legacy_tracer_made: 0,
                 pending_gc_traces: Vec::new_in(OriginAlloc::new()),
                 gc_delayed: false,
