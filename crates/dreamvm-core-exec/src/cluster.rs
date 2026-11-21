@@ -13583,6 +13583,7 @@ fn answer_copy_literals(
         Some(area) => {
             let not_beam = replies.ok.clone();
             let answered = with_signal_env(actor, &mut scope, |env, kctx| {
+                clear_x_regs_at_wait(env);
                 let needs_gc = |env: &InterpTurnEnv<'_, '_>| {
                     env.heap
                         .references_literal_area(&GcRoots::gather(env).words, &area)
@@ -13636,6 +13637,21 @@ fn answer_copy_literals(
         },
     );
     (survived, events)
+}
+
+/// Clears the X registers of a process waiting in `receive`: its next instruction is
+/// the `loop_rec` that reloads `X0`, and OTP's `wait` leaves no register live
+/// (`c_p->arity = 0`, msg_instrs.tab), so a collection between its turns roots none.
+fn clear_x_regs_at_wait(env: &mut InterpTurnEnv<'_, '_>) {
+    let at_loop_rec = env
+        .module
+        .insns
+        .get(*env.pc as usize)
+        .is_some_and(|insn| insn.op_byte() == dreamvm_core_code::Opcode::BLoopRec as u8);
+    if at_loop_rec {
+        let window = env.x_window.min(env.regs.len());
+        env.regs[..window].fill(RawWord::nil());
+    }
 }
 
 /// The unread messages' part of `handle_cla`. An on-heap queue's messages live on the
@@ -13714,6 +13730,7 @@ fn collect_on_request(
     mut scope: SignalScope<'_>,
 ) -> Option<(usize, bool, Vec<KernelTurnEvent>)> {
     let ((reclaimed, killed), events) = with_signal_env(actor, &mut scope, |env, kctx| {
+        clear_x_regs_at_wait(env);
         let before = env.heap.young_top + env.heap.old_top;
         crate::trace_ops::run_gc_with_trace(env, Some(kctx), |e| {
             crate::interp::gc_on_request(e, major);

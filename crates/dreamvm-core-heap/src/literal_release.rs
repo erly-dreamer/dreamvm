@@ -18,6 +18,7 @@ use dreamvm_core_word::{
 use crate::cold_resources::{ColdRef, cold_handle_key};
 use crate::literal_pool::{ActiveLiteralArea, LiteralBinCache};
 use crate::region::{RegionOwner, decode_header_layout, ensure_proc_vec_space};
+use crate::term_size::{TermWords, otp_terms_words};
 
 /// The largest binary OTP keeps on a process heap (`ERL_ONHEAP_BINARY_LIMIT`).
 const ONHEAP_BINARY_LIMIT: usize = 64;
@@ -391,6 +392,25 @@ impl RegionOwner {
             }
             at += total;
         }
+        self.pad_old_to_otp_size(memo.values().copied().collect());
+    }
+
+    /// Pads the old heap past the copies in `copies` (made from `old_top == 0`) to the
+    /// words OTP's copies of the same objects take. The old heap's free room decides
+    /// whether a later minor collection can promote into it or falls back to a full
+    /// sweep (`minor_collection`, erl_gc.c), and DREAM's objects can be smaller than
+    /// OTP's (an off-heap binary reference is two words, OTP's eight). The padding is
+    /// one dead tuple, which nothing names and the next full sweep drops.
+    fn pad_old_to_otp_size(&mut self, copies: Vec<RawWord>) {
+        let otp_words = self
+            .with_heap_mut(|heap| otp_terms_words(heap, &copies, TermWords::Shared, usize::MAX))
+            .map_or(0, |(words, _)| words);
+        let Some(pad) = otp_words.checked_sub(self.old_top).filter(|&pad| pad > 0) else {
+            return;
+        };
+        let mut filler = vec![RawWord::nil(); pad];
+        filler[0] = RawWord::tuple_header(pad - 1);
+        alloc_words(self, CopyTarget::Old, &filler);
     }
 }
 
@@ -430,10 +450,13 @@ mod tests {
         assert_eq!(roots[0], roots[1]);
         assert_eq!(roots[0].ptr_space(), SPACE_OLD);
         assert_eq!(heap.old.len(), 38);
+        // A tuple and an off-heap binary reference (two words here), padded to OTP's
+        // size for them: three words and an eight-word off-heap binary.
+        assert_eq!(heap.old_top, 3 + 8);
         assert_eq!(
-            heap.old_top,
-            3 + 2,
-            "a tuple and an off-heap binary reference"
+            heap.old[5],
+            RawWord::tuple_header(5),
+            "one dead filler tuple"
         );
         let bin = heap.old[2];
         assert_eq!(bin.tag(), TAG_BOXED);
