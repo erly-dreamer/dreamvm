@@ -3523,18 +3523,17 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             }
-            // The processes `erl_init.c` starts with `erl_system_process_otp` that this
-            // VM runs: the code purger and the trace cleaner.
-            let cleaner = kctx
-                .dir
-                .trace_cleaner
-                .load(core::sync::atomic::Ordering::Acquire);
-            let system = p.as_pid().is_some()
-                && (p.0 == cleaner
-                    || env
-                        .atoms
-                        .and_then(|a| kctx.dir.whereis_name(a.intern("erts_code_purger")))
-                        == Some(p));
+            let system = if p == env.self_pid {
+                env.cold_suspended
+                    .as_ref()
+                    .is_some_and(|c| c.system_process)
+            } else {
+                kctx.dir.slot_for_pid(p).is_some_and(|slot| {
+                    slot.proc_flags_bits.load(Ordering::Acquire)
+                        & dreamvm_core_actor::PROC_FLAG_SYSTEM
+                        != 0
+                })
+            };
             Some(Ok(bool_word(system)))
         }
         ("group_leader", 2) => {
@@ -5563,7 +5562,13 @@ fn parse_port_text(heap: &RegionOwner, text: RawWord) -> Option<u64> {
     if n == 0 {
         return None;
     }
-    number.parse::<u64>().ok()
+    let number = rest[..n].iter().fold(0_u64, |acc, &b| {
+        acc.wrapping_mul(10).wrapping_add(u64::from(b - b'0'))
+    });
+    if &rest[n..] != b">" || channel != 0 {
+        return None;
+    }
+    Some(number)
 }
 
 pub(crate) fn alloc_local_ref_gc(env: &mut InterpTurnEnv<'_, '_>, ref_id: u64) -> RawWord {
@@ -5724,6 +5729,21 @@ fn spawn_mfa_with_opts(
     Ok(ret_word)
 }
 
+/// Whether `term` is a 2-tuple whose first element is the atom `tag`.
+fn is_tuple2_tagged(env: &InterpTurnEnv<'_, '_>, term: RawWord, tag: u32) -> bool {
+    term.tag() == dreamvm_core_word::TAG_TUPLE
+        && env
+            .heap
+            .with_turn_read(term, |read, bw| {
+                (read.tuple_arity(bw)? == 2)
+                    .then(|| read.tuple_element_1based(bw, 1))
+                    .flatten()
+                    .and_then(|first| first.as_atom())
+            })
+            .flatten()
+            == Some(tag)
+}
+
 fn eval_process_flag(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -5741,13 +5761,17 @@ fn eval_process_flag(
             RawWord::atom(ATOM_BADARG),
         ));
     };
+    // A flag `process_flag_2` does not know reaches `process_flag_aux`, which names
+    // it `badopt` in the `error_info` (bif.c); `{monitor_nodes, _}` is its own case.
+    let monitor_nodes = atoms.intern("monitor_nodes");
     let Some(flag_str) = flag_w.as_atom().and_then(|id| atoms.resolve(id)) else {
-        return Err(raise_beam_error(
+        let cause = (!is_tuple2_tagged(env, flag_w, monitor_nodes)).then_some("badopt");
+        return Err(crate::beam_ops::raise_bif_cause(
             env,
             pc,
             reds,
-            ATOM_ERROR,
             RawWord::atom(ATOM_BADARG),
+            cause,
         ));
     };
     match flag_str.as_str() {
@@ -5823,19 +5847,19 @@ fn eval_process_flag(
             Ok(crate::beam_ops::alloc_max_heap_size_map(env, atoms, prev))
         }
         "save_calls" => {
-            // OTP accepts `0..=10000` (`process_flag_2` in `bif.c`) and
-            // answers the previous depth.
+            // OTP accepts `0..=10000` and answers the previous depth; a bad depth
+            // is reported with cause `none` (`process_flag_aux` in `bif.c`).
             let Some(depth) = val_w
                 .as_small()
                 .and_then(|n| u16::try_from(n).ok())
                 .filter(|&n| n <= 10_000)
             else {
-                return Err(raise_beam_error(
+                return Err(crate::beam_ops::raise_bif_cause(
                     env,
                     pc,
                     reds,
-                    ATOM_ERROR,
                     RawWord::atom(ATOM_BADARG),
+                    Some("none"),
                 ));
             };
             let cold = ensure_cold_state(env.cold_suspended);
@@ -5963,12 +5987,12 @@ fn eval_process_flag(
             ensure_cold_state(env.cold_suspended).fullsweep_after = Some(n);
             Ok(RawWord::small(prev as i64))
         }
-        _ => Err(raise_beam_error(
+        _ => Err(crate::beam_ops::raise_bif_cause(
             env,
             pc,
             reds,
-            ATOM_ERROR,
             RawWord::atom(ATOM_BADARG),
+            Some("badopt"),
         )),
     }
 }
@@ -10053,6 +10077,31 @@ impl SimCluster {
         fun_name: &str,
         args: &[DetachedTerm],
     ) -> RawWord {
+        self.spawn_beam_mfa_with(mod_name, fun_name, args, SpawnMemOpts::default())
+    }
+
+    /// Spawns one of the system processes boot starts (`erl_system_process_otp`),
+    /// which `erts_internal:is_system_process/1` reports.
+    pub fn spawn_system_beam_mfa(
+        &mut self,
+        mod_name: &str,
+        fun_name: &str,
+        args: &[DetachedTerm],
+    ) -> RawWord {
+        let mem_opts = SpawnMemOpts {
+            system: true,
+            ..SpawnMemOpts::default()
+        };
+        self.spawn_beam_mfa_with(mod_name, fun_name, args, mem_opts)
+    }
+
+    fn spawn_beam_mfa_with(
+        &mut self,
+        mod_name: &str,
+        fun_name: &str,
+        args: &[DetachedTerm],
+        mem_opts: SpawnMemOpts,
+    ) -> RawWord {
         let mod_atom = self.atoms.intern(mod_name);
         let fun_atom = self.atoms.intern(fun_name);
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
@@ -10075,7 +10124,7 @@ impl SimCluster {
             initial_monitor: None,
             young_cap: 233,
             old_cap: 0,
-            mem_opts: SpawnMemOpts::default(),
+            mem_opts,
             group_leader: None,
             trace: Vec::new(),
             seq_token: None,
@@ -11439,6 +11488,31 @@ impl MultiSchedulerPool {
     }
 
     pub fn spawn_beam_mfa(&self, mod_name: &str, fun_name: &str, args: &[DetachedTerm]) -> RawWord {
+        self.spawn_beam_mfa_with(mod_name, fun_name, args, SpawnMemOpts::default())
+    }
+
+    /// Spawns one of the system processes boot starts (`erl_system_process_otp`),
+    /// which `erts_internal:is_system_process/1` reports.
+    pub fn spawn_system_beam_mfa(
+        &self,
+        mod_name: &str,
+        fun_name: &str,
+        args: &[DetachedTerm],
+    ) -> RawWord {
+        let mem_opts = SpawnMemOpts {
+            system: true,
+            ..SpawnMemOpts::default()
+        };
+        self.spawn_beam_mfa_with(mod_name, fun_name, args, mem_opts)
+    }
+
+    fn spawn_beam_mfa_with(
+        &self,
+        mod_name: &str,
+        fun_name: &str,
+        args: &[DetachedTerm],
+        mem_opts: SpawnMemOpts,
+    ) -> RawWord {
         let mod_atom = self.atoms.intern(mod_name);
         let fun_atom = self.atoms.intern(fun_name);
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
@@ -11461,7 +11535,7 @@ impl MultiSchedulerPool {
             initial_monitor: None,
             young_cap: 233,
             old_cap: 0,
-            mem_opts: SpawnMemOpts::default(),
+            mem_opts,
             group_leader: None,
             trace: Vec::new(),
             seq_token: None,
