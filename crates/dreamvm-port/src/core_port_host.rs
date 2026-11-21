@@ -19,7 +19,7 @@ use std::os::fd::AsFd;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
-use crate::inet::{InetHost, InetProto};
+use crate::inet::{CodeServerSource, InetHost, InetProto};
 use crate::ram_file::{RamFilePort, RamReply};
 use crate::trace_ip::TraceIpDriver;
 use dreamvm_core_actor::io_port_driver::{
@@ -838,9 +838,12 @@ pub struct CorePortHost {
 
 impl CorePortHost {
     /// Creates a new `CorePortHost` wired onto `dir` (`PidSlotDirectory`) and `atoms`.
+    /// `code` reads the VM's current code server, whose tables the `tcp_inet` and
+    /// `udp_inet` drivers decode caller tags against.
     pub fn new(
         dir: Arc<PidSlotDirectory>,
         atoms: &Arc<AtomTable>,
+        code: CodeServerSource,
         max_ports: usize,
         max_buffer_bytes: usize,
     ) -> Self {
@@ -856,6 +859,7 @@ impl CorePortHost {
             Arc::clone(&table),
             Arc::clone(&trap_host),
             Arc::clone(atoms),
+            code,
         ));
         Self {
             table,

@@ -11,8 +11,10 @@ description = "Erlang ports, external processes, and native port drivers for DRE
 dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+dreamvm-core-code = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
+dreamvm-etf = { path = "../dreamvm-etf" }
 # The owning VM's environment table that spawned children start from.
 dreamvm-resources = { path = "../dreamvm-resources" }
 

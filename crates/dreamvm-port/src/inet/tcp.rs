@@ -1261,11 +1261,7 @@ pub(super) fn split_reply_tag<'d>(cx: &Ctx<'_>, data: &'d [u8]) -> Option<(Calle
     Some((
         Caller {
             pid: cx.caller,
-            tag: super::term::decode_tag(
-                tag,
-                &cx.host.atom_table,
-                cx.host.trap.dir.local_node_atom(),
-            ),
+            tag: Some(tag.to_vec()),
         },
         payload,
     ))

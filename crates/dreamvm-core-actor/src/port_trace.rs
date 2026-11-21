@@ -27,6 +27,7 @@ pub mod flags {
     pub const TS_MONOTONIC: u32 = 1 << 2;
     pub const SEND: u32 = 1 << 4;
     pub const RECEIVE: u32 = 1 << 5;
+    pub const SCHED_PORTS: u32 = 1 << 20;
     pub const PORTS: u32 = 1 << 22;
 }
 
@@ -41,6 +42,8 @@ pub const ATOM_DATA: u32 = static_atom("data");
 pub const ATOM_TCP: u32 = static_atom("tcp");
 pub const ATOM_SEND: u32 = static_atom("send");
 pub const ATOM_RECEIVE: u32 = static_atom("receive");
+pub const ATOM_IN: u32 = static_atom("in");
+pub const ATOM_OUT: u32 = static_atom("out");
 pub const ATOM_GETTING_LINKED: u32 = static_atom("getting_linked");
 pub const ATOM_GETTING_UNLINKED: u32 = static_atom("getting_unlinked");
 

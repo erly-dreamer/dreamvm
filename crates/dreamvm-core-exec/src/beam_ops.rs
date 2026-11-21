@@ -7126,7 +7126,7 @@ fn encode_term_bytes(
     if local_vm_id.node_atom_id == 0 {
         local_vm_id.node_atom_id = atoms.intern(&local_vm_id.node_name);
     }
-    let local_seed = local_vm_id.creation ^ 0x2905_D2EA;
+    let local_seed = dreamvm_etf::core_wire::local_hash_seed(local_vm_id.creation);
     let term = args_raw.first().copied().unwrap_or(RawWord::nil());
     let opts = if arity == 2 {
         let opts_w = args_raw.get(1).copied().unwrap_or(RawWord::nil());
@@ -7365,7 +7365,7 @@ fn eval_binary_to_term_core(
     if local_vm_id.node_atom_id == 0 {
         local_vm_id.node_atom_id = atoms.intern(&local_vm_id.node_name);
     }
-    let local_seed = local_vm_id.creation ^ 0x2905_D2EA;
+    let local_seed = dreamvm_etf::core_wire::local_hash_seed(local_vm_id.creation);
     let mut opts = dreamvm_etf::core_wire::CoreBinaryToTermOpts {
         local_hash_seed: Some(local_seed),
         ..dreamvm_etf::core_wire::CoreBinaryToTermOpts::default()

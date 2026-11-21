@@ -34,6 +34,8 @@ use dreamvm_core_actor::io_port_driver::{
     DirectoryIoTrapHost, PortConfig, PortDriver, PortDriverKind, PortError, PortTable,
     SyncWriteOutcome,
 };
+use dreamvm_core_actor::kernel::{DetachedTerm, SignalEnvelope};
+use dreamvm_core_code::CodeServer;
 use dreamvm_core_word::{AtomTable, RawWord};
 use rustix::net::SocketAddrAny;
 
@@ -142,12 +144,17 @@ struct Atoms {
     normal: u32,
 }
 
+/// The VM's current code server, whose node table, identity and resources a
+/// caller tag decodes against, as `binary_to_term/1` decodes.
+pub type CodeServerSource = Arc<dyn Fn() -> Arc<CodeServer> + Send + Sync>;
+
 /// What every inet port shares: the port table it lives in, the process directory
-/// its messages go to, the atom table and the readiness thread.
+/// its messages go to, the atom table, the code server and the readiness thread.
 pub struct InetHost {
     table: Arc<PortTable>,
     trap: Arc<DirectoryIoTrapHost>,
     atom_table: Arc<AtomTable>,
+    code: CodeServerSource,
     atoms: Atoms,
     reactor: Arc<Reactor>,
     /// A pidfd for this process, through which `FDOPEN` duplicates a descriptor
@@ -166,6 +173,7 @@ impl InetHost {
         table: Arc<PortTable>,
         trap: Arc<DirectoryIoTrapHost>,
         atom_table: Arc<AtomTable>,
+        code: CodeServerSource,
     ) -> Self {
         let a = |name: &str| atom_table.intern(name);
         let atoms = Atoms {
@@ -191,6 +199,7 @@ impl InetHost {
             table,
             trap,
             atom_table,
+            code,
             atoms,
             reactor: Arc::new(Reactor::default()),
             own_pidfd: OnceLock::new(),
@@ -305,11 +314,12 @@ struct AsyncOp {
     len: usize,
 }
 
-/// The sender a pending `inet_reply` goes to, and the tag it echoes.
+/// The sender a pending `inet_reply` goes to, and the external term of the tag it
+/// echoes, which is decoded when the reply is sent (`inet_reply_finish`).
 #[derive(Clone, Debug)]
 struct Caller {
     pid: RawWord,
-    tag: Option<Term>,
+    tag: Option<Vec<u8>>,
 }
 
 /// `inet_input_count` / `inet_output_count` statistics.
@@ -993,7 +1003,7 @@ struct Ctx<'a> {
     binary_io: bool,
     /// The process running the current control call or command.
     caller: RawWord,
-    sends: Vec<(Option<RawWord>, Term)>,
+    sends: Vec<(Option<RawWord>, DetachedTerm)>,
     exit: Option<Exit>,
     unbusy: bool,
     /// The flushing port's queue is empty: end it.
@@ -1011,11 +1021,11 @@ impl<'a> Ctx<'a> {
 
     /// A message to the port's connected process.
     fn send_owner(&mut self, term: Term) {
-        self.sends.push((None, term));
+        self.sends.push((None, term::detach(&term)));
     }
 
     fn send_pid(&mut self, pid: RawWord, term: Term) {
-        self.sends.push((Some(pid), term));
+        self.sends.push((Some(pid), term::detach(&term)));
     }
 
     fn port_term(&self) -> Term {
@@ -1057,18 +1067,23 @@ impl<'a> Ctx<'a> {
         self.async_reply(op, status);
     }
 
-    /// `{inet_reply, S, Status, Tag}` to `caller`, if it sent a tag.
+    /// `{inet_reply, S, Status, Tag}` to `caller`, if it sent a tag that decodes.
     fn inet_reply(&mut self, caller: Caller, status: Term) {
         let Some(tag) = caller.tag else {
             return;
         };
-        let msg = Term::Tuple(vec![
-            Term::Atom(self.atoms().inet_reply),
-            self.port_term(),
-            status,
-            tag,
-        ]);
-        self.send_pid(caller.pid, msg);
+        let code = (self.host.code)();
+        let msg = term::detach_with_tag(&tag, &self.host.atom_table, &code, |tag| {
+            Term::Tuple(vec![
+                Term::Atom(self.atoms().inet_reply),
+                self.port_term(),
+                status,
+                tag,
+            ])
+        });
+        if let Some(msg) = msg {
+            self.sends.push((Some(caller.pid), msg));
+        }
     }
 
     fn inet_reply_ok(&mut self, caller: Caller) {
@@ -1165,8 +1180,17 @@ impl InetPort {
         let host = &self.host;
         let port = cx.port;
         let owner = RawWord(host.table.lookup_probe(port).connected_owner);
-        for (to, msg) in &cx.sends {
-            let _ = term::send(&host.trap.dir, to.unwrap_or(owner), port, msg);
+        for (to, msg) in cx.sends {
+            let to = to.unwrap_or(owner);
+            host.table
+                .trace_send(port, to, || msg.clone(), host.trap.as_ref());
+            let _ = host.trap.dir.send_signal(
+                to,
+                SignalEnvelope::Message {
+                    from: port,
+                    payload: msg,
+                },
+            );
         }
         if cx.unbusy {
             host.table.set_port_busy(port, false, host.trap.as_ref());
@@ -1187,10 +1211,21 @@ impl InetPort {
         self.lock().interest()
     }
 
+    /// Runs the port for the readiness in `fired`, or for its timers alone when
+    /// nothing fired. A readiness event is a scheduled execution of the port,
+    /// which `running_ports` tracers see as `in` and `out` around it.
     pub(crate) fn on_event(&self, fired: &[Fired], now: Instant) {
+        let scheduled = !fired.is_empty();
+        let (table, trap, port) = (&self.host.table, self.host.trap.as_ref(), self.port());
+        if scheduled {
+            table.trace_scheduled(port, true, trap);
+        }
         self.with(RawWord::NIL, false, |desc, cx| {
             desc.on_event(cx, fired, now)
         });
+        if scheduled {
+            table.trace_scheduled(port, false, trap);
+        }
     }
 }
 

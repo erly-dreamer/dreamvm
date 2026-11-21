@@ -74,6 +74,13 @@ pub struct CoreTermToBinaryOpts {
     pub local_hash_seed: u32,
 }
 
+/// The `TAG_LOCAL_EXT` hash seed of a node incarnation with `creation`: what a
+/// `term_to_binary(T, [local])` encoding hashes with, and what decoding it checks.
+#[must_use]
+pub const fn local_hash_seed(creation: u32) -> u32 {
+    creation ^ 0x2905_D2EA
+}
+
 /// Options accepted by `binary_to_term/2` (`erlang:binary_to_term/2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoreBinaryToTermOpts {

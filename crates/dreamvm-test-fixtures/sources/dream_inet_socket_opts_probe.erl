@@ -148,6 +148,9 @@ udp() ->
 %% inet_drv frames caller bytes with a uint16 length. The driver accepts an
 %% arbitrary external term and ignores bytes after its first decoded term.
 %% Invalid external terms suppress the reply without cancelling the datagram.
+%% A float, a bignum, a map holding a bit string, and an external fun come back
+%% as tags equal to the ones sent; a local fun comes back as a fun that still
+%% returns what it closed over.
 udp_raw_caller_tags(U) ->
     {ok, Port} = inet:port(U),
     Tag = {udp_tag, self(), [1,2]},
@@ -162,7 +165,22 @@ udp_raw_caller_tags(U) ->
     Third = {Empty, udp_raw_payload(U), udp_raw_no_reply(U)},
     Invalid = erlang:port_command(U, udp_raw_command(Port, <<131,255>>, <<4>>)),
     Fourth = {Invalid, udp_raw_payload(U), udp_raw_no_reply(U)},
-    {First, Second, Third, Fourth, erlang:port_info(U) =/= undefined}.
+    Shapes = [udp_raw_tagged(U, Port, T, <<N>>)
+              || {N, T} <- [{5, 1.5}, {6, 1 bsl 70}, {7, #{tag => [1.5, <<7:3>>]}},
+                            {8, fun erlang:node/0}]],
+    Fun = fun() -> Tag end,
+    true = erlang:port_command(U, udp_raw_command(Port, term_to_binary(Fun), <<9>>)),
+    Local = receive
+                {inet_reply, U, Reply, Echo} when is_function(Echo, 0) ->
+                    {Reply, Echo() =:= Tag}
+            after 2000 -> reply_timeout
+            end,
+    LocalFun = {Local, udp_raw_payload(U)},
+    {First, Second, Third, Fourth, Shapes, LocalFun, erlang:port_info(U) =/= undefined}.
+
+udp_raw_tagged(U, Port, Tag, Data) ->
+    Sent = erlang:port_command(U, udp_raw_command(Port, term_to_binary(Tag), Data)),
+    {Sent, udp_raw_reply(U, Tag), udp_raw_payload(U)}.
 
 udp_raw_command(Port, Tag, Data) ->
     [<<(byte_size(Tag)):16>>, Tag, <<1, Port:16, 127,0,0,1, 0:32>>, Data].

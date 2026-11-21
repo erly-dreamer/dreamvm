@@ -5370,10 +5370,12 @@ impl CoreVm {
             }
 
             // Port host. Children start from the VM's environment table.
+            let port_code = pool.code_server_view();
             let port_host = Arc::new(
                 dreamvm_port::core_port_host::CorePortHost::new(
                     Arc::clone(&dir),
                     &atoms,
+                    Arc::new(move || port_code.current()),
                     65_536,
                     64 * 1024 * 1024,
                 )

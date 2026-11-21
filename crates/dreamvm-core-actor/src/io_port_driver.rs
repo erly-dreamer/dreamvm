@@ -3148,6 +3148,29 @@ impl PortTable {
         }
     }
 
+    /// `trace_sched_ports`: `{trace, Port, in | out, 0}` as the port starts
+    /// (`in`) or ends (`out`) a scheduled execution, for `running_ports` tracers.
+    pub fn trace_scheduled(&self, port: RawWord, running: bool, host: &dyn IoTrapHost) {
+        if !self.lookup_probe(port).is_traced() {
+            return;
+        }
+        if let Some(tracers) = self.tracing(port) {
+            let what = if running {
+                port_trace::ATOM_IN
+            } else {
+                port_trace::ATOM_OUT
+            };
+            trace(
+                host,
+                port,
+                &tracers,
+                port_trace::flags::SCHED_PORTS,
+                what,
+                || vec![port_trace::word(RawWord::small(0))],
+            );
+        }
+    }
+
     /// `trace_port_send` for inbound data the port host delivers, which is not
     /// traced once its receiver has exited.
     pub fn trace_data(

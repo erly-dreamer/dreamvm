@@ -25,6 +25,12 @@ impl AsyncActorBody for NoopBody {
     }
 }
 
+/// A code server of its own for each host, which no other VM shares.
+fn fresh_code_server() -> dreamvm_port::CodeServerSource {
+    let code = Arc::new(dreamvm_core_code::CodeServer::new());
+    Arc::new(move || Arc::clone(&code))
+}
+
 fn make_actor(pid: RawWord) -> Actor {
     Actor::new_rust_async(pid, Box::new(NoopBody), 1024, 256)
 }
@@ -93,7 +99,13 @@ fn os_spawn_executable_packet2_exit_status_and_port_lifecycle() {
         atoms.intern("killed"),
         atoms.intern("noproc"),
     );
-    let host = CorePortHost::new(Arc::clone(&dir), &atoms, 1024, 1024 * 1024);
+    let host = CorePortHost::new(
+        Arc::clone(&dir),
+        &atoms,
+        fresh_code_server(),
+        1024,
+        1024 * 1024,
+    );
 
     let (_, owner_pid, _) = dir.reserve_pid_on(0);
     let mut owner = make_actor(owner_pid);
@@ -255,7 +267,13 @@ fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
         atoms.intern("killed"),
         atoms.intern("noproc"),
     );
-    let host = CorePortHost::new(Arc::clone(&dir), &atoms, 1024, 1024 * 1024);
+    let host = CorePortHost::new(
+        Arc::clone(&dir),
+        &atoms,
+        fresh_code_server(),
+        1024,
+        1024 * 1024,
+    );
 
     let (_, owner_pid, _) = dir.reserve_pid_on(0);
     let mut owner = make_actor(owner_pid);
@@ -362,7 +380,7 @@ fn parse_open_port_raw_terms_and_otp_differential() {
         atoms.intern("killed"),
         atoms.intern("noproc"),
     );
-    let host = CorePortHost::new(Arc::clone(&dir), &atoms, 64, 65536);
+    let host = CorePortHost::new(Arc::clone(&dir), &atoms, fresh_code_server(), 64, 65536);
     let (_, owner_pid, _) = dir.reserve_pid_on(0);
     let mut owner = make_actor(owner_pid);
     let mut wheel = LocalTimerWheel::new(1);
@@ -456,7 +474,7 @@ fn otp_differential_line_bare_cr_crlf_eof_and_list_vs_binary_and_env_false() {
         atoms.intern("killed"),
         atoms.intern("noproc"),
     );
-    let host = CorePortHost::new(Arc::clone(&dir), &atoms, 64, 65536);
+    let host = CorePortHost::new(Arc::clone(&dir), &atoms, fresh_code_server(), 64, 65536);
     let (_, owner_pid, _) = dir.reserve_pid_on(0);
     let mut owner = make_actor(owner_pid);
     let mut wheel = LocalTimerWheel::new(1);
@@ -598,7 +616,7 @@ fn packet_4_split_coalesced_reads_and_oversize_packet_cap() {
         atoms.intern("noproc"),
     );
     // Small `max_buffer_bytes = 4096` so any `{packet, 4}` header > 4096 bytes trips immediately!
-    let host = CorePortHost::new(Arc::clone(&dir), &atoms, 64, 4096);
+    let host = CorePortHost::new(Arc::clone(&dir), &atoms, fresh_code_server(), 64, 4096);
     let (_, owner_pid, _) = dir.reserve_pid_on(0);
     let mut owner = make_actor(owner_pid);
     owner.hot.trap_exit = true;
@@ -667,7 +685,7 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
         atoms.intern("killed"),
         atoms.intern("noproc"),
     );
-    let host = CorePortHost::new(Arc::clone(&dir), &atoms, 64, 65536);
+    let host = CorePortHost::new(Arc::clone(&dir), &atoms, fresh_code_server(), 64, 65536);
     let (_, owner_pid, _) = dir.reserve_pid_on(0);
     let mut owner = make_actor(owner_pid);
     owner.hot.trap_exit = true;
@@ -819,7 +837,7 @@ fn fd_port_opens_over_the_standard_streams_only() {
         atoms.intern("killed"),
         atoms.intern("noproc"),
     );
-    let host = CorePortHost::new(Arc::clone(&dir), &atoms, 64, 65536);
+    let host = CorePortHost::new(Arc::clone(&dir), &atoms, fresh_code_server(), 64, 65536);
     let (_, owner_pid, _) = dir.reserve_pid_on(0);
     let _owner = make_actor(owner_pid);
 

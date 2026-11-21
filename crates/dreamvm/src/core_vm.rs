@@ -372,20 +372,21 @@ impl CoreVm {
 
         let vm_context =
             dreamvm_resources::vm_settings::VmContext::new(Arc::clone(&config.environment));
+        let code_view = match &cluster {
+            CoreClusterBackend::Single(sim) => sim.code_server_view(),
+            CoreClusterBackend::Multi(pool) => pool.code_server_view(),
+        };
+        let port_code = code_view.clone();
         let port_host = Arc::new(
             dreamvm_port::core_port_host::CorePortHost::new(
                 Arc::clone(&dir),
                 &atoms,
+                Arc::new(move || port_code.current()),
                 65_536,
                 64 * 1024 * 1024,
             )
             .with_environment(Arc::clone(vm_context.env())),
         );
-
-        let code_view = match &cluster {
-            CoreClusterBackend::Single(sim) => sim.code_server_view(),
-            CoreClusterBackend::Multi(pool) => pool.code_server_view(),
-        };
         let rustler_lease = attach_rustler_lease_to_core_vm(
             res_key,
             &shared_cs,

@@ -10,18 +10,22 @@
 //! # Example
 //!
 //! ```
+//! use std::sync::Arc;
+//!
 //! use dreamvm_core_actor::PidSlotDirectory;
+//! use dreamvm_core_code::CodeServer;
 //! use dreamvm_core_word::AtomTable;
 //! use dreamvm_port::CorePortHost;
 //!
-//! let atoms = std::sync::Arc::new(AtomTable::with_bootstrap());
+//! let atoms = Arc::new(AtomTable::with_bootstrap());
 //! let dir = PidSlotDirectory::new(
 //!     2,
 //!     atoms.intern("kill"),
 //!     atoms.intern("killed"),
 //!     atoms.intern("noproc"),
 //! );
-//! let host = CorePortHost::new(dir, &atoms, 1024, 65_536);
+//! let code = Arc::new(CodeServer::new());
+//! let host = CorePortHost::new(dir, &atoms, Arc::new(move || Arc::clone(&code)), 1024, 65_536);
 //! assert!(host.live_ports().is_empty());
 //! ```
 //!
@@ -56,7 +60,7 @@ pub mod trace_ip;
 
 pub use core_port_host::*;
 pub use errno::errno_name;
-pub use inet::{InetHost, InetProto};
+pub use inet::{CodeServerSource, InetHost, InetProto};
 pub use ram_file::{RamFilePort, RamFilePrepareError, RamReply, RamReplyHead};
 pub use read_framing::{OsReadFraming, PacketMode, PortMessage, PreparedReadStep};
 pub use trace_ip::{TraceIpDriver, TraceIpStartError};
