@@ -66,10 +66,26 @@ table, and a `NodeVmIdentity` for the name and creation it runs under), so the
   registered) that starts accepting when `net_sup` starts `net_kernel`, or on
   `ensure_boot_accepting` for a boot without `net_sup`.
 - **On-demand node**: a `NodeBringup` qualifies `net_kernel:start` names and
-  starts a `StartedNode` on Tokio from the host's cookie, EPMD, listener, and
-  TLS configuration; a stop restores the replaced identity. With `dist_listen`
-  false the node only dials out, and one named `undefined` takes its name from
-  its first peer, as `erl -remsh` without `-sname` needs.
+  prepares a `PreparedNode` on Tokio from the host's cookie, EPMD, and TLS
+  configuration. `net_kernel` then runs OTP's `inet_tcp_dist` listen sequence:
+  the `epmd_module` picks the port, `dist_listen` binds it, the `epmd_module`
+  registers the name, and `dist_publish` names the node with that creation and
+  starts accepting. A stop, or a failed registration, releases it and restores
+  the replaced identity. With `dist_listen` false the node only dials out, and
+  one named `undefined` takes its name from its first peer, as `erl -remsh`
+  without `-sname` needs.
+- **The `net_kernel` surrogate boundary**: OTP's own `net_kernel:start_link/1`
+  starts the server, and the VM redirects exactly its `gen_server` callbacks
+  (`init/1`, `handle_call/3`, `handle_cast/2`, `handle_info/2`, `terminate/2`,
+  `code_change/3`) to `dreamvm_net_kernel` (the redirect is installed by
+  `dreamvm::CoreVm::preload_boot_support_modules`). They are redirected because
+  the handshake and every connection belong to `CoreDreamNode`, not to a
+  `net_kernel` connection table: `init/1` hands the listener it binds and
+  registers to the native node, the calls OTP code makes (`is_auth`, `connect`,
+  `ticktime`, `get_state`, ...) are answered from native state, and handshake
+  cookie requests are answered through `auth`. Every other `net_kernel` export,
+  `erl_distribution`, `net_sup` and its `epmd_module` registrar child stay OTP
+  code.
 - **Non-blocking signals**: a remote send, link, monitor, exit, spawn or
   `net_kernel:connect_node/1` to a node that is not connected queues, in order,
   behind one auto-connect; no scheduler waits on the dial.

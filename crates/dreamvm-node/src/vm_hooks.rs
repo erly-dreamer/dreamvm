@@ -119,12 +119,39 @@ pub trait NodeBringup: Send + Sync + 'static {
     /// answering `{error, badarg}`.
     fn qualify(&self, name: &str, longnames: bool) -> Result<String, &'static str>;
 
-    /// Binds and registers a node, then starts accepting on it. Runs on the
-    /// Tokio runtime the hooks were given.
-    fn start(
+    /// Starts a node that only dials out (`dist_listen` false): no listener and
+    /// no registration. Runs on the Tokio runtime the hooks were given.
+    fn start_outbound(
         &self,
         options: NodeStartOptions,
     ) -> Pin<Box<dyn Future<Output = Result<StartedNode, NodeStartError>> + Send + '_>>;
+
+    /// Configures a node that listens, and provides the EPMD its `epmd_module`
+    /// registers with, without binding or registering: `net_kernel`'s
+    /// `inet_tcp_dist` listen sequence does both in BEAM code. Runs on the Tokio
+    /// runtime the hooks were given.
+    fn prepare(
+        &self,
+        options: NodeStartOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<PreparedNode, NodeStartError>> + Send + '_>>;
+}
+
+/// A node configured to listen, not yet bound or named.
+pub struct PreparedNode {
+    /// The node.
+    pub node: Arc<CoreDreamNode>,
+    /// The EPMD the VM hosts or borrows while the node runs, if any.
+    pub epmd_lease: Option<EpmdLease>,
+    /// The ports to try when the `epmd_module` and kernel leave the choice open
+    /// (`listen_port_please/2` answers `0` and no `inet_dist_listen_min` is set).
+    pub default_ports: (u16, u16),
+}
+
+/// A [`PreparedNode`] while `net_kernel` binds and registers it.
+struct PendingNode {
+    prepared: PreparedNode,
+    listener: Option<std::net::TcpListener>,
+    longnames: bool,
 }
 
 /// The completed `net_kernel:start/1,2` options a node starts with.
@@ -144,14 +171,9 @@ pub struct NodeStartOptions {
     pub listen: bool,
 }
 
-/// Why [`NodeBringup::start`] produced no node.
+/// Why a [`NodeBringup`] produced no node: the reason `net_kernel:start` reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NodeStartError {
-    /// EPMD refused the name, OTP's `{error, duplicate_name}`.
-    DuplicateName,
-    /// The bring-up failed; the text is the reason `net_kernel:start` reports.
-    Failed(String),
-}
+pub struct NodeStartError(pub String);
 
 /// A node whose listener is bound and whose name is registered, not yet accepting.
 pub struct BoundNode {
@@ -390,6 +412,8 @@ struct DistState {
     boot_runtime: Option<CoreDistributionRuntime>,
     /// An on-demand bring-up is in flight.
     starting: bool,
+    /// The listening node an on-demand bring-up is binding and registering.
+    pending: Option<PendingNode>,
     /// The identity an on-demand node replaced, restored when it stops.
     replaced_identity: Option<VmIdentity>,
     /// Nodes this VM has known under earlier identities and connections, which
@@ -433,17 +457,11 @@ impl DistSlot {
         let payload = build_detached_tuple_on_fresh_owner(|owner| {
             let result_w = match result {
                 DistReply::Ok => RawWord::atom(ATOM_OK),
+                DistReply::Listen(node_atom) => alloc_tuple_on_owner(
+                    owner,
+                    &[RawWord::atom(atoms.intern("listen")), RawWord::atom(node_atom)],
+                ),
                 DistReply::Connected(up) => RawWord::atom(if up { ATOM_TRUE } else { ATOM_FALSE }),
-                DistReply::DuplicateName(node_atom) => {
-                    let reason = alloc_tuple_on_owner(
-                        owner,
-                        &[
-                            RawWord::atom(atoms.intern("duplicate_name")),
-                            RawWord::atom(node_atom),
-                        ],
-                    );
-                    alloc_tuple_on_owner(owner, &[RawWord::atom(ATOM_ERROR), reason])
-                }
                 DistReply::InfoMsg(text) => {
                     let text_w = alloc_charlist_on_owner(owner, text.as_bytes());
                     let reason = alloc_tuple_on_owner(
@@ -476,7 +494,6 @@ impl DistSlot {
         ref_id: u64,
         longnames: bool,
         started: Result<StartedNode, NodeStartError>,
-        requested_node: &str,
     ) {
         let mut state = lock_dist(&self.state);
         state.starting = false;
@@ -484,19 +501,19 @@ impl DistSlot {
             Ok(started) => started,
             Err(error) => {
                 drop(state);
-                let reply = match error {
-                    NodeStartError::DuplicateName => {
-                        DistReply::DuplicateName(self.atoms.intern(requested_node))
-                    }
-                    NodeStartError::Failed(text) => {
-                        tracing::warn!("net_kernel:start distribution bring-up failed: {text}");
-                        DistReply::Failed(text)
-                    }
-                };
+                let reply = Self::start_error_reply(error);
                 self.reply(caller_pid, ref_id, reply);
                 return;
             }
         };
+        self.install(&mut state, started, longnames);
+        drop(state);
+        self.reply(caller_pid, ref_id, DistReply::Ok);
+    }
+
+    /// Makes `started` this VM's node: `node()` and new pids name it, and its
+    /// `monitor_nodes` subscribers hear it come up.
+    fn install(&self, state: &mut DistState, started: StartedNode, longnames: bool) {
         let name = started.node.local_name().as_str().to_owned();
         if let Some(previous) = self.atoms.resolve(self.dir.local_node_atom()) {
             state.known_before.insert(previous);
@@ -528,18 +545,50 @@ impl DistSlot {
         state.node = Some(started.node);
         state.longnames = Some(longnames);
         state.runtime = Some(started.runtime);
+    }
+
+    /// Holds `prepared` for `net_kernel` to bind and register, or reports why
+    /// there is none.
+    fn finish_prepare(
+        &self,
+        caller_pid: RawWord,
+        ref_id: u64,
+        longnames: bool,
+        prepared: Result<PreparedNode, NodeStartError>,
+    ) {
+        let mut state = lock_dist(&self.state);
+        let reply = match prepared {
+            Ok(prepared) => {
+                let node_atom = self.atoms.intern(prepared.node.local_name().as_str());
+                state.pending = Some(PendingNode {
+                    prepared,
+                    listener: None,
+                    longnames,
+                });
+                DistReply::Listen(node_atom)
+            }
+            Err(error) => {
+                state.starting = false;
+                Self::start_error_reply(error)
+            }
+        };
         drop(state);
-        self.reply(caller_pid, ref_id, DistReply::Ok);
+        self.reply(caller_pid, ref_id, reply);
+    }
+
+    fn start_error_reply(NodeStartError(text): NodeStartError) -> DistReply {
+        tracing::warn!("net_kernel:start distribution bring-up failed: {text}");
+        DistReply::Failed(text)
     }
 }
 
 /// What `net_kernel:start/1,2` hears back from the distribution owner.
 enum DistReply {
     Ok,
+    /// `net_kernel` binds and registers this node next.
+    Listen(u32),
     /// Whether a `net_kernel:connect_node/1` attempt left the node connected.
     Connected(bool),
-    /// EPMD refused the name.
-    DuplicateName(u32),
     /// The name was refused with this `error_logger:info_msg/1` text.
     InfoMsg(&'static str),
     /// The bring-up failed for this reason.
@@ -1614,25 +1663,94 @@ impl CoreSubsystemHooks for NodeVmHooks {
         };
         let slot = Arc::clone(&self.dist);
         let bringup = Arc::clone(bringup);
+        let options = NodeStartOptions {
+            qualified_name,
+            hidden: request.hidden,
+            net_ticktime: Duration::from_millis(request.net_ticktime_ms),
+            tick_intensity: request.tick_intensity,
+            listen: request.listen,
+        };
         rt.spawn(async move {
-            let started = bringup
-                .start(NodeStartOptions {
-                    qualified_name: qualified_name.clone(),
-                    hidden: request.hidden,
-                    net_ticktime: Duration::from_millis(request.net_ticktime_ms),
-                    tick_intensity: request.tick_intensity,
-                    listen: request.listen,
-                })
-                .await;
-            slot.finish_start(
-                caller_pid,
-                reply_ref_id,
-                request.longnames,
-                started,
-                &qualified_name,
-            );
+            if options.listen {
+                let prepared = bringup.prepare(options).await;
+                slot.finish_prepare(
+                    caller_pid,
+                    reply_ref_id,
+                    request.longnames,
+                    prepared,
+                );
+            } else {
+                let started = bringup.start_outbound(options).await;
+                slot.finish_start(
+                    caller_pid,
+                    reply_ref_id,
+                    request.longnames,
+                    started,
+                );
+            }
         });
         Ok(())
+    }
+
+    fn dist_listen(&self, first: u16, last: u16, atoms: &AtomTable) -> Result<u16, u32> {
+        let mut state = lock_dist(&self.dist.state);
+        let Some(pending) = state.pending.as_mut().filter(|p| p.listener.is_none()) else {
+            return Err(ATOM_BADARG);
+        };
+        let (first, last) = if (first, last) == (0, 0) {
+            pending.prepared.default_ports
+        } else {
+            (first, last)
+        };
+        let mut port = first;
+        loop {
+            match std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)) {
+                Ok(listener) => {
+                    let bound = listener.local_addr().map_err(|e| posix_atom(&e, atoms))?;
+                    pending.listener = Some(listener);
+                    return Ok(bound.port());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && port < last => port += 1,
+                Err(e) => return Err(posix_atom(&e, atoms)),
+            }
+        }
+    }
+
+    fn dist_publish(&self, creation: u32, atoms: &AtomTable) -> Result<(), u32> {
+        let Some(rt) = &self.tokio_handle else {
+            return Err(atoms.intern("not_supported"));
+        };
+        let mut state = lock_dist(&self.dist.state);
+        let Some(PendingNode {
+            prepared,
+            listener: Some(listener),
+            longnames,
+        }) = state.pending.take()
+        else {
+            return Err(ATOM_BADARG);
+        };
+        state.starting = false;
+        let _enter = rt.enter();
+        let started = prepared
+            .node
+            .adopt_listener(listener, creation)
+            .and_then(|_| {
+                CoreDistributionRuntime::start_arc(Arc::clone(&prepared.node), prepared.epmd_lease)
+            });
+        match started {
+            Ok(runtime) => {
+                let started = StartedNode {
+                    node: prepared.node,
+                    runtime,
+                };
+                self.dist.install(&mut state, started, longnames);
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!("net_kernel:start could not start accepting: {error}");
+                Err(atoms.intern("accept_failed"))
+            }
+        }
     }
 
     fn dist_connection_id(&self, node_atom: u32, atoms: &AtomTable) -> Option<u64> {
@@ -1647,6 +1765,12 @@ impl CoreSubsystemHooks for NodeVmHooks {
         };
         let (node, runtime, replaced) = {
             let mut state = lock_dist(&self.dist.state);
+            if state.pending.take().is_some() {
+                // Abandoned between bring-up and publication: the listener and
+                // EPMD lease close with it, and the VM was never renamed.
+                state.starting = false;
+                return true;
+            }
             let Some(runtime) = state.runtime.take() else {
                 return false;
             };
@@ -2016,4 +2140,15 @@ fn link_opts_valid(heap: &mut RegionOwner, atoms: &AtomTable, opts: RawWord) -> 
             .iter()
             .all(|w| w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("priority"))
     })
+}
+
+/// The POSIX reason atom `inet` reports for a listen failure.
+fn posix_atom(error: &std::io::Error, atoms: &AtomTable) -> u32 {
+    let name = match error.kind() {
+        std::io::ErrorKind::AddrInUse => "eaddrinuse",
+        std::io::ErrorKind::AddrNotAvailable => "eaddrnotavail",
+        std::io::ErrorKind::PermissionDenied => "eacces",
+        _ => "einval",
+    };
+    atoms.intern(name)
 }

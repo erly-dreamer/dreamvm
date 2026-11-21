@@ -2,12 +2,19 @@
 %%
 %% OTP's `net_kernel` is the gen_server registered as `net_kernel` that every
 %% distributed node runs. It drives distribution through `inet_tcp_dist` and
-%% `prim_inet` ports. DREAM terminates distribution in Rust (`CoreDreamNode`), so
-%% this module takes `net_kernel`'s place as the `net_kernel` child of OTP's own
-%% `net_sup` (`lib/kernel/src/erl_distribution.erl:98`). The VM routes that one
-%% child start, `net_kernel:start_link/1`, to `start_link/1` below, both for a
-%% `-sname`/`-name` boot and for `net_kernel:start/1,2`; the rest of
-%% `net_kernel` stays OTP code.
+%% `prim_inet` ports. DREAM terminates the handshake and every connection in
+%% Rust (`CoreDreamNode`), so OTP's own `net_kernel:start_link/1` starts the
+%% `net_kernel` child of `net_sup` (`lib/kernel/src/erl_distribution.erl:98`,
+%% `lib/kernel/src/net_kernel.erl:911`) with OTP's completed options, and the VM
+%% answers that server's `gen_server` callbacks (`init/1`, `handle_call/3`,
+%% `handle_cast/2`, `handle_info/2`, `terminate/2`, `code_change/3`) from this
+%% module. Every other `net_kernel` export stays OTP code.
+%%
+%% `init/1` runs `net_kernel`'s own listen sequence in this process
+%% (`inet_tcp_dist:fam_listen/4`): the `epmd_module` chooses the port and
+%% registers the name, and its creation names the node, so a custom registrar
+%% sees the same calls from the same processes as under OTP. Only the bind and
+%% the accept loop underneath are native.
 %%
 %% Pure-OTP code reaches the registered name directly. Notably
 %% `net_adm:ping/1` (`lib/kernel/src/net_adm.erl:101`) sends `{is_auth, Node}`
@@ -25,11 +32,11 @@
 
 -behaviour(gen_server).
 
--export([start_link/0, start_link/1]).
+-export([start_link/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          code_change/3]).
 
-%% start_link/0 -- register as `net_kernel`.
+%% start_link/0 -- register as `net_kernel` for a boot without `net_sup`.
 %%
 %% OTP `net_kernel.erl` uses `{local, net_kernel}` for its own registration.
 %% We use the same name so `whereis(net_kernel)` resolves to this process and
@@ -37,160 +44,35 @@
 start_link() ->
     gen_server:start_link({local, net_kernel}, ?MODULE, bare, []).
 
-%% start_link/1 -- the `net_kernel` child of a dynamically started `net_sup`.
-%%
-%% `net_kernel:start/1,2` runs OTP's own `erl_distribution:start/1`, whose
-%% `net_sup` child list ends with `{net_kernel, start_link, [Opts]}`
-%% (`lib/kernel/src/erl_distribution.erl:98`). The VM routes that one call
-%% here, so the loaded OTP supervisors stay in charge of the lifecycle and
-%% only the transport underneath them is native.
-%%
-%% The options are completed exactly as `net_kernel:make_init_opts/1` does
-%% (`lib/kernel/src/net_kernel.erl:922`), then handed to the native
-%% distribution owner, which binds the listener, registers with EPMD and
-%% publishes the node identity before it answers `{Ref, Result}`. The return
-%% values follow `net_kernel:start_link/1` (`net_kernel.erl:911`): `{ok, Pid}`,
-%% or `exit(nodistribution)` when the bring-up fails.
-start_link(Opts) when is_map(Opts) ->
-    case gen_server:start_link({local, net_kernel}, ?MODULE,
-                               {start, make_init_opts(Opts)}, []) of
-        {ok, Pid} ->
-            {ok, Pid};
-        {error, {already_started, Pid}} ->
-            {ok, Pid};
-        _Error ->
-            exit(nodistribution)
-    end.
-
-%% Brings distribution up from `init/1`, as `net_kernel:init/1` does: the name is
-%% registered first, so no peer reaches the node before `net_kernel` answers.
-%% With `dist_listen` false the node only dials out; one named `undefined`
-%% takes its name from the first peer it connects to (`start_protos_no_listen/4`,
-%% `net_kernel.erl:2600`).
-start_native(Opts) ->
-    case no_epmd_registrar() of
-        true -> {error, nodistribution};
-        false -> start_native_transport(Opts)
-    end.
-
-%% `erl -no_epmd` leaves out OTP's EPMD client, so the default `erl_epmd`
-%% registrar has nowhere to register: OTP's listen fails, and the native
-%% transport must not register with EPMD in its place.
-no_epmd_registrar() ->
-    init:get_argument(no_epmd) =/= error
-        andalso net_kernel:epmd_module() =:= erl_epmd.
-
-start_native_transport(#{name := Name,
-               name_domain := NameDomain,
-               net_ticktime := NetTicktime,
-               net_tickintensity := NetTickIntensity,
-               dist_listen := DistListen,
-               hidden := Hidden}) ->
-    Ref = make_ref(),
-    ok = dreamvm_internal:start_distribution(
-           Name, NameDomain, NetTicktime, NetTickIntensity, Hidden, DistListen, Ref),
-    receive {Ref, Result} -> Result end.
-
-%% `net_kernel`'s failure reports with `CleanHalt = false` (`net_kernel.erl:2659-2712`).
-report_start_error({duplicate_name, Node}) ->
-    error_logger:info_msg("Protocol 'inet_tcp': the name " ++ atom_to_list(Node) ++
-                              " seems to be in use by another Erlang node\n");
-report_start_error({info_msg, Text}) ->
-    %% `create_name/3` (`net_kernel.erl:2404`) for a name it cannot build.
-    error_logger:info_msg(Text);
-report_start_error(Reason) ->
-    error_logger:info_msg(
-      "Protocol 'inet_tcp': " ++
-          lists:flatten(io_lib:format("register/listen error: ~p", [Reason])) ++ "\n").
-
-make_init_opts(Opts) ->
-    NTT1 = case maps:find(net_ticktime, Opts) of
-               {ok, NTT0} ->
-                   NTT0 * 1000;
-               error ->
-                   case application:get_env(kernel, net_ticktime) of
-                       {ok, NTT0} when is_integer(NTT0), NTT0 < 1 ->
-                           1000;
-                       {ok, NTT0} when is_integer(NTT0) ->
-                           NTT0 * 1000;
-                       _ ->
-                           60000
-                   end
-           end,
-    NTI = case maps:find(net_tickintensity, Opts) of
-              {ok, NTI0} ->
-                  NTI0;
-              error ->
-                  case application:get_env(kernel, net_tickintensity) of
-                      {ok, NTI0} when is_integer(NTI0), NTI0 < 4 ->
-                          4;
-                      {ok, NTI0} when is_integer(NTI0), NTI0 > 1000 ->
-                          1000;
-                      {ok, NTI0} when is_integer(NTI0) ->
-                          NTI0;
-                      _ ->
-                          4
-                  end
-          end,
-    NTT = if NTT1 rem NTI =:= 0 -> NTT1;
-             true -> ((NTT1 div NTI) + 1) * NTI
-          end,
-    ND = maps:get(name_domain, Opts, longnames),
-    DL = case lists:splitwith(fun(C) -> C =/= $@ end,
-                              atom_to_list(maps:get(name, Opts))) of
-             {"undefined", _} ->
-                 false;
-             _ ->
-                 case maps:find(dist_listen, Opts) of
-                     error -> dist_listen_argument();
-                     {ok, false} -> false;
-                     _ -> true
-                 end
-         end,
-    H = case DL of
-            false ->
-                true;
-            true ->
-                case maps:find(hidden, Opts) of
-                    error -> hidden_argument();
-                    {ok, true} -> true;
-                    _ -> false
-                end
-        end,
-    Opts#{net_ticktime => NTT,
-          net_tickintensity => NTI,
-          name_domain => ND,
-          dist_listen => DL,
-          hidden => H}.
-
-dist_listen_argument() ->
-    case init:get_argument(dist_listen) of
-        {ok, [["false" | _] | _]} -> false;
-        _ -> true
-    end.
-
-hidden_argument() ->
-    case init:get_argument(hidden) of
-        {ok, [[] | _]} -> true;
-        {ok, [["true" | _] | _]} -> true;
-        _ -> false
-    end.
-
 %% The state records which owner started distribution: `static` for the
 %% `net_sup` of a `-sname`/`-name` boot, `dynamic` for the `net_sup_dynamic` of
 %% `net_kernel:start/1,2`, and `bare` for a boot surrogate with no `net_sup`
 %% (and so no `auth`). Only the dynamic owner tears the native transport down
 %% when its supervisor stops it.
-init({start, Opts}) ->
+%%
+%% `net_kernel:init/1` (`net_kernel.erl:1004`) for the options OTP's
+%% `make_init_opts/1` completed. As there, the node is named before `init/1`
+%% returns, so no peer reaches it before `net_kernel` answers.
+init(#{name := Name,
+       name_domain := NameDomain,
+       net_ticktime := NetTicktime,
+       net_tickintensity := NetTickIntensity,
+       supervisor := Supervisor,
+       dist_listen := DistListen,
+       hidden := Hidden}) ->
     process_flag(trap_exit, true),
-    case start_native(Opts) of
+    Ref = make_ref(),
+    ok = dreamvm_internal:start_distribution(
+           Name, NameDomain, NetTicktime, NetTickIntensity, Hidden, DistListen, Ref),
+    Started = receive {Ref, Result} -> listen(Result) end,
+    case Started of
         ok ->
             %% A `-setcookie Node Cookie` for the name just taken becomes our
             %% cookie, as `net_kernel` syncs it once the node is named
             %% (`net_kernel.erl:2611`, `net_kernel.erl:2668`).
             auth:sync_cookie(),
-            case Opts of
-                #{supervisor := net_sup_dynamic} -> {ok, dynamic};
+            case Supervisor of
+                net_sup_dynamic -> {ok, dynamic};
                 _ -> {ok, static}
             end;
         {error, Reason} ->
@@ -199,6 +81,103 @@ init({start, Opts}) ->
     end;
 init(bare) ->
     {ok, bare}.
+
+%% A node that is already running or only dials out needs nothing more. A node
+%% that listens is bound and registered as `inet_tcp_dist:fam_listen/4` does
+%% (`lib/kernel/src/inet_tcp_dist.erl:175`), and any failure of that sequence
+%% is caught and reported as `net_kernel:start_protos_listen/6` does
+%% (`net_kernel.erl:2658`). An abandoned node releases its listener.
+listen({listen, Node}) ->
+    try register_listener(Node) of
+        ok -> ok;
+        Error -> abandon(Error)
+    catch
+        error:undef -> abandon({error, {info_msg, proto_text("not supported\n")}});
+        _:Reason -> abandon({error, Reason})
+    end;
+listen(Result) ->
+    Result.
+
+abandon(Error) ->
+    _ = dreamvm_internal:stop_distribution(),
+    Error.
+
+register_listener(Node) ->
+    [NameText, Host] = string:split(atom_to_list(Node), "@"),
+    Name = list_to_atom(NameText),
+    EpmdMod = net_kernel:epmd_module(),
+    {First, Last} = case call_epmd_function(EpmdMod, listen_port_please, [Name, Host]) of
+                        {ok, 0} -> get_port_range();
+                        {ok, PortNum} -> {PortNum, PortNum}
+                    end,
+    case dreamvm_internal:listen_distribution(First, Last) of
+        {ok, Port} ->
+            case EpmdMod:register_node(Name, Port, inet) of
+                {ok, Creation} ->
+                    dreamvm_internal:publish_distribution(creation(Creation));
+                {error, duplicate_name} ->
+                    {error, {duplicate_name, Node}};
+                Error ->
+                    Error
+            end;
+        Error ->
+            Error
+    end.
+
+%% `inet_tcp_dist:call_epmd_function/3` (`inet_tcp_dist.erl:549`).
+call_epmd_function(Mod, Fun, Args) ->
+    case erlang:function_exported(Mod, Fun, length(Args)) of
+        true -> apply(Mod, Fun, Args);
+        _ -> apply(erl_epmd, Fun, Args)
+    end.
+
+%% `inet_tcp_dist:get_port_range/0` (`inet_tcp_dist.erl:198`).
+get_port_range() ->
+    case application:get_env(kernel, inet_dist_listen_min) of
+        {ok, N} when is_integer(N) ->
+            case application:get_env(kernel, inet_dist_listen_max) of
+                {ok, M} when is_integer(M) -> {N, M};
+                _ -> {N, N}
+            end;
+        _ ->
+            {0, 0}
+    end.
+
+%% `net_kernel:set_node/2` takes a negative creation (a registrar with no EPMD,
+%% `erl_epmd.erl:304`) as a request for a fresh one: `create_creation/0` and
+%% `wrap_creation/1` (`net_kernel.erl:2631-2650`).
+creation(Creation) when Creation >= 0 ->
+    Creation;
+creation(_) ->
+    Cr = try binary:decode_unsigned(crypto:strong_rand_bytes(4))
+         catch _:_ -> rand:uniform((1 bsl 32) - 1)
+         end,
+    wrap_creation(Cr).
+
+wrap_creation(Cr) when Cr >= 4 andalso Cr < (1 bsl 32) ->
+    Cr;
+wrap_creation(Cr) ->
+    wrap_creation((Cr + 4) band ((1 bsl 32) - 1)).
+
+%% `net_kernel`'s failure reports with `CleanHalt = false` (`net_kernel.erl:2659-2712`).
+report_start_error({duplicate_name, Node}) ->
+    error_logger:info_msg(proto_text("the name " ++ atom_to_list(Node) ++
+                                         " seems to be in use by another Erlang node\n"));
+report_start_error({info_msg, Text}) ->
+    %% `create_name/3` (`net_kernel.erl:2404`) for a name it cannot build.
+    error_logger:info_msg(Text);
+report_start_error(Reason) ->
+    error_logger:info_msg(
+      proto_text(lists:flatten(io_lib:format("register/listen error: ~p", [Reason])) ++ "\n")).
+
+%% `net_kernel:proto_error/3` text for the first `-proto_dist` protocol
+%% (`net_kernel:proto_dist_argument/0`).
+proto_text(Text) ->
+    Proto = case init:get_argument(proto_dist) of
+                {ok, [[P | _] | _]} -> P;
+                _ -> "inet_tcp"
+            end,
+    "Protocol '" ++ Proto ++ "': " ++ Text.
 
 %% The single call this shim exists to handle: `net_adm:ping/1` sends
 %% `{is_auth, CallerNode}` as a `gen_server:call` to `{net_kernel, PeerNode}`.

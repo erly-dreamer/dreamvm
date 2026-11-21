@@ -291,10 +291,23 @@ fn run_core_node_inner(
 
     let mut boot_flags = boot_init_flags;
     let mut post_boot_flags = final_init_flags;
-    if let Some(port) = epmd_port_override {
-        let p_str = port.to_string();
-        append_init_flag_group(&mut boot_flags, "epmd_port", vec![p_str.clone()]);
-        append_init_flag_group(&mut post_boot_flags, "epmd_port", vec![p_str]);
+    // OTP's `erl_epmd` finds EPMD through the `-epmd_port` init flag, which erlexec
+    // derives from `ERL_EPMD_PORT` (`erl_epmd:get_epmd_port/0`), and takes a fixed
+    // listen port without EPMD from `-erl_epmd_port` (`erl_epmd_node_listen_port/0`),
+    // which is how DREAM's `ERL_DIST_PORT` reaches it.
+    let epmd_port = epmd_port_override.or(config.dist.epmd.map(|addr| addr.port()));
+    let derived = [
+        ("epmd_port", epmd_port),
+        ("erl_epmd_port", config.dist.erl_dist_port),
+    ];
+    for (key, port) in derived {
+        if let Some(port) = port
+            && !boot_flags.iter().any(|(k, _)| k == key)
+        {
+            let p_str = port.to_string();
+            append_init_flag_group(&mut boot_flags, key, vec![p_str.clone()]);
+            append_init_flag_group(&mut post_boot_flags, key, vec![p_str]);
+        }
     }
     // OTP's `auth` reads the cookie from `-setcookie` (`auth:init_cookie/0`), so a
     // cookie configured another way (`DREAM_COOKIE`, `ERL_COOKIE`, `dream.toml`)

@@ -2182,9 +2182,12 @@ pub trait CoreSubsystemHooks: Send + Sync {
 
     /// Starts distribution for `net_kernel:start/1,2` without blocking the caller's scheduler.
     ///
-    /// On `Ok(())` the owner later sends `{Ref, ok}` or `{Ref, {error, Reason}}` to
-    /// `caller_pid`, where `Ref` is the local reference with id `reply_ref_id`. An `Err`
-    /// atom means no bring-up was attempted and no reply follows.
+    /// On `Ok(())` the owner later sends `{Ref, Result}` to `caller_pid`, where `Ref` is
+    /// the local reference with id `reply_ref_id`. `Result` is `ok` for a node that is
+    /// already running, `{listen, Node}` when the caller must bind and register the
+    /// node `Node` ([`Self::dist_listen`], then [`Self::dist_publish`]), or
+    /// `{error, Reason}`. An `Err` atom means no bring-up was attempted and no reply
+    /// follows.
     fn dist_start(
         &self,
         caller_pid: RawWord,
@@ -2199,6 +2202,27 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(atoms.intern("not_supported"))
     }
 
+    /// Binds the listener of the node [`Self::dist_start`] answered `{listen, Node}`
+    /// for, on the first free port of `first..=last` (port `0` picks any), as
+    /// `inet_tcp_dist:listen_loop/4` does. Returns the bound port, or the reason atom.
+    fn dist_listen(&self, first: u16, last: u16, atoms: &AtomTable) -> Result<u16, u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_listen(first, last, atoms);
+        }
+        let _ = (first, last);
+        Err(atoms.intern("not_supported"))
+    }
+
+    /// Publishes the node [`Self::dist_listen`] bound, under the `creation` its
+    /// registrar assigned, and starts accepting on it.
+    fn dist_publish(&self, creation: u32, atoms: &AtomTable) -> Result<(), u32> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_publish(creation, atoms);
+        }
+        let _ = creation;
+        Err(atoms.intern("not_supported"))
+    }
+
     /// The connection id of the live connection to `node_atom`, if any
     /// (`erlang:nodes/2`'s `connection_id`).
     fn dist_connection_id(&self, node_atom: u32, atoms: &AtomTable) -> Option<u64> {
@@ -2206,8 +2230,9 @@ pub trait CoreSubsystemHooks: Send + Sync {
             .and_then(|delegate| delegate.dist_connection_id(node_atom, atoms))
     }
 
-    /// Tears down distribution that [`Self::dist_start`] brought up and restores the
-    /// `nonode@nohost` identity. Returns `false` when no such distribution is running.
+    /// Tears down distribution that [`Self::dist_start`] brought up, or abandons one
+    /// not yet published, and restores the `nonode@nohost` identity. Returns `false`
+    /// when no such distribution exists.
     fn dist_stop(&self) -> bool {
         if let Some(delegate) = self.dist_delegate() {
             return delegate.dist_stop();

@@ -23,6 +23,13 @@ exited on end of input under a service manager. A node named with `--name`,
 flag, so OTP's `net_sup` runs during kernel startup and `sync_nodes_mandatory`
 and `sync_nodes_optional` peers can connect while kernel waits for them.
 
+`net_kernel:start/1,2` now runs OTP's own `net_kernel:start_link/1` and the
+`inet_tcp_dist` listen sequence, so a custom `epmd_module` chooses the listen
+port (`listen_port_please/2`) and registers the name (`register_node/3`) from
+the `net_kernel` process, and its creation names the node, as under OTP. OTP's
+`erl_epmd` holds the EPMD registration for a default node. `ERL_EPMD_PORT` now
+reaches `erl` as the `-epmd_port` init flag, as erlexec passes it.
+
 OTP's own `pg.beam` now serves every `pg` scope, distributed or not. The native
 `pg` service that took over its host arities on distributed VMs (the
 `dreamvm-bif-pg` crate) and `dreamvm-host-runtime`'s Rust-side `CorePgHost`

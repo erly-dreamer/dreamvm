@@ -1,12 +1,13 @@
 //! Native distribution bring-up shared by a `-sname`/`-name` boot and a later
 //! `net_kernel:start/1,2`.
 //!
-//! Both paths bind the listener and register with EPMD (or use `ERL_DIST_PORT`)
-//! through [`DistBringup::bind`], then start accepting with [`BoundNode::accept`].
-//! The boot path binds before any BEAM code, so `-master` can dial out, but
-//! accepts only when kernel's `net_sup` starts its `net_kernel` child: as in OTP,
-//! no peer reaches the node before `net_kernel` exists. The dynamic path does both
-//! on the Tokio runtime while the `net_sup` process that asked waits for the answer.
+//! The boot path binds the listener and registers with EPMD (or uses
+//! `ERL_DIST_PORT`) through [`DistBringup::bind`] before any BEAM code, so
+//! `-master` can dial out, and starts accepting with [`BoundNode::accept`] only
+//! when kernel's `net_sup` starts its `net_kernel` child: as in OTP, no peer
+//! reaches the node before `net_kernel` exists. The dynamic path only prepares
+//! the node and its EPMD ([`DistBringup::prepare`]); `net_kernel`'s own listen
+//! sequence binds it and registers it through the `epmd_module`.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -22,7 +23,8 @@ use dreamvm_node::core_node::{
     CoreDistributionRuntime, CoreDreamNode, CoreNodeError, CoreTlsConfig,
 };
 use dreamvm_node::{
-    BoundNode, EpmdLease, EpmdOwnership, NodeBringup, NodeStartError, NodeStartOptions, StartedNode,
+    BoundNode, EpmdLease, EpmdOwnership, NodeBringup, NodeStartError, NodeStartOptions,
+    PreparedNode, StartedNode,
 };
 use erly_symbols::NodeName;
 
@@ -49,11 +51,6 @@ pub(crate) enum DistStartError {
 }
 
 impl DistStartError {
-    /// EPMD refused the name, OTP's `{error, duplicate_name}` (`erl_epmd.erl:489`).
-    pub(crate) fn is_duplicate_name(&self) -> bool {
-        matches!(self, Self::Listen(error) if error.is_duplicate_name())
-    }
-
     /// The operator-facing description, also the reason `net_kernel:start` reports.
     pub(crate) fn message(self) -> String {
         self.into_daemon_error().to_string()
@@ -148,6 +145,32 @@ impl DistBringup {
 
     /// Binds the listener and registers the name, without accepting connections yet.
     pub(crate) async fn bind(&self, opts: NodeStartOptions) -> Result<BoundNode, DistStartError> {
+        let (epmd_lease, epmd_addr) = self.acquire_epmd().await?;
+        let node = Arc::new(self.configure(&opts, epmd_addr)?);
+        let bound = self.listen(&node).await?;
+        Ok(BoundNode::new(node, epmd_lease, bound, epmd_addr))
+    }
+
+    /// Configures a `net_kernel:start` node that listens, and provides the EPMD its
+    /// `epmd_module` registers with. `net_kernel` binds and registers it.
+    async fn prepare(&self, opts: &NodeStartOptions) -> Result<PreparedNode, DistStartError> {
+        let (epmd_lease, epmd_addr) = self.acquire_epmd().await?;
+        let node = Arc::new(self.configure(opts, epmd_addr)?);
+        let dist = &self.config.dist;
+        let default_ports = match dist.erl_dist_port.or(self.listen_port) {
+            Some(port) => (port, port),
+            None => dist.port_range.unwrap_or((0, 0)),
+        };
+        Ok(PreparedNode {
+            node,
+            epmd_lease,
+            default_ports,
+        })
+    }
+
+    /// The EPMD this VM hosts or borrows (none with a fixed `ERL_DIST_PORT`), and
+    /// its address.
+    async fn acquire_epmd(&self) -> Result<(Option<EpmdLease>, SocketAddr), DistStartError> {
         let config = &self.config;
         let configured_epmd_addr = config
             .dist
@@ -166,10 +189,7 @@ impl DistBringup {
             .as_ref()
             .map(EpmdLease::address)
             .unwrap_or(configured_epmd_addr);
-
-        let node = Arc::new(self.configure(&opts, epmd_addr)?);
-        let bound = self.listen(&node).await?;
-        Ok(BoundNode::new(node, epmd_lease, bound, epmd_addr))
+        Ok((epmd_lease, epmd_addr))
     }
 
     /// The node `opts` names, configured from the VM's distribution settings.
@@ -293,27 +313,24 @@ impl NodeBringup for DistBringup {
         Self::qualify(name, longnames)
     }
 
-    fn start(
+    fn start_outbound(
         &self,
         options: NodeStartOptions,
     ) -> Pin<Box<dyn Future<Output = Result<StartedNode, NodeStartError>> + Send + '_>> {
         Box::pin(async move {
-            if !options.listen {
-                return self
-                    .start_outbound(&options)
-                    .map_err(|error| NodeStartError::Failed(error.message()));
-            }
-            let bound = self.bind(options).await.map_err(|error| {
-                if error.is_duplicate_name() {
-                    NodeStartError::DuplicateName
-                } else {
-                    NodeStartError::Failed(error.message())
-                }
-            })?;
-            tracing::info!("{}", listening_note(&bound, &self.config));
-            bound
-                .accept()
-                .map_err(|error| NodeStartError::Failed(accept_failure(error)))
+            self.start_outbound(&options)
+                .map_err(|error| NodeStartError(error.message()))
+        })
+    }
+
+    fn prepare(
+        &self,
+        options: NodeStartOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<PreparedNode, NodeStartError>> + Send + '_>> {
+        Box::pin(async move {
+            self.prepare(&options)
+                .await
+                .map_err(|error| NodeStartError(error.message()))
         })
     }
 }

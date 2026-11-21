@@ -2795,10 +2795,10 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
                 )),
             })
         }
-        // `dreamvm_net_kernel:start_link/1` (the native `net_kernel` child of a dynamically
-        // started `net_sup`): `start_distribution(Name, NameDomain, NetTicktimeMs,
-        // TickIntensity, Hidden, DistListen, Ref)` returns `ok` at once; the distribution
-        // owner later answers `{Ref, ok | {error, Reason}}`.
+        // `dreamvm_net_kernel:init/1` (the `net_kernel` child of `net_sup`):
+        // `start_distribution(Name, NameDomain, NetTicktimeMs, TickIntensity, Hidden,
+        // DistListen, Ref)` returns `ok` at once; the distribution owner later answers
+        // `{Ref, ok | {listen, Node} | {error, Reason}}`.
         ("dreamvm_internal", "start_distribution", 7) => {
             let longnames = match env.regs[1].as_atom() {
                 Some(a) if atoms.resolve(a).as_deref() == Some("longnames") => Some(true),
@@ -2870,6 +2870,53 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
                     RawWord::atom(reason),
                 )),
             })
+        }
+        // `dreamvm_net_kernel:init/1`, between the `epmd_module`'s
+        // `listen_port_please/2` and `register_node/3`: binds the pending node's
+        // listener on the first free port of `First..Last` and answers
+        // `{ok, Port} | {error, Reason}`, as `inet_tcp_dist:listen_loop/4` does.
+        ("dreamvm_internal", "listen_distribution", 2) => {
+            let port = |w: RawWord| w.as_small().and_then(|p| u16::try_from(p).ok());
+            let (Some(first), Some(last)) = (port(env.regs[0]), port(env.regs[1])) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let bound = match kctx.dir.subsystems() {
+                Some(subs) => subs.dist_listen(first, last, atoms),
+                None => Err(atoms.intern("not_supported")),
+            };
+            Some(Ok(match bound {
+                Ok(port) => alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), RawWord::small(i64::from(port))]),
+                Err(reason) => alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), RawWord::atom(reason)]),
+            }))
+        }
+        // `dreamvm_net_kernel:init/1` once the `epmd_module`'s `register_node/3`
+        // answered `{ok, Creation}`: names the node and starts accepting, as
+        // `net_kernel`'s `set_node/2` and `Mod:accept/1` do. Answers
+        // `ok | {error, Reason}`.
+        ("dreamvm_internal", "publish_distribution", 1) => {
+            let Some(creation) = env.regs[0].as_small().and_then(|c| u32::try_from(c).ok()) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let published = match kctx.dir.subsystems() {
+                Some(subs) => subs.dist_publish(creation, atoms),
+                None => Err(atoms.intern("not_supported")),
+            };
+            Some(Ok(match published {
+                Ok(()) => RawWord::atom(ATOM_OK),
+                Err(reason) => alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), RawWord::atom(reason)]),
+            }))
         }
         // `dreamvm_net_kernel`'s answer to a handshake's cookie request:
         // `{cookie, Cookie}`, `invalid`, `absent`, `unavailable` or `default`.

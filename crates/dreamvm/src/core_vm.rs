@@ -762,14 +762,29 @@ impl CoreVm {
                 self.load_bytes(bytes, label)?;
             }
         }
-        // `net_sup`'s `net_kernel` child (`{net_kernel, start_link, [Opts]}`,
-        // `erl_distribution.erl:98`) starts the native surrogate: DREAM terminates
-        // distribution in Rust, so OTP's own `net_kernel` server never runs.
+        // OTP's own `net_kernel:start_link/1` starts `net_sup`'s `net_kernel` child
+        // (`erl_distribution.erl:98`, `net_kernel.erl:911`), completing its options
+        // and calling `gen_server:start_link({local, net_kernel}, net_kernel, ...)`.
+        // DREAM owns the handshake and every connection in Rust, so the server's
+        // `gen_server` callbacks are `dreamvm_net_kernel`'s: its `init/1` runs OTP's
+        // listen sequence through the `epmd_module` and hands the bound listener to
+        // the native node, and the rest answer the calls OTP code makes of a
+        // `net_kernel` whose connections it does not hold. Every other `net_kernel`
+        // export stays OTP code.
+        let functions = [
+            ("init", 1),
+            ("handle_call", 3),
+            ("handle_cast", 2),
+            ("handle_info", 2),
+            ("terminate", 2),
+            ("code_change", 3),
+        ]
+        .map(|(name, arity)| (self.atoms.intern(name), arity))
+        .to_vec();
         self.code_server()
             .set_export_redirect(dreamvm_core_code::ExportRedirect {
                 module: self.atoms.intern("net_kernel"),
-                function: self.atoms.intern("start_link"),
-                arity: 1,
+                functions,
                 target_module: self.atoms.intern("dreamvm_net_kernel"),
             });
 

@@ -125,17 +125,22 @@ drive all CLI execution paths over `CoreVm`:
   early (so `-master` can dial out) but accepts connections only once that
   child attaches: as in OTP, no peer reaches it before `net_kernel` exists.
 - Without a node name, `net_kernel:start/1,2` runs OTP's own
-  `erl_distribution:start/1`. The VM routes the `net_sup` child start
-  `{net_kernel, start_link, [Opts]}` to `dreamvm_net_kernel:start_link/1`, which
-  asks the VM's `dreamvm_node::NodeVmHooks` (installed by `core_engine`) for a
-  bring-up through `dreamvm_internal:start_distribution/6`.
-  `daemon_cmd::dist_bringup` implements that bring-up from the CLI's
-  configuration (shared with the named boot); it runs on Tokio and answers the
-  waiting `net_sup`, so no
-  scheduler thread blocks. A refused EPMD name, an unusable configuration, or an
-  invalid node name ends in `exit(nodistribution)` with OTP's log text. The
-  child's termination (`net_kernel:stop/0`) closes the node and restores the
-  previous identity.
+  `erl_distribution:start/1` and `net_kernel:start_link/1`; the server's
+  `gen_server` callbacks are `dreamvm_net_kernel`'s (see
+  [`dreamvm-node`](dreamvm-node.md#vm-distribution-hooks-vm_hooks)). Its
+  `init/1` asks the VM's `dreamvm_node::NodeVmHooks` (installed by
+  `core_engine`) for a node through `dreamvm_internal:start_distribution/7`;
+  `daemon_cmd::dist_bringup` prepares it from the CLI's configuration on Tokio,
+  so no scheduler thread blocks, and acquires the EPMD it registers with. A
+  listening node is then bound and registered by OTP's `inet_tcp_dist` sequence
+  in `net_kernel`: the `epmd_module`'s `listen_port_please/2` and
+  `register_node/3`, with `inet_dist_listen_min`/`max` or the configured port
+  range when the port is open. `ERL_DIST_PORT` and a non-default EPMD reach
+  `erl_epmd` as the `-erl_epmd_port` and `-epmd_port` init flags. A refused name,
+  an unusable configuration, or an invalid node name ends in
+  `exit(nodistribution)` with OTP's log text. The child's termination
+  (`net_kernel:stop/0`) closes the node and restores the previous identity, and
+  `net_sup`'s registrar child releases the registration as it does under OTP.
 - Every CLI VM claims the process's OS signals through `dreamvm-os-signal`,
   so `os:set_signal/2` works. The `erl`-family launchers then install OTP's
   boot dispositions: SIGTERM, SIGUSR1, and SIGQUIT handled through

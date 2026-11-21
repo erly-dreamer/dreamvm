@@ -444,10 +444,10 @@ actually returns.
   `gen_server:call(net_kernel, UnknownReq)` blocks until its call timeout
   (default 5000 ms) and exits `{timeout, {gen_server, call, ...}}`. DREAM's
   `dreamvm_net_kernel` surrogate answers unhandled calls with
-  `{reply, {error, unsupported}, State}` (`dreamvm_net_kernel.erl:135-136`)
+  `{reply, {error, unsupported}, State}` from its `handle_call/3` clause for
+  unknown requests (`crates/dreamvm/sources/dreamvm_net_kernel.erl`)
   immediately, failing fast on unsupported distribution control requests rather
-  than freezing the caller for 5 seconds. Documented in
-  `crates/dreamvm-sched/sources/dreamvm_net_kernel.erl:35` and exercised in
+  than freezing the caller for 5 seconds. Exercised in
   `crates/dreamvm-cli/tests/dream_remsh_target_pty.rs:250`.
 
 - Blocking-pool / dirty-NIF admission saturation raises catchable

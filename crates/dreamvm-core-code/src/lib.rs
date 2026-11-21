@@ -2042,17 +2042,19 @@ pub enum LoadedFile {
     Path(String),
 }
 
-/// Shared VM-wide tables and atomic module-generation epochs retained across copy-on-write
-/// [`CodeServer`] snapshots (`+S 1..32` zero-lock hot turns).
-/// `Module:Function/Arity`, resolved as the same export of `target_module`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Exports of `module` answered by the same exports of `target_module`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportRedirect {
+    /// The module whose exports are redirected.
     pub module: u32,
-    pub function: u32,
-    pub arity: u8,
+    /// The redirected `(function, arity)` exports.
+    pub functions: Vec<(u32, u8)>,
+    /// The module that answers them.
     pub target_module: u32,
 }
 
+/// Shared VM-wide tables and atomic module-generation epochs retained across copy-on-write
+/// [`CodeServer`] snapshots (`+S 1..32` zero-lock hot turns).
 pub struct CodeServerShared {
     pub mod_gen_epochs: Box<[AtomicU64]>,
     pub ets: dreamvm_core_heap::ets::EtsRegistry,
@@ -2062,7 +2064,7 @@ pub struct CodeServerShared {
     pub nodes: Arc<dreamvm_core_word::NodeIdentityTable>,
     pub local_vm_id: std::sync::RwLock<dreamvm_core_heap::etf_wire::VmIdentity>,
     pub real_application_controller: core::sync::atomic::AtomicBool,
-    /// One export answered by another module, set once per VM (see
+    /// Exports of one module answered by another, set once per VM (see
     /// [`CodeServer::set_export_redirect`]).
     export_redirect: std::sync::OnceLock<ExportRedirect>,
     nif_on_load: std::sync::RwLock<Option<NifOnLoadFn>>,
@@ -3083,9 +3085,9 @@ impl CodeServer {
             .and_then(|s| s.old.as_ref().map(|&(id, _)| id))
     }
 
-    /// Makes `redirect.module:function/arity` resolve to the same export of
-    /// `redirect.target_module`. The VM uses this for the one OTP export whose body it
-    /// replaces natively; the first registration wins.
+    /// Makes each `redirect.module:function/arity` in `redirect.functions` resolve to
+    /// the same export of `redirect.target_module`. The VM uses this for the one OTP
+    /// module whose callbacks it answers natively; the first registration wins.
     pub fn set_export_redirect(&self, redirect: ExportRedirect) {
         let _ = self.shared.export_redirect.set(redirect);
     }
@@ -3093,7 +3095,7 @@ impl CodeServer {
     #[inline]
     fn redirected_module(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> u32 {
         match self.shared.export_redirect.get() {
-            Some(r) if r.module == mod_atom && r.function == fun_atom && r.arity == arity => {
+            Some(r) if r.module == mod_atom && r.functions.contains(&(fun_atom, arity)) => {
                 r.target_module
             }
             _ => mod_atom,

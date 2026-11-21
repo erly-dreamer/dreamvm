@@ -1920,6 +1920,34 @@ impl CoreDreamNode {
         }
     }
 
+    /// Accepts on `listener`, which the caller bound, under `creation`, the creation
+    /// the node's registrar assigned. This is the shape of OTP's `inet_tcp_dist`
+    /// listen: the `epmd_module` registers the name and its answer names the node,
+    /// so this node does not contact EPMD. Must run inside a Tokio runtime.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if already listening or `listener` cannot be adopted.
+    pub fn adopt_listener(
+        &self,
+        listener: std::net::TcpListener,
+        creation: u32,
+    ) -> Result<SocketAddr, CoreNodeError> {
+        let mut slot = self.listener.write().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return Err(CoreNodeError::AlreadyListening);
+        }
+        listener.set_nonblocking(true)?;
+        let local_addr = listener.local_addr()?;
+        let tcp_listener = TcpListener::from_std(listener)?;
+        self.shared.shutting_down.store(false, Ordering::Release);
+        self.shared
+            .creation
+            .store(u64::from(creation), Ordering::Release);
+        *self.listen_addr.write().unwrap_or_else(|e| e.into_inner()) = Some(local_addr);
+        *slot = Some(Arc::new(tcp_listener));
+        Ok(local_addr)
+    }
+
     /// Binds the distribution TCP (or TLS) listener and registers with EPMD unless
     /// `erl_dist_port` bypass is configured.
     ///
