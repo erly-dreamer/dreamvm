@@ -3361,8 +3361,8 @@ impl CodeServer {
                     | dreamvm_core_word::HDR_COLD_HANDLE => (2, 0, 0),
                     HDR_SUB_BIN => (4, 1, 2),
                     HDR_HAMT_NODE => {
-                        let c = RawWord::hamt_child_len(w0.0);
-                        (1 + c, 1, 1 + c)
+                        let total = RawWord::hamt_node_words(w0.0);
+                        (total, 1, total)
                     }
                     HDR_CLOSURE => (2 + payload, 2, 2 + payload),
                     HDR_NATIVE_REC => (3 + payload, 2, 3 + payload),

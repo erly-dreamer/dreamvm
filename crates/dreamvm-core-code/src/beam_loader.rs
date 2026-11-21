@@ -14,7 +14,7 @@ use std::sync::Arc;
 use dreamvm_core_heap::OriginAlloc;
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
 use dreamvm_core_heap::bs_create::{BSF_ALIGNED, BSF_EXACT, BSF_LITTLE, BSF_NATIVE, BSF_SIGNED};
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
+use dreamvm_core_heap::hamt::alloc_hamt_from_pairs;
 use dreamvm_core_heap::region::{RegionOwner, compute_key_tuple_flags, pack_bytes_le_into_slice};
 use dreamvm_core_heap::term_cmp::flatmap_key_cmp;
 use dreamvm_core_word::{
@@ -1095,13 +1095,7 @@ impl<'a> LowerCtx<'a> {
         let lit_arc: Arc<[RawWord]> = Arc::from(self.lit_words.as_slice());
         let mut owner = RegionOwner::with_literals((kv.len() * 8).max(256), 64, lit_arc);
         let (mut root, ov) = owner
-            .with_heap_mut(|heap| {
-                let mut acc = alloc_empty_hamt_raw(heap);
-                for &(k, v) in kv {
-                    acc = hamt_insert_raw(heap, acc, k, v).expect("valid HAMT literal insert");
-                }
-                acc
-            })
+            .with_heap_mut(|heap| alloc_hamt_from_pairs(heap, kv))
             .expect("valid scratch HAMT owner");
         if ov.is_some() {
             owner.collect_minor(core::slice::from_mut(&mut root), ov.as_ref());
@@ -1140,7 +1134,8 @@ impl<'a> LowerCtx<'a> {
             return out;
         }
         let hdr = slice[src_idx];
-        let children_len = RawWord::hamt_child_len(hdr.0);
+        // A trie node: a head's size word is a small integer, which copies as itself.
+        let children_len = RawWord::hamt_node_words(hdr.0) - 1;
         let mut copied = Vec::with_capacity(1 + children_len);
         copied.push(hdr);
         for i in 0..children_len {

@@ -20,19 +20,7 @@ use crate::flatmap::{
 };
 use crate::region::{HeapErr, HeapMut, TurnRead};
 
-/// Iterates set child bits `(bit_index_0_to_31, dense_slot_index)` of a 32-way HAMT bitmap
-/// using Rust `1.97` `u32::lowest_one()` (`tzcnt`) and `u32::isolate_lowest_one()` (`blsi`).
-#[inline(always)]
-pub fn hamt_for_each_child_slot(mut bitmap: u32, mut f: impl FnMut(u32, usize)) {
-    let mut dense_slot = 0usize;
-    while let Some(bit_idx) = bitmap.lowest_one() {
-        f(bit_idx, dense_slot);
-        bitmap ^= bitmap.isolate_lowest_one();
-        dense_slot += 1;
-    }
-}
-
-/// Level-1 inline fast path for 32-way bitmap-compressed HAMT lookup (`0` panics, `0` allocs).
+/// Inline lookup in a large map, resolving a key in the head node without a call.
 #[inline(always)]
 pub fn hamt_get<'a, 'turn>(
     read: &TurnRead<'a, 'turn>,
@@ -130,6 +118,17 @@ fn hamt_get_deeper(
             return None;
         }
     }
+}
+
+/// The size of a large map from its head node's words (header first): OTP's untagged size
+/// word, which DREAM stores as a small integer.
+#[inline]
+pub fn hamt_head_size(head: &[RawWord]) -> Option<usize> {
+    let hdr = head.first()?.0;
+    if !RawWord::is_hamt_head(hdr) {
+        return None;
+    }
+    usize::try_from(head.get(1)?.as_small()?).ok()
 }
 
 /// OTP's map hash (`erts_map_hash`) of an immediate key, which needs no heap: the hash
@@ -572,11 +571,7 @@ mod tests {
             })
             .unwrap();
 
-        // Also verify `hamt_for_each_child_slot` bitmap iteration (`lowest_one` + `isolate_lowest_one`)
-        // and collision bucket handling!
-        let mut visited = Vec::new();
-        hamt_for_each_child_slot(0b1000_0000_0001_0101, |bit, slot| visited.push((bit, slot)));
-        assert_eq!(visited, vec![(0, 0), (2, 1), (4, 2), (15, 3)]);
+        // Keys whose 64-bit hashes are equal share a collision node.
 
         let (coll_root, ov_c) = owner
             .with_heap_mut(|heap| {

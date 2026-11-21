@@ -43,7 +43,7 @@ use dreamvm_core_code::{Insn, MAX_X_REGS};
 use dreamvm_core_heap::binary::{pack_bytes_be_into_slice, sub_binary_from_borrowed_subslice};
 use dreamvm_core_heap::ets::EtsShard;
 use dreamvm_core_heap::flatmap::map_get_atom;
-use dreamvm_core_heap::hamt::{hamt_for_each_child_slot, hamt_get};
+use dreamvm_core_heap::hamt::hamt_get;
 use dreamvm_core_heap::{HeapErr, HeapMut, RegionOwner, TurnRead};
 use dreamvm_core_word::{BrandWord, RawWord};
 
@@ -200,18 +200,6 @@ pub fn asm_probe_subbin_from_subslice(
 #[inline(never)]
 pub fn asm_probe_heap_bin_pack_be(dst: &mut [RawWord], bytes: &[u8]) {
     pack_bytes_be_into_slice(dst, bytes);
-}
-
-/// Rust `1.97` `u32::lowest_one()` (`tzcnt`) + `u32::isolate_lowest_one()` (`blsi`) HAMT bitmap walk.
-#[inline(never)]
-pub fn asm_probe_hamt_bitmap_iter(bitmap: u32, weights: &[u64; 32]) -> u64 {
-    let mut sum = 0u64;
-    hamt_for_each_child_slot(bitmap, |bit_idx, dense_slot| {
-        sum = sum.wrapping_add(
-            weights[(bit_idx as usize) & 31].wrapping_mul((dense_slot as u64).wrapping_add(1)),
-        );
-    });
-    sum
 }
 
 /// Rust `1.100.0` `std::mem::DropGuard` transactional bump allocation over `OriginAlloc<Processes>`.

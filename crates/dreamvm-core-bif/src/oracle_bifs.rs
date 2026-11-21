@@ -2861,7 +2861,6 @@ fn term_words(env: &CoreBifEnv<'_, '_, '_>, root: RawWord, shared: bool) -> usiz
     let mut stack = vec![root];
     let mut words: usize = 0;
     let mut seen = std::collections::HashSet::new();
-    let mut inner_hamt = std::collections::HashSet::new();
     while let Some(w) = stack.pop() {
         if shared
             && (w.is_direct_ptr() || (w.0 & TAG_MASK) == TAG_OVERFLOW)
@@ -2975,27 +2974,14 @@ fn term_words(env: &CoreBifEnv<'_, '_, '_>, root: RawWord, shared: bool) -> usiz
                         stack.extend_from_slice(vals);
                     }
                 }
-                // OTP's hashmap head node also holds the map size; inner
-                // nodes are a header and their children (`erl_map.h`).
+                // Trie nodes have OTP's layout (`erl_map.h`): a head holds the
+                // map size before its children.
                 dreamvm_core_word::HDR_HAMT_NODE => {
-                    let children = RawWord::hamt_child_len(hdr.0);
-                    let head = !inner_hamt.contains(&w.0);
-                    words = words.saturating_add(1 + children + usize::from(head));
-                    if let Some(kids) = tail.get(1..1 + children) {
-                        for &kid in kids {
-                            if env
-                                .ctx
-                                .heap
-                                .object_tail(kid, TAG_BOXED)
-                                .and_then(|t| t.first())
-                                .is_some_and(|h| {
-                                    (h.0 & HDR_SUBTAG_MASK) == dreamvm_core_word::HDR_HAMT_NODE
-                                })
-                            {
-                                inner_hamt.insert(kid.0);
-                            }
-                            stack.push(kid);
-                        }
+                    words = words.saturating_add(RawWord::hamt_node_words(hdr.0));
+                    let children =
+                        RawWord::hamt_children_offset(hdr.0)..RawWord::hamt_node_words(hdr.0);
+                    if let Some(kids) = tail.get(children) {
+                        stack.extend_from_slice(kids);
                     }
                 }
                 // The keys of an empty map are OTP's zero-word empty tuple.

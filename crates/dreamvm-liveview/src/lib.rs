@@ -499,7 +499,7 @@ fn hamt_lookup_atom_ov<'a>(
             return Ok(None);
         }
         let slot = (bitmap & (bit - 1)).count_ones() as usize;
-        let Some(&entry) = tail.get(1 + slot) else {
+        let Some(&entry) = tail.get(RawWord::hamt_children_offset(hdr) + slot) else {
             return Err(ViewError::InvalidField);
         };
         if let Some([k_w, v_w]) =
@@ -513,7 +513,8 @@ fn hamt_lookup_atom_ov<'a>(
         }
         node = entry;
         shift += 4;
-        if shift >= 64 {
+        // A collision node sits one level past the last hash nibble.
+        if shift > 64 {
             return Ok(None);
         }
     }
@@ -797,7 +798,7 @@ fn hamt_lookup_binary_bounded<'a>(
             return Ok(None);
         }
         let slot = (bitmap & (bit - 1)).count_ones() as usize;
-        let Some(&entry) = tail.get(1 + slot) else {
+        let Some(&entry) = tail.get(RawWord::hamt_children_offset(hdr) + slot) else {
             return Err(ViewError::InvalidField);
         };
         if let Some([k_w, v_w]) =
@@ -817,7 +818,8 @@ fn hamt_lookup_binary_bounded<'a>(
         }
         node = entry;
         shift += 4;
-        if shift >= 64 {
+        // A collision node sits one level past the last hash nibble.
+        if shift > 64 {
             return Ok(None);
         }
     }

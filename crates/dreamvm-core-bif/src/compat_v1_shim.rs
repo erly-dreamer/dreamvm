@@ -1702,27 +1702,7 @@ impl<'call> CompatTermRef<'call> {
         let hdr = tail.first()?.0;
         match hdr & HDR_SUBTAG_MASK {
             HDR_FLATMAP => Some(RawWord::header_payload(hdr)),
-            HDR_HAMT_NODE => {
-                let mut count = 0usize;
-                let mut stack = vec![self.raw];
-                while let Some(node) = stack.pop() {
-                    let nt = st.heap.object_tail(node, TAG_BOXED)?;
-                    let nhdr = nt.first()?.0;
-                    if (nhdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-                        return None;
-                    }
-                    let len = RawWord::hamt_child_len(nhdr);
-                    let children = nt.get(1..1 + len)?;
-                    for &c in children {
-                        if is_cons_word(c) {
-                            count += 1;
-                        } else {
-                            stack.push(c);
-                        }
-                    }
-                }
-                Some(count)
-            }
+            HDR_HAMT_NODE => dreamvm_core_heap::hamt::hamt_head_size(tail),
             _ => None,
         }
     }

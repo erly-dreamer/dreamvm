@@ -1161,8 +1161,7 @@ impl<'a> NifTerm<'a> {
 
     pub fn map_size(self) -> NifResult<usize> {
         let st = self.env.0.state.borrow();
-        let pairs = collect_map_pairs_in_heap(&st.heap, self.raw)?;
-        Ok(pairs.len())
+        dreamvm_core_heap::term_cmp::map_size(&st.heap, self.raw).ok_or(NifError::BadArg)
     }
 
     pub fn map_get(self, key: impl Encoder) -> NifResult<NifTerm<'a>> {

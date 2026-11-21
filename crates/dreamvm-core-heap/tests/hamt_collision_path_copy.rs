@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap;
 use dreamvm_core_heap::hamt::{
-    alloc_empty_hamt_raw, hamt_for_each_child_slot, hamt_get, hamt_get_in_heap_with_hash,
+    alloc_empty_hamt_raw, hamt_get, hamt_get_in_heap_with_hash,
     hamt_insert_with_custom_hash_raw, map_put_raw,
 };
 use dreamvm_core_heap::term_cmp::term_eq_exact;
@@ -266,11 +266,6 @@ fn partial_hash_prefix_collisions_across_depths_and_flatmap_promotion_survive_ov
                 );
             })
             .unwrap();
-
-        // 3. Sparse bitmap iterator (`lowest_one` + `isolate_lowest_one`) covers all 32 bits
-        let mut slots = Vec::new();
-        hamt_for_each_child_slot(0x8000_0001, |bit, slot| slots.push((bit, slot)));
-        assert_eq!(slots, vec![(0, 0), (31, 1)]);
     }
 
     assert_eq!(Processes::live_bytes(), base_proc);

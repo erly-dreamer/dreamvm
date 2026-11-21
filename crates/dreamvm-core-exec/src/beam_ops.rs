@@ -1702,7 +1702,8 @@ fn eval_erlang_op_bif(
             }
             let count = env
                 .heap
-                .with_turn_read(a0, |read, _| collect_map_pairs(read, a0).len())
+                .with_turn_read(a0, |read, _| dreamvm_core_heap::term_cmp::map_size(read, a0))
+                .flatten()
                 .unwrap_or(0);
             Ok(RawWord::small(count as i64))
         }

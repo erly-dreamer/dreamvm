@@ -20,7 +20,7 @@ use dreamvm_core_heap::etf_wire::{
 use dreamvm_core_heap::ets::{ETS_TID_REF_FLAG, EtsRegistry};
 use dreamvm_core_heap::ets_full::{CompiledMatchSpec, CounterOp, EtsTableType};
 use dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw;
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw, map_put_raw};
+use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs, hamt_head_size, map_put_raw};
 use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
 use dreamvm_core_heap::region::{HeapErr, TurnRead, compute_key_tuple_flags};
 use dreamvm_core_heap::term_cmp::{
@@ -897,30 +897,7 @@ pub fn cost_len(heap: &dreamvm_core_heap::HeapMut<'_>, word: RawWord) -> u32 {
             .and_then(|size| size.as_small())
             .map_or(1, |size| clamp(size.max(0) as usize)),
         HDR_FLATMAP => clamp(RawWord::header_payload(hdr)),
-        HDR_HAMT_NODE => {
-            let mut pairs = 0usize;
-            let mut nodes = vec![word];
-            while let Some(node) = nodes.pop() {
-                let Some(node_tail) = heap.object_tail(node, TAG_BOXED) else {
-                    continue;
-                };
-                let Some(node_hdr) = node_tail.first().map(|w| w.0) else {
-                    continue;
-                };
-                if (node_hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-                    continue;
-                }
-                let len = RawWord::hamt_child_len(node_hdr);
-                for &child in node_tail.get(1..1 + len).unwrap_or(&[]) {
-                    if (child.0 & TAG_MASK) == TAG_CONS {
-                        pairs += 1;
-                    } else {
-                        nodes.push(child);
-                    }
-                }
-            }
-            clamp(pairs)
-        }
+        HDR_HAMT_NODE => clamp(hamt_head_size(tail).unwrap_or(0)),
         _ => 1,
     }
 }
@@ -1044,7 +1021,7 @@ fn cbif_erlang_map_size<'call>(
         return BifRet::err(BifErr::BadMap);
     }
     let read = env.turn_read();
-    let n = collect_map_pairs(&read, m).len();
+    let n = dreamvm_core_heap::term_cmp::map_size(&read, m).unwrap_or(0);
     BifRet::ok(BifVal::small(n as i64))
 }
 
@@ -1697,14 +1674,8 @@ fn build_map_from_sorted_pairs<'call>(
             &vals,
         ))
     } else {
-        let mut acc = alloc_empty_hamt_raw(&mut env.ctx.heap);
-        for &(k, v) in pairs {
-            match hamt_insert_raw(&mut env.ctx.heap, acc, k, v) {
-                Ok(next) => acc = next,
-                Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
-            }
-        }
-        BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+        let map = alloc_hamt_from_pairs(&mut env.ctx.heap, pairs);
+        BifRet::ok(BifVal::from_raw_unchecked_call(map))
     }
 }
 

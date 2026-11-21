@@ -68,6 +68,18 @@ pub fn flatmap_key_cmp<'a, 'turn>(
     }
 }
 
+/// The number of entries in a map, read from its header (a flatmap) or head node (a trie);
+/// `None` for a non-map.
+pub fn map_size(src: &impl crate::etf_wire::RawWordSource, map: RawWord) -> Option<usize> {
+    let tail = src.read_tail(map, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_FLATMAP => Some(RawWord::header_payload(hdr)),
+        HDR_HAMT_NODE => crate::hamt::hamt_head_size(tail),
+        _ => None,
+    }
+}
+
 /// The `(key, value)` pairs of a map in OTP's iteration order (`maps:to_list/1`); empty for a
 /// non-map.
 pub fn collect_map_pairs(read: &TurnRead<'_, '_>, map: RawWord) -> Vec<(RawWord, RawWord)> {
