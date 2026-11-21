@@ -10,11 +10,12 @@ use std::sync::Arc;
 use dreamvm_core_actor::{
     ActivePendingCall, Actor, AsyncDriverCommand, BeamHome, BoundaryOutcome, ColdSuspendedState,
     DetachedTerm, ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag,
-    LocalTimerWheel, OriginMonitor, ProcessEffect, ServiceTurnStep, SuspendedContinuation,
-    ThreadOutboundEffect, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
-    gate_bits, rust_panic_exit_reason,
+    LocalTimerWheel, OriginMonitor, PidSlotDirectory, ProcessEffect, SentTo, ServiceTurnStep,
+    SuspendedContinuation, ThreadOutboundEffect, TurnOutcome, alloc_local_ref_on_owner,
+    flush_monitor_down_from_mailbox, gate_bits, rust_panic_exit_reason,
 };
 use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION};
+use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
     ATOM_DOWN, ATOM_ERROR, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
@@ -29,12 +30,16 @@ use crate::cluster::KernelTurnEvent;
 /// A Rust panic inside the home's callbacks exits only this process, with
 /// `{rust_panic, Message}`, as a crashing `gen_server` callback exits its
 /// server. Links and monitors observe that reason; the scheduler keeps running.
+///
+/// A process traced with `send` reports each message the home sent this turn
+/// to its tracers, as a BEAM process's `!` does.
 #[allow(clippy::too_many_arguments)]
 pub fn poll_polyglot_home_turn(
     sched_id: u16,
     actor: &mut Actor,
     code_server: &CodeServer,
     atoms: &AtomTable,
+    dir: &PidSlotDirectory,
     timer_wheel: &mut LocalTimerWheel,
     events: &mut Vec<KernelTurnEvent>,
     flight_ring: &FlightRing,
@@ -45,6 +50,9 @@ pub fn poll_polyglot_home_turn(
         *self_term_out = Some(reason);
         return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
     }
+    let first_event = events.len();
+    let mut direct_sends = Vec::new();
+    let send_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
     let turn = catch_unwind(AssertUnwindSafe(|| {
         let _caught = CaughtDispatch::new();
         drive_home_turn(
@@ -56,16 +64,67 @@ pub fn poll_polyglot_home_turn(
             events,
             flight_ring,
             self_term_out,
+            send_traced.then_some(&mut direct_sends),
         )
     }));
-    turn.unwrap_or_else(|payload| {
+    let outcome = turn.unwrap_or_else(|payload| {
         *self_term_out = Some(rust_panic_exit_reason(
             &mut actor.exec.heap,
             atoms,
             &*payload,
         ));
         TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)
-    })
+    });
+    if send_traced {
+        trace_home_sends(actor, atoms, dir, events, first_event, direct_sends);
+    }
+    outcome
+}
+
+/// `send` trace events for the messages a home sent in its turn: the `Send`
+/// and `AliasSend` events from `first_event` on, then those a fiber delivered
+/// itself.
+fn trace_home_sends(
+    actor: &Actor,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    events: &mut Vec<KernelTurnEvent>,
+    first_event: usize,
+    direct_sends: Vec<(SentTo, DetachedTerm)>,
+) {
+    let queued = events[first_event..]
+        .iter()
+        .filter_map(|event| match event {
+            KernelTurnEvent::Send { target, payload } => Some((SentTo::Process(*target), payload)),
+            KernelTurnEvent::AliasSend {
+                alias_ref, payload, ..
+            } => Some((SentTo::Alias(*alias_ref), payload)),
+            _ => None,
+        });
+    let direct = direct_sends.iter().map(|(to, payload)| (*to, payload));
+    let mut heap = RegionOwner::with_capacity(64, 16);
+    let mut traces = Vec::new();
+    for (to, payload) in queued.chain(direct) {
+        let to = match to {
+            SentTo::Process(word) => word,
+            SentTo::Alias(alias_ref) => alloc_local_ref_on_owner(&mut heap, alias_ref),
+        };
+        let msg = payload.materialize_into(&mut heap);
+        traces.extend(crate::trace_ops::build_send_trace(
+            &mut heap,
+            actor.exec.cold_suspended.as_deref(),
+            atoms,
+            dir,
+            actor.hot.pid,
+            to,
+            msg,
+        ));
+    }
+    events.extend(
+        traces
+            .into_iter()
+            .map(|(tracer, payload)| KernelTurnEvent::TraceDeliver { tracer, payload }),
+    );
 }
 
 /// A same-pid apply a Rust home asked for in this turn.
@@ -89,6 +148,7 @@ fn drive_home_turn(
     events: &mut Vec<KernelTurnEvent>,
     flight_ring: &FlightRing,
     self_term_out: &mut Option<DetachedTerm>,
+    traced_sends: Option<&mut Vec<(SentTo, DetachedTerm)>>,
 ) -> TurnOutcome {
     let pid = actor.hot.pid;
     let atom_gen_call = atoms.intern("$gen_call");
@@ -138,6 +198,13 @@ fn drive_home_turn(
                 match cmd {
                     AsyncDriverCommand::Send { target, payload } => {
                         events.push(KernelTurnEvent::Send { target, payload });
+                    }
+                    AsyncDriverCommand::AliasSend { alias_ref, payload } => {
+                        events.push(KernelTurnEvent::AliasSend {
+                            alias_ref,
+                            payload,
+                            priority: false,
+                        });
                     }
                     AsyncDriverCommand::Effect(effect) => {
                         push_process_effect(
@@ -377,6 +444,7 @@ fn drive_home_turn(
                     next_message: next_msg,
                     apply_outcome,
                     outbound: &mut outbound,
+                    traced_sends,
                 };
                 fib.resume(&mut fctx)
             };
@@ -425,6 +493,13 @@ fn drive_home_turn(
                 match eff {
                     ThreadOutboundEffect::Send { target, payload } => {
                         events.push(KernelTurnEvent::Send { target, payload });
+                    }
+                    ThreadOutboundEffect::AliasSend { alias_ref, payload } => {
+                        events.push(KernelTurnEvent::AliasSend {
+                            alias_ref,
+                            payload,
+                            priority: false,
+                        });
                     }
                     ThreadOutboundEffect::Effect(effect) => {
                         push_process_effect(

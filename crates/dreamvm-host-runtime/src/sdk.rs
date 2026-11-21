@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use dreamvm_core_actor::{ALIAS_REF_FLAG, DetachedTerm, ServiceHomeObj, ServiceTurnStep};
+use dreamvm_core_actor::{ALIAS_REF_FLAG, DetachedTerm, SentTo, ServiceHomeObj, ServiceTurnStep};
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam")]
 use dreamvm_core_code::{
@@ -51,9 +51,9 @@ use crate::boot_error::BeamBootStage;
 use crate::boot_error::{BeamBootError, BootError};
 use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
 use crate::core_host::{
-    CoreAsyncCtx, CoreDest, CoreFiberCoroutine, CoreNode, CoreProcessHandle, CoreProcessSpec,
-    CoreScopeError, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig,
-    RemoteDest, SendRoute,
+    CoreAsyncCtx, CoreDest, CoreFiberCoroutine, CoreNode, CoreNodeInner, CoreProcessHandle,
+    CoreProcessSpec, CoreScopeError, CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm,
+    CoreVmConfig, RemoteDest, ReplyRoute, SendRoute,
 };
 pub use crate::errors::{
     AtomInternError, CallError, NodeDestError, PidScopeError, ReferenceMintError, ResolveError,
@@ -834,15 +834,14 @@ impl AsyncCtx {
         self.inner.send(target, &msg)
     }
 
-    /// Replies to a caller from [`Delivery::Call`].
+    /// Replies to a caller from [`Delivery::Call`]. The reply is this
+    /// process's send, in order with its other sends.
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] if the reply cannot be encoded or the VM stopped.
-    /// As with `gen_server:reply/2`, a reply to a caller that has exited is
-    /// dropped.
+    /// Returns [`SendError`] if encoding fails.
     pub fn reply<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), SendError> {
-        self.node.reply(to, reply)
+        self.inner.reply(&to, &reply)
     }
 
     /// Performs a Drop-safe OTP `$gen_call` for a [`Request`] type.
@@ -1205,15 +1204,14 @@ impl ThreadCtx<'_, '_> {
         self.inner.send(target, &msg)
     }
 
-    /// Replies to a caller from [`Delivery::Call`].
+    /// Replies to a caller from [`Delivery::Call`]. The reply is this
+    /// process's send, in order with its other sends.
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] if the reply cannot be encoded or the VM stopped.
-    /// As with `gen_server:reply/2`, a reply to a caller that has exited is
-    /// dropped.
+    /// Returns [`SendError`] if encoding fails.
     pub fn reply<R: BeamEncode>(&mut self, to: ReplyTo, reply: R) -> Result<(), SendError> {
-        self.node.reply(to, reply)
+        self.inner.reply(&to, &reply)
     }
 
     /// Synchronous OTP `$gen_call` for a [`Request`] type.
@@ -1662,6 +1660,9 @@ pub struct ServiceContext<'a> {
     node: &'a Node,
     monitors: &'a crate::process_effects::ServiceMonitors,
     current_from: Option<ReplyTo>,
+    /// The sends of the service's current turn, delivered as its own when the
+    /// turn's step returns; `None` outside a turn, where a send goes at once.
+    sent: Option<&'a mut crate::raw_gen_server::TurnSends>,
 }
 
 impl ServiceContext<'_> {
@@ -1703,8 +1704,25 @@ impl ServiceContext<'_> {
     /// # Errors
     ///
     /// Returns [`SendError`] for an unregistered name or an unencodable message.
-    pub fn send<M: BeamEncode>(&self, to: impl Into<CoreDest>, msg: M) -> Result<(), SendError> {
-        self.node.core.send(to, &msg)
+    pub fn send<M: BeamEncode>(
+        &mut self,
+        to: impl Into<CoreDest>,
+        msg: M,
+    ) -> Result<(), SendError> {
+        let Some(sent) = self.sent.as_deref_mut() else {
+            return self.node.core.send(to, &msg);
+        };
+        let inner = &self.node.core.inner;
+        let route = inner.send_route(&to.into())?;
+        inner.deliver(
+            self.raw_pid,
+            route,
+            || inner.encode_detached(&msg).map_err(SendError::Encode),
+            |target, message| {
+                sent.push(SentTo::Process(target), message);
+                Ok(())
+            },
+        )
     }
 
     /// Sends `msg` to this service; it arrives after the current callback.
@@ -1712,8 +1730,8 @@ impl ServiceContext<'_> {
     /// # Errors
     ///
     /// Returns [`SendError`] if `msg` cannot be encoded or the VM stopped.
-    pub fn send_self<M: BeamEncode>(&self, msg: M) -> Result<(), SendError> {
-        self.node.core.send(CoreDest::RawPid(self.raw_pid), &msg)
+    pub fn send_self<M: BeamEncode>(&mut self, msg: M) -> Result<(), SendError> {
+        self.send(CoreDest::RawPid(self.raw_pid), msg)
     }
 
     /// `erlang:send_after(Time, Dest, Msg)`.
@@ -2233,6 +2251,8 @@ struct TypedGenServerHome<S: TypedGenServer> {
     deferred: VecDeque<DetachedTerm>,
     /// The callback continuation waiting on a same-pid import.
     pending_import: Option<PendingTypedImport<S>>,
+    /// Replies this step sent, which the scheduler delivers as this process's sends.
+    sent: crate::raw_gen_server::TurnSends,
 }
 
 /// A typed callback's same-pid import in flight.
@@ -2395,7 +2415,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             SystemMessage::ChangeCode { .. } if self.suspended => atom("ok"),
             SystemMessage::Debug(_) => atom("unknown_debug"),
             SystemMessage::Terminate { reason } => {
-                let _ = from.reply(atom("ok"));
+                let _ = from.reply_in_turn(self.raw_pid, &atom("ok"), &mut self.sent);
                 return self.sys_terminate(&reason);
             }
             _ => EtfTerm::Tuple(vec![
@@ -2403,7 +2423,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 EtfTerm::Tuple(vec![atom("unknown_system_msg"), request]),
             ]),
         };
-        let _ = from.reply(reply);
+        let _ = from.reply_in_turn(self.raw_pid, &reply, &mut self.sent);
         // `system_continue` re-enters the loop with the same timeout.
         if !self.suspended
             && let Some(after) = self.timeout_after
@@ -2482,6 +2502,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 node: &self.node,
                 monitors: &self.monitors,
                 current_from: None,
+                sent: Some(&mut self.sent),
             };
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 service.terminate(reason.clone(), &mut ctx);
@@ -2624,6 +2645,21 @@ impl Drop for SharedOwnerDownGuard {
 /// `gen_server` that does not trap exits; its state just drops.
 impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
     fn drop(&mut self) {
+        if let TypedSlot::Active(st) = std::mem::replace(&mut self.state, TypedSlot::Gone) {
+            let mut ctx = ServiceContext {
+                raw_pid: self.raw_pid,
+                owner: &self.owner,
+                node: &self.node,
+                monitors: &self.monitors,
+                current_from: None,
+                sent: None,
+            };
+            // Runs during process teardown on a scheduler thread; a panic here
+            // must not unwind it.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                st.terminate(OwnedTerm::from_atom(Atom::known("shutdown")), &mut ctx);
+            }));
+        }
         self.monitors.release(&self.node.core.inner, self.raw_pid);
     }
 }
@@ -2638,8 +2674,6 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         atom_gen_call: u32,
         atom_gen_cast: u32,
         heap: &mut RegionOwner,
-        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
-        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
         self.monitors.forget_down(heap, msg);
         if self.idle_tick(msg) {
@@ -2750,6 +2784,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                                 node: &self.node,
                                 monitors: &self.monitors,
                                 current_from: Some(reply_to),
+                                sent: Some(&mut self.sent),
                             };
                             if let Some(dispatched) =
                                 <S::Calls as DispatchTypedCalls<S>>::try_dispatch(
@@ -2796,6 +2831,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             node: &self.node,
             monitors: &self.monitors,
             current_from: None,
+            sent: Some(&mut self.sent),
         };
         match turn_ev {
             TurnEvent::DispatchedCall {
@@ -2889,18 +2925,20 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             };
         }
         // The reply goes out before the exit signal; a stop runs `terminate` first.
-        let send_reply = |reply: Option<(Option<u64>, RawWord, DetachedTerm)>| {
-            let Some((tag_ref_id, client_raw, det)) = reply else {
-                return;
+        let send_reply =
+            |sent: &mut crate::raw_gen_server::TurnSends,
+             reply: Option<(Option<u64>, RawWord, DetachedTerm)>| {
+                let Some((tag_ref_id, client_raw, det)) = reply else {
+                    return;
+                };
+                if let Some(ref_id) = tag_ref_id
+                    && (ref_id & ALIAS_REF_FLAG) != 0
+                {
+                    sent.push(SentTo::Alias(ref_id), det);
+                } else if client_raw.as_pid().is_some() {
+                    sent.push(SentTo::Process(client_raw), det);
+                }
             };
-            if let Some(ref_id) = tag_ref_id
-                && (ref_id & ALIAS_REF_FLAG) != 0
-            {
-                let _ = n.dir.send_alias_reply(RawWord::nil(), ref_id, det);
-            } else {
-                let _ = n.send_detached(client_raw, det);
-            }
-        };
         if let Some(reason) = stop_reason_opt {
             let mut ctx = ServiceContext {
                 raw_pid: self_pid,
@@ -2908,13 +2946,14 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 node: &self.node,
                 monitors: &self.monitors,
                 current_from: None,
+                sent: Some(&mut self.sent),
             };
             // gen_server: `try terminate(...) after reply(From, Reply) end`. A
             // panicking `terminate` still replies, then exits with its panic.
             let terminated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 service.terminate(reason.clone(), &mut ctx);
             }));
-            send_reply(reply_out);
+            send_reply(&mut self.sent, reply_out);
             if let Err(payload) = terminated {
                 return ServiceTurnStep::Stop {
                     reason: dreamvm_core_actor::rust_panic_exit_reason(heap, &n.atoms, &*payload),
@@ -2929,7 +2968,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 }
             }
         } else {
-            send_reply(reply_out);
+            send_reply(&mut self.sent, reply_out);
             self.park(service, hibernate);
             if let Some(after) = arm_timeout {
                 self.arm_timeout(after);
@@ -2954,31 +2993,16 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         outbound: &mut Vec<(RawWord, DetachedTerm)>,
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
-        let mut step = self.step_one(
-            self_pid,
-            msg,
-            atom_gen_call,
-            atom_gen_cast,
-            heap,
-            outbound,
-            alias_outbound,
-        );
+        let mut step = self.step_one(self_pid, msg, atom_gen_call, atom_gen_cast, heap);
         // After `sys:resume`, messages that arrived while suspended run in order.
         while matches!(step, ServiceTurnStep::YieldMore) && !self.suspended {
             let Some(deferred) = self.deferred.pop_front() else {
                 break;
             };
             let deferred = deferred.materialize_into(heap);
-            step = self.step_one(
-                self_pid,
-                deferred,
-                atom_gen_call,
-                atom_gen_cast,
-                heap,
-                outbound,
-                alias_outbound,
-            );
+            step = self.step_one(self_pid, deferred, atom_gen_call, atom_gen_cast, heap);
         }
+        self.sent.flush(outbound, alias_outbound);
         step
     }
 
@@ -2988,8 +3012,8 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
         self_pid: RawWord,
         outcome: dreamvm_core_actor::BoundaryOutcome,
         heap: &mut RegionOwner,
-        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
-        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
         let Some(pending) = self.pending_import.take() else {
             return ServiceTurnStep::YieldMore;
@@ -3018,6 +3042,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                     node: &self.node,
                     monitors: &self.monitors,
                     current_from: reply_to,
+                    sent: Some(&mut self.sent),
                 };
                 let dispatched = resume(&mut service, reply, &mut ctx);
                 let reply_to = ctx.current_from.take();
@@ -3046,11 +3071,14 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                     node: &self.node,
                     monitors: &self.monitors,
                     current_from: None,
+                    sent: Some(&mut self.sent),
                 };
                 result.absorb(resume(&mut service, reply, &mut ctx));
             }
         }
-        self.finish_turn(service, result, heap, self_pid)
+        let step = self.finish_turn(service, result, heap, self_pid);
+        self.sent.flush(outbound, alias_outbound);
+        step
     }
 }
 
@@ -3478,6 +3506,7 @@ where
             parent,
             suspended: false,
             deferred: VecDeque::new(),
+            sent: crate::raw_gen_server::TurnSends::default(),
         };
         home.arm_hibernate_check();
         Ok(Box::new(home))
@@ -5546,41 +5575,22 @@ impl Node {
             return Err(SendError::VmStopped);
         }
         let mut temp = RegionOwner::with_capacity(32, 8);
-        let reply_w = inner
+        let reply = inner
             .encode_on(&reply, &mut temp)
             .map_err(SendError::Encode)?;
-        // Echo the caller's exact tag; `gen:call` waits for `{[alias | Mref], Reply}`.
-        let tag_w = to.tag.materialize_into(&mut temp);
-        temp.reserve_young(3);
-        let idx = temp.young_top;
-        temp.young[idx] = RawWord::tuple_header(2);
-        temp.young[idx + 1] = tag_w;
-        temp.young[idx + 2] = reply_w;
-        temp.young_top = idx + 3;
-        let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-        let det = DetachedTerm::from_owner(&mut temp, tup);
-        if let Some(ref_id) = to.tag_ref_id
-            && (ref_id & ALIAS_REF_FLAG) != 0
-        {
-            let _ = inner.dir.send_alias_reply(RawWord::nil(), ref_id, det);
-            Ok(())
-        } else {
-            let route = if to.raw_client.as_pid().is_some() {
-                SendRoute::Local(to.raw_client)
-            } else {
-                // A caller on another node gets the reply through distribution;
-                // like `gen:reply/2` to a gone caller, an unreachable one drops it.
-                match inner.send_route(&CoreDest::Pid(to.client_pid.clone())) {
-                    Ok(route) => route,
-                    Err(_) => return Ok(()),
-                }
-            };
-            inner.deliver(
+        let message = CoreNodeInner::reply_message(&mut temp, &to, reply);
+        match inner.reply_route(&to) {
+            None => Ok(()),
+            Some(ReplyRoute::Alias(alias)) => {
+                let _ = inner.dir.send_alias_reply(RawWord::nil(), alias, message);
+                Ok(())
+            }
+            Some(ReplyRoute::Process(route)) => inner.deliver(
                 RawWord::nil(),
                 route,
-                || Ok(det),
-                |target, det| self.core.send_raw_detached(target, det),
-            )
+                || Ok(message),
+                |target, message| self.core.send_raw_detached(target, message),
+            ),
         }
     }
 

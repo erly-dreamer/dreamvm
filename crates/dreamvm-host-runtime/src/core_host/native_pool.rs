@@ -652,6 +652,9 @@ fn drive_home_turn(
                     AsyncDriverCommand::Send { target, payload } => {
                         events.push(LocalTurnEvent::Send { target, payload });
                     }
+                    AsyncDriverCommand::AliasSend { alias_ref, payload } => {
+                        events.push(LocalTurnEvent::AliasSend { alias_ref, payload });
+                    }
                     AsyncDriverCommand::Effect(effect) => {
                         effect.record(&mut actor.exec.links, &mut actor.exec.cold_suspended);
                         events.push(LocalTurnEvent::Effect(effect));
@@ -846,6 +849,7 @@ fn drive_home_turn(
                     next_message: next_msg,
                     apply_outcome: None,
                     outbound: &mut outbound,
+                    traced_sends: None,
                 };
                 fib.resume(&mut fctx)
             };
@@ -898,6 +902,7 @@ fn drive_home_turn(
                                     prev_w,
                                 )),
                                 outbound: &mut outbound2,
+                                traced_sends: None,
                             };
                             let next_step = fib.resume(&mut fctx2);
                             for (target, payload) in outbound2 {
@@ -930,6 +935,7 @@ fn drive_home_turn(
                                 reason: RawWord::atom(undef_atom),
                             }),
                             outbound: &mut outbound2,
+                            traced_sends: None,
                         };
                         let next_step = fib.resume(&mut fctx2);
                         for (target, payload) in outbound2 {
@@ -960,6 +966,9 @@ fn drive_home_turn(
                 match eff {
                     ThreadOutboundEffect::Send { target, payload } => {
                         events.push(LocalTurnEvent::Send { target, payload });
+                    }
+                    ThreadOutboundEffect::AliasSend { alias_ref, payload } => {
+                        events.push(LocalTurnEvent::AliasSend { alias_ref, payload });
                     }
                     ThreadOutboundEffect::Effect(effect) => {
                         effect.record(&mut actor.exec.links, &mut actor.exec.cold_suspended);

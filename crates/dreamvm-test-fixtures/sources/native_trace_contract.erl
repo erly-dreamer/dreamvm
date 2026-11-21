@@ -1,0 +1,102 @@
+%% BEAM-side tracer for Rust process homes.
+%%
+%% Each check traces Target with this process as the tracer, drives it through
+%% the gen_server call protocol, and compares the trace messages it collects
+%% with the events erl_trace.c emits for a BEAM process: `{trace, Pid,
+%% 'receive', Msg}` when a message is queued, and `{trace, Pid, send, Msg, To}`
+%% when the process sends. A check returns ok, or `{mismatch, Expected,
+%% Actual}`.
+%%
+%% Target answers `{'$gen_call', From, {trace_req, N, Caller}}` by sending
+%% `{before_reply, N}` to Caller and then replying N, and ignores every other
+%% message. `oracle/0` runs the same checks against a stock OTP gen_server.
+-module(native_trace_contract).
+-behaviour(gen_server).
+-export([receive_events/1, send_events/1, parked_receive/1, oracle/0]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
+
+%% Every message is traced as it is queued, in the order it was sent.
+receive_events(Target) ->
+    1 = erlang:trace(Target, true, ['receive', {tracer, self()}]),
+    Target ! {note, 1},
+    Target ! {note, 2},
+    {First, 11} = call(Target, 11),
+    Target ! {note, 3},
+    {Second, 22} = call(Target, 22),
+    1 = erlang:trace(Target, false, ['receive']),
+    Self = self(),
+    expect(Target, [{'receive', {note, 1}},
+                    {'receive', {note, 2}},
+                    {'receive', {'$gen_call', {Self, First}, {trace_req, 11, Self}}},
+                    {'receive', {note, 3}},
+                    {'receive', {'$gen_call', {Self, Second}, {trace_req, 22, Self}}}]).
+
+%% Both messages are the target's own sends; the reply goes to the caller's
+%% alias.
+send_events(Target) ->
+    1 = erlang:trace(Target, true, [send, {tracer, self()}]),
+    {Tag, 42} = call(Target, 42),
+    1 = erlang:trace(Target, false, [send]),
+    [alias | Alias] = Tag,
+    expect(Target, [{send, {before_reply, 42}, self()}, {send, {Tag, 42}, Alias}]).
+
+%% A message is traced when it is queued, even when Target is not receiving.
+parked_receive(Target) ->
+    1 = erlang:trace(Target, true, ['receive', {tracer, self()}]),
+    Target ! unmatched,
+    receive
+        {trace, Target, 'receive', unmatched} -> ok
+    after 5000 -> exit(parked_receive_not_traced)
+    end,
+    1 = erlang:trace(Target, false, ['receive']),
+    expect(Target, []).
+
+%% The OTP reference: the same checks against a gen_server and a process
+%% blocked in a selective receive.
+oracle() ->
+    {ok, Server} = gen_server:start(?MODULE, [], []),
+    Parked = spawn(fun() -> receive release -> ok end end),
+    {receive_events(Server), send_events(Server), parked_receive(Parked)}.
+
+%% gen:do_call/4: a monitor alias tags the request. The target's message
+%% sent before its reply arrives first.
+call(Target, N) ->
+    Request = {trace_req, N, self()},
+    Mref = erlang:monitor(process, Target, [{alias, demonitor}]),
+    Tag = [alias | Mref],
+    erlang:send(Target, {'$gen_call', {self(), Tag}, Request}, [noconnect]),
+    receive
+        {Tag, Reply} ->
+            erlang:demonitor(Mref, [flush]),
+            receive
+                {before_reply, N} -> {Tag, Reply}
+            after 0 -> exit({reply_overtook_send, N})
+            end;
+        {'DOWN', Mref, _, _, Reason} -> exit(Reason)
+    after 5000 -> exit({call_timeout, Request})
+    end.
+
+expect(Target, Expected) ->
+    Ref = erlang:trace_delivered(Target),
+    receive
+        {trace_delivered, Target, Ref} -> ok
+    after 5000 -> exit(trace_not_delivered)
+    end,
+    case collect(Target) of
+        Expected -> ok;
+        Actual -> {mismatch, Expected, Actual}
+    end.
+
+collect(Target) ->
+    receive
+        {trace, Target, Event, Message} -> [{Event, Message} | collect(Target)];
+        {trace, Target, Event, Message, To} -> [{Event, Message, To} | collect(Target)]
+    after 0 -> []
+    end.
+
+init([]) -> {ok, []}.
+handle_call({trace_req, N, Caller}, _From, State) ->
+    Caller ! {before_reply, N},
+    {reply, N, State}.
+handle_cast(_, State) -> {noreply, State}.
+handle_info(_, State) -> {noreply, State}.

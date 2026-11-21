@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
-    ALIAS_REF_FLAG, BoundaryOutcome, DetachedTerm, ServiceHomeObj, ServiceTurnStep,
+    ALIAS_REF_FLAG, BoundaryOutcome, DetachedTerm, SentTo, ServiceHomeObj, ServiceTurnStep,
     alloc_kernel_ref_id,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
@@ -133,38 +133,90 @@ impl ReplyTo {
     ///
     /// Returns [`ReplyError`] if the VM stopped or `value` cannot be built.
     pub fn reply(self, value: EtfTerm) -> Result<(), ReplyError> {
+        let message = self.message(&value)?;
+        let inner = &self.node.core.inner;
+        match self.alias {
+            Some(alias) if alias & ALIAS_REF_FLAG != 0 => {
+                let _ = inner.dir.send_alias_reply(RawWord::nil(), alias, message);
+            }
+            _ => self.deliver_to_pid(RawWord::nil(), message),
+        }
+        Ok(())
+    }
+
+    /// Replies as `from`'s own send during its turn: a local caller's reply
+    /// joins `sent`, and one on another node goes through distribution.
+    pub(crate) fn reply_in_turn(
+        self,
+        from: RawWord,
+        value: &EtfTerm,
+        sent: &mut TurnSends,
+    ) -> Result<(), ReplyError> {
+        let message = self.message(value)?;
+        match self.alias {
+            Some(alias) if alias & ALIAS_REF_FLAG != 0 => sent.push(SentTo::Alias(alias), message),
+            _ if self.client.as_pid().is_some() => sent.push(SentTo::Process(self.client), message),
+            _ => self.deliver_to_pid(from, message),
+        }
+        Ok(())
+    }
+
+    /// `{Tag, value}`, with the caller's exact tag.
+    fn message(&self, value: &EtfTerm) -> Result<DetachedTerm, ReplyError> {
         let inner = &self.node.core.inner;
         if inner.stopped.load(std::sync::atomic::Ordering::Acquire) {
             return Err(ReplyError::VmStopped);
         }
         let mut temp = RegionOwner::with_capacity(64, 16);
-        let reply = term_into_heap(&mut temp, inner, &value)?;
+        let reply = term_into_heap(&mut temp, inner, value)?;
         let tag = self.tag.materialize_into(&mut temp);
         let message = alloc_tuple(&mut temp, &[tag, reply]);
-        let message = DetachedTerm::from_owner(&mut temp, message);
-        match self.alias {
-            Some(alias) if alias & ALIAS_REF_FLAG != 0 => {
-                let _ = inner.dir.send_alias_reply(RawWord::nil(), alias, message);
-            }
-            _ => {
-                // A caller on another node gets the reply through distribution;
-                // like `gen:reply/2` to a gone caller, an unreachable one drops it.
-                let route = if self.client.as_pid().is_some() {
-                    Ok(SendRoute::Local(self.client))
-                } else {
-                    inner.send_route(&CoreDest::Pid(self.client_pid.clone()))
-                };
-                if let Ok(route) = route {
-                    let _ = inner.deliver(
-                        RawWord::nil(),
-                        route,
-                        || Ok(message),
-                        |target, message| inner.send_detached(target, message),
-                    );
-                }
+        Ok(DetachedTerm::from_owner(&mut temp, message))
+    }
+
+    /// Sends `message` to the caller's pid. A caller on another node gets the
+    /// reply through distribution; like `gen:reply/2` to a gone caller, an
+    /// unreachable one drops it.
+    fn deliver_to_pid(&self, from: RawWord, message: DetachedTerm) {
+        let inner = &self.node.core.inner;
+        let route = if self.client.as_pid().is_some() {
+            Ok(SendRoute::Local(self.client))
+        } else {
+            inner.send_route(&CoreDest::Pid(self.client_pid.clone()))
+        };
+        if let Ok(route) = route {
+            let _ = inner.deliver(
+                from,
+                route,
+                || Ok(message),
+                |target, message| inner.send_detached(target, message),
+            );
+        }
+    }
+}
+
+/// The messages a service sends during its turn, handed to the scheduler as
+/// the process's own sends when the step returns.
+#[derive(Default)]
+pub(crate) struct TurnSends(Vec<(SentTo, DetachedTerm)>);
+
+impl TurnSends {
+    pub(crate) fn push(&mut self, to: SentTo, message: DetachedTerm) {
+        self.0.push((to, message));
+    }
+
+    /// Moves the queued messages into the step's send queues.
+    pub(crate) fn flush(
+        &mut self,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) {
+        for (to, message) in self.0.drain(..) {
+            match to {
+                SentTo::Process(pid) => outbound.push((pid, message)),
+                SentTo::Alias(alias) => alias_outbound.push((alias, message)),
             }
         }
-        Ok(())
     }
 }
 
@@ -386,6 +438,7 @@ pub struct Context<'a> {
     owner: &'a CoreResourceOwner,
     node: &'a Node,
     monitors: &'a mut HashMap<u64, RawWord>,
+    sent: &'a mut TurnSends,
     flushed_monitors: &'a mut Vec<u64>,
 }
 
@@ -447,12 +500,15 @@ impl Context<'_> {
             self.raw_pid,
             route,
             || Ok(payload),
-            |target, payload| inner.send_detached(target, payload),
+            |target, payload| {
+                self.sent.push(SentTo::Process(target), payload);
+                Ok(())
+            },
         );
         Ok(())
     }
 
-    /// Sends `message` to this service.
+    /// Sends `message` to this service; it arrives after the current callback.
     ///
     /// # Errors
     ///
@@ -460,7 +516,7 @@ impl Context<'_> {
     pub fn send_self(&mut self, message: &EtfTerm) -> Result<(), EffectError> {
         let inner = self.inner()?;
         let payload = term_to_detached(&inner, message)?;
-        let _ = inner.send_detached(self.raw_pid, payload);
+        self.sent.push(SentTo::Process(self.raw_pid), payload);
         Ok(())
     }
 
@@ -828,6 +884,8 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     timeout_ms: Option<u64>,
     suspended: bool,
     deferred: VecDeque<DetachedTerm>,
+    /// Replies this step sent, which the scheduler delivers as this process's sends.
+    sent: TurnSends,
     _marker: PhantomData<G>,
 }
 
@@ -863,6 +921,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             timeout_ms: None,
             suspended: false,
             deferred: VecDeque::new(),
+            sent: TurnSends::default(),
             _marker: PhantomData,
         };
         if home.init_continue.is_some() {
@@ -947,6 +1006,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             owner: &self.owner,
             node: &self.node,
             monitors: &mut self.monitors,
+            sent: &mut self.sent,
             flushed_monitors: &mut self.flushed_monitors,
         };
         catch_unwind(AssertUnwindSafe(|| f(&mut ctx))).map_err(|incident| {
@@ -966,6 +1026,11 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             Ok(reason) => ServiceTurnStep::Stop { reason },
             Err(_) => ServiceTurnStep::stop_atom(self.inner().atoms.intern("system_limit")),
         }
+    }
+
+    /// `gen_server:reply/2` from this service's turn.
+    fn reply(&mut self, from: ReplyTo, value: &EtfTerm) {
+        let _ = from.reply_in_turn(self.raw_pid, value, &mut self.sent);
     }
 
     fn stop(&mut self, reason: &EtfTerm, state: G::State) -> ServiceTurnStep {
@@ -988,7 +1053,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
     fn apply_call_reply(&mut self, reply: CallReply<G::State>) -> ServiceTurnStep {
         match reply {
             CallReply::Reply { from, reply, state } => {
-                let _ = from.reply(reply);
+                self.reply(from, &reply);
                 self.after_callback(state, None)
             }
             CallReply::ReplyTimeout {
@@ -997,11 +1062,11 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
                 state,
                 after_ms,
             } => {
-                let _ = from.reply(reply);
+                self.reply(from, &reply);
                 self.after_callback(state, Some(after_ms))
             }
             CallReply::ReplyHibernate { from, reply, state } => {
-                let _ = from.reply(reply);
+                self.reply(from, &reply);
                 self.cancel_timeout();
                 self.hibernate(state);
                 ServiceTurnStep::YieldMore
@@ -1018,7 +1083,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             } => {
                 // OTP's `try terminate(...) after reply(...)` ordering.
                 let step = self.stop(&reason, state);
-                let _ = from.reply(reply);
+                self.reply(from, &reply);
                 step
             }
             CallReply::Stop { reason, state } => self.stop(&reason, state),
@@ -1129,7 +1194,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         };
         let (state, answered) = match reply {
             SysReply::Reply { reply_term, state } => {
-                let _ = from.reply(reply_term);
+                self.reply(from, &reply_term);
                 (state, None)
             }
             SysReply::Ignore { state } => (state, Some(from)),
@@ -1138,18 +1203,19 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             SystemMessage::Suspend => {
                 self.suspended = true;
                 if let Some(from) = answered {
-                    let _ = from.reply(EtfTerm::Atom(Atom::known("ok")));
+                    self.reply(from, &EtfTerm::Atom(Atom::known("ok")));
                 }
             }
             SystemMessage::Resume => {
                 self.suspended = false;
                 if let Some(from) = answered {
-                    let _ = from.reply(EtfTerm::Atom(Atom::known("ok")));
+                    self.reply(from, &EtfTerm::Atom(Atom::known("ok")));
                 }
             }
             SystemMessage::GetStatus => {
                 if let Some(from) = answered {
-                    let _ = from.reply(self.status());
+                    let status = self.status();
+                    self.reply(from, &status);
                 }
             }
             SystemMessage::Terminate { reason } if answered.is_some() => {
@@ -1359,22 +1425,23 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
         atom_gen_call: u32,
         _atom_gen_cast: u32,
         heap: &mut RegionOwner,
-        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
-        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
-        if let Some(step) = self.run_init_continue() {
+        let step = if let Some(step) = self.run_init_continue() {
             // The wake-up message itself is the internal continue tick.
-            let step = if matches!(step, ServiceTurnStep::YieldMore) {
+            if matches!(step, ServiceTurnStep::YieldMore) {
                 self.handle(heap, msg, atom_gen_call)
             } else {
                 step
-            };
-            let step = self.drain_deferred(heap, atom_gen_call, step);
-            return self.finish_step(heap, step);
-        }
-        let step = self.handle(heap, msg, atom_gen_call);
+            }
+        } else {
+            self.handle(heap, msg, atom_gen_call)
+        };
         let step = self.drain_deferred(heap, atom_gen_call, step);
-        self.finish_step(heap, step)
+        let step = self.finish_step(heap, step);
+        self.sent.flush(outbound, alias_outbound);
+        step
     }
 
     fn resume_after_apply(
@@ -1382,8 +1449,8 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
         _self_pid: RawWord,
         outcome: BoundaryOutcome,
         heap: &mut RegionOwner,
-        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
-        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
         let Some(pending) = self.pending_apply.take() else {
             return ServiceTurnStep::YieldMore;
@@ -1414,7 +1481,9 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
         };
         let gen_call = inner.atoms.intern("$gen_call");
         let step = self.drain_deferred(heap, gen_call, step);
-        self.finish_step(heap, step)
+        let step = self.finish_step(heap, step);
+        self.sent.flush(outbound, alias_outbound);
+        step
     }
 
     fn trap_exit(&self) -> bool {

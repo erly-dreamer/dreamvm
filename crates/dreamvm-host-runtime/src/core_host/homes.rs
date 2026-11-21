@@ -22,7 +22,7 @@ use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, AsyncFutureHome, AsyncHandle, DetachedTerm, FiberCoroutine, FiberCtx,
     FiberStep, GenReplyRoute, MigrationError, PendingRequest, PendingSpawn, PidSlotDirectory,
-    ProcessEffect, ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx,
+    ProcessEffect, SentTo, ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx,
     ThreadOutboundEffect, ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner,
     rust_panic_exit_reason,
 };
@@ -239,6 +239,14 @@ pub(crate) enum SendRoute {
     Dropped,
     /// Another node, through distribution.
     Remote(RemoteDest),
+}
+
+/// Where a reply to a `gen_server` call goes.
+pub(crate) enum ReplyRoute {
+    /// The caller's reply alias, which drops a reply after the call gave up.
+    Alias(u64),
+    /// The caller's pid.
+    Process(SendRoute),
 }
 
 /// A destination on another node.
@@ -981,6 +989,39 @@ impl CoreNodeInner {
         }
     }
 
+    /// `{Tag, Reply}` for the call `to` came from, with the caller's exact tag:
+    /// `gen:call` waits for `{[alias | Mref], Reply}`.
+    pub(crate) fn reply_message(
+        temp: &mut RegionOwner,
+        to: &dreamvm_fiber::ReplyTo,
+        reply: RawWord,
+    ) -> DetachedTerm {
+        let tag = to.tag.materialize_into(temp);
+        temp.reserve_young(3);
+        let idx = temp.young_top;
+        temp.young[idx] = RawWord::tuple_header(2);
+        temp.young[idx + 1] = tag;
+        temp.young[idx + 2] = reply;
+        temp.young_top = idx + 3;
+        let tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+        DetachedTerm::from_owner(temp, tuple)
+    }
+
+    /// Where the reply to `to` goes, or `None` for a caller this VM cannot
+    /// reach, whose reply is dropped as `gen:reply/2` drops one to a gone caller.
+    pub(crate) fn reply_route(&self, to: &dreamvm_fiber::ReplyTo) -> Option<ReplyRoute> {
+        match to.tag_ref_id {
+            Some(alias) if alias & ALIAS_REF_FLAG != 0 => Some(ReplyRoute::Alias(alias)),
+            _ if to.raw_client.as_pid().is_some() => {
+                Some(ReplyRoute::Process(SendRoute::Local(to.raw_client)))
+            }
+            _ => self
+                .send_route(&CoreDest::Pid(to.client_pid.clone()))
+                .ok()
+                .map(ReplyRoute::Process),
+        }
+    }
+
     /// Hands `payload` to distribution for `to`. Like `erlang:send/2` to another
     /// node, it never fails: an unconnected node drops the message.
     pub(crate) fn send_remote(&self, from: RawWord, to: &RemoteDest, payload: &DetachedTerm) {
@@ -1495,6 +1536,37 @@ impl CoreAsyncCtx {
         )
     }
 
+    /// Sends `reply` to the caller `to` came from, in order with this actor's
+    /// other sends.
+    pub fn reply<R: NifBeamEncode>(
+        &self,
+        to: &dreamvm_fiber::ReplyTo,
+        reply: &R,
+    ) -> Result<(), SendError> {
+        let mut temp = RegionOwner::with_capacity(32, 8);
+        let reply = self
+            .inner
+            .encode_on(reply, &mut temp)
+            .map_err(SendError::Encode)?;
+        let message = CoreNodeInner::reply_message(&mut temp, to, reply);
+        match self.inner.reply_route(to) {
+            None => Ok(()),
+            Some(ReplyRoute::Alias(alias)) => {
+                self.handle.alias_send(alias, message);
+                Ok(())
+            }
+            Some(ReplyRoute::Process(route)) => self.inner.deliver(
+                self.raw_pid(),
+                route,
+                || Ok(message),
+                |target, message| {
+                    self.handle.send(target, message);
+                    Ok(())
+                },
+            ),
+        }
+    }
+
     /// Awaits the next raw `DetachedTerm` from this actor's mailbox.
     pub async fn recv_raw(&self) -> DetachedTerm {
         self.handle.recv().await
@@ -1778,6 +1850,38 @@ impl CoreThreadCtx<'_> {
                 Ok(())
             },
         )
+    }
+
+    /// Sends `reply` to the caller `to` came from, in order with this actor's
+    /// other sends.
+    pub fn reply<R: NifBeamEncode>(
+        &mut self,
+        to: &dreamvm_fiber::ReplyTo,
+        reply: &R,
+    ) -> Result<(), SendError> {
+        let mut temp = RegionOwner::with_capacity(32, 8);
+        let reply = self
+            .inner
+            .encode_on(reply, &mut temp)
+            .map_err(SendError::Encode)?;
+        let message = CoreNodeInner::reply_message(&mut temp, to, reply);
+        let raw_ctx = &*self.raw_ctx;
+        match self.inner.reply_route(to) {
+            None => Ok(()),
+            Some(ReplyRoute::Alias(alias)) => {
+                raw_ctx.alias_send(alias, message);
+                Ok(())
+            }
+            Some(ReplyRoute::Process(route)) => self.inner.deliver(
+                raw_ctx.self_pid(),
+                route,
+                || Ok(message),
+                |target, message| {
+                    raw_ctx.send(target, message);
+                    Ok(())
+                },
+            ),
+        }
     }
 
     /// Blocks up to `timeout` waiting for a raw `DetachedTerm`.
@@ -2329,7 +2433,7 @@ impl StackfulFiberDriver {
     /// another node goes through distribution.
     fn fiber_send(
         &self,
-        from: RawWord,
+        raw_ctx: &mut FiberCtx<'_>,
         dest: FiberDest,
         encode: impl FnOnce() -> Result<DetachedTerm, SendError>,
     ) -> Result<(), FiberSendError> {
@@ -2342,8 +2446,12 @@ impl StackfulFiberDriver {
             Err(SendError::VmStopped) => return Err(FiberSendError::VmStopped),
             Err(_) => return Err(FiberSendError::NoProc),
         };
+        let from = raw_ctx.self_pid;
         self.inner
             .deliver(from, route, encode, |target, payload| {
+                if let Some(traced) = raw_ctx.traced_sends.as_deref_mut() {
+                    traced.push((SentTo::Process(target), payload.clone()));
+                }
                 self.inner.send_detached(target, payload)
             })
             .map_err(|err| match err {
@@ -2351,6 +2459,37 @@ impl StackfulFiberDriver {
                 SendError::VmStopped => FiberSendError::VmStopped,
                 _ => FiberSendError::NoProc,
             })
+    }
+
+    /// A fiber's reply: through the caller's alias, to its pid, or through
+    /// distribution.
+    fn fiber_reply(
+        &self,
+        raw_ctx: &mut FiberCtx<'_>,
+        to: &dreamvm_fiber::ReplyTo,
+        message: DetachedTerm,
+    ) -> Result<(), FiberSendError> {
+        match self.inner.reply_route(to) {
+            None => Ok(()),
+            Some(ReplyRoute::Alias(alias)) => {
+                if let Some(traced) = raw_ctx.traced_sends.as_deref_mut() {
+                    traced.push((SentTo::Alias(alias), message.clone()));
+                }
+                let _ = self
+                    .inner
+                    .dir
+                    .send_alias_reply(raw_ctx.self_pid, alias, message);
+                Ok(())
+            }
+            Some(ReplyRoute::Process(_)) => {
+                let dest = if to.raw_client.as_pid().is_some() {
+                    FiberDest::RawPid(to.raw_client)
+                } else {
+                    FiberDest::Pid(to.client_pid.clone())
+                };
+                self.fiber_send(raw_ctx, dest, || Ok(message))
+            }
+        }
     }
 
     fn notify_init_ready(&mut self) {
@@ -2902,7 +3041,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                     }
                     FiberDesire::Send { dest, payload } => {
                         let encode = || slab_to_detached_term(&payload).ok_or(SendError::VmStopped);
-                        let res = self.fiber_send(raw_ctx.self_pid, dest, encode);
+                        let res = self.fiber_send(raw_ctx, dest, encode);
                         next_resume = FiberResume::SendResult(res);
                     }
                     FiberDesire::Cast { dest, payload } => {
@@ -2920,48 +3059,17 @@ impl FiberCoroutine for StackfulFiberDriver {
                             let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
                             Ok(DetachedTerm::from_owner(&mut temp, tup))
                         };
-                        let res = self.fiber_send(raw_ctx.self_pid, dest, encode);
+                        let res = self.fiber_send(raw_ctx, dest, encode);
                         next_resume = FiberResume::SendResult(res);
                     }
                     FiberDesire::Reply { to, payload } => {
                         let mut temp = RegionOwner::with_capacity(32, 8);
-                        let tag_w = to.tag.materialize_into(&mut temp);
-                        let res = if let Some(reply_w) =
-                            slab_to_raw_word_on_owner(&mut temp, &payload)
-                        {
-                            let actual_tag_w = if let Some(ref_id) = to.tag_ref_id {
-                                alloc_local_ref_on_owner(&mut temp, ref_id)
-                            } else {
-                                tag_w
-                            };
-                            temp.reserve_young(3);
-                            let idx = temp.young_top;
-                            temp.young[idx] = RawWord::tuple_header(2);
-                            temp.young[idx + 1] = actual_tag_w;
-                            temp.young[idx + 2] = reply_w;
-                            temp.young_top = idx + 3;
-                            let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
-                            let det = DetachedTerm::from_owner(&mut temp, tup);
-                            if let Some(ref_id) = to.tag_ref_id
-                                && (ref_id & ALIAS_REF_FLAG) != 0
-                            {
-                                let _ =
-                                    self.inner
-                                        .dir
-                                        .send_alias_reply(raw_ctx.self_pid, ref_id, det);
-                                Ok(())
-                            } else {
-                                // A caller on another node gets the reply
-                                // through distribution.
-                                let dest = if to.raw_client.as_pid().is_some() {
-                                    FiberDest::RawPid(to.raw_client)
-                                } else {
-                                    FiberDest::Pid(to.client_pid.clone())
-                                };
-                                self.fiber_send(raw_ctx.self_pid, dest, || Ok(det))
+                        let res = match slab_to_raw_word_on_owner(&mut temp, &payload) {
+                            None => Err(FiberSendError::VmStopped),
+                            Some(reply) => {
+                                let message = CoreNodeInner::reply_message(&mut temp, &to, reply);
+                                self.fiber_reply(raw_ctx, &to, message)
                             }
-                        } else {
-                            Err(FiberSendError::VmStopped)
                         };
                         next_resume = FiberResume::SendResult(res);
                     }
@@ -3013,6 +3121,9 @@ impl FiberCoroutine for StackfulFiberDriver {
                         temp.young_top = call_idx + 4;
                         let env_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, call_idx);
                         let env_det = DetachedTerm::from_owner(&mut temp, env_tup);
+                        if let Some(traced) = raw_ctx.traced_sends.as_deref_mut() {
+                            traced.push((SentTo::Process(target_raw), env_det.clone()));
+                        }
                         let _ = self.inner.send_detached(target_raw, env_det);
 
                         let deadline = Instant::now() + timeout;

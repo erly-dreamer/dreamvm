@@ -552,6 +552,11 @@ pub enum AsyncDriverCommand {
         target: RawWord,
         payload: DetachedTerm,
     },
+    /// A message to a process alias, such as a `gen_server` call's reply.
+    AliasSend {
+        alias_ref: u64,
+        payload: DetachedTerm,
+    },
     Effect(ProcessEffect),
     StartCall {
         target: RawWord,
@@ -651,6 +656,10 @@ impl AsyncHandle {
 
     pub fn send(&self, target: RawWord, payload: DetachedTerm) {
         self.push_command(AsyncDriverCommand::Send { target, payload });
+    }
+
+    pub fn alias_send(&self, alias_ref: u64, payload: DetachedTerm) {
+        self.push_command(AsyncDriverCommand::AliasSend { alias_ref, payload });
     }
 
     pub fn effect(&self, effect: ProcessEffect) {
@@ -1651,7 +1660,18 @@ pub struct FiberCtx<'a> {
     pub next_message: Option<RawWord>,
     pub apply_outcome: Option<BoundaryOutcome>,
     pub outbound: &'a mut Vec<(RawWord, DetachedTerm)>,
-    pub cold: &'a mut Option<Box<crate::ColdSuspendedState, crate::OriginAlloc<crate::Processes>>>,
+    /// Present while the process is traced with `send`: a fiber that delivers
+    /// a message itself, rather than through `outbound`, records a copy here.
+    pub traced_sends: Option<&'a mut Vec<(SentTo, DetachedTerm)>>,
+}
+
+/// Where a Rust home sent a message, as its `send` trace event names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SentTo {
+    /// A pid, or the registered name the message was sent to.
+    Process(RawWord),
+    /// A process alias.
+    Alias(u64),
 }
 
 impl<'a> FiberCtx<'a> {
@@ -1772,6 +1792,11 @@ pub enum ThreadOutboundEffect {
         target: RawWord,
         payload: DetachedTerm,
     },
+    /// A message to a process alias, such as a `gen_server` call's reply.
+    AliasSend {
+        alias_ref: u64,
+        payload: DetachedTerm,
+    },
     Effect(ProcessEffect),
     /// Run `M:F(Args)` as this process; the thread waits for the outcome.
     ApplyBeam {
@@ -1886,6 +1911,15 @@ impl ThreadCtx {
             .lock()
             .unwrap()
             .push_back(ThreadOutboundEffect::Send { target, payload });
+        (self.wake_sched)();
+    }
+
+    pub fn alias_send(&self, alias_ref: u64, payload: DetachedTerm) {
+        self.bridge
+            .from_thread
+            .lock()
+            .unwrap()
+            .push_back(ThreadOutboundEffect::AliasSend { alias_ref, payload });
         (self.wake_sched)();
     }
 

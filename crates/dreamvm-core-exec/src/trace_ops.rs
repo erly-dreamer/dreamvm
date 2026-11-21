@@ -1810,6 +1810,59 @@ pub fn eval_event_ms_on_heap(
     outcome.matched.then_some(message)
 }
 
+/// `trace_send` (`erl_trace.c`) for a message a Rust home sent between BEAM
+/// turns: `{trace, Pid, send, Msg, To}`, or `send_to_non_existing_process`
+/// when `To` is a local pid that does not exist. Returns each event with its
+/// tracer.
+#[allow(clippy::too_many_arguments)]
+pub fn build_send_trace(
+    heap: &mut RegionOwner,
+    cold: Option<&dreamvm_core_actor::ColdSuspendedState>,
+    atoms: &AtomTable,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    pid: RawWord,
+    to: RawWord,
+    msg_word: RawWord,
+) -> Vec<(RawWord, DetachedTerm)> {
+    let Some(cold) = cold else {
+        return Vec::new();
+    };
+    let tracers: Vec<_> = dreamvm_core_actor::tracers_with(cold, actor_trace_flags::TF_SEND)
+        .filter(|&(_, _, tr)| tr != pid)
+        .collect();
+    let missing = to.as_pid().is_some() && to != pid && !dir.is_alive(to);
+    let op = atoms.intern(if missing {
+        "send_to_non_existing_process"
+    } else {
+        "send"
+    });
+    let mut out = Vec::new();
+    for (session, flags, tracer) in tracers {
+        let pattern = dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .event_pattern(session, false);
+        let extra = match pattern {
+            dreamvm_core_actor::trace_registry::EventPattern::Off => continue,
+            dreamvm_core_actor::trace_registry::EventPattern::On => None,
+            dreamvm_core_actor::trace_registry::EventPattern::MatchSpec(ms) => {
+                // `trace_send`: the match spec runs over `[To, Msg]`.
+                let process = trace_process(pid, dir.local_node_atom(), atoms);
+                match eval_event_ms_on_heap(heap, atoms, &ms.compiled, &[to, msg_word], &process) {
+                    None => continue,
+                    Some(extra) => extra,
+                }
+            }
+        };
+        let mut fields = vec![RawWord::atom(op), msg_word, to];
+        fields.extend(extra);
+        let det = build_trace_detached_on_owner(heap, atoms, pid, flags, &fields);
+        out.push((tracer, det));
+    }
+    out
+}
+
 /// `trace_receive` (`erl_trace.c`): `{trace, Pid, 'receive', Msg}` as a message
 /// enters the queue of a process traced with `'receive'`. Returns the event and its
 /// tracer, or `None` when the process is not receive-traced.

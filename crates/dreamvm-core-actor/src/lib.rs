@@ -130,8 +130,8 @@ pub use homes::{
     ActivePendingCall, ApplyBeam, ApplyOutcome, AsyncDriverCommand, AsyncFutureHome, AsyncHandle,
     BeamApplyRequest, BeamDecode, BeamEncode, BoundaryOutcome, CallAction, CastAction,
     FiberCoroutine, FiberCtx, FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute,
-    MigrationError, PendingRequest, ProcessEffect, RequestCancelCell, RetiredRequest, ServiceCtx,
-    ServiceHome, ServiceHomeObj, ServiceTurnStep, Sleep, SpawnRefusal, SuspendedContinuation,
+    MigrationError, PendingRequest, ProcessEffect, RequestCancelCell, RetiredRequest, SentTo,
+    ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep, SpawnRefusal, SuspendedContinuation,
     ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadTierPool,
     TypedGenServer, decode_from_owner, rust_panic_exit_reason,
 };

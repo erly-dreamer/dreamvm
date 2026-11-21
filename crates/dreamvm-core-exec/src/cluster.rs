@@ -8890,6 +8890,7 @@ impl SchedulerShard {
                         actor,
                         &self.code_server,
                         &self.atoms,
+                        &self.dir,
                         &mut self.timer_wheel,
                         &mut self.turn_events,
                         &self.flight_ring,
