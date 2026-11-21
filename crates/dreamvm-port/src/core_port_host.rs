@@ -1698,6 +1698,25 @@ impl CorePortHost {
         })?)
     }
 
+    /// `Port ! {Owner, {connect, NewOwner}}`: only the connected process may hand
+    /// the port on; it is answered `{Port, connected}` and nobody is linked.
+    ///
+    /// # Errors
+    /// Returns [`CorePortErr`] if `port` is closed, `caller_pid` is not its
+    /// connected process, or the new owner is not a local pid.
+    pub fn port_connect_msg(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        new_owner_pid: RawWord,
+        traces: &mut dyn PortTraceSink,
+    ) -> Result<(), CorePortErr> {
+        Ok(self.in_call(traces, |host| {
+            self.table
+                .port_connect_msg(port, caller_pid, new_owner_pid, self.atoms.connected, host)
+        })?)
+    }
+
     /// Links `pid` and `port` (`erlang:link/1`).
     ///
     /// # Errors

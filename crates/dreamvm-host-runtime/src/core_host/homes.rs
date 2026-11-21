@@ -4773,12 +4773,18 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         port: RawWord,
         caller_pid: RawWord,
         new_owner: RawWord,
-        _via_msg: bool,
+        via_msg: bool,
         traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
-        self.port_host
-            .connect_owner(port, caller_pid, new_owner, traces)
-            .map_err(|e| self.map_port_err(e))
+        if via_msg {
+            self.port_host
+                .port_connect_msg(port, caller_pid, new_owner, traces)
+                .map_err(|e| self.map_port_err(e))
+        } else {
+            self.port_host
+                .connect_owner(port, caller_pid, new_owner, traces)
+                .map_err(|e| self.map_port_err(e))
+        }
     }
 
     fn port_control(
