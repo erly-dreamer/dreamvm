@@ -3357,9 +3357,10 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             Some(Ok(RawWord::atom(ATOM_OK)))
         }
         ("processes_next", 1) => {
-            let pids = kctx.dir.all_live_pids();
-            let limit = pids.len() as i64;
-            let Some(cursor) = env.regs[0].as_small().filter(|&v| v >= 0 && v <= limit) else {
+            // The first call returns the whole live snapshot and a positive cursor; any later
+            // cursor is exhausted, however many processes have exited since (init's
+            // `kill_all_pids/2` kills them while iterating).
+            let Some(cursor) = env.regs[0].as_small().filter(|&v| v >= 0) else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -3368,9 +3369,11 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
+            let pids = kctx.dir.all_live_pids();
             if cursor > 0 || pids.is_empty() {
                 return Some(Ok(RawWord::atom(atoms.intern("none"))));
             }
+            let limit = pids.len() as i64;
             let mut list = RawWord::nil();
             for p in pids.into_iter().rev() {
                 env.saved_words.push(list);

@@ -1,23 +1,21 @@
 //! `CoreVm` sole-authority daemon and `erl` runtime driver.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use dreamvm::{CoreExecOutcome, CoreVm};
-use dreamvm_config::{BootMode, VmConfig};
+use dreamvm::CoreVm;
+use dreamvm_config::VmConfig;
 use dreamvm_core_code::{
-    ApplyEntry, BootInstruction, BootScript, CodePath, CodePathSources, EMBEDDED_OTP_ROOT,
-    EmbeddedArchive, KernelProcessEntry, RuntimeBundle, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf, parse_boot_script, vm_args_code_dirs,
+    CodePath, CodePathSources, EMBEDDED_OTP_ROOT, EmbeddedArchive, RuntimeBundle,
+    vm_args_code_dirs,
 };
-use dreamvm_node::{NodeStartOptions, NodeVmHooks};
+use dreamvm_node::NodeStartOptions;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
 
-use super::dist_bringup::{DistBringup, DistStartError};
+use super::dist_bringup::{DistBringup, DistStartError, listening_note};
 use super::*;
 use crate::core_engine::{
     CoreDistAttachment, CoreEngineMode, CoreVmLimits, build_core_vm_configured,
@@ -284,6 +282,38 @@ fn run_core_node_inner(
     if let Some(port) = epmd_port_override {
         insert_before_start_flags(&mut boot_args, &["-epmd_port".to_owned(), port.to_string()]);
     }
+    // DREAM's own settings reach OTP as boot arguments. An explicit DREAM log level
+    // (`--log-level`, `DREAM_LOG_LEVEL`, `dream.toml`) overrides OTP's sources the way a
+    // command-line `-kernel logger_level` overrides `-config`.
+    let otp_level = super::config::effective_otp_logger_level(
+        &args,
+        release_layout.as_ref(),
+        effective_vm_args,
+        launch_state.loaded_sys_config.as_deref(),
+    )?;
+    if otp_level.as_deref().unwrap_or("notice") != config.logging.level {
+        insert_before_start_flags(
+            &mut boot_args,
+            &[
+                "-kernel".to_owned(),
+                "logger_level".to_owned(),
+                config.logging.level.clone(),
+            ],
+        );
+    }
+    // `dream.toml [boot] start_apps` and `--start` applications start after OTP's boot
+    // script, before the command line's own `-s`, `-run` and `-eval` instructions.
+    let mut start_apps: Vec<String> = Vec::new();
+    for app in config.boot.start_apps.iter().chain(&args.start) {
+        if !start_apps.contains(app) {
+            start_apps.push(app.clone());
+        }
+    }
+    if !start_apps.is_empty() {
+        let mut flag = vec!["-s".to_owned(), "dreamvm_boot".to_owned(), "start".to_owned()];
+        flag.extend(start_apps);
+        insert_before_start_flags(&mut boot_args, &flag);
+    }
 
     let health_ready = ReadyFlag::new();
     if config.health.enabled
@@ -329,15 +359,9 @@ fn run_core_node_inner(
         .map_err(|e| DaemonError::load(format!("boot: {e}")))?;
 
     let mut seed_task: Option<tokio::task::JoinHandle<()>> = None;
+    // Kernel's `net_sup` starts the `net_kernel` child, which accepts connections for the
+    // node bound above.
     if let Some(node) = hooks.node.node() {
-        {
-            let _enter = tokio_handle.enter();
-            hooks
-                .node
-                .ensure_boot_accepting()
-                .map_err(|e| DaemonError::load(accept_failure(e)))?;
-        }
-
         let seeds: Vec<NodeName> = config
             .cluster
             .seed_nodes
@@ -453,10 +477,6 @@ fn kernel_tick_options(env_tuples: &[EnvTuple]) -> (Duration, u32) {
     let per = u64::from(intensity);
     let ticktime_ms = ticktime_ms.div_ceil(per).saturating_mul(per);
     (Duration::from_millis(ticktime_ms), intensity)
-}
-
-fn shutdown_dist(runtime: &tokio::runtime::Runtime, hooks: &NodeVmHooks) {
-    let _ = runtime.block_on(hooks.finish_shutdown());
 }
 
 fn build_core_daemon_code_path(
@@ -851,299 +871,6 @@ fn append_init_flag_group(
     }
 }
 
-fn run_core_boot_script(
-    vm: &mut CoreVm,
-    args: &DaemonArgs,
-    config: &VmConfig,
-    env_tuples: &[EnvTuple],
-    bundle: &RuntimeBundle,
-    startup_flags_follow: bool,
-) -> Result<Option<u8>, DaemonError> {
-    let Some(raw) = &args.boot else {
-        daemon_enote!(
-            "dreamvm daemon: no --boot supplied; \
-             continuing with lazy-load-only flow (apps must be started over the wire)"
-        );
-        return Ok(None);
-    };
-
-    let otp = resolve_otp_source(args, bundle)?;
-    let path: PathBuf = if raw.is_file() {
-        raw.clone()
-    } else {
-        let value = raw.to_string_lossy();
-        resolve_boot_value(&value, &otp).ok_or_else(|| {
-            DaemonError::usage(format!(
-                "cannot resolve -boot {value}: no such .boot file and no \
-                 $ROOT/bin/{value}.boot found"
-            ))
-        })?
-    };
-
-    let bytes = match &otp {
-        OtpSource::Embedded(embedded) if embedded.owns(&path) => {
-            embedded.read_file(&path).ok_or_else(|| {
-                DaemonError::usage(format!("embedded -boot {} absent", path.display()))
-            })?
-        }
-        _ => std::fs::read(&path).map_err(|e| {
-            DaemonError::usage(format!("cannot read -boot {}: {e}", path.display()))
-        })?,
-    };
-    let mut script = parse_boot_script(&bytes)
-        .map_err(|e| DaemonError::load(format!("{}: {e}", path.display())))?;
-
-    let seed = env_seed_instructions(env_tuples)?;
-    let _ = splice_env_seed_after_ac(&mut script, seed);
-
-    let root_dir = derive_boot_root_dir(&path);
-    let boot_vars: HashMap<String, PathBuf> = args
-        .boot_var
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| (pair[0].clone(), PathBuf::from(&pair[1])))
-        .collect();
-
-    daemon_note!(
-        "dreamvm daemon: executing .boot script ({} instructions) via OTP path (ADR 0012)",
-        script.instructions.len()
-    );
-
-    let embedded_mode = config.boot.boot_mode == BootMode::Embedded;
-    let outcome = vm
-        .run_boot_script(
-            &script,
-            root_dir.as_deref(),
-            &boot_vars,
-            embedded_mode,
-            Some(!startup_flags_follow),
-        )
-        .map_err(|e| DaemonError::load(format!("boot script: {e}")))?;
-
-    match outcome {
-        CoreExecOutcome::Value(_) => {
-            daemon_note!("dreamvm daemon: .boot script complete");
-            Ok(None)
-        }
-        CoreExecOutcome::Halted(code) => Ok(Some(halt_code_for_exit(vm, code))),
-        CoreExecOutcome::Exception { class, reason } => Err(DaemonError::load(format!(
-            "boot script failed ({class}: {})",
-            erly_dialect::Dialect::Erlang.term(&reason)
-        ))),
-    }
-}
-
-fn run_core_start_apps(
-    vm: &mut CoreVm,
-    code_path: &CodePath,
-    args: &DaemonArgs,
-    config: &VmConfig,
-    boot_script_ran: bool,
-    env_tuples: &[EnvTuple],
-    startup_flags_follow: bool,
-) -> Result<(Vec<String>, Option<u8>), DaemonError> {
-    let mut apps: Vec<String> = Vec::new();
-    for a in &config.boot.start_apps {
-        if !apps.contains(a) {
-            apps.push(a.clone());
-        }
-    }
-    for a in &args.start {
-        if !apps.contains(a) {
-            apps.push(a.clone());
-        }
-    }
-    if apps.is_empty() && args.shell && !boot_script_ran {
-        apps.push("kernel".to_owned());
-    }
-
-    let distributed = distributed_app_names(env_tuples);
-    let deferred: Vec<String> = apps
-        .iter()
-        .filter(|a| distributed.contains(*a))
-        .cloned()
-        .collect();
-    apps.retain(|a| !distributed.contains(a));
-
-    let sync_configured =
-        dreamvm_config::kernel_env_value(env_tuples, "sync_nodes_timeout").is_some();
-    if (!deferred.is_empty() || sync_configured) && !apps.iter().any(|a| a == "kernel") {
-        apps.insert(0, "kernel".to_owned());
-    }
-
-    if apps.is_empty() && deferred.is_empty() {
-        return Ok((deferred, None));
-    }
-
-    let mut instructions: Vec<BootInstruction> = Vec::new();
-    let mut started_synthetic_ac = false;
-
-    if !boot_script_ran && let Ok(keys) = kernel_app_keys_from_code_path(code_path) {
-        started_synthetic_ac = true;
-        if !apps.iter().any(|a| a == "kernel") {
-            apps.insert(0, "kernel".to_owned());
-        }
-        let packed = pack_app_descriptor_etf("kernel", &keys)
-            .map_err(|e| DaemonError::load(e.to_string()))?;
-        instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
-            name: Atom::from_utf8(b"application_controller").expect("static atom"),
-            module: Atom::from_utf8(b"application_controller").expect("static atom"),
-            function: Atom::from_utf8(b"start").expect("static atom"),
-            args: vec![packed],
-        }));
-    }
-
-    let is_kernel_distributed = |app_name: &str, key: &EtfTerm| {
-        app_name == "kernel" && matches!(key, EtfTerm::Atom(a) if a.as_str() == "distributed")
-    };
-    let has_distributed = !boot_script_ran
-        && env_tuples
-            .iter()
-            .any(|(app, key, _)| is_kernel_distributed(app, key));
-
-    for (app_name, key_etf, val_etf) in env_tuples {
-        if has_distributed && is_kernel_distributed(app_name, key_etf) {
-            continue;
-        }
-        instructions.push(env_insert_instruction(app_name, key_etf, val_etf)?);
-    }
-
-    instructions.extend(make_logger_preamble(!boot_script_ran));
-    if let Some(level) = logger_level_from_env_tuples(env_tuples) {
-        instructions.push(logger_primary_level_instruction(level));
-    }
-
-    for app in &apps {
-        let app_atom = Atom::from_utf8(app.as_bytes()).map_err(|e| {
-            DaemonError::usage(format!(
-                "invalid application name {app:?}: {e} \
-                 (OTP atom names must be valid UTF-8 and at most 255 bytes)"
-            ))
-        })?;
-        instructions.push(BootInstruction::Apply(ApplyEntry {
-            module: Atom::from_utf8(b"dreamvm_boot_driver").expect("static atom"),
-            function: Atom::from_utf8(b"ensure_application_started").expect("static atom"),
-            args: vec![EtfTerm::Atom(app_atom)],
-        }));
-        if started_synthetic_ac && app == "kernel" {
-            let dir_terms: Vec<EtfTerm> = code_path
-                .get_path()
-                .iter()
-                .map(|dir| {
-                    let bytes: Vec<EtfTerm> = dir
-                        .to_string_lossy()
-                        .bytes()
-                        .map(EtfTerm::SmallInteger)
-                        .collect();
-                    EtfTerm::List {
-                        elements: bytes,
-                        tail: Box::new(EtfTerm::Nil),
-                    }
-                })
-                .collect();
-            instructions.push(BootInstruction::Apply(ApplyEntry {
-                module: Atom::from_utf8(b"code").expect("static atom"),
-                function: Atom::from_utf8(b"add_pathsz").expect("static atom"),
-                args: vec![EtfTerm::List {
-                    elements: dir_terms,
-                    tail: Box::new(EtfTerm::Nil),
-                }],
-            }));
-        }
-    }
-
-    if has_distributed {
-        for (app_name, key_etf, val_etf) in env_tuples {
-            if is_kernel_distributed(app_name, key_etf) {
-                instructions.push(env_insert_instruction(app_name, key_etf, val_etf)?);
-            }
-        }
-        instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
-            name: Atom::from_utf8(b"dist_ac").expect("static atom"),
-            module: Atom::from_utf8(b"dreamvm_dist_ac").expect("static atom"),
-            function: Atom::from_utf8(b"start_link").expect("static atom"),
-            args: vec![],
-        }));
-    }
-
-    let script = BootScript {
-        name: "start_apps".into(),
-        version: "1.0".into(),
-        instructions,
-    };
-
-    daemon_note!(
-        "dreamvm daemon: auto-starting {} application(s) via ensure_all_started",
-        apps.len()
-    );
-
-    let embedded_mode = config.boot.boot_mode == BootMode::Embedded;
-    let publish_status = if boot_script_ran {
-        None
-    } else {
-        Some(!startup_flags_follow)
-    };
-    let outcome = vm
-        .run_boot_script(
-            &script,
-            None,
-            &HashMap::new(),
-            embedded_mode,
-            publish_status,
-        )
-        .map_err(|e| DaemonError::load(format!("start_apps: {e}")))?;
-
-    match outcome {
-        CoreExecOutcome::Value(_) => {
-            for app in &apps {
-                daemon_note!("dreamvm daemon: started application {app}");
-            }
-            Ok((deferred, None))
-        }
-        CoreExecOutcome::Halted(code) => Ok((deferred, Some(halt_code_for_exit(vm, code)))),
-        CoreExecOutcome::Exception { class, reason } => Err(DaemonError::load(format!(
-            "start_apps: {class}: {}",
-            erly_dialect::Dialect::Erlang.term(&reason)
-        ))),
-    }
-}
-
-fn run_core_deferred_distributed_apps(
-    vm: &mut CoreVm,
-    apps: &[String],
-    config: &VmConfig,
-) -> Result<Option<u8>, DaemonError> {
-    let mut instructions: Vec<BootInstruction> = Vec::with_capacity(apps.len());
-    for app in apps {
-        let app_atom = Atom::from_utf8(app.as_bytes()).map_err(|e| {
-            DaemonError::usage(format!("invalid distributed application name {app:?}: {e}"))
-        })?;
-        instructions.push(BootInstruction::Apply(ApplyEntry {
-            module: Atom::from_utf8(b"dreamvm_boot_driver").expect("static atom"),
-            function: Atom::from_utf8(b"ensure_application_started").expect("static atom"),
-            args: vec![EtfTerm::Atom(app_atom)],
-        }));
-    }
-    let script = BootScript {
-        name: "start_distributed_apps".into(),
-        version: "1.0".into(),
-        instructions,
-    };
-    let embedded_mode = config.boot.boot_mode == BootMode::Embedded;
-    match vm
-        .run_boot_script(&script, None, &HashMap::new(), embedded_mode, None)
-        .map_err(|e| DaemonError::load(format!("start_distributed_apps: {e}")))?
-    {
-        CoreExecOutcome::Value(_) => Ok(None),
-        CoreExecOutcome::Halted(code) => Ok(Some(halt_code_for_exit(vm, code))),
-        CoreExecOutcome::Exception { class, reason } => Err(DaemonError::load(format!(
-            "start_distributed_apps: {class}: {}",
-            erly_dialect::Dialect::Erlang.term(&reason)
-        ))),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Pure OTP code-path, boot, VM-flag, and launcher shim helpers
 // ---------------------------------------------------------------------------
@@ -1352,161 +1079,6 @@ pub(crate) fn path_candidates(name: &str) -> Vec<PathBuf> {
     std::env::split_paths(&path_var)
         .map(|dir| dir.join(name))
         .filter(|candidate| candidate.is_file())
-        .collect()
-}
-
-pub(super) fn erl_flags_has_eval_or_run(tokens: &[String]) -> bool {
-    tokens
-        .iter()
-        .take_while(|t| t.as_str() != "-extra")
-        .any(|t| matches!(t.as_str(), "-eval" | "-run" | "-s" | "-S" | "++S"))
-}
-
-pub(super) fn erl_flags_have_custom_user(tokens: &[String]) -> bool {
-    tokens
-        .iter()
-        .take_while(|t| !matches!(t.as_str(), "-extra" | "++S"))
-        .any(|t| t.as_str() == "-user")
-}
-
-pub(super) fn erl_flags_have_peer_user(tokens: &[String]) -> bool {
-    let flags = &tokens[..tokens
-        .iter()
-        .position(|token| matches!(token.as_str(), "-extra" | "++S"))
-        .unwrap_or(tokens.len())];
-    flags
-        .windows(2)
-        .any(|pair| pair[0] == "-user" && pair[1] == PEER_USER_MODULE)
-}
-
-fn env_insert_instruction(
-    app_name: &str,
-    key_etf: &EtfTerm,
-    val_etf: &EtfTerm,
-) -> Result<BootInstruction, DaemonError> {
-    let ac_tab_atom = EtfTerm::Atom(Atom::from_utf8(b"ac_tab").expect("static atom"));
-    let env_tuple = EtfTerm::Tuple(vec![
-        EtfTerm::Atom(Atom::from_utf8(b"env").expect("static atom")),
-        EtfTerm::Atom(Atom::from_utf8(app_name.as_bytes()).map_err(|e| {
-            DaemonError::usage(format!("invalid app name in env tuple {app_name:?}: {e}"))
-        })?),
-        key_etf.clone(),
-    ]);
-    let object = EtfTerm::Tuple(vec![env_tuple, val_etf.clone()]);
-    Ok(BootInstruction::Apply(ApplyEntry {
-        module: Atom::from_utf8(b"ets").expect("static atom"),
-        function: Atom::from_utf8(b"insert").expect("static atom"),
-        args: vec![ac_tab_atom, object],
-    }))
-}
-
-fn env_seed_instructions(env_tuples: &[EnvTuple]) -> Result<Vec<BootInstruction>, DaemonError> {
-    let mut out = Vec::new();
-    for (app_name, key_etf, val_etf) in env_tuples {
-        out.push(env_insert_instruction(app_name, key_etf, val_etf)?);
-    }
-    if let Some(level) = logger_level_from_env_tuples(env_tuples) {
-        out.push(logger_primary_level_instruction(level));
-    }
-    Ok(out)
-}
-
-fn logger_level_from_env_tuples(env_tuples: &[EnvTuple]) -> Option<Atom> {
-    let (_, _, value) = env_tuples.iter().rev().find(|(app, key, _)| {
-        app == "kernel" && matches!(key, EtfTerm::Atom(atom) if atom.as_str() == "logger_level")
-    })?;
-    match value {
-        EtfTerm::Atom(level)
-            if dreamvm_logging::Threshold::from_atom_name(level.as_str()).is_some() =>
-        {
-            Some(level.clone())
-        }
-        _ => None,
-    }
-}
-
-fn logger_primary_level_instruction(level: Atom) -> BootInstruction {
-    BootInstruction::Apply(ApplyEntry {
-        module: Atom::from_utf8(b"logger").expect("static atom"),
-        function: Atom::from_utf8(b"set_primary_config").expect("static atom"),
-        args: vec![
-            EtfTerm::Atom(Atom::from_utf8(b"level").expect("static atom")),
-            EtfTerm::Atom(level),
-        ],
-    })
-}
-
-fn make_logger_preamble(include_logger_server: bool) -> Vec<BootInstruction> {
-    let atom = |s: &[u8]| Atom::from_utf8(s).expect("static atom name is valid utf8");
-    let mut out = Vec::with_capacity(2);
-    if include_logger_server {
-        out.push(BootInstruction::KernelProcess(KernelProcessEntry {
-            name: atom(b"logger"),
-            module: atom(b"logger_server"),
-            function: atom(b"start_link"),
-            args: vec![],
-        }));
-    }
-    out.push(BootInstruction::Apply(ApplyEntry {
-        module: atom(b"logger"),
-        function: atom(b"add_handler"),
-        args: vec![
-            EtfTerm::Atom(atom(b"dream_ring_buffer")),
-            EtfTerm::Atom(atom(b"dreamvm_log_handler")),
-            EtfTerm::Map(vec![]),
-        ],
-    }));
-    out
-}
-
-fn splice_env_seed_after_ac(script: &mut BootScript, seed: Vec<BootInstruction>) -> bool {
-    if seed.is_empty() {
-        return false;
-    }
-    let ac_pos = script.instructions.iter().position(|instr| {
-        matches!(
-            instr,
-            BootInstruction::KernelProcess(e) if e.name.as_str() == "application_controller"
-        )
-    });
-    let Some(pos) = ac_pos else {
-        return false;
-    };
-    let tail = script.instructions.split_off(pos + 1);
-    script.instructions.extend(seed);
-    script.instructions.extend(tail);
-    true
-}
-
-fn derive_boot_root_dir(boot_path: &Path) -> Option<PathBuf> {
-    let vsn_dir = boot_path.parent()?;
-    let releases_or_bin = vsn_dir.parent()?;
-    if releases_or_bin.file_name().is_some_and(|n| n == "releases") {
-        return releases_or_bin.parent().map(Path::to_path_buf);
-    }
-    if vsn_dir.file_name().is_some_and(|n| n == "bin") {
-        return Some(releases_or_bin.to_path_buf());
-    }
-    None
-}
-
-fn distributed_app_names(env_tuples: &[EnvTuple]) -> Vec<String> {
-    let value = env_tuples.iter().rev().find_map(|(app, key, val)| {
-        (app == "kernel" && matches!(key, EtfTerm::Atom(a) if a.as_str() == "distributed"))
-            .then_some(val)
-    });
-    let Some(EtfTerm::List { elements, .. }) = value else {
-        return Vec::new();
-    };
-    elements
-        .iter()
-        .filter_map(|entry| match entry {
-            EtfTerm::Tuple(t) => match t.first() {
-                Some(EtfTerm::Atom(a)) => Some(a.as_str().to_owned()),
-                _ => None,
-            },
-            _ => None,
-        })
         .collect()
 }
 
@@ -1767,196 +1339,6 @@ fn resolve_process_limit(
             ))
         }),
     }
-}
-
-type ShimMfa = (Atom, Atom, Vec<EtfTerm>);
-
-fn startup_flags_follow(
-    args: &DaemonArgs,
-    effective_vm_args: Option<&Path>,
-) -> Result<bool, DaemonError> {
-    let entries = collect_shim_entries(args, effective_vm_args)?;
-    Ok(!shim_entries_to_mfas(&entries)?.is_empty())
-}
-
-fn collect_shim_entries(
-    args: &DaemonArgs,
-    effective_vm_args: Option<&Path>,
-) -> Result<Vec<(String, Vec<String>)>, DaemonError> {
-    let mut s_entries: Vec<(String, Vec<String>)> = Vec::new();
-    let flags = args.effective_flags(effective_vm_args)?;
-    if let Some(parsed) = &flags.vm_args {
-        for flag in &parsed.flags {
-            if matches!(
-                flag.name.as_str(),
-                "-s" | "-run" | "-S" | "-eval" | "-noshell"
-            ) {
-                s_entries.push((flag.name.clone(), flag.args.clone()));
-            }
-        }
-    }
-    for flag in &flags.inline.flags {
-        if matches!(
-            flag.name.as_str(),
-            "-s" | "-run" | "++S" | "-eval" | "-noshell"
-        ) {
-            let kind = if flag.name == "++S" { "-S" } else { &flag.name };
-            s_entries.push((kind.to_owned(), flag.args.clone()));
-        }
-    }
-    Ok(s_entries)
-}
-
-fn shim_entries_to_mfas(entries: &[(String, Vec<String>)]) -> Result<Vec<ShimMfa>, DaemonError> {
-    let mut mfas = Vec::new();
-    for (flag, raw_args) in entries {
-        match flag.as_str() {
-            "-noshell" => {}
-            "-eval" => {
-                let expr = raw_args.join(" ");
-                let expr_atom =
-                    Atom::from_utf8(b"dreamvm_boot_driver").expect("dreamvm_boot_driver is ascii");
-                let eval_atom = Atom::from_utf8(b"eval").expect("eval is ascii");
-                mfas.push((
-                    expr_atom,
-                    eval_atom,
-                    vec![EtfTerm::Binary(expr.into_bytes())],
-                ));
-            }
-            "-s" => mfas.extend(s_flag_to_mfa(raw_args)?),
-            "-run" => mfas.extend(run_flag_to_mfa(raw_args)?),
-            "-S" => mfas.push(terminal_s_flag_to_mfa(raw_args)?),
-            _ => {}
-        }
-    }
-    Ok(mfas)
-}
-
-fn shim_atom(flag: &str, token: &str) -> Result<Atom, DaemonError> {
-    Atom::from_utf8(token.as_bytes()).map_err(|error| {
-        DaemonError::usage(format!(
-            "{flag} argument {token:?} is not a valid atom: {error}"
-        ))
-    })
-}
-
-fn s_flag_to_mfa(raw_args: &[String]) -> Result<Option<ShimMfa>, DaemonError> {
-    if raw_args.is_empty() {
-        return Ok(None);
-    }
-    let module = shim_atom("-s", &raw_args[0])?;
-    let function = match raw_args.get(1) {
-        Some(name) => shim_atom("-s", name)?,
-        None => Atom::from_utf8(b"start").expect("static atom"),
-    };
-    let extra: &[String] = raw_args.get(2..).unwrap_or(&[]);
-    if extra.is_empty() {
-        Ok(Some((module, function, vec![])))
-    } else {
-        let atom_list: Vec<EtfTerm> = extra
-            .iter()
-            .map(|s| shim_atom("-s", s).map(EtfTerm::Atom))
-            .collect::<Result<_, _>>()?;
-        let arg = EtfTerm::List {
-            elements: atom_list,
-            tail: Box::new(EtfTerm::Nil),
-        };
-        Ok(Some((module, function, vec![arg])))
-    }
-}
-
-fn run_flag_to_mfa(raw_args: &[String]) -> Result<Option<ShimMfa>, DaemonError> {
-    if raw_args.is_empty() {
-        return Ok(None);
-    }
-    let module = shim_atom("-run", &raw_args[0])?;
-    let function = match raw_args.get(1) {
-        Some(name) => shim_atom("-run", name)?,
-        None => Atom::from_utf8(b"start").expect("static atom"),
-    };
-    let args: Vec<EtfTerm> = if raw_args.len() >= 3 {
-        let arg_strings: Vec<EtfTerm> = raw_args
-            .get(2..)
-            .unwrap_or(&[])
-            .iter()
-            .map(|value| etf_charlist(value))
-            .collect();
-        vec![EtfTerm::List {
-            elements: arg_strings,
-            tail: Box::new(EtfTerm::Nil),
-        }]
-    } else {
-        vec![]
-    };
-    Ok(Some((module, function, args)))
-}
-
-fn etf_charlist(value: &str) -> EtfTerm {
-    EtfTerm::List {
-        elements: value
-            .chars()
-            .map(|codepoint| {
-                let codepoint = codepoint as u32;
-                if codepoint <= u8::MAX as u32 {
-                    EtfTerm::SmallInteger(codepoint as u8)
-                } else {
-                    EtfTerm::Integer(codepoint as i32)
-                }
-            })
-            .collect(),
-        tail: Box::new(EtfTerm::Nil),
-    }
-}
-
-fn terminal_s_flag_to_mfa(raw_args: &[String]) -> Result<ShimMfa, DaemonError> {
-    let Some(module) = raw_args.first() else {
-        return Err(DaemonError::usage(
-            "the -S option must be followed by at least a module to start, such as \
-             `-S Module` or `-S Module Function` to start with a function",
-        ));
-    };
-    let module = shim_atom("-S", module)?;
-    let function = match raw_args.get(1) {
-        Some(name) => shim_atom("-S", name)?,
-        None => Atom::from_utf8(b"start").expect("static atom"),
-    };
-    let elements = raw_args
-        .get(2..)
-        .unwrap_or(&[])
-        .iter()
-        .map(|value| {
-            let value = if value == "\\--" {
-                "--"
-            } else {
-                value.as_str()
-            };
-            etf_charlist(value)
-        })
-        .collect();
-
-    Ok((
-        module,
-        function,
-        vec![EtfTerm::List {
-            elements,
-            tail: Box::new(EtfTerm::Nil),
-        }],
-    ))
-}
-
-fn selected_custom_user<'a>(
-    flags: impl DoubleEndedIterator<Item = (&'a str, &'a [String])> + Clone,
-) -> Option<&'a str> {
-    let detached = flags.clone().any(|(name, _)| name == "detached");
-    flags
-        .rev()
-        .find_map(|(name, values)| match (name, values) {
-            ("user", [module]) => Some(Some(module.as_str())),
-            ("oldshell", []) if !detached => Some(None),
-            ("nouser" | "noshell" | "noinput", []) | ("master", [_]) => Some(None),
-            _ => None,
-        })
-        .flatten()
 }
 
 /// Maps a VM halt to the process exit code. A halt that carried a crash-dump slogan prints it

@@ -2,26 +2,6 @@
 
 use super::*;
 
-/// The `-user` value a `peer` child carries, and the one custom user DREAM
-/// starts in place of `user_sup`.
-pub(super) const PEER_USER_MODULE: &str = "peer";
-
-/// Prepend `-boot no_dot_erlang` to a scripting-mode `erl` invocation that
-/// would otherwise run with no boot script and thus no live
-/// `application_controller`.
-pub(crate) fn inject_scripted_boot(erl_flags: Vec<String>, clap_boot_present: bool) -> Vec<String> {
-    let already_booted = clap_boot_present || extract_boot_flag(&erl_flags).is_some();
-    let needs_kernel =
-        erl_flags_has_eval_or_run(&erl_flags) || erl_flags_have_peer_user(&erl_flags);
-    if !already_booted && needs_kernel {
-        let mut with_boot = vec!["-boot".to_string(), "no_dot_erlang".to_string()];
-        with_boot.extend(erl_flags);
-        with_boot
-    } else {
-        erl_flags
-    }
-}
-
 /// Return the value of the last `-boot <value>` flag in the token stream, or
 /// `None` when no `-boot` appears. Scanning stops at `-extra` or `++S`.
 pub(crate) fn extract_boot_flag(tokens: &[String]) -> Option<String> {
