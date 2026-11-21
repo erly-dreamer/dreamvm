@@ -10082,6 +10082,11 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
     matches!(
         (mname, fname, arity),
         ("dreamvm_user_io", "host_write", 2)
+            | ("dreamvm_user_io", "project_init_argument", 1)
+            | ("dreamvm_user_io", "project_init_arguments", 0)
+            | ("dreamvm_user_io", "project_plain_init_arguments", 0)
+            | ("dreamvm_user_io", "request_stop", 1)
+            | ("dreamvm_user_io", "request_reboot", 0)
             | ("init", "fetch_loaded", 0)
             | ("net_kernel", "dflag_unicode_io", 1)
             | ("io", "printable_range", 0)
@@ -11105,9 +11110,105 @@ fn try_eval_host_boot_bif(
             cs.write_host_output(is_stderr, &bytes);
             Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
         }
-        // OTP's `code_server` fetches init's loaded modules once it has registered, and
-        // from then on loads code itself, reached through `error_handler`. A module this VM
-        // autoloaded reports the file it came from; others resolve on the code path.
+        ("dreamvm_user_io", "project_init_argument", 1) => {
+            let Some(flag_atom) = env.regs[0].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let Some(flag_name) = atoms.resolve(flag_atom) else {
+                return Some(Ok(RawWord::atom(ATOM_ERROR)));
+            };
+            let Some(occurrences) = cs.get_init_arg(&flag_name) else {
+                return Some(Ok(RawWord::atom(ATOM_ERROR)));
+            };
+            let mut outer = RawWord::nil();
+            for group in occurrences.iter().rev() {
+                env.saved_words.push(outer);
+                let mut inner = RawWord::nil();
+                for val in group.iter().rev() {
+                    env.saved_words.push(inner);
+                    let s_w = alloc_charlist_gc(env, val);
+                    let prev_in = env.saved_words.pop().unwrap_or(RawWord::nil());
+                    inner = alloc_cons_gc(env, s_w, prev_in);
+                }
+                let prev_out = env.saved_words.pop().unwrap_or(RawWord::nil());
+                outer = alloc_cons_gc(env, inner, prev_out);
+            }
+            Some(Ok(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(dreamvm_core_word::ATOM_OK), outer],
+            )))
+        }
+        ("dreamvm_user_io", "project_init_arguments", 0) => {
+            let all = cs.all_init_args();
+            let mut list = RawWord::nil();
+            for (flag, groups) in all.iter().rev() {
+                let flag_w = RawWord::atom(atoms.intern(flag));
+                for group in groups.iter().rev() {
+                    env.saved_words.push(list);
+                    let mut inner = RawWord::nil();
+                    for val in group.iter().rev() {
+                        env.saved_words.push(inner);
+                        let s_w = alloc_charlist_gc(env, val);
+                        let prev_in = env.saved_words.pop().unwrap_or(RawWord::nil());
+                        inner = alloc_cons_gc(env, s_w, prev_in);
+                    }
+                    let pair = alloc_tuple_gc(env, &[flag_w, inner]);
+                    let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                    list = alloc_cons_gc(env, pair, prev);
+                }
+            }
+            Some(Ok(list))
+        }
+        // OTP's `init` keeps plain arguments as the emulator's argv binaries and answers a raw
+        // `{From, get_plain_arguments}` with them; `init:get_plain_arguments/0` converts.
+        ("dreamvm_user_io", "project_plain_init_arguments", 0) => {
+            let plain = cs.plain_init_args();
+            let mut list = RawWord::nil();
+            for arg in plain.iter().rev() {
+                env.saved_words.push(list);
+                let s_w = match alloc_binary_gc(env, arg.as_bytes()) {
+                    Ok(w) => w,
+                    Err(out) => {
+                        let _ = env.saved_words.pop();
+                        return Some(Err(Err(out)));
+                    }
+                };
+                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+                list = alloc_cons_gc(env, s_w, prev);
+            }
+            Some(Ok(list))
+        }
+        ("dreamvm_user_io", "request_stop", 1) => {
+            let status = if let Some(n) = env.regs[0].as_small() {
+                n.clamp(0, 255) as i32
+            } else if let Some(s) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) {
+                s.trim().parse::<i32>().unwrap_or(0).clamp(0, 255)
+            } else {
+                0
+            };
+            *env.pc = pc as u32;
+            *env.reductions_left = 0;
+            *reds = 0;
+            Some(Err(Err(TurnOutcome {
+                kind: dreamvm_core_actor::TurnKind::Trap,
+                payload: dreamvm_core_code::pack_halt_trap_payload(status),
+            })))
+        }
+        ("dreamvm_user_io", "request_reboot", 0) => {
+            *env.pc = pc as u32;
+            *env.reductions_left = 0;
+            *reds = 0;
+            Some(Err(Err(TurnOutcome {
+                kind: dreamvm_core_actor::TurnKind::Trap,
+                payload: dreamvm_core_code::pack_halt_trap_payload(0),
+            })))
+        }
         ("init", "fetch_loaded", 0) => {
             cs.hand_off_autoload();
             let loaded_atoms = cs.loaded_module_atoms();

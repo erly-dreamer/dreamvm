@@ -55,8 +55,9 @@
          ensure_preloaded_processes/0,
          start_erts_code_purger/0,
          standard_error_sup_loop/0, standard_error_writer_loop/0,
-         loop/2, user_drv_loop/1, init_sink_loop/0,
-         host_write/2]).
+         loop/2, user_drv_loop/1, init_sink_loop/0, request_stop/1, request_reboot/0,
+         host_write/2, project_init_argument/1, project_init_arguments/0,
+         project_plain_init_arguments/0]).
 
 %% Default io_server opts that mirror group.erl::getopts/1 for a fresh noshell
 %% server on a non-tty.
@@ -321,9 +322,141 @@ init_sink_loop() ->
         {From, get_plain_arguments} when is_pid(From) ->
             From ! {init, []};
         {From, get_status} when is_pid(From) ->
-            From ! {init, {started, started}};
-        {From, {notify_when_started, _Pid}} when is_pid(From) ->
-            From ! {init, started};
+            From ! {init, Status},
+            init_sink_loop(Heart, Status, Boot, Subscribed);
+        {dreamvm_boot_status, Driver, Ref, begin_boot}
+          when is_pid(Driver), is_reference(Ref), Boot =:= undefined ->
+            Monitor = monitor(process, Driver),
+            Driver ! {dreamvm_boot_status, Ref, ok},
+            init_sink_loop(Heart, Status, {Driver, Monitor}, Subscribed);
+        {dreamvm_boot_status, Driver, Ref, begin_boot_deferred}
+          when is_pid(Driver), is_reference(Ref), Boot =:= undefined ->
+            %% The system boot script is not the whole of startup: `-eval`,
+            %% `-s`, `-run` and an escript run in the boot process before init
+            %% reports `started`. This boot's exit leaves the status alone.
+            Monitor = monitor(process, Driver),
+            Driver ! {dreamvm_boot_status, Ref, ok},
+            init_sink_loop(Heart, Status, {Driver, Monitor, deferred}, Subscribed);
+        {dreamvm_boot_status, Driver, Ref, {progress, Info}}
+          when is_pid(Driver), is_reference(Ref),
+               is_tuple(Boot), element(1, Boot) =:= Driver ->
+            Driver ! {dreamvm_boot_status, Ref, ok},
+            case Info of
+                started ->
+                    notify_started_targets(Subscribed),
+                    init_sink_loop(Heart, {Internal, Info}, Boot, []);
+                _ ->
+                    init_sink_loop(Heart, {Internal, Info}, Boot, Subscribed)
+            end;
+        {dreamvm_boot_status, Driver, Ref, _Update}
+          when is_pid(Driver), is_reference(Ref) ->
+            Driver ! {dreamvm_boot_status, Ref, {error, stale_boot}},
+            init_sink_loop(Heart, Status, Boot, Subscribed);
+        {'DOWN', Monitor, process, Driver, normal}
+          when Boot =:= {Driver, Monitor} ->
+            notify_started_targets(Subscribed),
+            init_sink_loop(Heart, {started, Provided}, undefined, []);
+        {'DOWN', Monitor, process, Driver, _Reason}
+          when Boot =:= {Driver, Monitor, deferred} ->
+            init_sink_loop(Heart, Status, undefined, Subscribed);
+        {'DOWN', Monitor, process, Driver, _Reason}
+          when Boot =:= {Driver, Monitor} ->
+            init_sink_loop(Heart, Status, undefined, Subscribed);
+        {io_request, _From, _ReplyAs, _Req} = IoReq ->
+            %% Resolve the current user for each request. The original init
+            %% owner can outlive user startup and replacement.
+            case whereis(user) of
+                undefined -> ok;
+                User -> User ! IoReq
+            end,
+            init_sink_loop(Heart, Status, Boot, Subscribed);
+        {dreamvm_init_started, Targets} ->
+            notify_started_targets(Targets),
+            init_sink_loop(Heart, Status, Boot, Subscribed);
+        {dreamvm_kernel_heart, Driver, Pid} when is_pid(Driver), is_pid(Pid) ->
+            Driver ! {dreamvm_kernel_heart_recorded, self()},
+            init_sink_loop(Pid, Status, Boot, Subscribed);
+        {stop, reboot} ->
+            reboot_sink(Provided, Boot, Subscribed);
+        {stop, stop} ->
+            stop_sink(0, Heart, Provided, Boot, Subscribed);
+        {stop, {stop, ExitStatus}} ->
+            stop_sink(ExitStatus, Heart, Provided, Boot, Subscribed);
+        _Any ->
+            init_sink_loop(Heart, Status, Boot, Subscribed)
+    end.
+
+%% Only the actual registered init PID may project its canonical VM inputs.
+%% Ordinary public queries reach this owner through the loaded init wrapper.
+project_init_argument(_Flag) -> erlang:nif_error(undef).
+project_init_arguments() -> erlang:nif_error(undef).
+project_plain_init_arguments() -> erlang:nif_error(undef).
+
+%% The selected receiver publishes one retained action. The runtime owns
+%% application cleanup and the final halt transition.
+request_stop(_Status) ->
+    erlang:nif_error(undef).
+
+stop_sink(Status, Heart, Provided, Boot, Subscribed) ->
+    stop_heart(Heart),
+    ok = ?MODULE:request_stop(Status),
+    shutdown_sink_loop(Provided, Boot, Subscribed).
+
+%% OTP init's stop_heart/1 for a deliberate stop: heart takes an `'EXIT'` from
+%% init with reason `shutdown` as the order to stop its watchdog without a
+%% reboot, and init waits for heart to finish before halting.
+stop_heart(Heart) when is_pid(Heart) ->
+    Ref = erlang:monitor(process, Heart),
+    Heart ! {'EXIT', self(), shutdown},
+    receive
+        {'DOWN', Ref, process, Heart, _} -> ok
+    end;
+stop_heart(undefined) ->
+    ok.
+
+%% OTP do_stop(reboot, _) skips stop_heart, leaving the watchdog to restart.
+request_reboot() ->
+    erlang:nif_error(undef).
+
+reboot_sink(Provided, Boot, Subscribed) ->
+    ok = ?MODULE:request_reboot(),
+    shutdown_sink_loop(Provided, Boot, Subscribed).
+
+%% Keep original I/O and status requests live during accepted shutdown. The
+%% last arbitrary provided progress remains rooted in this same init process.
+shutdown_sink_loop(Provided, Boot, Subscribed) ->
+    receive
+        {From, {get_argument, Flag}} when is_pid(From) ->
+            try From ! {init, ?MODULE:project_init_argument(Flag)}
+            catch _:_ -> exit(From, {init_identity_not_admitted, get_argument}) end,
+            shutdown_sink_loop(Provided, Boot, Subscribed);
+        {From, get_arguments} when is_pid(From) ->
+            try From ! {init, ?MODULE:project_init_arguments()}
+            catch _:_ -> exit(From, {init_identity_not_admitted, get_arguments}) end,
+            shutdown_sink_loop(Provided, Boot, Subscribed);
+        {From, get_plain_arguments} when is_pid(From) ->
+            try From ! {init, ?MODULE:project_plain_init_arguments()}
+            catch _:_ -> exit(From, {init_identity_not_admitted, get_plain_arguments}) end,
+            shutdown_sink_loop(Provided, Boot, Subscribed);
+        {From, {notify_when_started, Target}} when is_pid(From) ->
+            case Provided =:= started of
+                true ->
+                    From ! {init, started},
+                    shutdown_sink_loop(Provided, Boot, Subscribed);
+                false ->
+                    From ! {init, ok},
+                    shutdown_sink_loop(Provided, Boot, [Target | Subscribed])
+            end;
+        {From, get_status} when is_pid(From) ->
+            From ! {init, {stopping, Provided}},
+            shutdown_sink_loop(Provided, Boot, Subscribed);
+        {'DOWN', Monitor, process, Driver, _Reason}
+          when Boot =:= {Driver, Monitor}; Boot =:= {Driver, Monitor, deferred} ->
+            shutdown_sink_loop(Provided, undefined, Subscribed);
+        {dreamvm_boot_status, Driver, Ref, _Update}
+          when is_pid(Driver), is_reference(Ref) ->
+            Driver ! {dreamvm_boot_status, Ref, {error, stopping}},
+            shutdown_sink_loop(Provided, Boot, Subscribed);
         {io_request, _From, _ReplyAs, _Req} = IoReq ->
             case whereis(user) of
                 undefined -> ok;
