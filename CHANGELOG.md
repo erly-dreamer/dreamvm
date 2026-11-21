@@ -17,7 +17,10 @@ object, so repeated reads in any process are `erts_debug:same/2` and allocate
 nothing. `get/0` copies keys and shares values, and `info/0` reports OTP's
 memory figure. Module literals share the same append-only pool, and loading a
 module no longer copies the pool twice. Replaced and erased bindings are not
-reclaimed yet.
+reclaimed yet. A local message and a spawn's arguments now share literals with
+the sender, as on OTP: a sent module literal or persistent term arrives as the
+same object, and `erts_debug:size_shared/1` of a received message no longer
+counts its literals.
 
 An embedded VM can run as a distributed Erlang node. `dreamvm_native::distribution`
 adds `NamedVm`, which boots a VM under a node name, registers it with EPMD,

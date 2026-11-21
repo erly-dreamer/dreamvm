@@ -14,6 +14,7 @@ use support::{otp_root, result_lines, run_dream_escript, run_otp_escript, tempdi
 const PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 -mode(compile).
+-export([spawned/2]).
 
 main(_) ->
     Key = {?MODULE, identity},
@@ -42,6 +43,11 @@ main(_) ->
         row(lit_echo_same, erts_debug:same(Lit, LitEcho)),
         row(lit_sizes, Sizes)
     end,
+    Self = self(),
+    spawn(fun() -> Self ! {spawn_fun, erts_debug:same(Lit, literal())} end),
+    receive {spawn_fun, FunSame} -> row(spawn_fun_lit, FunSame) end,
+    spawn(?MODULE, spawned, [Self, Lit]),
+    receive {spawn_mfa, MfaSame} -> row(spawn_mfa_lit, MfaSame) end,
     Mixed = {Lit, Lit, [erlang:unique_integer([positive]) | Lit]},
     Child ! {mixed, self(), Mixed},
     receive {mixed, MixedSizes} -> row(mixed_sizes, MixedSizes) end,
@@ -75,6 +81,8 @@ child(Parent, Key) ->
         stop -> ok
     end.
 
+spawned(Parent, Arg) -> Parent ! {spawn_mfa, erts_debug:same(Arg, literal())}.
+
 literal() -> {module_literal, [1, 2, 3], <<"literal binary">>, #{a => 1}}.
 
 sizes(Term) ->
@@ -98,13 +106,15 @@ const STORAGE_ROWS: [&str; 11] = [
     "pt_after_erase|{true,missing}",
 ];
 
-/// Rows that send a literal to another process and back.
-const SEND_ROWS: [&str; 6] = [
+/// Rows that send a literal to another process and back, or spawn one with it.
+const SEND_ROWS: [&str; 8] = [
     "pt_sent_same_as_get|true",
     "pt_echo_same|true",
     "lit_sent_same|true",
     "lit_echo_same|true",
     "lit_sizes|{21,21,0}",
+    "spawn_fun_lit|true",
+    "spawn_mfa_lit|true",
     "mixed_sizes|{27,69,6}",
 ];
 

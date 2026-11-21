@@ -55,6 +55,15 @@ heap, and one causal message/monitor/link/alias contract.
   `demonitor` returns. Each held monitor is an `OriginMonitor` that keeps the
   registered name it was created with, for `{Name, Node}` in its `DOWN` and in
   `process_info(_, monitors)`.
+- **Literal sharing in messages (`DetachedTerm::from_owner_sharing_literals`).**
+  A message and a spawn's arguments keep their `SPACE_LITERAL` pointers instead
+  of copying what they name, as OTP's send and spawn copy does, so a received
+  module literal or persistent term is the sender's object and costs the
+  receiver no heap. The slab's `SlabCustody` box holds the sender's literal
+  snapshot beside its cold-handle carriers, and materializing the slab makes
+  the receiver adopt that snapshot. `DetachedTerm::from_owner` still copies
+  literals, for exit reasons and the other signals OTP copies with
+  `copy_struct`. Both stay within the 64-byte `DetachedTerm`.
 - **Cross-process `process_info` (`ProcessInfoRequest`, `ProcessInfoReply`).**
   A request for another BEAM process is a signal the target answers from its
   own state between turns, ordered after every signal the requester sent it
