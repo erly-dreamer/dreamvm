@@ -2217,6 +2217,9 @@ pub struct CodeServerShared {
     pub min_heap_size: core::sync::atomic::AtomicUsize,
     pub min_bin_vheap_size: core::sync::atomic::AtomicUsize,
     pub fullsweep_after: core::sync::atomic::AtomicUsize,
+    /// The VM's scheduler count (OTP `erts_no_schedulers`), which sizes a
+    /// `write_concurrency` counters array. Its schedulers record it as they start.
+    pub schedulers: core::sync::atomic::AtomicUsize,
     /// Process collections this VM has run, and the words they reclaimed
     /// (`statistics(garbage_collection)`).
     gc_collections: AtomicU64,
@@ -2458,6 +2461,7 @@ impl CodeServer {
                 min_heap_size: core::sync::atomic::AtomicUsize::new(233),
                 min_bin_vheap_size: core::sync::atomic::AtomicUsize::new(46_422),
                 fullsweep_after: core::sync::atomic::AtomicUsize::new(65_535),
+                schedulers: core::sync::atomic::AtomicUsize::new(1),
                 gc_collections: AtomicU64::new(0),
                 gc_words_reclaimed: AtomicU64::new(0),
                 max_heap_size: AtomicU64::new(MaxHeapSize::DEFAULT.pack()),

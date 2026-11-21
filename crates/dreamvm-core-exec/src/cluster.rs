@@ -6918,6 +6918,9 @@ impl SchedulerShard {
         let mut slot_arcs = Vec::with_capacity(64);
         slot_arcs.resize_with(64, || None);
         let slot_active_pos = vec![u32::MAX; 64];
+        code_server
+            .schedulers
+            .store(dir.num_schedulers(), Ordering::Release);
         Self {
             sched_id,
             dir,

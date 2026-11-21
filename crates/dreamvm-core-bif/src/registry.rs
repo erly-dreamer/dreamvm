@@ -77,6 +77,8 @@ pub struct CoreBifEnv<'ctx, 'call, 'vm> {
     pub ets: &'vm EtsRegistry,
     pub resources: &'vm SharedColdResourceTable,
     pub persistent_terms: &'vm CorePersistentTermTable,
+    /// The VM's scheduler count (OTP `erts_no_schedulers`).
+    pub schedulers: usize,
     /// Stashes the offending `Map` or `Key` word when returning `BifErr::BadMap` / `BifErr::BadKey`.
     pub bad_culprit: RawWord,
 }
@@ -96,6 +98,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             ets,
             resources: fallback_resource_table(),
             persistent_terms: fallback_persistent_term_table(),
+            schedulers: 1,
             bad_culprit: RawWord::nil(),
         }
     }

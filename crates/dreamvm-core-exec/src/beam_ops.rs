@@ -1099,6 +1099,9 @@ fn eval_core_bif_slot(
                     ets: ets_ref,
                     resources: res_ref,
                     persistent_terms: pt_ref,
+                    schedulers: env.code_server.map_or(1, |cs| {
+                        cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
+                    }),
                     bad_culprit: RawWord::nil(),
                 };
                 let ret = CoreBifRegistry::call(slot, &mut cenv, arg_slice);
@@ -1254,6 +1257,9 @@ pub fn try_eval_jit_core_bif_fast(
                 ets: ets_ref,
                 resources: res_ref,
                 persistent_terms: pt_ref,
+                schedulers: code_server.map_or(1, |cs| {
+                    cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
+                }),
                 bad_culprit: RawWord::nil(),
             };
             let ret = CoreBifRegistry::call(slot, &mut cenv, &small_args[..n]);

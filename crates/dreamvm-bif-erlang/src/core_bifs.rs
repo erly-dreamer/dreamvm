@@ -1324,6 +1324,24 @@ const ATOMICS_REF_HEADER: usize = 16;
 /// `offsetof(CountersRef, u)`: the `arity` word.
 const COUNTERS_REF_HEADER: usize = 8;
 
+/// `orig_size` of an `atomics` array of `len` cells (`erts_internal_atomics_new_2`), which
+/// `counters:new/2` also creates without `write_concurrency`.
+const fn atomics_orig_size(len: usize) -> usize {
+    magic_bin_size(ATOMICS_REF_HEADER + len * 8)
+}
+
+/// `orig_size` of a `write_concurrency` counters array (`erts_internal_counters_new_1`):
+/// one 64-byte cache line of 8 counters per scheduler, plus one for the base values
+/// (`ATOMICS_PER_COUNTER` is `erts_no_schedulers + 1`). DREAM stripes the counters
+/// differently, but charges and reports OTP's size.
+fn write_concurrency_orig_size(len: usize, schedulers: usize) -> Option<usize> {
+    let cache_lines = len.div_ceil(8).checked_mul(schedulers.checked_add(1)?)?;
+    cache_lines
+        .checked_mul(64)?
+        .checked_add(COUNTERS_REF_HEADER)
+        .map(magic_bin_size)
+}
+
 struct CoreAtomicsRes {
     signed: bool,
     cells: Box<[AtomicU64]>,
@@ -1370,7 +1388,7 @@ fn impl_erts_internal_atomics_new_2<'call>(
         signed: (opts & 1) != 0,
         cells: cells.into_boxed_slice(),
     };
-    call.return_built(|b| b.resource(res))
+    call.return_built(|b| b.magic_resource(res, atomics_orig_size(len), None))
 }
 
 fn read_atomics_val(term: CompatTermRef<'_>, signed: bool) -> Option<u64> {
@@ -1595,7 +1613,7 @@ fn impl_atomics_info_1<'call>(
             b.u64(u64::MAX)?
         };
         let k_mem = b.atom_str("memory")?;
-        let v_mem = b.u64(magic_bin_size(ATOMICS_REF_HEADER + len * 8) as u64)?;
+        let v_mem = b.u64(atomics_orig_size(len) as u64)?;
         let k_min = b.atom_str("min")?;
         let v_min = if signed { b.i64(i64::MIN)? } else { b.i64(0)? };
         let k_sz = b.atom_str("size")?;
@@ -1617,6 +1635,8 @@ impl Default for CounterCacheBlock {
 
 struct CoreCountersRes {
     len: usize,
+    /// The OTP magic binary's `orig_size`, which `counters:info/1` reports as `memory`.
+    orig_size: usize,
     blocks_per_stripe: usize,
     write_concurrency: bool,
     expected_tag_atom: AtomicU32,
@@ -1625,12 +1645,15 @@ struct CoreCountersRes {
 }
 
 impl CoreCountersRes {
-    fn try_new(len: usize, write_concurrency: bool) -> Option<Arc<Self>> {
+    fn try_new(len: usize, write_concurrency: bool, schedulers: usize) -> Option<Arc<Self>> {
         let blocks_per_stripe = len.div_ceil(8);
-        let num_stripes = if write_concurrency {
-            COUNTER_WC_STRIPES
+        let (num_stripes, orig_size) = if write_concurrency {
+            (
+                COUNTER_WC_STRIPES,
+                write_concurrency_orig_size(len, schedulers)?,
+            )
         } else {
-            1
+            (1, atomics_orig_size(len))
         };
         let total_blocks = blocks_per_stripe.checked_mul(num_stripes)?;
         let blocks: Vec<CounterCacheBlock> = (0..total_blocks)
@@ -1638,6 +1661,7 @@ impl CoreCountersRes {
             .collect();
         Some(Arc::new(Self {
             len,
+            orig_size,
             blocks_per_stripe,
             write_concurrency,
             expected_tag_atom: AtomicU32::new(u32::MAX),
@@ -1858,58 +1882,74 @@ fn extract_counters_ref<'call>(term: CompatTermRef<'call>) -> Option<(bool, Comp
     Some((wc, term.tuple_element(1)?))
 }
 
-fn impl_counters_new_2<'call>(
-    call: &mut CompatNativeCall<'call>,
-    args: CompatBifArgs<'call>,
-) -> CompatOutcome<'call> {
-    let Some(opts_t) = args.get(1) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+/// `counters:new/2`. A raw BIF because a `write_concurrency` array's size depends on the
+/// VM's scheduler count.
+fn cbif_counters_new_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap;
+    use dreamvm_core_word::TAG_CONS;
+
+    let [size_v, opts_v] = args else {
+        return BifRet::err(BifErr::BadArity);
     };
-    let mut write_concurrency = false;
-    let opts_ok = opts_t
-        .try_fold_list((), |(), elem| match elem.as_atom_str().as_deref() {
-            Some("atomics") => {
-                write_concurrency = false;
-                Ok(())
-            }
-            Some("write_concurrency") => {
-                write_concurrency = true;
-                Ok(())
-            }
-            _ => Err(()),
-        })
-        .ok()
-        .flatten()
-        .is_some();
-    if !opts_ok {
-        return call.raise(CompatExceptionSpec::BadOption);
-    }
-    let Some(size) = args.get(0).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    // `counters.erl` accepts exactly `[]`, `[atomics]` and `[write_concurrency]`.
+    let opts = opts_v.raw();
+    let write_concurrency = if opts.is_nil() {
+        Some(false)
+    } else {
+        env.ctx
+            .heap
+            .object_tail(opts, TAG_CONS)
+            .and_then(|cell| match cell.get(..2)? {
+                &[head, tail] if tail.is_nil() => head.as_atom(),
+                _ => None,
+            })
+            .and_then(|atom| {
+                env.atoms.with_str(atom, |name| match name {
+                    "atomics" => Some(false),
+                    "write_concurrency" => Some(true),
+                    _ => None,
+                })
+            })
+            .flatten()
+    };
+    let Some(write_concurrency) = write_concurrency else {
+        dreamvm_core_bif::registry::set_error_cause("badopt");
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(size) = counters_arg_i64(env, *size_v) else {
+        return BifRet::err(BifErr::BadArg);
     };
     if size <= 0 {
-        return call.raise(CompatExceptionSpec::Badarg);
+        return BifRet::err(BifErr::BadArg);
     }
     let Ok(len) = usize::try_from(size) else {
-        return call.raise(CompatExceptionSpec::SystemLimit);
+        return BifRet::err(BifErr::SystemLimit);
     };
-    let Some(arc) = CoreCountersRes::try_new(len, write_concurrency) else {
-        return call.raise(CompatExceptionSpec::SystemLimit);
+    let Some(arc) = CoreCountersRes::try_new(len, write_concurrency, env.schedulers) else {
+        return BifRet::err(BifErr::SystemLimit);
     };
-    let tag = if write_concurrency {
+    let orig_size = arc.orig_size;
+    let dtor: dreamvm_core_heap::cold_resources::ResourceDtor = Box::new(|any| {
+        if let Some(slot) = any.downcast_ref::<CountersSlot>() {
+            slot.0.retired.store(true, Ordering::Release);
+        }
+    });
+    let (cold, _holder) =
+        env.resources
+            .alloc_resource_arc(Arc::new(CountersSlot(arc)), Some(dtor), orig_size);
+    let tag = env.atoms.intern(if write_concurrency {
         "write_concurrency"
     } else {
         "atomics"
-    };
-    call.return_built(|b| {
-        let tag_w = b.atom_str(tag)?;
-        let res_w = b.resource_with_dtor(CountersSlot(arc), |any| {
-            if let Some(slot) = any.downcast_ref::<CountersSlot>() {
-                slot.0.retired.store(true, Ordering::Release);
-            }
-        })?;
-        b.tuple(&[tag_w, res_w])
-    })
+    });
+    let heap = &mut env.ctx.heap;
+    let handle = alloc_cold_handle_in_heap(heap, &cold);
+    let counters = heap.alloc_tuple2(RawWord::atom(tag), handle);
+    BifRet::ok(env.ctx.brand_raw(counters))
 }
 
 fn cbif_counters_get_2<'call>(
@@ -2040,13 +2080,7 @@ fn impl_counters_info_1<'call>(
         if s.0.write_concurrency != wc {
             return None;
         }
-        let bytes = if wc {
-            magic_bin_size(COUNTERS_REF_HEADER + s.0.blocks.len() * 64)
-        } else {
-            // Without write concurrency OTP's counters are an atomics array.
-            magic_bin_size(ATOMICS_REF_HEADER + s.0.len * 8)
-        };
-        Some((s.0.len, bytes))
+        Some((s.0.len, s.0.orig_size))
     }) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
@@ -4824,14 +4858,20 @@ register_erl_cbif!(
     true,
 );
 
-register_erl_cbif!(
-    cbif_counters_new_2,
-    impl_counters_new_2,
-    "counters",
-    "new",
-    2,
-    true,
-);
+inventory::submit! {
+    CoreBifRegistration {
+        module: "counters",
+        function: "new",
+        arity: 2,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_counters_new_2,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_counters_new_2"),
+    }
+}
 inventory::submit! {
     CoreBifRegistration {
         module: "counters",
