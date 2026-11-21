@@ -82,8 +82,17 @@ fn run(command: &Path, args: &[&std::ffi::OsStr]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+/// The probe's `name=Term` lines. Boot-time logger reports (`=ERROR REPORT====`)
+/// are not probe results.
 fn result_lines(output: &str) -> Vec<&str> {
-    output.lines().filter(|line| line.contains('=')).collect()
+    output
+        .lines()
+        .filter(|line| {
+            line.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            })
+        })
+        .collect()
 }
 
 #[test]

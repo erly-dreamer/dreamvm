@@ -368,6 +368,31 @@ uses the raw socket option for deterministic descriptor evidence and documents
 the named-getter limitation in the
 [`dreamvm-bif-inet` scope](../crates/dreamvm-bif-inet.md#classic-inet-behavior).
 
+<a id="otp-gen-udp-socket-getstat-unknown"></a>
+
+### `gen_udp_socket` crashes its socket on an unknown `inet:getstat/2` name
+
+- **Project / module:** `erlang/otp`, `lib/kernel/src/gen_udp_socket.erl`
+  (`getstat_what/3`)
+- **Found while:** comparing `inet:getstat/2` across the classic and `socket`
+  UDP backends.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+`getstat_what/3` has no clause for a name outside `inet:stats()`, so the
+socket's `gen_statem` exits with `{case_clause, Name}`. The caller gets an
+exit, and the socket is gone: later calls answer `{error, closed}`. The classic
+backend answers `{error, einval}` and keeps the socket.
+
+```erlang
+{ok, S} = gen_udp:open(0, [{inet_backend, socket}]),
+{'EXIT', {{{case_clause, not_a_stat}, _}, _}} =
+    catch inet:getstat(S, [not_a_stat]),
+{error, closed} = inet:getstat(S).
+```
+
+DREAM runs the pinned `gen_udp_socket` unchanged and reproduces the crash.
+
 <a id="otp-socket-ipv6-tclass-doc-type"></a>
 
 ### Modern `socket` documents `{ipv6, tclass}` as a boolean, but the NIF encodes an integer
