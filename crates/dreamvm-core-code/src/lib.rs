@@ -1635,7 +1635,29 @@ pub enum StagedCodeOp {
 /// A module image queued for the code coordinator, with the process (pid word) that waits for
 /// it when one does, and whether an `on_load` image stays pending for that process to run its
 /// `on_load` function (`erlang:finish_loading/1`) rather than the coordinator running it.
-pub type StagedBinaryLoad = (u32, Vec<u8>, Option<u64>, bool);
+pub type StagedBinaryLoad = (u32, StagedImage, Option<u64>, bool);
+
+/// The image of a [`StagedBinaryLoad`]: the `.beam` bytes, or the module
+/// `erlang:prepare_loading/2` already decoded, which the coordinator installs without
+/// decoding it again (OTP's prepared code, `beam_load.c`).
+pub enum StagedImage {
+    Bytes(Vec<u8>),
+    Decoded(Box<CodeModule>),
+}
+
+impl StagedImage {
+    /// The module, decoding the bytes with `options` when the image is not yet decoded.
+    pub fn into_module(
+        self,
+        atoms: &dreamvm_core_word::AtomTable,
+        options: beam_loader::LoadOptions,
+    ) -> Result<CodeModule, beam_loader::BeamLoadError> {
+        match self {
+            Self::Bytes(bytes) => beam_loader::load_beam_module_with(&bytes, atoms, options),
+            Self::Decoded(module) => Ok(*module),
+        }
+    }
+}
 
 /// The coordinator's answer to a [`StagedCodeOp`], read back by the requesting process.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2691,13 +2713,13 @@ impl CodeServer {
     /// Queues an image whose installation `caller` (a pid word) waits for: the coordinator
     /// records [`CodeOpOutcome::Loaded`] for it once the image is current.
     pub fn enqueue_binary_load_for(&self, mod_atom: u32, bytes: Vec<u8>, caller: Option<u64>) {
-        self.enqueue_staged_load((mod_atom, bytes, caller, false));
+        self.enqueue_staged_load((mod_atom, StagedImage::Bytes(bytes), caller, false));
     }
 
     /// `erlang:finish_loading/1`: an `on_load` image stays pending for `caller` to run its
     /// `on_load` function (`erlang:call_on_load_function/1`).
-    pub fn enqueue_finish_loading(&self, mod_atom: u32, bytes: Vec<u8>, caller: Option<u64>) {
-        self.enqueue_staged_load((mod_atom, bytes, caller, true));
+    pub fn enqueue_finish_loading(&self, mod_atom: u32, image: StagedImage, caller: Option<u64>) {
+        self.enqueue_staged_load((mod_atom, image, caller, true));
     }
 
     fn enqueue_staged_load(&self, load: StagedBinaryLoad) {

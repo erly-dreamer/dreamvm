@@ -73,6 +73,11 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   a scheduler asks for before a turn runs code of that version. Cloning a version
   copies no literal words. `CodeServerShared::literal_area_collector`
   records the VM's collector process.
+- **Staged loads decode once.** A queued image (`StagedImage`) is either `.beam`
+  bytes or the module `erlang:prepare_loading/2` already decoded and lowered with
+  the code server's `load_options`; `finish_loading/1` hands that module to the
+  coordinator, which installs it without decoding it again, as OTP's prepared
+  code does.
 - **Export entries and stubs.** `export_entry_active` is OTP's
   `erts_active_export_entry` for loaded code: an export of a `curr` module, or
   an active stub. `make_export_stub` is `erts_export_get_or_make_stub`: a stub

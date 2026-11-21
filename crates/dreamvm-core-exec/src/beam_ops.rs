@@ -10539,11 +10539,18 @@ fn eval_load_binary_bif(
     }))
 }
 
+/// `erlang:prepare_loading/2`'s prepared code (OTP's magic binary, `beam_load.c`): the
+/// module decoded and lowered once, which `finish_loading/1` installs. An abandoned
+/// record drops the module with its last handle.
 struct PreparedBeamCold {
     mod_atom: u32,
     raw_sha256: [u8; 32],
     has_on_load: bool,
     consumed: core::sync::atomic::AtomicBool,
+    /// The decoded module, until `finish_loading/1` hands it to the coordinator.
+    module: std::sync::Mutex<Option<Box<dreamvm_core_code::CodeModule>>>,
+    /// The image, decoded again only if `finish_loading/1` runs a second time after
+    /// the module was handed over.
     bytes: Vec<u8>,
 }
 
@@ -10579,7 +10586,11 @@ fn eval_prepare_loading_bif(
             RawWord::atom(ATOM_BADARG),
         ));
     };
-    let loaded = match dreamvm_core_code::beam_loader::load_beam_module(&bytes, atoms) {
+    let loaded = match dreamvm_core_code::beam_loader::load_beam_module_with(
+        &bytes,
+        atoms,
+        cs.load_options(),
+    ) {
         Ok(loaded) => loaded,
         // DREAM keeps the VM up where OTP's loader would `erts_exit`; the code server
         // sees an ordinary load error.
@@ -10601,12 +10612,12 @@ fn eval_prepare_loading_bif(
     }
     let raw_sha256 = loaded.raw_sha256;
     let has_on_load = loaded.on_load_entry_pc.is_some();
-    drop(loaded);
     let handle = cs.resources.alloc_resource(PreparedBeamCold {
         mod_atom,
         raw_sha256,
         has_on_load,
         consumed: core::sync::atomic::AtomicBool::new(false),
+        module: std::sync::Mutex::new(Some(Box::new(loaded))),
         bytes,
     });
     if env.heap.young_top + 2 > env.heap.young.len() {
@@ -10733,7 +10744,7 @@ fn eval_finish_loading_bif(
         u32,
         [u8; 32],
         bool,
-        Option<Vec<u8>>,
+        Option<dreamvm_core_code::StagedImage>,
     );
     let mut entries: Vec<PreparedEntry> = Vec::with_capacity(ids.len());
     for &id in &ids {
@@ -10747,12 +10758,14 @@ fn eval_finish_loading_bif(
                             .get_active(p.mod_atom)
                             .is_some_and(|m| m.raw_sha256 == p.raw_sha256);
                     let was_consumed = p.consumed.load(core::sync::atomic::Ordering::Acquire);
-                    let bytes = if already_active {
-                        None
-                    } else {
-                        Some(p.bytes.clone())
-                    };
-                    (p.mod_atom, p.raw_sha256, was_consumed, bytes)
+                    let image = (!already_active).then(|| {
+                        let decoded = p.module.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        decoded.map_or_else(
+                            || dreamvm_core_code::StagedImage::Bytes(p.bytes.clone()),
+                            dreamvm_core_code::StagedImage::Decoded,
+                        )
+                    });
+                    (p.mod_atom, p.raw_sha256, was_consumed, image)
                 })
         else {
             return Err(raise_beam_error(
@@ -10856,21 +10869,21 @@ fn eval_finish_loading_bif(
         return Ok(alloc_tuple_gc(env, &[tag, list_restored]));
     }
 
-    let to_install: Vec<(u32, &Vec<u8>)> = entries
-        .iter()
-        .filter_map(|(_, mod_a, _, already_active, bytes)| {
-            bytes
-                .as_ref()
+    let to_install: Vec<(u32, dreamvm_core_code::StagedImage)> = entries
+        .into_iter()
+        .filter_map(|(_, mod_a, _, already_active, image)| {
+            image
                 .filter(|_| !already_active)
-                .map(|b| (*mod_a, b))
+                .map(|image| (mod_a, image))
         })
         .collect();
+    let wait_mod = to_install.last().map(|&(mod_a, _)| mod_a);
     let last = to_install.len().checked_sub(1);
-    for (i, &(mod_a, bytes)) in to_install.iter().enumerate() {
+    for (i, (mod_a, image)) in to_install.into_iter().enumerate() {
         let caller = (Some(i) == last).then_some(env.self_pid.0);
-        cs.enqueue_finish_loading(mod_a, bytes.clone(), caller);
+        cs.enqueue_finish_loading(mod_a, image, caller);
     }
-    if let Some(&(wait_mod, _)) = to_install.last() {
+    if let Some(wait_mod) = wait_mod {
         *env.pc = pc as u32;
         *env.reductions_left = 0;
         *reds = 0;

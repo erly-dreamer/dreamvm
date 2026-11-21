@@ -10565,16 +10565,12 @@ impl SimCluster {
         }
 
         // 2. Commit any staged `code:load_binary/3` / `erlang:load_module/2` payloads.
-        while let Some((mod_atom, bytes, caller, defer_on_load)) =
+        while let Some((mod_atom, image, caller, defer_on_load)) =
             self.code_server.pop_staged_binary_load()
         {
             progressed = true;
             let mut moved_to_on_load = false;
-            if let Ok(code_mod) = dreamvm_core_code::beam_loader::load_beam_module_with(
-                &bytes,
-                &self.atoms,
-                self.code_server.load_options(),
-            ) {
+            if let Ok(code_mod) = image.into_module(&self.atoms, self.code_server.load_options()) {
                 if self.code_server.old_id_of(mod_atom).is_some() {
                     let _ = self.soft_purge(&self.atoms.resolve(mod_atom).unwrap_or_default());
                 }
@@ -12139,13 +12135,9 @@ fn pool_service_code_traps(
     }
 
     // 2. Commit any staged `code:load_binary/3` / `erlang:load_module/2` payloads.
-    while let Some((mod_atom, bytes, caller, defer_on_load)) = working_cs.pop_staged_binary_load() {
+    while let Some((mod_atom, image, caller, defer_on_load)) = working_cs.pop_staged_binary_load() {
         let mut moved_to_on_load = false;
-        if let Ok(code_mod) = dreamvm_core_code::beam_loader::load_beam_module_with(
-            &bytes,
-            atoms,
-            working_cs.load_options(),
-        ) {
+        if let Ok(code_mod) = image.into_module(atoms, working_cs.load_options()) {
             if working_cs.old_id_of(mod_atom).is_some() {
                 let _ = Arc::make_mut(&mut working_cs).purge(mod_atom, |_| 0);
             }
