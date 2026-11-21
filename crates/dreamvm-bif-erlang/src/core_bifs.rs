@@ -2652,6 +2652,24 @@ fn impl_re_import_1<'call>(
     {
         return call.raise(CompatExceptionSpec::Badarg);
     }
+    // `re_import_1`: a header of at least 14 bytes titled `re-PCRE2`. Encode version 1
+    // carries PCRE2's serialized program, whose CRC32 the header holds; this engine
+    // cannot load that, so it compiles the source, as OTP does for another version.
+    let Some(header) = exp.tuple_element(1).and_then(|t| t.as_aligned_bytes()) else {
+        return call.raise(CompatExceptionSpec::Badarg);
+    };
+    if header.len() < 14 || &header[..8] != b"re-PCRE2" {
+        return call.raise(CompatExceptionSpec::Badarg);
+    }
+    if header[12] == 1 {
+        let Some(encoded) = exp.tuple_element(4).and_then(|t| t.as_aligned_bytes()) else {
+            return call.raise(CompatExceptionSpec::Badarg);
+        };
+        let checksum = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+        if checksum != crate::checksum::crc32_bytes(0, &encoded) {
+            return call.raise(CompatExceptionSpec::Badarg);
+        }
+    }
     let Some(src_bytes) = exp.tuple_element(2).and_then(|t| t.as_aligned_bytes()) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
