@@ -1121,27 +1121,137 @@ fn format_float_with_opts(
             let k_str = atoms.resolve(ts[1].as_atom()?)?;
             let n = ts[2].as_small()?;
             match k_str.as_str() {
-                "decimals" if (0..=253).contains(&n) => mode = Mode::Decimals(n as usize),
-                "scientific" if (0..=249).contains(&n) => mode = Mode::Scientific(n as usize),
+                // `sys_double_to_chars_fast` refuses a negative precision.
+                "decimals" if n >= 0 => mode = Mode::Decimals(n.min(OTP_FLOAT_BUF as i64) as usize),
+                // `%.*e` with a negative precision prints glibc's default of six.
+                "scientific" => {
+                    mode = Mode::Scientific(if n < 0 {
+                        6
+                    } else {
+                        n.min(OTP_FLOAT_BUF as i64) as usize
+                    });
+                }
                 _ => return None,
             }
         } else {
             return None;
         }
     }
-    match mode {
-        Mode::Short => Some(dreamvm_core_word::format_float(f)),
-        Mode::Decimals(n) => {
-            let mut s = format!("{f:.n$}");
-            if compact && let Some(dot) = s.find('.') {
-                while s.ends_with('0') && s.len() > dot + 2 {
-                    s.pop();
-                }
-            }
-            Some(s)
-        }
-        Mode::Scientific(n) => Some(dreamvm_core_word::format_float_scientific(f, n)),
+    let s = match mode {
+        Mode::Short => dreamvm_core_word::format_float(f),
+        Mode::Decimals(n) => format_fixed_otp(f, n, compact),
+        Mode::Scientific(n) => dreamvm_core_word::format_float_scientific(f, n),
+    };
+    // `do_float_to_charbuf` formats into `char fbuf[256]`: output that does not
+    // fit with its NUL is `badarg`.
+    (s.len() < OTP_FLOAT_BUF).then_some(s)
+}
+
+/// The size of `do_float_to_charbuf`'s buffer (`bif.c`).
+const OTP_FLOAT_BUF: usize = 256;
+
+/// The `f64` fixed-notation render with OTP's round-half-away-from-zero, a
+/// direct port of `sys_double_to_chars_fast`'s integer-scaling core (`decimals`
+/// fractional digits, no trailing-zero trimming -- that is layered on top by
+/// [`format_fixed_otp`]).
+///
+/// Mirrors the C exactly: split `af = |f|` into `floor(af)` and a fractional
+/// part scaled by `10^decimals` and rounded with C `round()` (half away from
+/// zero), carrying a fractional overflow into the integer part. The sign is
+/// taken from `signbit(f)` and applied last, so a negative value that rounds to
+/// zero still renders `-0` / `-0.0`, matching OTP.
+///
+/// For `|f| > 2^53` or `decimals >= 19` (OTP's `MAX_FLOAT` / `MAX_DECIMALS`
+/// guards) the f64 carries no fractional precision to round; OTP defers to
+/// `snprintf("%.*f")` there, so we defer to Rust's `format!` (the same
+/// half-to-even glibc behaviour) to stay byte-identical on that path.
+fn format_fixed_round_away(f: f64, decimals: usize) -> String {
+    // OTP: MAX_FLOAT = 1 << 53, MAX_DECIMALS = 19 (length of pow10v).
+    const MAX_FLOAT: f64 = (1u64 << 53) as f64;
+    const MAX_DECIMALS: usize = 19;
+
+    let af = f.abs();
+    if af > MAX_FLOAT || decimals >= MAX_DECIMALS {
+        return format!("{f:.decimals$}");
     }
+
+    let neg = f.is_sign_negative();
+    let pow10 = 10f64.powi(decimals as i32);
+
+    let int_f = af.floor();
+    let frac_f = ((af - int_f) * pow10).round();
+    let mut int_part = int_f as u64;
+    let mut frac_part = frac_f as u64;
+    if frac_f >= pow10 {
+        // Rounding overflowed the fractional field; carry into the integer.
+        int_part += 1;
+        frac_part = 0;
+    }
+
+    // Build the fractional digits, zero-padded to `decimals` width (the C loop
+    // emits a digit per iteration, so a short frac_part is left-padded with
+    // '0's up to `decimals`).
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    out.reserve(24 + decimals);
+    if neg {
+        out.push('-');
+    }
+    let _ = write!(out, "{int_part}");
+    if decimals > 0 {
+        let _ = write!(out, ".{frac_part:0width$}", width = decimals);
+    }
+    out
+}
+
+/// Render an `f64` as OTP's `sys_double_to_chars_fast(f, ..., decimals, compact)`
+/// would: a fixed-notation `[-]int.frac` form with `decimals` fractional
+/// digits, optionally trimming trailing zeroes when `compact` is set.
+///
+/// `compact` trims trailing `'0'` chars after the decimal point until a
+/// non-zero digit is hit, then leaves the trailing `.0` if everything
+/// would otherwise be trimmed (matches `find_first_trailing_zero` in
+/// `erl_sys_common_misc.c`).
+///
+/// ## Rounding mode
+///
+/// OTP rounds half **away from zero**, NOT half-to-even -- it operates on the
+/// absolute value `af = |f|` with C's `round()` / `lround()`
+/// (`sys_double_to_chars_fast` in `erl_sys_common_misc.c`), e.g.
+/// `float_to_binary(2.5, [{decimals,0}])` is `"3"`, `(0.25, [{decimals,1}])`
+/// is `"0.3"`, `(-2.5, [{decimals,0}])` is `"-3"`. Rust's `format!("{:.N}")`
+/// rounds half-to-even, so it must NOT be used for the small-value path; we
+/// port OTP's integer-scaling algorithm verbatim instead, using Rust's
+/// `f64::round` (also half-away-from-zero) on the scaled fractional part.
+///
+/// OTP falls back to `snprintf("%.*f")` (glibc, half-to-even) only for values
+/// above `2^53` or `decimals >= 19`, where the f64 has no fractional precision
+/// to round; `format!` matches that path, so it is retained there.
+fn format_fixed_otp(f: f64, decimals: usize, compact: bool) -> String {
+    let mut s = format_fixed_round_away(f, decimals);
+    if compact && decimals > 0 {
+        // Find the last non-zero after the decimal point. If the
+        // fractional part is all zeroes, OTP leaves a single trailing
+        // zero ("`*p++ = '0'`" effectively: keep `.0`).
+        let dot = s
+            .rfind('.')
+            .expect("decimals > 0 forces Rust to emit a '.'");
+        let mut keep_to = s.len();
+        for (i, ch) in s[dot + 1..].char_indices().rev() {
+            if ch != '0' {
+                keep_to = dot + 1 + i + 1;
+                break;
+            }
+            keep_to = dot + 1 + i; // candidate
+        }
+        if keep_to == dot + 1 {
+            // All fractional digits were zero; keep a single "0" after
+            // the dot per OTP's `find_first_trailing_zero` post-fixup.
+            keep_to = dot + 2;
+        }
+        s.truncate(keep_to);
+    }
+    s
 }
 
 fn cbif_erlang_float_to_binary_1<'call>(
@@ -1202,9 +1312,13 @@ fn cbif_erlang_float_to_list_2<'call>(
 
 /// OTP `binary_to_float/1` & `list_to_float/1` strict syntax check:
 /// requires `[+-]?[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?` with no leading/trailing whitespace and finite `f64`.
+/// The float a `binary_to_float/1` or `list_to_float/1` byte string names. OTP
+/// appends a NUL and calls `sys_chars_to_double`, so an embedded NUL ends the text,
+/// and the radix may be a dot or a comma, as `strtod` is tried with both
+/// (`bif.c` `binary_to_float_1`, `sys_float.c`).
 fn parse_otp_float_bytes(bytes: &[u8]) -> Option<f64> {
-    let s = core::str::from_utf8(bytes).ok()?;
-    let b = s.as_bytes();
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let b = &bytes[..end];
     let mut i = 0;
     if matches!(b.first(), Some(b'+' | b'-')) {
         i += 1;
@@ -1213,9 +1327,10 @@ fn parse_otp_float_bytes(bytes: &[u8]) -> Option<f64> {
     while i < b.len() && b[i].is_ascii_digit() {
         i += 1;
     }
-    if i == int_start || b.get(i) != Some(&b'.') {
+    if i == int_start || !matches!(b.get(i), Some(b'.' | b',')) {
         return None;
     }
+    let radix = i;
     i += 1;
     let frac_start = i;
     while i < b.len() && b[i].is_ascii_digit() {
@@ -1240,7 +1355,9 @@ fn parse_otp_float_bytes(bytes: &[u8]) -> Option<f64> {
     if i != b.len() {
         return None;
     }
-    let f: f64 = s.parse().ok()?;
+    let mut text = core::str::from_utf8(b).ok()?.to_owned();
+    text.replace_range(radix..=radix, ".");
+    let f: f64 = text.parse().ok()?;
     f.is_finite().then_some(f)
 }
 
@@ -1345,71 +1462,102 @@ fn cbif_erts_internal_binary_to_integer_2<'call>(
     BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(value)))
 }
 
+/// `erts_internal:list_to_integer/2` (`big.c`): `{Integer, Rest}` for a sign, leading
+/// zeros and at most one small's worth of digits, and `big` past that, which
+/// `erlang:list_to_integer/1,2` then converts through `binary_to_integer`. A
+/// character is read as a byte, as OTP stores it in one.
 fn cbif_erts_internal_list_to_integer_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(base_i64) = args[1].as_small() else {
-        return BifRet::ok(BifVal::atom(env.atoms.intern("badarg")));
+    let heap = &env.ctx.heap;
+    let atom = |env: &mut CoreBifEnv<'_, 'call, '_>, name: &str| {
+        BifRet::ok(BifVal::atom(env.atoms.intern(name)))
     };
-    if !(2..=36).contains(&base_i64) {
-        return BifRet::ok(BifVal::atom(env.atoms.intern("badarg")));
+    let cell = |w: RawWord| -> Option<(RawWord, RawWord)> {
+        heap.object_tail(w, TAG_CONS)
+            .and_then(|s| s.get(..2))
+            .map(|p| (p[0], p[1]))
+    };
+    let is_list = |w: RawWord| (w.0 & TAG_MASK) == TAG_CONS;
+    let mut list = args[0].raw();
+    if list.is_nil() {
+        return atom(env, "no_integer");
     }
-    let base = base_i64 as u32;
-    let mut cur = args[0].raw();
-    if cur.is_nil() {
-        return BifRet::ok(BifVal::atom(env.atoms.intern("no_integer")));
+    if !is_list(list) {
+        return atom(env, "not_a_list");
     }
-    if (cur.0 & TAG_MASK) != TAG_CONS {
-        return BifRet::ok(BifVal::atom(env.atoms.intern("not_a_list")));
+    let Some(base) = args[1].as_small().filter(|b| (2..=36).contains(b)) else {
+        return atom(env, "badarg");
+    };
+    let base = base as u32;
+    let digit = |c: u8| (c as char).to_digit(base);
+    let mut neg = false;
+    if let Some((head, tail)) = cell(list) {
+        if head == RawWord::small(i64::from(b'-')) {
+            neg = true;
+            list = tail;
+        } else if head == RawWord::small(i64::from(b'+')) {
+            list = tail;
+        }
     }
-
-    let mut is_neg = false;
-    if let Some(pair) = env
+    // Leading zeros.
+    let mut zeros = 0usize;
+    while let Some((head, tail)) = cell(list) {
+        let Some(c) = head.as_small().map(|v| v as u8) else {
+            break;
+        };
+        if c != b'0' {
+            if digit(c).is_none() {
+                if zeros == 0 {
+                    return atom(env, "no_integer");
+                }
+                let t = env.ctx.heap.alloc_tuple2(RawWord::small(0), list);
+                return BifRet::ok(BifVal::from_raw_unchecked_call(t));
+            }
+            break;
+        }
+        zeros += 1;
+        list = tail;
+    }
+    if !is_list(list) {
+        if zeros == 0 {
+            return atom(env, "no_integer");
+        }
+        let t = env.ctx.heap.alloc_tuple2(RawWord::small(0), list);
+        return BifRet::ok(BifVal::from_raw_unchecked_call(t));
+    }
+    let digits_per_small = usize::from(DIGITS_PER_SMALL[(base - 2) as usize]);
+    let mut value: u64 = 0;
+    let mut n = 0usize;
+    while n <= digits_per_small {
+        let Some((head, tail)) = cell(list) else {
+            break;
+        };
+        let Some(d) = head.as_small().and_then(|v| digit(v as u8)) else {
+            break;
+        };
+        value = value
+            .wrapping_mul(u64::from(base))
+            .wrapping_add(u64::from(d));
+        n += 1;
+        list = tail;
+        if !is_list(list) {
+            break;
+        }
+    }
+    if n == 0 {
+        return atom(env, "no_integer");
+    }
+    if n > digits_per_small {
+        return atom(env, "big");
+    }
+    let v = value as i64;
+    let t = env
         .ctx
         .heap
-        .object_tail(cur, TAG_CONS)
-        .and_then(|s| s.get(..2))
-    {
-        if pair[0] == RawWord::small(b'-' as i64) {
-            is_neg = true;
-            cur = pair[1];
-        } else if pair[0] == RawWord::small(b'+' as i64) {
-            cur = pair[1];
-        }
-    }
-
-    let mut limbs: Vec<u64> = Vec::new();
-    let mut digits_seen = 0usize;
-    while (cur.0 & TAG_MASK) == TAG_CONS {
-        let Some(pair) = env
-            .ctx
-            .heap
-            .object_tail(cur, TAG_CONS)
-            .and_then(|s| s.get(..2))
-        else {
-            return BifRet::ok(BifVal::atom(env.atoms.intern("not_a_list")));
-        };
-        let Some(ch_i64) = pair[0].as_small().filter(|&v| (0..=255).contains(&v)) else {
-            break;
-        };
-        let Some(d) = (ch_i64 as u8 as char).to_digit(base) else {
-            break;
-        };
-        mul_add_limbs(&mut limbs, base as u64, d as u64);
-        digits_seen += 1;
-        cur = pair[1];
-    }
-
-    if digits_seen == 0 {
-        if !cur.is_nil() && (cur.0 & TAG_MASK) != TAG_CONS {
-            return BifRet::ok(BifVal::atom(env.atoms.intern("not_a_list")));
-        }
-        return BifRet::ok(BifVal::atom(env.atoms.intern("no_integer")));
-    }
-    let int_w = from_sign_and_limbs(&mut env.ctx.heap, is_neg, &limbs);
-    let tup = env.ctx.heap.alloc_tuple2(int_w, cur);
-    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+        .alloc_tuple2(RawWord::small(if neg { -v } else { v }), list);
+    BifRet::ok(BifVal::from_raw_unchecked_call(t))
 }
 
 fn cbif_string_list_to_integer_1<'call>(
@@ -1514,9 +1662,11 @@ fn cbif_string_list_to_float_1<'call>(
     while idx < ascii.len() && ascii[idx].0.is_ascii_digit() {
         idx += 1;
     }
-    if idx == int_start || ascii.get(idx).map(|x| x.0) != Some(b'.') {
+    // `IS_DOT`: the radix is a dot or a comma.
+    if idx == int_start || !matches!(ascii.get(idx).map(|x| x.0), Some(b'.' | b',')) {
         return err_tup(env, "no_float");
     }
+    let radix = idx;
     idx += 1;
     let frac_start = idx;
     while idx < ascii.len() && ascii[idx].0.is_ascii_digit() {
@@ -1542,7 +1692,8 @@ fn cbif_string_list_to_float_1<'call>(
     }
 
     let rest_word = ascii[end_idx - 1].1;
-    let bytes: Vec<u8> = ascii[..end_idx].iter().map(|x| x.0).collect();
+    let mut bytes: Vec<u8> = ascii[..end_idx].iter().map(|x| x.0).collect();
+    bytes[radix] = b'.';
     let Ok(s) = core::str::from_utf8(&bytes) else {
         return err_tup(env, "no_float");
     };
