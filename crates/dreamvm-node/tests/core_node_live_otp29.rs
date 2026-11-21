@@ -1163,8 +1163,10 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
         .listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
         .unwrap();
-    let rt_a = CoreDistributionRuntime::start(node_a, None).unwrap();
-    let rt_b = CoreDistributionRuntime::start(node_b, None).unwrap();
+    let node_a = Arc::new(node_a);
+    let rt_a = CoreDistributionRuntime::start_arc(Arc::clone(&node_a), None).unwrap();
+    // `sim_beta` listens but accepts only once its own dial has won, below.
+    let node_b = Arc::new(node_b);
 
     let (_, pid_a, _) = dir_a.reserve_pid_on(0);
     let mut actor_a = make_actor(pid_a);
@@ -1194,13 +1196,40 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
         CoreMonitorNodesOpts::info_list(CoreNodeTypeOpt::Hidden, false)
     ));
 
-    // Simultaneous connect: `sim_alpha < sim_beta`, so `sim_beta`'s Outbound (= `sim_alpha`'s Inbound) wins!
-    let (res_a, res_b) = tokio::join!(
-        rt_a.node().connect_node(&name_b),
-        rt_b.node().connect_node(&name_a),
+    // Simultaneous connect: `sim_alpha < sim_beta`, so `sim_beta`'s Outbound (= `sim_alpha`'s
+    // Inbound) wins. A race reaches the name tie-break only when both setups are in flight
+    // together, so cross them deterministically: `sim_alpha` commits to its dial (the peer
+    // becomes known) while `sim_beta` is not accepting, `sim_beta`'s own dial then completes,
+    // and only afterwards does `sim_beta` accept `sim_alpha`'s setup. Whether that setup
+    // reached `sim_alpha`'s pending-dial check before or after `sim_beta`'s inbound
+    // handshake, it must yield to the greater-named node's connection (`nok`, or `alive`
+    // refused).
+    let dial_a = tokio::spawn({
+        let node = Arc::clone(&node_a);
+        let peer = name_b.clone();
+        async move { node.connect_node(&peer).await }
+    });
+    let committed = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !node_a.nodes(CoreNodesKind::Known).contains(&name_b) {
+        assert!(
+            tokio::time::Instant::now() < committed,
+            "alpha never committed to its dial"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        node_b
+            .connect_node(&name_a)
+            .await
+            .expect("beta connect_node")
     );
-    assert!(res_a.expect("alpha connect_node"));
-    assert!(res_b.expect("beta connect_node"));
+    let rt_b = CoreDistributionRuntime::start_arc(Arc::clone(&node_b), None).unwrap();
+    assert!(
+        dial_a
+            .await
+            .expect("alpha dial task")
+            .expect("alpha connect_node")
+    );
 
     assert_eq!(
         rt_a.node().peer_handle(&name_b).unwrap().direction(),
