@@ -13639,18 +13639,29 @@ fn answer_copy_literals(
     (survived, events)
 }
 
-/// Clears the X registers of a process waiting in `receive`: its next instruction is
-/// the `loop_rec` that reloads `X0`, and OTP's `wait` leaves no register live
-/// (`c_p->arity = 0`, msg_instrs.tab), so a collection between its turns roots none.
+/// Clears the X registers of a process waiting in `receive`. OTP's `wait` and
+/// `wait_timeout` leave no register live (`c_p->arity = 0`, msg_instrs.tab), so a
+/// collection between its turns roots none; the `loop_rec` it resumes at reloads `X0`.
+/// A `wait_timeout` that names its timeout in an X register reads it again when a
+/// message does not match, so that register is kept.
 fn clear_x_regs_at_wait(env: &mut InterpTurnEnv<'_, '_>) {
-    let at_loop_rec = env
-        .module
-        .insns
-        .get(*env.pc as usize)
-        .is_some_and(|insn| insn.op_byte() == dreamvm_core_code::Opcode::BLoopRec as u8);
-    if at_loop_rec {
-        let window = env.x_window.min(env.regs.len());
-        env.regs[..window].fill(RawWord::nil());
+    let Some(insn) = env.module.insns.get(*env.pc as usize) else {
+        return;
+    };
+    let op = insn.op_byte();
+    let kept = if op == dreamvm_core_code::Opcode::BLoopRec as u8 {
+        None
+    } else if op == dreamvm_core_code::Opcode::BWaitTimeout as u8 {
+        let timeout = insn.op_a16();
+        (timeout.kind() == dreamvm_core_code::Op16::KIND_X).then(|| timeout.payload_u16() as usize)
+    } else {
+        return;
+    };
+    let window = env.x_window.min(env.regs.len());
+    for (idx, reg) in env.regs[..window].iter_mut().enumerate() {
+        if Some(idx) != kept {
+            *reg = RawWord::nil();
+        }
     }
 }
 

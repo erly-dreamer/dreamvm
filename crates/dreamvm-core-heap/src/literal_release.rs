@@ -444,7 +444,11 @@ mod tests {
         assert_eq!(roots[0], roots[1]);
         assert_eq!(roots[0].ptr_space(), SPACE_OLD);
         assert_eq!(heap.old.len(), 38);
-        assert_eq!(heap.old_top, 3 + 2, "a tuple and an off-heap binary reference");
+        assert_eq!(
+            heap.old_top,
+            3 + 2,
+            "a tuple and an off-heap binary reference"
+        );
         // OTP's copies take three words and an eight-word off-heap binary.
         assert_eq!(heap.old_heap_words(), 3 + 8);
         let bin = heap.old[2];
