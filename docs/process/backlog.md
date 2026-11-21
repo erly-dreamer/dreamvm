@@ -197,7 +197,15 @@ map under `docs/perf/`.
   - maintain smoke tests for `observer_cli` and `etop`;
   - qualify the optional custom meta callback ABI against pinned OTP before
     extending the mandatory `enabled/3` and `trace/5` contract;
-  - implement event behavior for the accepted `running_ports` flag, and name
+  - implement event behavior for the accepted `running_ports` flag: OTP
+    reports `{trace, Port, in | out, Op}` around each signal a process runs on
+    a port in line (`try_imm_drv_call`, io.c), with the caller's
+    `running_procs` `out` and `in` and the profile edges around them. The port
+    events belong in the port table under its lock, so they order with the
+    port's own `'receive'` events; that needs a trace sink through
+    `port_call` and `port_info`, the port-call profile split into a
+    before-and-after pair, and a late decision for a busy `port_command`,
+    which runs no in-line call and so reports no edge. Also name
     a yielding BIF (`{erts_internal,
     binary_to_term_trap, 1}`) in `running` events;
   - keep process trace-session state ordered across explicit, `new`, spawn, and
