@@ -6,8 +6,7 @@
 use core::cmp::Ordering;
 
 use dreamvm_core_word::{
-    AtomTable, BrandWord, HDR_FLATMAP, HDR_HAMT_NODE, HDR_KEY_TUPLE, HDR_SUBTAG_MASK, RawWord,
-    TAG_BOXED, TAG_CONS,
+    AtomTable, BrandWord, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, TAG_BOXED,
 };
 
 use crate::compare::{beam_cmp_with_atom_table, beam_eq_arith, beam_eq_exact};
@@ -69,79 +68,13 @@ pub fn flatmap_key_cmp<'a, 'turn>(
     }
 }
 
-/// Collects `(key, val)` pairs from either a `FlatMap` or a 32-way `HAMT` node.
+/// The `(key, value)` pairs of a map in OTP's iteration order (`maps:to_list/1`); empty for a
+/// non-map.
 pub fn collect_map_pairs(read: &TurnRead<'_, '_>, map: RawWord) -> Vec<(RawWord, RawWord)> {
-    let mut out = Vec::new();
-    if map.tag() != TAG_BOXED {
-        return out;
-    }
-    let s = read.space_slice(map.0);
-    let idx = map.ptr_index();
-    let Some(&hdr) = s.get(idx) else {
-        return out;
-    };
-    match hdr.0 & HDR_SUBTAG_MASK {
-        HDR_FLATMAP => {
-            let arity = RawWord::header_payload(hdr.0);
-            if arity == 0 {
-                return out;
-            }
-            let Some(&kt_word) = s.get(idx + 1) else {
-                return out;
-            };
-            let ks_slice = read.space_slice(kt_word.0);
-            let kt_idx = kt_word.ptr_index();
-            let Some(&kt_hdr) = ks_slice.get(kt_idx) else {
-                return out;
-            };
-            if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
-                return out;
-            }
-            if let (Some(keys), Some(vals)) = (
-                ks_slice.get(kt_idx + 1..kt_idx + 1 + arity),
-                s.get(idx + 2..idx + 2 + arity),
-            ) {
-                for (&k, &v) in keys.iter().zip(vals.iter()) {
-                    out.push((k, v));
-                }
-            }
-        }
-        HDR_HAMT_NODE => {
-            collect_hamt_rec(read, map, &mut out);
-        }
-        _ => {}
-    }
-    out
+    crate::etf_wire::collect_map_pairs_iter(read, map).unwrap_or_default()
 }
 
-fn collect_hamt_rec(read: &TurnRead<'_, '_>, node: RawWord, out: &mut Vec<(RawWord, RawWord)>) {
-    if node.tag() != TAG_BOXED {
-        return;
-    }
-    let s = read.space_slice(node.0);
-    let idx = node.ptr_index();
-    let Some(&hdr) = s.get(idx) else {
-        return;
-    };
-    if (hdr.0 & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-        return;
-    }
-    let len = RawWord::hamt_child_len(hdr.0);
-    let Some(children) = s.get(idx + 1..idx + 1 + len) else {
-        return;
-    };
-    for &c in children {
-        if c.tag() == TAG_CONS {
-            if let Some((k, v)) = read.as_cons(BrandWord::from_raw_unchecked_brand(c)) {
-                out.push((k.raw(), v.raw()));
-            }
-        } else {
-            collect_hamt_rec(read, c, out);
-        }
-    }
-}
-
-/// Exact-equality (`=:=`) map lookup supporting `FlatMap`, 32-way `HAMT`, and compound keys.
+/// Exact-equality (`=:=`) map lookup supporting `FlatMap`, large-map trie, and compound keys.
 pub fn map_get_general<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,
     map: RawWord,

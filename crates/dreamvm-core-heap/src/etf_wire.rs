@@ -816,8 +816,8 @@ pub fn collect_map_pairs_iter(
                 if (nhdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
                     return None;
                 }
-                let child_len = RawWord::hamt_child_len(nhdr);
-                stack.extend(ntail.get(1..1 + child_len)?.iter().rev());
+                let children = ntail.get(RawWord::hamt_children_offset(nhdr)..RawWord::hamt_node_words(nhdr))?;
+                stack.extend(children.iter().rev());
             }
             Some(out)
         }
@@ -1914,6 +1914,11 @@ fn encode_term_body_with_cache(
                                 .map_err(|_| EtfEncodeErr::SystemLimit)?;
                             if opts.deterministic && pairs.len() > 1 {
                                 sort_pairs_iter(src, Some(atoms), Some(ctx), &mut pairs);
+                            } else if (hdr & HDR_SUBTAG_MASK) == HDR_HAMT_NODE {
+                                // OTP's encoder stacks each node's children in slot order
+                                // and pops them, writing a large map in reverse iteration
+                                // order (`enc_term_int`, `external.c`).
+                                pairs.reverse();
                             }
                             out.push(TAG_MAP_EXT);
                             out.extend_from_slice(&len32.to_be_bytes());
@@ -2761,12 +2766,17 @@ trait DecodeArena: RawWordSource {
         vals: &[RawWord],
     ) -> RawWord;
     fn alloc_flatmap(&mut self, pairs: &[(RawWord, RawWord)]) -> Result<RawWord, EtfDecodeErr>;
-    fn alloc_hamt_bitmap(&mut self, count_hint: u32, bitmap: u32, slots: &[RawWord]) -> RawWord;
-    fn alloc_hamt_collision(&mut self, leaves: &[RawWord]) -> RawWord;
+    /// A large-map node: its header, then its words (a head's size word, then children).
+    fn alloc_hamt_node(&mut self, hdr: RawWord, words: &[RawWord]) -> RawWord;
 }
 
 struct HeapMutArena<'a, 'h> {
     heap: &'a mut HeapMut<'h>,
+}
+
+/// OTP's canonical large-map trie over `pairs` (unique keys, in map-key order).
+pub(crate) fn build_hamt_in_heap(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawWord)]) -> RawWord {
+    build_hamt_iter(&mut HeapMutArena { heap }, pairs)
 }
 
 impl RawWordSource for HeapMutArena<'_, '_> {
@@ -3047,42 +3057,22 @@ impl DecodeArena for HeapMutArena<'_, '_> {
             .map_err(|_| EtfDecodeErr::SystemLimit)
     }
 
-    fn alloc_hamt_bitmap(&mut self, count_hint: u32, bitmap: u32, slots: &[RawWord]) -> RawWord {
-        let any_overflow = slots.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
-        let total = 1 + slots.len();
+    fn alloc_hamt_node(&mut self, hdr: RawWord, words: &[RawWord]) -> RawWord {
+        let any_overflow = words.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
+        let total = 1 + words.len();
         let top = self.heap.young_top;
         if !any_overflow
             && let Some(end) = top.checked_add(total)
             && let Some(dst) = self.heap.young.get_mut(top..end)
         {
-            dst[0] = RawWord::hamt_bitmap_header(count_hint, bitmap);
+            dst[0] = hdr;
             if let Some(payload) = dst.get_mut(1..) {
-                payload.copy_from_slice(slots);
+                payload.copy_from_slice(words);
             }
             self.heap.young_top = end;
             return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
         }
-        self.heap
-            .overflow_mut()
-            .alloc_hamt_bitmap(count_hint, bitmap, slots)
-    }
-
-    fn alloc_hamt_collision(&mut self, leaves: &[RawWord]) -> RawWord {
-        let any_overflow = leaves.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
-        let total = 1 + leaves.len();
-        let top = self.heap.young_top;
-        if !any_overflow
-            && let Some(end) = top.checked_add(total)
-            && let Some(dst) = self.heap.young.get_mut(top..end)
-        {
-            dst[0] = RawWord::hamt_collision_header(leaves.len());
-            if let Some(payload) = dst.get_mut(1..) {
-                payload.copy_from_slice(leaves);
-            }
-            self.heap.young_top = end;
-            return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
-        }
-        self.heap.overflow_mut().alloc_hamt_collision(leaves)
+        self.heap.overflow_mut().alloc_hamt_node(hdr, words)
     }
 }
 
@@ -3296,21 +3286,10 @@ impl DecodeArena for DetachedSlabArena<'_> {
         Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, fm_idx))
     }
 
-    fn alloc_hamt_bitmap(&mut self, count_hint: u32, bitmap: u32, slots: &[RawWord]) -> RawWord {
+    fn alloc_hamt_node(&mut self, hdr: RawWord, words: &[RawWord]) -> RawWord {
         let idx = self.slab.words.len();
-        self.slab
-            .words
-            .push(RawWord::hamt_bitmap_header(count_hint, bitmap));
-        self.slab.words.extend_from_slice(slots);
-        RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
-    }
-
-    fn alloc_hamt_collision(&mut self, leaves: &[RawWord]) -> RawWord {
-        let idx = self.slab.words.len();
-        self.slab
-            .words
-            .push(RawWord::hamt_collision_header(leaves.len()));
-        self.slab.words.extend_from_slice(leaves);
+        self.slab.words.push(hdr);
+        self.slab.words.extend_from_slice(words);
         RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
     }
 }
@@ -4207,14 +4186,21 @@ enum HamtBuildTask {
         end: usize,
     },
     Assemble {
-        count_hint: u32,
-        bitmap: u32,
+        /// The map size, for the head (root) node.
+        head_size: Option<usize>,
+        bitmap: u16,
         child_count: usize,
     },
 }
 
-/// Builds OTP's 16-way bitmap-compressed `HDR_HAMT_NODE` iteratively (`0` Rust recursion!).
-fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -> RawWord {
+/// Builds OTP's canonical large-map trie over `pairs` (unique keys, in map-key order) without
+/// recursion. Each leaf sits at the shallowest level where its hash nibble is unshared, as
+/// OTP's insert and delete keep it, so the trie and its iteration order depend only on the
+/// keys. Keys whose 64-bit hashes are equal share a collision node, in map-key order.
+fn build_hamt_iter(
+    arena: &mut impl DecodeArena,
+    pairs: &[(RawWord, RawWord)],
+) -> RawWord {
     let mut entries: Vec<(u64, RawWord, RawWord)> = pairs
         .iter()
         .map(|&(k, v)| (otp_map_hash(arena, k), k, v))
@@ -4226,28 +4212,30 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
         end: entries.len(),
     }];
     let mut results: Vec<RawWord> = Vec::new();
+    let mut words: Vec<RawWord> = Vec::with_capacity(17);
 
     while let Some(task) = tasks.pop() {
         match task {
             HamtBuildTask::Assemble {
-                count_hint,
+                head_size,
                 bitmap,
                 child_count,
             } => {
                 let split = results.len().saturating_sub(child_count);
-                let node = if let Some(children) = results.get(split..) {
-                    arena.alloc_hamt_bitmap(count_hint, bitmap, children)
-                } else {
-                    arena.alloc_hamt_bitmap(0, 0, &[])
+                words.clear();
+                let hdr = match head_size {
+                    Some(size) => {
+                        words.push(RawWord::small(size as i64));
+                        RawWord::hamt_head_header(bitmap)
+                    }
+                    None => RawWord::hamt_inner_header(bitmap),
                 };
+                words.extend_from_slice(results.get(split..).unwrap_or(&[]));
                 results.truncate(split);
-                results.push(node);
+                results.push(arena.alloc_hamt_node(hdr, &words));
             }
             HamtBuildTask::Build { shift, start, end } => {
-                if start >= end {
-                    continue;
-                }
-                if start + 1 == end {
+                if shift > 0 && start + 1 == end {
                     if let Some(&(_, k, v)) = entries.get(start) {
                         results.push(arena.alloc_cons(k, v));
                     }
@@ -4255,41 +4243,35 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
                 }
                 if shift >= 64 {
                     let mut leaves = Vec::with_capacity(end - start);
-                    if let Some(slice) = entries.get(start..end) {
-                        for &(_, k, v) in slice {
-                            leaves.push(arena.alloc_cons(k, v));
-                        }
+                    for &(_, k, v) in entries.get(start..end).unwrap_or(&[]) {
+                        leaves.push(arena.alloc_cons(k, v));
                     }
-                    results.push(arena.alloc_hamt_collision(&leaves));
+                    let hdr = RawWord::hamt_collision_header(leaves.len());
+                    results.push(arena.alloc_hamt_node(hdr, &leaves));
                     continue;
                 }
+                // Stable, so equal hashes keep map-key order for a collision node.
                 if let Some(slice) = entries.get_mut(start..end) {
-                    slice.sort_unstable_by_key(|(h, _, _)| (h.unbounded_shr(shift)) & 0xF);
+                    slice.sort_by_key(|(h, _, _)| h.unbounded_shr(shift) & 0xF);
                 }
                 let mut runs: Vec<(usize, usize)> = Vec::with_capacity(16);
-                let mut bitmap = 0u32;
+                let mut bitmap = 0u16;
                 let mut cursor = start;
-                while cursor < end {
-                    let Some(&(h0, _, _)) = entries.get(cursor) else {
-                        break;
-                    };
-                    let bucket = (h0.unbounded_shr(shift)) & 0xF;
-                    bitmap |= 1u32 << bucket;
+                while let Some(&(h0, _, _)) = entries.get(cursor).filter(|_| cursor < end) {
+                    let bucket = h0.unbounded_shr(shift) & 0xF;
+                    bitmap |= 1 << bucket;
                     let run_start = cursor;
                     cursor += 1;
-                    while cursor < end {
-                        let Some(&(hc, _, _)) = entries.get(cursor) else {
-                            break;
-                        };
-                        if ((hc.unbounded_shr(shift)) & 0xF) != bucket {
-                            break;
-                        }
+                    while entries
+                        .get(cursor)
+                        .is_some_and(|&(hc, _, _)| cursor < end && hc.unbounded_shr(shift) & 0xF == bucket)
+                    {
                         cursor += 1;
                     }
                     runs.push((run_start, cursor));
                 }
                 tasks.push(HamtBuildTask::Assemble {
-                    count_hint: (end - start) as u32,
+                    head_size: (shift == 0).then_some(end - start),
                     bitmap,
                     child_count: runs.len(),
                 });
@@ -4304,9 +4286,9 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
         }
     }
 
-    results
-        .pop()
-        .unwrap_or_else(|| arena.alloc_hamt_bitmap(0, 0, &[]))
+    results.pop().unwrap_or_else(|| {
+        arena.alloc_hamt_node(RawWord::hamt_head_header(0), &[RawWord::small(0)])
+    })
 }
 
 // ============================================================================

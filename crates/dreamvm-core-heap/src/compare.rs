@@ -1307,7 +1307,7 @@ pub(crate) fn extract_bitstring<'a, S: CompareSource<'a>>(
 }
 
 // ============================================================================
-// Iterative Map Pair Collection (`FlatMap` & 32-Way `HAMT`)
+// Iterative Map Pair Collection (`FlatMap` and large-map trie)
 // ============================================================================
 
 pub(crate) fn collect_map_pairs<'a, S: CompareSource<'a>>(
@@ -1358,8 +1358,9 @@ pub(crate) fn collect_map_pairs<'a, S: CompareSource<'a>>(
                 if (nhdr.0 & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
                     continue;
                 }
-                let len = RawWord::hamt_child_len(nhdr.0);
-                let Some(children) = ns.get(1..1 + len) else {
+                let Some(children) = ns.get(
+                    RawWord::hamt_children_offset(nhdr.0)..RawWord::hamt_node_words(nhdr.0),
+                ) else {
                     continue;
                 };
                 for &c in children {

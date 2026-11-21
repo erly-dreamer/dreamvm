@@ -1,12 +1,12 @@
-//! OTP's 16-way bitmap-compressed persistent Hash Array Mapped Trie (`HDR_HAMT_NODE`): each
-//! level takes the next 4 bits of OTP's 64-bit map hash (`erts_map_hash`), so a large map
-//! has OTP's trie shape and iteration order,
-//! with:
-//! - Single-instruction `(hdr & 0xFF) != HDR_HAMT_NODE` bitmap-node tag check,
-//! - `count_ones()` (`popcnt`) child-slot compression,
-//! - Rust `1.97` `u32::lowest_one()` + `u32::isolate_lowest_one()` (`tzcnt` + `blsi`) sparse
-//!   bitmap iteration and Rust `1.87` `u32::unbounded_shr` level shifting, and
-//! - Seamless `FlatMap(32) -> HAMT(33)` promotion.
+//! OTP's large map (`HDR_HAMT_NODE`): a 16-way bitmap-compressed persistent hash trie keyed
+//! by OTP's 64-bit map hash (`erts_map_hash`), each level taking the next 4 bits.
+//!
+//! The layout is OTP's (`erl_map.h`): a head node (`2 + n` words: header, size, children),
+//! inner nodes (`1 + n`), and collision nodes (`1 + n` `[K|V]` leaves whose hashes agree on
+//! all 16 levels, in term order). Leaves are `[K|V]` cells. The trie is canonical: every leaf
+//! sits at the shallowest level where its hash nibble is unshared, so its shape and iteration
+//! order depend only on the keys, as on OTP. A map of more than 32 keys is a trie; a
+//! `FlatMap(32)` promotes on its 33rd key.
 
 use core::hint::cold_path;
 
@@ -45,10 +45,11 @@ pub fn hamt_get<'a, 'turn>(
     }
     let tail = read.space_slice(w).get((w >> 5) as usize..)?;
     let hdr = tail.first()?.0;
-    // Simultaneously verifies `TAG_HEADER`, `HeaderSubtag::HamtNode`, and `collision_bit == 0`!
+    // Verifies `TAG_HEADER`, the `HDR_HAMT_NODE` subtag and a non-collision node at once.
     if (hdr & 0xFF) != HDR_HAMT_NODE {
         return None;
     }
+    let offset = RawWord::hamt_children_offset(hdr);
     let hash = crate::etf_wire::otp_map_hash(read, key.raw());
     let bit = 1u32 << (hash & 0xF);
     let bitmap = RawWord::hamt_bitmap(hdr);
@@ -56,7 +57,7 @@ pub fn hamt_get<'a, 'turn>(
         return None;
     }
     let slot = (bitmap & (bit - 1)).count_ones() as usize;
-    let entry = *tail.get(1 + slot)?;
+    let entry = *tail.get(offset + slot)?;
     if (entry.0 & TAG_MASK) == TAG_CONS {
         let pair = read
             .space_slice(entry.0)
@@ -111,7 +112,7 @@ fn hamt_get_deeper(
             return None;
         }
         let slot = (bitmap & (bit - 1)).count_ones() as usize;
-        let entry = *tail.get(1 + slot)?;
+        let entry = *tail.get(RawWord::hamt_children_offset(hdr) + slot)?;
         if (entry.0 & TAG_MASK) == TAG_CONS {
             let kv = read
                 .space_slice(entry.0)
@@ -125,7 +126,7 @@ fn hamt_get_deeper(
         }
         node = entry;
         shift += 4;
-        if shift >= 64 {
+        if shift > 64 {
             return None;
         }
     }
@@ -200,7 +201,7 @@ pub fn hamt_get_in_heap_with_hash(
             return Err(HeapErr::BadKey);
         }
         let slot = (bitmap & (bit - 1)).count_ones() as usize;
-        let Some(&entry) = tail.get(1 + slot) else {
+        let Some(&entry) = tail.get(RawWord::hamt_children_offset(hdr) + slot) else {
             return Err(HeapErr::BadMap);
         };
         if (entry.0 & TAG_MASK) == TAG_CONS
@@ -217,18 +218,24 @@ pub fn hamt_get_in_heap_with_hash(
         }
         node = entry;
         shift += 4;
-        if shift >= 64 {
+        if shift > 64 {
             return Err(HeapErr::BadKey);
         }
     }
 }
 
-/// Allocates an empty HAMT root node (`bitmap = 0`, 1 word).
+/// Allocates an empty trie head (size `0`, no children), the start of a promotion.
 pub fn alloc_empty_hamt_raw(heap: &mut HeapMut<'_>) -> RawWord {
-    alloc_hamt_bitmap_node(heap, 0, 0, &[])
+    alloc_hamt_node(heap, RawWord::hamt_head_header(0), &[RawWord::small(0)])
 }
 
-/// Path-copying persistent insert into a 32-way HAMT (`O(log_32 N)` copied words).
+/// Builds the trie of a large map from `pairs`: unique keys in map-key order (the order of a
+/// flatmap's keys). Faster than inserting one key at a time, with the same canonical trie.
+pub fn alloc_hamt_from_pairs(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawWord)]) -> RawWord {
+    crate::etf_wire::build_hamt_in_heap(heap, pairs)
+}
+
+/// Path-copying persistent insert into a trie (`O(log_16 N)` copied nodes).
 pub fn hamt_insert_raw(
     heap: &mut HeapMut<'_>,
     root: RawWord,
@@ -322,25 +329,14 @@ pub fn map_put_raw(
                     alloc_flatmap_with_descriptor_raw(heap, flags, keys_word, &updated_vals)
                 }
                 Err(insert_pos) => {
+                    let mut pairs: Vec<(RawWord, RawWord)> = Vec::with_capacity(arity + 1);
+                    pairs.extend(keys_vec.iter().copied().zip(vals_vec.iter().copied()));
+                    pairs.insert(insert_pos, (key, val));
                     if arity < MAX_FLATMAP_ARITY {
-                        let mut pairs: Vec<(RawWord, RawWord)> = Vec::with_capacity(arity + 1);
-                        for i in 0..arity {
-                            if i == insert_pos {
-                                pairs.push((key, val));
-                            }
-                            pairs.push((keys_vec[i], vals_vec[i]));
-                        }
-                        if insert_pos == arity {
-                            pairs.push((key, val));
-                        }
                         alloc_flatmap_pairs_raw(heap, &pairs)
                     } else {
                         cold_path();
-                        let mut hamt = alloc_empty_hamt_raw(heap);
-                        for i in 0..arity {
-                            hamt = hamt_insert_raw(heap, hamt, keys_vec[i], vals_vec[i])?;
-                        }
-                        hamt_insert_raw(heap, hamt, key, val)
+                        Ok(alloc_hamt_from_pairs(heap, &pairs))
                     }
                 }
             }
@@ -358,7 +354,7 @@ fn hamt_insert_rec(
     shift: u32,
     forced_leaf_hash: Option<u64>,
 ) -> Result<(RawWord, bool), HeapErr> {
-    let (hdr, children) = {
+    let (hdr, size, children) = {
         let Some(tail) = heap.object_tail(node, TAG_BOXED) else {
             return Err(HeapErr::BadMap);
         };
@@ -369,85 +365,92 @@ fn hamt_insert_rec(
         if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
             return Err(HeapErr::BadMap);
         }
-        let len = RawWord::hamt_child_len(hdr);
-        let Some(slice) = tail.get(1..1 + len) else {
+        let size = if RawWord::is_hamt_head(hdr) {
+            let Some(size) = tail.get(1).and_then(|w| w.as_small()) else {
+                return Err(HeapErr::BadMap);
+            };
+            Some(size)
+        } else {
+            None
+        };
+        let Some(slice) =
+            tail.get(RawWord::hamt_children_offset(hdr)..RawWord::hamt_node_words(hdr))
+        else {
             return Err(HeapErr::BadMap);
         };
-        (hdr, slice.to_vec())
+        (hdr, size, slice.to_vec())
     };
 
     if RawWord::is_hamt_collision(hdr) {
+        // OTP keeps a collision node's leaves in term order (`erts_hashmap_insert_down`).
         let mut updated = children;
-        for slot in &mut updated {
-            let kv = read_leaf_kv(heap, *slot)?;
-            if hamt_keys_eq_in_heap(heap, kv.0, key) {
-                *slot = heap.alloc_cons(key, val);
-                return Ok((alloc_hamt_collision_node(heap, &updated), false));
+        let mut at = updated.len();
+        for (i, slot) in updated.iter_mut().enumerate() {
+            let leaf_key = read_leaf_kv(heap, *slot)?.0;
+            match crate::compare::beam_cmp_in_heap(heap, key, leaf_key, true) {
+                core::cmp::Ordering::Equal => {
+                    *slot = heap.alloc_cons(key, val);
+                    let hdr = RawWord::hamt_collision_header(updated.len());
+                    return Ok((alloc_hamt_node(heap, hdr, &updated), false));
+                }
+                core::cmp::Ordering::Less => {
+                    at = i;
+                    break;
+                }
+                core::cmp::Ordering::Greater => {}
             }
         }
-        updated.push(heap.alloc_cons(key, val));
-        return Ok((alloc_hamt_collision_node(heap, &updated), true));
+        updated.insert(at, heap.alloc_cons(key, val));
+        let hdr = RawWord::hamt_collision_header(updated.len());
+        return Ok((alloc_hamt_node(heap, hdr, &updated), true));
     }
 
     let bitmap = RawWord::hamt_bitmap(hdr);
-    let prev_count_hint = ((hdr >> 9) & 0x7F_FFFF) as u32;
     let bit = 1u32 << (hash.unbounded_shr(shift) & 0xF);
     let slot = (bitmap & (bit - 1)).count_ones() as usize;
 
-    if (bitmap & bit) == 0 {
-        let leaf = heap.alloc_cons(key, val);
-        let mut next_children = Vec::with_capacity(children.len() + 1);
-        next_children.extend_from_slice(&children[..slot]);
-        next_children.push(leaf);
-        next_children.extend_from_slice(&children[slot..]);
-        let next_count = prev_count_hint.saturating_add(1);
-        return Ok((
-            alloc_hamt_bitmap_node(heap, next_count, bitmap | bit, &next_children),
-            true,
-        ));
-    }
-
-    let existing = children[slot];
-    let is_leaf = (existing.0 & TAG_MASK) == TAG_CONS
-        || existing.as_overflow_ref().map(|(t, _)| t) == Some(TAG_CONS);
-
-    if is_leaf {
-        let (old_k, old_v) = read_leaf_kv(heap, existing)?;
-        if hamt_keys_eq_in_heap(heap, old_k, key) {
-            let mut next_children = children;
-            next_children[slot] = heap.alloc_cons(key, val);
-            return Ok((
-                alloc_hamt_bitmap_node(heap, prev_count_hint, bitmap, &next_children),
-                false,
-            ));
-        }
-        let old_hash =
-            forced_leaf_hash.unwrap_or_else(|| crate::etf_wire::otp_map_hash(heap, old_k));
-        let sub = merge_two_leaves(heap, old_k, old_v, old_hash, key, val, hash, shift + 4);
-        let mut next_children = children;
-        next_children[slot] = sub;
-        let next_count = prev_count_hint.saturating_add(1);
-        return Ok((
-            alloc_hamt_bitmap_node(heap, next_count, bitmap, &next_children),
-            true,
-        ));
-    }
-
-    let (new_child, inserted) =
-        hamt_insert_rec(heap, existing, key, val, hash, shift + 4, forced_leaf_hash)?;
-    let mut next_children = children;
-    next_children[slot] = new_child;
-    let next_count = if inserted {
-        prev_count_hint.saturating_add(1)
+    let (next_bitmap, next_children, inserted) = if (bitmap & bit) == 0 {
+        let mut next = Vec::with_capacity(children.len() + 1);
+        next.extend_from_slice(&children[..slot]);
+        next.push(heap.alloc_cons(key, val));
+        next.extend_from_slice(&children[slot..]);
+        (bitmap | bit, next, true)
     } else {
-        prev_count_hint
+        let existing = children[slot];
+        let is_leaf = (existing.0 & TAG_MASK) == TAG_CONS
+            || existing.as_overflow_ref().map(|(t, _)| t) == Some(TAG_CONS);
+        let (child, inserted) = if is_leaf {
+            let (old_k, old_v) = read_leaf_kv(heap, existing)?;
+            if hamt_keys_eq_in_heap(heap, old_k, key) {
+                (heap.alloc_cons(key, val), false)
+            } else {
+                let old_hash =
+                    forced_leaf_hash.unwrap_or_else(|| crate::etf_wire::otp_map_hash(heap, old_k));
+                let sub = merge_two_leaves(heap, old_k, old_v, old_hash, key, val, hash, shift + 4);
+                (sub, true)
+            }
+        } else {
+            hamt_insert_rec(heap, existing, key, val, hash, shift + 4, forced_leaf_hash)?
+        };
+        let mut next = children;
+        next[slot] = child;
+        (bitmap, next, inserted)
     };
-    Ok((
-        alloc_hamt_bitmap_node(heap, next_count, bitmap, &next_children),
-        inserted,
-    ))
+    let next_bitmap = next_bitmap as u16;
+    let new_node = match size {
+        Some(size) => {
+            let mut words = Vec::with_capacity(1 + next_children.len());
+            words.push(RawWord::small(size + i64::from(inserted)));
+            words.extend_from_slice(&next_children);
+            alloc_hamt_node(heap, RawWord::hamt_head_header(next_bitmap), &words)
+        }
+        None => alloc_hamt_node(heap, RawWord::hamt_inner_header(next_bitmap), &next_children),
+    };
+    Ok((new_node, inserted))
 }
 
+/// The subtrie holding two leaves whose hashes agree below `shift`: single-child nodes down
+/// to the first level where their nibbles differ, or a collision node past the last level.
 #[allow(clippy::too_many_arguments)]
 fn merge_two_leaves(
     heap: &mut HeapMut<'_>,
@@ -459,26 +462,32 @@ fn merge_two_leaves(
     h2: u64,
     shift: u32,
 ) -> RawWord {
-    // All 16 levels of a 64-bit hash agree: OTP keeps the pair in a collision node.
-    if shift >= 64 {
-        let l1 = heap.alloc_cons(k1, v1);
-        let l2 = heap.alloc_cons(k2, v2);
-        return alloc_hamt_collision_node(heap, &[l1, l2]);
-    }
-    let idx1 = h1.unbounded_shr(shift) & 0xF;
-    let idx2 = h2.unbounded_shr(shift) & 0xF;
-    if idx1 == idx2 {
-        let child = merge_two_leaves(heap, k1, v1, h1, k2, v2, h2, shift + 4);
-        return alloc_hamt_bitmap_node(heap, 2, 1u32 << idx1, &[child]);
+    let mut chain = Vec::new();
+    let mut shift = shift;
+    while shift < 64 && (h1.unbounded_shr(shift) & 0xF) == (h2.unbounded_shr(shift) & 0xF) {
+        chain.push(1u16 << (h1.unbounded_shr(shift) & 0xF));
+        shift += 4;
     }
     let l1 = heap.alloc_cons(k1, v1);
     let l2 = heap.alloc_cons(k2, v2);
-    let bitmap = (1u32 << idx1) | (1u32 << idx2);
-    if idx1 < idx2 {
-        alloc_hamt_bitmap_node(heap, 2, bitmap, &[l1, l2])
+    let mut node = if shift >= 64 {
+        let pair = if crate::compare::beam_cmp_in_heap(heap, k2, k1, true).is_lt() {
+            [l2, l1]
+        } else {
+            [l1, l2]
+        };
+        alloc_hamt_node(heap, RawWord::hamt_collision_header(2), &pair)
     } else {
-        alloc_hamt_bitmap_node(heap, 2, bitmap, &[l2, l1])
+        let idx1 = h1.unbounded_shr(shift) & 0xF;
+        let idx2 = h2.unbounded_shr(shift) & 0xF;
+        let bitmap = (1u16 << idx1) | (1u16 << idx2);
+        let pair = if idx1 < idx2 { [l1, l2] } else { [l2, l1] };
+        alloc_hamt_node(heap, RawWord::hamt_inner_header(bitmap), &pair)
+    };
+    for &bit in chain.iter().rev() {
+        node = alloc_hamt_node(heap, RawWord::hamt_inner_header(bit), &[node]);
     }
+    node
 }
 
 fn read_leaf_kv(heap: &HeapMut<'_>, leaf: RawWord) -> Result<(RawWord, RawWord), HeapErr> {
@@ -488,36 +497,18 @@ fn read_leaf_kv(heap: &HeapMut<'_>, leaf: RawWord) -> Result<(RawWord, RawWord),
     Ok((pair[0], pair[1]))
 }
 
-fn alloc_hamt_bitmap_node(
-    heap: &mut HeapMut<'_>,
-    count_hint: u32,
-    bitmap: u32,
-    slots: &[RawWord],
-) -> RawWord {
-    let any_overflow = slots.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
-    let total = 1 + slots.len();
+/// Allocates a trie node: its header, then its words (a head's size word, then children).
+fn alloc_hamt_node(heap: &mut HeapMut<'_>, hdr: RawWord, words: &[RawWord]) -> RawWord {
+    let any_overflow = words.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
+    let total = 1 + words.len();
     let top = heap.young_top;
     if !any_overflow && let Some(dst) = heap.young.get_mut(top..).and_then(|s| s.get_mut(..total)) {
-        dst[0] = RawWord::hamt_bitmap_header(count_hint, bitmap);
-        dst[1..].copy_from_slice(slots);
+        dst[0] = hdr;
+        dst[1..].copy_from_slice(words);
         heap.young_top = top + total;
         return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
     }
-    heap.overflow_mut()
-        .alloc_hamt_bitmap(count_hint, bitmap, slots)
-}
-
-fn alloc_hamt_collision_node(heap: &mut HeapMut<'_>, pairs: &[RawWord]) -> RawWord {
-    let any_overflow = pairs.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
-    let total = 1 + pairs.len();
-    let top = heap.young_top;
-    if !any_overflow && let Some(dst) = heap.young.get_mut(top..).and_then(|s| s.get_mut(..total)) {
-        dst[0] = RawWord::hamt_collision_header(pairs.len());
-        dst[1..].copy_from_slice(pairs);
-        heap.young_top = top + total;
-        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
-    }
-    heap.overflow_mut().alloc_hamt_collision(pairs)
+    heap.overflow_mut().alloc_hamt_node(hdr, words)
 }
 
 #[cfg(test)]

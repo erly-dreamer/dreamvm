@@ -376,9 +376,8 @@ impl InternalHash {
             return;
         }
         let bitmap = RawWord::hamt_bitmap(hdr.0);
-        let children = bitmap.count_ones() as usize;
         if head {
-            let size = (hdr.0 >> 9) & 0x7F_FFFF;
+            let size = tail.get(1).and_then(|w| w.as_small()).unwrap_or(0) as u64;
             let kind = if bitmap == 0xFFFF {
                 TYPE_HASHMAP_HEAD_ARRAY
             } else {
@@ -392,7 +391,8 @@ impl InternalHash {
         } else {
             self.mix_alpha(TYPE_HASHMAP_NODE);
         }
-        for &slot in tail.get(1..1 + children).unwrap_or(&[]) {
+        let children = RawWord::hamt_children_offset(hdr.0)..RawWord::hamt_node_words(hdr.0);
+        for &slot in tail.get(children).unwrap_or(&[]) {
             if slot.tag() == TAG_CONS {
                 let Some(cell) = src.read_tail(slot, TAG_CONS).and_then(|c| c.get(..2)) else {
                     continue;

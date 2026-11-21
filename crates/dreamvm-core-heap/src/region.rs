@@ -358,27 +358,11 @@ impl OverflowScratch {
 
     #[inline(never)]
     #[cold]
-    pub fn alloc_hamt_bitmap(
-        &mut self,
-        count_hint: u32,
-        bitmap: u32,
-        slots: &[RawWord],
-    ) -> RawWord {
+    pub fn alloc_hamt_node(&mut self, hdr: RawWord, words: &[RawWord]) -> RawWord {
         cold_path();
         let idx = self.words.len();
-        self.words
-            .push(RawWord::hamt_bitmap_header(count_hint, bitmap));
-        self.words.extend_from_slice(slots);
-        RawWord::overflow_ref(TAG_BOXED, idx)
-    }
-
-    #[inline(never)]
-    #[cold]
-    pub fn alloc_hamt_collision(&mut self, pairs: &[RawWord]) -> RawWord {
-        cold_path();
-        let idx = self.words.len();
-        self.words.push(RawWord::hamt_collision_header(pairs.len()));
-        self.words.extend_from_slice(pairs);
+        self.words.push(hdr);
+        self.words.extend_from_slice(words);
         RawWord::overflow_ref(TAG_BOXED, idx)
     }
 
@@ -503,12 +487,13 @@ pub fn decode_header_layout(hdr: u64) -> Option<HeaderLayout> {
             traced_end: 2,
             marks_refc_bin: false,
         }),
+        // A head's size word is a small integer, so tracing it is a no-op.
         HDR_HAMT_NODE => {
-            let children = RawWord::hamt_child_len(hdr);
+            let total = RawWord::hamt_node_words(hdr);
             Some(HeaderLayout {
-                total_words: 1 + children,
+                total_words: total,
                 traced_start: 1,
-                traced_end: 1 + children,
+                traced_end: total,
                 marks_refc_bin: false,
             })
         }
