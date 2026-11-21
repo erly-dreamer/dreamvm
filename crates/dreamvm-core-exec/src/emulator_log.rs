@@ -118,7 +118,7 @@ pub(crate) fn gc_info_values(heap: &RegionOwner, stack_words: usize) -> [usize; 
 pub(crate) fn max_heap_size_report(
     actor: &Actor,
     setting: MaxHeapSize,
-    group_leader: RawWord,
+    group_leader: &DetachedTerm,
     atoms: &AtomTable,
 ) -> DetachedTerm {
     let heap = &actor.exec.heap;
@@ -159,6 +159,7 @@ pub(crate) fn max_heap_size_report(
         RawWord::nil(),
     ]);
     let format = s.charlist(MAX_HEAP_FORMAT);
+    let group_leader = group_leader.materialize_into(&mut s.heap);
     let event = s.error_event(atoms, format, args, group_leader, actor.hot.pid);
     s.detach(event)
 }
@@ -170,11 +171,12 @@ pub(crate) fn uncaught_exception_report(
     pid: RawWord,
     exit_value: &DetachedTerm,
     node: Option<RawWord>,
-    group_leader: RawWord,
+    group_leader: &DetachedTerm,
     atoms: &AtomTable,
 ) -> DetachedTerm {
     let mut s = Scratch::new();
     let value = exit_value.materialize_into(&mut s.heap);
+    let group_leader = group_leader.materialize_into(&mut s.heap);
     let (format, args) = match node {
         Some(node) => (
             "Error in process ~p on node ~p with exit value:~n~p~n",

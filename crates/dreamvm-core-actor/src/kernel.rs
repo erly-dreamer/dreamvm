@@ -293,7 +293,18 @@ impl DetachedTerm {
     /// included, as OTP's `copy_struct` does for signals such as exit reasons: every
     /// edge to a shared subterm gets its own copy, since OTP builds without
     /// sharing-preserving copy.
+    ///
+    /// # Panics
+    ///
+    /// If `word` does not name a valid term in `src`, a VM invariant violation; see
+    /// [`Self::try_from_owner`] for callers that copy words they do not own.
     pub fn from_owner(src: &mut RegionOwner, word: RawWord) -> Self {
+        Self::detach(src, word, false).expect("a valid term in DetachedTerm::from_owner")
+    }
+
+    /// [`Self::from_owner`], reporting a word that names no valid term in `src` instead
+    /// of panicking.
+    pub fn try_from_owner(src: &mut RegionOwner, word: RawWord) -> Result<Self, MalformedTerm> {
         Self::detach(src, word, false)
     }
 
@@ -302,23 +313,27 @@ impl DetachedTerm {
     /// `copy_literals`, erl_message.c and erl_process.c). The slab keeps `src`'s literal
     /// snapshot, and materializing it makes the receiver adopt that snapshot.
     pub fn from_owner_sharing_literals(src: &mut RegionOwner, word: RawWord) -> Self {
-        Self::detach(src, word, true)
+        Self::detach(src, word, true).expect("a valid term in DetachedTerm::from_owner")
     }
 
-    fn detach(src: &mut RegionOwner, word: RawWord, share_literals: bool) -> Self {
+    fn detach(
+        src: &mut RegionOwner,
+        word: RawWord,
+        share_literals: bool,
+    ) -> Result<Self, MalformedTerm> {
         let tag = word.tag();
         if !word.is_direct_ptr() && tag != TAG_OVERFLOW {
-            return Self::Immediate(word);
+            return Ok(Self::Immediate(word));
         }
         if share_literals && word.is_direct_ptr() && word.ptr_space() == SPACE_LITERAL {
             let mut custody = SlabCustody::default();
             custody.set_literals(&src.lit);
-            return Self::Slab(ProcessSlab {
+            return Ok(Self::Slab(ProcessSlab {
                 words: Vec::new_in(OriginAlloc::new()),
                 shared_bins: Vec::new_in(OriginAlloc::new()),
                 custody,
                 root: word,
-            });
+            }));
         }
 
         // Fast inline `<= 4`-word probe (`0` heap allocations!).
@@ -330,11 +345,11 @@ impl DetachedTerm {
                     let mut words = [RawWord::nil(); 4];
                     words[0] = h;
                     words[1] = t;
-                    return Self::InlineWords {
+                    return Ok(Self::InlineWords {
                         root: RawWord::direct(TAG_CONS, SPACE_DETACHED, 0),
                         len: 2,
                         words,
-                    };
+                    });
                 }
             } else {
                 let hdr = read_owner_word(src, word, 0);
@@ -357,11 +372,11 @@ impl DetachedTerm {
                         *slot = w;
                     }
                     if all_imm {
-                        return Self::InlineWords {
+                        return Ok(Self::InlineWords {
                             root: RawWord::direct(tag, SPACE_DETACHED, 0),
                             len: layout.total_words as u8,
                             words,
-                        };
+                        });
                     }
                 }
             }
@@ -373,17 +388,21 @@ impl DetachedTerm {
             custody: SlabCustody::default(),
             share_literals,
             shares_literal: false,
+            malformed: false,
         };
         let root = copy_owner_to_slab_rec(src, word, &mut out);
+        if out.malformed {
+            return Err(MalformedTerm);
+        }
         if out.shares_literal {
             out.custody.set_literals(&src.lit);
         }
-        Self::Slab(ProcessSlab {
+        Ok(Self::Slab(ProcessSlab {
             words: out.words,
             shared_bins: out.shared_bins,
             custody: out.custody,
             root,
-        })
+        }))
     }
 
     /// Materializes `self` onto `dst.young`, returning the relocated `RawWord` on `dst`.
@@ -468,6 +487,10 @@ fn read_owner_word(src: &RegionOwner, ptr: RawWord, off: usize) -> RawWord {
     }
 }
 
+/// A word that names no valid term in the heap it was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MalformedTerm;
+
 /// The slab [`copy_owner_to_slab_rec`] builds, and how it treats literals.
 struct SlabBuilder {
     words: ProcWordVec,
@@ -477,6 +500,9 @@ struct SlabBuilder {
     share_literals: bool,
     /// The slab holds at least one shared literal pointer.
     shares_literal: bool,
+    /// A word did not name a valid object in `src`: an invalid header or an unknown
+    /// off-heap binary.
+    malformed: bool,
 }
 
 impl SlabBuilder {
@@ -517,14 +543,17 @@ fn copy_owner_to_slab_rec(src: &mut RegionOwner, word: RawWord, out: &mut SlabBu
     }
 
     let hdr = read_owner_word(src, word, 0);
-    let layout = decode_header_layout(hdr.0).expect("valid header in DetachedTerm::from_owner");
+    let Some(layout) = decode_header_layout(hdr.0) else {
+        out.malformed = true;
+        return RawWord::nil();
+    };
     if layout.marks_refc_bin {
         let byte_len = RawWord::header_payload(hdr.0);
         let src_bin_id = read_owner_word(src, word, 1).0 as u32;
-        let arc = src
-            .bins
-            .freeze_to_shared(src_bin_id, byte_len)
-            .expect("valid off-heap binary in DetachedTerm::from_owner");
+        let Some(arc) = src.bins.freeze_to_shared(src_bin_id, byte_len) else {
+            out.malformed = true;
+            return RawWord::nil();
+        };
         let slab_bin_id = out.shared_bins.len() as u32;
         out.shared_bins.push(arc);
         let dst_idx = out.words.len();

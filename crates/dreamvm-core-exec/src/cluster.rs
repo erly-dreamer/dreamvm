@@ -8818,13 +8818,9 @@ impl SchedulerShard {
         {
             return;
         }
-        let group_leader = actor
-            .exec
-            .cold_suspended
-            .as_deref()
-            .and_then(|c| c.group_leader)
-            .or_else(|| self.dir.whereis_name(self.atoms.intern("user")))
-            .unwrap_or(pid);
+        let Some(group_leader) = self.detached_group_leader(slot_idx) else {
+            return;
+        };
         let node = self
             .dir
             .subsystems()
@@ -8834,10 +8830,26 @@ impl SchedulerShard {
             pid,
             exit_value,
             node,
-            group_leader,
+            &group_leader,
             &self.atoms,
         );
         self.route_signal(logger, SignalEnvelope::Message { from: pid, payload });
+    }
+
+    /// The group leader of the process in `slot_idx` for an emulator report, copied out
+    /// of its heap: a remote group leader is a boxed pid on that heap, which a report
+    /// built on its own scratch heap cannot point at. `None` when it names no term.
+    fn detached_group_leader(&mut self, slot_idx: u32) -> Option<DetachedTerm> {
+        let user = self.dir.whereis_name(self.atoms.intern("user"));
+        let actor = self.slots.get_mut(slot_idx as usize)?.as_mut()?;
+        let word = actor
+            .exec
+            .cold_suspended
+            .as_deref()
+            .and_then(|c| c.group_leader)
+            .or(user)
+            .unwrap_or(actor.hot.pid);
+        DetachedTerm::try_from_owner(&mut actor.exec.heap, word).ok()
     }
 
     /// Logs OTP's `maximum heap size reached` report for a process its
@@ -8855,13 +8867,15 @@ impl SchedulerShard {
         else {
             return;
         };
-        let group_leader = cold
-            .and_then(|c| c.group_leader)
-            .or_else(|| self.dir.whereis_name(self.atoms.intern("user")))
-            .unwrap_or(actor.hot.pid);
+        let Some(group_leader) = self.detached_group_leader(slot_idx) else {
+            return;
+        };
+        let Some(Some(actor)) = self.slots.get(slot_idx as usize) else {
+            return;
+        };
         let from = actor.hot.pid;
         let payload =
-            crate::emulator_log::max_heap_size_report(actor, setting, group_leader, &self.atoms);
+            crate::emulator_log::max_heap_size_report(actor, setting, &group_leader, &self.atoms);
         self.route_signal(logger, SignalEnvelope::Message { from, payload });
     }
 

@@ -9,6 +9,9 @@
 //!   collects garbage.
 //! - `group_leader/2` from the requester onto a process of the node under test
 //!   (`DOP_GROUP_LEADER`) redirects that process's output the same way.
+//! - A remotely spawned fun that closes over a tuple and dies of an uncaught error
+//!   leaves the node under test running, and its error report goes where OTP
+//!   sends it. The report carries the requester's group leader, a remote pid.
 //! - A spawn refused at the process limit answers `system_limit`, and OTP's
 //!   "Too many processes" report (`erl_process.c:12538`) goes to the system
 //!   logger with the requester's group leader, so it appears where OTP shows it.
@@ -33,6 +36,10 @@ const REQUESTER: &str = "register(relay, self()), \
                                _ = lists:sum(lists:seq(1, 300000)), erlang:garbage_collect(), \
                                io:format(\"GL_CHILD_AFTER_GC~n\"), Me ! child_done end), \
         receive child_done -> ok after 8000 -> io:format(\"GL_CHILD_TIMEOUT~n\") end, \
+        Env = {crash_env, 1}, \
+        spawn(Target, fun() -> element(5, Env) end), \
+        timer:sleep(1000), \
+        io:format(\"GL_CRASH_TARGET=~p~n\", [net_adm:ping(Target)]), \
         true = group_leader(group_leader(), Printer), \
         Printer ! print_now, \
         receive printed -> ok after 8000 -> io:format(\"GL_SET_TIMEOUT~n\") end, \
@@ -87,6 +94,16 @@ fn observe(requester_out: &str, target_out: &str) -> Vec<String> {
     seen.push(format!(
         "REPORT_ON_TARGET={}",
         target_out.contains("Too many processes")
+    ));
+    // The uncaught error of a remotely spawned fun is reported with the requester's
+    // (remote) group leader, which the target must copy into the report intact.
+    seen.push(format!(
+        "CRASH_REPORT_ON_REQUESTER={}",
+        requester_out.contains("{crash_env,1}")
+    ));
+    seen.push(format!(
+        "CRASH_REPORT_ON_TARGET={}",
+        target_out.contains("{crash_env,1}")
     ));
     seen
 }
