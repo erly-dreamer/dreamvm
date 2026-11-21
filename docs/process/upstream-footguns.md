@@ -1248,17 +1248,30 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 
 - **Audit:** does code turn a kernel-reported `AF_UNIX` address into a rustix
   `SocketAddrUnix` (`getsockname`, `getpeername`, `SocketAddrUnix::try_from`)?
-- **Mechanism:** rustix 1.1.4's `read_sockaddr_unix` expects a NUL inside
-  `sun_path`. For a 108-byte path, which has none, Linux reports an address
-  length one past `sockaddr_un`, and rustix indexes past `sun_path` and
-  panics. For a 107-byte path, `SocketAddrUnix::path_bytes` returns the
-  terminating NUL as part of the path.
-- **Mitigation:** the inet driver refuses to bind or connect a 108-byte path,
-  as `inet_set_address` does, so its own sockets never carry one, and it ends
-  every path it reports at the first NUL. A peer bound to such a path by a
-  non-BEAM program can still reach the panic through `getpeername`; a fix
-  needs an address reader that does not go through rustix's conversion.
+- **Mechanism:** rustix's `read_sockaddr_unix` (1.1.4, still in 1.1.6)
+  expects a NUL inside `sun_path`. For a 108-byte path, which has none, Linux
+  reports an address length one past `sockaddr_un`, and rustix indexes past
+  `sun_path` and panics. For a 107-byte path, `SocketAddrUnix::path_bytes`
+  returns the terminating NUL as part of the path. A `SocketAddrUnix` that
+  rustix itself built from a 108-byte path panics the same way when converted
+  back from `SocketAddrAny`.
+- **Mitigation:** the classic inet driver never reads an address back out of
+  rustix. It reads `getsockname`, `getpeername` and a datagram's source as raw
+  `struct sockaddr` bytes through `dreamvm-bif-inet`'s FFI seam
+  (`socket_name`, `peer_name`, `recv_datagram_with_controls`) and keeps them in
+  its own `Addr`; rustix sees an address only on its way into `bind`,
+  `connect` or `sendto`. A reported path ends at its first NUL within the
+  reported length, as in `inet_get_address`, so a peer bound to a full path by
+  a non-BEAM program is named with all 108 bytes. `accept` needs no change:
+  rustix's `accept_with` passes no address buffer. The driver still refuses to
+  bind or connect a 108-byte path, as `inet_set_address` does. The socket NIF
+  reads addresses through socket2's `SockAddr`, which keeps the raw storage.
+- **Upstream:** worth reporting; see the rustix entry in
+  [Upstream issues](upstream-issues.md).
 - **Authority:** pinned `inet_drv.c`'s `inet_set_address` and
   `inet_get_address`; rustix `backend/linux_raw/net/read_sockaddr.rs`.
-- **Test:** `inet::addr::tests::a_local_path_must_leave_room_for_its_nul` in
-  `dreamvm-port`.
+- **Test:** `inet::addr::tests::a_local_path_must_leave_room_for_its_nul`,
+  `inet::tcp::tests::a_peer_path_that_fills_sun_path_is_reported_whole` and
+  `inet::udp::tests::a_source_path_that_fills_sun_path_is_reported_whole` in
+  `dreamvm-port`; `crates/dreamvm-cli/tests/dream_inet_local_full_path_diff.rs`
+  against the pinned OTP.

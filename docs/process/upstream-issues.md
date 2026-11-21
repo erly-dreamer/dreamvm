@@ -39,6 +39,31 @@ stronger safe signature and compile-checks rejection of the captured-local
 case. The unchecked helper remains outside DREAM's safe shim. Report this
 upstream with the reduced compile example and proposed higher-ranked signature.
 
+## rustix
+
+### `SocketAddrUnix` conversion panics on a path that fills `sun_path`
+
+- **Project / module:** `bytecodealliance/rustix`,
+  `src/backend/linux_raw/net/read_sockaddr.rs::read_sockaddr_unix`
+- **Found while:** reading peer names in DREAM's classic inet driver.
+- **Status:** noted
+- **Reference release:** rustix 1.1.4; still present in 1.1.6
+
+Linux lets `bind(2)` take a filesystem path of all 108 `sun_path` bytes with
+no NUL. `getsockname(2)` and `getpeername(2)` then report an address length of
+111, one past `sockaddr_un`, because the kernel stores the NUL it adds after
+`sun_path`. `SocketAddrUnix::try_from(SocketAddrAny)` assumes the NUL lies
+inside `sun_path`: it indexes `sun_path[108]` and panics in safe code on a
+valid kernel-reported address. A `SocketAddrUnix::new` of the same 108-byte
+path, which rustix accepts, also panics when converted to `SocketAddrAny` and
+back, at the `assert_eq!` on the byte before the reported end. Reduced
+reproduction: bind a datagram socket to a 108-byte path built with
+`SocketAddrUnix::new`, then convert `rustix::net::getsockname`'s result with
+`SocketAddrUnix::try_from`. Reading the path up to the first NUL within
+`min(len - offsetof(sun_path), sizeof(sun_path))` bytes, as `inet_drv.c`
+does, would fix both. DREAM reads these addresses itself; see
+[Upstream footguns](upstream-footguns.md).
+
 ## Erlang/OTP
 
 ### `erlang:match_spec_test/3` crashes the emulator on two trace-dialect inputs

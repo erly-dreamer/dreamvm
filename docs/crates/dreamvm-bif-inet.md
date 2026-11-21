@@ -68,7 +68,8 @@ via `dreamvm_bif_inet::core_bif_link_anchor()`.
 - **`src/core_inet/ioctl.rs`**: `prim_socket:nif_ioctl/2,3,4`, decoding
   interface names, addresses, and flag maps and encoding OTP's results.
 - **`src/raw_sockopt.rs` and `src/net_nif.rs`**: narrow ADR 0021 FFI seams for
-  raw `setsockopt`/`getsockopt` byte buffers, `recvmsg`/`recvmmsg`/`sendmsg`/
+  raw `setsockopt`/`getsockopt` byte buffers, `getsockname`/`getpeername`
+  address bytes, `recvmsg`/`recvmmsg`/`sendmsg`/
   `sendmmsg` with control-message headers, interface `ioctl` requests, and
   POSIX `getnameinfo`,
   `getservbyname`, `getservbyport`, and `getifaddrs` queries.
@@ -102,7 +103,11 @@ semantics:
 only in two necessary-FFI modules (ADR 0021):
 
 - `src/raw_sockopt.rs`: arbitrary-payload `setsockopt(2)` and `getsockopt(2)`
-  calls using `BorrowedFd` ordinals and bounded byte slices, and the
+  calls using `BorrowedFd` ordinals and bounded byte slices, `getsockname(2)`
+  and `getpeername(2)` into zeroed `sockaddr_storage` (rustix's safe wrappers
+  hand back a `SocketAddrAny` whose Unix-domain conversion panics on a path
+  that fills `sun_path`, and socket2 exposes the bytes only through a raw
+  pointer), and the
   `recvmsg(2)`, `recvmmsg(2)`, `sendmsg(2)`, and `sendmmsg(2)` calls with their
   `cmsghdr` layout, `ioctl(2)` with `struct ifreq`, `int`, and
   `struct ifconf` arguments, and the `dup` and non-owning wrap of a

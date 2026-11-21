@@ -97,9 +97,6 @@ is no longer seeded. Open items:
   `gen_tcp_socket_SUITE` overruns its budget on a loaded host, its `socket`
   group (the NIF backend) being the slow part; that is host load, not the
   driver.
-- A peer bound to a 108-byte local path by a non-BEAM program panics rustix's
-  `getpeername` conversion (see the rustix entry in `upstream-footguns.md`).
-  Reading `AF_UNIX` names without that conversion closes it.
 
 <a id="1-the-interop-buildout"></a>
 

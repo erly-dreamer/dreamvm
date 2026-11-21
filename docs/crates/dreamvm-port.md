@@ -77,8 +77,13 @@ execution and in-VM linked-in drivers over
     `dreamvm_bif_erlang::decode_packet`, the parser behind
     `erlang:decode_packet/3`.
   - A local address request follows `inet_set_address`: a path must leave a
-    byte of `sun_path` for its NUL, while an abstract name may fill it. A local
-    address in a reply ends at its first NUL, as `inet_get_address` reads it.
+    byte of `sun_path` for its NUL, while an abstract name may fill it.
+    Addresses the kernel reports (the socket and peer names and a datagram's
+    source) are read as raw `struct sockaddr` bytes through `dreamvm-bif-inet`
+    and kept in the driver's own `Addr`, never in rustix's `SocketAddrUnix`,
+    which panics on a path with no NUL. A reported local path ends at its first
+    NUL within the reported length, as `inet_get_address` reads it, so a peer
+    bound to a full 108-byte path by another program is named with all of it.
   - A command's caller tag is any external term and is echoed in
     `{inet_reply, S, Status, Tag}`. As `inet_drv.c` does, the port keeps the
     tag's bytes and decodes them when it replies (`ERL_DRV_EXT2TERM`), through
@@ -132,6 +137,25 @@ execution and in-VM linked-in drivers over
   - The pinned OTP loads this driver through `erl_ddll`; DREAM links it in and
     `erl_ddll:load_driver/2` answers `{error, no_ddll_available}`, which `dbg`
     ignores before opening the port.
+- **`TraceFileDriver` (`trace_file`)**:
+  - Implements `runtime_tools`' `trace_file_drv` (`dbg:trace_port(file, _)`),
+    linked in like `trace_ip_drv`. The start command is
+    `"trace_file_drv n <Filename>"`, or `"trace_file_drv w <Size> <Cnt> <Time>
+    <Tail> n <Filename>"` for a wrapping log, scanned as the C driver's
+    `sscanf` does. Each message is written as `<<0, Size:32, Term/binary>>`
+    through the C driver's 64 KiB buffer, which is written out when it fills,
+    on `port_control(Port, $f, [])` (answering `[0]`), on a move to the next
+    file, and on close.
+  - A wrapping log counts its files through `0..=Cnt` at byte `Tail` of the
+    name, moves on when the file reaches `Size` bytes or every `Time`
+    milliseconds (a timer thread), and from the `Cnt`th move deletes the oldest
+    file each time, as `wrap_file` does.
+  - A failed write ends the port with the POSIX error. A failed timed move or
+    flush ends it from another thread, since the table may hold the port's
+    lock while it calls the driver.
+  - An existing special file is refused with `einval`, where OTP opens it:
+    the open runs in the calling process's turn, and a FIFO would block a
+    scheduler thread.
 - **`OsReadFraming` (`read_framing`)**:
   - Fallibly prepares raw, 1/2/4-byte big-endian packet, and CRLF-aware
     `{eol | noeol, Line}` framed chunks from incremental OS reads.
