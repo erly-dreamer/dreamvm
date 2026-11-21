@@ -156,7 +156,11 @@ flagged inside a row is tracked in `backlog.md`.
   by matching, `binary_part/3`, `split_binary/2` or `list_to_bitstring/1`, is
   extracted as OTP's `erts_build_sub_bitstring` extracts it, and
   `binary:referenced_byte_size/1` agrees. Whole-byte binaries have OTP's
-  size. Closing this needs a heap binary that carries a bit length.
+  size. When a test needs OTP's size here, the route is the OTP-size accounting
+  on `RegionOwner`, made signed so that a term DREAM stores larger reports OTP's
+  smaller size, as references report their larger one. A heap binary that
+  carries a bit length would change every binary BIF, the `bs_*` instructions
+  and the JIT, and needs its own design.
 
 - **Signal handling reductions.** As in OTP, the non-message signals a process
   handled since it last ran cost it `cnt / 4 + 1` reductions of its next slice,
