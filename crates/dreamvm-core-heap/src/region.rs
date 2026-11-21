@@ -21,7 +21,7 @@ use dreamvm_core_word::{
 use crate::cold_resources::{ColdCustodyTable, ColdRef, cold_handle_key};
 use crate::literal_pool::{LiteralPool, LiteralSnapshot};
 use crate::origin_alloc::{Binary, OriginAlloc, Processes};
-use crate::term_size::otp_extra_words;
+use crate::otp_extent::OtpExtent;
 
 const NO_FREE_BIN: u32 = u32::MAX;
 /// A process's initial binary virtual heap, in bytes: `BIN_VH_MIN_SIZE`, the 46422
@@ -1344,6 +1344,7 @@ pub struct YoungMark {
     len: usize,
     capacity: usize,
     fragment_words: usize,
+    fragment_otp_surplus: u32,
     bin_vheap_young: usize,
     needs_gc: bool,
     gc_count: u32,
@@ -1370,23 +1371,16 @@ pub struct RegionOwner {
     pub young_top: usize,
     /// Words of `young[..young_top]` that sit in heap fragments rather than the block.
     pub fragment_words: usize,
-    /// `young_top` as the last collection left it (OTP's `high_water`): the words
-    /// below it survived a collection, so the next minor collection promotes them.
+    /// Where the last collection's survivors end (OTP's `high_water`), less those
+    /// only an off-heap queue's unread messages reach, which OTP keeps in message
+    /// fragments: the next minor collection promotes the words below it.
     pub young_mature_limit: usize,
-    /// The mature size OTP measures at its next minor collection (`high_water`, in
-    /// OTP's words): the survivors of the last collection at OTP's object sizes, less
-    /// those only an off-heap queue's unread messages reach, which OTP keeps outside
-    /// its heap. It saturates at `u32::MAX` words, keeping the actor record small.
-    pub young_mature_otp_words: u32,
     pub spare_young: ProcWordVec,
     pub old: ProcWordVec,
     pub old_top: usize,
-    /// Old-heap words OTP's layout takes beyond `old_top` for the literals a
-    /// copy-literals collection copied there: OTP's copies can be larger (an off-heap
-    /// binary reference is eight words, DREAM's two). Only accounting, read through
-    /// [`Self::old_heap_words`]; the full sweep that drops the copies clears it. It
-    /// saturates at `u32::MAX` words, keeping the actor record small.
-    pub old_otp_extra: u32,
+    /// The words OTP's layout takes beyond the physical ones, by region
+    /// ([`crate::otp_extent`]).
+    pub(crate) otp: OtpExtent,
     pub lit: LiteralSnapshot,
     pub bins: OffHeapBinTable,
     pub cold: ColdCustodyTable,
@@ -1431,11 +1425,10 @@ impl RegionOwner {
             young_top: 0,
             fragment_words: 0,
             young_mature_limit: 0,
-            young_mature_otp_words: 0,
             spare_young: alloc_zeroed_proc_vec(young_cap),
             old: alloc_zeroed_proc_vec(old_cap),
             old_top: 0,
-            old_otp_extra: 0,
+            otp: OtpExtent::default(),
             lit,
             bins: OffHeapBinTable::new(),
             cold: ColdCustodyTable::new(),
@@ -1625,6 +1618,7 @@ impl RegionOwner {
             len: self.young.len(),
             capacity: self.young.capacity(),
             fragment_words: self.fragment_words,
+            fragment_otp_surplus: self.otp.fragment_surplus(),
             bin_vheap_young: self.bin_vheap_young,
             needs_gc: self.needs_gc,
             gc_count: self.gc_count,
@@ -1642,6 +1636,7 @@ impl RegionOwner {
         self.young.truncate(mark.len);
         self.young.shrink_to(mark.capacity);
         self.fragment_words = mark.fragment_words;
+        self.otp.rewind_fragment(mark.fragment_otp_surplus);
         self.bin_vheap_young = mark.bin_vheap_young;
         self.needs_gc = mark.needs_gc;
         true
@@ -1679,14 +1674,6 @@ impl RegionOwner {
     #[inline(always)]
     pub fn old_used(&self) -> usize {
         self.old_top
-    }
-
-    /// The old heap's used words as OTP counts them (`OLD_HTOP - OLD_HEAP`): what
-    /// `process_info` reports and what bounds the room a minor collection promotes
-    /// into.
-    #[inline(always)]
-    pub fn old_heap_words(&self) -> usize {
-        self.old_top + self.old_otp_extra as usize
     }
 
     #[inline(always)]
@@ -1981,7 +1968,7 @@ impl RegionOwner {
         // never sees them. They survive the collection, and the magic references
         // they alone hold charge nothing until a collection after their receive.
         let mut young_scan: usize = 0;
-        let mut mature_otp_words: usize = 0;
+        let mut kept_top: usize = 0;
         for uncharged_pass in [false, true] {
             // Phase 1: Relocate root set.
             for (index, root) in roots.iter_mut().enumerate() {
@@ -2071,9 +2058,6 @@ impl RegionOwner {
                                 &mut stats,
                             );
                         }
-                        if !uncharged_pass {
-                            mature_otp_words += otp_extra_words(w0.0) as usize;
-                        }
                         young_scan += layout.total_words;
                     }
                 }
@@ -2146,15 +2130,14 @@ impl RegionOwner {
                             );
                         }
                         if !uncharged_pass {
-                            self.old_otp_extra =
-                                self.old_otp_extra.saturating_add(otp_extra_words(w0.0));
+                            self.otp.promote(w0.0);
                         }
                         old_scan += layout.total_words;
                     }
                 }
             }
             if !uncharged_pass {
-                mature_otp_words += to_top;
+                kept_top = to_top;
             }
         }
 
@@ -2169,8 +2152,10 @@ impl RegionOwner {
         self.spare_young = core::mem::replace(&mut self.young, to_space);
         self.young_top = to_top;
         self.fragment_words = 0;
-        self.young_mature_limit = to_top;
-        self.young_mature_otp_words = u32::try_from(mature_otp_words).unwrap_or(u32::MAX);
+        // What only an off-heap queue's unread messages reach is OTP's message
+        // fragments, not heap data, so the next minor collection keeps it young.
+        self.young_mature_limit = kept_top;
+        self.otp.collected(false);
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
         self.gc_count = self.gc_count.wrapping_add(1);
 
@@ -2261,7 +2246,7 @@ impl RegionOwner {
         // As in a minor collection, an off-heap queue's unread messages charge none of
         // the magic references only they hold.
         let mut scan: usize = 0;
-        let mut mature_otp_words: usize = 0;
+        let mut kept_top: usize = 0;
         for uncharged_pass in [false, true] {
             for (index, root) in roots.iter_mut().enumerate() {
                 if uncharged.contains(&index) != uncharged_pass {
@@ -2338,14 +2323,11 @@ impl RegionOwner {
                             &mut stats,
                         );
                     }
-                    if !uncharged_pass {
-                        mature_otp_words += otp_extra_words(w0.0) as usize;
-                    }
                     scan += layout.total_words;
                 }
             }
             if !uncharged_pass {
-                mature_otp_words += to_top;
+                kept_top = to_top;
             }
         }
 
@@ -2370,10 +2352,10 @@ impl RegionOwner {
         self.fragment_words = 0;
         // Every survivor of a full sweep is mature: the next minor collection
         // promotes it (`p->high_water = HEAP_TOP(p)` in erl_gc.c `major_collection`).
-        self.young_mature_limit = to_top;
-        self.young_mature_otp_words = u32::try_from(mature_otp_words).unwrap_or(u32::MAX);
+        // An off-heap queue's unread messages are OTP's fragments, not heap data.
+        self.young_mature_limit = kept_top;
+        self.otp.collected(true);
         self.old_top = 0;
-        self.old_otp_extra = 0;
         self.bin_vheap_young = surviving_vheap_young;
         self.bin_vheap_old = 0;
         self.needs_gc = false;

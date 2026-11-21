@@ -1,0 +1,228 @@
+//! OTP-size accounting for a process heap.
+//!
+//! Some of DREAM's heap objects are smaller than OTP's, which programs can observe
+//! through heap sizes. A flatmap or heap binary has no size word, an off-heap binary
+//! reference is two words where OTP has eight (an `ErlSubBits` over a `BinRef`), and
+//! a reference or magic reference is two words where OTP has three. OTP's heap sizes
+//! are visible to programs: `process_info` and `garbage_collection_info` report them,
+//! `max_heap_size` limits them, and they decide whether a minor collection promotes
+//! or falls back to a full sweep, and how large the next heap block is.
+//!
+//! [`OtpExtent`] keeps, beside the physical words, how many more words OTP's layout
+//! takes in each region. Every OTP-visible size reads the region through the
+//! [`RegionOwner`] methods below, so no padding words are ever written to the heap.
+//!
+//! Each surplus belongs to the region holding the objects. A collection clears the
+//! surplus of every region it empties and measures again what it copies, one object
+//! at a time ([`otp_extra_words`]). So an object moving from a fragment to the young
+//! heap, or from the young heap to the old one, is counted once, in the region it
+//! moves to. A literal copy's surplus on the old heap stays until the full sweep that
+//! drops it. Data a minor collection promotes adds its own surplus alongside it.
+//!
+//! OTP's mature size (`high_water - heap_start`) is not stored. It is the region
+//! below `young_mature_limit` at OTP's sizes, measured when asked. That region
+//! holds only what the last collection kept from outside an off-heap queue's unread
+//! messages, which OTP keeps off its heap.
+//!
+//! Each stored count saturates at `u32::MAX` words (32 GiB). That keeps the actor
+//! record within its size budget.
+
+use dreamvm_core_word::{RawWord, TAG_HEADER, TAG_MASK};
+
+use crate::region::{RegionOwner, decode_header_layout};
+use crate::term_size::{TermWords, otp_extra_words, otp_terms_words};
+
+/// The words OTP's layout of a process heap takes beyond DREAM's, by region.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OtpExtent {
+    /// Beyond `fragment_words`, for the heap fragments made since the last collection.
+    fragment: u32,
+    /// Beyond `old_top`, for the old heap until the next full sweep.
+    old: u32,
+}
+
+fn saturate(words: usize) -> u32 {
+    u32::try_from(words).unwrap_or(u32::MAX)
+}
+
+impl OtpExtent {
+    /// The fragment surplus, kept with a [`crate::region::YoungMark`] so a rewind
+    /// returns it.
+    pub(crate) fn fragment_surplus(self) -> u32 {
+        self.fragment
+    }
+
+    pub(crate) fn rewind_fragment(&mut self, surplus: u32) {
+        self.fragment = surplus;
+    }
+
+    /// Records the surplus of an object a minor collection promoted to the old heap.
+    pub(crate) fn promote(&mut self, header: u64) {
+        self.old = self.old.saturating_add(otp_extra_words(header));
+    }
+
+    /// Ends a collection, which absorbed every fragment. A full sweep also empties
+    /// the old heap.
+    pub(crate) fn collected(&mut self, full: bool) {
+        self.fragment = 0;
+        if full {
+            self.old = 0;
+        }
+    }
+
+    /// Sets the old heap's surplus to OTP's `otp_words` for a literal copy made into
+    /// an empty old heap now holding `old_top` words.
+    pub(crate) fn literal_copies(&mut self, otp_words: usize, old_top: usize) {
+        self.old = saturate(otp_words.saturating_sub(old_top));
+    }
+}
+
+impl RegionOwner {
+    /// The words OTP's copy of `root` takes, as a send sizes a message
+    /// (`size_object_litopt`): shared subterms are counted each time they appear,
+    /// and literals not at all. To ask whether OTP's copy fits the heap, compare this
+    /// with the free room the placement saw.
+    pub fn otp_copy_words(&mut self, root: RawWord) -> usize {
+        self.with_heap_mut(|heap| otp_terms_words(heap, &[root], TermWords::Copied, usize::MAX))
+            .map_or(0, |(words, _)| words)
+    }
+
+    /// Charges `surplus` more words to the heap fragments, the part of OTP's copy
+    /// beyond the words DREAM's fragment holds (`otp_copy_words` less its
+    /// words). The next collection clears the charge when it absorbs the fragment.
+    pub fn charge_fragment_surplus(&mut self, surplus: usize) {
+        self.otp.fragment = self.otp.fragment.saturating_add(saturate(surplus));
+    }
+
+    /// The heap fragments' words as OTP counts them (`MBUF_SIZE`): what
+    /// `garbage_collection_info` reports as `mbuf_size`, and what a process compares
+    /// with its free heap room to decide whether to collect.
+    #[inline(always)]
+    pub fn fragment_otp_words(&self) -> usize {
+        self.fragment_words + self.otp.fragment as usize
+    }
+
+    /// The young generation's used words, heap block and fragments, as OTP counts
+    /// them: the young usage a collection sizes its next heap block from.
+    #[inline(always)]
+    pub fn young_otp_words(&self) -> usize {
+        self.young_top + self.otp.fragment as usize
+    }
+
+    /// The old heap's used words as OTP counts them (`OLD_HTOP - OLD_HEAP`). This is
+    /// the `old_heap_size` that `garbage_collection_info` reports, and what limits the
+    /// room a minor collection can promote into.
+    #[inline(always)]
+    pub fn old_heap_words(&self) -> usize {
+        self.old_top + self.otp.old as usize
+    }
+
+    /// OTP's mature size (`high_water - heap_start`): the `recent_size` that
+    /// `garbage_collection_info` reports.
+    #[must_use]
+    pub fn mature_otp_words(&self) -> usize {
+        self.mature_otp_words_upto(usize::MAX)
+    }
+
+    /// Whether OTP's mature data fits in `room` old-heap words, which a minor
+    /// collection needs to promote it (`minor_collection`, erl_gc.c). No DREAM
+    /// object is under a quarter of OTP's size, so the region is measured only when
+    /// `room` is under four times its words, and only until it passes `room`.
+    #[must_use]
+    pub fn mature_fits_otp(&self, room: usize) -> bool {
+        let limit = self.young_mature_limit;
+        limit <= room && (room / 4 >= limit || self.mature_otp_words_upto(room) <= room)
+    }
+
+    /// OTP's size of `young[..young_mature_limit]`, a region a collection left
+    /// packed, measured until it passes `cap`.
+    fn mature_otp_words_upto(&self, cap: usize) -> usize {
+        let region = &self.young[..self.young_mature_limit];
+        let mut words = region.len();
+        let mut at = 0;
+        while at < region.len() && words <= cap {
+            let first = region[at].0;
+            if (first & TAG_MASK) == TAG_HEADER
+                && let Some(layout) = decode_header_layout(first)
+            {
+                words += otp_extra_words(first) as usize;
+                at += layout.total_words;
+            } else {
+                at += 2;
+            }
+        }
+        words
+    }
+
+    /// The heap block, fragments and old heap block as OTP counts them: the process's
+    /// `total_heap_size` (`process_info_aux`, erl_bif_info.c).
+    #[inline(always)]
+    pub fn total_heap_otp_words(&self) -> usize {
+        self.heap_block_words() + self.fragment_otp_words() + self.old.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dreamvm_core_word::{SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE};
+
+    use super::*;
+
+    #[test]
+    fn surpluses_follow_objects_between_regions_once() {
+        let mut heap = RegionOwner::with_capacity(64, 0);
+        heap.young[..3].copy_from_slice(&[
+            RawWord::tuple_header(2),
+            RawWord::atom(1),
+            RawWord::atom(2),
+        ]);
+        let keys = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0);
+        let at = 3;
+        heap.young[at..at + 4].copy_from_slice(&[
+            RawWord::flatmap_header(2, 0),
+            keys,
+            RawWord::small(1),
+            RawWord::small(2),
+        ]);
+        heap.young_top = at + 4;
+        let mut roots = [RawWord::direct(TAG_BOXED, SPACE_YOUNG, at)];
+        heap.collect_full(&mut roots, None, false);
+
+        // A three-word keys tuple and a four-word flatmap; OTP's flatmap also holds
+        // its size.
+        assert_eq!(heap.young_mature_limit, 7);
+        assert_eq!(heap.mature_otp_words(), 8);
+        assert!(heap.mature_fits_otp(8));
+        assert!(!heap.mature_fits_otp(7));
+
+        // A fragment whose OTP copy takes two more words than DREAM's three.
+        let at = heap.young_top;
+        heap.reserve_fragment(3);
+        heap.young[at..at + 3].copy_from_slice(&[
+            RawWord::tuple_header(2),
+            RawWord::nil(),
+            RawWord::nil(),
+        ]);
+        heap.young_top += 3;
+        heap.charge_fragment_surplus(2);
+        assert_eq!(heap.fragment_otp_words(), 5);
+        assert_eq!(heap.young_otp_words(), heap.young_top + 2);
+        assert_eq!(
+            heap.total_heap_otp_words(),
+            heap.young.len() + 2 + heap.old.len()
+        );
+
+        // The minor collection absorbs the fragment and promotes the map, which
+        // takes its surplus to the old heap; nothing is counted twice.
+        heap.collect_minor(&mut roots, None);
+        assert_eq!(roots[0].ptr_space(), SPACE_OLD);
+        assert_eq!(heap.fragment_otp_words(), 0);
+        assert_eq!(heap.old_top, 7);
+        assert_eq!(heap.old_heap_words(), 8);
+        assert_eq!(heap.mature_otp_words(), 0);
+
+        heap.collect_full(&mut roots, None, false);
+        assert_eq!(heap.old_heap_words(), 0);
+        assert_eq!(heap.mature_otp_words(), 8);
+    }
+}

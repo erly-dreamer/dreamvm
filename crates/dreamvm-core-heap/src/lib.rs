@@ -108,6 +108,8 @@ pub mod literal_release;
 #[forbid(unsafe_code)]
 pub mod match_spec;
 #[forbid(unsafe_code)]
+pub mod otp_extent;
+#[forbid(unsafe_code)]
 pub mod persistent_term;
 #[forbid(unsafe_code)]
 pub mod region;

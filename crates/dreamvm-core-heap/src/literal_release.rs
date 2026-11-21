@@ -406,7 +406,7 @@ impl RegionOwner {
     }
 
     /// Accounts the copies in `copies`, made from `old_top == 0`, at the words OTP's
-    /// copies of the same objects take (`old_otp_extra`). OTP's old heap then reports
+    /// copies of the same objects take (the old heap's [`crate::otp_extent`] surplus). OTP's old heap then reports
     /// those words, and its free room, which decides whether a later minor
     /// collection promotes into it or falls back to a full sweep
     /// (`minor_collection`, erl_gc.c), follows OTP's.
@@ -414,8 +414,7 @@ impl RegionOwner {
         let otp_words = self
             .with_heap_mut(|heap| otp_terms_words(heap, &copies, TermWords::Shared, usize::MAX))
             .map_or(0, |(words, _)| words);
-        self.old_otp_extra =
-            u32::try_from(otp_words.saturating_sub(self.old_top)).unwrap_or(u32::MAX);
+        self.otp.literal_copies(otp_words, self.old_top);
     }
 }
 

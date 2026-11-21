@@ -6786,7 +6786,7 @@ fn eval_one_process_info_item(
             "heap_size" => RawWord::small(env.heap.heap_block_words() as i64),
             // The heap block, the old heap block and the fragments (`process_info_aux`,
             // erl_bif_info.c).
-            "total_heap_size" => RawWord::small(total_heap_words(env.heap) as i64),
+            "total_heap_size" => RawWord::small(env.heap.total_heap_otp_words() as i64),
             "stack_size" => RawWord::small(env.stack_words() as i64),
             "garbage_collection" => {
                 let (min_bv, min_h) = env
@@ -7099,11 +7099,8 @@ fn eval_one_process_info_item(
             "backtrace" => crate::beam_ops::alloc_binary_gc(env, b"").unwrap_or(RawWord::nil()),
             "memory" => {
                 let stack_w = env.stack_words();
-                let comb = env
-                    .heap
-                    .young
-                    .len()
-                    .max(next_otp_heap_size(env.heap.young_top + stack_w));
+                let comb = (env.heap.heap_block_words() + env.heap.fragment_otp_words())
+                    .max(next_otp_heap_size(env.heap.young_otp_words() + stack_w));
                 RawWord::small(((comb + env.heap.old_heap_words()) * 8) as i64)
             }
             "min_heap_size" => RawWord::small(
@@ -8642,8 +8639,10 @@ impl SchedulerShard {
             0
         };
         ps.cur_mfa_packed.store(cur_mfa, Ordering::Release);
-        ps.total_heap_words
-            .store(total_heap_words(&actor.exec.heap) as u64, Ordering::Release);
+        ps.total_heap_words.store(
+            actor.exec.heap.total_heap_otp_words() as u64,
+            Ordering::Release,
+        );
         ps.minor_gc_count
             .store(actor.exec.heap.minor_gc_count as u64, Ordering::Release);
         ps.msg_queue_len.store(
@@ -13742,20 +13741,14 @@ fn collect_on_request(
 ) -> Option<(usize, bool, Vec<KernelTurnEvent>)> {
     let ((reclaimed, killed), events) = with_signal_env(actor, &mut scope, |env, kctx| {
         clear_x_regs_at_wait(env);
-        let before = env.heap.young_top + env.heap.old_heap_words();
+        let before = env.heap.young_otp_words() + env.heap.old_heap_words();
         crate::trace_ops::run_gc_with_trace(env, Some(kctx), |e| {
             crate::interp::gc_on_request(e, major);
         });
-        let after = env.heap.young_top + env.heap.old_heap_words();
+        let after = env.heap.young_otp_words() + env.heap.old_heap_words();
         (before.saturating_sub(after), exceeds_max_heap_kill(env))
     })?;
     Some((reclaimed, killed, events))
-}
-
-/// `process_info(_, total_heap_size)`: the heap block and its fragments plus the old
-/// heap block (`process_info_aux`, erl_bif_info.c).
-fn total_heap_words(heap: &RegionOwner) -> usize {
-    heap.young.len() + heap.old.len()
 }
 
 /// Writes a scheduled BEAM process's stack dump for `process_display/2`.

@@ -103,8 +103,8 @@ pub(crate) fn gc_info_values(heap: &RegionOwner, stack_words: usize) -> [usize; 
     [
         heap.old.len(),
         heap.heap_block_words(),
-        heap.fragment_words,
-        heap.young_mature_limit,
+        heap.fragment_otp_words(),
+        heap.mature_otp_words(),
         stack_words,
         heap.old_heap_words(),
         heap.heap_top_words(),
@@ -128,7 +128,7 @@ pub(crate) fn max_heap_size_report(
         .as_ref()
         .and_then(|cold| cold.max_heap_reached)
         .unwrap_or(MaxHeapReached {
-            total_words: heap.young.len() + heap.old.len(),
+            total_words: heap.total_heap_otp_words(),
             new_heap_words: 0,
             new_old_heap_words: 0,
         });

@@ -1359,7 +1359,7 @@ pub fn charge_bif_call(
 /// fragments now exceed the heap's free space (`ERTS_IS_GC_AFTER_BIF_DESIRED`,
 /// erl_gc.h, checked after each BIF call).
 fn bif_fragment_wants_gc(heap: &RegionOwner, stack_words: usize) -> bool {
-    heap.heap_free_words(stack_words) < heap.fragment_words
+    heap.heap_free_words(stack_words) < heap.fragment_otp_words()
 }
 
 pub enum FastJitBifOutcome {

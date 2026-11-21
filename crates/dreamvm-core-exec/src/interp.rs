@@ -99,7 +99,7 @@ impl<'code> InterpTurnEnv<'_, 'code> {
     #[inline]
     pub fn gc_desired(&self) -> bool {
         self.heap.needs_gc
-            || self.heap.heap_free_words(self.stack_words()) < self.heap.fragment_words
+            || self.heap.heap_free_words(self.stack_words()) < self.heap.fragment_otp_words()
     }
 
     /// Delivers `payload` as a message to this process: onto its heap when it fits
@@ -2168,13 +2168,13 @@ fn gc_turn_roots_impl(
     // with no mature data, OTP's `minor_collection` allocates no old heap and
     // falls back to a full sweep too.
     let full_requested = full_gc || env.heap.minor_gc_count as usize >= fullsweep_after(env);
-    let usage = env.heap.young_top + overflow.map_or(0, |ov| ov.words.len());
+    let usage = env.heap.young_otp_words() + overflow.map_or(0, |ov| ov.words.len());
     // Hibernation has discarded the stack, return address included.
     let return_address = caller == GcCaller::Code && !shrink_to_live;
     let stack_words = env.stack_words() + usize::from(return_address);
     let min_heap = process_min_heap_size(env);
     let gc_tracers = crate::trace_ops::gc_tracers(env);
-    let words_before = env.heap.young_top + env.heap.old_heap_words();
+    let words_before = env.heap.young_otp_words() + env.heap.old_heap_words();
     let bin_vheap_before = env.heap.bin_vheap_young;
     let max_heap = env
         .cold_suspended
@@ -2341,7 +2341,8 @@ fn gc_turn_roots_impl(
     if let Some(since) = msacc_since {
         dreamvm_core_actor::kernel::msacc_turn::record_gc(since.elapsed());
     }
-    let reclaimed = words_before.saturating_sub(env.heap.young_top + env.heap.old_heap_words());
+    let reclaimed =
+        words_before.saturating_sub(env.heap.young_otp_words() + env.heap.old_heap_words());
     if let Some(cs) = env.code_server {
         cs.record_garbage_collection(reclaimed as u64);
     }
@@ -2574,7 +2575,7 @@ fn minor_max_heap_reach(
     need: usize,
     min_heap: usize,
 ) -> MaxHeapReached {
-    let new_old_heap_words = if heap.old.is_empty() && heap.young_mature_otp_words != 0 {
+    let new_old_heap_words = if heap.old.is_empty() && heap.young_mature_limit != 0 {
         heap_size_step_after(usage)
     } else {
         0
@@ -2666,7 +2667,7 @@ fn heap_size_step_after(words: usize) -> usize {
 /// heap has mature data and none exists, has room for that mature data
 /// (`minor_collection`, erl_gc.c). Otherwise OTP runs a full sweep instead.
 fn old_generation_takes_mature(heap: &mut RegionOwner, young_usage: usize) -> bool {
-    let mature = heap.young_mature_otp_words as usize;
+    let mature = heap.young_mature_limit;
     if heap.old.is_empty() && mature != 0 {
         // OTP sizes the first old heap one step past the young usage, which
         // reduces later full sweeps.
@@ -2674,7 +2675,7 @@ fn old_generation_takes_mature(heap: &mut RegionOwner, young_usage: usize) -> bo
             .resize(heap_size_step_after(young_usage), RawWord(0));
     }
     !heap.old.is_empty()
-        && mature <= heap.old.len().saturating_sub(heap.old_heap_words())
+        && heap.mature_fits_otp(heap.old.len().saturating_sub(heap.old_heap_words()))
         && heap.bin_old_vheap_limit > heap.bin_vheap_old
 }
 

@@ -21,6 +21,7 @@ use core::fmt;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering as AtomicOrd};
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, DefaultHasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -252,9 +253,13 @@ impl CustodyEntry {
 /// handle object marks its entry, promotion sets `in_old`, and the sweep drops unmarked
 /// young entries; a full GC also clears `in_old`. Dropping the table (process exit) drops
 /// every carrier.
+///
+/// The keys are handle identities the VM assigns, not program-chosen values, so the
+/// table hashes them with fixed keys: no per-table random state, which keeps the
+/// actor record within its size budget.
 #[derive(Default)]
 pub struct ColdCustodyTable {
-    entries: HashMap<u64, CustodyEntry>,
+    entries: HashMap<u64, CustodyEntry, BuildHasherDefault<DefaultHasher>>,
 }
 
 impl ColdCustodyTable {

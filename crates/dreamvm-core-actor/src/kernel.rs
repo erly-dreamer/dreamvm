@@ -4751,14 +4751,25 @@ pub fn collect_for_request(
     dir: &PidSlotDirectory,
 ) -> usize {
     let heap = &actor.exec.heap;
-    let before = heap.young_top + heap.old_heap_words();
+    let before = heap.young_otp_words() + heap.old_heap_words();
+    let old_before = heap.old_top;
     if major {
         let _ = actor.collect_full_all(None, false);
     } else {
         let _ = actor.collect_minor_all(None);
     }
-    let heap = &actor.exec.heap;
-    let reclaimed = before.saturating_sub(heap.young_top + heap.old_heap_words());
+    let heap = &mut actor.exec.heap;
+    let reclaimed = before.saturating_sub(heap.young_otp_words() + heap.old_heap_words());
+    // The live words it left, the mature ones a minor collection moved to the
+    // old heap included (`gc_cost`, erl_gc.c); neither resizes the block.
+    let live = if major {
+        heap.young_top + heap.old_top
+    } else {
+        heap.young_top + (heap.old_top - old_before)
+    };
+    heap.gc_reductions = heap
+        .gc_reductions
+        .saturating_add(dreamvm_core_heap::gc_cost(live, 0));
     let _ = dir.send_signal(
         requester,
         SignalEnvelope::Message {
