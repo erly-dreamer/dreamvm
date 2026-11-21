@@ -5229,8 +5229,13 @@ fn eval_process_flag(
     }
 }
 
-/// Trap payload of a process parked on another process's `process_info` reply.
-const PROCESS_INFO_WAIT_TRAP: u64 = u64::from_be_bytes(*b"PINFWAIT");
+/// Trap payload of a process parked on another process's `process_info` or
+/// `trace_info` reply.
+pub(crate) const PROCESS_INFO_WAIT_TRAP: u64 = u64::from_be_bytes(*b"PINFWAIT");
+
+/// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks for
+/// `trace_info(Pid, Item)` rather than `process_info/1,2`.
+pub(crate) const TRACE_INFO_ASK: u8 = 0;
 
 fn eval_process_info(
     env: &mut InterpTurnEnv<'_, '_>,
@@ -10928,16 +10933,20 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: ProcessInf
             total_reds_base: actor.hot.total_reds,
             turn_budget: 0,
         };
-        let result = compute_process_info(
-            &mut env,
-            &mut kctx,
-            pc,
-            0,
-            pid,
-            ask.arity,
-            items_w,
-            self_status,
-        );
+        let result = if ask.arity == TRACE_INFO_ASK {
+            crate::trace_ops::answer_trace_info(&mut env, items_w)
+        } else {
+            compute_process_info(
+                &mut env,
+                &mut kctx,
+                pc,
+                0,
+                pid,
+                ask.arity,
+                items_w,
+                self_status,
+            )
+        };
         let reply = match result {
             Some(r) => {
                 let tup = alloc_tuple_gc(&mut env, &[RawWord::atom(ATOM_OK), r]);

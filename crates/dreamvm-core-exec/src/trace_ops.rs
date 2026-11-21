@@ -2373,6 +2373,72 @@ fn eval_trace_pattern(
     Ok(RawWord::small(matched as i64))
 }
 
+/// The running process's own `flags` or `tracer` for `session`, as
+/// `trace_info_pid` reports them: no flags and `[]` for an untraced process.
+pub(crate) fn own_trace_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    session: Option<i64>,
+    item: &str,
+) -> RawWord {
+    let (tflags, tracer) = env
+        .cold_suspended
+        .as_ref()
+        .and_then(|c| session_entry(c, session))
+        .unwrap_or((0, RawWord::nil()));
+    if item == "tracer" {
+        return tracer;
+    }
+    // `trace_info_pid` conses `ERTS_TFLAG__` in `erl_bif_trace.c` order, so the
+    // list reads back in the reverse of that order.
+    let pairs = [
+        (actor_trace_flags::TF_RUNNING_PROCS, "running_procs"),
+        (actor_trace_flags::TF_RETURN_TO, "return_to"),
+        (actor_trace_flags::TF_ARITY, "arity"),
+        (
+            actor_trace_flags::TF_GARBAGE_COLLECTION,
+            "garbage_collection",
+        ),
+        (actor_trace_flags::TF_EXITING, "exiting"),
+        (actor_trace_flags::TF_RUNNING, "running"),
+        (actor_trace_flags::TF_SET_ON_FIRST_LINK, "set_on_first_link"),
+        (actor_trace_flags::TF_SET_ON_LINK, "set_on_link"),
+        (
+            actor_trace_flags::TF_SET_ON_FIRST_SPAWN,
+            "set_on_first_spawn",
+        ),
+        (actor_trace_flags::TF_PROCS, "procs"),
+        (actor_trace_flags::TF_CALL, "call"),
+        (actor_trace_flags::TF_SET_ON_SPAWN, "set_on_spawn"),
+        (actor_trace_flags::TF_RECEIVE, "receive"),
+        (actor_trace_flags::TF_SEND, "send"),
+        (actor_trace_flags::TF_TS_MONO, "monotonic_timestamp"),
+        (
+            actor_trace_flags::TF_TS_STRICT,
+            "strict_monotonic_timestamp",
+        ),
+        (actor_trace_flags::TF_TS_NOW, "timestamp"),
+    ];
+    let mut list = RawWord::nil();
+    for &(bit, fname) in pairs.iter().rev() {
+        if (tflags & bit) != 0 {
+            let fa = RawWord::atom(atoms.intern(fname));
+            list = alloc_cons_gc(env, fa, list);
+        }
+    }
+    list
+}
+
+/// A process's answer to another's `trace_info(Pid, Item)`: the request is
+/// `{Item, Session | undefined}`.
+pub(crate) fn answer_trace_info(env: &mut InterpTurnEnv<'_, '_>, ask: RawWord) -> Option<RawWord> {
+    let atoms = env.atoms?;
+    let [item, session_w] = crate::cluster::tuple2_elements(env.heap, ask)?;
+    let item_name = atoms.resolve(item.as_atom()?)?;
+    let session = session_w.as_small();
+    Some(own_trace_info(env, atoms, session, &item_name))
+}
+
 /// `erts_internal:trace_info/3` for `session` (the legacy session for `None`):
 /// `Item` of a process, a port, `new_ports` or a function.
 fn eval_trace_info(
@@ -2477,74 +2543,62 @@ fn eval_trace_info(
     }
 
     if subj.as_pid().is_some() {
-        if subj != env.self_pid && !kctx.dir.is_alive(subj) {
+        // `trace_info_pid` answers only these two items for a process.
+        if !matches!(item_name.as_str(), "flags" | "tracer") {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        }
+        if subj == env.self_pid {
+            let value = own_trace_info(env, atoms, session, &item_name);
+            return Ok(alloc_tuple_gc(env, &[item, value]));
+        }
+        if !kctx.dir.is_alive(subj) {
             return Ok(RawWord::atom(ATOM_UNDEFINED));
         }
-        let (tflags, tracer) = if subj == env.self_pid {
-            env.cold_suspended
-                .as_ref()
-                .and_then(|c| session_entry(c, session))
-                .map_or((0, None), |(flags, tracer)| (flags, Some(tracer)))
-        } else {
-            (0, None)
-        };
-        match item_name.as_str() {
-            "flags" => {
-                let mut list = RawWord::nil();
-                // `trace_info_pid` conses `ERTS_TFLAG__` in `erl_bif_trace.c` order, so the
-                // list reads back in the reverse of that order.
-                let pairs = [
-                    (actor_trace_flags::TF_RUNNING_PROCS, "running_procs"),
-                    (actor_trace_flags::TF_RETURN_TO, "return_to"),
-                    (actor_trace_flags::TF_ARITY, "arity"),
-                    (
-                        actor_trace_flags::TF_GARBAGE_COLLECTION,
-                        "garbage_collection",
-                    ),
-                    (actor_trace_flags::TF_EXITING, "exiting"),
-                    (actor_trace_flags::TF_RUNNING, "running"),
-                    (actor_trace_flags::TF_SET_ON_FIRST_LINK, "set_on_first_link"),
-                    (actor_trace_flags::TF_SET_ON_LINK, "set_on_link"),
-                    (
-                        actor_trace_flags::TF_SET_ON_FIRST_SPAWN,
-                        "set_on_first_spawn",
-                    ),
-                    (actor_trace_flags::TF_PROCS, "procs"),
-                    (actor_trace_flags::TF_CALL, "call"),
-                    (actor_trace_flags::TF_SET_ON_SPAWN, "set_on_spawn"),
-                    (actor_trace_flags::TF_RECEIVE, "receive"),
-                    (actor_trace_flags::TF_SEND, "send"),
-                    (actor_trace_flags::TF_TS_MONO, "monotonic_timestamp"),
-                    (
-                        actor_trace_flags::TF_TS_STRICT,
-                        "strict_monotonic_timestamp",
-                    ),
-                    (actor_trace_flags::TF_TS_NOW, "timestamp"),
-                ];
-                for &(bit, fname) in pairs.iter().rev() {
-                    if (tflags & bit) != 0 {
-                        let fa = RawWord::atom(atoms.intern(fname));
-                        list = alloc_cons_gc(env, fa, list);
-                    }
-                }
-                env.saved_words.push(list);
-                let l_reloc = env.saved_words.pop().unwrap_or(list);
-                return Ok(alloc_tuple_gc(env, &[item, l_reloc]));
-            }
-            "tracer" => {
-                let tr_w = tracer.unwrap_or(RawWord::nil());
-                return Ok(alloc_tuple_gc(env, &[item, tr_w]));
-            }
-            _ => {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            }
+        // Another process answers from its own state, in order after this
+        // process's earlier signals to it (`ErtsTraceInfoProcReq`).
+        if let Some(reply) = env
+            .cold_suspended
+            .as_mut()
+            .and_then(|c| c.process_info_reply.take())
+        {
+            let reply_w = reply.materialize_into(env.heap);
+            let value = match crate::cluster::tuple2_elements(env.heap, reply_w) {
+                Some([_, value]) => value,
+                // It exited first.
+                None if reply_w == RawWord::atom(ATOM_UNDEFINED) => return Ok(reply_w),
+                // A native process keeps no trace flags.
+                None => RawWord::nil(),
+            };
+            return Ok(alloc_tuple_gc(env, &[item, value]));
         }
+        let cold = ensure_cold_state(env.cold_suspended);
+        if cold.process_info_wait.is_none() {
+            cold.process_info_wait = Some(subj);
+            let session_w = session.map_or(RawWord::atom(ATOM_UNDEFINED), RawWord::small);
+            let ask = alloc_tuple_gc(env, &[item, session_w]);
+            let items = DetachedTerm::from_owner(env.heap, ask);
+            kctx.events.push(KernelTurnEvent::TargetRequest {
+                target: subj,
+                signal: dreamvm_core_actor::kernel::SignalEnvelope::ProcessInfoRequest {
+                    requester: env.self_pid,
+                    items,
+                    arity: crate::cluster::TRACE_INFO_ASK,
+                },
+                dead_reply: None,
+            });
+        }
+        *env.pc = pc as u32;
+        *env.reductions_left = reds;
+        return Err(Err(TurnOutcome {
+            kind: dreamvm_core_actor::TurnKind::Trap,
+            payload: crate::cluster::PROCESS_INFO_WAIT_TRAP,
+        }));
     }
 
     if let Some(cs) = env.code_server
