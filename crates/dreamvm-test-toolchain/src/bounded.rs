@@ -118,9 +118,9 @@ impl BoundedChild {
 
     /// Poll every 10 ms until the child exits or `wall` passes. On exit the
     /// rest of its process group is killed; on the deadline the whole group is
-    /// killed and the child reaped. The drains are then given [`DRAIN_GRACE`];
-    /// a pipe a process outside the group still holds is left open, and
-    /// `stderr` ends with a line naming it.
+    /// killed and the child reaped. The drains are then given two seconds
+    /// (`DRAIN_GRACE`); a pipe a process outside the group still holds is left
+    /// open, and `stderr` ends with a line naming it.
     ///
     /// # Panics
     ///
