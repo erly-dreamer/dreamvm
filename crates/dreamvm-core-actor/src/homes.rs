@@ -1103,7 +1103,7 @@ impl AsyncFutureHome {
         let mut g = self.shared.lock().unwrap();
         let requests = &mut g.sleeps;
         for (id, delay_ms) in requests.armed.drain(..) {
-            self.sleeps.push((now.saturating_add(delay_ms), id));
+            self.sleeps.push((wheel.deadline_after(delay_ms), id));
         }
         let cancelled = core::mem::take(&mut requests.cancelled);
         let fired_before = requests.fired.len();
@@ -1127,7 +1127,7 @@ impl AsyncFutureHome {
                 let _ = wheel.cancel(*timer);
             }
             *timer = earliest.map_or(crate::TimerToken::NONE, |deadline| {
-                wheel.schedule(deadline - now, pid.0)
+                wheel.schedule_at(deadline, pid.0)
             });
             self.armed_deadline = earliest;
         }
@@ -1663,6 +1663,7 @@ pub struct FiberCtx<'a> {
     /// Present while the process is traced with `send`: a fiber that delivers
     /// a message itself, rather than through `outbound`, records a copy here.
     pub traced_sends: Option<&'a mut Vec<(SentTo, DetachedTerm)>>,
+    pub cold: &'a mut Option<Box<crate::ColdSuspendedState, crate::OriginAlloc<crate::Processes>>>,
 }
 
 /// Where a Rust home sent a message, as its `send` trace event names it.

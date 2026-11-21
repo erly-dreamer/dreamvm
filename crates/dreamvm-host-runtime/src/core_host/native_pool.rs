@@ -1269,6 +1269,7 @@ impl NativeActorPool {
                         owners_c,
                         results_c,
                     );
+                    shard.timer_wheel.set_origin(boot);
                     while !shutdown_c.load(Ordering::Acquire) {
                         let now_ms = boot.elapsed().as_millis() as u64;
                         shard.advance_timers_to(now_ms);

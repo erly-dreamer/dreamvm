@@ -2896,6 +2896,24 @@ impl PidSlotDirectory {
         self.virtual_clock_ms.load(Ordering::Acquire)
     }
 
+    /// The precise time on `current_clock_ms`'s clock, for timeout rounding.
+    fn clock_now(&self) -> Duration {
+        if self.use_real_time.load(Ordering::Acquire)
+            && let Some(origin) = self.real_time_origin()
+        {
+            return origin.elapsed();
+        }
+        Duration::from_millis(self.virtual_clock_ms.load(Ordering::Acquire))
+    }
+
+    /// The instant the real clock counts from, once real time is enabled.
+    pub fn real_time_origin(&self) -> Option<Instant> {
+        *self
+            .real_time_origin
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn schedule_bif_timer(
         &self,
         ref_id: u64,
@@ -2904,11 +2922,11 @@ impl PidSlotDirectory {
         dest: RawWord,
         payload: DetachedTerm,
     ) {
-        let now = self.current_clock_ms();
+        let now = self.clock_now();
         let deadline_ms = if abs {
             delay_ms
         } else {
-            now.saturating_add(delay_ms)
+            crate::timeout::pos(now, delay_ms)
         };
         if self.has_paused_bif_timers.load(Ordering::Acquire) {
             let mut paused = self
@@ -2917,7 +2935,7 @@ impl PidSlotDirectory {
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(list) = paused.get_mut(&dest.0) {
                 // A timer created for a suspended pid starts paused (`setup_bif_timer`).
-                list.push((deadline_ms.saturating_sub(now), payload));
+                list.push((crate::timeout::left(now, deadline_ms), payload));
                 return;
             }
         }
@@ -2941,14 +2959,14 @@ impl PidSlotDirectory {
 
     /// Pauses every BIF timer addressed to `pid` (not to a registered name).
     pub fn pause_bif_timers(&self, pid: RawWord) {
-        let now = self.current_clock_ms();
+        let now = self.clock_now();
         let mut paused_list = Vec::new();
         {
             let mut guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
             guard.retain(|_, t| {
                 if t.dest == pid {
                     paused_list.push((
-                        t.deadline_ms.saturating_sub(now),
+                        crate::timeout::left(now, t.deadline_ms),
                         core::mem::replace(&mut t.payload, DetachedTerm::immediate(RawWord::nil())),
                     ));
                     false
@@ -2997,20 +3015,20 @@ impl PidSlotDirectory {
     }
 
     pub fn cancel_bif_timer(&self, ref_id: u64) -> Option<u64> {
-        let now = self.current_clock_ms();
+        let now = self.clock_now();
         let mut guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.remove(&ref_id)?;
         if guard.is_empty() {
             self.has_bif_timers.store(false, Ordering::Release);
         }
-        Some(entry.deadline_ms.saturating_sub(now))
+        Some(crate::timeout::left(now, entry.deadline_ms))
     }
 
     pub fn read_bif_timer(&self, ref_id: u64) -> Option<u64> {
-        let now = self.current_clock_ms();
+        let now = self.clock_now();
         let guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.get(&ref_id)?;
-        Some(entry.deadline_ms.saturating_sub(now))
+        Some(crate::timeout::left(now, entry.deadline_ms))
     }
 
     pub fn earliest_bif_timer_deadline(&self) -> Option<u64> {

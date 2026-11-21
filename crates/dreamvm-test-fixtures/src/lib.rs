@@ -213,6 +213,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // (sources/bundle_calc.erl), a `#[beam_module]` import target
     // (sources/fiber_beam_math.erl), and two `iso_probe` modules that differ
     // only in `val/0` for per-VM isolation (recipe: fixtures/iso_probe_gen).
+    // Timeouts never fire early (`receive after`, `send_after`, `start_timer`):
+    // sources/timeout_never_early.erl.
+    "timeout_never_early",
     "bundle_calc",
     "fiber_beam_math",
     "iso_probe_a",

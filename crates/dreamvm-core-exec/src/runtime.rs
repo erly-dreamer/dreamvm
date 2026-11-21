@@ -23,6 +23,12 @@ use crate::interp::{InterpTurnEnv, run_turn};
 pub trait RuntimeDriver {
     fn now_ms(&self) -> u64;
 
+    /// The instant `now_ms` counts from on a real clock, so a timeout is measured
+    /// from the moment it is armed; `None` for a virtual clock.
+    fn origin(&self) -> Option<Instant> {
+        None
+    }
+
     /// Invoked when `run_queue` drains while actors remain parked on `LocalTimerWheel`.
     /// Returning `Some(advance_to_ms)` deterministically advances the wheel clock and wakes
     /// expired timers without sleeping OS threads.
@@ -52,6 +58,10 @@ impl RuntimeDriver for RealDriver {
     #[inline]
     fn now_ms(&self) -> u64 {
         self.boot.elapsed().as_millis() as u64
+    }
+
+    fn origin(&self) -> Option<Instant> {
+        Some(self.boot)
     }
 
     #[inline]
@@ -256,13 +266,17 @@ pub struct SchedulerRuntime<D: RuntimeDriver> {
 impl<D: RuntimeDriver> SchedulerRuntime<D> {
     pub fn new(driver: D) -> Self {
         let now_ms = driver.now_ms();
+        let mut timer_wheel = LocalTimerWheel::new(now_ms);
+        if let Some(origin) = driver.origin() {
+            timer_wheel.set_origin(origin);
+        }
         Self {
             driver,
             code_server: CodeServer::new(),
             atoms: AtomTable::with_bootstrap(),
             actors: ActorTable::new(),
             run_queue: VecDeque::new(),
-            timer_wheel: LocalTimerWheel::new(now_ms),
+            timer_wheel,
             scratch: WorkerScratch::default(),
         }
     }

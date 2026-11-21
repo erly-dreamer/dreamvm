@@ -10042,6 +10042,14 @@ impl SchedulerShard {
     }
 
     pub fn advance_timers_to(&mut self, target_ms: u64) {
+        // Real time is enabled after the shard is built; from then on a timeout is
+        // measured from the moment it is armed.
+        if !self.timer_wheel.has_origin()
+            && self.dir.is_real_time_clock()
+            && let Some(origin) = self.dir.real_time_origin()
+        {
+            self.timer_wheel.set_origin(origin);
+        }
         self.expired_pids.clear();
         self.timer_wheel
             .advance_to(target_ms, &mut self.expired_pids);

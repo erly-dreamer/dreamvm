@@ -117,7 +117,13 @@ heap, and one causal message/monitor/link/alias contract.
   4-slot `RecvMarkerSlot` (`recv_mark` / `recv_set`) cursors, paired with a
   4096-slot `LocalTimerWheel` (`32`-byte `TimerEntry`, generational
   `TimerToken` O(1) cancellation, and branchless `select_unpredictable`
-  deadline tracking).
+  deadline tracking). `timeout::pos` and `timeout::left` are OTP's
+  `get_timeout_pos` and `get_time_left`: a relative timeout's deadline is the
+  first millisecond after its full time has passed since it was armed, read
+  from the precise clock, so `receive after`, BIF timers and Rust homes' sleeps
+  never fire early, and `read_timer`/`cancel_timer` report time left as OTP
+  does. A wheel on a real clock reads it through its `origin`; a virtual
+  clock keeps whole-millisecond deadlines.
 - **Generational `PortTable` and nonblocking `IoTrapHost` (`io_port_driver`).**
   Manages Erlang ports (`open_port`, `port_command`, `port_control`,
   `port_connect`, `port_close`, bidirectional links, and `erlang:monitor(port,

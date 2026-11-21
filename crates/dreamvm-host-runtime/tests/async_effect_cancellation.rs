@@ -12,13 +12,10 @@ use erly_symbols::{Atom, Pid};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A Rust process's timers run on its scheduler's millisecond wheel, whose
-/// clock may trail the wall clock by part of a tick.
-const TICK: Duration = Duration::from_millis(1);
-
-/// Whether `took` lasted `wanted`, to within one wheel tick.
+/// Whether `took` lasted at least `wanted` milliseconds: a timeout never fires
+/// early.
 fn lasted(took: Duration, wanted: u64) -> bool {
-    took + TICK >= Duration::from_millis(wanted)
+    took >= Duration::from_millis(wanted)
 }
 
 fn caller() -> tokio::runtime::Runtime {

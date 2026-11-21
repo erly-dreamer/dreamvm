@@ -297,10 +297,48 @@ pub struct TimerBucket {
     free_head: u32,
 }
 
+/// OTP's rounding of a relative timeout onto a millisecond clock
+/// (`get_timeout_pos` and `get_time_left` in `erl_hl_timer.c`). `now` is the
+/// precise time on that clock; a virtual clock passes whole milliseconds.
+pub mod timeout {
+    use core::time::Duration;
+
+    fn whole_ms(d: Duration) -> u64 {
+        u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// The first clock millisecond at which `delay_ms` has fully passed since
+    /// `now`, so a timeout never fires early: the millisecond `now` falls in is
+    /// not counted. A zero delay is due at once.
+    #[must_use]
+    pub fn pos(now: Duration, delay_ms: u64) -> u64 {
+        if delay_ms == 0 {
+            return whole_ms(now);
+        }
+        match now.checked_sub(Duration::from_nanos(1)) {
+            Some(before) => whole_ms(before).saturating_add(delay_ms).saturating_add(1),
+            None => delay_ms,
+        }
+    }
+
+    /// The whole milliseconds left until `pos`, counting the millisecond `now`
+    /// falls in as passed (`erlang:read_timer/1`, `cancel_timer/1`).
+    #[must_use]
+    pub fn left(now: Duration, pos: u64) -> u64 {
+        let now_ms = now
+            .checked_sub(Duration::from_nanos(1))
+            .map_or(0, |before| whole_ms(before).saturating_add(1));
+        pos.saturating_sub(now_ms)
+    }
+}
+
 pub struct LocalTimerWheel {
     buckets: Box<[TimerBucket; WHEEL_SLOTS]>,
     pub current_ms: u64,
     pub next_deadline_hint_ms: u64,
+    /// The instant `current_ms` counts from on a real clock, read when a timer
+    /// is armed; `None` for a virtual clock, which `current_ms` alone states.
+    origin: Option<std::time::Instant>,
 }
 
 impl LocalTimerWheel {
@@ -319,12 +357,47 @@ impl LocalTimerWheel {
             buckets,
             current_ms: now_ms,
             next_deadline_hint_ms: u64::MAX,
+            origin: None,
         }
     }
 
+    /// Counts the wheel's milliseconds from `origin` on the real clock, so an
+    /// armed timeout starts from the moment it is armed.
+    pub fn set_origin(&mut self, origin: std::time::Instant) {
+        self.origin = Some(origin);
+    }
+
+    /// Whether the wheel reads a real clock.
+    #[must_use]
+    pub fn has_origin(&self) -> bool {
+        self.origin.is_some()
+    }
+
+    /// The precise time now on the wheel's clock: the real clock since its
+    /// origin, or `current_ms` on a virtual clock.
+    #[must_use]
+    pub fn now(&self) -> core::time::Duration {
+        let wheel = core::time::Duration::from_millis(self.current_ms);
+        self.origin
+            .map_or(wheel, |origin| origin.elapsed().max(wheel))
+    }
+
+    /// The wheel millisecond at which `delay_ms` from now has fully passed.
+    #[must_use]
+    pub fn deadline_after(&self, delay_ms: u64) -> u64 {
+        timeout::pos(self.now(), delay_ms)
+    }
+
+    /// Arms a timer that fires once `delay_ms` has passed from now.
     #[inline(always)]
     pub fn schedule(&mut self, delay_ms: u64, target_pid: u64) -> TimerToken {
-        let deadline_ms = self.current_ms.saturating_add(delay_ms);
+        let deadline_ms = self.deadline_after(delay_ms);
+        self.schedule_at(deadline_ms, target_pid)
+    }
+
+    /// Arms a timer that fires at wheel millisecond `deadline_ms`.
+    #[inline(always)]
+    pub fn schedule_at(&mut self, deadline_ms: u64, target_pid: u64) -> TimerToken {
         // Branchless `cmov` update via Rust `1.88` `select_unpredictable`.
         self.next_deadline_hint_ms = select_unpredictable(
             deadline_ms < self.next_deadline_hint_ms,
@@ -367,13 +440,14 @@ impl LocalTimerWheel {
     #[inline(always)]
     pub fn cancel(&mut self, token: TimerToken) -> Option<u64> {
         let (slot, idx, generation) = token.unpack();
+        let now = self.now();
         let bucket = &mut self.buckets[slot & WHEEL_MASK];
         let entry = bucket.entries.get_mut(idx)?;
         if entry.active != 0 && entry.generation == generation {
             entry.active = 0;
             entry.next_free = bucket.free_head;
             bucket.free_head = idx as u32;
-            Some(entry.deadline_ms.saturating_sub(self.current_ms))
+            Some(timeout::left(now, entry.deadline_ms))
         } else {
             None
         }
