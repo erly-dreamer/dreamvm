@@ -2115,6 +2115,16 @@ fn gc_turn_roots_impl(
     let mb_start = roots.len();
     env.mailbox.push_live_roots(*env.msg_head, &mut roots);
     let mb_end = roots.len();
+    // An off-heap queue's unread messages are outside OTP's heap (`sweep_off_heap`).
+    let off_heap_queue = env
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|cold| cold.off_heap_message_queue);
+    let uncharged = if off_heap_queue {
+        mb_start..mb_end
+    } else {
+        0..0
+    };
 
     let dict_start = roots.len();
     let mut seq_label_slot: Option<usize> = None;
@@ -2147,17 +2157,17 @@ fn gc_turn_roots_impl(
         // Hibernation compacts the heap to the live data, its reserve and the stack
         // (`garbage_collect_hibernate`, erl_gc.c).
         env.heap
-            .collect_hibernate(&mut roots, overflow, S_RESERVED + stack_words);
+            .collect_hibernate(&mut roots, uncharged, overflow, S_RESERVED + stack_words);
         env.ic_table.fill(0);
     } else if let Some(young_words) = full_block {
         env.heap
-            .collect_full_sized(&mut roots, overflow, young_words);
+            .collect_full_sized(&mut roots, uncharged, overflow, young_words);
         env.ic_table.fill(0);
     } else {
         let need = min_free_after + S_RESERVED;
         let young_words = heap_size_at_least(stack_words + usage.max(need), min_heap);
         env.heap
-            .collect_minor_sized(&mut roots, overflow, young_words);
+            .collect_minor_sized(&mut roots, uncharged, overflow, young_words);
     }
 
     env.regs[..window].copy_from_slice(&roots[..window]);

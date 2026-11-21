@@ -7,6 +7,7 @@ use core::hint::cold_path;
 use core::marker::PhantomData;
 use std::collections::HashMap;
 use std::mem::DropGuard;
+use std::ops::Range;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
@@ -1597,14 +1598,16 @@ impl RegionOwner {
         overflow: Option<&OverflowScratch>,
     ) -> MinorGcStats {
         let young_words = self.young.len();
-        self.collect_minor_sized(roots, overflow, young_words)
+        self.collect_minor_sized(roots, 0..0, overflow, young_words)
     }
 
     /// [`Self::collect_minor`] into a young block of `young_words`, grown to hold
-    /// every young survivor if it is smaller.
+    /// every young survivor if it is smaller. `roots[uncharged]` are the unread
+    /// messages of an off-heap message queue, whose magic references charge nothing.
     pub fn collect_minor_sized(
         &mut self,
         roots: &mut [RawWord],
+        uncharged: Range<usize>,
         overflow: Option<&OverflowScratch>,
         young_words: usize,
     ) -> MinorGcStats {
@@ -1631,141 +1634,38 @@ impl RegionOwner {
         let mut stats = MinorGcStats::default();
         let mut surviving_vheap_young: usize = 0;
 
-        // Phase 1: Relocate root set.
-        for root in roots.iter_mut() {
-            *root = relocate_one(
-                *root,
-                &mut self.young[..self.young_top],
-                mature_limit,
-                &mut to_space,
-                &mut to_top,
-                &mut self.old,
-                &mut self.old_top,
-                overflow,
-                &mut ov_forward,
-                &mut stats,
-            );
-        }
-
-        // Phases 2 & 3: Cheney transitive scan over `to_space` and newly tenured `Old`.
+        // An off-heap queue's unread messages are outside OTP's heap, so its sweep
+        // never sees them. They survive the collection, and the magic references
+        // they alone hold charge nothing until a collection after their receive.
         let mut young_scan: usize = 0;
-        while young_scan < to_top || old_scan < self.old_top {
-            while young_scan < to_top {
-                let w0 = to_space[young_scan];
-                if (w0.0 & TAG_MASK) != TAG_HEADER {
-                    let h = to_space[young_scan];
-                    to_space[young_scan] = relocate_one(
-                        h,
-                        &mut self.young[..self.young_top],
-                        mature_limit,
-                        &mut to_space,
-                        &mut to_top,
-                        &mut self.old,
-                        &mut self.old_top,
-                        overflow,
-                        &mut ov_forward,
-                        &mut stats,
-                    );
-                    let t = to_space[young_scan + 1];
-                    to_space[young_scan + 1] = relocate_one(
-                        t,
-                        &mut self.young[..self.young_top],
-                        mature_limit,
-                        &mut to_space,
-                        &mut to_top,
-                        &mut self.old,
-                        &mut self.old_top,
-                        overflow,
-                        &mut ov_forward,
-                        &mut stats,
-                    );
-                    young_scan += 2;
-                } else {
-                    let layout = decode_header_layout(w0.0)
-                        .expect("valid heap header at object boundary in to_space");
-                    if layout.marks_refc_bin {
-                        let byte_len = RawWord::header_payload(w0.0);
-                        let bin_id = to_space[young_scan + 1].0 as u32;
-                        let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
-                        surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
-                    } else if track_cold
-                        && let Some((slot, generation)) = cold_handle_key(&to_space[young_scan..])
-                    {
-                        self.cold.mark_young(slot, generation);
-                        surviving_vheap_young = surviving_vheap_young
-                            .saturating_add(vheap_charge(self.cold.orig_size(slot, generation)));
-                    }
-                    for off in layout.traced_start..layout.traced_end {
-                        let child = to_space[young_scan + off];
-                        to_space[young_scan + off] = relocate_one(
-                            child,
-                            &mut self.young[..self.young_top],
-                            mature_limit,
-                            &mut to_space,
-                            &mut to_top,
-                            &mut self.old,
-                            &mut self.old_top,
-                            overflow,
-                            &mut ov_forward,
-                            &mut stats,
-                        );
-                    }
-                    young_scan += layout.total_words;
+        for uncharged_pass in [false, true] {
+            // Phase 1: Relocate root set.
+            for (index, root) in roots.iter_mut().enumerate() {
+                if uncharged.contains(&index) != uncharged_pass {
+                    continue;
                 }
+                *root = relocate_one(
+                    *root,
+                    &mut self.young[..self.young_top],
+                    mature_limit,
+                    &mut to_space,
+                    &mut to_top,
+                    &mut self.old,
+                    &mut self.old_top,
+                    overflow,
+                    &mut ov_forward,
+                    &mut stats,
+                );
             }
 
-            while old_scan < self.old_top {
-                let w0 = self.old[old_scan];
-                if (w0.0 & TAG_MASK) != TAG_HEADER {
-                    let h = self.old[old_scan];
-                    self.old[old_scan] = relocate_one(
-                        h,
-                        &mut self.young[..self.young_top],
-                        mature_limit,
-                        &mut to_space,
-                        &mut to_top,
-                        &mut self.old,
-                        &mut self.old_top,
-                        overflow,
-                        &mut ov_forward,
-                        &mut stats,
-                    );
-                    let t = self.old[old_scan + 1];
-                    self.old[old_scan + 1] = relocate_one(
-                        t,
-                        &mut self.young[..self.young_top],
-                        mature_limit,
-                        &mut to_space,
-                        &mut to_top,
-                        &mut self.old,
-                        &mut self.old_top,
-                        overflow,
-                        &mut ov_forward,
-                        &mut stats,
-                    );
-                    old_scan += 2;
-                } else {
-                    let layout = decode_header_layout(w0.0)
-                        .expect("valid heap header at object boundary in old_space");
-                    if layout.marks_refc_bin {
-                        let byte_len = RawWord::header_payload(w0.0);
-                        let bin_id = self.old[old_scan + 1].0 as u32;
-                        if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len) {
-                            self.bin_vheap_old =
-                                self.bin_vheap_old.saturating_add(vheap_charge(charge));
-                        }
-                    } else if track_cold
-                        && let Some((slot, generation)) = cold_handle_key(&self.old[old_scan..])
-                    {
-                        self.cold.mark_promoted_old(slot, generation);
-                        self.bin_vheap_old = self
-                            .bin_vheap_old
-                            .saturating_add(vheap_charge(self.cold.orig_size(slot, generation)));
-                    }
-                    for off in layout.traced_start..layout.traced_end {
-                        let child = self.old[old_scan + off];
-                        self.old[old_scan + off] = relocate_one(
-                            child,
+            // Phases 2 & 3: Cheney transitive scan over `to_space` and newly tenured `Old`.
+            while young_scan < to_top || old_scan < self.old_top {
+                while young_scan < to_top {
+                    let w0 = to_space[young_scan];
+                    if (w0.0 & TAG_MASK) != TAG_HEADER {
+                        let h = to_space[young_scan];
+                        to_space[young_scan] = relocate_one(
+                            h,
                             &mut self.young[..self.young_top],
                             mature_limit,
                             &mut to_space,
@@ -1776,8 +1676,125 @@ impl RegionOwner {
                             &mut ov_forward,
                             &mut stats,
                         );
+                        let t = to_space[young_scan + 1];
+                        to_space[young_scan + 1] = relocate_one(
+                            t,
+                            &mut self.young[..self.young_top],
+                            mature_limit,
+                            &mut to_space,
+                            &mut to_top,
+                            &mut self.old,
+                            &mut self.old_top,
+                            overflow,
+                            &mut ov_forward,
+                            &mut stats,
+                        );
+                        young_scan += 2;
+                    } else {
+                        let layout = decode_header_layout(w0.0)
+                            .expect("valid heap header at object boundary in to_space");
+                        if layout.marks_refc_bin {
+                            let byte_len = RawWord::header_payload(w0.0);
+                            let bin_id = to_space[young_scan + 1].0 as u32;
+                            let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
+                            surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
+                        } else if track_cold
+                            && let Some((slot, generation)) =
+                                cold_handle_key(&to_space[young_scan..])
+                        {
+                            self.cold.mark_young(slot, generation);
+                            if !uncharged_pass {
+                                surviving_vheap_young = surviving_vheap_young.saturating_add(
+                                    vheap_charge(self.cold.orig_size(slot, generation)),
+                                );
+                            }
+                        }
+                        for off in layout.traced_start..layout.traced_end {
+                            let child = to_space[young_scan + off];
+                            to_space[young_scan + off] = relocate_one(
+                                child,
+                                &mut self.young[..self.young_top],
+                                mature_limit,
+                                &mut to_space,
+                                &mut to_top,
+                                &mut self.old,
+                                &mut self.old_top,
+                                overflow,
+                                &mut ov_forward,
+                                &mut stats,
+                            );
+                        }
+                        young_scan += layout.total_words;
                     }
-                    old_scan += layout.total_words;
+                }
+
+                while old_scan < self.old_top {
+                    let w0 = self.old[old_scan];
+                    if (w0.0 & TAG_MASK) != TAG_HEADER {
+                        let h = self.old[old_scan];
+                        self.old[old_scan] = relocate_one(
+                            h,
+                            &mut self.young[..self.young_top],
+                            mature_limit,
+                            &mut to_space,
+                            &mut to_top,
+                            &mut self.old,
+                            &mut self.old_top,
+                            overflow,
+                            &mut ov_forward,
+                            &mut stats,
+                        );
+                        let t = self.old[old_scan + 1];
+                        self.old[old_scan + 1] = relocate_one(
+                            t,
+                            &mut self.young[..self.young_top],
+                            mature_limit,
+                            &mut to_space,
+                            &mut to_top,
+                            &mut self.old,
+                            &mut self.old_top,
+                            overflow,
+                            &mut ov_forward,
+                            &mut stats,
+                        );
+                        old_scan += 2;
+                    } else {
+                        let layout = decode_header_layout(w0.0)
+                            .expect("valid heap header at object boundary in old_space");
+                        if layout.marks_refc_bin {
+                            let byte_len = RawWord::header_payload(w0.0);
+                            let bin_id = self.old[old_scan + 1].0 as u32;
+                            if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len) {
+                                self.bin_vheap_old =
+                                    self.bin_vheap_old.saturating_add(vheap_charge(charge));
+                            }
+                        } else if track_cold
+                            && let Some((slot, generation)) = cold_handle_key(&self.old[old_scan..])
+                        {
+                            self.cold.mark_promoted_old(slot, generation);
+                            if !uncharged_pass {
+                                self.bin_vheap_old = self.bin_vheap_old.saturating_add(
+                                    vheap_charge(self.cold.orig_size(slot, generation)),
+                                );
+                            }
+                        }
+                        for off in layout.traced_start..layout.traced_end {
+                            let child = self.old[old_scan + off];
+                            self.old[old_scan + off] = relocate_one(
+                                child,
+                                &mut self.young[..self.young_top],
+                                mature_limit,
+                                &mut to_space,
+                                &mut to_top,
+                                &mut self.old,
+                                &mut self.old_top,
+                                overflow,
+                                &mut ov_forward,
+                                &mut stats,
+                            );
+                        }
+                        old_scan += layout.total_words;
+                    }
                 }
             }
         }
@@ -1815,18 +1832,25 @@ impl RegionOwner {
         } else {
             FullSweepBlock::Words(self.young.len())
         };
-        self.collect_full_with(roots, overflow, block)
+        self.collect_full_with(roots, 0..0, overflow, block)
     }
 
     /// A full sweep into a young block of `young_words`, grown to hold every
-    /// survivor if it is smaller.
+    /// survivor if it is smaller. `roots[uncharged]` are as in
+    /// [`Self::collect_minor_sized`].
     pub fn collect_full_sized(
         &mut self,
         roots: &mut [RawWord],
+        uncharged: Range<usize>,
         overflow: Option<&OverflowScratch>,
         young_words: usize,
     ) -> MinorGcStats {
-        self.collect_full_with(roots, overflow, FullSweepBlock::Words(young_words))
+        self.collect_full_with(
+            roots,
+            uncharged,
+            overflow,
+            FullSweepBlock::Words(young_words),
+        )
     }
 
     /// A full sweep into a block of exactly the live data plus `extra_words`, as
@@ -1834,15 +1858,22 @@ impl RegionOwner {
     pub fn collect_hibernate(
         &mut self,
         roots: &mut [RawWord],
+        uncharged: Range<usize>,
         overflow: Option<&OverflowScratch>,
         extra_words: usize,
     ) -> MinorGcStats {
-        self.collect_full_with(roots, overflow, FullSweepBlock::Live { extra_words })
+        self.collect_full_with(
+            roots,
+            uncharged,
+            overflow,
+            FullSweepBlock::Live { extra_words },
+        )
     }
 
     fn collect_full_with(
         &mut self,
         roots: &mut [RawWord],
+        uncharged: Range<usize>,
         overflow: Option<&OverflowScratch>,
         block: FullSweepBlock,
     ) -> MinorGcStats {
@@ -1867,65 +1898,32 @@ impl RegionOwner {
         let mut stats = MinorGcStats::default();
         let mut surviving_vheap_young: usize = 0;
 
-        for root in roots.iter_mut() {
-            *root = relocate_full_one(
-                *root,
-                &mut self.young[..self.young_top],
-                &mut self.old[..self.old_top],
-                &mut to_space,
-                &mut to_top,
-                overflow,
-                &mut ov_forward,
-                &mut stats,
-            );
-        }
-
+        // As in a minor collection, an off-heap queue's unread messages charge none of
+        // the magic references only they hold.
         let mut scan: usize = 0;
-        while scan < to_top {
-            let w0 = to_space[scan];
-            if (w0.0 & TAG_MASK) != TAG_HEADER {
-                let h = to_space[scan];
-                to_space[scan] = relocate_full_one(
-                    h,
-                    &mut self.young[..self.young_top],
-                    &mut self.old[..self.old_top],
-                    &mut to_space,
-                    &mut to_top,
-                    overflow,
-                    &mut ov_forward,
-                    &mut stats,
-                );
-                let t = to_space[scan + 1];
-                to_space[scan + 1] = relocate_full_one(
-                    t,
-                    &mut self.young[..self.young_top],
-                    &mut self.old[..self.old_top],
-                    &mut to_space,
-                    &mut to_top,
-                    overflow,
-                    &mut ov_forward,
-                    &mut stats,
-                );
-                scan += 2;
-            } else {
-                let layout = decode_header_layout(w0.0)
-                    .expect("valid heap header at object boundary in full GC to_space");
-                if layout.marks_refc_bin {
-                    let byte_len = RawWord::header_payload(w0.0);
-                    let bin_id = to_space[scan + 1].0 as u32;
-                    let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
-                    surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
-                } else if track_cold
-                    && let Some((slot, generation)) = cold_handle_key(&to_space[scan..])
-                {
-                    self.cold.mark_young(slot, generation);
-                    surviving_vheap_young = surviving_vheap_young
-                        .saturating_add(vheap_charge(self.cold.orig_size(slot, generation)));
+        for uncharged_pass in [false, true] {
+            for (index, root) in roots.iter_mut().enumerate() {
+                if uncharged.contains(&index) != uncharged_pass {
+                    continue;
                 }
-                for off in layout.traced_start..layout.traced_end {
-                    let child = to_space[scan + off];
-                    to_space[scan + off] = relocate_full_one(
-                        child,
+                *root = relocate_full_one(
+                    *root,
+                    &mut self.young[..self.young_top],
+                    &mut self.old[..self.old_top],
+                    &mut to_space,
+                    &mut to_top,
+                    overflow,
+                    &mut ov_forward,
+                    &mut stats,
+                );
+            }
+
+            while scan < to_top {
+                let w0 = to_space[scan];
+                if (w0.0 & TAG_MASK) != TAG_HEADER {
+                    let h = to_space[scan];
+                    to_space[scan] = relocate_full_one(
+                        h,
                         &mut self.young[..self.young_top],
                         &mut self.old[..self.old_top],
                         &mut to_space,
@@ -1934,8 +1932,51 @@ impl RegionOwner {
                         &mut ov_forward,
                         &mut stats,
                     );
+                    let t = to_space[scan + 1];
+                    to_space[scan + 1] = relocate_full_one(
+                        t,
+                        &mut self.young[..self.young_top],
+                        &mut self.old[..self.old_top],
+                        &mut to_space,
+                        &mut to_top,
+                        overflow,
+                        &mut ov_forward,
+                        &mut stats,
+                    );
+                    scan += 2;
+                } else {
+                    let layout = decode_header_layout(w0.0)
+                        .expect("valid heap header at object boundary in full GC to_space");
+                    if layout.marks_refc_bin {
+                        let byte_len = RawWord::header_payload(w0.0);
+                        let bin_id = to_space[scan + 1].0 as u32;
+                        let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
+                        surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
+                    } else if track_cold
+                        && let Some((slot, generation)) = cold_handle_key(&to_space[scan..])
+                    {
+                        self.cold.mark_young(slot, generation);
+                        if !uncharged_pass {
+                            surviving_vheap_young = surviving_vheap_young.saturating_add(
+                                vheap_charge(self.cold.orig_size(slot, generation)),
+                            );
+                        }
+                    }
+                    for off in layout.traced_start..layout.traced_end {
+                        let child = to_space[scan + off];
+                        to_space[scan + off] = relocate_full_one(
+                            child,
+                            &mut self.young[..self.young_top],
+                            &mut self.old[..self.old_top],
+                            &mut to_space,
+                            &mut to_top,
+                            overflow,
+                            &mut ov_forward,
+                            &mut stats,
+                        );
+                    }
+                    scan += layout.total_words;
                 }
-                scan += layout.total_words;
             }
         }
 
