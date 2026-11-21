@@ -69,10 +69,10 @@ const DEBUG: u8 = 99;
 
 /// Packet types (`TCP_PB_*`).
 pub(super) mod pb {
-    pub(in super::super) const RAW: u8 = 0;
-    pub(in super::super) const ONE: u8 = 1;
-    pub(in super::super) const TWO: u8 = 2;
-    pub(in super::super) const FOUR: u8 = 3;
+    pub(in super::super) const RAW: i32 = 0;
+    pub(in super::super) const ONE: i32 = 1;
+    pub(in super::super) const TWO: i32 = 2;
+    pub(in super::super) const FOUR: i32 = 3;
 }
 
 /// `recv_cmsgflags` bits.
@@ -80,36 +80,45 @@ pub(super) const CMSG_RECVTOS: u8 = 1;
 pub(super) const CMSG_RECVTCLASS: u8 = 2;
 pub(super) const CMSG_RECVTTL: u8 = 4;
 
-/// `active` (`INET_PASSIVE` .. `INET_MULTI`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Active {
-    Passive = 0,
-    /// `{active, true}`.
-    True = 1,
-    Once = 2,
-    Multi = 3,
+/// `desc->active` values with a meaning of their own (`INET_PASSIVE` ..
+/// `INET_MULTI`). The driver stores any other word too, and it counts as active.
+pub(super) mod active {
+    pub(in super::super) const PASSIVE: i32 = 0;
+    pub(in super::super) const ONCE: i32 = 2;
+    pub(in super::super) const MULTI: i32 = 3;
 }
 
-/// Descriptor-level options and their defaults (`inet_start`).
+/// `INET_MODE_LIST`: any other `desc->mode` delivers binaries.
+const MODE_LIST: i32 = 0;
+/// `INET_DELIVER_PORT`: any other `desc->deliver` delivers `{tcp, S, Data}` terms.
+const DELIVER_PORT: i32 = 0;
+const DELIVER_TERM: i32 = 1;
+/// `ERL_DRV_BUSY_MSGQ_LIM_MAX`.
+const BUSY_MSGQ_LIM_MAX: usize = usize::MAX - 1;
+
+/// Descriptor-level options and their defaults (`inet_start`). The driver keeps
+/// `mode`, `deliver`, `active`, `htype`, `exitf` and `send_timeout_close` as the
+/// words SETOPTS sent and GETOPTS reports them back unchanged; the accessors
+/// read them as `inet_drv.c` tests them.
 #[derive(Clone, Debug)]
 pub(super) struct Opts {
-    pub(super) binary: bool,
-    pub(super) deliver_term: bool,
-    pub(super) active: Active,
+    pub(super) mode: i32,
+    pub(super) deliver: i32,
+    pub(super) active: i32,
     pub(super) active_count: i16,
-    pub(super) htype: u8,
+    pub(super) htype: i32,
     pub(super) psize: u32,
     pub(super) hsz: u32,
     pub(super) bufsz: usize,
     pub(super) buffer_set: bool,
-    pub(super) exitf: bool,
+    pub(super) exitf: i32,
     pub(super) high: usize,
     pub(super) low: usize,
     pub(super) msgq_high: usize,
     pub(super) msgq_low: usize,
     /// `None` = infinity.
     pub(super) send_timeout: Option<u32>,
-    pub(super) send_timeout_close: bool,
+    pub(super) send_timeout_close: i32,
     pub(super) delay_send: bool,
     pub(super) show_econnreset: bool,
     pub(super) read_ahead: bool,
@@ -123,22 +132,22 @@ pub(super) struct Opts {
 impl Opts {
     pub(super) fn new(proto: InetProto) -> Self {
         Self {
-            binary: false,
-            deliver_term: true,
-            active: Active::Passive,
+            mode: MODE_LIST,
+            deliver: DELIVER_TERM,
+            active: active::PASSIVE,
             active_count: 0,
             htype: pb::RAW,
             psize: 0,
             hsz: 0,
             bufsz: 9216,
             buffer_set: false,
-            exitf: true,
+            exitf: 1,
             high: 8192,
             low: 4096,
             msgq_high: 8192,
             msgq_low: 4096,
             send_timeout: None,
-            send_timeout_close: false,
+            send_timeout_close: 0,
             delay_send: false,
             show_econnreset: false,
             read_ahead: true,
@@ -153,7 +162,7 @@ impl Opts {
     /// The options an accepted socket inherits (`tcp_inet_copy`).
     pub(super) fn inherited(&self) -> Self {
         Self {
-            active: Active::Passive,
+            active: active::PASSIVE,
             active_count: 0,
             delay_send: false,
             delimiter: b'\n',
@@ -162,6 +171,26 @@ impl Opts {
             debug: false,
             ..self.clone()
         }
+    }
+
+    /// `desc->mode != INET_MODE_LIST`.
+    pub(super) fn binary(&self) -> bool {
+        self.mode != MODE_LIST
+    }
+
+    /// `desc->deliver == INET_DELIVER_PORT`: `{S, {data, D}}` messages.
+    pub(super) fn deliver_port(&self) -> bool {
+        self.deliver == DELIVER_PORT
+    }
+
+    /// `desc->active != INET_PASSIVE`.
+    pub(super) fn is_active(&self) -> bool {
+        self.active != active::PASSIVE
+    }
+
+    /// `desc->exitf`: the port exits when the peer closes.
+    pub(super) fn exit_on_close(&self) -> bool {
+        self.exitf != 0
     }
 }
 
@@ -299,16 +328,16 @@ pub(super) fn set(desc: &mut Desc, cx: &mut Ctx<'_>, data: &[u8]) -> Option<SetT
         let o = &mut desc.opts;
         match code {
             HEADER => o.hsz = ival as u32,
-            MODE => o.binary = ival != 0,
-            DELIVER => o.deliver_term = ival != 0,
+            MODE => o.mode = ival,
+            DELIVER => o.deliver = ival,
             BUFFER => {
                 o.bufsz = usize::try_from(ival.max(1)).unwrap_or(1);
                 o.buffer_set = true;
             }
             ACTIVE => set_active(desc, cx, ival, &mut r)?,
-            PACKET => o.htype = ival as u8,
+            PACKET => o.htype = ival,
             PACKET_SIZE => o.psize = ival as u32,
-            EXITONCLOSE => o.exitf = ival != 0,
+            EXITONCLOSE => o.exitf = ival,
             HIWTRMRK if stream => {
                 o.high = usize::try_from(ival).unwrap_or(0);
                 o.low = o.low.min(o.high);
@@ -319,7 +348,12 @@ pub(super) fn set(desc: &mut Desc, cx: &mut Ctx<'_>, data: &[u8]) -> Option<SetT
             }
             HIWTRMRK | LOWTRMRK => {}
             MSGQ_HIWTRMRK | MSGQ_LOWTRMRK => {
-                let v = usize::try_from(ival).ok().filter(|&v| v >= 1)?;
+                // The limit is an `ErlDrvSizeT`: the word converts as C converts an
+                // `int`, so -2 is `ERL_DRV_BUSY_MSGQ_LIM_MAX` and -1 is refused.
+                let v = ival as isize as usize;
+                if !(1..=BUSY_MSGQ_LIM_MAX).contains(&v) {
+                    return None;
+                }
                 if code == MSGQ_HIWTRMRK {
                     o.msgq_high = v;
                     o.msgq_low = o.msgq_low.min(v);
@@ -329,7 +363,7 @@ pub(super) fn set(desc: &mut Desc, cx: &mut Ctx<'_>, data: &[u8]) -> Option<SetT
                 }
             }
             SEND_TIMEOUT if stream => o.send_timeout = u32::try_from(ival).ok(),
-            SEND_TIMEOUT_CLOSE if stream => o.send_timeout_close = ival != 0,
+            SEND_TIMEOUT_CLOSE if stream => o.send_timeout_close = ival,
             DELAY_SEND if stream => o.delay_send = ival != 0,
             SEND_TIMEOUT | SEND_TIMEOUT_CLOSE | DELAY_SEND => {}
             SHOW_ECONNRESET if stream => o.show_econnreset = ival != 0,
@@ -433,17 +467,11 @@ pub(super) fn set(desc: &mut Desc, cx: &mut Ctx<'_>, data: &[u8]) -> Option<SetT
     Some(set_tail(desc, old_active, old_htype))
 }
 
-/// `active`: `false | true | once`, or `<<3:32, N:16>>` adding `N` to the count.
+/// `active`: any word, where `<<3:32, N:16>>` (`INET_MULTI`) adds `N` to the count.
 fn set_active(desc: &mut Desc, cx: &mut Ctx<'_>, ival: i32, r: &mut Reader<'_>) -> Option<()> {
     let o = &mut desc.opts;
-    o.active = match ival {
-        0 => Active::Passive,
-        1 => Active::True,
-        2 => Active::Once,
-        3 => Active::Multi,
-        _ => return None,
-    };
-    if o.active != Active::Multi {
+    o.active = ival;
+    if o.active != active::MULTI {
         o.active_count = 0;
         return Some(());
     }
@@ -452,7 +480,7 @@ fn set_active(desc: &mut Desc, cx: &mut Ctx<'_>, ival: i32, r: &mut Reader<'_>) 
     let count = i16::try_from(sum).ok()?;
     o.active_count = count.max(0);
     if o.active_count == 0 {
-        o.active = Active::Passive;
+        o.active = active::PASSIVE;
         desc.passive_message(cx);
     }
     Some(())
@@ -504,7 +532,7 @@ fn set_membership(
     }
 }
 
-fn set_tail(desc: &mut Desc, old_active: Active, old_htype: u8) -> SetTail {
+fn set_tail(desc: &mut Desc, old_active: i32, old_htype: i32) -> SetTail {
     let stream = desc.proto == InetProto::Tcp;
     let live = if stream {
         desc.is_connected()
@@ -516,20 +544,21 @@ fn set_tail(desc: &mut Desc, old_active: Active, old_htype: u8) -> SetTail {
     }
     let active = desc.opts.active;
     if stream
-        && old_active == Active::Passive
-        && matches!(active, Active::Once | Active::Multi)
+        && old_active == active::PASSIVE
+        && matches!(active, active::ONCE | active::MULTI)
         && desc.opts.htype == old_htype
     {
         return SetTail::Recv;
     }
     if active != old_active {
-        if active == Active::Passive && !stream {
+        if active == active::PASSIVE && !stream {
             desc.timer = None;
         }
-        desc.sock_select(super::SEL_READ, active != Active::Passive);
+        // `desc->active > 0`: a negative word is active but selects nothing.
+        desc.sock_select(super::SEL_READ, active > 0);
     }
-    if stream && active != Active::Passive {
-        if old_active == Active::Passive {
+    if stream && active != active::PASSIVE {
+        if old_active == active::PASSIVE {
             return SetTail::Deliver;
         }
         if desc.opts.htype != old_htype {
@@ -551,26 +580,26 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
         let value: i32 = match code {
             BUFFER => o.bufsz as i32,
             HEADER => o.hsz as i32,
-            MODE => i32::from(o.binary),
-            DELIVER => i32::from(o.deliver_term),
+            MODE => o.mode,
+            DELIVER => o.deliver,
             ACTIVE => {
                 out.push(code);
-                out.extend_from_slice(&(o.active as i32).to_be_bytes());
-                if o.active == Active::Multi {
+                out.extend_from_slice(&o.active.to_be_bytes());
+                if o.active == active::MULTI {
                     out.extend_from_slice(&o.active_count.to_be_bytes());
                 }
                 continue;
             }
-            PACKET => i32::from(o.htype),
+            PACKET => o.htype,
             PACKET_SIZE => o.psize as i32,
-            EXITONCLOSE => i32::from(o.exitf),
+            EXITONCLOSE => o.exitf,
             HIWTRMRK | LOWTRMRK | SEND_TIMEOUT | SEND_TIMEOUT_CLOSE | DELAY_SEND if !stream => {
                 continue;
             }
             HIWTRMRK => o.high as i32,
             LOWTRMRK => o.low as i32,
             SEND_TIMEOUT => o.send_timeout.map_or(-1, |t| t as i32),
-            SEND_TIMEOUT_CLOSE => i32::from(o.send_timeout_close),
+            SEND_TIMEOUT_CLOSE => o.send_timeout_close,
             DELAY_SEND => i32::from(o.delay_send),
             MSGQ_HIWTRMRK => o.msgq_high.min(i32::MAX as usize) as i32,
             MSGQ_LOWTRMRK => o.msgq_low.min(i32::MAX as usize) as i32,
@@ -686,15 +715,15 @@ impl Desc {
     /// `INET_CHECK_ACTIVE_TO_PASSIVE`, after each active delivery.
     pub(super) fn check_active_to_passive(&mut self, cx: &mut Ctx<'_>) {
         match self.opts.active {
-            Active::Once => self.opts.active = Active::Passive,
-            Active::Multi => {
+            active::ONCE => self.opts.active = active::PASSIVE,
+            active::MULTI => {
                 self.opts.active_count -= 1;
                 if self.opts.active_count == 0 {
-                    self.opts.active = Active::Passive;
+                    self.opts.active = active::PASSIVE;
                     self.passive_message(cx);
                 }
             }
-            Active::Passive | Active::True => {}
+            _ => {}
         }
     }
 
@@ -702,7 +731,7 @@ impl Desc {
     /// longer than the data), otherwise `[H1..Hn | Binary]` for `header = n`.
     pub(super) fn data_term(&self, bytes: &[u8]) -> Term {
         let hsz = self.opts.hsz as usize;
-        if !self.opts.binary || hsz > bytes.len() {
+        if !self.opts.binary() || hsz > bytes.len() {
             return Term::string(bytes);
         }
         if hsz == 0 {
@@ -717,7 +746,7 @@ impl Desc {
     /// `{S, {data, D}}` (`deliver = port`), shaped by the port's own `binary` flag.
     pub(super) fn port_data(&self, cx: &mut Ctx<'_>, bytes: &[u8]) {
         let hsz = self.opts.hsz as usize;
-        let data = if !self.opts.binary || hsz > bytes.len() || !cx.binary_io {
+        let data = if !self.opts.binary() || hsz > bytes.len() || !cx.binary_io {
             Term::string(bytes)
         } else if hsz == 0 {
             Term::Bin(bytes.to_vec())

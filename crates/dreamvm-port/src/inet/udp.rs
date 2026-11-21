@@ -6,7 +6,7 @@ use std::time::Instant;
 use rustix::io::Errno;
 use rustix::net::{RecvFlags, SendFlags};
 
-use super::opts::{self, Active};
+use super::opts;
 use super::reactor::Ready;
 use super::tcp::split_reply_tag;
 use super::{
@@ -68,7 +68,7 @@ impl Desc {
         if !self.is_open() {
             return error("exbadport");
         }
-        if self.opts.active != Active::Passive || data.len() != 8 {
+        if self.opts.is_active() || data.len() != 8 {
             return error("einval");
         }
         let Some(tmo) = be32(data) else {
@@ -192,14 +192,14 @@ impl Desc {
             let (n, from, anc) = match received {
                 Ok(got) => got,
                 Err(Errno::AGAIN | Errno::INTR) => {
-                    if self.opts.active == Active::Passive {
+                    if !self.opts.is_active() {
                         self.sock_select(SEL_READ, true);
                     }
                     return count;
                 }
                 Err(e) => {
                     let reason = cx.errno_atom(e);
-                    if self.opts.active == Active::Passive {
+                    if !self.opts.is_active() {
                         if let Some(op) = self.op.take() {
                             cx.async_error(op, reason);
                         }
@@ -222,7 +222,7 @@ impl Desc {
             }
             self.deliver_datagram(cx, from.as_ref(), &addr_bytes, &buf, anc);
             count += 1;
-            if self.opts.active == Active::Passive {
+            if !self.opts.is_active() {
                 self.timer = None;
                 self.sock_select(SEL_READ, false);
                 return count;
@@ -239,13 +239,13 @@ impl Desc {
         payload: &[u8],
         anc: Option<Term>,
     ) {
-        if self.opts.active == Active::Passive {
+        if !self.opts.is_active() {
             let Some(op) = self.op.take() else {
                 return;
             };
             let hsz = self.opts.hsz as usize;
             let mut head = addr_bytes.to_vec();
-            let data = if !self.opts.binary || hsz > payload.len() {
+            let data = if !self.opts.binary() || hsz > payload.len() {
                 head.extend_from_slice(payload);
                 Term::string(&head)
             } else {
@@ -260,7 +260,7 @@ impl Desc {
             cx.async_ok(op, data);
             return;
         }
-        if self.opts.deliver_term {
+        if !self.opts.deliver_port() {
             let (ip, port) = from
                 .and_then(|a| addr::terms(a, cx.atoms().local))
                 .unwrap_or_else(|| {
@@ -313,7 +313,7 @@ fn ancillary_terms(cx: &Ctx<'_>, controls: &[(i32, i32, Vec<u8>)]) -> Term {
             ]))
         })
         .collect();
-    Term::List(items)
+    Term::List(items, Box::new(Term::Nil))
 }
 
 /// `compile_ancillary_data`: `<<Opt:8, Value:32>>` items as `(level, type, value)`

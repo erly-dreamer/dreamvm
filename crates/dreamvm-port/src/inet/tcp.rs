@@ -11,7 +11,7 @@ use dreamvm_core_word::RawWord;
 use rustix::io::Errno;
 use rustix::net::{RecvFlags, SendFlags, Shutdown, SocketFlags};
 
-use super::opts::{Active, SetTail, pb};
+use super::opts::{SetTail, pb};
 use super::{
     AsyncOp, Caller, Ctx, Desc, F_ACC, F_BUSY, F_CON, F_MULTI_CLIENT, InetProto, SEL_READ,
     SEL_WRITE, STATE_ACCEPTING, STATE_CLOSED, STATE_CONNECTED, STATE_CONNECTING, STATE_LISTENING,
@@ -24,17 +24,17 @@ use crate::inet::reactor::Ready;
 const MAX_PACKET: usize = 64 * 1024 * 1024;
 
 // Packet types beyond `pb` (`TCP_PB_*`).
-const PB_ASN1: u8 = 4;
-const PB_RM: u8 = 5;
-const PB_CDR: u8 = 6;
-const PB_FCGI: u8 = 7;
-const PB_LINE: u8 = 8;
-const PB_TPKT: u8 = 9;
-const PB_HTTP: u8 = 10;
-const PB_HTTPH: u8 = 11;
-const PB_SSL_TLS: u8 = 12;
-const PB_HTTP_BIN: u8 = 13;
-const PB_HTTPH_BIN: u8 = 14;
+const PB_ASN1: i32 = 4;
+const PB_RM: i32 = 5;
+const PB_CDR: i32 = 6;
+const PB_FCGI: i32 = 7;
+const PB_LINE: i32 = 8;
+const PB_TPKT: i32 = 9;
+const PB_HTTP: i32 = 10;
+const PB_HTTPH: i32 = 11;
+const PB_SSL_TLS: i32 = 12;
+const PB_HTTP_BIN: i32 = 13;
+const PB_HTTPH_BIN: i32 = 14;
 
 /// One framed packet at the head of the input buffer.
 struct Packet {
@@ -76,7 +76,7 @@ impl Desc {
                 let mut input = data.to_vec();
                 input.append(&mut self.input);
                 self.input = input;
-                if self.opts.active != Active::Passive {
+                if self.opts.is_active() {
                     self.tcp_deliver(cx);
                 }
                 ok(&[])
@@ -128,7 +128,7 @@ impl Desc {
         match rustix::net::connect(fd.as_ref(), &target) {
             Ok(()) => {
                 self.state = STATE_CONNECTED;
-                if self.opts.active != Active::Passive {
+                if self.opts.is_active() {
                     self.sock_select(SEL_READ, true);
                 }
                 ok(&[])
@@ -258,7 +258,7 @@ impl Desc {
             }
             return error("enotconn");
         }
-        if self.opts.active != Active::Passive || data.len() != 8 {
+        if self.opts.is_active() || data.len() != 8 {
             return error("einval");
         }
         let (Some(tmo), Some(n)) = (be32(data), be32(&data[4..])) else {
@@ -338,16 +338,13 @@ impl Desc {
     pub(super) fn after_setopts(&mut self, cx: &mut Ctx<'_>, tail: SetTail) {
         // `stype` is unset until OPEN, so a port that never had a socket takes
         // active options silently.
-        if self.opts.active != Active::Passive
-            && self.state == STATE_CLOSED
-            && self.family.is_some()
-        {
+        if self.opts.is_active() && self.state == STATE_CLOSED && self.family.is_some() {
             if self.close.delayed_econnreset {
                 self.close.delayed_econnreset = false;
                 self.tcp_error_message(cx, Errno::CONNRESET);
             }
             self.tcp_closed_message(cx);
-            if self.opts.exitf {
+            if self.opts.exit_on_close() {
                 cx.exit_port(cx.atoms().normal);
             } else if self.socket.is_some() {
                 self.sock_select(SEL_READ, false);
@@ -356,7 +353,7 @@ impl Desc {
         }
         match tail {
             SetTail::Recv => {
-                if self.tcp_recv(cx).is_some() && self.opts.active != Active::Passive {
+                if self.tcp_recv(cx).is_some() && self.opts.is_active() {
                     self.sock_select(SEL_READ, true);
                 }
             }
@@ -478,7 +475,7 @@ impl Desc {
         match result {
             Ok(Ok(())) => {
                 self.state = STATE_CONNECTED;
-                if self.opts.active != Active::Passive {
+                if self.opts.is_active() {
                     self.sock_select(SEL_READ, true);
                 }
                 cx.async_reply(op, Term::Atom(cx.atoms().ok));
@@ -584,7 +581,7 @@ impl Desc {
 
     /// Whether anyone takes delivered packets now.
     fn wants_input(&self) -> bool {
-        self.opts.active != Active::Passive || self.op.is_some()
+        self.opts.is_active() || self.op.is_some()
     }
 
     fn read_size(&self) -> usize {
@@ -598,7 +595,7 @@ impl Desc {
     fn tcp_deliver(&mut self, cx: &mut Ctx<'_>) -> Option<usize> {
         let mut count = 0;
         while self.wants_input() {
-            let request = if self.opts.active == Active::Passive {
+            let request = if !self.opts.is_active() {
                 self.op.map_or(0, |op| op.len)
             } else {
                 0
@@ -615,7 +612,7 @@ impl Desc {
             self.stats.input(packet.len);
             self.reply_data(cx, packet);
             count += 1;
-            if self.opts.active == Active::Passive {
+            if !self.opts.is_active() {
                 self.sock_select(SEL_READ, false);
                 break;
             }
@@ -722,11 +719,11 @@ impl Desc {
 
     /// `tcp_reply_data`: one packet to the owner or the receive caller.
     fn reply_data(&mut self, cx: &mut Ctx<'_>, packet: Packet) {
-        if !self.opts.deliver_term {
+        if self.opts.deliver_port() {
             self.port_data(cx, &packet.body);
         } else if let Some(parsed) = packet.parsed {
             let value = self.with_socket(cx, parsed);
-            if self.opts.active == Active::Passive {
+            if !self.opts.is_active() {
                 if let Some(op) = self.op.take() {
                     cx.async_ok(op, value);
                 }
@@ -736,7 +733,7 @@ impl Desc {
             } else {
                 cx.tagged(cx.atom("http"), vec![value]);
             }
-        } else if self.opts.active == Active::Passive {
+        } else if !self.opts.is_active() {
             if let Some(op) = self.op.take() {
                 let data = self.data_term(&packet.body);
                 cx.async_ok(op, data);
@@ -781,7 +778,7 @@ impl Desc {
             cx.inet_reply_error(caller, cx.atom(reason));
             return;
         }
-        self.caller = Some(caller);
+        self.caller = Some(caller.clone());
         if self.close.pending_shutdown.is_some() {
             self.send_error(cx, Errno::PIPE);
             return;
@@ -811,7 +808,7 @@ impl Desc {
             self.enqueue(bytes);
             if self.output_len >= self.opts.high {
                 if self.opts.send_timeout == Some(0) {
-                    if let Some(caller) = self.caller {
+                    if let Some(caller) = self.caller.clone() {
                         cx.inet_reply_error(caller, cx.atoms().timeout);
                     }
                     return Sent::Replied;
@@ -932,10 +929,10 @@ impl Desc {
         if let Some(caller) = self.caller.take() {
             cx.inet_reply_error(caller, cx.atoms().timeout);
         }
-        if self.opts.send_timeout_close {
-            if self.opts.active != Active::Passive {
+        if self.opts.send_timeout_close != 0 {
+            if self.opts.is_active() {
                 self.tcp_closed_message(cx);
-                if self.opts.exitf {
+                if self.opts.exit_on_close() {
                     cx.exit_port(cx.atoms().normal);
                     return;
                 }
@@ -955,7 +952,7 @@ impl Desc {
         if self.busy {
             self.unbusy(cx);
         }
-        if self.opts.active != Active::Passive {
+        if self.opts.is_active() {
             let reason = if show {
                 self.tcp_error_message(cx, err);
                 cx.errno_atom(err)
@@ -966,7 +963,7 @@ impl Desc {
             if let Some(caller) = self.caller.take() {
                 cx.inet_reply_error(caller, reason);
             }
-            if self.opts.exitf {
+            if self.opts.exit_on_close() {
                 cx.exit_port(cx.atoms().normal);
             } else {
                 self.tcp_desc_close();
@@ -1013,8 +1010,8 @@ impl Desc {
             self.close.delayed_close_send = true;
         }
         self.input.clear();
-        if self.opts.active == Active::Passive {
-            if self.opts.exitf {
+        if !self.opts.is_active() {
+            if self.opts.exit_on_close() {
                 self.tcp_desc_close();
             } else {
                 self.sock_select(SEL_READ, false);
@@ -1028,7 +1025,7 @@ impl Desc {
                 self.tcp_error_message(cx, e);
             }
             self.tcp_closed_message(cx);
-            if self.opts.exitf {
+            if self.opts.exit_on_close() {
                 let reason = err.map_or(cx.atoms().normal, |e| cx.errno_atom(e));
                 cx.exit_port(reason);
             } else {
@@ -1076,8 +1073,9 @@ impl Desc {
     }
 }
 
-/// Splits the reply tag `prim_inet` puts before the data of a local caller. `None`
-/// when the tag is cut short, which fails the port with `einval`.
+/// Splits the caller tag `prim_inet` puts before the data of a local caller. `None`
+/// when the tag is cut short, which fails the port with `einval`; a tag that does
+/// not decode leaves the caller without a reply.
 pub(super) fn split_reply_tag<'d>(cx: &Ctx<'_>, data: &'d [u8]) -> Option<(Caller, &'d [u8])> {
     if cx.caller.as_pid().is_none() {
         return Some((
@@ -1093,7 +1091,11 @@ pub(super) fn split_reply_tag<'d>(cx: &Ctx<'_>, data: &'d [u8]) -> Option<(Calle
     Some((
         Caller {
             pid: cx.caller,
-            tag: super::term::local_ref_from_ext(tag),
+            tag: super::term::decode_tag(
+                tag,
+                &cx.host.atom_table,
+                cx.host.trap.dir.local_node_atom(),
+            ),
         },
         payload,
     ))

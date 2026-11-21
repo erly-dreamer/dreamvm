@@ -5,8 +5,9 @@
 //! and drives it with `port_control(Port, Request + 16#03f1a300, Data)`, which
 //! answers `[1 | Reply]` or `[0 | ErrnoName]`. Connect, accept and receive answer
 //! `[1, Ref:16]` and complete later with `{inet_async, S, Ref, Status}` to the
-//! caller. Data is sent with `port_command/2,3` behind a reference tag that the
-//! driver echoes in `{inet_reply, S, Status, Ref}`.
+//! caller. Data is sent with `port_command/2,3` behind a caller tag, an external
+//! term (a reference from `prim_inet`) that the driver echoes in
+//! `{inet_reply, S, Status, Tag}`.
 //!
 //! Each port keeps its descriptor (`Desc`) under one lock. Work that must not run
 //! under that lock (messages, closing the port, clearing the busy state) is
@@ -303,11 +304,11 @@ struct AsyncOp {
     len: usize,
 }
 
-/// The sender a pending `inet_reply` goes to, and the reference it echoes.
-#[derive(Clone, Copy, Debug)]
+/// The sender a pending `inet_reply` goes to, and the tag it echoes.
+#[derive(Clone, Debug)]
 struct Caller {
     pid: RawWord,
-    tag: Option<[u32; 3]>,
+    tag: Option<Term>,
 }
 
 /// `inet_input_count` / `inet_output_count` statistics.
@@ -600,7 +601,7 @@ impl Desc {
                     (InetProto::Tcp, [1], None) => {
                         self.sock_select(SEL_READ | SEL_WRITE, false);
                         self.ignored = Some(Ignored {
-                            read: self.opts.active != opts::Active::Passive,
+                            read: self.opts.is_active(),
                             write: false,
                         });
                     }
@@ -889,7 +890,7 @@ impl Desc {
 
     /// `packet_inet_ctl` OPEN and FDOPEN: an active `udp_inet` socket reads at once.
     fn select_active_datagrams(&mut self) {
-        if self.proto == InetProto::Udp && self.opts.active != opts::Active::Passive {
+        if self.proto == InetProto::Udp && self.opts.is_active() {
             self.sock_select(SEL_READ, true);
         }
     }
@@ -1033,7 +1034,7 @@ impl<'a> Ctx<'a> {
         self.async_reply(op, status);
     }
 
-    /// `{inet_reply, S, Status, Ref}` to `caller`, if it sent a reference.
+    /// `{inet_reply, S, Status, Tag}` to `caller`, if it sent a tag.
     fn inet_reply(&mut self, caller: Caller, status: Term) {
         let Some(tag) = caller.tag else {
             return;
@@ -1042,7 +1043,7 @@ impl<'a> Ctx<'a> {
             Term::Atom(self.atoms().inet_reply),
             self.port_term(),
             status,
-            Term::Ref(tag),
+            tag,
         ]);
         self.send_pid(caller.pid, msg);
     }

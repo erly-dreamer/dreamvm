@@ -9,7 +9,7 @@ use dreamvm_core_actor::kernel::{DetachedTerm, PidSlotDirectory, ProcessSlab, Si
 use dreamvm_core_heap::origin_alloc::{OriginAlloc, Processes};
 use dreamvm_core_heap::region::{alloc_tracked_bin_box, pack_bytes_le_into_proc_vec};
 use dreamvm_core_word::{
-    HeaderSubtag, HeaderWord, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    AtomTable, HeaderSubtag, HeaderWord, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
 /// Heap binaries up to this size are copied into the message; larger ones are shared.
@@ -30,8 +30,8 @@ pub(crate) enum Term {
     Bytes(Vec<u8>, Box<Term>),
     /// A tuple.
     Tuple(Vec<Term>),
-    /// A proper list.
-    List(Vec<Term>),
+    /// A list of `items` ending in `tail` (`[]` for a proper list).
+    List(Vec<Term>, Box<Term>),
     /// A local reference by its three wire ids.
     Ref([u32; 3]),
     /// `[]`.
@@ -79,12 +79,13 @@ impl Slab {
                 }
                 list
             }
-            Term::List(items) => {
+            Term::List(items, tail) => {
                 let elems: Vec<RawWord> = items.iter().map(|t| self.build(t)).collect();
+                let tail = self.build(tail);
                 elems
                     .into_iter()
                     .rev()
-                    .fold(RawWord::NIL, |tail, head| self.cons(head, tail))
+                    .fold(tail, |tail, head| self.cons(head, tail))
             }
             Term::Tuple(items) => {
                 let elems: Vec<RawWord> = items.iter().map(|t| self.build(t)).collect();
@@ -93,8 +94,7 @@ impl Slab {
                 self.words.extend(elems);
                 RawWord::direct(TAG_TUPLE, SPACE_DETACHED, idx)
             }
-            // `prim_inet` tags its sends with `make_ref()`, an ordinary local
-            // reference: `id2` in the header, `id1` and `id0` in the body.
+            // A local reference: `id2` in the header, `id1` and `id0` in the body.
             Term::Ref([id0, id1, id2]) => {
                 let idx = self.words.len();
                 self.words.push(RawWord(
@@ -144,56 +144,296 @@ pub(crate) fn send(dir: &PidSlotDirectory, to: RawWord, port: RawWord, term: &Te
     )
 }
 
-/// Reads the reference `term_to_binary(Ref, [local])` encoded, as `prim_inet` prefixes
-/// every send. OTP's driver splices those bytes back into its reply
-/// (`ERL_DRV_EXT2TERM`); the reference is always one this node created, so its three
-/// ids identify it.
-pub(crate) fn local_ref_from_ext(ext: &[u8]) -> Option<[u32; 3]> {
-    const VERSION: u8 = 131;
-    const LOCAL_EXT: u8 = 121;
-    const NEWER_REFERENCE_EXT: u8 = 90;
-    const NIL_EXT: u8 = 106;
-    const SMALL_ATOM_UTF8_EXT: u8 = 119;
-    const ATOM_UTF8_EXT: u8 = 118;
+/// Decodes a caller tag: the external term `prim_inet` frames each send with and
+/// the driver splices into its `inet_reply` (`ERL_DRV_EXT2TERM`). Bytes after the
+/// term are ignored. `local_node` is this node's name; the driver host does not
+/// know its creation, so a pid or reference naming this node is taken as local
+/// whatever its creation.
+///
+/// `None` (no reply) for bytes that are not an external term, and for terms the
+/// driver cannot rebuild here: floats, bignums, maps, funs, bit strings, ports,
+/// remote pids and references, and nesting deeper than [`MAX_TAG_DEPTH`].
+pub(crate) fn decode_tag(ext: &[u8], atoms: &AtomTable, local_node: u32) -> Option<Term> {
+    let mut rest = ext.strip_prefix(&[ext::VERSION])?;
+    // `term_to_binary(T, [local])`: a node hash, then `[]` for this node's name.
+    let local = rest.first() == Some(&ext::LOCAL);
+    if local {
+        rest = rest.get(5..)?;
+    }
+    TagReader {
+        rest,
+        atoms,
+        local_node,
+        local,
+        depth: 0,
+    }
+    .term()
+}
 
-    let mut rest = ext.strip_prefix(&[VERSION])?;
-    if let Some(after) = rest.strip_prefix(&[LOCAL_EXT]) {
-        rest = after.get(4..)?;
+/// How deeply a caller tag may nest.
+const MAX_TAG_DEPTH: usize = 256;
+
+/// External term format tags (`external.h`).
+mod ext {
+    pub(super) const VERSION: u8 = 131;
+    pub(super) const LOCAL: u8 = 121;
+    pub(super) const NEW_PID: u8 = 88;
+    pub(super) const NEWER_REFERENCE: u8 = 90;
+    pub(super) const SMALL_INTEGER: u8 = 97;
+    pub(super) const INTEGER: u8 = 98;
+    pub(super) const ATOM: u8 = 100;
+    pub(super) const SMALL_TUPLE: u8 = 104;
+    pub(super) const LARGE_TUPLE: u8 = 105;
+    pub(super) const NIL: u8 = 106;
+    pub(super) const STRING: u8 = 107;
+    pub(super) const LIST: u8 = 108;
+    pub(super) const BINARY: u8 = 109;
+    pub(super) const SMALL_BIG: u8 = 110;
+    pub(super) const SMALL_ATOM: u8 = 115;
+    pub(super) const ATOM_UTF8: u8 = 118;
+    pub(super) const SMALL_ATOM_UTF8: u8 = 119;
+}
+
+struct TagReader<'a> {
+    rest: &'a [u8],
+    atoms: &'a AtomTable,
+    local_node: u32,
+    local: bool,
+    depth: usize,
+}
+
+impl<'a> TagReader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.rest.split_at_checked(n)?;
+        self.rest = rest;
+        Some(head)
     }
-    let rest = rest.strip_prefix(&[NEWER_REFERENCE_EXT])?;
-    let (len, rest) = rest.split_first_chunk::<2>()?;
-    if u16::from_be_bytes(*len) != 3 {
-        return None;
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
     }
-    let rest = match rest.split_first()? {
-        (&NIL_EXT, rest) => rest,
-        (&SMALL_ATOM_UTF8_EXT, rest) => rest.get(1 + usize::from(*rest.first()?)..)?,
-        (&ATOM_UTF8_EXT, rest) => {
-            let (n, rest) = rest.split_first_chunk::<2>()?;
-            rest.get(usize::from(u16::from_be_bytes(*n))..)?
+
+    fn u16(&mut self) -> Option<usize> {
+        self.take(2)
+            .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn len32(&mut self) -> Option<usize> {
+        self.u32().and_then(|n| usize::try_from(n).ok())
+    }
+
+    fn term(&mut self) -> Option<Term> {
+        self.depth += 1;
+        if self.depth > MAX_TAG_DEPTH {
+            return None;
         }
-        _ => return None,
-    };
-    let ids = rest.get(4..16)?;
-    let id = |i: usize| u32::from_be_bytes([ids[i], ids[i + 1], ids[i + 2], ids[i + 3]]);
-    Some([id(0), id(4), id(8)])
+        let term = match self.u8()? {
+            ext::SMALL_INTEGER => Term::Int(i64::from(self.u8()?)),
+            ext::INTEGER => Term::Int(i64::from(self.u32()? as i32)),
+            ext::SMALL_BIG => {
+                let n = usize::from(self.u8()?);
+                let negative = self.u8()? != 0;
+                let digits = self.take(n)?;
+                if n > 8 {
+                    return None;
+                }
+                let magnitude = digits
+                    .iter()
+                    .rev()
+                    .fold(0u64, |acc, &d| (acc << 8) | u64::from(d));
+                let value = i64::try_from(magnitude).ok()?;
+                let value = if negative { -value } else { value };
+                RawWord::try_from_i64(value)?;
+                Term::Int(value)
+            }
+            tag @ (ext::ATOM | ext::SMALL_ATOM | ext::ATOM_UTF8 | ext::SMALL_ATOM_UTF8) => {
+                Term::Atom(self.atom(tag)?)
+            }
+            ext::SMALL_TUPLE => {
+                let n = usize::from(self.u8()?);
+                Term::Tuple(self.terms(n)?)
+            }
+            ext::LARGE_TUPLE => {
+                let n = self.len32()?;
+                Term::Tuple(self.terms(n)?)
+            }
+            ext::NIL => Term::Nil,
+            ext::STRING => {
+                let n = self.u16()?;
+                Term::string(self.take(n)?)
+            }
+            ext::LIST => {
+                let n = self.len32()?;
+                let items = self.terms(n)?;
+                Term::List(items, Box::new(self.term()?))
+            }
+            ext::BINARY => {
+                let n = self.len32()?;
+                Term::Bin(self.take(n)?.to_vec())
+            }
+            ext::NEW_PID => {
+                self.local_node()?;
+                let id = self.u32()?;
+                let serial = self.u32()?;
+                self.creation()?;
+                // This node's pids carry no bits above the serial's 24.
+                if serial >> 24 != 0 {
+                    return None;
+                }
+                let generation = (serial & 0x3FFF) as u16;
+                let sched_home = ((serial >> 14) & 0x3FF) as u16;
+                Term::Word(RawWord::local_pid(sched_home, generation, id))
+            }
+            ext::NEWER_REFERENCE => {
+                let n = self.u16()?;
+                self.local_node()?;
+                self.creation()?;
+                if n != 3 {
+                    return None;
+                }
+                Term::Ref([self.u32()?, self.u32()?, self.u32()?])
+            }
+            _ => return None,
+        };
+        self.depth -= 1;
+        Some(term)
+    }
+
+    fn terms(&mut self, n: usize) -> Option<Vec<Term>> {
+        // Every element takes at least one byte.
+        if n > self.rest.len() {
+            return None;
+        }
+        (0..n).map(|_| self.term()).collect()
+    }
+
+    fn atom(&mut self, tag: u8) -> Option<u32> {
+        let n = match tag {
+            ext::SMALL_ATOM | ext::SMALL_ATOM_UTF8 => usize::from(self.u8()?),
+            _ => self.u16()?,
+        };
+        let raw = self.take(n)?;
+        let name: String = if matches!(tag, ext::ATOM | ext::SMALL_ATOM) {
+            raw.iter().copied().map(char::from).collect()
+        } else {
+            std::str::from_utf8(raw).ok()?.to_owned()
+        };
+        if name.chars().count() > 255 {
+            return None;
+        }
+        self.atoms.try_intern(&name).ok()
+    }
+
+    /// The node of a pid or reference, which must be this one.
+    fn local_node(&mut self) -> Option<()> {
+        if self.local && self.rest.first() == Some(&ext::NIL) {
+            self.rest = &self.rest[1..];
+            return Some(());
+        }
+        let tag = self.u8()?;
+        if !matches!(
+            tag,
+            ext::ATOM | ext::SMALL_ATOM | ext::ATOM_UTF8 | ext::SMALL_ATOM_UTF8
+        ) {
+            return None;
+        }
+        (self.atom(tag)? == self.local_node).then_some(())
+    }
+
+    fn creation(&mut self) -> Option<u32> {
+        self.u32()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn decode(ext: &[u8]) -> (Option<Term>, AtomTable) {
+        let atoms = AtomTable::with_bootstrap();
+        let node = atoms.intern("nonode@nohost");
+        (decode_tag(ext, &atoms, node), atoms)
+    }
+
     #[test]
-    fn reads_local_and_named_reference_ext() {
+    fn reads_local_and_named_references() {
+        // `term_to_binary(make_ref(), [local])`.
         let local = [
             131, 121, 41, 169, 182, 108, 90, 0, 3, 106, 0, 0, 0, 0, 0, 0, 48, 125, 0, 0, 0, 1, 0,
             0, 0, 2,
         ];
-        assert_eq!(local_ref_from_ext(&local), Some([0x307d, 1, 2]));
-        let named = [
+        assert_eq!(decode(&local).0, Some(Term::Ref([0x307d, 1, 2])));
+        let mut named = vec![131, 90, 0, 3, 119, 13];
+        named.extend_from_slice(b"nonode@nohost");
+        named.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(decode(&named).0, Some(Term::Ref([7, 0, 0])));
+        let remote = [
             131, 90, 0, 3, 119, 1, b'a', 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
-        assert_eq!(local_ref_from_ext(&named), Some([7, 0, 0]));
-        assert_eq!(local_ref_from_ext(&[131, 97, 1]), None);
+        assert_eq!(decode(&remote).0, None);
+    }
+
+    #[test]
+    fn reads_a_tuple_with_a_local_pid_and_ignores_trailing_bytes() {
+        // `term_to_binary({udp_tag, self(), [1, 2]})` from `<0.81.0>`, plus one byte.
+        let mut ext = vec![131, 104, 3, 119, 7];
+        ext.extend_from_slice(b"udp_tag");
+        ext.extend_from_slice(&[88, 119, 13]);
+        ext.extend_from_slice(b"nonode@nohost");
+        ext.extend_from_slice(&[0, 0, 0, 81, 0, 0, 0, 0, 0, 0, 0, 0, 107, 0, 2, 1, 2, 255]);
+        let (term, atoms) = decode(&ext);
+        let Some(Term::Tuple(items)) = term else {
+            panic!("not a tuple: {term:?}");
+        };
+        assert_eq!(items[0], Term::Atom(atoms.intern("udp_tag")));
+        assert_eq!(items[1], Term::Word(RawWord::local_pid(0, 0, 81)));
+        assert_eq!(items[2], Term::string(&[1, 2]));
+    }
+
+    #[test]
+    fn reads_integers_binaries_and_improper_lists() {
+        assert_eq!(
+            decode(&[131, 98, 255, 255, 255, 254]).0,
+            Some(Term::Int(-2))
+        );
+        // `1 bsl 40` and `-(1 bsl 40)`.
+        assert_eq!(
+            decode(&[131, 110, 6, 0, 0, 0, 0, 0, 0, 1]).0,
+            Some(Term::Int(1 << 40))
+        );
+        assert_eq!(
+            decode(&[131, 110, 6, 1, 0, 0, 0, 0, 0, 1]).0,
+            Some(Term::Int(-(1 << 40)))
+        );
+        assert_eq!(
+            decode(&[131, 109, 0, 0, 0, 2, 7, 8]).0,
+            Some(Term::Bin(vec![7, 8]))
+        );
+        // `[1 | 2]`.
+        assert_eq!(
+            decode(&[131, 108, 0, 0, 0, 1, 97, 1, 97, 2]).0,
+            Some(Term::List(vec![Term::Int(1)], Box::new(Term::Int(2))))
+        );
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_rebuild() {
+        assert_eq!(decode(&[]).0, None);
+        assert_eq!(decode(&[131, 255]).0, None);
+        // A float, a 9-byte bignum and an empty map.
+        assert_eq!(decode(&[131, 70, 63, 240, 0, 0, 0, 0, 0, 0]).0, None);
+        assert_eq!(decode(&[131, 110, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]).0, None);
+        assert_eq!(decode(&[131, 116, 0, 0, 0, 0]).0, None);
+        // A truncated tuple, and nesting past the depth bound.
+        assert_eq!(decode(&[131, 104, 2, 97, 1]).0, None);
+        let mut deep = vec![131];
+        deep.extend(std::iter::repeat_n([104, 1], MAX_TAG_DEPTH + 1).flatten());
+        deep.push(106);
+        assert_eq!(decode(&deep).0, None);
     }
 }
