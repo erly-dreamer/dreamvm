@@ -111,14 +111,5 @@ fn assembled_binary_runs_a_locked_mix_application_graph_without_build_inputs() {
         "assembly read stale project-local Mix output: {stdout}"
     );
     assert_eq!(std::fs::read_dir(&clean).unwrap().count(), 1);
-    let bindirs: Vec<_> = std::fs::read_dir(cache.join("dreamvm/erts-bin"))
-        .expect("the embedded inet_gethost bindir is under XDG_CACHE_HOME")
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(bindirs.len(), 1, "one digest-named bindir: {bindirs:?}");
-    assert!(bindirs[0].join("inet_gethost").is_file());
-    assert!(
-        !home.join(".cache").exists(),
-        "XDG_CACHE_HOME replaces $HOME/.cache"
-    );
+    support::assert_cached_bindir(&home, &cache);
 }

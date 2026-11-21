@@ -255,6 +255,10 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
 
     let clean = tempdir("beam-projects-runtime");
     let binary = clean.join("dreamvm");
+    // The user's cache is not beside the binary: the embedded OTP's `inet_gethost`
+    // port program is written there, as a derived file a boot can recreate.
+    let home = tempdir("beam-projects-home");
+    let cache = home.join("cache");
     std::fs::copy(&output, &binary).expect("copy only assembled executable");
     std::fs::remove_dir_all(&workspace).expect("remove every source, tool, and build input");
 
@@ -267,7 +271,8 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
         .current_dir(&clean)
         .env_clear()
         .env("PATH", &clean)
-        .env("HOME", &clean)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &cache)
         .env("ERL_LIBS", "")
         .timeout(Duration::from_secs(120));
     let runtime = runtime.output().expect("run source-free executable");
@@ -335,4 +340,5 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
         1,
         "clean runtime directory must contain only the assembled executable"
     );
+    support::assert_cached_bindir(&home, &cache);
 }

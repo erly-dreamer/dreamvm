@@ -51,6 +51,10 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
 
     let clean = tempdir("application-bundle-runtime");
     let binary = clean.join("dreamvm");
+    // The user's cache is not beside the binary: the embedded OTP's `inet_gethost`
+    // port program is written there, as a derived file a boot can recreate.
+    let home = tempdir("application-bundle-home");
+    let cache = home.join("cache");
     std::fs::copy(&output, &binary).expect("copy only assembled binary");
 
     let mut runtime = assert_cmd::Command::new(&binary);
@@ -68,6 +72,8 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
         .env_remove("DREAM_EMBED_ELIXIR_ROOT")
         .env("ERL_LIBS", "")
         .env("PATH", &clean)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &cache)
         .timeout(Duration::from_secs(120));
     let runtime = runtime.output().expect("run copied executable");
 
@@ -107,13 +113,15 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
         1,
         "runtime directory must contain only the copied executable"
     );
+    support::assert_cached_bindir(&home, &cache);
 
     let doctor = Command::new(&binary)
         .args(["doctor", "--epmd-address", "127.0.0.1:0"])
         .current_dir(&clean)
         .env_clear()
-        .env("HOME", &clean)
         .env("PATH", &clean)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &cache)
         .output()
         .expect("inspect copied assembled executable");
     let doctor_stdout = String::from_utf8_lossy(&doctor.stdout);
@@ -148,6 +156,8 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
         .env_remove("DREAM_EMBED_ELIXIR_ROOT")
         .env("ERL_LIBS", "")
         .env("PATH", &clean)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &cache)
         .output()
         .expect("run copied executable through erl basename");
     assert!(
@@ -174,6 +184,8 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
         .env_remove("DREAM_EMBED_ELIXIR_ROOT")
         .env("ERL_LIBS", "")
         .env("PATH", &clean)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &cache)
         .timeout(Duration::from_secs(120));
     let peer_output = peer_runtime.output().expect("run bundled peer child");
     assert!(

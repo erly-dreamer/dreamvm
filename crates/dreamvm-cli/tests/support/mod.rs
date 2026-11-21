@@ -90,6 +90,22 @@ impl AsRef<std::ffi::OsStr> for TempFile {
     }
 }
 
+/// Asserts that an assembled executable started with `XDG_CACHE_HOME=cache`
+/// wrote its embedded OTP's `inet_gethost` port program to one digest-named
+/// directory under `cache/dreamvm/erts-bin`, and nothing to `home/.cache`.
+pub fn assert_cached_bindir(home: &Path, cache: &Path) {
+    let bindirs: Vec<_> = std::fs::read_dir(cache.join("dreamvm/erts-bin"))
+        .expect("the embedded inet_gethost bindir is under XDG_CACHE_HOME")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(bindirs.len(), 1, "one digest-named bindir: {bindirs:?}");
+    assert!(bindirs[0].join("inet_gethost").is_file());
+    assert!(
+        !home.join(".cache").exists(),
+        "XDG_CACHE_HOME replaces $HOME/.cache"
+    );
+}
+
 /// Create a labelled temporary file with the requested filename suffix.
 pub fn tempfile(label: &str, suffix: &str, contents: impl AsRef<[u8]>) -> TempFile {
     use std::io::Write;
