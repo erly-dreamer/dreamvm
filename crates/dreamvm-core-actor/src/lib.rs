@@ -1228,6 +1228,9 @@ pub struct SessionTracer {
     pub session: i64,
     pub flags: u32,
     pub tracer: RawWord,
+    /// When the entry was made, among the process's tracer entries
+    /// ([`ColdSuspendedState::tracer_entries_made`]).
+    pub made: u32,
 }
 
 /// Updates one session's flags and tracer on a process — the legacy session for
@@ -1254,6 +1257,10 @@ pub fn apply_trace_flags(
                 explicit_tracer,
                 default_tracer,
             );
+            if cold.tracer_pid.is_none() && tracer.is_some() {
+                cold.tracer_entries_made = cold.tracer_entries_made.wrapping_add(1);
+                cold.legacy_tracer_made = cold.tracer_entries_made;
+            }
             cold.tracer_pid = tracer;
         }
         Some(id) => {
@@ -1274,20 +1281,26 @@ pub fn apply_trace_flags(
             );
             match (pos, tracer) {
                 (Some(i), Some(tracer)) => {
-                    cold.session_tracers[i] = SessionTracer {
-                        session: id,
-                        flags,
-                        tracer,
-                    }
+                    let entry = &mut cold.session_tracers[i];
+                    entry.flags = flags;
+                    entry.tracer = tracer;
                 }
                 (Some(i), None) => {
                     cold.session_tracers.remove(i);
                 }
-                (None, Some(tracer)) => cold.session_tracers.push(SessionTracer {
-                    session: id,
-                    flags,
-                    tracer,
-                }),
+                (None, Some(tracer)) => {
+                    cold.tracer_entries_made = cold.tracer_entries_made.wrapping_add(1);
+                    let made = cold.tracer_entries_made;
+                    cold.session_tracers.insert(
+                        0,
+                        SessionTracer {
+                            session: id,
+                            flags,
+                            tracer,
+                            made,
+                        },
+                    );
+                }
                 (None, None) => {}
             }
         }
@@ -1350,16 +1363,25 @@ pub fn tracers_with(
     cold: &ColdSuspendedState,
     bit: u32,
 ) -> impl Iterator<Item = (Option<i64>, u32, RawWord)> + '_ {
+    // Newest entry first, the legacy session's in its place among them.
     let legacy = cold
         .tracer_pid
         .filter(|_| (cold.trace_flags & bit) != 0)
         .map(|tr| (None, cold.trace_flags, tr));
-    legacy.into_iter().chain(
-        cold.session_tracers
+    let newer = cold
+        .session_tracers
+        .iter()
+        .take_while(|t| t.made > cold.legacy_tracer_made)
+        .count();
+    let sessions = |range: core::ops::Range<usize>| {
+        cold.session_tracers[range]
             .iter()
             .filter(move |t| (t.flags & bit) != 0)
-            .map(|t| (Some(t.session), t.flags, t.tracer)),
-    )
+            .map(|t| (Some(t.session), t.flags, t.tracer))
+    };
+    sessions(0..newer)
+        .chain(legacy)
+        .chain(sessions(newer..cold.session_tracers.len()))
 }
 
 /// The timestamp a `trace_ts` message carries (`timestamp`, `monotonic_timestamp`,
@@ -1715,8 +1737,15 @@ pub struct ColdSuspendedState {
     pub prio_links: Vec<RawWord, OriginAlloc<Processes>>,
     /// Monitors whose `DOWN` is a priority message (`monitor/3` with `priority`).
     pub prio_monitors: Vec<u64, OriginAlloc<Processes>>,
-    /// Dynamic trace sessions tracing this process.
+    /// Dynamic trace sessions tracing this process, newest entry first: OTP
+    /// prepends each session's tracer ref (`new_tracer_ref`), and events reach
+    /// the sessions in that order.
     pub session_tracers: Vec<SessionTracer, OriginAlloc<Processes>>,
+    /// Tracer entries made so far, the legacy session's included; orders the
+    /// legacy entry among the sessions'.
+    pub tracer_entries_made: u32,
+    /// When the legacy session's entry was made.
+    pub legacy_tracer_made: u32,
     /// Garbage-collection trace events recorded during this turn's collections,
     /// sent with the turn's other signals.
     pub pending_gc_traces: Vec<PendingGcTrace, OriginAlloc<Processes>>,
@@ -1808,6 +1837,8 @@ impl ColdSuspendedState {
                 prio_links: Vec::new_in(OriginAlloc::new()),
                 prio_monitors: Vec::new_in(OriginAlloc::new()),
                 session_tracers: Vec::new_in(OriginAlloc::new()),
+                tracer_entries_made: 0,
+                legacy_tracer_made: 0,
                 pending_gc_traces: Vec::new_in(OriginAlloc::new()),
                 gc_traces_after_event: 0,
                 gc_delayed: false,
