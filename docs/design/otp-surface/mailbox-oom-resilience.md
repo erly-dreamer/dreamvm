@@ -44,21 +44,22 @@ that new processes start from. A breach with `kill` set exits the process with
 and `#{error_logger => #{emulator => true, tag => error}, gl, pid, time}`
 metadata. The report's stacktrace is empty and its sizes are DREAM's.
 
-The size a breach compares is the young block (at least the next heap size
-that holds live young data and the stack) plus the old generation. With
-`include_shared_binaries` it adds the off-heap binary sizes, in words. The
-check runs where an allocation would collect the heap, not after every
-allocation. A process can therefore pass the limit by more than OTP allows
-before it is killed.
+Each collection checks the limit before it allocates, as `erl_gc.c` does: a
+minor collection compares the young data, the old generation, and the young
+block it would allocate (`minor_collection`), and a full sweep the live young and old data, their unused space,
+and the new block (`major_collection`). With `include_shared_binaries` it adds
+both binary virtual heaps, in words.
 
 `message_queue_data` is recorded per process from `process_flag/2` and
 `spawn_opt/2`, and `process_info/2` reads it back for any process.
 `system_info(message_queue_data)` answers `on_heap`, OTP's default. Receive
 order and selective receive are the same in both modes. DREAM keeps every
-queued message on the receiver's heap in either mode, so an `off_heap` mailbox
-still counts toward `max_heap_size`. OTP excludes off-heap message fragments.
-The [parity register](../../reference/otp-parity-gaps.md) tracks this gap and
-the remaining accounting differences.
+queued message in the receiver's heap fragments in either mode. For an
+`off_heap` mailbox the limit discounts the waiting messages, as OTP's
+`young_gen_usage` leaves them out, and a collection charges none of the magic
+references only they hold. The
+[parity register](../../reference/otp-parity-gaps.md) tracks the remaining
+accounting differences.
 
 The scheduler owns this accounting and runtime policy. `dreamvm-core-actor`'s
 `MailboxQueue` owns message storage and receive order.
@@ -84,5 +85,5 @@ backpressure remains an application protocol concern, matching OTP's normal
   `process_info(Pid, message_queue_data)` on an `off_heap` mailbox.
 - `dream_max_heap_size_mailbox_diff` and `dream_max_heap_size_policy_diff`
   compare kill points under mailbox floods, retained data, and allocation
-  churn with OTP's exact heap accounting. They do not yet pass on the current
-  runtime; see the parity register.
+  churn with OTP's exact heap accounting. The mailbox rows pass; the policy
+  rows that still differ are listed with their causes in the parity register.

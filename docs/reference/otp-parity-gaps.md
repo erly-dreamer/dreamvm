@@ -144,16 +144,19 @@ flagged inside a row is tracked in `backlog.md`.
   stops shift; `dream_debugger_inspection_diff` waits for such a shift.
 
 - **`max_heap_size` accounting and kill points.** The settings, the `killed`
-  exit, and the logged report's shape match OTP
-  (`dream_max_heap_size_flag_diff`), but the size charged differs from
-  `erl_gc.c`'s. DREAM checks the limit only where an allocation would collect
-  the heap, so a process can overshoot before it is killed. An `off_heap`
-  mailbox still counts, because `MailboxQueue` keeps every message on the
-  receiver's heap. A breach with `kill => false` logs nothing, where OTP logs
-  at each collection over the limit. The report's stacktrace is empty. The
-  exact-accounting differentials `dream_max_heap_size_policy_diff` and
-  `dream_max_heap_size_mailbox_diff` fail until the collector charges what
-  OTP charges.
+  exit, the logged report's shape, and the collection-time checks follow
+  `erl_gc.c` (`dream_max_heap_size_flag_diff`). A breach with `kill => false`
+  logs nothing, where OTP logs at each collection over the limit, and the
+  report's stacktrace is empty. The rows of `dream_max_heap_size_policy_diff`
+  and `dream_gc_trace_info_diff`'s raw counters still differ for these causes:
+
+  | Rows | Exact cause |
+  | --- | --- |
+  | `ordinary_identity_message_numeric_rows_match_otp` (`reference`, `external_*`, `mixed_reference_float`); `dream_send_identity_message_diff` row 3 (`total_heap_size` 238 vs 239) | DREAM's internal reference and external pid, port, and reference are 2 words; OTP's are `ERTS_REF_THING_SIZE` 3, `EXTERNAL_PID_HEAP_SIZE`/`EXTERNAL_PORT_HEAP_SIZE` 4, and a 3-number external reference 5. The copied `{V, V}` is smaller, so it lands on the heap where OTP's lands in a heap fragment (`mbuf_size` 9 vs 7 for a reference). |
+  | `rebuilt_integer_boxing_identity_matches_otp`, `sequence_boxing_boundaries_match_otp` (`otp_edge`) | DREAM's small integers are 61-bit; OTP's are 60-bit (`MAX_SMALL` is 2^59 - 1). 2^59 through 2^60 - 1 stay immediate, so a rebuilt one is identical and a sequence of them allocates no bignums and is not killed. |
+  | `running_minor_old_space_fallback_matches_otp`, `dream_gc_trace_info_diff` raw counters | Two layout differences move every collection point. `erl_create_process` copies the spawn argument list onto the new heap (`copy_struct_litopt(args)`: 2 words for `[A]`, 5 for `[F, []]` with a one-variable fun); DREAM passes the arguments without the list. A collection from a heap test or BIF call sees the `[jit:ns]` return address on the stack (`emit_garbage_collect` stores `rsp` as `c_p->stop`), one word DREAM does not count (`stack_size` 6 vs 5 in the burn loop). The probe's young block settles at 987 words where OTP's settles at 610, and the fallback row's process is never killed, so it times out waiting for `'DOWN'`. |
+  | `persistent_binding_release_*`, `persistent_release_*` (four rows), `shared_map_siblings_keep_magic_backing_across_literal_release`, `shared_map_versions_and_unread_literal_obey_gc_and_heap_limits` | A replaced or erased `persistent_term` binding is never released. OTP queues the old literal area for release (`erts_queue_release_literals`) and its literal area collector makes each holder copy the area's terms onto its heap (`erts_copy_literals_gc`, beam_bif_load.c); DREAM keeps the binding in the literal pool, so the probes time out waiting for the copy (`literal_release_timeout`, `unread_release_timeout`, `{badmatch, false}`). |
+  | Off-heap queue refc binaries | DREAM charges a refc binary in an off-heap queue's message when it is delivered. OTP charges it when the message is received (`erts_save_message_in_proc` adds the fragment's `overhead`). |
 
 - **Same-pid apply with more than 255 arguments.** A Rust home's `apply` or
   `apply_caught` resolves like `erlang:apply/3` and raises `undef` for 256 to

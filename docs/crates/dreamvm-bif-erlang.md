@@ -25,7 +25,13 @@ all `CoreBifRegistration` slices via `dreamvm_bif_erlang::core_bif_link_anchor()
   and runtime introspection leaves), `erts_internal`, `code` (chunk/module
   inspection via `erly-beam-format` and `dreamvm-core-code`), `os` (`getenv`,
   `putenv`, `unsetenv`, `getpid`, `type`, `version`, `system_time`, `timestamp`,
-  `cmd`), `re`, `zlib`, `atomics`, `counters`, and `prim_buffer`.
+  `cmd`), `re`, `zlib`, `atomics`, `counters`, and `prim_buffer`. An
+  `atomics` or `counters` array carries its OTP magic binary's `orig_size`
+  (`erts_create_magic_binary_x`), which its references charge to the binary
+  virtual heap and `info/1` reports as `memory`; a `write_concurrency` array's
+  size follows the VM's scheduler count (`ATOMICS_PER_COUNTER` in
+  `erl_bif_counters.c`), so `counters:new/2` is a raw BIF reading it from
+  `CoreBifEnv`.
 - **`src/stateless.rs`**: the `stateless_bif!` macro that registers a compat
   stateless function as a `CoreBifRegistration` and declares the entry point a
   link anchor retains. The three modules below use it.

@@ -144,6 +144,13 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   handle through `EtfContext::cold_table` only while the slot generation is
   alive and yields a plain reference otherwise (`erts_magic_ref_lookup_bin`).
   An explicit `retire_handle` followed by the last custody drop retires once.
+  A handle standing for an OTP magic binary (`ColdRef::orig_size`) charges that
+  size to the binary virtual heap at birth, when ETF decode recovers it
+  (`dec_term`), and in every collection that keeps it (`sweep_off_heap`). A
+  message copy charges nothing, as `copy_struct` does not. A collection's
+  `uncharged` roots (the caller passes an off-heap queue's unread messages,
+  which OTP's collector never sees) are relocated after every other root's
+  closure, and the handles only they reach charge nothing.
   A finalized resource's monitors are returned as `demonitored`, not fired.
 - **ETS engines.** `ets` provides a 16-shard `ShardedEtsSet`, and `ets_full`
   implements all four OTP table modes (`Set`, `OrderedSet`, `Bag`,
