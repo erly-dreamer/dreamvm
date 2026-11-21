@@ -862,6 +862,7 @@ pub fn run_turn_with_kernel(
                         mfa,
                         false,
                         depth,
+                        None,
                     );
                     if hit == crate::trace_ops::CallBreak::Reroute {
                         match crate::beam_ops::enter_breakpoint_handler(
@@ -896,6 +897,7 @@ pub fn run_turn_with_kernel(
                         mfa,
                         false,
                         depth,
+                        None,
                     );
                     if hit == crate::trace_ops::CallBreak::Reroute {
                         match crate::beam_ops::enter_breakpoint_handler(
@@ -999,6 +1001,7 @@ pub fn run_turn_with_kernel(
                             mfa,
                             true,
                             depth,
+                            None,
                         );
                         if hit == crate::trace_ops::CallBreak::Reroute {
                             match crate::beam_ops::enter_breakpoint_handler(

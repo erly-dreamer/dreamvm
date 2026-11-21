@@ -838,6 +838,24 @@ pub enum CallBreak {
     Reroute,
 }
 
+/// `{caller}` of a traced call: the function that made it. A BIF runs without a
+/// call frame of its own, so a non-tail BIF call (`bif_call_pc`) is made by the
+/// function holding that instruction; any other call returns to its caller
+/// through the top frame.
+fn traced_call_caller(
+    env: &InterpTurnEnv<'_, '_>,
+    bif_call_pc: Option<usize>,
+) -> Option<(u32, u32, u32)> {
+    if let Some(pc) = bif_call_pc {
+        let f = env.module.function_containing_pc(pc as u32)?;
+        return Some((env.module.name_atom, f.fun_atom, u32::from(f.arity)));
+    }
+    let frame = env.call_frames.last()?;
+    let module = env.code_server?.get_by_id(frame.caller_mod_id)?;
+    let f = module.function_containing_pc(frame.ret_pc)?;
+    Some((module.name_atom, f.fun_atom, u32::from(f.arity)))
+}
+
 /// Hits every session's breakpoint on the entered function `mfa`, as
 /// `do_session_breakpoint` (beam_bp.c) does for each `GenericBp`: the call
 /// trace and the `call_time` and `call_memory` profiles of a session that call
@@ -853,6 +871,7 @@ pub fn on_call_breakpoints(
     mfa: (u32, u32, u8),
     is_external_call: bool,
     call_depth_for_return: u32,
+    bif_call_pc: Option<usize>,
 ) -> CallBreak {
     let Some(cs) = env.code_server else {
         return CallBreak::Run;
@@ -866,6 +885,7 @@ pub fn on_call_breakpoints(
     if breakpoints.is_empty() {
         return CallBreak::Run;
     }
+    let caller = traced_call_caller(env, bif_call_pc);
     let mut reroute = false;
     let traced = kctx
         .as_deref()
@@ -902,12 +922,19 @@ pub fn on_call_breakpoints(
                     },
                     spec,
                     mfa,
-                    call_depth_for_return,
+                    (call_depth_for_return, caller),
                 );
             }
         }
         if let (Some(meta), Some(kc)) = (&bp.meta, kctx.as_deref_mut()) {
-            meta_call(env, kc, bp.session, meta, mfa, call_depth_for_return);
+            meta_call(
+                env,
+                kc,
+                bp.session,
+                meta,
+                mfa,
+                (call_depth_for_return, caller),
+            );
         }
         if let Some(count) = &bp.call_count {
             count.hit();
@@ -933,7 +960,7 @@ fn meta_call(
     session: Option<i64>,
     meta: &dreamvm_core_code::breakpoints::MetaTrace,
     mfa: (u32, u32, u8),
-    call_depth_for_return: u32,
+    site: (u32, Option<(u32, u32, u32)>),
 ) {
     let Some(tracer) = meta.tracer() else {
         return;
@@ -982,7 +1009,7 @@ fn meta_call(
         CallTracer::Meta { session, tracer },
         &meta.spec,
         mfa,
-        call_depth_for_return,
+        site,
     );
 }
 
@@ -1195,7 +1222,7 @@ fn trace_call_for_session(
     to: CallTracer,
     spec: &dreamvm_core_code::breakpoints::TraceMatch,
     (mod_atom, fun_atom, arity): (u32, u32, u8),
-    call_depth_for_return: u32,
+    (call_depth_for_return, caller): (u32, Option<(u32, u32, u32)>),
 ) {
     let Some(atoms) = env.atoms else {
         return;
@@ -1223,12 +1250,6 @@ fn trace_call_for_session(
     }
     env.saved_words.push(args_list);
 
-    // `{caller}`: the function holding the traced call's return address.
-    let caller = env.call_frames.last().and_then(|frame| {
-        let module = env.code_server?.get_by_id(frame.caller_mod_id)?;
-        let f = module.function_containing_pc(frame.ret_pc)?;
-        Some((module.name_atom, f.fun_atom, u32::from(f.arity)))
-    });
     let host = EventTraceHost {
         process: trace_process(env.self_pid, kctx.dir.local_node_atom(), atoms),
         caller,

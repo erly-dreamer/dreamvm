@@ -3313,7 +3313,7 @@ fn lambda_entry_breakpoints(
     {
         let mfa = (module.name_atom, f.fun_atom, f.arity);
         let depth = env.call_frames.len() as u32;
-        let hit = crate::trace_ops::on_call_breakpoints(env, kctx, mfa, false, depth);
+        let hit = crate::trace_ops::on_call_breakpoints(env, kctx, mfa, false, depth, None);
         return (hit == crate::trace_ops::CallBreak::Reroute).then_some(mfa);
     }
     None
@@ -4146,6 +4146,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             (mod_atom, fun_atom, arity),
             true,
             depth,
+            (!is_tail).then_some(pc),
         );
     }
 
@@ -5298,8 +5299,14 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         if crate::trace_ops::breakpoints_armed(env, kctx.as_deref()) {
             let depth = env.call_frames.len() as u32;
             let mfa = (mod_atom, fun_atom, arity);
-            let hit =
-                crate::trace_ops::on_call_breakpoints(env, kctx.as_deref_mut(), mfa, true, depth);
+            let hit = crate::trace_ops::on_call_breakpoints(
+                env,
+                kctx.as_deref_mut(),
+                mfa,
+                true,
+                depth,
+                None,
+            );
             if hit == crate::trace_ops::CallBreak::Reroute {
                 return enter_breakpoint_handler(env, pc, reds, mfa, !is_tail, kctx);
             }
