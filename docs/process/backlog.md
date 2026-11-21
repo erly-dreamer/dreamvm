@@ -222,8 +222,9 @@ map under `docs/perf/`.
   - maintain smoke tests for `observer_cli` and `etop`;
   - qualify the optional custom meta callback ABI against pinned OTP before
     extending the mandatory `enabled/3` and `trace/5` contract;
-  - implement event behavior for the accepted `running_procs`,
-    `running_ports`, and `scheduler_id` flags;
+  - implement event behavior for the accepted `running_ports` and
+    `scheduler_id` flags, and name a yielding BIF (`{erts_internal,
+    binary_to_term_trap, 1}`) in `running` events;
   - keep process trace-session state ordered across explicit, `new`, spawn, and
     link inheritance, match-spec `silent` updates, and session destruction per
     [`beam-observability-surface.md`](../design/observability/beam-observability-surface.md)

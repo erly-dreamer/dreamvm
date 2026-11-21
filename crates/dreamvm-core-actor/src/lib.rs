@@ -1001,12 +1001,24 @@ pub mod actor_trace_flags {
     pub const TF_SET_ON_LINK: u32 = 1 << 13;
     /// `set_on_first_link`: as `set_on_link`, once.
     pub const TF_SET_ON_FIRST_LINK: u32 = 1 << 14;
+    /// `exiting`: `in_exiting`, `out_exiting` and `out_exited` events.
+    pub const TF_EXITING: u32 = 1 << 15;
+    /// `running_procs`: `in` and `out` events, as `running`.
+    pub const TF_RUNNING_PROCS: u32 = 1 << 16;
+    /// The flags behind a process's `in` and `out` events.
+    pub const TF_SCHED_MASK: u32 = TF_RUNNING | TF_RUNNING_PROCS;
     /// The four spawn- and link-inheritance flags.
     pub const TF_INHERIT_MASK: u32 =
         TF_SET_ON_SPAWN | TF_SET_ON_FIRST_SPAWN | TF_SET_ON_LINK | TF_SET_ON_FIRST_LINK;
     pub const TF_TS_MASK: u32 = TF_TS_NOW | TF_TS_MONO | TF_TS_STRICT;
-    pub const TF_ACTIVE_MASK: u32 =
-        TF_CALL | TF_PROCS | TF_SEND | TF_RECEIVE | TF_GARBAGE_COLLECTION | TF_RUNNING;
+    pub const TF_ACTIVE_MASK: u32 = TF_CALL
+        | TF_PROCS
+        | TF_SEND
+        | TF_RECEIVE
+        | TF_GARBAGE_COLLECTION
+        | TF_RUNNING
+        | TF_EXITING
+        | TF_RUNNING_PROCS;
 }
 
 /// OTP `seq_trace` token flag bits (`erlang:seq_trace/2`).
@@ -1138,6 +1150,7 @@ pub fn apply_trace_flags(
         & !(gate_bits::TRACE_CALLS
             | gate_bits::TRACE_PROCS
             | gate_bits::TRACE_SEND_RECV
+            | gate_bits::TRACE_RUNNING
             | gate_bits::JIT_EXCLUDE);
     if (all_flags & actor_trace_flags::TF_CALL) != 0 {
         g |= gate_bits::TRACE_CALLS | gate_bits::JIT_EXCLUDE;
@@ -1147,6 +1160,9 @@ pub fn apply_trace_flags(
     }
     if (all_flags & (actor_trace_flags::TF_SEND | actor_trace_flags::TF_RECEIVE)) != 0 {
         g |= gate_bits::TRACE_SEND_RECV;
+    }
+    if (all_flags & (actor_trace_flags::TF_SCHED_MASK | actor_trace_flags::TF_EXITING)) != 0 {
+        g |= gate_bits::TRACE_RUNNING;
     }
     *gates = g;
 }

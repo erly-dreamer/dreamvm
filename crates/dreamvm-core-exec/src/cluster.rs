@@ -140,6 +140,73 @@ impl KernelTurnEvent {
     }
 }
 
+/// The `{Module, Function, Arity}` of the function a process is in, if known
+/// (OTP's `p->current`).
+fn current_mfa(actor: &Actor, code_server: &CodeServer) -> Option<(u32, u32, u32)> {
+    match &actor.exec.home {
+        ExecutionHome::Beam(beam) => {
+            let module = code_server
+                .get_by_id(beam.active_mod_id)
+                .unwrap_or(&beam.module);
+            module
+                .function_containing_pc(actor.hot.pc)
+                .map(|f| (module.name_atom, f.fun_atom, u32::from(f.arity)))
+        }
+        _ => None,
+    }
+}
+
+/// `trace_sched` (`erl_trace.c`): `{trace, Pid, What, Where}` for each session
+/// tracing the process for one of `bits`. `Where` is the `{M, F, A}` the
+/// process is in, or `0`, which is all an exiting process reports.
+fn sched_traces(
+    actor: &Actor,
+    code_server: &CodeServer,
+    atoms: &AtomTable,
+    what: &str,
+    bits: u32,
+    exiting: bool,
+) -> Vec<(RawWord, DetachedTerm)> {
+    let Some(cold) = actor.exec.cold_suspended.as_ref() else {
+        return Vec::new();
+    };
+    let pid = actor.hot.pid;
+    let tracers: Vec<_> = dreamvm_core_actor::tracers_with(cold, bits)
+        .filter(|&(_, _, tracer)| tracer != pid)
+        .collect();
+    if tracers.is_empty() {
+        return Vec::new();
+    }
+    let mut owner = RegionOwner::with_capacity(16, 0);
+    let where_w = match current_mfa(actor, code_server).filter(|_| !exiting) {
+        Some((m, f, a)) => {
+            ensure_proc_vec_space(&mut owner.young, owner.young_top, 4);
+            let idx = owner.young_top;
+            owner.young[idx] = RawWord::tuple_header(3);
+            owner.young[idx + 1] = RawWord::atom(m);
+            owner.young[idx + 2] = RawWord::atom(f);
+            owner.young[idx + 3] = RawWord::small(i64::from(a));
+            owner.young_top = idx + 4;
+            RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+        }
+        None => RawWord::small(0),
+    };
+    let what_w = RawWord::atom(atoms.intern(what));
+    tracers
+        .into_iter()
+        .map(|(_, tflags, tracer)| {
+            let payload = crate::trace_ops::build_trace_detached_on_owner(
+                &mut owner,
+                atoms,
+                pid,
+                tflags,
+                &[what_w, where_w],
+            );
+            (tracer, payload)
+        })
+        .collect()
+}
+
 /// Active multi-scheduler turn hooks threaded into `run_turn_with_kernel`.
 pub struct KernelTurnCtx<'a> {
     pub dir: &'a PidSlotDirectory,
@@ -6794,18 +6861,7 @@ impl SchedulerShard {
         if pid == receiver {
             return;
         }
-        let mfa = match &actor.exec.home {
-            ExecutionHome::Beam(beam) => {
-                let module = self
-                    .code_server
-                    .get_by_id(beam.active_mod_id)
-                    .unwrap_or(&beam.module);
-                module
-                    .function_containing_pc(actor.hot.pc)
-                    .map(|f| (module.name_atom, f.fun_atom, f.arity))
-            }
-            _ => None,
-        };
+        let mfa = current_mfa(actor, &self.code_server);
         let heap = &mut actor.exec.heap;
         ensure_proc_vec_space(&mut heap.young, heap.young_top, 13);
         let mut top = heap.young_top;
@@ -6984,7 +7040,7 @@ impl SchedulerShard {
             term_reason = Some(DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed)));
         }
         if let Some(reason) = term_reason {
-            self.terminate_actor(slot_idx, None, None, reason);
+            self.terminate_actor(slot_idx, false, None, None, reason);
         } else {
             if let Some(Some(actor)) = self.slots.get(idx) {
                 self.sync_pid_slot_telemetry(actor, slot_idx);
@@ -7059,6 +7115,20 @@ impl SchedulerShard {
                 );
             }
             actor.hot.reds = reduction_budget;
+            if (actor_gates & gate_bits::TRACE_RUNNING) != 0 {
+                for (tracer, payload) in sched_traces(
+                    actor,
+                    &self.code_server,
+                    &self.atoms,
+                    "in",
+                    dreamvm_core_actor::actor_trace_flags::TF_SCHED_MASK,
+                    false,
+                ) {
+                    let _ = self
+                        .dir
+                        .send_signal(tracer, SignalEnvelope::Message { from: pid, payload });
+                }
+            }
             self.outbox.clear();
             self.turn_events.clear();
             let mut self_term: Option<DetachedTerm> = None;
@@ -7279,6 +7349,12 @@ impl SchedulerShard {
         }
         self.turn_events = events;
 
+        if !matches!(
+            outcome.view(),
+            TurnOutcomeView::Completed(_) | TurnOutcomeView::Fault(_)
+        ) {
+            self.trace_sched_out(slot_idx, pid);
+        }
         match outcome.view() {
             TurnOutcomeView::Completed(ret_val) => {
                 // Check if this `BeamHome` completion returns into a same-pid Rust continuation!
@@ -7300,6 +7376,7 @@ impl SchedulerShard {
                     for ev in resume_events {
                         self.dispatch_turn_event(slot_idx, pid, ev);
                     }
+                    self.trace_sched_out(slot_idx, pid);
                     if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
                         actor.hot.status = ActorStatus::Runnable;
                     }
@@ -7314,6 +7391,7 @@ impl SchedulerShard {
                 };
                 self.terminate_actor(
                     slot_idx,
+                    true,
                     normal_ret,
                     None,
                     DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)),
@@ -7339,6 +7417,7 @@ impl SchedulerShard {
                         for ev in resume_events {
                             self.dispatch_turn_event(slot_idx, pid, ev);
                         }
+                        self.trace_sched_out(slot_idx, pid);
                         if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
                             actor.hot.status = ActorStatus::Runnable;
                         }
@@ -7373,7 +7452,7 @@ impl SchedulerShard {
                 {
                     self.report_uncaught_exception(slot_idx, &exit_reason);
                 }
-                self.terminate_actor(slot_idx, None, uncaught_exc, exit_reason);
+                self.terminate_actor(slot_idx, true, None, uncaught_exc, exit_reason);
             }
             TurnOutcomeView::Yield => {
                 if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
@@ -7962,9 +8041,34 @@ impl SchedulerShard {
         self.route_signal(logger, SignalEnvelope::Message { from, payload });
     }
 
+    /// Sends `{trace, Pid, out, Where}` when the process leaves the scheduler alive.
+    fn trace_sched_out(&self, slot_idx: u32, pid: RawWord) {
+        let Some(Some(actor)) = self.slots.get(slot_idx as usize) else {
+            return;
+        };
+        if (actor.hot.gates & gate_bits::TRACE_RUNNING) == 0 {
+            return;
+        }
+        for (tracer, payload) in sched_traces(
+            actor,
+            &self.code_server,
+            &self.atoms,
+            "out",
+            dreamvm_core_actor::actor_trace_flags::TF_SCHED_MASK,
+            false,
+        ) {
+            let _ = self
+                .dir
+                .send_signal(tracer, SignalEnvelope::Message { from: pid, payload });
+        }
+    }
+
+    /// Ends a process. `scheduled` says whether it is running a turn; one that
+    /// is not is scheduled in to exit, as OTP runs the exit on the process.
     fn terminate_actor(
         &mut self,
         slot_idx: u32,
+        scheduled: bool,
         normal_return: Option<DetachedTerm>,
         uncaught_exception: Option<(u32, DetachedTerm)>,
         reason: DetachedTerm,
@@ -7972,6 +8076,25 @@ impl SchedulerShard {
         let Some(mut actor) = self.slots.get_mut(slot_idx as usize).and_then(|s| s.take()) else {
             return;
         };
+        let sched_traced = (actor.hot.gates & gate_bits::TRACE_RUNNING) != 0;
+        if sched_traced && !scheduled {
+            for (tracer, payload) in sched_traces(
+                &actor,
+                &self.code_server,
+                &self.atoms,
+                "in",
+                dreamvm_core_actor::actor_trace_flags::TF_SCHED_MASK,
+                false,
+            ) {
+                let _ = self.dir.send_signal(
+                    tracer,
+                    SignalEnvelope::Message {
+                        from: actor.hot.pid,
+                        payload,
+                    },
+                );
+            }
+        }
         self.terminated_count = self.terminated_count.wrapping_add(1);
         self.unregister_active_slot(slot_idx);
         self.dir.release_multi_scheduling_blocks(actor.hot.pid);
@@ -8121,6 +8244,21 @@ impl SchedulerShard {
             subs.deliver_port_notices(port_notices);
         }
 
+        // `erts_continue_exit_process` reports the finished exit last.
+        if sched_traced {
+            for (tracer, payload) in sched_traces(
+                &actor,
+                &self.code_server,
+                &self.atoms,
+                "out_exited",
+                dreamvm_core_actor::actor_trace_flags::TF_EXITING,
+                true,
+            ) {
+                let _ = self
+                    .dir
+                    .send_signal(tracer, SignalEnvelope::Message { from: pid, payload });
+            }
+        }
         drop(actor);
         let ac_atom = self.atoms.intern("application_controller");
         let was_ac = self.dir.whereis_name(ac_atom) == Some(pid);
@@ -9175,6 +9313,7 @@ impl SimCluster {
             for slot_idx in to_kill {
                 shard.terminate_actor(
                     slot_idx,
+                    false,
                     None,
                     None,
                     DetachedTerm::immediate(RawWord::atom(killed_atom)),

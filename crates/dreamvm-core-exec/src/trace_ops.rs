@@ -87,7 +87,7 @@ fn alloc_ts_on_owner(owner: &mut RegionOwner, trace_flags: u32) -> Option<RawWor
     Some(dreamvm_core_actor::alloc_trace_ts(owner, kind))
 }
 
-fn build_trace_detached_on_owner(
+pub(crate) fn build_trace_detached_on_owner(
     owner: &mut RegionOwner,
     atoms: &AtomTable,
     tracee_pid: RawWord,
@@ -1621,11 +1621,13 @@ fn eval_erlang_trace(
                 "call" => mask |= actor_trace_flags::TF_CALL,
                 "arity" => mask |= actor_trace_flags::TF_ARITY,
                 "return_to" => mask |= actor_trace_flags::TF_RETURN_TO,
-                "procs" | "exiting" => mask |= actor_trace_flags::TF_PROCS,
+                "procs" => mask |= actor_trace_flags::TF_PROCS,
+                "exiting" => mask |= actor_trace_flags::TF_EXITING,
                 "send" => mask |= actor_trace_flags::TF_SEND,
                 "receive" => mask |= actor_trace_flags::TF_RECEIVE,
                 "garbage_collection" => mask |= actor_trace_flags::TF_GARBAGE_COLLECTION,
-                "running" | "running_procs" => mask |= actor_trace_flags::TF_RUNNING,
+                "running" => mask |= actor_trace_flags::TF_RUNNING,
+                "running_procs" => mask |= actor_trace_flags::TF_RUNNING_PROCS,
                 "set_on_spawn" => mask |= actor_trace_flags::TF_SET_ON_SPAWN,
                 "set_on_first_spawn" => mask |= actor_trace_flags::TF_SET_ON_FIRST_SPAWN,
                 "set_on_link" => mask |= actor_trace_flags::TF_SET_ON_LINK,
@@ -2396,12 +2398,14 @@ fn eval_trace_info(
                 // `trace_info_pid` conses `ERTS_TFLAG__` in `erl_bif_trace.c` order, so the
                 // list reads back in the reverse of that order.
                 let pairs = [
+                    (actor_trace_flags::TF_RUNNING_PROCS, "running_procs"),
                     (actor_trace_flags::TF_RETURN_TO, "return_to"),
                     (actor_trace_flags::TF_ARITY, "arity"),
                     (
                         actor_trace_flags::TF_GARBAGE_COLLECTION,
                         "garbage_collection",
                     ),
+                    (actor_trace_flags::TF_EXITING, "exiting"),
                     (actor_trace_flags::TF_RUNNING, "running"),
                     (actor_trace_flags::TF_SET_ON_FIRST_LINK, "set_on_first_link"),
                     (actor_trace_flags::TF_SET_ON_LINK, "set_on_link"),

@@ -241,9 +241,12 @@ backlog](../../process/backlog.md). The limits that affect this design are:
   event too. Removal of the originating association during evaluation remains
   unqualified and is an explicit refusal instead of stale-destination delivery.
 - A traced port reports its `ports`, `send`, and `'receive'` events, and
-  `new_ports` defaults reach every port opened afterwards. The `running_procs`,
-  `running_ports`, and `scheduler_id` flags are stored and read back without
-  their corresponding event behavior.
+  `new_ports` defaults reach every port opened afterwards. A process traced
+  with `running` or `running_procs` reports `in` and `out` with the function it
+  is in at each turn, and with `exiting` it reports `out_exited` last. A process
+  that is killed while it waits is scheduled in first. A yielding BIF does not
+  yet name itself in these events. The `running_ports` and `scheduler_id` flags
+  are stored and read back without their corresponding event behavior.
 - Custom meta tracer modules use the mandatory `enabled/3` and `trace/5`
   callbacks. The optional meta callback ABI has no accepted compatibility
   proof yet.

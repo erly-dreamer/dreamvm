@@ -33,6 +33,8 @@ pub mod gate_bits {
     pub const JIT_EXCLUDE: u32 = 1 << 8;
     /// Record `32 B` `FlightEvent`s into the scheduler's `FlightRing`.
     pub const FLIGHT_RING: u32 = 1 << 9;
+    /// Scheduling (`running`, `running_procs`, `exiting`) tracing active.
+    pub const TRACE_RUNNING: u32 = 1 << 10;
 
     /// Combined mask tested in a single instruction to check if flight recording is active.
     pub const FLIGHT_ACTIVE_MASK: u32 = FLIGHT_RING | TRACE_PROCS | TRACE_SEND_RECV | TRACE_CALLS;
