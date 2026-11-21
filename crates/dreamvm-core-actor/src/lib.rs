@@ -1647,6 +1647,9 @@ pub struct ColdSuspendedState {
     pub bound_scheduler: u16,
     /// `process_flag(priority, P)` / `{priority, P}`.
     pub priority: ProcessPriority,
+    /// The process woke from `hibernate/3` into a BIF through `erlang:apply/3`,
+    /// which OTP runs directly, so that apply adds no stack frame.
+    pub woke_into_bif: bool,
     /// Parked by a `port_command` or `Port !` on a busy port: only the port's resume
     /// signal wakes the process, as `erts_suspend` does, so the command retries then.
     pub parked_on_busy_port: bool,
@@ -1749,6 +1752,7 @@ impl ColdSuspendedState {
             Self {
                 bound_scheduler: 0,
                 priority: ProcessPriority::Normal,
+                woke_into_bif: false,
                 parked_on_busy_port: false,
                 last_fault_pc: 0,
                 reductions_overdraft: 0,

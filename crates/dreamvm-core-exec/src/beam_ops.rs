@@ -2896,11 +2896,12 @@ pub(crate) fn frame_location(
         .map(|(file, line)| (file.to_owned(), line))
 }
 
-/// Whether the running code is `erlang:apply/2,3` entered with no caller: a
-/// process that starts or wakes from `hibernate/3` in it. OTP applies the
-/// function directly there, so no `erlang:apply` frame appears.
+/// Whether the running code is the `erlang:apply/3` a process woke from
+/// `hibernate/3` into a BIF through. OTP applies the BIF directly there, so no
+/// `erlang:apply` frame appears.
 fn is_apply_entry(env: &InterpTurnEnv<'_, '_>, fun_atom: u32) -> bool {
-    env.call_frames.is_empty()
+    env.cold_suspended.as_ref().is_some_and(|c| c.woke_into_bif)
+        && env.call_frames.is_empty()
         && env.module.name_atom == dreamvm_core_word::ATOM_ERLANG
         && env.atoms.is_some_and(|a| a.eq_str(fun_atom, "apply"))
 }

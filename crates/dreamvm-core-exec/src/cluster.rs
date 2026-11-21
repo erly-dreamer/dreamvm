@@ -1549,6 +1549,25 @@ pub fn try_eval_kernel_bif<'code>(
         ("spawn", 1) | ("spawn_link", 1) | ("spawn_monitor", 1) => {
             let do_link = fname == "spawn_link";
             let do_mon = fname == "spawn_monitor";
+            // `spawn_monitor(F) when is_function(F, 0)` (erlang.erl); spawn/1 and
+            // spawn_link/1 take any fun and let the child's apply fail.
+            if do_mon
+                && !crate::beam_ops::eval_is_function2(
+                    env.heap,
+                    env.regs[0],
+                    RawWord::small(0),
+                    env.module,
+                    env.code_server,
+                )
+            {
+                return Some(Err(crate::beam_ops::raise_bif_cause(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_BADARG),
+                    None,
+                )));
+            }
             Some(spawn_closure_with_opts(
                 env,
                 kctx,
@@ -6890,7 +6909,9 @@ fn eval_hibernate<'code>(
         *env.reductions_left = reds;
         return Err(Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED)));
     }
-    ensure_cold_state(env.cold_suspended).hibernated = true;
+    let cold = ensure_cold_state(env.cold_suspended);
+    cold.hibernated = true;
+    cold.woke_into_bif = is_bif;
     env.enter_module(target_mod);
     *env.active_mod_id = target_mod_id;
     *env.pc = entry_pc;
@@ -7506,8 +7527,20 @@ impl SchedulerShard {
                     Ok(self.new_spawned_apply_actor(&req, mod_atom, fun_atom, args))
                 }
             }
-            SpawnTarget::BeamClosure { fun, args } => {
-                self.build_closure_actor(req.pid, &fun, &args, req.young_cap, req.old_cap)
+            SpawnTarget::BeamClosure { ref fun, ref args } => {
+                if let Some(apply_args) = self.closure_badarity_apply(fun, args, req.young_cap) {
+                    // OTP's child runs `erlang:apply(Fun, Args)`; a fun of another arity
+                    // ends it with `{badarity, {Fun, Args}}` from that call.
+                    let apply = self.atoms.intern("apply");
+                    Ok(self.new_spawned_apply_actor(
+                        &req,
+                        dreamvm_core_word::ATOM_ERLANG,
+                        apply,
+                        &apply_args,
+                    ))
+                } else {
+                    self.build_closure_actor(req.pid, fun, args, req.young_cap, req.old_cap)
+                }
             }
             SpawnTarget::BeamOnLoad {
                 mod_atom,
@@ -7706,6 +7739,57 @@ impl SchedulerShard {
                 self.dir.release_pid(req.pid);
             }
         }
+    }
+
+    /// `[Fun, Args]` for `erlang:apply/2` when the local fun `fun_det` takes a
+    /// number of arguments other than `args_det` holds; `None` otherwise.
+    fn closure_badarity_apply(
+        &self,
+        fun_det: &DetachedTerm,
+        args_det: &[DetachedTerm],
+        young_cap: usize,
+    ) -> Option<[DetachedTerm; 2]> {
+        let mut heap =
+            RegionOwner::with_literals(young_cap, 0, self.code_server.global_literals().clone());
+        let fun_w = fun_det.materialize_into(&mut heap);
+        let (flags, packed) = heap
+            .with_turn_read(fun_w, |read, _| {
+                let s = read.space_slice(fun_w.0);
+                let hdr = s.get(fun_w.ptr_index())?.0;
+                ((hdr & HDR_SUBTAG_MASK) == HDR_CLOSURE)
+                    .then(|| Some((((hdr >> 7) & 0xFF) as u8, s.get(fun_w.ptr_index() + 1)?.0)))?
+            })
+            .flatten()?;
+        if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+            return None;
+        }
+        let module = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+            self.code_server.get_arc_by_id(packed as u32)?
+        } else {
+            let id = self.code_server.active_id_of(packed as u32)?;
+            self.code_server.get_arc_by_id(id)?
+        };
+        let lam = module.lambdas.get((packed >> 32) as usize)?;
+        if usize::from(lam.arity) == args_det.len() {
+            return None;
+        }
+        let words: Vec<RawWord> = args_det
+            .iter()
+            .map(|d| d.materialize_into(&mut heap))
+            .collect();
+        // Room for the list's cells, so none spills where the copy would not see it.
+        ensure_proc_vec_space(&mut heap.young, heap.young_top, 2 * words.len() + 16);
+        let (list, _) = heap.with_heap_mut(|h| {
+            let mut list = RawWord::nil();
+            for &w in words.iter().rev() {
+                list = h.alloc_cons(w, list);
+            }
+            list
+        })?;
+        Some([
+            DetachedTerm::from_owner(&mut heap, fun_w),
+            DetachedTerm::from_owner(&mut heap, list),
+        ])
     }
 
     fn build_closure_actor(
