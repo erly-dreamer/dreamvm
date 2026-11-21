@@ -3959,7 +3959,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             ("nif_error", 1 | 2) => {
                 let n = arity as usize;
                 let mark = env.saved_words.len();
-                env.saved_words.extend_from_slice(&env.regs[..n].to_vec());
+                env.saved_words.extend_from_slice(&env.regs[..n]);
                 let reason =
                     crate::trace_ops::unwind_exception_traces(env, kctx, ATOM_ERROR, env.regs[0]);
                 let bif_args = env.saved_words.split_off(mark);

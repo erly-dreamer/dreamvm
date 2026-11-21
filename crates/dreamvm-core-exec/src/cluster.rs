@@ -6146,18 +6146,18 @@ fn eval_hibernate<'code>(
         resolve(m_atom, f_atom, args.len())
     };
     let mut args = args;
-    if resolved.is_none() && !is_bif {
-        if args.len() <= MAX_ARG
-            && let Some(cs) = env.code_server
-            && cs.has_autoload_candidate(m_atom)
-        {
-            *env.pc = pc as u32;
-            *env.reductions_left = 0;
-            return Err(Err(TurnOutcome {
-                kind: dreamvm_core_actor::TurnKind::Trap,
-                payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
-            }));
-        }
+    if resolved.is_none()
+        && !is_bif
+        && args.len() <= MAX_ARG
+        && let Some(cs) = env.code_server
+        && cs.has_autoload_candidate(m_atom)
+    {
+        *env.pc = pc as u32;
+        *env.reductions_left = 0;
+        return Err(Err(TurnOutcome {
+            kind: dreamvm_core_actor::TurnKind::Trap,
+            payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
+        }));
     }
     if resolved.is_none() {
         // OTP resumes a hibernated process with `erlang:apply(M, F, Args)`
