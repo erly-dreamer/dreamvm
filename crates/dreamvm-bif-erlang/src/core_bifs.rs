@@ -1050,13 +1050,8 @@ fn impl_erlang_display_string_1<'call>(
     let Some(t) = args.get(0) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    let Some(bytes) = read_re_bytes(t, true) else {
-        return call.raise(CompatExceptionSpec::Badarg);
-    };
-    // `display_string/1` writes to standard error, as `display_string(stderr, String)`.
-    let _ = std::io::stderr().write_all(&bytes);
-    let _ = std::io::stderr().flush();
-    call.return_atom_str("true")
+    // `display_string/1` is `display_string(stderr, String)` (erlang.erl).
+    display_string(call, DisplayDevice::Stderr, None, t)
 }
 
 /// `erlang:display_string/2` (`display_string_2` in `bif.c`).
@@ -1757,6 +1752,18 @@ fn counters_arg_i64(env: &CoreBifEnv<'_, '_, '_>, v: BifVal<'_>) -> Option<i64> 
     }
 }
 
+/// A counter increment as `get_incr` in `erl_bif_counters.c` reads it: a `Sint64`, or a
+/// `Uint64` that wraps onto the 64-bit counter.
+fn counters_incr(raw: RawWord, heap: &dreamvm_core_heap::region::HeapMut<'_>) -> Option<i64> {
+    let incr = match raw.as_small() {
+        Some(s) => i128::from(s),
+        None => dreamvm_core_heap::bigint::to_i128_in_heap(heap, raw)?,
+    };
+    (i128::from(i64::MIN)..=i128::from(u64::MAX))
+        .contains(&incr)
+        .then_some(incr as i64)
+}
+
 #[inline]
 fn with_counters_fast<R>(
     env: &CoreBifEnv<'_, '_, '_>,
@@ -1941,8 +1948,10 @@ fn cbif_counters_add_3<'call>(
     let [ref_v, ix_v, incr_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (Some(ix), Some(incr)) = (counters_arg_i64(env, *ix_v), counters_arg_i64(env, *incr_v))
-    else {
+    let (Some(ix), Some(incr)) = (
+        counters_arg_i64(env, *ix_v),
+        counters_incr(incr_v.raw(), &env.ctx.heap),
+    ) else {
         return BifRet::err(BifErr::BadArg);
     };
     if ix < 1 {
@@ -1968,8 +1977,16 @@ fn cbif_counters_sub_3<'call>(
     let [ref_v, ix_v, decr_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (Some(ix), Some(decr)) = (counters_arg_i64(env, *ix_v), counters_arg_i64(env, *decr_v))
-    else {
+    // `counters:sub/3` adds `-Decr` (`counters.erl`).
+    let decr = match decr_v.raw().as_small() {
+        Some(d) => Some(i128::from(d)),
+        None => dreamvm_core_heap::bigint::to_i128_in_heap(&env.ctx.heap, decr_v.raw()),
+    };
+    let delta = decr
+        .map(|d| -d)
+        .filter(|incr| (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(incr))
+        .map(|incr| incr as i64);
+    let (Some(ix), Some(delta)) = (counters_arg_i64(env, *ix_v), delta) else {
         return BifRet::err(BifErr::BadArg);
     };
     if ix < 1 {
@@ -1978,7 +1995,6 @@ fn cbif_counters_sub_3<'call>(
     let Ok(idx) = usize::try_from(ix - 1) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let delta = 0i64.wrapping_sub(decr);
     if with_counters_fast(env, *ref_v, |c, stripe| c.add(stripe, idx, delta)).is_some() {
         BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
     } else {
@@ -4667,8 +4683,7 @@ register_erl_cbif!(
     "erlang",
     "is_builtin",
     3,
-    1,
-    true
+    true,
 );
 register_erl_cbif!(
     cbif_display_string_1,
