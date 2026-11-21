@@ -31,7 +31,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use dreamvm_bif_inet::{in_network_namespace, inet_drv_ctl};
+use dreamvm_bif_inet::{in_network_namespace, inet_drv_ctl, peer_name, socket_name};
 use dreamvm_core_actor::io_port_driver::{
     DirectoryIoTrapHost, PortConfig, PortDriver, PortDriverKind, PortError, PortTable,
     SyncWriteOutcome,
@@ -39,9 +39,8 @@ use dreamvm_core_actor::io_port_driver::{
 use dreamvm_core_actor::kernel::{DetachedTerm, SignalEnvelope};
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_word::{AtomTable, RawWord};
-use rustix::net::SocketAddrAny;
 
-use addr::Family;
+use addr::{Addr, Family};
 use opts::Opts;
 use reactor::{Fired, Interest, Reactor, Ready};
 use term::Term;
@@ -437,8 +436,8 @@ struct Desc {
     subscribers: Vec<RawWord>,
     stats: Stats,
     close: CloseFlags,
-    fake_name: Option<SocketAddrAny>,
-    fake_peer: Option<SocketAddrAny>,
+    fake_name: Option<Addr>,
+    fake_peer: Option<Addr>,
     /// `event_mask`: the modes last selected, whatever descriptor they went to.
     event_mask: u8,
     /// What the poller watches for this port (`driver_select`).
@@ -455,7 +454,7 @@ struct Desc {
     /// meanwhile. As in OTP, an abort leaves it in place until the port stops.
     sendfile: Option<tcp::Sendfile>,
     /// UDP: the connected peer.
-    remote: Option<SocketAddrAny>,
+    remote: Option<Addr>,
     /// UDP: the port timer a receive arms (`driver_set_timer`).
     timer: Option<Instant>,
     /// Work a port command could not do while the port table held the port:
@@ -752,11 +751,7 @@ impl Desc {
         let Some(fd) = &self.socket else {
             return error("ebadf");
         };
-        match rustix::net::getpeername(fd.as_ref()) {
-            Ok(Some(peer)) => addr_reply(&peer),
-            Ok(None) => error("einval"),
-            Err(e) => errno_reply(e),
-        }
+        kernel_addr_reply(peer_name(fd.as_ref()))
     }
 
     fn name(&self) -> Vec<u8> {
@@ -766,10 +761,7 @@ impl Desc {
         let Some(fd) = &self.socket else {
             return error("ebadf");
         };
-        match rustix::net::getsockname(fd.as_ref()) {
-            Ok(name) => addr_reply(&name),
-            Err(e) => errno_reply(e),
-        }
+        kernel_addr_reply(socket_name(fd.as_ref()))
     }
 
     fn local_or_peer_addrs(&self, cmd: u32, data: &[u8]) -> Vec<u8> {
@@ -780,20 +772,13 @@ impl Desc {
             return error("exbadport");
         };
         let found = if cmd == req::GETLADDRS {
-            rustix::net::getsockname(fd.as_ref()).map(Some)
+            socket_name(fd.as_ref())
         } else {
-            rustix::net::getpeername(fd.as_ref())
+            peer_name(fd.as_ref())
         };
         match found {
-            Ok(Some(a)) => {
-                let mut out = vec![REP_OK];
-                if addr::encode(&a, &mut out).is_none() {
-                    return error("einval");
-                }
-                out
-            }
-            Ok(None) => ok(&[]),
-            Err(e) => errno_reply(e),
+            Ok(bytes) if bytes.is_empty() => ok(&[]),
+            found => kernel_addr_reply(found),
         }
     }
 
@@ -811,12 +796,15 @@ impl Desc {
             Ok((addr, _)) => addr,
             Err(e) => return error(e),
         };
+        let Some(addr) = addr.os() else {
+            return error("einval");
+        };
         if let Err(e) = rustix::net::bind(fd.as_ref(), &addr) {
             return errno_reply(e);
         }
-        let port = match rustix::net::getsockname(fd.as_ref()) {
-            Ok(name) => port_of(&name),
-            Err(e) => return errno_reply(e),
+        let port = match socket_name(fd.as_ref()) {
+            Ok(name) => addr::from_sockaddr(&name).map_or(0, |a| a.port()),
+            Err(e) => return io_error_reply(&e),
         };
         ok(&port.to_be_bytes())
     }
@@ -906,15 +894,15 @@ impl Desc {
             Err(e) => return errno_reply(e),
         };
         if bound {
-            match rustix::net::getsockname(&fd) {
-                Ok(name) if name.address_family() == family.os() => {}
+            match socket_name(&fd) {
+                Ok(name) if addr::from_sockaddr(&name).map(|a| a.family()) == Some(family) => {}
                 Ok(_) => return error("einval"),
-                Err(e) => return errno_reply(e),
+                Err(e) => return io_error_reply(&e),
             }
         }
         let _ = rustix::io::ioctl_fionbio(&fd, true);
         self.state = STATE_OPEN;
-        if self.proto == InetProto::Tcp && matches!(rustix::net::getpeername(&fd), Ok(Some(_))) {
+        if self.proto == InetProto::Tcp && peer_name(&fd).is_ok_and(|peer| !peer.is_empty()) {
             self.state = STATE_CONNECTED;
         }
         // The driver overwrites its socket without closing it.
@@ -1351,7 +1339,7 @@ fn errno_reply(errno: rustix::io::Errno) -> Vec<u8> {
     error(&errno_str(errno))
 }
 
-fn addr_reply(a: &SocketAddrAny) -> Vec<u8> {
+fn addr_reply(a: &Addr) -> Vec<u8> {
     let mut out = vec![REP_OK];
     match addr::encode(a, &mut out) {
         Some(()) => out,
@@ -1359,8 +1347,15 @@ fn addr_reply(a: &SocketAddrAny) -> Vec<u8> {
     }
 }
 
-fn port_of(a: &SocketAddrAny) -> u16 {
-    std::net::SocketAddr::try_from(a.clone()).map_or(0, |s| s.port())
+/// The reply for an address the kernel reported, as raw `struct sockaddr`
+/// bytes; `einval` for a family `prim_inet` cannot name.
+fn kernel_addr_reply(found: std::io::Result<Vec<u8>>) -> Vec<u8> {
+    match found {
+        Ok(bytes) => {
+            addr::from_sockaddr(&bytes).map_or_else(|| error("einval"), |a| addr_reply(&a))
+        }
+        Err(e) => io_error_reply(&e),
+    }
 }
 
 fn be32(data: &[u8]) -> Option<u32> {

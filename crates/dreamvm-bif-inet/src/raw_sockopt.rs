@@ -1,5 +1,5 @@
-//! Raw `setsockopt(2)`, `getsockopt(2)`, `SO_LINGER`, Unix `sendto` address and
-//! network namespace helpers.
+//! Raw `setsockopt(2)`, `getsockopt(2)`, `SO_LINGER`, socket address reads,
+//! Unix `sendto` address and network namespace helpers.
 #![allow(unsafe_code)]
 
 use std::io;
@@ -280,14 +280,13 @@ pub(crate) struct ReceivedMessage {
     pub flags: i32,
 }
 
-fn received_message(
+/// The bytes of a kernel-filled `struct sockaddr`, cut to the length the
+/// kernel reported. That length may exceed the storage when the address was
+/// truncated; the cut never does.
+fn sockaddr_bytes(
     address: &std::mem::MaybeUninit<libc::sockaddr_storage>,
     address_len: libc::socklen_t,
-    mut control: Vec<u8>,
-    control_len: usize,
-    count: usize,
-    flags: i32,
-) -> ReceivedMessage {
+) -> Vec<u8> {
     let capacity = std::mem::size_of::<libc::sockaddr_storage>();
     let mut bytes = vec![0u8; capacity];
     // SAFETY: the address storage was zero-initialized before the syscall and
@@ -296,10 +295,58 @@ fn received_message(
         std::ptr::copy_nonoverlapping(address.as_ptr().cast::<u8>(), bytes.as_mut_ptr(), capacity);
     }
     bytes.truncate((address_len as usize).min(capacity));
+    bytes
+}
+
+/// The socket's own address (`getsockname(2)`): the `struct sockaddr` bytes
+/// the kernel wrote, cut to its reported length.
+///
+/// These calls read the address without interpreting it, so an `AF_UNIX` name
+/// that fills `sun_path` with no terminating NUL comes back intact.
+///
+/// # Errors
+/// The `getsockname(2)` error.
+pub fn socket_name(fd: impl AsFd) -> io::Result<Vec<u8>> {
+    read_socket_address(fd.as_fd().as_raw_fd(), libc::getsockname)
+}
+
+/// The connected peer's address (`getpeername(2)`), as [`socket_name`]
+/// reports the socket's own.
+///
+/// # Errors
+/// The `getpeername(2)` error, such as `ENOTCONN`.
+pub fn peer_name(fd: impl AsFd) -> io::Result<Vec<u8>> {
+    read_socket_address(fd.as_fd().as_raw_fd(), libc::getpeername)
+}
+
+fn read_socket_address(
+    fd: i32,
+    call: unsafe extern "C" fn(i32, *mut libc::sockaddr, *mut libc::socklen_t) -> i32,
+) -> io::Result<Vec<u8>> {
+    let mut address = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut length = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `address` is exclusive, zero-initialized storage of `length`
+    // bytes; the kernel validates fd, writes at most `length` bytes and
+    // reports the address's full length.
+    let ret = unsafe { call(fd, address.as_mut_ptr().cast(), &mut length) };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(sockaddr_bytes(&address, length))
+}
+
+fn received_message(
+    address: &std::mem::MaybeUninit<libc::sockaddr_storage>,
+    address_len: libc::socklen_t,
+    mut control: Vec<u8>,
+    control_len: usize,
+    count: usize,
+    flags: i32,
+) -> ReceivedMessage {
     control.truncate(control_len.min(control.len()));
     ReceivedMessage {
         count,
-        address: bytes,
+        address: sockaddr_bytes(address, address_len),
         control,
         flags,
     }
@@ -359,7 +406,7 @@ pub struct ControlledDatagram {
 }
 
 /// Reads one datagram into `buf` with up to `control_capacity` bytes of
-/// ancillary data.
+/// ancillary data. A zero capacity reads it as `recvfrom(2)` would.
 ///
 /// # Errors
 /// The `recvmsg(2)` error.

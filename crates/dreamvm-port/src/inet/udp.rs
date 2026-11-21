@@ -46,10 +46,13 @@ impl Desc {
             Ok((a, _)) => a,
             Err(e) => return error(e),
         };
+        let Some(os_target) = target.os() else {
+            return error("einval");
+        };
         if self.state & F_ACTIVE != 0 {
             let _ = rustix::net::connect_unspec(fd.as_ref());
         }
-        match rustix::net::connect(fd.as_ref(), &target) {
+        match rustix::net::connect(fd.as_ref(), &os_target) {
             Ok(()) => {
                 self.state |= F_ACTIVE;
                 self.remote = Some(target);
@@ -140,12 +143,17 @@ impl Desc {
             self.stats.output(payload.len());
             if connected {
                 rustix::net::send(fd.as_ref(), payload, SendFlags::empty())
-            } else {
+            } else if let Some(target) = target.os() {
                 rustix::net::sendto(fd.as_ref(), payload, SendFlags::empty(), &target)
+            } else {
+                Err(Errno::INVAL)
             }
         } else {
             // `compile_ancillary_data`: the data goes out with `sendmsg`.
-            let dest = std::net::SocketAddr::try_from(target).ok();
+            let dest = match target {
+                addr::Addr::Ip(dest) => Some(dest),
+                addr::Addr::Local(_) => None,
+            };
             let (Some(controls), true) = (send_controls(anc), connected || dest.is_some()) else {
                 cx.inet_reply_error(caller, einval);
                 return;
@@ -173,21 +181,21 @@ impl Desc {
         let mut count = 0;
         for _ in 0..self.opts.read_packets.max(1) {
             let mut buf = vec![0u8; self.opts.bufsz];
-            // Ancillary data comes with `recvmsg`, which the driver uses only
-            // when it was asked for and the socket is not connected.
+            // Ancillary data comes with `recvmsg`, which the driver asks for
+            // only when the option wants it and the socket is not connected.
+            // The source address is read as the kernel wrote it.
             let received = if self.state & F_ACTIVE != 0 {
                 rustix::net::recv(fd.as_ref(), &mut buf, RecvFlags::empty())
                     .map(|(n, _)| (n, self.remote.clone(), None))
-            } else if self.opts.recv_cmsgflags != 0 {
-                dreamvm_bif_inet::recv_datagram_with_controls(fd.as_ref(), &mut buf, ANC_BUFF_SIZE)
+            } else {
+                let wants_controls = self.opts.recv_cmsgflags != 0;
+                let capacity = if wants_controls { ANC_BUFF_SIZE } else { 0 };
+                dreamvm_bif_inet::recv_datagram_with_controls(fd.as_ref(), &mut buf, capacity)
                     .map(|d| {
-                        let anc = ancillary_terms(cx, &d.controls);
-                        (d.len, addr::from_sockaddr(&d.source), Some(anc))
+                        let anc = wants_controls.then(|| ancillary_terms(cx, &d.controls));
+                        (d.len, addr::from_sockaddr(&d.source), anc)
                     })
                     .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))
-            } else {
-                rustix::net::recvfrom(fd.as_ref(), &mut buf, RecvFlags::empty())
-                    .map(|(n, _, from)| (n, from, None))
             };
             let (n, from, anc) = match received {
                 Ok(got) => got,
@@ -234,7 +242,7 @@ impl Desc {
     fn deliver_datagram(
         &mut self,
         cx: &mut Ctx<'_>,
-        from: Option<&rustix::net::SocketAddrAny>,
+        from: Option<&addr::Addr>,
         addr_bytes: &[u8],
         payload: &[u8],
         anc: Option<Term>,
@@ -262,7 +270,7 @@ impl Desc {
         }
         if !self.opts.deliver_port() {
             let (ip, port) = from
-                .and_then(|a| addr::terms(a, cx.atoms().local))
+                .map(|a| addr::terms(a, cx.atoms().local))
                 .unwrap_or_else(|| {
                     let unspec = cx.atom("unspec");
                     (
@@ -332,4 +340,64 @@ fn send_controls(mut anc: &[u8]) -> Option<Vec<(i32, i32, i32)>> {
         anc = rest;
     }
     Some(controls)
+}
+
+#[cfg(test)]
+mod tests {
+    use rustix::net::{SocketAddrUnix, SocketType};
+
+    use super::*;
+    use crate::inet::opts::active;
+    use crate::inet::testing::{Harness, LocalDir, binary, bound_local};
+    use crate::inet::{InetProto, REP_OK};
+
+    #[test]
+    fn a_source_path_that_fills_sun_path_is_reported_whole() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let dir = LocalDir::new("udp-full-source");
+        let ours = dir.path("u");
+        let source = dir.full_path(b's');
+        let mut desc = Desc::new(InetProto::Udp);
+        assert_eq!(desc.udp_ctl(&mut cx, req::OPEN, &[5, 2, 0]), [REP_OK]);
+        let bind = [&[5, ours.len() as u8][..], &ours].concat();
+        assert_eq!(desc.udp_ctl(&mut cx, req::BIND, &bind), [REP_OK, 0, 0]);
+        let peer = bound_local(SocketType::DGRAM, &source);
+        let ours = SocketAddrUnix::new(ours.as_slice()).expect("our address");
+        let send = || {
+            rustix::net::sendto(&peer, b"hi", SendFlags::empty(), &ours).expect("sendto");
+        };
+
+        // A passive receive replies with the address as the driver encodes it.
+        send();
+        let request = desc.udp_ctl(&mut cx, req::PACKET_RECV, &[0, 0, 0x03, 0xe8, 0, 0, 0, 0]);
+        assert_eq!(request, [REP_OK, 0, 0]);
+        let head: Vec<String> = [&[5, 108][..], &source, b"hi"]
+            .concat()
+            .iter()
+            .map(u8::to_string)
+            .collect();
+        assert_eq!(
+            harness.take_messages(&mut cx),
+            [format!(
+                "Caller ! {{inet_async,Port,0,{{ok,[{}]}}}}",
+                head.join(",")
+            )]
+        );
+
+        // Active delivery names it `{local, Path}`, read with or without
+        // ancillary data.
+        let local = format!("{{local,{}}}", binary(&source));
+        for recv_cmsgflags in [0, 1] {
+            send();
+            desc.opts.active = active::ONCE;
+            desc.opts.recv_cmsgflags = recv_cmsgflags;
+            assert_eq!(desc.udp_input(&mut cx), 1);
+            let anc = if recv_cmsgflags == 0 { "" } else { "[]," };
+            assert_eq!(
+                harness.take_messages(&mut cx),
+                [format!("owner ! {{udp,Port,{local},0,{anc}[104,105]}}")]
+            );
+        }
+    }
 }

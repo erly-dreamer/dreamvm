@@ -167,8 +167,11 @@ impl Desc {
             return error("einval");
         };
         let target = match addr::decode(self.socket_family(), &data[4..]) {
-            Ok((a, _)) => a,
+            Ok((a, _)) => a.os(),
             Err(e) => return error(e),
+        };
+        let Some(target) = target else {
+            return error("einval");
         };
         let Some(fd) = self.socket.clone() else {
             return error("exbadport");
@@ -1790,5 +1793,37 @@ mod tests {
                 "Caller ! {inet_reply,Port,{error,enotconn},7}",
             ]
         );
+    }
+
+    #[test]
+    fn a_peer_path_that_fills_sun_path_is_reported_whole() {
+        use crate::inet::REP_OK;
+        use crate::inet::addr::Family;
+        use crate::inet::testing::{LocalDir, bound_local};
+        use rustix::net::{SocketAddrUnix, SocketType};
+
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let dir = LocalDir::new("tcp-full-peer");
+        let listen_path = dir.path("l");
+        let peer_path = dir.full_path(b'p');
+        let listener = bound_local(SocketType::STREAM, &listen_path);
+        rustix::net::listen(&listener, 1).expect("listen");
+        let peer = bound_local(SocketType::STREAM, &peer_path);
+        let listen_addr = SocketAddrUnix::new(listen_path.as_slice()).expect("listen address");
+        rustix::net::connect(&peer, &listen_addr).expect("connect");
+        let conn = rustix::net::accept_with(&listener, SocketFlags::NONBLOCK).expect("accept");
+
+        let mut desc = Desc::new(InetProto::Tcp);
+        desc.socket = Some(Arc::new(conn));
+        desc.family = Some(Family::Local);
+        desc.state = STATE_CONNECTED;
+        // `inet_get_address`: no NUL ends the path, so all 108 bytes are it.
+        let reply = [&[REP_OK, 5, 108][..], &peer_path].concat();
+        assert_eq!(desc.tcp_ctl(&mut cx, req::PEER, &[]), reply);
+        assert_eq!(desc.tcp_ctl(&mut cx, req::GETPADDRS, &[0; 4]), reply);
+        let name = [&[REP_OK, 5, listen_path.len() as u8][..], &listen_path].concat();
+        assert_eq!(desc.tcp_ctl(&mut cx, req::NAME, &[]), name);
+        assert!(harness.take_messages(&mut cx).is_empty());
     }
 }

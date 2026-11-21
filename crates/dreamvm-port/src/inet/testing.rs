@@ -9,6 +9,7 @@ use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_actor::io_port_driver::{DirectoryIoTrapHost, PortTable};
 use dreamvm_core_actor::kernel::DetachedTerm;
 use dreamvm_core_code::CodeServer;
+use dreamvm_core_heap::region::TrackedBinBox;
 use dreamvm_core_word::{AtomTable, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE};
 use rustix::net::{AddressFamily, SocketFlags, SocketType};
 
@@ -68,7 +69,7 @@ impl Harness {
         std::mem::take(&mut cx.sends)
             .into_iter()
             .map(|(to, msg)| {
-                let to = to.map_or_else(|| "owner".to_owned(), |pid| self.word(pid, &[]));
+                let to = to.map_or_else(|| "owner".to_owned(), |pid| self.word(pid, &[], &[]));
                 format!("{to} ! {}", self.render(&msg))
             })
             .collect()
@@ -76,15 +77,16 @@ impl Harness {
 
     fn render(&self, msg: &DetachedTerm) -> String {
         match msg {
-            DetachedTerm::Immediate(word) => self.word(*word, &[]),
-            DetachedTerm::Slab(slab) => self.word(slab.root, &slab.words),
+            DetachedTerm::Immediate(word) => self.word(*word, &[], &[]),
+            DetachedTerm::Slab(slab) => self.word(slab.root, &slab.words, &slab.shared_bins),
             DetachedTerm::InlineWords { root, len, words } => {
-                self.word(*root, &words[..usize::from(*len)])
+                self.word(*root, &words[..usize::from(*len)], &[])
             }
         }
     }
 
-    fn word(&self, word: RawWord, words: &[RawWord]) -> String {
+    /// `word` within a message's `words`; a refc binary's bytes are in `bins`.
+    fn word(&self, word: RawWord, words: &[RawWord], bins: &[Arc<TrackedBinBox>]) -> String {
         if word == PORT {
             return "Port".to_owned();
         }
@@ -106,7 +108,7 @@ impl Harness {
                 let arity = RawWord::header_payload(words[at].0);
                 let items: Vec<String> = words[at + 1..=at + arity]
                     .iter()
-                    .map(|w| self.word(*w, words))
+                    .map(|w| self.word(*w, words, bins))
                     .collect();
                 format!("{{{}}}", items.join(","))
             }
@@ -114,23 +116,26 @@ impl Harness {
                 let mut items = Vec::new();
                 let mut cell = word;
                 while cell.tag() == TAG_CONS {
-                    items.push(self.word(words[cell.ptr_index()], words));
+                    items.push(self.word(words[cell.ptr_index()], words, bins));
                     cell = words[cell.ptr_index() + 1];
                 }
                 let tail = if cell == RawWord::NIL {
                     String::new()
                 } else {
-                    format!("|{}", self.word(cell, words))
+                    format!("|{}", self.word(cell, words, bins))
                 };
                 format!("[{}{tail}]", items.join(","))
             }
             TAG_BOXED => {
                 let len = RawWord::header_payload(words[at].0);
-                assert_eq!(words[at], RawWord::heap_bin_header(len), "a heap binary");
-                let bytes: Vec<String> = (0..len)
-                    .map(|i| ((words[at + 1 + i / 8].0 >> (8 * (i % 8))) & 0xff).to_string())
+                if words[at] == RawWord::refc_bin_header(len) {
+                    return binary(&bins[words[at + 1].0 as usize]);
+                }
+                assert_eq!(words[at], RawWord::heap_bin_header(len), "a binary");
+                let bytes: Vec<u8> = (0..len)
+                    .map(|i| (words[at + 1 + i / 8].0 >> (8 * (i % 8))) as u8)
                     .collect();
-                format!("<<{}>>", bytes.join(","))
+                binary(&bytes)
             }
             _ => format!("{word:?}"),
         }
@@ -162,4 +167,59 @@ pub(super) fn command(payload: &[u8]) -> Vec<u8> {
     data.extend_from_slice(&tag);
     data.extend_from_slice(payload);
     data
+}
+
+/// A scratch directory for local sockets, removed with everything in it when
+/// dropped.
+pub(super) struct LocalDir(std::path::PathBuf);
+
+impl LocalDir {
+    pub(super) fn new(label: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("dream-{label}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create local socket directory");
+        Self(dir)
+    }
+
+    /// `name` inside the directory, as `sun_path` bytes.
+    pub(super) fn path(&self, name: &str) -> Vec<u8> {
+        use std::os::unix::ffi::OsStrExt;
+        self.0.join(name).as_os_str().as_bytes().to_vec()
+    }
+
+    /// A path inside the directory exactly as long as `sun_path` (108 bytes),
+    /// which leaves no room for a terminating NUL. The OTP drivers refuse to
+    /// bind one, but a C program may.
+    pub(super) fn full_path(&self, fill: u8) -> Vec<u8> {
+        let mut path = self.path("");
+        assert!(
+            path.len() < 100,
+            "a scratch directory short enough: {path:?}"
+        );
+        path.resize(108, fill);
+        path
+    }
+}
+
+impl Drop for LocalDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A Unix-domain socket of `kind` bound to `path`. rustix binds a path that
+/// fills `sun_path` without a NUL, as `bind(2)` with a full `sockaddr_un` does.
+pub(super) fn bound_local(kind: SocketType, path: &[u8]) -> OwnedFd {
+    let fd = rustix::net::socket_with(AddressFamily::UNIX, kind, SocketFlags::CLOEXEC, None)
+        .expect("local socket");
+    let addr = rustix::net::SocketAddrUnix::new(path).expect("a path rustix can bind");
+    rustix::net::bind(&fd, &addr).expect("bind local socket");
+    fd
+}
+
+/// The rendering of `bytes` as an Erlang binary.
+pub(super) fn binary(bytes: &[u8]) -> String {
+    let items: Vec<String> = bytes.iter().map(u8::to_string).collect();
+    format!("<<{}>>", items.join(","))
 }

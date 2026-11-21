@@ -23,8 +23,8 @@ pub mod inet_drv_ctl;
 mod net_nif;
 mod raw_sockopt;
 pub use raw_sockopt::{
-    ControlledDatagram, in_network_namespace, raw_getsockopt_into, raw_setsockopt,
-    recv_datagram_with_controls, send_datagram_with_controls,
+    ControlledDatagram, in_network_namespace, peer_name, raw_getsockopt_into, raw_setsockopt,
+    recv_datagram_with_controls, send_datagram_with_controls, socket_name,
 };
 mod resolve;
 mod sctp_sys;
