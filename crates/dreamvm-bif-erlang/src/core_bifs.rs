@@ -2662,7 +2662,12 @@ fn run_single_or_global<'call>(
     if ropts.offset > subject.len() {
         return call.raise(CompatExceptionSpec::Badarg);
     }
-    let subject_str = if unicode_mode {
+    // The program matches as it was compiled; the `{re_pattern, _, Unicode, _, _}`
+    // element only says how a list subject and list captures convert, so a byte
+    // program whose tuple claims Unicode still matches bytes (`re_run` in
+    // `erl_bif_re.c` reads `PCRE2_UTF` from the compiled pattern).
+    let match_unicode = compiled_program.flags.unicode;
+    let subject_str = if match_unicode {
         let Ok(s) = std::str::from_utf8(&subject) else {
             return call.raise(CompatExceptionSpec::Badarg);
         };
@@ -2694,7 +2699,7 @@ fn run_single_or_global<'call>(
                                 ne,
                                 &subject,
                                 subject_str,
-                                unicode_mode,
+                                match_unicode,
                                 opts,
                                 count_cap,
                             )
@@ -2706,7 +2711,7 @@ fn run_single_or_global<'call>(
                         None,
                         &subject,
                         subject_str,
-                        unicode_mode,
+                        match_unicode,
                         opts,
                         count_cap,
                     )
@@ -2851,7 +2856,7 @@ fn run_single_or_global<'call>(
                             ne,
                             &subject,
                             subject_str,
-                            unicode_mode,
+                            match_unicode,
                             &ropts,
                             count_cap,
                         )
@@ -2863,7 +2868,7 @@ fn run_single_or_global<'call>(
                     None,
                     &subject,
                     subject_str,
-                    unicode_mode,
+                    match_unicode,
                     &ropts,
                     count_cap,
                 )
