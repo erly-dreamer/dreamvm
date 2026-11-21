@@ -172,7 +172,11 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   remote nodes, in the numbers their wire forms carry: pids by serial, number,
   then node; ports by number locally and by node across nodes; references by
   node, then ids from the most significant. Nodes compare by name, then
-  creation, through the node table attached to the VM's `AtomTable`.
+  creation, through the node table attached to the VM's `AtomTable`. Local
+  funs order by their fun entry's module name, then `index` and `old_uniq` as
+  signed integers, then free variables, through the fun table attached to the
+  same `AtomTable`; a fun decoded for code that never loaded carries those
+  fields itself.
 - **Term sizes in OTP's layout (`term_size`).** `otp_term_words` counts the
   words a term occupies in OTP's 64-bit layout (a literal binary above 64
   bytes, stored inline in the pool, counts as OTP's off-heap binary) as `size_object`

@@ -100,14 +100,25 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   applies each `trace_pattern` change or debug mark to the matched functions
   and publishes whether any breakpoint exists and whether one acts on every
   process.
+- **Fun entries.** ERTS shares one fun entry between loads of the same code,
+  so a generation's funs carry the `mod_id` of the first generation of their
+  module published with the same `uniq` (MD5), `CodeModule::fun_entry_id`.
+  Funs of two loads of the same code are then the same term words: `=:=`,
+  hashing, ETS keys and the external format need no table. The code server
+  records each generation's module and each lambda's `index` and `old_uniq`
+  in the VM's `FunIdentityTable` (`dreamvm-core-word`), which term order
+  reads. A call runs the newest loaded generation with the entry's code
+  (`CodeServer::fun_generation`), as ERTS re-binds an entry when the same code
+  loads again; decoding a fun finds its entry by module and `uniq`, even after
+  a purge.
 - **Retained lambda tables of purged generations.** A purge or an aborted
   `on_load` drops a generation's code but keeps its module name, `uniq` (MD5)
   and lambda descriptors in `RetiredLambdas`, by `mod_id`, because a fun keeps
-  naming its generation after the code is gone. `CodeServer::fun_code` answers
+  naming its entry after the code is gone. `CodeServer::fun_code` answers
   from the loaded generation or this table, so `fun_info/1,2`, fun printing,
   the external term format and `is_function/2` still describe such a fun, and
-  `call_fun` runs the current code when it has the same `uniq`, as ERTS
-  re-binds its fun entries on a reload. The table only grows: one entry per
+  `call_fun` runs a loaded generation with the same `uniq` when there is one.
+  The table only grows: one entry per
   purged generation that defines funs, a few words per lambda, held for the
   VM's lifetime. Pruning an entry once no fun names it needs cold-handle
   custody of fun references; the backlog tracks it.

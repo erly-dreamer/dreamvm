@@ -8,7 +8,7 @@ Layer: 4 (foundation above `erly-symbols`, with no internal DREAM crate dependen
 2-bit address-space tag (`SpaceId`), boxed header encoding (`HeaderWord` and
 `HeaderSubtag`), lifetime-branded turn handle (`BrandWord<'turn>`), append-only
 VM atom interner (`AtomTable`), remote node-generation interner
-(`NodeIdentityTable`), and lossless `erly-symbols` identity bridge
+(`NodeIdentityTable`), generation fun identities (`FunIdentityTable`), and lossless `erly-symbols` identity bridge
 (`erly_bridge`). It is a pure data-representation crate: it owns no heap
 buffers, scheduler, I/O, or bytecode decoder.
 
@@ -69,6 +69,10 @@ buffers, scheduler, I/O, or bytecode decoder.
   `NodeSlot(u32)` handles without allocating cold slots. It also holds each peer's
   `DistEntry` (connection id and pending state, as OTP's `erl_node_tables`
   does), so that state ends with the VM.
+  `FunIdentityTable` maps a module generation's `mod_id` to its module atom
+  and each lambda's `(index, old_uniq)`, the fields ERTS orders local funs by.
+  It is append-only with lock-free reads, so a purged generation's funs keep
+  their order; the code server fills it and attaches it to the `AtomTable`.
 - **Canonical `erly-symbols` bridge (`erly_bridge`, [ADR 0004](../decisions/0004-identity-types-live-once.md)).**
   Bidirectional conversions between `RawWord` / `AtomTable` /
   `NodeIdentityTable` and `erly_symbols::{Atom, Pid, Port, Ref, NodeName, Mfa}`:
