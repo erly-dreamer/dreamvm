@@ -1,7 +1,5 @@
 //! Metadata and link-time registry for NIF-backed packages implemented natively in DREAM.
 
-use std::cmp::Ordering;
-
 use dreamvm_core_bif::BifDeclaration;
 
 /// How `erlang:load_nif/2` answers for an intercepted package's `.so`.
@@ -18,19 +16,8 @@ pub enum FakeLoad {
 pub struct VerifiedAgainst {
     /// Human-readable provenance shown by introspection.
     pub provenance: &'static str,
-    /// Exact validated version (dotted-numeric) for drift checks.
+    /// Exact validated version, shown by introspection.
     pub version: &'static str,
-}
-
-impl VerifiedAgainst {
-    /// Whether `loaded_vsn` differs from `self.version` when both are dotted-numeric.
-    #[must_use]
-    pub fn is_drift(&self, loaded_vsn: &str) -> bool {
-        matches!(
-            cmp_dotted(loaded_vsn, self.version),
-            Some(Ordering::Less | Ordering::Greater)
-        )
-    }
 }
 
 /// One intercepted NIF-backed package.
@@ -274,21 +261,45 @@ pub fn module_has_owned_native_bifs(interception: &ModuleNifInterception) -> boo
     })
 }
 
-fn cmp_dotted(a: &str, b: &str) -> Option<Ordering> {
-    let pa = parse_dotted(a)?;
-    let pb = parse_dotted(b)?;
-    let n = pa.len().max(pb.len());
-    for i in 0..n {
-        let x = pa.get(i).copied().unwrap_or(0);
-        let y = pb.get(i).copied().unwrap_or(0);
-        match x.cmp(&y) {
-            Ordering::Equal => continue,
-            other => return Some(other),
-        }
-    }
-    Some(Ordering::Equal)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn parse_dotted(v: &str) -> Option<Vec<u64>> {
-    v.split('.').map(|p| p.parse::<u64>().ok()).collect()
+    #[test]
+    fn every_interception_is_found_by_its_library_and_each_module() {
+        for interception in all() {
+            assert_eq!(
+                by_basename(interception.so_basename).map(|found| found.package),
+                Some(interception.package)
+            );
+            for module in interception.modules {
+                assert_eq!(
+                    by_module(module).map(|found| found.package),
+                    Some(interception.package)
+                );
+            }
+        }
+        assert!(by_basename("no_such_nif").is_none());
+        assert!(by_module("no_such_module").is_none());
+    }
+
+    #[test]
+    fn no_library_or_module_is_intercepted_twice() {
+        let mut libraries = std::collections::BTreeSet::new();
+        let mut modules = std::collections::BTreeSet::new();
+        for interception in all() {
+            assert!(
+                libraries.insert(interception.so_basename),
+                "two interceptions claim {}",
+                interception.so_basename
+            );
+            for module in interception.modules {
+                assert!(modules.insert(*module), "two interceptions claim {module}");
+            }
+        }
+        assert!(
+            !libraries.is_empty(),
+            "the built-in interceptions are listed"
+        );
+    }
 }
