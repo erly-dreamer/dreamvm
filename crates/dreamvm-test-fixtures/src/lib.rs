@@ -202,6 +202,14 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // `debug_info`). Sources: sources/erts_debug_breakpoint_{test,target}.erl.
     "erts_debug_breakpoint_test",
     "erts_debug_breakpoint_target",
+    // dreamvm-host-runtime embedding tests: a bundled module
+    // (sources/bundle_calc.erl), a `#[beam_module]` import target
+    // (sources/fiber_beam_math.erl), and two `iso_probe` modules that differ
+    // only in `val/0` for per-VM isolation (recipe: fixtures/iso_probe_gen).
+    "bundle_calc",
+    "fiber_beam_math",
+    "iso_probe_a",
+    "iso_probe_b",
     // `erl_debugger` AUTO-HIT differential fixture: a line breakpoint installed
     // via `erl_debugger:breakpoint/3` (no explicit `erts_internal:breakpoint/4`)
     // suspends a worker running the instrumented line. Compiled with

@@ -5,7 +5,6 @@
 //! (`feature = "beam"`), and `dreamvm_nif::core_codec`.
 
 #[cfg(feature = "beam")]
-pub(crate) mod boot_beams;
 pub mod gen_server;
 pub mod homes;
 pub mod native_pool;

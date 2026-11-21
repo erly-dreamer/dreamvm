@@ -71,39 +71,11 @@ impl HandleCall<GetReq> for CounterSvc {
     }
 }
 
-fn compile_math_beam() -> Option<Vec<u8>> {
-    let otp = match dreamvm_test_toolchain::OtpInstallation::discover() {
-        Ok(otp) => otp,
-        Err(err) if err.is_absent() => return None,
-        Err(err) => panic!("{err}"),
-    };
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let erl_path = tmp.path().join("fiber_beam_math.erl");
-    std::fs::write(
-        &erl_path,
-        "-module(fiber_beam_math).\n-export([add_pair/2]).\nadd_pair(A, B) -> A + B.\n",
-    )
-    .expect("write .erl");
-    let erlc = otp.executable("erlc").expect("erlc");
-    let status = std::process::Command::new(erlc)
-        .arg("-o")
-        .arg(tmp.path())
-        .arg(&erl_path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success());
-    Some(std::fs::read(tmp.path().join("fiber_beam_math.beam")).expect("read .beam"))
-}
-
 #[test]
 fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
-    let mut cfg = VmConfig::new().thread_ceiling(1);
-    let has_beam_mod = if let Some(bytes) = compile_math_beam() {
-        cfg = cfg.with_beam_bytes(bytes);
-        true
-    } else {
-        false
-    };
+    let cfg = VmConfig::new()
+        .thread_ceiling(1)
+        .with_beam_bytes(dreamvm_test_fixtures::fixture_bytes("fiber_beam_math").to_vec());
 
     let vm = Vm::start_blocking(cfg).expect("start VM");
     let node = vm.node();
@@ -135,16 +107,10 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
                     .expect("fiber gen_call GetReq");
                 acc.set(acc.get() + v);
                 fiber.sleep(Duration::from_millis(5));
-                if has_beam_mod {
-                    let sum = fiber_beam_math::add_pair_fiber(
-                        fiber,
-                        acc.get(),
-                        8,
-                        Duration::from_secs(2),
-                    )
-                    .expect("fiber import add_pair_fiber");
-                    acc.set(sum);
-                }
+                let sum =
+                    fiber_beam_math::add_pair_fiber(fiber, acc.get(), 8, Duration::from_secs(2))
+                        .expect("fiber import add_pair_fiber");
+                acc.set(sum);
                 if let Delivery::Info(bonus) = fiber.recv::<i64>() {
                     acc.set(acc.get() + bonus);
                 }
@@ -159,7 +125,7 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
     let total = done_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("fiber completed");
-    assert_eq!(total, if has_beam_mod { 150 } else { 142 });
+    assert_eq!(total, 150);
 
     // 3. Supervised transient worker restart + `trap_exit(true)` linked fiber observer.
     let (exit_tx, exit_rx) = mpsc::channel();

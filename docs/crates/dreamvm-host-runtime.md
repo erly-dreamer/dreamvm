@@ -193,7 +193,9 @@ during its turn and demonitors what remains when it exits.
 - `sys` requests: suspend, resume, `get_state` (`$opaque`), `get_status`, and
   `terminate` are answered; `replace_state` fails with `notsup`. The status
   names `dreamvm_native_service` as the module and builds its dictionary item
-  from `$initial_call` and `$ancestors` only.
+  from `$initial_call` and `$ancestors` only, the entries `proc_lib` records
+  for a `gen_server`; it is not the process's own dictionary, which the service
+  home does not read.
 - `TypedHibernate` adds a dormant state, entered on a hibernate action or an
   idle `HibernateAfter::After` deadline and resumed before the next message.
 - `ServiceSpec` is a repeatable start description (`typed`,
@@ -272,13 +274,15 @@ and prepares same-pid imports; `Hibernate` adds dormant state.
   owner registry, join thread homes, drain finalizers, and release OS signals.
 - `CoreSimVm` wraps `SimCluster` for deterministic tests.
 
-### BEAM entry points (`src/native_children.rs`, `src/native_info.rs`, `src/blocking_pool_info.rs`, `src/support_modules.rs`, `src/core_host/boot_beams.rs`)
+### BEAM entry points (`src/native_children.rs`, `src/native_info.rs`, `src/blocking_pool_info.rs`, `src/support_modules.rs`)
 
 - `support_modules.rs` lists the committed `.beam` images built from
-  `sources/`: `dreamvm` (`spawn_native/2,3` and stubs for VM-supplied
-  functions), `dreamvm_native` (`get_state/1,2`), and `dreamvm_host_init`.
-  `boot_beams.rs` embeds the `__dreamvm_host`, `dreamvm_user_io` and
-  `dreamvm_boot_driver` images. `dreamvm:build_info/0` and `resource_info/0,1`
+  `sources/` by `cargo xtask gen-fixtures`, with provenance:
+  `__dreamvm_host` (`set_trap_exit/1` and `raise_exit/1`, which a fiber home
+  runs in its own process), `dreamvm` (`spawn_native/2,3` and stubs for
+  VM-supplied functions), `dreamvm_native` (`get_state/1,2`),
+  `dreamvm_host_init` and `dreamvm_boot_driver`. `dreamvm_user_io` comes from
+  [`dreamvm-core-exec`](dreamvm-core-exec.md)'s fixtures. `dreamvm:build_info/0` and `resource_info/0,1`
   are implemented in [`dreamvm-bif-erlang`](dreamvm-bif-erlang.md).
 - `dreamvm:spawn_native/2,3` calls `'__dreamvm_host':start_native_child/4`.
   The BIF answers at once for a registered name (`{error, {already_started,

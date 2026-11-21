@@ -4,6 +4,11 @@
 //! `cargo xtask gen-fixtures`. The CLI boots OTP's real `init` and loads only
 //! the modules it needs itself.
 
+/// The steps a fiber home runs as BEAM in its own process
+/// (`sources/__dreamvm_host.erl`).
+#[cfg(feature = "beam")]
+pub(crate) const DREAMVM_HOST_BEAM: &[u8] = include_bytes!("../fixtures/__dreamvm_host.beam");
+
 /// `dreamvm:spawn_native/2,3` (`sources/dreamvm.erl`).
 pub const DREAMVM_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm.beam");
 

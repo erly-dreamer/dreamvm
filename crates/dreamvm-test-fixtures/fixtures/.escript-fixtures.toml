@@ -27,3 +27,4 @@
 [recipes]
 cover_gen = ["cover_compiled", "debug_line_compiled"]
 autohit_gen = ["erl_debugger_autohit_test", "erl_debugger_breakpoints_test"]
+iso_probe_gen = ["iso_probe_a", "iso_probe_b"]

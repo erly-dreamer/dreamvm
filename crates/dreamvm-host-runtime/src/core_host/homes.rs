@@ -395,9 +395,6 @@ pub(crate) enum CorePoolBackend {
     Native(Mutex<Option<NativeActorPool>>),
 }
 
-#[cfg(feature = "beam")]
-use crate::core_host::boot_beams::HOST_SYS_BEAM;
-
 struct FiberWakeInner {
     stopped: bool,
     deadlines: BinaryHeap<Reverse<(Instant, u64, u64)>>,
@@ -5211,9 +5208,12 @@ impl CoreVm {
                 cs.add_dynamic_code_path(d, false);
             }
 
-            for support_beam in [HOST_SYS_BEAM, dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM]
-                .into_iter()
-                .chain(crate::support_modules::SUPPORT_MODULES.iter().copied())
+            for support_beam in [
+                crate::support_modules::DREAMVM_HOST_BEAM,
+                dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM,
+            ]
+            .into_iter()
+            .chain(crate::support_modules::SUPPORT_MODULES.iter().copied())
             {
                 if let Ok(m) = load_beam_module(support_beam, &atoms) {
                     let _ = cs.register_module(m);

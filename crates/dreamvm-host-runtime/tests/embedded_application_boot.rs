@@ -53,26 +53,6 @@ fn build_app_archive(name: &str, version: &str, entries: &[(&str, &[u8])]) -> Ve
     build_zip_archive(&all)
 }
 
-fn compile_erl_bytes(name: &str, src: &str) -> Option<Vec<u8>> {
-    let otp = match dreamvm_test_toolchain::OtpInstallation::discover() {
-        Ok(otp) => otp,
-        Err(err) if err.is_absent() => return None,
-        Err(err) => panic!("{err}"),
-    };
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let erl_path = tmp.path().join(format!("{name}.erl"));
-    std::fs::write(&erl_path, src).expect("write .erl");
-    let erlc = otp.executable("erlc").expect("erlc");
-    let status = std::process::Command::new(erlc)
-        .arg("-o")
-        .arg(tmp.path())
-        .arg(&erl_path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "erlc failed for {name}");
-    Some(std::fs::read(tmp.path().join(format!("{name}.beam"))).expect("read compiled .beam"))
-}
-
 /// `lib/<app>/ebin/*` from an installed runtime's `lib`, for `apps` whose
 /// directory names start with each name.
 fn runtime_zip(lib: &std::path::Path, apps: &[&str]) -> Vec<u8> {
@@ -127,12 +107,7 @@ fn running_applications(vm: &Vm) -> Vec<String> {
 
 #[test]
 fn the_otp_profile_starts_kernel_and_stdlib_and_loads_bundled_code() {
-    let Some(mod_bytes) = compile_erl_bytes(
-        "bundle_calc",
-        "-module(bundle_calc).\n-export([triple/1]).\ntriple(X) -> X * 3.\n",
-    ) else {
-        return;
-    };
+    let mod_bytes = dreamvm_test_fixtures::fixture_bytes("bundle_calc");
     let app_file = br#"{application, bundle_app, [
         {description, "bundled test app"},
         {vsn, "0.1.0"},
@@ -145,7 +120,7 @@ fn the_otp_profile_starts_kernel_and_stdlib_and_loads_bundled_code() {
         "0.1.0",
         &[
             ("ebin/bundle_app.app", app_file),
-            ("ebin/bundle_calc.beam", &mod_bytes),
+            ("ebin/bundle_calc.beam", mod_bytes),
         ],
     );
     let app = EmbeddedApplication::from_zip_bytes("bundle_app", "0.1.0", app_zip)
@@ -207,18 +182,10 @@ fn the_minimal_profile_starts_nothing() {
 
 #[test]
 fn elixir_profile_boot_is_isolated_per_vm() {
-    let Some(bytes_a) = compile_erl_bytes(
-        "iso_probe",
-        "-module(iso_probe).\n-export([val/0]).\nval() -> 101.\n",
-    ) else {
-        return;
-    };
-    let Some(bytes_b) = compile_erl_bytes(
-        "iso_probe",
-        "-module(iso_probe).\n-export([val/0]).\nval() -> 202.\n",
-    ) else {
-        return;
-    };
+    // One module name, `iso_probe`, whose `val/0` answers 101 in one and 202 in
+    // the other.
+    let bytes_a = dreamvm_test_fixtures::fixture_bytes("iso_probe_a").to_vec();
+    let bytes_b = dreamvm_test_fixtures::fixture_bytes("iso_probe_b").to_vec();
 
     let vm_a = Vm::start_blocking(VmConfig::new().with_beam_bytes(bytes_a)).expect("boot vm_a");
     let vm_b = Vm::start_blocking(VmConfig::new().with_beam_bytes(bytes_b)).expect("boot vm_b");
