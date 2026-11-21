@@ -14,7 +14,7 @@
 //! - Explicit `TAG_OVERFLOW`, `HDR_BIG_INT`, and `MAX_*` `SystemLimit` guards before `Vec` allocs.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -443,9 +443,37 @@ struct CoreSocketOtpOpts {
     meta: Option<dreamvm_core_heap::ets_full::DetachedRow>,
 }
 
+/// The sockets with a pending select, the only ones the reactor polls, as
+/// OTP's `check_io` knows only selected descriptors. The reactor therefore
+/// never holds an idle socket, so its lifetime does not depend on the
+/// reactor's timing.
+#[derive(Clone, Default)]
+struct ArmedSockets(Arc<Mutex<HashSet<ColdHandleId>>>);
+
+impl ArmedSockets {
+    fn ids(&self) -> Vec<ColdHandleId> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    fn remove(&self, id: ColdHandleId) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+    }
+}
+
 /// Safe nonblocking `socket2::Socket` wrapper stored in [`SharedColdResourceTable`].
 pub struct CoreSocketResource {
     inner: Mutex<Option<Socket>>,
+    /// This socket's handle, set once the registry allocates it.
+    id: std::sync::OnceLock<ColdHandleId>,
+    armed: ArmedSockets,
     domain: i32,
     socktype: i32,
     protocol: i32,
@@ -477,11 +505,14 @@ impl CoreSocketResource {
         protocol: i32,
         owner_pid: RawWord,
         open_count: Arc<AtomicU64>,
+        armed: ArmedSockets,
     ) -> Self {
         let raw_fd = sock.as_raw_fd();
         let _ = sock.set_nonblocking(true);
         Self {
             inner: Mutex::new(Some(sock)),
+            id: std::sync::OnceLock::new(),
+            armed,
             domain,
             socktype,
             protocol,
@@ -608,6 +639,25 @@ impl CoreSocketResource {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.retain(|w| w.select_ref != waiter.select_ref);
         guard.push(waiter);
+        self.sync_armed(&guard);
+    }
+
+    /// Records whether this socket has a pending select, for the reactor.
+    /// Called with the `selects` lock held, after each change to `selects`.
+    fn sync_armed(&self, selects: &[CorePendingSelect]) {
+        let Some(&id) = self.id.get() else {
+            return;
+        };
+        let mut armed = self
+            .armed
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if selects.is_empty() {
+            armed.remove(&id);
+        } else {
+            armed.insert(id);
+        }
     }
 
     fn close_and_take_waiters(&self) -> (bool, Vec<CorePendingSelect>, Vec<(RawWord, u64)>) {
@@ -623,7 +673,9 @@ impl CoreSocketResource {
                 .selects
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            core::mem::take(&mut *s_guard)
+            let taken = core::mem::take(&mut *s_guard);
+            self.sync_armed(&s_guard);
+            taken
         };
         // Requestors whose select already fired, or that wait their turn, are
         // aborted too.
@@ -726,6 +778,7 @@ pub struct CoreSocketRegistry {
     total_opened: AtomicU64,
     default_use_registry: AtomicBool,
     live_ids: Mutex<HashMap<(u32, u32), (ColdHandleId, RawWord)>>,
+    armed: ArmedSockets,
     closed_info: Mutex<HashMap<(u32, u32), ClosedCoreSocketInfo>>,
     sink: RwLock<Option<CoreSocketSignalSink>>,
     liveness: RwLock<Option<CoreProcessLiveness>>,
@@ -746,6 +799,7 @@ impl CoreSocketRegistry {
             total_opened: AtomicU64::new(0),
             default_use_registry: AtomicBool::new(true),
             live_ids: Mutex::new(HashMap::new()),
+            armed: ArmedSockets::default(),
             closed_info: Mutex::new(HashMap::new()),
             sink: RwLock::new(None),
             liveness: RwLock::new(None),
@@ -910,9 +964,11 @@ impl CoreSocketRegistry {
             protocol,
             owner_pid,
             Arc::clone(&self.open_count),
+            self.armed.clone(),
         ));
-        let (cold, _arc) = self.table.alloc_resource_arc(res, None, 0);
+        let (cold, arc) = self.table.alloc_resource_arc(res, None, 0);
         let id = cold.id();
+        let _ = arc.as_arc().id.set(id);
         let mut guard = self
             .live_ids
             .lock()
@@ -1075,6 +1131,7 @@ impl CoreSocketRegistry {
                 }
             }
             *s_guard = kept;
+            arc.sync_armed(&s_guard);
             matched
         };
         let notes: Vec<CoreSocketNotification> = ready
@@ -1086,6 +1143,9 @@ impl CoreSocketRegistry {
             })
             .collect();
         let count = notes.len();
+        // Let go of the socket before its owner can see the message, so a fired
+        // select never outlives its notification as a hold on the socket.
+        drop(arc);
         self.emit_notifications(&notes);
         count
     }
@@ -1112,6 +1172,7 @@ impl CoreSocketRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = s_guard.len();
         s_guard.retain(|w| w.select_ref != select_ref);
+        arc.sync_armed(&s_guard);
         let changed = s_guard.len() != before;
         drop(s_guard);
         let (outcome, _) = arc.update_requests(|requests| requests.cancel(scope, select_ref));
@@ -1157,6 +1218,7 @@ impl CoreSocketRegistry {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     s_guard.retain(|w| w.caller_pid != dead_pid);
+                    arc.sync_armed(&s_guard);
                 }
                 let mut requests = arc.requests();
                 for next in requests.drop_pid(dead_pid) {
@@ -1264,16 +1326,10 @@ fn run_core_socket_reactor(
             let Some(reg) = weak_reg.upgrade() else {
                 break;
             };
-            let ids: Vec<ColdHandleId> = {
-                let guard = reg
-                    .live_ids
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.values().map(|&(id, _)| id).collect()
-            };
             let mut list = Vec::new();
-            for id in ids {
+            for id in reg.armed.ids() {
                 let Some(arc) = reg.get_socket(id) else {
+                    reg.armed.remove(id);
                     continue;
                 };
                 let flags = {

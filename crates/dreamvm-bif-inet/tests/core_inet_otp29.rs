@@ -765,6 +765,12 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
         assert_eq!(acc_sel, RawWord::atom(atoms.intern("select")));
         let _ = take_pending_trap_io();
 
+        // Stand in for the reactor: `notify_select_ready` emits
+        // `{'$socket', {'$socket', H}, select, AccRef}`. It runs before the client
+        // connects, while the listener is not readable, so the running reactor cannot
+        // fire this select first.
+        assert_eq!(reg.notify_select_ready(l_id, CoreIoInterest::Read), 1);
+
         // Canonical OTP 29 `nif_connect(SockRef, ConnectRef, SockAddr)` argument order!
         let (_, c_open) = call_with_pid(
             &mut owner,
@@ -802,13 +808,46 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             },
         );
         assert!(c_res == RawWord::atom(ATOM_OK) || c_res == RawWord::atom(atoms.intern("select")));
-
-        // Trigger reactor readiness -> `notify_select_ready` emits `{'$socket', {'$socket', H}, select, AccRef}`
-        assert_eq!(reg.notify_select_ready(l_id, CoreIoInterest::Read), 1);
+        // A connect in progress waits on a write select, which the reactor fires
+        // once the handshake completes. Wait for it as OTP's `socket:connect/2`
+        // does: until it fires, the select holds the client socket.
+        if c_res == RawWord::atom(atoms.intern("select")) {
+            let client_slot = dir.slot_for_pid(pid_client).unwrap();
+            let mut client_sigs = Vec::new_in(OriginAlloc::new());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while client_sigs.is_empty() && std::time::Instant::now() < deadline {
+                client_slot.drain_into(&mut client_sigs);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(client_sigs.len(), 1, "expected the connect select message");
+            let mut client = Actor::new_rust_async(pid_client, Box::new(DummyAsyncBody), 256, 64);
+            for sig in client_sigs {
+                let _ = fold_signal_into_actor(&mut client, sig, &dir, &mut wheel);
+            }
+            let msg = client
+                .exec
+                .mailbox
+                .pop_front(&mut client.hot.msg_head, &mut client.hot.save_cursor)
+                .unwrap();
+            let word = |w: RawWord, off: usize| {
+                let space = if w.ptr_space() == SPACE_YOUNG {
+                    &client.exec.heap.young
+                } else {
+                    &client.exec.heap.old
+                };
+                space[w.ptr_index() + off]
+            };
+            assert_eq!(msg.tag(), TAG_TUPLE);
+            assert_eq!(word(msg, 3), RawWord::atom(atoms.intern("select")));
+            assert_eq!(word(word(msg, 4), 1).0, 0xC044_0002);
+        }
 
         // Complete accept, register `monitor_socket` + pending `nif_recv(A, 0, [], RecvRef)`,
         // then close `A` to emit BOTH `abort` and `'DOWN'`!
+        // An accept that finds no connection yet arms a select the reactor may fire
+        // before it is cancelled; each one that fired left one more select message.
         let mut a_sock = RawWord::NIL;
+        let mut fired_retries = 0usize;
         for _ in 0..50 {
             let (_, r) = call_with_pid(
                 &mut owner,
@@ -820,7 +859,9 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
                 },
             );
             if r == RawWord::atom(atoms.intern("select")) {
-                let _ = reg.cancel_select(l_id, 0xA11C_9999);
+                if !reg.cancel_select(l_id, 0xA11C_9999) {
+                    fired_retries += 1;
+                }
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
@@ -892,7 +933,11 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
         let slot_arc = dir.slot_for_pid(pid_owner).unwrap();
         let mut drained = Vec::new_in(OriginAlloc::new());
         slot_arc.drain_into(&mut drained);
-        assert_eq!(drained.len(), 3, "expected select + abort + DOWN signals");
+        assert_eq!(
+            drained.len(),
+            3 + fired_retries,
+            "expected select + fired accept retries + abort + DOWN signals"
+        );
         for sig in drained {
             let _ = fold_signal_into_actor(&mut actor, sig, &dir, &mut wheel);
         }
@@ -936,6 +981,19 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             HDR_LOCAL_REF
         );
         assert_eq!(read_box_word(&actor.exec.heap, sel_ref_w, 1).0, acc_ref_id);
+        for _ in 0..fired_retries {
+            let retry = actor
+                .exec
+                .mailbox
+                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
+                .unwrap();
+            assert_eq!(
+                read_box_word(&actor.exec.heap, retry, 3),
+                RawWord::atom(atoms.intern("select"))
+            );
+            let retry_ref = read_box_word(&actor.exec.heap, retry, 4);
+            assert_eq!(read_box_word(&actor.exec.heap, retry_ref, 1).0, 0xA11C_9999);
+        }
 
         let msg_abort = actor
             .exec
