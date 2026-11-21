@@ -561,12 +561,19 @@ fn system_profile(
 }
 
 fn set_profile(kctx: &KernelTurnCtx<'_>, spec: Option<SystemProfileSpec>) {
-    kctx.dir
+    let mut registry = kctx
+        .dir
         .trace_registry
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .profile
-        .clone_from(&spec);
+        .unwrap_or_else(|e| e.into_inner());
+    registry.profile.clone_from(&spec);
+    let port_calls = spec.as_ref().is_some_and(|s| {
+        s.receiver.as_pid().is_some() && (s.runnable_ports || (s.runnable_procs && s.exclusive))
+    });
+    kctx.dir
+        .profiles_port_calls
+        .store(port_calls, std::sync::atomic::Ordering::Relaxed);
+    drop(registry);
     for shard in &kctx.dir.shards {
         shard.post_control(ShardControl::Profile(spec.clone()));
     }

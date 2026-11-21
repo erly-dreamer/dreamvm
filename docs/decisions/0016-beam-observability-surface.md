@@ -105,6 +105,20 @@ Per-scheduler statistics and cross-scheduler `system_profile` delivery use the
 configured multi-scheduler runtime. The profiler and observed process do not
 need to reside on the same scheduler.
 
+## Amendments
+
+**In-line port signals report runnable-port edges (added 2026-11-21).**
+
+The `runnable_ports` boundary above predates linked-in drivers on DREAM's port
+host. A process now runs a signal on such a port in line, under the port's
+lock, as OTP's `try_imm_drv_call` does: a command, control, call, info
+request, connect, close, exit, new link, unlink, monitor, or demonitor. These
+report `{profile, Port, active, 0, Ts}` and `inactive` as OTP does, and under
+`exclusive` with `runnable_procs` they put the caller's `inactive` and
+`active` around them. The boundary now covers only port work the host runs
+on its own, such as output from a spawned program or a queued write. That
+work has no run-queue transition, so it reports no edge.
+
 ## References
 
 - [BEAM observability](../design/observability/beam-observability-surface.md)

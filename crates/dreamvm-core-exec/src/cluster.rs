@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::io_port_driver::PortCmdResult;
-use dreamvm_core_actor::trace_registry::{ProfileTimestamp, ShardControl};
+use dreamvm_core_actor::trace_registry::ShardControl;
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
@@ -568,7 +568,11 @@ fn send_to_port_or_badsig(
         && owner == port_owner
     {
         if cmd_w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("close") {
+            let profile = crate::trace_ops::PortCallProfile::of(kctx, port);
             let _ = subs.port_close(port, owner, true, &mut crate::trace_ops::port_traces(kctx));
+            if let Some(profile) = profile {
+                profile.report(env, kctx, None);
+            }
             handled_valid = true;
         } else if let Some((tag_a, arg_w)) = env
             .heap
@@ -594,6 +598,7 @@ fn send_to_port_or_badsig(
                     } else {
                         0
                     };
+                    let profile = crate::trace_ops::PortCallProfile::of(kctx, port);
                     let res = subs.port_command(
                         port,
                         env.self_pid,
@@ -601,6 +606,14 @@ fn send_to_port_or_badsig(
                         flags,
                         &mut crate::trace_ops::port_traces(kctx),
                     );
+                    if let Some(profile) = profile
+                        && !matches!(
+                            res,
+                            Ok(PortCmdResult::BusySuspend | PortCmdResult::BusyFalse)
+                        )
+                    {
+                        profile.report(env, kctx, None);
+                    }
                     match res {
                         Ok(PortCmdResult::BusySuspend) => {
                             crate::trace_ops::monitor_busy_port(kctx, env.self_pid, port);
@@ -617,6 +630,7 @@ fn send_to_port_or_badsig(
                     }
                 }
                 Some("connect") => {
+                    let profile = crate::trace_ops::PortCallProfile::of(kctx, port);
                     handled_valid = subs
                         .port_connect(
                             port,
@@ -626,6 +640,9 @@ fn send_to_port_or_badsig(
                             &mut crate::trace_ops::port_traces(kctx),
                         )
                         .is_ok();
+                    if let Some(profile) = profile {
+                        profile.report(env, kctx, None);
+                    }
                 }
                 _ => {}
             }
@@ -1149,6 +1166,10 @@ fn eval_link_bif(
         }
     };
     if target.as_port().is_some() {
+        // Only a new link reaches the port (`erts_port_link`).
+        let profile = (!kctx.links.contains(&target))
+            .then(|| crate::trace_ops::PortCallProfile::of(kctx, target))
+            .flatten();
         let res = kctx.dir.subsystems().map_or(Err(ATOM_BADARG), |s| {
             s.link_port(
                 target,
@@ -1156,6 +1177,9 @@ fn eval_link_bif(
                 &mut crate::trace_ops::port_traces(kctx),
             )
         });
+        if let Some(profile) = profile {
+            profile.report(env, kctx, Some(pc));
+        }
         return match res {
             Ok(()) => {
                 // The caller's side of the link is recorded at once; the `Link` signal the
@@ -1349,12 +1373,16 @@ fn eval_send_exit_signal_bif(
         // included; the port host turns `kill` into an immediate `killed`.
         if let Some(subs) = kctx.dir.subsystems() {
             let reason = DetachedTerm::from_owner(env.heap, reason);
+            let profile = crate::trace_ops::PortCallProfile::of(kctx, target);
             let _ = subs.port_exit(
                 target,
                 env.self_pid,
                 &reason,
                 &mut crate::trace_ops::port_traces(kctx),
             );
+            if let Some(profile) = profile {
+                profile.report(env, kctx, Some(pc));
+            }
         }
         return Ok(RawWord::atom(ATOM_TRUE));
     }
@@ -1683,12 +1711,21 @@ pub fn try_eval_kernel_bif<'code>(
                 cold.prio_links.retain(|&p| p != target);
             }
             if target.as_port().is_some() {
+                // Only an existing link sends the port an unlink (`erts_port_unlink`).
+                let profile = kctx
+                    .links
+                    .contains(&target)
+                    .then(|| crate::trace_ops::PortCallProfile::of(kctx, target))
+                    .flatten();
                 if let Some(subs) = kctx.dir.subsystems() {
                     let _ = subs.unlink_port(
                         target,
                         env.self_pid,
                         &mut crate::trace_ops::port_traces(kctx),
                     );
+                }
+                if let Some(profile) = profile {
+                    profile.report(env, kctx, Some(pc));
                 }
                 kctx.links.retain(|&w| w != target);
                 return Some(Ok(RawWord::atom(ATOM_TRUE)));
@@ -1859,9 +1896,13 @@ pub fn try_eval_kernel_bif<'code>(
                         false,
                     )));
                 };
+                let profile = crate::trace_ops::PortCallProfile::of(kctx, port);
                 if let Some(subs) = kctx.dir.subsystems()
                     && subs.monitor_port(port, env.self_pid, mon_ref_id, name)
                 {
+                    if let Some(profile) = profile {
+                        profile.report(env, kctx, Some(pc));
+                    }
                     ensure_cold_state(env.cold_suspended)
                         .outbound_monitors
                         .push(OriginMonitor {
@@ -2233,8 +2274,12 @@ pub fn try_eval_kernel_bif<'code>(
                         monitor_ref: mon_ref_id,
                     });
                 } else if target.as_port().is_some() {
+                    let profile = crate::trace_ops::PortCallProfile::of(kctx, target);
                     if let Some(subs) = kctx.dir.subsystems() {
                         let _ = subs.demonitor_port(target, env.self_pid, mon_ref_id);
+                    }
+                    if let Some(profile) = profile {
+                        profile.report(env, kctx, Some(pc));
                     }
                 } else if let Some(sock_h) = unpack_socket_mon_sentinel(target) {
                     if let Some(subs) = kctx.dir.subsystems() {
@@ -4569,6 +4614,7 @@ pub fn try_eval_port_bif<'code>(
             }
             // A busy port suspends the caller before the iodata is checked.
             let bytes = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[1]);
+            let profile = crate::trace_ops::PortCallProfile::of(kctx, port_w);
             let res = subs.port_command(
                 port_w,
                 env.self_pid,
@@ -4576,6 +4622,14 @@ pub fn try_eval_port_bif<'code>(
                 flags,
                 &mut crate::trace_ops::port_traces(kctx),
             );
+            if let Some(profile) = profile
+                && !matches!(
+                    res,
+                    Ok(PortCmdResult::BusySuspend | PortCmdResult::BusyFalse)
+                )
+            {
+                profile.report(env, kctx, Some(pc));
+            }
             match res {
                 // Nothing was written: the caller waits on the port and runs the command
                 // again when the port resumes it (`erts_internal_port_command_3`).
@@ -4605,12 +4659,16 @@ pub fn try_eval_port_bif<'code>(
                 None => env.regs[0],
             };
             kctx.links.retain(|&w| w != port_w);
+            let profile = crate::trace_ops::PortCallProfile::of(kctx, port_w);
             let res = subs.port_close(
                 port_w,
                 env.self_pid,
                 false,
                 &mut crate::trace_ops::port_traces(kctx),
             );
+            if let Some(profile) = profile {
+                profile.report(env, kctx, Some(pc));
+            }
             match res {
                 Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
                 Err(err_a) => Some(port_err(env, err_a)),
@@ -4627,6 +4685,7 @@ pub fn try_eval_port_bif<'code>(
                 },
                 None => env.regs[0],
             };
+            let profile = crate::trace_ops::PortCallProfile::of(kctx, port_w);
             let res = subs.port_connect(
                 port_w,
                 env.self_pid,
@@ -4634,6 +4693,9 @@ pub fn try_eval_port_bif<'code>(
                 false,
                 &mut crate::trace_ops::port_traces(kctx),
             );
+            if let Some(profile) = profile {
+                profile.report(env, kctx, Some(pc));
+            }
             match res {
                 Ok(()) => Some(Ok(RawWord::atom(ATOM_TRUE))),
                 Err(err_a) => Some(port_err(env, err_a)),
@@ -4659,6 +4721,7 @@ pub fn try_eval_port_bif<'code>(
             let Some(bytes) = crate::beam_ops::collect_iodata_turn(env.heap, env.regs[2]) else {
                 return Some(port_err(env, ATOM_BADARG));
             };
+            let profile = crate::trace_ops::PortCallProfile::of(kctx, port_w);
             let res = subs.port_control(
                 port_w,
                 env.self_pid,
@@ -4666,6 +4729,9 @@ pub fn try_eval_port_bif<'code>(
                 &bytes,
                 &mut crate::trace_ops::port_traces(kctx),
             );
+            if let Some(profile) = profile {
+                profile.report(env, kctx, Some(pc));
+            }
             match res {
                 Ok(out_bytes) if subs.port_control_returns_binary(port_w) => {
                     match crate::beam_ops::alloc_binary_gc(env, &out_bytes) {
@@ -4704,7 +4770,12 @@ pub fn try_eval_port_bif<'code>(
             };
             let bytes =
                 crate::beam_ops::collect_iodata_turn(env.heap, env.regs[2]).unwrap_or_default();
-            match subs.port_call(port_w, cmd, &bytes) {
+            let profile = crate::trace_ops::PortCallProfile::of(kctx, port_w);
+            let res = subs.port_call(port_w, cmd, &bytes);
+            if let Some(profile) = profile {
+                profile.report(env, kctx, Some(pc));
+            }
+            match res {
                 Ok(out_bytes) => match crate::beam_ops::alloc_binary_gc(env, &out_bytes) {
                     Ok(bin_w) => Some(Ok(bin_w)),
                     Err(out) => Some(Err(Err(out))),
@@ -4760,6 +4831,11 @@ pub fn try_eval_port_bif<'code>(
             } else {
                 return Some(port_err(env, ATOM_BADARG));
             };
+            // The port answers an info request in line whatever the item, a bad
+            // one included (`erts_port_info`).
+            if let Some(profile) = crate::trace_ops::PortCallProfile::of(kctx, port_w) {
+                profile.report(env, kctx, Some(pc));
+            }
             let item_opt = if arity == 2 {
                 let Some(a) = env.regs[1].as_atom() else {
                     return Some(port_err(env, ATOM_BADARG));
@@ -8171,10 +8247,6 @@ impl SchedulerShard {
         if receiver.as_pid().is_none() {
             return;
         }
-        let status = self
-            .atoms
-            .intern(if active { "active" } else { "inactive" });
-        let profile_a = self.atoms.intern("profile");
         let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) else {
             return;
         };
@@ -8183,59 +8255,7 @@ impl SchedulerShard {
             return;
         }
         let mfa = current_mfa(actor, &self.code_server);
-        let heap = &mut actor.exec.heap;
-        // `{M, F, A}` (4), a `now` timestamp (4) and the message (6).
-        ensure_proc_vec_space(&mut heap.young, heap.young_top, 14);
-        let mut top = heap.young_top;
-        let where_w = match mfa {
-            Some((m, f, a)) => {
-                heap.young[top] = RawWord::tuple_header(3);
-                heap.young[top + 1] = RawWord::atom(m);
-                heap.young[top + 2] = RawWord::atom(f);
-                heap.young[top + 3] = RawWord::small(i64::from(a));
-                top += 4;
-                RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top - 4)
-            }
-            None => RawWord::small(0),
-        };
-        let mono_ns = i64::try_from(
-            dreamvm_core_heap::clock::core_monotonic_epoch()
-                .elapsed()
-                .as_nanos(),
-        )
-        .unwrap_or(i64::MAX);
-        let ts_w = match ts_kind {
-            ProfileTimestamp::Monotonic => RawWord::small(mono_ns),
-            ProfileTimestamp::StrictMonotonic => {
-                heap.young[top] = RawWord::tuple_header(2);
-                heap.young[top + 1] = RawWord::small(mono_ns);
-                heap.young[top + 2] =
-                    RawWord::small(dreamvm_core_heap::clock::next_monotonic_unique());
-                top += 3;
-                RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top - 3)
-            }
-            ProfileTimestamp::Now => {
-                let micros = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_micros());
-                heap.young[top] = RawWord::tuple_header(3);
-                heap.young[top + 1] = RawWord::small((micros / 1_000_000_000_000) as i64);
-                heap.young[top + 2] = RawWord::small(((micros / 1_000_000) % 1_000_000) as i64);
-                heap.young[top + 3] = RawWord::small((micros % 1_000_000) as i64);
-                top += 4;
-                RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top - 4)
-            }
-        };
-        heap.young[top] = RawWord::tuple_header(5);
-        heap.young[top + 1] = RawWord::atom(profile_a);
-        heap.young[top + 2] = pid;
-        heap.young[top + 3] = RawWord::atom(status);
-        heap.young[top + 4] = where_w;
-        heap.young[top + 5] = ts_w;
-        let msg = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top);
-        heap.young_top = top + 6;
-        actor.hot.young_top = heap.young_top as u32;
-        let payload = DetachedTerm::from_owner(heap, msg);
+        let payload = crate::trace_ops::profile_message(&self.atoms, ts_kind, pid, active, mfa);
         let _ = self
             .dir
             .send_signal(receiver, SignalEnvelope::Message { from: pid, payload });

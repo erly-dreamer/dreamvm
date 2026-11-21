@@ -236,6 +236,120 @@ impl dreamvm_core_actor::port_trace::PortTraceSink for TurnPortTraces<'_> {
     }
 }
 
+/// `{profile, Who, active | inactive, Where, Ts}` (`profile_runnable_proc` and
+/// `profile_runnable_port`, erl_trace.c): `Where` is the process's current
+/// function, or 0 for a port or a process outside any.
+pub(crate) fn profile_message(
+    atoms: &AtomTable,
+    timestamp: dreamvm_core_actor::trace_registry::ProfileTimestamp,
+    who: RawWord,
+    active: bool,
+    mfa: Option<(u32, u32, u32)>,
+) -> DetachedTerm {
+    use dreamvm_core_actor::TraceTs;
+    use dreamvm_core_actor::trace_registry::ProfileTimestamp;
+    let mut owner = RegionOwner::with_capacity(16, 0);
+    let where_w = match mfa {
+        Some((m, f, a)) => {
+            ensure_proc_vec_space(&mut owner.young, owner.young_top, 4);
+            let idx = owner.young_top;
+            owner.young[idx] = RawWord::tuple_header(3);
+            owner.young[idx + 1] = RawWord::atom(m);
+            owner.young[idx + 2] = RawWord::atom(f);
+            owner.young[idx + 3] = RawWord::small(i64::from(a));
+            owner.young_top = idx + 4;
+            RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+        }
+        None => RawWord::small(0),
+    };
+    let ts = dreamvm_core_actor::alloc_trace_ts(
+        &mut owner,
+        match timestamp {
+            ProfileTimestamp::Now => TraceTs::Now,
+            ProfileTimestamp::Monotonic => TraceTs::Monotonic,
+            ProfileTimestamp::StrictMonotonic => TraceTs::StrictMonotonic,
+        },
+    );
+    let status = atoms.intern(if active { "active" } else { "inactive" });
+    ensure_proc_vec_space(&mut owner.young, owner.young_top, 6);
+    let idx = owner.young_top;
+    owner.young[idx] = RawWord::tuple_header(5);
+    owner.young[idx + 1] = RawWord::atom(atoms.intern("profile"));
+    owner.young[idx + 2] = who;
+    owner.young[idx + 3] = RawWord::atom(status);
+    owner.young[idx + 4] = where_w;
+    owner.young[idx + 5] = ts;
+    owner.young_top = idx + 6;
+    DetachedTerm::from_owner(&mut owner, RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx))
+}
+
+/// A signal the running process is about to run in line on an open port, as
+/// `system_profile/2` reports it (`try_imm_drv_call` and
+/// `finalize_imm_drv_call`, io.c).
+pub struct PortCallProfile {
+    spec: dreamvm_core_actor::trace_registry::SystemProfileSpec,
+    port: RawWord,
+}
+
+impl PortCallProfile {
+    /// The report to make once a signal reaches `port`, when a profile wants
+    /// one and `port` is open. Read before the signal, which may close it.
+    pub fn of(kctx: &KernelTurnCtx<'_>, port: RawWord) -> Option<Self> {
+        if !kctx
+            .dir
+            .profiles_port_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || port.as_port().is_none()
+            || !kctx.dir.is_alive_or_open(port)
+        {
+            return None;
+        }
+        let spec = kctx
+            .dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .profile
+            .clone()?;
+        Some(Self { spec, port })
+    }
+
+    /// Reports the signal: under `exclusive` and `runnable_procs` the caller
+    /// goes `inactive` first and `active` last, and under `runnable_ports` the
+    /// port goes `active` and `inactive` between. `pc` locates the caller's
+    /// current function; without one its `Where` is 0.
+    pub fn report(
+        self,
+        env: &InterpTurnEnv<'_, '_>,
+        kctx: &mut KernelTurnCtx<'_>,
+        pc: Option<usize>,
+    ) {
+        let (Some(atoms), receiver) = (env.atoms, self.spec.receiver) else {
+            return;
+        };
+        let caller = (self.spec.runnable_procs && self.spec.exclusive && env.self_pid != receiver)
+            .then(|| {
+                pc.and_then(|pc| env.module.function_containing_pc(pc as u32))
+                    .map(|f| (env.module.name_atom, f.fun_atom, u32::from(f.arity)))
+            });
+        let ts = self.spec.timestamp;
+        let mut sink = port_traces(kctx);
+        let mut send = |who: RawWord, active: bool, mfa: Option<(u32, u32, u32)>| {
+            sink.deliver(who, receiver, profile_message(atoms, ts, who, active, mfa));
+        };
+        if let Some(mfa) = caller {
+            send(env.self_pid, false, mfa);
+        }
+        if self.spec.runnable_ports {
+            send(self.port, true, None);
+            send(self.port, false, None);
+        }
+        if let Some(mfa) = caller {
+            send(env.self_pid, true, mfa);
+        }
+    }
+}
+
 /// What a spawned process runs, as its spawn trace events name it.
 #[derive(Clone, Copy)]
 pub enum SpawnedCode {

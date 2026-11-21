@@ -360,6 +360,44 @@ const PROBE_BODY: &str = r#"
     Pr("sp_close_edges",
         {DirectCloseEdges, BangCloseEdges, ExitCloseEdges}),
 
+    %% Which signals reach a port in line, each with one runnable-port pair:
+    %% a call that fails in the driver still does, while an existing link, a
+    %% second unlink, port data, and a closed port do not.
+    SigPort = erlang:open_port({spawn, "ram_file_drv"}, [binary]),
+    SigSelf = self(),
+    SigCollector = spawn(fun() ->
+        SigGather = fun G(Acc) ->
+            receive
+                {fetch, From} -> From ! {sig_events, lists:reverse(Acc)};
+                {mark, Op} -> G([Op | Acc]);
+                {profile, SigPort, Activity, 0, _} -> G([Activity | Acc]);
+                _ -> G(Acc)
+            end
+        end,
+        SigGather([])
+    end),
+    erlang:system_profile(SigCollector, [runnable_ports]),
+    SigOps = [{command, fun() -> erlang:port_command(SigPort, <<1, 0, 0, 0, 3>>),
+                                 receive {SigPort, {data, _}} -> ok end end},
+              {control_badarg, fun() -> catch erlang:port_control(SigPort, 1, []) end},
+              {call_badarg, fun() -> catch erlang:port_call(SigPort, 1, []) end},
+              {info, fun() -> erlang:port_info(SigPort, connected) end},
+              {link_again, fun() -> erlang:link(SigPort) end},
+              {unlink, fun() -> erlang:unlink(SigPort) end},
+              {unlink_again, fun() -> erlang:unlink(SigPort) end},
+              {monitor, fun() -> put(sig_mon, erlang:monitor(port, SigPort)) end},
+              {demonitor, fun() -> erlang:demonitor(get(sig_mon)) end},
+              {set_data, fun() -> erlang:port_set_data(SigPort, x) end},
+              {get_data, fun() -> erlang:port_get_data(SigPort) end},
+              {close, fun() -> erlang:port_close(SigPort) end},
+              {closed_info, fun() -> erlang:port_info(SigPort, connected) end}],
+    [begin SigCollector ! {mark, Op}, timer:sleep(5), F(), timer:sleep(10) end
+     || {Op, F} <- SigOps],
+    erlang:system_profile(undefined, []),
+    SigCollector ! {fetch, SigSelf},
+    Pr("sp_port_signal_edges", receive {sig_events, SigEvents} -> SigEvents
+                               after 1000 -> timeout end),
+
     %% ===== seq_trace token round-trip =====
     %% A fresh process answers the DEFAULT prior (label 0 / flag false /
     %% serial {0,0}) before the materialised token, never []. Serial values are
@@ -613,6 +651,10 @@ fn dream_trace_observability_matches_otp() {
     assert!(
         otp.contains("sp_close_returns={true,true,true,true}\nsp_close_edges={[active,inactive],[active,inactive],[active,inactive]}\n"),
         "OTP sanity: direct, bang, and signal port close each enter one driver callback; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_port_signal_edges=[command,active,inactive,control_badarg,active,inactive,call_badarg,active,inactive,info,active,inactive,link_again,unlink,active,inactive,unlink_again,monitor,active,inactive,demonitor,active,inactive,set_data,get_data,close,active,inactive,closed_info]\n"),
+        "OTP sanity: each signal that reaches an open port in line is one runnable-port pair; got:\n{otp}"
     );
     assert!(otp.contains("st_independent_timestamps={56,true}\n"));
     assert!(otp.contains("st_arbitrary_label={true,true}\n"));

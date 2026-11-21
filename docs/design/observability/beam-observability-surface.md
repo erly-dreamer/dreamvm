@@ -126,11 +126,16 @@ is routed asynchronously to the profiler's current scheduler and does not run
 the profiler in the emitting process's slot. The profiler does not report its
 own runnable transitions.
 
-The `runnable_ports` and `exclusive` options are accepted and returned for API
-compatibility but do not emit. C BEAM schedules ports as run-queue entities;
-DREAM ports are host-driven tasks and have no equivalent runnable transition
-or immediate-execution flag. DREAM does not synthesize an event for a
-transition that its runtime does not have.
+`runnable_ports` reports each signal a process runs in line on an open port
+(command, control, call, info, connect, close, exit, a new link, unlink,
+monitor, demonitor) as the port going `active` and then `inactive`. With
+`exclusive` and `runnable_procs`, the caller goes `inactive` before the pair
+and `active` after it (`try_imm_drv_call`, io.c). `PortCallProfile` in
+`trace_ops` reports these at each call site. A relaxed flag on the directory
+keeps a site from reading the profile settings while no profile wants port
+calls. Port work the host runs on its own, such as output from a spawned
+program or a queued write, has no run-queue transition, and DREAM does not
+synthesize an event for it.
 
 ### Process introspection
 

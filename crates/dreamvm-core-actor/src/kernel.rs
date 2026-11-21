@@ -2617,6 +2617,10 @@ pub struct PidSlotDirectory {
     pub monitor_flags: crate::trace_registry::MonitorFlags,
     /// `system_flag(trace_control_word, N)` (`erts_set_trace_control_word`).
     pub trace_control_word: AtomicU32,
+    /// Whether `system_profile/2` reports the port signals a process runs in
+    /// line (`runnable_ports`, or `exclusive` with `runnable_procs`), so a port
+    /// call site reads the registry's settings only then.
+    pub profiles_port_calls: AtomicBool,
     seq_reset_epoch: AtomicU64,
     virtual_clock_ms: AtomicU64,
     use_real_time: AtomicBool,
@@ -2665,6 +2669,7 @@ impl PidSlotDirectory {
             trace_registry: Mutex::new(crate::trace_registry::TraceRegistry::default()),
             monitor_flags: crate::trace_registry::MonitorFlags::default(),
             trace_control_word: AtomicU32::new(0),
+            profiles_port_calls: AtomicBool::new(false),
             seq_reset_epoch: AtomicU64::new(1),
             virtual_clock_ms: AtomicU64::new(0),
             use_real_time: AtomicBool::new(false),
