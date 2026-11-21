@@ -42,6 +42,13 @@ via `dreamvm_bif_inet::core_bif_link_anchor()`.
 - **`src/core_inet/ancillary.rs`**: encodes received control messages and
   message flags as OTP's `msg_recv()` `ctrl` and `flags` terms, and encodes
   `sendmsg`/`sendmmsg` `ctrl` lists as host control bytes.
+- **`src/core_inet/requests.rs`**: OTP's per-socket request queues. Each
+  socket has one current reader, writer, and acceptor; a process that calls
+  during another's turn waits in arrival order and is answered `select`
+  without touching the descriptor. The turn passes on when the current
+  operation finishes without re-arming, is cancelled, or its process dies,
+  and a failure aborts the waiting requestors with its reason. The poll
+  reactor only watches the selects these queues arm.
 - **`src/address.rs`**: implements `inet_parse`'s relaxed IPv4 parser
   (`parse_ipv4_relaxed` supporting 1-, 2-, 3-, and 4-part decimal/octal/hex
   forms).

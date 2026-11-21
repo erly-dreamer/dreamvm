@@ -358,7 +358,7 @@ fn core_inet_loopback_tcp_udp_and_otp29_parity() {
                 vec![
                     acc_sock,
                     RawWord::small(16),
-                    RawWord::NIL,
+                    RawWord::small(0),
                     RawWord::atom(atoms.intern("nowait")),
                 ]
             },
@@ -850,7 +850,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             ("prim_socket", "nif_recv", 4),
             &|ctx| {
                 let r = alloc_test_local_ref(ctx, cancel_ref_id);
-                vec![a_sock, RawWord::small(0), RawWord::NIL, r]
+                vec![a_sock, RawWord::small(0), RawWord::small(0), r]
             },
         );
         assert_eq!(r_sel1, RawWord::atom(atoms.intern("select")));
@@ -885,7 +885,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             ("prim_socket", "nif_recv", 4),
             &|ctx| {
                 let r = alloc_test_local_ref(ctx, recv_ref_id);
-                vec![a_sock, RawWord::small(0), RawWord::NIL, r]
+                vec![a_sock, RawWord::small(0), RawWord::small(0), r]
             },
         );
         assert_eq!(r_sel2, RawWord::atom(atoms.intern("select")));

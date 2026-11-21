@@ -7704,7 +7704,7 @@ mod tests {
                 vec![
                     acc_sock,
                     RawWord::small(0),
-                    RawWord::NIL,
+                    RawWord::small(0),
                     RawWord::atom(atoms.intern("nowait")),
                 ]
             });
@@ -7720,7 +7720,7 @@ mod tests {
                 vec![
                     c_sock,
                     d,
-                    RawWord::NIL,
+                    RawWord::small(0),
                     RawWord::atom(atoms.intern("nowait")),
                 ]
             });
@@ -7733,7 +7733,7 @@ mod tests {
                     vec![
                         acc_sock,
                         RawWord::small(10),
-                        RawWord::NIL,
+                        RawWord::small(0),
                         RawWord::atom(atoms.intern("nowait")),
                     ]
                 });
@@ -7756,7 +7756,7 @@ mod tests {
                 vec![
                     c_sock,
                     d,
-                    RawWord::NIL,
+                    RawWord::small(0),
                     RawWord::atom(atoms.intern("nowait")),
                 ]
             });
@@ -7769,7 +7769,7 @@ mod tests {
                     vec![
                         acc_sock,
                         RawWord::small(160),
-                        RawWord::NIL,
+                        RawWord::small(0),
                         RawWord::atom(atoms.intern("nowait")),
                     ]
                 });
