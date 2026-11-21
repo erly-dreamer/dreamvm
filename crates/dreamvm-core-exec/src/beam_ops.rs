@@ -110,10 +110,7 @@ fn resolve_special_bif_slot(
     }
     if atoms
         .with_pair_str(mod_atom, fun_atom, |mname, fname| {
-            matches!(
-                (mname, fname, arity),
-                ("erts_internal", "get_creation", 0)
-            )
+            matches!((mname, fname, arity), ("erts_internal", "get_creation", 0))
         })
         .unwrap_or(false)
     {
@@ -4719,14 +4716,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
         }
-        if let Some(boot_res) = try_eval_host_boot_bif(
-            env,
-            pc,
-            reds,
-            mname.as_str(),
-            fname.as_str(),
-            arity,
-        ) {
+        if let Some(boot_res) =
+            try_eval_host_boot_bif(env, pc, reds, mname.as_str(), fname.as_str(), arity)
+        {
             return match boot_res {
                 Ok(val) => {
                     *reds = reds.saturating_sub(1);

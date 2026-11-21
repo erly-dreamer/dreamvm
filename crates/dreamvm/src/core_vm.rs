@@ -34,8 +34,7 @@ use dreamvm_core_word::{
 use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term as EtfTerm};
 use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort, Ref as EtfRef};
 
-const DREAMVM_USER_IO_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_user_io.beam");
-const DREAMVM_BOOT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_boot_driver.beam");
+use dreamvm_core_exec::DREAMVM_USER_IO_BEAM;
 const DREAMVM_BOOT_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_boot.beam");
 const DREAMVM_DIST_AC_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_dist_ac.beam");
 const DREAMVM_NET_KERNEL_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_net_kernel.beam");
@@ -255,22 +254,6 @@ pub enum CoreVmError {
         mfa: String,
         /// Configured turn cap.
         max_turns: usize,
-    },
-}
-
-/// Ordered boot step for `erl`-style command-line execution (`-eval`, `-s`, `-run`, `-S`).
-#[derive(Clone, Debug)]
-pub enum CoreBootAction {
-    /// Evaluate an Erlang expression string (`erl -eval "..."`).
-    Eval(String),
-    /// Call `module:function(args...)` (`-s`, `-run`, `-S`).
-    Apply {
-        /// Target module name.
-        module: String,
-        /// Target function name.
-        function: String,
-        /// Evaluated arguments.
-        args: Vec<EtfTerm>,
     },
 }
 
@@ -763,7 +746,7 @@ impl CoreVm {
     }
 
     /// Preloads DREAM's embedded boot/kernel support `.beam` modules (`dreamvm_user_io`,
-    /// `dreamvm_boot_driver`, `dreamvm_log_handler`, `dreamvm_dist_ac`, `dreamvm_net_kernel`)
+    /// `dreamvm_boot`, `dreamvm_log_handler`, `dreamvm_dist_ac`, `dreamvm_net_kernel`)
     /// and seeds `{dreamvm_user_io, encoding}` in `persistent_term`.
     ///
     /// # Errors
@@ -775,11 +758,6 @@ impl CoreVm {
                 "dreamvm_user_io",
                 DREAMVM_USER_IO_BEAM,
                 "dreamvm_user_io.beam",
-            ),
-            (
-                "dreamvm_boot_driver",
-                DREAMVM_BOOT_DRIVER_BEAM,
-                "dreamvm_boot_driver.beam",
             ),
             ("dreamvm_boot", DREAMVM_BOOT_BEAM, "dreamvm_boot.beam"),
             (
@@ -907,24 +885,6 @@ impl CoreVm {
         ))
     }
 
-    /// Starts the primordial `init` relay and preloaded sinks (`erl_prim_loader`,
-    /// `erts_code_purger`) without claiming `user`, `standard_error`, or
-    /// `user_drv`, which OTP's `.boot` script (`kernel_sup`) owns.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreVmError`] if starting `dreamvm_user_io:ensure_init_relay/0` fails.
-    pub fn ensure_init_relay_before_boot(&mut self) -> Result<(), CoreVmError> {
-        self.preload_boot_support_modules()?;
-        match self.run_scheduled_etf("dreamvm_user_io", "ensure_init_relay", &[])? {
-            CoreExecOutcome::Value(_) | CoreExecOutcome::Halted(_) => Ok(()),
-            CoreExecOutcome::Exception { class, reason } => Err(CoreVmError::BeamLoad {
-                label: "dreamvm_user_io:ensure_init_relay/0".to_owned(),
-                detail: format!("{class}:{reason:?}"),
-            }),
-        }
-    }
-
     /// Ensures the headless OTP kernel I/O and boot servers (`user`, `standard_error`,
     /// `init`, `user_drv`, `erl_prim_loader`, `erts_code_purger`) are running in this VM.
     ///
@@ -958,52 +918,6 @@ impl CoreVm {
                 detail: format!("{class}:{reason:?}"),
             }),
         }
-    }
-
-    /// Executes a parsed OTP [`dreamvm_core_code::BootScript`] on `dreamvm_boot_driver:run/1`,
-    /// applying `{path, [Dir]}` directives (`$ROOT` and `-boot_var` expansion) beforehand.
-    ///
-    /// `publish_init_status`:
-    /// - `None`: leave `init:get_status/0` untouched.
-    /// - `Some(false)`: deferred (`boot_status_begin_deferred` — startup stays `starting`).
-    /// - `Some(true)`: completing (`boot_status_begin` — startup transitions to `started`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreVmError`] if `dreamvm_boot_driver` cannot load or execution exceeds `max_turns`.
-    pub fn run_boot_script(
-        &mut self,
-        script: &dreamvm_core_code::BootScript,
-        root_dir: Option<&Path>,
-        boot_vars: &std::collections::HashMap<String, std::path::PathBuf>,
-        embedded_mode: bool,
-        publish_init_status: Option<bool>,
-    ) -> Result<CoreExecOutcome, CoreVmError> {
-        self.preload_boot_support_modules()?;
-
-        let mut vars: std::collections::HashMap<&str, std::borrow::Cow<'_, str>> =
-            std::collections::HashMap::new();
-        if let Some(root) = root_dir {
-            vars.insert("ROOT", root.to_string_lossy());
-        }
-        for (name, dir) in boot_vars {
-            vars.insert(name.as_str(), dir.to_string_lossy());
-        }
-        if let Ok(dirs) = script.resolved_path_dirs(|v| vars.get(v).map(|s| s.as_ref()))
-            && !dirs.is_empty()
-        {
-            let mut cp = self.code_path.write().unwrap_or_else(|e| e.into_inner());
-            for dir in dirs {
-                if !cp.get_path().iter().any(|p| p == &dir) {
-                    let dir_str = dir.to_string_lossy().into_owned();
-                    cp.add_pathz(dir);
-                    self.shared_cs.add_dynamic_code_path(dir_str, false);
-                }
-            }
-        }
-
-        let script_etf = build_core_boot_script_etf(script, embedded_mode, publish_init_status);
-        self.run_scheduled_etf("dreamvm_boot_driver", "run", &[script_etf])
     }
 
     /// Spawns `module:function(args...)` asynchronously onto the cluster without waiting for exit.
@@ -1231,99 +1145,6 @@ impl CoreVm {
             }
             _ => Ok(None),
         }
-    }
-
-    /// Evaluates an Erlang expression string (`erl -eval`) with OTP's optional trailing-dot rule.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreVmError`] if kernel I/O setup or cluster execution fails.
-    pub fn eval_erlang_expr(&mut self, expr: &str) -> Result<CoreExecOutcome, CoreVmError> {
-        self.ensure_kernel_io()?;
-        let bin = EtfTerm::Binary(expr.as_bytes().to_vec());
-        self.run_scheduled_etf("dreamvm_boot_driver", "eval", &[bin])
-    }
-
-    /// Executes an ordered sequence of `erl` command-line boot actions (`-eval`, `-s`, `-run`, `-S`).
-    ///
-    /// Stops early if any action calls `erlang:halt` / `init:stop` or raises an uncaught exception.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreVmError`] if kernel I/O setup or cluster execution fails.
-    pub fn run_erl_boot_actions(
-        &mut self,
-        actions: &[CoreBootAction],
-    ) -> Result<CoreExecOutcome, CoreVmError> {
-        self.ensure_kernel_io()?;
-        let mut last = CoreExecOutcome::Value(EtfTerm::Atom(Atom::known("ok")));
-        for action in actions {
-            last = match action {
-                CoreBootAction::Eval(expr) => self.eval_erlang_expr(expr)?,
-                CoreBootAction::Apply {
-                    module,
-                    function,
-                    args,
-                } => self.run_scheduled_etf(module, function, args)?,
-            };
-            if matches!(
-                last,
-                CoreExecOutcome::Halted(_) | CoreExecOutcome::Exception { .. }
-            ) {
-                return Ok(last);
-            }
-        }
-        Ok(last)
-    }
-
-    /// Boots the Elixir application (`elixir:start/2`) and runs `elixir:start_cli/0` with `plain_args`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreVmError`] if kernel I/O setup, `elixir:start/2`, or `elixir:start_cli/0` fails.
-    pub fn run_elixir_cli(
-        &mut self,
-        plain_args: &[String],
-        elixir_lib_root: Option<&str>,
-    ) -> Result<CoreExecOutcome, CoreVmError> {
-        let mut init_flags = vec![(
-            "root".to_owned(),
-            vec![vec![dreamvm_core_code::EMBEDDED_OTP_ROOT.to_owned()]],
-        )];
-        if let Some(home) = std::env::var_os("HOME") {
-            init_flags.push((
-                "home".to_owned(),
-                vec![vec![home.to_string_lossy().into_owned()]],
-            ));
-        }
-        if let Some(ex_root) = elixir_lib_root {
-            init_flags.push(("elixir_root".to_owned(), vec![vec![ex_root.to_owned()]]));
-        }
-        init_flags.push(("noshell".to_owned(), vec![vec![]]));
-        self.set_init_args(init_flags, plain_args.to_vec());
-        self.ensure_kernel_io()?;
-
-        for app in ["compiler", "crypto", "syntax_tools", "elixir", "logger"] {
-            let a = self.atoms.intern(app);
-            let _ = self.shared_cs.mark_app_started(a);
-        }
-
-        self.eval_erlang_expr(
-            "process_flag(trap_exit, true), \
-             case ets:whereis(ac_tab) of \
-                 undefined -> _ = ets:new(ac_tab, [set, public, named_table]); \
-                 _ -> ok \
-             end, \
-             case ets:whereis(logger) of \
-                 undefined -> \
-                     _ = ets:new(logger, [set, public, named_table]), \
-                     _ = ets:insert(logger, {'$primary_config$', #{level => notice, filter_default => log, filters => [], handlers => [], metadata => #{}}}), \
-                     _ = persistent_term:put({logger_config, '$primary_config$'}, 5); \
-                 _ -> ok \
-             end, \
-             _ = elixir:start(normal, []), \
-             elixir:start_cli().",
-        )
     }
 
     fn drive_cluster(&mut self) -> Result<usize, CoreVmError> {
@@ -3418,99 +3239,11 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
     }
 }
 
-fn build_core_boot_script_etf(
-    script: &dreamvm_core_code::BootScript,
-    embedded_mode: bool,
-    publish_init_status: Option<bool>,
-) -> EtfTerm {
-    use dreamvm_core_code::BootInstruction;
-    let atom = |name: &str| {
-        EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).unwrap_or_else(|_| Atom::known("undefined")))
-    };
-    let list = |elements: Vec<EtfTerm>| EtfTerm::List {
-        elements,
-        tail: Box::new(EtfTerm::Nil),
-    };
-    let build_mfa = |m: &Atom, f: &Atom, args: &[EtfTerm]| {
-        EtfTerm::Tuple(vec![
-            EtfTerm::Atom(m.clone()),
-            EtfTerm::Atom(f.clone()),
-            list(args.to_vec()),
-        ])
-    };
-    let mut items = Vec::with_capacity(script.instructions.len() + 1);
-    match publish_init_status {
-        None => {}
-        Some(true) => items.push(atom("boot_status_begin")),
-        Some(false) => items.push(atom("boot_status_begin_deferred")),
-    }
-    let mut prim_load = true;
-    for instruction in &script.instructions {
-        match instruction {
-            BootInstruction::PrimLoad(modules) => {
-                if prim_load {
-                    items.push(EtfTerm::Tuple(vec![
-                        atom("prim_load"),
-                        list(modules.iter().cloned().map(EtfTerm::Atom).collect()),
-                    ]));
-                }
-            }
-            BootInstruction::KernelLoadCompleted => prim_load = embedded_mode,
-            BootInstruction::KernelProcess(entry) => {
-                items.push(EtfTerm::Tuple(vec![
-                    atom("kernel_process"),
-                    EtfTerm::Atom(entry.name.clone()),
-                    build_mfa(&entry.module, &entry.function, &entry.args),
-                ]));
-            }
-            BootInstruction::Apply(entry) => {
-                items.push(EtfTerm::Tuple(vec![
-                    atom("apply"),
-                    build_mfa(&entry.module, &entry.function, &entry.args),
-                ]));
-            }
-            BootInstruction::Progress(info) => {
-                if publish_init_status.is_some() {
-                    items.push(EtfTerm::Tuple(vec![atom("progress"), info.clone()]));
-                }
-            }
-            BootInstruction::PreLoaded(_) | BootInstruction::Path(_) => {}
-        }
-    }
-    list(items)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
     use super::*;
-
-    struct TestCraneliftJit {
-        engine: dreamvm_core_jit::JitEngine,
-        compiled_counter: Option<Arc<core::sync::atomic::AtomicUsize>>,
-    }
-
-    impl CoreJitBackend for TestCraneliftJit {
-        fn run_cluster_until_quiescent(
-            &mut self,
-            cluster: &mut SimCluster,
-            reduction_budget: u32,
-            max_turns: usize,
-        ) -> Result<usize, String> {
-            let turns = self
-                .engine
-                .run_sim_cluster_tiered_until_quiescent(cluster, reduction_budget, max_turns)
-                .map_err(|e| e.to_string())?;
-            if let Some(c) = &self.compiled_counter {
-                c.store(
-                    self.engine.compiled_module_count(),
-                    core::sync::atomic::Ordering::Release,
-                );
-            }
-            Ok(turns)
-        }
-    }
 
     fn otp_code_path() -> CodePath {
         let otp = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -3532,18 +3265,66 @@ mod tests {
         CodePath::from_dirs(dirs)
     }
 
+    /// Boots `vm` through OTP's `init:boot/1` with `erl`'s leading flags, the
+    /// `no_dot_erlang` boot script, `-noshell`, and `args`, then runs it to its halt.
+    fn boot_erl_until_halt(vm: &mut CoreVm, otp_root: &Path, args: &[String]) -> Option<i32> {
+        let root = otp_root.to_string_lossy().into_owned();
+        let bindir = otp_root
+            .join(format!("erts-{}", dreamvm_config::PINNED_ERTS_VERSION))
+            .join("bin");
+        let mut boot_args = vec![
+            "-root".to_owned(),
+            root.clone(),
+            "-bindir".to_owned(),
+            bindir.to_string_lossy().into_owned(),
+            "-progname".to_owned(),
+            "erl".to_owned(),
+            "-boot".to_owned(),
+            format!("{root}/bin/no_dot_erlang"),
+            "-noshell".to_owned(),
+        ];
+        boot_args.extend_from_slice(args);
+        vm.set_init_args(vec![("root".to_owned(), vec![vec![root]])], Vec::new());
+        vm.boot_through_init(&boot_args).expect("boot through init");
+        vm.park_daemon_until_halt_or_stop(&core::sync::atomic::AtomicBool::new(false))
+            .expect("run to halt")
+    }
+
+    /// `erl -s elixir start_cli -extra -e Code`, as the `elixir` script runs it.
+    fn elixir_cli_args(
+        elixir: &dreamvm_test_toolchain::ElixirInstallation,
+        code: &str,
+    ) -> Vec<String> {
+        let ebins = elixir.ebin_dirs().expect("elixir ebin dirs");
+        let lib = ebins
+            .first()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .expect("elixir lib dir")
+            .to_string_lossy()
+            .into_owned();
+        let mut args = vec!["-elixir_root".to_owned(), lib, "-pa".to_owned()];
+        args.extend(ebins.iter().map(|p| p.to_string_lossy().into_owned()));
+        args.extend(
+            ["-s", "elixir", "start_cli", "-extra", "-e", code]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        args
+    }
+
     #[test]
     fn core_vm_evals_otp29_expressions_and_io_across_interp_and_jit() {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+            .expect("pinned OTP 29.0.5 required");
+        otp.require_canonical_beam().expect("canonical C BEAM");
         for use_jit in [false, true] {
             let mut vm = CoreVm::new();
             vm.configure_code_path(otp_code_path());
             if use_jit {
                 let engine =
-                    dreamvm_core_jit::JitEngine::new(false).expect("host Cranelift JitEngine");
-                vm.set_jit_backend(Some(Box::new(TestCraneliftJit {
-                    engine,
-                    compiled_counter: None,
-                })));
+                    dreamvm_core_jit::SharedJitEngine::new(false).expect("SharedJitEngine");
+                vm.set_jit_backend(Some(Box::new(TestSharedCraneliftJit { engine })));
             }
             let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
             let sink = Arc::clone(&captured);
@@ -3551,13 +3332,17 @@ mod tests {
                 sink.lock().unwrap().extend_from_slice(bytes);
             }));
 
-            let out = vm
-                .eval_erlang_expr(
-                    "S = lists:sum(lists:seq(1, 20)), io:format(\"sum=~p~n\", [S]), halt(0)",
-                )
-                .expect("eval_erlang_expr");
-            assert_eq!(out, CoreExecOutcome::Halted(0));
+            let halted = boot_erl_until_halt(
+                &mut vm,
+                otp.root(),
+                &[
+                    "-eval".to_owned(),
+                    "S = lists:sum(lists:seq(1, 20)), io:format(\"sum=~p~n\", [S]), halt(0)"
+                        .to_owned(),
+                ],
+            );
             let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+            assert_eq!(halted, Some(0), "output={text}");
             assert_eq!(text, "sum=210\n", "mismatch with use_jit={use_jit}");
             assert!(vm.memory_snapshot().total_bytes() > 0);
         }
@@ -3571,27 +3356,7 @@ mod tests {
         let elixir = dreamvm_test_toolchain::ElixirInstallation::discover()
             .expect("pinned Elixir 1.20.3 required");
         let mut dirs = elixir.ebin_dirs().expect("elixir ebin dirs");
-        for app in [
-            "erts",
-            "kernel",
-            "stdlib",
-            "compiler",
-            "crypto",
-            "syntax_tools",
-        ] {
-            if let Ok(ebin) = otp.app_ebin(app) {
-                dirs.push(ebin);
-            }
-        }
-        let ex_lib = elixir
-            .ebin_dirs()
-            .expect("elixir ebins")
-            .first()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .expect("elixir lib dir")
-            .to_string_lossy()
-            .into_owned();
+        dirs.extend(otp_code_path().get_path().iter().cloned());
 
         let code_expr = "defmodule Wave4Mod do \
                            def sq(x), do: x * x; \
@@ -3609,13 +3374,10 @@ mod tests {
                 ..CoreVmConfig::default()
             });
             vm.configure_code_path(CodePath::from_dirs(dirs.clone()));
-            let jit_count = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+            let engine = dreamvm_core_jit::SharedJitEngine::new(false).expect("SharedJitEngine");
             if use_jit {
-                let engine =
-                    dreamvm_core_jit::JitEngine::new(false).expect("host Cranelift JitEngine");
-                vm.set_jit_backend(Some(Box::new(TestCraneliftJit {
-                    engine,
-                    compiled_counter: Some(Arc::clone(&jit_count)),
+                vm.set_jit_backend(Some(Box::new(TestSharedCraneliftJit {
+                    engine: engine.clone(),
                 })));
             }
             let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -3624,20 +3386,14 @@ mod tests {
                 sink.lock().unwrap().extend_from_slice(bytes);
             }));
 
-            let plain = vec!["-e".to_owned(), code_expr.to_owned()];
-            let out = vm
-                .run_elixir_cli(&plain, Some(&ex_lib))
-                .expect("run_elixir_cli");
+            let halted =
+                boot_erl_until_halt(&mut vm, otp.root(), &elixir_cli_args(&elixir, code_expr));
             let text = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
-            assert_eq!(
-                out,
-                CoreExecOutcome::Halted(0),
-                "use_jit={use_jit}, output={text}"
-            );
+            assert_eq!(halted, Some(0), "use_jit={use_jit}, output={text}");
             assert_eq!(text, "elixir=2969\n", "use_jit={use_jit}");
             if use_jit {
                 assert!(
-                    jit_count.load(core::sync::atomic::Ordering::Acquire) > 0,
+                    engine.compiled_module_count() > 0,
                     "Cranelift tiered JIT must compile hot Elixir/OTP modules"
                 );
             }
@@ -3701,16 +3457,6 @@ mod tests {
                 dirs.push(ebin);
             }
         }
-        let ex_lib = elixir
-            .ebin_dirs()
-            .expect("elixir ebins")
-            .first()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .expect("elixir lib dir")
-            .to_string_lossy()
-            .into_owned();
-
         let mut vm = CoreVm::with_config(CoreVmConfig {
             schedulers: 4,
             multi_threaded: true,
@@ -3737,12 +3483,9 @@ mod tests {
                          total = tasks |> Enum.map(&Task.await/1) |> Enum.sum(); \
                          scheds = :erlang.system_info(:schedulers_online); \
                          IO.puts(\"multi=#{total}:#{scheds}\")";
-        let plain = vec!["-e".to_owned(), code_expr.to_owned()];
-        let out = vm
-            .run_elixir_cli(&plain, Some(&ex_lib))
-            .expect("run_elixir_cli");
+        let halted = boot_erl_until_halt(&mut vm, otp.root(), &elixir_cli_args(&elixir, code_expr));
         let text = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
-        assert_eq!(out, CoreExecOutcome::Halted(0), "output={text}");
+        assert_eq!(halted, Some(0), "output={text}");
         // fib(18) = 2584; 16 * 2584 + sum(1..16) = 41344 + 136 = 41480
         assert_eq!(text, "multi=41480:4\n");
         assert!(
@@ -3756,10 +3499,6 @@ mod tests {
         let otp = dreamvm_test_toolchain::OtpInstallation::discover()
             .expect("pinned OTP 29.0.5 required");
         otp.require_canonical_beam().expect("canonical C BEAM");
-        let otp_root = otp.root().to_path_buf();
-        let boot_path = otp_root.join("bin").join("start_clean.boot");
-        let boot_bytes = std::fs::read(&boot_path).expect("read start_clean.boot");
-        let script = dreamvm_core_code::parse_boot_script(&boot_bytes).expect("parse .boot");
 
         let mut vm = CoreVm::with_config(CoreVmConfig {
             schedulers: 1,
@@ -3783,39 +3522,17 @@ mod tests {
             sink.lock().unwrap().extend_from_slice(bytes);
         }));
 
-        vm.set_init_args(
-            vec![
-                (
-                    "root".into(),
-                    vec![vec![otp_root.to_string_lossy().into_owned()]],
-                ),
-                ("progname".into(), vec![vec!["dreamvm".into()]]),
-                ("noshell".into(), vec![vec![]]),
+        let halted = boot_erl_until_halt(
+            &mut vm,
+            otp.root(),
+            &[
+                "-eval".to_owned(),
+                "io:format(\"apps=~p~n\", [[A || {A,_,_} <- application:which_applications()]]), halt(0)."
+                    .to_owned(),
             ],
-            Vec::new(),
         );
-        vm.ensure_init_relay_before_boot().expect("init relay");
-        let boot_out = vm
-            .run_boot_script(
-                &script,
-                Some(&otp_root),
-                &std::collections::HashMap::new(),
-                false,
-                Some(false),
-            )
-            .expect("run_boot_script");
-        assert!(
-            matches!(boot_out, CoreExecOutcome::Value(_)),
-            "boot_out={boot_out:?}"
-        );
-
-        let eval_out = vm
-            .eval_erlang_expr(
-                "io:format(\"apps=~p~n\", [[A || {A,_,_} <- application:which_applications()]]), halt(0).",
-            )
-            .expect("eval_erlang_expr");
         let text = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
-        assert_eq!(eval_out, CoreExecOutcome::Halted(0), "output={text}");
+        assert_eq!(halted, Some(0), "output={text}");
         assert_eq!(text, "apps=[stdlib,kernel]\n");
     }
 

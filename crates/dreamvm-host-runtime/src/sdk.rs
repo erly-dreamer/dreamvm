@@ -6870,9 +6870,25 @@ fn boot_applications(
         .map_err(|e| beam_error(BeamBootError::kernel_application(e)))?;
     let kernel = dreamvm_core_code::pack_app_descriptor_etf("kernel", &keys)
         .map_err(|e| beam_error(BeamBootError::kernel_application(e)))?;
-    // The init I/O relay precedes kernel, which starts standard_error and user.
+    let dirs = list(
+        code_path
+            .get_path()
+            .iter()
+            .map(|dir| {
+                list(
+                    dir.to_string_lossy()
+                        .chars()
+                        .map(|c| EtfTerm::Integer(u32::from(c).cast_signed()))
+                        .collect(),
+                )
+            })
+            .collect(),
+    );
+    // OTP's loader and code purger precede kernel, whose code server calls them. As
+    // init's start_prim_loader/3 does, the loader searches this VM's code path.
     let mut script = vec![
-        apply("dreamvm_user_io", "ensure_init_relay", vec![])?,
+        apply("dreamvm_user_io", "ensure_preloaded_processes", vec![])?,
+        apply("erl_prim_loader", "set_path", vec![dirs.clone()])?,
         EtfTerm::Tuple(vec![
             atom("kernel_process")?,
             atom("application_controller")?,
@@ -6921,19 +6937,7 @@ fn boot_applications(
         )?);
         if application == "kernel" {
             // kernel starts the code server; give it this VM's code path.
-            let dirs = code_path
-                .get_path()
-                .iter()
-                .map(|dir| {
-                    list(
-                        dir.to_string_lossy()
-                            .chars()
-                            .map(|c| EtfTerm::Integer(u32::from(c).cast_signed()))
-                            .collect(),
-                    )
-                })
-                .collect();
-            script.push(apply("code", "add_pathsz", vec![list(dirs)])?);
+            script.push(apply("code", "add_pathsz", vec![dirs.clone()])?);
         }
     }
 

@@ -12,6 +12,11 @@
 //!   `recv_mark`/`recv_set`, and OTP monitor `DOWN` semantics, and
 //! - Exported `asm_probe_*` codegen verification seams for `rustc 1.100.0` (`LLVM 23.1.5`).
 
+/// `dreamvm_user_io` (`sources/dreamvm_user_io.erl`): the headless `user` and
+/// `standard_error` io servers over the `dreamvm_user_io:host_write/2` BIF, and the
+/// stand-ins for ERTS's preloaded processes in a VM that does not boot OTP's `init`.
+pub const DREAMVM_USER_IO_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_user_io.beam");
+
 pub mod backtrace;
 pub mod beam_ops;
 pub mod cluster;
@@ -23,7 +28,6 @@ pub mod polyglot;
 pub mod programs;
 pub mod runtime;
 pub mod system_trace;
-mod term_print;
 pub mod trace_ops;
 
 pub use cluster::{

@@ -18,19 +18,15 @@
 %% Protocol:
 %%   run(Script) where
 %%     Script = [Instr]
-%%     Instr  = {prim_load, [Module :: atom()]}
-%%            | {kernel_process, Server :: atom(), {Mod, Fun, Args}}
+%%     Instr  = {kernel_process, Server :: atom(), {Mod, Fun, Args}}
 %%            | {apply, {Mod, Fun, Args}}
-%%            | boot_status_begin | boot_status_begin_deferred | {progress, Info :: term()}
+%%
+%% The embedded host runtime's `dreamvm_host_init` runs it; the `erl`
+%% launcher boots through OTP's own `init:boot/1` instead.
 %%
 %% Successful boot: the driver returns `ok` (its caller observes a
-%% normal exit). Failure: the driver `exit({boot_failed, Reason})` so
-%% the Rust executor can extract a typed [`BootExecError`].
-%%
-%% `Reason` shape mirrors `BootExecError` in
-%% `dreamvm-sched/src/boot_executor.rs`:
-%%   {prim_load, Module, Reason}
-%%      -- code:ensure_loaded(Module) returned {error, Reason}.
+%% normal exit). Failure: the driver `exit({boot_failed, Reason})` with
+%% `Reason` one of
 %%   {kernel_process, Server, Mod, Fun, Arity, FailReason}
 %%      -- the start MFA returned a non-pid/{ok,Pid} value or the start
 %%         MFA raised; FailReason is {bad_return, Term} |
@@ -40,14 +36,6 @@
 %%         the raised term, Stack is the OTP-shaped stacktrace list
 %%         (`[{M, F, A, Loc}, ...]`).
 %%
-%% The three-element catch form (`Class:Reason:Stack`) preserves the
-%% stack across the exit envelope so a typed `BootExecError::ApplyFailed`
-%% (or `KernelProcess`) carries the originating frame chain back to the
-%% caller. Without it, every Phase 3+ iteration that hits a missing BIF
-%% inside `gen_server`/`proc_lib`'s start path would surface only the
-%% innermost reason atom; the stack names *where* (which OTP module + line)
-%% the gap actually lives.
-%%
 %% Note: `process_flag(trap_exit, true)` is intentional. A linked
 %% process exiting *normally* is ignored by BEAM regardless of
 %% trap_exit; it matters for abnormal exits propagating during boot
@@ -56,37 +44,12 @@
 %% behaviour.
 -module(dreamvm_boot_driver).
 
--export([run/1, eval/1, ensure_application_started/1]).
+-export([run/1, ensure_application_started/1]).
 
 run(Script) ->
     process_flag(trap_exit, true),
     init_static_nifs(),
-    eval_script(Script, whereis(init)).
-
-%% Evaluate one `erl -eval` expression with OTP init's exception semantics.
-%% `erl_eval:eval_str/1` catches evaluation failures and returns `{error,
-%% String}`; a boot-script apply deliberately discards ordinary return values,
-%% so using it here turned every unhandled `-eval` exception into a successful
-%% boot followed by an infinite no-shell serve loop. OTP's `init:start_it/1`
-%% scans/parses/evaluates directly and re-raises, causing the node to exit 1.
-eval(Bin) when is_binary(Bin) ->
-    try
-        {ok, Tokens, _} = erl_scan:string(binary_to_list(Bin)),
-        Tokens1 = case lists:reverse(Tokens) of
-            [{dot, _} | _] -> Tokens;
-            Reversed -> lists:reverse([{dot, erl_anno:new(1)} | Reversed])
-        end,
-        {ok, Expressions} = erl_parse:parse_exprs(Tokens1),
-        {value, _Value, _Bindings} =
-            erl_eval:exprs(Expressions, erl_eval:new_bindings()),
-        ok
-    catch
-        Class:Reason:Stack ->
-            Message = [<<"Error! Failed to eval: ">>, Bin, <<"\r\n\r\n">>],
-            erlang:display_string(stderr,
-                                  binary_to_list(iolist_to_binary(Message))),
-            erlang:raise(Class, Reason, Stack)
-    end.
+    eval_script(Script).
 
 %% Run OTP's static socket initialization before the boot script. The
 %% selected private NIFs supply the real support tables; prim_socket publishes
@@ -127,51 +90,16 @@ init_static_nif(Mod) ->
             ok
     end.
 
-eval_script([], _Init) ->
+eval_script([]) ->
     ok;
-eval_script([boot_status_begin | Rest], Init) ->
-    publish_boot_status(Init, begin_boot),
-    eval_script(Rest, Init);
-eval_script([boot_status_begin_deferred | Rest], Init) ->
-    publish_boot_status(Init, begin_boot_deferred),
-    eval_script(Rest, Init);
-eval_script([{progress, Info} | Rest], Init) ->
-    publish_boot_status(Init, {progress, Info}),
-    eval_script(Rest, Init);
-eval_script([{prim_load, Modules} | Rest], Init) ->
-    load_modules(Modules),
-    eval_script(Rest, Init);
-eval_script([{kernel_process, Server, {Mod, Fun, Args}} | Rest], Init) ->
-    handle_kernel_process(Server, Mod, Fun, Args, Init),
-    eval_script(Rest, Init);
-eval_script([{apply, {Mod, Fun, Args}} | Rest], Init) ->
+eval_script([{kernel_process, Server, {Mod, Fun, Args}} | Rest]) ->
+    handle_kernel_process(Server, Mod, Fun, Args),
+    eval_script(Rest);
+eval_script([{apply, {Mod, Fun, Args}} | Rest]) ->
     handle_apply(Mod, Fun, Args),
-    eval_script(Rest, Init).
+    eval_script(Rest).
 
-%% The original init relay owns the status. Its monitor observes this
-%% driver's actual normal exit, rather than publishing started before return.
-%% A standalone executor without an init relay retains its existing behavior.
-publish_boot_status(undefined, _Update) -> ok;
-publish_boot_status(Init, Update) when is_pid(Init) ->
-    Ref = make_ref(),
-    Init ! {dreamvm_boot_status, self(), Ref, Update},
-    receive
-        {dreamvm_boot_status, Ref, ok} -> ok;
-        {dreamvm_boot_status, Ref, {error, Reason}} ->
-            exit({boot_failed, {init_status, Reason}})
-    end.
-
-load_modules([]) ->
-    ok;
-load_modules(Modules) ->
-    case code:ensure_modules_loaded(Modules) of
-        ok ->
-            ok;
-        {error, [{M, Reason} | _]} ->
-            exit({boot_failed, {prim_load, M, Reason}})
-    end.
-
-handle_kernel_process(Server, Mod, Fun, Args, Init) ->
+handle_kernel_process(Server, Mod, Fun, Args) ->
     Arity = length(Args),
     Res =
         try
@@ -209,30 +137,15 @@ handle_kernel_process(Server, Mod, Fun, Args, Init) ->
     %% Result: logger_server stops mid-boot and tears down its named ETS
     %% table, cascading every later `logger_config:get/2` call into badarg.
     case Res of
-        {ok, P} when is_pid(P) -> unlink(P), record_kernel_heart(Server, P, Init);
-        {ok, P, _Info} when is_pid(P) -> unlink(P), record_kernel_heart(Server, P, Init);
-        P when is_pid(P) -> unlink(P), record_kernel_heart(Server, P, Init);
+        {ok, P} when is_pid(P) -> unlink(P), ok;
+        {ok, P, _Info} when is_pid(P) -> unlink(P), ok;
+        P when is_pid(P) -> unlink(P), ok;
         ignore -> ok;
         Other ->
             exit({boot_failed,
                   {kernel_process, Server, Mod, Fun, Arity,
                    {bad_return, Other}}})
     end.
-
-%% OTP init retains the exact kernel heart PID, independent of its name.
-%% Acknowledge its installation in the original relay before boot continues.
-record_kernel_heart(heart, Heart, Init) when is_pid(Init) ->
-    Monitor = monitor(process, Init),
-    Init ! {dreamvm_kernel_heart, self(), Heart},
-    receive
-        {dreamvm_kernel_heart_recorded, Init} ->
-            demonitor(Monitor, [flush]),
-            ok;
-        {'DOWN', Monitor, process, Init, Reason} ->
-            exit({boot_failed, {init_relay, Reason}})
-    end;
-record_kernel_heart(_Server, _Pid, _Init) ->
-    ok.
 
 handle_apply(Mod, Fun, Args) ->
     Arity = length(Args),

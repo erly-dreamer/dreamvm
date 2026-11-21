@@ -15,10 +15,17 @@ pub const DREAMVM_NATIVE_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamv
 pub(crate) const DREAMVM_HOST_INIT_BEAM: &[u8] =
     include_bytes!("../fixtures/dreamvm_host_init.beam");
 
+/// The boot-script driver the `init` surrogate runs (`sources/dreamvm_boot_driver.erl`).
+#[cfg(feature = "beam")]
+pub(crate) const DREAMVM_BOOT_DRIVER_BEAM: &[u8] =
+    include_bytes!("../fixtures/dreamvm_boot_driver.beam");
+
 /// Support modules loaded into each embedded VM, after the core host modules.
 #[cfg(feature = "beam")]
 pub(crate) const SUPPORT_MODULES: &[&[u8]] = &[
     DREAMVM_MODULE_BEAM,
     DREAMVM_NATIVE_MODULE_BEAM,
     DREAMVM_HOST_INIT_BEAM,
+    DREAMVM_BOOT_DRIVER_BEAM,
+    dreamvm_core_exec::DREAMVM_USER_IO_BEAM,
 ];

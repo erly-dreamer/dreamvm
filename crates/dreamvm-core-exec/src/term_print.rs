@@ -110,8 +110,7 @@ impl TermPrinter<'_> {
                     head
                 }
             };
-            if !spend(budget) || self.print_one(src, term, budget, &mut stack, out)? == Flow::Done
-            {
+            if !spend(budget) || self.print_one(src, term, budget, &mut stack, out)? == Flow::Done {
                 return Ok(());
             }
         }
@@ -340,11 +339,7 @@ impl TermPrinter<'_> {
             .with_str(local.module, |name| out.extend_from_slice(name.as_bytes()))
             .ok_or(Unprintable)?;
         out.extend_from_slice(
-            format!(
-                ".{}.{}>",
-                local.old_index as i32, local.old_uniq as i32
-            )
-            .as_bytes(),
+            format!(".{}.{}>", local.old_index as i32, local.old_uniq as i32).as_bytes(),
         );
         Ok(())
     }

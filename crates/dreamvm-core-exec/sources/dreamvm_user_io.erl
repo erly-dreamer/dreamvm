@@ -50,19 +50,13 @@
 
 -export([start/0, start_link/0,
          start_standard_error/0, start_standard_error_link/0,
-         ensure_kernel_io/0, ensure_kernel_io_no_user/0,
-         start_user_process/1,
-         start_iex_shell/0,
+         ensure_kernel_io/0,
          start_user_drv/0,
-         ensure_init_relay/0,
-         start_init_sink/0,
          ensure_preloaded_processes/0,
-         start_erl_prim_loader_sink/0, erl_prim_loader_loop/0,
          start_erts_code_purger/0,
          standard_error_sup_loop/0, standard_error_writer_loop/0,
-         loop/2, user_drv_loop/1, init_sink_loop/0, request_stop/2, request_reboot/0,
-         host_write/2, project_init_argument/1, project_init_arguments/0,
-         project_plain_init_arguments/0]).
+         loop/2, user_drv_loop/1, init_sink_loop/0,
+         host_write/2]).
 
 %% Default io_server opts that mirror group.erl::getopts/1 for a fresh noshell
 %% server on a non-tty.
@@ -142,35 +136,6 @@ ensure_kernel_io() ->
     end,
     ensure_preloaded_processes().
 
-%% --- boot entry: honour OTP's `-user <Mod>` -------------------------------
-%%
-%% Like `ensure_kernel_io/0`, but does NOT register a `user` process: it brings
-%% up `standard_error`, `user_drv` and `init` only, leaving the `user` slot
-%% free for a caller-supplied user-process module (OTP's `-user <Mod>` boot
-%% flag, e.g. `-user peer`). DREAM's daemon boot starts that module's `start/0`
-%% separately, AFTER the early kernel-io bring-up -- the custom user process
-%% (peer's stdio control io_server) opens a `{fd, 0, 1}` port and its handshake
-%% write must run in the post-boot scheduler-drive context where port output is
-%% flushed to fd1, not inside the early kernel-io boot script. See
-%% `daemon_cmd.rs::start_custom_user_process`.
-%%
-%% OTP authority: `lib/kernel/src/user_sup.erl` check_flags/3 (line 124:
-%% `{user, [User]} -> {list_to_atom(User), start, []}`) and start_user/3.
-%% peer.erl's `start/0` is named `start` for exactly this reason
-%% (lib/stdlib/src/peer.erl:109).
--spec ensure_kernel_io_no_user() -> ok.
-ensure_kernel_io_no_user() ->
-    ensure_standard_error_tree(),
-    case whereis(user_drv) of
-        undefined -> _ = start_user_drv(), ok;
-        _DrvPid -> ok
-    end,
-    case whereis(init) of
-        undefined -> _ = start_init_sink(), ok;
-        _InitPid -> ok
-    end,
-    ensure_preloaded_processes().
-
 -spec ensure_standard_error_tree() -> ok.
 ensure_standard_error_tree() ->
     case whereis(standard_error) of
@@ -200,54 +165,6 @@ standard_error_sup_loop() ->
 -spec standard_error_writer_loop() -> no_return().
 standard_error_writer_loop() ->
     receive _ -> standard_error_writer_loop() end.
-
-%% Boot-driver entry for a custom `-user <Mod>` user process: apply
-%% `Mod:start()` (OTP's `user_sup:start_user/3` -> `apply(Mod, start, [])`,
-%% lib/kernel/src/user_sup.erl:105) then wait (bounded) for the spawned user
-%% process to register `user` before the daemon boot continues.
-%%
-%% Why the settle loop: `Mod:start()` (e.g. `peer:start/0`) spawns a *separate*
-%% io_server process that registers `user` asynchronously, so the apply returning
-%% does not by itself mean `whereis(user)` is set. Parking this driver on short
-%% timer ticks lets the BootExecutor keep driving the scheduler (running the
-%% io_server through `register(user, ...)` and its `{started, node()}` handshake
-%% write) before boot proceeds to steps that expect `user`. Mirrors `user_sup`'s
-%% `wait_for_user_p/1` poll (lib/kernel/src/user_sup.erl:112-119). The handshake
-%% itself is flushed to fd1 by the port write (`Port::write` flushes the
-%% `{fd, 0, 1}` stdout handle), not by this loop.
--spec start_user_process(module()) -> ok.
-start_user_process(Mod) ->
-    _ = apply(Mod, start, []),
-    settle_user_process(80).
-
-%% Start IEx after DREAM's native distribution loop is available.
-%%
-%% Elixir's `elixir:start/0` normally calls `user_drv:start/1` with the result
-%% of `iex:shell/0`. During a DREAM distributed boot the real `user_drv` is
-%% already alive in temporary no-shell mode, so use its supported live handoff
-%% instead. Calling `iex:shell/0` here preserves Elixir's local CLI processing
-%% and its remote `sync_remote/2` handshake; constructing a simpler remote MFA
-%% would incorrectly run options such as `-e` on the target node.
--spec start_iex_shell() -> ok | {error, term()}.
-start_iex_shell() ->
-    user_drv:start_shell(#{initial_shell => iex:shell()}).
-
-%% Poll `whereis(user)` until the custom user process has registered the name,
-%% then run ONE more drive tick so the just-registered io_server (whose
-%% `register(user, ...)` is immediately followed by its `{started, node()}`
-%% handshake port write) gets a slot to issue that write while this boot driver
-%% is still alive driving the scheduler. Bounded at 80 * 25ms = 2s (boot then
-%% continues regardless -- the origin's `peer:start/1` `wait_boot` is the real
-%% deadline). Each 25ms tick is a drive cycle that lets the io_server progress.
-settle_user_process(0) ->
-    ok;
-settle_user_process(N) ->
-    Registered = is_pid(whereis(user)),
-    receive after 25 -> ok end,
-    case Registered of
-        true -> ok;
-        false -> settle_user_process(N - 1)
-    end.
 
 %% --- `user` (stdout) -------------------------------------------------------
 
@@ -340,45 +257,19 @@ start_user_drv() ->
 
 %% --- `init` (message sink) -------------------------------------------------
 %%
-%% OTP's registered init process owns argument queries, startup status and
-%% shutdown requests. DREAM's Rust boot driver uses this BEAM relay for that
-%% mailbox boundary. The loaded public init wrappers send their original
-%% requests here; private projections read the canonical launch arguments only
-%% from this original boot process, including after name removal. Suspension
-%% therefore delays queries normally.
-%%
-%% Application masters also relay io_requests through init as their group
-%% leader. Forward those requests to the current user device, as init.erl does,
-%% rather than leaving the original caller waiting for an io_reply.
-%%
-%% OTP authority: `erts/preloaded/src/init.erl` (PID assignment, registration,
-%% message shapes, and the io_request relay). OTP 29.0.5.
-
-%% Bring the `init` relay up if it is not already registered.
-%%
-%% Called before the `.boot` script and before `run_start_apps`, because
-%% `application_master:init/3` resolves `group_leader() == whereis(init)` ONCE,
-%% at its own start, and relays every later io_request to whatever that
-%% resolution recorded (`lib/kernel/src/application_master.erl`). A master that
-%% starts while `init` is unregistered records a raw pid instead of the atom,
-%% and never re-reads `whereis(user)` again.
-%%
-%% `ensure_kernel_io/0` and `ensure_kernel_io_no_user/0` guard the same name the
-%% same way; this entry point exists because those run after the boot script and
-%% additionally claim `user`, `standard_error`, and `user_drv`, which OTP's boot
-%% script owns.
--spec ensure_init_relay() -> ok.
-ensure_init_relay() ->
-    case whereis(init) of
-        undefined -> _ = start_init_sink(), ok;
-        _InitPid -> ok
-    end,
-    ensure_preloaded_processes().
+%% `ensure_kernel_io/0` serves VMs that run one function without booting OTP's
+%% `init` (`dreamvm run`). Library code still sends `init` its request protocol
+%% (`init ! {From, Req}`, replies `{init, Reply}`, `erts/preloaded/src/init.erl`),
+%% so this sink answers it for a VM with no arguments and no boot script, which
+%% therefore counts as started. Application masters relay io_requests through
+%% `init` as their group leader; forward them to the current `user`, as init.erl
+%% does. `init:stop/0,1` and `reboot/0` halt: there are no kernel processes to
+%% shut down.
 
 -spec ensure_preloaded_processes() -> ok.
 ensure_preloaded_processes() ->
     case whereis(erl_prim_loader) of
-        undefined -> _ = start_erl_prim_loader_sink(), ok;
+        undefined -> _ = start_erl_prim_loader(), ok;
         _ -> ok
     end,
     case whereis(erts_code_purger) of
@@ -387,71 +278,18 @@ ensure_preloaded_processes() ->
     end,
     ok.
 
--spec start_erl_prim_loader_sink() -> pid().
-start_erl_prim_loader_sink() ->
-    Pid = spawn(?MODULE, erl_prim_loader_loop, []),
-    register(erl_prim_loader, Pid),
-    Pid.
-
--spec erl_prim_loader_loop() -> no_return().
-erl_prim_loader_loop() ->
+%% OTP's own loader, which `init:boot/1` starts in its boot process and adopts.
+%% `erl_prim_loader` exits with its parent, so a parked process parents it here.
+%% Its startup reads `init:get_argument(loader)`, so `init` must already answer.
+-spec start_erl_prim_loader() -> pid().
+start_erl_prim_loader() ->
+    Self = self(),
+    Parent = spawn(fun() ->
+                           Self ! {self(), erl_prim_loader:start()},
+                           receive after infinity -> ok end
+                   end),
     receive
-        {From, {set_path, Paths}} when is_pid(From) ->
-            Res = try erl_prim_loader:set_path(Paths) catch _:_ -> ok end,
-            From ! {self(), Res},
-            erl_prim_loader_loop();
-        {From, get_path} when is_pid(From) ->
-            Res = try erl_prim_loader:get_path() catch _:_ -> {ok, []} end,
-            From ! {self(), Res},
-            erl_prim_loader_loop();
-        {From, {get_path, _}} when is_pid(From) ->
-            Res = try erl_prim_loader:get_path() catch _:_ -> {ok, []} end,
-            From ! {self(), Res},
-            erl_prim_loader_loop();
-        {From, {get_file, F}} when is_pid(From) ->
-            Res = try erl_prim_loader:get_file(F) catch _:_ -> error end,
-            From ! {self(), Res},
-            erl_prim_loader_loop();
-        {From, {read_file, F}} when is_pid(From) ->
-            Res = try prim_file:read_file(F) catch _:_ -> {error, enoent} end,
-            From ! {self(), Res},
-            erl_prim_loader_loop();
-        {From, {list_dir, D}} when is_pid(From) ->
-            Res = try erl_prim_loader:list_dir(D) catch _:_ -> error end,
-            From ! {self(), Res},
-            erl_prim_loader_loop();
-        {From, {read_file_info, F}} when is_pid(From) ->
-            Res = try prim_file:read_file_info(F) catch _:_ -> error end,
-            From ! {self(), Res},
-            erl_prim_loader_loop();
-        {From, {read_link_info, F}} when is_pid(From) ->
-            Res = try prim_file:read_link_info(F) catch _:_ -> error end,
-            From ! {self(), Res},
-            erl_prim_loader_loop();
-        {From, {read_file_info, F, true}} when is_pid(From) ->
-            Res = try prim_file:read_file_info(F) catch _:_ -> error end,
-            From ! {self(), Res},
-            erl_prim_loader_loop();
-        {From, {read_file_info, F, false}} when is_pid(From) ->
-            Res = try prim_file:read_link_info(F) catch _:_ -> error end,
-            From ! {self(), Res},
-            erl_prim_loader_loop();
-        {From, {get_cwd, []}} when is_pid(From) ->
-            Res = try file:get_cwd() catch _:_ -> {error, einval} end,
-            From ! {self(), Res},
-            erl_prim_loader_loop();
-        {From, {get_cwd, [D]}} when is_pid(From) ->
-            Res = try file:get_cwd(D) catch _:_ -> {error, einval} end,
-            From ! {self(), Res},
-            erl_prim_loader_loop();
-        {From, purge_archive_cache} when is_pid(From) ->
-            From ! {self(), ok},
-            erl_prim_loader_loop();
-        {From, release_archives} when is_pid(From) ->
-            From ! {self(), ok},
-            erl_prim_loader_loop();
-        _ ->
-            erl_prim_loader_loop()
+        {Parent, {ok, Pid}} -> Pid
     end.
 
 %% OTP's own code purger, which ERTS starts before init. It registers itself, so
@@ -473,183 +311,32 @@ start_init_sink() ->
     register(init, Pid),
     Pid.
 
-%% Relay io_requests to `user` and deliver admitted startup notifications.
-%% Ordinary sends validate each startup target in this init owner, including
-%% normal terminal errors for invalid destinations. Serve argument queries
-%% from the canonical launch input and discard unrelated messages. OTP's init
-%% answers every query, so a sink that cannot project (it is not the admitted
-%% boot init identity) exits the caller instead of leaving it waiting forever.
-%% A `{'EXIT', _, _}` from a linked process is discarded with the rest (no
-%% `trap_exit`, and we never link from this process, so none will arrive).
 -spec init_sink_loop() -> no_return().
 init_sink_loop() ->
-    init_sink_loop(undefined).
-
-init_sink_loop(Heart) ->
-    init_sink_loop(Heart, {starting, starting}, undefined, []).
-
-init_sink_loop(Heart, {Internal, Provided} = Status, Boot, Subscribed) ->
     receive
-        {From, {get_argument, Flag}} when is_pid(From) ->
-            try From ! {init, ?MODULE:project_init_argument(Flag)}
-            catch _:_ -> exit(From, {init_identity_not_admitted, get_argument}) end,
-            init_sink_loop(Heart, Status, Boot, Subscribed);
         {From, get_arguments} when is_pid(From) ->
-            try From ! {init, ?MODULE:project_init_arguments()}
-            catch _:_ -> exit(From, {init_identity_not_admitted, get_arguments}) end,
-            init_sink_loop(Heart, Status, Boot, Subscribed);
+            From ! {init, []};
+        {From, {get_argument, _Flag}} when is_pid(From) ->
+            From ! {init, error};
         {From, get_plain_arguments} when is_pid(From) ->
-            try From ! {init, ?MODULE:project_plain_init_arguments()}
-            catch _:_ -> exit(From, {init_identity_not_admitted, get_plain_arguments}) end,
-            init_sink_loop(Heart, Status, Boot, Subscribed);
-        {From, {notify_when_started, Target}} when is_pid(From) ->
-            case Internal =:= started orelse Provided =:= started of
-                true ->
-                    From ! {init, started},
-                    init_sink_loop(Heart, Status, Boot, Subscribed);
-                false ->
-                    From ! {init, ok},
-                    init_sink_loop(Heart, Status, Boot, [Target | Subscribed])
-            end;
+            From ! {init, []};
         {From, get_status} when is_pid(From) ->
-            From ! {init, Status},
-            init_sink_loop(Heart, Status, Boot, Subscribed);
-        {dreamvm_boot_status, Driver, Ref, begin_boot}
-          when is_pid(Driver), is_reference(Ref), Boot =:= undefined ->
-            Monitor = monitor(process, Driver),
-            Driver ! {dreamvm_boot_status, Ref, ok},
-            init_sink_loop(Heart, Status, {Driver, Monitor}, Subscribed);
-        {dreamvm_boot_status, Driver, Ref, begin_boot_deferred}
-          when is_pid(Driver), is_reference(Ref), Boot =:= undefined ->
-            %% The system boot script is not the whole of startup: `-eval`,
-            %% `-s`, `-run` and an escript run in the boot process before init
-            %% reports `started`. This boot's exit leaves the status alone.
-            Monitor = monitor(process, Driver),
-            Driver ! {dreamvm_boot_status, Ref, ok},
-            init_sink_loop(Heart, Status, {Driver, Monitor, deferred}, Subscribed);
-        {dreamvm_boot_status, Driver, Ref, {progress, Info}}
-          when is_pid(Driver), is_reference(Ref),
-               is_tuple(Boot), element(1, Boot) =:= Driver ->
-            Driver ! {dreamvm_boot_status, Ref, ok},
-            case Info of
-                started ->
-                    notify_started_targets(Subscribed),
-                    init_sink_loop(Heart, {Internal, Info}, Boot, []);
-                _ ->
-                    init_sink_loop(Heart, {Internal, Info}, Boot, Subscribed)
-            end;
-        {dreamvm_boot_status, Driver, Ref, _Update}
-          when is_pid(Driver), is_reference(Ref) ->
-            Driver ! {dreamvm_boot_status, Ref, {error, stale_boot}},
-            init_sink_loop(Heart, Status, Boot, Subscribed);
-        {'DOWN', Monitor, process, Driver, normal}
-          when Boot =:= {Driver, Monitor} ->
-            notify_started_targets(Subscribed),
-            init_sink_loop(Heart, {started, Provided}, undefined, []);
-        {'DOWN', Monitor, process, Driver, _Reason}
-          when Boot =:= {Driver, Monitor, deferred} ->
-            init_sink_loop(Heart, Status, undefined, Subscribed);
-        {'DOWN', Monitor, process, Driver, _Reason}
-          when Boot =:= {Driver, Monitor} ->
-            init_sink_loop(Heart, Status, undefined, Subscribed);
-        {io_request, _From, _ReplyAs, _Req} = IoReq ->
-            %% Resolve the current user for each request. The original init
-            %% owner can outlive user startup and replacement.
-            case whereis(user) of
-                undefined -> ok;
-                User -> User ! IoReq
-            end,
-            init_sink_loop(Heart, Status, Boot, Subscribed);
-        {dreamvm_init_started, Targets} ->
-            notify_started_targets(Targets),
-            init_sink_loop(Heart, Status, Boot, Subscribed);
-        {dreamvm_kernel_heart, Driver, Pid} when is_pid(Driver), is_pid(Pid) ->
-            Driver ! {dreamvm_kernel_heart_recorded, self()},
-            init_sink_loop(Pid, Status, Boot, Subscribed);
-        {stop, reboot} ->
-            reboot_sink(Provided, Boot, Subscribed);
-        {stop, stop} ->
-            stop_sink(0, Heart, Provided, Boot, Subscribed);
-        {stop, {stop, ExitStatus}} ->
-            stop_sink(ExitStatus, Heart, Provided, Boot, Subscribed);
-        _Any ->
-            init_sink_loop(Heart, Status, Boot, Subscribed)
-    end.
-
-%% Only the actual registered init PID may project its canonical VM inputs.
-%% Ordinary public queries reach this owner through the loaded init wrapper.
-project_init_argument(_Flag) -> erlang:nif_error(undef).
-project_init_arguments() -> erlang:nif_error(undef).
-project_plain_init_arguments() -> erlang:nif_error(undef).
-
-%% The selected receiver publishes one retained action. The runtime owns
-%% application cleanup, then heart notification and the final halt transition.
-request_stop(_Status, _Heart) ->
-    erlang:nif_error(undef).
-
-stop_sink(Status, Heart, Provided, Boot, Subscribed) ->
-    ok = ?MODULE:request_stop(Status, Heart),
-    shutdown_sink_loop(Provided, Boot, Subscribed).
-
-%% OTP do_stop(reboot, _) skips stop_heart, leaving the watchdog to restart.
-request_reboot() ->
-    erlang:nif_error(undef).
-
-reboot_sink(Provided, Boot, Subscribed) ->
-    ok = ?MODULE:request_reboot(),
-    shutdown_sink_loop(Provided, Boot, Subscribed).
-
-%% Keep original I/O and status requests live during accepted shutdown. The
-%% last arbitrary provided progress remains rooted in this same init process.
-shutdown_sink_loop(Provided, Boot, Subscribed) ->
-    receive
-        {From, {get_argument, Flag}} when is_pid(From) ->
-            try From ! {init, ?MODULE:project_init_argument(Flag)}
-            catch _:_ -> exit(From, {init_identity_not_admitted, get_argument}) end,
-            shutdown_sink_loop(Provided, Boot, Subscribed);
-        {From, get_arguments} when is_pid(From) ->
-            try From ! {init, ?MODULE:project_init_arguments()}
-            catch _:_ -> exit(From, {init_identity_not_admitted, get_arguments}) end,
-            shutdown_sink_loop(Provided, Boot, Subscribed);
-        {From, get_plain_arguments} when is_pid(From) ->
-            try From ! {init, ?MODULE:project_plain_init_arguments()}
-            catch _:_ -> exit(From, {init_identity_not_admitted, get_plain_arguments}) end,
-            shutdown_sink_loop(Provided, Boot, Subscribed);
-        {From, {notify_when_started, Target}} when is_pid(From) ->
-            case Provided =:= started of
-                true ->
-                    From ! {init, started},
-                    shutdown_sink_loop(Provided, Boot, Subscribed);
-                false ->
-                    From ! {init, ok},
-                    shutdown_sink_loop(Provided, Boot, [Target | Subscribed])
-            end;
-        {From, get_status} when is_pid(From) ->
-            From ! {init, {stopping, Provided}},
-            shutdown_sink_loop(Provided, Boot, Subscribed);
-        {'DOWN', Monitor, process, Driver, _Reason}
-          when Boot =:= {Driver, Monitor}; Boot =:= {Driver, Monitor, deferred} ->
-            shutdown_sink_loop(Provided, undefined, Subscribed);
-        {dreamvm_boot_status, Driver, Ref, _Update}
-          when is_pid(Driver), is_reference(Ref) ->
-            Driver ! {dreamvm_boot_status, Ref, {error, stopping}},
-            shutdown_sink_loop(Provided, Boot, Subscribed);
+            From ! {init, {started, started}};
+        {From, {notify_when_started, _Pid}} when is_pid(From) ->
+            From ! {init, started};
         {io_request, _From, _ReplyAs, _Req} = IoReq ->
             case whereis(user) of
                 undefined -> ok;
                 User -> User ! IoReq
-            end,
-            shutdown_sink_loop(Provided, Boot, Subscribed);
+            end;
+        {stop, {stop, Status}} ->
+            erlang:halt(Status);
+        {stop, _} ->
+            erlang:halt(0);
         _Any ->
-            shutdown_sink_loop(Provided, Boot, Subscribed)
-    end.
-
-%% The scheduler supplies subscription order reversed, as OTP init does.
-%% Keep ordinary send validation, name lookup and tracing in this init owner.
-notify_started_targets([]) -> ok;
-notify_started_targets([Target | Targets]) ->
-    Target ! {init, started},
-    notify_started_targets(Targets).
+            ok
+    end,
+    init_sink_loop().
 
 %% `ShellStarted` mirrors OTP's `#state.shell_started` field: `false` while no
 %% real shell has been started (the non-interactive steady state -- repeated

@@ -392,7 +392,7 @@ pub(crate) enum CorePoolBackend {
 }
 
 #[cfg(feature = "beam")]
-use crate::core_host::boot_beams::{DREAMVM_BOOT_DRIVER_BEAM, DREAMVM_USER_IO_BEAM, HOST_SYS_BEAM};
+use crate::core_host::boot_beams::HOST_SYS_BEAM;
 
 struct FiberWakeInner {
     stopped: bool,
@@ -5148,14 +5148,9 @@ impl CoreVm {
                 cs.add_dynamic_code_path(d, false);
             }
 
-            for support_beam in [
-                HOST_SYS_BEAM,
-                DREAMVM_USER_IO_BEAM,
-                DREAMVM_BOOT_DRIVER_BEAM,
-                dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM,
-            ]
-            .into_iter()
-            .chain(crate::support_modules::SUPPORT_MODULES.iter().copied())
+            for support_beam in [HOST_SYS_BEAM, dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM]
+                .into_iter()
+                .chain(crate::support_modules::SUPPORT_MODULES.iter().copied())
             {
                 if let Ok(m) = load_beam_module(support_beam, &atoms) {
                     let _ = cs.register_module(m);

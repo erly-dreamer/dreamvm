@@ -3,11 +3,16 @@
 %% Answers the request protocol of OTP 29's init.erl (`init ! {From, Req}`,
 %% replies `{init, Reply}`) from the arguments the host configured, so OTP
 %% library code that reads arguments or waits for startup works. There is no
-%% boot script, so the system counts as started. The runtime answers
-%% `script_id`, `script_name`, `fetch_loaded`, `ensure_loaded`, the config-fd
-%% calls, and `make_permanent` itself, so those requests never reach here. `init:stop/0,1`, `reboot/0`, and
+%% boot script, so the system counts as started and answers the started-state
+%% requests as init.erl's `do_handle_msg/2` does. The runtime answers
+%% `fetch_loaded` itself. `init:stop/0,1`, `reboot/0`, and
 %% `restart/0,1` stop the VM with the halt status, as init halts after
 %% shutdown; there is no in-place restart without a boot script.
+%%
+%% This surrogate stands in for OTP's `init:boot/1`, which the `erl` launcher
+%% runs. Converging the embedded host on the same boot (a generated boot
+%% script, `erl_init:start/2`, and these extensions as boot-time applies) would
+%% retire it; until then it answers init's protocol for a scriptless boot.
 -module(dreamvm_host_init).
 -export([start/2, boot/1, shutdown/1]).
 
@@ -41,7 +46,8 @@ init(Starter, Flags, Plain) ->
     true = register(init, self()),
     process_flag(trap_exit, true),
     Starter ! {self(), registered},
-    loop(#{flags => Flags, plain => Plain, kernel => []}).
+    loop(#{flags => Flags, plain => Plain, kernel => [], configfd => #{},
+           script_name => {[], []}}).
 
 loop(State) ->
     receive
@@ -85,6 +91,33 @@ handle(From, get_status, State) ->
 handle(From, {notify_when_started, _Pid}, State) ->
     From ! {init, started},
     State;
+handle(From, script_id, State) ->
+    From ! {init, []},
+    State;
+handle(From, {ensure_loaded, _Module}, State) ->
+    From ! {init, not_allowed},
+    State;
+handle(From, {get_configfd, Id}, #{configfd := Fds} = State) ->
+    From ! {init, maps:get(Id, Fds, none)},
+    State;
+handle(From, {set_configfd, Id, Config}, #{configfd := Fds} = State) ->
+    From ! {init, ok},
+    State#{configfd := Fds#{Id => Config}};
+handle(From, get_script_name, #{script_name := Name} = State) ->
+    From ! {init, Name},
+    State;
+handle(From, {set_script_name, Name}, State) ->
+    From ! {init, ok},
+    State#{script_name := Name};
+handle(From, {make_permanent, Boot, Config}, #{flags := Flags} = State) ->
+    case set_flags([{boot, Boot}, {config, Config}], Flags) of
+        {ok, NewFlags} ->
+            From ! {init, ok},
+            State#{flags := NewFlags};
+        Error ->
+            From ! {init, Error},
+            State
+    end;
 handle(From, {boot, Script}, State) ->
     Init = self(),
     BootPid = spawn(fun() ->
@@ -140,6 +173,22 @@ shutdown_kernel_pid(Pid, BootPid, Timeout) ->
         exit(Pid, kill),
         timeout
     end.
+
+%% init.erl's make_permanent/4: `false` keeps a flag, a file name replaces it.
+set_flags([], Flags) ->
+    {ok, Flags};
+set_flags([{_Flag, false} | Rest], Flags) ->
+    set_flags(Rest, Flags);
+set_flags([{Flag, Value} | Rest], Flags) when is_list(Value) ->
+    Encoding = file:native_name_encoding(),
+    case catch unicode:characters_to_list(Value, Encoding) of
+        Chars when is_list(Chars) ->
+            set_flags(Rest, lists:keystore(Flag, 1, Flags, {Flag, [Chars]}));
+        _ ->
+            {error, badarg}
+    end;
+set_flags(_, _Flags) ->
+    {error, badarg}.
 
 halt_status({stop, Status}) -> Status;
 halt_status(_) -> 0.

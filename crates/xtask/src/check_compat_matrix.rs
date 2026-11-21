@@ -264,14 +264,13 @@ fn collect_hosted_modules(workspace_root: &Path) -> Result<HashSet<String>, Stri
         modules.insert("heart".to_string());
     }
     let core_vm_path = workspace_root.join("crates/dreamvm/src/core_vm.rs");
-    if let Ok(core_vm) = std::fs::read_to_string(&core_vm_path) {
-        if core_vm.contains("ensure_kernel_io") {
-            modules.insert("standard_error".to_string());
-        }
-        if core_vm.contains("ensure_init_relay_before_boot") {
-            modules.insert("inet_gethost_native".to_string());
-        }
+    if let Ok(core_vm) = std::fs::read_to_string(&core_vm_path)
+        && core_vm.contains("ensure_kernel_io")
+    {
+        modules.insert("standard_error".to_string());
     }
+    // OTP's boot script starts kernel's own `inet_gethost_native` under `kernel_sup`.
+    modules.insert("inet_gethost_native".to_string());
     Ok(modules)
 }
 
