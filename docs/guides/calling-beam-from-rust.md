@@ -22,7 +22,7 @@ use dreamvm_native::prelude::*;
 use std::time::Duration;
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let otp_lib = std::path::PathBuf::from("/usr/lib/erlang/lib");
+# let otp_lib = dreamvm_test_toolchain::OtpInstallation::discover()?.root().join("lib");
 let vm = Vm::start_blocking(VmConfig::new().library_dir(&otp_lib))?;
 let node = vm.node();
 

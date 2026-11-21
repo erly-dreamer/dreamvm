@@ -1756,6 +1756,7 @@ dependencies = [
  "dreamvm-node",
  "dreamvm-resources",
  "dreamvm-test-fixtures",
+ "dreamvm-test-toolchain",
  "erly-symbols",
  "inventory",
  "stats_alloc",

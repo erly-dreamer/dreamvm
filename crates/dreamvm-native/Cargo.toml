@@ -52,6 +52,7 @@ tokio = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 stats_alloc = "0.1"
 trybuild = { workspace = true }
 
