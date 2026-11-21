@@ -523,8 +523,10 @@ pub fn on_call_breakpoints(
         } else {
             None
         };
+        // `silent` keeps the call trace's messages back (`erts_call_trace`).
         if let (Some((flags, tracer)), Some(kc)) = (entry, kctx.as_deref_mut())
             && tracer != env.self_pid
+            && (flags & actor_trace_flags::TF_SILENT) == 0
         {
             let call = match (&bp.local, &bp.global) {
                 (Some(spec), _) => Some((spec, true)),
@@ -2318,7 +2320,8 @@ fn eval_erlang_trace(
                         | actor_trace_flags::TF_INHERIT_MASK
                         | actor_trace_flags::TF_TS_NOW;
                 }
-                "silent" | "ports" | "running_ports" | "scheduler_id" => {}
+                "silent" => mask |= actor_trace_flags::TF_SILENT,
+                "ports" | "running_ports" | "scheduler_id" => {}
                 _ => unreachable!("validated by flags::flag_from_atom"),
             }
             continue;
@@ -3286,6 +3289,7 @@ fn trace_flag_list(env: &mut InterpTurnEnv<'_, '_>, atoms: &AtomTable, tflags: u
     // list reads back in the reverse of that order.
     let pairs = [
         (actor_trace_flags::TF_RUNNING_PROCS, "running_procs"),
+        (actor_trace_flags::TF_SILENT, "silent"),
         (actor_trace_flags::TF_RETURN_TO, "return_to"),
         (actor_trace_flags::TF_ARITY, "arity"),
         (
