@@ -1101,6 +1101,7 @@ pub fn next_vheap_size(used: usize, limit: usize, min: usize) -> usize {
 pub struct YoungMark {
     top: usize,
     len: usize,
+    capacity: usize,
     fragment_words: usize,
     bin_vheap_young: usize,
     needs_gc: bool,
@@ -1262,6 +1263,7 @@ impl RegionOwner {
         YoungMark {
             top: self.young_top,
             len: self.young.len(),
+            capacity: self.young.capacity(),
             fragment_words: self.fragment_words,
             bin_vheap_young: self.bin_vheap_young,
             needs_gc: self.needs_gc,
@@ -1278,6 +1280,7 @@ impl RegionOwner {
         }
         self.young_top = mark.top;
         self.young.truncate(mark.len);
+        self.young.shrink_to(mark.capacity);
         self.fragment_words = mark.fragment_words;
         self.bin_vheap_young = mark.bin_vheap_young;
         self.needs_gc = mark.needs_gc;

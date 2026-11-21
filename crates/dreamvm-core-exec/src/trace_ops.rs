@@ -4292,7 +4292,8 @@ fn eval_system_flag(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            let rounded = dreamvm_core_code::otp_next_heap_size(n.max(46_422));
+            // `system_flag_2` replaces BIN_VH_MIN_SIZE with the table size for `n`.
+            let rounded = dreamvm_core_code::otp_next_heap_size(n);
             let prev = env.code_server.map_or(46_422, |cs| {
                 cs.min_bin_vheap_size
                     .swap(rounded, core::sync::atomic::Ordering::AcqRel)

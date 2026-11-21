@@ -2029,6 +2029,12 @@ fn gc_turn_roots_impl(
     shrink_to_live: bool,
 ) {
     cold_path();
+    // A delayed collection satisfies the need in a heap fragment
+    // (`delay_garbage_collection`); spilled overflow still needs a collection.
+    if overflow.is_none() && env.cold_suspended.as_ref().is_some_and(|cold| cold.gc_delayed) {
+        env.heap.reserve_fragment(min_free_after);
+        return;
+    }
     // After `fullsweep_after` minor collections the next one is a full sweep
     // (`GEN_GCS(p) >= MAX_GEN_GCS(p)` in erl_gc.c). Without an old generation and
     // with no mature data, OTP's `minor_collection` allocates no old heap and
@@ -2289,10 +2295,10 @@ fn young_words_after_full_sweep(
 
 /// This process's `min_bin_vheap_size`, in bytes.
 fn process_min_bin_vheap_bytes(env: &InterpTurnEnv<'_, '_>) -> usize {
-    let words = env
-        .cold_suspended
-        .as_ref()
-        .map_or(46_422, |cold| cold.min_bin_vheap_size as usize);
+    let words = env.cold_suspended.as_ref().map_or_else(
+        || crate::beam_ops::system_min_bin_vheap_size(env.code_server),
+        |cold| cold.min_bin_vheap_size as usize,
+    );
     words * core::mem::size_of::<RawWord>()
 }
 

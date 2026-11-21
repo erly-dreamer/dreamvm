@@ -5499,10 +5499,12 @@ fn eval_process_flag(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
+            // Only the floor changes; the current virtual heaps keep their sizes.
+            let system = crate::beam_ops::system_min_bin_vheap_size(env.code_server);
+            let floor = crate::beam_ops::process_min_bin_vheap_size(words as usize, system);
             let cold = ensure_cold_state(env.cold_suspended);
             let prev = cold.min_bin_vheap_size;
-            cold.min_bin_vheap_size = words as u64;
-            env.heap.bin_vheap_limit = ((words as usize).max(1)).saturating_mul(8);
+            cold.min_bin_vheap_size = floor as u64;
             Ok(RawWord::small(prev as i64))
         }
         "min_heap_size" => {
@@ -7169,9 +7171,23 @@ impl SchedulerShard {
                     .mem_opts
                     .max_heap
                     .unwrap_or_else(|| self.code_server.system_max_heap_size());
+                // Both binary virtual heaps start at the process floor
+                // (`erl_create_process`).
+                let system_vheap =
+                    crate::beam_ops::system_min_bin_vheap_size(Some(&self.code_server));
+                let min_vheap = if req.mem_opts.min_bin_vheap_size > 0 {
+                    crate::beam_ops::process_min_bin_vheap_size(
+                        req.mem_opts.min_bin_vheap_size as usize,
+                        system_vheap,
+                    )
+                } else {
+                    system_vheap
+                };
+                actor.exec.heap.bin_vheap_limit = min_vheap * 8;
+                actor.exec.heap.bin_old_vheap_limit = min_vheap * 8;
                 if max_heap != MaxHeapSize::DEFAULT
                     || req.mem_opts.off_heap_message_queue
-                    || req.mem_opts.min_bin_vheap_size > 0
+                    || min_vheap != 46_422
                     || req.mem_opts.min_heap_size > 0
                 {
                     let cold = ensure_cold_state(&mut actor.exec.cold_suspended);
@@ -7180,14 +7196,7 @@ impl SchedulerShard {
                     if req.mem_opts.min_heap_size > 0 {
                         cold.min_heap_size = req.mem_opts.min_heap_size;
                     }
-                    if req.mem_opts.min_bin_vheap_size > 0 {
-                        cold.min_bin_vheap_size = req.mem_opts.min_bin_vheap_size;
-                        // Both binary virtual heaps start at the floor (`erl_create_process`).
-                        let bytes =
-                            ((req.mem_opts.min_bin_vheap_size as usize).max(1)).saturating_mul(8);
-                        actor.exec.heap.bin_vheap_limit = bytes;
-                        actor.exec.heap.bin_old_vheap_limit = bytes;
-                    }
+                    cold.min_bin_vheap_size = min_vheap as u64;
                 }
                 if let Some(leader) = &req.group_leader {
                     actor.set_group_leader(leader);
@@ -11530,7 +11539,14 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: ProcessInf
     // OTP builds the reply off the target's heap (`handle_process_info`,
     // erl_proc_sig_queue.c), so the request and reply terms are discarded once the
     // reply is detached.
+    if !matches!(actor.exec.home, ExecutionHome::Beam(_)) {
+        return;
+    }
+    // Building the reply must not collect the target: its allocations go to heap
+    // fragments, discarded once the reply is detached.
     let mark = actor.exec.heap.young_mark();
+    let had_cold = actor.exec.cold_suspended.is_some();
+    ensure_cold_state(&mut actor.exec.cold_suspended).gc_delayed = true;
     let items_w = ask.items.materialize_into(&mut actor.exec.heap);
     let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
         return;
@@ -11610,6 +11626,13 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: ProcessInf
     scope
         .xregs
         .save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
+    if had_cold {
+        if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+            cold.gc_delayed = false;
+        }
+    } else {
+        actor.exec.cold_suspended = None;
+    }
     actor.exec.heap.rewind_young(mark);
     let _ = scope.dir.send_signal(
         ask.requester,

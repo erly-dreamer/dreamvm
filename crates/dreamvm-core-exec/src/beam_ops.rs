@@ -1982,6 +1982,25 @@ pub(crate) fn system_max_heap_size(env: &InterpTurnEnv<'_, '_>) -> MaxHeapSize {
         .map_or(MaxHeapSize::DEFAULT, |cs| cs.system_max_heap_size())
 }
 
+/// The system `min_bin_vheap_size` in words (`BIN_VH_MIN_SIZE`).
+pub(crate) fn system_min_bin_vheap_size(code_server: Option<&CodeServer>) -> usize {
+    code_server.map_or(46_422, |cs| {
+        cs.min_bin_vheap_size
+            .load(core::sync::atomic::Ordering::Acquire)
+    })
+}
+
+/// The `min_bin_vheap_size` a process gets when it asks for `words`: the system
+/// floor, or the heap size table's size for `words` above it (`process_flag_2` in
+/// bif.c, `erts_parse_spawn_opts` in erl_process.c).
+pub(crate) fn process_min_bin_vheap_size(words: usize, system: usize) -> usize {
+    if words < system {
+        system
+    } else {
+        dreamvm_core_code::otp_next_heap_size(words)
+    }
+}
+
 /// The system `min_heap_size` in words (`H_MIN_SIZE`).
 pub(crate) fn system_min_heap_size(env: &InterpTurnEnv<'_, '_>) -> usize {
     env.code_server.map_or(233, |cs| {
