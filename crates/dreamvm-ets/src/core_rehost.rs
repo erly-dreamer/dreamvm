@@ -26,7 +26,7 @@ use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Ets};
 use dreamvm_core_heap::region::{HeapErr, HeapMut};
 use dreamvm_core_word::{
-    ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, EMPTY_TUPLE_RAW, HDR_LOCAL_REF,
+    ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, EMPTY_TUPLE_RAW, HDR_LOCAL_REF,
     HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
@@ -181,6 +181,31 @@ struct CoreEtsFixationState {
     first_fix_monotonic_nanos: Option<i64>,
 }
 
+/// The processes `erts_internal:ets_super_user(true)` marked
+/// (`F_ETS_SUPER_USER` in `erl_db.c`): no table's access mode denies them.
+#[derive(Default)]
+struct EtsSuperUsers(RwLock<Vec<RawWord>>);
+
+impl EtsSuperUsers {
+    fn contains(&self, pid: RawWord) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&pid)
+    }
+
+    fn set(&self, pid: RawWord, on: bool) {
+        let mut pids = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pids.retain(|&p| p != pid);
+        if on {
+            pids.push(pid);
+        }
+    }
+}
+
 /// Re-hosted ETS table wrapping `dreamvm_core_heap::ets_full::EtsTable` with
 /// access control, owner/heir metadata, fixation tracking, and per-table `OriginAlloc<Ets>` memory reporting.
 pub struct CoreEtsTable {
@@ -201,6 +226,7 @@ pub struct CoreEtsTable {
     fixation: Mutex<CoreEtsFixationState>,
     mutation_lock: Mutex<()>,
     table: Arc<EtsTable>,
+    super_users: Arc<EtsSuperUsers>,
 }
 
 impl CoreEtsTable {
@@ -344,7 +370,9 @@ impl CoreEtsTable {
             .metadata
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        meta.access != AccessMode::Private || meta.owner_pid == caller
+        meta.access != AccessMode::Private
+            || meta.owner_pid == caller
+            || self.super_users.contains(caller)
     }
 
     /// Checks whether `caller` is permitted to write to this table.
@@ -355,7 +383,9 @@ impl CoreEtsTable {
             .metadata
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        meta.access == AccessMode::Public || meta.owner_pid == caller
+        meta.access == AccessMode::Public
+            || meta.owner_pid == caller
+            || self.super_users.contains(caller)
     }
 
     /// Returns the number of objects stored in this table.
@@ -1438,18 +1468,7 @@ impl CoreEtsTable {
                     Some(heap.alloc_tuple2(mono_w, list))
                 }
             }
-            "binary" => {
-                let infos = self.table.binary_infos();
-                let mut list = RawWord::nil();
-                for (addr, sz, rc) in infos.into_iter().rev() {
-                    let addr_w = from_u64(heap, addr);
-                    let sz_w = from_u64(heap, sz as u64);
-                    let rc_w = from_u64(heap, rc as u64);
-                    let tup = heap.alloc_tuple(&[addr_w, sz_w, rc_w]);
-                    list = heap.alloc_cons(tup, list);
-                }
-                Some(list)
-            }
+            "binary" => Some(binary_info_list(heap, self.table.binary_infos())),
             "stats" => {
                 if self.table_type == TableType::OrderedSet {
                     Some(RawWord::atom(ATOM_FALSE))
@@ -1560,6 +1579,7 @@ pub struct CoreEtsRegistry {
     atoms: Arc<AtomTable>,
     boot_instant: Instant,
     host_hooks: RwLock<CoreEtsHostHooks>,
+    super_users: Arc<EtsSuperUsers>,
 }
 
 impl Default for CoreEtsRegistry {
@@ -1590,6 +1610,7 @@ impl CoreEtsRegistry {
             atoms,
             boot_instant: Instant::now(),
             host_hooks: RwLock::new(CoreEtsHostHooks::default()),
+            super_users: Arc::default(),
         }
     }
 
@@ -1599,6 +1620,12 @@ impl CoreEtsRegistry {
             .host_hooks
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hooks;
+    }
+
+    /// `erts_internal:ets_super_user/1`: makes `pid` an ETS super user, which
+    /// reads and writes every table, or an ordinary process again.
+    pub fn set_super_user(&self, pid: RawWord, on: bool) {
+        self.super_users.set(pid, on);
     }
 
     /// Settles all tables owned or fixed by `exiting_pid` and delivers `'ETS-TRANSFER'`
@@ -1783,6 +1810,7 @@ impl CoreEtsRegistry {
             fixation: Mutex::new(CoreEtsFixationState::default()),
             mutation_lock: Mutex::new(()),
             table: inner_table,
+            super_users: Arc::clone(&self.super_users),
         });
 
         guard.tables.insert(id_num, Arc::clone(&table));
@@ -1945,7 +1973,10 @@ impl CoreEtsRegistry {
             .metadata
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if meta.access != AccessMode::Public && meta.owner_pid != caller {
+        if meta.access != AccessMode::Public
+            && meta.owner_pid != caller
+            && !table.super_users.contains(caller)
+        {
             return Err(HeapErr::BadArg);
         }
         let old_name = meta.name_atom;
@@ -2168,6 +2199,7 @@ impl CoreEtsRegistry {
         for t in &all_tables {
             t.release_fixations_for_pid(exiting_pid);
         }
+        self.super_users.set(exiting_pid, false);
 
         let mut liveness_cache: HashMap<u64, bool> = HashMap::new();
         loop {
@@ -4840,6 +4872,45 @@ pub fn ets_bif_first<'call>(
     BifRet::from_heap_result(table.first_in_heap(&mut env.ctx.heap, env.atoms, env.self_pid))
 }
 
+/// BIF entrypoint for `erts_internal:ets_lookup_binary_info/2`: the binaries
+/// of the objects under `Key`, for `ets:info(Tab, binary)` (`erl_db.c`).
+pub fn ets_bif_lookup_binary_info<'call>(
+    env: &mut CoreEtsBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [tab_arg, key_arg] = args else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if !table.can_read(env.self_pid) {
+        return BifRet::err(BifErr::BadArg);
+    }
+    if table.table_type == TableType::OrderedSet {
+        env.ets.sync_atoms(env.atoms);
+    }
+    let infos = table
+        .table
+        .binary_infos_for_key(&env.ctx.heap, key_arg.raw());
+    let list = binary_info_list(&mut env.ctx.heap, infos);
+    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+}
+
+/// BIF entrypoint for `erts_internal:ets_super_user/1` (`erl_db.c`).
+pub fn ets_bif_super_user<'call>(
+    env: &mut CoreEtsBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let on = match args {
+        [flag] if flag.raw() == RawWord::atom(ATOM_TRUE) => true,
+        [flag] if flag.raw() == RawWord::atom(ATOM_FALSE) => false,
+        _ => return BifRet::err(BifErr::BadArg),
+    };
+    env.ets.set_super_user(env.self_pid, on);
+    BifRet::ok(BifVal::atom(ATOM_OK))
+}
+
 /// BIF entrypoint for `ets:last/1`.
 pub fn ets_bif_last<'call>(
     env: &mut CoreEtsBifEnv<'_, 'call, '_>,
@@ -5348,8 +5419,10 @@ fn ets_error_cause(
         (
             "new" | "match_spec_compile" | "is_compiled_ms" | "match_spec_run_r",
             _
-        ) | ("internal_request_all" | "all" | "whereis", _)
-            | ("select" | "select_reverse" | "match" | "match_object", 1)
+        ) | (
+            "internal_request_all" | "all" | "whereis" | "ets_super_user",
+            _
+        ) | ("select" | "select_reverse" | "match" | "match_object", 1)
     );
     if !table_first {
         return match (name, arity) {
@@ -5497,6 +5570,19 @@ fn update_position_cause(
     None
 }
 
+/// `[{Id, Size, Refc}]` for binary descriptors, in order (`erts_bld_bin_list`).
+fn binary_info_list(heap: &mut HeapMut<'_>, infos: Vec<(u64, usize, usize)>) -> RawWord {
+    let mut list = RawWord::nil();
+    for (addr, sz, rc) in infos.into_iter().rev() {
+        let addr_w = from_u64(heap, addr);
+        let sz_w = from_u64(heap, sz as u64);
+        let rc_w = from_u64(heap, rc as u64);
+        let tup = heap.alloc_tuple(&[addr_w, sz_w, rc_w]);
+        list = heap.alloc_cons(tup, list);
+    }
+    list
+}
+
 fn list_contains_atom(heap: &HeapMut<'_>, list: RawWord, name: &str, atoms: &AtomTable) -> bool {
     let want = atoms.intern(name);
     let mut cur = list;
@@ -5601,6 +5687,8 @@ declare_core_ets_bifs! {
     // and next without fixation; every table type answers as `first`/`next` do.
     ("erts_internal", "ets_raw_first", 1, ets_bif_first, cbif_rehost_erts_internal_ets_raw_first_1, cbif_rehost_erts_internal_ets_raw_first_1_shim),
     ("erts_internal", "ets_raw_next", 2, ets_bif_next, cbif_rehost_erts_internal_ets_raw_next_2, cbif_rehost_erts_internal_ets_raw_next_2_shim),
+    ("erts_internal", "ets_lookup_binary_info", 2, ets_bif_lookup_binary_info, cbif_rehost_erts_internal_ets_lookup_binary_info_2, cbif_rehost_erts_internal_ets_lookup_binary_info_2_shim),
+    ("erts_internal", "ets_super_user", 1, ets_bif_super_user, cbif_rehost_erts_internal_ets_super_user_1, cbif_rehost_erts_internal_ets_super_user_1_shim),
     ("ets", "last", 1, ets_bif_last, cbif_rehost_ets_last_1, cbif_rehost_ets_last_1_shim),
     ("ets", "next", 2, ets_bif_next, cbif_rehost_ets_next_2, cbif_rehost_ets_next_2_shim),
     ("ets", "prev", 2, ets_bif_prev, cbif_rehost_ets_prev_2, cbif_rehost_ets_prev_2_shim),

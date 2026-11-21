@@ -1771,6 +1771,45 @@ impl EtsTable {
         out
     }
 
+    /// `erts_internal:ets_lookup_binary_info/2`: the [`Self::binary_infos`]
+    /// descriptors of the objects stored under `key`.
+    pub fn binary_infos_for_key(
+        &self,
+        heap: &HeapMut<'_>,
+        key: RawWord,
+    ) -> Vec<(u64, usize, usize)> {
+        let mut out = Vec::new();
+        match &self.storage {
+            EtsStorage::Set(shards) => {
+                let hash = hash_term_exact(heap, key);
+                let guard = shards[(hash as usize) & ETS_SHARD_MASK].read().unwrap();
+                if let Some(idx) = guard.find_slot_index(heap, key, hash)
+                    && let SetSlot::Occupied(entry) = &guard.slots[idx]
+                {
+                    row_binary_refs(&entry.row, &mut out);
+                }
+            }
+            EtsStorage::OrderedSet(store) => {
+                let guard = store.read().unwrap();
+                if let Ok(idx) = guard.binary_search_key(heap, key, self.atoms.as_deref()) {
+                    row_binary_refs(&guard.entries[idx].row, &mut out);
+                }
+            }
+            EtsStorage::Bag { shards, .. } => {
+                let hash = hash_term_exact(heap, key);
+                let guard = shards[(hash as usize) & ETS_SHARD_MASK].read().unwrap();
+                if let Some(idx) = guard.find_slot_index(heap, key, hash)
+                    && let BagSlot::Occupied(entry) = &guard.slots[idx]
+                {
+                    for row in &entry.rows {
+                        row_binary_refs(row, &mut out);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     #[inline(always)]
     pub const fn table_type(&self) -> EtsTableType {
         self.table_type

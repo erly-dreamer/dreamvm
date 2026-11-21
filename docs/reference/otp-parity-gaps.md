@@ -232,8 +232,7 @@ and `ref_to_list/1` print for this node: channel `0`, a port number below
 and other channels' external identifiers.
 
 The sweep also lists missing `erts_internal` exports that no OTP module
-imports (`ets_raw_*`, `term_type/1`, `term_to_string/1,2`, and
-similar). They are emulator plumbing, not part of the standard surface, and the
+imports. They are emulator plumbing, not part of the standard surface, and the
 sweep does not count them.
 
 These observability and process-control behaviors are still missing. The rest

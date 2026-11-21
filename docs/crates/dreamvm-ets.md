@@ -38,7 +38,10 @@ resumes and `is_compiled_ms/1` stays true until the last such term is gone
   Internal `TableId` values never escape as BEAM handles.
 - **Access modes**: `Public`, `Protected` (default), and `Private` enforce OTP
   caller-pid read and write rules across every lookup, mutation, navigation,
-  and metadata operation.
+  and metadata operation. A process that called
+  `erts_internal:ets_super_user(true)` (`F_ETS_SUPER_USER`) passes every access
+  mode until it calls it with `false` or exits; owner-only operations such as
+  `give_away/3` and `setopts/2` still require the owner.
 - **Owner exit and `give_away/3`**: When an owning process exits, unheired
   tables are removed and dropped immediately, returning their `OriginAlloc<Ets>`
   slabs to zero live bytes. Tables configured with `{heir, Pid, Data}` transfer
@@ -56,7 +59,7 @@ resumes and `is_compiled_ms/1` stays true until the last such term is gone
 
 ## Operations and Match Specifications
 
-`CORE_ETS_BIF_TABLE` exposes 43 `CoreEtsBifFn` entrypoints (`ets_bif_*`) over
+`CORE_ETS_BIF_TABLE` exposes the `CoreEtsBifFn` entrypoints (`ets_bif_*`) over
 [`dreamvm-core-bif`](dreamvm-core-bif.md) (`BifCtx`, `CoreBifEnv`, and
 `CoreBifEntry`), paired with `#[bif]`-registered wrappers in
 `CORE_ETS_COMPAT_BIF_TABLE` bound via `bind_core_ets_registry` or
@@ -77,6 +80,10 @@ resumes and `is_compiled_ms/1` stays true until the last such term is gone
   `match_object/1,2,3`, `match_delete/2`, `select/1,2,3`, `select_count/2`,
   `select_replace/2`, `select_reverse/1,2,3`, `internal_select_delete/2`,
   `match_spec_compile/1`, `is_compiled_ms/1`, and `match_spec_run_r/3`.
+- **`erts_internal` helpers**: `ets_raw_first/1`, `ets_raw_next/2`,
+  `ets_super_user/1`, and `ets_lookup_binary_info/2`, which reports the
+  `{Id, Size, Refc}` descriptors of the binaries in the objects under one key,
+  as `info(Tab, binary)` reports them for the whole table.
   Numbered variable compaction above OTP's 25-slot threshold follows
   `erl_db_util.c::match_compact`; map-key variable rewrites that would collapse
   constant keys return a typed compiler refusal rather than producing duplicate
