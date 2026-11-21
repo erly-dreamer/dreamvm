@@ -158,7 +158,12 @@ Links, unlinks, exits, monitors and demonitors are queued as `ProcessEffect`s
 in the same queue as the context's sends, so a send followed by an exit
 arrives in that order. `link` to a missing pid is `NoProcess` unless the
 caller traps exits. A monitor of a missing pid delivers an immediate `noproc`
-`DOWN`. Effects take local pids only; a remote pid is
+`DOWN`. A pid on another node goes straight to the distribution hooks
+(`dist_link_remote` and its siblings) that BEAM's BIFs call, as a remote send
+does: the link is recorded on the process with a `RemoteLinked` signal before
+it is sent, a link the hooks refuse exits the process with `noconnection`
+through it, and a remote monitor is recorded under `nil` as a BEAM process
+records one. Without distribution a remote pid is
 `ProcessEffectError::RemoteUnsupported`. Timers go through the VM's
 `HostTimerService` (one `dream-host-timers` thread): delays round up to whole
 milliseconds, the destination resolves when the timer fires, and
@@ -402,8 +407,8 @@ stop.
 - Coexisting VMs share one OS process: the allocator, the OS signal owner,
   and the `OriginAlloc` counters that `Node::memory_stats` reads. This is not
   an isolation boundary.
-- Process effects from Rust contexts and service monitors reach local pids
-  only.
+- Timers from Rust contexts (`send_after`, `start_timer`) take local
+  destinations only.
 - `compile_and_load` has no `epp` or file context: no includes and no source
   chunks.
 - Rust supervisors have no `simple_one_for_one` and no `{M, F, A}` children;

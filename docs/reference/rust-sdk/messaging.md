@@ -387,7 +387,11 @@ Processes that monitor a native process receive the usual `DOWN` when it exits.
 Async and thread contexts and fibers link, unlink, monitor, and demonitor at
 run time, with the same `ProcessMonitor` and `ProcessEffectError` types.
 A typed service's `ServiceContext` monitors and demonitors the same way; its
-monitors end when the service exits.
+monitors end when the service exits. A pid on another node works as it does
+for a BEAM process when the VM runs distribution: a link carries exits both
+ways, a monitor's `DOWN` arrives from that node, and a node that cannot be
+reached answers a link with a `noconnection` exit and a monitor with a
+`noconnection` `DOWN`.
 These methods queue the effect in the same order as the process's messages and
 return at once. On an async or thread context, `demonitor` follows
 `erlang:demonitor/1`: a `DOWN` the process has already received stays in its

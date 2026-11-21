@@ -14,6 +14,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::process_effects::{
+    EffectTarget, effect_target, exit_remote, link_remote, monitor_remote, unlink_remote,
+};
 #[cfg(feature = "beam")]
 use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use dreamvm_core_actor::{
@@ -48,6 +51,7 @@ use dreamvm_core_word::{
 use dreamvm_fiber::{
     FiberBuild, FiberCallError, FiberDesire, FiberDest, FiberExit, FiberHostContext, FiberResume,
     FiberSendError, FiberStepOutcome, FiberTerminal, FiberTimerProvider, PinnedCoroutine,
+    ProcessEffectError,
 };
 use dreamvm_nif::ExceptionClass;
 use dreamvm_nif::core_codec::{
@@ -2392,11 +2396,166 @@ impl StackfulFiberDriver {
 
 impl StackfulFiberDriver {
     /// `pid` on this VM, or why an effect cannot reach it.
-    fn local_target(&self, pid: &ErlPid) -> Result<RawWord, dreamvm_fiber::ProcessEffectError> {
-        erly_pid_to_local_raw_word(pid, self.inner.node_atom.as_str(), self.inner.creation())
-            .ok_or_else(|| dreamvm_fiber::ProcessEffectError::RemoteUnsupported {
-                pid: pid.clone(),
-            })
+    /// `link(Pid)` from the fiber process `me`.
+    fn fiber_link(&self, me: RawWord, target: &ErlPid) -> Result<(), ProcessEffectError> {
+        let target_raw = match effect_target(&self.inner, target)? {
+            EffectTarget::Local(raw) => raw,
+            EffectTarget::Remote(hooks) => {
+                return link_remote(&self.inner, &*hooks, me, self.traps_exits(me), target);
+            }
+        };
+        if target_raw == me {
+            return Ok(());
+        }
+        // A local linkee is cheap to check, so OTP raises
+        // `noproc` in a caller that does not trap exits.
+        if !self.inner.dir.is_alive(target_raw) && !self.traps_exits(me) {
+            return Err(ProcessEffectError::NoProcess {
+                pid: target.clone(),
+            });
+        }
+        let _ = self.inner.dir.send_signal(
+            me,
+            dreamvm_core_actor::SignalEnvelope::Link { from: target_raw },
+        );
+        if !self.inner.dir.send_signal(
+            target_raw,
+            dreamvm_core_actor::SignalEnvelope::Link { from: me },
+        ) {
+            // A trapping caller gets `{'EXIT', Pid, noproc}`.
+            let noproc = DetachedTerm::immediate(RawWord::atom(self.inner.dir.atom_noproc));
+            let _ = self.inner.dir.send_signal(
+                me,
+                dreamvm_core_actor::SignalEnvelope::Exit {
+                    from: target_raw,
+                    reason: noproc,
+                    linked: true,
+                    direct_kill: false,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// `unlink(Pid)` from the fiber process `me`.
+    fn fiber_unlink(&self, me: RawWord, target: &ErlPid) -> Result<(), ProcessEffectError> {
+        let target_raw = match effect_target(&self.inner, target)? {
+            EffectTarget::Local(raw) => raw,
+            EffectTarget::Remote(hooks) => {
+                return unlink_remote(&self.inner, &*hooks, me, target);
+            }
+        };
+        let _ = self.inner.dir.send_signal(
+            me,
+            dreamvm_core_actor::SignalEnvelope::Unlink {
+                from: target_raw,
+                unlink_id: 0,
+            },
+        );
+        let _ = self.inner.dir.send_signal(
+            target_raw,
+            dreamvm_core_actor::SignalEnvelope::Unlink {
+                from: me,
+                unlink_id: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// `monitor(process, Pid)` from the fiber process `me`. A remote monitor is
+    /// recorded under `nil`, as a BEAM process records one.
+    fn fiber_monitor(
+        &mut self,
+        me: RawWord,
+        target: ErlPid,
+    ) -> Result<dreamvm_fiber::ProcessMonitor, ProcessEffectError> {
+        let resolved = effect_target(&self.inner, &target)?;
+        let mon_ref = alloc_kernel_ref_id();
+        let words = [mon_ref as u32, (mon_ref >> 32) as u32, 0];
+        let reference = ErlRef::new(self.inner.node_atom.clone(), self.inner.creation(), &words)
+            .expect("a three-word local reference is valid");
+        let target_raw = match resolved {
+            EffectTarget::Local(raw) => raw,
+            EffectTarget::Remote(hooks) => {
+                monitor_remote(&self.inner, &*hooks, me, &target, mon_ref)?;
+                RawWord::NIL
+            }
+        };
+        self.monitored_targets.insert(mon_ref, target_raw);
+        if target_raw != RawWord::NIL
+            && !self.inner.dir.send_signal(
+                target_raw,
+                dreamvm_core_actor::SignalEnvelope::Monitor {
+                    observer: me,
+                    monitor_ref: mon_ref,
+                    named_target_atom: 0,
+                },
+            )
+        {
+            // OTP delivers an immediate `noproc` DOWN for a gone target.
+            let noproc = DetachedTerm::immediate(RawWord::atom(self.inner.dir.atom_noproc));
+            let _ = self.inner.dir.send_signal(
+                me,
+                dreamvm_core_actor::SignalEnvelope::Down {
+                    monitor_ref: mon_ref,
+                    dead_pid: target_raw,
+                    named_target_atom: 0,
+                    reason: noproc,
+                },
+            );
+        }
+        Ok(dreamvm_fiber::ProcessMonitor::new(
+            reference, target, mon_ref, target_raw,
+        ))
+    }
+
+    /// `demonitor(Ref)` from the fiber process `me`.
+    fn fiber_demonitor(&mut self, me: RawWord, monitor: &dreamvm_fiber::ProcessMonitor) {
+        match self.monitored_targets.remove(&monitor.id()) {
+            Some(RawWord::NIL) => {
+                if let Some(hooks) = self.inner.dir.subsystems() {
+                    hooks.dist_demonitor_remote(me, monitor.id());
+                }
+            }
+            Some(target_raw) => {
+                let _ = self.inner.dir.send_signal(
+                    target_raw,
+                    dreamvm_core_actor::SignalEnvelope::Demonitor {
+                        observer: me,
+                        monitor_ref: monitor.id(),
+                    },
+                );
+            }
+            None => {}
+        }
+    }
+
+    /// `exit(Pid, Reason)` from the fiber process `me`.
+    fn fiber_exit(
+        &self,
+        me: RawWord,
+        target: ErlPid,
+        reason: &DetachedTermSlab,
+    ) -> Result<(), ProcessEffectError> {
+        let resolved = effect_target(&self.inner, &target)?;
+        let reason = slab_to_detached_term(reason).ok_or(ProcessEffectError::VmStopped)?;
+        match resolved {
+            EffectTarget::Remote(hooks) => exit_remote(&self.inner, &*hooks, me, &target, &reason),
+            EffectTarget::Local(target_raw) => {
+                // `exit(Pid, kill)` cannot be trapped.
+                let direct_kill = reason.as_atom() == Some(self.inner.dir.atom_kill);
+                let _ = self.inner.dir.send_signal(
+                    target_raw,
+                    dreamvm_core_actor::SignalEnvelope::Exit {
+                        from: me,
+                        reason,
+                        linked: false,
+                        direct_kill,
+                    },
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Whether the process at `raw` traps exits.
@@ -2848,144 +3007,27 @@ impl FiberCoroutine for StackfulFiberDriver {
                         return FiberStep::WaitRecv;
                     }
                     FiberDesire::Link { target } => {
-                        let me = raw_ctx.self_pid;
-                        let res = self.local_target(&target).and_then(|target_raw| {
-                            if target_raw == me {
-                                return Ok(());
-                            }
-                            // A local linkee is cheap to check, so OTP raises
-                            // `noproc` in a caller that does not trap exits.
-                            if !self.inner.dir.is_alive(target_raw) && !self.traps_exits(me) {
-                                return Err(dreamvm_fiber::ProcessEffectError::NoProcess {
-                                    pid: target.clone(),
-                                });
-                            }
-                            let _ = self.inner.dir.send_signal(
-                                me,
-                                dreamvm_core_actor::SignalEnvelope::Link { from: target_raw },
-                            );
-                            if !self.inner.dir.send_signal(
-                                target_raw,
-                                dreamvm_core_actor::SignalEnvelope::Link { from: me },
-                            ) {
-                                // A trapping caller gets `{'EXIT', Pid, noproc}`.
-                                let noproc = DetachedTerm::immediate(RawWord::atom(
-                                    self.inner.dir.atom_noproc,
-                                ));
-                                let _ = self.inner.dir.send_signal(
-                                    me,
-                                    dreamvm_core_actor::SignalEnvelope::Exit {
-                                        from: target_raw,
-                                        reason: noproc,
-                                        linked: true,
-                                        direct_kill: false,
-                                    },
-                                );
-                            }
-                            Ok(())
-                        });
-                        next_resume = FiberResume::EffectResult(res);
+                        next_resume =
+                            FiberResume::EffectResult(self.fiber_link(raw_ctx.self_pid, &target));
                     }
                     FiberDesire::Unlink { target } => {
-                        let res = self.local_target(&target).map(|target_raw| {
-                            let _ = self.inner.dir.send_signal(
-                                raw_ctx.self_pid,
-                                dreamvm_core_actor::SignalEnvelope::Unlink {
-                                    from: target_raw,
-                                    unlink_id: 0,
-                                },
-                            );
-                            let _ = self.inner.dir.send_signal(
-                                target_raw,
-                                dreamvm_core_actor::SignalEnvelope::Unlink {
-                                    from: raw_ctx.self_pid,
-                                    unlink_id: 0,
-                                },
-                            );
-                        });
-                        next_resume = FiberResume::EffectResult(res);
+                        next_resume =
+                            FiberResume::EffectResult(self.fiber_unlink(raw_ctx.self_pid, &target));
                     }
                     FiberDesire::Monitor { target } => {
-                        let res = self.local_target(&target).map(|target_raw| {
-                            let mon_ref = alloc_kernel_ref_id();
-                            let words = [mon_ref as u32, (mon_ref >> 32) as u32, 0];
-                            let reference = ErlRef::new(
-                                self.inner.node_atom.clone(),
-                                self.inner.creation(),
-                                &words,
-                            )
-                            .expect("a three-word local reference is valid");
-                            self.monitored_targets.insert(mon_ref, target_raw);
-                            if !self.inner.dir.send_signal(
-                                target_raw,
-                                dreamvm_core_actor::SignalEnvelope::Monitor {
-                                    observer: raw_ctx.self_pid,
-                                    monitor_ref: mon_ref,
-                                    named_target_atom: 0,
-                                },
-                            ) {
-                                // OTP delivers an immediate `noproc` DOWN for a gone target.
-                                let noproc = DetachedTerm::immediate(RawWord::atom(
-                                    self.inner.dir.atom_noproc,
-                                ));
-                                let _ = self.inner.dir.send_signal(
-                                    raw_ctx.self_pid,
-                                    dreamvm_core_actor::SignalEnvelope::Down {
-                                        monitor_ref: mon_ref,
-                                        dead_pid: target_raw,
-                                        named_target_atom: 0,
-                                        reason: noproc,
-                                    },
-                                );
-                            }
-                            dreamvm_fiber::ProcessMonitor::new(
-                                reference, target, mon_ref, target_raw,
-                            )
-                        });
-                        next_resume = FiberResume::Monitored(res);
+                        next_resume =
+                            FiberResume::Monitored(self.fiber_monitor(raw_ctx.self_pid, target));
                     }
                     FiberDesire::Demonitor { monitor } => {
-                        if self.monitored_targets.remove(&monitor.id()).is_some() {
-                            let _ = self.inner.dir.send_signal(
-                                monitor.target_raw(),
-                                dreamvm_core_actor::SignalEnvelope::Demonitor {
-                                    observer: raw_ctx.self_pid,
-                                    monitor_ref: monitor.id(),
-                                },
-                            );
-                        }
+                        self.fiber_demonitor(raw_ctx.self_pid, &monitor);
                         next_resume = FiberResume::EffectResult(Ok(()));
                     }
                     FiberDesire::Exit { target, reason } => {
-                        let local = erly_pid_to_local_raw_word(
-                            &target,
-                            self.inner.node_atom.as_str(),
-                            self.inner.creation(),
-                        );
-                        let res = match (local, slab_to_detached_term(&reason)) {
-                            (None, _) => {
-                                Err(dreamvm_fiber::ProcessEffectError::RemoteUnsupported {
-                                    pid: target,
-                                })
-                            }
-                            (Some(_), None) => Err(dreamvm_fiber::ProcessEffectError::VmStopped),
-                            (Some(target_raw), Some(reason)) => {
-                                // `exit(Pid, kill)` cannot be trapped.
-                                let direct_kill =
-                                    reason.as_atom() == Some(self.inner.dir.atom_kill);
-                                let _ = self.inner.dir.send_signal(
-                                    target_raw,
-                                    dreamvm_core_actor::SignalEnvelope::Exit {
-                                        from: raw_ctx.self_pid,
-                                        reason,
-                                        linked: false,
-                                        direct_kill,
-                                    },
-                                );
-                                Ok(())
-                            }
-                        };
-                        next_resume = FiberResume::EffectResult(res);
+                        next_resume = FiberResume::EffectResult(self.fiber_exit(
+                            raw_ctx.self_pid,
+                            target,
+                            &reason,
+                        ));
                     }
                     FiberDesire::TrapExit { enabled } => {
                         self.wait_state = StackfulWaitState::PendingTrapExit {
@@ -5140,8 +5182,10 @@ impl CoreVm {
             let _ = retain_host_beam_bifs();
             dreamvm_rustler_shim::__private::retain_rustler_runtime_adapter();
 
-            let mut cs = CodeServer::new();
-            atoms.attach_node_table(Arc::clone(&cs.nodes));
+            // BEAM code and distribution name remote nodes through one table, so an
+            // external pid that crosses between them keeps its node.
+            let mut cs = CodeServer::with_node_table(Arc::clone(&nodes));
+            atoms.attach_node_table(Arc::clone(&nodes));
             // BEAM code reads the node's identity from the code server; an
             // unnamed VM keeps OTP's `nonode@nohost` with creation 0.
             if node_atom.as_str() != "nonode@nohost" {

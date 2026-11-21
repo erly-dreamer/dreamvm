@@ -561,6 +561,12 @@ fn push_process_effect(
     events: &mut Vec<KernelTurnEvent>,
 ) {
     effect.record(links, cold);
+    // Distribution carries a monitor of a remote process; only its record is local.
+    if let ProcessEffect::Monitor { target, .. } | ProcessEffect::Demonitor { target, .. } = effect
+        && target == RawWord::NIL
+    {
+        return;
+    }
     events.push(match effect {
         ProcessEffect::Link { target } => KernelTurnEvent::Link { target },
         ProcessEffect::Unlink { target } => KernelTurnEvent::Unlink { target },

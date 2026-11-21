@@ -1303,7 +1303,9 @@ impl<'y> Fiber<'y> {
     /// Returns [`ProcessEffectError::NoProcess`] if `pid` does not exist and
     /// this process does not trap exits, as OTP's `link/1` raises `noproc`; a
     /// trapping process receives `{'EXIT', Pid, noproc}` instead.
-    /// [`ProcessEffectError::RemoteUnsupported`] for a pid on another node.
+    /// [`ProcessEffectError::RemoteUnsupported`] for a pid on another node when
+    /// this VM runs no distribution. A link to a node that cannot be reached
+    /// exits this process with `noconnection` through the link, as in OTP.
     pub fn link(&mut self, pid: &ErlPid) -> Result<(), ProcessEffectError> {
         self.effect(FiberDesire::Link {
             target: pid.clone(),
@@ -1314,7 +1316,8 @@ impl<'y> Fiber<'y> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    /// Returns [`ProcessEffectError`] if the VM stopped, or `pid` is on another node
+    /// and this VM runs no distribution.
     pub fn unlink(&mut self, pid: &ErlPid) -> Result<(), ProcessEffectError> {
         self.effect(FiberDesire::Unlink {
             target: pid.clone(),
@@ -1326,7 +1329,8 @@ impl<'y> Fiber<'y> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    /// Returns [`ProcessEffectError`] if the VM stopped, or `pid` is on another node
+    /// and this VM runs no distribution.
     pub fn monitor(&mut self, pid: &ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
         match self.park(FiberDesire::Monitor {
             target: pid.clone(),
@@ -1362,7 +1366,8 @@ impl<'y> Fiber<'y> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEffectError`] if the VM stopped, `pid` is remote, or
+    /// Returns [`ProcessEffectError`] if the VM stopped, `pid` is on another node
+    /// and this VM runs no distribution, or
     /// `reason` cannot be encoded.
     pub fn exit(
         &mut self,

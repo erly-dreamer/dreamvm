@@ -2383,6 +2383,14 @@ impl CodeServer {
     }
 
     pub fn new() -> Self {
+        Self::with_node_table(Arc::new(dreamvm_core_word::NodeIdentityTable::new()))
+    }
+
+    /// A code server whose BEAM code names remote nodes through `nodes`, so a
+    /// VM's distribution layer can share the same table. It starts as
+    /// `nonode@nohost` with creation 0.
+    pub fn with_node_table(nodes: Arc<dreamvm_core_word::NodeIdentityTable>) -> Self {
+        nodes.set_local("nonode@nohost", 0);
         let literals = Arc::new(dreamvm_core_heap::literal_pool::LiteralPool::new());
         let global_lit_arc = literals.snapshot();
         let mod_gen_epochs: Box<[AtomicU64]> = (0..MAX_MODULE_GENERATIONS)
@@ -2408,11 +2416,7 @@ impl CodeServer {
                     ),
                 literals,
                 app_env: dreamvm_core_heap::app_env::AppEnvTable::new(),
-                nodes: {
-                    let nodes = dreamvm_core_word::NodeIdentityTable::new();
-                    nodes.set_local("nonode@nohost", 0);
-                    Arc::new(nodes)
-                },
+                nodes,
                 local_vm_id: std::sync::RwLock::new(dreamvm_core_heap::etf_wire::VmIdentity {
                     node_atom_id: 0,
                     node_name: "nonode@nohost".to_owned(),

@@ -4,12 +4,16 @@
 //! `demonitor/1`, `send_after/3`, `start_timer/3`, `cancel_timer/1`, and
 //! `read_timer/1`. Links, monitors, and exits travel in the same queue as the
 //! process's messages, so a send followed by an exit arrives in that order.
+//! A pid on another node goes to distribution directly, as a send to it does.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use dreamvm_core_actor::ProcessEffect;
+use dreamvm_core_actor::{
+    CoreSubsystemHooks, DetachedTerm, ProcessEffect, RemoteLink, SignalEnvelope,
+};
+use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_word::RawWord;
 use dreamvm_core_word::erly_bridge::erly_pid_to_local_raw_word;
 use dreamvm_fiber::{FiberDest, FiberTimerProvider};
@@ -41,9 +45,45 @@ fn local_raw(inner: &CoreNodeInner, pid: &Pid) -> Result<RawWord, ProcessEffectE
         .ok_or_else(|| ProcessEffectError::RemoteUnsupported { pid: pid.clone() })
 }
 
+/// Where a link, monitor, or exit signal to a pid goes.
+pub(crate) enum EffectTarget {
+    /// A process of this VM.
+    Local(RawWord),
+    /// A process on another node, reached through distribution.
+    Remote(Arc<dyn CoreSubsystemHooks>),
+}
+
+/// Resolves `pid`: a pid on another node needs this VM to run distribution.
+pub(crate) fn effect_target(
+    inner: &CoreNodeInner,
+    pid: &Pid,
+) -> Result<EffectTarget, ProcessEffectError> {
+    if let Some(raw) = erly_pid_to_local_raw_word(pid, inner.node_atom.as_str(), inner.creation()) {
+        return Ok(EffectTarget::Local(raw));
+    }
+    match inner.dir.subsystems() {
+        Some(hooks) if hooks.dist_is_alive() => Ok(EffectTarget::Remote(hooks)),
+        _ => Err(ProcessEffectError::RemoteUnsupported { pid: pid.clone() }),
+    }
+}
+
+/// The key a process's link to the remote `pid` is recorded under.
+fn remote_link(inner: &CoreNodeInner, pid: &Pid) -> RemoteLink {
+    RemoteLink {
+        slot: inner.nodes.intern(pid.node().as_str(), pid.creation()),
+        id_serial: u64::from(pid.serial()) << 32 | u64::from(pid.id()),
+    }
+}
+
 pub(crate) fn link<H: EffectHost>(host: &H, pid: &Pid) -> Result<(), ProcessEffectError> {
     let inner = live_node(host)?;
-    let target = local_raw(inner, pid)?;
+    let target = match effect_target(inner, pid)? {
+        EffectTarget::Local(target) => target,
+        EffectTarget::Remote(hooks) => {
+            let me = host.effect_self();
+            return link_remote(inner, &*hooks, me, traps_exits(inner, me), pid);
+        }
+    };
     if target == host.effect_self() {
         return Ok(());
     }
@@ -54,6 +94,96 @@ pub(crate) fn link<H: EffectHost>(host: &H, pid: &Pid) -> Result<(), ProcessEffe
     }
     host.push_effect(ProcessEffect::Link { target });
     Ok(())
+}
+
+/// `link/1` to a process on another node. The link is recorded on `me` first, so
+/// the exit distribution may answer it with acts through it. A link that cannot
+/// be set up exits `me` with `noconnection` through that link, as OTP's
+/// `erts_proc_sig_send_link_exit_noconnection` does; OTP's `link/1` never raises
+/// for a remote pid.
+pub(crate) fn link_remote(
+    inner: &CoreNodeInner,
+    hooks: &dyn CoreSubsystemHooks,
+    me: RawWord,
+    trap_exit: bool,
+    pid: &Pid,
+) -> Result<(), ProcessEffectError> {
+    let mut heap = RegionOwner::with_capacity(16, 8);
+    let pid_w = inner
+        .encode_on(pid, &mut heap)
+        .map_err(ProcessEffectError::Encode)?;
+    let link = remote_link(inner, pid);
+    let _ = inner
+        .dir
+        .send_signal(me, SignalEnvelope::RemoteLinked { link });
+    if let Err(reason) = hooks.dist_link_remote(me, pid_w, trap_exit, &mut heap, &inner.atoms) {
+        let _ = inner.dir.send_signal(
+            me,
+            SignalEnvelope::RemoteExit {
+                link,
+                sender: DetachedTerm::from_owner(&mut heap, pid_w),
+                reason: DetachedTerm::immediate(RawWord::atom(reason)),
+                linked: true,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// `unlink/1` of a process on another node.
+pub(crate) fn unlink_remote(
+    inner: &CoreNodeInner,
+    hooks: &dyn CoreSubsystemHooks,
+    me: RawWord,
+    pid: &Pid,
+) -> Result<(), ProcessEffectError> {
+    let mut heap = RegionOwner::with_capacity(16, 8);
+    let pid_w = inner
+        .encode_on(pid, &mut heap)
+        .map_err(ProcessEffectError::Encode)?;
+    let _ = inner.dir.send_signal(
+        me,
+        SignalEnvelope::RemoteUnlinked {
+            link: remote_link(inner, pid),
+        },
+    );
+    let _ = hooks.dist_unlink_remote(me, pid_w, &heap, &inner.atoms);
+    Ok(())
+}
+
+/// `exit/2` to a process on another node; like OTP's, it never fails once sent.
+pub(crate) fn exit_remote(
+    inner: &CoreNodeInner,
+    hooks: &dyn CoreSubsystemHooks,
+    me: RawWord,
+    pid: &Pid,
+    reason: &DetachedTerm,
+) -> Result<(), ProcessEffectError> {
+    let mut heap = RegionOwner::with_capacity(16, 8);
+    let pid_w = inner
+        .encode_on(pid, &mut heap)
+        .map_err(ProcessEffectError::Encode)?;
+    let reason_w = reason.materialize_into(&mut heap);
+    let _ = hooks.dist_exit_remote(me, pid_w, reason_w, &mut heap, &inner.atoms);
+    Ok(())
+}
+
+/// `monitor(process, Pid)` of a process on another node: its `DOWN` arrives
+/// from distribution, with `noconnection` when the node cannot be reached.
+pub(crate) fn monitor_remote(
+    inner: &CoreNodeInner,
+    hooks: &dyn CoreSubsystemHooks,
+    me: RawWord,
+    pid: &Pid,
+    monitor_ref: u64,
+) -> Result<(), ProcessEffectError> {
+    let mut heap = RegionOwner::with_capacity(16, 8);
+    let pid_w = inner
+        .encode_on(pid, &mut heap)
+        .map_err(ProcessEffectError::Encode)?;
+    hooks
+        .dist_monitor_remote(me, pid_w, monitor_ref, None, &mut heap, &inner.atoms)
+        .map_err(|_| ProcessEffectError::RemoteUnsupported { pid: pid.clone() })
 }
 
 /// Whether the process at `raw` has `trap_exit` set.
@@ -68,8 +198,10 @@ fn traps_exits(inner: &CoreNodeInner, raw: RawWord) -> bool {
 
 pub(crate) fn unlink<H: EffectHost>(host: &H, pid: &Pid) -> Result<(), ProcessEffectError> {
     let inner = live_node(host)?;
-    let target = local_raw(inner, pid)?;
-    host.push_effect(ProcessEffect::Unlink { target });
+    match effect_target(inner, pid)? {
+        EffectTarget::Local(target) => host.push_effect(ProcessEffect::Unlink { target }),
+        EffectTarget::Remote(hooks) => unlink_remote(inner, &*hooks, host.effect_self(), pid)?,
+    }
     Ok(())
 }
 
@@ -79,11 +211,16 @@ pub(crate) fn exit<H: EffectHost>(
     reason: impl IntoStopReason,
 ) -> Result<(), ProcessEffectError> {
     let inner = live_node(host)?;
-    let target = local_raw(inner, pid)?;
+    let target = effect_target(inner, pid)?;
     let reason = inner
         .encode_detached(&reason.into_stop_reason())
         .map_err(ProcessEffectError::Encode)?;
-    host.push_effect(ProcessEffect::Exit { target, reason });
+    match target {
+        EffectTarget::Local(target) => host.push_effect(ProcessEffect::Exit { target, reason }),
+        EffectTarget::Remote(hooks) => {
+            exit_remote(inner, &*hooks, host.effect_self(), pid, &reason)?;
+        }
+    }
     Ok(())
 }
 
@@ -92,12 +229,21 @@ pub(crate) fn monitor<H: EffectHost>(
     pid: &Pid,
 ) -> Result<ProcessMonitor, ProcessEffectError> {
     let inner = live_node(host)?;
-    let target_raw = local_raw(inner, pid)?;
+    let target = effect_target(inner, pid)?;
     let id = dreamvm_core_actor::alloc_kernel_ref_id();
     let words = [id as u32, (id >> 32) as u32, 0];
     let reference = Ref::new(inner.node_atom.clone(), inner.creation(), &words)
         .expect("a three-word local reference is valid");
-    // A missing target gets an immediate `noproc` DOWN, as in OTP.
+    // A remote monitor is recorded under `nil`, as a BEAM process records one,
+    // so `demonitor` finds it; distribution sends the monitor itself.
+    let target_raw = match target {
+        EffectTarget::Local(raw) => raw,
+        EffectTarget::Remote(hooks) => {
+            monitor_remote(inner, &*hooks, host.effect_self(), pid, id)?;
+            RawWord::NIL
+        }
+    };
+    // A missing local target gets an immediate `noproc` DOWN, as in OTP.
     host.push_effect(ProcessEffect::Monitor {
         target: target_raw,
         monitor_ref: id,
@@ -109,7 +255,12 @@ pub(crate) fn demonitor<H: EffectHost>(
     host: &H,
     monitor: &ProcessMonitor,
 ) -> Result<(), ProcessEffectError> {
-    live_node(host)?;
+    let inner = live_node(host)?;
+    if monitor.target_raw() == RawWord::NIL
+        && let Some(hooks) = inner.dir.subsystems()
+    {
+        hooks.dist_demonitor_remote(host.effect_self(), monitor.id());
+    }
     host.push_effect(ProcessEffect::Demonitor {
         target: monitor.target_raw(),
         monitor_ref: monitor.id(),
@@ -185,8 +336,14 @@ pub(crate) struct ServiceMonitors(std::cell::RefCell<std::collections::HashMap<u
 impl ServiceMonitors {
     /// Sends `effect` from service `observer` and tracks its monitor.
     pub(crate) fn signal(&self, inner: &CoreNodeInner, observer: RawWord, effect: ProcessEffect) {
-        use dreamvm_core_actor::SignalEnvelope;
         match effect {
+            // Distribution carries a remote monitor; only its record is kept here.
+            ProcessEffect::Monitor {
+                target: RawWord::NIL,
+                monitor_ref,
+            } => {
+                self.0.borrow_mut().insert(monitor_ref, RawWord::NIL);
+            }
             ProcessEffect::Monitor {
                 target,
                 monitor_ref,

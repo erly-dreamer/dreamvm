@@ -899,7 +899,8 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    /// Returns [`ProcessEffectError`] if the VM stopped, or `pid` is on another node
+    /// and this VM runs no distribution.
     pub fn unlink(&self, pid: &Pid) -> Result<(), ProcessEffectError> {
         crate::process_effects::unlink(self, pid)
     }
@@ -908,7 +909,8 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEffectError`] if the VM stopped, `pid` is remote, or
+    /// Returns [`ProcessEffectError`] if the VM stopped, `pid` is on another node
+    /// and this VM runs no distribution, or
     /// the reason cannot be encoded.
     pub fn exit(&self, pid: &Pid, reason: impl IntoStopReason) -> Result<(), ProcessEffectError> {
         crate::process_effects::exit(self, pid, reason)
@@ -919,7 +921,8 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    /// Returns [`ProcessEffectError`] if the VM stopped, or `pid` is on another node
+    /// and this VM runs no distribution.
     pub fn monitor(&self, pid: &Pid) -> Result<ProcessMonitor, ProcessEffectError> {
         crate::process_effects::monitor(self, pid)
     }
@@ -1238,7 +1241,8 @@ impl ThreadCtx<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    /// Returns [`ProcessEffectError`] if the VM stopped, or `pid` is on another node
+    /// and this VM runs no distribution.
     pub fn unlink(&self, pid: &Pid) -> Result<(), ProcessEffectError> {
         crate::process_effects::unlink(self, pid)
     }
@@ -1247,7 +1251,8 @@ impl ThreadCtx<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEffectError`] if the VM stopped, `pid` is remote, or
+    /// Returns [`ProcessEffectError`] if the VM stopped, `pid` is on another node
+    /// and this VM runs no distribution, or
     /// the reason cannot be encoded.
     pub fn exit(&self, pid: &Pid, reason: impl IntoStopReason) -> Result<(), ProcessEffectError> {
         crate::process_effects::exit(self, pid, reason)
@@ -1258,7 +1263,8 @@ impl ThreadCtx<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    /// Returns [`ProcessEffectError`] if the VM stopped, or `pid` is on another node
+    /// and this VM runs no distribution.
     pub fn monitor(&self, pid: &Pid) -> Result<ProcessMonitor, ProcessEffectError> {
         crate::process_effects::monitor(self, pid)
     }
@@ -1747,7 +1753,8 @@ impl ServiceContext<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEffectError`] if the VM stopped or `pid` is remote.
+    /// Returns [`ProcessEffectError`] if the VM stopped, or `pid` is on another node
+    /// and this VM runs no distribution.
     pub fn monitor(&self, pid: &Pid) -> Result<ProcessMonitor, ProcessEffectError> {
         crate::process_effects::monitor(self, pid)
     }
