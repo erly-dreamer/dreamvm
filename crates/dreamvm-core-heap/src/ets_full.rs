@@ -1004,7 +1004,7 @@ pub fn term_cmp_cross<'a, 'b, 's, SA: TermSource<'a>, SB: TermSource<'b>>(
     exact: bool,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
 ) -> Ordering {
-    beam_cmp_cross(CmpSrc(sa), a, CmpSrc(sb), b, exact, resolve_atom)
+    beam_cmp_cross(CmpSrc(sa), a, CmpSrc(sb), b, exact, resolve_atom, None)
 }
 
 pub(crate) fn map_lookup_exact<'a, 'b, SM: TermSource<'a>, SK: TermSource<'b>>(

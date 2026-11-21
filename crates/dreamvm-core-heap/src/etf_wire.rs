@@ -1115,38 +1115,23 @@ pub fn external_ids_equal(ta: &[RawWord], tb: &[RawWord]) -> bool {
     }
 }
 
+fn identity_node_cmp_key(
+    ctx: Option<EtfContext<'_>>,
+    node: crate::compare::IdentityNode,
+) -> NodeCmpKey {
+    match node {
+        crate::compare::IdentityNode::Local => resolve_node_cmp_key_local(ctx),
+        crate::compare::IdentityNode::Remote(slot) => resolve_node_cmp_key_slot(ctx, slot),
+    }
+}
+
 fn read_ref_cmp_tuple(
     src: &impl RawWordSource,
     w: RawWord,
     ctx: Option<EtfContext<'_>>,
 ) -> Option<(NodeCmpKey, [u32; 5])> {
-    // OTP orders references by node, then by their ids zero-padded and compared from
-    // the highest index down (`erts/emulator/beam/utils.c` `ref_common`).
-    let tail = src.read_tail(w, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    let w1 = tail.get(1)?.0;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_LOCAL_REF => {
-            let id0 = w1 as u32;
-            let id1 = (w1 >> 32) as u32;
-            let id2 = RawWord::header_payload(hdr) as u32;
-            Some((resolve_node_cmp_key_local(ctx), [0, 0, id2, id1, id0]))
-        }
-        HDR_COLD_HANDLE => {
-            let id0 = w1 as u32;
-            let id1 = u32::from(HeaderWord(hdr).flags());
-            let id2 = 0x8000_0000 | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF);
-            Some((resolve_node_cmp_key_local(ctx), [0, 0, id2, id1, id0]))
-        }
-        HDR_EXTERNAL_ID => {
-            let (slot, ids, _) = dreamvm_core_word::erly_bridge::external_ref_parts(tail)?;
-            Some((
-                resolve_node_cmp_key_slot(ctx, slot),
-                [ids[4], ids[3], ids[2], ids[1], ids[0]],
-            ))
-        }
-        _ => None,
-    }
+    let (node, ids) = crate::compare::ref_cmp_key(src.read_tail(w, TAG_BOXED)?)?;
+    Some((identity_node_cmp_key(ctx, node), ids))
 }
 
 fn read_port_cmp_tuple(
@@ -1154,20 +1139,8 @@ fn read_port_cmp_tuple(
     w: RawWord,
     ctx: Option<EtfContext<'_>>,
 ) -> Option<(NodeCmpKey, u64)> {
-    if let Some((local_port_id, generation)) = w.as_port() {
-        let port_id_u64 = (u64::from(generation & 0x3FFF) << 32) | u64::from(local_port_id);
-        return Some((resolve_node_cmp_key_local(ctx), port_id_u64));
-    }
-    let tail = src.read_tail(w, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    let w1 = tail.get(1)?.0;
-    if (hdr & HDR_SUBTAG_MASK) == HDR_EXTERNAL_ID
-        && (HeaderWord(hdr).flags() & 0b11) == EXT_KIND_PORT
-    {
-        let slot = NodeSlot(RawWord::header_payload(hdr) as u32);
-        return Some((resolve_node_cmp_key_slot(ctx, slot), w1));
-    }
-    None
+    let (node, number) = crate::compare::port_cmp_key(w, src.read_tail(w, TAG_BOXED))?;
+    Some((identity_node_cmp_key(ctx, node), number))
 }
 
 fn read_pid_cmp_tuple(
@@ -1175,22 +1148,8 @@ fn read_pid_cmp_tuple(
     w: RawWord,
     ctx: Option<EtfContext<'_>>,
 ) -> Option<(u32, u32, NodeCmpKey)> {
-    if let Some((sched_home, generation, local_pid_id)) = w.as_pid() {
-        let serial = ((u32::from(sched_home) & 0x3FF) << 14) | (u32::from(generation) & 0x3FFF);
-        return Some((serial, local_pid_id, resolve_node_cmp_key_local(ctx)));
-    }
-    let tail = src.read_tail(w, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    let w1 = tail.get(1)?.0;
-    if (hdr & HDR_SUBTAG_MASK) == HDR_EXTERNAL_ID
-        && (HeaderWord(hdr).flags() & 0b11) == EXT_KIND_PID
-    {
-        let slot = NodeSlot(RawWord::header_payload(hdr) as u32);
-        let id = w1 as u32;
-        let serial = (w1 >> 32) as u32;
-        return Some((serial, id, resolve_node_cmp_key_slot(ctx, slot)));
-    }
-    None
+    let (serial, number, node) = crate::compare::pid_cmp_key(w, src.read_tail(w, TAG_BOXED))?;
+    Some((serial, number, identity_node_cmp_key(ctx, node)))
 }
 
 enum CmpState {

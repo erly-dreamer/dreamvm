@@ -5124,6 +5124,7 @@ impl CoreVm {
             dreamvm_rustler_shim::__private::retain_rustler_runtime_adapter();
 
             let mut cs = CodeServer::new();
+            atoms.attach_node_table(Arc::clone(&cs.nodes));
             // BEAM code reads the node's identity from the code server; an
             // unnamed VM keeps OTP's `nonode@nohost` with creation 0.
             if node_atom.as_str() != "nonode@nohost" {

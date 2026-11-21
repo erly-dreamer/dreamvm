@@ -2333,7 +2333,11 @@ impl CodeServer {
                 literals,
                 app_env: dreamvm_core_heap::app_env::AppEnvTable::new(),
                 config_descriptors: dreamvm_core_heap::app_env::AppEnvTable::new(),
-                nodes: Arc::new(dreamvm_core_word::NodeIdentityTable::new()),
+                nodes: {
+                    let nodes = dreamvm_core_word::NodeIdentityTable::new();
+                    nodes.set_local("nonode@nohost", 0);
+                    Arc::new(nodes)
+                },
                 local_vm_id: std::sync::RwLock::new(dreamvm_core_heap::etf_wire::VmIdentity {
                     node_atom_id: 0,
                     node_name: "nonode@nohost".to_owned(),
@@ -2682,6 +2686,7 @@ impl CodeServer {
     }
 
     pub fn set_local_vm_identity(&self, vm_id: dreamvm_core_heap::etf_wire::VmIdentity) {
+        self.nodes.set_local(&vm_id.node_name, vm_id.creation);
         *self.local_vm_id.write().unwrap_or_else(|e| e.into_inner()) = vm_id;
     }
 

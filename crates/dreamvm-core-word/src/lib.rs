@@ -693,6 +693,9 @@ pub struct NodeSlot(pub u32);
 #[derive(Default)]
 pub struct NodeIdentityTable {
     inner: RwLock<NodeTableInner>,
+    /// This VM's own node name and creation, which local pids, ports and references
+    /// name implicitly. Term order compares it with remote nodes (`CMP_NODES`).
+    local: RwLock<Option<(String, u32)>>,
 }
 
 #[derive(Default)]
@@ -728,6 +731,17 @@ impl NodeIdentityTable {
             .entries
             .get(slot.0 as usize)
             .cloned()
+    }
+
+    /// Records the node name and creation this VM runs under.
+    pub fn set_local(&self, node_name: &str, creation: u32) {
+        *self.local.write().unwrap_or_else(|e| e.into_inner()) =
+            Some((node_name.to_owned(), creation));
+    }
+
+    /// The node name and creation this VM runs under, once recorded.
+    pub fn local(&self) -> Option<(String, u32)> {
+        self.local.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -809,6 +823,9 @@ pub struct AtomTableFull {
 pub struct AtomTable {
     inner: RwLock<AtomTableInner>,
     limit: AtomLimit,
+    /// The same VM's node table, so term order can compare the node names of pids,
+    /// ports and references wherever it resolves atoms.
+    nodes: std::sync::OnceLock<std::sync::Arc<NodeIdentityTable>>,
 }
 
 struct AtomTableInner {
@@ -859,7 +876,19 @@ impl AtomTable {
         Self {
             inner: RwLock::new(AtomTableInner { by_id, by_str }),
             limit,
+            nodes: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Attaches this VM's node table; the first attachment wins.
+    pub fn attach_node_table(&self, nodes: std::sync::Arc<NodeIdentityTable>) {
+        let _ = self.nodes.set(nodes);
+    }
+
+    /// This VM's node table, when one is attached.
+    #[must_use]
+    pub fn node_table(&self) -> Option<&NodeIdentityTable> {
+        self.nodes.get().map(std::sync::Arc::as_ref)
     }
 
     /// Interns a VM-defined name without consulting the [`AtomLimit`].

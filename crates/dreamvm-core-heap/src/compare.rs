@@ -14,9 +14,9 @@ use core::hint::cold_path;
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
     HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
-    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_ATOM_TAG,
-    IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK,
-    TAG_OVERFLOW, TAG_TUPLE,
+    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord,
+    IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NodeIdentityTable, NodeSlot,
+    RawWord, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::bigint::{cmp_bigint_f64, cmp_i64_f64_lossless, cmp_int_slices};
@@ -119,7 +119,7 @@ pub fn beam_eq_arith(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
     if (ta != TAG_BOXED && tb != TAG_BOXED) && (ta != tb || !a.is_direct_ptr()) {
         return false;
     }
-    beam_cmp_turn_slow(read, a, b, false, None) == Ordering::Equal
+    beam_cmp_turn_slow(read, a, b, false, None, None) == Ordering::Equal
 }
 
 /// Total OTP 29 term comparison (`exact == true` for `=:=` / map-key order where
@@ -132,7 +132,7 @@ pub fn beam_cmp(read: TurnRead<'_, '_>, a: RawWord, b: RawWord, exact: bool) -> 
     if a.0 == b.0 {
         return Ordering::Equal;
     }
-    beam_cmp_turn_slow(read, a, b, exact, None)
+    beam_cmp_turn_slow(read, a, b, exact, None, None)
 }
 
 /// Exported `--emit=asm` verification seam for `beam_cmp` immediate fast-path codegen.
@@ -156,7 +156,7 @@ pub fn beam_cmp_with_atoms<'s>(
     if a.0 == b.0 {
         return Ordering::Equal;
     }
-    beam_cmp_turn_slow(read, a, b, exact, Some(resolve_atom))
+    beam_cmp_turn_slow(read, a, b, exact, Some(resolve_atom), None)
 }
 
 /// Total OTP 29 term comparison resolving atoms via an optional `AtomTable`.
@@ -177,9 +177,9 @@ pub fn beam_cmp_with_atom_table(
     match atoms {
         Some(tbl) => tbl.with_read_slice(|slice| {
             let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-            beam_cmp_turn_slow(read, a, b, exact, Some(&resolver))
+            beam_cmp_turn_slow(read, a, b, exact, Some(&resolver), tbl.node_table())
         }),
-        None => beam_cmp_turn_slow(read, a, b, exact, None),
+        None => beam_cmp_turn_slow(read, a, b, exact, None, None),
     }
 }
 
@@ -211,7 +211,7 @@ pub fn beam_cmp_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord, exact: bool)
     if a.0 == b.0 {
         return Ordering::Equal;
     }
-    beam_cmp_heap_slow(heap, a, b, exact, None)
+    beam_cmp_heap_slow(heap, a, b, exact, None, None)
 }
 
 /// Total OTP 29 term comparison inside a BIF (`HeapMut`) with optional `AtomTable` UTF-8 resolution.
@@ -232,9 +232,9 @@ pub fn beam_cmp_in_heap_with_atom_table(
     match atoms {
         Some(tbl) => tbl.with_read_slice(|slice| {
             let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-            beam_cmp_heap_slow(heap, a, b, exact, Some(&resolver))
+            beam_cmp_heap_slow(heap, a, b, exact, Some(&resolver), tbl.node_table())
         }),
-        None => beam_cmp_heap_slow(heap, a, b, exact, None),
+        None => beam_cmp_heap_slow(heap, a, b, exact, None, None),
     }
 }
 
@@ -292,11 +292,12 @@ pub(crate) fn beam_cmp_cross<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSourc
     b: RawWord,
     exact: bool,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+    nodes: Option<&NodeIdentityTable>,
 ) -> Ordering {
     if ((a.0 | b.0) & TAG_MASK) == 0 {
         return (a.0 as i64).cmp(&(b.0 as i64));
     }
-    beam_cmp_cross_slow(sa, a, sb, b, exact, resolve_atom)
+    beam_cmp_cross_slow(sa, a, sb, b, exact, resolve_atom, nodes)
 }
 
 #[cold]
@@ -308,9 +309,10 @@ fn beam_cmp_cross_slow<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>
     b: RawWord,
     exact: bool,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+    nodes: Option<&NodeIdentityTable>,
 ) -> Ordering {
     cold_path();
-    beam_cmp_generic::<false, SA, SB>(sa, a, sb, b, exact, resolve_atom)
+    beam_cmp_generic::<false, SA, SB>(sa, a, sb, b, exact, resolve_atom, nodes)
 }
 
 #[cold]
@@ -335,9 +337,10 @@ fn beam_cmp_turn_slow<'s>(
     b: RawWord,
     exact: bool,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+    nodes: Option<&NodeIdentityTable>,
 ) -> Ordering {
     cold_path();
-    beam_cmp_generic::<true, _, _>(&read, a, &read, b, exact, resolve_atom)
+    beam_cmp_generic::<true, _, _>(&read, a, &read, b, exact, resolve_atom, nodes)
 }
 
 #[cold]
@@ -348,9 +351,10 @@ fn beam_cmp_heap_slow<'s>(
     b: RawWord,
     exact: bool,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+    nodes: Option<&NodeIdentityTable>,
 ) -> Ordering {
     cold_path();
-    beam_cmp_generic::<true, _, _>(heap, a, heap, b, exact, resolve_atom)
+    beam_cmp_generic::<true, _, _>(heap, a, heap, b, exact, resolve_atom, nodes)
 }
 
 // ============================================================================
@@ -547,10 +551,14 @@ fn beam_eq_exact_generic<
                         if !pa.is_empty() {
                             if pa.len() > 1 {
                                 pa.sort_by(|(ka, _), (kb, _)| {
-                                    beam_cmp_generic::<true, SA, SA>(sa, *ka, sa, *kb, true, None)
+                                    beam_cmp_generic::<true, SA, SA>(
+                                        sa, *ka, sa, *kb, true, None, None,
+                                    )
                                 });
                                 pb.sort_by(|(ka, _), (kb, _)| {
-                                    beam_cmp_generic::<true, SB, SB>(sb, *ka, sb, *kb, true, None)
+                                    beam_cmp_generic::<true, SB, SB>(
+                                        sb, *ka, sb, *kb, true, None, None,
+                                    )
                                 });
                             }
                             for (&(_, va), &(_, vb)) in pa.iter().zip(pb.iter()).rev() {
@@ -665,6 +673,7 @@ fn beam_cmp_generic<
     b: RawWord,
     exact: bool,
     resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+    nodes: Option<&NodeIdentityTable>,
 ) -> Ordering {
     let mut stack: Vec<(RawWord, RawWord, bool)> = Vec::new();
     let mut cur_a = a;
@@ -697,7 +706,7 @@ fn beam_cmp_generic<
                 let ib = cur_b.as_atom().unwrap_or(0);
                 cmp_atom_ids(ia, ib, resolve_atom)
             }
-            2 => cmp_references(sa, cur_a, sb, cur_b),
+            2 => cmp_references(sa, cur_a, sb, cur_b, nodes),
             3 => match cmp_closures_head(sa, cur_a, sb, cur_b, resolve_atom) {
                 ClosureCmp::Done(ord) => ord,
                 ClosureCmp::PushEnv(ea, eb) => {
@@ -709,7 +718,7 @@ fn beam_cmp_generic<
                     Ordering::Equal
                 }
             },
-            4 | 5 => cmp_port_or_pid(sa, cur_a, sb, cur_b),
+            4 | 5 => cmp_port_or_pid(sa, cur_a, sb, cur_b, nodes),
             6 => {
                 if cur_a.0 == EMPTY_TUPLE_RAW && cur_b.0 == EMPTY_TUPLE_RAW {
                     Ordering::Equal
@@ -790,10 +799,26 @@ fn beam_cmp_generic<
                 } else {
                     if pa.len() > 1 {
                         pa.sort_by(|(ka, _), (kb, _)| {
-                            beam_cmp_generic::<true, SA, SA>(sa, *ka, sa, *kb, true, resolve_atom)
+                            beam_cmp_generic::<true, SA, SA>(
+                                sa,
+                                *ka,
+                                sa,
+                                *kb,
+                                true,
+                                resolve_atom,
+                                nodes,
+                            )
                         });
                         pb.sort_by(|(ka, _), (kb, _)| {
-                            beam_cmp_generic::<true, SB, SB>(sb, *ka, sb, *kb, true, resolve_atom)
+                            beam_cmp_generic::<true, SB, SB>(
+                                sb,
+                                *ka,
+                                sb,
+                                *kb,
+                                true,
+                                resolve_atom,
+                                nodes,
+                            )
                         });
                     }
                     for (&(_, va), &(_, vb)) in pa.iter().zip(pb.iter()).rev() {
@@ -892,72 +917,153 @@ enum ClosureCmp<'a, 'b> {
     PushEnv(&'a [RawWord], &'b [RawWord]),
 }
 
+/// The node a pid, port or reference belongs to: this VM, or a slot of its node table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityNode {
+    Local,
+    Remote(NodeSlot),
+}
+
+/// OTP's `CMP_NODES` (`erts/emulator/beam/utils.c`): equal nodes compare equal, others by
+/// name as atoms compare (their text), then by creation. Without a node table, this VM's
+/// node sorts first and remote nodes by slot.
+pub(crate) fn cmp_identity_nodes(
+    nodes: Option<&NodeIdentityTable>,
+    a: IdentityNode,
+    b: IdentityNode,
+) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let named = |node: IdentityNode| {
+        nodes.and_then(|table| match node {
+            IdentityNode::Local => table.local(),
+            IdentityNode::Remote(slot) => table.resolve(slot),
+        })
+    };
+    if let (Some((name_a, creation_a)), Some((name_b, creation_b))) = (named(a), named(b)) {
+        return name_a
+            .as_bytes()
+            .cmp(name_b.as_bytes())
+            .then(creation_a.cmp(&creation_b));
+    }
+    match (a, b) {
+        (IdentityNode::Local, _) => Ordering::Less,
+        (_, IdentityNode::Local) => Ordering::Greater,
+        (IdentityNode::Remote(sa), IdentityNode::Remote(sb)) => sa.0.cmp(&sb.0),
+    }
+}
+
+/// `(serial, number, node)` of a pid, in the numbers its wire form carries: a local pid
+/// travels as `NEW_PID_EXT` with its slot id as the number and its scheduler home and
+/// generation as the serial. `tail` is the boxed object of an external pid.
+pub(crate) fn pid_cmp_key(
+    word: RawWord,
+    tail: Option<&[RawWord]>,
+) -> Option<(u32, u32, IdentityNode)> {
+    if let Some((sched_home, generation, local_id)) = word.as_pid() {
+        let serial = ((u32::from(sched_home) & 0x3FF) << 14) | (u32::from(generation) & 0x3FFF);
+        return Some((serial, local_id, IdentityNode::Local));
+    }
+    let tail = tail?;
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_EXTERNAL_ID || HeaderWord(hdr).flags() & 0b11 != 0 {
+        return None;
+    }
+    let w1 = tail.get(1)?.0;
+    let slot = NodeSlot(RawWord::header_payload(hdr) as u32);
+    Some(((w1 >> 32) as u32, w1 as u32, IdentityNode::Remote(slot)))
+}
+
+/// `(node, number)` of a port, the number as its `V4_PORT_EXT` wire form carries it.
+pub(crate) fn port_cmp_key(word: RawWord, tail: Option<&[RawWord]>) -> Option<(IdentityNode, u64)> {
+    if let Some((local_id, generation)) = word.as_port() {
+        let number = crate::etf_wire::local_port_number(generation, local_id);
+        return Some((IdentityNode::Local, number));
+    }
+    let tail = tail?;
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_EXTERNAL_ID || HeaderWord(hdr).flags() & 0b11 != 1 {
+        return None;
+    }
+    let slot = NodeSlot(RawWord::header_payload(hdr) as u32);
+    Some((IdentityNode::Remote(slot), tail.get(1)?.0))
+}
+
+/// `(node, ids)` of a reference, its ids zero-padded to five and most significant first, as
+/// OTP compares them (`ref_common`: missing high words are zero).
+pub(crate) fn ref_cmp_key(tail: &[RawWord]) -> Option<(IdentityNode, [u32; 5])> {
+    let hdr = tail.first()?.0;
+    let w1 = tail.get(1)?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_LOCAL_REF => {
+            let id2 = RawWord::header_payload(hdr) as u32;
+            Some((
+                IdentityNode::Local,
+                [0, 0, id2, (w1 >> 32) as u32, w1 as u32],
+            ))
+        }
+        HDR_COLD_HANDLE => {
+            let id1 = u32::from(HeaderWord(hdr).flags());
+            let id2 = 0x8000_0000 | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF);
+            Some((IdentityNode::Local, [0, 0, id2, id1, w1 as u32]))
+        }
+        HDR_EXTERNAL_ID => {
+            let (slot, ids, _) = dreamvm_core_word::erly_bridge::external_ref_parts(tail)?;
+            Some((
+                IdentityNode::Remote(slot),
+                [ids[4], ids[3], ids[2], ids[1], ids[0]],
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// OTP's reference order: node, then ids from the most significant down.
 #[inline]
 fn cmp_references<'a, 'b, SA: CompareSource<'a>, SB: CompareSource<'b>>(
     sa: SA,
     a: RawWord,
     sb: SB,
     b: RawWord,
+    nodes: Option<&NodeIdentityTable>,
 ) -> Ordering {
-    let (Some(ta), Some(tb)) = (sa.object_tail(a, TAG_BOXED), sb.object_tail(b, TAG_BOXED)) else {
+    let key_a = sa.object_tail(a, TAG_BOXED).and_then(ref_cmp_key);
+    let key_b = sb.object_tail(b, TAG_BOXED).and_then(ref_cmp_key);
+    let (Some((node_a, ids_a)), Some((node_b, ids_b))) = (key_a, key_b) else {
         return a.0.cmp(&b.0);
     };
-    let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
-        return a.0.cmp(&b.0);
-    };
-    let sub_a = ha.0 & HDR_SUBTAG_MASK;
-    let sub_b = hb.0 & HDR_SUBTAG_MASK;
-    match (sub_a, sub_b) {
-        (HDR_LOCAL_REF, HDR_LOCAL_REF) => {
-            let id_a = ta.get(1).map_or(0, |w| w.0);
-            let id_b = tb.get(1).map_or(0, |w| w.0);
-            id_a.cmp(&id_b)
-        }
-        (HDR_LOCAL_REF, _) => Ordering::Less,
-        (_, HDR_LOCAL_REF) => Ordering::Greater,
-        _ if crate::etf_wire::external_ids_equal(ta, tb) => Ordering::Equal,
-        _ => ha.0.cmp(&hb.0).then_with(|| {
-            ta.get(1)
-                .map_or(0, |w| w.0)
-                .cmp(&tb.get(1).map_or(0, |w| w.0))
-        }),
-    }
+    cmp_identity_nodes(nodes, node_a, node_b).then_with(|| ids_a.cmp(&ids_b))
 }
 
-/// Sort key of a local port: its number first, as OTP orders ports by number,
-/// then the generation that tells reuses of a number apart.
-#[inline]
-fn local_port_key(word: RawWord) -> Option<(u32, u16)> {
-    word.as_port()
-}
-
+/// OTP's pid and port order (`erts/emulator/beam/utils.c` `erts_cmp`). Pids compare serial,
+/// then number, then node, whichever node they live on. Ports compare number between two
+/// local ports, node alone between a local and a remote one, and node then number between
+/// two remote ones.
 #[inline]
 fn cmp_port_or_pid<'a, 'b, SA: CompareSource<'a>, SB: CompareSource<'b>>(
     sa: SA,
     a: RawWord,
     sb: SB,
     b: RawWord,
+    nodes: Option<&NodeIdentityTable>,
 ) -> Ordering {
-    match (sa.ptr_tag(a), sb.ptr_tag(b)) {
-        (None, None) => local_port_key(a)
-            .zip(local_port_key(b))
-            .map_or_else(|| a.0.cmp(&b.0), |(ka, kb)| ka.cmp(&kb)),
-        (None, Some(_)) => Ordering::Less,
-        (Some(_), None) => Ordering::Greater,
-        (Some(_), Some(_)) => {
-            let (Some(ta), Some(tb)) = (sa.object_tail(a, TAG_BOXED), sb.object_tail(b, TAG_BOXED))
-            else {
-                return a.0.cmp(&b.0);
-            };
-            let ha = ta.first().map_or(0, |w| w.0);
-            let hb = tb.first().map_or(0, |w| w.0);
-            ha.cmp(&hb).then_with(|| {
-                ta.get(1)
-                    .map_or(0, |w| w.0)
-                    .cmp(&tb.get(1).map_or(0, |w| w.0))
-            })
-        }
+    let tail_a = sa.object_tail(a, TAG_BOXED);
+    let tail_b = sb.object_tail(b, TAG_BOXED);
+    if let (Some(pa), Some(pb)) = (pid_cmp_key(a, tail_a), pid_cmp_key(b, tail_b)) {
+        return pa
+            .0
+            .cmp(&pb.0)
+            .then(pa.1.cmp(&pb.1))
+            .then_with(|| cmp_identity_nodes(nodes, pa.2, pb.2));
     }
+    if let (Some((node_a, num_a)), Some((node_b, num_b))) =
+        (port_cmp_key(a, tail_a), port_cmp_key(b, tail_b))
+    {
+        // Between a local and a remote port the nodes always differ, so only they decide.
+        return cmp_identity_nodes(nodes, node_a, node_b).then(num_a.cmp(&num_b));
+    }
+    a.0.cmp(&b.0)
 }
 
 #[inline]
