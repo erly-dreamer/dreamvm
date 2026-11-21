@@ -12,17 +12,14 @@ use dreamvm_core_heap::binary::{
     alloc_binary_raw, bitstring_referenced_byte_size_raw, extract_otp_bitstring_raw, read_binary,
     unwrap_bit_window_in_heap,
 };
-use dreamvm_core_heap::otp_size::{OtpSizeMode, otp_heap_words};
 use dreamvm_core_heap::region::{HeapMut, TurnRead};
 use dreamvm_core_heap::term_size::{TermWords, otp_term_words};
 use dreamvm_core_word::{
-    ATOM_ERROR, ATOM_OK, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
-    TAG_OVERFLOW, TAG_TUPLE,
+    ATOM_ERROR, ATOM_OK, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLOAT, HDR_SUBTAG_MASK,
+    HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::registry::{CoreBifEntry, CoreBifEnv};
-use crate::stdlib_ext::bif_erts_internal_map_next;
 use crate::{BifErr, BifRet, BifVal};
 
 pub static ORACLE_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
@@ -142,18 +139,10 @@ pub static ORACLE_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
         func: cbif_erlang_list_to_float_1,
     },
     // --- `erts_internal:*` ---
-    CoreBifEntry {
-        module: "erts_internal",
-        name: "mc_iterator",
-        arity: 1,
-        func: cbif_erts_internal_mc_iterator_1,
-    },
-    CoreBifEntry {
-        module: "erts_internal",
-        name: "mc_refill",
-        arity: 1,
-        func: cbif_erts_internal_mc_refill_1,
-    },
+    // `mc_iterator/1` and `mc_refill/1`, the compiler's map-comprehension
+    // helpers, stay with the pinned `erts_internal.beam`: their Erlang bodies
+    // accept a map, any `maps:iterator/1,2` (ordered ones included) or a used
+    // iterator, and delegate to `map_next/3`.
     CoreBifEntry {
         module: "erts_internal",
         name: "list_to_integer",
@@ -520,17 +509,6 @@ fn turn_read<'a, 'call>(heap: &'a HeapMut<'call>) -> TurnRead<'a, 'call> {
     let old_ro = &*heap.old;
     let lit_ro = heap.lit;
     TurnRead::new([young_ro, old_ro, lit_ro, &[]], heap.bins)
-}
-
-#[inline]
-fn is_map_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> bool {
-    let Some(tail) = heap.object_tail(raw, TAG_BOXED) else {
-        return false;
-    };
-    let Some(&hdr) = tail.first() else {
-        return false;
-    };
-    matches!(hdr.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE)
 }
 
 /// `unicode:bin_is_7bit/1` (`erl_unicode.c`): whether every byte of a binary is
@@ -1234,53 +1212,6 @@ fn cbif_erlang_list_to_float_1<'call>(
 // ============================================================================
 // `erts_internal:*` Implementations
 // ============================================================================
-
-fn cbif_erts_internal_mc_iterator_1<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let map = args[0].raw();
-    if !is_map_in_heap(&env.ctx.heap, map) {
-        return BifRet::ok(BifVal::nil());
-    }
-    let iter_id = env.atoms.intern("iterator");
-    let none_id = env.atoms.intern("none");
-    bif_erts_internal_map_next(
-        env.ctx,
-        BifVal::small(0),
-        args[0],
-        BifVal::atom(iter_id),
-        iter_id,
-        none_id,
-    )
-}
-
-fn cbif_erts_internal_mc_refill_1<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let cell_w = args[0].raw();
-    let Some(pair) = env
-        .ctx
-        .heap
-        .object_tail(cell_w, TAG_CONS)
-        .and_then(|s| s.get(..2))
-    else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let pos_or_keys = pair[0];
-    let map = pair[1];
-    let iter_id = env.atoms.intern("iterator");
-    let none_id = env.atoms.intern("none");
-    bif_erts_internal_map_next(
-        env.ctx,
-        BifVal::from_raw_unchecked_call(pos_or_keys),
-        BifVal::from_raw_unchecked_call(map),
-        BifVal::atom(iter_id),
-        iter_id,
-        none_id,
-    )
-}
 
 fn mul_add_limbs(limbs: &mut Vec<u64>, base: u64, digit: u64) {
     let mut carry = digit as u128;

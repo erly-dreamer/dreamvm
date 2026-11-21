@@ -3135,11 +3135,12 @@ fn impl_zlib_close_nif_1<'call>(
     let caller = call.self_pid();
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
+            // `zlib_close`: the caller first, then `not_initialized` once closed.
+            check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
+                return Err(CompatExceptionSpec::ErrorName("not_initialized"));
             }
-            check_zlib_owner(r, caller)?;
             *st = CoreZlibMode::Closed;
             r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
             *r.stash.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -3167,11 +3168,9 @@ fn impl_zlib_set_controller_nif_2<'call>(
         return call.raise(CompatExceptionSpec::Badarg);
     };
     let Some(res) = args.get(0).and_then(|t| {
+        // `zlib_set_controller` checks only the stream and the caller: a
+        // closed stream still changes hands.
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
             *r.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(new_pid);
             Ok(())
@@ -3206,21 +3205,23 @@ fn impl_zlib_set_stash_nif_2<'call>(
         let caller = (!env.self_pid.is_nil()).then_some(env.self_pid);
         env.resources
             .with_resource::<CoreZlibRes, bool>(id.slot_idx, id.generation, |r| {
-                let st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(&*st, CoreZlibMode::Closed) {
+                // `zlib_setStash`: the caller, then `error` over an existing stash.
+                if check_zlib_owner(r, caller).is_err() {
+                    out_spec = Some("not_on_controlling_process");
                     return false;
                 }
-                if let Err(spec) = check_zlib_owner(r, caller) {
-                    out_spec = Some(spec);
+                let mut stash = r.stash.lock().unwrap_or_else(|e| e.into_inner());
+                if stash.is_some() {
+                    out_spec = Some("error");
                     return false;
                 }
-                *r.stash.lock().unwrap_or_else(|e| e.into_inner()) = Some(slab);
+                *stash = Some(slab);
                 true
             })
             .unwrap_or(false)
     };
-    if let Some(_spec) = out_spec {
-        let reason = RawWord::atom(env.atoms.intern("not_on_controlling_process"));
+    if let Some(name) = out_spec {
+        let reason = RawWord::atom(env.atoms.intern(name));
         return dreamvm_core_bif::compat_v1_shim::raise_cold_raw(
             dreamvm_core_bif::compat_v1_shim::ExcClass::Error,
             reason,
@@ -3242,13 +3243,14 @@ fn impl_zlib_clear_stash_nif_1<'call>(
     let caller = call.self_pid();
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
-            *r.stash.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            Ok(())
+            // `zlib_clearStash` raises `error` when nothing is stashed.
+            r.stash
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .map(drop)
+                .ok_or(CompatExceptionSpec::ErrorName("error"))
         })
     }) else {
         return call.raise(CompatExceptionSpec::Badarg);
@@ -3266,10 +3268,6 @@ fn impl_zlib_get_stash_nif_1<'call>(
     let caller = call.self_pid();
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
             Ok(r.stash.lock().unwrap_or_else(|e| e.into_inner()).clone())
         })
@@ -3303,11 +3301,8 @@ fn impl_zlib_deflate_init_nif_6<'call>(
     };
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
+            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(&*st, CoreZlibMode::Uninit) {
                 return Err(CompatExceptionSpec::ErrorName("already_initialized"));
             }
@@ -3362,11 +3357,8 @@ fn impl_zlib_inflate_init_nif_3<'call>(
     };
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
+            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(&*st, CoreZlibMode::Uninit) {
                 return Err(CompatExceptionSpec::ErrorName("already_initialized"));
             }
@@ -3406,12 +3398,12 @@ fn impl_zlib_enqueue_nif_2<'call>(
     };
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
-            if matches!(&*st, CoreZlibMode::Uninit) {
+            let st = r.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(
+                &*st,
+                CoreZlibMode::Deflate { .. } | CoreZlibMode::Inflate { .. }
+            ) {
                 return Err(CompatExceptionSpec::ErrorName("not_initialized"));
             }
             if !bytes.is_empty() {
@@ -3456,11 +3448,8 @@ fn impl_zlib_deflate_nif_4<'call>(
     };
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
+            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Deflate { enc, .. } = &mut *st else {
                 return Err(CompatExceptionSpec::ErrorName("not_initialized"));
             };
@@ -3561,11 +3550,8 @@ fn impl_zlib_inflate_nif_4<'call>(
     }
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
+            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Inflate {
                 dec,
                 eos,
@@ -3682,11 +3668,8 @@ fn impl_zlib_deflate_end_nif_1<'call>(
     let caller = call.self_pid();
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
+            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(&*st, CoreZlibMode::Deflate { .. }) {
                 return Err(CompatExceptionSpec::ErrorName("not_initialized"));
             }
@@ -3722,11 +3705,8 @@ fn impl_zlib_inflate_end_nif_1<'call>(
     let caller = call.self_pid();
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
+            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Inflate { eos, .. } = &*st else {
                 return Err(CompatExceptionSpec::ErrorName("not_initialized"));
             };
@@ -3754,11 +3734,8 @@ fn impl_zlib_deflate_reset_nif_1<'call>(
     let caller = call.self_pid();
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
+            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Deflate { enc, .. } = &mut *st else {
                 return Err(CompatExceptionSpec::ErrorName("not_initialized"));
             };
@@ -3782,11 +3759,8 @@ fn impl_zlib_inflate_reset_nif_1<'call>(
     let caller = call.self_pid();
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
+            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Inflate { dec, eos, .. } = &mut *st else {
                 return Err(CompatExceptionSpec::ErrorName("not_initialized"));
             };
@@ -3817,11 +3791,8 @@ fn impl_zlib_deflate_set_dict_nif_2<'call>(
     };
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
+            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Deflate { mode, enc } = &mut *st else {
                 return Err(CompatExceptionSpec::ErrorName("not_initialized"));
             };
@@ -3860,11 +3831,8 @@ fn impl_zlib_inflate_set_dict_nif_2<'call>(
     };
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
+            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Inflate { dec, .. } = &mut *st else {
                 return Err(CompatExceptionSpec::ErrorName("not_initialized"));
             };
@@ -3891,11 +3859,8 @@ fn impl_zlib_inflate_get_dict_nif_1<'call>(
     let caller = call.self_pid();
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
+            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Inflate { dec, .. } = &mut *st else {
                 return Err(CompatExceptionSpec::ErrorName("not_initialized"));
             };
@@ -3940,11 +3905,8 @@ fn impl_zlib_deflate_params_nif_3<'call>(
     };
     let Some(res) = args.get(0).and_then(|t| {
         t.with_resource::<CoreZlibRes, _>(|r| {
-            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(&*st, CoreZlibMode::Closed) {
-                return Err(CompatExceptionSpec::Badarg);
-            }
             check_zlib_owner(r, caller)?;
+            let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
             let CoreZlibMode::Deflate { enc, .. } = &mut *st else {
                 return Err(CompatExceptionSpec::ErrorName("not_initialized"));
             };

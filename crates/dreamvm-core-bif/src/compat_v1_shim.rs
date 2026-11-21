@@ -3903,11 +3903,16 @@ pub fn with_compat_call<'call, R>(
 }
 
 /// Dispatches a stateless v1 `#[bif]` onto `&mut BifCtx<'call>` returning `BifRet<'call>` in `%rax`.
+///
+/// `self_pid` is the calling process when there is one: a stateless BIF has no
+/// process host, but `CompatNativeCall::self_pid` still names its caller, as
+/// `enif_self` does for a NIF.
 #[inline(always)]
 pub fn dispatch_stateless_v1<'call>(
     ctx: &mut BifCtx<'call>,
     atoms: &AtomTable,
     resources: ResourceTableRef<'_>,
+    self_pid: Option<RawWord>,
     args: &[BifVal<'call>],
     cold_out: Option<&mut Option<Box<BifColdOutcome>>>,
     func: CompatStatelessBifFn,
@@ -3917,7 +3922,7 @@ pub fn dispatch_stateless_v1<'call>(
         ctx,
         atoms,
         resources,
-        None,
+        self_pid,
         u32::MAX,
         args,
         |call, bif_args| {
@@ -4023,9 +4028,15 @@ pub fn dispatch_v1_as_core_bif<'ctx, 'call, 'vm>(
 ) -> BifRet<'call> {
     let res_ref = ResourceTableRef::Shared(env.resources);
     match kind {
-        CompatV1BifKind::Stateless(func) => {
-            dispatch_stateless_v1(env.ctx, env.atoms, res_ref, args, None, func)
-        }
+        CompatV1BifKind::Stateless(func) => dispatch_stateless_v1(
+            env.ctx,
+            env.atoms,
+            res_ref,
+            Some(env.self_pid),
+            args,
+            None,
+            func,
+        ),
         CompatV1BifKind::Process(func) => match host {
             Some(h) => dispatch_process_v1(
                 env.ctx,
@@ -4083,6 +4094,7 @@ pub fn compat_stateless_bif_add_probe<'call>(
         ctx,
         &PROBE_BOOTSTRAP_ATOMS,
         ResourceTableRef::None,
+        None,
         args,
         None,
         add_i64_v1,
@@ -4114,6 +4126,7 @@ pub fn compat_cursor_tuple_probe<'call>(
         ctx,
         &PROBE_BOOTSTRAP_ATOMS,
         ResourceTableRef::None,
+        None,
         &args,
         None,
         tuple_v1,
