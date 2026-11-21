@@ -276,6 +276,15 @@ fn run_core_node_inner(
         append_init_flag_group(&mut boot_flags, "epmd_port", vec![p_str.clone()]);
         append_init_flag_group(&mut post_boot_flags, "epmd_port", vec![p_str]);
     }
+    // OTP's `auth` reads the cookie from `-setcookie` (`auth:init_cookie/0`), so a
+    // cookie configured another way (`DREAM_COOKIE`, `ERL_COOKIE`, `dream.toml`)
+    // reaches it as that flag.
+    if let Some(cookie) = &config.cookie
+        && !boot_flags.iter().any(|(key, _)| key == "setcookie")
+    {
+        append_init_flag_group(&mut boot_flags, "setcookie", vec![cookie.clone()]);
+        append_init_flag_group(&mut post_boot_flags, "setcookie", vec![cookie.clone()]);
+    }
     vm.set_init_args(boot_flags, plain_args.clone());
 
     let health_ready = ReadyFlag::new();
