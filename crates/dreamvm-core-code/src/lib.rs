@@ -2143,10 +2143,8 @@ pub type NifOnLoadFn = Arc<
 
 pub const MAX_MODULE_GENERATIONS: usize = 65_536;
 
-/// Shared VM-wide tables and atomic module-generation epochs retained across copy-on-write
-/// [`CodeServer`] snapshots (`+S 1..32` zero-lock hot turns).
-/// `Module:Function/Arity`, resolved as the same export of `target_module`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Exports of `module` answered by the same exports of `target_module`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportRedirect {
     /// The module whose exports are redirected.
     pub module: u32,
@@ -2166,10 +2164,6 @@ pub struct CodeServerShared {
     pub literals: Arc<dreamvm_core_heap::literal_pool::LiteralPool>,
     pub persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
     pub app_env: dreamvm_core_heap::app_env::AppEnvTable,
-    /// `init`'s configuration-descriptor map (`init:get_configfd/1`,
-    /// `init:set_configfd/2`): the configuration read from each `-configfd`
-    /// descriptor, so it is never read twice, and any term a caller stores.
-    pub config_descriptors: dreamvm_core_heap::app_env::AppEnvTable,
     pub nodes: Arc<dreamvm_core_word::NodeIdentityTable>,
     pub local_vm_id: std::sync::RwLock<dreamvm_core_heap::etf_wire::VmIdentity>,
     pub real_application_controller: core::sync::atomic::AtomicBool,
@@ -2195,9 +2189,6 @@ pub struct CodeServerShared {
     autoload_handed_off: core::sync::atomic::AtomicBool,
     /// Set by [`CodeServer::keep_autoload`].
     autoload_kept: core::sync::atomic::AtomicBool,
-    /// Modules whose `finish_loading/1` image waits for its caller's `on_load`, across
-    /// every scheduler's code view.
-    deferred_on_loads: std::sync::RwLock<std::collections::HashSet<u32>>,
     /// Set once OTP's `code_server` has fetched init's loaded modules.
     code_server_started: core::sync::atomic::AtomicBool,
     /// Lambda tables of purged generations, by module id. They grow with each purge of a
@@ -2417,7 +2408,6 @@ impl CodeServer {
                     ),
                 literals,
                 app_env: dreamvm_core_heap::app_env::AppEnvTable::new(),
-                config_descriptors: dreamvm_core_heap::app_env::AppEnvTable::new(),
                 nodes: {
                     let nodes = dreamvm_core_word::NodeIdentityTable::new();
                     nodes.set_local("nonode@nohost", 0);
@@ -2441,7 +2431,6 @@ impl CodeServer {
                 autoload_paths: std::sync::RwLock::new(HashMap::new()),
                 autoload_handed_off: core::sync::atomic::AtomicBool::new(false),
                 autoload_kept: core::sync::atomic::AtomicBool::new(false),
-                deferred_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 code_server_started: core::sync::atomic::AtomicBool::new(false),
                 retired_lambdas: std::sync::RwLock::new(HashMap::new()),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
@@ -3201,30 +3190,6 @@ impl CodeServer {
         self.slots
             .get(&name_atom)
             .and_then(|s| s.old.as_ref().map(|(_, m)| m))
-    }
-
-    /// Records (`true`) or clears (`false`) a `finish_loading/1` image of `name_atom` that
-    /// waits for its caller's `on_load`.
-    pub fn set_deferred_on_load(&self, name_atom: u32, pending: bool) {
-        let mut set = self
-            .shared
-            .deferred_on_loads
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if pending {
-            set.insert(name_atom);
-        } else {
-            set.remove(&name_atom);
-        }
-    }
-
-    /// Whether [`Self::set_deferred_on_load`] records `name_atom`, whichever code view asks.
-    pub fn has_deferred_on_load(&self, name_atom: u32) -> bool {
-        self.shared
-            .deferred_on_loads
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&name_atom)
     }
 
     /// The generation id and `on_load` entry of `name_atom`'s pending image.

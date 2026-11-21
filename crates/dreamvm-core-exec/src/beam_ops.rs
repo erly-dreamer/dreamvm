@@ -63,8 +63,9 @@ const BIF_SLOT_ERL_BIN2ATOM: usize = 0x7FFF_0003;
 const BIF_SLOT_ERL_EXTSIZE: usize = 0x7FFF_0004;
 const BIF_SLOT_ERL_T2IOV: usize = 0x7FFF_0005;
 const BIF_SLOT_ERL_ID_TO_LIST: usize = 0x7FFF_0006;
-const BIF_SLOT_ERL_DISPLAY: usize = 0x7FFF_0007;
-const BIF_SLOT_ERTS_TERM_TO_STRING: usize = 0x7FFF_0008;
+const BIF_SLOT_TERM_TO_STRING: usize = 0x7FFF_0007;
+const BIF_SLOT_ERL_DISPLAY: usize = 0x7FFF_0008;
+const BIF_SLOT_ERL_MAKE_FUN: usize = 0x7FFF_0009;
 
 #[inline(always)]
 fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
@@ -101,7 +102,6 @@ fn resolve_special_bif_slot(
                 ("pid_to_list" | "port_to_list" | "ref_to_list", 1) => {
                     Some(BIF_SLOT_ERL_ID_TO_LIST)
                 }
-                ("display", 1) => Some(BIF_SLOT_ERL_DISPLAY),
                 _ => None,
             })
         {
@@ -116,15 +116,19 @@ fn resolve_special_bif_slot(
     {
         return None;
     }
-    // `term_to_string/1` is `term_to_string(T, undefined)` in `erts_internal.erl`; taking
-    // it here too keeps that local call off the module's `nif_error` stub for arity 2.
-    if atoms
-        .with_pair_str(mod_atom, fun_atom, |mname, fname| {
-            (mname, fname) == ("erts_internal", "term_to_string") && matches!(arity, 1 | 2)
-        })
-        .unwrap_or(false)
+    if arity == 3 && is_erlang_atom(atoms, mod_atom) && atoms.eq_str(fun_atom, "make_fun") {
+        return Some(BIF_SLOT_ERL_MAKE_FUN);
+    }
+    // `term_to_string/1` is `term_to_string(Term, undefined)` in `erts_internal.erl`. Its
+    // local call cannot reach a native stub, so both arities run here.
+    if (arity == 1 || arity == 2)
+        && atoms
+            .with_pair_str(mod_atom, fun_atom, |mname, fname| {
+                (mname, fname) == ("erts_internal", "term_to_string")
+            })
+            .unwrap_or(false)
     {
-        return Some(BIF_SLOT_ERTS_TERM_TO_STRING);
+        return Some(BIF_SLOT_TERM_TO_STRING);
     }
     CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)
 }
@@ -1440,8 +1444,6 @@ pub fn try_eval_core_bif_ic(
             let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
             eval_core_bif_slot(env, atoms, raw_slot, args_raw)
         }
-        BIF_SLOT_ERL_DISPLAY => Some(eval_display(env, atoms, args_raw[0])),
-        BIF_SLOT_ERTS_TERM_TO_STRING => Some(eval_term_to_string(env, atoms, args_raw)),
         BIF_SLOT_ERL_BIN2ATOM => {
             if env
                 .code_server
@@ -4577,7 +4579,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                                 k,
                                 &format!(
                                     "Module {} must be purged before deleting",
-                                    crate::term_print::erts_print_atom(&name)
+                                    erts_print_atom(&name)
                                 ),
                             );
                         }
@@ -4658,12 +4660,6 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     return Err(TurnOutcome::YIELD);
                 }
                 if outcome.is_none() {
-                    if cs.pending_on_load_entry(mod_a).is_none() && cs.has_deferred_on_load(mod_a) {
-                        *env.pc = pc as u32;
-                        *env.reductions_left = 0;
-                        *reds = 0;
-                        return Err(TurnOutcome::YIELD);
-                    }
                     if cs.pending_on_load_entry(mod_a).is_none() {
                         return raise_beam_error(
                             env,
@@ -4708,15 +4704,6 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         Some((mod_id, cs.get_by_id(mod_id)?, entry_pc))
                     });
                 let Some((mod_id, module, entry_pc)) = entry else {
-                    // This scheduler's code view can lag the staging: yield until it has it.
-                    if let (Some(mod_a), Some(cs)) = (env.regs[0].as_atom(), env.code_server)
-                        && cs.has_deferred_on_load(mod_a)
-                    {
-                        *env.pc = pc as u32;
-                        *env.reductions_left = 0;
-                        *reds = 0;
-                        return Err(TurnOutcome::YIELD);
-                    }
                     return raise_beam_error(
                         env,
                         pc,
@@ -7330,64 +7317,48 @@ fn format_external_identity(
         "port_to_list" => dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT,
         _ => dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF,
     };
-    if arg.tag() != TAG_BOXED {
+    if external_id_kind(env.heap, arg)? != want {
         return None;
     }
-    let nodes = env.code_server.map(|cs| cs.nodes.as_ref());
-    let (kind, text) = env
-        .heap
+    env.heap
         .with_turn_read(arg, |read, _| {
             let words = read.space_slice(arg.0).get(arg.ptr_index()..)?;
-            crate::term_print::external_identity_text(atoms, nodes, words)
+            external_identity_text(env.code_server?, atoms, words)
         })
-        .flatten()?;
-    (kind == want).then_some(text)
+        .flatten()
 }
 
-/// `erlang:display/1` (`bif.c` `display_1`): `erts_printf("%.*T\n", INT_MAX, Term)` on
-/// standard output. On Unix ERTS writes a CR before each LF it prints there
-/// (`erts_printf_add_cr_to_stdout`, `sys/unix/sys.c`), and it ignores the write's result,
-/// so a closed stream still returns `true`.
-fn eval_display(
-    env: &mut InterpTurnEnv<'_, '_>,
-    atoms: &AtomTable,
-    term: RawWord,
-) -> Result<RawWord, CoreBifFailure> {
-    use std::io::Write as _;
-    let text = crate::term_print::print_in_turn(env, atoms, term, crate::term_print::UNBOUNDED)
-        .map_err(|_| CoreBifFailure::Fast(BifErr::BadArg, term))?;
-    let mut line = Vec::with_capacity(text.len() + 2);
-    for byte in text.into_iter().chain(*b"\n") {
-        if byte == b'\n' {
-            line.push(b'\r');
-        }
-        line.push(byte);
+/// The `%T` and `*_to_list/1` spelling of the remote pid, port, or reference whose boxed
+/// words are `words`. Its channel is the node name's atom index (`dist_entry_channel_no`).
+fn external_identity_text(cs: &CodeServer, atoms: &AtomTable, words: &[RawWord]) -> Option<String> {
+    let hdr = dreamvm_core_word::HeaderWord(words.first()?.0);
+    if hdr.subtag_raw() != dreamvm_core_word::HDR_EXTERNAL_ID {
+        return None;
     }
-    let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(&line).and_then(|()| stdout.flush());
-    Ok(RawWord::atom(ATOM_TRUE))
-}
-
-/// `erts_internal:term_to_string/1,2` (`bif.c` `erts_internal_term_to_string_2`): the
-/// printer's bytes as a list of integers, under a limit that is a small integer strictly
-/// between 1 and `INT_MAX`, or `undefined` (the arity-one default) for `INT_MAX`.
-fn eval_term_to_string(
-    env: &mut InterpTurnEnv<'_, '_>,
-    atoms: &AtomTable,
-    args_raw: &[RawWord],
-) -> Result<RawWord, CoreBifFailure> {
-    let limit = args_raw
-        .get(1)
-        .copied()
-        .unwrap_or(RawWord::atom(ATOM_UNDEFINED));
-    let precision = match limit.as_small() {
-        Some(n) if 1 < n && n < crate::term_print::UNBOUNDED => n,
-        _ if limit == RawWord::atom(ATOM_UNDEFINED) => crate::term_print::UNBOUNDED,
-        _ => return Err(CoreBifFailure::Fast(BifErr::BadArg, limit)),
+    let kind = hdr.flags() & 0b11;
+    let w1 = words.get(1)?.0;
+    let ref_parts = dreamvm_core_word::erly_bridge::external_ref_parts(words);
+    let slot = match ref_parts {
+        Some((slot, _, _)) => slot,
+        None => dreamvm_core_word::NodeSlot(hdr.payload() as u32),
     };
-    let text = crate::term_print::print_in_turn(env, atoms, args_raw[0], precision)
-        .map_err(|_| CoreBifFailure::Fast(BifErr::BadArg, args_raw[0]))?;
-    Ok(alloc_ascii_charlist_gc(env, &text))
+    let (node_name, _creation) = cs.nodes.resolve(slot)?;
+    let channel = atoms.intern(&node_name);
+    Some(match (kind, ref_parts) {
+        (dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID, _) => {
+            format!("<{channel}.{}.{}>", w1 as u32, w1 >> 32)
+        }
+        (dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT, _) => format!("#Port<{channel}.{w1}>"),
+        (_, Some((_, ids, len))) => {
+            let mut text = format!("#Ref<{channel}");
+            for id in ids.iter().take(len).rev() {
+                text.push_str(&format!(".{id}"));
+            }
+            text.push('>');
+            text
+        }
+        _ => return None,
+    })
 }
 
 /// Encodes `args_raw[0]` with the options in `args_raw[1]` (when `arity == 2`) as
@@ -7713,11 +7684,34 @@ fn eval_binary_to_term_core(
                 local_id: &local_vm_id,
                 cold_table: env.code_server.map(|cs| &cs.resources),
             };
-            dreamvm_etf::core_wire::binary_to_term_to_heap_with_local_funs(
+            // `safe` admits only an active export entry: loaded code's export, a BIF, or an
+            // activated stub (`erts_active_export_entry`). A trusted decode makes a stub
+            // for any other `M:F/A` (`erts_export_get_or_make_stub`).
+            let active_export = |m: u32, f: u32, arity: u32| {
+                u8::try_from(arity).is_ok_and(|arity| {
+                    env.code_server
+                        .is_some_and(|cs| cs.export_entry_active(m, f, arity))
+                        || CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_some()
+                })
+            };
+            let make_stub = |m: u32, f: u32, arity: u32| {
+                if let (Some(cs), Ok(arity)) = (env.code_server, u8::try_from(arity))
+                    && CoreBifRegistry::resolve_atoms(atoms, m, f, arity).is_none()
+                {
+                    cs.make_export_stub(m, f, arity);
+                }
+            };
+            let exports = if opts.safe {
+                dreamvm_core_heap::etf_wire::ExportEntries::Active(&active_export)
+            } else {
+                dreamvm_core_heap::etf_wire::ExportEntries::MakeStub(&make_stub)
+            };
+            dreamvm_etf::core_wire::binary_to_term_to_heap_with_opts(
                 &bytes,
                 h,
                 etf_ctx,
                 opts,
+                Some(exports),
                 local_funs
                     .as_ref()
                     .map(|funs| funs as &dyn dreamvm_core_heap::etf_wire::LocalFunDecoder),
@@ -7748,10 +7742,13 @@ fn eval_binary_to_term_core(
     }
 }
 
-/// A list of the byte values of `s`.
-fn alloc_ascii_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: impl AsRef<[u8]>) -> RawWord {
+fn alloc_ascii_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -> RawWord {
+    alloc_byte_list_gc(env, s.as_bytes())
+}
+
+fn alloc_byte_list_gc(env: &mut InterpTurnEnv<'_, '_>, bytes: &[u8]) -> RawWord {
     let mut list = RawWord::nil();
-    for &b in s.as_ref().iter().rev() {
+    for &b in bytes.iter().rev() {
         list = alloc_cons_gc(env, RawWord::small(i64::from(b)), list);
     }
     list
@@ -9289,9 +9286,7 @@ fn eval_fun_info_or_to_list(
 
     // ERTS `fun_to_list_1` prints the fun with `%T`.
     if fname == "fun_to_list" {
-        let Ok(text) =
-            crate::term_print::print_in_turn(env, atoms, fun_w, crate::term_print::UNBOUNDED)
-        else {
+        let Ok(text) = render_in_turn(env, atoms, fun_w, i64::from(i32::MAX)) else {
             return Err(raise_beam_error(
                 env,
                 pc,
@@ -10533,6 +10528,22 @@ fn eval_finish_loading_bif(
         return Ok(alloc_tuple_gc(env, &[dup_tag, list_restored]));
     }
 
+    if outcome == Some(dreamvm_core_code::CodeOpOutcome::Loaded) {
+        // This scheduler's code view can lag the commit, and the caller's next call
+        // must reach the new generation: yield until the view has it.
+        if entries
+            .iter()
+            .any(|&(_, mod_a, _, _, _)| cs.has_pending_on_load(mod_a))
+        {
+            cs.record_code_op_outcome(env.self_pid.0, dreamvm_core_code::CodeOpOutcome::Loaded);
+            *env.pc = pc as u32;
+            *env.reductions_left = 0;
+            *reds = 0;
+            return Err(Err(TurnOutcome::YIELD));
+        }
+        consume_all(&ids);
+        return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
+    }
     // The last image is staged with its `on_load` function still to run, which the caller
     // does (`erlang:call_on_load_function/1`) before `finish_after_on_load/2`.
     if outcome == Some(dreamvm_core_code::CodeOpOutcome::OnLoadPending)
@@ -10601,7 +10612,10 @@ fn eval_finish_loading_bif(
     Ok(RawWord::atom(dreamvm_core_word::ATOM_OK))
 }
 
-fn alloc_flatmap_gc(env: &mut InterpTurnEnv<'_, '_>, pairs: &[(RawWord, RawWord)]) -> RawWord {
+pub(crate) fn alloc_flatmap_gc(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pairs: &[(RawWord, RawWord)],
+) -> RawWord {
     let map_opt = env
         .heap
         .with_heap_mut(|h| dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, pairs));
@@ -11076,6 +11090,10 @@ fn try_eval_host_boot_bif(
                 )))
             }
         }
+        // OTP `beam_bif_load.c` `code_get_debug_info_1`: `badarg` for a non-atom or
+        // an unloaded module, `none` without a debug table, and otherwise the items
+        // an instrumented `debug_line` located, `[]` for a module loaded without
+        // line-breakpoint instrumentation.
         ("code", "get_debug_info", 1) => {
             // `Some(Some(list))` for a debug table, `Some(None)` for none.
             let loaded_debug = env.regs[0].as_atom().and_then(|m_atom| {
@@ -11649,4 +11667,38 @@ pub fn has_unreceived_signals(
 ) -> bool {
     kctx.and_then(|k| k.dir.slot_for_pid(pid))
         .is_some_and(|slot| slot.has_pending_signals())
+}
+
+/// An atom as ERTS `%T` prints it (`erl_printf_term.c`): bare when it starts with a Latin-1
+/// lowercase letter and continues with Latin-1 alphanumerics or `_`, otherwise quoted.
+pub(crate) fn erts_print_atom(name: &str) -> String {
+    let lower =
+        |c: char| c.is_ascii_lowercase() || ('\u{df}'..='\u{ff}').contains(&c) && c != '\u{f7}';
+    let upper =
+        |c: char| c.is_ascii_uppercase() || ('\u{c0}'..='\u{de}').contains(&c) && c != '\u{d7}';
+    let mut chars = name.chars();
+    let bare = chars.next().is_some_and(lower)
+        && chars.all(|c| c.is_ascii_digit() || lower(c) || upper(c) || c == '_');
+    if bare {
+        return name.to_owned();
+    }
+    let mut out = String::from("'");
+    for c in name.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{b}' => out.push_str("\\v"),
+            c if (c as u32) < 32 || (128..=159).contains(&(c as u32)) => {
+                out.push_str(&format!("\\{:03o}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }

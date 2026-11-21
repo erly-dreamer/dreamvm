@@ -1491,6 +1491,17 @@ pub fn try_eval_kernel_bif<'code>(
         ("spawn_opt", 2) => {
             let fun_w = env.regs[0];
             let opts_w = env.regs[1];
+            // `erlang:spawn_opt/2` takes a fun before it reads the options
+            // (`badarg_with_info([F, O])`, erlang.erl).
+            if !is_callable_fun(env.heap, fun_w) {
+                return Some(Err(crate::beam_ops::raise_bif_cause(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_BADARG),
+                    None,
+                )));
+            }
             let Some((do_link, do_mon, mon_tag, mem_opts, y_cap)) = parse_spawn_opts(
                 env,
                 opts_w,
@@ -3029,6 +3040,170 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
         ("dreamvm_internal", "boot_started", 0) => {
             env.code_server?.set_boot_started();
             Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
+        }
+        // `dreamvm_net_kernel:init/1`, between the `epmd_module`'s
+        // `listen_port_please/2` and `register_node/3`: binds the pending node's
+        // listener on the first free port of `First..Last` and answers
+        // `{ok, Port} | {error, Reason}`, as `inet_tcp_dist:listen_loop/4` does.
+        ("dreamvm_internal", "listen_distribution", 2) => {
+            let port = |w: RawWord| w.as_small().and_then(|p| u16::try_from(p).ok());
+            let (Some(first), Some(last)) = (port(env.regs[0]), port(env.regs[1])) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let bound = match kctx.dir.subsystems() {
+                Some(subs) => subs.dist_listen(first, last, atoms),
+                None => Err(atoms.intern("not_supported")),
+            };
+            Some(Ok(match bound {
+                Ok(port) => alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(ATOM_OK), RawWord::small(i64::from(port))],
+                ),
+                Err(reason) => {
+                    alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), RawWord::atom(reason)])
+                }
+            }))
+        }
+        // `dreamvm_net_kernel:init/1` once the `epmd_module`'s `register_node/3`
+        // answered `{ok, Creation}`: names the node and starts accepting, as
+        // `net_kernel`'s `set_node/2` and `Mod:accept/1` do. Answers
+        // `ok | {error, Reason}`.
+        ("dreamvm_internal", "publish_distribution", 1) => {
+            let Some(creation) = env.regs[0].as_small().and_then(|c| u32::try_from(c).ok()) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let published = match kctx.dir.subsystems() {
+                Some(subs) => subs.dist_publish(creation, atoms),
+                None => Err(atoms.intern("not_supported")),
+            };
+            Some(Ok(match published {
+                Ok(()) => RawWord::atom(ATOM_OK),
+                Err(reason) => {
+                    alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), RawWord::atom(reason)])
+                }
+            }))
+        }
+        // `dreamvm_net_kernel`'s answer to a handshake's cookie request:
+        // `{cookie, Cookie}`, `invalid`, `absent`, `unavailable` or `default`.
+        ("dreamvm_internal", "cookie_reply", 2) => {
+            let Some(req_id) = env.regs[0].as_small().and_then(|i| u64::try_from(i).ok()) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let reply_w = env.regs[1];
+            let cookie_atom = env
+                .heap
+                .with_turn_read(reply_w, |read, bw| {
+                    if read.tuple_arity(bw)? != 2 {
+                        return None;
+                    }
+                    (read.tuple_element_1based(bw, 1)?.as_atom()? == atoms.intern("cookie"))
+                        .then(|| read.tuple_element_1based(bw, 2)?.as_atom())
+                        .flatten()
+                })
+                .flatten();
+            use dreamvm_core_actor::kernel::CoreCookieReply;
+            let reply = match (
+                cookie_atom,
+                reply_w.as_atom().and_then(|a| atoms.resolve(a)),
+            ) {
+                (Some(cookie), _) => {
+                    CoreCookieReply::Cookie(atoms.resolve(cookie).unwrap_or_default())
+                }
+                (None, Some(kind)) if kind == "invalid" => CoreCookieReply::Invalid,
+                (None, Some(kind)) if kind == "absent" => CoreCookieReply::Absent,
+                (None, Some(kind)) if kind == "unavailable" => CoreCookieReply::Unavailable,
+                (None, Some(kind)) if kind == "default" => CoreCookieReply::Default,
+                _ => {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )));
+                }
+            };
+            if let Some(subs) = kctx.dir.subsystems() {
+                subs.dist_cookie_reply(req_id, reply);
+            }
+            Some(Ok(RawWord::atom(ATOM_OK)))
+        }
+        // `dreamvm_net_kernel`'s answer to a dial's address request: `{ok, Ip, Port}`
+        // with an IPv4 or IPv6 address tuple, or `error`.
+        ("dreamvm_internal", "address_reply", 2) => {
+            let Some(req_id) = env.regs[0].as_small().and_then(|i| u64::try_from(i).ok()) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            let reply_w = env.regs[1];
+            let address = env
+                .heap
+                .with_turn_read(reply_w, |read, bw| {
+                    if read.tuple_arity(bw)? != 3
+                        || read.tuple_element_1based(bw, 1)?.raw() != RawWord::atom(ATOM_OK)
+                    {
+                        return None;
+                    }
+                    let ip_w = read.tuple_element_1based(bw, 2)?;
+                    let port =
+                        u16::try_from(read.tuple_element_1based(bw, 3)?.raw().as_small()?).ok()?;
+                    let part = |i: usize| read.tuple_element_1based(ip_w, i)?.raw().as_small();
+                    let ip = match read.tuple_arity(ip_w)? {
+                        4 => {
+                            let mut octets = [0u8; 4];
+                            for (i, o) in octets.iter_mut().enumerate() {
+                                *o = u8::try_from(part(i + 1)?).ok()?;
+                            }
+                            std::net::IpAddr::from(octets)
+                        }
+                        8 => {
+                            let mut segments = [0u16; 8];
+                            for (i, g) in segments.iter_mut().enumerate() {
+                                *g = u16::try_from(part(i + 1)?).ok()?;
+                            }
+                            std::net::IpAddr::from(segments)
+                        }
+                        _ => return None,
+                    };
+                    Some(std::net::SocketAddr::new(ip, port))
+                })
+                .flatten();
+            if address.is_none() && reply_w.as_atom() != Some(ATOM_ERROR) {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            if let Some(subs) = kctx.dir.subsystems() {
+                subs.dist_address_reply(req_id, address);
+            }
+            Some(Ok(RawWord::atom(ATOM_OK)))
         }
         ("dreamvm_internal", "stop_distribution", 0) => {
             let stopped = kctx.dir.subsystems().is_some_and(|s| s.dist_stop());
@@ -6616,10 +6791,20 @@ pub type CustomBeamRunner = Box<
 
 pub type CustomBeamFactory = Arc<dyn Fn() -> CustomBeamRunner + Send + Sync>;
 
+/// A pool scheduler's subscription to the pool's published `CodeServer`.
+struct CodePublication {
+    latest: Arc<RwLock<Arc<CodeServer>>>,
+    version: Arc<AtomicU64>,
+    /// The version `SchedulerShard::code_server` holds.
+    seen: u64,
+}
+
 pub struct SchedulerShard {
     pub sched_id: u16,
     pub dir: Arc<PidSlotDirectory>,
     pub code_server: Arc<CodeServer>,
+    /// Set for a pool scheduler, whose `code_server` follows the pool's publication.
+    code_publication: Option<CodePublication>,
     pub atoms: Arc<AtomTable>,
     pub flight_ring: Arc<FlightRing>,
     pub default_gates: Arc<AtomicU32>,
@@ -6694,6 +6879,7 @@ impl SchedulerShard {
             sched_id,
             dir,
             code_server,
+            code_publication: None,
             atoms,
             flight_ring,
             default_gates,
@@ -7721,6 +7907,19 @@ impl SchedulerShard {
         self.step_one_turn_with(reduction_budget, None)
     }
 
+    /// Adopts the pool's latest published `CodeServer` when it has changed.
+    fn refresh_code_view(&mut self) {
+        let Some(publication) = &mut self.code_publication else {
+            return;
+        };
+        let version = publication.version.load(Ordering::Acquire);
+        if version != publication.seen {
+            self.code_server =
+                Arc::clone(&publication.latest.read().unwrap_or_else(|e| e.into_inner()));
+            publication.seen = version;
+        }
+    }
+
     pub fn step_one_turn_with<'a>(
         &mut self,
         reduction_budget: u32,
@@ -7742,6 +7941,9 @@ impl SchedulerShard {
         }
         shard_stats.begin_turn(self.run_queue.len());
         self.drain_signals_for_slot(slot_idx);
+        // A message just drained may follow a code change another scheduler published, such as
+        // the code server's reply to a load: the turn must see that code.
+        self.refresh_code_view();
 
         let (pid, outcome, self_term) = {
             let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) else {
@@ -9494,9 +9696,6 @@ impl SimCluster {
                     let staged = self.mutate_code_server(|cs| {
                         cs.stage_on_load(code_mod, RawWord::nil()).is_ok()
                     });
-                    if staged {
-                        self.code_server.set_deferred_on_load(mod_atom, true);
-                    }
                     if staged && let Some(caller) = caller {
                         self.code_server.record_code_op_outcome(
                             caller,
@@ -9558,7 +9757,6 @@ impl SimCluster {
                     caller,
                     keep,
                 } => {
-                    self.code_server.set_deferred_on_load(module, false);
                     let committed =
                         keep && self.mutate_code_server(|cs| cs.commit_on_load(module).is_ok());
                     if !committed {
@@ -10292,7 +10490,11 @@ impl MultiSchedulerPool {
                         gates_c,
                         Some(Arc::clone(&results_c)),
                     );
-                    let mut local_cs_ver = 1u64;
+                    shard.code_publication = Some(CodePublication {
+                        latest: Arc::clone(&latest_cs_c),
+                        version: Arc::clone(&cs_ver_c),
+                        seen: 1,
+                    });
                     let mut local_factory_ver = 0u64;
                     let mut local_subs_epoch = 0u64;
                     let mut local_runner: Option<CustomBeamRunner> = None;
@@ -10317,21 +10519,10 @@ impl MultiSchedulerPool {
                             local_factory_ver = fv;
                         }
 
-                        let cv = cs_ver_c.load(Ordering::Acquire);
-                        if cv != local_cs_ver {
-                            shard.code_server =
-                                Arc::clone(&latest_cs_c.read().unwrap_or_else(|e| e.into_inner()));
-                            local_cs_ver = cv;
-                        }
+                        shard.refresh_code_view();
 
                         if dir_c.shards[i].has_pending_code_events() {
-                            let cv2 = cs_ver_c.load(Ordering::Acquire);
-                            if cv2 != local_cs_ver {
-                                shard.code_server = Arc::clone(
-                                    &latest_cs_c.read().unwrap_or_else(|e| e.into_inner()),
-                                );
-                                local_cs_ver = cv2;
-                            }
+                            shard.refresh_code_view();
                             code_ev_buf.clear();
                             dir_c.shards[i].drain_code_events(&mut code_ev_buf);
                             for &(kind, mod_atom, flag) in &code_ev_buf {
@@ -10396,7 +10587,6 @@ impl MultiSchedulerPool {
                         if needs_code_service {
                             pool_service_code_traps(
                                 &mut shard,
-                                &mut local_cs_ver,
                                 &dir_c,
                                 &atoms_c,
                                 &latest_cs_c,
@@ -10979,7 +11169,6 @@ impl ActiveOnLoad {
 #[allow(clippy::too_many_arguments)]
 fn pool_service_code_traps(
     shard: &mut SchedulerShard,
-    local_cs_ver: &mut u64,
     dir: &Arc<PidSlotDirectory>,
     atoms: &Arc<AtomTable>,
     latest_cs: &Arc<RwLock<Arc<CodeServer>>>,
@@ -11037,7 +11226,6 @@ fn pool_service_code_traps(
                     .stage_on_load(code_mod, RawWord::nil())
                     .is_ok()
                 {
-                    working_cs.set_deferred_on_load(mod_atom, true);
                     cs_mutated = true;
                     if let Some(caller) = caller {
                         working_cs.record_code_op_outcome(
@@ -11113,7 +11301,6 @@ fn pool_service_code_traps(
                 keep,
             } => {
                 let cs_mut = Arc::make_mut(&mut working_cs);
-                cs_mut.set_deferred_on_load(module, false);
                 let committed = keep && cs_mut.commit_on_load(module).is_ok();
                 if !committed {
                     cs_mut.abort_on_load(module);
@@ -11220,13 +11407,11 @@ fn pool_service_code_traps(
         *latest_cs.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&working_cs);
         let new_ver = cs_ver.fetch_add(1, Ordering::AcqRel) + 1;
         shard.code_server = Arc::clone(&working_cs);
-        *local_cs_ver = new_ver;
-    } else {
-        let cur_ver = cs_ver.load(Ordering::Acquire);
-        if cur_ver != *local_cs_ver {
-            shard.code_server = Arc::clone(&working_cs);
-            *local_cs_ver = cur_ver;
+        if let Some(publication) = &mut shard.code_publication {
+            publication.seen = new_ver;
         }
+    } else {
+        shard.refresh_code_view();
     }
 
     for (sched_id, owner_pid, slot_idx, mod_atom, pend_id, epc) in pending_on_load_spawns {
