@@ -890,6 +890,31 @@ impl CoreSubsystemHooks for NodeVmHooks {
         self.node().is_some()
     }
 
+    fn dist_remote_monitor_target(&self, mon_ref_id: u64) -> Option<DetachedTerm> {
+        let (peer, target) = lock_any(&self.remote_monitors).get(&mon_ref_id).cloned()?;
+        let mut slab = dreamvm_core_heap::etf_wire::DetachedEtfSlab::new();
+        let root = match target {
+            CoreMonitorTarget::Pid {
+                node_slot,
+                packed_id_serial,
+            } => crate::core_node::alloc_external_pid_into_slab(
+                &mut slab,
+                node_slot,
+                packed_id_serial,
+            ),
+            CoreMonitorTarget::RegisteredName { name_atom } => crate::core_node::alloc_slab_tuple(
+                &mut slab,
+                &[
+                    RawWord::atom(name_atom),
+                    RawWord::atom(self.dist.atoms.intern(peer.as_str())),
+                ],
+            ),
+        };
+        Some(dreamvm_distribution::core_dist::detached_slab_to_term(
+            slab, root,
+        ))
+    }
+
     fn dist_dynamic_node_name(&self) -> bool {
         self.node().is_some_and(|node| node.has_dynamic_name())
     }

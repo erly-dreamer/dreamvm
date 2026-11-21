@@ -5964,8 +5964,8 @@ fn enqueue_named_noproc_down(
 
 /// `process_info(_, monitors)`: `{process | port, Id}` for each monitor this process
 /// holds, or `{process | port, {Name, Node}}` for one created by registered name
-/// (`ERTS_PI_IX_MONITORS` in erl_bif_info.c), newest first. Socket and remote
-/// monitors are not listed.
+/// (`ERTS_PI_IX_MONITORS` in erl_bif_info.c), newest first. A remote monitor lists
+/// its remote pid or `{Name, Node}`. Socket monitors are not listed.
 fn process_info_monitors(env: &mut InterpTurnEnv<'_, '_>, kctx: &KernelTurnCtx<'_>) -> RawWord {
     let held: Vec<OriginMonitor> = env
         .cold_suspended
@@ -5973,7 +5973,11 @@ fn process_info_monitors(env: &mut InterpTurnEnv<'_, '_>, kctx: &KernelTurnCtx<'
         .map(|c| {
             c.outbound_monitors
                 .iter()
-                .filter(|m| m.target.as_pid().is_some() || m.target.as_port().is_some())
+                .filter(|m| {
+                    m.target.as_pid().is_some()
+                        || m.target.as_port().is_some()
+                        || m.target == RawWord::NIL
+                })
                 .copied()
                 .collect()
         })
@@ -5987,6 +5991,21 @@ fn process_info_monitors(env: &mut InterpTurnEnv<'_, '_>, kctx: &KernelTurnCtx<'
             RawWord::atom(ATOM_PROCESS)
         };
         // Each allocation may collect; keep the list built so far rooted.
+        if m.target == RawWord::NIL {
+            let Some(remote) = kctx
+                .dir
+                .subsystems()
+                .and_then(|s| s.dist_remote_monitor_target(m.monitor_ref))
+            else {
+                continue;
+            };
+            env.saved_words.push(list);
+            let id = remote.materialize_into(env.heap);
+            let entry = alloc_tuple_gc(env, &[RawWord::atom(ATOM_PROCESS), id]);
+            let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+            list = alloc_cons_gc(env, entry, tail);
+            continue;
+        }
         env.saved_words.push(list);
         let id = if m.name == 0 {
             m.target

@@ -5030,7 +5030,7 @@ fn read_external_pid_from_source(
     Ok((slot, id_ser))
 }
 
-fn alloc_external_pid_into_slab(
+pub(crate) fn alloc_external_pid_into_slab(
     slab: &mut DetachedEtfSlab,
     slot: NodeSlot,
     packed_id_serial: u64,
@@ -5042,7 +5042,7 @@ fn alloc_external_pid_into_slab(
     RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
 }
 
-fn alloc_slab_tuple(slab: &mut DetachedEtfSlab, elems: &[RawWord]) -> RawWord {
+pub(crate) fn alloc_slab_tuple(slab: &mut DetachedEtfSlab, elems: &[RawWord]) -> RawWord {
     if elems.is_empty() {
         return RawWord::EMPTY_TUPLE;
     }

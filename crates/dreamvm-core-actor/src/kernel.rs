@@ -1864,6 +1864,16 @@ pub trait CoreSubsystemHooks: Send + Sync {
         false
     }
 
+    /// What a remote monitor `mon_ref_id` watches, as `process_info(_, monitors)`
+    /// lists it: the remote pid, or `{Name, Node}` for one made by name. `None`
+    /// when no such monitor is armed.
+    fn dist_remote_monitor_target(&self, mon_ref_id: u64) -> Option<DetachedTerm> {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_remote_monitor_target(mon_ref_id);
+        }
+        None
+    }
+
     /// `erlang:is_alive/0`.
     fn dist_is_alive(&self) -> bool {
         if let Some(delegate) = self.dist_delegate() {
