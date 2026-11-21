@@ -377,7 +377,7 @@ pub enum CoreDistEvent {
         /// The requester's group leader, which the child runs under.
         group_leader: DetachedTerm,
         /// The requester's token for a `DOP_SPAWN_REQUEST_TT`.
-        seq_trace: Option<InboundSpawnSeqTrace>,
+        seq_trace: Option<Box<InboundSpawnSeqTrace>>,
     },
     /// `DOP_SPAWN_REPLY` (31 / 32) received and delivered as `{spawn_reply, ReqRef, ok | error, Result}`.
     SpawnReply {
@@ -2454,10 +2454,10 @@ impl CoreDistPeer {
                                 )?);
                             }
                             let request_w = alloc_slab_tuple(&mut req_slab, &fields);
-                            Some(InboundSpawnSeqTrace {
+                            Some(Box::new(InboundSpawnSeqTrace {
                                 token,
                                 request: detached_slab_to_term(req_slab, request_w),
-                            })
+                            }))
                         }
                         None => None,
                     };

@@ -3878,7 +3878,7 @@ fn process_inbound_rx_buf(
                             opts,
                             &arg_list,
                             group_leader,
-                            seq_trace.as_ref(),
+                            seq_trace.as_deref(),
                         );
                     } else {
                         shared.push_node_event(CoreNodeEvent::SpawnRequest {
