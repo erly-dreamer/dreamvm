@@ -99,10 +99,11 @@ pub(crate) fn decode(
         5 => {
             let (&len, path) = rest.split_first().ok_or("einval")?;
             let path = path.get(..usize::from(len)).ok_or("einval")?;
-            let addr = if path.first() == Some(&0) {
-                SocketAddrUnix::new_abstract_name(&path[1..])
-            } else {
-                SocketAddrUnix::new(path)
+            // An empty path is the bare family, which `bind` autobinds.
+            let addr = match path.split_first() {
+                None => Ok(SocketAddrUnix::new_unnamed()),
+                Some((0, name)) => SocketAddrUnix::new_abstract_name(name),
+                Some(_) => SocketAddrUnix::new(path),
             }
             .map_err(|_| "einval")?;
             Ok((addr.into(), 2 + usize::from(len)))

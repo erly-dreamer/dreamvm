@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 538
+budget_secs = 884
 
 [[suite]]
 name = "gen_udp_SUITE.erl"
@@ -42,7 +42,7 @@ name = "gen_udp_SUITE.erl"
 "connect" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
-"implicit_inet6" = "skipped"
+"implicit_inet6" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "local_abstract" = "ok"
@@ -57,7 +57,7 @@ name = "gen_udp_SUITE.erl"
 "otp_18323_open" = "ok"
 "otp_18323_opts_processing" = "ok"
 "otp_19332" = "skipped"
-"otp_19357_open_with_ipv6_option" = "skipped"
+"otp_19357_open_with_ipv6_option" = "ok"
 "otp_20102" = "ok"
 "read_packets" = "ok"
 "reconnect" = "ok"
@@ -82,16 +82,16 @@ name = "gen_udp_SUITE.erl"
 "socket_monitor2_manys" = "ok"
 "t_kernel_options" = "ok"
 "t_module_open" = "ok"
-"t_simple_link_local_sockaddr_in6_send_recv" = "skipped"
+"t_simple_link_local_sockaddr_in6_send_recv" = "ok"
 "t_simple_link_local_sockaddr_in_send_recv" = "skipped"
-"t_simple_local_sockaddr_in6_send_recv" = "skipped"
+"t_simple_local_sockaddr_in6_send_recv" = "ok"
 "t_simple_local_sockaddr_in_send_recv" = "ok"
 
 [suite.dream]
 "active_n" = "ok"
 "bad_address" = "ok"
 "binary_passive_recv" = "ok"
-"buffer_size" = "failed"
+"buffer_size" = "ok"
 "connect" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
@@ -99,33 +99,33 @@ name = "gen_udp_SUITE.erl"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "local_abstract" = "failed"
-"local_basic" = "failed"
-"local_basic_binary" = "failed"
-"local_fdopen" = "failed"
-"local_fdopen_unbound" = "failed"
-"local_unbound" = "failed"
-"max_buffer_size" = "failed"
+"local_basic" = "ok"
+"local_basic_binary" = "ok"
+"local_fdopen" = "ok"
+"local_fdopen_unbound" = "ok"
+"local_unbound" = "ok"
+"max_buffer_size" = "ok"
 "open_fd" = "failed"
-"otp_17492" = "failed"
+"otp_17492" = "ok"
 "otp_18323_open" = "ok"
 "otp_18323_opts_processing" = "ok"
 "otp_19332" = "skipped"
-"otp_19357_open_with_ipv6_option" = "skipped"
+"otp_19357_open_with_ipv6_option" = "ok"
 "otp_20102" = "ok"
 "read_packets" = "failed"
-"reconnect" = "failed"
+"reconnect" = "ok"
 "recv_close" = "ok"
 "recv_poll_after_active_once" = "ok"
-"recvtclass" = "failed"
-"recvtos" = "failed"
-"recvtosttl" = "failed"
-"recvttl" = "failed"
+"recvtclass" = "ok"
+"recvtos" = "ok"
+"recvtosttl" = "ok"
+"recvttl" = "ok"
 "send_to_closed" = "ok"
 "send_to_empty" = "ok"
-"sendtclass" = "failed"
-"sendtos" = "failed"
-"sendtosttl" = "failed"
-"sendttl" = "failed"
+"sendtclass" = "ok"
+"sendtos" = "ok"
+"sendtosttl" = "ok"
+"sendttl" = "ok"
 "socket_monitor1" = "ok"
 "socket_monitor1_demon_after" = "ok"
 "socket_monitor1_manyc" = "ok"
@@ -134,11 +134,11 @@ name = "gen_udp_SUITE.erl"
 "socket_monitor2_manyc" = "ok"
 "socket_monitor2_manys" = "ok"
 "t_kernel_options" = "failed"
-"t_module_open" = "failed"
-"t_simple_link_local_sockaddr_in6_send_recv" = "skipped"
+"t_module_open" = "ok"
+"t_simple_link_local_sockaddr_in6_send_recv" = "ok"
 "t_simple_link_local_sockaddr_in_send_recv" = "skipped"
-"t_simple_local_sockaddr_in6_send_recv" = "skipped"
-"t_simple_local_sockaddr_in_send_recv" = "failed"
+"t_simple_local_sockaddr_in6_send_recv" = "ok"
+"t_simple_local_sockaddr_in_send_recv" = "ok"
 
 # What DREAM SAID about each case it did not pass, normalised.
 #
@@ -162,92 +162,26 @@ name = "gen_udp_SUITE.erl"
 # readable reason at all. An absent reason is never a difference.
 
 [suite.dream_reason]
-"buffer_size" = """
-failed:{test_case_failed,{reply_mismatch,3,correct,[truncated,emsgsize,timeout],9472,{ok,[{sndbuf,19456},{recbuf,18432}]}}},[{gen_udp_SUITE,buffer_size_client,670},{gen_udp_SUITE,do_buffer_size,606},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
 "implicit_inet6" = """
-skipped: "Can not look up IPv6 address: nxdomain"
+skipped: "Got link local IPv6 address: fe80::5b2f:ac69:da2d:f17b"
 """
 "local_abstract" = """
-failed:{{badmatch,{error,einval}},[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2134}]},{gen_udp_SUITE,do_local_abstract,1,[{file,"gen_udp_SUITE.erl"},{line,2119}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,local_handshake,2134},{gen_udp_SUITE,do_local_abstract,2119},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"local_basic" = """
-failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,do_local_basic,2,[{file,"gen_udp_SUITE.erl"},{line,1991}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,local_handshake,2137},{gen_udp_SUITE,do_local_basic,1991},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"local_basic_binary" = """
-failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,do_local_basic,2,[{file,"gen_udp_SUITE.erl"},{line,1991}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,local_handshake,2137},{gen_udp_SUITE,do_local_basic,1991},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"local_fdopen" = """
-failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_local_fdopen,1,[{file,"gen_udp_SUITE.erl"},{line,2040}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_socket,getopts,644},{gen_udp_SUITE,do_local_fdopen,2040},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"local_fdopen_unbound" = """
-failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_local_fdopen_unbound,1,[{file,"gen_udp_SUITE.erl"},{line,2085}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_socket,getopts,644},{gen_udp_SUITE,do_local_fdopen_unbound,2085},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"local_unbound" = """
-failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,local_unbound,1,[{file,"gen_udp_SUITE.erl"},{line,2010}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,local_handshake,2137},{gen_udp_SUITE,local_unbound,2010},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"max_buffer_size" = """
-failed:{test_case_failed,{unexpected_buffer_size,1048576}},[{gen_udp_SUITE,do_max_buffer_size,854},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed:{{not_ok,{error,eaddrinuse}},[{gen_udp_SUITE,do_local_abstract,1,[{file,"gen_udp_SUITE.erl"},{line,2114}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,do_local_abstract,2114},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "open_fd" = """
-failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_open_fd,1,[{file,"gen_udp_SUITE.erl"},{line,1253}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_socket,getopts,644},{gen_udp_SUITE,do_open_fd,1253},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"otp_17492" = """
-failed:{test_case_failed,{invalid_closed_info,#{states =>[closed]}}},[{gen_udp_SUITE,do_otp_17492,3024},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed:{test_case_failed,[[91,[[123,["udp",44,"#Port<pid>",44,[123,["127",44,"0",44,"0",44,"1"],125],44,"48439",44,[91,["68",44,"101",44,"116",44,"32",44,"103",44,"246",44,"114",44,"32",44,"111",44,"110",44,"116",44,"32",44,"110",44,"228",44,"114",44,"32",44,"107",44,"110",44,"111",44,"112",44,"112",44,"97",44,"114",44,"32",44,"98",44,"114",44,"105",44,"115",44,"116",44,"97",44,"46",44,"32",44,"86",44,"97",44,"114",44,"102",44,"246",44,"114",44,"32",44,"115",44,"107",44,"117",44,"108",44,"108",44,"101",44,"32",44,"97",44,"110",44,"110",44,"97",44,"114",44,"115",44,"32",44,"118",44,"229",44,"114",44,"101",44,"110",44,"32",44,"116",44,"118",44,"101",44,"107",44,"97",44,"63"],93]],125]],93]]},[{gen_udp_SUITE,do_open_fd,1321},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "otp_19332" = """
 skipped: "Is not running in a Docker"
 """
-"otp_19357_open_with_ipv6_option" = """
-skipped: "IPv6 Not Supported"
-"""
 "read_packets" = """
 failed: testcase_aborted_or_killed,unknown_location
 """
-"reconnect" = """
-failed:{test_case_failed,{extern_reconnect,einval}},[{gen_udp_SUITE,do_reconnect,2325},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"recvtclass" = """
-failed:{test_case_failed,{unexpected_opts,{[{recvtclass,true},{tclass,0}],[{recvtclass,true},{tclass,224}]}}},[{gen_udp_SUITE,test_recv_opts,1765},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"recvtos" = """
-failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"recvtosttl" = """
-failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"recvttl" = """
-failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"sendtclass" = """
-failed:{test_case_failed,{unexpected_opts,{[{recvtclass,true},{tclass,0}],[{recvtclass,true},{tclass,224}]}}},[{gen_udp_SUITE,test_recv_opts,1765},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"sendtos" = """
-failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1817},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"sendtosttl" = """
-failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1817},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"sendttl" = """
-failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1817},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
 "t_kernel_options" = """
-failed:{unexpected_success,[{buffer,12345},{recbuf,54321}],[{buffer,9216},{recbuf,212992}]},[{gen_udp_SUITE,do_kernel_options,3495},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"t_module_open" = """
-failed:{notification_timeout,{open,2}},[{gen_udp_SUITE,do_t_module_await_notification,3867},{gen_udp_SUITE,do_t_module_open2,3843},{gen_udp_SUITE,do_t_module_open,3807},{gen_udp_SUITE,do_t_module_open,3783},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-"t_simple_link_local_sockaddr_in6_send_recv" = """
-skipped: "IPv6 Not Supported"
+failed: testcase_aborted_or_killed,unknown_location
 """
 "t_simple_link_local_sockaddr_in_send_recv" = """
 skipped: "No link local address"
-"""
-"t_simple_local_sockaddr_in6_send_recv" = """
-skipped: "IPv6 Not Supported"
-"""
-"t_simple_local_sockaddr_in_send_recv" = """
-failed:{unexpected_server_failure,{open_failure,{error,badarg,[{gen_udp_SUITE,'-do_simple_sockaddr_send_recv/2-fun-0-',2,[{file,"gen_udp_SUITE.erl"},{line,3160}]}]}}},[{gen_udp_SUITE,do_simple_sockaddr_send_recv,3291},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
@@ -268,35 +202,14 @@ failed:{unexpected_server_failure,{open_failure,{error,badarg,[{gen_udp_SUITE,'-
 # whole text.
 
 [[suite.divergence]]
-case = "buffer_size"
+case = "implicit_inet6"
 otp = "ok"
-dream = "failed"
+dream = "skipped"
 otp_reason = """
 ok
 """
 dream_reason = """
-failed:{test_case_failed,{reply_mismatch,3,correct,[truncated,emsgsize,timeout],9472,{ok,[{sndbuf,19456},{recbuf,18432}]}}},[{gen_udp_SUITE,buffer_size_client,670},{gen_udp_SUITE,do_buffer_size,606},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "implicit_inet6"
-otp = "skipped"
-dream = "skipped"
-otp_reason = """
-skipped: "Got link local IPv6 address: fe80::2065:2aff:fe06:fb78"
-"""
-dream_reason = """
-skipped: "Can not look up IPv6 address: nxdomain"
+skipped: "Got link local IPv6 address: fe80::5b2f:ac69:da2d:f17b"
 """
 classification = "ADDRESS"
 note = """
@@ -317,133 +230,7 @@ otp_reason = """
 ok
 """
 dream_reason = """
-failed:{{badmatch,{error,einval}},[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2134}]},{gen_udp_SUITE,do_local_abstract,1,[{file,"gen_udp_SUITE.erl"},{line,2119}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_s ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "local_basic"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,do_local_basic,2,[{file,"gen_udp_SUITE.erl"},{line,1991}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_ev ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "local_basic_binary"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,do_local_basic,2,[{file,"gen_udp_SUITE.erl"},{line,1991}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_ev ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "local_fdopen"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_local_fdopen,1,[{file,"gen_udp_SUITE.erl"},{line,2040}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,r ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "local_fdopen_unbound"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_local_fdopen_unbound,1,[{file,"gen_udp_SUITE.erl"},{line,2085}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_ ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "local_unbound"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,local_unbound,1,[{file,"gen_udp_SUITE.erl"},{line,2010}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,local_ha ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "max_buffer_size"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{test_case_failed,{unexpected_buffer_size,1048576}},[{gen_udp_SUITE,do_max_buffer_size,854},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed:{{not_ok,{error,eaddrinuse}},[{gen_udp_SUITE,do_local_abstract,1,[{file,"gen_udp_SUITE.erl"},{line,2114}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ge ...
 """
 classification = "ADDRESS"
 note = """
@@ -464,28 +251,7 @@ otp_reason = """
 ok
 """
 dream_reason = """
-failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_open_fd,1,[{file,"gen_udp_SUITE.erl"},{line,1253}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_te ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "otp_17492"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{test_case_failed,{invalid_closed_info,#{states =>[closed]}}},[{gen_udp_SUITE,do_otp_17492,3024},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed:{test_case_failed,[[91,[[123,["udp",44,"#Port<pid>",44,[123,["127",44,"0",44,"0",44,"1"],125],44,"48439",44,[91,["68",44,"101",44,"116",44,"32",44,"103",44,"246",44,"114",44,"32",44,"111",44,"110",44,"116",44,"32",44,"110",44,"228",44,"114",44,"32",44,"107",44,"110",44,"111",44,"112",44,"112",44,"97",44,"114",44,"32",44,"98",44,"114",44,"105",44,"115",44,"116",44,"97",44,"46",44,"32",44,"86 ...
 """
 classification = "ADDRESS"
 note = """
@@ -520,195 +286,6 @@ ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillar
 """
 
 [[suite.divergence]]
-case = "reconnect"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{test_case_failed,{extern_reconnect,einval}},[{gen_udp_SUITE,do_reconnect,2325},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "recvtclass"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{test_case_failed,{unexpected_opts,{[{recvtclass,true},{tclass,0}],[{recvtclass,true},{tclass,224}]}}},[{gen_udp_SUITE,test_recv_opts,1765},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "recvtos"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,130 ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "recvtosttl"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,130 ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "recvttl"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,130 ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "sendtclass"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{test_case_failed,{unexpected_opts,{[{recvtclass,true},{tclass,0}],[{recvtclass,true},{tclass,224}]}}},[{gen_udp_SUITE,test_recv_opts,1765},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "sendtos"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_op ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "sendtosttl"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_op ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "sendttl"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_op ...
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
 case = "t_kernel_options"
 otp = "ok"
 dream = "failed"
@@ -716,49 +293,7 @@ otp_reason = """
 ok
 """
 dream_reason = """
-failed:{unexpected_success,[{buffer,12345},{recbuf,54321}],[{buffer,9216},{recbuf,212992}]},[{gen_udp_SUITE,do_kernel_options,3495},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "t_module_open"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{notification_timeout,{open,2}},[{gen_udp_SUITE,do_t_module_await_notification,3867},{gen_udp_SUITE,do_t_module_open2,3843},{gen_udp_SUITE,do_t_module_open,3807},{gen_udp_SUITE,do_t_module_open,3783},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
-classification = "ADDRESS"
-note = """
-`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
-1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
-2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
-3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
-4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
-
-ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
-"""
-
-[[suite.divergence]]
-case = "t_simple_local_sockaddr_in_send_recv"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{unexpected_server_failure,{open_failure,{error,badarg,[{gen_udp_SUITE,'-do_simple_sockaddr_send_recv/2-fun-0-',2,[{file,"gen_udp_SUITE.erl"},{line,3160}]}]}}},[{gen_udp_SUITE,do_simple_sockaddr_send_recv,3291},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed: testcase_aborted_or_killed,unknown_location
 """
 classification = "ADDRESS"
 note = """
