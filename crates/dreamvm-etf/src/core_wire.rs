@@ -13,9 +13,9 @@ use std::io::Read;
 use dreamvm_core_heap::etf_wire::{
     DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
     EXT_REF_NODE_SLOT_MASK, EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts,
-    ExportEntries, IovecMark, LocalFunDecoder, LocalFunEncoder, LocalFunWireMeta,
-    MAX_ATOM_CHARACTERS, MAX_BIGINT_BYTES, MAX_ETF_BYTES, MAX_ETF_CONTAINERS, MAX_REF_IDS,
-    RawWordSource, ResolveLocalFunFn, ScalarPair, TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT,
+    IovecMark, LoadedCode, LocalFunEncoder, LocalFunWireMeta, MAX_ATOM_CHARACTERS,
+    MAX_BIGINT_BYTES, MAX_ETF_BYTES, MAX_ETF_CONTAINERS, MAX_REF_IDS, RawWordSource,
+    ResolveLocalFunFn, ScalarPair, TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT,
     TAG_BIT_BINARY_EXT, TAG_EXPORT_EXT, TAG_FLOAT_EXT, TAG_INTEGER_EXT, TAG_LARGE_BIG_EXT,
     TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT, TAG_MAP_EXT, TAG_NEW_FLOAT_EXT, TAG_NEW_FUN_EXT,
     TAG_NEW_PID_EXT, TAG_NEW_PORT_EXT, TAG_NEW_REFERENCE_EXT, TAG_NEWER_REFERENCE_EXT, TAG_NIL_EXT,
@@ -461,8 +461,7 @@ pub fn binary_to_term_to_heap(
         heap,
         ctx,
         CoreBinaryToTermOpts::default(),
-        None,
-        None,
+        LoadedCode::default(),
     )
 }
 
@@ -479,8 +478,7 @@ pub fn binary_to_term_to_heap_with_opts(
     heap: &mut HeapMut<'_>,
     ctx: EtfContext<'_>,
     opts: CoreBinaryToTermOpts,
-    exports: Option<ExportEntries<'_>>,
-    local_funs: Option<&dyn LocalFunDecoder>,
+    code: LoadedCode<'_>,
 ) -> Result<CoreDecodedTerm, CoreEtfErr> {
     let decoded = decode_core_dispatch(bytes, ctx.atoms, opts, |v131_bytes, decode_opts| {
         let res = decode_etf_v131_to_heap_checked(
@@ -491,8 +489,7 @@ pub fn binary_to_term_to_heap_with_opts(
             ctx.local_id,
             ctx.cold_table,
             decode_opts,
-            exports,
-            local_funs,
+            code,
         )?;
         Ok(CoreDecodedTerm {
             root: res.root,
@@ -1357,12 +1354,10 @@ fn encode_term_body_core(
                     out.extend_from_slice(&creation.to_be_bytes());
                     continue;
                 }
-                if let Some((local_port_id, generation)) = w.as_port() {
+                if let Some(number) = w.as_port_number() {
                     out.push(TAG_V4_PORT_EXT);
                     let creation = encode_local_node_core(ctx, opts.local, minor_version, out)?;
-                    let port_id_u64 =
-                        dreamvm_core_heap::etf_wire::local_port_number(generation, local_port_id);
-                    out.extend_from_slice(&port_id_u64.to_be_bytes());
+                    out.extend_from_slice(&number.to_be_bytes());
                     out.extend_from_slice(&creation.to_be_bytes());
                     continue;
                 }

@@ -178,6 +178,25 @@ pub enum ExportEntries<'a> {
     MakeStub(&'a dyn Fn(u32, u32, u32)),
 }
 
+/// The local closure a `NEW_FUN_EXT` becomes in the decoding VM, as its header
+/// flags and target word: given the module atom, fun index, module md5, fun arity
+/// and free-variable count, `Some` when that module instance is loaded with that
+/// lambda.
+pub type LocalFunTarget<'a> = &'a dyn Fn(u32, u32, &[u8; 16], u8, usize) -> Option<(u8, u64)>;
+
+/// What `binary_to_term/1,2` consults of the decoding VM's loaded code.
+#[derive(Clone, Copy, Default)]
+pub struct LoadedCode<'a> {
+    /// `safe` decoding admits only an `EXPORT_EXT` this names
+    /// (`erts_active_export_entry`). `None` admits every export.
+    pub active_export: Option<ActiveExport<'a>>,
+    /// OTP's decoder looks up the fun entry of the named module, md5 and index
+    /// (`erts_put_fun_entry2`), so a decoded fun of loaded code is the fun
+    /// `make_fun` creates there and compares equal to it. `None`, or a module
+    /// instance that is not loaded, keeps the received fun as a wire fun.
+    pub local_fun: Option<LocalFunTarget<'a>>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EtfDecodeOpts {
     pub safe: bool,
@@ -1163,8 +1182,19 @@ fn read_port_cmp_tuple(
     w: RawWord,
     ctx: Option<EtfContext<'_>>,
 ) -> Option<(NodeCmpKey, u64)> {
-    let (node, number) = crate::compare::port_cmp_key(w, src.read_tail(w, TAG_BOXED))?;
-    Some((identity_node_cmp_key(ctx, node), number))
+    if let Some(number) = w.as_port_number() {
+        return Some((resolve_node_cmp_key_local(ctx), number));
+    }
+    let tail = src.read_tail(w, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    let w1 = tail.get(1)?.0;
+    if (hdr & HDR_SUBTAG_MASK) == HDR_EXTERNAL_ID
+        && (HeaderWord(hdr).flags() & 0b11) == EXT_KIND_PORT
+    {
+        let slot = NodeSlot(RawWord::header_payload(hdr) as u32);
+        return Some((resolve_node_cmp_key_slot(ctx, slot), w1));
+    }
+    None
 }
 
 fn read_pid_cmp_tuple(
@@ -1835,7 +1865,7 @@ fn encode_term_body_with_cache(
                     out.extend_from_slice(&creation.to_be_bytes());
                     continue;
                 }
-                if let Some((local_port_id, generation)) = w.as_port() {
+                if let Some(number) = w.as_port_number() {
                     out.push(TAG_V4_PORT_EXT);
                     let creation = encode_local_node(
                         local_id,
@@ -1844,8 +1874,7 @@ fn encode_term_body_with_cache(
                         dist_cache.as_deref_mut(),
                         out,
                     )?;
-                    let port_id_u64 = local_port_number(generation, local_port_id);
-                    out.extend_from_slice(&port_id_u64.to_be_bytes());
+                    out.extend_from_slice(&number.to_be_bytes());
                     out.extend_from_slice(&creation.to_be_bytes());
                     continue;
                 }
@@ -2394,15 +2423,13 @@ pub fn note_iovec_payload(src: &impl RawWordSource, word: RawWord, start: usize,
     });
 }
 
-/// Bits of a local port's wire number: id (32) and generation (14), as OTP numbers
-/// a port, so a peer sees small numbers that order like ours.
-const LOCAL_PORT_NUMBER_BITS: u32 = 46;
+/// OTP's `ERTS_MAX_INTERNAL_PORT_NUMBER` on a 64-bit emulator: the largest
+/// number `dec_term` and `list_to_port/1` accept for a port of this node.
+pub const MAX_INTERNAL_PORT_NUMBER: u64 = (1 << 60) - 1;
 
-/// The wire number of local port `generation`/`local_port_id`. The port's home
-/// scheduler is slot state, not part of the number or the word.
-pub fn local_port_number(generation: u16, local_port_id: u32) -> u64 {
-    (u64::from(generation & 0x3FFF) << 32) | u64::from(local_port_id)
-}
+/// OTP's `ERTS_MAX_INTERNAL_PID_NUMBER`: `dec_pid` rejects a larger number in a
+/// pid of this node.
+const MAX_INTERNAL_PID_NUMBER: u32 = (1 << 28) - 1;
 
 /// Writes this VM's node for a local pid, port or reference and returns the
 /// creation to follow it. A `local` encoding names the node `NIL` with creation
@@ -2562,12 +2589,21 @@ pub fn decode_etf_v131_to_heap(
     opts: EtfDecodeOpts,
 ) -> Result<EtfDecoded, EtfDecodeErr> {
     decode_etf_v131_to_heap_checked(
-        bytes, heap, atoms, nodes, local_id, cold_table, opts, None, None,
+        bytes,
+        heap,
+        atoms,
+        nodes,
+        local_id,
+        cold_table,
+        opts,
+        LoadedCode::default(),
     )
 }
 
-/// [`decode_etf_v131_to_heap`] that resolves each `EXPORT_EXT` through `exports` and
-/// decodes each fun `local_funs` resolves as that local fun.
+/// [`decode_etf_v131_to_heap`] that consults the decoding VM's loaded `code`:
+/// safe decoding (`opts.safe`) also rejects an `EXPORT_EXT` that is not an
+/// active export entry (`dec_term`, `erts_active_export_entry`), and a fun of
+/// loaded code decodes as that code's local closure.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_etf_v131_to_heap_checked(
     bytes: &[u8],
@@ -2577,8 +2613,7 @@ pub fn decode_etf_v131_to_heap_checked(
     local_id: &VmIdentity,
     cold_table: Option<&SharedColdResourceTable>,
     opts: EtfDecodeOpts,
-    exports: Option<ExportEntries<'_>>,
-    local_funs: Option<&dyn LocalFunDecoder>,
+    code: LoadedCode<'_>,
 ) -> Result<EtfDecoded, EtfDecodeErr> {
     let Some((&ver, rest)) = bytes.split_first() else {
         return Err(EtfDecodeErr::Truncated);
@@ -2591,8 +2626,7 @@ pub fn decode_etf_v131_to_heap_checked(
         let mut arena = HeapMutArena {
             heap,
             cold_table,
-            exports,
-            local_funs,
+            code,
         };
         decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)
     };
@@ -2707,7 +2741,7 @@ pub fn decode_dist_body_to_heap(
             heap,
             local_funs: None,
             cold_table: ctx.cold_table,
-            exports,
+            code: LoadedCode::default(),
         };
         let (ctrl, used) = decode_term_body_with_arena(
             body,
@@ -2921,13 +2955,26 @@ trait DecodeArena: RawWordSource {
     fn export_entry(&self, _m_atom: u32, _f_atom: u32, _arity: u32) -> bool {
         true
     }
+    /// The local closure flags and target word of a loaded lambda ([`LocalFunTarget`]).
+    fn local_fun_target(
+        &self,
+        _m_atom: u32,
+        _index: u32,
+        _uniq: &[u8; 16],
+        _arity: u8,
+        _num_free: usize,
+    ) -> Option<(u8, u64)> {
+        None
+    }
+    /// Allocates the local closure [`Self::local_fun_target`] named.
+    fn alloc_local_closure(&mut self, flags: u8, packed: u64, free_vars: &[RawWord]) -> RawWord;
 }
 
 struct HeapMutArena<'a, 'h> {
     heap: &'a mut HeapMut<'h>,
     local_funs: Option<&'a dyn LocalFunDecoder>,
     cold_table: Option<&'a SharedColdResourceTable>,
-    exports: Option<ExportEntries<'a>>,
+    code: LoadedCode<'a>,
 }
 
 /// OTP's canonical large-map trie over `pairs` (unique keys, in map-key order).
@@ -2937,7 +2984,7 @@ pub(crate) fn build_hamt_in_heap(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawW
             heap,
             local_funs: None,
             cold_table: None,
-            exports: None,
+            code: LoadedCode::default(),
         },
         pairs,
     )
@@ -2956,8 +3003,27 @@ impl RawWordSource for HeapMutArena<'_, '_> {
 }
 
 impl DecodeArena for HeapMutArena<'_, '_> {
-    fn export_entry(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool {
-        resolve_export_entry(self.exports, m_atom, f_atom, arity)
+    fn export_active(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool {
+        self.code
+            .active_export
+            .is_none_or(|active| active(m_atom, f_atom, arity))
+    }
+
+    fn local_fun_target(
+        &self,
+        m_atom: u32,
+        index: u32,
+        uniq: &[u8; 16],
+        arity: u8,
+        num_free: usize,
+    ) -> Option<(u8, u64)> {
+        self.code
+            .local_fun
+            .and_then(|target| target(m_atom, index, uniq, arity, num_free))
+    }
+
+    fn alloc_local_closure(&mut self, flags: u8, packed: u64, free_vars: &[RawWord]) -> RawWord {
+        self.heap.alloc_closure(flags, packed, free_vars)
     }
 
     fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
@@ -3248,6 +3314,16 @@ impl RawWordSource for DetachedSlabArena<'_> {
 impl DecodeArena for DetachedSlabArena<'_> {
     fn export_entry(&self, m_atom: u32, f_atom: u32, arity: u32) -> bool {
         resolve_export_entry(self.exports, m_atom, f_atom, arity)
+    }
+
+    fn alloc_local_closure(&mut self, flags: u8, packed: u64, free_vars: &[RawWord]) -> RawWord {
+        let idx = self.slab.words.len();
+        self.slab
+            .words
+            .push(RawWord::closure_header(free_vars.len(), flags));
+        self.slab.words.push(RawWord(packed));
+        self.slab.words.extend_from_slice(free_vars);
+        RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
     }
 
     fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
@@ -3909,7 +3985,6 @@ fn decode_term_body_with_arena(
                     let packed = (u64::from(serial) << 32) | u64::from(id);
                     Some(arena.alloc_external_id(EXT_KIND_PID, u64::from(slot.0), packed))
                 } else if id > MAX_INTERNAL_PID_NUMBER {
-                    // `dec_pid`: this node's pid number must fit an internal pid.
                     return Err(EtfDecodeErr::BadArg);
                 } else if (serial >> 24) == 0 {
                     let generation = (serial & 0x3FFF) as u16;
@@ -3950,11 +4025,9 @@ fn decode_term_body_with_arena(
                 )? {
                     Some(arena.alloc_external_id(EXT_KIND_PORT, u64::from(slot.0), port_id))
                 } else if port_id > MAX_INTERNAL_PORT_NUMBER {
-                    // This node's port number must fit an internal port.
                     return Err(EtfDecodeErr::BadArg);
-                } else if (port_id >> LOCAL_PORT_NUMBER_BITS) == 0 {
-                    let generation = ((port_id >> 32) & 0x3FFF) as u16;
-                    Some(RawWord::port(port_id as u32, generation))
+                } else if let Some(port) = RawWord::port_from_number(port_id) {
+                    Some(port)
                 } else {
                     let slot = if opts.safe {
                         lookup_node_readonly(nodes, &node_name, creation)
@@ -4303,9 +4376,14 @@ fn decode_term_body_with_arena(
                     };
                     let cpid = creator_pid.ok_or(EtfDecodeErr::BadArg)?;
                     pending_containers = pending_containers.saturating_sub(num_free + 1);
-                    val = arena.alloc_wire_fun(
-                        m_atom, index, arity, old_index, old_uniq, &uniq, cpid, &free_vars,
-                    );
+                    val = match arena.local_fun_target(m_atom, index, &uniq, arity, num_free) {
+                        Some((flags, packed)) => {
+                            arena.alloc_local_closure(flags, packed, &free_vars)
+                        }
+                        None => arena.alloc_wire_fun(
+                            m_atom, index, arity, old_index, old_uniq, &uniq, cpid, &free_vars,
+                        ),
+                    };
                 }
                 DecodeFrame::NativeRec { vals, arity, .. } => {
                     vals.push(val);

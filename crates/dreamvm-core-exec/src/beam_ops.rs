@@ -159,6 +159,10 @@ fn classify_host_intercept(
             "init" => Some(is_host_boot_bif_name("init", fname, arity)),
             "io" => Some(arity == 0 && fname == "printable_range"),
             "erl_tracer" => Some(matches!((fname, arity), ("enabled", 3) | ("trace", 5))),
+            "erts_trace_cleaner" => Some(matches!(
+                (fname, arity),
+                ("check", 0) | ("send_trace_clean_signal", 1)
+            )),
             "erl_ddll" => Some(matches!(
                 (fname, arity),
                 ("loaded_drivers", 0)
@@ -6563,14 +6567,33 @@ fn finish_bs_create_bin(
         segs.push(resolved);
     }
 
+    // `call_memory` charges an append OTP's words for it.
+    let append = match segs.first() {
+        Some(&BsCreateSeg::Append { private, value, .. })
+            if env.heap.allocation_count.is_some() =>
+        {
+            Some((private, value))
+        }
+        _ => None,
+    };
     let mut copy_reductions = 0u64;
-    let Some((ret, ov)) = env
-        .heap
-        .with_heap_mut(|h| bs_create_bin_raw(h, &segs, &mut copy_reductions))
-    else {
+    let Some(((ret, charge), ov)) = env.heap.with_heap_mut(|h| {
+        let writable = append.is_some_and(|(_, prefix)| {
+            dreamvm_core_heap::bs_create::append_prefix_writable(h, prefix)
+        });
+        let ret = bs_create_bin_raw(h, &segs, &mut copy_reductions);
+        let charge = match (append, ret.as_ref().ok()) {
+            (Some((private, prefix)), Some(&created)) => {
+                dreamvm_core_heap::bs_create::append_charge(h, private, writable, prefix, created)
+            }
+            _ => 0,
+        };
+        (ret, charge)
+    }) else {
         return Err(TurnOutcome::fault(FAULT_BAD_INSN));
     };
     drop(segs);
+    env.heap.adjust_allocated_words(charge);
     charge_reductions(env, reds, copy_reductions);
     match ret {
         Ok(mut out_bin) => {

@@ -105,7 +105,9 @@ heap, and one causal message/monitor/link/alias contract.
   `port_connect`, `port_close`, bidirectional links, and `erlang:monitor(port,
   Port | Name)` whose `'DOWN'` carries the port or `{Name, Node}`) plus readiness
   token registration and owner-targeted wakeups for nonblocking socket and file
-  I/O traps. Each port carries its tracer per trace session (`port_trace`):
+  I/O traps. A slot's first port has generation 0 and each reuse bumps it, so
+  a port's number (`generation << 32 | slot`) is the slot number until reuse.
+  Each port carries its tracer per trace session (`port_trace`):
   the `ports`, `send`, and `'receive'` events of `erlang:trace(Port, ...)`,
   built only for a traced port. During a process's call into the port host,
   those events go to the caller's `PortTraceSink` as the port reports them, so

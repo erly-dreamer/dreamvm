@@ -89,9 +89,9 @@ pub fn local_pid_text(word: RawWord) -> Option<String> {
 }
 
 /// `port_to_list/1` spelling of a local port.
-pub fn local_port_text(word: RawWord) -> Option<String> {
-    let (id, _) = word.as_port()?;
-    Some(format!("#Port<0.{id}>"))
+pub(crate) fn local_port_text(word: RawWord) -> Option<String> {
+    let number = word.as_port_number()?;
+    Some(format!("#Port<0.{number}>"))
 }
 
 /// `ref_to_list/1` spelling of a local reference id word.

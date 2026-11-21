@@ -7,7 +7,10 @@
 //! Key invariants:
 //! - `#![forbid(unsafe_code)]`, zero `Box<dyn Future>`, zero Tokio runtime dependency.
 //! - Generational `IMM_PORT_TAG` (`0x19`) local port encoding:
-//!   `(gen: 14, local_id: 32)` with ABA-safe non-zero `14`-bit slot generation.
+//!   `(gen: 14, local_id: 32)` with an ABA-safe `14`-bit slot generation. A
+//!   slot's first port has generation `0`, so the port number
+//!   (`gen << 32 | local_id`) that `#Port<0.N>` and the external format carry
+//!   is the slot number until the slot is reused.
 //! - Explicit `SystemLimit` caps (`MAX_PORTS`, `MAX_PORT_BUFFER_BYTES`) checked before allocation.
 //! - Synchronous fast-path `port_command` completes inline (`0` trap, `0` future, immediate
 //!   `{inet_reply, Port, ok}` delivery) when `pending_output_bytes == 0` and `try_write_now`
@@ -100,9 +103,8 @@ pub const fn unpack_local_port(word: RawWord) -> Option<(u16, u32)> {
 }
 
 #[inline(always)]
-const fn next_non_zero_gen(cur: u16) -> u16 {
-    let next = cur.wrapping_add(1) & GEN_MASK;
-    if next == 0 { 1 } else { next }
+const fn bump_gen(cur: u16) -> u16 {
+    cur.wrapping_add(1) & GEN_MASK
 }
 
 /// Typed port/driver error surface (`badarg`, `not_owner`, `closed`, `noproc`, `system_limit`).
@@ -1589,7 +1591,7 @@ impl PortSlot {
                 alive: false,
                 closing: false,
                 sched_home: 0,
-                generation: 1,
+                generation: 0,
                 local_id,
                 connected_owner: 0,
                 links: Vec::new(),
@@ -1858,8 +1860,7 @@ impl PortTable {
                 let Some(arc) = dir.slots.get(idx as usize).map(Arc::clone) else {
                     return Err(PortError::SystemLimit);
                 };
-                let g = if gen_val == 0 { 1 } else { gen_val & GEN_MASK };
-                (arc, idx, g)
+                (arc, idx, gen_val & GEN_MASK)
             } else {
                 if dir.slots.len() >= self.max_ports {
                     return Err(PortError::SystemLimit);
@@ -1867,7 +1868,7 @@ impl PortTable {
                 let idx = dir.slots.len() as u32;
                 let arc = Arc::new(PortSlot::new_empty(idx));
                 dir.slots.push(Arc::clone(&arc));
-                (arc, idx, 1)
+                (arc, idx, 0)
             }
         };
 
@@ -1961,7 +1962,7 @@ impl PortTable {
                 return;
             }
             inner.closing = false;
-            let next_gen = next_non_zero_gen(inner.generation);
+            let next_gen = bump_gen(inner.generation);
             inner.generation = next_gen;
             slot.sync_probe(&inner);
             (inner.driver.take(), next_gen)
@@ -1998,7 +1999,7 @@ impl PortTable {
             let next_gen = if inner.closing {
                 inner.generation
             } else {
-                next_non_zero_gen(inner.generation)
+                bump_gen(inner.generation)
             };
             inner.generation = next_gen;
             inner.busy = false;
@@ -2081,7 +2082,7 @@ impl PortTable {
             }
             inner.alive = false;
             let tracers = core::mem::take(&mut inner.tracers);
-            let next_gen = next_non_zero_gen(inner.generation);
+            let next_gen = bump_gen(inner.generation);
             inner.generation = next_gen;
             inner.busy = false;
             inner.pending_output_bytes = 0;

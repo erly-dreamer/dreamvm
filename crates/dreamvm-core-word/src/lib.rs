@@ -330,6 +330,29 @@ impl RawWord {
         Self((((generation as u64) & 0x3FFF) << 40) | ((local_id as u64) << 8) | IMM_PORT_TAG)
     }
 
+    /// The local port numbered `number`, as `#Port<0.N>` and the wire name it:
+    /// the generation above the low 32 bits, the slot below. `None` above the
+    /// 46 bits a port word holds.
+    #[inline(always)]
+    pub const fn port_from_number(number: u64) -> Option<Self> {
+        if number >> 46 != 0 {
+            return None;
+        }
+        Some(Self::port(number as u32, (number >> 32) as u16))
+    }
+
+    /// The number of a local port word, which `port_to_list/1`, term order and
+    /// the external format all use (see [`Self::port_from_number`]).
+    #[inline(always)]
+    pub const fn as_port_number(self) -> Option<u64> {
+        match self.as_port() {
+            Some((local_id, generation)) => {
+                Some((((generation & 0x3FFF) as u64) << 32) | local_id as u64)
+            }
+            None => None,
+        }
+    }
+
     #[inline(always)]
     pub const fn as_port(self) -> Option<(u32, u16)> {
         if (self.0 & IMM_BYTE_MASK) == IMM_PORT_TAG {

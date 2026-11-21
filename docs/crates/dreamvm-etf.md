@@ -28,14 +28,19 @@ AST.
   and `local` (`LOCAL_EXT`, `tag 121`) lookup2 block hashing via
   `SelectedBlockHash`. A `local` body writes this VM's pids, ports and
   references with a `NIL` node and creation 0, and the decoder accepts that
-  form only inside `LOCAL_EXT`. A local port's wire number is its id and
-  generation only, as in OTP, so an OTP peer sees small numbers that order like
-  ours; the port's home scheduler is slot state in the port table, not part of
-  the word, so a decoded port is the port it came from.
+  form only inside `LOCAL_EXT`. A local port's number (`generation << 32 |
+  slot`) is the one `port_to_list/1` prints and the wire carries, and it orders
+  ports as in OTP; the port's home scheduler is slot state in the port table,
+  not part of the word, so a decoded port is the port it came from. A pid or
+  port of this node above OTP's internal number limits is `badarg`, as in
+  `dec_pid` and `dec_term`.
 - `binary_to_term_to_heap` and `binary_to_term_to_heap_with_opts`: decode
   version-131 ETF bytes directly onto a destination `HeapMut`, returning
   `CoreDecodedTerm { root, bytes_consumed }` for both plain `binary_to_term/1`
-  and `{used}` offset reporting in `binary_to_term/2`.
+  and `{used}` offset reporting in `binary_to_term/2`. The caller's
+  `LoadedCode` names the active exports `safe` admits and turns a
+  `NEW_FUN_EXT` of a loaded module instance into that module's local closure,
+  so it equals the fun `make_fun` creates, as OTP's shared fun entry does.
 - `CoreBinaryToTermOpts` and `CoreEtfErr`: enforce `safe` atom and node-table
   admission, `max_decompressed_bytes` zip-bomb protection during streaming zlib
   inflation, `LOCAL_EXT` digest verification against the receiving VM's seed,

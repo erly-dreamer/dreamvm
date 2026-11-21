@@ -213,7 +213,8 @@ fn cr5_rapid_spawn_exit_reuse_isolates_stale_pid_and_port_generations() {
         dir.release_pid(pid);
     }
 
-    // 2. PortTable generation isolation across >16,384 wraparound cycles (`0x3FFF -> 1`).
+    // 2. PortTable generation isolation across >16,384 wraparound cycles (`0x3FFF -> 0`).
+    // A slot's first port has generation 0, so its number is the slot number.
     let table = PortTable::new(MAX_PORTS, MAX_PORT_BUFFER_BYTES, 104, 105);
     let host = LocalIoTrapHost::new(2);
     let owner = RawWord::local_pid(0, 1, 7);
@@ -227,7 +228,11 @@ fn cr5_rapid_spawn_exit_reuse_isolates_stale_pid_and_port_generations() {
             .unwrap();
         let (generation, local_id) = unpack_local_port(port).unwrap();
         assert_eq!(local_id, 0, "LIFO freelist must reuse slot 0");
-        assert_ne!(generation, 0, "14-bit port generation must never be 0");
+        assert_eq!(
+            u32::from(generation),
+            cycle & 0x3FFF,
+            "slot 0's port generation counts its reuses"
+        );
         assert!(table.lookup_probe(port).is_alive());
 
         if let Some(stale) = prev_port {
