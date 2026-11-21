@@ -19,6 +19,7 @@ use dreamvm_core_word::{
 };
 
 use crate::cold_resources::{ColdCustodyTable, ColdRef, cold_handle_key};
+use crate::literal_pool::{LiteralPool, LiteralSnapshot};
 use crate::origin_alloc::{Binary, OriginAlloc, Processes};
 
 const NO_FREE_BIN: u32 = u32::MAX;
@@ -991,6 +992,8 @@ pub struct RawBifParts<'a> {
     pub young_top: &'a mut usize,
     pub old: &'a [RawWord],
     pub lit: &'a [RawWord],
+    /// The version of the snapshot `lit` is.
+    pub lit_version: u64,
     pub bins: &'a mut OffHeapBinTable,
     pub cold: &'a mut ColdCustodyTable,
     pub bin_vheap_young: &'a mut usize,
@@ -1005,6 +1008,8 @@ pub struct HeapMut<'a> {
     pub young_top: usize,
     pub old: &'a mut [RawWord],
     pub lit: &'a [RawWord],
+    /// The version of the snapshot `lit` is ([`LiteralSnapshot::version`]).
+    pub lit_version: u64,
     pub bins: &'a mut OffHeapBinTable,
     /// Custody of the cold handles this heap names; see [`ColdCustodyTable`].
     pub cold: &'a mut ColdCustodyTable,
@@ -1012,39 +1017,41 @@ pub struct HeapMut<'a> {
     pub bin_vheap_limit: usize,
     pub needs_gc: bool,
     pub overflow: Option<OverflowScratch>,
-    /// A longer literal snapshot this heap's owner adopts when the scope ends, so the
+    /// A newer literal snapshot this heap's owner adopts when the scope ends, so the
     /// process can read a literal pointer it was just handed (a `persistent_term`
     /// lookup). See [`Self::request_literals`].
-    pub lit_upgrade: Option<Arc<[RawWord]>>,
+    pub lit_upgrade: Option<LiteralSnapshot>,
 }
 
 impl<'a> HeapMut<'a> {
-    /// Asks the owner to adopt `lit` once this scope ends, if it is longer than both
-    /// the current snapshot and any earlier request. Literal snapshots are prefixes of
-    /// one append-only pool, so the longest one answers every index.
-    pub fn request_literals(&mut self, lit: &Arc<[RawWord]>) {
+    /// Asks the owner to adopt `lit` once this scope ends, if it is newer than both
+    /// the current snapshot and any earlier request. A newer snapshot of the pool
+    /// answers every pointer the heap holds.
+    pub fn request_literals(&mut self, lit: &LiteralSnapshot) {
         let current = self
             .lit_upgrade
             .as_ref()
-            .map_or(self.lit.len(), |l| l.len().max(self.lit.len()));
-        if lit.len() > current {
-            self.lit_upgrade = Some(Arc::clone(lit));
+            .map_or(self.lit_version, |l| l.version().max(self.lit_version));
+        if lit.version() > current {
+            self.lit_upgrade = Some(lit.clone());
         }
     }
 
-    /// Runs `f` over this heap with `lit` as its literal space. `lit` must extend the
-    /// heap's own snapshot, so every literal pointer the heap holds still resolves.
+    /// Runs `f` over this heap with `lit` as its literal space. `lit` must be newer
+    /// than the heap's own snapshot, so every literal pointer the heap holds still
+    /// resolves.
     pub fn with_literal_view<R>(
         &mut self,
-        lit: &[RawWord],
+        lit: &LiteralSnapshot,
         f: impl FnOnce(&mut HeapMut<'_>) -> R,
     ) -> R {
-        debug_assert!(lit.len() >= self.lit.len());
+        debug_assert!(lit.version() >= self.lit_version);
         let mut view = HeapMut {
             young: &mut *self.young,
             young_top: self.young_top,
             old: &mut *self.old,
             lit,
+            lit_version: lit.version(),
             bins: &mut *self.bins,
             cold: &mut *self.cold,
             bin_vheap_young: self.bin_vheap_young,
@@ -1337,7 +1344,7 @@ pub struct RegionOwner {
     pub spare_young: ProcWordVec,
     pub old: ProcWordVec,
     pub old_top: usize,
-    pub lit: Arc<[RawWord]>,
+    pub lit: LiteralSnapshot,
     pub bins: OffHeapBinTable,
     pub cold: ColdCustodyTable,
     pub bin_vheap_young: usize,
@@ -1369,15 +1376,10 @@ fn alloc_zeroed_proc_vec(len: usize) -> ProcWordVec {
 
 impl RegionOwner {
     pub fn with_capacity(young_cap: usize, old_cap: usize) -> Self {
-        Self::with_literals(young_cap, old_cap, Arc::from([RawWord::nil()]))
+        Self::with_literals(young_cap, old_cap, LiteralSnapshot::empty())
     }
 
-    pub fn with_literals(young_cap: usize, old_cap: usize, lit: Arc<[RawWord]>) -> Self {
-        let lit = if lit.is_empty() {
-            Arc::from([RawWord::nil()])
-        } else {
-            lit
-        };
+    pub fn with_literals(young_cap: usize, old_cap: usize, lit: LiteralSnapshot) -> Self {
         Self {
             young: alloc_zeroed_proc_vec(young_cap),
             young_top: 0,
@@ -1602,23 +1604,25 @@ impl RegionOwner {
             || self.bin_vheap_young > self.bin_vheap_limit
     }
 
-    /// Adopts `lit` if it is longer than the current literal snapshot. Snapshots of
-    /// one VM's pool are prefixes of each other, so this never loses an index a
-    /// literal pointer on this heap may name.
+    /// Adopts `lit` if it is newer than the current literal snapshot. Between two
+    /// snapshots of one pool only reclaimed ranges differ, and a heap holds no pointer
+    /// into one, so this never changes what a literal pointer on this heap names.
     #[inline(always)]
-    pub fn adopt_literals(&mut self, lit: &Arc<[RawWord]>) {
-        if lit.len() > self.lit.len() {
-            self.lit = Arc::clone(lit);
+    pub fn adopt_literals(&mut self, lit: &LiteralSnapshot) {
+        if lit.is_newer_than(&self.lit) {
+            self.lit = lit.clone();
         }
     }
 
+    /// Adopts `pool`'s latest published snapshot if it is newer ([`LiteralPool::refresh`]).
     #[inline(always)]
-    pub fn set_literals(&mut self, lit: Arc<[RawWord]>) {
-        self.lit = if lit.is_empty() {
-            Arc::from([RawWord::nil()])
-        } else {
-            lit
-        };
+    pub fn refresh_literals(&mut self, pool: &LiteralPool) {
+        pool.refresh(&mut self.lit);
+    }
+
+    #[inline(always)]
+    pub fn set_literals(&mut self, lit: LiteralSnapshot) {
+        self.lit = lit;
     }
 
     #[inline(always)]
@@ -1629,6 +1633,7 @@ impl RegionOwner {
             young_top: &mut self.young_top,
             old,
             lit: &self.lit,
+            lit_version: self.lit.version(),
             bins: &mut self.bins,
             cold: &mut self.cold,
             bin_vheap_young: &mut self.bin_vheap_young,
@@ -1648,6 +1653,7 @@ impl RegionOwner {
             young_top: self.young_top,
             old,
             lit: &self.lit,
+            lit_version: self.lit.version(),
             bins: &mut self.bins,
             cold: &mut self.cold,
             bin_vheap_young: self.bin_vheap_young,
@@ -1700,7 +1706,7 @@ impl RegionOwner {
         let idx = vec.len();
         vec.push(RawWord::tuple_header(sorted.len()));
         vec.extend_from_slice(&sorted);
-        self.lit = Arc::from(vec);
+        self.lit = self.lit.extended(vec);
         RawWord::direct(TAG_TUPLE, SPACE_LITERAL, idx)
     }
 
@@ -1724,7 +1730,7 @@ impl RegionOwner {
         vec.push(RawWord::flatmap_header(vals.len(), flags));
         vec.push(keys_word);
         vec.extend_from_slice(vals);
-        self.lit = Arc::from(vec);
+        self.lit = self.lit.extended(vec);
         RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx)
     }
 
@@ -1737,7 +1743,7 @@ impl RegionOwner {
         let idx = vec.len();
         vec.push(RawWord::heap_bin_header(bytes.len()));
         pack_bytes_le_into_std_vec(&mut vec, bytes);
-        self.lit = Arc::from(vec);
+        self.lit = self.lit.extended(vec);
         RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx)
     }
 
@@ -2251,7 +2257,7 @@ impl RegionOwner {
         if !root.is_direct_ptr() {
             return root;
         }
-        let share_literals = Arc::ptr_eq(&self.lit, &sender.lit);
+        let share_literals = self.lit.ptr_eq(&sender.lit);
         let mut memo: HashMap<u64, RawWord> = HashMap::new();
         copy_dag_rec(self, sender, root, share_literals, &mut memo)
     }

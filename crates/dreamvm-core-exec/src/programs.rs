@@ -111,7 +111,7 @@ pub fn build_elixir_struct_loop_module() -> Arc<CodeModule> {
     Arc::new(CodeModule::new(
         3,
         &insns,
-        Arc::clone(&builder.lit),
+        builder.lit.clone(),
         &[init_struct],
         4,
     ))

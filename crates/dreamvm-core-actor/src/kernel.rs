@@ -16,6 +16,9 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_heap::cold_resources::{ColdRef, SharedColdResourceTable, cold_handle_key};
+use dreamvm_core_heap::literal_pool::{LiteralSnapshot, ReleaseHazards};
+use dreamvm_core_heap::literal_release::{CopyTarget, LiteralSource, copy_literal_term};
+use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{
     OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
 };
@@ -151,7 +154,7 @@ pub struct SlabCustody(Option<Box<Custody>>);
 #[derive(Clone)]
 struct Custody {
     cold: Vec<ColdRef, OriginAlloc<Processes>>,
-    literals: Option<Arc<[RawWord]>>,
+    literals: Option<LiteralSnapshot>,
 }
 
 impl SlabCustody {
@@ -178,7 +181,7 @@ impl SlabCustody {
 
     /// The literal snapshot the slab's `SPACE_LITERAL` pointers index, if it has any.
     #[must_use]
-    pub fn literals(&self) -> Option<&Arc<[RawWord]>> {
+    pub fn literals(&self) -> Option<&LiteralSnapshot> {
         self.0.as_ref()?.literals.as_ref()
     }
 
@@ -188,8 +191,8 @@ impl SlabCustody {
         self.literals().map_or(&[], |lit| lit)
     }
 
-    fn set_literals(&mut self, literals: &Arc<[RawWord]>) {
-        self.custody_mut().literals = Some(Arc::clone(literals));
+    fn set_literals(&mut self, literals: &LiteralSnapshot) {
+        self.custody_mut().literals = Some(literals.clone());
     }
 }
 
@@ -417,14 +420,14 @@ impl DetachedTerm {
                 rebase_inline_word(*root, base)
             }
             Self::Slab(slab) => {
-                let mut memo: HashMap<u64, RawWord> = HashMap::new();
                 for cold in slab.custody.iter() {
                     dst.cold.insert_clone(cold);
                 }
+                let mut cx = SlabCopy::new(slab);
                 if let Some(lit) = slab.custody.literals() {
                     dst.adopt_literals(lit);
                 }
-                copy_slab_to_owner_rec(dst, slab, slab.root, &mut memo)
+                copy_slab_to_owner_rec(dst, slab, slab.root, &mut cx)
             }
         }
     }
@@ -452,11 +455,13 @@ impl DetachedTerm {
     pub fn materialize_owned(self, dst: &mut RegionOwner) -> RawWord {
         match self {
             Self::Slab(slab) => {
-                let mut memo: HashMap<u64, RawWord> = HashMap::new();
-                if let Some(lit) = slab.custody.literals() {
-                    dst.adopt_literals(lit);
-                }
-                let root = copy_slab_to_owner_rec(dst, &slab, slab.root, &mut memo);
+                let root = {
+                    let mut cx = SlabCopy::new(&slab);
+                    if let Some(lit) = slab.custody.literals() {
+                        dst.adopt_literals(lit);
+                    }
+                    copy_slab_to_owner_rec(dst, &slab, slab.root, &mut cx)
+                };
                 for cold in slab.custody {
                     dst.cold.insert(cold);
                 }
@@ -583,17 +588,82 @@ fn copy_owner_to_slab_rec(src: &mut RegionOwner, word: RawWord, out: &mut SlabBu
     RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx)
 }
 
+/// The state of one slab's materialization: the copies made so far, and the literals
+/// the slab may no longer share.
+struct SlabCopy<'s> {
+    memo: HashMap<u64, RawWord>,
+    rescue: Option<LiteralRescue<'s>>,
+}
+
+impl<'s> SlabCopy<'s> {
+    fn new(slab: &'s ProcessSlab) -> Self {
+        let rescue = slab
+            .custody
+            .literals()
+            .filter(|lit| lit.needs_release_check())
+            .and_then(|lit| {
+                Some(LiteralRescue {
+                    hazards: lit.release_hazards()?,
+                    words: lit,
+                    memo: HashMap::new(),
+                })
+            });
+        Self {
+            memo: HashMap::new(),
+            rescue,
+        }
+    }
+}
+
+/// Copies the shared literals of a slab that were retired since its sender shared them
+/// out of the slab's own snapshot, so the receiver never holds a pointer into an area
+/// being released or already freed ([`dreamvm_core_heap::literal_pool`]). OTP copies
+/// such literals at the send instead (`in_literal_purge_area`, copy.c).
+struct LiteralRescue<'s> {
+    hazards: ReleaseHazards<'s>,
+    words: &'s [RawWord],
+    memo: HashMap<usize, RawWord>,
+}
+
+impl LiteralRescue<'_> {
+    fn rescue(&mut self, dst: &mut RegionOwner, word: RawWord) -> RawWord {
+        let idx = word.ptr_index();
+        if !self.hazards.must_copy(idx) {
+            return word;
+        }
+        let (cold, bins) = self.hazards.block_sources(idx);
+        let src = LiteralSource {
+            words: self.words,
+            cold: &cold,
+            bins: &bins,
+        };
+        copy_literal_term(
+            dst,
+            CopyTarget::Young { charge: true },
+            src,
+            word,
+            Some(&mut self.memo),
+        )
+    }
+}
+
 fn copy_slab_to_owner_rec(
     dst: &mut RegionOwner,
     slab: &ProcessSlab,
     word: RawWord,
-    memo: &mut HashMap<u64, RawWord>,
+    cx: &mut SlabCopy<'_>,
 ) -> RawWord {
-    // A shared literal stays a pointer; the receiver has adopted its snapshot.
-    if !word.is_direct_ptr() || word.ptr_space() == SPACE_LITERAL {
+    if !word.is_direct_ptr() {
         return word;
     }
-    if let Some(&cached) = memo.get(&word.0) {
+    // A shared literal stays a pointer; the receiver has adopted its snapshot.
+    if word.ptr_space() == SPACE_LITERAL {
+        return match cx.rescue.as_mut() {
+            Some(rescue) => rescue.rescue(dst, word),
+            None => word,
+        };
+    }
+    if let Some(&cached) = cx.memo.get(&word.0) {
         return cached;
     }
     let ptr_tag = word.tag();
@@ -605,21 +675,21 @@ fn copy_slab_to_owner_rec(
         while cur.is_direct_ptr()
             && cur.tag() == TAG_CONS
             && cur.ptr_space() != SPACE_LITERAL
-            && !memo.contains_key(&cur.0)
+            && !cx.memo.contains_key(&cur.0)
         {
             let c_idx = cur.ptr_index();
-            let h = copy_slab_to_owner_rec(dst, slab, slab.words[c_idx], memo);
+            let h = copy_slab_to_owner_rec(dst, slab, slab.words[c_idx], cx);
             spine.push((cur, h));
             cur = slab.words[c_idx + 1];
         }
-        let mut acc = copy_slab_to_owner_rec(dst, slab, cur, memo);
-        dst.reserve_young(spine.len().saturating_mul(2));
+        let mut acc = copy_slab_to_owner_rec(dst, slab, cur, cx);
+        ensure_proc_vec_space(&mut dst.young, dst.young_top, spine.len().saturating_mul(2));
         for (orig_w, h) in spine.into_iter().rev() {
             let base = dst.alloc_young(2);
             dst.young[base] = h;
             dst.young[base + 1] = acc;
             acc = RawWord::direct(TAG_CONS, SPACE_YOUNG, base);
-            memo.insert(orig_w.0, acc);
+            cx.memo.insert(orig_w.0, acc);
         }
         return acc;
     }
@@ -636,7 +706,7 @@ fn copy_slab_to_owner_rec(
         dst.young[base] = RawWord::refc_bin_header(byte_len);
         dst.young[base + 1] = RawWord(dst_bin_id as u64);
         let out = RawWord::direct(TAG_BOXED, SPACE_YOUNG, base);
-        memo.insert(word.0, out);
+        cx.memo.insert(word.0, out);
         return out;
     }
 
@@ -644,7 +714,7 @@ fn copy_slab_to_owner_rec(
     for off in 0..layout.total_words {
         let w = slab.words[src_idx + off];
         if off >= layout.traced_start && off < layout.traced_end {
-            staged.push(copy_slab_to_owner_rec(dst, slab, w, memo));
+            staged.push(copy_slab_to_owner_rec(dst, slab, w, cx));
         } else {
             staged.push(w);
         }
@@ -652,7 +722,7 @@ fn copy_slab_to_owner_rec(
     let base = dst.alloc_young(layout.total_words);
     dst.young[base..base + layout.total_words].copy_from_slice(&staged);
     let out = RawWord::direct(ptr_tag, SPACE_YOUNG, base);
-    memo.insert(word.0, out);
+    cx.memo.insert(word.0, out);
     out
 }
 

@@ -4557,7 +4557,7 @@ type AtomOrPair<'a> = (&'a str, Option<&'a str>);
 
 #[cfg(feature = "beam")]
 fn seed_host_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
-    let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(cs.global_literals()));
+    let mut owner = RegionOwner::with_literals(128, 32, cs.global_literals().clone());
     let pairs: [(AtomOrPair<'_>, AtomOrPair<'_>); 2] = [
         (("erl_prim_loader", None), ("efile", Some("undefined"))),
         (("dreamvm_user_io", Some("encoding")), ("unicode", None)),
@@ -5269,7 +5269,7 @@ impl CoreVm {
             }
 
             let shared_resources = Arc::new(cs.resources.clone());
-            let shared_lits = Arc::clone(cs.global_literals());
+            let shared_lits = cs.global_literals().clone();
             let ets_registry = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
                 Arc::clone(&atoms),
             ));
@@ -5299,14 +5299,13 @@ impl CoreVm {
                 let dir_alive = Arc::clone(&dir);
                 let dir_transfer = Arc::clone(&dir);
                 let atoms_transfer = Arc::clone(&atoms);
-                let lits_transfer = Arc::clone(&shared_lits);
+                let lits_transfer = shared_lits.clone();
                 let dir_self = Arc::clone(&dir);
-                let lits_self = Arc::clone(&shared_lits);
+                let lits_self = shared_lits.clone();
                 ets_registry.set_host_hooks(dreamvm_ets::core_rehost::CoreEtsHostHooks {
                     is_alive: Some(Arc::new(move |pid| dir_alive.is_alive(pid))),
                     on_transfer: Some(Arc::new(move |transfer| {
-                        let mut owner =
-                            RegionOwner::with_literals(256, 64, Arc::clone(&lits_transfer));
+                        let mut owner = RegionOwner::with_literals(256, 64, lits_transfer.clone());
                         let Some((mut msg_w, ov)) = owner.with_heap_mut(|heap| {
                             transfer.build_transfer_message_in_heap(heap, &atoms_transfer)
                         }) else {
@@ -5325,7 +5324,7 @@ impl CoreVm {
                         );
                     })),
                     on_self_message: Some(Arc::new(move |target_pid, row| {
-                        let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(&lits_self));
+                        let mut owner = RegionOwner::with_literals(256, 64, lits_self.clone());
                         let Some((mut msg_w, ov)) =
                             owner.with_heap_mut(|heap| row.copy_to_heap(heap, row.root))
                         else {
@@ -5402,7 +5401,7 @@ impl CoreVm {
                 })));
                 let dir_sink = Arc::clone(&dir);
                 let atoms_sink = Arc::clone(&atoms);
-                let lits_sink = Arc::clone(&shared_lits);
+                let lits_sink = shared_lits.clone();
                 let socket_table = socket_registry.cold_table().clone();
                 socket_registry.set_notification_sink(Some(Arc::new(move |note| {
                     let (target_pid, from_pid) = match note {
@@ -5429,7 +5428,7 @@ impl CoreVm {
                             (reg_pid, from_pid)
                         }
                     };
-                    let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(&lits_sink));
+                    let mut owner = RegionOwner::with_literals(128, 32, lits_sink.clone());
                     let msg_w = dreamvm_bif_inet::core_inet::build_socket_notification_on_owner(
                         &mut owner,
                         &atoms_sink,

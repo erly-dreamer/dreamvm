@@ -203,7 +203,7 @@ fn verify_fixture(fixture: &str, module: &CodeModule, atoms: &AtomTable, expecte
     }
 
     // 5. `SPACE_LITERAL` canonical term projection (`attributes`, `compile_info`, and `literals`!).
-    let owner = RegionOwner::with_literals(8, 8, std::sync::Arc::clone(&module.literal_pool));
+    let owner = RegionOwner::with_literals(8, 8, module.literal_pool.clone());
     owner
         .with_turn_read(RawWord::nil(), |read, _| {
             let attr_term = raw_word_to_etf_lit(read, atoms, module.attributes_lit);

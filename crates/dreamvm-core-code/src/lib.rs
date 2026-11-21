@@ -64,6 +64,9 @@ use std::mem::DropGuard;
 use std::sync::Arc;
 
 use dreamvm_core_bif::{Bif1Id, Bif2Id, Bif3Id};
+use dreamvm_core_heap::literal_pool::{LiteralPool, LiteralSnapshot};
+use dreamvm_core_heap::region::RegionOwner;
+use dreamvm_core_heap::term_size::{TermWords, otp_terms_words};
 use dreamvm_core_heap::{Code, MaxHeapSize, OriginAlloc};
 use dreamvm_core_word::{
     HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
@@ -1696,7 +1699,12 @@ pub struct CodeModule {
     pub flags: AtomicU8,
     pub on_load_entry_pc: Option<u32>,
     pub insns: Box<[Insn], OriginAlloc<Code>>,
-    pub literal_pool: Arc<[RawWord]>,
+    /// The words the module's `SPACE_LITERAL` pointers index: its own literals until it
+    /// loads, then the VM pool snapshot that first holds them.
+    pub literal_pool: LiteralSnapshot,
+    /// The VM pool block holding the module's literals once loaded, which purging the
+    /// module retires.
+    pub literal_block: Option<usize>,
     pub root_literals: Box<[RawWord], OriginAlloc<Code>>,
     pub jump_tables: Vec<JumpTableDesc, OriginAlloc<Code>>,
     pub recv_markers: RecvMarkerTable,
@@ -1755,7 +1763,7 @@ impl CodeModule {
     pub fn new(
         name_atom: u32,
         insns: &[Insn],
-        literal_pool: Arc<[RawWord]>,
+        literal_pool: impl AsRef<[RawWord]>,
         root_literals: &[RawWord],
         ic_count: usize,
     ) -> Self {
@@ -1773,17 +1781,13 @@ impl CodeModule {
     pub fn with_tables(
         name_atom: u32,
         insns: &[Insn],
-        literal_pool: Arc<[RawWord]>,
+        literal_pool: impl AsRef<[RawWord]>,
         root_literals: &[RawWord],
         jump_tables_in: Vec<JumpTableDesc>,
         recv_markers: &[u32],
         ic_count: usize,
     ) -> Self {
-        let literal_pool = if literal_pool.is_empty() {
-            Arc::from([RawWord::nil()])
-        } else {
-            literal_pool
-        };
+        let literal_pool = LiteralSnapshot::from_words(literal_pool.as_ref());
         let mut jt: Vec<JumpTableDesc, OriginAlloc<Code>> =
             Vec::with_capacity_in(jump_tables_in.len(), OriginAlloc::new());
         jt.extend(jump_tables_in);
@@ -1794,6 +1798,7 @@ impl CodeModule {
             on_load_entry_pc: None,
             insns: alloc_code_slice(insns),
             literal_pool,
+            literal_block: None,
             root_literals: alloc_code_slice(root_literals),
             jump_tables: jt,
             recv_markers: RecvMarkerTable::new(recv_markers),
@@ -2313,12 +2318,7 @@ pub struct CodeServer {
     module_atoms_by_id: Vec<u32>,
     pending_on_load_count: usize,
     /// The literal pool snapshot that resolves every module this version holds.
-    global_lit_arc: Arc<[RawWord]>,
-    /// Export entries of the active code beyond the current exports: `M:F/A` stubs a
-    /// trusted decode or a loaded module's imports created, and the exports of
-    /// generations that are no longer current (`export.c` keeps every entry). Shared
-    /// between versions until a code change adds to it.
-    active_export_stubs: Arc<std::collections::HashSet<(u32, u32, u8)>>,
+    global_lit_arc: LiteralSnapshot,
     pub shared: Arc<CodeServerShared>,
 }
 
@@ -3182,8 +3182,27 @@ impl CodeServer {
     }
 
     #[inline(always)]
-    pub fn global_literals(&self) -> &Arc<[RawWord]> {
+    pub fn global_literals(&self) -> &LiteralSnapshot {
         &self.global_lit_arc
+    }
+
+    /// The VM's literal pool, which module literals and `persistent_term` bindings share.
+    #[inline(always)]
+    pub fn literal_pool(&self) -> &LiteralPool {
+        &self.shared.literals
+    }
+
+    /// Retires the literal block of the module `mod_id` names, if it still holds one.
+    fn retire_module_literals(
+        modules_by_id: &[Option<Arc<CodeModule>>],
+        literals: &LiteralPool,
+        mod_id: u32,
+    ) {
+        if let Some(Some(module)) = modules_by_id.get(mod_id as usize)
+            && let Some(base) = module.literal_block
+        {
+            literals.retire(base);
+        }
     }
 
     pub fn get_active(&self, name_atom: u32) -> Option<&Arc<CodeModule>> {
@@ -3548,7 +3567,13 @@ impl CodeServer {
         };
         slot.on_load_owner_pid = None;
         self.pending_on_load_count = self.pending_on_load_count.saturating_sub(1);
-        retire_generation(&mut self.modules_by_id, &self.shared, pend_id);
+        // A failed `on_load` module is purged like old code (`purge_module(_,
+        // prepare_on_load)`): its `on_load` code may have handed its literals out, so the
+        // collector releases them.
+        Self::retire_module_literals(&self.modules_by_id, &self.shared.literals, pend_id);
+        if let Some(entry) = self.modules_by_id.get_mut(pend_id as usize) {
+            *entry = None;
+        }
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(pend_id as usize) {
             ge.store(0, Ordering::Release);
@@ -3574,8 +3599,7 @@ impl CodeServer {
 
     /// Stages `module` into `pending`, runs `on_load_hook(&module)`, and promotes it to `curr`
     /// (`curr -> old`) ONLY on `Ok(())`. If `on_load_hook` returns `Err` or unwinds, Rust `1.100.0`
-    /// `std::mem::DropGuard` rolls back `pending`. The module's literals stay in the
-    /// append-only pool: `on_load` code may already have handed them to other processes.
+    /// `std::mem::DropGuard` rolls back `pending` and retires the module's literals.
     pub fn load_with_on_load<E>(
         &mut self,
         module: CodeModule,
@@ -3724,7 +3748,11 @@ impl CodeServer {
             return false;
         };
         let killed = kill_lingering(old_id);
-        retire_generation(&mut self.modules_by_id, &self.shared, old_id);
+        // OTP queues the purged code's literal area for the collector (`purge_module`).
+        Self::retire_module_literals(&self.modules_by_id, &self.shared.literals, old_id);
+        if let Some(entry) = self.modules_by_id.get_mut(old_id as usize) {
+            *entry = None;
+        }
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
             ge.store(0, Ordering::Release);
@@ -3758,24 +3786,29 @@ impl CodeServer {
         }
     }
 
-    /// Appends `module`'s literals to the global pool, rebasing its `SPACE_LITERAL`
-    /// pointers onto them, and publishes the pool so the module's code can run.
+    /// Inserts `module`'s literals into the global pool as one block, rebasing its
+    /// `SPACE_LITERAL` pointers onto it, and publishes the pool so the module's code can
+    /// run.
     fn relocate_module_literals(&mut self, module: &mut CodeModule, mod_id: u32) {
         if module.literal_pool.len() <= 1 {
             self.global_lit_arc = self.shared.literals.publish();
-            module.literal_pool = Arc::clone(&self.global_lit_arc);
+            module.literal_pool = self.global_lit_arc.clone();
             return;
         }
+        let otp_words = module_literal_area_words(module);
         // Module's literal pool reserves index `0` as `Nil` and places objects starting at `1`.
         let tail = &module.literal_pool[1..];
-        let Ok(delta) = self
-            .shared
-            .literals
-            .append::<_, core::convert::Infallible>(|words| {
-                let delta = words.len() - 1;
-                relocate_literal_words(tail, words, delta, mod_id);
-                Ok(delta)
-            });
+        let mut delta = 0;
+        let block =
+            self.shared
+                .literals
+                .insert(tail.len(), otp_words, Arc::from([]), |base, dst| {
+                    delta = base - 1;
+                    let mut out = Vec::with_capacity(tail.len());
+                    relocate_literal_words(tail, &mut out, delta, mod_id);
+                    dst.copy_from_slice(&out);
+                });
+        module.literal_block = Some(block.base);
         for root in module.root_literals.iter_mut() {
             *root = shift_lit_ptr(*root, delta);
         }
@@ -3794,8 +3827,20 @@ impl CodeServer {
             rec.keys_lit_word = shift_lit_ptr(rec.keys_lit_word, delta);
         }
         self.global_lit_arc = self.shared.literals.publish();
-        module.literal_pool = Arc::clone(&self.global_lit_arc);
+        module.literal_pool = self.global_lit_arc.clone();
     }
+}
+
+/// The size of OTP's literal area for `module`, in words: each literal decoded flat
+/// (`beam_load.c` decodes every `LitT` entry on its own), plus the attributes and
+/// compile info the area also holds.
+fn module_literal_area_words(module: &CodeModule) -> usize {
+    let mut roots: Vec<RawWord> = module.lit_table_roots.to_vec();
+    roots.extend([module.attributes_lit, module.compile_info_lit]);
+    let mut owner = RegionOwner::with_literals(0, 0, module.literal_pool.clone());
+    owner
+        .with_heap_mut(|heap| otp_terms_words(heap, &roots, TermWords::CopyLiterals, usize::MAX))
+        .map_or(module.literal_pool.len(), |(words, _)| words)
 }
 
 /// Appends a module's literal objects (`tail`, its pool after the reserved `[]`) to

@@ -15,6 +15,7 @@ use dreamvm_core_heap::OriginAlloc;
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
 use dreamvm_core_heap::bs_create::{BSF_ALIGNED, BSF_EXACT, BSF_LITTLE, BSF_NATIVE, BSF_SIGNED};
 use dreamvm_core_heap::hamt::alloc_hamt_from_pairs;
+use dreamvm_core_heap::literal_pool::LiteralSnapshot;
 use dreamvm_core_heap::region::{RegionOwner, compute_flatmap_flags, pack_bytes_le_into_slice};
 use dreamvm_core_heap::term_cmp::flatmap_key_cmp;
 use dreamvm_core_word::{
@@ -749,7 +750,8 @@ impl<'a> LowerCtx<'a> {
             flags: core::sync::atomic::AtomicU8::new(0),
             on_load_entry_pc,
             insns: alloc_code_slice(&self.insns),
-            literal_pool: Arc::from(self.lit_words),
+            literal_pool: LiteralSnapshot::from_words(&self.lit_words),
+            literal_block: None,
             root_literals: alloc_code_slice(&self.root_literals),
             jump_tables: jt,
             recv_markers: RecvMarkerTable::new(&[]),
@@ -1210,8 +1212,7 @@ impl<'a> LowerCtx<'a> {
         if kv.len() < 2 {
             return true;
         }
-        let lit_arc: Arc<[RawWord]> = Arc::from(self.lit_words.as_slice());
-        let owner = RegionOwner::with_literals(8, 8, lit_arc);
+        let owner = RegionOwner::with_literals(8, 8, LiteralSnapshot::from_words(&self.lit_words));
         let atoms = self.atoms;
         owner
             .with_turn_read(RawWord::nil(), |read, _| {
@@ -1224,8 +1225,11 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn materialize_large_hamt_literal(&mut self, kv: &[(RawWord, RawWord)]) -> RawWord {
-        let lit_arc: Arc<[RawWord]> = Arc::from(self.lit_words.as_slice());
-        let mut owner = RegionOwner::with_literals((kv.len() * 8).max(256), 64, lit_arc);
+        let mut owner = RegionOwner::with_literals(
+            (kv.len() * 8).max(256),
+            64,
+            LiteralSnapshot::from_words(&self.lit_words),
+        );
         let (mut root, ov) = owner
             .with_heap_mut(|heap| alloc_hamt_from_pairs(heap, kv))
             .expect("valid scratch HAMT owner");

@@ -317,7 +317,7 @@ impl CoreVm {
 
         let cs = Arc::new(cs);
         let shared_cs = Arc::clone(&cs);
-        let shared_lits = Arc::clone(cs.global_literals());
+        let shared_lits = cs.global_literals().clone();
         let ets_registry = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
             Arc::clone(&atoms),
         ));
@@ -622,6 +622,19 @@ impl CoreVm {
         self.shared_cs.set_init_args(flags, plain_args);
     }
 
+    /// Seeds `init:get_configfd/1` with the configuration already read from
+    /// each `-configfd` descriptor, as OTP's `application_controller` stores it
+    /// with `init:set_configfd/2`, so boot does not read a descriptor twice.
+    pub fn set_config_descriptors(&self, configs: impl IntoIterator<Item = (i32, EtfTerm)>) {
+        let mut owner =
+            RegionOwner::with_literals(128, 32, self.shared_cs.global_literals().clone());
+        for (descriptor, config) in configs {
+            let value = etf_to_raw_word_on_owner(&mut owner, &self.atoms, &config);
+            let key = RawWord::small(i64::from(descriptor));
+            let _ = owner.with_heap_mut(|h| self.shared_cs.config_descriptors.put(h, key, value));
+        }
+    }
+
     /// Replaces the [`CodePath`] used for lazy `.beam` autoloading and virtual archive reads.
     pub fn configure_code_path(&mut self, path: CodePath) {
         let initial_dirs: Vec<String> = path
@@ -817,7 +830,7 @@ impl CoreVm {
         let val_etf = EtfTerm::Atom(
             Atom::from_utf8(enc_str.as_bytes()).unwrap_or_else(|_| Atom::known("unicode")),
         );
-        let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(cs.global_literals()));
+        let mut owner = RegionOwner::with_literals(128, 32, cs.global_literals().clone());
         let kw = etf_to_raw_word_on_owner(&mut owner, atoms, &key_etf);
         let vw = etf_to_raw_word_on_owner(&mut owner, atoms, &val_etf);
         let _ = owner.with_heap_mut(|h| self.shared_cs.persistent_terms.put(h, kw, vw));
@@ -1358,8 +1371,12 @@ fn etf_to_raw_word_in_fresh_owner(
     root
 }
 
-fn etf_to_detached(atoms: &AtomTable, lit_pool: &Arc<[RawWord]>, term: &EtfTerm) -> DetachedTerm {
-    let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(lit_pool));
+fn etf_to_detached(
+    atoms: &AtomTable,
+    lit_pool: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
+    term: &EtfTerm,
+) -> DetachedTerm {
+    let mut owner = RegionOwner::with_literals(256, 64, lit_pool.clone());
     let w = etf_to_raw_word_in_fresh_owner(&mut owner, atoms, term);
     DetachedTerm::from_owner(&mut owner, w)
 }
@@ -1374,10 +1391,10 @@ fn etf_to_raw_word_on_owner(owner: &mut RegionOwner, atoms: &AtomTable, term: &E
 fn detached_to_etf_with_code(
     det: &DetachedTerm,
     atoms: &AtomTable,
-    lit_pool: &Arc<[RawWord]>,
+    lit_pool: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
     cs: Option<&CodeServer>,
 ) -> EtfTerm {
-    let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(lit_pool));
+    let mut owner = RegionOwner::with_literals(256, 64, lit_pool.clone());
     let w = det.materialize_into(&mut owner);
     owner
         .with_turn_read(w, |read, _| raw_word_to_etf_with_code(read, atoms, cs, w))
@@ -1927,7 +1944,7 @@ fn raw_word_to_etf_with_code(
 // ============================================================================
 
 fn seed_core_boot_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
-    let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(cs.global_literals()));
+    let mut owner = RegionOwner::with_literals(128, 32, cs.global_literals().clone());
     let pairs = [(
         EtfTerm::Atom(
             Atom::from_utf8(b"erl_prim_loader").unwrap_or_else(|_| Atom::known("undefined")),
@@ -1948,20 +1965,20 @@ fn install_ets_host_hooks(
     ets_registry: &Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
     atoms: &Arc<AtomTable>,
-    shared_lits: &Arc<[RawWord]>,
+    shared_lits: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
     scheduler_count: usize,
 ) {
     let dir_alive = Arc::clone(dir);
     let dir_transfer = Arc::clone(dir);
     let atoms_transfer = Arc::clone(atoms);
-    let lits_transfer = Arc::clone(shared_lits);
+    let lits_transfer = shared_lits.clone();
     let dir_self = Arc::clone(dir);
-    let lits_self = Arc::clone(shared_lits);
+    let lits_self = shared_lits.clone();
 
     ets_registry.set_host_hooks(dreamvm_ets::core_rehost::CoreEtsHostHooks {
         is_alive: Some(Arc::new(move |pid| dir_alive.is_alive(pid))),
         on_transfer: Some(Arc::new(move |transfer| {
-            let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(&lits_transfer));
+            let mut owner = RegionOwner::with_literals(256, 64, lits_transfer.clone());
             let Some((mut msg_w, ov)) = owner.with_heap_mut(|heap| {
                 transfer.build_transfer_message_in_heap(heap, &atoms_transfer)
             }) else {
@@ -1980,7 +1997,7 @@ fn install_ets_host_hooks(
             );
         })),
         on_self_message: Some(Arc::new(move |target_pid, row| {
-            let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(&lits_self));
+            let mut owner = RegionOwner::with_literals(256, 64, lits_self.clone());
             let Some((mut msg_w, ov)) =
                 owner.with_heap_mut(|heap| row.copy_to_heap(heap, row.root))
             else {
@@ -2090,13 +2107,13 @@ fn install_socket_notification_sink(
     socket_registry: &Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
     atoms: &Arc<AtomTable>,
-    shared_lits: &Arc<[RawWord]>,
+    shared_lits: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
 ) {
     let dir_live = Arc::clone(dir);
     socket_registry.set_process_liveness(Some(Arc::new(move |pid| dir_live.is_alive(pid))));
     let dir_sink = Arc::clone(dir);
     let atoms_sink = Arc::clone(atoms);
-    let lits_sink = Arc::clone(shared_lits);
+    let lits_sink = shared_lits.clone();
     let socket_table = socket_registry.cold_table().clone();
     socket_registry.set_notification_sink(Some(Arc::new(move |note| {
         let (target_pid, from_pid) = match note {
@@ -2113,7 +2130,7 @@ fn install_socket_notification_sink(
                 (reg_pid, from_pid)
             }
         };
-        let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(&lits_sink));
+        let mut owner = RegionOwner::with_literals(128, 32, lits_sink.clone());
         let msg_w = dreamvm_bif_inet::core_inet::build_socket_notification_on_owner(
             &mut owner,
             &atoms_sink,
@@ -2140,7 +2157,7 @@ fn attach_rustler_lease_to_core_vm(
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
     atoms: &Arc<AtomTable>,
     shared_resources: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
-    shared_lits: &Arc<[RawWord]>,
+    shared_lits: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
 ) -> Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>> {
     use dreamvm_core_bif::nif_rustler_bridge::{
         CoreVmRustlerCallbacks, CoreVmRustlerLease, DetachedTermSlab, ResourceTableRef,
@@ -2153,7 +2170,7 @@ fn attach_rustler_lease_to_core_vm(
     let dir_send = Arc::clone(dir);
     let atoms_send = Arc::clone(atoms);
     let res_send = shared_resources.clone();
-    let lits_send = Arc::clone(shared_lits);
+    let lits_send = shared_lits.clone();
     let dir_node = Arc::clone(dir);
     let atoms_node = Arc::clone(atoms);
     let dir_dirty = Arc::clone(dir);
@@ -2178,7 +2195,7 @@ fn attach_rustler_lease_to_core_vm(
                 return false;
             }
             use dreamvm_core_bif::RegionOwnerBifExt as _;
-            let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(&lits_send));
+            let mut owner = RegionOwner::with_literals(256, 64, lits_send.clone());
             let Some((copied_opt, overflow_opt)) = owner.with_bif_ctx(|cctx| {
                 with_nif_env(
                     cctx,

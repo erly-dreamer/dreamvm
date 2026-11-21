@@ -441,23 +441,31 @@ pub fn etf_to_raw_word_on_owner(
     root
 }
 
-pub fn etf_to_detached(atoms: &AtomTable, lit_pool: &Arc<[RawWord]>, term: &Term) -> DetachedTerm {
-    let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(lit_pool));
+pub fn etf_to_detached(
+    atoms: &AtomTable,
+    lit_pool: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
+    term: &Term,
+) -> DetachedTerm {
+    let mut owner = RegionOwner::with_literals(256, 64, lit_pool.clone());
     let w = etf_to_raw_word_on_owner(&mut owner, atoms, term);
     DetachedTerm::from_owner(&mut owner, w)
 }
 
-pub fn detached_to_etf(det: &DetachedTerm, atoms: &AtomTable, lit_pool: &Arc<[RawWord]>) -> Term {
+pub fn detached_to_etf(
+    det: &DetachedTerm,
+    atoms: &AtomTable,
+    lit_pool: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
+) -> Term {
     detached_to_etf_with_code(det, atoms, lit_pool, None)
 }
 
 pub fn detached_to_etf_with_code(
     det: &DetachedTerm,
     atoms: &AtomTable,
-    lit_pool: &Arc<[RawWord]>,
+    lit_pool: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
     cs: Option<&CodeServer>,
 ) -> Term {
-    let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(lit_pool));
+    let mut owner = RegionOwner::with_literals(256, 64, lit_pool.clone());
     let w = det.materialize_into(&mut owner);
     owner
         .with_turn_read(w, |read, _| raw_word_to_etf_with_code(read, atoms, cs, w))

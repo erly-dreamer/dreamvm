@@ -87,6 +87,8 @@ pub mod hamt;
 #[forbid(unsafe_code)]
 pub mod literal_pool;
 #[forbid(unsafe_code)]
+pub mod literal_release;
+#[forbid(unsafe_code)]
 pub mod match_spec;
 #[forbid(unsafe_code)]
 pub mod persistent_term;

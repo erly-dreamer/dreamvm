@@ -2204,7 +2204,7 @@ impl Actor {
         let mut ic_table: Vec<u32, OriginAlloc<Processes>> =
             Vec::with_capacity_in(module.ic_count, OriginAlloc::new());
         ic_table.resize(module.ic_count, 0u32);
-        let heap = RegionOwner::with_literals(young_cap, old_cap, Arc::clone(&module.literal_pool));
+        let heap = RegionOwner::with_literals(young_cap, old_cap, module.literal_pool.clone());
         Self {
             hot: ActorHot {
                 pid,

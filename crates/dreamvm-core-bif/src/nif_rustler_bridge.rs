@@ -38,6 +38,7 @@ use dreamvm_core_heap::flatmap::{
     alloc_flatmap_with_descriptor_raw, flatmap_keys_word,
 };
 use dreamvm_core_heap::hamt::map_put_raw;
+use dreamvm_core_heap::literal_pool::LiteralSnapshot;
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, HeapErr, HeapMut, OffHeapBinTable,
@@ -642,6 +643,7 @@ pub fn with_nif_env<'call, R>(
         young_top: *young_top_slot,
         old: ctx.heap.old,
         lit: ctx.heap.lit,
+        lit_version: ctx.heap.lit_version,
         bins: ctx.heap.bins,
         cold: ctx.heap.cold,
         bin_vheap_young: *bin_vheap_slot,
@@ -2326,7 +2328,7 @@ pub struct DetachedArena {
     words: ProcWordVec,
     young_top: usize,
     old: ProcWordVec,
-    lit: Arc<[RawWord]>,
+    lit: LiteralSnapshot,
     bins: OffHeapBinTable,
     cold: ColdCustodyTable,
     bin_vheap_young: usize,
@@ -2357,7 +2359,7 @@ impl DetachedArena {
             words: Vec::new_in(OriginAlloc::new()),
             young_top: 0,
             old: Vec::new_in(OriginAlloc::new()),
-            lit: Arc::from([RawWord::nil()]),
+            lit: LiteralSnapshot::empty(),
             bins: OffHeapBinTable::new(),
             cold: ColdCustodyTable::new(),
             bin_vheap_young: 0,
@@ -2409,6 +2411,7 @@ impl DetachedArena {
             young_top: *young_top_slot,
             old: self.old.as_mut_slice(),
             lit: &self.lit,
+            lit_version: self.lit.version(),
             bins: &mut self.bins,
             cold: &mut self.cold,
             bin_vheap_young: *bin_vheap_slot,
@@ -2469,6 +2472,7 @@ impl DetachedArena {
             young_top: *young_top_slot,
             old: self.old.as_mut_slice(),
             lit: &self.lit,
+            lit_version: self.lit.version(),
             bins: &mut self.bins,
             cold: &mut self.cold,
             bin_vheap_young: *bin_vheap_slot,

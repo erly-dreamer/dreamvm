@@ -10,14 +10,16 @@
 //! flat-copies each key, but shares each value, as `do_get_all` does.
 //!
 //! The table publishes immutable snapshots: readers clone an `Arc` and drop the lock,
-//! writers serialize on one `Mutex<()>`. A snapshot records the pool length its entries
-//! need; a reader whose literal snapshot is shorter reads through a covering one and
+//! writers serialize on one `Mutex<()>`. A snapshot records the pool version its entries
+//! need; a reader whose literal snapshot is older reads through a covering one and
 //! asks its heap's owner to adopt it ([`HeapMut::request_literals`]), so the pointer it
 //! is handed resolves for the rest of its turn.
 //!
-//! Replacing or erasing a binding leaves its words in the pool, because a process may
-//! still hold them; OTP's literal-area release, which copies them into each holder, is
-//! not implemented yet. A retired binding's cold handles stay alive for the same reason.
+//! Each binding is one pool block. Replacing or erasing it retires the block, as
+//! `delete_tuple` queues its literal area: the literal-area collector has every process
+//! copy what it holds out of the block before the pool frees it, and the block's cold
+//! handles with it. A binding whose value is immediate is freed at once, since no
+//! process can hold a pointer into it (keys are only ever handed out as copies).
 
 use std::alloc::Allocator;
 use std::collections::HashMap;
@@ -32,6 +34,7 @@ use crate::cold_resources::{ColdRef, cold_handle_key};
 use crate::ets_full::{DetachedRow, EtsColdVec, EtsWordVec, hash_term_exact, term_eq_exact_cross};
 use crate::flatmap::alloc_flatmap_pairs_raw;
 use crate::literal_pool::LiteralPool;
+use crate::literal_release::{shift_literal_block, shift_literal_ptr};
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{HeapErr, HeapMut, decode_header_layout, pack_bytes_le_into_slice};
 use crate::term_size::{TermWords, otp_terms_words};
@@ -60,8 +63,10 @@ struct PersistentEntry {
     value: RawWord,
     /// `ERTS_LITERAL_AREA_SIZE` of OTP's area for `{Key, Value}`.
     area_bytes: usize,
-    /// One carrier per cold handle in the stored words.
-    cold_refs: Vec<ColdRef>,
+    /// The pool block holding the stored words.
+    base: usize,
+    /// One carrier per cold handle in the stored words, shared with the block.
+    cold_refs: Arc<[ColdRef]>,
 }
 
 struct PersistentTermSnapshot {
@@ -70,18 +75,18 @@ struct PersistentTermSnapshot {
     /// OTP's bucket count (`allocated`), which `info/0` reports as table memory.
     buckets_allocated: usize,
     area_bytes: usize,
-    /// The literal pool length that resolves every entry.
-    lit_len: usize,
+    /// The literal snapshot version that resolves every entry.
+    lit_version: u64,
 }
 
 impl PersistentTermSnapshot {
-    fn empty(lit_len: usize) -> Self {
+    fn empty(lit_version: u64) -> Self {
         Self {
             entries: Vec::new(),
             buckets: HashMap::new(),
             buckets_allocated: OTP_INITIAL_BUCKETS,
             area_bytes: 0,
-            lit_len,
+            lit_version,
         }
     }
 
@@ -100,7 +105,7 @@ impl PersistentTermSnapshot {
     fn reindexed(
         entries: Vec<Arc<PersistentEntry>>,
         buckets_allocated: usize,
-        lit_len: usize,
+        lit_version: u64,
     ) -> Self {
         let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(entries.len());
         for (idx, entry) in entries.iter().enumerate() {
@@ -112,7 +117,7 @@ impl PersistentTermSnapshot {
             buckets,
             buckets_allocated,
             area_bytes,
-            lit_len,
+            lit_version,
         }
     }
 }
@@ -122,8 +127,6 @@ pub struct CorePersistentTermTable {
     literals: Arc<LiteralPool>,
     write_lock: Mutex<()>,
     current: RwLock<Arc<PersistentTermSnapshot>>,
-    /// Replaced and erased bindings whose cold handles a reader may still name.
-    retired: Mutex<Vec<Arc<PersistentEntry>>>,
 }
 
 impl Default for CorePersistentTermTable {
@@ -143,12 +146,11 @@ impl CorePersistentTermTable {
     /// call it read their `SPACE_LITERAL` words from.
     #[must_use]
     pub fn with_literals(literals: Arc<LiteralPool>) -> Self {
-        let lit_len = literals.len();
+        let lit_version = literals.version();
         Self {
             literals,
             write_lock: Mutex::new(()),
-            current: RwLock::new(Arc::new(PersistentTermSnapshot::empty(lit_len))),
-            retired: Mutex::new(Vec::new()),
+            current: RwLock::new(Arc::new(PersistentTermSnapshot::empty(lit_version))),
         }
     }
 
@@ -167,29 +169,30 @@ impl CorePersistentTermTable {
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
     }
 
-    fn retire(&self, entry: Arc<PersistentEntry>) {
-        if !entry.cold_refs.is_empty() {
-            self.retired
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(entry);
+    /// Retires `entry`'s block: through the literal-area collector when its value may
+    /// be held by a process, at once when the value is immediate (`delete_tuple`).
+    fn retire(&self, entry: &PersistentEntry) {
+        if entry.value.is_direct_ptr() {
+            self.literals.retire(entry.base);
+        } else {
+            self.literals.release_now(entry.base);
         }
     }
 
-    /// Runs `f` over `heap` with a literal space that resolves the first `lit_len`
-    /// pool words. With `adopt`, the heap's owner keeps that space afterwards, so a
-    /// returned literal pointer stays readable.
+    /// Runs `f` over `heap` with a literal space at least as new as `lit_version`.
+    /// With `adopt`, the heap's owner keeps that space afterwards, so a returned
+    /// literal pointer stays readable.
     fn with_covering<R>(
         &self,
         heap: &mut HeapMut<'_>,
-        lit_len: usize,
+        lit_version: u64,
         adopt: bool,
         f: impl FnOnce(&mut HeapMut<'_>) -> R,
     ) -> R {
-        if heap.lit.len() >= lit_len {
+        if heap.lit_version >= lit_version {
             return f(heap);
         }
-        let lits = self.literals.covering(lit_len);
+        let lits = self.literals.covering(lit_version);
         if adopt {
             heap.request_literals(&lits);
         }
@@ -202,7 +205,7 @@ impl CorePersistentTermTable {
         if snap.entries.is_empty() {
             return None;
         }
-        self.with_covering(heap, snap.lit_len, true, |heap| {
+        self.with_covering(heap, snap.lit_version, true, |heap| {
             let (_, pos) = snap.find(heap, key);
             pos.map(|idx| snap.entries[idx].value)
         })
@@ -215,7 +218,7 @@ impl CorePersistentTermTable {
         if snap.entries.is_empty() {
             return Ok(RawWord::nil());
         }
-        self.with_covering(heap, snap.lit_len, true, |heap| {
+        self.with_covering(heap, snap.lit_version, true, |heap| {
             let mut list = RawWord::nil();
             for entry in snap.entries.iter().rev() {
                 let key = copy_literal_to_heap(heap, entry.key, &entry.cold_refs)?;
@@ -256,7 +259,7 @@ impl CorePersistentTermTable {
     ) -> Result<PersistentPutNewResult, HeapErr> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.snapshot();
-        self.with_covering(heap, prev.lit_len, false, |heap| {
+        self.with_covering(heap, prev.lit_version, false, |heap| {
             let (hash, existing) = prev.find(heap, key);
             if let Some(pos) = existing {
                 // `put_common`: an `EQ` value changes nothing and keeps its identity.
@@ -272,20 +275,35 @@ impl CorePersistentTermTable {
             let area_words =
                 3 + otp_terms_words(heap, &[key, value], TermWords::CopyLiterals, usize::MAX);
             let mut cold_refs = Vec::new();
-            let (stored, lit_len) = self.literals.append(|words| {
-                let stored =
-                    copy_terms_into(heap, &[key, value], words, SPACE_LITERAL, &mut |cold| {
-                        push_unique(&mut cold_refs, cold)
-                    })?;
-                Ok::<_, HeapErr>((stored, words.len()))
-            })?;
+            // The block is built addressed from `0`, then shifted to where the pool
+            // places it.
+            let mut words = Vec::new();
+            let stored = copy_terms_into(
+                heap,
+                &[key, value],
+                &mut words,
+                SPACE_LITERAL,
+                &mut |cold| push_unique(&mut cold_refs, cold),
+            )?;
+            let cold_refs: Arc<[ColdRef]> = Arc::from(cold_refs);
+            let block = self.literals.insert(
+                words.len(),
+                area_words,
+                Arc::clone(&cold_refs),
+                |base, dst| {
+                    dst.copy_from_slice(&words);
+                    shift_literal_block(dst, base);
+                },
+            );
             let entry = Arc::new(PersistentEntry {
                 hash,
-                key: stored[0],
-                value: stored[1],
+                key: shift_literal_ptr(stored[0], block.base),
+                value: shift_literal_ptr(stored[1], block.base),
                 area_bytes: OTP_AREA_HEADER_BYTES + area_words * WORD_BYTES,
+                base: block.base,
                 cold_refs,
             });
+            let lit_version = block.version.max(prev.lit_version);
 
             let mut entries = prev.entries.clone();
             let mut buckets_allocated = prev.buckets_allocated;
@@ -302,10 +320,10 @@ impl CorePersistentTermTable {
             self.publish(PersistentTermSnapshot::reindexed(
                 entries,
                 buckets_allocated,
-                lit_len,
+                lit_version,
             ));
             if let Some(old) = retired {
-                self.retire(old);
+                self.retire(&old);
             }
             Ok(PersistentPutNewResult::Ok)
         })
@@ -318,7 +336,8 @@ impl CorePersistentTermTable {
         if prev.entries.is_empty() {
             return false;
         }
-        let (_, found) = self.with_covering(heap, prev.lit_len, false, |heap| prev.find(heap, key));
+        let (_, found) =
+            self.with_covering(heap, prev.lit_version, false, |heap| prev.find(heap, key));
         let Some(pos) = found else {
             return false;
         };
@@ -334,9 +353,9 @@ impl CorePersistentTermTable {
         self.publish(PersistentTermSnapshot::reindexed(
             entries,
             buckets_allocated,
-            prev.lit_len,
+            prev.lit_version,
         ));
-        self.retire(removed);
+        self.retire(&removed);
         true
     }
 
@@ -344,9 +363,9 @@ impl CorePersistentTermTable {
     pub fn erase_all(&self) -> usize {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.snapshot();
-        self.publish(PersistentTermSnapshot::empty(prev.lit_len));
+        self.publish(PersistentTermSnapshot::empty(prev.lit_version));
         for entry in &prev.entries {
-            self.retire(Arc::clone(entry));
+            self.retire(entry);
         }
         prev.entries.len()
     }
