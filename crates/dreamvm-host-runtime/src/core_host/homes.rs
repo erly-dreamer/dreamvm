@@ -4695,6 +4695,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
         let _ = self.file_registry.on_process_exit(dead_pid);
         let _ = self.socket_registry.on_process_exit(dead_pid);
+        self.port_host.on_process_exit(dead_pid);
         if let Some(lease) = &self.rustler_lease {
             lease.on_actor_exit(dead_pid);
         }

@@ -193,6 +193,7 @@ impl Desc {
                     self.timer = deadline_after(tmo);
                     self.state = STATE_ACCEPTING;
                     self.sock_select(SEL_READ, true);
+                    cx.monitor(caller);
                     ok(&id.to_be_bytes())
                 }
                 Err(e) => errno_reply(e),
@@ -207,6 +208,7 @@ impl Desc {
                 self.accepts.push_back(first);
             }
             let id = self.queue_accept(caller, tmo);
+            cx.monitor(caller);
             self.state = STATE_MULTI_ACCEPTING;
             ok(&id.to_be_bytes())
         }
@@ -489,13 +491,24 @@ impl Desc {
         }
     }
 
-    fn accept_event(&mut self, cx: &mut Ctx<'_>) {
-        // A waiter whose process died is dropped silently (`tcp_inet_process_exit`).
-        if self.op.is_some_and(|op| !cx.is_alive(op.caller)) {
+    /// `tcp_inet_process_exit`: the accepts a process waited in are dropped
+    /// unanswered, and a listener nobody waits on any more stops selecting.
+    pub(super) fn process_exit(&mut self, pid: RawWord) {
+        if self.state == STATE_MULTI_ACCEPTING {
+            self.accepts.retain(|op| op.caller != pid);
+            if self.accepts.is_empty() {
+                self.sock_select(SEL_READ, false);
+                self.state = STATE_LISTENING;
+            }
+        } else if self.state == STATE_ACCEPTING && self.op.is_some_and(|op| op.caller == pid) {
             self.op = None;
             self.timer = None;
+            self.sock_select(SEL_READ, false);
+            self.state = STATE_LISTENING;
         }
-        self.accepts.retain(|op| cx.is_alive(op.caller));
+    }
+
+    fn accept_event(&mut self, cx: &mut Ctx<'_>) {
         if let Some(fd) = self.socket.clone() {
             while let Some(op) = self.op.or_else(|| self.accepts.front().copied()) {
                 let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;

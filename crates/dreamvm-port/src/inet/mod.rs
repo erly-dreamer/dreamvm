@@ -23,9 +23,9 @@ mod tcp;
 mod term;
 mod udp;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::io_port_driver::{
@@ -144,6 +144,10 @@ pub struct InetHost {
     /// A pidfd for this process, through which `FDOPEN` duplicates a descriptor
     /// it is handed by number.
     own_pidfd: OnceLock<Option<OwnedFd>>,
+    /// `driver_monitor_process`: the ports each accepting process waits on. An
+    /// entry stays until the process exits; a port it no longer waits on ignores
+    /// the notice.
+    monitors: Mutex<HashMap<u64, Vec<u64>>>,
 }
 
 impl InetHost {
@@ -181,7 +185,35 @@ impl InetHost {
             atoms,
             reactor: Arc::new(Reactor::default()),
             own_pidfd: OnceLock::new(),
+            monitors: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Watches `pid` for `port` (`driver_monitor_process`).
+    fn monitor(&self, pid: RawWord, port: RawWord) {
+        let mut monitors = self.monitors.lock().unwrap_or_else(PoisonError::into_inner);
+        let ports = monitors.entry(pid.0).or_default();
+        if !ports.contains(&port.0) {
+            ports.push(port.0);
+        }
+    }
+
+    /// A process exited: the ports it waited on drop its waits
+    /// (`tcp_inet_process_exit`).
+    pub fn on_process_exit(&self, pid: RawWord) {
+        let ports = self
+            .monitors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&pid.0);
+        for port in ports
+            .into_iter()
+            .flatten()
+            .filter_map(|key| self.reactor.port(key))
+        {
+            port.with(RawWord::NIL, false, |desc, _| desc.process_exit(pid));
+        }
+        self.reactor.wake();
     }
 
     /// Duplicates this process's descriptor `raw` (`pidfd_getfd`).
@@ -988,8 +1020,9 @@ impl<'a> Ctx<'a> {
         });
     }
 
-    fn is_alive(&self, pid: RawWord) -> bool {
-        self.host.trap.dir.is_alive(pid)
+    /// `driver_monitor_process` on `pid` for this port.
+    fn monitor(&self, pid: RawWord) {
+        self.host.monitor(pid, self.port);
     }
 }
 

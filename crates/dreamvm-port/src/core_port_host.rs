@@ -1806,6 +1806,11 @@ impl CorePortHost {
         deferred.into_notices()
     }
 
+    /// Tells the drivers that monitor `pid` that it exited (`driver_monitor_process`).
+    pub fn on_process_exit(&self, pid: RawWord) {
+        self.inet.on_process_exit(pid);
+    }
+
     /// Propagates a linked process termination across open ports and sends their notices.
     pub fn on_linked_process_exit(&self, dead_pid: RawWord, reason: &DetachedTerm) -> usize {
         let closed_count =

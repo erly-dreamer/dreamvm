@@ -43,6 +43,11 @@ impl Reactor {
         self.wake();
     }
 
+    /// The registered port under `key`, if it is still open.
+    pub(crate) fn port(&self, key: u64) -> Option<Arc<InetPort>> {
+        lock(&self.ports).get(&key).and_then(Weak::upgrade)
+    }
+
     pub(crate) fn deregister(&self, key: u64) {
         lock(&self.ports).remove(&key);
         self.wake();

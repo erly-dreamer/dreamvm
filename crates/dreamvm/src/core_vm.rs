@@ -1995,19 +1995,15 @@ fn raw_word_to_etf_with_code(
 
 fn seed_core_boot_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
     let mut owner = RegionOwner::with_literals(128, 32, Arc::clone(cs.global_literals()));
-    let pairs = [
-        (
-            EtfTerm::Atom(
-                Atom::from_utf8(b"erl_prim_loader").unwrap_or_else(|_| Atom::known("undefined")),
-            ),
-            EtfTerm::Tuple(vec![
-                EtfTerm::Atom(
-                    Atom::from_utf8(b"efile").unwrap_or_else(|_| Atom::known("undefined")),
-                ),
-                EtfTerm::Atom(Atom::known("undefined")),
-            ]),
+    let pairs = [(
+        EtfTerm::Atom(
+            Atom::from_utf8(b"erl_prim_loader").unwrap_or_else(|_| Atom::known("undefined")),
         ),
-    ];
+        EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::from_utf8(b"efile").unwrap_or_else(|_| Atom::known("undefined"))),
+            EtfTerm::Atom(Atom::known("undefined")),
+        ]),
+    )];
     for (k_etf, v_etf) in pairs {
         let kw = etf_to_raw_word_on_owner(&mut owner, atoms, &k_etf);
         let vw = etf_to_raw_word_on_owner(&mut owner, atoms, &v_etf);
@@ -2458,6 +2454,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
         let _ = self.file_registry.on_process_exit(dead_pid);
         let _ = self.socket_registry.on_process_exit(dead_pid);
+        self.port_host.on_process_exit(dead_pid);
         if let Some(lease) = &self.rustler_lease {
             lease.on_actor_exit(dead_pid);
         }
