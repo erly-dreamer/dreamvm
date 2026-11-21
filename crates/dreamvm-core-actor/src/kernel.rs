@@ -741,6 +741,9 @@ pub struct PendingSpawn {
     pub group_leader: Option<DetachedTerm>,
     /// The tracers the child starts with ([`crate::take_spawn_trace`]).
     pub trace: Vec<crate::InheritedTracer>,
+    /// The `seq_trace` token the child starts holding, with its clock and
+    /// last count, as a distributed spawn hands the requester's token over.
+    pub seq_token: Option<(u64, u64, DetachedSeqTraceToken)>,
 }
 
 const SLOT_GEN_MASK: u32 = 0x3FFF;
@@ -3777,28 +3780,7 @@ pub fn fold_signal_into_actor(
             lastcnt,
             token,
         } => {
-            let cur_ep = dir.seq_reset_epoch();
-            if token.reset_epoch >= cur_ep {
-                let label_w = token.label.materialize_into(&mut actor.exec.heap);
-                let sender_w = token.sender.materialize_into(&mut actor.exec.heap);
-                actor.hot.young_top = actor.exec.heap.young_used() as u32;
-                actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
-                actor.hot.gates |= gate_bits::SEQ_CAUSAL;
-                let cold = actor
-                    .exec
-                    .cold_suspended
-                    .get_or_insert_with(crate::ColdSuspendedState::new_empty);
-                cold.seq_reset_epoch = cur_ep;
-                cold.seq_trace_clock = clock;
-                cold.seq_trace_lastcnt = lastcnt;
-                cold.seq_token = Some(ActorSeqToken {
-                    flags: token.flags,
-                    label: label_w,
-                    serial: token.serial,
-                    sender: sender_w,
-                    lastcnt: token.lastcnt,
-                });
-            }
+            install_seq_token(actor, dir, clock, lastcnt, &token);
             SignalFoldResult::KeepRunning { woke: false }
         }
         SignalEnvelope::Link { from } => {
@@ -4167,5 +4149,39 @@ pub fn release_suspend_on_exit(actor: &mut Actor, dir: &PidSlotDirectory) {
             suspender,
             SignalEnvelope::Suspend(SuspendSignal::SuspendeeGone { suspendee: pid }),
         );
+    }
+}
+
+/// Gives `actor` the `seq_trace` token `token` with its clock and last count, as a
+/// spawn hands a token to its child. A token from before the last `reset_trace`
+/// is void.
+pub fn install_seq_token(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    clock: u64,
+    lastcnt: u64,
+    token: &DetachedSeqTraceToken,
+) {
+    let cur_ep = dir.seq_reset_epoch();
+    if token.reset_epoch >= cur_ep {
+        let label_w = token.label.materialize_into(&mut actor.exec.heap);
+        let sender_w = token.sender.materialize_into(&mut actor.exec.heap);
+        actor.hot.young_top = actor.exec.heap.young_used() as u32;
+        actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+        actor.hot.gates |= gate_bits::SEQ_CAUSAL;
+        let cold = actor
+            .exec
+            .cold_suspended
+            .get_or_insert_with(crate::ColdSuspendedState::new_empty);
+        cold.seq_reset_epoch = cur_ep;
+        cold.seq_trace_clock = clock;
+        cold.seq_trace_lastcnt = lastcnt;
+        cold.seq_token = Some(ActorSeqToken {
+            flags: token.flags,
+            label: label_w,
+            serial: token.serial,
+            sender: sender_w,
+            lastcnt: token.lastcnt,
+        });
     }
 }

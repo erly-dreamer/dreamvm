@@ -2973,6 +2973,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 mem_opts: SpawnMemOpts::default(),
                 group_leader: parent_group_leader(env),
                 trace: spawn_trace(env, false),
+                seq_token: None,
             });
             Some(Ok(child_pid))
         }
@@ -3599,6 +3600,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 mem_opts,
                 group_leader: parent_group_leader(env),
                 trace: spawn_trace(env, initial_link.is_some()),
+                seq_token: None,
             });
             env.saved_words.push(reply_tag);
             let ref_w = alloc_local_ref_gc(env, req_ref_id);
@@ -4730,6 +4732,7 @@ fn spawn_closure_with_opts(
         mem_opts,
         group_leader: parent_group_leader(env),
         trace: spawn_trace(env, initial_link.is_some()),
+        seq_token: None,
     });
     if let Some(atoms) = env.atoms
         && ((*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
@@ -4919,6 +4922,7 @@ fn spawn_mfa_with_opts(
         mem_opts,
         group_leader: parent_group_leader(env),
         trace: spawn_trace(env, initial_link.is_some()),
+        seq_token: None,
     });
     if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
         || env
@@ -6603,6 +6607,11 @@ impl SchedulerShard {
                 }
                 if let Some(leader) = &req.group_leader {
                     actor.set_group_leader(leader);
+                }
+                if let Some((clock, lastcnt, token)) = &req.seq_token {
+                    dreamvm_core_actor::kernel::install_seq_token(
+                        &mut actor, &self.dir, *clock, *lastcnt, token,
+                    );
                 }
                 if !req.trace.is_empty() {
                     let cold = ensure_cold_state(&mut actor.exec.cold_suspended);
@@ -8360,6 +8369,21 @@ impl SchedulerShard {
                 reset_epoch,
             }
         });
+        // `erts_continue_exit_process` reports the finished exit last.
+        if sched_traced {
+            for (tracer, payload) in sched_traces(
+                &actor,
+                &self.code_server,
+                &self.atoms,
+                "out_exited",
+                dreamvm_core_actor::actor_trace_flags::TF_EXITING,
+                true,
+            ) {
+                let _ = self
+                    .dir
+                    .send_signal(tracer, SignalEnvelope::Message { from: pid, payload });
+            }
+        }
         drop(actor);
         let ac_atom = self.atoms.intern("application_controller");
         let was_ac = self.dir.whereis_name(ac_atom) == Some(pid);
@@ -8618,6 +8642,7 @@ impl SimCluster {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
         pid
     }
@@ -8636,6 +8661,7 @@ impl SimCluster {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
         pid
     }
@@ -8659,6 +8685,7 @@ impl SimCluster {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
         pid
     }
@@ -8678,6 +8705,7 @@ impl SimCluster {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
         pid
     }
@@ -8696,6 +8724,7 @@ impl SimCluster {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
         pid
     }
@@ -9865,6 +9894,7 @@ impl MultiSchedulerPool {
                             mem_opts: SpawnMemOpts::default(),
                             group_leader: None,
                             trace: Vec::new(),
+                            seq_token: None,
                         });
                         Some(owner_pid)
                     }
@@ -9951,6 +9981,7 @@ impl MultiSchedulerPool {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
         pid
     }
@@ -9969,6 +10000,7 @@ impl MultiSchedulerPool {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
         pid
     }
@@ -9995,6 +10027,7 @@ impl MultiSchedulerPool {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
         Ok(pid)
     }
@@ -10017,6 +10050,7 @@ impl MultiSchedulerPool {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
         Ok(pid)
     }
@@ -10038,6 +10072,7 @@ impl MultiSchedulerPool {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
         Ok(pid)
     }
@@ -10080,6 +10115,7 @@ impl MultiSchedulerPool {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
 
         let bridge_thread = Arc::clone(&bridge);
@@ -10125,6 +10161,7 @@ impl MultiSchedulerPool {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
         (pid, handle)
     }
@@ -10466,6 +10503,7 @@ fn pool_service_code_traps(
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
     }
 

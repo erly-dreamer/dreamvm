@@ -3720,6 +3720,7 @@ impl CoreNode {
             },
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
 
         Ok(CoreProcessHandle {
@@ -3909,6 +3910,7 @@ impl CoreNode {
             mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
 
         Ok(CoreProcessHandle {
@@ -3957,6 +3959,7 @@ impl CoreNode {
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
             trace: Vec::new(),
+            seq_token: None,
         });
         let ctx = CoreAsyncCtx {
             handle: handle.clone(),
@@ -4647,6 +4650,18 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
 
     fn deliver_port_notices(&self, notices: Vec<dreamvm_core_actor::io_port_driver::PortNotice>) {
         self.port_host.deliver_port_notices(notices);
+    }
+
+    fn drain_resource_finalizers(
+        &self,
+        table: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+    ) {
+        // The Rustler domain drains the same table, then runs the destructor callbacks the
+        // finalized holders queued.
+        if let Some(lease) = &self.rustler_lease {
+            lease.drain_finalizers(usize::MAX);
+        }
+        let _ = table.drain_finalizers();
     }
 
     fn on_actor_exit(

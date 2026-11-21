@@ -4173,13 +4173,16 @@ fn handle_inbound_beam_spawn_request(
         child_pid,
     );
     let child_seq = seq_trace.map(|seq| traced_spawn_acceptance(shared, seq, child_pid, arg_list));
+    let reply_token = child_seq
+        .as_ref()
+        .map(|(reply_token, _)| reply_token.clone());
     let _ = core_peer.send_dop_spawn_reply(
         request_ref,
         from_slot,
         from_id_serial,
         flags,
         Ok(child_pid),
-        child_seq.as_ref().map(|(reply_token, _)| reply_token),
+        reply_token.as_ref(),
         &shared.atoms,
         &shared.nodes,
     );
@@ -4206,10 +4209,8 @@ fn handle_inbound_beam_spawn_request(
         // so its I/O goes back to the requesting node.
         group_leader: Some(group_leader),
         trace: Vec::new(),
+        seq_token: child_seq.map(|(_, init)| init),
     });
-    if let Some((_, init)) = child_seq {
-        let _ = shared.dir.send_signal(child_pid, init);
-    }
 }
 
 /// The traced reception of a spawn request (`erl_create_process`, `dist.c`). The
@@ -4313,13 +4314,13 @@ fn traced_spawn_refusal(
 /// A traced acceptance (`erl_create_process`): the child receives the request,
 /// sends its spawn reply, then receives the argument list as its first message,
 /// which leaves it holding the requester's token. Returns the reply's wire token
-/// and the signal that gives the child its token.
+/// and the child's starting token with its clock and last count.
 fn traced_spawn_acceptance(
     shared: &CoreSharedState,
     seq: &InboundSpawnSeqTrace,
     child_pid: RawWord,
     arg_list: &DetachedTerm,
-) -> (DetachedTerm, SignalEnvelope) {
+) -> (DetachedTerm, (u64, u64, DetachedSeqTraceToken)) {
     let child = DetachedTerm::immediate(child_pid);
     let token = &seq.token;
     let received = token.serial.saturating_sub(1);
@@ -4368,12 +4369,7 @@ fn traced_spawn_acceptance(
         lastcnt: received,
         ..token.clone()
     });
-    let init = SignalEnvelope::InitSeqToken {
-        clock: token.serial,
-        lastcnt: token.serial,
-        token: token.clone(),
-    };
-    (reply_token, init)
+    (reply_token, (token.serial, token.serial, token.clone()))
 }
 
 /// `erts_send_error_to_logger_str(GL, Text)` from a spawn with no current process
