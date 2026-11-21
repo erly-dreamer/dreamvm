@@ -42,7 +42,11 @@ AST.
 - `binary_to_term_to_heap` and `binary_to_term_to_heap_with_opts`: decode
   version-131 ETF bytes directly onto a destination `HeapMut`, returning
   `CoreDecodedTerm { root, bytes_consumed }` for both plain `binary_to_term/1`
-  and `{used}` offset reporting in `binary_to_term/2`.
+  and `{used}` offset reporting in `binary_to_term/2`. Both run
+  `prepare_binary_to_term` (inflate, unwrap `LOCAL_EXT`, check `safe` atoms)
+  and then decode; `decode_prepared_to_heap` reports the decode's work units,
+  and `PreparedBinaryToTerm::finish` checks a term decoded in slices
+  elsewhere.
 - `CoreBinaryToTermOpts` and `CoreEtfErr`: enforce `safe` atom and node-table
   admission, `max_decompressed_bytes` zip-bomb protection during streaming zlib
   inflation, `LOCAL_EXT` digest verification against the receiving VM's seed,

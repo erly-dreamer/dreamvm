@@ -244,6 +244,11 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   `DetachedEtfSlab`s (`OriginAlloc<Processes>`), including 2048-slot
   `DIST_HEADER` `OutAtomCache` compression and 64 KiB `DFLAG_FRAGMENTS`
   streaming reassembly without intermediate `erly_etf::Term` AST allocation.
+  `decode_etf_body_slice_to_detached` decodes into a slab in slices that an
+  `EtfDecodeCursor` resumes, counting work in OTP's `binary_to_term` units
+  (two a term, plus tuple arity, list and string length, and a unit per 8
+  binary bytes; `ETF_DECODE_UNITS_PER_REDUCTION` is 128), so a large decode
+  can give up the caller's turn; every decode reports its units.
 
 ## Out of scope
 

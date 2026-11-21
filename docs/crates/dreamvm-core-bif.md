@@ -42,8 +42,9 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   spreads across the caller's turns, as OTP's trapping map BIFs do. Each keeps
   the heap words it needs between slices in its roots and bills reductions
   per OTP's trap-driver iterations (`erl_map.c`): 15 a reduction for keys and
-  values, 40 for building, at one reduction a key for `from_keys` and a
-  `log2(n)` line fitted to the pinned OTP for `from_list`.
+  values, 40 for building, with a `log2(n)` line fitted to the pinned OTP
+  for `from_list` and `from_keys`, which share OTP's validate-then-build
+  hashmap path (`hashmap_from_validated_list`).
 - **Pending distribution entries (`dist_entries`).** The per-VM state behind
   `erts_internal:new_connection/1` and `abort_pending_connection/2`: a node's
   entry is idle or pending under a connection id, and a dist handle

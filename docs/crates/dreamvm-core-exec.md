@@ -46,6 +46,11 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   hook for `running` trace events is where the call parks and where
   `resume_parked_bif` picks it up: they report `ParkedBif::mfa` in the
   process's `out` and `in` events, as OTP reports a trapping BIF.
+  `binary_to_term/1,2` (`yielding_b2t`) decodes a binary whose work could
+  exceed 64 reductions into a detached slab in such slices and copies the
+  term onto the heap at the end, so a collection while it is parked has
+  nothing of it to trace. It bills OTP's units (`external.c`), inflating a
+  compressed binary first and paying for that over its first slices.
 - **Multi-scheduler cluster, `SimDriver`, and `RealDriver` (`cluster`, `runtime`).**
   `MultiSchedulerPool` drives `N` OS scheduler threads over `PidSlotDirectory`,
   `SignalEnvelope`, `DetachedTerm`, and `SchedulerDoorbell`, preserving causal
