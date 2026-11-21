@@ -363,6 +363,16 @@ struct Selection {
     event: i32,
     fd: Arc<OwnedFd>,
     mode: u8,
+    /// When a mode was last selected on. Of the ports selecting one descriptor
+    /// number, only the latest is watched: `driver_select` steals it.
+    stamp: u64,
+}
+
+/// Orders select-ons across every inet port.
+static SELECT_STAMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_stamp() -> u64 {
+    SELECT_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What `IGNOREFD` took off the selection, to restore when it is lifted.
@@ -519,12 +529,16 @@ impl Desc {
                     self.selections.swap_remove(at);
                 } else {
                     self.selections[at].mode = mode;
+                    if on {
+                        self.selections[at].stamp = next_stamp();
+                    }
                 }
             }
             None if on => self.selections.push(Selection {
                 event,
                 fd: Arc::clone(fd),
                 mode,
+                stamp: next_stamp(),
             }),
             None => {}
         }
@@ -865,9 +879,12 @@ impl Desc {
         let sockets = self
             .selections
             .iter()
-            .map(|s| {
-                let read = s.mode & SEL_READ != 0 && !self.flushing;
-                (Arc::clone(&s.fd), read, s.mode & SEL_WRITE != 0)
+            .map(|s| reactor::Watch {
+                event: s.event,
+                stamp: s.stamp,
+                fd: Arc::clone(&s.fd),
+                read: s.mode & SEL_READ != 0 && !self.flushing,
+                write: s.mode & SEL_WRITE != 0,
             })
             .collect();
         let deadlines = [

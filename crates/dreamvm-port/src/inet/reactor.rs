@@ -16,10 +16,20 @@ use super::InetPort;
 
 /// What a port currently waits for.
 pub(crate) struct Interest {
-    /// The descriptors to poll, with `readable` / `writable` interest.
-    pub(crate) sockets: Vec<(Arc<OwnedFd>, bool, bool)>,
+    /// The descriptors to poll.
+    pub(crate) sockets: Vec<Watch>,
     /// The earliest pending timeout.
     pub(crate) deadline: Option<Instant>,
+}
+
+/// One descriptor a port selects, by the number the driver selects on.
+pub(crate) struct Watch {
+    pub(crate) event: i32,
+    /// When the port last selected it; the latest selector owns the number.
+    pub(crate) stamp: u64,
+    pub(crate) fd: Arc<OwnedFd>,
+    pub(crate) read: bool,
+    pub(crate) write: bool,
 }
 
 /// Readiness the reactor observed for one port, over all its descriptors.
@@ -95,19 +105,28 @@ fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd) {
         let interests: Vec<Interest> = ports.iter().map(|p| p.interest()).collect();
         let deadline = interests.iter().filter_map(|i| i.deadline).min();
         let mut fds = vec![PollFd::new(wake_rx, PollFlags::IN)];
+        // A descriptor number two ports select belongs to the later one.
+        let mut owner: HashMap<i32, u64> = HashMap::new();
+        for watch in interests.iter().flat_map(|i| &i.sockets) {
+            let stamp = owner.entry(watch.event).or_insert(watch.stamp);
+            *stamp = (*stamp).max(watch.stamp);
+        }
         let mut polled = Vec::new();
         for (idx, interest) in interests.iter().enumerate() {
-            for (socket, read, write) in &interest.sockets {
+            for watch in &interest.sockets {
+                if owner.get(&watch.event) != Some(&watch.stamp) {
+                    continue;
+                }
                 let mut flags = PollFlags::empty();
-                if *read {
+                if watch.read {
                     flags |= PollFlags::IN;
                 }
-                if *write {
+                if watch.write {
                     flags |= PollFlags::OUT;
                 }
                 if !flags.is_empty() {
-                    fds.push(PollFd::new(socket.as_ref(), flags));
-                    polled.push((idx, *read, *write));
+                    fds.push(PollFd::new(watch.fd.as_ref(), flags));
+                    polled.push((idx, watch.read, watch.write));
                 }
             }
         }

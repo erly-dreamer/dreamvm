@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 226
+budget_secs = 235
 
 [[suite]]
 name = "gen_tcp_api_SUITE.erl"
@@ -84,7 +84,7 @@ name = "gen_tcp_api_SUITE.erl"
 "t_fdconnect" = "skipped"
 "t_fdopen" = "ok"
 "t_implicit_inet6" = "skipped"
-"t_local_abstract" = "failed"
+"t_local_abstract" = "ok"
 "t_local_basic" = "ok"
 "t_local_fdopen" = "ok"
 "t_local_fdopen_connect" = "ok"
@@ -129,16 +129,13 @@ name = "gen_tcp_api_SUITE.erl"
 
 [suite.dream_reason]
 "t_connect_timeout" = """
-failed:{could_not_start_server,inet_gethost_native},[{inet_gethost_native,ensure_started,570},{inet_gethost_native,getit,517},{inet,gethostbyaddr_tm_native,3941},{gen_tcp_api_SUITE,unused_ip,2056},{gen_tcp_api_SUITE,unused_ip,2028},{gen_tcp_api_SUITE,do_connect_timeout,406},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799}]
+failed:{could_not_start_server,inet_gethost_native},[{inet_gethost_native,ensure_started,570},{inet_gethost_native,getit,517},{inet,gethostbyname_tm_native,3813},{gen_tcp_api_SUITE,unused_ip,2024},{gen_tcp_api_SUITE,do_connect_timeout,406},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
 """
 "t_fdconnect" = """
 skipped: "failed loading util nif lib"
 """
 "t_implicit_inet6" = """
 skipped: "Listen failed: einval"
-"""
-"t_local_abstract" = """
-failed:{{not_ok,{error,eaddrinuse}},[{gen_tcp_api_SUITE,do_local_abstract,1,[{file,"gen_tcp_api_SUITE.erl"},{line,1335}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_tcp_api_SUITE,do_local_abstract,1335},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "t_simple_link_local_sockaddr_in_send_recv" = """
 skipped: "No link local address: no_address"
@@ -169,7 +166,7 @@ otp_reason = """
 ok
 """
 dream_reason = """
-failed:{could_not_start_server,inet_gethost_native},[{inet_gethost_native,ensure_started,570},{inet_gethost_native,getit,517},{inet,gethostbyaddr_tm_native,3941},{gen_tcp_api_SUITE,unused_ip,2056},{gen_tcp_api_SUITE,unused_ip,2028},{gen_tcp_api_SUITE,do_connect_timeout,406},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799}]
+failed:{could_not_start_server,inet_gethost_native},[{inet_gethost_native,ensure_started,570},{inet_gethost_native,getit,517},{inet,gethostbyname_tm_native,3813},{gen_tcp_api_SUITE,unused_ip,2024},{gen_tcp_api_SUITE,do_connect_timeout,406},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
 """
 classification = "ADDRESS"
 note = """
@@ -187,33 +184,6 @@ ok
 """
 dream_reason = """
 skipped: "Listen failed: einval"
-"""
-classification = "ADDRESS"
-note = """
-Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
-not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
-`t_local_fdopen`, `t_local_fdopen_listen`), three with
-`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
-`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
-`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
-the case wants the source port it asked for, so a bound source port is being
-ignored rather than refused.
-
-ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
-are both the address family, and they line up with the `prim_inet:open/3,4`
-DEFERRED row the register already carries; `t_connect_src_port` does not, and
-is the one silent wrong answer here.
-"""
-
-[[suite.divergence]]
-case = "t_local_abstract"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{{not_ok,{error,eaddrinuse}},[{gen_tcp_api_SUITE,do_local_abstract,1,[{file,"gen_tcp_api_SUITE.erl"},{line,1335}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}] ...
 """
 classification = "ADDRESS"
 note = """
