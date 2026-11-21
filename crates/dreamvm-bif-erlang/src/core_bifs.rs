@@ -1455,7 +1455,7 @@ fn impl_atomics_add_get_3<'call>(
         t.with_resource::<CoreAtomicsRes, _>(|r| {
             let cell = r.cells.get(idx)?;
             let prev = cell.fetch_add(incr, Ordering::SeqCst);
-            Some((prev.wrapping_add(incr as u64), r.signed))
+            Some((prev.wrapping_add(incr), r.signed))
         })
     }) else {
         return call.raise(CompatExceptionSpec::Badarg);
