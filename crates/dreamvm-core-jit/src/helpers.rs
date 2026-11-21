@@ -1537,7 +1537,7 @@ pub extern "C" fn rt_exec_complex(
                 let dst_pid = env.regs[0];
                 let msg = env.regs[1];
                 match emit_beam_send(env, kctx, dst_pid, msg) {
-                    Ok(()) => {
+                    Ok(copy_reductions) => {
                         env.regs[0] = msg;
                         // A process recording its calls enters `send` with no entry
                         // reduction, as in the interpreter.
@@ -1545,9 +1545,9 @@ pub extern "C" fn rt_exec_complex(
                             .cold_suspended
                             .as_ref()
                             .is_some_and(|cold| cold.save_calls > 0);
-                        if !recording {
-                            *env.reductions_left = reds.saturating_sub(1);
-                        }
+                        let entry = u32::from(!recording);
+                        *env.reductions_left =
+                            reds.saturating_sub(copy_reductions).saturating_sub(entry);
                         Ok(pc + 1)
                     }
                     Err(ERR_PORT_BUSY_PARK) => Err(park_on_busy_port(env, pc, reds)),

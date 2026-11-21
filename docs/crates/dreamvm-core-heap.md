@@ -39,9 +39,6 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   custody, until literal-area release exists. `app_env::AppEnvTable` is the
   copying `{App, Key}` table for the fallback application environment, which
   OTP keeps in ETS.
-- **OTP-layout term sizes (`otp_size`).** `otp_heap_words` counts a term in
-  OTP's heap layout, flat (`erts_debug:flat_size/1`), shared without literals
-  (`size_shared/1`), or as a `copy_literals` area (`persistent_term` memory).
 - **Generational region ownership and Cheney GC (`region`).** `RegionOwner`
   holds contiguous `Young`, `Old`, and shared `Literal` (`Arc<[RawWord]>`)
   spaces; it adopts a literal snapshot only if longer than its own
@@ -90,6 +87,13 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   and exact `f64` conversion. `compare` and `term_cmp` implement iterative,
   stack-bounded OTP 29 exact (`=:=`), arithmetic (`==`), and total term ordering
   (`Number < Atom < Reference < Fun < Port < Pid < Tuple < Map < Nil < List < Bitstring`).
+- **Term sizes in OTP's layout (`term_size`).** `otp_term_words` counts the
+  words a term occupies in OTP's 64-bit layout as `size_object`
+  (`erts_debug:flat_size/1`), `size_shared` (`erts_debug:size_shared/1`), or
+  `size_object_litopt` (the words a send copies, literals and external funs
+  excluded), or a `copy_literals` area (`persistent_term` memory, each literal
+  occurrence flat), stopping at a caller's limit; `otp_terms_words` counts
+  several roots together.
 - **Cold resources and `SPACE_DETACHED` ETS (`cold_resources`, `ets`, `ets_full`).**
   `ColdResourceTable` and `SharedColdResourceTable` manage generational
   `HDR_COLD_HANDLE` slots for `ResourceArc<T>` (`KeepGuard` deferred
@@ -180,7 +184,7 @@ Synchronous and sans-I/O.
 - `tests/bigint_and_compare_otp29.rs`: `BigInt` arithmetic/bitwise parity and
   OTP 29 total/arithmetic term ordering differentials against `erl`.
 - `tests/cold_resources_and_ets_otp29.rs`: `ColdResourceTable`, 4-mode ETS,
-  `update_counter`, and `DirectMatchSpec` differential parity against OTP 29.
+  `update_counter`, and match-spec differential parity against OTP 29.
 - Unit tests in `literal_pool` and `persistent_term`: lazy publication and
   prefix snapshots, lookup identity and covering adoption, equal-put identity,
   OTP `info/0` sizes, and `get/0` key copies with shared values.

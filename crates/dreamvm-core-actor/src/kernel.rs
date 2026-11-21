@@ -3352,6 +3352,15 @@ impl PidSlotDirectory {
         self.send_alias_reply_ext(from, alias_ref, payload, false)
     }
 
+    /// Whether the process owning `alias_ref` is alive, the lookup a send to an alias
+    /// makes before copying the message (`erts_proc_sig_send_altact_msg`).
+    #[must_use]
+    pub fn alias_owner_alive(&self, alias_ref: u64) -> bool {
+        unpack_alias_ref_id(alias_ref)
+            .and_then(|(sched, slot_idx, _)| self.shards.get(sched as usize)?.slot_arc(slot_idx))
+            .is_some_and(|slot| slot.live_generation().is_some())
+    }
+
     pub fn send_alias_reply_ext(
         &self,
         from: RawWord,

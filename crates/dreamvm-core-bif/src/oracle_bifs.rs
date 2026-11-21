@@ -14,6 +14,7 @@ use dreamvm_core_heap::binary::{
 };
 use dreamvm_core_heap::otp_size::{OtpSizeMode, otp_heap_words};
 use dreamvm_core_heap::region::{HeapMut, TurnRead};
+use dreamvm_core_heap::term_size::{TermWords, otp_term_words};
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_OK, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLATMAP, HDR_FLOAT,
     HDR_HAMT_NODE, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
@@ -2958,7 +2959,7 @@ fn cbif_erts_debug_flat_size_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let words = otp_heap_words(&env.ctx.heap, &[args[0].raw()], OtpSizeMode::Flat);
+    let words = otp_term_words(&env.ctx.heap, args[0].raw(), TermWords::Flat, usize::MAX);
     BifRet::ok(BifVal::small(words as i64))
 }
 
@@ -2968,6 +2969,6 @@ fn cbif_erts_debug_size_shared_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let words = otp_heap_words(&env.ctx.heap, &[args[0].raw()], OtpSizeMode::Shared);
+    let words = otp_term_words(&env.ctx.heap, args[0].raw(), TermWords::Shared, usize::MAX);
     BifRet::ok(BifVal::small(words as i64))
 }

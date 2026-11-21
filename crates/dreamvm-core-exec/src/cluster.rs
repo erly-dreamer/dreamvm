@@ -28,6 +28,7 @@ use dreamvm_core_code::{
 };
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
+use dreamvm_core_heap::term_size::{TermWords, otp_term_words};
 use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADFUN, ATOM_ERROR, ATOM_EXIT, ATOM_FALSE, ATOM_NORMAL, ATOM_OK, ATOM_PORT,
@@ -57,6 +58,11 @@ pub enum KernelTurnEvent {
         target: RawWord,
         payload: DetachedTerm,
         seq_token: dreamvm_core_actor::DetachedSeqTraceToken,
+    },
+    /// A message the process sent itself, held uncopied on its own heap by
+    /// [`dreamvm_core_actor::MailboxQueue::hold_self_send`] until the send is handled.
+    HeldSelfSend {
+        target: RawWord,
     },
     AliasSend {
         alias_ref: u64,
@@ -126,6 +132,7 @@ impl KernelTurnEvent {
         match self {
             Self::Send { target, .. }
             | Self::TracedSend { target, .. }
+            | Self::HeldSelfSend { target }
             | Self::SetTrace { target, .. }
             | Self::Link { target }
             | Self::Unlink { target }
@@ -224,13 +231,15 @@ pub struct KernelTurnCtx<'a> {
 }
 
 /// Emits a BEAM `!` / `erlang:send/2` message in exact causal order when running inside an
-/// scheduler turn (`Pid` or `ALIAS_REF_FLAG` `HDR_LOCAL_REF`), or falls back to `env.outbox`.
+/// `ActorKernel` turn (`Pid` or `ALIAS_REF_FLAG` `HDR_LOCAL_REF`), or falls back to `env.outbox`.
+///
+/// Returns the reductions the message's copy costs the sender, which the caller charges.
 pub fn emit_beam_send(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: Option<&mut KernelTurnCtx<'_>>,
     dst: RawWord,
     msg: RawWord,
-) -> Result<(), u32> {
+) -> Result<u32, u32> {
     emit_beam_send_ext(env, kctx, dst, msg, false)
 }
 
@@ -240,8 +249,161 @@ pub fn emit_beam_send_ext(
     dst: RawWord,
     msg: RawWord,
     priority: bool,
-) -> Result<(), u32> {
-    emit_beam_send_with_opts(env, kctx, dst, msg, priority, false, false).map(|_| ())
+) -> Result<u32, u32> {
+    emit_beam_send_with_opts(env, kctx, dst, msg, priority, false, false)
+        .map(|sent| sent.copy_reductions)
+}
+
+/// A send [`emit_beam_send_with_opts`] accepted.
+pub struct SentMessage {
+    /// What `erlang:send/3` answers: `ok`, `nosuspend` or `noconnect`.
+    pub status: &'static str,
+    /// The reductions copying the message costs the sender, which the caller charges.
+    pub copy_reductions: u32,
+}
+
+impl SentMessage {
+    const fn uncharged(status: &'static str) -> Self {
+        Self {
+            status,
+            copy_reductions: 0,
+        }
+    }
+}
+
+/// Words copied per reduction a sender pays (`ERTS_MSG_COPY_WORDS_PER_REDUCTION`,
+/// erl_message.h, in a non-debug emulator).
+const MSG_COPY_WORDS_PER_REDUCTION: usize = 64;
+
+/// A process's reductions per time slice (`CONTEXT_REDS`, erl_vm.h).
+const CONTEXT_REDS: usize = 4000;
+
+/// The words of the pid-bearing reference an alias is (`ERTS_PID_REF_THING_SIZE`,
+/// erl_term.h, on a 64-bit emulator).
+const PID_REF_THING_WORDS: usize = 4;
+
+/// The reductions a sender pays for copying `words` into a message: one per 64
+/// words once the copy exceeds 64, at most a time slice (`erts_send_message`,
+/// erl_message.c; `erts_proc_sig_send_altact_msg`, erl_proc_sig_queue.c).
+fn send_copy_reductions(words: usize) -> u32 {
+    if words > MSG_COPY_WORDS_PER_REDUCTION {
+        (words / MSG_COPY_WORDS_PER_REDUCTION).min(CONTEXT_REDS) as u32
+    } else {
+        0
+    }
+}
+
+/// The words a send copies for `msg` (`size_object_litopt`, copy.c): each
+/// occurrence of a shared subterm again and literals not at all. Counting stops
+/// once the charge can no longer grow.
+fn message_copy_words(heap: &mut RegionOwner, msg: RawWord) -> usize {
+    if !msg.is_direct_ptr() && msg.tag() != dreamvm_core_word::TAG_OVERFLOW {
+        return 0;
+    }
+    let limit = MSG_COPY_WORDS_PER_REDUCTION * (CONTEXT_REDS + 1);
+    heap.with_heap_mut(|h| otp_term_words(h, msg, TermWords::Copied, limit))
+        .map_or(0, |(words, _)| words)
+}
+
+fn own_queue_off_heap(env: &InterpTurnEnv<'_, '_>) -> bool {
+    env.cold_suspended
+        .as_ref()
+        .is_some_and(|c| c.off_heap_message_queue)
+}
+
+/// The copy charge `erts_proc_sig_send_altact_msg` (erl_proc_sig_queue.c) makes
+/// for a message to an alias, or sent with `priority`: a 3-word info tuple, the
+/// alias and its tuple slot, the sender's sequential trace token and its slot, the
+/// message, and two more slots when an on-heap queue takes it in a heap fragment.
+/// Only the sender's own heap is known here, so another receiver is taken to have
+/// room for it, as an idle receiver with a fitting free heap does.
+fn altact_copy_reductions(
+    env: &mut InterpTurnEnv<'_, '_>,
+    msg: RawWord,
+    alias: bool,
+    with_token: bool,
+    to_self: bool,
+) -> u32 {
+    let mut words = 3 + message_copy_words(env.heap, msg);
+    if alias {
+        words += 1 + PID_REF_THING_WORDS;
+    }
+    if with_token {
+        // `{Flags, Label, Serial, From, LastCnt}`, sized with `size_object`.
+        let label = env
+            .cold_suspended
+            .as_ref()
+            .and_then(|c| c.seq_token.as_ref())
+            .map_or(RawWord::nil(), |tok| tok.label);
+        let label_words = env
+            .heap
+            .with_heap_mut(|h| otp_term_words(h, label, TermWords::Flat, usize::MAX))
+            .map_or(0, |(words, _)| words);
+        words += 1 + 6 + label_words;
+    }
+    if to_self && !own_queue_off_heap(env) {
+        // `erts_try_alloc_message_on_heap`: the heap takes the message and both slots
+        // only when more than that is free between its top and the stack.
+        let stack_words = env.saved_words.len() + env.call_frames.len();
+        let free = env
+            .heap
+            .young
+            .len()
+            .saturating_sub(env.heap.young_top + stack_words);
+        if free <= words + 2 {
+            words += 2;
+        }
+    }
+    send_copy_reductions(words)
+}
+
+/// Queues `msg` for the local process `target` and returns what its copy costs the
+/// sender. `to` is the destination as written, which the send trace reports.
+///
+/// An ordinary send copies the message (`erts_send_message`, erl_message.c) unless
+/// the process sends to itself with its queue on the heap and no sequential trace
+/// token: then the message stays where it is, uncopied, until its send is handled.
+/// A `priority` send takes the alternative path, which always copies
+/// (`erts_proc_sig_send_altact_msg`).
+fn send_local_message(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    to: RawWord,
+    target: RawWord,
+    msg: RawWord,
+    priority: bool,
+) -> u32 {
+    let seq_token = crate::trace_ops::on_send(env, kctx, to, target, msg);
+    let to_self = target == env.self_pid;
+    if to_self && seq_token.is_none() && !priority && !own_queue_off_heap(env) {
+        env.mailbox.hold_self_send(msg);
+        kctx.events.push(KernelTurnEvent::HeldSelfSend { target });
+        return 0;
+    }
+    let payload = DetachedTerm::from_owner(env.heap, msg);
+    let charge = if priority {
+        altact_copy_reductions(env, msg, false, seq_token.is_some(), to_self)
+    } else if matches!(payload, DetachedTerm::Slab(_)) {
+        send_copy_reductions(message_copy_words(env.heap, msg))
+    } else {
+        // A message of at most four words is far below the first charge.
+        0
+    };
+    // `do_send` copies nothing for a process that is gone.
+    let copy_reductions = if charge == 0 || to_self || kctx.dir.is_alive(target) {
+        charge
+    } else {
+        0
+    };
+    kctx.events.push(match seq_token {
+        Some(seq_token) => KernelTurnEvent::TracedSend {
+            target,
+            payload,
+            seq_token,
+        },
+        None => KernelTurnEvent::Send { target, payload },
+    });
+    copy_reductions
 }
 
 const SOCKET_MON_SENTINEL_TAG: u64 = 0xFB;
@@ -467,35 +629,26 @@ pub fn emit_beam_send_with_opts(
     priority: bool,
     noconnect: bool,
     nosuspend: bool,
-) -> Result<&'static str, u32> {
+) -> Result<SentMessage, u32> {
     let Some(kctx) = kctx else {
         if dst == env.self_pid {
             env.mailbox.push_back(msg);
-            return Ok("ok");
+            return Ok(SentMessage::uncharged("ok"));
         }
         env.outbox.push(OutboundMsg {
             from_pid: env.self_pid,
             target_pid: dst,
             payload: msg,
         });
-        return Ok("ok");
+        return Ok(SentMessage::uncharged("ok"));
     };
 
     if dst.as_pid().is_some() {
-        let seq_token = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
-        let det = DetachedTerm::from_owner(env.heap, msg);
-        kctx.events.push(match seq_token {
-            Some(tok) => KernelTurnEvent::TracedSend {
-                target: dst,
-                payload: det,
-                seq_token: tok,
-            },
-            None => KernelTurnEvent::Send {
-                target: dst,
-                payload: det,
-            },
+        let copy_reductions = send_local_message(env, kctx, dst, dst, msg, priority);
+        return Ok(SentMessage {
+            status: "ok",
+            copy_reductions,
         });
-        return Ok("ok");
     }
     if let Some(a_id) = dst.as_atom() {
         let Some(reg_target) = kctx.dir.whereis_name(a_id) else {
@@ -504,46 +657,54 @@ pub fn emit_beam_send_with_opts(
         if reg_target.as_port().is_some() {
             return port_send_status(send_to_port_or_badsig(
                 env, kctx, reg_target, msg, nosuspend,
-            ));
+            ))
+            .map(SentMessage::uncharged);
         }
-        let seq_token = crate::trace_ops::on_send(env, kctx, dst, reg_target, msg);
-        let det = DetachedTerm::from_owner(env.heap, msg);
-        kctx.events.push(match seq_token {
-            Some(tok) => KernelTurnEvent::TracedSend {
-                target: reg_target,
-                payload: det,
-                seq_token: tok,
-            },
-            None => KernelTurnEvent::Send {
-                target: reg_target,
-                payload: det,
-            },
+        let copy_reductions = send_local_message(env, kctx, dst, reg_target, msg, priority);
+        return Ok(SentMessage {
+            status: "ok",
+            copy_reductions,
         });
-        return Ok("ok");
     }
     if let Some(ref_id) = read_local_ref_id(env.heap, dst) {
-        if (ref_id & ALIAS_REF_FLAG) != 0 {
-            let seq_token = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
-            let det = DetachedTerm::from_owner(env.heap, msg);
-            let prio = priority && (ref_id & ALIAS_PRIORITY_FLAG) != 0;
-            kctx.events.push(match seq_token {
-                Some(tok) => KernelTurnEvent::TracedAliasSend {
-                    alias_ref: ref_id,
-                    payload: det,
-                    priority: prio,
-                    seq_token: tok,
-                },
-                None => KernelTurnEvent::AliasSend {
-                    alias_ref: ref_id,
-                    payload: det,
-                    priority: prio,
-                },
-            });
+        if (ref_id & ALIAS_REF_FLAG) == 0 {
+            return Ok(SentMessage::uncharged("ok"));
         }
-        return Ok("ok");
+        let seq_token = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
+        let det = DetachedTerm::from_owner(env.heap, msg);
+        let prio = priority && (ref_id & ALIAS_PRIORITY_FLAG) != 0;
+        let self_slot = env.self_pid.as_pid().map(|(sc, _, sl)| (sc, sl));
+        let to_self = dreamvm_core_actor::unpack_alias_ref_id(ref_id)
+            .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot);
+        // An alias whose owner is gone copies nothing; an inactive alias of a live
+        // owner is copied and then dropped by the owner.
+        let charge = altact_copy_reductions(env, msg, true, seq_token.is_some(), to_self);
+        let copy_reductions = if charge == 0 || to_self || kctx.dir.alias_owner_alive(ref_id) {
+            charge
+        } else {
+            0
+        };
+        kctx.events.push(match seq_token {
+            Some(tok) => KernelTurnEvent::TracedAliasSend {
+                alias_ref: ref_id,
+                payload: det,
+                priority: prio,
+                seq_token: tok,
+            },
+            None => KernelTurnEvent::AliasSend {
+                alias_ref: ref_id,
+                payload: det,
+                priority: prio,
+            },
+        });
+        return Ok(SentMessage {
+            status: "ok",
+            copy_reductions,
+        });
     }
     if dst.as_port().is_some() {
-        return port_send_status(send_to_port_or_badsig(env, kctx, dst, msg, nosuspend));
+        return port_send_status(send_to_port_or_badsig(env, kctx, dst, msg, nosuspend))
+            .map(SentMessage::uncharged);
     }
     if let Some((reg_atom, node_atom)) = env
         .heap
@@ -570,24 +731,16 @@ pub fn emit_beam_send_with_opts(
                 if reg_target.as_port().is_some() {
                     return port_send_status(send_to_port_or_badsig(
                         env, kctx, reg_target, msg, nosuspend,
-                    ));
-                } else {
-                    let seq_token = crate::trace_ops::on_send(env, kctx, dst, reg_target, msg);
-                    let det = DetachedTerm::from_owner(env.heap, msg);
-                    kctx.events.push(match seq_token {
-                        Some(tok) => KernelTurnEvent::TracedSend {
-                            target: reg_target,
-                            payload: det,
-                            seq_token: tok,
-                        },
-                        None => KernelTurnEvent::Send {
-                            target: reg_target,
-                            payload: det,
-                        },
-                    });
+                    ))
+                    .map(SentMessage::uncharged);
                 }
+                let copy_reductions = send_local_message(env, kctx, dst, reg_target, msg, priority);
+                return Ok(SentMessage {
+                    status: "ok",
+                    copy_reductions,
+                });
             }
-            return Ok("ok");
+            return Ok(SentMessage::uncharged("ok"));
         }
         let before = SendTraceMark::take(env, kctx);
         if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0 {
@@ -606,9 +759,11 @@ pub fn emit_beam_send_with_opts(
                 env.heap,
                 atoms,
             );
-            return before.unless_suspended(env, kctx, sent);
+            return before
+                .unless_suspended(env, kctx, sent)
+                .map(SentMessage::uncharged);
         }
-        return Ok("ok");
+        return Ok(SentMessage::uncharged("ok"));
     }
     if let Some(ext_kind) = external_id_kind_of(env.heap, dst) {
         let before = SendTraceMark::take(env, kctx);
@@ -630,9 +785,11 @@ pub fn emit_beam_send_with_opts(
                     env.heap,
                     atoms,
                 );
-                return before.unless_suspended(env, kctx, sent);
+                return before
+                    .unless_suspended(env, kctx, sent)
+                    .map(SentMessage::uncharged);
             }
-            return Ok("ok");
+            return Ok(SentMessage::uncharged("ok"));
         }
         if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_REF {
             let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
@@ -647,9 +804,11 @@ pub fn emit_beam_send_with_opts(
                     env.heap,
                     atoms,
                 );
-                return before.unless_suspended(env, kctx, sent);
+                return before
+                    .unless_suspended(env, kctx, sent)
+                    .map(SentMessage::uncharged);
             }
-            return Ok("ok");
+            return Ok(SentMessage::uncharged("ok"));
         }
     }
     Err(ATOM_BADARG)
@@ -738,6 +897,12 @@ pub fn flush_self_turn_signals(
                 let msg_w = payload.materialize_owned(env.heap);
                 trace_self_receive(env, kctx, &mut kept, msg_w);
                 env.mailbox.push_back(msg_w);
+            }
+            KernelTurnEvent::HeldSelfSend { .. } => {
+                if let Some(msg_w) = env.mailbox.take_self_send() {
+                    trace_self_receive(env, kctx, &mut kept, msg_w);
+                    env.mailbox.push_back(msg_w);
+                }
             }
             KernelTurnEvent::TracedSend {
                 target,
@@ -1256,7 +1421,7 @@ pub fn try_eval_kernel_bif<'code>(
     match (fname, arity) {
         ("process_flag", 2) => Some(eval_process_flag(env, kctx, pc, *reds)),
         ("process_info", 1) | ("process_info", 2) => {
-            Some(eval_process_info(env, kctx, pc, *reds, arity))
+            Some(eval_process_info(env, kctx, pc, reds, arity))
         }
         ("hibernate", 3) => Some(eval_hibernate(env, pc, *reds)),
         ("list_to_port", 1) => {
@@ -2054,12 +2219,15 @@ pub fn try_eval_kernel_bif<'code>(
                 }
             }
             match emit_beam_send_with_opts(env, Some(kctx), dst, msg, prio, noconnect, nosuspend) {
-                Ok(status_str) => Some(Ok(if arity == 3 {
-                    let a_id = env.atoms.map_or(ATOM_OK, |a| a.intern(status_str));
-                    RawWord::atom(a_id)
-                } else {
-                    msg
-                })),
+                Ok(sent) => {
+                    *reds = reds.saturating_sub(sent.copy_reductions);
+                    Some(Ok(if arity == 3 {
+                        let a_id = env.atoms.map_or(ATOM_OK, |a| a.intern(sent.status));
+                        RawWord::atom(a_id)
+                    } else {
+                        msg
+                    }))
+                }
                 Err(ERR_PORT_BUSY_PARK) => Some(Err(Err(park_on_busy_port(env, pc, *reds)))),
                 Err(atom_err) => Some(Err(raise_beam_error(
                     env,
@@ -5429,9 +5597,13 @@ fn eval_process_info(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
-    reds: u32,
+    reds: &mut u32,
     arity: u8,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    if env.regs[0] == env.self_pid {
+        *reds = reds.saturating_sub(handle_own_signals_for_info(env, kctx));
+    }
+    let reds = *reds;
     let target = env.regs[0];
     if target.as_pid().is_none() || env.atoms.is_none() {
         return Err(raise_beam_error(
@@ -5515,6 +5687,55 @@ fn eval_process_info(
             RawWord::atom(ATOM_BADARG),
         )),
     }
+}
+
+/// Handles the signals the process has sent itself before `process_info/1,2` reads its
+/// own state, and returns the reductions that costs (`pi_maybe_flush_signals`,
+/// erl_bif_info.c). Handling them costs `cnt / ERTS_SIG_REDS_CNT_FACTOR + 1`
+/// (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c, with a factor of 4), where
+/// a message adds nothing to `cnt` and an alias message or an exit signal adds 2: one
+/// from its handler (`handle_altact_msg`, `handle_exit_signal`) and one from the loop.
+fn handle_own_signals_for_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+) -> u32 {
+    let self_pid = env.self_pid;
+    let self_slot = self_pid.as_pid().map(|(sc, _, sl)| (sc, sl));
+    let own_alias = |alias_ref: u64| {
+        dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
+            .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot)
+    };
+    let mut pending = false;
+    let mut cnt = 0u32;
+    for ev in kctx.events.iter() {
+        match ev {
+            KernelTurnEvent::Send { target, .. }
+            | KernelTurnEvent::TracedSend { target, .. }
+            | KernelTurnEvent::HeldSelfSend { target }
+                if *target == self_pid =>
+            {
+                pending = true;
+            }
+            KernelTurnEvent::Exit { target, .. } if *target == self_pid => {
+                pending = true;
+                cnt += 2;
+            }
+            KernelTurnEvent::AliasSend { alias_ref, .. }
+            | KernelTurnEvent::TracedAliasSend { alias_ref, .. }
+            | KernelTurnEvent::AliasExit { alias_ref, .. }
+                if own_alias(*alias_ref) =>
+            {
+                pending = true;
+                cnt += 2;
+            }
+            _ => {}
+        }
+    }
+    if !pending {
+        return 0;
+    }
+    flush_self_turn_signals(env, kctx, false);
+    cnt / 4 + 1
 }
 
 /// The `process_info/1,2` result for `target` as seen by the running process, or
@@ -8049,6 +8270,22 @@ impl SchedulerShard {
                         from: from_pid,
                         payload,
                     },
+                );
+            }
+            KernelTurnEvent::HeldSelfSend { target } => {
+                // The turn ended before the send was handled; the message leaves the
+                // heap now and arrives like any other.
+                let Some(Some(actor)) = self.slots.get_mut(sender_slot as usize) else {
+                    return;
+                };
+                let Some(msg) = actor.exec.mailbox.take_self_send() else {
+                    return;
+                };
+                let payload = DetachedTerm::from_owner(&mut actor.exec.heap, msg);
+                self.dispatch_turn_event(
+                    sender_slot,
+                    from_pid,
+                    KernelTurnEvent::Send { target, payload },
                 );
             }
             KernelTurnEvent::TracedSend {

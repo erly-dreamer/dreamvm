@@ -139,6 +139,19 @@ sizes, plus the two extra words for an actual fragment when on-heap delivery
 was requested. Preserve each committing branch, including dead-target lookup
 before copy versus an inactive alias discarded after copying.
 
+The current send path (`send_local_message` and `altact_copy_reductions` in
+`dreamvm-core-exec`'s `cluster.rs`) counts the payload with
+`dreamvm_core_heap::term_size::otp_term_words` in its `Copied` mode, capped where
+the charge stops growing, and skips the count for a frozen payload of at most
+four words. An untraced on-heap self-send keeps the original term on the
+sender's heap (`MailboxQueue::hold_self_send`) until the send is handled, so
+`erts_debug:same/2` holds across it; one still pending when the turn ends is
+copied then. The fragment slots are known only for the sender's own queue; a
+send to another process's on-heap queue is priced as landing on its heap.
+`process_info(self(), _)` first handles pending self signals and pays
+`pi_maybe_flush_signals`' `cnt / 4 + 1`, counting 2 for each alias message or
+exit signal; priority-insertion extras are not modeled.
+
 The original selected send retains the semantic receipt through acceptance and
 settles it once before virtual SEND. Bounded preparation reacquires literal
 claims at publication and rebuilds and reprices when eligibility changes.

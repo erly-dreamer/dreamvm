@@ -89,13 +89,13 @@ pub mod literal_pool;
 #[forbid(unsafe_code)]
 pub mod match_spec;
 #[forbid(unsafe_code)]
-pub mod otp_size;
-#[forbid(unsafe_code)]
 pub mod persistent_term;
 #[forbid(unsafe_code)]
 pub mod region;
 #[forbid(unsafe_code)]
 pub mod term_cmp;
+#[forbid(unsafe_code)]
+pub mod term_size;
 
 pub use origin_alloc::{AllocCategory, Binary, Code, Ets, OriginAlloc, OriginStats, Processes};
 pub use region::{

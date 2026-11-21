@@ -523,8 +523,9 @@ pub fn run_turn_with_kernel(
             x if x == Opcode::Send as u8 => {
                 let dst_pid = env.regs[insn.a()];
                 let msg = env.regs[insn.b()];
-                let _ = emit_beam_send(env, kctx.as_deref_mut(), dst_pid, msg);
-                reds = reds.saturating_sub(1);
+                let copy_reductions =
+                    emit_beam_send(env, kctx.as_deref_mut(), dst_pid, msg).unwrap_or(0);
+                reds = reds.saturating_sub(1).saturating_sub(copy_reductions);
                 pc += 1;
             }
             x if x == Opcode::RecvPeekOrWait as u8 => {
@@ -1593,8 +1594,9 @@ pub fn run_turn_with_kernel(
                 let dst_pid = env.regs[0];
                 let msg = env.regs[1];
                 match emit_beam_send(env, kctx.as_deref_mut(), dst_pid, msg) {
-                    Ok(()) => {
+                    Ok(copy_reductions) => {
                         env.regs[0] = msg;
+                        reds = reds.saturating_sub(copy_reductions);
                         // A process recording its calls (`save_calls`) enters `send`
                         // like any saved call, with no entry reduction (as OTP does).
                         if !crate::beam_ops::records_calls(env) {

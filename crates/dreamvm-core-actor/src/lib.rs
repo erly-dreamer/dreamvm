@@ -17,7 +17,7 @@
 //!   and `Monitor`!
 
 use core::hint::select_unpredictable;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 #[cfg(feature = "beam")]
 use std::sync::Arc;
 
@@ -437,6 +437,15 @@ pub struct MailboxQueue {
     pub markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
     pub seq_tokens: Option<Box<Vec<(u32, DetachedSeqTraceToken)>>>,
     unread_count: u32,
+    /// Messages the process sent itself while its queue is on the heap, kept on that
+    /// heap uncopied until their sends are handled, oldest first. OTP copies nothing
+    /// for such a send (`erts_send_message`, erl_message.c). The collector roots them
+    /// with the unread messages.
+    #[expect(
+        clippy::box_collection,
+        reason = "one pointer keeps the actor's cold half within its 512-byte budget"
+    )]
+    self_sends: Option<Box<VecDeque<RawWord>>>,
 }
 
 impl Default for MailboxQueue {
@@ -452,7 +461,20 @@ impl MailboxQueue {
             markers: [RecvMarkerSlot::default(); RECV_MARKER_SLOTS],
             seq_tokens: None,
             unread_count: 0,
+            self_sends: None,
         }
+    }
+
+    /// Holds a message the process sent itself until its send is handled.
+    pub fn hold_self_send(&mut self, msg: RawWord) {
+        self.self_sends
+            .get_or_insert_with(Default::default)
+            .push_back(msg);
+    }
+
+    /// The oldest held self-sent message, as its send is handled.
+    pub fn take_self_send(&mut self) -> Option<RawWord> {
+        self.self_sends.as_mut()?.pop_front()
     }
 
     #[inline(always)]
@@ -823,6 +845,9 @@ impl MailboxQueue {
                 }
             }
         }
+        if let Some(held) = self.self_sends.as_deref() {
+            out.extend(held.iter().copied());
+        }
     }
 
     pub fn write_back_live_roots(&mut self, msg_head: u32, relocated: &[RawWord]) {
@@ -834,6 +859,10 @@ impl MailboxQueue {
                     r_idx += 1;
                 }
             }
+        }
+        for slot in self.self_sends.iter_mut().flat_map(|held| held.iter_mut()) {
+            *slot = relocated[r_idx];
+            r_idx += 1;
         }
     }
 }
