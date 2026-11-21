@@ -242,7 +242,7 @@ pub struct JitTurnCtx<'turn, 'code> {
 }
 
 /// Per-scheduler-thread reusable cache of `JitModView` pointers across quantum turns,
-/// avoiding heap `Vec<JitModView>` allocation and `0..module_count` scans every 2,000 reductions.
+/// avoiding heap `Vec<JitModView>` allocation and `0..module_count` scans every time slice.
 #[derive(Default)]
 struct JitModViewCache {
     view_stamp: u64,

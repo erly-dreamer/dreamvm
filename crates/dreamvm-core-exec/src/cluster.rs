@@ -400,8 +400,8 @@ impl SentMessage {
 /// erl_message.h, in a non-debug emulator).
 const MSG_COPY_WORDS_PER_REDUCTION: usize = 64;
 
-/// A process's reductions per time slice (`CONTEXT_REDS`, erl_vm.h).
-const CONTEXT_REDS: usize = 4000;
+/// [`dreamvm_core_actor::CONTEXT_REDS`] as a word count.
+const CONTEXT_REDS: usize = dreamvm_core_actor::CONTEXT_REDS as usize;
 
 /// The words of the pid-bearing reference an alias is (`ERTS_PID_REF_THING_SIZE`,
 /// erl_term.h, on a 64-bit emulator).

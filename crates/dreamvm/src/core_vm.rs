@@ -149,8 +149,6 @@ pub struct CoreVmConfig {
     pub schedulers: usize,
     /// When `true` and `schedulers > 1`, spawns real OS worker threads (`MultiSchedulerPool`).
     pub multi_threaded: bool,
-    /// Reduction budget per actor turn.
-    pub reduction_budget: u32,
     /// Hard turn bound per top-level invocation.
     pub max_turns: usize,
     /// Whether the standard I/O devices default to `unicode` encoding, which
@@ -175,7 +173,6 @@ impl Default for CoreVmConfig {
         Self {
             schedulers,
             multi_threaded: false,
-            reduction_budget: 2_000,
             max_turns: 2_000_000,
             unicode_stdio: host_locale_is_utf8(),
             seed: 0xC0DE_2905_2026,
@@ -330,7 +327,7 @@ impl CoreVm {
                 sched_count,
                 cs,
                 Arc::clone(&atoms),
-                config.reduction_budget,
+                dreamvm_core_actor::CONTEXT_REDS,
             );
             let d = Arc::clone(&pool.dir);
             (CoreClusterBackend::Multi(pool), d)
@@ -575,7 +572,7 @@ impl CoreVm {
         if let CoreClusterBackend::Multi(pool) = &self.cluster {
             let factory = backend
                 .as_ref()
-                .and_then(|b| b.multi_pool_beam_factory(self.config.reduction_budget));
+                .and_then(|b| b.multi_pool_beam_factory(dreamvm_core_actor::CONTEXT_REDS));
             pool.set_custom_beam_factory(factory);
         }
         self.jit_backend = backend;
@@ -686,7 +683,7 @@ impl CoreVm {
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
         let tty_output = Arc::clone(&self.subsystems.tty_output);
         let ets_reg = Arc::clone(&self.ets_registry);
-        let budget = self.config.reduction_budget;
+        let budget = dreamvm_core_actor::CONTEXT_REDS;
         let max_turns = self.config.max_turns;
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
@@ -1063,7 +1060,7 @@ impl CoreVm {
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
         let tty_output = Arc::clone(&self.subsystems.tty_output);
-        let budget = self.config.reduction_budget;
+        let budget = dreamvm_core_actor::CONTEXT_REDS;
         let out = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
                 dreamvm_os_signal::with_thread_scope(os_scope, || {
@@ -1197,7 +1194,7 @@ impl CoreVm {
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
         let tty_output = Arc::clone(&self.subsystems.tty_output);
-        let budget = self.config.reduction_budget;
+        let budget = dreamvm_core_actor::CONTEXT_REDS;
         let max_turns = self.config.max_turns;
         let res = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
@@ -3556,7 +3553,6 @@ mod tests {
         let mut vm = CoreVm::with_config(CoreVmConfig {
             schedulers: 1,
             multi_threaded: false,
-            reduction_budget: 2_000,
             max_turns: 20_000,
             unicode_stdio: true,
             seed: 0xC0DE_2905_2026,

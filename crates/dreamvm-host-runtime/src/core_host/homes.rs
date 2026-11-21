@@ -4423,7 +4423,6 @@ pub struct CoreVmConfig {
     online_schedulers: Option<usize>,
     max_threads: usize,
     thread_acquire_timeout: Duration,
-    reduction_budget: u32,
     drain_timeout: Duration,
     env_store: EnvStore,
     process_limit: dreamvm_core_actor::ProcessLimit,
@@ -4457,7 +4456,6 @@ impl CoreVmConfig {
             online_schedulers: None,
             max_threads: 16,
             thread_acquire_timeout: Duration::from_millis(200),
-            reduction_budget: 2_000,
             drain_timeout: Duration::from_secs(2),
             env_store: EnvStore::from_host(),
             process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
@@ -5423,7 +5421,7 @@ impl CoreVm {
                 sched_count,
                 Arc::clone(&cs_arc),
                 Arc::clone(&atoms),
-                config.reduction_budget,
+                dreamvm_core_actor::CONTEXT_REDS,
             );
             pool.dir
                 .set_local_node_atom(atoms.intern(node_atom.as_str()));
@@ -5739,7 +5737,6 @@ impl CoreVm {
 
         #[cfg(not(feature = "beam"))]
         let (dir, resources, backend) = {
-            let _ = config.reduction_budget;
             let resources = Arc::new(SharedColdResourceTable::new());
             let pool = NativeActorPool::new(
                 config.num_schedulers,
@@ -6107,7 +6104,8 @@ impl CoreSimVm {
 
     /// Runs deterministic cluster turns until quiescent or `max_turns` is reached.
     pub fn run_until_quiescent(&mut self, max_turns: usize) -> usize {
-        self.cluster.run_until_quiescent(2_000, max_turns)
+        self.cluster
+            .run_until_quiescent(dreamvm_core_actor::CONTEXT_REDS, max_turns)
     }
 }
 

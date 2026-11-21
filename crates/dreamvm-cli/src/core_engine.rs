@@ -95,7 +95,6 @@ pub(crate) fn build_core_vm_configured(
     let cfg = CoreVmConfig {
         schedulers: total,
         multi_threaded: total > 1,
-        reduction_budget: 2_000,
         max_turns: usize::MAX,
         unicode_stdio: dreamvm::host_locale_is_utf8(),
         seed: 0xC0DE_2905_2026,

@@ -27,6 +27,10 @@ use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
 use dreamvm_core_heap::{MinorGcStats, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
 
+/// A process's reductions per time slice (`CONTEXT_REDS`, erl_vm.h): the
+/// budget every scheduler turn starts from.
+pub const CONTEXT_REDS: u32 = 4000;
+
 /// X registers BEAM code may address (OTP `MAX_REG`): the size of a scheduler's [`XRegFile`].
 pub const MAX_X_REGS: usize = 1024;
 
@@ -2518,7 +2522,7 @@ impl Actor {
                 trap_exit: false,
                 gates: 0,
                 pc: 0,
-                reds: 2_000,
+                reds: CONTEXT_REDS,
                 total_reds: 0,
                 active_timer: TimerToken::NONE,
                 reply_alias_token: (pid.0 >> 8) ^ 0xA5A5_0001,
@@ -2585,7 +2589,7 @@ impl Actor {
                 trap_exit: matches!(&home, ExecutionHome::RustService(svc) if svc.trap_exit()),
                 gates: 0,
                 pc: 0,
-                reds: 2_000,
+                reds: CONTEXT_REDS,
                 total_reds: 0,
                 active_timer: TimerToken::NONE,
                 reply_alias_token: (pid.0 >> 8) ^ 0xA5A5_0001,
