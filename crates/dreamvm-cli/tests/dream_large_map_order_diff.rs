@@ -65,7 +65,7 @@ report(Name, M) ->
     Pairs = maps:to_list(M),
     Rebuilt = lists:foldl(fun({K, V}, Acc) -> Acc#{K => V} end, #{}, lists:reverse(Pairs)),
     Shrunk = lists:foldl(fun maps:remove/2, M, lists:sublist(maps:keys(M), map_size(M) - 32)),
-    Grown = M#{grown_key => 1},
+    Grown = M#{123456789 => 1},
     line(Name, keys, maps:keys(M)),
     line(Name, values, maps:values(M)),
     line(Name, to_list, Pairs),

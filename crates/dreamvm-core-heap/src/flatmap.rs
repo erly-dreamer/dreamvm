@@ -226,6 +226,10 @@ pub fn update_map_exact_raw(
                     == Some(&RawWord::atom(key_atom_idx))
             {
                 let total = 2 + arity;
+                // OTP returns the map itself when the key already holds this value.
+                if tail.get(2 + val_idx) == Some(&new_val) {
+                    return Ok(map);
+                }
                 if let (Some(src_obj), Some(dst_obj)) =
                     (tail.get(..total), young_free.get_mut(..total))
                 {
@@ -286,6 +290,9 @@ fn update_map_exact_slow(
     let (flags, keys_word, mut vals, val_idx) = inspect_flatmap_lookup(heap, map, target)?;
     if let Some(encoded) = try_encode_ic(keys_word, val_idx) {
         *ic_slot = encoded;
+    }
+    if vals[val_idx] == new_val {
+        return Ok(map);
     }
     vals[val_idx] = new_val;
     let arity = vals.len();

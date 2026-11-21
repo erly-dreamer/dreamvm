@@ -190,6 +190,24 @@ pub static EXT_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
         arity: 3,
         func: cbif_erts_internal_map_next_3,
     },
+    CoreBifEntry {
+        module: "erts_internal",
+        name: "term_type",
+        arity: 1,
+        func: cbif_erts_internal_term_type_1,
+    },
+    CoreBifEntry {
+        module: "erts_internal",
+        name: "map_to_tuple_keys",
+        arity: 1,
+        func: cbif_erts_internal_map_to_tuple_keys_1,
+    },
+    CoreBifEntry {
+        module: "erts_internal",
+        name: "map_hashmap_children",
+        arity: 1,
+        func: cbif_erts_internal_map_hashmap_children_1,
+    },
 ];
 
 /// Static zero-`dyn` lookup & dispatch facade over [`EXT_STDLIB_BIF_TABLE`].
@@ -1650,20 +1668,33 @@ pub fn bif_erts_internal_map_next<'call>(
     if pos_i64 < 0 {
         return BifRet::err(BifErr::BadArg);
     }
-    let pos = pos_i64 as usize;
     let len = pairs.len();
-    if pos > len {
+    if pos_i64 as usize > len {
         return BifRet::err(BifErr::BadArg);
     }
+    // OTP returns a whole flatmap at once, whatever valid position it is given.
+    let pos = if is_map_word(&ctx.heap, map)
+        && ctx
+            .heap
+            .object_tail(map, TAG_BOXED)
+            .and_then(|t| t.first())
+            .is_some_and(|h| h.0 & HDR_SUBTAG_MASK == HDR_FLATMAP)
+    {
+        0
+    } else {
+        pos_i64 as usize
+    };
 
     if is_list_mode {
         if pos == len {
             return BifRet::ok(action_val);
         }
+        // OTP walks the map backward in list mode, so prepending each pair builds the
+        // list in iteration order; `pos` counts the pairs already taken from the end.
         let end = (pos + MAP_NEXT_CHUNK_SIZE).min(len);
         let mut acc = action_raw;
-        if let Some(chunk) = pairs.get(pos..end) {
-            for &(k, v) in chunk {
+        if let Some(chunk) = pairs.get(len - end..len - pos) {
+            for &(k, v) in chunk.iter().rev() {
                 let tup = ctx.heap.alloc_tuple2(k, v);
                 acc = ctx.heap.alloc_cons(tup, acc);
             }
@@ -1902,11 +1933,79 @@ fn cbif_maps_to_list_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
+    if !is_map_word(&env.ctx.heap, a0.raw()) {
+        return maps_iterator_to_list(env, a0);
+    }
     let ret = bif_maps_to_list(env.ctx, a0);
     if ret.into_result() == Err(BifErr::BadMap) {
         env.bad_culprit = a0.raw();
     }
     ret
+}
+
+/// `maps:to_list(Iterator)` (`maps.erl`): the pairs `maps:next/1` yields until `none`.
+/// Any argument that is not a valid iterator raises `{badmap, Iterator}`.
+fn maps_iterator_to_list<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    iter_val: BifVal<'call>,
+) -> BifRet<'call> {
+    let iterator_atom = env.atoms.intern("iterator");
+    let none_atom = env.atoms.intern("none");
+    let mut pairs = Vec::new();
+    let mut iter = iter_val.raw();
+    loop {
+        if iter.as_atom() == Some(none_atom) {
+            break;
+        }
+        if let Some(&[hdr, k, v, next]) =
+            env.ctx.heap.object_tail(iter, TAG_TUPLE).and_then(|t| t.get(..4))
+            && (hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
+            && RawWord::header_payload(hdr.0) == 3
+        {
+            // `{Key, Value, NextIterator}`
+            pairs.push((k, v));
+            iter = next;
+            continue;
+        }
+        // `[Path | Map]`: one `erts_internal:map_next/3` step.
+        let Some(&[path, map]) = env.ctx.heap.object_tail(iter, TAG_CONS).and_then(|c| c.get(..2))
+        else {
+            env.bad_culprit = iter_val.raw();
+            return BifRet::err(BifErr::BadMap);
+        };
+        let path_ok = path.as_small().is_some() || path.is_nil() || is_cons_word(path);
+        if !path_ok || !is_map_word(&env.ctx.heap, map) {
+            env.bad_culprit = iter_val.raw();
+            return BifRet::err(BifErr::BadMap);
+        }
+        let step = bif_erts_internal_map_next(
+            env.ctx,
+            BifVal::from_raw_unchecked_call(path),
+            BifVal::from_raw_unchecked_call(map),
+            BifVal::atom(iterator_atom),
+            iterator_atom,
+            none_atom,
+        );
+        match step.into_result() {
+            Ok(next) => iter = next.raw(),
+            Err(_) => {
+                env.bad_culprit = iter_val.raw();
+                return BifRet::err(BifErr::BadMap);
+            }
+        }
+    }
+    let mut acc = RawWord::nil();
+    for &(k, v) in pairs.iter().rev() {
+        let tup = env.ctx.heap.alloc_tuple2(k, v);
+        acc = env.ctx.heap.alloc_cons(tup, acc);
+    }
+    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+}
+
+fn is_map_word(heap: &HeapMut<'_>, w: RawWord) -> bool {
+    heap.object_tail(w, TAG_BOXED)
+        .and_then(|t| t.first())
+        .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE))
 }
 
 fn cbif_maps_from_list_1<'call>(
@@ -1929,6 +2028,161 @@ fn cbif_erts_internal_map_next_3<'call>(
     let iterator_atom = env.atoms.intern("iterator");
     let none_atom = env.atoms.intern("none");
     bif_erts_internal_map_next(env.ctx, a0, a1, a2, iterator_atom, none_atom)
+}
+
+/// `erts_internal:term_type/1` (`erl_map.c`): the name of a term's OTP storage class, as
+/// `erts_debug:size/1` and `erts_debug:df` read it. A bitstring of at most
+/// `ERL_ONHEAP_BITS_LIMIT` bits is a `heap_binary`, as OTP stores every such bitstring on
+/// the heap; a larger one is a `sub_binary` over its off-heap reference. A collision node is
+/// a `hashmap_node` here: OTP stores it as a tuple, but DREAM's is a trie node, and either
+/// way `erts_debug:size/1` counts a header and its leaves.
+fn cbif_erts_internal_term_type_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let Some(name) = otp_term_type(&env.ctx.heap, a0.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    BifRet::ok(BifVal::atom(env.atoms.intern(name)))
+}
+
+fn otp_term_type(heap: &HeapMut<'_>, w: RawWord) -> Option<&'static str> {
+    if w.as_small().is_some() {
+        return Some("fixnum");
+    }
+    if w.is_atom() {
+        return Some("atom");
+    }
+    if w.is_nil() {
+        return Some("nil");
+    }
+    if w.0 == EMPTY_TUPLE_RAW {
+        return Some("tuple");
+    }
+    match w.0 & TAG_MASK {
+        TAG_CONS => return Some("list"),
+        TAG_TUPLE => return Some("tuple"),
+        _ => {}
+    }
+    if w.0 & IMM_BYTE_MASK == IMM_PID_TAG {
+        return Some("pid");
+    }
+    if w.0 & IMM_BYTE_MASK == IMM_PORT_TAG {
+        return Some("port");
+    }
+    let tail = heap.object_tail(w, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    let name = match hdr & HDR_SUBTAG_MASK {
+        HDR_TUPLE | HDR_KEY_TUPLE => "tuple",
+        HDR_FLATMAP => "flatmap",
+        HDR_HAMT_NODE if RawWord::is_hamt_head(hdr) => "hashmap",
+        HDR_HAMT_NODE => "hashmap_node",
+        HDR_BIG_INT => "bignum",
+        HDR_FLOAT => "hfloat",
+        HDR_LOCAL_REF | dreamvm_core_word::HDR_COLD_HANDLE => "reference",
+        HDR_CLOSURE => {
+            if HeaderWord(hdr).flags() & dreamvm_core_word::CLOSURE_FLAG_EXT_FUN != 0 {
+                "export"
+            } else {
+                "fun"
+            }
+        }
+        dreamvm_core_word::HDR_EXTERNAL_ID => match HeaderWord(hdr).flags() & 0b11 {
+            dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID => "external_pid",
+            dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT => "external_port",
+            _ => "external_reference",
+        },
+        HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => {
+            let bits = match hdr & HDR_SUBTAG_MASK {
+                HDR_SUB_BIN => {
+                    let bytes = tail.get(3)?.0;
+                    let (rem, _) = RawWord::sub_bin_rem_bits(hdr);
+                    bytes * 8 + u64::from(rem)
+                }
+                _ => RawWord::header_payload(hdr) as u64 * 8,
+            };
+            if bits <= 8 * ON_HEAP_BIN_LIMIT as u64 {
+                "heap_binary"
+            } else {
+                "sub_binary"
+            }
+        }
+        _ => return None,
+    };
+    Some(name)
+}
+
+/// `erts_internal:map_to_tuple_keys/1` (`erl_map.c`): a flatmap's keys as a tuple. OTP
+/// returns the map's own keys tuple; DREAM's keys tuple is not a tuple value, so this
+/// returns a tuple of the same keys, which `erts_debug:size/1` counts the same way.
+fn cbif_erts_internal_map_to_tuple_keys_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let tail = env.ctx.heap.object_tail(a0.raw(), TAG_BOXED);
+    match tail.and_then(|t| Some((t.first()?.0, t.get(1).copied()))) {
+        Some((hdr, _)) if hdr & HDR_SUBTAG_MASK == HDR_FLATMAP => {
+            let keys: Vec<RawWord> = collect_map_pairs_in_heap(&env.ctx.heap, a0.raw())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            let tuple = if keys.is_empty() {
+                RawWord(EMPTY_TUPLE_RAW)
+            } else {
+                env.ctx.heap.alloc_tuple(&keys)
+            };
+            BifRet::ok(BifVal::from_raw_unchecked_call(tuple))
+        }
+        Some((hdr, _)) if hdr & HDR_SUBTAG_MASK == HDR_HAMT_NODE => BifRet::err(BifErr::BadArg),
+        _ => {
+            env.bad_culprit = a0.raw();
+            BifRet::err(BifErr::BadMap)
+        }
+    }
+}
+
+/// `erts_internal:map_hashmap_children/1` (`erl_map.c`): a trie node's children, last slot
+/// first, for `erts_debug:size/1`. The inner nodes it returns must not escape into maps.
+fn cbif_erts_internal_map_hashmap_children_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let children = {
+        let Some(tail) = env.ctx.heap.object_tail(a0.raw(), TAG_BOXED) else {
+            env.bad_culprit = a0.raw();
+            return BifRet::err(BifErr::BadMap);
+        };
+        let hdr = tail.first().map_or(0, |w| w.0);
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_FLATMAP => return BifRet::err(BifErr::BadArg),
+            HDR_HAMT_NODE => {
+                let range = RawWord::hamt_children_offset(hdr)..RawWord::hamt_node_words(hdr);
+                let Some(children) = tail.get(range) else {
+                    return BifRet::err(BifErr::BadArg);
+                };
+                children.to_vec()
+            }
+            _ => {
+                env.bad_culprit = a0.raw();
+                return BifRet::err(BifErr::BadMap);
+            }
+        }
+    };
+    let mut acc = RawWord::nil();
+    for child in children {
+        acc = env.ctx.heap.alloc_cons(child, acc);
+    }
+    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
 }
 
 // ============================================================================

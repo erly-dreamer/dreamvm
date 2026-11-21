@@ -242,8 +242,7 @@ pub fn hamt_insert_raw(
     val: RawWord,
 ) -> Result<RawWord, HeapErr> {
     let hash = crate::etf_wire::otp_map_hash(heap, key);
-    let (new_root, _) = hamt_insert_rec(heap, root, key, val, hash, 0, None)?;
-    Ok(new_root)
+    Ok(hamt_insert_rec(heap, root, key, val, hash, 0, None)?.map_or(root, |(new_root, _)| new_root))
 }
 
 /// Insert entry allowing explicit `custom_hash` for deterministic collision-bucket testing.
@@ -254,8 +253,8 @@ pub fn hamt_insert_with_custom_hash_raw(
     val: RawWord,
     custom_hash: u64,
 ) -> Result<RawWord, HeapErr> {
-    let (new_root, _) = hamt_insert_rec(heap, root, key, val, custom_hash, 0, Some(custom_hash))?;
-    Ok(new_root)
+    let inserted = hamt_insert_rec(heap, root, key, val, custom_hash, 0, Some(custom_hash))?;
+    Ok(inserted.map_or(root, |(new_root, _)| new_root))
 }
 
 /// Unified functional `maps:put(Key, Val, Map)`:
@@ -322,6 +321,8 @@ pub fn map_put_raw(
                 Err(pos)
             };
             match search {
+                // OTP returns the map itself when the key already holds this value.
+                Ok(existing_idx) if vals_vec[existing_idx] == val => Ok(map),
                 Ok(existing_idx) => {
                     let mut updated_vals = vals_vec;
                     updated_vals[existing_idx] = val;
@@ -344,6 +345,8 @@ pub fn map_put_raw(
     }
 }
 
+/// The node with `key` put, and whether the key is new; `None` when the key already holds
+/// this very value, so the map is unchanged (OTP returns the original map then).
 fn hamt_insert_rec(
     heap: &mut HeapMut<'_>,
     node: RawWord,
@@ -352,7 +355,7 @@ fn hamt_insert_rec(
     hash: u64,
     shift: u32,
     forced_leaf_hash: Option<u64>,
-) -> Result<(RawWord, bool), HeapErr> {
+) -> Result<Option<(RawWord, bool)>, HeapErr> {
     let (hdr, size, children) = {
         let Some(tail) = heap.object_tail(node, TAG_BOXED) else {
             return Err(HeapErr::BadMap);
@@ -385,12 +388,13 @@ fn hamt_insert_rec(
         let mut updated = children;
         let mut at = updated.len();
         for (i, slot) in updated.iter_mut().enumerate() {
-            let leaf_key = read_leaf_kv(heap, *slot)?.0;
+            let (leaf_key, leaf_val) = read_leaf_kv(heap, *slot)?;
             match crate::compare::beam_cmp_in_heap(heap, key, leaf_key, true) {
+                core::cmp::Ordering::Equal if leaf_val == val => return Ok(None),
                 core::cmp::Ordering::Equal => {
                     *slot = heap.alloc_cons(key, val);
                     let hdr = RawWord::hamt_collision_header(updated.len());
-                    return Ok((alloc_hamt_node(heap, hdr, &updated), false));
+                    return Ok(Some((alloc_hamt_node(heap, hdr, &updated), false)));
                 }
                 core::cmp::Ordering::Less => {
                     at = i;
@@ -401,7 +405,7 @@ fn hamt_insert_rec(
         }
         updated.insert(at, heap.alloc_cons(key, val));
         let hdr = RawWord::hamt_collision_header(updated.len());
-        return Ok((alloc_hamt_node(heap, hdr, &updated), true));
+        return Ok(Some((alloc_hamt_node(heap, hdr, &updated), true)));
     }
 
     let bitmap = RawWord::hamt_bitmap(hdr);
@@ -421,6 +425,9 @@ fn hamt_insert_rec(
         let (child, inserted) = if is_leaf {
             let (old_k, old_v) = read_leaf_kv(heap, existing)?;
             if hamt_keys_eq_in_heap(heap, old_k, key) {
+                if old_v == val {
+                    return Ok(None);
+                }
                 (heap.alloc_cons(key, val), false)
             } else {
                 let old_hash =
@@ -429,7 +436,12 @@ fn hamt_insert_rec(
                 (sub, true)
             }
         } else {
-            hamt_insert_rec(heap, existing, key, val, hash, shift + 4, forced_leaf_hash)?
+            let Some(changed) =
+                hamt_insert_rec(heap, existing, key, val, hash, shift + 4, forced_leaf_hash)?
+            else {
+                return Ok(None);
+            };
+            changed
         };
         let mut next = children;
         next[slot] = child;
@@ -445,7 +457,7 @@ fn hamt_insert_rec(
         }
         None => alloc_hamt_node(heap, RawWord::hamt_inner_header(next_bitmap), &next_children),
     };
-    Ok((new_node, inserted))
+    Ok(Some((new_node, inserted)))
 }
 
 /// The subtrie holding two leaves whose hashes agree below `shift`: single-child nodes down

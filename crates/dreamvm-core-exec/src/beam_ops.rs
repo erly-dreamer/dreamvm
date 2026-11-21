@@ -4789,6 +4789,14 @@ pub fn exec_put_map(
         let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADMAP), src_map]);
         return raise_beam_error(env, pc, reds, ATOM_ERROR, reason);
     }
+    // OTP's loader sorts an update's keys, so an exact update reports its first missing key
+    // in map-key order.
+    if is_exact && updates.len() > 1 {
+        let atoms_ref = env.atoms;
+        env.heap.with_turn_read(src_map, |read, _| {
+            updates.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(read, atoms_ref, *ka, *kb));
+        });
+    }
 
     let is_hamt = env
         .heap
@@ -4858,7 +4866,7 @@ pub fn exec_put_map(
                 } else {
                     ks_s.get(kt_idx + 1..kt_idx + 1 + arity)?.to_vec()
                 };
-                let mut new_vals = vals;
+                let mut new_vals = vals.clone();
                 for &(uk, uv) in &updates {
                     let pos = keys.iter().position(|&k| term_eq_exact(read, k, uk));
                     match pos {
@@ -4866,11 +4874,16 @@ pub fn exec_put_map(
                         None => return Some(Err(uk)),
                     }
                 }
-                Some(Ok((flags, kt_word, new_vals)))
+                Some(Ok((flags, kt_word, (new_vals != vals).then_some(new_vals))))
             })
             .flatten();
         match flat_info {
-            Some(Ok((flags, kt_word, new_vals))) => {
+            Some(Ok((_, _, None))) => {
+                // Every key already holds its value: OTP returns the source map.
+                write_reg16(env.regs, env.saved_words, dst, src_map);
+                return Ok(pc + 1);
+            }
+            Some(Ok((flags, kt_word, Some(new_vals)))) => {
                 let Some((Ok(new_map), ov)) = env.heap.with_heap_mut(|h| {
                     alloc_flatmap_with_descriptor_raw(h, flags, kt_word, &new_vals)
                 }) else {

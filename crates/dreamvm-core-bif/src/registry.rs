@@ -1650,6 +1650,26 @@ fn cbif_maps_merge<'call>(
         env.bad_culprit = m2;
         return BifRet::err(BifErr::BadMap);
     }
+    // OTP returns an argument when the result equals it (`maps_merge_2`, `flatmap_merge`).
+    let (n1, n2, both_flat) = {
+        let read = env.turn_read();
+        let flat = |m: RawWord| {
+            read.space_slice(m.0)
+                .get(m.ptr_index())
+                .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_FLATMAP)
+        };
+        (
+            dreamvm_core_heap::term_cmp::map_size(&read, m1).unwrap_or(0),
+            dreamvm_core_heap::term_cmp::map_size(&read, m2).unwrap_or(0),
+            flat(m1) && flat(m2),
+        )
+    };
+    if m1 == m2 || n2 == 0 {
+        return BifRet::ok(args[0]);
+    }
+    if n1 == 0 {
+        return BifRet::ok(args[1]);
+    }
     let merged = {
         let read = env.turn_read();
         let mut p1 = collect_map_pairs(&read, m1);
@@ -1664,6 +1684,10 @@ fn cbif_maps_merge<'call>(
         p1.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
         p1
     };
+    if both_flat && merged.len() == n2 {
+        // Every left key is in the right map, which is the result.
+        return BifRet::ok(args[1]);
+    }
     build_map_from_sorted_pairs(env, &merged)
 }
 
