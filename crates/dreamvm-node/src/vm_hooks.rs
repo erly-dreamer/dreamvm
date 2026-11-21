@@ -871,10 +871,6 @@ fn alloc_cons_on_owner(owner: &mut RegionOwner, head: RawWord, tail: RawWord) ->
 }
 
 impl CoreSubsystemHooks for NodeVmHooks {
-    fn on_scheduler_thread_start(&self, _sched_id: u16) {
-        let _ = set_current_core_pg_service(Some(Arc::clone(&self.pg_service)));
-    }
-
     fn on_actor_exit(
         &self,
         dead_pid: RawWord,
@@ -882,7 +878,6 @@ impl CoreSubsystemHooks for NodeVmHooks {
         reason: &DetachedTerm,
         seq_token: Option<&DetachedSeqTraceToken>,
     ) {
-        self.pg_service.on_process_exit(dead_pid);
         lock_dist(&self.dist.state)
             .node_monitors
             .retain(|&(pid, _)| pid != dead_pid);
@@ -909,14 +904,14 @@ impl CoreSubsystemHooks for NodeVmHooks {
     }
 
     fn dist_set_net_ticktime(&self, secs: u64) -> &'static str {
-        let (Some(node), Some(rt)) = (self.node(), &self.tokio_handle) else {
+        let Some(node) = self.node() else {
             return "ignored";
         };
         let clamped = secs.max(1);
         if node.net_ticktime().as_secs() == clamped {
             return "unchanged";
         }
-        rt.block_on(node.set_net_ticktime(Duration::from_secs(clamped)));
+        node.set_net_ticktime(Duration::from_secs(clamped));
         "change_initiated"
     }
 
@@ -1017,8 +1012,11 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let Ok(peer) = NodeName::parse(&name_str) else {
             return Ok(atoms.intern("false"));
         };
-        let ok = rt.block_on(node.disconnect_node(&peer)).unwrap_or(false);
-        Ok(atoms.intern(if ok { "true" } else { "false" }))
+        let Some(disconnect) = node.begin_disconnect(&peer) else {
+            return Ok(atoms.intern("false"));
+        };
+        rt.spawn(async move { disconnect.finish(&node).await });
+        Ok(atoms.intern("true"))
     }
 
     fn dist_monitor_nodes(
@@ -1090,7 +1088,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         caller_pid: RawWord,
         node_atom: u32,
         flag: bool,
-        allow_passive_connect: bool,
+        _allow_passive_connect: bool,
         atoms: &AtomTable,
     ) -> Result<(), u32> {
         let (Some(node), Some(rt)) = (self.node(), &self.tokio_handle) else {
@@ -1100,9 +1098,8 @@ impl CoreSubsystemHooks for NodeVmHooks {
             return Err(ATOM_BADARG);
         };
         match NodeName::parse(&name_str) {
-            Ok(peer) if flag && allow_passive_connect => {
-                rt.block_on(node.monitor_node_passive_connect(caller_pid, &peer));
-            }
+            // `allow_passive_connect` only lets a node with `dist_auto_connect`
+            // `never` connect for the watch; this node always auto-connects.
             Ok(peer) => {
                 node.monitor_node(caller_pid, &peer, flag);
                 // Arming a watch on a node that is not connected starts the

@@ -1898,7 +1898,7 @@ impl CoreDreamNode {
     }
 
     /// Updates `net_ticktime` on future and live peer connections.
-    pub async fn set_net_ticktime(&self, net_ticktime: Duration) {
+    pub fn set_net_ticktime(&self, net_ticktime: Duration) {
         let tick_intensity = self.shared.tick_intensity.load(Ordering::Acquire) as u32;
         *self
             .shared
@@ -2178,28 +2178,56 @@ impl CoreDreamNode {
     /// # Errors
     /// Returns [`CoreNodeError`] only on unexpected internal channel errors.
     pub async fn disconnect_node(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
-        let entry = {
-            self.shared
-                .peers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(peer)
-        };
-        let Some(entry) = entry else {
+        let Some(disconnect) = self.begin_disconnect(peer) else {
             return Ok(false);
         };
-        let visible = entry.handle.visible;
-        let conn_id = entry.handle.connection_id;
-        shutdown_peer_entry(entry, Some(CoreNodeDownCause::Disconnect)).await;
-        self.shared
-            .notify_nodedown(peer, visible, conn_id, CoreNodeDownCause::Disconnect);
-        self.shared.push_node_event(CoreNodeEvent::NodeDown {
-            peer: peer.clone(),
-            cause: CoreNodeDownCause::Disconnect,
-        });
+        disconnect.finish(self).await;
         Ok(true)
     }
 
+    /// Takes `peer` out of this node's connections at once, as
+    /// `erlang:disconnect_node/1` does before it returns; the returned
+    /// [`Disconnect`] then closes the connection and reports the `nodedown`.
+    /// `None` when `peer` is not connected.
+    pub fn begin_disconnect(&self, peer: &NodeName) -> Option<Disconnect> {
+        let entry = self
+            .shared
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer)?;
+        Some(Disconnect {
+            peer: peer.clone(),
+            entry,
+        })
+    }
+}
+
+/// A connection taken out of its node by [`CoreDreamNode::begin_disconnect`].
+#[must_use = "a disconnect closes the connection only when finished"]
+pub struct Disconnect {
+    peer: NodeName,
+    entry: PeerPoolEntry,
+}
+
+impl Disconnect {
+    /// Closes the connection and reports its `nodedown`.
+    pub async fn finish(self, node: &CoreDreamNode) {
+        let Self { peer, entry } = self;
+        let peer = &peer;
+        let visible = entry.handle.visible;
+        let conn_id = entry.handle.connection_id;
+        shutdown_peer_entry(entry, Some(CoreNodeDownCause::Disconnect)).await;
+        node.shared
+            .notify_nodedown(peer, visible, conn_id, CoreNodeDownCause::Disconnect);
+        node.shared.push_node_event(CoreNodeEvent::NodeDown {
+            peer: peer.clone(),
+            cause: CoreNodeDownCause::Disconnect,
+        });
+    }
+}
+
+impl CoreDreamNode {
     /// Shuts down the listener, EPMD registration, and all active peer tasks.
     pub async fn shutdown(&self) {
         self.shared.shutting_down.store(true, Ordering::Release);
@@ -2323,20 +2351,6 @@ impl CoreDreamNode {
         if !self.is_connected(node) {
             self.shared.fire_node_watches(node);
         }
-    }
-
-    /// `erlang:monitor_node(Node, true, [allow_passive_connect])`: connects
-    /// first, as `erlang:dmonitor_node/3` does, then arms the watch on the
-    /// connection, or answers `{nodedown, Node}` at once when there is none.
-    pub async fn monitor_node_passive_connect(&self, subscriber_pid: RawWord, node: &NodeName) {
-        if *node != self.shared.local_name()
-            && !self.is_connected(node)
-            && !self.connect_node(node).await.unwrap_or(false)
-        {
-            self.shared.send_nodedown(subscriber_pid, node);
-            return;
-        }
-        self.monitor_node(subscriber_pid, node, true);
     }
 
     // ========================================================================
