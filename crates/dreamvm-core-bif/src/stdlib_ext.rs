@@ -8,6 +8,7 @@ use core::cmp::Ordering;
 use core::hint::cold_path;
 
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
+use dreamvm_core_heap::compare::{beam_cmp_in_heap, flatmap_key_cmp_in_heap};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
     alloc_flatmap_with_descriptor_raw,
@@ -17,8 +18,8 @@ use dreamvm_core_heap::region::{HeapMut, compute_flatmap_flags, pack_bytes_le_in
 use dreamvm_core_word::{
     AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
     HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
-    HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW,
-    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    HeaderSubtag, HeaderWord, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, RawWord, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::registry::{CoreBifEntry, CoreBifEnv};
@@ -1435,7 +1436,7 @@ pub fn bif_maps_from_list<'call>(
     let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(raw_pairs.len());
     if raw_pairs.len() > MAX_FLATMAP_ARITY {
         // A stable sort brings equal keys together in list order; the last one wins.
-        raw_pairs.sort_by(|(ka, _), (kb, _)| heap_flatmap_key_cmp(&ctx.heap, atoms, *ka, *kb));
+        raw_pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp_in_heap(&ctx.heap, atoms, *ka, *kb));
         for (k, v) in raw_pairs {
             match unique.last_mut() {
                 Some(last) if heap_term_eq_exact(&ctx.heap, last.0, k) => last.1 = v,
@@ -1466,7 +1467,7 @@ pub fn bif_maps_from_list<'call>(
         if all_imm {
             return BifRet::from_heap_result(alloc_flatmap_pairs_raw(&mut ctx.heap, &unique));
         }
-        unique.sort_by(|(ka, _), (kb, _)| heap_flatmap_key_cmp(&ctx.heap, atoms, *ka, *kb));
+        unique.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp_in_heap(&ctx.heap, atoms, *ka, *kb));
         let keys: Vec<RawWord> = unique.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = unique.iter().map(|(_, v)| *v).collect();
         let flags = compute_flatmap_flags(&keys);
@@ -2761,8 +2762,8 @@ fn heap_term_eq_exact(heap: &HeapMut<'_>, a_root: RawWord, b_root: RawWord) -> b
                 if pa.len() != pb.len() {
                     return false;
                 }
-                pa.sort_by(|(ka, _), (kb, _)| heap_map_key_cmp_inner(heap, None, *ka, *kb, false));
-                pb.sort_by(|(ka, _), (kb, _)| heap_map_key_cmp_inner(heap, None, *ka, *kb, false));
+                pa.sort_by(|(ka, _), (kb, _)| beam_cmp_in_heap(heap, *ka, *kb, true));
+                pb.sort_by(|(ka, _), (kb, _)| beam_cmp_in_heap(heap, *ka, *kb, true));
                 for ((ka_i, va_i), (kb_i, vb_i)) in pa.into_iter().zip(pb).rev() {
                     stack.push((va_i, vb_i));
                     stack.push((ka_i, kb_i));
@@ -2802,224 +2803,4 @@ impl BitLenEqExt for RawWord {
     fn total_bits_eq_check(self, a: &BitstringCursor, b: &BitstringCursor) -> bool {
         a.total_bits == b.total_bits
     }
-}
-
-fn heap_key_rank(heap: &HeapMut<'_>, w: RawWord) -> u8 {
-    if w.as_small().is_some() {
-        return 0;
-    }
-    if w.0 == NIL_RAW {
-        return 9;
-    }
-    if w.0 == EMPTY_TUPLE_RAW || is_tuple_word(w) {
-        return 7;
-    }
-    if is_cons_word(w) {
-        return 10;
-    }
-    match w.0 & IMM_BYTE_MASK {
-        IMM_ATOM_TAG => return 2,
-        IMM_PORT_TAG => return 5,
-        IMM_PID_TAG => return 6,
-        _ => {}
-    }
-    if let Some(tail) = heap.object_tail(w, TAG_BOXED)
-        && let Some(&hdr) = tail.first()
-    {
-        return match hdr.0 & HDR_SUBTAG_MASK {
-            HDR_BIG_INT => 0,
-            HDR_FLOAT => 1,
-            HDR_LOCAL_REF => 3,
-            HDR_CLOSURE => 4,
-            HDR_FLATMAP | HDR_HAMT_NODE => 8,
-            HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => 11,
-            _ => 12,
-        };
-    }
-    12
-}
-
-/// OTP 29 `FlatMap` key ordering (`erl_map.c:map_key_compare` -> `erts_cmp_compound`):
-/// - At `top_level = true`, atoms sort by `atom_idx` (`immediate_key_cmp`), matching both OTP 29
-///   `maps:keys/1` and `flatmap.rs` `immediate_key_cmp` lookup!
-/// - At `top_level = false` (nested inside compound keys `{a, 1}` vs `{z, 1}`), atoms sort by
-///   UTF-8 codepoint string via `atoms` when provided, and numbers maintain `Integer < Float`
-///   (`-0.0 < +0.0`), matching OTP 29 `erts_cmp_atoms` compound comparison!
-fn heap_flatmap_key_cmp(
-    heap: &HeapMut<'_>,
-    atoms: Option<&AtomTable>,
-    a: RawWord,
-    b: RawWord,
-) -> Ordering {
-    match (a.as_atom(), b.as_atom()) {
-        // OTP's flat-map key order (`erts_cmp_flatmap_keys`): atoms by atom index.
-        (Some(ia), Some(ib)) => ia.cmp(&ib),
-        _ => heap_map_key_cmp_inner(heap, atoms, a, b, true),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CmpFrame {
-    Pair(RawWord, RawWord, bool),
-}
-
-fn heap_map_key_cmp_inner(
-    heap: &HeapMut<'_>,
-    atoms: Option<&AtomTable>,
-    a_root: RawWord,
-    b_root: RawWord,
-    top_level_root: bool,
-) -> Ordering {
-    if a_root == b_root {
-        return Ordering::Equal;
-    }
-    let mut stack: Vec<CmpFrame> = vec![CmpFrame::Pair(a_root, b_root, top_level_root)];
-    while let Some(CmpFrame::Pair(mut a, mut b, mut top_level)) = stack.pop() {
-        while is_cons_word(a) && is_cons_word(b) {
-            if a == b {
-                break;
-            }
-            let (Some(pa), Some(pb)) = (
-                heap.object_tail(a, TAG_CONS).and_then(|s| s.get(..2)),
-                heap.object_tail(b, TAG_CONS).and_then(|s| s.get(..2)),
-            ) else {
-                return a.0.cmp(&b.0);
-            };
-            stack.push(CmpFrame::Pair(pa[1], pb[1], false));
-            a = pa[0];
-            b = pb[0];
-            top_level = false;
-        }
-        if a == b {
-            continue;
-        }
-        let ra = heap_key_rank(heap, a);
-        let rb = heap_key_rank(heap, b);
-        if ra != rb {
-            return ra.cmp(&rb);
-        }
-        match ra {
-            0 => {
-                if let (Some(ia), Some(ib)) = (as_int_key(heap, a), as_int_key(heap, b)) {
-                    let c = cmp_int_keys(ia, ib);
-                    if c != Ordering::Equal {
-                        return c;
-                    }
-                }
-            }
-            1 => {
-                let fa = read_float_in_heap(heap, a).unwrap_or(0.0);
-                let fb = read_float_in_heap(heap, b).unwrap_or(0.0);
-                let c = fa.total_cmp(&fb);
-                if c != Ordering::Equal {
-                    return c;
-                }
-            }
-            2 => {
-                let ia = a.as_atom().unwrap_or(0);
-                let ib = b.as_atom().unwrap_or(0);
-                let c = if !top_level
-                    && let Some(tbl) = atoms
-                    && let (Some(sa), Some(sb)) = (tbl.resolve(ia), tbl.resolve(ib))
-                {
-                    sa.cmp(&sb)
-                } else {
-                    ia.cmp(&ib)
-                };
-                if c != Ordering::Equal {
-                    return c;
-                }
-            }
-            3 => {
-                let va = heap
-                    .object_tail(a, TAG_BOXED)
-                    .and_then(|t| t.get(1))
-                    .map_or(0, |w| w.0);
-                let vb = heap
-                    .object_tail(b, TAG_BOXED)
-                    .and_then(|t| t.get(1))
-                    .map_or(0, |w| w.0);
-                let c = va.cmp(&vb);
-                if c != Ordering::Equal {
-                    return c;
-                }
-            }
-            4..=6 => {
-                let c = a.0.cmp(&b.0);
-                if c != Ordering::Equal {
-                    return c;
-                }
-            }
-            7 => {
-                if a.0 == EMPTY_TUPLE_RAW {
-                    return Ordering::Less;
-                }
-                if b.0 == EMPTY_TUPLE_RAW {
-                    return Ordering::Greater;
-                }
-                let (Some(ta), Some(tb)) = (
-                    heap.object_tail(a, TAG_TUPLE),
-                    heap.object_tail(b, TAG_TUPLE),
-                ) else {
-                    return a.0.cmp(&b.0);
-                };
-                let aa = ta.first().map_or(0, |h| RawWord::header_payload(h.0));
-                let ab = tb.first().map_or(0, |h| RawWord::header_payload(h.0));
-                if aa != ab {
-                    return aa.cmp(&ab);
-                }
-                if let (Some(ea), Some(eb)) = (ta.get(1..1 + aa), tb.get(1..1 + ab)) {
-                    for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
-                        if x != y {
-                            stack.push(CmpFrame::Pair(x, y, false));
-                        }
-                    }
-                }
-            }
-            8 => {
-                let (Ok(mut pa), Ok(mut pb)) = (
-                    collect_map_pairs_in_heap(heap, a),
-                    collect_map_pairs_in_heap(heap, b),
-                ) else {
-                    return a.0.cmp(&b.0);
-                };
-                if pa.len() != pb.len() {
-                    return pa.len().cmp(&pb.len());
-                }
-                pa.sort_by(|(ka, _), (kb, _)| heap_map_key_cmp_inner(heap, atoms, *ka, *kb, false));
-                pb.sort_by(|(ka, _), (kb, _)| heap_map_key_cmp_inner(heap, atoms, *ka, *kb, false));
-                for ((_, va_i), (_, vb_i)) in pa.iter().zip(pb.iter()).rev() {
-                    if va_i != vb_i {
-                        stack.push(CmpFrame::Pair(*va_i, *vb_i, false));
-                    }
-                }
-                for ((ka_i, _), (kb_i, _)) in pa.iter().zip(pb.iter()).rev() {
-                    if ka_i != kb_i {
-                        stack.push(CmpFrame::Pair(*ka_i, *kb_i, false));
-                    }
-                }
-            }
-            9 => {}
-            11 => {
-                if let (Some(ba), Some(bb)) = (
-                    inspect_bitstring_in_heap(heap, a),
-                    inspect_bitstring_in_heap(heap, b),
-                ) {
-                    let c = cmp_bitstrings_in_heap(heap, ba, bb);
-                    if c != Ordering::Equal {
-                        return c;
-                    }
-                } else {
-                    return a.0.cmp(&b.0);
-                }
-            }
-            _ => {
-                let c = a.0.cmp(&b.0);
-                if c != Ordering::Equal {
-                    return c;
-                }
-            }
-        }
-    }
-    Ordering::Equal
 }

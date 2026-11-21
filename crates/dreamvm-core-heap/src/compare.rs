@@ -10,6 +10,7 @@
 
 use core::cmp::Ordering;
 use core::hint::cold_path;
+use core::ops::Range;
 
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
@@ -548,8 +549,12 @@ fn beam_eq_exact_generic<
                         if pa.len() != pb.len() {
                             return false;
                         }
+                        // Two flat maps compare as their key tuples and values, in the
+                        // order they store them (`eq` in `utils.c`), which differs once
+                        // keys stop ordering as they did when a map was built.
+                        let both_flat = sub_a == HDR_FLATMAP && sub_b == HDR_FLATMAP;
                         if !pa.is_empty() {
-                            if pa.len() > 1 {
+                            if pa.len() > 1 && !both_flat {
                                 pa.sort_by(|(ka, _), (kb, _)| {
                                     beam_cmp_generic::<true, SA, SA>(
                                         sa, *ka, sa, *kb, true, None, None,
@@ -797,7 +802,34 @@ fn beam_cmp_generic<
                 } else if pa.is_empty() {
                     Ordering::Equal
                 } else {
-                    if pa.len() > 1 {
+                    if is_flatmap(sa, cur_a) && is_flatmap(sb, cur_b) {
+                        // `erts_cmp_compound`: flat maps keep their stored key order
+                        // except the run of atom keys, which compares by name
+                        // (`compare_flatmap_atom_keys`).
+                        let atoms = flatmap_atom_run(&pa, &pb);
+                        pa[atoms.clone()].sort_by(|(ka, _), (kb, _)| {
+                            beam_cmp_generic::<true, SA, SA>(
+                                sa,
+                                *ka,
+                                sa,
+                                *kb,
+                                true,
+                                resolve_atom,
+                                nodes,
+                            )
+                        });
+                        pb[atoms].sort_by(|(ka, _), (kb, _)| {
+                            beam_cmp_generic::<true, SB, SB>(
+                                sb,
+                                *ka,
+                                sb,
+                                *kb,
+                                true,
+                                resolve_atom,
+                                nodes,
+                            )
+                        });
+                    } else if pa.len() > 1 {
                         pa.sort_by(|(ka, _), (kb, _)| {
                             beam_cmp_generic::<true, SA, SA>(
                                 sa,
@@ -922,6 +954,25 @@ enum ClosureCmp<'a, 'b> {
 pub(crate) enum IdentityNode {
     Local,
     Remote(NodeSlot),
+}
+
+fn is_flatmap<'a, S: CompareSource<'a>>(src: S, map: RawWord) -> bool {
+    src.object_tail(map, TAG_BOXED)
+        .and_then(|tail| tail.first())
+        .is_some_and(|hdr| hdr.0 & HDR_SUBTAG_MASK == HDR_FLATMAP)
+}
+
+/// The positions `erts_cmp_compound` treats as two flat maps' atom keys: from the
+/// first position where both keys are atoms while either one is.
+fn flatmap_atom_run(pa: &[(RawWord, RawWord)], pb: &[(RawWord, RawWord)]) -> Range<usize> {
+    let is_atom = |pairs: &[(RawWord, RawWord)], n: usize| pairs[n].0.as_atom().is_some();
+    let start = (0..pa.len())
+        .find(|&n| is_atom(pa, n) && is_atom(pb, n))
+        .unwrap_or(pa.len());
+    let end = (start..pa.len())
+        .find(|&n| !is_atom(pa, n) && !is_atom(pb, n))
+        .unwrap_or(pa.len());
+    start..end
 }
 
 /// OTP's `CMP_NODES` (`erts/emulator/beam/utils.c`): equal nodes compare equal, others by

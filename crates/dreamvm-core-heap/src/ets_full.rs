@@ -8,7 +8,9 @@ use crate::match_spec::{CompiledMatchSpec, Host, ScanState};
 use core::cmp::Ordering;
 use core::hint::cold_path;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+
+use crate::ets_tree::{AvlShape, StackEntry};
 
 use dreamvm_core_word::{
     AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID,
@@ -1557,42 +1559,158 @@ struct OrderedEntry {
     row: DetachedRow,
 }
 
+/// An `ordered_set`'s objects in key order, arranged in OTP's AVL tree shape
+/// with its static stack (`DbTableTree` in `erl_db_tree.c`).
 struct OrderedSetStore {
+    /// Objects in key order; index `i` is the tree node of in-order rank `i`.
     entries: Vec<OrderedEntry, OriginAlloc<Ets>>,
+    shape: AvlShape,
+    /// `static_stack`: the path the last `first`, `last`, `next` or `prev` left
+    /// behind, cleared by every change to the tree. A reader that finds it busy
+    /// uses a stack of its own (`get_any_stack`).
+    static_stack: Mutex<Vec<StackEntry>>,
 }
 
 impl OrderedSetStore {
     fn new() -> Self {
         Self {
             entries: Vec::new_in(OriginAlloc::new()),
+            shape: AvlShape::default(),
+            static_stack: Mutex::new(Vec::new()),
         }
     }
 
-    fn binary_search_key<'a, S: TermSource<'a>>(
+    /// Orders `key` against each object the tree descent visits (`cmp_key`).
+    fn with_key_cmp<'a, S: TermSource<'a>, R>(
         &self,
         src: S,
         key: RawWord,
         atoms: Option<&AtomTable>,
-    ) -> Result<usize, usize> {
+        f: impl FnOnce(&dyn Fn(usize) -> Ordering) -> R,
+    ) -> R {
         match atoms {
             Some(tbl) => tbl.with_read_slice(|slice| {
                 let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-                self.entries.binary_search_by(|entry| {
+                f(&|rank: usize| {
+                    let entry = &self.entries[rank];
                     term_cmp_cross(
-                        &entry.row,
-                        entry.key_word,
                         src,
                         key,
+                        &entry.row,
+                        entry.key_word,
                         false,
                         Some(&resolver),
                         tbl.node_table(),
                     )
                 })
             }),
-            None => self.entries.binary_search_by(|entry| {
-                term_cmp_cross(&entry.row, entry.key_word, src, key, false, None, None)
+            None => f(&|rank: usize| {
+                let entry = &self.entries[rank];
+                term_cmp_cross(src, key, &entry.row, entry.key_word, false, None, None)
             }),
         }
+    }
+
+    /// The object OTP's tree descent finds for `key`, or the position it would
+    /// insert `key` at.
+    fn search_key<'a, S: TermSource<'a>>(
+        &self,
+        src: S,
+        key: RawWord,
+        atoms: Option<&AtomTable>,
+    ) -> Result<usize, usize> {
+        self.with_key_cmp(src, key, atoms, |cmp| self.shape.search(cmp))
+    }
+
+    /// `find_next` or `find_prev` from the static stack.
+    fn neighbour<'a, S: TermSource<'a>>(
+        &self,
+        src: S,
+        key: RawWord,
+        atoms: Option<&AtomTable>,
+        forward: bool,
+    ) -> Option<usize> {
+        self.with_key_cmp(src, key, atoms, |cmp| match self.static_stack.try_lock() {
+            Ok(mut stack) => self.shape.neighbour(&mut stack, forward, cmp),
+            Err(_) => self.shape.neighbour(&mut Vec::new(), forward, cmp),
+        })
+    }
+
+    /// `db_first_tree` / `db_last_tree`: the static stack holds the path to the end.
+    fn walk_to_end(&self, leftmost: bool) {
+        if let Ok(mut stack) = self.static_stack.try_lock() {
+            self.shape.spine(leftmost, &mut stack);
+        }
+    }
+
+    /// A finished traversal (`traverse_forward`) pops the static stack empty.
+    fn finish_traversal(&self) {
+        if let Ok(mut stack) = self.static_stack.try_lock() {
+            stack.clear();
+        }
+    }
+
+    fn reset_static_stack(&mut self) {
+        self.static_stack
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn insert_at(&mut self, rank: usize, entry: OrderedEntry) {
+        self.reset_static_stack();
+        self.entries.insert(rank, entry);
+        self.shape.insert(rank);
+    }
+
+    /// `db_put_tree_common` on an existing key: the object is replaced in its node.
+    fn replace_at(&mut self, rank: usize, entry: OrderedEntry) {
+        self.reset_static_stack();
+        self.entries[rank] = entry;
+    }
+
+    fn remove_at(&mut self, rank: usize) -> OrderedEntry {
+        self.reset_static_stack();
+        self.shape.remove(rank);
+        self.entries.remove(rank)
+    }
+
+    fn clear(&mut self) {
+        self.reset_static_stack();
+        self.entries.clear();
+        self.shape.clear();
+    }
+}
+
+/// How `db_do_update_element` can overwrite one tuple element in place: an
+/// immediate over an immediate, or a self-contained box (bignum, float, heap
+/// binary) over one of the same OTP word size. Anything else resizes the object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ElementFit {
+    Immediate,
+    SelfContained(usize),
+    Resizes,
+}
+
+impl ElementFit {
+    fn of<'a, S: TermSource<'a>>(src: S, word: RawWord) -> Self {
+        if !word.is_direct_ptr() && (word.0 & TAG_MASK) != TAG_OVERFLOW {
+            return Self::Immediate;
+        }
+        let Some(hdr) = src.object_tail(word, TAG_BOXED).and_then(|t| t.first()) else {
+            return Self::Resizes;
+        };
+        let payload = RawWord::header_payload(hdr.0);
+        match hdr.0 & HDR_SUBTAG_MASK {
+            HDR_FLOAT => Self::SelfContained(2),
+            HDR_BIG_INT => Self::SelfContained(1 + payload),
+            HDR_HEAP_BIN => Self::SelfContained(2 + payload.div_ceil(8)),
+            _ => Self::Resizes,
+        }
+    }
+
+    fn in_place(old: Self, new: Self) -> bool {
+        old == new && old != Self::Resizes
     }
 }
 
@@ -1802,7 +1920,7 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                if let Ok(idx) = guard.binary_search_key(heap, key, self.atoms.as_deref()) {
+                if let Ok(idx) = guard.search_key(heap, key, self.atoms.as_deref()) {
                     row_binary_refs(&guard.entries[idx].row, &mut out);
                 }
             }
@@ -1930,15 +2048,9 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                match guard.binary_search_key(&row, key_word, self.atoms.as_deref()) {
-                    Ok(idx) => {
-                        guard.entries[idx] = OrderedEntry { key_word, row };
-                    }
-                    Err(ins_idx) => {
-                        guard
-                            .entries
-                            .insert(ins_idx, OrderedEntry { key_word, row });
-                    }
+                match guard.search_key(&row, key_word, self.atoms.as_deref()) {
+                    Ok(idx) => guard.replace_at(idx, OrderedEntry { key_word, row }),
+                    Err(ins_idx) => guard.insert_at(ins_idx, OrderedEntry { key_word, row }),
                 }
             }
             EtsStorage::Bag { shards, dedup_rows } => {
@@ -1975,12 +2087,10 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                match guard.binary_search_key(&row, key_word, self.atoms.as_deref()) {
+                match guard.search_key(&row, key_word, self.atoms.as_deref()) {
                     Ok(_) => Ok(false),
                     Err(ins_idx) => {
-                        guard
-                            .entries
-                            .insert(ins_idx, OrderedEntry { key_word, row });
+                        guard.insert_at(ins_idx, OrderedEntry { key_word, row });
                         Ok(true)
                     }
                 }
@@ -2007,9 +2117,7 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                guard
-                    .binary_search_key(heap, key, self.atoms.as_deref())
-                    .is_ok()
+                guard.search_key(heap, key, self.atoms.as_deref()).is_ok()
             }
             EtsStorage::Bag { shards, .. } => {
                 let hash = hash_term_exact(heap, key);
@@ -2036,7 +2144,7 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                let Ok(idx) = guard.binary_search_key(&*heap, key, self.atoms.as_deref()) else {
+                let Ok(idx) = guard.search_key(&*heap, key, self.atoms.as_deref()) else {
                     return RawWord::nil();
                 };
                 let row = &guard.entries[idx].row;
@@ -2096,7 +2204,7 @@ impl EtsTable {
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
                 let idx = guard
-                    .binary_search_key(&*heap, key, self.atoms.as_deref())
+                    .search_key(&*heap, key, self.atoms.as_deref())
                     .map_err(|_| HeapErr::BadArg)?;
                 let row = &guard.entries[idx].row;
                 let elem = row
@@ -2156,10 +2264,10 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                let Ok(idx) = guard.binary_search_key(&*heap, key, self.atoms.as_deref()) else {
+                let Ok(idx) = guard.search_key(&*heap, key, self.atoms.as_deref()) else {
                     return RawWord::nil();
                 };
-                let entry = guard.entries.remove(idx);
+                let entry = guard.remove_at(idx);
                 drop(guard);
                 let copied = entry.row.copy_to_heap(heap, entry.row.root);
                 heap.alloc_cons(copied, RawWord::nil())
@@ -2198,8 +2306,8 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                if let Ok(idx) = guard.binary_search_key(heap, key, self.atoms.as_deref()) {
-                    guard.entries.remove(idx);
+                if let Ok(idx) = guard.search_key(heap, key, self.atoms.as_deref()) {
+                    guard.remove_at(idx);
                     true
                 } else {
                     false
@@ -2243,7 +2351,7 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                if let Ok(idx) = guard.binary_search_key(heap, key, self.atoms.as_deref())
+                if let Ok(idx) = guard.search_key(heap, key, self.atoms.as_deref())
                     && term_eq_exact_cross(
                         &guard.entries[idx].row,
                         guard.entries[idx].row.root,
@@ -2251,7 +2359,7 @@ impl EtsTable {
                         tuple_root,
                     )
                 {
-                    guard.entries.remove(idx);
+                    guard.remove_at(idx);
                     return Ok(1);
                 }
                 Ok(0)
@@ -2292,7 +2400,7 @@ impl EtsTable {
                 }
             }
             EtsStorage::OrderedSet(store) => {
-                store.write().unwrap().entries.clear();
+                store.write().unwrap().clear();
             }
             EtsStorage::Bag { shards, .. } => {
                 for s in shards.iter() {
@@ -2350,7 +2458,7 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                let Ok(idx) = guard.binary_search_key(&*heap, key, self.atoms.as_deref()) else {
+                let Ok(idx) = guard.search_key(&*heap, key, self.atoms.as_deref()) else {
                     return Ok(false);
                 };
                 let arity = guard.entries[idx]
@@ -2365,10 +2473,27 @@ impl EtsTable {
                 if updates.is_empty() {
                     return Ok(true);
                 }
-                let updated = rebuild_row_with_updates(&guard.entries[idx].row, heap, updates)?;
+                let row = &guard.entries[idx].row;
+                let mut latest: Vec<(usize, RawWord)> = Vec::new();
+                let mut in_place = true;
+                for &(pos, new) in updates {
+                    let old = match latest.iter().rev().find(|&&(p, _)| p == pos) {
+                        Some(&(_, intermediate)) => ElementFit::of(&*heap, intermediate),
+                        None => row
+                            .root_tuple_element_1based(pos)
+                            .map_or(ElementFit::Resizes, |w| ElementFit::of(row, w)),
+                    };
+                    in_place &= ElementFit::in_place(old, ElementFit::of(&*heap, new));
+                    latest.push((pos, new));
+                }
+                let updated = rebuild_row_with_updates(row, heap, updates)?;
                 let new_key = updated
                     .root_tuple_element_1based(self.keypos_1based)
                     .ok_or(HeapErr::BadArg)?;
+                if !in_place {
+                    // `db_finalize_dbterm_tree` after `DB_MUST_RESIZE`.
+                    guard.reset_static_stack();
+                }
                 guard.entries[idx] = OrderedEntry {
                     key_word: new_key,
                     row: updated,
@@ -2444,16 +2569,32 @@ impl EtsTable {
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
                 let idx = guard
-                    .binary_search_key(&*heap, key, self.atoms.as_deref())
+                    .search_key(&*heap, key, self.atoms.as_deref())
                     .map_err(|_| HeapErr::BadArg)?;
                 let entry = &mut guard.entries[idx];
-                apply_counter_ops_on_row(
+                let fit = |row: &DetachedRow, pos: usize| {
+                    row.root_tuple_element_1based(pos)
+                        .map_or(ElementFit::Resizes, |w| ElementFit::of(row, w))
+                };
+                let before: Vec<ElementFit> = ops
+                    .iter()
+                    .map(|op| fit(&entry.row, op.pos_1based))
+                    .collect();
+                let results = apply_counter_ops_on_row(
                     &mut entry.row,
                     &mut entry.key_word,
                     self.keypos_1based,
                     heap,
                     ops,
-                )
+                )?;
+                let in_place = ops
+                    .iter()
+                    .zip(before)
+                    .all(|(op, old)| ElementFit::in_place(old, fit(&entry.row, op.pos_1based)));
+                if !in_place {
+                    guard.reset_static_stack();
+                }
+                Ok(results)
             }
             EtsStorage::Bag { .. } => Err(HeapErr::BadArg),
         }
@@ -2465,6 +2606,7 @@ impl EtsTable {
         match &self.storage {
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
+                guard.walk_to_end(true);
                 let first = guard.entries.first()?;
                 Some(first.row.copy_to_heap(heap, first.key_word))
             }
@@ -2502,6 +2644,7 @@ impl EtsTable {
             return self.first_in_heap(heap);
         };
         let guard = store.read().unwrap();
+        guard.walk_to_end(false);
         let last = guard.entries.last()?;
         Some(last.row.copy_to_heap(heap, last.key_word))
     }
@@ -2514,13 +2657,9 @@ impl EtsTable {
         match &self.storage {
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                let next_idx = match guard.binary_search_key(&*heap, key, self.atoms.as_deref()) {
-                    Ok(i) => i + 1,
-                    Err(ins) => ins,
-                };
                 Ok(guard
-                    .entries
-                    .get(next_idx)
+                    .neighbour(&*heap, key, self.atoms.as_deref(), true)
+                    .map(|i| &guard.entries[i])
                     .map(|e| e.row.copy_to_heap(heap, e.key_word)))
             }
             EtsStorage::Set(shards) => {
@@ -2591,15 +2730,10 @@ impl EtsTable {
             return self.next_in_heap(heap, key);
         };
         let guard = store.read().unwrap();
-        let pos = match guard.binary_search_key(&*heap, key, self.atoms.as_deref()) {
-            Ok(i) => i,
-            Err(ins) => ins,
-        };
-        if pos == 0 {
-            return Ok(None);
-        }
-        let e = &guard.entries[pos - 1];
-        Ok(Some(e.row.copy_to_heap(heap, e.key_word)))
+        Ok(guard
+            .neighbour(&*heap, key, self.atoms.as_deref(), false)
+            .map(|i| &guard.entries[i])
+            .map(|e| e.row.copy_to_heap(heap, e.key_word)))
     }
 
     /// The number of `ets:slot/2` slots: an ordered table's objects, a hash
@@ -2666,6 +2800,7 @@ impl EtsTable {
         match &self.storage {
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
+                guard.finish_traversal();
                 rows.reserve(guard.entries.len());
                 for e in &guard.entries {
                     rows.push(e.row.copy_to_heap(heap, e.row.root));
@@ -2763,13 +2898,20 @@ impl EtsTable {
                 }
             }
             EtsStorage::OrderedSet(store) => {
+                // The traversal unlinks each match as it passes it, in key order.
                 let mut guard = store.write().unwrap();
-                let before = guard.entries.len();
-                guard.entries.retain(|e| {
-                    !ms.run_row(&e.row, &mut scan, atoms, host)
-                        .is_some_and(|m| CompiledMatchSpec::is_true(&m))
-                });
-                deleted = before - guard.entries.len();
+                let mut rank = 0;
+                while rank < guard.entries.len() {
+                    let matched = ms
+                        .run_row(&guard.entries[rank].row, &mut scan, atoms, host)
+                        .is_some_and(|m| CompiledMatchSpec::is_true(&m));
+                    if matched {
+                        guard.remove_at(rank);
+                        deleted += 1;
+                    } else {
+                        rank += 1;
+                    }
+                }
             }
             EtsStorage::Bag { shards, .. } => {
                 for s in shards.iter() {
@@ -2847,7 +2989,7 @@ impl EtsTable {
         let mut idx = match after {
             None if backward => len - 1,
             None => 0,
-            Some(key) => match guard.binary_search_key(&*heap, key, atoms) {
+            Some(key) => match guard.search_key(&*heap, key, atoms) {
                 Ok(i) => i as isize + step,
                 Err(ins) if backward => ins as isize - 1,
                 Err(ins) => ins as isize,
@@ -2933,7 +3075,7 @@ impl EtsTable {
         };
         let atoms = self.atoms.as_deref();
         let guard = store.read().unwrap();
-        if let Ok(i) = guard.binary_search_key(&*heap, key, atoms) {
+        if let Ok(i) = guard.search_key(&*heap, key, atoms) {
             let row = &guard.entries[i].row;
             let mut scan = ScanState::new();
             if let Some(m) = ms.run_row(row, &mut scan, atoms, host) {
@@ -3103,9 +3245,7 @@ impl EtsTable {
                 }
                 EtsStorage::OrderedSet(store) => {
                     let guard = store.read().unwrap();
-                    if let Ok(idx) =
-                        guard.binary_search_key(consts, key_word, self.atoms.as_deref())
-                    {
+                    if let Ok(idx) = guard.search_key(consts, key_word, self.atoms.as_deref()) {
                         f(&guard.entries[idx].row);
                     }
                     return;
@@ -3128,6 +3268,7 @@ impl EtsTable {
         match &self.storage {
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
+                guard.finish_traversal();
                 for e in &guard.entries {
                     f(&e.row);
                 }

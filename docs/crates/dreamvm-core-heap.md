@@ -217,7 +217,14 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   sharing-preserving copy through a row, keeping or flattening module
   literals), and the resumable walks behind chunked selects
   (`ordered_select_walk` from a key toward a partly bound end condition with
-  OTP's per-trap visit budget, `hash_select_walk` over whole buckets).
+  OTP's per-trap visit budget, `hash_select_walk` over whole buckets). An
+  `OrderedSet` keeps its objects in key order and, in `ets_tree`, the AVL
+  shape and static stack `erl_db_tree.c` would have after the same inserts and
+  deletes. Key searches descend that shape and `first`, `last`, `next` and
+  `prev` continue from the stack, so lookups and iteration match OTP even after
+  keys stop ordering as they did on insert (a local pid against a remote one
+  once the local node is renamed). Selects other than chunked ones only clear
+  the stack, as OTP's finished traversals leave it.
 - **The ERTS `%T` term printer (`term_printer`).** `render_term` transcribes
   `print_term` in OTP's `erl_printf_term.c` over any `TermSource`: one shared
   precision counter, OTP's atom quoting, printable string and binary forms,
