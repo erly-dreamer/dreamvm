@@ -13,7 +13,6 @@ use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, AtomTable, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
 };
 
-
 /// Builds a term on a private heap.
 struct Scratch {
     heap: RegionOwner,

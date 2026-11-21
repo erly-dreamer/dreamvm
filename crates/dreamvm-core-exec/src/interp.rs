@@ -6,6 +6,7 @@
 use core::cmp::Ordering;
 use core::hint::cold_path;
 
+use dreamvm_core_actor::MaxHeapReached;
 use dreamvm_core_actor::{
     ColdSuspendedState, ExecutionHome, LocalTimerWheel, MailboxQueue, OutboundMsg, TurnOutcome,
 };
@@ -24,7 +25,6 @@ use dreamvm_core_code::{
 use dreamvm_core_heap::flatmap::map_get_atom;
 use dreamvm_core_heap::region::{S_RESERVED, next_vheap_size};
 use dreamvm_core_heap::term_size::{TermWords, otp_term_words};
-use dreamvm_core_actor::MaxHeapReached;
 use dreamvm_core_heap::{MaxHeapSize, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR,
@@ -96,7 +96,8 @@ impl<'code> InterpTurnEnv<'_, 'code> {
     /// (`ERTS_IS_GC_DESIRED_INTERNAL`, erl_gc.h).
     #[inline]
     pub fn gc_desired(&self) -> bool {
-        self.heap.needs_gc || self.heap.heap_free_words(self.stack_words()) < self.heap.fragment_words
+        self.heap.needs_gc
+            || self.heap.heap_free_words(self.stack_words()) < self.heap.fragment_words
     }
 
     /// Delivers `payload` as a message to this process: onto its heap when it fits
@@ -2022,7 +2023,12 @@ fn gc_turn_roots_impl(
     cold_path();
     // A delayed collection satisfies the need in a heap fragment
     // (`delay_garbage_collection`); spilled overflow still needs a collection.
-    if overflow.is_none() && env.cold_suspended.as_ref().is_some_and(|cold| cold.gc_delayed) {
+    if overflow.is_none()
+        && env
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|cold| cold.gc_delayed)
+    {
         env.heap.reserve_fragment(min_free_after);
         return;
     }
@@ -2094,7 +2100,11 @@ fn gc_turn_roots_impl(
             }
         }
     }
-    let end_tag = if full_gc { "gc_major_end" } else { "gc_minor_end" };
+    let end_tag = if full_gc {
+        "gc_major_end"
+    } else {
+        "gc_minor_end"
+    };
 
     // Microstate accounting counts the collection as `gc` time of this turn.
     let msacc_since = dreamvm_core_actor::kernel::msacc_turn::armed().then(std::time::Instant::now);
@@ -2211,7 +2221,6 @@ fn gc_turn_roots_impl(
         crate::trace_ops::record_gc_trace(env, &gc_tracers, end_tag, reclaimed);
     }
 }
-
 
 /// What a minor collection would bring the heap to, as `minor_collection` (erl_gc.c)
 /// measures it for `max_heap_size`: the young usage, the old heap (one it would

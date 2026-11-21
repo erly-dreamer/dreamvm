@@ -285,23 +285,25 @@ impl OffHeapBinTable {
 
     #[inline(always)]
     /// Marks binary `id`, whose heap object holds `byte_len` bytes, as reachable and returns
-    /// the bytes it charges to the virtual binary heap ([`TrackedBinBox::vheap_bytes`]).
+    /// the bytes it charges to the virtual binary heap ([`TrackedBinBox::vheap_bytes`]),
+    /// before [`vheap_charge`] rounds them to whole words.
     pub(crate) fn mark_young(&mut self, id: u32, byte_len: usize) -> usize {
         let Some(slot) = self.slots.get_mut(id as usize) else {
             return byte_len;
         };
         slot.marked_young = true;
-        Self::vheap_charge(slot, byte_len)
+        Self::slot_charged_bytes(slot, byte_len)
     }
 
     /// Marks binary `id` as promoted to the old generation. Returns the bytes it charges to
-    /// the old virtual binary heap the first time, and `None` once it is already old.
+    /// the old virtual binary heap the first time, before [`vheap_charge`] rounds them, and
+    /// `None` once it is already old.
     #[inline(always)]
     pub(crate) fn mark_promoted_old(&mut self, id: u32, byte_len: usize) -> Option<usize> {
         let slot = self.slots.get_mut(id as usize)?;
         let newly_old = !slot.in_old;
         slot.in_old = true;
-        newly_old.then(|| Self::vheap_charge(slot, byte_len))
+        newly_old.then(|| Self::slot_charged_bytes(slot, byte_len))
     }
 
     /// The bytes binary `id`, whose heap object holds `byte_len` bytes, reports as its
@@ -311,11 +313,11 @@ impl OffHeapBinTable {
     pub fn charged_bytes(&self, id: u32, byte_len: usize) -> usize {
         self.slots
             .get(id as usize)
-            .map_or(byte_len, |slot| Self::vheap_charge(slot, byte_len))
+            .map_or(byte_len, |slot| Self::slot_charged_bytes(slot, byte_len))
     }
 
     #[inline(always)]
-    fn vheap_charge(slot: &BinSlot, byte_len: usize) -> usize {
+    fn slot_charged_bytes(slot: &BinSlot, byte_len: usize) -> usize {
         match &slot.backing {
             Some(BinBacking::Shared(shared)) if shared.resource().is_some() => shared.vheap_bytes(),
             _ => byte_len,
@@ -1129,6 +1131,8 @@ pub struct RegionOwner {
     pub young_top: usize,
     /// Words of `young[..young_top]` that sit in heap fragments rather than the block.
     pub fragment_words: usize,
+    /// `young_top` as the last collection left it (OTP's `high_water`): the words
+    /// below it survived a collection, so the next minor collection promotes them.
     pub young_mature_limit: usize,
     pub spare_young: ProcWordVec,
     pub old: ProcWordVec,
@@ -1149,6 +1153,9 @@ pub struct RegionOwner {
     pub minor_gc_count: u16,
     /// Every collection this heap has run, minor and full, wrapping; never reset.
     pub gc_count: u32,
+    /// Words allocated on `young` before its last collection, past what the
+    /// one before kept (OTP's `erts_adjust_memory_break` sums, erl_gc.c).
+    pub allocated_before_gc: u64,
     /// A full sweep found the young block more than 75% used, so the next full
     /// sweep grows it one size step (`F_HEAP_GROW` in erl_gc.c).
     pub grow_at_next_full: bool,
@@ -1190,9 +1197,30 @@ impl RegionOwner {
             minor_gc_count: 0,
             gc_count: 0,
             allocated_before_gc: 0,
-            young_high_water: 0,
             grow_at_next_full: false,
         }
+    }
+
+    /// Words this heap has allocated since it was created, as `call_memory`
+    /// counts them (`get_allocated_words`, beam_bp.c): what each collection
+    /// found allocated since the one before, plus what has come since. Heap
+    /// fragments count too (`mbuf_sz`), since `young_top` bumps over them.
+    #[inline]
+    pub fn allocated_words(&self) -> u64 {
+        self.allocated_before_gc + self.young_top.saturating_sub(self.young_mature_limit) as u64
+    }
+
+    /// Adds `words` (or with a negative count, takes them away) to what
+    /// [`Self::allocated_words`] reports, for an operation whose heap
+    /// allocation on OTP differs from DREAM's.
+    pub fn adjust_allocated_words(&mut self, words: i64) {
+        self.allocated_before_gc = self.allocated_before_gc.saturating_add_signed(words);
+    }
+
+    /// Counts the words allocated since the previous collection, as one is about
+    /// to replace `young` and reset [`Self::young_mature_limit`].
+    fn note_collected_allocation(&mut self) {
+        self.allocated_before_gc += self.young_top.saturating_sub(self.young_mature_limit) as u64;
     }
 
     /// Resizes the heap block to `words`, which must hold its live data. Only a
@@ -1658,14 +1686,14 @@ impl RegionOwner {
                     if layout.marks_refc_bin {
                         let byte_len = RawWord::header_payload(w0.0);
                         let bin_id = to_space[young_scan + 1].0 as u32;
-                        self.bins.mark_young(bin_id);
-                        surviving_vheap_young = surviving_vheap_young.saturating_add(vheap_charge(byte_len));
+                        let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
+                        surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
                     } else if track_cold
                         && let Some((slot, generation)) = cold_handle_key(&to_space[young_scan..])
                     {
                         self.cold.mark_young(slot, generation);
                         surviving_vheap_young = surviving_vheap_young
-                            .saturating_add(self.cold.orig_size(slot, generation));
+                            .saturating_add(vheap_charge(self.cold.orig_size(slot, generation)));
                     }
                     for off in layout.traced_start..layout.traced_end {
                         let child = to_space[young_scan + off];
@@ -1722,8 +1750,9 @@ impl RegionOwner {
                     if layout.marks_refc_bin {
                         let byte_len = RawWord::header_payload(w0.0);
                         let bin_id = self.old[old_scan + 1].0 as u32;
-                        if self.bins.mark_promoted_old(bin_id) {
-                            self.bin_vheap_old = self.bin_vheap_old.saturating_add(vheap_charge(byte_len));
+                        if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len) {
+                            self.bin_vheap_old =
+                                self.bin_vheap_old.saturating_add(vheap_charge(charge));
                         }
                     } else if track_cold
                         && let Some((slot, generation)) = cold_handle_key(&self.old[old_scan..])
@@ -1731,7 +1760,7 @@ impl RegionOwner {
                         self.cold.mark_promoted_old(slot, generation);
                         self.bin_vheap_old = self
                             .bin_vheap_old
-                            .saturating_add(self.cold.orig_size(slot, generation));
+                            .saturating_add(vheap_charge(self.cold.orig_size(slot, generation)));
                     }
                     for off in layout.traced_start..layout.traced_end {
                         let child = self.old[old_scan + off];
@@ -1760,6 +1789,7 @@ impl RegionOwner {
 
         self.bin_vheap_young = surviving_vheap_young;
         self.needs_gc = self.bin_vheap_young > self.bin_vheap_limit;
+        self.note_collected_allocation();
         self.spare_young = core::mem::replace(&mut self.young, to_space);
         self.young_top = to_top;
         self.fragment_words = 0;
@@ -1883,14 +1913,14 @@ impl RegionOwner {
                 if layout.marks_refc_bin {
                     let byte_len = RawWord::header_payload(w0.0);
                     let bin_id = to_space[scan + 1].0 as u32;
-                    self.bins.mark_young(bin_id);
-                    surviving_vheap_young = surviving_vheap_young.saturating_add(vheap_charge(byte_len));
+                    let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
+                    surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
                 } else if track_cold
                     && let Some((slot, generation)) = cold_handle_key(&to_space[scan..])
                 {
                     self.cold.mark_young(slot, generation);
-                    surviving_vheap_young =
-                        surviving_vheap_young.saturating_add(self.cold.orig_size(slot, generation));
+                    surviving_vheap_young = surviving_vheap_young
+                        .saturating_add(vheap_charge(self.cold.orig_size(slot, generation)));
                 }
                 for off in layout.traced_start..layout.traced_end {
                     let child = to_space[scan + off];
@@ -1924,7 +1954,7 @@ impl RegionOwner {
         self.old.clear();
         self.old.shrink_to_fit();
 
-        self.note_collected_allocation(to_top);
+        self.note_collected_allocation();
         self.young = to_space;
         self.young_top = to_top;
         self.fragment_words = 0;

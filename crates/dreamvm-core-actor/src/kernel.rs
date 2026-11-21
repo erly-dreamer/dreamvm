@@ -289,9 +289,10 @@ impl DetachedTerm {
         }
     }
 
-    /// Deep-copies `word` out of `src` into a self-contained `DetachedTerm`, as OTP
-    /// copies a term between processes (`copy_struct`, copy.c): every edge to a shared
-    /// subterm gets its own copy, since OTP builds without sharing-preserving copy.
+    /// Deep-copies `word` out of `src` into a self-contained `DetachedTerm`, literals
+    /// included, as OTP's `copy_struct` does for signals such as exit reasons: every
+    /// edge to a shared subterm gets its own copy, since OTP builds without
+    /// sharing-preserving copy.
     pub fn from_owner(src: &mut RegionOwner, word: RawWord) -> Self {
         Self::detach(src, word, false)
     }
@@ -366,10 +367,17 @@ impl DetachedTerm {
             }
         }
 
-        let mut words: ProcWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
-        let mut shared_bins: ProcBinVec = Vec::new_in(OriginAlloc::new());
-        let mut cold_refs = ColdCarriers::default();
-        let root = copy_owner_to_slab_rec(src, word, &mut words, &mut shared_bins, &mut cold_refs);
+        let mut out = SlabBuilder {
+            words: Vec::with_capacity_in(16, OriginAlloc::new()),
+            shared_bins: Vec::new_in(OriginAlloc::new()),
+            custody: SlabCustody::default(),
+            share_literals,
+            shares_literal: false,
+        };
+        let root = copy_owner_to_slab_rec(src, word, &mut out);
+        if out.shares_literal {
+            out.custody.set_literals(&src.lit);
+        }
         Self::Slab(ProcessSlab {
             words: out.words,
             shared_bins: out.shared_bins,
@@ -460,30 +468,49 @@ fn read_owner_word(src: &RegionOwner, ptr: RawWord, off: usize) -> RawWord {
     }
 }
 
-fn copy_owner_to_slab_rec(
-    src: &mut RegionOwner,
-    word: RawWord,
-    words: &mut ProcWordVec,
-    shared_bins: &mut ProcBinVec,
-    cold_refs: &mut ColdCarriers,
-) -> RawWord {
+/// The slab [`copy_owner_to_slab_rec`] builds, and how it treats literals.
+struct SlabBuilder {
+    words: ProcWordVec,
+    shared_bins: ProcBinVec,
+    custody: SlabCustody,
+    /// Keep `SPACE_LITERAL` pointers instead of copying what they name.
+    share_literals: bool,
+    /// The slab holds at least one shared literal pointer.
+    shares_literal: bool,
+}
+
+impl SlabBuilder {
+    #[inline]
+    fn shares(&self, word: RawWord) -> bool {
+        self.share_literals && word.ptr_space() == SPACE_LITERAL
+    }
+}
+
+/// Copies `word` into `out`, expanding sharing as OTP's `copy_struct` does: each
+/// edge to a shared non-literal subterm gets its own copy. Literals stay shared
+/// pointers when `out.share_literals` is set (`copy_struct_litopt`, copy.c).
+fn copy_owner_to_slab_rec(src: &mut RegionOwner, word: RawWord, out: &mut SlabBuilder) -> RawWord {
     if !word.is_direct_ptr() {
+        return word;
+    }
+    if out.shares(word) {
+        out.shares_literal = true;
         return word;
     }
     let ptr_tag = word.tag();
     if ptr_tag == TAG_CONS {
         let mut heads: Vec<RawWord> = Vec::new();
         let mut cur = word;
-        while cur.is_direct_ptr() && cur.tag() == TAG_CONS {
+        while cur.is_direct_ptr() && cur.tag() == TAG_CONS && !out.shares(cur) {
             let h = read_owner_word(src, cur, 0);
-            heads.push(copy_owner_to_slab_rec(src, h, words, shared_bins, cold_refs));
+            heads.push(copy_owner_to_slab_rec(src, h, out));
             cur = read_owner_word(src, cur, 1);
         }
-        let mut acc = copy_owner_to_slab_rec(src, cur, words, shared_bins, cold_refs);
+        let mut acc = copy_owner_to_slab_rec(src, cur, out);
         for h2 in heads.into_iter().rev() {
-            let dst_idx = words.len();
-            words.push(h2);
-            words.push(acc);
+            let dst_idx = out.words.len();
+            out.words.push(h2);
+            out.words.push(acc);
             acc = RawWord::direct(TAG_CONS, SPACE_DETACHED, dst_idx);
         }
         return acc;
@@ -498,11 +525,11 @@ fn copy_owner_to_slab_rec(
             .bins
             .freeze_to_shared(src_bin_id, byte_len)
             .expect("valid off-heap binary in DetachedTerm::from_owner");
-        let slab_bin_id = shared_bins.len() as u32;
-        shared_bins.push(arc);
-        let dst_idx = words.len();
-        words.push(RawWord::refc_bin_header(byte_len));
-        words.push(RawWord(slab_bin_id as u64));
+        let slab_bin_id = out.shared_bins.len() as u32;
+        out.shared_bins.push(arc);
+        let dst_idx = out.words.len();
+        out.words.push(RawWord::refc_bin_header(byte_len));
+        out.words.push(RawWord(slab_bin_id as u64));
         return RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
     }
 
@@ -517,13 +544,13 @@ fn copy_owner_to_slab_rec(
     for off in 0..layout.total_words {
         let w = read_owner_word(src, word, off);
         if off >= layout.traced_start && off < layout.traced_end {
-            staged.push(copy_owner_to_slab_rec(src, w, words, shared_bins, cold_refs));
+            staged.push(copy_owner_to_slab_rec(src, w, out));
         } else {
             staged.push(w);
         }
     }
-    let dst_idx = words.len();
-    words.extend_from_slice(&staged);
+    let dst_idx = out.words.len();
+    out.words.extend_from_slice(&staged);
     RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx)
 }
 

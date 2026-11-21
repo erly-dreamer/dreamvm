@@ -32,8 +32,8 @@ pub use stdlib_ext::{
     bif_binary_to_list, bif_binary_to_list_range, bif_erts_internal_map_next,
     bif_integer_to_binary, bif_integer_to_binary_10, bif_integer_to_list, bif_integer_to_list_10,
     bif_iolist_size, bif_list_to_integer, bif_list_to_integer_base, bif_list_to_tuple,
-    bif_lists_append, bif_lists_flatten, bif_maps_from_list,
-    bif_maps_keys, bif_maps_to_list, bif_maps_values, bif_tuple_to_list,
+    bif_lists_append, bif_lists_flatten, bif_maps_from_list, bif_maps_keys, bif_maps_to_list,
+    bif_maps_values, bif_tuple_to_list,
 };
 
 #[forbid(unsafe_code)]

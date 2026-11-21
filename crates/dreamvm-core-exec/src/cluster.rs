@@ -7753,7 +7753,12 @@ impl SchedulerShard {
                 self.drain_signals = batch;
             }
         }
-        if let Some(pid) = self.slots.get(idx).and_then(Option::as_ref).map(|a| a.hot.pid) {
+        if let Some(pid) = self
+            .slots
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map(|a| a.hot.pid)
+        {
             for ev in gc_request_events {
                 self.dispatch_turn_event(slot_idx, pid, ev);
             }
@@ -8081,7 +8086,10 @@ impl SchedulerShard {
                     .as_mut()
                     .map_or_else(Default::default, |cold| {
                         let after = core::mem::take(&mut cold.gc_traces_after_event);
-                        (crate::trace_ops::take_gc_traces(cold, &self.atoms, pid), after)
+                        (
+                            crate::trace_ops::take_gc_traces(cold, &self.atoms, pid),
+                            after,
+                        )
                     })
             }
             _ => Default::default(),
@@ -11701,7 +11709,10 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, mut scope: Signal
             None => DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
         }
     })
-    .map_or(DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)), |(reply, _)| reply);
+    .map_or(
+        DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
+        |(reply, _)| reply,
+    );
     if had_cold {
         if let Some(cold) = actor.exec.cold_suspended.as_mut() {
             cold.gc_delayed = false;
