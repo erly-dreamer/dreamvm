@@ -266,6 +266,7 @@ pub(crate) fn dist_ext_to_term_2<'call>(
         &mut env.ctx.heap,
         ctx,
         EtfDecodeOpts::default(),
+        None,
     ) {
         Ok((term, _)) => BifRet::ok(BifVal::from_raw_unchecked_call(term)),
         Err(_) => BifRet::err(BifErr::BadArg),
