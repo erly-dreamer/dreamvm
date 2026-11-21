@@ -2555,8 +2555,14 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
 ) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
     let atoms = env.atoms?;
     match (mname, fname, arity) {
-        ("dreamvm_internal", "connect_node", 1) => {
-            let Some(node_atom) = env.regs[0].as_atom() else {
+        // `dreamvm_net_kernel`'s `{connect, Type, Node}` call: `connect_node(Node, Ref)`
+        // returns `ok` at once; the distribution owner answers `{Ref, true | false}`
+        // once the connection attempt settles.
+        ("dreamvm_internal", "connect_node", 2) => {
+            let (Some(node_atom), Some(ref_id)) = (
+                env.regs[0].as_atom(),
+                extract_local_ref_id(env.heap, env.regs[1]),
+            ) else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -2565,29 +2571,26 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            let res_a = if let Some(subs) = kctx.dir.subsystems() {
-                match subs.dist_connect_node(node_atom, atoms) {
-                    Ok(a) => a,
-                    Err(err_a) => {
-                        return Some(Err(raise_beam_error(
-                            env,
-                            pc,
-                            reds,
-                            ATOM_ERROR,
-                            RawWord::atom(err_a),
-                        )));
-                    }
-                }
-            } else {
-                atoms.intern("ignored")
+            let started = match kctx.dir.subsystems() {
+                Some(subs) => subs.dist_connect_node(env.self_pid, ref_id, node_atom, atoms),
+                None => Err(atoms.intern("not_supported")),
             };
-            Some(Ok(RawWord::atom(res_a)))
+            Some(match started {
+                Ok(()) => Ok(RawWord::atom(ATOM_OK)),
+                Err(reason) => Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(reason),
+                )),
+            })
         }
         // `dreamvm_net_kernel:start_link/1` (the native `net_kernel` child of a dynamically
         // started `net_sup`): `start_distribution(Name, NameDomain, NetTicktimeMs,
-        // TickIntensity, Hidden, Ref)` returns `ok` at once; the distribution owner later
-        // answers `{Ref, ok | {error, Reason}}`.
-        ("dreamvm_internal", "start_distribution", 6) => {
+        // TickIntensity, Hidden, DistListen, Ref)` returns `ok` at once; the distribution
+        // owner later answers `{Ref, ok | {error, Reason}}`.
+        ("dreamvm_internal", "start_distribution", 7) => {
             let longnames = match env.regs[1].as_atom() {
                 Some(a) if atoms.resolve(a).as_deref() == Some("longnames") => Some(true),
                 Some(a) if atoms.resolve(a).as_deref() == Some("shortnames") => Some(false),
@@ -2600,13 +2603,19 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
             } else {
                 None
             };
+            let listen = match env.regs[5] {
+                w if w == RawWord::atom(ATOM_TRUE) => Some(true),
+                w if w == RawWord::atom(ATOM_FALSE) => Some(false),
+                _ => None,
+            };
             let request = match (
                 env.regs[0].as_atom(),
                 longnames,
                 env.regs[2].as_small().filter(|&ms| ms > 0),
                 env.regs[3].as_small().filter(|&n| (1..=1000).contains(&n)),
                 hidden,
-                extract_local_ref_id(env.heap, env.regs[5]),
+                listen,
+                extract_local_ref_id(env.heap, env.regs[6]),
             ) {
                 (
                     Some(name_atom),
@@ -2614,6 +2623,7 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
                     Some(ms),
                     Some(n),
                     Some(hidden),
+                    Some(listen),
                     Some(ref_id),
                 ) => Some((
                     dreamvm_core_actor::kernel::CoreDistStartRequest {
@@ -2622,6 +2632,7 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
                         net_ticktime_ms: ms as u64,
                         tick_intensity: n as u32,
                         hidden,
+                        listen,
                     },
                     ref_id,
                 )),
@@ -3509,7 +3520,17 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 Err(err_atom) => Some(Ok(RawWord::atom(err_atom))),
             }
         }
-        ("dynamic_node_name", 0) => Some(Ok(RawWord::atom(ATOM_FALSE))),
+        ("dynamic_node_name", 0) => Some(Ok(RawWord::atom(
+            if kctx
+                .dir
+                .subsystems()
+                .is_some_and(|s| s.dist_dynamic_node_name())
+            {
+                ATOM_TRUE
+            } else {
+                ATOM_FALSE
+            },
+        ))),
         _ => None,
     }
 }
@@ -3540,34 +3561,6 @@ pub fn try_eval_net_kernel_bif<'code>(
 ) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
     let atoms = env.atoms?;
     match (fname, arity) {
-        ("connect_node", 1) => {
-            let Some(node_atom) = env.regs[0].as_atom() else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
-            let res_a = if let Some(subs) = kctx.dir.subsystems() {
-                match subs.dist_connect_node(node_atom, atoms) {
-                    Ok(a) => a,
-                    Err(err_a) => {
-                        return Some(Err(raise_beam_error(
-                            env,
-                            pc,
-                            reds,
-                            ATOM_ERROR,
-                            RawWord::atom(err_a),
-                        )));
-                    }
-                }
-            } else {
-                atoms.intern("ignored")
-            };
-            Some(Ok(RawWord::atom(res_a)))
-        }
         ("monitor_nodes", 1 | 2) => {
             let flag = if env.regs[0] == RawWord::atom(ATOM_TRUE) {
                 true

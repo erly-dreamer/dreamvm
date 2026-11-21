@@ -70,9 +70,9 @@ use dreamvm_core_actor::{
 use dreamvm_core_heap::etf_wire::{EXT_KIND_PID, VmIdentity};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_DOWN, ATOM_ERROR, ATOM_EXIT_UPPER, ATOM_OK, ATOM_PROCESS, AtomTable,
-    HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable, NodeSlot, RawWord,
-    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
+    ATOM_BADARG, ATOM_DOWN, ATOM_ERROR, ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_OK, ATOM_PROCESS,
+    ATOM_TRUE, AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable,
+    NodeSlot, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
 };
 use dreamvm_distribution::core_dist::{CoreMonitorTarget, OutboundSpawnReplyMode, RemoteWireRef};
 use erly_symbols::NodeName;
@@ -136,6 +136,10 @@ pub struct NodeStartOptions {
     pub net_ticktime: Duration,
     /// `net_tickintensity`.
     pub tick_intensity: u32,
+    /// `dist_listen`: whether the node accepts connections and registers with
+    /// EPMD. Without it the node only dials out, and one named `undefined@Host`
+    /// takes its name from the first peer it reaches.
+    pub listen: bool,
 }
 
 /// Why [`NodeBringup::start`] produced no node.
@@ -444,6 +448,7 @@ impl DistSlot {
         let payload = build_detached_tuple_on_fresh_owner(|owner| {
             let result_w = match result {
                 DistReply::Ok => RawWord::atom(ATOM_OK),
+                DistReply::Connected(up) => RawWord::atom(if up { ATOM_TRUE } else { ATOM_FALSE }),
                 DistReply::DuplicateName(node_atom) => {
                     let reason = alloc_tuple_on_owner(
                         owner,
@@ -514,8 +519,20 @@ impl DistSlot {
             state.known_before.insert("nonode@nohost".to_owned());
         }
         state.replaced_identity = Some(self.identity.current());
-        self.identity
-            .adopt(VmIdentity::new(&self.atoms, &name, started.node.creation()));
+        if started.node.awaits_dynamic_name() {
+            // `node()` stays as it is until the first peer names the node, as
+            // `dist_util` calls `erlang:setnode/3` once the `named:` status arrives.
+            let identity = Arc::clone(&self.identity);
+            let atoms = Arc::clone(&self.atoms);
+            started
+                .node
+                .set_name_assigned_listener(Arc::new(move |name, creation| {
+                    identity.adopt(VmIdentity::new(&atoms, name.as_str(), creation));
+                }));
+        } else {
+            self.identity
+                .adopt(VmIdentity::new(&self.atoms, &name, started.node.creation()));
+        }
         started
             .node
             .set_cookie_resolver(Arc::clone(&self.auth_cookies) as Arc<dyn CoreCookieResolver>);
@@ -534,6 +551,8 @@ impl DistSlot {
 /// What `net_kernel:start/1,2` hears back from the distribution owner.
 enum DistReply {
     Ok,
+    /// Whether a `net_kernel:connect_node/1` attempt left the node connected.
+    Connected(bool),
     /// EPMD refused the name.
     DuplicateName(u32),
     /// The name was refused with this `error_logger:info_msg/1` text.
@@ -774,6 +793,10 @@ impl CoreSubsystemHooks for NodeVmHooks {
         self.node().is_some()
     }
 
+    fn dist_dynamic_node_name(&self) -> bool {
+        self.node().is_some_and(|node| node.has_dynamic_name())
+    }
+
     fn dist_longnames(&self) -> Option<bool> {
         self.dist.longnames()
     }
@@ -849,21 +872,34 @@ impl CoreSubsystemHooks for NodeVmHooks {
         Ok(out)
     }
 
-    fn dist_connect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
-        let (Some(node), Some(rt)) = (self.node(), &self.tokio_handle) else {
-            return Ok(atoms.intern("ignored"));
-        };
-        let Some(name_str) = atoms.resolve(node_atom) else {
-            return Ok(atoms.intern("false"));
-        };
-        if name_str == "nonode@nohost" {
-            return Ok(atoms.intern("false"));
+    fn dist_connect_node(
+        &self,
+        caller_pid: RawWord,
+        reply_ref_id: u64,
+        node_atom: u32,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        if self.node().is_none() {
+            return Err(atoms.intern("not_supported"));
         }
-        let Ok(peer) = NodeName::parse(&name_str) else {
-            return Ok(atoms.intern("false"));
+        let peer = atoms
+            .resolve(node_atom)
+            .filter(|name| name != "nonode@nohost")
+            .and_then(|name| NodeName::parse(&name).ok());
+        let Some(peer) = peer else {
+            self.dist
+                .reply(caller_pid, reply_ref_id, DistReply::Connected(false));
+            return Ok(());
         };
-        let ok = rt.block_on(node.connect_node(&peer)).unwrap_or(false);
-        Ok(atoms.intern(if ok { "true" } else { "false" }))
+        let dist = Arc::clone(&self.dist);
+        self.on_connection(&peer, move |node| {
+            dist.reply(
+                caller_pid,
+                reply_ref_id,
+                DistReply::Connected(node.is_some()),
+            );
+        });
+        Ok(())
     }
 
     fn dist_disconnect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
@@ -1408,6 +1444,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                     hidden: request.hidden,
                     net_ticktime: Duration::from_millis(request.net_ticktime_ms),
                     tick_intensity: request.tick_intensity,
+                    listen: request.listen,
                 })
                 .await;
             slot.finish_start(

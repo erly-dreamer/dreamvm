@@ -18,7 +18,9 @@ use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_exec::CodeServerView;
 use dreamvm_core_heap::etf_wire::SharedLocalFunResolver;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
-use dreamvm_node::core_node::{CoreDreamNode, CoreNodeError, CoreTlsConfig};
+use dreamvm_node::core_node::{
+    CoreDistributionRuntime, CoreDreamNode, CoreNodeError, CoreTlsConfig,
+};
 use dreamvm_node::{
     BoundNode, EpmdLease, EpmdOwnership, NodeBringup, NodeStartError, NodeStartOptions, StartedNode,
 };
@@ -124,16 +126,29 @@ impl DistBringup {
         Ok(qualified)
     }
 
+    /// Starts a node that only dials out (`dist_listen false`): no listener and no
+    /// EPMD registration. A node named `undefined@Host` takes its name from the
+    /// first peer it connects to.
+    fn start_outbound(&self, opts: &NodeStartOptions) -> Result<StartedNode, DistStartError> {
+        let epmd_addr = self
+            .config
+            .dist
+            .epmd
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
+        let mut node = self.configure(opts, epmd_addr)?;
+        if node.local_name().name() == "undefined" {
+            node = node.with_dynamic_name();
+        }
+        let node = Arc::new(node);
+        Ok(StartedNode {
+            runtime: CoreDistributionRuntime::outbound_only(Arc::clone(&node), None),
+            node,
+        })
+    }
+
     /// Binds the listener and registers the name, without accepting connections yet.
     pub(crate) async fn bind(&self, opts: NodeStartOptions) -> Result<BoundNode, DistStartError> {
         let config = &self.config;
-        let cookie = resolve_configured_cookie(config).map_err(DistStartError::Config)?;
-        let local_name = NodeName::parse(&opts.qualified_name).map_err(|e| {
-            DistStartError::Config(DaemonError::usage(format!(
-                "invalid node configuration: {e}"
-            )))
-        })?;
-
         let configured_epmd_addr = config
             .dist
             .epmd
@@ -152,6 +167,25 @@ impl DistBringup {
             .map(EpmdLease::address)
             .unwrap_or(configured_epmd_addr);
 
+        let node = Arc::new(self.configure(&opts, epmd_addr)?);
+        let bound = self.listen(&node).await?;
+        Ok(BoundNode::new(node, epmd_lease, bound, epmd_addr))
+    }
+
+    /// The node `opts` names, configured from the VM's distribution settings.
+    fn configure(
+        &self,
+        opts: &NodeStartOptions,
+        epmd_addr: SocketAddr,
+    ) -> Result<CoreDreamNode, DistStartError> {
+        let config = &self.config;
+        let cookie = resolve_configured_cookie(config).map_err(DistStartError::Config)?;
+        let invalid = |e: &dyn std::fmt::Display| {
+            DistStartError::Config(DaemonError::usage(format!(
+                "invalid node configuration: {e}"
+            )))
+        };
+        let local_name = NodeName::parse(&opts.qualified_name).map_err(|e| invalid(&e))?;
         let mut node = CoreDreamNode::start(
             local_name,
             cookie,
@@ -159,11 +193,7 @@ impl DistBringup {
             Arc::clone(&self.nodes),
             Arc::clone(&self.dir),
         )
-        .map_err(|e| {
-            DistStartError::Config(DaemonError::usage(format!(
-                "invalid node configuration: {e}"
-            )))
-        })?
+        .map_err(|e| invalid(&e))?
         .with_epmd(epmd_addr)
         .with_visibility(!opts.hidden);
         if let Some(fixed_port) = config.dist.erl_dist_port {
@@ -195,10 +225,7 @@ impl DistBringup {
             Arc::clone(&self.dir),
             &self.atoms,
         ));
-
-        let node = Arc::new(node);
-        let bound = self.listen(&node).await?;
-        Ok(BoundNode::new(node, epmd_lease, bound, epmd_addr))
+        Ok(node)
     }
 
     fn local_fun_resolver(&self) -> SharedLocalFunResolver {
@@ -271,6 +298,11 @@ impl NodeBringup for DistBringup {
         options: NodeStartOptions,
     ) -> Pin<Box<dyn Future<Output = Result<StartedNode, NodeStartError>> + Send + '_>> {
         Box::pin(async move {
+            if !options.listen {
+                return self
+                    .start_outbound(&options)
+                    .map_err(|error| NodeStartError::Failed(error.message()));
+            }
             let bound = self.bind(options).await.map_err(|error| {
                 if error.is_duplicate_name() {
                     NodeStartError::DuplicateName

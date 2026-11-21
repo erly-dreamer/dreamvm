@@ -1473,6 +1473,9 @@ pub struct CoreDistStartRequest {
     pub tick_intensity: u32,
     /// `hidden`.
     pub hidden: bool,
+    /// `dist_listen`: whether the node accepts connections and registers with
+    /// EPMD. A node named `undefined` never listens; its first peer names it.
+    pub listen: bool,
 }
 
 /// Pluggable VM-wide runtime subsystem hooks (ports, socket monitors, distribution,
@@ -1708,6 +1711,15 @@ pub trait CoreSubsystemHooks: Send + Sync {
         None
     }
 
+    /// `erts_internal:dynamic_node_name/0`: whether the running node takes its
+    /// name from its first peer.
+    fn dist_dynamic_node_name(&self) -> bool {
+        if let Some(delegate) = self.dist_delegate() {
+            return delegate.dist_dynamic_node_name();
+        }
+        false
+    }
+
     /// `erlang:is_alive/0`.
     fn dist_is_alive(&self) -> bool {
         if let Some(delegate) = self.dist_delegate() {
@@ -1752,12 +1764,24 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// `net_kernel:connect_node/1` (`true`, `false`, or `ignored` atom id).
-    fn dist_connect_node(&self, node_atom: u32, atoms: &AtomTable) -> Result<u32, u32> {
+    /// `net_kernel`'s connection setup for `net_kernel:connect_node/1`: dials
+    /// `node_atom` without waiting, then sends `caller_pid` `{Ref, true | false}`
+    /// once the attempt settles.
+    ///
+    /// # Errors
+    ///
+    /// The atom the call raises when there is no distribution to dial with.
+    fn dist_connect_node(
+        &self,
+        caller_pid: RawWord,
+        reply_ref_id: u64,
+        node_atom: u32,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
         if let Some(delegate) = self.dist_delegate() {
-            return delegate.dist_connect_node(node_atom, atoms);
+            return delegate.dist_connect_node(caller_pid, reply_ref_id, node_atom, atoms);
         }
-        Ok(atoms.intern("ignored"))
+        Err(atoms.intern("not_supported"))
     }
 
     /// `erlang:disconnect_node/1` (`true`, `false`, or `ignored` atom id).

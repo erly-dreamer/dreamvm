@@ -142,7 +142,6 @@ fn classify_host_intercept(
             "net_kernel" => Some(matches!(
                 (fname, arity),
                 ("dflag_unicode_io", 1)
-                    | ("connect_node", 1)
                     | ("monitor_nodes", 1 | 2)
                     | ("longnames", 0)
                     | ("get_net_ticktime", 0)

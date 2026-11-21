@@ -1026,6 +1026,8 @@ struct CoreSharedState {
     /// This node's name. A dynamic node (`DFLAG_NAME_ME`) holds `undefined@Host`
     /// until its first peer names it.
     local_name: RwLock<NodeName>,
+    /// Whether the node takes its name from its first peer.
+    dynamic_name: AtomicBool,
     /// Whether the node still waits for a peer to assign its name.
     awaiting_name: AtomicBool,
     /// Told the name and creation a peer assigned to this dynamic node.
@@ -1078,7 +1080,11 @@ impl CoreSharedState {
     }
 
     fn vm_identity(&self) -> VmIdentity {
-        VmIdentity::new(&self.atoms, self.local_name().as_str(), self.local_creation())
+        VmIdentity::new(
+            &self.atoms,
+            self.local_name().as_str(),
+            self.local_creation(),
+        )
     }
 
     fn handshake_identity(&self, role: HandshakeRole) -> HandshakeIdentity {
@@ -1309,6 +1315,7 @@ impl CoreDreamNode {
         }
         let shared = Arc::new(CoreSharedState {
             local_name: RwLock::new(local_name),
+            dynamic_name: AtomicBool::new(false),
             awaiting_name: AtomicBool::new(false),
             name_assigned: std::sync::RwLock::new(None),
             creation: AtomicU64::new(u64::from(DEFAULT_STATIC_CREATION)),
@@ -1433,9 +1440,17 @@ impl CoreDreamNode {
     /// this node was created with.
     #[must_use]
     pub fn with_dynamic_name(self) -> Self {
+        self.shared.dynamic_name.store(true, Ordering::Release);
         self.shared.awaiting_name.store(true, Ordering::Release);
         self.shared.creation.store(0, Ordering::Release);
         self.with_visibility(false)
+    }
+
+    /// Whether this node takes its name from its first peer
+    /// (`erts_internal:dynamic_node_name/0`), named yet or not.
+    #[must_use]
+    pub fn has_dynamic_name(&self) -> bool {
+        self.shared.dynamic_name.load(Ordering::Acquire)
     }
 
     /// Whether this dynamic node still waits for a peer to name it.
@@ -3032,7 +3047,9 @@ async fn run_initiator_handshake(
                     if accept {
                         *shared.local_name.write().unwrap_or_else(|e| e.into_inner()) =
                             name.clone();
-                        shared.creation.store(u64::from(creation), Ordering::Release);
+                        shared
+                            .creation
+                            .store(u64::from(creation), Ordering::Release);
                         let listener = shared
                             .name_assigned
                             .read()

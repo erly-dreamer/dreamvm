@@ -245,6 +245,7 @@ fn run_core_node_inner(
                 hidden: is_hidden,
                 net_ticktime,
                 tick_intensity,
+                listen: true,
             }))
             .map_err(DistStartError::into_daemon_error)?;
         if bound.epmd_addr().port() != 4369 {

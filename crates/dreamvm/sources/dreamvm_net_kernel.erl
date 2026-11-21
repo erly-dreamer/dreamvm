@@ -64,20 +64,19 @@ start_link(Opts) when is_map(Opts) ->
 
 %% Brings distribution up from `init/1`, as `net_kernel:init/1` does: the name is
 %% registered first, so no peer reaches the node before `net_kernel` answers.
+%% With `dist_listen` false the node only dials out; one named `undefined`
+%% takes its name from the first peer it connects to (`start_protos_no_listen/4`,
+%% `net_kernel.erl:2600`).
 start_native(#{name := Name,
                name_domain := NameDomain,
                net_ticktime := NetTicktime,
                net_tickintensity := NetTickIntensity,
-               dist_listen := true,
+               dist_listen := DistListen,
                hidden := Hidden}) ->
     Ref = make_ref(),
     ok = dreamvm_internal:start_distribution(
-           Name, NameDomain, NetTicktime, NetTickIntensity, Hidden, Ref),
-    receive {Ref, Result} -> Result end;
-start_native(#{dist_listen := false}) ->
-    %% OTP's `start_protos_no_listen/4` path (and the dynamic `undefined` node
-    %% name it serves) has no native owner.
-    {error, dist_listen_false_not_supported}.
+           Name, NameDomain, NetTicktime, NetTickIntensity, Hidden, DistListen, Ref),
+    receive {Ref, Result} -> Result end.
 
 %% `net_kernel`'s failure reports with `CleanHalt = false` (`net_kernel.erl:2659-2712`).
 report_start_error({duplicate_name, Node}) ->
@@ -206,15 +205,22 @@ handle_call({is_auth, _Node}, _From, State) ->
 %% `request/1` calls `gen_server:call(net_kernel, {connect, normal, Node})`, so
 %% the connect lands here. OTP's `net_kernel` runs `setup/5` (the dist
 %% handshake) and replies `true`/`false`. DREAM owns the dist transport outside
-%% this gen_server, so we bridge to `dreamvm_internal:connect_node/1` -- a BIF that
-%% enqueues the dial for the daemon serve loop and TRAPS until it resolves,
-%% returning the same boolean. This makes `net_kernel:connect_node/1` and
-%% `net_adm:ping/1`'s explicit-connect callers DIAL a peer from inside the VM.
+%% this gen_server: `dreamvm_internal:connect_node/2` starts the dial and the
+%% distribution owner answers `{Ref, true | false}` once it settles.
+%%
+%% A helper process makes the dial and replies, as `net_kernel` replies once the
+%% connection is set up: the handshake asks this process for its cookie, so the
+%% surrogate must stay free to answer while the dial is in flight.
 %%
 %% OTP reference: `lib/kernel/src/net_kernel.erl` `connect_node/1` ->
 %% `handle_call({connect, _, Node}, ...)` -> `setup/5`.
-handle_call({connect, _Type, Node}, _From, State) when is_atom(Node) ->
-    {reply, dreamvm_internal:connect_node(Node), State};
+handle_call({connect, _Type, Node}, From, State) when is_atom(Node) ->
+    _ = spawn(fun() ->
+                      Ref = make_ref(),
+                      ok = dreamvm_internal:connect_node(Node, Ref),
+                      receive {Ref, Result} -> gen_server:reply(From, Result) end
+              end),
+    {noreply, State};
 %% `net_kernel:get_net_ticktime()` (OTP `lib/kernel/src/net_kernel.erl:465`):
 %%
 %%   get_net_ticktime() -> ticktime_res(request(ticktime)).
