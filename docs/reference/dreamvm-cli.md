@@ -97,7 +97,7 @@ so it cannot shadow the modules OTP boots. `ERL_LIBS` and `[code].paths` in
 pass `--config FILE` to name another one.
 
 ```console
-$ dreamvm run --pa _build/prod/lib/my_app/ebin my_app main/0
+$ dreamvm run --pa _build/prod/lib/my_app/ebin my_app my_app:main/0
 ```
 
 `run` is intended for a bounded call. Use `daemon` when the application needs
@@ -175,9 +175,12 @@ otherwise the default is one, as on Erlang/OTP. An explicit out-of-range
 serves the VM. A synchronously driven embedded VM with no async runtime raises
 `error:notsup` for that query.
 
-Later `-pa` flag groups take precedence over earlier groups, while directory
-order within each group is preserved. Inline `-pa` groups precede groups from
-`--vm-args`; `-pz` directories remain in source order at the end of the path.
+A `-pa` flag adds each of its directories to the front of the code path in
+turn, as `erl -pa` does, so a later directory takes precedence over an earlier
+one, within a flag and across flags: `-pa a b -pa c` gives `c`, `b`, `a`.
+Inline `-pa` flags precede those from `--vm-args`; `-pz` directories remain in
+source order at the end of the path. `dreamvm run --pa` instead keeps the order
+the directories are given in.
 
 After readiness, `SIGTERM` and `SIGINT` begin a graceful shutdown. All scheduler
 homes continue application cleanup, including processes and timers created
