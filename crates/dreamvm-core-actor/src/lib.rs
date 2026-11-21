@@ -1137,6 +1137,9 @@ pub mod actor_trace_flags {
         | TF_RUNNING
         | TF_EXITING
         | TF_RUNNING_PROCS;
+    /// Every flag one session's entry on a process can hold, which destroying
+    /// the session clears.
+    pub const TF_SESSION_MASK: u32 = TF_ACTIVE_MASK | TF_INHERIT_MASK | TF_RETURN_TO | TF_TS_MASK;
 }
 
 /// OTP `seq_trace` token flag bits (`erlang:seq_trace/2`).

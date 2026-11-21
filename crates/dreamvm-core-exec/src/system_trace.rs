@@ -686,11 +686,7 @@ fn session_destroy(
         if let Some(cs) = env.code_server {
             cs.clear_session_breakpoints(weak_id);
         }
-        kctx.dir
-            .trace_registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .forget_tracees(weak_id);
+        hand_to_cleaner(kctx, atoms, weak_id);
     }
     Ok(RawWord::atom(if destroyed {
         ATOM_TRUE
@@ -699,14 +695,135 @@ fn session_destroy(
     }))
 }
 
+/// The `erts_trace_cleaner` process, once boot has started it.
+fn trace_cleaner(kctx: &KernelTurnCtx<'_>) -> Option<RawWord> {
+    let word = kctx
+        .dir
+        .trace_cleaner
+        .load(std::sync::atomic::Ordering::Acquire);
+    (word != 0).then_some(RawWord(word))
+}
+
+/// Queues a destroyed session for the cleaner's next round and wakes it with
+/// `notify` (`smp_bp_finisher` and `send_trace_cleaner_notification`). The
+/// session's entries are already cleared and inert, as a destroyed OTP
+/// session's are; the round releases what remains. Without a cleaner (a VM
+/// that did not boot one) the session is released at once.
+fn hand_to_cleaner(kctx: &KernelTurnCtx<'_>, atoms: &AtomTable, weak_id: i64) {
+    let cleaner = trace_cleaner(kctx);
+    let mut registry = kctx
+        .dir
+        .trace_registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(cleaner) = cleaner else {
+        registry.forget_tracees(weak_id);
+        return;
+    };
+    registry.cleaner_wait.insert(0, weak_id);
+    drop(registry);
+    let _ = kctx.dir.send_signal(
+        cleaner,
+        dreamvm_core_actor::kernel::SignalEnvelope::Message {
+            from: RawWord::atom(atoms.intern("system")),
+            payload: DetachedTerm::immediate(RawWord::atom(atoms.intern("notify"))),
+        },
+    );
+}
+
+/// `erts_trace_cleaner:check/0` and `send_trace_clean_signal/1`
+/// (erl_bif_trace.c), which the preloaded `erts_trace_cleaner` process calls.
+pub fn try_eval_cleaner(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    fname: &str,
+    arity: u8,
+) -> Option<BifResult> {
+    let atoms = env.atoms?;
+    Some(match (fname, arity) {
+        ("check", 0) => {
+            // Release the finished round's sessions, then start the next.
+            let mut registry = kctx
+                .dir
+                .trace_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for session in core::mem::take(&mut registry.cleaner_do) {
+                registry.forget_tracees(session);
+            }
+            registry.cleaner_do = core::mem::take(&mut registry.cleaner_wait);
+            Ok(RawWord::atom(if registry.cleaner_do.is_empty() {
+                ATOM_FALSE
+            } else {
+                ATOM_TRUE
+            }))
+        }
+        ("send_trace_clean_signal", 1) => send_trace_clean_signal(env, kctx, pc, reds, atoms),
+        _ => return None,
+    })
+}
+
+fn send_trace_clean_signal(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    atoms: &AtomTable,
+) -> BifResult {
+    let to = env.regs[0];
+    let raise = |env: &mut InterpTurnEnv<'_, '_>, reason: u32| {
+        Err(raise_bif_error_with_frame(
+            env,
+            pc,
+            reds,
+            RawWord::atom(reason),
+            atoms.intern("erts_trace_cleaner"),
+            atoms.intern("send_trace_clean_signal"),
+            &[to],
+            None,
+        ))
+    };
+    if trace_cleaner(kctx) != Some(env.self_pid) {
+        return raise(env, atoms.intern("notsup"));
+    }
+    if to.as_pid().is_some() {
+        // The ack comes back as a message once the process has handled it.
+        let sent = kctx.dir.send_signal(
+            to,
+            dreamvm_core_actor::kernel::SignalEnvelope::TraceClean {
+                cleaner: env.self_pid,
+            },
+        );
+        return Ok(RawWord::atom(if sent { ATOM_TRUE } else { ATOM_FALSE }));
+    }
+    if to.as_port().is_some() {
+        // A port is cleaned at once (`delete_unalive_trace_refs`); no ack follows.
+        let sessions = kctx
+            .dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cleaner_do
+            .clone();
+        if let Some(subs) = kctx.dir.subsystems() {
+            for session in sessions {
+                subs.clear_port_session_tracing(session);
+            }
+        }
+        return Ok(RawWord::atom(ATOM_FALSE));
+    }
+    raise(env, ATOM_BADARG)
+}
+
 /// `trace_session_destroy` clears the session's settings on every process and port.
 fn clear_session_on_all_processes(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
     weak_id: i64,
 ) {
-    use dreamvm_core_actor::actor_trace_flags as tf;
-    let all = tf::TF_ACTIVE_MASK | tf::TF_INHERIT_MASK | tf::TF_RETURN_TO | tf::TF_TS_MASK;
+    let all = dreamvm_core_actor::actor_trace_flags::TF_SESSION_MASK;
     for pid in kctx.dir.all_live_pids() {
         if pid == env.self_pid {
             let cold = crate::beam_ops::ensure_cold_state(env.cold_suspended);

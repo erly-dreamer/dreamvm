@@ -687,6 +687,12 @@ pub enum SignalEnvelope {
         mask: u32,
         explicit_tracer: Option<RawWord>,
     },
+    /// `erts_trace_cleaner:send_trace_clean_signal/1` (`handle_trace_clean_rpc`,
+    /// erl_bif_trace.c): drop this process's entries for the sessions of the
+    /// cleaner's current round, then send the cleaner this pid as the ack.
+    TraceClean {
+        cleaner: RawWord,
+    },
     InitSeqToken {
         clock: u64,
         lastcnt: u64,
@@ -2617,6 +2623,9 @@ pub struct PidSlotDirectory {
     pub monitor_flags: crate::trace_registry::MonitorFlags,
     /// `system_flag(trace_control_word, N)` (`erts_set_trace_control_word`).
     pub trace_control_word: AtomicU32,
+    /// The `erts_trace_cleaner` system process's pid word, or 0 before boot
+    /// starts it (`erts_trace_cleaner`, erl_bif_trace.c).
+    pub trace_cleaner: AtomicU64,
     /// Whether `system_profile/2` reports the port signals a process runs in
     /// line (`runnable_ports`, or `exclusive` with `runnable_procs`), so a port
     /// call site reads the registry's settings only then.
@@ -2669,6 +2678,7 @@ impl PidSlotDirectory {
             trace_registry: Mutex::new(crate::trace_registry::TraceRegistry::default()),
             monitor_flags: crate::trace_registry::MonitorFlags::default(),
             trace_control_word: AtomicU32::new(0),
+            trace_cleaner: AtomicU64::new(0),
             profiles_port_calls: AtomicBool::new(false),
             seq_reset_epoch: AtomicU64::new(1),
             virtual_clock_ms: AtomicU64::new(0),
@@ -3284,6 +3294,9 @@ impl PidSlotDirectory {
                 SignalEnvelope::DisplayBacktrace { requester, tag } => {
                     self.send_detached_tagged_reply(pid, requester, tag, ATOM_BADARG);
                 }
+                // An exiting process still answers the cleaner, which counts the
+                // acks of its round; it has no trace entries left to drop.
+                SignalEnvelope::TraceClean { cleaner } => send_trace_clean_ack(self, cleaner, pid),
                 // `process_info` on a process that is gone answers `undefined`.
                 SignalEnvelope::ProcessInfoRequest { requester, .. } => {
                     let _ = self.send_signal(
@@ -3951,6 +3964,17 @@ fn exit_sender(actor: &mut Actor, from: RawWord, sender: Option<DetachedTerm>) -
     }
 }
 
+/// The cleaner's ack from `pid`: its own pid as a message (`send_trace_clean_ack`).
+fn send_trace_clean_ack(dir: &PidSlotDirectory, cleaner: RawWord, pid: RawWord) {
+    let _ = dir.send_signal(
+        cleaner,
+        SignalEnvelope::Message {
+            from: pid,
+            payload: DetachedTerm::immediate(pid),
+        },
+    );
+}
+
 /// Folds one inbound `SignalEnvelope` into `actor` in exact OTP arrival order.
 pub fn fold_signal_into_actor(
     actor: &mut Actor,
@@ -4044,6 +4068,30 @@ pub fn fold_signal_into_actor(
                 explicit_tracer,
                 caller,
             );
+            SignalFoldResult::KeepRunning { woke: false }
+        }
+        SignalEnvelope::TraceClean { cleaner } => {
+            let sessions = dir
+                .trace_registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cleaner_do
+                .clone();
+            let pid = actor.hot.pid;
+            if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+                for session in sessions {
+                    apply_trace_flags(
+                        &mut actor.hot.gates,
+                        cold,
+                        Some(session),
+                        false,
+                        crate::actor_trace_flags::TF_SESSION_MASK,
+                        None,
+                        pid,
+                    );
+                }
+            }
+            send_trace_clean_ack(dir, cleaner, pid);
             SignalFoldResult::KeepRunning { woke: false }
         }
         SignalEnvelope::InitSeqToken {

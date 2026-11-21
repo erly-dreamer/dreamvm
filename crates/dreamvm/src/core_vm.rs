@@ -857,7 +857,12 @@ impl CoreVm {
     /// Returns [`CoreVmError`] if the boot support modules cannot be loaded.
     pub fn boot_through_init(&mut self, boot_args: &[String]) -> Result<RawWord, CoreVmError> {
         self.preload_boot_support_modules()?;
-        let _ = self.spawn_background_beam_mfa("erts_code_purger", "start", &[]);
+        let _ = self.spawn_system_process("erts_code_purger", "start", &[]);
+        // The cleaner that finishes destroyed trace sessions (`erl_init.c`).
+        let cleaner = self.spawn_system_process("erts_trace_cleaner", "start", &[]);
+        self.dir()
+            .trace_cleaner
+            .store(cleaner.0, std::sync::atomic::Ordering::Release);
         let args = EtfTerm::List {
             elements: boot_args
                 .iter()
@@ -865,11 +870,26 @@ impl CoreVm {
                 .collect(),
             tail: Box::new(EtfTerm::Nil),
         };
-        Ok(self.spawn_background_beam_mfa(
+        Ok(self.spawn_system_process(
             "erl_init",
             "start",
             &[EtfTerm::Atom(Atom::known("init")), args],
         ))
+    }
+
+    /// Spawns one of the processes `erl_init.c` starts, which report the
+    /// function they were started with as their `initial_call`
+    /// (`erl_system_process_otp`).
+    fn spawn_system_process(&mut self, module: &str, function: &str, args: &[EtfTerm]) -> RawWord {
+        let pid = self.spawn_background_beam_mfa(module, function, args);
+        if let (Ok(arity), Some(slot)) = (u8::try_from(args.len()), self.dir().slot_for_pid(pid)) {
+            slot.set_initial_call(
+                self.atoms.intern(module),
+                self.atoms.intern(function),
+                arity,
+            );
+        }
+        pid
     }
 
     /// Ensures the headless OTP kernel I/O and boot servers (`user`, `standard_error`,

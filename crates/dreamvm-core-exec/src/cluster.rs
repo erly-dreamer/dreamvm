@@ -3535,17 +3535,18 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             }
-            let system = if p == env.self_pid {
-                env.cold_suspended
-                    .as_ref()
-                    .is_some_and(|c| c.system_process)
-            } else {
-                kctx.dir.slot_for_pid(p).is_some_and(|slot| {
-                    slot.proc_flags_bits.load(Ordering::Acquire)
-                        & dreamvm_core_actor::PROC_FLAG_SYSTEM
-                        != 0
-                })
-            };
+            // The processes `erl_init.c` starts with `erl_system_process_otp` that this
+            // VM runs: the code purger and the trace cleaner.
+            let cleaner = kctx
+                .dir
+                .trace_cleaner
+                .load(core::sync::atomic::Ordering::Acquire);
+            let system = p.as_pid().is_some()
+                && (p.0 == cleaner
+                    || env
+                        .atoms
+                        .and_then(|a| kctx.dir.whereis_name(a.intern("erts_code_purger")))
+                        == Some(p));
             Some(Ok(bool_word(system)))
         }
         ("group_leader", 2) => {

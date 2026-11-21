@@ -76,6 +76,16 @@ answers `true` rather than `false` on a session that has never been narrowed.
 Turning a class off suppresses it for that session while the process flag stays
 set.
 
+`trace:session_destroy/1` clears the session from every process and port at
+once, so no event reaches its tracer afterwards, as OTP's inert tracer refs
+send none. It then queues the session for the preloaded `erts_trace_cleaner`
+system process, which boot starts as `erl_init.c` does, and wakes it with
+`notify`. The cleaner runs OTP's own loop: `erts_trace_cleaner:check/0`
+releases the finished round and starts the next, and
+`send_trace_clean_signal/1` signals each process, which drops any entry left
+and answers with its pid, or cleans a port at once. Only the cleaner may send
+that signal; any other caller gets `notsup`.
+
 `erlang:trace_delivered/1` returns a fresh reference, then posts a barrier to
 every scheduler, as OTP's `trace_delivered_1` does. Each scheduler
 acknowledges between turns, after the trace messages of every turn it already

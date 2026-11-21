@@ -129,6 +129,12 @@ pub struct TraceRegistry {
     /// Each session's tracer of each process, as `trace/3` callers set it, for
     /// the conflict check of a later call (`start_trace`, erl_bif_trace.c).
     pub tracees: Vec<TraceeTracer>,
+    /// Destroyed sessions waiting for the next `erts_trace_cleaner` round
+    /// (`erts_trace_cleaner_wait_list`, erl_bif_trace.c).
+    pub cleaner_wait: Vec<i64>,
+    /// The destroyed sessions the cleaner's current round clears from each
+    /// process and port (`erts_trace_cleaner_do_list`).
+    pub cleaner_do: Vec<i64>,
     next_weak_id: i64,
 }
 

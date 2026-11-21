@@ -159,6 +159,10 @@ fn classify_host_intercept(
             "init" => Some(is_host_boot_bif_name("init", fname, arity)),
             "io" => Some(arity == 0 && fname == "printable_range"),
             "erl_tracer" => Some(matches!((fname, arity), ("enabled", 3) | ("trace", 5))),
+            "erts_trace_cleaner" => Some(matches!(
+                (fname, arity),
+                ("check", 0) | ("send_trace_clean_signal", 1)
+            )),
             "erl_debugger" => Some(matches!(
                 (fname, arity),
                 ("supported", 0)
@@ -4864,6 +4868,17 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return match rres {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
+        }
+        if mname == "erts_trace_cleaner"
+            && let Some(kc) = kctx.as_deref_mut()
+            && let Some(res) =
+                crate::system_trace::try_eval_cleaner(env, kc, pc, *reds, fname.as_str(), arity)
+        {
+            *reds = reds.saturating_sub(1);
+            return match res {
                 Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
                 Err(handler_or_out) => handler_or_out.map(Some),
             };
