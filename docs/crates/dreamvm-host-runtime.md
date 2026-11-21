@@ -1160,10 +1160,16 @@ a Rust process, and `tests/pg_beam_membership.rs` and
 `dreamvm-node`'s `NodeVmHooks`; see the embedded named VM section of its
 scope doc.
 
-This crate owns `dreamvm:spawn_native/2,3` (`native_children.rs`). The
-functions are Erlang code in the `dreamvm` support module
-(`sources/dreamvm.erl`, embedded as `DREAMVM_MODULE_BEAM`), which every VM that
-runs BEAM code loads. Each such VM also registers one native child host, keyed
+This crate owns `dreamvm:spawn_native/2,3` (`native_children.rs`) and the
+`dreamvm` support module (`sources/dreamvm.erl`, embedded as
+`DREAMVM_MODULE_BEAM`), which every VM that runs BEAM code loads. `dreamvm` is
+DREAM's one extension namespace. `spawn_native/2,3` is Erlang code in it. The
+VM supplies its other functions (`build_info/0`, `resource_info/0,1`,
+`blocking_pool_info/0`, `native_info/0,1`), and each has an exported stub there,
+as OTP's `erlang` module has for its BIFs, so `module_info(exports)` and
+`erlang:function_exported/3` name every callable function and the VM's
+implementation replaces the stub. A function registered under `dreamvm` needs a
+stub; `tests/dreamvm_module_resolution.rs` in `dreamvm-cli` fails otherwise. Each such VM also registers one native child host, keyed
 by its atom table, so the internal `'__dreamvm_host':start_native_child/4` BIF
 reaches the `Node` of the VM that is executing it. A BEAM-mode `Vm` registers
 its own `Node`. A VM whose schedulers another runtime owns gets one through

@@ -1,3 +1,10 @@
+%% `dreamvm`: DREAM's extension namespace.
+%%
+%% `spawn_native/2,3` is Erlang code here. The other exports are supplied by the
+%% VM, as OTP's `erlang` module supplies its BIFs: each has a stub below so the
+%% module's export table, `module_info(exports)` and `erlang:function_exported/3`
+%% list every callable function, and the VM's implementation replaces the stub.
+%%
 %% `dreamvm:spawn_native/2,3`: start a Rust child by its type atom.
 %%
 %% `'__dreamvm_host':start_native_child/4` answers at once when it can. A
@@ -6,6 +13,10 @@
 %% Raising here keeps `dreamvm:spawn_native(...)` as the top stack frame.
 -module(dreamvm).
 -export([spawn_native/2, spawn_native/3]).
+-export([build_info/0,
+         resource_info/0, resource_info/1,
+         blocking_pool_info/0,
+         native_info/0, native_info/1]).
 
 spawn_native(Type, Arguments) ->
     case start(Type, Arguments, Type) of
@@ -31,3 +42,23 @@ start(Type, Arguments, Name) when is_atom(Type), is_atom(Name) ->
     end;
 start(_, _, _) ->
     {raise, badarg}.
+
+%% The VM supplies the implementation of each function below.
+
+build_info() ->
+    erlang:nif_error(undefined).
+
+resource_info() ->
+    erlang:nif_error(undefined).
+
+resource_info(_Label) ->
+    erlang:nif_error(undefined).
+
+blocking_pool_info() ->
+    erlang:nif_error(undefined).
+
+native_info() ->
+    erlang:nif_error(undefined).
+
+native_info(_PidOrContinuation) ->
+    erlang:nif_error(undefined).

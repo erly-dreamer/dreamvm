@@ -6,8 +6,10 @@
 //! test pins the documented shape for a plain (non-generated) binary, which is
 //! the only provenance this test binary can produce. A binary assembled by
 //! `dreamvm build` reports its stamped provenance; the `dream_build_*` tests
-//! cover that path. `dreamvm` is also a loaded Erlang support module, so the
-//! probes confirm the registered functions win over its export table.
+//! cover that path. `dreamvm` is one module: `spawn_native/2,3` is Erlang code,
+//! and the VM supplies the other functions through exported stubs, so the
+//! probes confirm that each is exported, reported by `function_exported/3`, and
+//! answered by the VM rather than by its stub.
 //!
 //! Skips when the mise-pinned OTP is not installed.
 
@@ -38,8 +40,11 @@ const PROBE_BODY: &str = r#"
     Pr("native_info_page", {is_list(Natives), Cont =:= '$end_of_natives' orelse is_tuple(Cont)}),
     Pr("native_info_beam_pid", dreamvm:native_info(self())),
     Pr("native_info_bad", Try(fun() -> dreamvm:native_info(not_a_pid) end)),
-    Pr("spawn_native_exported",
-       lists:member({spawn_native, 2}, dreamvm:module_info(exports))),
+    Fs = [{spawn_native, 2}, {spawn_native, 3}, {build_info, 0}, {resource_info, 0},
+          {resource_info, 1}, {blocking_pool_info, 0}, {native_info, 0}, {native_info, 1}],
+    Exports = dreamvm:module_info(exports),
+    Pr("exported", [F || F <- Fs, not lists:member(F, Exports)]),
+    Pr("function_exported", [F || {N, A} = F <- Fs, not erlang:function_exported(dreamvm, N, A)]),
     halt(0).
 "#;
 
@@ -79,7 +84,8 @@ fn dreamvm_info_functions_answer_on_the_cli_vm() {
         "native_info_page={true,true}",
         "native_info_beam_pid=undefined",
         "native_info_bad={error,badarg}",
-        "spawn_native_exported=true",
+        "exported=[]",
+        "function_exported=[]",
     ]
     .join("\n");
     assert_eq!(
