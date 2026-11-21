@@ -1570,9 +1570,46 @@ impl FlushedMonitorSet {
     }
 }
 
+/// `process_flag(priority, P)`: the process's priority level. DREAM records it for
+/// `process_info/2`; its schedulers run every level alike.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProcessPriority {
+    Low,
+    #[default]
+    Normal,
+    High,
+    Max,
+}
+
+impl ProcessPriority {
+    /// The level named `name`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "low" => Self::Low,
+            "normal" => Self::Normal,
+            "high" => Self::High,
+            "max" => Self::Max,
+            _ => return None,
+        })
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
 pub struct ColdSuspendedState {
     /// `process_flag(scheduler, N)` / `{scheduler, N}` binding, `0` when unbound.
     pub bound_scheduler: u16,
+    /// `process_flag(priority, P)` / `{priority, P}`.
+    pub priority: ProcessPriority,
     /// Parked by a `port_command` or `Port !` on a busy port: only the port's resume
     /// signal wakes the process, as `erts_suspend` does, so the command retries then.
     pub parked_on_busy_port: bool,
@@ -1648,6 +1685,7 @@ impl ColdSuspendedState {
         Box::new_in(
             Self {
                 bound_scheduler: 0,
+                priority: ProcessPriority::Normal,
                 parked_on_busy_port: false,
                 last_fault_pc: 0,
                 outbound_monitors: Vec::new_in(OriginAlloc::new()),

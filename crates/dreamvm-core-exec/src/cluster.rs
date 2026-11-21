@@ -3623,7 +3623,18 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                         };
                         mem_opts.bound_scheduler = n;
                     }
-                    Some("priority" | "fullsweep_after" | "tag") => {}
+                    Some("priority") => {
+                        let Some(level) = v_w
+                            .as_atom()
+                            .and_then(|a| atoms.resolve(a))
+                            .and_then(|n| dreamvm_core_actor::ProcessPriority::from_name(&n))
+                        else {
+                            bad_opt = true;
+                            continue;
+                        };
+                        mem_opts.priority = level;
+                    }
+                    Some("fullsweep_after" | "tag") => {}
                     _ => {
                         bad_opt = true;
                         continue;
@@ -4616,7 +4627,13 @@ fn parse_spawn_opts(
             }
             "monitor" => do_mon = true,
             "scheduler" => mem_opts.bound_scheduler = parse_bound_scheduler(kv.1, schedulers)?,
-            "priority" | "fullsweep_after" => {}
+            "priority" => {
+                mem_opts.priority =
+                    kv.1.as_atom()
+                        .and_then(|a| atoms.resolve(a))
+                        .and_then(|n| dreamvm_core_actor::ProcessPriority::from_name(&n))?;
+            }
+            "fullsweep_after" => {}
             _ => return None,
         }
     }
@@ -5232,7 +5249,11 @@ fn eval_process_flag(
             Ok(RawWord::atom(prev))
         }
         "priority" => {
-            let Some(pa) = val_w.as_atom() else {
+            let Some(level) = val_w
+                .as_atom()
+                .and_then(|a| atoms.resolve(a))
+                .and_then(|n| dreamvm_core_actor::ProcessPriority::from_name(&n))
+            else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -5241,19 +5262,9 @@ fn eval_process_flag(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
-            if !matches!(
-                atoms.resolve(pa).as_deref(),
-                Some("low" | "normal" | "high" | "max")
-            ) {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            }
-            Ok(RawWord::atom(atoms.intern("normal")))
+            let cold = ensure_cold_state(env.cold_suspended);
+            let prev = core::mem::replace(&mut cold.priority, level);
+            Ok(RawWord::atom(atoms.intern(prev.name())))
         }
         "message_queue_data" => {
             let Some(ma) = val_w.as_atom() else {
@@ -5737,7 +5748,14 @@ fn eval_one_process_info_item(
                 .or_else(|| kctx.dir.whereis_name(atoms.intern("user")))
                 .or_else(|| kctx.dir.whereis_name(atoms.intern("init")))
                 .unwrap_or(env.self_pid),
-            "priority" => RawWord::atom(atoms.intern("normal")),
+            "priority" => RawWord::atom(
+                atoms.intern(
+                    env.cold_suspended
+                        .as_ref()
+                        .map_or(dreamvm_core_actor::ProcessPriority::Normal, |c| c.priority)
+                        .name(),
+                ),
+            ),
             "error_handler" => RawWord::atom(
                 env.cold_suspended
                     .as_ref()
@@ -5896,7 +5914,14 @@ fn eval_one_process_info_item(
                 .whereis_name(atoms.intern("user"))
                 .or_else(|| kctx.dir.whereis_name(atoms.intern("init")))
                 .unwrap_or(target),
-            "priority" => RawWord::atom(atoms.intern("normal")),
+            "priority" => RawWord::atom(
+                atoms.intern(
+                    env.cold_suspended
+                        .as_ref()
+                        .map_or(dreamvm_core_actor::ProcessPriority::Normal, |c| c.priority)
+                        .name(),
+                ),
+            ),
             "error_handler" => RawWord::atom(
                 env.cold_suspended
                     .as_ref()
@@ -6750,6 +6775,10 @@ impl SchedulerShard {
                 if req.mem_opts.bound_scheduler > 0 {
                     ensure_cold_state(&mut actor.exec.cold_suspended).bound_scheduler =
                         req.mem_opts.bound_scheduler;
+                }
+                if req.mem_opts.priority != dreamvm_core_actor::ProcessPriority::Normal {
+                    ensure_cold_state(&mut actor.exec.cold_suspended).priority =
+                        req.mem_opts.priority;
                 }
                 let max_heap = req
                     .mem_opts

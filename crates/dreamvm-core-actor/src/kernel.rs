@@ -722,6 +722,8 @@ pub struct SpawnMemOpts {
     pub min_bin_vheap_size: u64,
     /// `{scheduler, N}`: the 1-based scheduler the process is bound to, `0` unbound.
     pub bound_scheduler: u16,
+    /// `{priority, P}`.
+    pub priority: crate::ProcessPriority,
     /// The process traps exits from its first turn. BEAM processes set it with
     /// `process_flag/2`; Rust homes request it at spawn.
     pub trap_exit: bool,
@@ -1716,13 +1718,14 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(ATOM_BADARG)
     }
 
-    /// `erlang:port_control/3` / `erts_internal:port_control/3` from `caller`.
+    /// `erlang:port_control/3` / `erts_internal:port_control/3`.
     fn port_control(
         &self,
         port: RawWord,
-        caller: RawWord,
+        caller_pid: RawWord,
         cmd: u32,
         data: &[u8],
+        traces: &mut dyn PortTraceSink,
     ) -> Result<Vec<u8>, u32> {
         Err(ATOM_BADARG)
     }

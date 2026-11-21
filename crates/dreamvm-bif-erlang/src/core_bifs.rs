@@ -1331,19 +1331,39 @@ fn impl_erts_internal_atomics_new_2<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let Some(size) = args.get(0).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    // `term_to_UWord`: a positive integer too large for a word is a system limit,
+    // anything else that is not a non-negative integer is `badarg`.
+    let uword = |i: usize| -> Result<u64, CompatExceptionSpec> {
+        let term = args.get(i).ok_or(CompatExceptionSpec::Badarg)?;
+        if let Some(u) = term.as_u64() {
+            return Ok(u);
+        }
+        match term.as_integer_sign_magnitude() {
+            Some((false, _)) => Err(CompatExceptionSpec::SystemLimit),
+            _ => Err(CompatExceptionSpec::Badarg),
+        }
     };
-    let Some(opts) = args.get(1).and_then(|t| t.as_i64()) else {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let size = match uword(0) {
+        Ok(0) => return call.raise(CompatExceptionSpec::Badarg),
+        Ok(size) => size,
+        Err(spec) => return call.raise(spec),
     };
-    if size <= 0 || opts < 0 {
-        return call.raise(CompatExceptionSpec::Badarg);
+    let opts = match uword(1) {
+        Ok(opts) => opts,
+        Err(spec) => return call.raise(spec),
+    };
+    if size > u64::MAX / 8 {
+        return call.raise(CompatExceptionSpec::SystemLimit);
     }
+    // An array this host cannot allocate is refused rather than aborting the VM.
+    let mut cells: Vec<AtomicU64> = Vec::new();
     let Ok(len) = usize::try_from(size) else {
         return call.raise(CompatExceptionSpec::SystemLimit);
     };
-    let cells: Vec<AtomicU64> = (0..len).map(|_| AtomicU64::new(0)).collect();
+    if cells.try_reserve_exact(len).is_err() {
+        return call.raise(CompatExceptionSpec::SystemLimit);
+    }
+    cells.extend((0..len).map(|_| AtomicU64::new(0)));
     let res = CoreAtomicsRes {
         signed: (opts & 1) != 0,
         cells: cells.into_boxed_slice(),
