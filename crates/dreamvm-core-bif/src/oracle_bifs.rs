@@ -1705,14 +1705,43 @@ fn cbif_binary_longest_common_prefix_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    longest_common_impl(env, args[0].raw(), false)
+    billed_longest_common(env, args[0].raw(), false)
 }
 
 fn cbif_binary_longest_common_suffix_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    longest_common_impl(env, args[0].raw(), true)
+    billed_longest_common(env, args[0].raw(), true)
+}
+
+/// Bits `binary:longest_common_prefix/suffix` compares per reduction
+/// (`COMMON_LOOP_FACTOR`).
+const LONGEST_COMMON_BITS_PER_RED: u64 = 10;
+
+/// `binary:longest_common_prefix/suffix` billed as OTP's
+/// `continue_longest_common`: every binary after the first is compared
+/// against the first over the common part, a unit a bit, 10 a reduction,
+/// across the caller's turns when that is large.
+fn billed_longest_common<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    list: RawWord,
+    suffix: bool,
+) -> BifRet<'call> {
+    let others =
+        read_proper_list_words(&env.ctx.heap, list).map_or(0, |l| l.len().saturating_sub(1));
+    match longest_common_impl(env, list, suffix).into_result() {
+        Ok(len) => {
+            let bits = len.as_small().map_or(0, |n| n.max(0) as u64) * 8;
+            crate::yielding_paid::pay_for(
+                len.raw(),
+                bits * others as u64,
+                LONGEST_COMMON_BITS_PER_RED,
+                64,
+            )
+        }
+        Err(err) => BifRet::err(err),
+    }
 }
 
 /// The byte length shared at the start (or, for `suffix`, the end) of every binary
