@@ -118,13 +118,7 @@ pub(super) fn alloc_native_sockaddr(env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u
                 ne_u32(&bytes[24..28]),
             )))
         }
-        libc::AF_UNIX => {
-            let mut path = &bytes[2..];
-            if path.first() != Some(&0) {
-                path = &path[..path.iter().position(|b| *b == 0).unwrap_or(path.len())];
-            }
-            crate::raw_sockopt::sendto_local_address(path)
-        }
+        libc::AF_UNIX => return super::encode_local_sockaddr(env.ctx, env.atoms, &bytes[2..]),
         _ => None,
     };
     if let Some(address) = address {
@@ -269,20 +263,38 @@ fn control_value(
     })
 }
 
-/// The `ctrl` list of a received message.
-fn alloc_controls(env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u8]) -> RawWord {
+/// Where a control message buffer came from, which decides how OTP encodes
+/// it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlSource {
+    /// A `recvmsg` `ctrl` list: protocol levels are named, and a header that
+    /// overruns the buffer ends the list with `bad_data`.
+    Received,
+    /// `{ip, pktoptions}` (`esock_getopt_pktoptions`): `esock_encode_level`
+    /// names only `SOL_SOCKET`, and an overrunning header just ends the list.
+    PktOptions,
+}
+
+/// The `ctrl` list of a received message, or the value of `{ip, pktoptions}`.
+fn alloc_controls(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    bytes: &[u8],
+    source: ControlSource,
+) -> RawWord {
     let mut values = Vec::new();
     let mut offset = 0usize;
     while let Some(header) = received_control_header(bytes, offset) {
         let Ok(header) = header else {
-            values.push(atom(env, "bad_data"));
+            if source == ControlSource::Received {
+                values.push(atom(env, "bad_data"));
+            }
             break;
         };
-        let level = match header.level {
-            libc::SOL_SOCKET => atom(env, "socket"),
-            libc::IPPROTO_IP => atom(env, "ip"),
-            libc::IPPROTO_IPV6 => atom(env, "ipv6"),
-            other => RawWord::small(i64::from(other)),
+        let level = match (header.level, source) {
+            (libc::SOL_SOCKET, _) => atom(env, "socket"),
+            (libc::IPPROTO_IP, ControlSource::Received) => atom(env, "ip"),
+            (libc::IPPROTO_IPV6, ControlSource::Received) => atom(env, "ipv6"),
+            (other, _) => RawWord::small(i64::from(other)),
         };
         let name = control_name(header.level, header.kind);
         let kind = match name {
@@ -300,6 +312,11 @@ fn alloc_controls(env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u8]) -> RawWord {
         offset = header.next;
     }
     alloc_list_words(env.ctx, &values)
+}
+
+/// The `{ip, pktoptions}` value: the control messages the kernel reported.
+pub(super) fn alloc_pktoptions(env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u8]) -> RawWord {
+    alloc_controls(env, bytes, ControlSource::PktOptions)
 }
 
 /// Received message flags: known names, then any remaining bits as an integer.
@@ -325,7 +342,7 @@ pub(super) fn alloc_received_message(
 ) -> RawWord {
     let data = binary(env, bytes);
     let iov = alloc_list_words(env.ctx, &[data]);
-    let ctrl = alloc_controls(env, &message.control);
+    let ctrl = alloc_controls(env, &message.control, ControlSource::Received);
     let flags = alloc_msg_flags(env, message.flags);
     let mut pairs = Vec::with_capacity(4);
     if !message.address.is_empty() {

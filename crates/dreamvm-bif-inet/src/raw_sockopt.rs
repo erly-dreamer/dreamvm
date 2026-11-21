@@ -47,6 +47,18 @@ pub(crate) fn sendto_local_address(path: &[u8]) -> Option<socket2::SockAddr> {
     }
 }
 
+/// The `sun_path` bytes an `AF_UNIX` address's reported length covers.
+pub(crate) fn local_sun_path(address: &socket2::SockAddr) -> &[u8] {
+    let offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let capacity = std::mem::size_of::<libc::sockaddr_un>() - offset;
+    let length = (address.len() as usize)
+        .saturating_sub(offset)
+        .min(capacity);
+    // SAFETY: the storage behind `as_ptr` is a full `sockaddr_un` for an
+    // `AF_UNIX` address, and `length` is clamped to its `sun_path` field.
+    unsafe { std::slice::from_raw_parts(address.as_ptr().cast::<u8>().add(offset), length) }
+}
+
 /// Apply an arbitrary byte payload via `setsockopt(2)`.
 pub(crate) fn raw_setsockopt(
     fd: impl AsFd,

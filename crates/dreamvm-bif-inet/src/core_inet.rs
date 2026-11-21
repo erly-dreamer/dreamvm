@@ -391,13 +391,17 @@ const ESOCK_STATE_ACCEPTING: u16 = 0x0004;
 const ESOCK_STATE_CONNECTING: u16 = 0x0010;
 const ESOCK_STATE_CONNECTED: u16 = 0x0020;
 const ESOCK_STATE_SELECTED: u16 = 0x0100;
-const ESOCK_STATE_NAMES: [(u16, &str); 6] = [
+const ESOCK_STATE_CLOSING: u16 = 0x0200;
+const ESOCK_STATE_CLOSED: u16 = 0x0400;
+const ESOCK_STATE_NAMES: [(u16, &str); 8] = [
     (ESOCK_STATE_BOUND, "bound"),
     (ESOCK_STATE_LISTENING, "listening"),
     (ESOCK_STATE_ACCEPTING, "accepting"),
     (ESOCK_STATE_CONNECTING, "connecting"),
     (ESOCK_STATE_CONNECTED, "connected"),
     (ESOCK_STATE_SELECTED, "selected"),
+    (ESOCK_STATE_CLOSING, "closing"),
+    (ESOCK_STATE_CLOSED, "closed"),
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -634,6 +638,26 @@ struct ClosedCoreSocketInfo {
     protocol: i32,
     use_registry: bool,
     counters: CoreSocketCountersSnapshot,
+    /// Read and write state bits; a close adds `closing` and `closed` to the
+    /// bits the socket had, as OTP's close and stop do.
+    states: (u16, u16),
+}
+
+impl ClosedCoreSocketInfo {
+    fn of(res: &CoreSocketResource, use_registry: bool) -> Self {
+        let closed = ESOCK_STATE_CLOSING | ESOCK_STATE_CLOSED;
+        Self {
+            domain: res.domain,
+            socktype: res.socktype,
+            protocol: res.protocol,
+            use_registry,
+            counters: res.snapshot_counters(),
+            states: (
+                res.read_state.load(Ordering::Acquire) | closed,
+                res.write_state.load(Ordering::Acquire) | closed,
+            ),
+        }
+    }
 }
 
 /// Next-Gen socket handle registry backed by [`SharedColdResourceTable`].
@@ -880,13 +904,7 @@ impl CoreSocketRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .use_registry;
             let (was_open, selects, monitors) = arc.close_and_take_waiters();
-            let info = ClosedCoreSocketInfo {
-                domain: arc.domain,
-                socktype: arc.socktype,
-                protocol: arc.protocol,
-                use_registry: use_reg,
-                counters: arc.snapshot_counters(),
-            };
+            let info = ClosedCoreSocketInfo::of(&arc, use_reg);
             self.closed_info
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1093,13 +1111,7 @@ impl CoreSocketRegistry {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(
                         (id.slot_idx, id.generation),
-                        ClosedCoreSocketInfo {
-                            domain: arc.domain,
-                            socktype: arc.socktype,
-                            protocol: arc.protocol,
-                            use_registry: use_reg,
-                            counters: arc.snapshot_counters(),
-                        },
+                        ClosedCoreSocketInfo::of(&arc, use_reg),
                     );
                 if was_open && use_reg {
                     notes.push(CoreSocketNotification::Registry {
@@ -1822,30 +1834,38 @@ fn encode_sockaddr(ctx: &mut BifCtx<'_>, atoms: &AtomTable, sa: &SockAddr) -> Ra
     }
     #[cfg(unix)]
     if i32::from(sa.family()) == libc::AF_UNIX {
-        use std::os::unix::ffi::OsStrExt;
-        // A Linux abstract name keeps its leading NUL; an unnamed endpoint,
-        // such as an unbound peer, is the empty path (esock_encode_sockaddr_un).
-        let bytes = if let Some(name) = sa.as_abstract_namespace() {
-            [&[0u8][..], name].concat()
-        } else if let Some(path) = sa.as_pathname() {
-            path.as_os_str().as_bytes().to_vec()
-        } else {
-            Vec::new()
-        };
-        let path_w = alloc_binary_raw(&mut ctx.heap, &bytes);
-        let pairs = [
-            (
-                RawWord::atom(atoms.intern("family")),
-                RawWord::atom(atoms.intern("local")),
-            ),
-            (RawWord::atom(atoms.intern("path")), path_w),
-        ];
-        return alloc_map_from_raw_pairs(ctx, &pairs);
+        return encode_local_sockaddr(ctx, atoms, crate::raw_sockopt::local_sun_path(sa));
     }
     let pairs = [(
         RawWord::atom(atoms.intern("family")),
         RawWord::atom(atoms.intern("unspec")),
     )];
+    alloc_map_from_raw_pairs(ctx, &pairs)
+}
+
+/// `esock_encode_sockaddr_un`: `sun_path` is the part of the address its
+/// reported length covers. The path ends at its first zero byte, except that a
+/// Linux abstract name (a leading zero) keeps the whole reported length; an
+/// unnamed endpoint is the empty path.
+fn encode_local_sockaddr(ctx: &mut BifCtx<'_>, atoms: &AtomTable, sun_path: &[u8]) -> RawWord {
+    if sun_path.len() > 255 {
+        return RawWord::atom(atoms.intern("bad_data"));
+    }
+    let mut len = sun_path
+        .iter()
+        .position(|b| *b == 0)
+        .unwrap_or(sun_path.len());
+    if cfg!(target_os = "linux") && len == 0 {
+        len = sun_path.len();
+    }
+    let path_w = alloc_binary_raw(&mut ctx.heap, &sun_path[..len]);
+    let pairs = [
+        (
+            RawWord::atom(atoms.intern("family")),
+            RawWord::atom(atoms.intern("local")),
+        ),
+        (RawWord::atom(atoms.intern("path")), path_w),
+    ];
     alloc_map_from_raw_pairs(ctx, &pairs)
 }
 
@@ -3283,6 +3303,18 @@ pub fn cbif_prim_socket_nif_recvfrom_safe_4<'ctx, 'call, 'vm>(
                             v6.scope_id(),
                         ));
                         encode_sockaddr(env.ctx, env.atoms, &sa)
+                    } else if let Some(local) = storage.as_unix_addr() {
+                        let len = usize::try_from(nix::sys::socket::SockaddrLike::len(local))
+                            .unwrap_or(0)
+                            .saturating_sub(std::mem::offset_of!(libc::sockaddr_un, sun_path));
+                        let sun_path: Vec<u8> = local
+                            .as_ref()
+                            .sun_path
+                            .iter()
+                            .take(len)
+                            .map(|b| b.to_ne_bytes()[0])
+                            .collect();
+                        encode_local_sockaddr(env.ctx, env.atoms, &sun_path)
                     } else {
                         RawWord::atom(env.atoms.intern("undefined"))
                     }
@@ -4416,6 +4448,34 @@ fn execute_getopt_target<'call>(
             let map_w = alloc_map_from_raw_pairs(env.ctx, &pairs);
             alloc_ok_tuple(env.ctx, map_w)
         }
+        ResolvedOptTarget::Structured {
+            kind: ("ip", "pktoptions"),
+            level,
+            opt,
+        } => {
+            // `esock_getopt_pktoptions` reads into a `{otp, rcvctrlbuf}` buffer.
+            let size = res
+                .otp_opts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .rcvctrlbuf;
+            let mut buf = vec![0u8; usize::try_from(size).unwrap_or(1024)];
+            let got = {
+                let guard = res
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(sock) = guard.as_ref() else {
+                    return alloc_error_atom(env.ctx, env.atoms, "closed");
+                };
+                match raw_getsockopt_into(sock.as_fd(), level, opt, &mut buf) {
+                    Ok(n) => n,
+                    Err(e) => return alloc_io_error(env.ctx, env.atoms, &e),
+                }
+            };
+            let value = ancillary::alloc_pktoptions(env, &buf[..got.min(buf.len())]);
+            alloc_ok_tuple(env.ctx, value)
+        }
         ResolvedOptTarget::Structured { kind, level, opt } => {
             if !matches!(
                 kind,
@@ -5009,12 +5069,15 @@ fn cbif_socket_info_common<'ctx, 'call, 'vm>(
             } else {
                 res.owner_pid()
             };
-            let states = (!closed).then(|| {
-                (
-                    res.read_state.load(Ordering::Acquire),
-                    res.write_state.load(Ordering::Acquire),
-                )
-            });
+            let closing = if closed {
+                ESOCK_STATE_CLOSING | ESOCK_STATE_CLOSED
+            } else {
+                0
+            };
+            let states = (
+                res.read_state.load(Ordering::Acquire) | closing,
+                res.write_state.load(Ordering::Acquire) | closing,
+            );
             (
                 res.domain,
                 res.socktype,
@@ -5036,7 +5099,7 @@ fn cbif_socket_info_common<'ctx, 'call, 'vm>(
                 0,
                 0,
                 0,
-                None,
+                closed.states,
             )
         } else {
             return BifRet::err(BifErr::BadArg);
@@ -5060,10 +5123,6 @@ fn cbif_socket_info_common<'ctx, 'call, 'vm>(
         (
             RawWord::atom(env.atoms.intern("acc_waits")),
             alloc_u64_word(&mut env.ctx.heap, acceptors),
-        ),
-        (
-            RawWord::atom(env.atoms.intern("accs")),
-            alloc_u64_word(&mut env.ctx.heap, snap.accept_count),
         ),
         (
             RawWord::atom(env.atoms.intern("read_byte")),
@@ -5157,10 +5216,7 @@ fn cbif_socket_info_common<'ctx, 'call, 'vm>(
     } else {
         owner_p
     };
-    let mut state_list = |bits: Option<u16>| -> RawWord {
-        let Some(bits) = bits else {
-            return alloc_list_words(env.ctx, &[RawWord::atom(env.atoms.intern("closed"))]);
-        };
+    let mut state_list = |bits: u16| -> RawWord {
         let names: Vec<RawWord> = ESOCK_STATE_NAMES
             .iter()
             .filter(|(bit, _)| bits & bit != 0)
@@ -5168,8 +5224,8 @@ fn cbif_socket_info_common<'ctx, 'call, 'vm>(
             .collect();
         alloc_list_words(env.ctx, &names)
     };
-    let rstates_w = state_list(states.map(|(read, _)| read));
-    let wstates_w = state_list(states.map(|(_, write)| write));
+    let rstates_w = state_list(states.0);
+    let wstates_w = state_list(states.1);
     let pairs = [
         (RawWord::atom(env.atoms.intern("counters")), ctrs_w),
         (
