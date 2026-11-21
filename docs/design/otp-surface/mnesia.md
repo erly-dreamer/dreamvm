@@ -146,7 +146,7 @@ its supervisor tree, run identically on `dreamvm escript` and OTP 29.0.1
 - `dreamvm/tests/mnesia_smoke_probe.rs`: a fast boot smoke.
 
 Two-node, live-daemon (`#[ignore]`, run via `just acceptance` /
-`cargo test -- --ignored`; self-skip green in a loopback-constrained sandbox):
+`cargo test -- --ignored`; a cluster that never forms fails):
 
 - `dreamvm-acceptance/tests/mnesia_dist.rs`: the distributed battery above
   (cluster form + replication; `add_table_copy` + master-nodes + partition/heal;
