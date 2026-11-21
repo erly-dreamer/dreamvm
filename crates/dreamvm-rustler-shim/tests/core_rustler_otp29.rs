@@ -603,6 +603,61 @@ impl Resource for OnLoadStagedRes {}
 struct OnLoadManualRes(u64);
 impl Resource for OnLoadManualRes {}
 
+/// A resource whose only owner is a term in a process heap lives until a GC finds the term
+/// unreachable; then its destructor runs once, and an exit of a process it monitored no longer
+/// delivers `down` (OTP `erts_fire_nif_monitor` skips a dying resource).
+#[test]
+fn heap_term_custody_runs_destructor_once_after_gc_and_suppresses_down() {
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    domain.register_resource_type::<LifecycleRes>();
+    let watcher_raw = RawWord::pid(20, 0);
+    let target_raw = RawWord::pid(21, 0);
+    let watcher_pid = domain.register_live_pid(watcher_raw);
+    let target = domain.register_live_pid(target_raw);
+
+    let dtor_count = Arc::new(AtomicUsize::new(0));
+    let down_events = Arc::new(Mutex::new(Vec::new()));
+    let mut owner = RegionOwner::with_capacity(512, 64);
+
+    let (term_raw, _) = owner
+        .with_bif_ctx(|ctx| {
+            let mut host =
+                SimpleCoreProcessHost::new(Arc::clone(&domain), Some(watcher_raw), 4_000);
+            let ret = run_core_nif(ctx, &domain, Some(&mut host), &[], |env, _| {
+                let arc = ResourceArc::new(LifecycleRes {
+                    id: 7,
+                    notify_pid: watcher_pid,
+                    dtor_count: Arc::clone(&dtor_count),
+                    down_events: Arc::clone(&down_events),
+                });
+                env.monitor(&arc, &target).expect("monitor target");
+                Ok(arc.encode(env))
+            });
+            ret.into_result().expect("NIF returns the resource").raw()
+        })
+        .expect("with_bif_ctx");
+    assert_eq!(domain.table.live_count(), 1, "the heap term keeps it");
+
+    // A collection that still roots the term keeps the resource.
+    let mut roots = [term_raw];
+    owner.collect_minor(&mut roots, None);
+    let kept = domain.drain_callbacks();
+    assert_eq!(kept.destructors_ran, 0);
+    assert_eq!(domain.table.live_count(), 1);
+
+    // Once the term is unreachable, the next collection releases it.
+    owner.collect_minor(&mut [], None);
+    assert_eq!(domain.table.live_count(), 0);
+    domain.notify_process_exit(target_raw);
+    let released = domain.drain_callbacks();
+    assert_eq!(released.destructors_ran, 1);
+    assert_eq!(released.down_callbacks_ran, 0);
+    assert_eq!(dtor_count.load(Ordering::SeqCst), 1);
+    assert!(down_events.lock().unwrap().is_empty());
+
+    assert_eq!(domain.drain_callbacks().destructors_ran, 0, "exactly once");
+}
+
 #[test]
 fn init_on_load_staging_rolls_back_on_false_panic_and_resource_alloc_veto_then_commits() {
     let domain = CoreResourceDomain::with_bootstrap_atoms();
