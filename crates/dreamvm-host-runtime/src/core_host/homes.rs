@@ -4173,21 +4173,24 @@ fn install_host_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<std::sync::
             let dir = std::path::Path::new(dir_str);
             for archive in cp.embedded_archives() {
                 if let Some(bytes) = archive.read_module_bytes(dir, mod_name) {
-                    return Some(bytes);
+                    let path = dir.join(format!("{mod_name}.beam"));
+                    return Some((bytes, path.to_string_lossy().into_owned()));
                 }
             }
             if !cp.embedded_owns(dir) {
                 let candidate = dir.join(format!("{mod_name}.beam"));
                 if let Ok(bytes) = std::fs::read(&candidate) {
-                    return Some(bytes);
+                    return Some((bytes, candidate.to_string_lossy().into_owned()));
                 }
             }
         }
         let atom = Atom::from_utf8(mod_name.as_bytes()).ok()?;
-        cp.resolve_module(&atom)
-            .ok()
-            .flatten()
-            .map(|resolved| resolved.bytes)
+        cp.resolve_module(&atom).ok().flatten().map(|resolved| {
+            (
+                resolved.bytes,
+                resolved.filename.to_string_lossy().into_owned(),
+            )
+        })
     }));
 
     let cp_read = Arc::clone(code_path);

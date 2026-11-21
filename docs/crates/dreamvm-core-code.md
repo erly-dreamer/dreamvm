@@ -76,6 +76,17 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   applies each `trace_pattern` change or debug mark to the matched functions
   and publishes whether any breakpoint exists and whether one acts on every
   process.
+- **Retained lambda tables of purged generations.** A purge or an aborted
+  `on_load` drops a generation's code but keeps its module name, `uniq` (MD5)
+  and lambda descriptors in `RetiredLambdas`, by `mod_id`, because a fun keeps
+  naming its generation after the code is gone. `CodeServer::fun_code` answers
+  from the loaded generation or this table, so `fun_info/1,2`, fun printing,
+  the external term format and `is_function/2` still describe such a fun, and
+  `call_fun` runs the current code when it has the same `uniq`, as ERTS
+  re-binds its fun entries on a reload. The table only grows: one entry per
+  purged generation that defines funs, a few words per lambda, held for the
+  VM's lifetime. Pruning an entry once no fun names it needs cold-handle
+  custody of fun references; the backlog tracks it.
 - **Debugger support (`debugger`, `line_breakpoints`).** The
   `erl_debugger` flags of `erl_debugger.c` (`+D` support and `+Dibpl` line
   instrumentation) and the registered debugger live on the code server. A

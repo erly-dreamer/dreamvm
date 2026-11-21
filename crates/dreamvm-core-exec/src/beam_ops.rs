@@ -484,25 +484,33 @@ pub fn eval_is_function2(
         } else {
             let packed = s.get(idx + 1).map(|w| w.0).unwrap_or(0);
             let lam_idx = (packed >> 32) as usize;
-            let def_mod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-                let mod_id = packed as u32;
-                code_server.and_then(|cs| cs.get_by_id(mod_id))
-            } else {
-                let def_mod_atom = packed as u32;
-                if def_mod_atom == module.name_atom {
-                    Some(module)
-                } else {
-                    code_server
-                        .and_then(|cs| cs.get_active(def_mod_atom))
-                        .map(|a| a.as_ref())
-                }
-            };
-            def_mod
-                .and_then(|m| m.lambdas.get(lam_idx))
+            local_fun_code(code_server, module, flags, packed)
+                .and_then(|code| code.lambdas().get(lam_idx).copied())
                 .is_some_and(|l| (l.arity as i64) == expected_arity)
         }
     })
     .unwrap_or(false)
+}
+
+/// The code that made a local fun: its generation when the fun names one, which a purge
+/// leaves as retained lambdas, else the current code of its module.
+pub(crate) fn local_fun_code<'a>(
+    code_server: Option<&'a CodeServer>,
+    current: &'a CodeModule,
+    flags: u8,
+    packed: u64,
+) -> Option<dreamvm_core_code::FunCode<'a>> {
+    use dreamvm_core_code::FunCode;
+    let defining = packed as u32;
+    if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+        code_server?.fun_code(defining)
+    } else if defining == current.name_atom {
+        Some(FunCode::Loaded(current))
+    } else {
+        let cs = code_server?;
+        cs.get_by_id(cs.active_id_of(defining)?)
+            .map(FunCode::Loaded)
+    }
 }
 
 pub fn tuple_arity_of(heap: &RegionOwner, val: RawWord) -> Option<u32> {
@@ -3398,7 +3406,18 @@ fn exec_call_fun_impl<'code>(
     let lam_idx = (packed >> 32) as usize;
     if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
         let mod_id = packed as u32;
-        let Some(target_mod) = env.code_server.and_then(|cs| cs.get_by_id(mod_id)) else {
+        // A fun of a purged generation runs the current code when that is the same code: ERTS
+        // keys fun entries by module and `uniq`, so a reload re-binds them.
+        let generation = env.code_server.and_then(|cs| match cs.fun_code(mod_id)? {
+            dreamvm_core_code::FunCode::Loaded(module) => Some((mod_id, module)),
+            dreamvm_core_code::FunCode::Retired(retired) => {
+                let current = cs.active_id_of(retired.module)?;
+                cs.get_by_id(current)
+                    .filter(|module| module.md5 == retired.md5)
+                    .map(|module| (current, module))
+            }
+        });
+        let Some((mod_id, target_mod)) = generation else {
             // ERTS sends a call into purged fun code to `error_handler:undefined_lambda/3`,
             // which reloads the module or raises `undef`. A module that has current code
             // gives `badfun`: `apply/2` does not call the handler again for a missing fun.
@@ -4424,7 +4443,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 };
             }
             ("load_module", 2) => {
-                return match eval_load_binary_bif(env, pc, reds, false) {
+                return match eval_load_binary_bif(env, pc, reds) {
                     Ok(val) => {
                         *reds = reds.saturating_sub(1);
                         finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
@@ -4970,13 +4989,27 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         });
     }
 
-    // Custom `process_flag(error_handler, CustomMod)` (e.g. `Kernel.ErrorHandler` during Elixir
-    // compilation): rewrite undefined non-`erlang` external calls to
-    // `CustomMod:undefined_function(Mod, Fun, ArgsList)`.
+    // ERTS rewrites an undefined call to `Handler:undefined_function(Mod, Fun, ArgsList)`.
+    // A custom `process_flag(error_handler, CustomMod)` (e.g. `Kernel.ErrorHandler` during
+    // Elixir compilation) gets every undefined non-`erlang` call. OTP's `error_handler` gets
+    // calls into a module without current code once `code_server` has taken over loading,
+    // and loads it through `code:ensure_loaded/1`; a missing function of loaded code raises
+    // `undef` here with the same frame.
+    let handler = env.atoms.and_then(|atoms| {
+        let custom = env
+            .cold_suspended
+            .as_ref()
+            .and_then(|c| c.error_handler)
+            .filter(|&eh| atoms.resolve(eh).as_deref() != Some("error_handler"));
+        custom.or_else(|| {
+            env.code_server
+                .is_some_and(|cs| cs.autoload_handed_off() && cs.get_active(mod_atom).is_none())
+                .then(|| atoms.intern("error_handler"))
+        })
+    });
     if !is_erlang
         && let Some(atoms) = env.atoms
-        && let Some(eh_atom) = env.cold_suspended.as_ref().and_then(|c| c.error_handler)
-        && atoms.resolve(eh_atom).as_deref() != Some("error_handler")
+        && let Some(eh_atom) = handler
         && mod_atom != eh_atom
     {
         let undef_fn_atom = atoms.intern("undefined_function");
@@ -7251,25 +7284,12 @@ fn encode_term_bytes(
     };
 
     let lambda = |flags: u8, packed: u64| -> Option<LocalFunWireMeta> {
-        let lam_idx = (packed >> 32) as usize;
-        let target_mod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            let mod_id = packed as u32;
-            cs_opt?.get_by_id(mod_id)?
-        } else {
-            let def_mod_atom = packed as u32;
-            if def_mod_atom == cur_mod.name_atom {
-                cur_mod
-            } else {
-                let cs = cs_opt?;
-                let mid = cs.active_id_of(def_mod_atom)?;
-                cs.get_by_id(mid)?
-            }
-        };
-        let lam = target_mod.lambdas.get(lam_idx)?;
+        let code = local_fun_code(cs_opt, cur_mod, flags, packed)?;
+        let lam = code.lambdas().get((packed >> 32) as usize).copied()?;
         Some(LocalFunWireMeta {
-            mod_atom: target_mod.name_atom,
+            mod_atom: code.module(),
             arity: lam.arity,
-            uniq: target_mod.md5,
+            uniq: code.md5(),
             index: lam.index,
             old_index: lam.old_index as i32,
             old_uniq: lam.old_uniq as i32,
@@ -7863,7 +7883,7 @@ fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
 }
 
 fn is_pure_native_bif_module(cs: Option<&CodeServer>, m_atom: u32, m_name: &str) -> bool {
-    !cs.is_some_and(|c| c.get_active(m_atom).is_some() || c.has_autoload_candidate(m_atom))
+    !cs.is_some_and(|c| c.get_active(m_atom).is_some() || c.may_have_code(m_atom))
         && !CoreBifRegistry::public_exports_for_module(m_name).is_empty()
 }
 
@@ -9146,18 +9166,7 @@ fn eval_fun_info_or_to_list(
             )
         } else {
             let lam_idx = (packed >> 32) as usize;
-            let tmod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-                env.code_server.and_then(|cs| cs.get_by_id(packed as u32))
-            } else {
-                let ma = packed as u32;
-                if ma == env.module.name_atom {
-                    Some(env.module)
-                } else {
-                    env.code_server
-                        .and_then(|cs| cs.active_id_of(ma))
-                        .and_then(|id| env.code_server?.get_by_id(id))
-                }
-            };
+            let tmod = local_fun_code(env.code_server, env.module, flags, packed);
             let Some(tm) = tmod else {
                 return Err(raise_beam_error(
                     env,
@@ -9167,7 +9176,7 @@ fn eval_fun_info_or_to_list(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
-            let Some(&lam) = tm.lambdas.get(lam_idx) else {
+            let Some(lam) = tm.lambdas().get(lam_idx).copied() else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -9177,7 +9186,7 @@ fn eval_fun_info_or_to_list(
                 ));
             };
             (
-                RawWord::atom(tm.name_atom),
+                RawWord::atom(tm.module()),
                 RawWord::atom(lam.fun_atom),
                 RawWord::small(i64::from(lam.arity)),
             )
@@ -9317,18 +9326,7 @@ fn eval_fun_info_or_to_list(
             }
         } else {
             let lam_idx = (packed >> 32) as usize;
-            let tmod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-                env.code_server.and_then(|cs| cs.get_by_id(packed as u32))
-            } else {
-                let ma = packed as u32;
-                if ma == env.module.name_atom {
-                    Some(env.module)
-                } else {
-                    env.code_server
-                        .and_then(|cs| cs.active_id_of(ma))
-                        .and_then(|id| env.code_server?.get_by_id(id))
-                }
-            };
+            let tmod = local_fun_code(env.code_server, env.module, flags, packed);
             let Some(tm) = tmod else {
                 return Err(raise_beam_error(
                     env,
@@ -9338,7 +9336,7 @@ fn eval_fun_info_or_to_list(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
-            let Some(&lam) = tm.lambdas.get(lam_idx) else {
+            let Some(lam) = tm.lambdas().get(lam_idx).copied() else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -9349,10 +9347,10 @@ fn eval_fun_info_or_to_list(
             };
             match ks.as_str() {
                 "pid" => fun_info_init_pid(env),
-                "module" => RawWord::atom(tm.name_atom),
+                "module" => RawWord::atom(tm.module()),
                 "new_index" => RawWord::small(i64::from(lam.index)),
                 "new_uniq" => {
-                    let md5 = tm.md5;
+                    let md5 = tm.md5();
                     let base = env.saved_words.len();
                     env.saved_words.extend_from_slice(&pairs_built);
                     let Some((bw, ov)) = env
@@ -9735,25 +9733,8 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
             | ("init", "fetch_loaded", 0)
             | ("net_kernel", "dflag_unicode_io", 1)
             | ("io", "printable_range", 0)
-            | ("code", "ensure_loaded", 1)
-            | ("code", "ensure_modules_loaded", 1)
-            | ("code", "is_loaded", 1)
             | ("code", "get_debug_info", 1)
-            | ("code", "which" | "get_object_code", 1)
-            | ("code", "load_binary", 3)
-            | (
-                "code",
-                "add_patha" | "add_path" | "add_pathz" | "prepend_path" | "append_path",
-                1 | 2
-            )
-            | (
-                "code",
-                "add_paths" | "add_pathsa" | "add_pathsz" | "prepend_paths" | "append_paths",
-                1 | 2
-            )
-            | ("code", "get_path" | "get_mode", 0)
-            | ("code", "root_dir" | "lib_dir", 0)
-            | ("code", "lib_dir" | "priv_dir", 1)
+            | ("code", "get_mode", 0)
             | ("application", "load", 1 | 2)
             | ("application", "get_env", 2 | 3)
             | ("application", "set_env", 3 | 4)
@@ -9797,7 +9778,7 @@ fn is_host_boot_bif_effective(
             if CoreBifRegistry::resolve_by_names(mname, fname, arity).is_some() {
                 return false;
             }
-            if cs.get_active(mod_atom).is_some() || cs.has_autoload_candidate(mod_atom) {
+            if cs.get_active(mod_atom).is_some() || cs.may_have_code(mod_atom) {
                 return false;
             }
         }
@@ -10027,14 +10008,9 @@ fn eval_load_binary_bif(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
     reds: &mut u32,
-    is_code_load_binary_3: bool,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
     let mod_w = env.regs[0];
-    let bin_w = if is_code_load_binary_3 {
-        env.regs[2]
-    } else {
-        env.regs[1]
-    };
+    let bin_w = env.regs[1];
     let (Some(mod_atom), Some(bytes), Some(atoms), Some(cs)) = (
         mod_w.as_atom(),
         read_binary_bytes_turn(env.heap, bin_w),
@@ -10080,20 +10056,6 @@ fn eval_load_binary_bif(
     }
     let raw_sha256 = loaded.raw_sha256;
     drop(loaded);
-
-    // `code:load_binary(Mod, Filename, Bin)` makes `Filename` what `code:which/1` reports
-    // (OTP's `cover` recognizes its instrumented modules by `cover_compiled`).
-    if is_code_load_binary_3 {
-        let file = match env.regs[1].as_atom() {
-            Some(file_atom) => Some(dreamvm_core_code::LoadedFile::Atom(file_atom)),
-            None => collect_iodata_turn(env.heap, env.regs[1]).map(|path| {
-                dreamvm_core_code::LoadedFile::Path(String::from_utf8_lossy(&path).into_owned())
-            }),
-        };
-        if let Some(file) = file {
-            cs.record_loaded_file(mod_atom, raw_sha256, file);
-        }
-    }
 
     // The coordinator installs a new instance even for identical bytes, as ERTS does, and
     // records the outcome this re-executed call reads, after any `on_load` function.
@@ -10719,7 +10681,7 @@ fn try_eval_host_boot_bif(
             return None;
         }
         let m_atom = atoms.intern(mname);
-        if cs.get_active(m_atom).is_some() || cs.has_autoload_candidate(m_atom) {
+        if cs.get_active(m_atom).is_some() || cs.may_have_code(m_atom) {
             return None;
         }
     }
@@ -10760,7 +10722,11 @@ fn try_eval_host_boot_bif(
             cs.write_host_output(is_stderr, &bytes);
             Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
         }
+        // OTP's `code_server` fetches init's loaded modules once it has registered, and
+        // from then on loads code itself, reached through `error_handler`. A module this VM
+        // autoloaded reports the file it came from; others resolve on the code path.
         ("init", "fetch_loaded", 0) => {
+            cs.hand_off_autoload();
             let loaded_atoms = cs.loaded_module_atoms();
             let paths = cs.dynamic_code_paths();
             let mut entries: Vec<(u32, String)> = Vec::new();
@@ -10769,6 +10735,10 @@ fn try_eval_host_boot_bif(
                     continue;
                 };
                 if is_preloaded_module_name(&name) {
+                    continue;
+                }
+                if let Some(path) = cs.autoload_path(ma) {
+                    entries.push((ma, path));
                     continue;
                 }
                 let beam_rel = format!("{name}.beam");
@@ -10822,104 +10792,6 @@ fn try_eval_host_boot_bif(
             });
             Some(Ok(RawWord::atom(a)))
         }
-        ("code", "ensure_loaded", 1) => {
-            // A non-atom falls through to `code.erl`, whose `is_atom/1` guard owns the
-            // `function_clause` and its frame.
-            let m_atom = env.regs[0].as_atom()?;
-            if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() {
-                let mod_tag = RawWord::atom(atoms.intern("module"));
-                return Some(Ok(alloc_tuple_gc(env, &[mod_tag, RawWord::atom(m_atom)])));
-            }
-            if cs.has_autoload_candidate(m_atom) {
-                *env.pc = pc as u32;
-                *env.reductions_left = 0;
-                *reds = 0;
-                return Some(Err(Err(TurnOutcome {
-                    kind: dreamvm_core_actor::TurnKind::Trap,
-                    payload: dreamvm_core_code::pack_autoload_trap_payload(m_atom),
-                })));
-            }
-            if atoms.resolve(m_atom).is_some_and(|s| {
-                is_preloaded_module_name(&s) || is_pure_native_bif_module(Some(cs), m_atom, &s)
-            }) {
-                let mod_tag = RawWord::atom(atoms.intern("module"));
-                return Some(Ok(alloc_tuple_gc(env, &[mod_tag, RawWord::atom(m_atom)])));
-            }
-            let reason = if cs.on_load_failed(m_atom) {
-                "on_load_failure"
-            } else {
-                "nofile"
-            };
-            let reason = RawWord::atom(atoms.intern(reason));
-            Some(Ok(alloc_tuple_gc(
-                env,
-                &[RawWord::atom(ATOM_ERROR), reason],
-            )))
-        }
-        ("code", "ensure_modules_loaded", 1) => {
-            // Anything but a proper list of atoms is left to `code.erl`, which owns the
-            // resulting error.
-            let mod_atoms: Vec<u32> = unpack_proper_list(env.heap, env.regs[0])?
-                .into_iter()
-                .map(|it| it.as_atom())
-                .collect::<Option<_>>()?;
-            for &ma in &mod_atoms {
-                if ma != env.module.name_atom
-                    && cs.get_active(ma).is_none()
-                    && cs.has_autoload_candidate(ma)
-                {
-                    *env.pc = pc as u32;
-                    *env.reductions_left = 0;
-                    *reds = 0;
-                    return Some(Err(Err(TurnOutcome {
-                        kind: dreamvm_core_actor::TurnKind::Trap,
-                        payload: dreamvm_core_code::pack_autoload_trap_payload(ma),
-                    })));
-                }
-            }
-            let mut missing = Vec::new();
-            for ma in mod_atoms {
-                let is_pre = atoms.resolve(ma).is_some_and(|s| {
-                    is_preloaded_module_name(&s) || is_pure_native_bif_module(Some(cs), ma, &s)
-                });
-                if ma != env.module.name_atom && cs.get_active(ma).is_none() && !is_pre {
-                    missing.push(ma);
-                }
-            }
-            if missing.is_empty() {
-                return Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)));
-            }
-            let nofile = RawWord::atom(atoms.intern("nofile"));
-            let mut err_list = RawWord::nil();
-            for ma in missing.into_iter().rev() {
-                env.saved_words.push(err_list);
-                let tup = alloc_tuple_gc(env, &[RawWord::atom(ma), nofile]);
-                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                err_list = alloc_cons_gc(env, tup, prev);
-            }
-            Some(Ok(alloc_tuple_gc(
-                env,
-                &[RawWord::atom(ATOM_ERROR), err_list],
-            )))
-        }
-        ("code", "is_loaded", 1) => {
-            // `code.erl` guards with `is_atom/1` and owns the `function_clause`.
-            let m_atom = env.regs[0].as_atom()?;
-            let is_pre = atoms.resolve(m_atom).is_some_and(|s| {
-                is_preloaded_module_name(&s) || is_pure_native_bif_module(Some(cs), m_atom, &s)
-            });
-            if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() || is_pre {
-                let file_tag = RawWord::atom(atoms.intern("file"));
-                let preloaded = RawWord::atom(atoms.intern("preloaded"));
-                Some(Ok(alloc_tuple_gc(env, &[file_tag, preloaded])))
-            } else {
-                Some(Ok(RawWord::atom(ATOM_FALSE)))
-            }
-        }
-        // OTP `beam_bif_load.c` `code_get_debug_info_1`: `badarg` for a non-atom or
-        // an unloaded module, `none` without a debug table, and otherwise the items
-        // an instrumented `debug_line` located, `[]` for a module loaded without
-        // line-breakpoint instrumentation.
         ("code", "get_debug_info", 1) => {
             // `Some(Some(list))` for a debug table, `Some(None)` for none.
             let loaded_debug = env.regs[0].as_atom().and_then(|m_atom| {
@@ -10952,180 +10824,7 @@ fn try_eval_host_boot_bif(
                 Some(None) => Some(Ok(RawWord::atom(atoms.intern("none")))),
             }
         }
-        ("code", "which", 1) => {
-            // `code.erl` guards with `is_atom/1` and owns the `function_clause`.
-            let m_atom = env.regs[0].as_atom()?;
-            let name = atoms.resolve(m_atom).unwrap_or_default();
-            let loaded_file = cs
-                .get_active(m_atom)
-                .and_then(|module| cs.loaded_file(m_atom, &module.raw_sha256));
-            if is_preloaded_module_name(&name) || is_pure_native_bif_module(Some(cs), m_atom, &name)
-            {
-                Some(Ok(RawWord::atom(atoms.intern("preloaded"))))
-            } else if let Some(file) = loaded_file {
-                match file {
-                    dreamvm_core_code::LoadedFile::Atom(file_atom) => {
-                        Some(Ok(RawWord::atom(file_atom)))
-                    }
-                    dreamvm_core_code::LoadedFile::Path(path) => {
-                        Some(Ok(alloc_charlist_gc(env, &path)))
-                    }
-                }
-            } else {
-                let beam_rel = format!("{name}.beam");
-                let on_path = cs.dynamic_code_paths().into_iter().find_map(|dir| {
-                    let cand = if dir.is_empty() || dir == "." {
-                        beam_rel.clone()
-                    } else {
-                        format!("{}/{beam_rel}", dir.trim_end_matches('/'))
-                    };
-                    if cs.stat_virtual_file(&cand).is_some()
-                        || std::path::Path::new(&cand).is_file()
-                    {
-                        Some(cand)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(found_path) = on_path {
-                    Some(Ok(alloc_charlist_gc(env, &found_path)))
-                } else if m_atom == env.module.name_atom || cs.get_active(m_atom).is_some() {
-                    Some(Ok(alloc_charlist_gc(env, &beam_rel)))
-                } else {
-                    Some(Ok(RawWord::atom(atoms.intern("non_existing"))))
-                }
-            }
-        }
-        ("code", "get_object_code", 1) => {
-            // `code.erl` guards with `is_atom/1` and owns the `function_clause`.
-            let m_atom = env.regs[0].as_atom()?;
-            let name = atoms.resolve(m_atom).unwrap_or_default();
-            match cs.read_object_code_bytes(&name) {
-                Some(bytes) => {
-                    let bin_w = match alloc_binary_gc(env, &bytes) {
-                        Ok(w) => w,
-                        Err(out) => return Some(Err(Err(out))),
-                    };
-                    env.saved_words.push(bin_w);
-                    let fname_w = alloc_charlist_gc(env, &format!("{name}.beam"));
-                    let bin_restored = env.saved_words.pop().unwrap_or(bin_w);
-                    Some(Ok(alloc_tuple_gc(
-                        env,
-                        &[RawWord::atom(m_atom), bin_restored, fname_w],
-                    )))
-                }
-                None => Some(Ok(RawWord::atom(ATOM_ERROR))),
-            }
-        }
-        ("code", "load_binary", 3) => Some(eval_load_binary_bif(env, pc, reds, true)),
-        (
-            "code",
-            "add_patha" | "add_path" | "add_pathz" | "prepend_path" | "append_path",
-            1 | 2,
-        ) => {
-            let prepend = !matches!(fname, "add_pathz" | "append_path");
-            let Some(dir) = decode_filename_string(env.heap, Some(atoms), env.regs[0]) else {
-                let bad_dir = RawWord::atom(atoms.intern("bad_directory"));
-                return Some(Ok(alloc_tuple_gc(
-                    env,
-                    &[RawWord::atom(ATOM_ERROR), bad_dir],
-                )));
-            };
-            cs.add_dynamic_code_path(dir, prepend);
-            Some(Ok(RawWord::atom(ATOM_TRUE)))
-        }
-        (
-            "code",
-            "add_paths" | "add_pathsa" | "add_pathsz" | "prepend_paths" | "append_paths",
-            1 | 2,
-        ) => {
-            let prepend = matches!(fname, "add_pathsa" | "prepend_paths");
-            if let Some(items) = unpack_proper_list(env.heap, env.regs[0]) {
-                let mut dirs: Vec<String> = items
-                    .into_iter()
-                    .filter_map(|w| decode_filename_string(env.heap, Some(atoms), w))
-                    .collect();
-                if prepend {
-                    dirs.reverse();
-                }
-                for d in dirs {
-                    cs.add_dynamic_code_path(d, prepend);
-                }
-            }
-            Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
-        }
-        ("code", "get_path", 0) => {
-            let paths = cs.dynamic_code_paths();
-            let mut list = RawWord::nil();
-            for p in paths.iter().rev() {
-                env.saved_words.push(list);
-                let s_w = alloc_charlist_gc(env, p);
-                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                list = alloc_cons_gc(env, s_w, prev);
-            }
-            Some(Ok(list))
-        }
         ("code", "get_mode", 0) => Some(Ok(RawWord::atom(atoms.intern("interactive")))),
-        ("code", "root_dir" | "lib_dir", 0) => {
-            let root = cs
-                .get_init_arg("root")
-                .and_then(|v| v.into_iter().next())
-                .and_then(|g| g.into_iter().next())
-                .unwrap_or_else(|| "/".to_owned());
-            let dir = if fname == "lib_dir" {
-                format!("{}/lib", root.trim_end_matches('/'))
-            } else {
-                root
-            };
-            Some(Ok(alloc_charlist_gc(env, &dir)))
-        }
-        ("code", "lib_dir" | "priv_dir", 1) => {
-            let Some(app_atom) = env.regs[0].as_atom() else {
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            };
-            let app_name = atoms.resolve(app_atom).unwrap_or_default();
-            let versioned_prefix = format!("{app_name}-");
-            let found = cs.dynamic_code_paths().into_iter().find_map(|p| {
-                let norm = p.trim_end_matches('/');
-                let parent = norm.strip_suffix("/ebin")?;
-                let (_, dir_name) = parent.rsplit_once('/')?;
-                if dir_name == app_name || dir_name.starts_with(&versioned_prefix) {
-                    Some(parent.to_owned())
-                } else {
-                    None
-                }
-            });
-            let base = found.or_else(|| {
-                if app_name == "elixir" {
-                    cs.get_init_arg("elixir_root")
-                        .and_then(|v| v.into_iter().next())
-                        .and_then(|g| g.into_iter().next())
-                        .map(|r| format!("{}/elixir", r.trim_end_matches('/')))
-                } else {
-                    None
-                }
-            });
-            if let Some(dir) = base {
-                let out = if fname == "priv_dir" {
-                    format!("{dir}/priv")
-                } else {
-                    dir
-                };
-                Some(Ok(alloc_charlist_gc(env, &out)))
-            } else {
-                let bad_name = RawWord::atom(atoms.intern("bad_name"));
-                Some(Ok(alloc_tuple_gc(
-                    env,
-                    &[RawWord::atom(ATOM_ERROR), bad_name],
-                )))
-            }
-        }
         ("application", "load", 1 | 2) => {
             if let Some(app_a) = env.regs[0].as_atom() {
                 let _ = cs.mark_app_started(app_a);

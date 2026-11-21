@@ -4002,14 +4002,6 @@ declare_core_file_bifs!(
         true,
         cbif_prim_file_make_symlink_2
     ),
-    (
-        "prim_file",
-        "sendfile_nif",
-        8,
-        5,
-        false,
-        cbif_file_sendfile_8
-    ),
     // file
     (
         "file",

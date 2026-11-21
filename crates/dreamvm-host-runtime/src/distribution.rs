@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use dreamvm_core_actor::PidSlotDirectory;
-use dreamvm_core_code::CLOSURE_FLAG_HAS_MOD_ID;
+use dreamvm_core_code::{CLOSURE_FLAG_HAS_MOD_ID, FunCode};
 use dreamvm_core_exec::cluster::CodeServerView;
 use dreamvm_core_heap::etf_wire::{
     LocalFunEncoder, LocalFunWireMeta, SharedExportStubMaker, SharedLocalFunResolver, VmIdentity,
@@ -95,16 +95,16 @@ impl LocalFunEncoder for VmLocalFuns {
     fn lambda(&self, flags: u8, packed: u64) -> Option<LocalFunWireMeta> {
         let code_server = self.0.current();
         let lam_idx = (packed >> 32) as usize;
-        let module = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            code_server.get_by_id(packed as u32)?
+        let code = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+            code_server.fun_code(packed as u32)?
         } else {
-            code_server.get_by_id(code_server.active_id_of(packed as u32)?)?
+            FunCode::Loaded(code_server.get_by_id(code_server.active_id_of(packed as u32)?)?)
         };
-        let lam = module.lambdas.get(lam_idx)?;
+        let lam = code.lambdas().get(lam_idx).copied()?;
         Some(LocalFunWireMeta {
-            mod_atom: module.name_atom,
+            mod_atom: code.module(),
             arity: lam.arity,
-            uniq: module.md5,
+            uniq: code.md5(),
             index: lam.index,
             old_index: lam.old_index as i32,
             old_uniq: lam.old_uniq as i32,

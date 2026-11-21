@@ -1083,6 +1083,45 @@ pub struct LambdaDesc {
     pub old_uniq: u32,
 }
 
+/// The lambda table of a module generation that a purge removed. A fun keeps naming its
+/// generation after the code is gone, so `fun_info/1`, printing, the external term format
+/// and `call_fun` still read its module, `uniq` and lambdas from here.
+#[derive(Debug)]
+pub struct RetiredLambdas {
+    pub module: u32,
+    pub md5: [u8; 16],
+    pub lambdas: Box<[LambdaDesc]>,
+}
+
+/// The defining code of a fun: a loaded generation or the lambdas a purge retained.
+pub enum FunCode<'a> {
+    Loaded(&'a CodeModule),
+    Retired(Arc<RetiredLambdas>),
+}
+
+impl FunCode<'_> {
+    pub fn module(&self) -> u32 {
+        match self {
+            Self::Loaded(m) => m.name_atom,
+            Self::Retired(r) => r.module,
+        }
+    }
+
+    pub fn md5(&self) -> [u8; 16] {
+        match self {
+            Self::Loaded(m) => m.md5,
+            Self::Retired(r) => r.md5,
+        }
+    }
+
+    pub fn lambdas(&self) -> &[LambdaDesc] {
+        match self {
+            Self::Loaded(m) => &m.lambdas,
+            Self::Retired(r) => &r.lambdas,
+        }
+    }
+}
+
 pub struct MakeFunDesc {
     pub lambda_idx: u32,
     pub env: Box<[Op16], OriginAlloc<Code>>,
@@ -1536,8 +1575,9 @@ pub const fn unpack_load_binary_trap_payload(payload: u64) -> Option<u32> {
 
 /// Callback invoked between scheduler turns to resolve raw `.beam` bytes for `mod_name`,
 /// consulting any runtime-added `dynamic_paths` first, then the VM's configured `CodePath`
-/// (including Stored/Deflated embedded OTP & Elixir ZIP archives).
-pub type BeamAutoloadFn = Arc<dyn Fn(&str, &[String]) -> Option<Vec<u8>> + Send + Sync>;
+/// (including Stored/Deflated embedded OTP & Elixir ZIP archives). It returns the bytes and
+/// the file name they came from, which `init:fetch_loaded/0` reports.
+pub type BeamAutoloadFn = Arc<dyn Fn(&str, &[String]) -> Option<(Vec<u8>, String)> + Send + Sync>;
 
 /// Callback invoked by `dreamvm_user_io:host_write/2` (`is_stderr: bool`, `bytes: &[u8]`).
 pub type HostWriteFn = Arc<dyn Fn(bool, &[u8]) + Send + Sync>;
@@ -2092,18 +2132,10 @@ pub type NifOnLoadFn = Arc<
 
 pub const MAX_MODULE_GENERATIONS: usize = 65_536;
 
-/// The `Filename` a module was loaded under with `code:load_binary/3`
-/// (`code:which/1` reports it).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LoadedFile {
-    /// An atom such as `cover_compiled`.
-    Atom(u32),
-    /// A path given as a string.
-    Path(String),
-}
-
-/// Exports of `module` answered by the same exports of `target_module`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Shared VM-wide tables and atomic module-generation epochs retained across copy-on-write
+/// [`CodeServer`] snapshots (`+S 1..32` zero-lock hot turns).
+/// `Module:Function/Arity`, resolved as the same export of `target_module`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportRedirect {
     /// The module whose exports are redirected.
     pub module: u32,
@@ -2145,11 +2177,18 @@ pub struct CodeServerShared {
     /// `erl_debugger` support flags and the registered debugger.
     pub debugger: debugger::DebuggerSupport,
     autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
+    /// The file each autoloaded module came from, for `init:fetch_loaded/0`.
+    autoload_paths: std::sync::RwLock<HashMap<u32, String>>,
+    /// Set once OTP's `code_server` has fetched init's loaded modules: from then on it,
+    /// reached through `error_handler`, loads code, as in ERTS.
+    autoload_handed_off: core::sync::atomic::AtomicBool,
+    /// Lambda tables of purged generations, by module id. They grow with each purge of a
+    /// module that defines funs; see the crate scope doc.
+    retired_lambdas: std::sync::RwLock<HashMap<u32, Arc<RetiredLambdas>>>,
     failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
     /// Modules whose autoloaded image's `on_load` did not return `ok`.
     failed_on_loads: std::sync::RwLock<std::collections::HashSet<u32>>,
     dynamic_code_paths: std::sync::RwLock<Vec<String>>,
-    loaded_files: std::sync::RwLock<HashMap<u32, ([u8; 32], LoadedFile)>>,
     staged_binary_loads: std::sync::Mutex<std::collections::VecDeque<StagedBinaryLoad>>,
     has_staged_loads: core::sync::atomic::AtomicBool,
     staged_code_ops: std::sync::Mutex<std::collections::VecDeque<StagedCodeOp>>,
@@ -2276,6 +2315,32 @@ impl Default for CodeServer {
     }
 }
 
+/// Drops generation `mod_id`'s code, retaining its lambda table for the funs that name it.
+fn retire_generation(
+    modules_by_id: &mut [Option<Arc<CodeModule>>],
+    shared: &CodeServerShared,
+    mod_id: u32,
+) {
+    let Some(module) = modules_by_id
+        .get_mut(mod_id as usize)
+        .and_then(Option::take)
+    else {
+        return;
+    };
+    if !module.lambdas.is_empty() {
+        let retired = RetiredLambdas {
+            module: module.name_atom,
+            md5: module.md5,
+            lambdas: module.lambdas.iter().copied().collect(),
+        };
+        shared
+            .retired_lambdas
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mod_id, Arc::new(retired));
+    }
+}
+
 impl CodeServer {
     /// Counts one process collection that reclaimed `words`.
     pub fn record_garbage_collection(&self, words: u64) {
@@ -2353,10 +2418,12 @@ impl CodeServer {
                 line_breakpoints: line_breakpoints::LineBreakpoints::default(),
                 debugger: debugger::DebuggerSupport::default(),
                 autoloader: std::sync::RwLock::new(None),
+                autoload_paths: std::sync::RwLock::new(HashMap::new()),
+                autoload_handed_off: core::sync::atomic::AtomicBool::new(false),
+                retired_lambdas: std::sync::RwLock::new(HashMap::new()),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 failed_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 dynamic_code_paths: std::sync::RwLock::new(Vec::new()),
-                loaded_files: std::sync::RwLock::new(HashMap::new()),
                 staged_binary_loads: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 has_staged_loads: core::sync::atomic::AtomicBool::new(false),
                 staged_code_ops: std::sync::Mutex::new(std::collections::VecDeque::new()),
@@ -2395,16 +2462,23 @@ impl CodeServer {
             .unwrap_or_else(|e| e.into_inner()) = Some(loader);
     }
 
+    /// Whether this VM loads `mod_atom` itself on a call: before OTP's `code_server` takes
+    /// over loading, for a module that may have code (see [`Self::may_have_code`]).
     #[inline]
     pub fn has_autoload_candidate(&self, mod_atom: u32) -> bool {
+        !self.autoload_handed_off() && self.may_have_code(mod_atom)
+    }
+
+    /// Whether `mod_atom` has no current code but may find some on the code path: no load
+    /// of it has failed. As OTP's `error_handler` loads on any call to a module without
+    /// current code, a module whose entry survives `delete_module/1` qualifies again.
+    pub fn may_have_code(&self, mod_atom: u32) -> bool {
         let has_loader = self
             .shared
             .autoloader
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
-        // As OTP's `error_handler` loads on any call to a module without current code, a
-        // module whose entry survives `delete_module/1` is a candidate again.
         has_loader
             && self
                 .slots
@@ -2429,29 +2503,43 @@ impl CodeServer {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let res = loader(mod_name, &dyn_paths);
-        if res.is_none() {
+        let Some((bytes, path)) = loader(mod_name, &dyn_paths) else {
             self.failed_autoloads
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(mod_atom);
-        }
-        res
+            return None;
+        };
+        self.shared
+            .autoload_paths
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mod_atom, path);
+        Some(bytes)
     }
 
-    pub fn read_object_code_bytes(&self, mod_name: &str) -> Option<Vec<u8>> {
-        let loader = self
-            .shared
-            .autoloader
+    /// The file an autoloaded module came from.
+    pub fn autoload_path(&self, mod_atom: u32) -> Option<String> {
+        self.shared
+            .autoload_paths
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()?;
-        let dyn_paths: Vec<String> = self
-            .dynamic_code_paths
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        loader(mod_name, &dyn_paths)
+            .get(&mod_atom)
+            .cloned()
+    }
+
+    /// Hands code loading to OTP's `code_server`, as `init:fetch_loaded/0` does in ERTS.
+    pub fn hand_off_autoload(&self) {
+        self.shared
+            .autoload_handed_off
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether OTP's `code_server` loads code (see [`Self::hand_off_autoload`]).
+    pub fn autoload_handed_off(&self) -> bool {
+        self.shared
+            .autoload_handed_off
+            .load(core::sync::atomic::Ordering::Acquire)
     }
 
     /// Records that `mod_atom`'s autoloaded image failed its `on_load`, so callers
@@ -2496,26 +2584,6 @@ impl CodeServer {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-    }
-
-    /// Remembers the `Filename` a `code:load_binary/3` call supplied for `module_atom`,
-    /// tagged with the loaded image's digest so a later load of different bytes never
-    /// reports it.
-    pub fn record_loaded_file(&self, module_atom: u32, raw_sha256: [u8; 32], file: LoadedFile) {
-        self.loaded_files
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(module_atom, (raw_sha256, file));
-    }
-
-    /// The file recorded by [`Self::record_loaded_file`] when the active image of
-    /// `module_atom` has the digest `active_sha256`.
-    pub fn loaded_file(&self, module_atom: u32, active_sha256: &[u8; 32]) -> Option<LoadedFile> {
-        let files = self.loaded_files.read().unwrap_or_else(|e| e.into_inner());
-        files
-            .get(&module_atom)
-            .filter(|(sha, _)| sha == active_sha256)
-            .map(|(_, file)| file.clone())
     }
 
     pub fn dynamic_code_paths(&self) -> Vec<String> {
@@ -3074,6 +3142,20 @@ impl CodeServer {
             .and_then(|o| o.as_deref())
     }
 
+    /// The code a fun of generation `mod_id` was made by, loaded or purged.
+    pub fn fun_code(&self, mod_id: u32) -> Option<FunCode<'_>> {
+        if let Some(module) = self.get_by_id(mod_id) {
+            return Some(FunCode::Loaded(module));
+        }
+        self.shared
+            .retired_lambdas
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&mod_id)
+            .cloned()
+            .map(FunCode::Retired)
+    }
+
     #[inline(always)]
     pub fn get_arc_by_id(&self, mod_id: u32) -> Option<&Arc<CodeModule>> {
         self.modules_by_id
@@ -3318,9 +3400,7 @@ impl CodeServer {
         };
         slot.on_load_owner_pid = None;
         self.pending_on_load_count = self.pending_on_load_count.saturating_sub(1);
-        if let Some(entry) = self.modules_by_id.get_mut(pend_id as usize) {
-            *entry = None;
-        }
+        retire_generation(&mut self.modules_by_id, &self.shared, pend_id);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(pend_id as usize) {
             ge.store(0, Ordering::Release);
@@ -3473,9 +3553,7 @@ impl CodeServer {
             return false;
         }
         slot.old = None;
-        if let Some(entry) = self.modules_by_id.get_mut(old_id as usize) {
-            *entry = None;
-        }
+        retire_generation(&mut self.modules_by_id, &self.shared, old_id);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
             ge.store(0, Ordering::Release);
@@ -3497,9 +3575,7 @@ impl CodeServer {
             return false;
         };
         let killed = kill_lingering(old_id);
-        if let Some(entry) = self.modules_by_id.get_mut(old_id as usize) {
-            *entry = None;
-        }
+        retire_generation(&mut self.modules_by_id, &self.shared, old_id);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
             ge.store(0, Ordering::Release);

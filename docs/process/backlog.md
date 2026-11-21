@@ -308,6 +308,11 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   generated boot script run by `erl_init:start/2`, with the host's
   applications and logger handler as boot-time applies, then delete both
   modules (see [`boot-startup.md`](../design/boot-startup.md)).
+- **Prune retained lambda tables.** `dreamvm-core-code` keeps each purged
+  generation's lambda descriptors for the funs that still name it, and never
+  drops them. Prune an entry once no live fun references its generation, with
+  cold-handle custody of fun references (see
+  [`dreamvm-core-code`](../crates/dreamvm-core-code.md)).
 - **wxErlang (`wx`).** Design a feature-gated runtime integration for the
   generated `wxe` surface and display dependencies (`observer_backend`,
   `et_collector`, `reltool_server`, and `erl_debugger` cores already work).

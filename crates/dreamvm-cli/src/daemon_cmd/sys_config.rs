@@ -228,11 +228,51 @@ pub(super) fn read_config_descriptor(descriptor: i32) -> Result<Vec<u8>, DaemonE
         }
     };
     let _ = reader.join();
-    result.map_err(|error| {
+    let bytes = result.map_err(|error| {
         DaemonError::exception(format!(
             "-configfd {descriptor}: could not read from file descriptor: {error}"
         ))
-    })
+    })?;
+    reprovide_config_descriptor(descriptor, &bytes)?;
+    Ok(bytes)
+}
+
+/// Opens `descriptor` again on a pipe that yields `bytes`, so OTP's `application_controller`
+/// reads the configuration from it as it does from the inherited descriptor, after the launcher
+/// read it for its own settings. A thread feeds the pipe, since a configuration can exceed the
+/// pipe buffer; `application_controller` reads it to end of file and closes it.
+#[cfg(unix)]
+fn reprovide_config_descriptor(descriptor: i32, bytes: &[u8]) -> Result<(), DaemonError> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, IntoRawFd};
+
+    let failed = |error: std::io::Error| {
+        DaemonError::exception(format!(
+            "-configfd {descriptor}: could not reopen file descriptor: {error}"
+        ))
+    };
+    let (read_end, write_end) = rustix::pipe::pipe().map_err(|e| failed(e.into()))?;
+    // The pipe takes the lowest free numbers, which can include `descriptor` itself.
+    let reopened = if read_end.as_raw_fd() == descriptor {
+        read_end
+    } else {
+        rustix::io::fcntl_dupfd_cloexec(&read_end, descriptor).map_err(|e| failed(e.into()))?
+    };
+    if reopened.as_raw_fd() != descriptor {
+        return Err(failed(std::io::Error::other(
+            "the descriptor number was reused before it could be reopened",
+        )));
+    }
+    // `application_controller` owns the reopened descriptor and closes it.
+    let _ = reopened.into_raw_fd();
+    let bytes = bytes.to_vec();
+    std::thread::Builder::new()
+        .name(format!("dreamvm-configfd-{descriptor}-feed"))
+        .spawn(move || {
+            let _ = std::fs::File::from(write_end).write_all(&bytes);
+        })
+        .map_err(failed)?;
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -276,7 +316,6 @@ pub(super) fn parse_loaded_sys_config(
             DaemonError::usage(message)
         }
     })?;
-    let configfd = descriptor.map(|fd| (fd, sys_config_to_etf(&config)));
     let config = config
         .resolved_with(|path| read_sys_config_include(path, include_dir, embedded))
         .map_err(|error| {
@@ -287,44 +326,7 @@ pub(super) fn parse_loaded_sys_config(
                 DaemonError::usage(message)
             }
         })?;
-    Ok(LoadedSysConfig {
-        display,
-        config,
-        configfd,
-    })
-}
-
-/// The configuration term `application_controller` parses from a source,
-/// with include paths still as strings.
-fn sys_config_to_etf(config: &erly_config::SysConfig) -> erly_etf::Term {
-    use erly_config::SysConfigEntry;
-    use erly_etf::Term;
-
-    let proper = |elements: Vec<Term>| Term::List {
-        elements,
-        tail: Box::new(Term::Nil),
-    };
-    proper(
-        config
-            .entries
-            .iter()
-            .map(|entry| match entry {
-                SysConfigEntry::App { name, env } => Term::Tuple(vec![
-                    Term::Atom(name.clone()),
-                    proper(
-                        env.iter()
-                            .map(|(key, value)| {
-                                Term::Tuple(vec![Term::Atom(key.clone()), value.clone()])
-                            })
-                            .collect(),
-                    ),
-                ]),
-                SysConfigEntry::Include { path } => {
-                    proper(path.chars().map(|ch| Term::Integer(ch as i32)).collect())
-                }
-            })
-            .collect(),
-    )
+    Ok(LoadedSysConfig { display, config })
 }
 
 pub(super) fn configfd_boot_context(

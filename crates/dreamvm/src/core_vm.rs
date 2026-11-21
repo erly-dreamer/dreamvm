@@ -622,19 +622,6 @@ impl CoreVm {
         self.shared_cs.set_init_args(flags, plain_args);
     }
 
-    /// Seeds `init:get_configfd/1` with the configuration already read from
-    /// each `-configfd` descriptor, as OTP's `application_controller` stores it
-    /// with `init:set_configfd/2`, so boot does not read a descriptor twice.
-    pub fn set_config_descriptors(&self, configs: impl IntoIterator<Item = (i32, EtfTerm)>) {
-        let mut owner =
-            RegionOwner::with_literals(128, 32, Arc::clone(self.shared_cs.global_literals()));
-        for (descriptor, config) in configs {
-            let value = etf_to_raw_word_on_owner(&mut owner, &self.atoms, &config);
-            let key = RawWord::small(i64::from(descriptor));
-            let _ = owner.with_heap_mut(|h| self.shared_cs.config_descriptors.put(h, key, value));
-        }
-    }
-
     /// Replaces the [`CodePath`] used for lazy `.beam` autoloading and virtual archive reads.
     pub fn configure_code_path(&mut self, path: CodePath) {
         let initial_dirs: Vec<String> = path
@@ -1249,13 +1236,14 @@ fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLock<CodePath>
             let dir = Path::new(dir_str);
             for archive in cp.embedded_archives() {
                 if let Some(bytes) = archive.read_module_bytes(dir, mod_name) {
+                    let path = dir.join(format!("{mod_name}.beam"));
                     tracing::trace!(
                         target: "dreamvm_code_server::load",
                         module = %mod_name,
                         admission = "not_considered",
                         "module prepared"
                     );
-                    return Some(bytes);
+                    return Some((bytes, path.to_string_lossy().into_owned()));
                 }
             }
             if !cp.embedded_owns(dir) {
@@ -1267,7 +1255,7 @@ fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLock<CodePath>
                         admission = "not_considered",
                         "module prepared"
                     );
-                    return Some(bytes);
+                    return Some((bytes, candidate.to_string_lossy().into_owned()));
                 }
             }
         }
@@ -1280,7 +1268,10 @@ fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLock<CodePath>
                 admission = "not_considered",
                 "module prepared"
             );
-            resolved.bytes
+            (
+                resolved.bytes,
+                resolved.filename.to_string_lossy().into_owned(),
+            )
         })
     }));
 
@@ -1817,22 +1808,23 @@ fn raw_word_to_etf_with_code(
                 let lam_idx = (packed >> 32) as usize;
                 let has_mod_id = (flags & dreamvm_core_code::CLOSURE_FLAG_HAS_MOD_ID) != 0;
                 let tmod = if has_mod_id {
-                    cs.and_then(|c| c.get_by_id(packed as u32))
+                    cs.and_then(|c| c.fun_code(packed as u32))
                 } else {
                     cs.and_then(|c| c.active_id_of(packed as u32))
                         .and_then(|id| cs?.get_by_id(id))
+                        .map(dreamvm_core_code::FunCode::Loaded)
                 };
                 if let Some(tm) = tmod
-                    && let Some(lam) = tm.lambdas.get(lam_idx)
+                    && let Some(lam) = tm.lambdas().get(lam_idx).copied()
                 {
-                    let m_str = atoms.resolve(tm.name_atom).unwrap_or_default();
+                    let m_str = atoms.resolve(tm.module()).unwrap_or_default();
                     let free_vars = (0..payload)
                         .map(|i| raw_word_to_etf_with_code(read, atoms, cs, s[idx + 2 + i]))
                         .collect();
                     return EtfTerm::new_fun(NewFun {
                         size: 0,
                         arity: lam.arity,
-                        uniq: tm.md5,
+                        uniq: tm.md5(),
                         index: lam.index,
                         module: Atom::from_utf8(m_str.as_bytes())
                             .unwrap_or_else(|_| Atom::known("erlang")),

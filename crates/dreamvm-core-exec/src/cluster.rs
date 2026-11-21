@@ -6969,12 +6969,36 @@ impl SchedulerShard {
         fun_atom: u32,
         args: &[DetachedTerm],
     ) -> Actor {
+        self.apply_actor(
+            req.pid,
+            req.young_cap,
+            req.old_cap,
+            mod_atom,
+            fun_atom,
+            args,
+        )
+    }
+
+    fn apply_actor(
+        &self,
+        pid: RawWord,
+        young_cap: usize,
+        old_cap: usize,
+        mod_atom: u32,
+        fun_atom: u32,
+        args: &[DetachedTerm],
+    ) -> Actor {
         let apply = Arc::new(CodeModule::new_ext_call_trampoline(
             dreamvm_core_word::ATOM_ERLANG,
             self.atoms.intern("apply"),
             3,
         ));
-        let mut actor = self.new_spawned_beam_actor(req, apply, u32::MAX, 0, &[]);
+        let mut actor = Actor::new_beam(pid, apply, young_cap, old_cap);
+        actor.exec.heap.lit = self.code_server.global_literals().clone();
+        if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+            beam.active_mod_id = u32::MAX;
+        }
+        actor.hot.pc = 0;
         let heap = &mut actor.exec.heap;
         let words: Vec<RawWord> = args.iter().map(|d| d.materialize_into(heap)).collect();
         // Reserve the cons cells up front so the list is built in place on the young heap.
@@ -7345,17 +7369,16 @@ impl SchedulerShard {
                 actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
                 return Ok(actor);
             }
-            let Some((mod_id, entry_pc)) =
-                self.code_server.resolve_export(mod_atom, fun_atom, arity)
-            else {
-                return Err(DetachedTerm::immediate(RawWord::atom(
-                    dreamvm_core_word::ATOM_UNDEF,
-                )));
-            };
-            let Some(mod_arc) = self.code_server.get_arc_by_id(mod_id) else {
-                return Err(DetachedTerm::immediate(RawWord::atom(
-                    dreamvm_core_word::ATOM_UNDEF,
-                )));
+            // Without current code the child runs `erlang:apply(M, F, Args)`, as every OTP
+            // spawn does, so `error_handler` loads the module or the child exits `undef`.
+            let resolved = self
+                .code_server
+                .resolve_export(mod_atom, fun_atom, arity)
+                .and_then(|(mod_id, entry_pc)| {
+                    Some((mod_id, entry_pc, self.code_server.get_arc_by_id(mod_id)?))
+                });
+            let Some((mod_id, entry_pc, mod_arc)) = resolved else {
+                return Ok(self.apply_actor(pid, young_cap, old_cap, mod_atom, fun_atom, args_det));
             };
             let mut actor = Actor::new_beam(pid, Arc::clone(mod_arc), young_cap, old_cap);
             actor.exec.heap = temp_heap;
