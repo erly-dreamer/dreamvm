@@ -18,12 +18,14 @@
 //! Each binding is one pool block. Replacing or erasing it retires the block, as
 //! `delete_tuple` queues its literal area: the literal-area collector has every process
 //! copy what it holds out of the block before the pool frees it, and the block's cold
-//! handles with it. A binding whose value is immediate is freed at once, since no
-//! process can hold a pointer into it (keys are only ever handed out as copies).
+//! handles with it. A binding whose value is immediate needs no collector, since no
+//! process can hold a pointer into it (keys are only ever handed out as copies): its
+//! block is freed once the last table snapshot holding it drops, so no lookup still
+//! comparing its key can read a reused range.
 
 use std::alloc::Allocator;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use dreamvm_core_word::{
     ATOM_OK, AtomTable, HDR_COLD_HANDLE, HDR_SUBTAG_MASK, RawWord, SPACE_DETACHED, SPACE_LITERAL,
@@ -67,6 +69,18 @@ struct PersistentEntry {
     base: usize,
     /// One carrier per cold handle in the stored words, shared with the block.
     cold_refs: Arc<[ColdRef]>,
+    /// Set when a binding with an immediate value is retired: the pool frees the
+    /// block once no table snapshot holds the entry, so no lookup still comparing
+    /// its key reads a reused range.
+    release_on_drop: OnceLock<Arc<LiteralPool>>,
+}
+
+impl Drop for PersistentEntry {
+    fn drop(&mut self) {
+        if let Some(pool) = self.release_on_drop.get() {
+            pool.release_now(self.base);
+        }
+    }
 }
 
 struct PersistentTermSnapshot {
@@ -170,12 +184,13 @@ impl CorePersistentTermTable {
     }
 
     /// Retires `entry`'s block: through the literal-area collector when its value may
-    /// be held by a process, at once when the value is immediate (`delete_tuple`).
+    /// be held by a process; when the value is immediate, no process can hold it, so
+    /// the block is freed as soon as no lookup can still reach it (`delete_tuple`).
     fn retire(&self, entry: &PersistentEntry) {
         if entry.value.is_direct_ptr() {
             self.literals.retire(entry.base);
         } else {
-            self.literals.release_now(entry.base);
+            let _ = entry.release_on_drop.set(Arc::clone(&self.literals));
         }
     }
 
@@ -302,6 +317,7 @@ impl CorePersistentTermTable {
                 area_bytes: OTP_AREA_HEADER_BYTES + area_words * WORD_BYTES,
                 base: block.base,
                 cold_refs,
+                release_on_drop: OnceLock::new(),
             });
             let lit_version = block.version.max(prev.lit_version);
 
@@ -608,6 +624,41 @@ mod tests {
             })
             .unwrap();
         assert_eq!(table.info(), (1, 200));
+    }
+
+    #[test]
+    fn retired_bindings_go_to_the_collector_or_free_after_their_last_lookup() {
+        let (table, mut owner) = table_and_heap();
+        let ((), _) = owner
+            .with_heap_mut(|heap| {
+                let boxed = heap.alloc_tuple(&[RawWord::small(1)]);
+                table.put(heap, RawWord::atom(1), boxed).unwrap();
+                let key = heap.alloc_tuple(&[RawWord::small(2)]);
+                table.put(heap, key, RawWord::atom(9)).unwrap();
+                // Two immediates take no range at all.
+                table.put(heap, RawWord::atom(3), RawWord::atom(9)).unwrap();
+            })
+            .unwrap();
+        let live = table.literals().stats().block_words;
+        // A lookup in progress holds the table snapshot that still has the binding.
+        let held = table.snapshot();
+        let ((), _) = owner
+            .with_heap_mut(|heap| {
+                assert!(table.erase(heap, RawWord::atom(1)));
+                let key = heap.alloc_tuple(&[RawWord::small(2)]);
+                assert!(table.erase(heap, key));
+                assert!(table.erase(heap, RawWord::atom(3)));
+            })
+            .unwrap();
+        // The boxed value may be held by a process: it waits for the collector.
+        assert_eq!(table.literals().take_notifications(), 1);
+        assert_eq!(table.literals().stats().block_words, live);
+        drop(held);
+        // The immediate one is freed once no lookup can reach it.
+        assert!(table.literals().stats().block_words < live);
+        assert!(table.literals().switch_area());
+        assert!(!table.literals().switch_area());
+        assert_eq!(table.literals().stats().block_words, 0);
     }
 
     #[test]

@@ -29,7 +29,7 @@
 //! `release_area_switch/0` ([`LiteralPool::switch_area`]) makes the next one the
 //! *active* area that every process copies its references out of, and frees the area
 //! before it, whose copies are complete. A binding whose value is immediate can be
-//! held by no process and is freed at once ([`LiteralPool::release_now`]).
+//! held by no process and skips the collector ([`LiteralPool::release_now`]).
 //!
 //! # Reuse and snapshot safety
 //!
@@ -475,6 +475,9 @@ impl LiteralPool {
     /// Inserts a self-contained block of `len` words. `place(base, words)` writes the
     /// block into `words`, addressing it from `base`; `otp_words` is the size of OTP's
     /// literal area for it, and `cold` holds one carrier per cold handle it names.
+    ///
+    /// An empty block (a binding of two immediates) takes no range: it is based at the
+    /// reserved index `0`, which retiring or releasing leaves alone.
     pub fn insert(
         &self,
         len: usize,
@@ -483,6 +486,14 @@ impl LiteralPool {
         place: impl FnOnce(usize, &mut [RawWord]),
     ) -> InsertedBlock {
         let mut state = self.shared.lock();
+        if len == 0 {
+            place(0, &mut []);
+            return InsertedBlock {
+                base: 0,
+                len,
+                version: state.version,
+            };
+        }
         let reused = take_free(&mut state, len);
         let base = reused.unwrap_or_else(|| {
             let base = state.words.len();
@@ -529,8 +540,9 @@ impl LiteralPool {
         self.shared.notifications.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Frees the block at `base` at once: nothing outside the pool can name it
-    /// (`erts_release_literal_area` for a binding with an immediate value).
+    /// Frees the block at `base` at once: nothing outside the pool can name it any
+    /// more (`erts_release_literal_area` for a binding with an immediate value, once no
+    /// lookup can reach it).
     pub fn release_now(&self, base: usize) {
         let mut state = self.shared.lock();
         if state

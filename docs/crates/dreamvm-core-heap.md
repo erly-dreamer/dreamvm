@@ -30,7 +30,8 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   module load. A retired block (an erased or replaced binding, a purged module or
   a failed `on_load`) waits in a FIFO release queue, owing the collector one
   `copy_literals` message (`take_notifications`), as `erts_queue_release_literals`
-  does; a binding with an immediate value is freed at once (`release_now`).
+  does; a binding with an immediate value skips the collector and is freed once
+  no table snapshot holds it (`release_now`).
   `switch_area` is `release_area_switch/0`: it frees the area whose copies are
   complete and makes the next one active (`active_area`). Freed ranges merge with
   free neighbours and are reused best-fit; a free range at the end shrinks the
