@@ -195,13 +195,16 @@ pub(crate) fn archive_stamp(
 /// `wx/doc`'s are example programs nothing loads.
 const APP_SUBDIRS: [&str; 3] = ["include", "priv", "proper_ext"];
 
+/// The one ERTS executable an embedded OTP root ships: `inet_gethost_native`'s port program.
+pub(crate) const BINDIR_PROGRAM: &str = "inet_gethost";
+
 /// Pack an OTP-shaped tree using the production archive implementation.
 ///
 /// The archive contains every application's flat `ebin`, its recursive
 /// [`APP_SUBDIRS`] (non-native `priv` files only), release and named-boot
-/// artifacts, the `erts-<vsn>/bin/inet_gethost` port program (mode 0755),
-/// install attribution, and the supplied repository license directory. Other
-/// native executables and shared objects stay excluded. Entries are ordered lexically
+/// artifacts, the `erts-<vsn>/bin/inet_gethost` port program (mode 0755), install
+/// attribution, and the supplied repository license directory. Native shared
+/// objects stay excluded. Entries are ordered lexically
 /// and use ZIP's stable default metadata; the policy changes only the method of
 /// its selected BEAM entries.
 pub(crate) fn pack_tree(
@@ -270,12 +273,12 @@ pub(crate) fn pack_tree(
         }
 
         // erts-<vsn>/bin/inet_gethost: the port program `inet_gethost_native` runs from
-        // `init:get_argument(bindir)`. The runtime writes it to disk to execute it.
+        // `init:get_argument(bindir)`. The runtime writes it out to disk to execute it.
         for erts in sorted_dir(root)? {
             let is_erts = erts
                 .file_name()
                 .is_some_and(|name| name.to_string_lossy().starts_with("erts-"));
-            let program = erts.join("bin").join("inet_gethost");
+            let program = erts.join("bin").join(BINDIR_PROGRAM);
             if is_erts && program.is_file() {
                 let name = program
                     .strip_prefix(root)
