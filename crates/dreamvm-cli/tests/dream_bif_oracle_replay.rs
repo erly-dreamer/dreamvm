@@ -135,7 +135,7 @@ fn committed_bif_and_counters_oracles_hold_on_dream() {
     let expected: Vec<String> = rows.iter().map(|(entry, _)| entry.expected()).collect();
 
     let script =
-        support::executable_tempfile("bif-oracle-replay", ".escript", &replay_script(&rows));
+        support::executable_tempfile("bif-oracle-replay", ".escript", replay_script(&rows));
     let otp = result_lines(&run_otp_escript(&otp_root, &script, &[]));
     assert_eq!(
         otp, expected,
