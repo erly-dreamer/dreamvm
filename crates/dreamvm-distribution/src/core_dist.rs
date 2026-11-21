@@ -2012,7 +2012,8 @@ impl CoreDistPeer {
                 };
                 let pay_w = payload_word
                     .ok_or(CoreDistErr::InvalidControlTuple("missing DOP_SEND payload"))?;
-                let seq_token = tok_opt.and_then(|t| parse_seq_token(&slab, t));
+                let seq_token =
+                    tok_opt.and_then(|t| parse_seq_token(&slab, t, dir.seq_reset_epoch()));
                 let detached = detached_slab_to_term(slab, pay_w);
                 let sig = match seq_token {
                     Some(tok) => SignalEnvelope::TracedMessage {
@@ -2069,7 +2070,8 @@ impl CoreDistPeer {
                 let Some(to_pid) = dir.whereis_name(name_atom) else {
                     return Ok(Some(CoreDistEvent::TargetNotFound { opcode }));
                 };
-                let seq_token = tok_opt.and_then(|t| parse_seq_token(&slab, t));
+                let seq_token =
+                    tok_opt.and_then(|t| parse_seq_token(&slab, t, dir.seq_reset_epoch()));
                 let detached = detached_slab_to_term(slab, pay_w);
                 let sig = match seq_token {
                     Some(tok) => SignalEnvelope::TracedMessage {
@@ -2486,7 +2488,8 @@ impl CoreDistPeer {
                 if should_deliver {
                     // The reply carries the spawner's or the node's seq_trace token
                     // (`erts_dsig_send_spawn_reply`), so receiving it is traced.
-                    let seq_token = tok_w.and_then(|t| parse_seq_token(&slab, t));
+                    let seq_token =
+                        tok_w.and_then(|t| parse_seq_token(&slab, t, dir.seq_reset_epoch()));
                     // Build OTP 29.0.5 4-tuple `{ReplyTag, ReqRef, ok | error, Result}` inside `slab`!
                     let mut reply_slab = slab;
                     let reply_tag_w = match policy.as_ref().and_then(|p| p.reply_tag.as_ref()) {
@@ -2549,7 +2552,8 @@ impl CoreDistPeer {
                 let pay_w = payload_word.ok_or(CoreDistErr::InvalidControlTuple(
                     "missing DOP_ALIAS_SEND payload",
                 ))?;
-                let seq_token = tok_opt.and_then(|t| parse_seq_token(&slab, t));
+                let seq_token =
+                    tok_opt.and_then(|t| parse_seq_token(&slab, t, dir.seq_reset_epoch()));
                 let payload = detached_slab_to_term(slab, pay_w);
                 if dir.send_alias_reply_with_seq(from_w, alias_ref, payload, false, seq_token) {
                     Ok(Some(CoreDistEvent::Delivered {
@@ -2581,7 +2585,7 @@ impl CoreDistPeer {
                     "missing DOP_ALTACT_SIG_SEND payload",
                 ))?;
                 let seq_token = if (flags & ALTACT_FLG_TOKEN) != 0 {
-                    tok_opt.and_then(|w| parse_seq_token(&slab, w))
+                    tok_opt.and_then(|w| parse_seq_token(&slab, w, dir.seq_reset_epoch()))
                 } else {
                     None
                 };
@@ -3309,7 +3313,13 @@ fn slab_list_elems(slab: &DetachedEtfSlab, mut cur: RawWord) -> Option<Vec<RawWo
     (cur == RawWord::NIL).then_some(out)
 }
 
-fn parse_seq_token(slab: &DetachedEtfSlab, tok_word: RawWord) -> Option<DetachedSeqTraceToken> {
+/// A token that arrives over distribution belongs to the receiving node's current
+/// `seq_trace` epoch: only tokens held before a `reset_trace` are void.
+fn parse_seq_token(
+    slab: &DetachedEtfSlab,
+    tok_word: RawWord,
+    reset_epoch: u64,
+) -> Option<DetachedSeqTraceToken> {
     let elems = read_slab_tuple_elems(slab, tok_word)?;
     if elems.len() != 5 {
         return None;
@@ -3330,7 +3340,7 @@ fn parse_seq_token(slab: &DetachedEtfSlab, tok_word: RawWord) -> Option<Detached
         serial,
         sender,
         lastcnt,
-        reset_epoch: 0,
+        reset_epoch,
     })
 }
 
