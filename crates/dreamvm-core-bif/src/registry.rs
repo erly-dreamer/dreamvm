@@ -1201,7 +1201,7 @@ fn eval_phash2<'call>(
             let h = (outcome.hash as u64) % (range as u64);
             crate::yielding_paid::pay_for(
                 RawWord::small(h as i64),
-                phash2_iterations(&env.ctx.heap, term),
+                outcome.iterations,
                 PHASH2_ITERATIONS_PER_RED,
                 64,
                 None,
@@ -1213,65 +1213,6 @@ fn eval_phash2<'call>(
 
 /// OTP's `make_hash2` trap iterations per reduction (`ITERATIONS_PER_RED`).
 const PHASH2_ITERATIONS_PER_RED: u64 = 64;
-
-/// The iterations OTP's trapping `make_hash2` (`erl_term_hashing.c`) counts
-/// for `term`: one for each term it visits, one for each list cell and each
-/// tuple element it stacks, and one for each 12 bytes of a binary
-/// (`BLOCK_HASH_BYTES_PER_ITER`).
-fn phash2_iterations(heap: &dreamvm_core_heap::region::HeapMut<'_>, term: RawWord) -> u64 {
-    let mut iterations = 0u64;
-    let mut stack = vec![term];
-    while let Some(mut t) = stack.pop() {
-        iterations += 1;
-        while t.tag() == TAG_CONS {
-            let Some(&[h, tail]) = heap.object_tail(t, TAG_CONS).and_then(|c| c.get(..2)) else {
-                break;
-            };
-            iterations += 1;
-            if !h.as_small().is_some_and(|b| (0..=255).contains(&b)) {
-                stack.push(h);
-            }
-            t = tail;
-        }
-        // Only a tuple or a boxed term has a header to read; an immediate
-        // leaf costs its visit alone.
-        let ptr_tag = t.as_overflow_ref().map_or(t.tag(), |(orig, _)| orig);
-        if !matches!(ptr_tag, TAG_TUPLE | TAG_BOXED) {
-            continue;
-        }
-        let Some(tail) = heap.object_tail(t, ptr_tag) else {
-            continue;
-        };
-        let Some(&hdr) = tail.first() else {
-            continue;
-        };
-        match hdr.0 & HDR_SUBTAG_MASK {
-            HDR_TUPLE => {
-                let elems = tail
-                    .get(1..1 + RawWord::header_payload(hdr.0))
-                    .unwrap_or(&[]);
-                iterations += elems.len().saturating_sub(1) as u64;
-                stack.extend_from_slice(elems);
-            }
-            HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => {
-                if let Some(bytes) = crate::oracle_bifs::read_whole_binary_bytes(heap, t) {
-                    iterations += bytes.len() as u64 / 12;
-                }
-            }
-            HDR_FLATMAP | HDR_HAMT_NODE => {
-                if let Ok(pairs) = crate::stdlib_ext::collect_map_pairs_in_heap(heap, t) {
-                    iterations += 2 * pairs.len() as u64;
-                    for (k, v) in pairs {
-                        stack.push(k);
-                        stack.push(v);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    iterations
-}
 
 fn cbif_erlang_iolist_to_binary<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
@@ -3588,37 +3529,4 @@ fn cbif_ets_all<'call>(
         list = env.ctx.heap.alloc_cons(item, list);
     }
     BifRet::ok(BifVal::from_raw_unchecked_call(list))
-}
-
-#[cfg(test)]
-mod phash2_iteration_tests {
-    use super::phash2_iterations;
-    use crate::RegionOwnerBifExt;
-    use dreamvm_core_heap::region::RegionOwner;
-    use dreamvm_core_word::RawWord;
-
-    /// An immediate is one visit, whatever the heap holds at the index its bits
-    /// would name if it were a pointer.
-    #[test]
-    fn immediates_count_once_whatever_the_heap_holds() {
-        let mut owner = RegionOwner::with_capacity(8192, 64);
-        owner
-            .with_bif_ctx(|ctx| {
-                // Words a walk that read immediates as pointers would take for tuples.
-                let fake = [RawWord::tuple_header(2); 512];
-                for _ in 0..8 {
-                    ctx.heap.alloc_tuple(&fake);
-                }
-                for value in [0, 1, 10, 330, 4095, 1 << 40] {
-                    assert_eq!(phash2_iterations(&ctx.heap, RawWord::small(value)), 1);
-                }
-                assert_eq!(phash2_iterations(&ctx.heap, RawWord::atom(1)), 1);
-                assert_eq!(phash2_iterations(&ctx.heap, RawWord::nil()), 1);
-                // `[1000, 2000]`: the list, two cells, and each non-byte head.
-                let tail = ctx.heap.alloc_cons(RawWord::small(2000), RawWord::nil());
-                let list = ctx.heap.alloc_cons(RawWord::small(1000), tail);
-                assert_eq!(phash2_iterations(&ctx.heap, list), 5);
-            })
-            .expect("bif context");
-    }
 }

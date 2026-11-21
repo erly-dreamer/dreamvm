@@ -121,24 +121,6 @@ const RESIDUALS: &[(&str, f64, i64, &str)] = &[
         3,
         "OTP bills the size pass at a fifth of a unit a character; DREAM counts it in whole slice work",
     ),
-    (
-        "phash2_ints",
-        0.05,
-        3,
-        "DREAM's hasher counts begin, end and leaf events; two of them stand for one OTP iteration",
-    ),
-    (
-        "phash2_chain",
-        0.2,
-        3,
-        "DREAM's hasher counts begin, end and leaf events; two of them stand for one OTP iteration",
-    ),
-    (
-        "phash2_binary",
-        0.3,
-        3,
-        "DREAM's hasher counts begin, end and leaf events; two of them stand for one OTP iteration",
-    ),
 ];
 
 fn allowance(name: &str, otp: i64) -> f64 {
