@@ -2572,14 +2572,13 @@ impl PortTable {
         Ok(flushed_bytes)
     }
 
-    /// Transfers port ownership (`erlang:port_connect/2` / `gen_tcp:controlling_process`) from
-    /// `caller_pid` to `new_owner_pid`. Atomically updates `connected_owner`, bidirectionally links
+    /// Transfers port ownership (`erlang:port_connect/2` / `gen_tcp:controlling_process`) to
+    /// `new_owner_pid`; as in OTP, any process may set the owner. Atomically updates `connected_owner`, bidirectionally links
     /// `new_owner_pid <-> port`, drains any buffered inbound packets eligible under `active_mode`
     /// after releasing `slot.inner`, and wakes `new_owner_home` so no packet is ever stranded!
     pub fn connect_owner(
         &self,
         port: RawWord,
-        caller_pid: RawWord,
         new_owner_pid: RawWord,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
@@ -2597,9 +2596,6 @@ impl PortTable {
             let mut inner = lock_mutex(&slot.inner);
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
-            }
-            if inner.connected_owner != caller_pid.0 {
-                return Err(PortError::NotOwner);
             }
             inner.connected_owner = new_owner_pid.0;
             let newly_linked = if !inner.links.contains(&new_owner_pid.0) {

@@ -2539,13 +2539,13 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
     fn port_connect(
         &self,
         port: RawWord,
-        caller_pid: RawWord,
+        _caller_pid: RawWord,
         new_owner: RawWord,
         _via_msg: bool,
         traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
         self.port_host
-            .connect_owner(port, caller_pid, new_owner, traces)
+            .connect_owner(port, new_owner)
             .map_err(|e| self.map_port_err(e))
     }
 

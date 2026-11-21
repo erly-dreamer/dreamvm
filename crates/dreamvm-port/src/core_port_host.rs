@@ -1670,18 +1670,16 @@ impl CorePortHost {
     /// Transfers port ownership (`erlang:port_connect/2`).
     ///
     /// # Errors
-    /// Returns [`CorePortErr`] if `port` is closed or caller/target pid is invalid.
+    /// Returns [`CorePortErr`] if `port` is closed or the target pid is invalid.
     pub fn connect_owner(
         &self,
         port: RawWord,
-        caller_pid: RawWord,
         new_owner_pid: RawWord,
         traces: &mut dyn PortTraceSink,
     ) -> Result<(), CorePortErr> {
-        Ok(self.in_call(traces, |host| {
-            self.table
-                .connect_owner(port, caller_pid, new_owner_pid, host)
-        })?)
+        Ok(self
+            .table
+            .connect_owner(port, new_owner_pid, self.trap_host.as_ref())?)
     }
 
     /// Links `pid` and `port` (`erlang:link/1`).

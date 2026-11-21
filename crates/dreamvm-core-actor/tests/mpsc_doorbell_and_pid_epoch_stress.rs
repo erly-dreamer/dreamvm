@@ -238,7 +238,7 @@ fn cr5_rapid_spawn_exit_reuse_isolates_stale_pid_and_port_generations() {
                 "stale port command must fail at cycle {cycle}"
             );
             assert_eq!(
-                table.connect_owner(stale, owner, watcher, &host),
+                table.connect_owner(stale, watcher, &host),
                 Err(PortError::BadArg)
             );
             assert!(!table.monitor_port(stale, watcher, u64::from(cycle) + 1, 0, &host));
@@ -524,7 +524,7 @@ fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000
         .unwrap();
     let w3_before = host.wake_count_for(3);
     table
-        .connect_owner(port_once, pid_h0, pid_h3, host.as_ref())
+        .connect_owner(port_once, pid_h3, host.as_ref())
         .unwrap();
     table
         .set_active_mode(port_once, pid_h3, ActiveMode::Once, host.as_ref())
@@ -645,7 +645,7 @@ fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000
             for _ in 0..TRANSFERS {
                 let next = if cur == pid_h0 { pid_h3 } else { pid_h0 };
                 table_t
-                    .connect_owner(port, cur, next, host_t.as_ref())
+                    .connect_owner(port, next, host_t.as_ref())
                     .unwrap();
                 cur = next;
             }
@@ -1275,7 +1275,7 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
         Err(PortError::BadArg)
     );
     assert_eq!(
-        table.connect_owner(p_zero, owner_pid, watcher_pid, &host),
+        table.connect_owner(p_zero, watcher_pid, &host),
         Err(PortError::BadArg)
     );
     assert_eq!(
