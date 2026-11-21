@@ -566,8 +566,28 @@ impl CoreSocketResource {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Applies `change` to the request queues and arms the select it
+    /// activates before releasing them, so no cancel or close can see a turn
+    /// passed without its select. Returns whether a select was armed.
+    fn update_requests<R>(
+        &self,
+        change: impl FnOnce(&mut CoreRequestQueues) -> requests::CoreRequestChange<R>,
+    ) -> (R, bool) {
+        let mut requests = self.requests();
+        let (result, activated) = change(&mut requests);
+        let armed = activated.is_some();
+        if let Some(next) = activated {
+            self.push_select(next);
+        }
+        (result, armed)
+    }
+
     fn register_select(&self, waiter: CorePendingSelect) {
         self.requests().mark_armed(waiter.select_ref);
+        self.push_select(waiter);
+    }
+
+    fn push_select(&self, waiter: CorePendingSelect) {
         // OTP keeps SELECTED in the descriptor state once a select was issued.
         match waiter.interest {
             CoreIoInterest::Read => self.set_read_state(ESOCK_STATE_SELECTED),
@@ -602,7 +622,7 @@ impl CoreSocketResource {
         };
         // Requestors whose select already fired, or that wait their turn, are
         // aborted too.
-        let requestors = self.requests().take_all();
+        let requestors = self.requests().take_waiting();
         for requestor in requestors {
             if !pending_selects
                 .iter()
@@ -1067,6 +1087,16 @@ impl CoreSocketRegistry {
     /// Cancels a pending select registration by `select_ref`. Returns `true` if cancelled before
     /// readiness fired, or `false` if already sent / not pending.
     pub fn cancel_select(&self, id: ColdHandleId, select_ref: u64) -> bool {
+        self.cancel_scoped(id, select_ref, None)
+    }
+
+    /// [`Self::cancel_select`] limited to one caller's request in one queue.
+    fn cancel_scoped(
+        &self,
+        id: ColdHandleId,
+        select_ref: u64,
+        scope: Option<(CoreRequestKind, RawWord)>,
+    ) -> bool {
         let Some(arc) = self.get_socket(id) else {
             return false;
         };
@@ -1078,16 +1108,10 @@ impl CoreSocketRegistry {
         s_guard.retain(|w| w.select_ref != select_ref);
         let changed = s_guard.len() != before;
         drop(s_guard);
-        let outcome = arc.requests().cancel(select_ref);
+        let (outcome, _) = arc.update_requests(|requests| requests.cancel(scope, select_ref));
         let cancelled = match outcome {
-            CoreRequestCancel::NotFound => changed,
+            CoreRequestCancel::NotFound | CoreRequestCancel::Current => changed,
             CoreRequestCancel::Unqueued => true,
-            CoreRequestCancel::Current(next) => {
-                if let Some(next) = next {
-                    arc.register_select(next);
-                }
-                changed
-            }
         };
         self.wake_reactor();
         cancelled
@@ -1128,9 +1152,9 @@ impl CoreSocketRegistry {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     s_guard.retain(|w| w.caller_pid != dead_pid);
                 }
-                let activations = arc.requests().drop_pid(dead_pid);
-                for next in activations {
-                    arc.register_select(next);
+                let mut requests = arc.requests();
+                for next in requests.drop_pid(dead_pid) {
+                    arc.push_select(next);
                 }
                 {
                     let mut m_guard = arc
@@ -5464,7 +5488,16 @@ pub fn cbif_prim_socket_nif_cancel_3<'ctx, 'call, 'vm>(
     }
     if let Some(ref_id) = parse_select_ref_id(&env.ctx.heap, ref_v.raw()) {
         let reg = current_core_socket_registry();
-        if reg.cancel_select(id, ref_id) {
+        let kind = match atom_name_owned(env.atoms, op_v.raw()).as_deref() {
+            Some("recv" | "recvfrom" | "recvmsg" | "recvmmsg") => Some(CoreRequestKind::Reader),
+            Some("send" | "sendto" | "sendmsg" | "sendmmsg" | "sendv" | "sendfile") => {
+                Some(CoreRequestKind::Writer)
+            }
+            Some("accept") => Some(CoreRequestKind::Acceptor),
+            _ => None,
+        };
+        let scope = kind.map(|kind| (kind, env.self_pid));
+        if reg.cancel_scoped(id, ref_id, scope) {
             return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
         }
         return BifRet::ok(

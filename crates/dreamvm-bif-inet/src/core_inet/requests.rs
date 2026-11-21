@@ -91,16 +91,14 @@ pub(super) enum CoreRequestCancel {
     NotFound,
     /// A waiting request left the queue.
     Unqueued,
-    /// The current request ended; the turn passed to the returned select.
-    Current(Option<CorePendingSelect>),
+    /// The current request ended and the turn passed on.
+    Current,
 }
 
-/// What follows an operation's return.
-#[derive(Default)]
-pub(super) struct CoreRequestFinish {
-    pub activate: Option<CorePendingSelect>,
-    pub abort: Vec<CorePendingSelect>,
-}
+/// A queue change and the select it arms for the requestor that now holds
+/// the turn. [`CoreSocketResource::update_requests`] arms it before the queue
+/// lock is released.
+pub(super) type CoreRequestChange<R> = (R, Option<CorePendingSelect>);
 
 impl CoreRequestQueues {
     fn queue(&mut self, kind: CoreRequestKind) -> &mut Queue {
@@ -157,24 +155,32 @@ impl CoreRequestQueues {
         }
     }
 
-    /// Ends `pid`'s call: it keeps the turn if it armed a select; otherwise
-    /// the turn passes on, or on `failed` every waiting requestor is aborted.
+    /// Whether `pid` waits in the `kind` queue.
+    pub(super) fn is_waiting(&mut self, kind: CoreRequestKind, pid: RawWord) -> bool {
+        self.queue(kind).waiting.iter().any(|w| w.pid == pid)
+    }
+
+    /// Ends `pid`'s call made with `select_ref` (`None` for a `zero` poll,
+    /// which always gives up the turn). A call that armed a select keeps the
+    /// turn; otherwise it passes on, or on `failed` every waiting requestor is
+    /// returned for an abort.
     pub(super) fn finish(
         &mut self,
         kind: CoreRequestKind,
         pid: RawWord,
-        select_ref: u64,
+        select_ref: Option<u64>,
         failed: bool,
-    ) -> CoreRequestFinish {
+    ) -> CoreRequestChange<Vec<CorePendingSelect>> {
         let queue = self.queue(kind);
-        let holds = queue
-            .current
-            .is_some_and(|c| c.pid == pid && c.select_ref == select_ref);
-        if !holds || queue.armed {
-            return CoreRequestFinish::default();
+        let holds = queue.current.is_some_and(|c| {
+            c.pid == pid && select_ref.is_none_or(|select_ref| c.select_ref == select_ref)
+        });
+        if !holds || (select_ref.is_some() && queue.armed) {
+            return (Vec::new(), None);
         }
         if failed {
             queue.current = None;
+            queue.armed = false;
             let abort = queue
                 .waiting
                 .drain(..)
@@ -184,32 +190,45 @@ impl CoreRequestQueues {
                     select_ref: w.select_ref,
                 })
                 .collect();
-            return CoreRequestFinish {
-                activate: None,
-                abort,
-            };
+            return (abort, None);
         }
-        CoreRequestFinish {
-            activate: queue.activate_next(kind),
-            abort: Vec::new(),
-        }
+        (Vec::new(), queue.activate_next(kind))
     }
 
-    pub(super) fn cancel(&mut self, select_ref: u64) -> CoreRequestCancel {
+    /// Cancels `pid`'s `kind` request `select_ref`, as `essio_cancel_recv`,
+    /// `_send`, and `_accept` do: the current requestor's own operation ends
+    /// its turn; another process's waiting one leaves the queue. Without a
+    /// scope, any queue's request with that handle is cancelled.
+    pub(super) fn cancel(
+        &mut self,
+        scope: Option<(CoreRequestKind, RawWord)>,
+        select_ref: u64,
+    ) -> CoreRequestChange<CoreRequestCancel> {
         for (kind, queue) in self.queues() {
-            if queue.current.is_some_and(|c| c.select_ref == select_ref) {
-                return CoreRequestCancel::Current(queue.activate_next(kind));
+            if scope.is_some_and(|(scoped, _)| scoped != kind) {
+                continue;
+            }
+            let caller = scope.map(|(_, pid)| pid);
+            if let Some(current) = queue.current
+                && caller.is_none_or(|pid| pid == current.pid)
+            {
+                if current.select_ref == select_ref {
+                    return (CoreRequestCancel::Current, queue.activate_next(kind));
+                }
+                if caller.is_some() {
+                    return (CoreRequestCancel::NotFound, None);
+                }
             }
             if let Some(at) = queue
                 .waiting
                 .iter()
-                .position(|w| w.select_ref == select_ref)
+                .position(|w| w.select_ref == select_ref && caller.is_none_or(|pid| pid == w.pid))
             {
                 queue.waiting.remove(at);
-                return CoreRequestCancel::Unqueued;
+                return (CoreRequestCancel::Unqueued, None);
             }
         }
-        CoreRequestCancel::NotFound
+        (CoreRequestCancel::NotFound, None)
     }
 
     /// Forgets a dead process, passing on any turn it held.
@@ -224,21 +243,22 @@ impl CoreRequestQueues {
         activate
     }
 
-    /// Empties every queue on close, returning each requestor to abort.
-    pub(super) fn take_all(&mut self) -> Vec<CorePendingSelect> {
-        let mut all = Vec::new();
+    /// Empties every queue on close, returning the waiting requestors to
+    /// abort. A current requestor is aborted only through a select still
+    /// pending for it; one already told of readiness learns of the close
+    /// from its next call, as in OTP's `do_stop`.
+    pub(super) fn take_waiting(&mut self) -> Vec<CorePendingSelect> {
+        let mut waiting = Vec::new();
         for (kind, queue) in self.queues() {
-            let current = queue.current.take();
+            queue.current = None;
             queue.armed = false;
-            for r in current.into_iter().chain(queue.waiting.drain(..)) {
-                all.push(CorePendingSelect {
-                    caller_pid: r.pid,
-                    interest: kind.interest(),
-                    select_ref: r.select_ref,
-                });
-            }
+            waiting.extend(queue.waiting.drain(..).map(|w| CorePendingSelect {
+                caller_pid: w.pid,
+                interest: kind.interest(),
+                select_ref: w.select_ref,
+            }));
         }
-        all
+        waiting
     }
 
     /// `num_readers`, `num_writers`, and `num_acceptors`.
@@ -260,46 +280,55 @@ pub(super) fn queued_request<'ctx, 'call, 'vm>(
         return body(env);
     };
     let pid = env.self_pid;
-    let Some(select_ref) = parse_select_ref_id(&env.ctx.heap, ref_v.raw()) else {
-        // A `zero` poll during another reader's turn finds no data.
-        if kind == CoreRequestKind::Reader
-            && atom_eq(env.atoms, ref_v.raw(), "zero")
-            && res.requests().held_by_other(kind, pid)
-        {
+    let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
+    if select_ref.is_none() {
+        // Only a reader's `zero` poll takes part without a handle.
+        if kind != CoreRequestKind::Reader || !atom_eq(env.atoms, ref_v.raw(), "zero") {
+            return body(env);
+        }
+        let (waiting, held_by_other) = {
+            let mut requests = res.requests();
+            (
+                requests.is_waiting(kind, pid),
+                requests.held_by_other(kind, pid),
+            )
+        };
+        if waiting {
+            return raise_invalid_state(env);
+        }
+        // During another reader's turn a poll finds no data.
+        if held_by_other {
             return BifRet::ok(
                 env.ctx
                     .brand_raw(RawWord::atom(env.atoms.intern("timeout"))),
             );
         }
-        return body(env);
-    };
-    let entry = res.requests().enter(kind, pid, select_ref);
-    match entry {
-        CoreRequestEntry::Proceed => {}
-        CoreRequestEntry::Queued => {
-            return BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("select"))));
-        }
-        CoreRequestEntry::AlreadyQueued => {
-            let invalid = RawWord::atom(env.atoms.intern("invalid"));
-            let state = RawWord::atom(env.atoms.intern("state"));
-            let reason = alloc_tuple2_raw(env.ctx, invalid, state);
-            return raise_cold_raw(ExcClass::Error, reason);
+    }
+    if let Some(select_ref) = select_ref {
+        let entry = res.requests().enter(kind, pid, select_ref);
+        match entry {
+            CoreRequestEntry::Proceed => {}
+            CoreRequestEntry::Queued => {
+                return BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("select"))));
+            }
+            CoreRequestEntry::AlreadyQueued => return raise_invalid_state(env),
         }
     }
     let ret = body(env);
     let failure = failure_reason(env, ret);
-    let finish = res
-        .requests()
-        .finish(kind, pid, select_ref, failure.is_some());
+    // `send_check_fail` keeps the writer and its queue on EINVAL.
+    if kind == CoreRequestKind::Writer && failure == Some("einval") {
+        return ret;
+    }
+    let (abort, activated) =
+        res.update_requests(|requests| requests.finish(kind, pid, select_ref, failure.is_some()));
     let reg = current_core_socket_registry();
-    if let Some(next) = finish.activate {
-        res.register_select(next);
+    if activated {
         reg.ensure_reactor();
         reg.wake_reactor();
     }
     if let Some(reason) = failure {
-        let notes: Vec<CoreSocketNotification> = finish
-            .abort
+        let notes: Vec<CoreSocketNotification> = abort
             .into_iter()
             .map(|w| CoreSocketNotification::Abort {
                 target_pid: w.caller_pid,
@@ -313,7 +342,15 @@ pub(super) fn queued_request<'ctx, 'call, 'vm>(
     ret
 }
 
-/// The reason of an `{error, Reason}` reply whose reason is an error atom.
+fn raise_invalid_state<'call>(env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
+    let invalid = RawWord::atom(env.atoms.intern("invalid"));
+    let state = RawWord::atom(env.atoms.intern("state"));
+    let reason = alloc_tuple2_raw(env.ctx, invalid, state);
+    raise_cold_raw(ExcClass::Error, reason)
+}
+
+/// The reason of an `{error, Reason}` or `{error, {Reason, Data}}` reply
+/// whose reason is an error atom.
 fn failure_reason(env: &CoreBifEnv<'_, '_, '_>, ret: BifRet<'_>) -> Option<&'static str> {
     let value = ret.into_result().ok()?.raw();
     let [tag, reason] = read_tuple(&env.ctx.heap, value)? else {
@@ -322,6 +359,10 @@ fn failure_reason(env: &CoreBifEnv<'_, '_, '_>, ret: BifRet<'_>) -> Option<&'sta
     if !atom_eq(env.atoms, *tag, "error") {
         return None;
     }
-    let name = atom_name_owned(env.atoms, *reason)?;
+    let reason = match read_tuple(&env.ctx.heap, *reason) {
+        Some([reason, _data]) => *reason,
+        _ => *reason,
+    };
+    let name = atom_name_owned(env.atoms, reason)?;
     crate::socket_nif::errno::static_reason(&name)
 }
