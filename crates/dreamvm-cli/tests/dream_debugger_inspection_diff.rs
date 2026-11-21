@@ -210,7 +210,7 @@ fn process_bif_prebody_keeps_the_caller_frame_and_original_bank() {
 }
 
 #[test]
-#[ignore = "KNOWN-RED: OTP charges a resumed slice for the signals it handles first (erts_schedule sig_reds), so some slice ends before the conversion BIF; DREAM starts every slice with its full budget and always stops at the loop entry"]
+#[ignore = "KNOWN-RED: the probe asserts process_flag(scheduler, 1) runs its caller on scheduler 1, so its queries reach the target while the target runs; DREAM boots that process on scheduler 2 and a pid never changes scheduler, so caller and target share one scheduler and every stop lands at the loop entry"]
 fn unauthored_query_refusal_keeps_the_same_target_suspended_and_alive() {
     compare("unauthored_shape", true);
 }

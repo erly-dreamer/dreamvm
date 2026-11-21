@@ -145,14 +145,19 @@ flagged inside a row is tracked in `backlog.md`.
   migrates them; bound ones wait as on OTP. `dream_max_heap_size_mailbox_diff`'s
   `incoming_nonliteral_cross_home_child_is_copied_on_every_edge` binds its caller
   to scheduler 1 this way, so it fails when the caller starts on scheduler 2.
+  The boot process starts on scheduler 2 under `+S 2`, so the six
+  `dream_debugger_inspection_diff` cases that bind it to scheduler 1 run it
+  beside their target instead of in parallel with it.
 
-- **Signal handling charges no reductions.** OTP spends part of a process's
-  next slice on the signals it handles when it is scheduled in (`erts_schedule`
-  subtracts their reductions, `erl_process.c`), so where that slice ends moves
-  with the signals the process received. DREAM handles signals between turns
-  and starts every slice with its full budget. A process suspended and resumed
-  repeatedly in a loop therefore keeps stopping at the same point, where OTP's
-  stops shift; `dream_debugger_inspection_diff` waits for such a shift.
+- **Signal handling reductions.** As in OTP, the non-message signals a process
+  handled since it last ran cost it `cnt / 4 + 1` reductions of its next slice,
+  counted per signal as `erts_proc_sig_handle_incoming` counts them
+  (`erl_proc_sig_queue.c`), and a process that does not run after them is still
+  charged them (`erts_schedule`, `erl_process.c`). DREAM handles every pending
+  signal at once, where OTP stops near `ERTS_SIG_HANDLE_REDS_MAX_PREFERED`
+  reductions and handles the rest in later slices, and it charges nothing for
+  the system tasks (`garbage_collect`, `check_process_code`, literal copying)
+  that OTP runs in the same scheduling.
 
 - **`max_heap_size` accounting and kill points.** The settings, the `killed`
   exit, the logged report's shape, and the collection-time checks follow

@@ -8703,6 +8703,9 @@ impl SchedulerShard {
                 }
                 let mut receive_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
                 while let Some(sig) = batch.pop() {
+                    if let Some(count) = otp_signal_count(actor, &sig) {
+                        actor.exec.signal_cnt = actor.exec.signal_cnt.saturating_add(count);
+                    }
                     let changes_tracing = matches!(sig, SignalEnvelope::SetTrace { .. });
                     if matches!(sig, SignalEnvelope::DisplayBacktrace { .. }) {
                         display_backtrace_of(actor, &self.code_server, &self.atoms);
@@ -8852,6 +8855,18 @@ impl SchedulerShard {
                     let report = end_monitored(monitored, &mut actor.exec.mailbox);
                     send_monitor_report(&self.dir, &self.atoms, actor.hot.pid, report);
                 }
+                // A process that does not run after its signals spent their
+                // reductions in a scheduling of its own, which `erts_schedule` still
+                // adds to its reductions before scheduling it out.
+                if actor.hot.status != ActorStatus::Runnable {
+                    let cnt = core::mem::take(&mut actor.exec.signal_cnt);
+                    if cnt != 0 {
+                        actor.hot.total_reds = actor
+                            .hot
+                            .total_reds
+                            .saturating_add(u64::from(cnt / SIG_REDS_CNT_FACTOR + 1));
+                    }
+                }
             }
             // Signals behind the one that ended the process are answered as
             // signals to an exited process (`erts_proc_sig_handle_exit`).
@@ -8987,7 +9002,13 @@ impl SchedulerShard {
                     actor.hot.pc as u64,
                 );
             }
-            actor.hot.reds = reduction_budget;
+            // `erts_schedule` takes the reductions the signals handled since the
+            // last turn cost out of this slice (`reds -= sig_reds`), so they count
+            // toward the process's reductions too.
+            actor.hot.reds = match core::mem::take(&mut actor.exec.signal_cnt) {
+                0 => reduction_budget,
+                cnt => reduction_budget.saturating_sub(cnt / SIG_REDS_CNT_FACTOR + 1),
+            };
             if (actor_gates & gate_bits::TRACE_RUNNING) != 0 {
                 for (tracer, payload) in sched_traces(
                     actor,
@@ -13064,6 +13085,75 @@ fn trace_received_signal(
     for (tracer, det) in event {
         send_trace(dir, code_server, atoms, tracer, pid, det);
     }
+}
+
+/// OTP's `ERTS_SIG_REDS_CNT_FACTOR` (erl_proc_sig_queue.c): signal handling
+/// counts work in quarter reductions.
+const SIG_REDS_CNT_FACTOR: u32 = 4;
+
+/// What handling `sig` adds to `cnt` in OTP's `erts_proc_sig_handle_incoming`
+/// (erl_proc_sig_queue.c), including the one every handled non-message signal
+/// adds, or `None` for what OTP does not handle there: ordinary messages, the
+/// system tasks (`garbage_collect`, `check_process_code`, literal copying),
+/// state OTP sets without a signal, and DREAM's own wake-ups.
+fn otp_signal_count(actor: &Actor, sig: &SignalEnvelope) -> Option<u32> {
+    let count = match sig {
+        SignalEnvelope::Message { .. }
+        | SignalEnvelope::TracedMessage { .. }
+        | SignalEnvelope::ProcessInfoReply { .. }
+        | SignalEnvelope::GarbageCollect { .. }
+        | SignalEnvelope::CheckProcessCode { .. }
+        | SignalEnvelope::CopyLiterals { .. }
+        // `erl_create_process` installs the token; `register/2` traces from the
+        // registering process.
+        | SignalEnvelope::InitSeqToken { .. }
+        | SignalEnvelope::ProcTrace { .. }
+        | SignalEnvelope::DirtyNifDone
+        | SignalEnvelope::PollHome => return None,
+        // The `erl_debugger` BIFs read a suspended target under its lock
+        // (`suspended_proc_lock`, erl_debugger.c), sending no signal.
+        SignalEnvelope::ProcessInfoRequest { arity, .. } if *arity == DEBUGGER_INSPECT_ASK => {
+            return None;
+        }
+        // `trace_info/2` is an RPC (`handle_rpc`) whose `trace_info_tracee` spends
+        // three reductions.
+        SignalEnvelope::ProcessInfoRequest { arity, .. } if *arity == TRACE_INFO_ASK => {
+            3 * SIG_REDS_CNT_FACTOR + 1
+        }
+        // `handle_process_info`'s own reductions are not counted.
+        SignalEnvelope::ProcessInfoRequest { .. } => 1,
+        // `process_display` is an RPC spending one reduction.
+        SignalEnvelope::DisplayBacktrace { .. } => SIG_REDS_CNT_FACTOR + 1,
+        // `handle_trace_clean_rpc` spends none.
+        SignalEnvelope::TraceClean { .. } => 1,
+        // An alias message converted in place (`handle_altact_msg`).
+        SignalEnvelope::AliasReply { .. } => 2,
+        // `ERTS_SIG_Q_OP_TRACE_CHANGE_STATE`, `ERTS_SIG_Q_OP_GROUP_LEADER`,
+        // `ERTS_SIG_Q_OP_LINK` and `ERTS_SIG_Q_OP_SYNC_SUSPEND`.
+        SignalEnvelope::SetTrace { .. }
+        | SignalEnvelope::SetGroupLeader { .. }
+        | SignalEnvelope::Link { .. }
+        | SignalEnvelope::RemoteLinked { .. }
+        | SignalEnvelope::Suspend(SuspendSignal::Sync { .. } | SuspendSignal::SuspendeeGone { .. }) => 1,
+        // Removing a link adds 4 (8 for a distributed one).
+        SignalEnvelope::Unlink { from, .. } => {
+            if actor.exec.links.contains(from) { 5 } else { 1 }
+        }
+        SignalEnvelope::RemoteUnlinked { .. } => 10,
+        // `ERTS_SIG_Q_OP_MONITOR` adds 2; a demonitor that finds its monitor 2.
+        SignalEnvelope::Monitor { .. }
+        | SignalEnvelope::Demonitor { .. }
+        | SignalEnvelope::Suspend(SuspendSignal::Monitor { .. } | SuspendSignal::Demonitor { .. }) => {
+            3
+        }
+        // `convert_to_down_message` adds 4.
+        SignalEnvelope::Down { .. } => 5,
+        // `handle_exit_signal` starts at 1.
+        SignalEnvelope::Exit { .. } | SignalEnvelope::RemoteExit { .. } | SignalEnvelope::AliasExit { .. } => {
+            2
+        }
+    };
+    Some(count)
 }
 
 /// A `process_info` request a target answers between its turns.

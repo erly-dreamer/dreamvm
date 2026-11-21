@@ -2257,6 +2257,11 @@ pub struct ActorColdExec {
     pub cold_suspended: Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
     pub home: ExecutionHome,
     pub exit_reason: u32,
+    /// OTP's signal-handling count (`cnt` in `erts_proc_sig_handle_incoming`,
+    /// erl_proc_sig_queue.c) of the non-message signals handled since the
+    /// process last ran, or `0` when none were. The next turn starts with
+    /// `cnt / 4 + 1` fewer reductions, as `erts_schedule` subtracts them.
+    pub signal_cnt: u32,
 }
 
 /// `get(Key)`, or `put(Key, Value)` when `value` is given, on a process
@@ -2526,6 +2531,7 @@ impl Actor {
                     saved_words: Vec::new_in(OriginAlloc::new()),
                 }),
                 exit_reason: 0,
+                signal_cnt: 0,
             },
         }
     }
@@ -2585,6 +2591,7 @@ impl Actor {
                 cold_suspended: None,
                 home,
                 exit_reason: 0,
+                signal_cnt: 0,
             },
         }
     }
