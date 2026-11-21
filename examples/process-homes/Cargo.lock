@@ -109,10 +109,6 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-resources",
- "erly-etf",
- "erly-node-substrate",
- "erly-symbols",
- "thiserror",
 ]
 
 [[package]]
