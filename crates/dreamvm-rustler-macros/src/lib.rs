@@ -612,7 +612,10 @@ fn lower_core_nif_call(
                 arity: #arity_u32,
                 base_cost: 1,
                 capability: ::core::option::Option::None,
-                is_public: true,
+                // A NIF replaces its module's stub only in the module instance
+                // whose `load_nif` committed, so it is reachable only through
+                // that stub, never by external MFA lookup.
+                is_public: false,
                 wants_process: true,
                 func: #name,
                 native_impl: env!("CARGO_PKG_NAME"),

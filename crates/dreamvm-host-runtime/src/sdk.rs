@@ -6024,7 +6024,13 @@ impl Node {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             let mut owner = RegionOwner::with_capacity(32, 8);
-            let _ = lease.on_module_load(&mod_name, RawWord::nil(), &mut owner, RawWord::small(0));
+            let _ = lease.on_module_load(
+                &mod_name,
+                RawWord::nil(),
+                &mut owner,
+                RawWord::small(0),
+                false,
+            );
         }
         Ok(Atom::from_utf8(mod_name.as_bytes()).unwrap_or_else(|_| Atom::known("ok")))
     }

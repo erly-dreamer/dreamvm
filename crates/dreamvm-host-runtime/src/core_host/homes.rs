@@ -5357,8 +5357,14 @@ impl CoreVm {
             if let Some(ref lease_arc) = lease {
                 let lease_on_load = Arc::clone(lease_arc);
                 cs_arc.set_nif_on_load(Arc::new(
-                    move |module_name, caller_pid, owner, load_info_raw| {
-                        lease_on_load.on_module_load(module_name, caller_pid, owner, load_info_raw)
+                    move |module_name, caller_pid, owner, load_info_raw, predecessor_has_nif| {
+                        lease_on_load.on_module_load(
+                            module_name,
+                            caller_pid,
+                            owner,
+                            load_info_raw,
+                            predecessor_has_nif,
+                        )
                     },
                 ));
             }

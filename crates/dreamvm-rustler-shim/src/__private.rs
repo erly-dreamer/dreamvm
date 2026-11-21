@@ -389,22 +389,39 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
         caller_pid: RawWord,
         owner: &mut RegionOwner,
         load_info_raw: RawWord,
+        predecessor_has_nif: bool,
     ) -> Option<Result<(), RawWord>> {
         let init_row = ::inventory::iter::<CoreRustlerModuleInit>
             .into_iter()
             .find(|entry| entry.module == module_name)?;
+
+        // Rustler's `init!` declares no `upgrade` callback (`erl_nif.c` `erts_load_nif`).
+        if predecessor_has_nif {
+            return Some(Err(build_load_nif_error_tuple(
+                owner,
+                &self.state.domain.atoms,
+                "upgrade",
+                "Upgrade not supported by this NIF library.",
+            )));
+        }
+
+        // Rustler's `nif_load` reports a failed resource registration, a `false`
+        // load callback, and a load callback panic as veto 1.
+        let load_vetoed = |owner: &mut RegionOwner| {
+            build_load_nif_error_tuple(
+                owner,
+                &self.state.domain.atoms,
+                "load",
+                "Library load-call unsuccessful (1).",
+            )
+        };
 
         let mut seen_names = HashSet::new();
         let mut loader = CoreModuleNifLoader::new(module_name);
         for res_decl in ::inventory::iter::<CoreRustlerResourceInit> {
             if res_decl.module == module_name && res_decl.native_impl == init_row.native_impl {
                 if !seen_names.insert(res_decl.registration.name()) {
-                    return Some(Err(build_load_nif_error_tuple(
-                        owner,
-                        &self.state.domain.atoms,
-                        "load_failed",
-                        "Duplicate native resource registration name.",
-                    )));
+                    return Some(Err(load_vetoed(owner)));
                 }
                 (res_decl.register_fn)(&mut loader);
             }
@@ -433,12 +450,7 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
 
         match outcome {
             Ok(_) => Some(Ok(())),
-            Err(_) => Some(Err(build_load_nif_error_tuple(
-                owner,
-                &self.state.domain.atoms,
-                "load_failed",
-                "Failed to load NIF library.",
-            ))),
+            Err(_) => Some(Err(load_vetoed(owner))),
         }
     }
 

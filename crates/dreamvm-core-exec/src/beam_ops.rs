@@ -4188,7 +4188,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     dreamvm_core_code::CodeOpOutcome::NotLoaded => ATOM_UNDEFINED,
                     dreamvm_core_code::CodeOpOutcome::Purged
                     | dreamvm_core_code::CodeOpOutcome::NoOldCode
-                    | dreamvm_core_code::CodeOpOutcome::Loaded => {
+                    | dreamvm_core_code::CodeOpOutcome::Loaded
+                    | dreamvm_core_code::CodeOpOutcome::OnLoadFailed => {
                         unreachable!("a delete_module caller only receives a delete outcome")
                     }
                     dreamvm_core_code::CodeOpOutcome::NotPurged => {
@@ -7154,12 +7155,46 @@ fn eval_load_nif(
         let inner = alloc_tuple_gc(env, &[reload, ptty]);
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), inner]));
     }
-    let cur_mod_name = atoms.resolve(env.module.name_atom);
+    // A library belongs to one module instance. While `on_load` runs, the
+    // pending instance is the target and the current (or else old) instance is
+    // its predecessor (`erl_nif.c` `erts_load_nif`).
+    let name_atom = env.module.name_atom;
+    let this_module: &CodeModule = match env.code_server.and_then(|cs| cs.get_pending(name_atom)) {
+        Some(pending) if !env.module.is_on_load_pending() => pending,
+        _ => env.module,
+    };
+    if this_module.has_nif_loaded() {
+        let msg = alloc_ascii_charlist_gc(
+            env,
+            "NIF library already loaded (reload disallowed since OTP 20).",
+        );
+        let reload = RawWord::atom(atoms.intern("reload"));
+        let inner = alloc_tuple_gc(env, &[reload, msg]);
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), inner]));
+    }
+    let predecessor_has_nif = env.code_server.is_some_and(|cs| {
+        let predecessor = if this_module.is_on_load_pending() {
+            cs.get_active(name_atom).or_else(|| cs.get_old(name_atom))
+        } else {
+            cs.get_old(name_atom)
+        };
+        predecessor.is_some_and(|module| module.has_nif_loaded())
+    });
+    let cur_mod_name = atoms.resolve(name_atom);
     if let (Some(cs), Some(mname)) = (env.code_server, cur_mod_name.as_deref()) {
         let load_info = env.regs[1];
-        if let Some(hook_res) = cs.run_nif_on_load(mname, env.self_pid, env.heap, load_info) {
+        if let Some(hook_res) = cs.run_nif_on_load(
+            mname,
+            env.self_pid,
+            env.heap,
+            load_info,
+            predecessor_has_nif,
+        ) {
             return match hook_res {
-                Ok(()) => Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)),
+                Ok(()) => {
+                    this_module.mark_nif_loaded();
+                    Ok(RawWord::atom(dreamvm_core_word::ATOM_OK))
+                }
                 Err(err_tuple) => Ok(err_tuple),
             };
         }
@@ -7181,8 +7216,12 @@ fn eval_load_nif(
         .as_deref()
         .is_some_and(CoreBifRegistry::has_module_nifs);
     if intercepted {
-        // The atoms a static NIF library creates as it loads are already in the boot atom
-        // table, at OTP's indices.
+        if let Some(interception) = dreamvm_core_code::nif_interception::by_basename(basename) {
+            for name in interception.load_atoms {
+                atoms.intern(name);
+            }
+        }
+        this_module.mark_nif_loaded();
         return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
     }
     let detail = alloc_ascii_charlist_gc(env, "Failed to load NIF library: file not found");
@@ -9599,7 +9638,6 @@ fn eval_load_binary_bif(
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
     }
     let raw_sha256 = loaded.raw_sha256;
-    let has_on_load = loaded.on_load_entry_pc.is_some();
     drop(loaded);
 
     // `code:load_binary(Mod, Filename, Bin)` makes `Filename` what `code:which/1` reports
@@ -9617,17 +9655,17 @@ fn eval_load_binary_bif(
     }
 
     // The coordinator installs a new instance even for identical bytes, as ERTS does, and
-    // records the outcome this re-executed call reads. An `on_load` image is recognized as
-    // current instead, since its outcome is decided by the `on_load` owner.
-    let installed = cs.take_code_op_outcome(env.self_pid.0)
-        == Some(dreamvm_core_code::CodeOpOutcome::Loaded)
-        || has_on_load
-            && cs
-                .get_active(mod_atom)
-                .is_some_and(|m| m.raw_sha256 == raw_sha256);
-    if installed {
-        let module_tag = RawWord::atom(atoms.intern("module"));
-        return Ok(alloc_tuple_gc(env, &[module_tag, RawWord::atom(mod_atom)]));
+    // records the outcome this re-executed call reads, after any `on_load` function.
+    match cs.take_code_op_outcome(env.self_pid.0) {
+        Some(dreamvm_core_code::CodeOpOutcome::Loaded) => {
+            let module_tag = RawWord::atom(atoms.intern("module"));
+            return Ok(alloc_tuple_gc(env, &[module_tag, RawWord::atom(mod_atom)]));
+        }
+        Some(dreamvm_core_code::CodeOpOutcome::OnLoadFailed) => {
+            let reason = RawWord::atom(atoms.intern("on_load_failure"));
+            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), reason]));
+        }
+        _ => {}
     }
 
     cs.enqueue_binary_load_for(mod_atom, bytes, Some(env.self_pid.0));
@@ -9827,7 +9865,8 @@ fn eval_finish_loading_bif(
             );
         }
     };
-    if cs.take_code_op_outcome(env.self_pid.0) == Some(dreamvm_core_code::CodeOpOutcome::Loaded) {
+    let outcome = cs.take_code_op_outcome(env.self_pid.0);
+    if outcome == Some(dreamvm_core_code::CodeOpOutcome::Loaded) {
         consume_all(&ids);
         return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
     }
@@ -9902,6 +9941,17 @@ fn eval_finish_loading_bif(
         let dup_tag = RawWord::atom(atoms.intern("duplicated"));
         let list_restored = env.saved_words.pop().unwrap_or(RawWord::nil());
         return Ok(alloc_tuple_gc(env, &[dup_tag, list_restored]));
+    }
+
+    // The last image this call waited for ran an `on_load` function that did not
+    // return `ok`; `code_server` answers `{error, on_load_failure}` for it.
+    if outcome == Some(dreamvm_core_code::CodeOpOutcome::OnLoadFailed)
+        && let Some(&(_, failed, _, _, _)) = entries.iter().rev().find(|entry| !entry.3)
+    {
+        consume_all(&ids);
+        let list = alloc_cons_gc(env, RawWord::atom(failed), RawWord::nil());
+        let tag = RawWord::atom(atoms.intern("on_load_failure"));
+        return Ok(alloc_tuple_gc(env, &[tag, list]));
     }
 
     // `finish_loading_1`: a module that has both current and old code must be purged first.

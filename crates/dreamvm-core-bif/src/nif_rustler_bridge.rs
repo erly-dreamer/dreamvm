@@ -4108,12 +4108,17 @@ pub struct CoreVmRustlerCallbacks {
 #[doc(hidden)]
 pub trait CoreVmRustlerLease: Send + Sync {
     /// Run `rustler::init!(module, load = ...)` if registered for `module_name`.
+    ///
+    /// `predecessor_has_nif` is true when the module generation being replaced
+    /// already has this library loaded, which `erlang:load_nif/2` treats as an
+    /// upgrade.
     fn on_module_load(
         &self,
         module_name: &str,
         caller_pid: RawWord,
         owner: &mut dreamvm_core_heap::RegionOwner,
         load_info_raw: RawWord,
+        predecessor_has_nif: bool,
     ) -> Option<Result<(), RawWord>>;
 
     /// Notify active resource monitors that `dead_pid` exited.

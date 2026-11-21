@@ -8404,7 +8404,7 @@ pub struct SimCluster {
     pub wake_epochs_ms: Vec<u64>,
     rng_state: u64,
     results: SharedCompletedRecords,
-    active_on_loads: Vec<(u32, RawWord)>,
+    active_on_loads: Vec<ActiveOnLoad>,
     halt_status: Option<i32>,
     target_actor: Option<RawWord>,
     /// The current `code_server`, published for readers off the driving thread.
@@ -8700,10 +8700,18 @@ impl SimCluster {
         // 1. Finalize any completed `-on_load` owner processes.
         let mut idx = 0usize;
         while idx < self.active_on_loads.len() {
-            let (mod_atom, owner_pid) = self.active_on_loads[idx];
+            let ActiveOnLoad {
+                module: mod_atom,
+                owner: owner_pid,
+                caller,
+            } = self.active_on_loads[idx];
             if self.completed_record(owner_pid).is_some() {
                 self.active_on_loads.swap_remove(idx);
-                let _ = self.finish_staged_on_load(mod_atom, owner_pid);
+                let loaded = self.finish_staged_on_load(mod_atom, owner_pid).is_ok();
+                if let Some(caller) = caller {
+                    self.code_server
+                        .record_code_op_outcome(caller, ActiveOnLoad::outcome(loaded));
+                }
                 progressed = true;
             } else {
                 idx += 1;
@@ -8722,7 +8730,11 @@ impl SimCluster {
                 }
                 match self.stage_beam_on_load(code_mod) {
                     Ok(Some(owner_pid)) => {
-                        self.active_on_loads.push((mod_atom, owner_pid));
+                        self.active_on_loads.push(ActiveOnLoad {
+                            module: mod_atom,
+                            owner: owner_pid,
+                            caller,
+                        });
                         moved_to_on_load = true;
                     }
                     Ok(None) => {
@@ -8822,7 +8834,11 @@ impl SimCluster {
                         }
                         match self.stage_beam_on_load(code_mod) {
                             Ok(Some(owner_pid)) => {
-                                self.active_on_loads.push((mod_atom, owner_pid));
+                                self.active_on_loads.push(ActiveOnLoad {
+                                    module: mod_atom,
+                                    owner: owner_pid,
+                                    caller: None,
+                                });
                                 moved_to_on_load = true;
                             }
                             Ok(None) => {}
@@ -9394,7 +9410,7 @@ pub struct MultiSchedulerPool {
     pub default_gates: Arc<AtomicU32>,
     latest_cs: Arc<RwLock<Arc<CodeServer>>>,
     cs_version: Arc<AtomicU64>,
-    code_coord: Arc<Mutex<Vec<(u32, RawWord)>>>,
+    code_coord: Arc<Mutex<Vec<ActiveOnLoad>>>,
     beam_factory: Arc<RwLock<Option<CustomBeamFactory>>>,
     factory_version: Arc<AtomicU64>,
     halt_status: Arc<AtomicI64>,
@@ -9424,7 +9440,7 @@ impl MultiSchedulerPool {
         let default_gates = Arc::new(AtomicU32::new(0));
         let latest_cs = Arc::new(RwLock::new(Arc::clone(&code_server)));
         let cs_version = Arc::new(AtomicU64::new(1));
-        let code_coord: Arc<Mutex<Vec<(u32, RawWord)>>> = Arc::new(Mutex::new(Vec::new()));
+        let code_coord: Arc<Mutex<Vec<ActiveOnLoad>>> = Arc::new(Mutex::new(Vec::new()));
         let has_active_on_loads = Arc::new(AtomicBool::new(false));
         let beam_factory: Arc<RwLock<Option<CustomBeamFactory>>> = Arc::new(RwLock::new(None));
         let factory_version = Arc::new(AtomicU64::new(0));
@@ -10105,6 +10121,25 @@ impl Drop for MultiSchedulerPool {
     }
 }
 
+/// A module whose `on_load` owner process is still running, and the process
+/// (pid word) whose `code:load_binary/3` waits for its outcome, if any.
+#[derive(Clone, Copy)]
+struct ActiveOnLoad {
+    module: u32,
+    owner: RawWord,
+    caller: Option<u64>,
+}
+
+impl ActiveOnLoad {
+    const fn outcome(loaded: bool) -> dreamvm_core_code::CodeOpOutcome {
+        if loaded {
+            dreamvm_core_code::CodeOpOutcome::Loaded
+        } else {
+            dreamvm_core_code::CodeOpOutcome::OnLoadFailed
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pool_service_code_traps(
     shard: &mut SchedulerShard,
@@ -10113,7 +10148,7 @@ fn pool_service_code_traps(
     atoms: &Arc<AtomTable>,
     latest_cs: &Arc<RwLock<Arc<CodeServer>>>,
     cs_ver: &Arc<AtomicU64>,
-    code_coord: &Arc<Mutex<Vec<(u32, RawWord)>>>,
+    code_coord: &Arc<Mutex<Vec<ActiveOnLoad>>>,
     has_active_on_loads: &Arc<AtomicBool>,
     results: &SharedCompletedRecords,
 ) {
@@ -10127,7 +10162,11 @@ fn pool_service_code_traps(
     // 1. Finalize any completed `-on_load` owner processes.
     let mut idx = 0usize;
     while idx < coord.len() {
-        let (mod_atom, owner_pid) = coord[idx];
+        let ActiveOnLoad {
+            module: mod_atom,
+            owner: owner_pid,
+            caller,
+        } = coord[idx];
         let rec_opt = results
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -10135,10 +10174,13 @@ fn pool_service_code_traps(
         if let Some(rec) = rec_opt {
             coord.swap_remove(idx);
             let cs_mut = Arc::make_mut(&mut working_cs);
-            if rec.normal_return.as_ref().and_then(|d| d.as_atom()) == Some(ATOM_OK) {
-                let _ = cs_mut.commit_on_load(mod_atom);
-            } else {
+            let loaded = rec.normal_return.as_ref().and_then(|d| d.as_atom()) == Some(ATOM_OK)
+                && cs_mut.commit_on_load(mod_atom).is_ok();
+            if !loaded {
                 cs_mut.abort_on_load(mod_atom);
+            }
+            if let Some(caller) = caller {
+                cs_mut.record_code_op_outcome(caller, ActiveOnLoad::outcome(loaded));
             }
             cs_mutated = true;
             broadcast_events.push((2, mod_atom, false));
@@ -10164,7 +10206,11 @@ fn pool_service_code_traps(
                     Ok((pend_id, _)) => {
                         pending_on_load_spawns
                             .push((sched_id, owner_pid, slot_idx, mod_atom, pend_id, epc));
-                        coord.push((mod_atom, owner_pid));
+                        coord.push(ActiveOnLoad {
+                            module: mod_atom,
+                            owner: owner_pid,
+                            caller,
+                        });
                         moved_to_on_load = true;
                         cs_mutated = true;
                     }
@@ -10262,7 +10308,11 @@ fn pool_service_code_traps(
                             Ok((pend_id, _)) => {
                                 pending_on_load_spawns
                                     .push((sched_id, owner_pid, slot_idx, mod_atom, pend_id, epc));
-                                coord.push((mod_atom, owner_pid));
+                                coord.push(ActiveOnLoad {
+                                    module: mod_atom,
+                                    owner: owner_pid,
+                                    caller: None,
+                                });
                                 moved_to_on_load = true;
                                 cs_mutated = true;
                             }

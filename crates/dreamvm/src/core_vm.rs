@@ -2291,8 +2291,14 @@ fn attach_rustler_lease_to_core_vm(
     let lease: Arc<dyn CoreVmRustlerLease> = Arc::from(lease_box);
     let lease_on_load = Arc::clone(&lease);
     cs.set_nif_on_load(Arc::new(
-        move |module_name, caller_pid, owner, load_info_raw| {
-            lease_on_load.on_module_load(module_name, caller_pid, owner, load_info_raw)
+        move |module_name, caller_pid, owner, load_info_raw, predecessor_has_nif| {
+            lease_on_load.on_module_load(
+                module_name,
+                caller_pid,
+                owner,
+                load_info_raw,
+                predecessor_has_nif,
+            )
         },
     ));
     Some(lease)

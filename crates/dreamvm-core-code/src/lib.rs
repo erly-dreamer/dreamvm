@@ -1377,6 +1377,9 @@ impl ModuleEpoch {
 
 pub const MODULE_FLAG_ON_LOAD_PENDING: u8 = 1 << 0;
 pub const MODULE_FLAG_OLD_GEN: u8 = 1 << 1;
+/// Set once `erlang:load_nif/2` commits a NIF library to this exact module instance
+/// (`erl_nif.c` `this_mi->nif`).
+pub const MODULE_FLAG_NIF_LOADED: u8 = 1 << 2;
 /// Set in `HDR_CLOSURE` `flags` when `packed as u32` stores an exact `CodeServer` `mod_id`
 /// (allowing closures created in `pending` or `old` to resolve their exact generation, and
 /// raising `{badfun, Fun}` once `old` is purged!).
@@ -1535,8 +1538,12 @@ pub enum CodeOpOutcome {
     Purged,
     /// `purge_module(_, complete)` found no old generation (`false`).
     NoOldCode,
-    /// A staged image without `on_load` became the current generation.
+    /// A staged image became the current generation, after its `on_load`
+    /// function returned `ok` when it has one.
     Loaded,
+    /// A staged image's `on_load` function did not return `ok`, so the image was
+    /// discarded (`code:load_binary/3` answers `{error, on_load_failure}`).
+    OnLoadFailed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1856,6 +1863,18 @@ impl CodeModule {
         (self.flags.load(Ordering::Acquire) & MODULE_FLAG_OLD_GEN) != 0
     }
 
+    /// Whether `erlang:load_nif/2` committed a NIF library to this instance.
+    #[inline(always)]
+    pub fn has_nif_loaded(&self) -> bool {
+        (self.flags.load(Ordering::Acquire) & MODULE_FLAG_NIF_LOADED) != 0
+    }
+
+    /// Records that `erlang:load_nif/2` committed a NIF library to this instance.
+    pub fn mark_nif_loaded(&self) {
+        self.flags
+            .fetch_or(MODULE_FLAG_NIF_LOADED, Ordering::AcqRel);
+    }
+
     #[inline]
     pub fn find_export(&self, fun_atom: u32, arity: u8) -> Option<u32> {
         self.exports.get(&(fun_atom, arity)).copied()
@@ -1987,13 +2006,16 @@ impl ModuleGenerationSlot {
 }
 
 /// Optional NIF `on_load` callback invoked during `erlang:load_nif/2`:
-/// `(module_name, caller_pid, caller_heap, load_info_word) -> Option<Result<(), RawWord>>`.
+/// `(module_name, caller_pid, caller_heap, load_info_word, predecessor_has_nif)
+/// -> Option<Result<(), RawWord>>`. `predecessor_has_nif` is true when the
+/// generation being replaced already has a NIF library, which makes this an upgrade.
 pub type NifOnLoadFn = Arc<
     dyn Fn(
             &str,
             RawWord,
             &mut dreamvm_core_heap::region::RegionOwner,
             RawWord,
+            bool,
         ) -> Option<Result<(), RawWord>>
         + Send
         + Sync,
@@ -2539,13 +2561,20 @@ impl CodeServer {
         caller_pid: RawWord,
         heap: &mut dreamvm_core_heap::region::RegionOwner,
         load_info: RawWord,
+        predecessor_has_nif: bool,
     ) -> Option<Result<(), RawWord>> {
         let hook = self
             .nif_on_load
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()?;
-        hook(module_name, caller_pid, heap, load_info)
+        hook(
+            module_name,
+            caller_pid,
+            heap,
+            load_info,
+            predecessor_has_nif,
+        )
     }
 
     pub fn set_virtual_fs(&self, reader: VirtualReadFn, stat: VirtualStatFn) {
