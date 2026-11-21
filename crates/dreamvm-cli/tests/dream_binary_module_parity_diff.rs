@@ -12,7 +12,9 @@
 //!    (`cleanup_my_data_bm` vs `cleanup_my_data_ac`,
 //!    `erts/emulator/beam/erl_bif_binary.c` `get_binary_match_data`) and raises
 //!    `badarg`. The tag is part of the VALUE even where it is not part of the
-//!    algorithm.
+//!    algorithm. The `Ref` is a magic reference, so `is_reference/1` holds and a
+//!    hand-built `{bm, [<<1>>]}` or a compiled pair passed back to
+//!    `compile_pattern/1` is `badarg`.
 //!
 //! 2. **Nine `binary` functions raised a bare `badarg`.** OTP implements
 //!    `bin_to_list/1,2,3`, `join/2`, `replace/3,4`, `encode_hex/1,2`, and
@@ -160,7 +162,13 @@ compiled_pattern_tags() ->
     io:format("matches_mismatch -> ~p~n", [Try(fun() -> binary:matches(<<1,2,3>>, {ac,BM}) end)]),
     %% A magic ref that is not a compiled pattern at all stays badarg.
     MS = ets:match_spec_compile([{'_',[],['$_']}]),
-    io:format("bm_holds_ms -> ~p~n", [Try(fun() -> binary:match(<<1,2,3>>, {bm,MS}, [{scope,{0,1}}]) end)]).
+    io:format("bm_holds_ms -> ~p~n", [Try(fun() -> binary:match(<<1,2,3>>, {bm,MS}, [{scope,{0,1}}]) end)]),
+    %% The second element is a magic reference; a hand-built pair is not a pattern.
+    io:format("compiled_refs -> ~p~n", [{is_reference(BM), is_reference(AC)}]),
+    io:format("hand_built_bm -> ~p~n", [Try(fun() -> binary:match(<<1,2,3>>, {bm,[<<1>>]}) end)]),
+    io:format("hand_built_ac -> ~p~n", [Try(fun() -> binary:matches(<<1,2,3>>, {ac,[<<1>>,<<2>>]}) end)]),
+    io:format("recompile -> ~p~n", [Try(fun() -> binary:compile_pattern({bm,BM}) end)]),
+    io:format("compiled_in_list -> ~p~n", [Try(fun() -> binary:match(<<1,2,3>>, [{bm,BM}]) end)]).
 
 class({R,_}) -> R;
 class(R) -> R.
@@ -268,6 +276,9 @@ fn dream_binary_module_validation_and_error_info_match_otp() {
         "split_mismatch -> {error,badarg}",
         "matches_mismatch -> {error,badarg}",
         "bm_holds_ms -> {error,badarg}",
+        "compiled_refs -> {true,true}",
+        "hand_built_bm -> {error,badarg}",
+        "recompile -> {error,badarg}",
         "referenced_sizes -> {63,64,1024}",
         "byte_windows -> {145,162,162,{error,badarg},{error,badarg}}",
         "unaligned_whole_bytes -> [true,true,100,true,true,true,true,true,true]",

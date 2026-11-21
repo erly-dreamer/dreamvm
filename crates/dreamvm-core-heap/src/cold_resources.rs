@@ -1257,6 +1257,22 @@ impl SharedColdResourceTable {
         weak.upgrade().map(ColdRef)
     }
 
+    /// Runs `f` on the `MagicRef` payload of `(slot_idx, generation)`, when that slot holds one.
+    #[inline]
+    pub fn with_magic_ref<R>(
+        &self,
+        slot_idx: u32,
+        generation: u32,
+        f: impl FnOnce(&MagicRefPayload) -> R,
+    ) -> Option<R> {
+        let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
+        let guard = self.inner.shards[shard_idx]
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(f(guard.get_magic_ref(local_slot, generation)?))
+    }
+
     #[inline]
     pub fn with_resource<T: Any + Send + Sync + 'static, R>(
         &self,

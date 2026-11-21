@@ -12,6 +12,10 @@ use dreamvm_core_heap::binary::{
     alloc_binary_raw, bitstring_referenced_byte_size_raw, extract_otp_bitstring_raw, read_binary,
     unwrap_bit_window_in_heap,
 };
+use dreamvm_core_heap::cold_resources::{
+    ColdKind, MagicRefPayload, SharedColdResourceTable, alloc_cold_handle_in_heap,
+    read_cold_handle_in_heap,
+};
 use dreamvm_core_heap::region::{HeapMut, TurnRead};
 use dreamvm_core_heap::term_size::{TermWords, otp_term_words};
 use dreamvm_core_word::{
@@ -1670,34 +1674,65 @@ fn cbif_binary_encode_unsigned_2<'call>(
     encode_unsigned_impl(env, args[0].raw(), little)
 }
 
-/// Extracts non-empty whole-byte pattern(s) from `Pattern | [Pattern, ...] | {bm|ac, [Pattern, ...]}`.
-fn extract_patterns(heap: &HeapMut<'_>, atoms: &AtomTable, pat_w: RawWord) -> Option<Vec<Vec<u8>>> {
+/// The program of a `binary:compile_pattern/1` result's magic reference: the patterns
+/// and the tag they were compiled under (`bm` for one, `ac` for several, as
+/// `do_binary_match_compile` in `erl_bif_binary.c` chooses).
+struct CompiledPattern {
+    tag: &'static str,
+    patterns: Vec<Vec<u8>>,
+}
+
+/// `MagicRefPayload::Custom` kind of a [`CompiledPattern`].
+const COMPILED_PATTERN_KIND: u32 = u32::from_be_bytes(*b"bpat");
+
+/// Extracts non-empty whole-byte pattern(s) from `Pattern | [Pattern, ...] | {bm|ac, Ref}`.
+///
+/// A compiled pair is accepted only as `compile_pattern/1` returned it: its second
+/// element is the magic reference, and its tag is the one that reference was compiled
+/// under. OTP's `get_binary_match_data` compares the tag with the magic binary's
+/// destructor, so `{bm, AcRef}` and a hand-built `{bm, [<<"a">>]}` are both `badarg`.
+fn extract_patterns(
+    heap: &HeapMut<'_>,
+    atoms: &AtomTable,
+    resources: &SharedColdResourceTable,
+    pat_w: RawWord,
+) -> Option<Vec<Vec<u8>>> {
+    if (pat_w.0 & TAG_MASK) == TAG_TUPLE {
+        let ts = heap.object_tail(pat_w, TAG_TUPLE)?;
+        if (ts.first()?.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(ts[0].0) != 2 {
+            return None;
+        }
+        let tag = atoms.resolve(ts[1].as_atom()?)?;
+        let id = read_cold_handle_in_heap(heap, ts[2])?;
+        if id.kind != ColdKind::MagicRef {
+            return None;
+        }
+        return resources
+            .with_magic_ref(id.slot_idx, id.generation, |payload| match payload {
+                MagicRefPayload::Custom { kind_tag, data }
+                    if *kind_tag == COMPILED_PATTERN_KIND =>
+                {
+                    data.downcast_ref::<CompiledPattern>()
+                        .filter(|compiled| compiled.tag == tag)
+                        .map(|compiled| compiled.patterns.clone())
+                }
+                _ => None,
+            })
+            .flatten();
+    }
+    extract_raw_patterns(heap, pat_w)
+}
+
+/// A pattern `compile_pattern/1` accepts: one non-empty binary, or a non-empty proper
+/// list of them.
+fn extract_raw_patterns(heap: &HeapMut<'_>, pat_w: RawWord) -> Option<Vec<Vec<u8>>> {
     if let Some(b) = read_whole_binary_bytes(heap, pat_w) {
         if b.is_empty() {
             return None;
         }
         return Some(vec![b]);
     }
-    if (pat_w.0 & TAG_MASK) == TAG_TUPLE {
-        let ts = heap.object_tail(pat_w, TAG_TUPLE)?;
-        if (ts.first()?.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(ts[0].0) != 2 {
-            return None;
-        }
-        // `compile_pattern` mints `bm` for one pattern and `ac` for several; a
-        // compiled pattern used under the other tag is `badarg`.
-        let tag_str = atoms.resolve(ts[1].as_atom()?)?;
-        let pats = extract_pattern_list(heap, ts[2])?;
-        return match (tag_str.as_str(), pats.len()) {
-            ("bm", 1) => Some(pats),
-            ("ac", n) if n > 1 => Some(pats),
-            _ => None,
-        };
-    }
-    extract_pattern_list(heap, pat_w)
-}
-
-fn extract_pattern_list(heap: &HeapMut<'_>, list_w: RawWord) -> Option<Vec<Vec<u8>>> {
-    let items = read_proper_list_words(heap, list_w)?;
+    let items = read_proper_list_words(heap, pat_w)?;
     if items.is_empty() {
         return None;
     }
@@ -1712,21 +1747,24 @@ fn extract_pattern_list(heap: &HeapMut<'_>, list_w: RawWord) -> Option<Vec<Vec<u
     Some(out)
 }
 
+/// `binary:compile_pattern/1`: `{bm, MagicRef}` for one pattern and `{ac, MagicRef}`
+/// for several. A compiled pair is not itself a valid argument.
 fn cbif_binary_compile_pattern_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, args[0].raw()) else {
+    let Some(patterns) = extract_raw_patterns(&env.ctx.heap, args[0].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let tag_atom = env.atoms.intern(if pats.len() == 1 { "bm" } else { "ac" });
-    let mut list = RawWord::nil();
-    for p in pats.iter().rev() {
-        let pb = alloc_binary_raw(&mut env.ctx.heap, p);
-        list = env.ctx.heap.alloc_cons(pb, list);
-    }
-    let tup = env.ctx.heap.alloc_tuple2(RawWord::atom(tag_atom), list);
-    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+    let tag = if patterns.len() == 1 { "bm" } else { "ac" };
+    let cold = env.resources.alloc_magic_ref(MagicRefPayload::Custom {
+        kind_tag: COMPILED_PATTERN_KIND,
+        data: std::sync::Arc::new(CompiledPattern { tag, patterns }),
+    });
+    let reference = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
+    let tag_atom = RawWord::atom(env.atoms.intern(tag));
+    let pair = env.ctx.heap.alloc_tuple2(tag_atom, reference);
+    BifRet::ok(BifVal::from_raw_unchecked_call(pair))
 }
 
 fn parse_scope_bounds(
@@ -1807,7 +1845,7 @@ fn binary_match_impl<'call>(
     let Some(subj) = read_whole_binary_bytes(&env.ctx.heap, subj_w) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, pat_w) else {
+    let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, env.resources, pat_w) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some((start, end)) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj.len(), opts_opt)
@@ -1849,7 +1887,7 @@ fn binary_matches_impl<'call>(
     let Some(subj) = read_whole_binary_bytes(&env.ctx.heap, subj_w) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, pat_w) else {
+    let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, env.resources, pat_w) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some((mut cur, end)) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj.len(), opts_opt)
@@ -1895,7 +1933,7 @@ fn binary_split_impl<'call>(
     let Some(subj) = read_whole_binary_bytes(&env.ctx.heap, subj_w) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, pat_w) else {
+    let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, env.resources, pat_w) else {
         return BifRet::err(BifErr::BadArg);
     };
     let mut global = false;
