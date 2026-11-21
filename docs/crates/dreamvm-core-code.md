@@ -48,6 +48,12 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   failure or unwind, shifts replaced modules from `curr` to `old` on hot
   reload, and exposes `check_process_code` and lingering-process `purge_module`
   reclamation.
+- **Function breakpoints (`breakpoints`).** One record per trace session on
+  each loaded function, as OTP's `GenericBp`: the `global` and `local` call
+  traces with their match specifications, a `meta` trace with its tracer, and
+  the `call_count`, `call_time` and `call_memory` profiles. `CodeServer`
+  applies each `trace_pattern` change to the matched functions and publishes
+  whether any breakpoint exists and whether one acts on every process.
 - **Category attribution.** Module instruction slices and metadata tables are
   allocated via `OriginAlloc<Code>`.
 

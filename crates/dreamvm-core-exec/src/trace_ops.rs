@@ -2883,10 +2883,16 @@ fn meta_tracer_of(
             match read.tuple_arity(bw)? {
                 2 => Some(read.tuple_element_1based(bw, 2)?.raw()).filter(|&w| local(w)),
                 3 if read.tuple_element_1based(bw, 2)?.as_atom()? == erl_tracer => {
-                    // `erl_tracer:enabled/3` removes a tracer state that is no
-                    // local process or port at its first event.
+                    // `trace_info(MFA, meta)` reads the state back as given, and
+                    // `erl_tracer:enabled/3` removes one that is no live local
+                    // process or port at its first event. A compound state is
+                    // kept as removed already.
                     let state = read.tuple_element_1based(bw, 3)?.raw();
-                    Some(if local(state) { state } else { RawWord::nil() })
+                    Some(if state.is_direct_ptr() {
+                        RawWord::nil()
+                    } else {
+                        state
+                    })
                 }
                 _ => None,
             }

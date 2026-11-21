@@ -3008,6 +3008,24 @@ pub fn exec_call_fun_with_kernel<'code>(
     exec_call_fun_impl(env, pc, reds, call_arity, fun_word, is_tail, None, kctx)
 }
 
+/// A fun call entering the lambda at `entry_pc` of `module` hits that
+/// function's breakpoints: OTP's sit in the function's own code, so a fun call
+/// reaches them as a local call does.
+fn lambda_entry_breakpoints(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+    module: &CodeModule,
+    entry_pc: u32,
+) {
+    if crate::trace_ops::breakpoints_armed(env, kctx.as_deref())
+        && let Some(f) = module.find_function_by_entry_pc(entry_pc)
+    {
+        let mfa = (module.name_atom, f.fun_atom, f.arity);
+        let depth = env.call_frames.len() as u32;
+        crate::trace_ops::on_call_breakpoints(env, kctx, mfa, false, depth);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_call_fun_impl<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
@@ -3195,6 +3213,7 @@ fn exec_call_fun_impl<'code>(
                 saved_count: 0,
             });
         }
+        lambda_entry_breakpoints(env, kctx, target_mod, lam.entry_pc);
         if target_mod_id != *env.active_mod_id {
             env.enter_module(target_mod);
             *env.active_mod_id = target_mod_id;
@@ -3288,6 +3307,7 @@ fn exec_call_fun_impl<'code>(
                 saved_count: 0,
             });
         }
+        lambda_entry_breakpoints(env, kctx, target_mod, lam.entry_pc);
         if mod_id != *env.active_mod_id {
             env.enter_module(target_mod);
             *env.active_mod_id = mod_id;
@@ -3344,6 +3364,7 @@ fn exec_call_fun_impl<'code>(
             saved_count: 0,
         });
     }
+    lambda_entry_breakpoints(env, kctx, target_mod, lam.entry_pc);
     if target_mod_id != *env.active_mod_id {
         env.enter_module(target_mod);
         *env.active_mod_id = target_mod_id;
