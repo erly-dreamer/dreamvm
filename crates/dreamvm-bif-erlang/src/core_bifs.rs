@@ -1043,6 +1043,45 @@ fn impl_erlang_is_builtin_3<'call>(
     call.return_atom_str(if yes { "true" } else { "false" })
 }
 
+/// An atom as `erlang:display/1` prints it (`print_atom_name` in
+/// `erl_printf_term.c`): bare when it starts with a Latin-1 lowercase letter and
+/// continues with Latin-1 alphanumerics or `_`, quoted otherwise, with control
+/// characters escaped.
+fn display_atom(name: &str) -> String {
+    fn lower(c: char) -> bool {
+        c.is_ascii_lowercase() || (('\u{df}'..='\u{ff}').contains(&c) && c != '\u{f7}')
+    }
+    fn upper(c: char) -> bool {
+        c.is_ascii_uppercase() || (('\u{c0}'..='\u{de}').contains(&c) && c != '\u{d7}')
+    }
+    let mut chars = name.chars();
+    let bare = chars.next().is_some_and(lower)
+        && chars.all(|c| c.is_ascii_digit() || lower(c) || upper(c) || c == '_');
+    if bare {
+        return name.to_owned();
+    }
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('\'');
+    for c in name.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{b}' => out.push_str("\\v"),
+            c if (c as u32) < 32 || (128..=159).contains(&(c as u32)) => {
+                out.push_str(&format!("\\{:03o}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 fn format_term_simple(term: CompatTermRef<'_>, depth: usize) -> String {
     if depth > 16 {
         return "...".to_owned();
@@ -1051,7 +1090,7 @@ fn format_term_simple(term: CompatTermRef<'_>, depth: usize) -> String {
         return "[]".to_owned();
     }
     if let Some(a) = term.as_atom_str() {
-        return a;
+        return display_atom(&a);
     }
     if let Some(i) = term.as_i64() {
         return i.to_string();

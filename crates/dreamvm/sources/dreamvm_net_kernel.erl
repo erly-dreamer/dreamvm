@@ -173,6 +173,10 @@ init({start, Opts}) ->
     process_flag(trap_exit, true),
     case start_native(Opts) of
         ok ->
+            %% A `-setcookie Node Cookie` for the name just taken becomes our
+            %% cookie, as `net_kernel` syncs it once the node is named
+            %% (`net_kernel.erl:2611`, `net_kernel.erl:2668`).
+            auth:sync_cookie(),
             case Opts of
                 #{supervisor := net_sup_dynamic} -> {ok, dynamic};
                 _ -> {ok, static}
@@ -233,25 +237,29 @@ handle_call({new_ticktime, Ticktime, TransitionPeriod}, _From, State) ->
 handle_call(nodename, _From, State) ->
     {reply, node(), State};
 %% `net_kernel:get_state()` (OTP `lib/kernel/src/net_kernel.erl:1322`) reports
-%% the node's static/dynamic naming state as a map. `name_type` follows
-%% `erts_internal:dynamic_node_name/0`; `name` is `node()` and `name_domain`
-%% follows the `-name` (longnames) vs `-sname` (shortnames) flag via the
-%% interp-intercepted `net_kernel:longnames/0`. That function reads the init
-%% flags rather than calling this gen_server, so there is no re-entrant call.
-%%
-%% OTP reference: `net_kernel.erl:1322` handle_call(get_state, ...).
+%% the node's naming state as a map. `started` is `static` under the `net_sup`
+%% of a `-sname`/`-name` boot and `dynamic` otherwise; `name_type` and `name`
+%% follow `erts_internal:dynamic_node_name/0`. `name_domain` follows the `-name`
+%% (longnames) vs `-sname` (shortnames) flag via the interp-intercepted
+%% `net_kernel:longnames/0`, which reads the init flags rather than calling this
+%% gen_server, so there is no re-entrant call.
 handle_call(get_state, _From, State) ->
+    Started = case State of
+                  dynamic -> dynamic;
+                  _ -> static
+              end,
+    {NameType, Name} = case {erts_internal:dynamic_node_name(), node()} of
+                           {false, Node} -> {static, Node};
+                           {true, nonode@nohost} -> {dynamic, undefined};
+                           {true, Node} -> {dynamic, Node}
+                       end,
     NameDomain = case net_kernel:longnames() of
                      true -> longnames;
                      _ -> shortnames
                  end,
-    NameType = case erts_internal:dynamic_node_name() of
-                   true -> dynamic;
-                   false -> static
-               end,
-    Return = #{started => NameType,
+    Return = #{started => Started,
                name_type => NameType,
-               name => node(),
+               name => Name,
                name_domain => NameDomain},
     {reply, Return, State};
 handle_call(_Req, _From, State) ->
