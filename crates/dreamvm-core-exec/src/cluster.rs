@@ -2083,7 +2083,7 @@ pub fn try_eval_kernel_bif<'code>(
                                              cold_suspended: &mut Option<
                 Box<dreamvm_core_actor::ColdSuspendedState, OriginAlloc<Processes>>,
             >,
-                                             resolved_local_target: Option<RawWord>|
+                                             reply_demonitor_target: Option<RawWord>|
              -> u64 {
                 if alias_mode != 0 {
                     let (sched_id, _, slot_idx) = self_pid.as_pid().unwrap_or((0, 1, 0));
@@ -2094,8 +2094,10 @@ pub fn try_eval_kernel_bif<'code>(
                     if alias_mode == 1 {
                         cold.explicit_unalias_aliases.push(ref_id);
                     }
+                    // A reply through a `reply_demonitor` alias demonitors this target:
+                    // a local pid, or `NIL` for a monitor on another node.
                     if alias_mode == 3
-                        && let Some(target) = resolved_local_target
+                        && let Some(target) = reply_demonitor_target
                         && target != self_pid
                     {
                         cold.monitor_reply_demonitor.push((ref_id, target));
@@ -2136,7 +2138,8 @@ pub fn try_eval_kernel_bif<'code>(
                 )));
             }
             if is_ext_pid {
-                let mon_ref_id = alloc_mon_or_alias_ref_id(env.self_pid, env.cold_suspended, None);
+                let mon_ref_id =
+                    alloc_mon_or_alias_ref_id(env.self_pid, env.cold_suspended, Some(RawWord::NIL));
                 if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                     if let Err(err_a) = subs.dist_monitor_remote(
                         env.self_pid,
@@ -2229,8 +2232,11 @@ pub fn try_eval_kernel_bif<'code>(
                                 RawWord::atom(ATOM_BADARG),
                             )));
                         }
-                        let mon_ref_id =
-                            alloc_mon_or_alias_ref_id(env.self_pid, env.cold_suspended, None);
+                        let mon_ref_id = alloc_mon_or_alias_ref_id(
+                            env.self_pid,
+                            env.cold_suspended,
+                            Some(RawWord::NIL),
+                        );
                         if let Err(err_a) = subs.dist_monitor_remote(
                             env.self_pid,
                             raw_target,
@@ -9718,13 +9724,20 @@ impl SchedulerShard {
                 target,
                 monitor_ref,
             } => {
-                let _ = self.route_signal(
-                    target,
-                    SignalEnvelope::Demonitor {
-                        observer: from_pid,
-                        monitor_ref,
-                    },
-                );
+                // `NIL` stands for a monitor of a process on another node.
+                if target == RawWord::NIL {
+                    if let Some(subs) = self.dir.subsystems() {
+                        subs.dist_demonitor_remote(from_pid, monitor_ref);
+                    }
+                } else {
+                    let _ = self.route_signal(
+                        target,
+                        SignalEnvelope::Demonitor {
+                            observer: from_pid,
+                            monitor_ref,
+                        },
+                    );
+                }
             }
             KernelTurnEvent::Exit {
                 target,

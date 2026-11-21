@@ -4183,14 +4183,23 @@ pub fn fold_signal_into_actor(
             if !accepted {
                 return SignalFoldResult::KeepRunning { woke: false };
             }
-            if let Some(target_pid) = auto_demon_target {
-                let _ = dir.send_signal(
-                    target_pid,
-                    SignalEnvelope::Demonitor {
-                        observer: actor.hot.pid,
-                        monitor_ref: alias_ref,
-                    },
-                );
+            match auto_demon_target {
+                // A monitor of a process on another node.
+                Some(RawWord::NIL) => {
+                    if let Some(subs) = dir.subsystems() {
+                        subs.dist_demonitor_remote(actor.hot.pid, alias_ref);
+                    }
+                }
+                Some(target_pid) => {
+                    let _ = dir.send_signal(
+                        target_pid,
+                        SignalEnvelope::Demonitor {
+                            observer: actor.hot.pid,
+                            monitor_ref: alias_ref,
+                        },
+                    );
+                }
+                None => {}
             }
             let msg_word = actor.materialize_message(payload);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
