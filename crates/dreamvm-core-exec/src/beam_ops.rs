@@ -9601,42 +9601,37 @@ fn decode_filename_string(
     walk_chars(heap, w, &mut out, 0).then_some(out)
 }
 
+/// Flattens iodata to bytes, `None` when `w` is not iodata. Lists of any length
+/// and nesting are accepted: the walk keeps the tails still to visit on a stack.
 pub(crate) fn collect_iodata_turn(heap: &RegionOwner, w: RawWord) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    fn walk(heap: &RegionOwner, cur: RawWord, out: &mut Vec<u8>, depth: usize) -> bool {
-        if depth > 8192 {
-            return false;
-        }
-        if cur.is_nil() {
-            return true;
-        }
-        if let Some(bytes) = read_binary_bytes_turn(heap, cur) {
-            out.extend_from_slice(&bytes);
-            return true;
-        }
-        let Some((h, t)) = heap
-            .with_turn_read(cur, |r, bw| {
-                let (hd, tl) = r.as_cons(bw)?;
-                Some((hd.raw(), tl.raw()))
-            })
-            .flatten()
-        else {
-            return false;
-        };
-        if let Some(b) = h.as_small() {
-            if !(0..=255).contains(&b) {
-                return false;
-            }
-            out.push(b as u8);
-        } else if !walk(heap, h, out, depth + 1) {
-            return false;
-        }
-        walk(heap, t, out, depth + 1)
-    }
     if let Some(bytes) = read_binary_bytes_turn(heap, w) {
         return Some(bytes);
     }
-    walk(heap, w, &mut out, 0).then_some(out)
+    let mut out = Vec::new();
+    let mut pending = vec![w];
+    while let Some(mut cur) = pending.pop() {
+        while !cur.is_nil() {
+            if let Some(bytes) = read_binary_bytes_turn(heap, cur) {
+                out.extend_from_slice(&bytes);
+                break;
+            }
+            let (h, t) = heap
+                .with_turn_read(cur, |r, bw| {
+                    let (hd, tl) = r.as_cons(bw)?;
+                    Some((hd.raw(), tl.raw()))
+                })
+                .flatten()?;
+            if let Some(b) = h.as_small() {
+                out.push(u8::try_from(b).ok()?);
+                cur = t;
+            } else {
+                // A nested head is flattened before the rest of this list.
+                pending.push(t);
+                cur = h;
+            }
+        }
+    }
+    Some(out)
 }
 
 fn eval_load_binary_bif(
@@ -11654,7 +11649,10 @@ fn try_eval_host_boot_bif(
 /// does before it gives up on an empty queue (`erts_proc_sig_receive_helper`). A
 /// message a port delivered during the caller's own `port_control/3` is then seen by
 /// an `after 0` that follows.
-pub fn has_unreceived_signals(kctx: Option<&crate::cluster::KernelTurnCtx<'_>>, pid: RawWord) -> bool {
+pub fn has_unreceived_signals(
+    kctx: Option<&crate::cluster::KernelTurnCtx<'_>>,
+    pid: RawWord,
+) -> bool {
     kctx.and_then(|k| k.dir.slot_for_pid(pid))
         .is_some_and(|slot| slot.has_pending_signals())
 }
