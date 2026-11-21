@@ -316,13 +316,14 @@ impl RegionOwner {
     /// fragments: no copy is shared, within the message or with any other. Returns the
     /// message, itself copied if it was such a reference.
     ///
-    /// A copy is newer than the object that names it, the reverse of how terms are
-    /// built, so it goes where the next minor collection cannot leave it behind: the
-    /// old heap, for an old object or a young one mature enough to be promoted.
+    /// The copies go to the old heap. A copy is newer than the object that names it,
+    /// the reverse of how terms are built, so a young heap is no place for it: a minor
+    /// collection could promote the message and leave the copy behind. Like OTP's
+    /// fragments, the copies add to the process's memory until a full sweep.
     pub fn copy_message_literals(&mut self, root: RawWord, area: &ActiveLiteralArea) -> RawWord {
         let src = LiteralSource::of_area(area);
         if area.contains(root) {
-            return copy_literal_term(self, CopyTarget::Young { charge: false }, src, root, None);
+            return copy_literal_term(self, CopyTarget::Old, src, root, None);
         }
         let mut fields: Vec<(usize, usize)> = Vec::new();
         reachable_fields(self, &[root], |space, idx, field| {
@@ -332,14 +333,12 @@ impl RegionOwner {
             true
         });
         for (space, idx) in fields {
-            let (target, field) = if space == SPACE_OLD {
-                (CopyTarget::Old, self.old[idx])
-            } else if idx < self.young_mature_limit {
-                (CopyTarget::Old, self.young[idx])
+            let slot = if space == SPACE_OLD {
+                &self.old[idx]
             } else {
-                (CopyTarget::Young { charge: false }, self.young[idx])
+                &self.young[idx]
             };
-            let copy = copy_literal_term(self, target, src, field, None);
+            let copy = copy_literal_term(self, CopyTarget::Old, src, *slot, None);
             if space == SPACE_OLD {
                 self.old[idx] = copy;
             } else {
@@ -454,7 +453,7 @@ mod tests {
         let msg = heap.copy_message_literals(msg, &area);
         let idx = msg.ptr_index();
         let (a, b) = (heap.young[idx + 1], heap.young[idx + 2]);
-        assert_eq!(a.ptr_space(), SPACE_YOUNG);
+        assert_eq!(a.ptr_space(), SPACE_OLD);
         assert_ne!(a, b, "each reference gets its own copy");
         assert!(!heap.references_literal_area(&[msg], &area));
     }

@@ -28,9 +28,7 @@ use dreamvm_core_code::{
     FAULT_UNCAUGHT_EXCEPTION, MAX_ARG, NUM_F_REGS,
 };
 use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
-use dreamvm_core_heap::literal_release::{
-    CLA_SCAN_WORDS_PER_RED, CopyTarget, LiteralSource, copy_literal_term,
-};
+use dreamvm_core_heap::literal_release::CLA_SCAN_WORDS_PER_RED;
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
 use dreamvm_core_heap::term_size::{TermWords, otp_term_words};
@@ -12985,10 +12983,11 @@ fn answer_copy_literals(
     survived
 }
 
-/// The unread messages' part of `handle_cla`: an on-heap queue holds its messages on
-/// the heap, where the collection copies what they name, except a message that is a
-/// literal itself, which gets a flat copy of its own; an off-heap queue's messages each
-/// get flat copies of every reference they hold.
+/// The unread messages' part of `handle_cla`. An on-heap queue's messages live on the
+/// heap, where the copy-literals collection copies what they name, except a message
+/// that is a literal itself, which gets a flat copy of its own; each off-heap queue
+/// message gets flat copies of every reference it holds, as OTP copies them into the
+/// message's heap fragments ([`RegionOwner::copy_message_literals`]).
 fn copy_unread_message_literals(
     env: &mut InterpTurnEnv<'_, '_>,
     area: &ActiveLiteralArea,
@@ -12997,16 +12996,10 @@ fn copy_unread_message_literals(
     let mut roots = GcRoots::gather(env);
     let mut changed = false;
     for entry in roots.mailbox_mut() {
-        let copy = if off_heap_queue {
+        let copy = if off_heap_queue || area.contains(*entry) {
             env.heap.copy_message_literals(*entry, area)
         } else {
-            copy_literal_term(
-                env.heap,
-                CopyTarget::Young { charge: false },
-                LiteralSource::of_area(area),
-                *entry,
-                None,
-            )
+            *entry
         };
         changed |= copy != *entry;
         *entry = copy;
