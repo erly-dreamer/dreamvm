@@ -61,8 +61,9 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
 - **Pending distribution entries (`dist_entries`).** The per-VM state behind
   `erts_internal:new_connection/1` and `abort_pending_connection/2`: a node's
   entry is idle or pending under a connection id, and a dist handle
-  `{ConnId, Ref}` resolves against it. The `dist_ctrl_*` BIFs in
-  `dreamvm-bif-erlang` read the same table.
+  `{ConnId, Ref}` resolves against it. The state lives in the VM's
+  `NodeIdentityTable` (reached through its atom table), so it ends with the
+  VM. The `dist_ctrl_*` BIFs in `dreamvm-bif-erlang` read the same table.
 - **Zero-cost Rustler `0.37.4` bridge (`nif_rustler_bridge`).** Implements
   Rustler-compatible `Env<'a>`, `Term<'a>` (16-byte `Copy`), `OwnedEnv`
   (backed by a `SPACE_DETACHED` `DetachedArena`), `NewBinary`,

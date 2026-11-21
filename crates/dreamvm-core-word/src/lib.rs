@@ -751,6 +751,18 @@ pub struct NodeIdentityTable {
     /// This VM's own node name and creation, which local pids, ports and references
     /// name implicitly. Term order compares it with remote nodes (`CMP_NODES`).
     local: RwLock<Option<(String, u32)>>,
+    /// The connection state of each peer's distribution entry, by node atom.
+    dist_entries: std::sync::Mutex<HashMap<u32, DistEntry>>,
+}
+
+/// One peer's distribution entry, as `erts_internal:new_connection/1` and
+/// `abort_pending_connection/2` move it (`erl_node_tables.c`, `dist.c`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DistEntry {
+    /// The entry's current connection id.
+    pub conn_id: u32,
+    /// Whether a connection attempt under `conn_id` is pending.
+    pub pending: bool,
 }
 
 #[derive(Default)]
@@ -797,6 +809,11 @@ impl NodeIdentityTable {
     /// The node name and creation this VM runs under, once recorded.
     pub fn local(&self) -> Option<(String, u32)> {
         self.local.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Runs `f` on this VM's distribution entries, by node atom.
+    pub fn with_dist_entries<R>(&self, f: impl FnOnce(&mut HashMap<u32, DistEntry>) -> R) -> R {
+        f(&mut self.dist_entries.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 

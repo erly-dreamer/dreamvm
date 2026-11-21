@@ -12,16 +12,15 @@
 //! pending: no Erlang process can become the dist controller
 //! (`erts_internal:create_dist_channel/3` needs OTP's own `net_kernel`, which
 //! DREAM does not run). The state here is exactly the pending half of the
-//! entry, kept per VM.
+//! entry, kept in the VM's node table, so it ends with the VM.
 //!
 //! A handle's reference is a local reference whose id carries
 //! [`DIST_ENTRY_REF_FLAG`] and the node's atom id, so the same node always
 //! yields the same reference, as it does in OTP.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, PoisonError};
 
-use dreamvm_core_word::AtomTable;
+use dreamvm_core_word::{AtomTable, DistEntry};
 
 /// Marks a local-reference id as naming a distribution entry. The low 32 bits
 /// hold the node's atom id. Ordinary reference ids stay far below this bit.
@@ -39,26 +38,13 @@ pub struct DhandleEntry {
     pub current: bool,
 }
 
-#[derive(Default)]
-struct Entry {
-    conn_id: u32,
-    pending: bool,
-}
-
-#[derive(Default)]
-struct VmEntries {
-    by_node: HashMap<u32, Entry>,
-}
-
-/// One table per VM, keyed by its atom table: every BIF call reaches it and
-/// every VM owns exactly one.
-static ENTRIES: LazyLock<Mutex<HashMap<usize, VmEntries>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn with_vm<R>(atoms: &AtomTable, f: impl FnOnce(&mut VmEntries) -> R) -> R {
-    let key = core::ptr::from_ref(atoms) as usize;
-    let mut tables = ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
-    f(tables.entry(key).or_default())
+/// Runs `f` on the entries of the VM `atoms` belongs to, which its node table
+/// holds. A VM without a node table keeps no entries between calls.
+fn with_vm<R>(atoms: &AtomTable, f: impl FnOnce(&mut HashMap<u32, DistEntry>) -> R) -> R {
+    match atoms.node_table() {
+        Some(nodes) => nodes.with_dist_entries(f),
+        None => f(&mut HashMap::new()),
+    }
 }
 
 /// OTP's `is_node_name`: `name@host`, each side non-empty, the name made of
@@ -92,7 +78,7 @@ fn node_of_ref(ref_id: u64) -> Option<u32> {
 /// connection id.
 pub fn new_connection(atoms: &AtomTable, node_atom: u32) -> (u32, u64) {
     with_vm(atoms, |vm| {
-        let entry = vm.by_node.entry(node_atom).or_default();
+        let entry = vm.entry(node_atom).or_default();
         if !entry.pending {
             entry.conn_id = (entry.conn_id + 1) & CONN_ID_MASK;
             entry.pending = true;
@@ -106,7 +92,7 @@ pub fn new_connection(atoms: &AtomTable, node_atom: u32) -> (u32, u64) {
 pub fn resolve_dhandle(atoms: &AtomTable, conn_id: u32, ref_id: u64) -> Option<DhandleEntry> {
     let node_atom = node_of_ref(ref_id)?;
     with_vm(atoms, |vm| {
-        vm.by_node.get(&node_atom).map(|entry| DhandleEntry {
+        vm.get(&node_atom).map(|entry| DhandleEntry {
             node_atom,
             current: entry.conn_id == conn_id,
         })
@@ -124,7 +110,7 @@ pub fn abort_pending(atoms: &AtomTable, node_atom: u32, conn_id: u32, ref_id: u6
         return false;
     }
     with_vm(atoms, |vm| {
-        if let Some(entry) = vm.by_node.get_mut(&node_atom)
+        if let Some(entry) = vm.get_mut(&node_atom)
             && entry.conn_id == conn_id
         {
             entry.pending = false;
@@ -136,6 +122,17 @@ pub fn abort_pending(atoms: &AtomTable, node_atom: u32, conn_id: u32, ref_id: u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::Arc;
+
+    use dreamvm_core_word::NodeIdentityTable;
+
+    /// A VM's atom table with its node table attached.
+    fn vm_atoms() -> AtomTable {
+        let atoms = AtomTable::with_bootstrap();
+        atoms.attach_node_table(Arc::new(NodeIdentityTable::new()));
+        atoms
+    }
 
     #[test]
     fn node_names_follow_otp() {
@@ -149,7 +146,7 @@ mod tests {
 
     #[test]
     fn an_attempt_stays_pending_until_aborted_then_gets_a_new_id() {
-        let atoms = AtomTable::with_bootstrap();
+        let atoms = vm_atoms();
         let node = atoms.intern("a@nowhere");
         let (first, reference) = new_connection(&atoms, node);
         assert_eq!(new_connection(&atoms, node), (first, reference));
@@ -172,7 +169,7 @@ mod tests {
 
     #[test]
     fn handles_for_other_nodes_or_unknown_references_do_not_resolve() {
-        let atoms = AtomTable::with_bootstrap();
+        let atoms = vm_atoms();
         let a = atoms.intern("a@nowhere");
         let b = atoms.intern("b@nowhere");
         let (conn, reference) = new_connection(&atoms, a);
@@ -183,11 +180,23 @@ mod tests {
 
     #[test]
     fn each_vm_has_its_own_entries() {
-        let (one, two) = (AtomTable::with_bootstrap(), AtomTable::with_bootstrap());
+        let (one, two) = (vm_atoms(), vm_atoms());
         let node = one.intern("a@nowhere");
         let node_in_two = two.intern("a@nowhere");
         let (conn, reference) = new_connection(&one, node);
         assert!(resolve_dhandle(&two, conn, reference).is_none());
         assert_eq!(new_connection(&two, node_in_two).0, 1);
+    }
+
+    #[test]
+    fn a_vm_s_entries_end_with_it() {
+        let first = vm_atoms();
+        let node = first.intern("a@nowhere");
+        let _ = new_connection(&first, node);
+        drop(first);
+        // A later VM starts from idle entries, wherever its tables are placed.
+        let later = vm_atoms();
+        let node = later.intern("a@nowhere");
+        assert_eq!(new_connection(&later, node).0, 1);
     }
 }

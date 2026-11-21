@@ -66,7 +66,9 @@ buffers, scheduler, I/O, or bytecode decoder.
   Work that snapshots, restores, or isolates a VM must not assume reference
   ids restart or stay dense per VM.
   `NodeIdentityTable` maps remote `(node_name, creation)` pairs to compact
-  `NodeSlot(u32)` handles without allocating cold slots.
+  `NodeSlot(u32)` handles without allocating cold slots. It also holds each peer's
+  `DistEntry` (connection id and pending state, as OTP's `erl_node_tables`
+  does), so that state ends with the VM.
 - **Canonical `erly-symbols` bridge (`erly_bridge`, [ADR 0004](../decisions/0004-identity-types-live-once.md)).**
   Bidirectional conversions between `RawWord` / `AtomTable` /
   `NodeIdentityTable` and `erly_symbols::{Atom, Pid, Port, Ref, NodeName, Mfa}`:
