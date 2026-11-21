@@ -131,9 +131,9 @@ pub use homes::{
     BeamApplyRequest, BeamDecode, BeamEncode, BoundaryOutcome, CallAction, CastAction,
     FiberCoroutine, FiberCtx, FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute,
     MigrationError, PendingRequest, ProcessEffect, RequestCancelCell, RetiredRequest, SentTo,
-    ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep, SpawnRefusal, SuspendedContinuation,
-    ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadTierPool,
-    TypedGenServer, decode_from_owner, rust_panic_exit_reason,
+    ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep, Sleep, SpawnRefusal,
+    SuspendedContinuation, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect,
+    ThreadPermit, ThreadTierPool, TypedGenServer, decode_from_owner, rust_panic_exit_reason,
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CopyLiteralsPhase,
@@ -1111,6 +1111,8 @@ pub struct PendingGcTrace {
     pub tracer: RawWord,
     pub tag: u32,
     pub info: [u64; 12],
+    /// The scheduler a `scheduler_id` tracer is told, read with the stamp.
+    pub scheduler: Option<u32>,
     /// Read when the collection reported it, so a later message keeps its place
     /// among the process's other trace events.
     pub stamp: Option<TraceStamp>,
@@ -1201,6 +1203,8 @@ pub mod actor_trace_flags {
     /// match spec still runs and may clear it. It is not an active flag, so it alone
     /// does not keep a process traced.
     pub const TF_SILENT: u32 = 1 << 17;
+    /// `scheduler_id`: each trace message carries the scheduler that made it.
+    pub const TF_SCHED_NO: u32 = 1 << 18;
     /// The flags behind a process's `in` and `out` events.
     pub const TF_SCHED_MASK: u32 = TF_RUNNING | TF_RUNNING_PROCS;
     /// The four spawn- and link-inheritance flags.
@@ -1217,7 +1221,7 @@ pub mod actor_trace_flags {
         | TF_RUNNING_PROCS;
     /// Every flag one session's entry on a process can hold, which destroying
     /// the session clears.
-    pub const TF_SESSION_MASK: u32 = TF_ACTIVE_MASK | TF_INHERIT_MASK | TF_RETURN_TO | TF_TS_MASK;
+    pub const TF_SESSION_MASK: u32 = u32::MAX;
 }
 
 /// OTP `seq_trace` token flag bits (`erlang:seq_trace/2`).

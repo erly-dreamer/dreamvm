@@ -27,6 +27,8 @@ pub mod flags {
     pub const SEND: u32 = 1 << 4;
     pub const RECEIVE: u32 = 1 << 5;
     pub const SCHED_PORTS: u32 = 1 << 20;
+    /// `scheduler_id` (`F_TRACE_SCHED_NO`).
+    pub const SCHED_NO: u32 = 1 << 23;
     pub const PORTS: u32 = 1 << 22;
 }
 
@@ -142,6 +144,20 @@ impl PortTraceEvent {
         })
     }
 
+    /// The scheduler running the port's work: this thread's, or for work a host
+    /// thread does, that of the process the event names (the port's owner or
+    /// the caller), where OTP runs it on the port's run queue.
+    fn scheduler(&self) -> u32 {
+        crate::kernel::scheduler_thread::current()
+            .or_else(|| {
+                self.args.iter().find_map(|a| match a {
+                    DetachedTerm::Immediate(w) => w.as_pid().map(|(s, _, _)| u32::from(s) + 1),
+                    _ => None,
+                })
+            })
+            .unwrap_or(1)
+    }
+
     /// Marks a `send` of inbound data, which is not traced once its receiver
     /// has exited.
     #[must_use]
@@ -192,6 +208,9 @@ impl PortTraceEvent {
             };
             let mut elems = vec![RawWord::atom(head), self.port, RawWord::atom(self.what)];
             elems.extend(self.args.iter().map(|a| a.materialize_into(&mut owner)));
+            if t.flags & flags::SCHED_NO != 0 {
+                elems.push(RawWord::small(i64::from(self.scheduler())));
+            }
             if let Some(kind) = ts {
                 elems.push(alloc_trace_ts(&mut owner, kind));
             }

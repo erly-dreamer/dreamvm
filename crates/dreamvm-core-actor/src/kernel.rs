@@ -1379,6 +1379,29 @@ pub struct ShardStatistics {
     msacc_sleep_ns: AtomicU64,
 }
 
+/// Which scheduler this thread is, for a `scheduler_id` trace flag
+/// (`erts_get_scheduler_id`): the 1-based id on a scheduler thread, none on any
+/// other.
+pub mod scheduler_thread {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ID: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// Marks this thread as scheduler `id` (1-based).
+    pub fn enter(id: u32) {
+        ID.with(|cell| cell.set(id));
+    }
+
+    /// This thread's scheduler id, or `None` off the schedulers.
+    #[must_use]
+    pub fn current() -> Option<u32> {
+        let id = ID.with(Cell::get);
+        (id != 0).then_some(id)
+    }
+}
+
 /// Microstate accounting for the process turn running on this thread.
 ///
 /// A scheduler arms it at the start of a turn while

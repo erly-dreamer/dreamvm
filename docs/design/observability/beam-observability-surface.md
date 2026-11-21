@@ -260,8 +260,13 @@ backlog](../../process/backlog.md). The limits that affect this design are:
   with `running` or `running_procs` reports `in` and `out` with the function it
   is in at each turn, and with `exiting` it reports `out_exited` last. A process
   that is killed while it waits is scheduled in first. A yielding BIF does not
-  yet name itself in these events. The `running_ports` and `scheduler_id` flags
-  are stored and read back without their corresponding event behavior.
+  yet name itself in these events. With `scheduler_id`, every trace message
+  carries the scheduler that made it, after any match-spec result and before
+  the timestamp, and a tracer module receives it as `scheduler_id` in its
+  options map. A process's scheduler is its home; a port's is that of the
+  scheduler thread running the port signal, or for work a host thread does,
+  that of the process the event names. The `running_ports` flag is stored and
+  read back without its event behavior.
 - Custom meta tracer modules use the mandatory `enabled/3` and `trace/5`
   callbacks. The optional meta callback ABI has no accepted compatibility
   proof yet.

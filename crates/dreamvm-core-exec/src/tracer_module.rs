@@ -275,11 +275,17 @@ pub(crate) fn deliver(
         return;
     };
     let with_ts = kind.as_str() == "trace_ts";
-    let end = if with_ts {
-        elements.len() - 1
-    } else {
-        elements.len()
-    };
+    // A `scheduler_id` tracee's message carries its scheduler before the
+    // timestamp; a tracer module gets it in the options map instead.
+    let with_sched = !tracer.meta
+        && dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracee(tracer.session, event_tracee)
+            .is_some_and(|t| t.flags & actor_trace_flags::TF_SCHED_NO != 0);
+    let end = elements.len() - usize::from(with_ts) - usize::from(with_sched);
+    let scheduler = with_sched.then(|| elements[end]);
     let rest = elements.get(3..end).unwrap_or(&[]);
     if rest.is_empty() {
         return;
@@ -303,6 +309,9 @@ pub(crate) fn deliver(
             "extra"
         };
         options.push((key, extra));
+    }
+    if let Some(id) = scheduler {
+        options.push(("scheduler_id", id));
     }
     if with_ts && let Some(&ts) = elements.last() {
         options.push((

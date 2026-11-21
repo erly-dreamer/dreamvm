@@ -103,17 +103,37 @@ pub(crate) fn build_trace_detached_on_owner(
     tag_and_rest: &[RawWord],
 ) -> DetachedTerm {
     let stamp = take_trace_stamp(trace_flags);
-    build_stamped_trace(owner, atoms, tracee_pid, stamp, tag_and_rest)
+    let scheduler = scheduler_of(trace_flags, tracee_pid);
+    build_stamped_trace(owner, atoms, tracee_pid, stamp, scheduler, tag_and_rest)
 }
 
-/// `{trace, Pid, Tag, ...}`, or `{trace_ts, ..., Ts}` with `stamp`.
+/// The scheduler a `scheduler_id` tracer of `tracee` is told: the one the
+/// process runs on, its home (`erts_get_scheduler_id`).
+fn scheduler_of(trace_flags: u32, tracee: RawWord) -> Option<u32> {
+    (trace_flags & actor_trace_flags::TF_SCHED_NO != 0).then(|| {
+        tracee
+            .as_pid()
+            .map(|(sched, _, _)| u32::from(sched) + 1)
+            .or_else(dreamvm_core_actor::kernel::scheduler_thread::current)
+            .unwrap_or(1)
+    })
+}
+
+/// `{trace, Pid, Tag, ...}`, then the `scheduler`, then `{trace_ts, ..., Ts}`
+/// with `stamp` (the order `erl_tracer`'s `trace/5` builds).
 fn build_stamped_trace(
     owner: &mut RegionOwner,
     atoms: &AtomTable,
     tracee_pid: RawWord,
     stamp: Option<dreamvm_core_actor::TraceStamp>,
+    scheduler: Option<u32>,
     tag_and_rest: &[RawWord],
 ) -> DetachedTerm {
+    let mut rest = tag_and_rest.to_vec();
+    if let Some(id) = scheduler {
+        rest.push(RawWord::small(i64::from(id)));
+    }
+    let tag_and_rest = rest.as_slice();
     let ts_opt = stamp.map(|s| s.alloc(owner));
     let head_atom = if ts_opt.is_some() {
         atoms.intern("trace_ts")
@@ -601,6 +621,7 @@ pub(crate) fn record_gc_trace_info(
                 tracer,
                 tag,
                 info,
+                scheduler: scheduler_of(trace_flags, env.self_pid),
                 stamp: take_trace_stamp(trace_flags),
             });
     }
@@ -645,6 +666,7 @@ pub fn take_gc_traces(
             atoms,
             tracee,
             ev.stamp,
+            ev.scheduler,
             &[RawWord::atom(ev.tag), list],
         );
         out.push((ev.tracer, payload));
@@ -2757,11 +2779,40 @@ fn eval_erlang_trace(
                 ));
             };
             otp_mask |= bit;
-            let flag = trace_flag_mask(name.as_str());
-            if (flag & actor_trace_flags::TF_TS_MASK) != 0 && name != "all" {
-                mask = (mask & !actor_trace_flags::TF_TS_MASK) | flag;
-            } else {
-                mask |= flag;
+            match name.as_str() {
+                "call" => mask |= actor_trace_flags::TF_CALL,
+                "arity" => mask |= actor_trace_flags::TF_ARITY,
+                "return_to" => mask |= actor_trace_flags::TF_RETURN_TO,
+                "procs" => mask |= actor_trace_flags::TF_PROCS,
+                "exiting" => mask |= actor_trace_flags::TF_EXITING,
+                "send" => mask |= actor_trace_flags::TF_SEND,
+                "receive" => mask |= actor_trace_flags::TF_RECEIVE,
+                "garbage_collection" => mask |= actor_trace_flags::TF_GARBAGE_COLLECTION,
+                "running" => mask |= actor_trace_flags::TF_RUNNING,
+                "running_procs" => mask |= actor_trace_flags::TF_RUNNING_PROCS,
+                "set_on_spawn" => mask |= actor_trace_flags::TF_SET_ON_SPAWN,
+                "set_on_first_spawn" => mask |= actor_trace_flags::TF_SET_ON_FIRST_SPAWN,
+                "set_on_link" => mask |= actor_trace_flags::TF_SET_ON_LINK,
+                "set_on_first_link" => mask |= actor_trace_flags::TF_SET_ON_FIRST_LINK,
+                "timestamp" => {
+                    mask = (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_NOW;
+                }
+                "monotonic_timestamp" => {
+                    mask = (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_MONO;
+                }
+                "strict_monotonic_timestamp" => {
+                    mask =
+                        (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_STRICT;
+                }
+                "all" => {
+                    mask |= actor_trace_flags::TF_ACTIVE_MASK
+                        | actor_trace_flags::TF_INHERIT_MASK
+                        | actor_trace_flags::TF_TS_NOW;
+                }
+                "silent" => mask |= actor_trace_flags::TF_SILENT,
+                "ports" | "running_ports" => {}
+                "scheduler_id" => mask |= actor_trace_flags::TF_SCHED_NO,
+                _ => unreachable!("validated by flags::flag_from_atom"),
             }
             continue;
         }
@@ -3736,6 +3787,7 @@ fn trace_flag_list(env: &mut InterpTurnEnv<'_, '_>, atoms: &AtomTable, tflags: u
     // list reads back in the reverse of that order.
     let pairs = [
         (actor_trace_flags::TF_RUNNING_PROCS, "running_procs"),
+        (actor_trace_flags::TF_SCHED_NO, "scheduler_id"),
         (actor_trace_flags::TF_SILENT, "silent"),
         (actor_trace_flags::TF_RETURN_TO, "return_to"),
         (actor_trace_flags::TF_ARITY, "arity"),

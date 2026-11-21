@@ -3610,6 +3610,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     ..SpawnMemOpts::default()
                 },
                 group_leader: parent_group_leader(env),
+                dictionary: Vec::new(),
                 trace,
                 seq_token: None,
             });
@@ -4675,6 +4676,8 @@ pub fn try_eval_port_bif<'code>(
                     if !kctx.links.contains(&port_w) {
                         kctx.links.push(port_w);
                     }
+                    // The opener links to the new port, which a `procs` tracer sees.
+                    crate::trace_ops::emit_proc_trace_event(env, kctx, "link", port_w);
                     Some(Ok(port_w))
                 }
                 Err(err_a) => Some(port_err(env, err_a)),
@@ -11359,6 +11362,7 @@ impl MultiSchedulerPool {
                         version: Arc::clone(&cs_ver_c),
                         seen: 1,
                     });
+                    dreamvm_core_actor::kernel::scheduler_thread::enter(i as u32 + 1);
                     let mut local_factory_ver = 0u64;
                     let mut local_subs_epoch = 0u64;
                     let mut local_runner: Option<CustomBeamRunner> = None;
