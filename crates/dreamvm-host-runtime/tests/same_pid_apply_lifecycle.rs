@@ -330,6 +330,47 @@ fn a_vm_stop_during_an_apply_retires_each_home_once() {
     );
 }
 
+#[test]
+fn a_fiber_that_panics_after_an_apply_retires_on_its_thread() {
+    let vm = boot();
+    let node = vm.node().clone();
+    let (dropped_tx, dropped) = mpsc::channel::<(ThreadId, ThreadId)>();
+    // The apply parks the fiber, which reports it ready.
+    let fiber = node
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let _state = OnDrop(std::thread::current().id(), dropped_tx);
+            let me = fiber
+                .apply::<_, Pid>("erlang", "self", &[] as &[Atom])
+                .expect("self/0");
+            assert_eq!(me, fiber.self_pid());
+            let _ = fiber.recv::<OwnedTerm>();
+            panic!("the fiber fails after its apply returned");
+        }))
+        .expect("fiber starts");
+    let target = fiber.pid();
+    let reason = caller()
+        .block_on(node.with_process(async |ctx| {
+            ctx.monitor(&target).expect("monitor");
+            ctx.send(&target, atom("go")).await.expect("go");
+            match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await {
+                Ok(Delivery::Down { reason, .. }) => reason,
+                other => panic!("expected the DOWN, got {other:?}"),
+            }
+        }))
+        .expect("watcher body");
+    let (tag, _message) = reason
+        .decode::<(Atom, String)>()
+        .expect("{rust_panic, Message}");
+    assert_eq!(tag, atom("rust_panic"));
+    let (ran_on, dropped_on) = dropped.recv_timeout(TIMEOUT).expect("the state drops");
+    assert_eq!(ran_on, dropped_on);
+    assert!(
+        matches!(dropped.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+        "the state dropped once"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
 /// Reports the thread that created it and the thread that drops it.
 struct OnDrop(ThreadId, mpsc::Sender<(ThreadId, ThreadId)>);
 
