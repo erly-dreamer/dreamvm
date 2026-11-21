@@ -6138,13 +6138,32 @@ fn compute_process_info(
 ) -> Option<RawWord> {
     let atoms = env.atoms?;
     if arity == 1 {
-        let keys = [
+        // `pi_1_keys` (erl_bif_info.c), led by `registered_name` when the process
+        // has one.
+        let registered = kctx.dir.registered_name_of(target).is_some();
+        let defaults = [
+            "current_function",
+            "initial_call",
             "status",
             "message_queue_len",
+            "links",
+            "dictionary",
             "trap_exit",
-            "heap_size",
+            "error_handler",
+            "priority",
+            "group_leader",
             "total_heap_size",
+            "heap_size",
+            "stack_size",
+            "reductions",
+            "garbage_collection",
+            "suspending",
         ];
+        let keys: Vec<&str> = registered
+            .then_some("registered_name")
+            .into_iter()
+            .chain(defaults)
+            .collect();
         let mut list = RawWord::nil();
         for &k in keys.iter().rev() {
             let k_atom = atoms.intern(k);
@@ -6300,12 +6319,12 @@ fn eval_one_process_info_item(
             "dictionary" => crate::beam_ops::pdict_get_all(env),
             "sequential_trace_token" => crate::trace_ops::own_seq_token_word(env, kctx),
             "reductions" => {
-                let overdraft = env
+                let spent = kctx.turn_budget.saturating_sub(reds) as u64;
+                let bumped = env
                     .cold_suspended
                     .as_ref()
-                    .map_or(0, |cold| cold.reductions_overdraft);
-                let spent = u64::from(kctx.turn_budget.saturating_sub(reds)) + overdraft;
-                RawWord::small(kctx.total_reds_base.saturating_add(spent) as i64)
+                    .map_or(0, |c| c.bumped_reductions);
+                RawWord::small(kctx.total_reds_base.saturating_add(spent + bumped) as i64)
             }
             "heap_size" => RawWord::small(env.heap.heap_block_words() as i64),
             // The heap block, the old heap block and the fragments (`process_info_aux`,

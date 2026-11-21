@@ -4503,6 +4503,11 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     .map(Some);
                 };
                 let bump = u32::try_from(n).unwrap_or(u32::MAX);
+                // The turn ends when its budget runs out; the rest is still counted.
+                let excess = bump.saturating_sub(*reds);
+                if excess > 0 {
+                    ensure_cold_state(env.cold_suspended).bumped_reductions += u64::from(excess);
+                }
                 *reds = reds.saturating_sub(bump.max(1));
                 return finish_bif_call_return(
                     env,
