@@ -919,3 +919,44 @@ fn feature_gated_bigint_codec_round_trips() {
         }
     });
 }
+
+/// Each registration opens a type of its own, as OTP's
+/// `enif_open_resource_type(..., ERL_NIF_RT_CREATE)` does: once a reloaded
+/// library registers the type again, a resource the earlier registration made is
+/// not one of its resources, while one made after it is.
+#[test]
+fn a_registration_after_reload_does_not_own_the_earlier_types_resources() {
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    domain.register_resource_type::<Labelled>();
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let earlier = ResourceArc::new_in_domain(
+        &domain,
+        Labelled {
+            label: "earlier".to_owned(),
+            destroyed: Arc::clone(&destroyed),
+        },
+    );
+
+    domain.register_resource_type::<Labelled>();
+    in_nif(&domain, None, |env| {
+        let old = earlier.encode(env);
+        assert!(old.is_ref(), "the old resource is still a reference");
+        assert!(old.try_get_resource::<Labelled>().is_none());
+        assert!(matches!(
+            old.decode::<ResourceArc<Labelled>>(),
+            Err(Error::BadArg)
+        ));
+
+        let fresh = ResourceArc::new(Labelled {
+            label: "fresh".to_owned(),
+            destroyed: Arc::clone(&destroyed),
+        })
+        .encode(env);
+        assert_eq!(
+            fresh
+                .try_get_resource::<Labelled>()
+                .map(|r| r.label.as_str()),
+            Some("fresh")
+        );
+    });
+}
