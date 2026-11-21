@@ -165,6 +165,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // BEAM-side gen_server:call caller for deferred and late typed-service replies.
     "late_reply_contract",
     "node_eval_probe",
+    // Named tables, trace patterns, and unique integers run in two VMs of one
+    // OS process; each VM must see only its own.
+    "per_vm_state_probe",
     // Cross-node message-order collector for the pillar-2 link-fault dogfood.
     "global",
     // Exact +fnuw/+fnui/+fnue warning, ordering, and trap-settlement consumer.

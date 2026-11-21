@@ -240,7 +240,8 @@ and prepares same-pid imports; `Hibernate` adds dormant state.
 - `Child::process` takes a `ProcessSpec` factory and `Child::service` a
   `ServiceSpec`; both default to permanent workers with a 5 s shutdown.
   `Child::supervisor` nests a tree with `Shutdown::Infinity`. Factories run
-  for the first start and every restart.
+  for the first start and every restart; a factory panic is a failed start
+  (`SpawnError::FactoryPanicked`).
 - Initial children start in order; if one fails, the started ones stop in
   reverse and `spawn_supervisor` returns `SpecError::InitialChild`. Stopping a
   child sends `shutdown` and escalates to `kill` after a `Shutdown::Timeout`;
@@ -417,10 +418,14 @@ stop.
 - Mailboxes are unbounded, as in OTP. Rust-owned memory and off-scheduler work
   are outside BEAM heap and reduction accounting.
 - Coexisting VMs share one OS process: the allocator, the OS signal owner,
-  and the `OriginAlloc` counters that `Node::memory_stats` reads. This is not
-  an isolation boundary.
-- Timers from Rust contexts (`send_after`, `start_timer`) take local
-  destinations only.
+  the `OriginAlloc` counters that `Node::memory_stats` reads, and the
+  sequences behind `erlang:unique_integer/0,1` and `erlang:now/0`. Each VM
+  still gets OTP's per-instance guarantees, unique and strictly increasing
+  values, but not a sequence of its own. This is not an isolation boundary.
+- Process effects from Rust contexts and service monitors reach local pids
+  only.
+- `VmConfig::scheduler_topology` applies only the total; the online count is
+  not passed to the VM.
 - `compile_and_load` has no `epp` or file context: no includes and no source
   chunks.
 - Rust supervisors have no `simple_one_for_one` and no `{M, F, A}` children;
@@ -448,7 +453,8 @@ cargo test --manifest-path examples/process-homes/Cargo.toml
 - Embedding and `Node`: `application_boot.rs`, `embedded_application_boot.rs`,
   `embed_runtime_compile.rs`, `compile_and_load.rs`, `environment_config.rs`,
   `host_init.rs`, `node_dest.rs`, `eval_errors.rs`, `owned_term_eval.rs`,
-  `vm_context_isolation.rs`, `vm_limits.rs`, `distribution_seams.rs`.
+  `vm_context_isolation.rs`, `multi_vm_isolation.rs`, `vm_limits.rs`,
+  `distribution_seams.rs`.
 - Services and supervision: `raw_gen_server.rs`, `raw_gen_server_native.rs`,
   `typed_hibernation.rs`, `typed_init_timeout.rs`, `typed_stop.rs`,
   `async_service_init.rs`, `late_reply.rs`, `supervisor_dynamic_children.rs`,
