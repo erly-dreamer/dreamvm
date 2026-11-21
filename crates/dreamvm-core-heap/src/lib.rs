@@ -97,6 +97,8 @@ pub mod term_cmp;
 #[forbid(unsafe_code)]
 pub mod term_size;
 
+pub mod term_printer;
+
 pub use origin_alloc::{AllocCategory, Binary, Code, Ets, OriginAlloc, OriginStats, Processes};
 pub use region::{
     BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, HeapErr, HeapMut, MaxHeapSize, MinorGcStats,

@@ -28,7 +28,7 @@ use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 
 use super::compile::{Bif, Clause, Expr, Form, Pat, Program};
 use super::lint::{Dialect, is_otp_small};
-use super::print::{list_items, print_term};
+use super::list_items;
 use super::{Host, SeqToken};
 use crate::bigint::OwnedBigInt;
 use crate::cold_resources::ColdRef;
@@ -563,7 +563,15 @@ impl State<'_, '_> {
             Form::Display => {
                 let v = self.eval(&args[0])?;
                 if let Some(atoms) = self.run.atoms {
-                    let mut text = print_term(self.src(), atoms, v, 100_000);
+                    let mut text = crate::term_printer::render_term(
+                        self.src(),
+                        atoms,
+                        None,
+                        v,
+                        i64::from(i32::MAX),
+                        Some(100_000),
+                    )
+                    .unwrap_or_default();
                     text.push(b'\n');
                     self.run.host.display(&text);
                 }

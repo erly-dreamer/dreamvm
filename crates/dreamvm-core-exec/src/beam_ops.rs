@@ -11859,7 +11859,7 @@ fn render_in_turn(
     atoms: &AtomTable,
     term: RawWord,
     precision: i64,
-) -> Result<Vec<u8>, dreamvm_core_bif::term_printer::Unprintable> {
+) -> Result<Vec<u8>, dreamvm_core_heap::term_printer::Unprintable> {
     let host = TurnPrinterHost {
         code_server: env.code_server,
         module: env.module,
@@ -11867,9 +11867,16 @@ fn render_in_turn(
     };
     env.heap
         .with_turn_read(term, |read, _| {
-            dreamvm_core_bif::term_printer::render_term(read, atoms, &host, term, precision)
+            dreamvm_core_heap::term_printer::render_term(
+                read,
+                atoms,
+                Some(&host),
+                term,
+                precision,
+                None,
+            )
         })
-        .unwrap_or(Err(dreamvm_core_bif::term_printer::Unprintable))
+        .unwrap_or(Err(dreamvm_core_heap::term_printer::Unprintable))
 }
 
 /// What `%T` needs from the running VM: remote-node channels and local fun entries.
@@ -11879,7 +11886,7 @@ struct TurnPrinterHost<'e> {
     atoms: &'e AtomTable,
 }
 
-impl dreamvm_core_bif::term_printer::TermPrinterHost for TurnPrinterHost<'_> {
+impl dreamvm_core_heap::term_printer::TermPrinterHost for TurnPrinterHost<'_> {
     fn external_identity(&self, words: &[RawWord]) -> Option<String> {
         external_identity_text(self.code_server?, self.atoms, words)
     }
@@ -11888,7 +11895,7 @@ impl dreamvm_core_bif::term_printer::TermPrinterHost for TurnPrinterHost<'_> {
         &self,
         flags: u8,
         packed: u64,
-    ) -> Option<dreamvm_core_bif::term_printer::LocalFunIdentity> {
+    ) -> Option<dreamvm_core_heap::term_printer::LocalFunIdentity> {
         let target = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
             self.code_server?.get_by_id(packed as u32)?
         } else if packed as u32 == self.module.name_atom {
@@ -11898,7 +11905,7 @@ impl dreamvm_core_bif::term_printer::TermPrinterHost for TurnPrinterHost<'_> {
             cs.get_by_id(cs.active_id_of(packed as u32)?)?
         };
         let lambda = target.lambdas.get((packed >> 32) as usize)?;
-        Some(dreamvm_core_bif::term_printer::LocalFunIdentity {
+        Some(dreamvm_core_heap::term_printer::LocalFunIdentity {
             module_atom: target.name_atom,
             old_index: lambda.old_index as i32,
             old_uniq: lambda.old_uniq as i32,

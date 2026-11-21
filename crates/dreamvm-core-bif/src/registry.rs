@@ -3430,7 +3430,7 @@ fn cbif_erlang_pid_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(formatted) = crate::term_printer::local_pid_text(args[0].raw()) else {
+    let Some(formatted) = dreamvm_core_heap::term_printer::local_pid_text(args[0].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     let list = alloc_ascii_charlist(&mut env.ctx.heap, &formatted);
@@ -3504,12 +3504,12 @@ fn cbif_erlang_ref_to_list_1<'call>(
     }
     let sub = tail[0].0 & HDR_SUBTAG_MASK;
     let formatted = if sub == HDR_LOCAL_REF || sub == dreamvm_core_word::HDR_COLD_HANDLE {
-        crate::term_printer::local_ref_text(tail[1].0)
+        dreamvm_core_heap::term_printer::local_ref_text(tail[1].0)
     } else if sub == dreamvm_core_word::HDR_EXTERNAL_ID
         && dreamvm_core_word::HeaderWord(tail[0].0).flags()
             == dreamvm_core_word::erly_bridge::EXT_ID_KIND_REF
     {
-        crate::term_printer::local_ref_text(tail.get(2).map_or(tail[1].0, |x| x.0))
+        dreamvm_core_heap::term_printer::local_ref_text(tail.get(2).map_or(tail[1].0, |x| x.0))
     } else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -3521,7 +3521,7 @@ fn cbif_erlang_port_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(formatted) = crate::term_printer::local_port_text(args[0].raw()) else {
+    let Some(formatted) = dreamvm_core_heap::term_printer::local_port_text(args[0].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     let list = alloc_ascii_charlist(&mut env.ctx.heap, &formatted);

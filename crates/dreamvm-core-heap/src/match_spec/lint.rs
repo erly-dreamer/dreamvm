@@ -14,7 +14,7 @@ use dreamvm_core_word::{
     AtomTable, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
-use super::print::{list_items, print_term, tuple_elems};
+use super::{list_items, tuple_elems};
 use crate::ets_full::TermSource;
 use crate::flatmap::alloc_flatmap_pairs_raw;
 use crate::hamt::map_put_raw;
@@ -390,7 +390,18 @@ impl Linter<'_, '_, '_> {
     /// An error whose text holds a printed term: `before`, `term`, `after`.
     fn term_error(&mut self, before: &str, term: RawWord, after: &str) {
         let mut text = before.as_bytes().to_vec();
-        text.extend(print_term(self.heap, self.atoms, term, MAX_MESSAGE));
+        // OTP formats the message into a fixed buffer; the term printer stops at its size.
+        text.extend(
+            crate::term_printer::render_term(
+                self.heap,
+                self.atoms,
+                None,
+                term,
+                i64::from(i32::MAX),
+                Some(MAX_MESSAGE),
+            )
+            .unwrap_or_default(),
+        );
         text.extend_from_slice(after.as_bytes());
         text.truncate(MAX_MESSAGE);
         self.diagnostics.push(text);

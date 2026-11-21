@@ -13,7 +13,7 @@ use dreamvm_core_word::{
 };
 
 use super::lint::{Dialect, variable_of};
-use super::print::{list_items, tuple_elems};
+use super::{list_items, tuple_elems};
 use crate::ets_full::{
     DetachedRow, EtsBinVec, EtsColdVec, EtsWordVec, TermSource, copy_heap_to_slab_iter,
 };

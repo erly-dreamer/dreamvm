@@ -358,7 +358,7 @@ fn alloc_bigint_in_heap(heap: &mut HeapMut<'_>, is_neg: bool, limbs: &[RawWord])
     RawWord::overflow_ref(TAG_BOXED, idx)
 }
 
-pub(crate) fn format_bigint_bytes(is_neg: bool, raw_limbs: &[RawWord], base: u32) -> Vec<u8> {
+fn format_bigint_bytes(is_neg: bool, raw_limbs: &[RawWord], base: u32) -> Vec<u8> {
     let mut work: Vec<u64> = raw_limbs.iter().map(|w| w.0).collect();
     while work.last() == Some(&0) {
         work.pop();

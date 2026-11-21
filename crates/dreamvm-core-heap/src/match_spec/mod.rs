@@ -10,10 +10,9 @@
 mod bif;
 mod compile;
 pub mod lint;
-mod print;
 mod run;
 
-use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, AtomTable, RawWord, TAG_CONS};
+use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, AtomTable, RawWord, TAG_CONS, TAG_TUPLE};
 
 pub use lint::{Dialect, LintError, Permissions};
 
@@ -383,7 +382,7 @@ pub fn test(
         if !against.is_nil() && heap.ptr_tag(against) != Some(TAG_CONS) {
             return Err(TestError::BadArg);
         }
-        let (items, _) = print::list_items(&*heap, against);
+        let (items, _) = list_items(&*heap, against);
         let mut list = RawWord::nil();
         for &item in items.iter().rev() {
             list = heap.alloc_cons(item, list);
@@ -469,4 +468,25 @@ fn error_tuple(heap: &mut HeapMut<'_>, atoms: &AtomTable, messages: &[Vec<u8>]) 
         list = heap.alloc_cons(entry, list);
     }
     heap.alloc_tuple(&[error, list])
+}
+
+/// The elements of the tuple at `w`.
+pub(crate) fn tuple_elems<'a, S: TermSource<'a>>(src: S, w: RawWord) -> Option<Vec<RawWord>> {
+    if w.0 == RawWord::EMPTY_TUPLE.0 {
+        return Some(Vec::new());
+    }
+    let tail = src.object_tail(w, TAG_TUPLE)?;
+    let arity = RawWord::header_payload(tail.first()?.0);
+    tail.get(1..=arity).map(<[RawWord]>::to_vec)
+}
+
+/// The elements of the list at `w`, and whatever ends it.
+pub(crate) fn list_items<'a, S: TermSource<'a>>(src: S, w: RawWord) -> (Vec<RawWord>, RawWord) {
+    let mut items = Vec::new();
+    let mut cur = w;
+    while let Some(cell) = src.object_tail(cur, TAG_CONS).and_then(|c| c.get(..2)) {
+        items.push(cell[0]);
+        cur = cell[1];
+    }
+    (items, cur)
 }

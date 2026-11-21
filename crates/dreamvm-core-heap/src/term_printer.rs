@@ -1,4 +1,6 @@
-//! ERTS `%T` term rendering for `erts_internal:term_to_string/2`.
+//! The ERTS `%T` term printer, the one renderer behind `erlang:display/1`,
+//! `erts_internal:term_to_string/1,2`, `erlang:fun_to_list/1`, and match
+//! specification diagnostics and `{display, X}`.
 //!
 //! A transcription of `print_term` in OTP's `erl_printf_term.c`. Precision is
 //! OTP's shared signed counter (`dcount`), not a character cap or a nesting
@@ -7,10 +9,10 @@
 //! Punctuation costs nothing. Exhaustion stops the output where it stands and
 //! `"... "` follows it. The result is bytes, including atom UTF-8 and
 //! printable Latin-1 string bytes, rather than Unicode code points.
+//!
+//! The printer reads any [`TermSource`]: a process heap, a turn's read view, or
+//! a term a match specification built.
 
-use dreamvm_core_heap::bigint::read_bigint_view;
-use dreamvm_core_heap::binary::{read_binary_bytes_any_offset, read_bits_be_u64};
-use dreamvm_core_heap::region::TurnRead;
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT,
     HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
@@ -18,7 +20,9 @@ use dreamvm_core_word::{
     RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
-use crate::stdlib_ext::format_bigint_bytes;
+use crate::bigint::OwnedBigInt;
+use crate::compare::extract_bitstring;
+use crate::ets_full::{CmpSrc, TermSource};
 
 /// What the renderer needs from the runtime beyond the term's own words.
 pub trait TermPrinterHost {
@@ -40,49 +44,58 @@ pub struct LocalFunIdentity {
     pub old_uniq: i32,
 }
 
-/// A term the renderer cannot spell: a VM-internal word, or an identity the host cannot
-/// resolve.
+/// A term the renderer cannot spell: a VM-internal word, or, with a host, an identity
+/// the host cannot resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unprintable;
 
 /// Renders `root` as `erts_dsprintf("%.*T", precision, root)` does.
-pub fn render_term(
-    read: &TurnRead<'_, '_>,
+///
+/// Without a host, a remote identity prints as `#External<>` and a local fun whose
+/// entry is unknown as `#Fun<>`, since neither the node table nor loaded code is
+/// reachable. `max_bytes` bounds a diagnostic buffer: rendering stops once that many
+/// bytes exist and the result is cut to it, with no `"... "`.
+pub fn render_term<'a, S: TermSource<'a>>(
+    src: S,
     atoms: &AtomTable,
-    host: &dyn TermPrinterHost,
+    host: Option<&dyn TermPrinterHost>,
     root: RawWord,
     precision: i64,
+    max_bytes: Option<usize>,
 ) -> Result<Vec<u8>, Unprintable> {
     let mut printer = Printer {
-        read,
+        src,
         atoms,
         host,
         out: Vec::new(),
         dcount: precision,
+        max_bytes: max_bytes.unwrap_or(usize::MAX),
         stack: vec![Work::Term(root)],
     };
     printer.run()?;
-    if printer.dcount <= 0 {
+    if let Some(cap) = max_bytes {
+        printer.out.truncate(cap);
+    } else if printer.dcount <= 0 {
         printer.out.extend_from_slice(b"... ");
     }
     Ok(printer.out)
 }
 
 /// `pid_to_list/1` spelling of a local pid.
-pub(crate) fn local_pid_text(word: RawWord) -> Option<String> {
+pub fn local_pid_text(word: RawWord) -> Option<String> {
     let (sched, serial, slot) = word.as_pid()?;
     let id = (u32::from(sched) << 16) | (slot & 0xFFFF);
     Some(format!("<0.{id}.{serial}>"))
 }
 
 /// `port_to_list/1` spelling of a local port.
-pub(crate) fn local_port_text(word: RawWord) -> Option<String> {
+pub fn local_port_text(word: RawWord) -> Option<String> {
     let (id, _) = word.as_port()?;
     Some(format!("#Port<0.{id}>"))
 }
 
 /// `ref_to_list/1` spelling of a local reference id word.
-pub(crate) fn local_ref_text(ref_id: u64) -> String {
+pub fn local_ref_text(ref_id: u64) -> String {
     format!(
         "#Ref<0.{}.{}.{}>",
         ref_id >> 36,
@@ -103,16 +116,17 @@ enum Flow {
     Done,
 }
 
-struct Printer<'r, 'a, 't> {
-    read: &'r TurnRead<'a, 't>,
-    atoms: &'r AtomTable,
-    host: &'r dyn TermPrinterHost,
+struct Printer<'p, S> {
+    src: S,
+    atoms: &'p AtomTable,
+    host: Option<&'p dyn TermPrinterHost>,
     out: Vec<u8>,
     dcount: i64,
+    max_bytes: usize,
     stack: Vec<Work>,
 }
 
-impl Printer<'_, '_, '_> {
+impl<'a, S: TermSource<'a>> Printer<'_, S> {
     fn run(&mut self) -> Result<(), Unprintable> {
         while let Some(work) = self.stack.pop() {
             let flow = match work {
@@ -123,7 +137,7 @@ impl Printer<'_, '_, '_> {
                 Work::Cell(cell) => self.cell(cell)?,
                 Work::Term(term) => self.term(term)?,
             };
-            if let Flow::Done = flow {
+            if matches!(flow, Flow::Done) || self.out.len() >= self.max_bytes {
                 break;
             }
         }
@@ -149,9 +163,8 @@ impl Printer<'_, '_, '_> {
     /// `PRINT_ATOM`: prints the atom, debits its byte length, and stops on exhaustion.
     fn atom(&mut self, atom_id: u32) -> Result<Flow, Unprintable> {
         let name = self.atom_name(atom_id)?;
-        let text = quoted_atom(&name);
         self.dcount -= name.len() as i64;
-        self.out.extend_from_slice(&text);
+        self.out.extend_from_slice(&quoted_atom(&name));
         Ok(if self.dcount <= 0 {
             Flow::Done
         } else {
@@ -159,28 +172,45 @@ impl Printer<'_, '_, '_> {
         })
     }
 
+    fn object(&self, word: RawWord, tag: u64) -> Result<&'a [RawWord], Unprintable> {
+        self.src.object_tail(word, tag).ok_or(Unprintable)
+    }
+
     fn word_at(&self, word: RawWord, offset: usize) -> Result<RawWord, Unprintable> {
-        self.read
-            .space_slice(word.0)
-            .get(word.ptr_index() + offset)
+        self.object(word, TAG_BOXED)?
+            .get(offset)
             .copied()
             .ok_or(Unprintable)
     }
 
+    fn tuple_element(&self, tuple: RawWord, index: usize) -> Result<RawWord, Unprintable> {
+        self.object(tuple, TAG_TUPLE)?
+            .get(1 + index)
+            .copied()
+            .ok_or(Unprintable)
+    }
+
+    fn cons(&self, cell: RawWord) -> Result<(RawWord, RawWord), Unprintable> {
+        match self.object(cell, TAG_CONS)? {
+            [head, tail, ..] => Ok((*head, *tail)),
+            _ => Err(Unprintable),
+        }
+    }
+
+    fn is_cons(&self, word: RawWord) -> bool {
+        self.src.ptr_tag(word) == Some(TAG_CONS)
+    }
+
     fn cell(&mut self, cell: RawWord) -> Result<Flow, Unprintable> {
-        let (head, tail) = self
-            .read
-            .as_cons(self.read.brand(cell))
-            .ok_or(Unprintable)?;
-        let tail = tail.raw();
+        let (head, tail) = self.cons(cell)?;
         if !tail.is_nil() {
-            if tail.tag() == TAG_CONS {
+            if self.is_cons(tail) {
                 self.push_seq(vec![Work::Text(b","), Work::Cell(tail)]);
             } else {
                 self.push_seq(vec![Work::Text(b"|"), Work::Term(tail)]);
             }
         }
-        self.term(head.raw())
+        self.term(head)
     }
 
     fn term(&mut self, term: RawWord) -> Result<Flow, Unprintable> {
@@ -206,26 +236,22 @@ impl Printer<'_, '_, '_> {
             self.out.extend_from_slice(text.as_bytes());
             return Ok(Flow::Continue);
         }
-        match term.tag() {
-            TAG_CONS => self.list(term),
-            TAG_TUPLE => {
-                let arity = RawWord::header_payload(self.word_at(term, 0)?.0);
+        match self.src.ptr_tag(term) {
+            Some(TAG_CONS) => self.list(term),
+            Some(TAG_TUPLE) => {
+                let arity = RawWord::header_payload(self.object(term, TAG_TUPLE)?[0].0);
                 let mut items = vec![Work::Text(b"{")];
                 for index in 0..arity {
                     if index != 0 {
                         items.push(Work::Text(b","));
                     }
-                    let element = self
-                        .read
-                        .tuple_element_1based(self.read.brand(term), index + 1)
-                        .ok_or(Unprintable)?;
-                    items.push(Work::Term(element.raw()));
+                    items.push(Work::Term(self.tuple_element(term, index)?));
                 }
                 items.push(Work::Text(b"}"));
                 self.push_seq(items);
                 Ok(Flow::Continue)
             }
-            TAG_BOXED => self.boxed(term),
+            Some(TAG_BOXED) => self.boxed(term),
             _ => Err(Unprintable),
         }
     }
@@ -255,26 +281,28 @@ impl Printer<'_, '_, '_> {
     /// that are not control characters, other than space, newline, tab, and return.
     fn printable_string(&self, mut list: RawWord) -> Option<Vec<u8>> {
         let mut chars = Vec::new();
-        while list.tag() == TAG_CONS {
-            let (head, tail) = self.read.as_cons(self.read.brand(list))?;
-            let c = head.raw().as_small().filter(|c| (0..=255).contains(c))? as u8;
+        while self.is_cons(list) {
+            let (head, tail) = self.cons(list).ok()?;
+            let c = head.as_small().filter(|c| (0..=255).contains(c))? as u8;
             let control = c < b' ' || c == 127 || (128..160).contains(&c);
             if control && !matches!(c, b' ' | b'\n' | b'\t' | b'\r') {
                 return None;
             }
             chars.push(c);
-            list = tail.raw();
+            list = tail;
         }
         list.is_nil().then_some(chars)
     }
 
     fn boxed(&mut self, term: RawWord) -> Result<Flow, Unprintable> {
-        let hdr = self.word_at(term, 0)?.0;
+        let words = self.object(term, TAG_BOXED)?;
+        let hdr = words.first().ok_or(Unprintable)?.0;
         match hdr & HDR_SUBTAG_MASK {
             HDR_BIG_INT => {
-                let big = read_bigint_view(self.read, self.read.brand(term)).ok_or(Unprintable)?;
-                let text = format_bigint_bytes(big.is_negative, big.raw_limbs(), 10);
-                self.out.extend_from_slice(&text);
+                let big =
+                    OwnedBigInt::from_compare_source(CmpSrc(self.src), term).ok_or(Unprintable)?;
+                self.out
+                    .extend_from_slice(big.to_num().to_string().as_bytes());
             }
             HDR_FLOAT => {
                 let value = f64::from_bits(self.word_at(term, 1)?.0);
@@ -285,16 +313,14 @@ impl Printer<'_, '_, '_> {
                 let id = self.word_at(term, 1)?.0;
                 self.out.extend_from_slice(local_ref_text(id).as_bytes());
             }
-            HDR_EXTERNAL_ID => {
-                let words = self
-                    .read
-                    .space_slice(term.0)
-                    .get(term.ptr_index()..)
-                    .ok_or(Unprintable)?;
-                let text = self.host.external_identity(words).ok_or(Unprintable)?;
-                self.out.extend_from_slice(text.as_bytes());
-            }
-            HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => return self.bitstring(term, hdr),
+            HDR_EXTERNAL_ID => match self.host {
+                Some(host) => {
+                    let text = host.external_identity(words).ok_or(Unprintable)?;
+                    self.out.extend_from_slice(text.as_bytes());
+                }
+                None => self.out.extend_from_slice(b"#External<>"),
+            },
+            HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => return self.bitstring(term),
             HDR_CLOSURE => self.fun(term, hdr)?,
             HDR_NATIVE_REC => return self.record(term, hdr),
             HDR_FLATMAP => {
@@ -305,11 +331,7 @@ impl Printer<'_, '_, '_> {
                     if index != 0 {
                         items.push(Work::Text(b","));
                     }
-                    let key = self
-                        .read
-                        .tuple_element_1based(self.read.brand(keys), index + 1)
-                        .ok_or(Unprintable)?;
-                    items.push(Work::Term(key.raw()));
+                    items.push(Work::Term(self.tuple_element(keys, index)?));
                     items.push(Work::Text(b"=>"));
                     items.push(Work::Term(self.word_at(term, 2 + index)?));
                 }
@@ -336,7 +358,7 @@ impl Printer<'_, '_, '_> {
                 items.push(Work::Text(b","));
             }
             let child = self.word_at(node, offset + index)?;
-            if child.tag() == TAG_CONS {
+            if self.is_cons(child) {
                 self.push_leaf(&mut items, child)?;
                 continue;
             }
@@ -361,13 +383,10 @@ impl Printer<'_, '_, '_> {
     }
 
     fn push_leaf(&self, items: &mut Vec<Work>, cell: RawWord) -> Result<(), Unprintable> {
-        let (key, value) = self
-            .read
-            .as_cons(self.read.brand(cell))
-            .ok_or(Unprintable)?;
-        items.push(Work::Term(key.raw()));
+        let (key, value) = self.cons(cell)?;
+        items.push(Work::Term(key));
         items.push(Work::Text(b"=>"));
-        items.push(Work::Term(value.raw()));
+        items.push(Work::Term(value));
         Ok(())
     }
 
@@ -379,11 +398,7 @@ impl Printer<'_, '_, '_> {
         // Equal names keep their definition order.
         let mut fields = Vec::with_capacity(field_count);
         for ordinal in 0..field_count {
-            let key = self
-                .read
-                .tuple_element_1based(self.read.brand(keys), ordinal + 1)
-                .ok_or(Unprintable)?
-                .raw();
+            let key = self.tuple_element(keys, ordinal)?;
             let atom_id = key.as_atom().ok_or(Unprintable)?;
             fields.push((atom_id, ordinal, key));
         }
@@ -439,7 +454,13 @@ impl Printer<'_, '_, '_> {
                 old_uniq: old_uniq as i32,
             }
         } else {
-            self.host.local_fun(flags, packed).ok_or(Unprintable)?
+            match self.host {
+                Some(host) => host.local_fun(flags, packed).ok_or(Unprintable)?,
+                None => {
+                    self.out.extend_from_slice(b"#Fun<>");
+                    return Ok(());
+                }
+            }
         };
         let module = self.atom_name(identity.module_atom)?;
         let text = format!(
@@ -450,24 +471,13 @@ impl Printer<'_, '_, '_> {
         Ok(())
     }
 
-    fn bitstring(&mut self, term: RawWord, hdr: u64) -> Result<Flow, Unprintable> {
-        let bit_len = if hdr & HDR_SUBTAG_MASK == HDR_SUB_BIN {
-            let (rem_bits, _) = RawWord::sub_bin_rem_bits(hdr);
-            (self.word_at(term, 3)?.0 as usize) * 8 + usize::from(rem_bits)
-        } else {
-            RawWord::header_payload(hdr) * 8
-        };
-        let byte_len = bit_len / 8;
-        let tail_bits = bit_len % 8;
-        let word = self.read.brand(term);
-        let bytes = if tail_bits == 0 {
-            read_binary_bytes_any_offset(self.read, word).ok_or(Unprintable)?
-        } else {
-            (0..byte_len)
-                .map(|i| read_bits_be_u64(self.read, word, i * 8, 8).map(|b| b as u8))
-                .collect::<Option<Vec<u8>>>()
-                .ok_or(Unprintable)?
-        };
+    fn bitstring(&mut self, term: RawWord) -> Result<Flow, Unprintable> {
+        let bits = extract_bitstring(CmpSrc(self.src), term).ok_or(Unprintable)?;
+        let byte_len = bits.bit_len / 8;
+        let tail_bits = bits.bit_len % 8;
+        let bytes: Vec<u8> = (0..byte_len)
+            .map(|i| (bits.read_bits_msb(i * 8, 8) >> 56) as u8)
+            .collect();
         if tail_bits == 0 && byte_len != 0 && bytes.iter().all(|b| (b' '..127).contains(b)) {
             self.out.extend_from_slice(b"<<\"");
             for &byte in &bytes {
@@ -493,8 +503,7 @@ impl Printer<'_, '_, '_> {
             }
         }
         if tail_bits != 0 {
-            let value =
-                read_bits_be_u64(self.read, word, byte_len * 8, tail_bits).ok_or(Unprintable)?;
+            let value = bits.read_bits_msb(byte_len * 8, tail_bits) >> (64 - tail_bits);
             if byte_len != 0 {
                 self.out.push(b',');
             }
