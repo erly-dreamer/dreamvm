@@ -39,6 +39,11 @@ pub struct OtpExtent {
     fragment: u32,
     /// Beyond `old_top`, for the old heap until the next full sweep.
     old: u32,
+    /// Of the fragments' OTP words, those an off-heap queue's unread messages hold.
+    /// OTP keeps such a message's fragments with the message, outside `MBUF_SIZE`,
+    /// until a receive moves them to the process (`erts_save_message_in_proc`,
+    /// erl_message.c).
+    queued: u32,
 }
 
 fn saturate(words: usize) -> u32 {
@@ -65,6 +70,7 @@ impl OtpExtent {
     /// the old heap.
     pub(crate) fn collected(&mut self, full: bool) {
         self.fragment = 0;
+        self.queued = 0;
         if full {
             self.old = 0;
         }
@@ -94,12 +100,39 @@ impl RegionOwner {
         self.otp.fragment = self.otp.fragment.saturating_add(saturate(surplus));
     }
 
-    /// The heap fragments' words as OTP counts them (`MBUF_SIZE`): what
-    /// `garbage_collection_info` reports as `mbuf_size`, and what a process compares
-    /// with its free heap room to decide whether to collect.
+    /// Records that `otp_words` of the heap fragments, as OTP counts them, belong to an
+    /// unread message of an off-heap queue: its delivered copy, or the literal copies
+    /// a released literal area made for it (`handle_cla`, erl_proc_sig_queue.c). They
+    /// count toward the process's memory, but not its `MBUF_SIZE` until received.
+    pub fn queue_fragment_words(&mut self, otp_words: usize) {
+        self.otp.queued = self.otp.queued.saturating_add(saturate(otp_words));
+    }
+
+    /// Moves the received message `root` of an off-heap queue into the process's heap
+    /// fragments (`erts_save_message_in_proc`, erl_message.c): its fragments, OTP's
+    /// copy of it, now count toward `MBUF_SIZE`. A collection since its delivery has
+    /// already absorbed what it held.
+    pub fn receive_queued(&mut self, root: RawWord) {
+        if self.otp.queued != 0 {
+            let words = saturate(self.otp_copy_words(root));
+            self.otp.queued = self.otp.queued.saturating_sub(words);
+        }
+    }
+
+    /// The heap fragments' words as OTP counts them (`MBUF_SIZE`), less those an
+    /// off-heap queue's unread messages hold: what `garbage_collection_info` reports as
+    /// `mbuf_size`, and what a process compares with its free heap room to decide
+    /// whether to collect.
     #[inline(always)]
     pub fn fragment_otp_words(&self) -> usize {
-        self.fragment_words + self.otp.fragment as usize
+        (self.fragment_words + self.otp.fragment as usize).saturating_sub(self.otp.queued as usize)
+    }
+
+    /// The fragments' OTP words an off-heap queue's unread messages hold, which
+    /// `process_info(_, memory)` counts with the message queue (`erts_process_memory`).
+    #[inline(always)]
+    pub fn queued_otp_words(&self) -> usize {
+        self.otp.queued as usize
     }
 
     /// The young generation's used words, heap block and fragments, as OTP counts
@@ -122,6 +155,13 @@ impl RegionOwner {
     #[must_use]
     pub fn mature_otp_words(&self) -> usize {
         self.mature_otp_words_upto(usize::MAX)
+    }
+
+    /// The heap block's used words (`HTOP - HEAP_START`) with its mature region at
+    /// OTP's sizes: the `heap_size` that `garbage_collection_info` reports.
+    #[must_use]
+    pub fn heap_top_otp_words(&self) -> usize {
+        self.heap_top_words() + (self.mature_otp_words() - self.young_mature_limit)
     }
 
     /// Whether OTP's mature data fits in `room` old-heap words, which a minor

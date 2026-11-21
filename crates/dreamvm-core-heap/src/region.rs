@@ -186,9 +186,10 @@ pub struct BinSlot {
     pub next_free: u32,
     pub in_old: bool,
     pub marked_young: bool,
-    /// A copy-literals collection made this reference for an unread message of an
-    /// off-heap queue, the copy OTP puts in the message's own heap fragment. It charges
-    /// nothing until a collection reaches it from outside the queue, after the receive.
+    /// A literal-area release made this reference for an unread message, the copy OTP
+    /// puts in the message's own heap fragment. It charges nothing until the message
+    /// is received or a collection reaches it from outside an off-heap queue's unread
+    /// messages.
     pub deferred: bool,
 }
 
@@ -196,6 +197,9 @@ pub struct BinSlot {
 pub struct OffHeapBinTable {
     pub slots: Vec<BinSlot, OriginAlloc<Processes>>,
     free_head: u32,
+    /// How many slots are [`BinSlot::deferred`], so a receive looks for them only
+    /// while there are any.
+    deferred: u32,
 }
 
 impl OffHeapBinTable {
@@ -211,6 +215,7 @@ impl OffHeapBinTable {
         Self {
             slots: Vec::new_in(OriginAlloc::new()),
             free_head: NO_FREE_BIN,
+            deferred: 0,
         }
     }
 
@@ -253,9 +258,38 @@ impl OffHeapBinTable {
         if uncharged_pass {
             slot.deferred
         } else {
-            slot.deferred = false;
+            if core::mem::take(&mut slot.deferred) {
+                self.deferred -= 1;
+            }
             false
         }
+    }
+
+    /// Defers the charge of binary `id` ([`BinSlot::deferred`]).
+    pub(crate) fn defer_charge(&mut self, id: u32) {
+        if let Some(slot) = self.slots.get_mut(id as usize)
+            && !core::mem::replace(&mut slot.deferred, true)
+        {
+            self.deferred += 1;
+        }
+    }
+
+    /// Ends the deferral of binary `id`, returning whether it was deferred.
+    pub(crate) fn take_deferred(&mut self, id: u32) -> bool {
+        let taken = self
+            .slots
+            .get_mut(id as usize)
+            .is_some_and(|slot| core::mem::take(&mut slot.deferred));
+        if taken {
+            self.deferred -= 1;
+        }
+        taken
+    }
+
+    /// How many binaries are [`BinSlot::deferred`].
+    #[inline(always)]
+    pub(crate) fn deferred_count(&self) -> u32 {
+        self.deferred
     }
 
     pub fn alloc_shared_bytes(&mut self, bytes: &[u8]) -> u32 {
@@ -414,6 +448,9 @@ impl OffHeapBinTable {
         let mut swept = 0;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if slot.backing.is_some() && !slot.in_old && !slot.marked_young {
+                if core::mem::take(&mut slot.deferred) {
+                    self.deferred -= 1;
+                }
                 slot.backing = None;
                 slot.next_free = self.free_head;
                 self.free_head = idx as u32;

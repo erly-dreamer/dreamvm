@@ -60,8 +60,12 @@ zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
   and young heap name in the area onto a fresh old heap of OTP's next heap size
   for the whole area, sharing each copy among its referrers.
   `copy_message_literals` gives each reference in an unread message a flat copy of
-  its own on the old heap, as OTP copies into the message's heap fragments; a copy
-  is newer than the message, so the young heap is no place for it. A binary too
+  its own in a new heap fragment of the message, at OTP's size, as `handle_cla`
+  does. For an off-heap queue the fragment counts toward memory but not
+  `mbuf_size` until the receive, which also charges its binaries
+  (`charge_received_binaries`). A reference held on the old heap gets its copy
+  there, since a minor collection does not follow an old object to a younger
+  copy. A binary too
   large for a heap binary, stored inline in the pool, becomes an off-heap binary
   again, sharing one payload per block (`LiteralBinCache`); one on the old heap
   counts toward neither virtual binary heap until a full sweep, as on OTP.

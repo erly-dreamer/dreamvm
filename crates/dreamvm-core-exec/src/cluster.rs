@@ -7101,7 +7101,10 @@ fn eval_one_process_info_item(
                 let stack_w = env.stack_words();
                 let comb = (env.heap.heap_block_words() + env.heap.fragment_otp_words())
                     .max(next_otp_heap_size(env.heap.young_otp_words() + stack_w));
-                RawWord::small(((comb + env.heap.old_heap_words()) * 8) as i64)
+                // The old heap counts as its block, and an off-heap queue's unread
+                // messages with the queue (`erts_process_memory`, erl_process_dump.c).
+                let words = comb + env.heap.old.len() + env.heap.queued_otp_words();
+                RawWord::small((words * 8) as i64)
             }
             "min_heap_size" => RawWord::small(
                 env.cold_suspended
@@ -13667,8 +13670,8 @@ fn clear_x_regs_at_wait(env: &mut InterpTurnEnv<'_, '_>) {
 /// The unread messages' part of `handle_cla`. An on-heap queue's messages live on the
 /// heap, where the copy-literals collection copies what they name, except a message
 /// that is a literal itself, which gets a flat copy of its own; each off-heap queue
-/// message gets flat copies of every reference it holds, as OTP copies them into the
-/// message's heap fragments ([`RegionOwner::copy_message_literals`]).
+/// message gets flat copies of every reference it holds. OTP puts the copies in a new
+/// heap fragment of the message ([`RegionOwner::copy_message_literals`]).
 fn copy_unread_message_literals(
     env: &mut InterpTurnEnv<'_, '_>,
     area: &ActiveLiteralArea,
@@ -13678,7 +13681,7 @@ fn copy_unread_message_literals(
     let mut changed = false;
     for entry in roots.mailbox_mut() {
         let copy = if off_heap_queue || area.contains(*entry) {
-            env.heap.copy_message_literals(*entry, area)
+            env.heap.copy_message_literals(*entry, area, off_heap_queue)
         } else {
             *entry
         };

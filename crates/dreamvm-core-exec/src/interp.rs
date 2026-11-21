@@ -110,12 +110,12 @@ impl<'code> InterpTurnEnv<'_, 'code> {
             .cold_suspended
             .as_ref()
             .is_some_and(|cold| cold.off_heap_message_queue);
-        let reserved = if off_heap {
-            usize::MAX
+        if off_heap {
+            dreamvm_core_actor::deliver_to_off_heap_queue(self.heap, payload)
         } else {
-            self.stack_words() + dreamvm_core_heap::region::S_REDZONE
-        };
-        payload.materialize_message(self.heap, reserved)
+            let reserved = self.stack_words() + dreamvm_core_heap::region::S_REDZONE;
+            payload.materialize_message(self.heap, reserved)
+        }
     }
 
     /// Whether allocating `need` words must collect first: the heap block keeps

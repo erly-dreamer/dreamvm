@@ -107,7 +107,7 @@ pub(crate) fn gc_info_values(heap: &RegionOwner, stack_words: usize) -> [usize; 
         heap.mature_otp_words(),
         stack_words,
         heap.old_heap_words(),
-        heap.heap_top_words(),
+        heap.heap_top_otp_words(),
         bin_words(heap.bin_vheap_young),
         bin_words(heap.bin_vheap_limit),
         bin_words(heap.bin_vheap_old),

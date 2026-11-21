@@ -2320,6 +2320,16 @@ pub fn exchange_pdict_entry(
     previous.map(|word| DetachedTerm::from_owner(heap, word))
 }
 
+/// Delivers `payload` to an off-heap message queue, in its own heap fragment
+/// (`erts_alloc_message_heap_state`, erl_message.c). The fragment stays out of the
+/// process's `MBUF_SIZE` until the message is received.
+pub fn deliver_to_off_heap_queue(heap: &mut RegionOwner, payload: DetachedTerm) -> RawWord {
+    let before = heap.fragment_otp_words();
+    let message = payload.materialize_message(heap, usize::MAX);
+    heap.queue_fragment_words(heap.fragment_otp_words().saturating_sub(before));
+    message
+}
+
 fn empty_x_ext() -> XExt {
     Vec::new_in(OriginAlloc::new()).into_boxed_slice()
 }
@@ -2699,12 +2709,12 @@ impl Actor {
             .cold_suspended
             .as_ref()
             .is_some_and(|cold| cold.off_heap_message_queue);
-        let reserved = if off_heap {
-            usize::MAX
+        if off_heap {
+            deliver_to_off_heap_queue(&mut self.exec.heap, payload)
         } else {
-            self.stack_words() + dreamvm_core_heap::region::S_REDZONE
-        };
-        payload.materialize_message(&mut self.exec.heap, reserved)
+            let reserved = self.stack_words() + dreamvm_core_heap::region::S_REDZONE;
+            payload.materialize_message(&mut self.exec.heap, reserved)
+        }
     }
 
     /// Widens the saved window to at least `window` registers (`nil`-filled).

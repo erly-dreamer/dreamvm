@@ -2272,6 +2272,10 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
         env.save_cursor,
         env.prio_save_cursor,
     );
+    // The message's heap fragments become the process's, with their binaries
+    // (`erts_save_message_in_proc`, erl_message.c).
+    env.heap.receive_queued(msg_word);
+    env.heap.charge_received_binaries(msg_word);
 
     let Some(kc) = kctx else {
         return;
