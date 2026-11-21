@@ -611,8 +611,13 @@ fn profile_call(
     if time.is_none() && memory.is_none() {
         return;
     }
-    let (pid, allocated) = (env.self_pid, env.heap.allocated_words());
-    let cs = env.code_server;
+    // `call_memory` counts the heap as OTP lays it out.
+    let allocated = if memory.is_some() {
+        env.heap.otp_allocated_words()
+    } else {
+        0
+    };
+    let (pid, cs) = (env.self_pid, env.code_server);
     let cold = ensure_cold_state(env.cold_suspended);
     let mut resume = None;
     if let Some(profile) = time {
@@ -716,7 +721,12 @@ fn profile_return(
     (time, memory): (bool, bool),
     resume: Option<(u32, u32, u8)>,
 ) {
-    let (pid, allocated, cs) = (env.self_pid, env.heap.allocated_words(), env.code_server);
+    let allocated = if memory {
+        env.heap.otp_allocated_words()
+    } else {
+        0
+    };
+    let (pid, cs) = (env.self_pid, env.code_server);
     let Some(cold) = env.cold_suspended.as_deref_mut() else {
         return;
     };
