@@ -12308,15 +12308,19 @@ fn trace_link_signal(
 ) {
     let linked = |from: &RawWord| actor.exec.links.contains(from);
     let (what, other) = match sig {
-        SignalEnvelope::Link { from } if !linked(from) => ("getting_linked", *from),
-        SignalEnvelope::Unlink { from, .. } if linked(from) => ("getting_unlinked", *from),
+        SignalEnvelope::ProcTrace { what, name } => (
+            atoms.resolve(*what).unwrap_or_default(),
+            RawWord::atom(*name),
+        ),
+        SignalEnvelope::Link { from } if !linked(from) => ("getting_linked".into(), *from),
+        SignalEnvelope::Unlink { from, .. } if linked(from) => ("getting_unlinked".into(), *from),
         SignalEnvelope::Exit {
             from,
             reason,
             linked: true,
             direct_kill: false,
         } if linked(from) && (actor.hot.trap_exit || reason.as_atom() == Some(ATOM_NORMAL)) => {
-            ("getting_unlinked", *from)
+            ("getting_unlinked".into(), *from)
         }
         _ => return,
     };
@@ -12328,7 +12332,7 @@ fn trace_link_signal(
         dreamvm_core_actor::tracers_with(cold, dreamvm_core_actor::actor_trace_flags::TF_PROCS)
             .filter(|&(_, _, tracer)| tracer != pid)
             .collect();
-    let what_w = RawWord::atom(atoms.intern(what));
+    let what_w = RawWord::atom(atoms.intern(&what));
     let mut owner = RegionOwner::with_capacity(8, 0);
     for (_, tflags, tracer) in tracers {
         let payload = crate::trace_ops::build_trace_detached_on_owner(

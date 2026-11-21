@@ -2060,7 +2060,7 @@ fn eval_register(
                 .store(true, core::sync::atomic::Ordering::Release);
         }
     }
-    emit_proc_trace_event(env, kctx, "register", name_w);
+    proc_trace_name_event(env, kctx, pid_w, "register", name_atom);
     Ok(RawWord::atom(ATOM_TRUE))
 }
 
@@ -2074,6 +2074,7 @@ fn eval_unregister(
     let Some(name_atom) = name_w.as_atom() else {
         return raise_reg_badarg(env, pc, reds, "unregister", &[name_w]);
     };
+    let owner = kctx.dir.whereis_name(name_atom);
     if !kctx.dir.unregister_name(name_atom) {
         return raise_reg_badarg(env, pc, reds, "unregister", &[name_w]);
     }
@@ -2083,8 +2084,37 @@ fn eval_unregister(
         cs.real_application_controller
             .store(false, core::sync::atomic::Ordering::Release);
     }
-    emit_proc_trace_event(env, kctx, "unregister", name_w);
+    if let Some(owner) = owner {
+        proc_trace_name_event(env, kctx, owner, "unregister", name_atom);
+    }
     Ok(RawWord::atom(ATOM_TRUE))
+}
+
+/// `{trace, Owner, What, Name}` for the process a name was registered to or
+/// taken from: from the caller's tracers when it is the caller, otherwise as a
+/// signal the owner turns into its own trace event.
+fn proc_trace_name_event(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    owner: RawWord,
+    what: &str,
+    name: u32,
+) {
+    if owner == env.self_pid {
+        emit_proc_trace_event(env, kctx, what, RawWord::atom(name));
+    } else if owner.as_pid().is_some()
+        && let Some(atoms) = env.atoms
+    {
+        // Queued with this turn's other signals, so it follows an earlier `trace/3`.
+        kctx.events.push(KernelTurnEvent::TargetRequest {
+            target: owner,
+            signal: dreamvm_core_actor::kernel::SignalEnvelope::ProcTrace {
+                what: atoms.intern(what),
+                name,
+            },
+            dead_reply: None,
+        });
+    }
 }
 
 fn eval_whereis(

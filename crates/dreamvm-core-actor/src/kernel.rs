@@ -755,6 +755,15 @@ pub enum SignalEnvelope {
     SetGroupLeader {
         leader: DetachedTerm,
     },
+    /// Another process registered or unregistered this one's name: a `procs` tracer
+    /// of this process sees `{trace, Pid, What, Name}` (`trace_proc` in
+    /// `register_process`), from this process's own tracers.
+    ProcTrace {
+        /// The atom `register` or `unregister`.
+        what: u32,
+        /// The name atom.
+        name: u32,
+    },
     /// `erts_internal:request_system_task(_, _, {check_process_code, ReqId, Module})`: the
     /// target sends `requester` `reply_true` if it holds the old code `old_mod_id`, otherwise
     /// `reply_false`. Both are the prebuilt `{check_process_code, ReqId, Bool}` replies.
@@ -3267,6 +3276,7 @@ impl PidSlotDirectory {
                 | SignalEnvelope::RemoteLinked { .. }
                 | SignalEnvelope::RemoteUnlinked { .. }
                 | SignalEnvelope::SetGroupLeader { .. }
+                | SignalEnvelope::ProcTrace { .. }
                 | SignalEnvelope::AliasExit { .. }
                 | SignalEnvelope::ProcessInfoReply { .. }
                 | SignalEnvelope::DirtyNifDone
@@ -4172,6 +4182,8 @@ pub fn fold_signal_into_actor(
             actor.set_group_leader(&leader);
             SignalFoldResult::KeepRunning { woke: false }
         }
+        // The trace event was sent as the signal arrived.
+        SignalEnvelope::ProcTrace { .. } => SignalFoldResult::KeepRunning { woke: false },
         SignalEnvelope::Suspend(step) => fold_suspend_signal(actor, step, dir, wheel),
         SignalEnvelope::ProcessInfoRequest { requester, .. } => {
             // A scheduler running BEAM code answers before folding. A home without
