@@ -368,7 +368,9 @@ impl<'a> ser::Serializer for Serializer<'a> {
 
     #[inline]
     fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
-        self.serialize_f64(f64::from(v))
+        // Rustler encodes f32 directly, so a non-finite value becomes the
+        // `enif_make_double` badarg term instead of a serializer error.
+        Ok(v.encode(self.env))
     }
 
     #[inline]

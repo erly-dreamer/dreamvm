@@ -34,11 +34,12 @@ use dreamvm_core_heap::term_cmp::{
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
     CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
     HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
 };
 use erly_term_hash::{
-    BigInteger, BitString, HashError, TermSource, TermView, make_hash2, phash_range,
+    BigInteger, BitString, HashError, RecordField, RecordValueOrder, TermSource, TermView,
+    make_hash2, phash_range,
 };
 
 use crate::stdlib_ext::EXT_STDLIB_BIF_TABLE;
@@ -3176,6 +3177,17 @@ struct MicroCoreHashSource<'a, 'turn> {
     root: RawWord,
 }
 
+impl<'a> MicroCoreHashSource<'a, '_> {
+    fn atom_bytes(&self, atom_id: u32) -> Result<&'a [u8], HashError> {
+        self.atoms
+            .get(atom_id as usize)
+            .map(|name| name.as_bytes())
+            .ok_or(HashError::InvalidSource {
+                detail: "unknown atom id",
+            })
+    }
+}
+
 impl<'a, 'turn> TermSource<'a> for MicroCoreHashSource<'a, 'turn> {
     type Node = RawWord;
 
@@ -3194,13 +3206,7 @@ impl<'a, 'turn> TermSource<'a> for MicroCoreHashSource<'a, 'turn> {
             return Ok(TermView::Tuple { arity: 0 });
         }
         if let Some(atom_id) = node.as_atom() {
-            let s = self
-                .atoms
-                .get(atom_id as usize)
-                .ok_or(HashError::InvalidSource {
-                    detail: "unknown atom id",
-                })?;
-            return Ok(TermView::Atom(s.as_bytes()));
+            return Ok(TermView::Atom(self.atom_bytes(atom_id)?));
         }
         if let Some((_, _, local_id)) = node.as_pid() {
             return Ok(TermView::Pid(local_id));
@@ -3336,10 +3342,47 @@ impl<'a, 'turn> TermSource<'a> for MicroCoreHashSource<'a, 'turn> {
                         env_len: RawWord::header_payload(hdr),
                     });
                 }
+                HDR_NATIVE_REC => {
+                    let packed = s
+                        .get(idx + 1)
+                        .ok_or(HashError::InvalidSource {
+                            detail: "bad native record",
+                        })?
+                        .0;
+                    return Ok(TermView::NativeRecord {
+                        module: self.atom_bytes((packed >> 32) as u32)?,
+                        name: self.atom_bytes(packed as u32)?,
+                        exported: RawWord::native_rec_is_exported(hdr),
+                        field_count: RawWord::header_payload(hdr),
+                        // Field values sit in definition order beside the
+                        // field-name atoms, whose ids are VM atom-table indexes.
+                        value_order: RecordValueOrder::AtomTableIndex,
+                    });
+                }
                 _ => {}
             }
         }
         Err(HashError::UnsupportedTerm { kind: "internal" })
+    }
+
+    fn record_field(
+        &'a self,
+        node: Self::Node,
+        index: usize,
+    ) -> Option<RecordField<'a, Self::Node>> {
+        let record = self.read.space_slice(node.0).get(node.ptr_index()..)?;
+        let keys = *record.get(2)?;
+        let value = *record.get(3 + index)?;
+        let atom_id = self
+            .read
+            .tuple_element_1based(self.read.brand(keys), index + 1)?
+            .raw()
+            .as_atom()?;
+        Some(RecordField {
+            name: self.atom_bytes(atom_id).ok()?,
+            atom_table_index: Some(atom_id),
+            value,
+        })
     }
 
     fn tuple_element(&'a self, node: Self::Node, index: usize) -> Option<Self::Node> {
