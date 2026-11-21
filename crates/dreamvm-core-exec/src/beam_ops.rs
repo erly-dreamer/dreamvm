@@ -159,34 +159,9 @@ fn classify_host_intercept(
             "init" => Some(is_host_boot_bif_name("init", fname, arity)),
             "io" => Some(arity == 0 && fname == "printable_range"),
             "erl_tracer" => Some(matches!((fname, arity), ("enabled", 3) | ("trace", 5))),
-            "erts_trace_cleaner" => Some(matches!(
+            "erts_literal_area_collector" => Some(matches!(
                 (fname, arity),
-                ("check", 0) | ("send_trace_clean_signal", 1)
-            )),
-            "erl_ddll" => Some(matches!(
-                (fname, arity),
-                ("loaded_drivers", 0)
-                    | ("info", 2)
-                    | ("try_load", 3)
-                    | ("try_unload", 2)
-                    | ("monitor", 2)
-                    | ("demonitor", 1)
-                    | ("format_error_int", 1)
-            )),
-            "erl_debugger" => Some(matches!(
-                (fname, arity),
-                ("supported", 0)
-                    | ("instrumentations", 0)
-                    | ("toggle_instrumentations", 1)
-                    | ("register", 1)
-                    | ("unregister", 2)
-                    | ("whereis", 0)
-                    | ("breakpoint", 3)
-                    | ("breakpoints", 1 | 3)
-                    | ("xregs_count", 1)
-                    | ("peek_xreg", 3)
-                    | ("stack_frames", 2)
-                    | ("peek_stack_frame_slot", 4)
+                ("release_area_switch", 0) | ("send_copy_request", 3)
             )),
             "net_kernel" => Some(matches!(
                 (fname, arity),
@@ -4467,11 +4442,16 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 *reds = 0;
                 return finish_bif_call_return(env, pc, 0, RawWord::atom(ATOM_TRUE), is_tail, kctx);
             }
-            // Another process's collection is a system task request, which
-            // `erlang:garbage_collect/1` in erlang.erl sends and awaits.
-            ("garbage_collect", 0) | ("garbage_collect", 1)
-                if arity == 0 || env.regs[0] == env.self_pid =>
+            // Another process collects as a system task (`erlang:garbage_collect/2`).
+            ("garbage_collect", 1)
+                if env.regs[0] != env.self_pid && env.regs[0].as_pid().is_some() =>
             {
+                env.regs[1] = RawWord::nil();
+                return dispatch_mfa_with_ic_kernel(
+                    env, pc, reds, mod_atom, fun_atom, 2, is_tail, None, kctx,
+                );
+            }
+            ("garbage_collect", 0) | ("garbage_collect", 1) => {
                 *reds = reds.saturating_sub(1);
                 crate::trace_ops::run_gc_with_trace(env, kctx.as_deref_mut(), |e| {
                     e.live_x_regs().fill(RawWord::nil());
@@ -4982,6 +4962,23 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         {
             *reds = reds.saturating_sub(1);
             return finish_bif_call_return(env, pc, *reds, val, is_tail, kctx);
+        }
+        if mname == "erts_literal_area_collector"
+            && let Some(kc) = kctx.as_deref_mut()
+            && let Some(lac_res) = crate::cluster::try_eval_literal_area_collector_bif(
+                env,
+                kc,
+                pc,
+                *reds,
+                fname.as_str(),
+                arity,
+            )
+        {
+            *reds = reds.saturating_sub(1);
+            return match lac_res {
+                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
         }
         if mname == "net_kernel"
             && let Some(kc) = kctx.as_deref_mut()
@@ -10285,6 +10282,11 @@ pub fn is_native_bif_mfa_with_cs(
                     | ("get_net_ticktime", 0)
                     | ("set_net_ticktime", 2)
                     | ("boot_started", 0)
+            ))
+        || (m == "erts_literal_area_collector"
+            && matches!(
+                (f.as_str(), arity),
+                ("release_area_switch", 0) | ("send_copy_request", 3)
             ))
         || (m == "records"
             && matches!(

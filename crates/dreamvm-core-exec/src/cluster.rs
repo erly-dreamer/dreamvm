@@ -13,19 +13,25 @@ use dreamvm_core_actor::io_port_driver::PortCmdResult;
 use dreamvm_core_actor::trace_registry::ShardControl;
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
-    AsyncHandle, AsyncPoll, AsyncTurnCtx, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
-    FlightRing, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry, OriginMonitor,
-    OutboundMsg, PendingSpawn, PidSlotDirectory, ServiceHome, ServiceHomeObj, SignalEnvelope,
-    SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal, ThreadBridge,
-    ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
-    TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id, fold_signal_into_actor,
-    gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
+    AsyncHandle, AsyncPoll, AsyncTurnCtx, CopyLiteralsPhase, CopyLiteralsReplies, DetachedTerm,
+    ExecutionHome, FiberCoroutine, FlightKind, FlightRing, HomeTag, LocalTimerWheel, MaxHeapSize,
+    MigrationError, MonitorEntry, OriginMonitor, OutboundMsg, PendingSpawn, PidSlotDirectory,
+    ServiceHome, ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal,
+    SpawnTarget, SuspendSignal, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect,
+    ThreadTierPool, TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile,
+    alloc_kernel_ref_id, fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext,
+    read_local_ref_id, send_tagged_reply,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
     CLOSURE_FLAG_HAS_MOD_ID, CodeGen, CodeLoadError, CodeModule, CodeServer, FAULT_MAX_HEAP_KILLED,
     FAULT_UNCAUGHT_EXCEPTION, MAX_ARG, NUM_F_REGS,
 };
+use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
+use dreamvm_core_heap::literal_release::{
+    CLA_SCAN_WORDS_PER_RED, CopyTarget, LiteralSource, copy_literal_term,
+};
+use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
 use dreamvm_core_heap::term_size::{TermWords, otp_term_words};
 use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
@@ -41,8 +47,8 @@ use crate::beam_ops::{
     raise_bif_error_with_frame, raise_bif_error_with_info, tuple_arity_of, unpack_proper_list,
 };
 use crate::interp::{
-    InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full, next_otp_heap_size,
-    run_turn_with_kernel,
+    GcRoots, InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full,
+    next_otp_heap_size, run_turn_with_kernel,
 };
 use crate::polyglot::{poll_polyglot_home_turn, try_resume_suspended_continuation};
 
@@ -3450,6 +3456,83 @@ fn is_ext_pid(heap: &RegionOwner, w: RawWord) -> bool {
     external_id_kind_of(heap, w) == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
 }
 
+/// `erts_literal_area_collector:release_area_switch/0` and `send_copy_request/3`
+/// (`beam_bif_load.c`), which only the VM's literal-area collector may call.
+pub fn try_eval_literal_area_collector_bif(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    fname: &str,
+    arity: u8,
+) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
+    let atoms = env.atoms?;
+    let cs = env.code_server?;
+    if !matches!(
+        (fname, arity),
+        ("release_area_switch", 0) | ("send_copy_request", 3)
+    ) {
+        return None;
+    }
+    let raise = |env: &mut InterpTurnEnv<'_, '_>, reason: RawWord| {
+        Some(Err(raise_beam_error(env, pc, reds, ATOM_ERROR, reason)))
+    };
+    if cs.literal_area_collector.get() != Some(&env.self_pid) {
+        return raise(env, RawWord::atom(atoms.intern("notsup")));
+    }
+    if fname == "release_area_switch" {
+        return Some(Ok(bool_word(cs.literal_pool().switch_area())));
+    }
+    let (target, area_id, how) = (env.regs[0], env.regs[1], env.regs[2]);
+    if target.as_pid().is_none() {
+        return raise(env, RawWord::atom(ATOM_BADARG));
+    }
+    let phase = match how.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
+        Some("init") => CopyLiteralsPhase::Init,
+        Some("check_gc") => CopyLiteralsPhase::CheckGc,
+        Some("need_gc") => CopyLiteralsPhase::NeedGc,
+        _ => return raise(env, RawWord::atom(ATOM_BADARG)),
+    };
+    // The request id is `{AreaId, How, Pid}`, and each reply `{copy_literals, ReqId,
+    // Result}` (`erts_literal_area_collector_send_copy_request_3`, `send_cla_reply`).
+    let req_id = alloc_tuple_gc(env, &[area_id, how, target]);
+    env.saved_words.push(req_id);
+    let reply = |env: &mut InterpTurnEnv<'_, '_>, result: &str| {
+        let req_id = env.saved_words[env.saved_words.len() - 1];
+        let tag = RawWord::atom(atoms.intern("copy_literals"));
+        let result = RawWord::atom(atoms.intern(result));
+        let tuple = alloc_tuple_gc(env, &[tag, req_id, result]);
+        DetachedTerm::from_owner(env.heap, tuple)
+    };
+    let replies = Box::new(CopyLiteralsReplies {
+        ok: reply(env, "ok"),
+        need_gc: reply(env, "need_gc"),
+        check_gc: reply(env, "check_gc"),
+    });
+    env.saved_words.pop();
+    let ok = replies.ok.clone();
+    let requester = env.self_pid;
+    let sent = kctx.dir.send_signal(
+        target,
+        SignalEnvelope::CopyLiterals {
+            requester,
+            phase,
+            replies,
+        },
+    );
+    if !sent {
+        // No such process: it holds nothing, and the collector hears so at once.
+        let _ = kctx.dir.send_signal(
+            requester,
+            SignalEnvelope::Message {
+                from: requester,
+                payload: ok,
+            },
+        );
+    }
+    Some(Ok(RawWord::atom(ATOM_OK)))
+}
+
 pub fn try_eval_erts_internal_spawn_bif<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -3482,6 +3565,15 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             else {
                 return Some(Err(raise_process_table_full(env, kctx, pc, reds)));
             };
+            // The first `erts_literal_area_collector:start/0` system process is the VM's
+            // literal-area collector (`erl_init.c`).
+            if raw_args.is_empty()
+                && atoms.resolve(m_atom).as_deref() == Some("erts_literal_area_collector")
+                && atoms.resolve(f_atom).as_deref() == Some("start")
+                && let Some(cs) = env.code_server
+            {
+                let _ = cs.literal_area_collector.set(child_pid);
+            }
             let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
                 Vec::with_capacity_in(raw_args.len(), OriginAlloc::new());
             for a in raw_args {
@@ -3535,18 +3627,10 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             }
-            let system = if p == env.self_pid {
-                env.cold_suspended
-                    .as_ref()
-                    .is_some_and(|c| c.system_process)
-            } else {
-                kctx.dir.slot_for_pid(p).is_some_and(|slot| {
-                    slot.proc_flags_bits.load(Ordering::Acquire)
-                        & dreamvm_core_actor::PROC_FLAG_SYSTEM
-                        != 0
-                })
-            };
-            Some(Ok(bool_word(system)))
+            let collector = env
+                .code_server
+                .and_then(|cs| cs.literal_area_collector.get().copied());
+            Some(Ok(bool_word(collector == Some(p))))
         }
         ("group_leader", 2) => {
             let gl_pid = env.regs[0];
@@ -3701,9 +3785,9 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             };
             let res_bool = match atoms.resolve(kind_a).as_deref() {
                 Some("garbage_collect") => {
-                    let Some(major) = atoms.resolve(arg_a).and_then(|s| match s.as_str() {
-                        "major" => Some(true),
-                        "minor" => Some(false),
+                    let Some(minor) = atoms.resolve(arg_a).and_then(|s| match s.as_str() {
+                        "minor" => Some(true),
+                        "major" => Some(false),
                         _ => None,
                     }) else {
                         return Some(Err(raise_beam_error(
@@ -3714,11 +3798,8 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                             RawWord::atom(ATOM_BADARG),
                         )));
                     };
-                    if target == env.self_pid {
-                        true
-                    } else {
-                        // The target collects on its own scheduler and answers; one
-                        // that is gone answers `false` (`noproc_res`, erl_process.c).
+                    if target != env.self_pid {
+                        // The target collects between its own turns and answers.
                         env.saved_words.push(req_id);
                         let reply_true = alloc_tuple_gc(
                             env,
@@ -3735,22 +3816,20 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                             &[RawWord::atom(kind_a), id_now, RawWord::atom(ATOM_FALSE)],
                         );
                         let reply_false = DetachedTerm::from_owner(env.heap, reply_false);
-                        // In signal order behind this process's earlier signals, such as
-                        // a trace change; a target that is gone answers `false`.
-                        if kctx.dir.is_alive(target) {
-                            kctx.events.push(KernelTurnEvent::TargetRequest {
-                                target,
-                                signal: SignalEnvelope::GarbageCollect {
-                                    requester,
-                                    major,
-                                    reply_true,
-                                    reply_false,
-                                },
-                                dead_reply: None,
-                            });
+                        if kctx.dir.send_signal(
+                            target,
+                            SignalEnvelope::GarbageCollect {
+                                requester,
+                                minor,
+                                reply_true,
+                                reply_false,
+                            },
+                        ) {
                             return Some(Ok(RawWord::atom(ATOM_OK)));
                         }
                         false
+                    } else {
+                        true
                     }
                 }
                 Some("check_process_code") => {
@@ -8336,9 +8415,7 @@ impl SchedulerShard {
         let mut unfolded: Vec<SignalEnvelope, OriginAlloc<Processes>> =
             Vec::new_in(OriginAlloc::new());
         let mut any_woke = false;
-        // Trace events of collections other processes requested, and whether one of
-        // them reached `max_heap_size` with `kill`.
-        let mut gc_request_events: Vec<KernelTurnEvent> = Vec::new();
+        let mut gc_traces: Vec<(RawWord, DetachedTerm)> = Vec::new();
         let mut max_heap_killed = false;
         if has_sigs {
             let mut batch =
@@ -8380,36 +8457,35 @@ impl SchedulerShard {
                         }
                         SignalEnvelope::GarbageCollect {
                             requester,
-                            major,
+                            minor,
                             reply_true,
-                            reply_false,
+                            ..
                         } if matches!(actor.exec.home, ExecutionHome::Beam(_)) => {
-                            let scope = SignalScope {
-                                xregs: &mut self.xregs,
-                                fregs: &mut self.fregs,
-                                code_server: &self.code_server,
-                                atoms: &self.atoms,
-                                dir: &self.dir,
-                                timer_wheel: &mut self.timer_wheel,
-                                outbox: &mut self.outbox,
-                                young_cap: self.default_young_cap,
-                                old_cap: self.default_old_cap,
-                            };
-                            let (_, killed, events) =
-                                collect_on_request(actor, major, scope).unwrap_or_default();
-                            gc_request_events.extend(events);
-                            // OTP answers once the collection request ran, even when
-                            // `max_heap_size` killed the process in it.
-                            let _ = reply_false;
-                            let reply = reply_true;
-                            let _ = self.dir.send_signal(
+                            let survived = answer_garbage_collect(
+                                actor,
                                 requester,
-                                SignalEnvelope::Message {
-                                    from: actor.hot.pid,
-                                    payload: reply,
+                                minor,
+                                reply_true,
+                                ProcessInfoScope {
+                                    xregs: &mut self.xregs,
+                                    fregs: &mut self.fregs,
+                                    code_server: &self.code_server,
+                                    atoms: &self.atoms,
+                                    dir: &self.dir,
+                                    timer_wheel: &mut self.timer_wheel,
+                                    outbox: &mut self.outbox,
+                                    young_cap: self.default_young_cap,
+                                    old_cap: self.default_old_cap,
                                 },
                             );
-                            if killed {
+                            if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+                                gc_traces.extend(crate::trace_ops::take_gc_traces(
+                                    cold,
+                                    &self.atoms,
+                                    actor.hot.pid,
+                                ));
+                            }
+                            if !survived {
                                 max_heap_killed = true;
                                 term_reason = Some(DetachedTerm::immediate(RawWord::atom(
                                     self.dir.atom_killed,
@@ -8418,16 +8494,42 @@ impl SchedulerShard {
                             }
                             continue;
                         }
-                        SignalEnvelope::GarbageCollect {
+                        SignalEnvelope::CopyLiterals {
                             requester,
-                            major,
-                            reply_true,
-                            ..
-                        } => {
-                            let reclaimed = dreamvm_core_actor::kernel::collect_for_request(
-                                actor, major, requester, reply_true, &self.dir,
+                            phase,
+                            replies,
+                        } if matches!(actor.exec.home, ExecutionHome::Beam(_)) => {
+                            let survived = answer_copy_literals(
+                                actor,
+                                requester,
+                                phase,
+                                replies,
+                                ProcessInfoScope {
+                                    xregs: &mut self.xregs,
+                                    fregs: &mut self.fregs,
+                                    code_server: &self.code_server,
+                                    atoms: &self.atoms,
+                                    dir: &self.dir,
+                                    timer_wheel: &mut self.timer_wheel,
+                                    outbox: &mut self.outbox,
+                                    young_cap: self.default_young_cap,
+                                    old_cap: self.default_old_cap,
+                                },
                             );
-                            self.code_server.record_garbage_collection(reclaimed as u64);
+                            if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+                                gc_traces.extend(crate::trace_ops::take_gc_traces(
+                                    cold,
+                                    &self.atoms,
+                                    actor.hot.pid,
+                                ));
+                            }
+                            if !survived {
+                                max_heap_killed = true;
+                                term_reason = Some(DetachedTerm::immediate(RawWord::atom(
+                                    self.dir.atom_killed,
+                                )));
+                                break;
+                            }
                             continue;
                         }
                         other => other,
@@ -8493,6 +8595,24 @@ impl SchedulerShard {
             .is_some_and(|ps| ps.is_killed());
         if term_reason.is_none() && (killed_flag || post_killed) {
             term_reason = Some(DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed)));
+        }
+        if !gc_traces.is_empty()
+            && let Some(pid) = self
+                .slots
+                .get(idx)
+                .and_then(Option::as_ref)
+                .map(|a| a.hot.pid)
+        {
+            for (tracer, payload) in gc_traces {
+                self.dispatch_turn_event(
+                    slot_idx,
+                    pid,
+                    KernelTurnEvent::TraceDeliver { tracer, payload },
+                );
+            }
+        }
+        if max_heap_killed {
+            self.report_max_heap_size_reached(slot_idx);
         }
         if let Some(reason) = term_reason {
             let pid = self
@@ -8858,6 +8978,7 @@ impl SchedulerShard {
             self.dispatch_turn_event(slot_idx, pid, ev);
         }
         self.turn_events = events;
+        self.notify_literal_area_collector(pid);
 
         if !matches!(
             outcome.view(),
@@ -9580,6 +9701,29 @@ impl SchedulerShard {
 
     /// Logs OTP's `maximum heap size reached` report for a process its
     /// `max_heap_size` kills, when the setting's `error_logger` asks for it.
+    /// Sends the literal-area collector one `copy_literals` message for each literal
+    /// area retired since the last call (`erts_queue_release_literals`). Retirements
+    /// wait until the collector has started.
+    fn notify_literal_area_collector(&mut self, from: RawWord) {
+        let Some(&collector) = self.code_server.literal_area_collector.get() else {
+            return;
+        };
+        let owed = self.code_server.literal_pool().take_notifications();
+        if owed == 0 {
+            return;
+        }
+        let msg = RawWord::atom(self.atoms.intern("copy_literals"));
+        for _ in 0..owed {
+            self.route_signal(
+                collector,
+                SignalEnvelope::Message {
+                    from,
+                    payload: DetachedTerm::immediate(msg),
+                },
+            );
+        }
+    }
+
     fn report_max_heap_size_reached(&mut self, slot_idx: u32) {
         let Some(Some(actor)) = self.slots.get(slot_idx as usize) else {
             return;
@@ -12688,57 +12832,205 @@ fn answer_process_info(actor: &mut Actor, ask: ProcessInfoAsk, mut scope: Signal
     );
 }
 
-/// `process_info(Pid, initial_call)`: the `{M, F, A}` the process was spawned
-/// with, or `{erlang, apply, 2}` for one started from a fun or by the VM.
-fn initial_call_word(
-    env: &mut InterpTurnEnv<'_, '_>,
-    dir: &PidSlotDirectory,
-    pid: RawWord,
-    atoms: &AtomTable,
-) -> RawWord {
-    let (m, f, a) = dir
-        .slot_for_pid(pid)
-        .and_then(|slot| slot.initial_call())
-        .unwrap_or_else(|| (atoms.intern("erlang"), atoms.intern("apply"), 2));
-    alloc_tuple_gc(
-        env,
-        &[
-            RawWord::atom(m),
-            RawWord::atom(f),
-            RawWord::small(i64::from(a)),
-        ],
-    )
-}
-
-/// Runs another process's `garbage_collect` request on this BEAM process between its
-/// turns, as OTP's system task does (`erts_proc_sys_task`, erl_process.c), with the
-/// collection sizing, trace events and `max_heap_size` check of its own collections.
-/// Returns the words reclaimed, whether `max_heap_size` killed the process, and the
-/// trace events to deliver.
-fn collect_on_request(
+/// Runs `f` over this BEAM process's whole state between its turns, as a signal
+/// handler does in OTP, with its X registers loaded and saved back around it.
+/// `None` for a process with no BEAM home.
+fn with_between_turns_env<R>(
     actor: &mut Actor,
-    major: bool,
-    mut scope: SignalScope<'_>,
-) -> Option<(usize, bool, Vec<KernelTurnEvent>)> {
-    let ((reclaimed, killed), events) = with_signal_env(actor, &mut scope, |env, kctx| {
-        let before = env.heap.young_top + env.heap.old_top;
-        crate::trace_ops::run_gc_with_trace(env, Some(kctx), |e| {
-            if major {
-                gc_turn_roots_full(e, 0, false);
-            } else {
-                gc_turn_roots(e, None, 0);
-            }
-        });
-        let after = env.heap.young_top + env.heap.old_top;
-        (before.saturating_sub(after), exceeds_max_heap_kill(env))
-    })?;
-    Some((reclaimed, killed, events))
+    scope: ProcessInfoScope<'_>,
+    f: impl FnOnce(&mut InterpTurnEnv<'_, '_>) -> R,
+) -> Option<R> {
+    let pid = actor.hot.pid;
+    let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+        return None;
+    };
+    let x_window = scope.xregs.load(&actor.hot.x, &actor.exec.x_ext);
+    let active_mod: &CodeModule = scope
+        .code_server
+        .get_by_id(beam.active_mod_id)
+        .unwrap_or(&beam.module);
+    let mut active_id = beam.active_mod_id;
+    let (out, x_window) = {
+        let mut env = InterpTurnEnv {
+            raising_bif: None,
+            self_pid: pid,
+            regs: scope.xregs.regs(),
+            x_window,
+            fregs: scope.fregs,
+            pc: &mut actor.hot.pc,
+            reductions_left: &mut actor.hot.reds,
+            msg_head: &mut actor.hot.msg_head,
+            save_cursor: &mut actor.hot.save_cursor,
+            prio_save_cursor: &mut actor.hot.prio_save_cursor,
+            heap: &mut actor.exec.heap,
+            mailbox: &mut actor.exec.mailbox,
+            cold_suspended: &mut actor.exec.cold_suspended,
+            call_frames: &mut beam.call_frames,
+            catch_frames: &mut beam.catch_frames,
+            saved_words: &mut beam.saved_words,
+            ic_table: &mut beam.ic_table,
+            module: active_mod,
+            active_mod_id: &mut active_id,
+            code_server: Some(scope.code_server),
+            atoms: Some(scope.atoms),
+            timer_wheel: scope.timer_wheel,
+            outbox: scope.outbox,
+        };
+        let out = f(&mut env);
+        (out, env.x_window)
+    };
+    scope
+        .xregs
+        .save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
+    // The next turn starts from the hot copy of the heap's bounds.
+    actor.hot.young_top = actor.exec.heap.young_used() as u32;
+    actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+    Some(out)
 }
 
-/// `process_info(_, total_heap_size)`: the heap block and its fragments plus the old
-/// heap block (`process_info_aux`, erl_bif_info.c).
-fn total_heap_words(heap: &RegionOwner) -> usize {
-    heap.young.len() + heap.old.len()
+/// Answers another process's `garbage_collect` system task between this BEAM
+/// process's turns (`ERTS_PSTT_GC_MAJOR` / `ERTS_PSTT_GC_MINOR`, erl_process.c), then
+/// replies to `requester`. Returns `false` when the collection left the process over
+/// its `max_heap_size` with `kill` set, so it must exit `killed`.
+fn answer_garbage_collect(
+    actor: &mut Actor,
+    requester: RawWord,
+    minor: bool,
+    reply: DetachedTerm,
+    scope: ProcessInfoScope<'_>,
+) -> bool {
+    let pid = actor.hot.pid;
+    let dir = scope.dir;
+    let survived = with_between_turns_env(actor, scope, |env| {
+        if minor {
+            gc_turn_roots(env, None, 0);
+        } else {
+            gc_turn_roots_full(env, 0, false);
+        }
+        !exceeds_max_heap_kill(env)
+    })
+    .unwrap_or(true);
+    let _ = dir.send_signal(
+        requester,
+        SignalEnvelope::Message {
+            from: pid,
+            payload: reply,
+        },
+    );
+    survived
+}
+
+/// Answers a copy-literals request between this BEAM process's turns, as OTP's
+/// `handle_cla` (erl_proc_sig_queue.c) and `ERTS_PSTT_CLA` system task
+/// (erl_process.c) do, then replies to `requester`. Returns `false` when the
+/// copy-literals collection found the process over its `max_heap_size` with `kill`
+/// set, so it must exit `killed` (`erts_garbage_collect_literals`).
+fn answer_copy_literals(
+    actor: &mut Actor,
+    requester: RawWord,
+    phase: CopyLiteralsPhase,
+    replies: Box<CopyLiteralsReplies>,
+    scope: ProcessInfoScope<'_>,
+) -> bool {
+    let pid = actor.hot.pid;
+    let dir = scope.dir;
+    let pool = scope.code_server.literal_pool();
+    let off_heap_queue = actor
+        .exec
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|c| c.off_heap_message_queue);
+    let (reply, survived) = match pool.active_area() {
+        None => (replies.ok, true),
+        Some(area) => {
+            let replies = *replies;
+            let not_beam = replies.ok.clone();
+            with_between_turns_env(actor, scope, |env| {
+                let needs_gc = |env: &InterpTurnEnv<'_, '_>| {
+                    env.heap
+                        .references_literal_area(&GcRoots::gather(env).words, &area)
+                };
+                let answer = match phase {
+                    CopyLiteralsPhase::Init => {
+                        copy_unread_message_literals(env, &area, off_heap_queue);
+                        if copy_literals_check_reds(env) > CONTEXT_REDS {
+                            (replies.check_gc, true)
+                        } else if needs_gc(env) {
+                            (replies.need_gc, true)
+                        } else {
+                            (replies.ok, true)
+                        }
+                    }
+                    CopyLiteralsPhase::CheckGc if !needs_gc(env) => (replies.ok, true),
+                    CopyLiteralsPhase::CheckGc | CopyLiteralsPhase::NeedGc => {
+                        let survived = crate::interp::gc_copy_literal_area(env, &area);
+                        (replies.ok, survived)
+                    }
+                };
+                // Nothing here names a freed range now, so the newest snapshot is safe.
+                env.heap.refresh_literals(pool);
+                answer
+            })
+            .unwrap_or((not_beam, true))
+        }
+    };
+    // A killed process still answers: its exit releases what it held.
+    let _ = dir.send_signal(
+        requester,
+        SignalEnvelope::Message {
+            from: pid,
+            payload: reply,
+        },
+    );
+    survived
+}
+
+/// The unread messages' part of `handle_cla`: an on-heap queue holds its messages on
+/// the heap, where the collection copies what they name, except a message that is a
+/// literal itself, which gets a flat copy of its own; an off-heap queue's messages each
+/// get flat copies of every reference they hold.
+fn copy_unread_message_literals(
+    env: &mut InterpTurnEnv<'_, '_>,
+    area: &ActiveLiteralArea,
+    off_heap_queue: bool,
+) {
+    let mut roots = GcRoots::gather(env);
+    let mut changed = false;
+    for entry in roots.mailbox_mut() {
+        let copy = if off_heap_queue {
+            env.heap.copy_message_literals(*entry, area)
+        } else {
+            copy_literal_term(
+                env.heap,
+                CopyTarget::Young { charge: false },
+                LiteralSource::of_area(area),
+                *entry,
+                None,
+            )
+        };
+        changed |= copy != *entry;
+        *entry = copy;
+    }
+    if changed {
+        roots.scatter(env);
+    }
+}
+
+/// The reductions OTP estimates a copy-literals check of this process costs
+/// (`erts_check_copy_literals_gc_need_max_reds`): above `CONTEXT_REDS`, the check
+/// is left to a `check_gc` request.
+fn copy_literals_check_reds(env: &InterpTurnEnv<'_, '_>) -> usize {
+    let dict_words = env
+        .cold_suspended
+        .as_ref()
+        .map_or(0, |c| 2 * c.process_dict.len());
+    let words = 1
+        + env.saved_words.len()
+        + env.call_frames.len()
+        + env.heap.young_top
+        + env.heap.old_top
+        + dict_words;
+    (words - 1) / CLA_SCAN_WORDS_PER_RED + 1
 }
 
 /// Writes a scheduled BEAM process's stack dump for `process_display/2`.

@@ -14,6 +14,9 @@ use dreamvm_core_word::{
 use crate::binary::unwrap_bit_window_in_heap;
 use crate::region::HeapMut;
 
+/// The largest binary OTP keeps on a process heap (`ERL_ONHEAP_BINARY_LIMIT`).
+const ONHEAP_BINARY_LIMIT: usize = 64;
+
 /// Which of OTP's size functions [`otp_term_words`] follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TermWords {
@@ -116,8 +119,12 @@ pub fn otp_terms_words(
                 // data words; an off-heap binary is an `ErlSubBits` (5 words)
                 // over a `BinRef` (3); a window is an `ErlSubBits` over its
                 // original's storage.
-                HDR_HEAP_BIN => words = words.saturating_add(2 + payload.div_ceil(8)),
-                HDR_REFC_BIN => words = words.saturating_add(8),
+                // A literal binary too large for a process heap is stored inline, as
+                // module literals are, but is an off-heap binary on OTP.
+                HDR_HEAP_BIN if payload <= ONHEAP_BINARY_LIMIT => {
+                    words = words.saturating_add(2 + payload.div_ceil(8));
+                }
+                HDR_HEAP_BIN | HDR_REFC_BIN => words = words.saturating_add(8),
                 // A window copies as heap bits up to 64 bytes
                 // (`erts_extracted_bitstring_size`).
                 HDR_SUB_BIN
@@ -133,7 +140,12 @@ pub fn otp_terms_words(
                         let orig_is_refc = heap
                             .object_tail(orig, TAG_BOXED)
                             .and_then(|t| t.first())
-                            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_REFC_BIN);
+                            .is_some_and(|h| {
+                                let sub = h.0 & HDR_SUBTAG_MASK;
+                                sub == HDR_REFC_BIN
+                                    || (sub == HDR_HEAP_BIN
+                                        && RawWord::header_payload(h.0) > ONHEAP_BINARY_LIMIT)
+                            });
                         if !orig_is_refc {
                             stack.push(orig);
                         } else if !shared || seen.insert(orig.0) {

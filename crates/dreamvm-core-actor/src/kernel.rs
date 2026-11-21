@@ -849,6 +849,25 @@ pub enum SignalEnvelope {
         reply_true: DetachedTerm,
         reply_false: DetachedTerm,
     },
+    /// `erts_literal_area_collector:send_copy_request/3`: the target copies what it
+    /// holds in the literal area being released and answers the collector with one of
+    /// the prebuilt `{copy_literals, {AreaId, How, Pid}, Result}` replies
+    /// (`erts_proc_sig_send_cla_request` and `erts_schedule_cla_gc`).
+    CopyLiterals {
+        requester: RawWord,
+        phase: CopyLiteralsPhase,
+        replies: Box<CopyLiteralsReplies>,
+    },
+    /// `erts_internal:request_system_task(_, _, {garbage_collect, ReqId, Type})` from
+    /// another process (`ERTS_PSTT_GC_MAJOR` / `ERTS_PSTT_GC_MINOR`): the target collects
+    /// between its turns and sends `requester` `reply_true`; an exited target sends
+    /// `reply_false`. Both are the prebuilt `{garbage_collect, ReqId, Bool}` replies.
+    GarbageCollect {
+        requester: RawWord,
+        minor: bool,
+        reply_true: DetachedTerm,
+        reply_false: DetachedTerm,
+    },
     /// `erlang:suspend_process/2` / `resume_process/1` traffic (`ERTS_MON_TYPE_SUSPEND`
     /// monitors and `ERTS_SIG_Q_OP_SYNC_SUSPEND`, `erl_process.c` / `erl_proc_sig_queue.c`).
     Suspend(SuspendSignal),
@@ -3402,8 +3421,33 @@ impl PidSlotDirectory {
                     SuspendSignal::Demonitor { .. } | SuspendSignal::SuspendeeGone { .. },
                 )
                 | SignalEnvelope::PollHome => {}
-                // An exited process holds no code and runs no collection; ERTS
-                // answers `false` for either request.
+                // A process that is gone collects nothing (`notify_sys_task_executed`).
+                SignalEnvelope::GarbageCollect {
+                    requester,
+                    reply_false,
+                    ..
+                } => {
+                    let _ = self.send_signal(
+                        requester,
+                        SignalEnvelope::Message {
+                            from: pid,
+                            payload: reply_false,
+                        },
+                    );
+                }
+                // An exiting process copies nothing; ERTS answers `ok` (`handle_cla`).
+                SignalEnvelope::CopyLiterals {
+                    requester, replies, ..
+                } => {
+                    let _ = self.send_signal(
+                        requester,
+                        SignalEnvelope::Message {
+                            from: pid,
+                            payload: replies.ok,
+                        },
+                    );
+                }
+                // An exited process holds no code; ERTS answers `false` for it.
                 SignalEnvelope::CheckProcessCode {
                     requester,
                     reply_false,
@@ -4433,35 +4477,58 @@ pub fn fold_signal_into_actor(
             );
             SignalFoldResult::KeepRunning { woke: false }
         }
+        // A BEAM process collects between its turns, where its scheduler can reach every
+        // root; any other home's heap is collected by its own driver.
+        SignalEnvelope::GarbageCollect {
+            requester,
+            reply_true,
+            ..
+        } => {
+            let _ = dir.send_signal(
+                requester,
+                SignalEnvelope::Message {
+                    from: actor.hot.pid,
+                    payload: reply_true,
+                },
+            );
+            SignalFoldResult::KeepRunning { woke: false }
+        }
+        // A BEAM process answers between its turns, where its scheduler can reach every
+        // root; any other home holds no literal-area references to copy.
+        SignalEnvelope::CopyLiterals {
+            requester, replies, ..
+        } => {
+            let _ = dir.send_signal(
+                requester,
+                SignalEnvelope::Message {
+                    from: actor.hot.pid,
+                    payload: replies.ok,
+                },
+            );
+            SignalFoldResult::KeepRunning { woke: false }
+        }
     }
 }
 
-/// Runs the collection another process requested on `actor`, between its turns,
-/// answers `requester` with `reply`, and returns the words it reclaimed.
-pub fn collect_for_request(
-    actor: &mut Actor,
-    major: bool,
-    requester: RawWord,
-    reply: DetachedTerm,
-    dir: &PidSlotDirectory,
-) -> usize {
-    let heap = &actor.exec.heap;
-    let before = heap.young_top + heap.old_top;
-    if major {
-        let _ = actor.collect_full_all(None, false);
-    } else {
-        let _ = actor.collect_minor_all(None);
-    }
-    let heap = &actor.exec.heap;
-    let reclaimed = before.saturating_sub(heap.young_top + heap.old_top);
-    let _ = dir.send_signal(
-        requester,
-        SignalEnvelope::Message {
-            from: actor.hot.pid,
-            payload: reply,
-        },
-    );
-    reclaimed
+/// Which step of a copy-literals request a process runs (`How` of
+/// `erts_literal_area_collector:send_copy_request/3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyLiteralsPhase {
+    /// `init`: copy the references in unread messages, then answer whether the
+    /// process's own data needs a copy-literals collection.
+    Init,
+    /// `check_gc`: collect if the process still needs it.
+    CheckGc,
+    /// `need_gc`: run the copy-literals collection.
+    NeedGc,
+}
+
+/// The `{copy_literals, ReqId, Result}` replies a copy-literals request can send.
+#[derive(Clone, Debug)]
+pub struct CopyLiteralsReplies {
+    pub ok: DetachedTerm,
+    pub need_gc: DetachedTerm,
+    pub check_gc: DetachedTerm,
 }
 
 fn fold_suspend_signal(

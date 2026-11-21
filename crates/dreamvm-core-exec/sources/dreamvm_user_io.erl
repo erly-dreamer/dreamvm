@@ -276,7 +276,19 @@ ensure_preloaded_processes() ->
         undefined -> _ = start_erts_code_purger(), ok;
         _ -> ok
     end,
-    ok.
+    ensure_literal_area_collector().
+
+%% OTP's literal-area collector, which ERTS starts as a system process before init
+%% (`erl_init.c`). It is the only system process, and it is not registered.
+-spec ensure_literal_area_collector() -> ok.
+ensure_literal_area_collector() ->
+    case lists:any(fun erts_internal:is_system_process/1, processes()) of
+        false ->
+            _ = erts_internal:spawn_system_process(erts_literal_area_collector, start, []),
+            ok;
+        true ->
+            ok
+    end.
 
 %% OTP's own loader, which `init:boot/1` starts in its boot process and adopts.
 %% `erl_prim_loader` exits with its parent, so a parked process parents it here.

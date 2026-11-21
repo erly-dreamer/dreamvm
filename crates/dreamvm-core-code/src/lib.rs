@@ -2254,6 +2254,11 @@ pub struct CodeServerShared {
     /// Every local fun reports it from `erlang:fun_info(F, pid)` and carries it as
     /// its creator on the wire.
     pub boot_init: std::sync::OnceLock<dreamvm_core_word::RawWord>,
+    /// This VM's `erts_literal_area_collector` process, the first one started as a
+    /// system process (`erl_init.c` starts it at boot). Only it may call the
+    /// collector's BIFs, and it receives one `copy_literals` message per retired
+    /// literal area.
+    pub literal_area_collector: std::sync::OnceLock<dreamvm_core_word::RawWord>,
     pub defined_cpu_topology: std::sync::RwLock<Option<cpu_topology::CpuTopology>>,
 }
 
@@ -2496,6 +2501,7 @@ impl CodeServer {
                 available_internal_state: core::sync::atomic::AtomicBool::new(false),
                 system_logger: AtomicU64::new(0),
                 boot_init: std::sync::OnceLock::new(),
+                literal_area_collector: std::sync::OnceLock::new(),
                 defined_cpu_topology: std::sync::RwLock::new(None),
             }),
         }

@@ -313,9 +313,12 @@ impl RegionOwner {
 
     /// Replaces each reference to `area` inside the message `root` with a flat copy
     /// of its own, as `handle_cla` copies the literals of a message that lives in heap
-    /// fragments: no copy is shared, within the message or with any other. A copy
-    /// lands in the generation of the object that names it, so an old object never
-    /// names a young one. Returns the message, itself copied if it was such a reference.
+    /// fragments: no copy is shared, within the message or with any other. Returns the
+    /// message, itself copied if it was such a reference.
+    ///
+    /// A copy is newer than the object that names it, the reverse of how terms are
+    /// built, so it goes where the next minor collection cannot leave it behind: the
+    /// old heap, for an old object or a young one mature enough to be promoted.
     pub fn copy_message_literals(&mut self, root: RawWord, area: &ActiveLiteralArea) -> RawWord {
         let src = LiteralSource::of_area(area);
         if area.contains(root) {
@@ -331,6 +334,8 @@ impl RegionOwner {
         for (space, idx) in fields {
             let (target, field) = if space == SPACE_OLD {
                 (CopyTarget::Old, self.old[idx])
+            } else if idx < self.young_mature_limit {
+                (CopyTarget::Old, self.young[idx])
             } else {
                 (CopyTarget::Young { charge: false }, self.young[idx])
             };

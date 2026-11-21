@@ -23,6 +23,7 @@ use dreamvm_core_code::{
     Opcode, Reg16, TypeTestKind, WAIT_FOREVER_MS,
 };
 use dreamvm_core_heap::flatmap::map_get_atom;
+use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
 use dreamvm_core_heap::region::{S_RESERVED, next_vheap_size};
 use dreamvm_core_heap::term_size::{TermWords, otp_term_words};
 use dreamvm_core_heap::{MaxHeapSize, OriginAlloc, OverflowScratch, Processes, RegionOwner};
@@ -2135,94 +2136,31 @@ fn gc_turn_roots_impl(
 
     // Microstate accounting counts the collection as `gc` time of this turn.
     let msacc_since = dreamvm_core_actor::kernel::msacc_turn::armed().then(std::time::Instant::now);
-    let window = env.x_window.min(MAX_X_REGS);
-    let mut roots = Vec::with_capacity(window + env.saved_words.len() + 16);
-    roots.extend_from_slice(&env.regs[..window]);
-    roots.extend_from_slice(env.saved_words);
-    let mb_start = roots.len();
-    env.mailbox.push_live_roots(*env.msg_head, &mut roots);
-    let mb_end = roots.len();
-    // An off-heap queue's unread messages are outside OTP's heap (`sweep_off_heap`).
-    let off_heap_queue = env
-        .cold_suspended
-        .as_ref()
-        .is_some_and(|cold| cold.off_heap_message_queue);
-    let uncharged = if off_heap_queue {
-        mb_start..mb_end
-    } else {
-        0..0
-    };
-
-    let dict_start = roots.len();
-    let mut seq_label_slot: Option<usize> = None;
-    let mut gl_slot: Option<usize> = None;
-    if let Some(cold) = env.cold_suspended.as_ref() {
-        for &(k, v) in &cold.process_dict {
-            roots.push(k);
-            roots.push(v);
-        }
-        for sc in &cold.suspended_continuations {
-            if let ExecutionHome::Beam(beam) = &sc.parked_home {
-                roots.extend_from_slice(&beam.saved_words);
-            }
-        }
-        if let Some(tok) = cold.seq_token.as_ref() {
-            seq_label_slot = Some(roots.len());
-            roots.push(tok.label);
-            // A token that arrived over distribution names a remote sender, a
-            // boxed external pid on this heap.
-            roots.push(tok.sender);
-        }
-        // A remote group leader is a boxed external pid on this heap.
-        if let Some(gl) = cold.group_leader {
-            gl_slot = Some(roots.len());
-            roots.push(gl);
-        }
-    }
+    let mut roots = GcRoots::gather(env);
+    let uncharged = roots.uncharged();
 
     if full_gc && shrink_to_live {
         // Hibernation compacts the heap to the live data, its reserve and the stack
         // (`garbage_collect_hibernate`, erl_gc.c).
-        env.heap
-            .collect_hibernate(&mut roots, uncharged, overflow, S_RESERVED + stack_words);
+        env.heap.collect_hibernate(
+            &mut roots.words,
+            uncharged,
+            overflow,
+            S_RESERVED + stack_words,
+        );
         env.ic_table.fill(0);
     } else if let Some(young_words) = full_block {
         env.heap
-            .collect_full_sized(&mut roots, uncharged, overflow, young_words);
+            .collect_full_sized(&mut roots.words, uncharged, overflow, young_words);
         env.ic_table.fill(0);
     } else {
         let need = min_free_after + S_RESERVED;
         let young_words = heap_size_at_least(stack_words + usage.max(need), min_heap);
         env.heap
-            .collect_minor_sized(&mut roots, uncharged, overflow, young_words);
+            .collect_minor_sized(&mut roots.words, uncharged, overflow, young_words);
     }
 
-    env.regs[..window].copy_from_slice(&roots[..window]);
-    env.saved_words.copy_from_slice(&roots[window..mb_start]);
-    env.mailbox
-        .write_back_live_roots(*env.msg_head, &roots[mb_start..mb_end]);
-    if let Some(cold) = env.cold_suspended.as_mut() {
-        let mut cur = dict_start;
-        for pair in &mut cold.process_dict {
-            pair.0 = roots[cur];
-            pair.1 = roots[cur + 1];
-            cur += 2;
-        }
-        for sc in &mut cold.suspended_continuations {
-            if let ExecutionHome::Beam(beam) = &mut sc.parked_home {
-                let n = beam.saved_words.len();
-                beam.saved_words.copy_from_slice(&roots[cur..cur + n]);
-                cur += n;
-            }
-        }
-        if let (Some(slot_idx), Some(tok)) = (seq_label_slot, cold.seq_token.as_mut()) {
-            tok.label = roots[slot_idx];
-            tok.sender = roots[slot_idx + 1];
-        }
-        if let Some(slot_idx) = gl_slot {
-            cold.group_leader = Some(roots[slot_idx]);
-        }
-    }
+    roots.scatter(env);
 
     // Size the binary virtual heaps from what survived (`sweep_off_heap`, erl_gc.c);
     // a full sweep also resizes the old one from the young charge it started with.
@@ -2257,6 +2195,162 @@ fn gc_turn_roots_impl(
     if !gc_tracers.is_empty() {
         crate::trace_ops::record_gc_trace(env, &gc_tracers, end_tag, reclaimed);
     }
+}
+
+/// A BEAM process's collection roots in one vector, in the order [`Self::scatter`]
+/// writes them back.
+pub(crate) struct GcRoots {
+    pub(crate) words: Vec<RawWord>,
+    window: usize,
+    mb_start: usize,
+    mb_end: usize,
+    dict_start: usize,
+    seq_label_slot: Option<usize>,
+    gl_slot: Option<usize>,
+    off_heap_queue: bool,
+}
+
+impl GcRoots {
+    /// The live X registers, the stack, unread messages and held self-sends, the
+    /// process dictionary, parked continuations' stacks, the sequential trace token and
+    /// a remote group leader.
+    pub(crate) fn gather(env: &InterpTurnEnv<'_, '_>) -> Self {
+        let window = env.x_window.min(MAX_X_REGS);
+        let mut words = Vec::with_capacity(window + env.saved_words.len() + 16);
+        words.extend_from_slice(&env.regs[..window]);
+        words.extend_from_slice(env.saved_words);
+        let mb_start = words.len();
+        env.mailbox.push_live_roots(*env.msg_head, &mut words);
+        let mb_end = words.len();
+
+        let dict_start = words.len();
+        let mut seq_label_slot: Option<usize> = None;
+        let mut gl_slot: Option<usize> = None;
+        if let Some(cold) = env.cold_suspended.as_ref() {
+            for &(k, v) in &cold.process_dict {
+                words.push(k);
+                words.push(v);
+            }
+            for sc in &cold.suspended_continuations {
+                if let ExecutionHome::Beam(beam) = &sc.parked_home {
+                    words.extend_from_slice(&beam.saved_words);
+                }
+            }
+            if let Some(tok) = cold.seq_token.as_ref() {
+                seq_label_slot = Some(words.len());
+                words.push(tok.label);
+                // A token that arrived over distribution names a remote sender, a
+                // boxed external pid on this heap.
+                words.push(tok.sender);
+            }
+            // A remote group leader is a boxed external pid on this heap.
+            if let Some(gl) = cold.group_leader {
+                gl_slot = Some(words.len());
+                words.push(gl);
+            }
+        }
+        Self {
+            words,
+            window,
+            mb_start,
+            mb_end,
+            dict_start,
+            seq_label_slot,
+            gl_slot,
+            off_heap_queue: env
+                .cold_suspended
+                .as_ref()
+                .is_some_and(|cold| cold.off_heap_message_queue),
+        }
+    }
+
+    /// The roots a collection does not charge to the heap: an off-heap queue's unread
+    /// messages, which OTP keeps outside the heap (`sweep_off_heap`).
+    pub(crate) fn uncharged(&self) -> core::ops::Range<usize> {
+        if self.off_heap_queue {
+            self.mb_start..self.mb_end
+        } else {
+            0..0
+        }
+    }
+
+    /// The unread messages and held self-sends.
+    pub(crate) fn mailbox_mut(&mut self) -> &mut [RawWord] {
+        &mut self.words[self.mb_start..self.mb_end]
+    }
+
+    /// Writes the roots back where [`Self::gather`] read them.
+    pub(crate) fn scatter(&self, env: &mut InterpTurnEnv<'_, '_>) {
+        let roots = &self.words;
+        let window = self.window;
+        env.regs[..window].copy_from_slice(&roots[..window]);
+        env.saved_words
+            .copy_from_slice(&roots[window..self.mb_start]);
+        env.mailbox
+            .write_back_live_roots(*env.msg_head, &roots[self.mb_start..self.mb_end]);
+        if let Some(cold) = env.cold_suspended.as_mut() {
+            let mut cur = self.dict_start;
+            for pair in &mut cold.process_dict {
+                pair.0 = roots[cur];
+                pair.1 = roots[cur + 1];
+                cur += 2;
+            }
+            for sc in &mut cold.suspended_continuations {
+                if let ExecutionHome::Beam(beam) = &mut sc.parked_home {
+                    let n = beam.saved_words.len();
+                    beam.saved_words.copy_from_slice(&roots[cur..cur + n]);
+                    cur += n;
+                }
+            }
+            if let (Some(slot_idx), Some(tok)) = (self.seq_label_slot, cold.seq_token.as_mut()) {
+                tok.label = roots[slot_idx];
+                tok.sender = roots[slot_idx + 1];
+            }
+            if let Some(slot_idx) = self.gl_slot {
+                cold.group_leader = Some(roots[slot_idx]);
+            }
+        }
+    }
+}
+
+/// `erts_garbage_collect_literals` (erl_gc.c): a full sweep, then a copy of everything
+/// the process names in `area` onto a fresh old heap of OTP's next heap size for the
+/// whole area. The copies are charged to the process: the `max_heap_size` check counts
+/// that old heap before it is allocated. Returns `false`, having copied nothing, when
+/// that check says the process must be killed.
+pub fn gc_copy_literal_area(env: &mut InterpTurnEnv<'_, '_>, area: &ActiveLiteralArea) -> bool {
+    gc_turn_roots_impl(env, None, 0, true, false);
+    if env
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|cold| cold.max_heap_reached.is_some())
+    {
+        // The major collection itself was refused.
+        return false;
+    }
+    let old_block_words = dreamvm_core_code::otp_next_heap_size(area.otp_words);
+    if let Some(cold) = env.cold_suspended.as_ref()
+        && cold.max_heap.size != 0
+        && cold.max_heap.kill
+    {
+        let mut total = env.heap.young.len().saturating_add(old_block_words);
+        if cold.max_heap.include_shared_binaries {
+            let bin_bytes = env
+                .heap
+                .bin_vheap_old
+                .saturating_add(env.heap.bin_vheap_young);
+            total = total.saturating_add(bin_bytes / core::mem::size_of::<RawWord>());
+        }
+        if total as u64 > cold.max_heap.size {
+            return false;
+        }
+    }
+    let mut roots = GcRoots::gather(env);
+    env.heap
+        .copy_literal_area(&mut roots.words, area, old_block_words);
+    roots.scatter(env);
+    env.ic_table.fill(0);
+    true
 }
 
 /// What a minor collection would bring the heap to, as `minor_collection` (erl_gc.c)
