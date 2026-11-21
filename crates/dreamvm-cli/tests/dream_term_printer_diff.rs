@@ -39,7 +39,7 @@ terms() ->
 
 /// Binds `Ts` (terms whose text is the same on every VM), `Ids` (identities), and the
 /// external identities `EPid`, `EPort`, `ERef` on node `dream@printer`.
-const TERMS: &str = r#"
+const TERMS: &str = r##"
 Ext = fun(Tag, Rest) -> binary_to_term(<<131, Tag, 119, 13, "dream@printer", Rest/binary>>) end,
 EPid = Ext(88, <<123:32, 45:32, 7:32>>),
 EPort = Ext(120, <<900:64, 7:32>>),
@@ -67,7 +67,7 @@ Ts = [atom, 'Atom', 'with space', '', 'it\'s', 'back\\slash', 'a@b', 'a.b', '_x'
       list_to_port("#Port<0.7>")
       | term_printer_probe:terms()],
 Ids = [self(), make_ref(), EPid, EPort, ERef, {'EXIT', self(), normal}, [self(), make_ref()]],
-"#;
+"##;
 
 /// Runs `expr` after [`TERMS`] with the probe module on the code path. Each runtime gets
 /// its own working directory, so a crash dump from one cannot be mistaken for the other's.
@@ -194,7 +194,7 @@ fn display_prints_every_term_like_otp() {
 fn term_to_string_matches_otp() {
     let Some(otp) = otp_root() else { return };
     let ebin = compile_probe(&otp);
-    let expr = r#"
+    let expr = r##"
 Big = [lists:duplicate(100, $a), lists:seq(1, 50), {a, {b, {c, {d, {e}}}}}, <<1, 2, 3, 4, 5, 6>>,
        <<"abcdefgh">>, [aaaa, bbbb, cccc], 'a long atom name', {'EXIT', foo},
        fun lists:map/2, [1 | tail], #{1 => 2, 3 => 4}, "ab\ncd", 1 bsl 100, 1.5],
@@ -220,7 +220,7 @@ Parse = fun(M) ->
         end,
 Out([Parse(maps:from_list([{I, {I}} || I <- lists:seq(1, N)])) || N <- [33, 100, 1000]]),
 halt().
-"#;
+"##;
     let [stock, dream] = [false, true].map(|dream| run(dream, &otp, &ebin, expr));
     let stock_text = String::from_utf8_lossy(&stock.stdout);
     let identities = format!("[{}]\n", ["true"; 15].join(","));
