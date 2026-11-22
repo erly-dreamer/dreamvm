@@ -7,10 +7,6 @@
 # without deleting its entry here, and fails immediately when any unlisted file
 # introduces a new violation.
 
-crates/dreamvm-cli/tests/dream_large_map_order_diff.rs # transitional (bif_return_trap, binary_to_term_trap)
-crates/dreamvm-cli/tests/dream_max_heap_size_policy_diff.rs # transitional (rebuilt_integer_boxing_identity_matches_otp, sequence_boxing_boundaries_match_otp)
-crates/dreamvm-cli/tests/dream_system_monitor_events_diff.rs # transitional (test_long_gc_sleep)
-crates/dreamvm-cli/tests/dream_term_to_binary_trap_diff.rs # transitional (term_to_binary_trap)
 crates/dreamvm-core-actor/src/kernel.rs # transitional (place_message_as_otp)
 crates/dreamvm-core-bif/src/lib.rs # transitional (yielding_paid)
 crates/dreamvm-core-bif/src/oracle_bifs.rs # transitional (yielding_paid)
