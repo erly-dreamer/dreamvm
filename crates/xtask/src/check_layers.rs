@@ -18,7 +18,8 @@ use cargo_metadata::{DependencyKind, MetadataCommand};
 ///          (`dreamvm-resources`), typed NIF codec (`dreamvm-nif`), and
 ///          zero-AST ETF wire codec (`dreamvm-etf`).
 /// Layer 6: 64-bit bytecode loader, code server, and runtime/application
-///          bundles (`dreamvm-core-code`), plus stdlib/OTP BIF crates.
+///          bundles (`dreamvm-core-code`), build-time embedded OTP and Elixir
+///          archives (`dreamvm-embedded-bundles`), plus stdlib/OTP BIF crates.
 /// Layer 7: actor kernel and substrate (`dreamvm-core-actor`), stackful fiber
 ///          home (`dreamvm-fiber`), bytecode interpreter and multi-scheduler
 ///          cluster (`dreamvm-core-exec`), ETS (`dreamvm-ets`), ports
@@ -45,8 +46,9 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-nif", 5),
         ("dreamvm-resources", 5),
         ("dreamvm-etf", 5),
-        // Layer 6: bytecode loader/bundles + BIF crates.
+        // Layer 6: bytecode loader/bundles, embedded runtime archives, + BIF crates.
         ("dreamvm-core-code", 6),
+        ("dreamvm-embedded-bundles", 6),
         ("dreamvm-bif-erlang", 6),
         ("dreamvm-bif-lists", 6),
         ("dreamvm-bif-maps", 6),

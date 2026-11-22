@@ -657,11 +657,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
-/// The `mise.toml` pin for a producer tool, captured by `build.rs`.
+/// The `mise.toml` pin for a producer tool, captured by `dreamvm-embedded-bundles`.
 pub(super) fn pinned_tool_version(key: &str) -> Option<String> {
     let pin = match key {
-        "rebar" => env!("DREAM_MISE_PIN_REBAR"),
-        "gleam" => env!("DREAM_MISE_PIN_GLEAM"),
+        "rebar" => dreamvm_embedded_bundles::MISE_PIN_REBAR,
+        "gleam" => dreamvm_embedded_bundles::MISE_PIN_GLEAM,
         _ => return None,
     };
     (!pin.is_empty()).then(|| pin.to_owned())

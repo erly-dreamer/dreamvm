@@ -67,6 +67,7 @@ codes change.
 | --- | --- |
 | Embeddable VM and multi-scheduler execution | [`dreamvm`](dreamvm.md), [`dreamvm-core-exec`](dreamvm-core-exec.md), [`dreamvm-core-actor`](dreamvm-core-actor.md), and [`dreamvm-core-jit`](dreamvm-core-jit.md) |
 | `.beam` loading, `CodeServer`, and runtime/application archive validation | [`dreamvm-core-code`](dreamvm-core-code.md) |
+| Build-time embedded OTP and Elixir runtime archives and `mise.toml` tool pins | [`dreamvm-embedded-bundles`](dreamvm-embedded-bundles.md) |
 | Configuration schema, `vm.args`/`sys.config` ingestion, and precedence | [`dreamvm-config`](dreamvm-config.md) |
 | Deterministic application archive packing | [`dreamvm-build`](dreamvm-build.md) |
 | Erlang distribution, EPMD leases, and peer connections | [`dreamvm-distribution`](dreamvm-distribution.md) and [`dreamvm-node`](dreamvm-node.md) |
@@ -80,7 +81,8 @@ codes change.
 ### Runtime bundles and archives
 
 `RuntimeBundle` (`dreamvm_core_code`) is the immutable payload installed into
-each VM created by a CLI invocation:
+each VM created by a CLI invocation, backed by the `OnceLock`-cached archives
+from [`dreamvm-embedded-bundles`](dreamvm-embedded-bundles.md):
 
 - `minimal`: no embedded OTP or Elixir archive;
 - `otp`: the embedded OTP archive (`embedded_otp.zip`, using the measured
@@ -166,8 +168,9 @@ for end-to-end distribution and assembly coverage.
 ## Cargo features
 
 - `default`: `["embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc"]`.
-- `embedded-otp` and `embedded-elixir`: embed the pinned OTP and Elixir archives
-  at build time.
+- `embedded-otp` and `embedded-elixir`: forward to
+  [`dreamvm-embedded-bundles`](dreamvm-embedded-bundles.md) to embed the pinned
+  OTP and Elixir archives at build time.
 - `embedded-source`: embed the workspace source archive used by `dreamvm build`
   and `dreamvm new --native`.
 - `alloc-jemalloc` and `alloc-mimalloc`: mutually exclusive global allocator

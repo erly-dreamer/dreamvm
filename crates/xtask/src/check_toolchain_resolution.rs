@@ -38,7 +38,7 @@ const AMBIENT_RESOLUTION_ALLOWED: &[(&str, &str)] = &[
         "doctor reports what the ambient environment offers, which is its purpose",
     ),
     (
-        "crates/dreamvm-cli/build.rs",
+        "crates/dreamvm-embedded-bundles/build.rs",
         "build-time discovery of the installation to embed",
     ),
     (

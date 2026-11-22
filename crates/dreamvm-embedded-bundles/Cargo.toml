@@ -1,0 +1,34 @@
+[package]
+name = "dreamvm-embedded-bundles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Build-time embedded OTP and Elixir runtime archives and pinned toolchain metadata for DREAM"
+
+[features]
+# Default-off so SDK consumers and examples never pull embedded archives unless
+# explicitly requested.
+default = []
+# Embed the pinned OTP tree (`lib/*/ebin`, named-boot scripts, `.app`
+# resources, and `inet_gethost`) into the crate as a hybrid ZIP archive.
+embedded-otp = []
+# Embed the pinned Elixir stdlib (`lib/{elixir,eex,ex_unit,iex,logger,mix}`)
+# into the crate as a deflated ZIP archive.
+embedded-elixir = ["embedded-otp"]
+
+[dependencies]
+dreamvm-core-code = { workspace = true }
+
+[build-dependencies]
+zip = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+zip = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

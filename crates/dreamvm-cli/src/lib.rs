@@ -35,8 +35,9 @@
 //!
 //! Application authoring belongs in `dreamvm-native`; direct VM embedding
 //! belongs in the `dreamvm` crate. Configuration parsing and precedence live
-//! in `dreamvm-config`, and runtime archive handling lives in
-//! `dreamvm-core-code`.
+//! in `dreamvm-config`, runtime archive handling lives in
+//! `dreamvm-core-code`, and build-time OTP and Elixir runtime archives live in
+//! `dreamvm-embedded-bundles`.
 //!
 //! # Runtime stance
 //!
