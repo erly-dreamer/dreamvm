@@ -7,7 +7,7 @@
 # workspace, which sits above the MSRV because of dev-only dependencies:
 #
 #   - erly-gleam-cache's differential oracle (the `gleam-core` git
-#     dev-dependency, currently v1.18.1) uses `if let` match guards,
+#     dev-dependency, currently v1.19.2) uses `if let` match guards,
 #     which were stabilized in Rust 1.95.0 (they are experimental on
 #     1.94.x). Compiling the differential test therefore requires
 #     rustc >= 1.95.0, so the dev toolchain floor is 1.95.0.

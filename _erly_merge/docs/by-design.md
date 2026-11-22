@@ -349,36 +349,31 @@ field names in declaration order, enum variant names, and integer
 widths (`tests/common/shape.rs`), and the trees are compared.
 
 That distinction is the whole point, and the suite originally got
-it wrong. The cache is `bincode::config::legacy()`, which is
-positional: no field name and no variant name reaches the wire.
-Under a positional encoding, a decode/re-encode round trip is the
+it wrong. The cache is `bitcode::serialize`, which is positional:
+no field name and no variant name reaches the wire. Under a
+positional encoding, a decode/re-encode round trip is the
 *identity* on the bug class the oracle exists to catch. A mirror
 that declares two same-typed fields in the opposite order reads the
 compiler's `start` into its `end` slot and its `end` into its
 `start` slot, then writes them back out in its own slot order --
-reproducing the input bytes exactly, so the compiler decodes them
-to the value it started with and the assertion passes. Any
-permutation of enum variants with identical payloads behaves the
-same way. What a byte round trip proves is that the total byte
-layout agrees, which the fixture suite already asserts by comparing
-re-encoded length against the committed bytes.
+reproducing the input bytes, so the compiler decodes them to the
+value it started with and the assertion passes. Any permutation of
+enum variants with identical payloads behaves the same way.
 
 Names are the one thing the wire does not carry and `serde`'s data
 model does. Recording them is what lets the oracle say something
 the fixtures cannot.
 
 A name comparison over the corpus still only pins the variants the
-corpus produces, and most of them it cannot produce: Gleam writes
-`inline_functions` only for the five functions on its inlining
-allowlist, an `Origin` other than `Src` only for a `test/` or
-`dev/` module, and a given `Warning` only when a program triggers
-it. So a second suite (`tests/constructed.rs`) runs the comparison
-the other way -- build an erly value, encode it, decode *that* with
-`gleam-core`, compare shapes -- over hand-built values covering one
-instance of every mirrored enum variant and every mirrored struct.
-That is what reaches the bit-array pattern machinery and the
-compiled decision tree, neither of which any Gleam program can
-currently put in a cache.
+corpus produces, and most of them it cannot produce: an `Origin`
+other than `Src` appears only for a `test/` or `dev/` module, a
+given `Warning` or `FeatureKind` only when a program triggers it,
+and `Constant::Invalid` or `ValueConstructorVariant::LocalVariable`
+never appear in a valid module cache at all. So a second suite
+(`tests/constructed.rs`) runs the comparison the other way -- build
+an erly value, encode it, decode *that* with `gleam-core`, compare
+shapes -- over hand-built values covering one instance of every
+mirrored enum variant and every mirrored struct.
 
 `gleam-core` is a **dev-dependency only**, and the scope doc says
 why it must stay one: it is the whole compiler plus its docs

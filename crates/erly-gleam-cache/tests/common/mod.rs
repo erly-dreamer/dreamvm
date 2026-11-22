@@ -12,7 +12,6 @@ pub const FIXTURE_NAMES: &[&str] = &[
     "gleam_internal",
     "gleam_records",
     "gleam_warnings",
-    "gleam_inline_result",
     "gleam_constants",
 ];
 

@@ -1,23 +1,18 @@
 //! Wire-compatibility of the containers `Names` models with `BTreeMap`.
 //!
 //! `gleam_core::type_::printer::Names` (which only reaches the `.cache` wire
-//! via `Warning::Todo.names`) stores its maps in `im::HashMap` and
+//! via `Warning::Todo.names`) stores its maps in `imbl::HashMap` and
 //! `bimap::BiMap`. `erly-gleam-cache` models both with std `BTreeMap` to stay
 //! on std + serde at runtime. That modeling is correct as long as the three
-//! containers are interchangeable over the wire: bincode legacy encodes any of
-//! them as a `u64` length followed by its `(key, value)` entries, and
-//! bincode deserializes that shape into any map/bimap regardless of entry
-//! order. erly only ever *decodes* `.cache` bytes (and round-trips them in
-//! tests), so the guarantee it needs is cross-decode, not byte-identical
-//! encoding -- `bimap::BiMap` is free to serialize its pairs in a different
-//! (still deterministic) order than `BTreeMap`'s sorted order.
+//! containers cross-decode identically under `bitcode`'s serde bridge:
+//! `bitcode` encodes any map via `serialize_map` and decodes it via
+//! `deserialize_map` regardless of entry order.
 //!
 //! This test locks that cross-decode compatibility in permanently so it stays
-//! verified across bincode / im / bimap bumps. If it ever fails, `Names` (and
-//! any other `im`/`bimap` field mirrored with `BTreeMap`) must switch to the
-//! matching container.
+//! verified across `bitcode` / `imbl` / `bimap` bumps. If it ever fails,
+//! `Names` must switch to the matching container.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// Collect a map-like container's entries as a sorted `Vec`, so order
 /// differences across containers do not count as inequality.
@@ -35,20 +30,18 @@ where
 }
 
 #[test]
-fn im_hashmap_and_btreemap_round_trip_across_each_other() {
-    let cfg = bincode::config::legacy();
+fn imbl_hashmap_and_btreemap_round_trip_across_each_other() {
     let expect: BTreeMap<String, (String, u32)> = [("x", ("y", 7u32)), ("a", ("b", 9u32))]
         .into_iter()
         .map(|(k, v)| (k.to_string(), (v.0.to_string(), v.1)))
         .collect();
     let expected_pairs = sorted_pairs(expect.iter().map(|(k, v)| (k.clone(), format!("{v:?}"))));
 
-    // gleam writes im::HashMap; erly reads BTreeMap.
-    let im: im::HashMap<String, (String, u32)> =
+    // gleam writes imbl::HashMap; erly reads BTreeMap.
+    let im: imbl::HashMap<String, (String, u32)> =
         expect.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let im_bytes = bincode::serde::encode_to_vec(&im, cfg).unwrap();
-    let decoded_from_im: BTreeMap<String, (String, u32)> =
-        bincode::serde::decode_from_slice(&im_bytes, cfg).unwrap().0;
+    let im_bytes = bitcode::serialize(&im).unwrap();
+    let decoded_from_im: BTreeMap<String, (String, u32)> = bitcode::deserialize(&im_bytes).unwrap();
     let got = sorted_pairs(
         decoded_from_im
             .iter()
@@ -56,13 +49,13 @@ fn im_hashmap_and_btreemap_round_trip_across_each_other() {
     );
     assert_eq!(
         got, expected_pairs,
-        "im::HashMap bytes must decode into BTreeMap"
+        "imbl::HashMap bytes must decode into BTreeMap"
     );
 
-    // erly writes BTreeMap; gleam reads im::HashMap.
-    let bt_bytes = bincode::serde::encode_to_vec(&expect, cfg).unwrap();
-    let decoded_from_bt: im::HashMap<String, (String, u32)> =
-        bincode::serde::decode_from_slice(&bt_bytes, cfg).unwrap().0;
+    // erly writes BTreeMap; gleam reads imbl::HashMap.
+    let bt_bytes = bitcode::serialize(&expect).unwrap();
+    let decoded_from_bt: imbl::HashMap<String, (String, u32)> =
+        bitcode::deserialize(&bt_bytes).unwrap();
     let got = sorted_pairs(
         decoded_from_bt
             .iter()
@@ -70,13 +63,12 @@ fn im_hashmap_and_btreemap_round_trip_across_each_other() {
     );
     assert_eq!(
         got, expected_pairs,
-        "BTreeMap bytes must decode into im::HashMap"
+        "BTreeMap bytes must decode into imbl::HashMap"
     );
 }
 
 #[test]
 fn bimap_and_btreemap_round_trip_across_each_other() {
-    let cfg = bincode::config::legacy();
     let expect: BTreeMap<(String, String), String> = [
         (("m".to_string(), "n".to_string()), "o".to_string()),
         (("p".to_string(), "q".to_string()), "r".to_string()),
@@ -90,9 +82,9 @@ fn bimap_and_btreemap_round_trip_across_each_other() {
     for (k, v) in &expect {
         bi.insert(k.clone(), v.clone());
     }
-    let bi_bytes = bincode::serde::encode_to_vec(&bi, cfg).unwrap();
+    let bi_bytes = bitcode::serialize(&bi).unwrap();
     let decoded_from_bi: BTreeMap<(String, String), String> =
-        bincode::serde::decode_from_slice(&bi_bytes, cfg).unwrap().0;
+        bitcode::deserialize(&bi_bytes).unwrap();
     let got = sorted_pairs(
         decoded_from_bi
             .iter()
@@ -103,14 +95,10 @@ fn bimap_and_btreemap_round_trip_across_each_other() {
         "bimap::BiMap bytes must decode into BTreeMap"
     );
 
-    // erly writes BTreeMap; gleam reads bimap::BiMap. (std HashMap stands in
-    // to confirm the wire shape decodes into a pair-collection container;
-    // bimap's Deserialize needs a fallible bijection check, so use a plain
-    // map here -- the point is that BTreeMap's `len, (k, v)*` bytes decode
-    // into the same pairs.)
-    let bt_bytes = bincode::serde::encode_to_vec(&expect, cfg).unwrap();
-    let decoded_from_bt: HashMap<(String, String), String> =
-        bincode::serde::decode_from_slice(&bt_bytes, cfg).unwrap().0;
+    // erly writes BTreeMap; gleam reads bimap::BiMap.
+    let bt_bytes = bitcode::serialize(&expect).unwrap();
+    let decoded_from_bt: bimap::BiMap<(String, String), String> =
+        bitcode::deserialize(&bt_bytes).unwrap();
     let got = sorted_pairs(
         decoded_from_bt
             .iter()
@@ -118,6 +106,6 @@ fn bimap_and_btreemap_round_trip_across_each_other() {
     );
     assert_eq!(
         got, expected_pairs,
-        "BTreeMap bytes must decode into a pair map"
+        "BTreeMap bytes must decode into bimap::BiMap"
     );
 }

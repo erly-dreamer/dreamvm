@@ -3,16 +3,16 @@
 //!
 //! ## Why this exists
 //!
-//! The cache format is `bincode::config::legacy()`, which is positional: no
-//! field name and no variant name reaches the wire. That makes a
-//! *re-encoding* round trip blind to exactly the bug class the differential
-//! suite is supposed to catch. If erly's mirror declares two same-typed
-//! fields in the opposite order to Gleam's, erly reads Gleam's `start` into
-//! its `end` slot and Gleam's `end` into its `start` slot, then re-encodes in
-//! its own slot order -- reproducing the original bytes exactly. The same
-//! holds for any permutation of enum variants with identical payloads:
-//! decode index *i*, get erly's *i*-th variant, re-encode index *i*. Byte
-//! equality is the identity function on those bugs.
+//! The cache format is `bitcode::serialize`, which is positional: no field
+//! name and no variant name reaches the wire. That makes a *re-encoding*
+//! round trip blind to exactly the bug class the differential suite is
+//! supposed to catch. If erly's mirror declares two same-typed fields in the
+//! opposite order to Gleam's, erly reads Gleam's `start` into its `end` slot
+//! and Gleam's `end` into its `start` slot, then re-encodes in its own slot
+//! order -- reproducing the original bytes exactly. The same holds for any
+//! permutation of enum variants with identical payloads: decode index *i*,
+//! get erly's *i*-th variant, re-encode index *i*. Byte equality is the
+//! identity function on those bugs.
 //!
 //! What breaks the symmetry is the one thing the wire does not carry: the
 //! names. `serde`'s data model *does* carry them -- `serialize_field` takes a
@@ -33,16 +33,11 @@
 //! crate (`EcoString` -> `String`, `LiteralFloatValue` -> `FloatValue`, and
 //! the rest of the table in `erly_gleam_cache::types`).
 //!
-//! ## The one structural equivalence
+//! ## Unordered container comparison
 //!
-//! Gleam stores two fields as `im::HashMap`, whose `Serialize` emits a map;
-//! erly mirrors them as `Vec<(K, V)>`, which emits a sequence of pairs.
-//! `bincode` writes both as a length followed by the elements, so they are
-//! byte-identical, and the mapping is documented in
-//! `erly_gleam_cache::types`. [`diff`] therefore treats a map as equivalent
-//! to a sequence of two-element tuples with the same contents, comparing both
-//! sorted. Map-to-map comparison is also sorted, because Gleam's `HashMap`
-//! iteration order is arbitrary where erly's `BTreeMap` is not.
+//! Map-to-map comparison is sorted, because Gleam's `HashMap`,
+//! `imbl::HashMap`, and `bimap::BiMap` iteration orders are arbitrary where
+//! erly's `BTreeMap` is sorted.
 //!
 //! Sequence-to-sequence comparison is ordered, and falls back to a sorted
 //! comparison only when the ordered one fails. That covers Gleam's `HashSet`
@@ -259,30 +254,6 @@ fn walk(path: String, left: &Shape, right: &Shape) -> Option<Mismatch> {
             left.sort();
             right.sort();
             walk_entries(&path, &left, &right)
-        }
-
-        // The one documented structural equivalence: Gleam's `im::HashMap`
-        // against erly's `Vec<(K, V)>`. `bincode` writes both as a length
-        // followed by the pairs, so they are the same bytes; see the module
-        // docs.
-        (Shape::Map(map), Shape::Seq(seq)) | (Shape::Seq(seq), Shape::Map(map)) => {
-            let mut as_entries: Vec<(Shape, Shape)> = Vec::with_capacity(seq.len());
-            for item in seq {
-                match item {
-                    Shape::Tuple(pair) if pair.len() == 2 => {
-                        as_entries.push((pair[0].clone(), pair[1].clone()));
-                    }
-                    _ => return mismatch(&path, left, right),
-                }
-            }
-            let mut map = map.clone();
-            map.sort();
-            as_entries.sort();
-            let (left_entries, right_entries) = match left {
-                Shape::Map(_) => (map, as_entries),
-                _ => (as_entries, map),
-            };
-            walk_entries(&path, &left_entries, &right_entries)
         }
 
         (Shape::Struct(left), Shape::Struct(right)) => walk_fields(&path, left, right),

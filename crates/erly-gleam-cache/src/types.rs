@@ -2,10 +2,10 @@
 //!
 //! Every type here mirrors, field for field and variant for variant, a type
 //! the Gleam compiler serialises into a `.cache` file. The wire format is
-//! `bincode` in its `legacy()` configuration, which is *positional*: field
-//! names never reach the wire, so what has to match is declaration order,
-//! enum variant order, and integer width. See the crate-level docs for the
-//! full discipline.
+//! `bitcode`'s serde encoding (`bitcode::serialize` / `bitcode::deserialize`),
+//! which is *positional*: field names and variant names never reach the wire,
+//! so what has to match is declaration order, enum variant order, and integer
+//! width. See the crate-level docs for the full discipline.
 //!
 //! Where erly's spelling differs from Gleam's it is because Gleam's type is
 //! not expressible outside its own crate:
@@ -18,26 +18,23 @@
 //! | `Arc<RefCell<TypeVar>>` | `Box<TypeVar>` | ditto |
 //! | `HashMap<K, V>` | `BTreeMap<K, V>` | deterministic iteration |
 //! | `HashSet<K>` | `BTreeSet<K>` | ditto |
-//! | `im::HashMap<K, V>` | `Vec<(K, V)>` | keys are not `Ord`; same bytes |
-//! | `im::Vector<T>` | `Vec<T>` | same bytes |
-//! | `usize` | `u64` | bincode widens `usize` to `u64` |
+//! | `imbl::HashMap<K, V>` | `BTreeMap<K, V>` | same serde map shape |
+//! | `bimap::BiMap<K, V>` | `BTreeMap<K, V>` | same serde map shape |
+//! | `usize` | `u64` | serde/bitcode wire width |
 //! | `num_bigint::BigInt` | [`BigInt`] | see `bigint.rs` |
 //! | `hexpm::version::Version` | [`Version`] | see `version.rs` |
 //! | `LiteralFloatValue` | [`FloatValue`] | see below |
 //!
-//! `BTreeMap` for `HashMap` is safe because bincode writes a map as a length
-//! followed by key/value pairs; nothing in the format depends on the order,
+//! `BTreeMap` for `HashMap`, `imbl::HashMap`, and `bimap::BiMap` is safe
+//! because serde encodes all of them through `serialize_map` /
+//! `deserialize_map`; nothing in the format depends on map iteration order,
 //! and sorting makes erly's output deterministic where Gleam's is not.
-//! `Vec<(K, V)>` for a map is likewise byte-identical: bincode writes a
-//! sequence as a length followed by elements, and a `(K, V)` element is `K`
-//! then `V` with no framing of its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::bigint::BigInt;
-use crate::inline::InlinableFunction;
 use crate::version::Version;
 
 /// A fully-decoded Gleam module type cache.
@@ -98,9 +95,6 @@ pub struct ModuleInterface {
 
     /// Cross-module imports, value references, and type references.
     pub references: References,
-
-    /// Functions the compiler may inline into callers in other modules.
-    pub inline_functions: BTreeMap<String, InlinableFunction>,
 }
 
 /// Which source tree a module came from.
@@ -307,6 +301,8 @@ pub struct TypeValueConstructor {
     pub parameters: Vec<TypeValueConstructorField>,
     /// Doc comment, if any.
     pub documentation: Option<String>,
+    /// Deprecation annotation, if any.
+    pub deprecation: Deprecation,
 }
 
 /// A field of a custom-type constructor.
@@ -423,8 +419,13 @@ pub enum VariableSyntax {
     Variable(String),
     /// A label shorthand, e.g. `Wibble(wobble:)`.
     LabelShorthand(String),
-    /// The variable a `use` assignment introduces.
-    AssignmentPattern(SrcSpan),
+    /// The variable an `as` assignment pattern introduces.
+    AssignmentPattern {
+        /// Bound variable name.
+        name: String,
+        /// Span from the end of the inner pattern to the end of `as name`.
+        location: SrcSpan,
+    },
     /// A generated name with no user-visible spelling.
     Generated,
 }
@@ -530,10 +531,10 @@ pub struct References {
     pub type_references: BTreeMap<(String, String), Vec<Reference>>,
     /// Reference sites for module names (renaming / go-to-definition).
     pub module_references: BTreeMap<String, Vec<ModuleNameReference>>,
-    /// Reference sites for record labels.
-    pub label_references: BTreeMap<RecordLabel, Vec<LabelReference>>,
-    /// Definition sites for record labels.
-    pub label_definitions: BTreeMap<RecordLabel, Vec<LabelDefinition>>,
+    /// Reference sites for record-field and function-argument labels.
+    pub label_references: BTreeMap<LabelKey, Vec<LabelReference>>,
+    /// Definition sites for record-field and function-argument labels.
+    pub label_definitions: BTreeMap<LabelKey, Vec<LabelDefinition>>,
 }
 
 /// A single reference site.
@@ -608,23 +609,41 @@ pub enum LabelSyntax {
     Shorthand,
 }
 
-/// A record-label definition site.
+/// A label definition site.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabelDefinition {
     /// Where the definition appears.
     pub location: SrcSpan,
-    /// The variant that defines the label.
-    pub variant: String,
+    /// The custom-type variant that defines the label, or `None` for a
+    /// function argument label.
+    pub variant: Option<String>,
 }
 
-/// A record label identity. Used as the key for label references and
-/// definitions.
+/// What declaration owns a label.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct RecordLabel {
-    /// The module the type this label belongs to is defined in.
-    pub type_module: String,
-    /// The name of the type this label belongs to.
-    pub type_name: String,
+pub enum LabelOwner {
+    /// Labels of custom-type record fields.
+    Record {
+        /// The module the record type is defined in.
+        module: String,
+        /// The name of the record type.
+        name: String,
+    },
+    /// Labels of function arguments.
+    Function {
+        /// The module the function is defined in.
+        module: String,
+        /// The name of the function.
+        name: String,
+    },
+}
+
+/// Identifies a label within a custom type or function argument. Used as the
+/// key for label references and definitions.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LabelKey {
+    /// The record type or function that owns this label.
+    pub owner: LabelOwner,
     /// The label name.
     pub label: String,
 }
@@ -796,14 +815,20 @@ pub enum Constant {
         /// The referenced value's type.
         type_: Type,
     },
-    /// `"a" <> "b"` in constant position.
-    StringConcatenation {
+    /// A binary operation in constant position, such as `"a" <> "b"`.
+    BinaryOperator {
         /// Span of the expression.
         location: SrcSpan,
+        /// Byte offset where the operator token begins.
+        operator_start: u32,
+        /// The binary operator.
+        operator: BinOp,
         /// Left operand.
         left: Box<Constant>,
         /// Right operand.
         right: Box<Constant>,
+        /// The expression's inferred type.
+        type_: Type,
     },
     /// A constant the compiler could not analyse. Gleam records these so the
     /// language server can still answer questions about broken code.
@@ -1000,28 +1025,53 @@ pub enum BitArrayOption {
     },
 }
 
-/// Endianness of a bit-array segment.
+/// A Gleam binary operator, as stored in [`Constant::BinaryOperator`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Endianness {
-    /// Most significant byte first.
-    Big,
-    /// Least significant byte first.
-    Little,
-}
-
-/// An integer arithmetic operator, as used in bit-array size expressions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum IntOperator {
+pub enum BinOp {
+    /// `&&`.
+    And,
+    /// `||`.
+    Or,
+    /// `==`.
+    Eq,
+    /// `!=`.
+    NotEq,
+    /// `<`.
+    LtInt,
+    /// `<=`.
+    LtEqInt,
+    /// `<.`.
+    LtFloat,
+    /// `<=.`.
+    LtEqFloat,
+    /// `>=`.
+    GtEqInt,
+    /// `>`.
+    GtInt,
+    /// `>=.`.
+    GtEqFloat,
+    /// `>.`.
+    GtFloat,
     /// `+`.
-    Add,
+    AddInt,
+    /// `+.`.
+    AddFloat,
     /// `-`.
-    Subtract,
+    SubInt,
+    /// `-.`.
+    SubFloat,
     /// `*`.
-    Multiply,
+    MultInt,
+    /// `*.`.
+    MultFloat,
     /// `/`.
-    Divide,
+    DivInt,
+    /// `/.`.
+    DivFloat,
     /// `%`.
-    Remainder,
+    RemainderInt,
+    /// `<>`.
+    Concatenate,
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,10 +1252,10 @@ pub struct BitArraySegmentTruncation {
 
 /// Pretty-printer naming context, mirroring
 /// `gleam_core::type_::printer::Names`. It rides onto the wire via
-/// `Warning::Todo.names`. Gleam stores the maps in `im::HashMap` and
-/// `bimap::BiMap`, but under `bincode::config::legacy()` both serialize as a
-/// length-prefixed sequence of `(key, value)` entries, which is identical to
-/// `BTreeMap`; this crate models them with `BTreeMap` to stay on std + serde.
+/// `Warning::Todo.names`. Gleam stores the maps in `imbl::HashMap` and
+/// `bimap::BiMap`, which under `bitcode`'s serde bridge serialize through
+/// `serialize_map` identically to `BTreeMap`; this crate models them with
+/// `BTreeMap` to stay on std + serde.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Names {
     /// Locally-defined or unqualified-imported types: `(module, type) -> alias`.
@@ -1234,7 +1284,7 @@ pub enum Warning {
         /// The type the `todo` stands in for.
         type_: Type,
         /// Pretty-printer naming context used to render the type.
-        names: Names,
+        names: Box<Names>,
     },
     /// A `Result` was discarded without being handled.
     ImplicitlyDiscardedResult {
@@ -1492,6 +1542,11 @@ pub enum Warning {
     /// `a |> b(c)` where `b(c)` returns a function (deprecated pipe shape).
     PipeIntoCallWhichReturnsFunction {
         /// Span of the call.
+        location: SrcSpan,
+    },
+    /// An empty string literal `""` inside a bit-array pattern segment.
+    EmptyStringBitArraySegment {
+        /// Span of the empty string segment.
         location: SrcSpan,
     },
 }

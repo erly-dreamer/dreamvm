@@ -9,10 +9,10 @@
 //! ```
 //!
 //! where `sign` is `-1`, `0`, or `1` and `magnitude` holds base-2^32 digits
-//! least-significant first (`num-bigint-0.4.6/src/bigint/serde.rs` and
-//! `.../biguint/serde.rs`, both carrying an explicit "do not change the
+//! least-significant first (`num-bigint`'s `src/bigint/serde.rs` and
+//! `src/biguint/serde.rs`, both carrying an explicit "do not change the
 //! serialization format" comment). Mirroring the tuple rather than depending
-//! on `num-bigint` keeps this crate's dependency set to serde + bincode +
+//! on `num-bigint` keeps this crate's dependency set to serde + bitcode +
 //! thiserror.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

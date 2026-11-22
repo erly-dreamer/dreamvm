@@ -1,11 +1,9 @@
-//! Error paths and the hand-written serde adaptors.
+//! Error paths, probe framing, and the hand-written serde adaptors.
 
 use erly_gleam_cache::bigint::{BigInt, Sign};
-use erly_gleam_cache::bits::MSB0_ORDER;
+use erly_gleam_cache::types::{LineNumbers, ModuleInterface, Origin, References};
 use erly_gleam_cache::version::{Identifier, Version};
-use erly_gleam_cache::{
-    BitIdx, BitSeq, BitSeqError, GleamCacheError, MAX_CACHE_BYTES, parse, probe,
-};
+use erly_gleam_cache::{GleamCacheError, MAX_CACHE_BYTES, encode, parse, probe};
 
 mod common;
 
@@ -30,24 +28,20 @@ fn truncated_input_is_a_decode_error() {
 }
 
 #[test]
-fn trailing_bytes_are_reported_as_such() {
+fn trailing_bytes_are_a_decode_error() {
     let mut bytes = common::fixture("gleam_records");
-    let original_len = bytes.len();
     bytes.extend_from_slice(b"trailing");
 
-    match parse(&bytes) {
-        Err(GleamCacheError::TrailingBytes { consumed, len }) => {
-            assert_eq!(consumed, original_len);
-            assert_eq!(len, original_len + 8);
-        }
-        other => panic!("expected TrailingBytes, got {other:?}"),
-    }
+    assert!(
+        matches!(parse(&bytes), Err(GleamCacheError::Decode { .. })),
+        "trailing bytes must fail parse rather than be ignored"
+    );
 }
 
 #[test]
 fn oversized_input_is_rejected_before_decoding() {
     // A length header alone; the point is that the size check fires before
-    // `bincode` sees anything.
+    // `bitcode` sees anything.
     let bytes = vec![0u8; MAX_CACHE_BYTES + 1];
     match parse(&bytes) {
         Err(GleamCacheError::TooLarge { len, limit }) => {
@@ -58,37 +52,37 @@ fn oversized_input_is_rejected_before_decoding() {
     }
 }
 
-#[test]
-fn an_absurd_length_prefix_does_not_allocate() {
-    // A `String` field whose length prefix claims 2^60 bytes. With
-    // `bincode::config::legacy()` alone this reaches `Vec::with_capacity`
-    // and aborts the process; the configured byte limit is what turns it
-    // into an error. If this test ever hangs or dies rather than failing,
-    // the limit has been dropped from `decode_config`.
-    let mut bytes = (1u64 << 60).to_le_bytes().to_vec();
-    bytes.extend_from_slice(b"short");
-    assert!(matches!(parse(&bytes), Err(GleamCacheError::Decode { .. })));
+/// Encode a single large `bitcode` length (`255` sentinel, `Packing::_64`
+/// tag `0`, then 8-byte little-endian `u64`).
+fn encode_large_bitcode_length(len: u64) -> Vec<u8> {
+    let mut out = vec![255u8, 0u8];
+    out.extend_from_slice(&len.to_le_bytes());
+    out
 }
 
-/// The sibling of the test above, on the other allocation path. `String`
-/// fields reach `bincode`'s own `Vec::<u8>::decode`, which claims the length
-/// against the configured byte budget; a `BTreeMap` or a `Vec<T>` for `T`
-/// other than `u8` goes through the serde bridge's `deserialize_map` /
-/// `deserialize_seq`, which never claim, and is bounded instead by `serde`'s
-/// cautious pre-allocation. Both have to end in an error rather than an
-/// allocator abort, so both are pinned.
+#[test]
+fn an_absurd_length_prefix_does_not_allocate() {
+    // Test both paths in `bitcode`:
+    // - `1 << 60` (>= `HUGE_LEN`), rejected immediately in `LengthDecoder`.
+    // - `1 << 40` (< `HUGE_LEN`), rejected by `StrDecoder`'s `consume_bytes`
+    //   before allocating a `String`.
+    for claimed in [1u64 << 60, 1u64 << 40] {
+        let mut bytes = encode_large_bitcode_length(claimed);
+        bytes.extend_from_slice(b"short");
+        assert!(matches!(parse(&bytes), Err(GleamCacheError::Decode { .. })));
+    }
+}
+
 #[test]
 fn an_absurd_map_length_does_not_allocate() {
-    // The first three fields of a module interface, then the `types` map's
-    // length claiming 2^60 entries. `TypeConstructor` is far larger than one
-    // byte, so an unbounded `Vec::with_capacity` here would ask for exabytes.
-    let mut bytes = 1u64.to_le_bytes().to_vec();
-    bytes.push(b'm');
-    bytes.extend_from_slice(&0u32.to_le_bytes()); // Origin::Src
-    bytes.extend_from_slice(&1u64.to_le_bytes());
-    bytes.push(b'p');
-    bytes.extend_from_slice(&(1u64 << 60).to_le_bytes());
-    assert!(matches!(parse(&bytes), Err(GleamCacheError::Decode { .. })));
+    // First three fields of `ModuleInterface` (`name = "m"`, `Origin::Src`,
+    // `package = "p"`), followed by `types` claiming 2^60 or 2^40 entries.
+    for claimed in [1u64 << 60, 1u64 << 40] {
+        let mut bytes = vec![1u8, b'm', 0u8, 1u8, b'p'];
+        bytes.extend_from_slice(&encode_large_bitcode_length(claimed));
+        bytes.extend_from_slice(b"short");
+        assert!(matches!(parse(&bytes), Err(GleamCacheError::Decode { .. })));
+    }
 }
 
 #[test]
@@ -104,7 +98,7 @@ fn a_flipped_byte_never_panics() {
 
 /// A Gleam 1.15 cache is Cap'n Proto packed, a different format
 /// entirely. The build-directory version stamp means a 1.15 cache can
-/// never sit next to a 1.16 compiler, so this is not a compatibility
+/// never sit next to a 1.19 compiler, so this is not a compatibility
 /// path -- but if one is handed to us anyway, it has to fail rather than
 /// decode into something.
 ///
@@ -120,10 +114,23 @@ fn a_gleam_1_15_capn_proto_cache_is_rejected() {
     .expect("reading the 1.15 fixture");
 
     assert!(!probe(&bytes), "probe accepted a Cap'n Proto cache");
-    match parse(&bytes) {
-        Err(GleamCacheError::Decode { .. } | GleamCacheError::TrailingBytes { .. }) => {}
-        other => panic!("expected a decode failure, got {other:?}"),
-    }
+    assert!(matches!(parse(&bytes), Err(GleamCacheError::Decode { .. })));
+}
+
+/// Gleam 1.16..=1.18 caches used `bincode::config::legacy()`, which prefixes
+/// `name` with an 8-byte little-endian `u64` length (leaving NUL bytes where
+/// `bitcode` puts the module name). Both `probe` and `parse` reject it.
+#[test]
+fn a_gleam_1_16_bincode_cache_header_is_rejected() {
+    let mut bytes = 4u64.to_le_bytes().to_vec();
+    bytes.extend_from_slice(b"demo");
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&4u64.to_le_bytes());
+    bytes.extend_from_slice(b"demo");
+    bytes.extend_from_slice(&[0u8; 32]);
+
+    assert!(!probe(&bytes), "probe accepted a bincode cache header");
+    assert!(matches!(parse(&bytes), Err(GleamCacheError::Decode { .. })));
 }
 
 // ---------------------------------------------------------------------------
@@ -134,6 +141,39 @@ fn a_gleam_1_15_capn_proto_cache_is_rejected() {
 fn probe_accepts_every_fixture() {
     for (name, bytes) in common::fixtures() {
         assert!(probe(&bytes), "{name}: probe rejected a real cache");
+    }
+}
+
+#[test]
+fn probe_accepts_long_module_names_at_bitcode_length_boundaries() {
+    for name_len in [254usize, 255, 256, 512] {
+        let module = ModuleInterface {
+            name: "a".repeat(name_len),
+            origin: Origin::Src,
+            package: "pkg".into(),
+            types: Default::default(),
+            types_value_constructors: Default::default(),
+            values: Default::default(),
+            accessors: Default::default(),
+            line_numbers: LineNumbers {
+                line_starts: vec![0],
+                length: 0,
+                mapping: Default::default(),
+            },
+            src_path: "src/a.gleam".into(),
+            is_internal: false,
+            warnings: Vec::new(),
+            minimum_required_version: Version::new(1, 0, 0),
+            type_aliases: Default::default(),
+            documentation: Vec::new(),
+            contains_echo: false,
+            references: References::default(),
+        };
+        let bytes = encode(&module).expect("encode");
+        assert!(
+            probe(&bytes),
+            "probe rejected encoded cache with {name_len}-byte module name"
+        );
     }
 }
 
@@ -158,30 +198,46 @@ fn probe_rejects_non_caches() {
 fn probe_rejects_an_uppercase_module_name() {
     // Gleam module names are lowercase; an otherwise well-shaped header
     // with a capital letter is not one of ours.
-    let mut bytes = 3u64.to_le_bytes().to_vec();
+    let mut bytes = vec![3u8];
     bytes.extend_from_slice(b"Foo");
-    bytes.extend_from_slice(&0u32.to_le_bytes());
-    bytes.extend_from_slice(&3u64.to_le_bytes());
+    bytes.push(0u8);
+    bytes.push(3u8);
     bytes.extend_from_slice(b"foo");
+    bytes.extend_from_slice(&[0u8; 32]);
     assert!(!probe(&bytes));
 }
 
 #[test]
 fn probe_rejects_an_out_of_range_origin() {
-    let mut bytes = 3u64.to_le_bytes().to_vec();
+    let mut bytes = vec![3u8];
     bytes.extend_from_slice(b"foo");
-    bytes.extend_from_slice(&7u32.to_le_bytes());
-    bytes.extend_from_slice(&3u64.to_le_bytes());
+    bytes.push(7u8);
+    bytes.push(3u8);
     bytes.extend_from_slice(b"bar");
+    bytes.extend_from_slice(&[0u8; 32]);
+    assert!(!probe(&bytes));
+}
+
+#[test]
+fn probe_rejects_an_invalid_package_name() {
+    // Slashes are valid in module paths, never in package names.
+    let mut bytes = vec![3u8];
+    bytes.extend_from_slice(b"foo");
+    bytes.push(0u8);
+    bytes.push(3u8);
+    bytes.extend_from_slice(b"a/b");
+    bytes.extend_from_slice(&[0u8; 32]);
     assert!(!probe(&bytes));
 }
 
 #[test]
 fn probe_rejects_a_package_length_that_runs_off_the_end() {
-    let mut bytes = 3u64.to_le_bytes().to_vec();
+    let mut bytes = vec![3u8];
     bytes.extend_from_slice(b"foo");
-    bytes.extend_from_slice(&0u32.to_le_bytes());
-    bytes.extend_from_slice(&4000u64.to_le_bytes());
+    bytes.push(0u8);
+    bytes.extend_from_slice(&[255u8, 4u8]);
+    bytes.extend_from_slice(&4000u16.to_le_bytes());
+    bytes.extend_from_slice(b"bar");
     assert!(!probe(&bytes));
 }
 
@@ -243,7 +299,7 @@ fn version_parses_and_renders() {
     let cases = [
         "0.0.0",
         "1.2.3",
-        "1.16.0",
+        "1.19.2",
         "1.0.0-alpha",
         "1.0.0-alpha.3",
         "1.0.0-rc1",
@@ -310,105 +366,6 @@ fn version_rejects_what_hexpm_rejects() {
         let parsed = Version::parse(case).unwrap_or_else(|e| panic!("{case}: {e}"));
         assert_eq!(parsed.to_string(), case, "{case} did not render back");
     }
-}
-
-// ---------------------------------------------------------------------------
-// bits: the invariants `bitvec`'s own decoder enforces
-// ---------------------------------------------------------------------------
-
-/// `bitvec`'s `BitIdx` deserialiser rejects a width that is not the register's
-/// bit count and an index at or past it. A derived mirror would accept both
-/// and hand back a value no `BitVec` can represent.
-#[test]
-fn bit_idx_rejects_what_bitvec_rejects() {
-    assert!(matches!(
-        BitIdx::new(16, 0),
-        Err(BitSeqError::WrongWidth { width: 16 })
-    ));
-    assert!(matches!(
-        BitIdx::new(8, 8),
-        Err(BitSeqError::IndexOutOfRange { index: 8, width: 8 })
-    ));
-    let idx = BitIdx::new(8, 7).expect("index 7 fits a u8 store");
-    assert_eq!(idx.width(), 8);
-    assert_eq!(idx.index(), 7);
-}
-
-/// `bitvec`'s `BitSeq` deserialiser rejects an `order` string that is not its
-/// own `type_name`, and rejects live bits that run past the backing store.
-#[test]
-fn bit_seq_rejects_what_bitvec_rejects() {
-    let head = BitIdx::new(8, 3).expect("index 3 fits a u8 store");
-
-    match BitSeq::new("bitvec::order::Lsb0".to_string(), head, 1, vec![0]) {
-        Err(BitSeqError::UnknownOrder { order }) => assert_eq!(order, "bitvec::order::Lsb0"),
-        other => panic!("expected UnknownOrder, got {other:?}"),
-    }
-
-    // Three head bits plus fourteen live bits need seventeen, and two bytes
-    // hold sixteen.
-    match BitSeq::new(MSB0_ORDER.to_string(), head, 14, vec![0, 0]) {
-        Err(BitSeqError::TooLong {
-            index,
-            bits,
-            capacity,
-        }) => {
-            assert_eq!((index, bits, capacity), (3, 14, 16));
-        }
-        other => panic!("expected TooLong, got {other:?}"),
-    }
-
-    // A `bits` value that would overflow the addition rather than merely
-    // exceed the store.
-    assert!(matches!(
-        BitSeq::new(MSB0_ORDER.to_string(), head, u64::MAX, vec![0, 0]),
-        Err(BitSeqError::TooLong { .. })
-    ));
-
-    let seq = BitSeq::new(MSB0_ORDER.to_string(), head, 13, vec![0x1F, 0xFF])
-        .expect("3 + 13 bits fill two bytes exactly");
-    assert_eq!(seq.order(), MSB0_ORDER);
-    assert_eq!(seq.head(), head);
-    assert_eq!(seq.bits(), 13);
-    assert_eq!(seq.data(), &[0x1F, 0xFF]);
-}
-
-/// The validation has to hold on the decode path too, not only in the
-/// constructor: that is the format boundary.
-#[test]
-fn a_malformed_bit_seq_fails_to_decode() {
-    let config = bincode::config::legacy();
-
-    let good = BitSeq::new(
-        MSB0_ORDER.to_string(),
-        BitIdx::new(8, 0).expect("index 0 fits a u8 store"),
-        8,
-        vec![0xFF],
-    )
-    .expect("8 bits fill one byte");
-    let bytes = bincode::serde::encode_to_vec(&good, config).expect("encode");
-    let (decoded, _): (BitSeq, usize) =
-        bincode::serde::decode_from_slice(&bytes, config).expect("decode");
-    assert_eq!(decoded, good);
-
-    // The same bytes with the `bits` field raised past the backing store.
-    // The four fields are: order (8-byte length + 19 bytes), head (two
-    // bytes), bits (8 bytes), data (8-byte length + 1 byte).
-    let bits_offset = 8 + MSB0_ORDER.len() + 2;
-    let mut corrupt = bytes.clone();
-    corrupt[bits_offset..bits_offset + 8].copy_from_slice(&64u64.to_le_bytes());
-    assert!(
-        bincode::serde::decode_from_slice::<BitSeq, _>(&corrupt, config).is_err(),
-        "a BitSeq claiming 64 live bits over one byte of storage must not decode"
-    );
-
-    // And with the head width changed from 8 to 16.
-    let mut corrupt = bytes.clone();
-    corrupt[8 + MSB0_ORDER.len()] = 16;
-    assert!(
-        bincode::serde::decode_from_slice::<BitSeq, _>(&corrupt, config).is_err(),
-        "a BitSeq whose head claims a 16-bit register must not decode"
-    );
 }
 
 #[test]

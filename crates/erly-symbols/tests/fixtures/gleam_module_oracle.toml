@@ -4,7 +4,7 @@
 # DO NOT HAND-EDIT. Regenerate with:
 #   mise exec -- cargo xtask gen-gleam-module-oracle
 #
-# gleam 1.18.1
+# gleam 1.19.2
 # Inputs:  crates/xtask/oracles/gleam-module/inputs.toml
 #
 # Each entry is read back out of what the Gleam compiler wrote for a
@@ -22,11 +22,11 @@
 #   cache_stem    -- file stem of the module's .cache
 #
 # The first three columns all route through one function,
-# `module_erlang_name` (compiler-core/src/build.rs:414), so their
+# `module_erlang_name` (compiler-core/src/build.rs), so their
 # agreement is true by construction; what they carry separately is
 # whether the result was escaped and what it was written into.
 # `cache_stem` comes from a second implementation of the same rule
-# (`CacheFiles::new`, compiler-core/src/build/package_loader.rs:1809),
+# (`CacheFiles::new`, compiler-core/src/build/package_loader.rs),
 # and is the only column whose disagreement would be news.
 
 [[entry]]

@@ -40,16 +40,17 @@ rebar = "3.25.1"
 # question needs a newer compiler. This pin also fixes the `.cache`
 # metadata format erly-gleam-cache decodes: Gleam's `ModuleInterface`
 # is compiler-internal and reshapes between releases (1.16.0 replaced
-# the Cap'n Proto schema with a bincode/serde encoding outright), so a
-# bump means regenerating that crate's fixtures and moving its
-# `gleam-core` differential-oracle dev-dependency to the same tag.
+# the Cap'n Proto schema with bincode/serde, and 1.19.0 replaced bincode
+# with bitcode/serde), so a bump means regenerating that crate's
+# fixtures and moving its `gleam-core` differential-oracle
+# dev-dependency to the same tag.
 #
 # It also fixes the module-name mangling erly-symbols reproduces. A
 # bump means re-running `cargo xtask gen-gleam-module-oracle` and
 # updating `GLEAM_VERSION` in `crates/xtask/src/oracle/gleam_module.rs`
 # alongside the sibling constant in `oracle/gleam_cache.rs`; the
 # regenerated fixture diff is what would show a changed rule.
-gleam = "1.18.1"
+gleam = "1.19.2"
 
 # Rust-side task runner. `just gate` (fast pre-commit) and
 # `just preflight` (full local CI sweep) are the canonical

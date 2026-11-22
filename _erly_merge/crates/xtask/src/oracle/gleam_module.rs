@@ -11,52 +11,53 @@
 //! `replace('/', "@")` expression erly is being checked against, the
 //! generator drives the **shipped compiler binary** end to end: it writes
 //! a throwaway Gleam project with one module per curated input plus an
-//! aggregator that imports and calls all of them, runs `gleam build`, and
-//! reads four answers back out of what the compiler wrote:
+//! aggregator that imports and calls all of them, runs `gleam build` (to
+//! verify OTP compiles every module's `.abstr` and to obtain the `.cache`
+//! artefacts) plus `gleam compile-package --target erlang --no-beam` (to
+//! emit textual `.erl` source via `ErlangSourceBuilder`), and reads four
+//! answers back out of what the compiler wrote:
 //!
 //! - `module_attr` -- the text inside `-module(...)` in the module's own
-//!   generated `.erl` (`compiler-core/src/erlang.rs:162-165`, via
-//!   `ast::Module::erlang_name`, `compiler-core/src/ast.rs:67`), with
-//!   **no** atom escaping applied (see the caveat below).
+//!   generated `.erl` (`compiler-core/src/erlang.rs`, via
+//!   `ast::Module::erlang_name`), with **no** atom escaping applied (see
+//!   the caveat below).
 //! - `artefact_stem` -- the file stem the compiler wrote the `.erl` under
-//!   (`compiler-core/src/codegen.rs:42`, via `build::Module::erlang_name`,
-//!   `compiler-core/src/build.rs:325`).
+//!   (`compiler-core/src/codegen.rs`, via `build::Module::erlang_name`).
 //! - `call_form` -- how the aggregator's generated Erlang spells the
-//!   module in a remote call (`compiler-core/src/erlang.rs:2239`). This
-//!   one *does* go through Gleam's atom escaper (`atom_string` ->
-//!   `escape_atom_string`, `compiler-core/src/erlang.rs:646` and `:668`),
-//!   so it is the column that pins `ModuleRef::write_erlang_atom_form`.
+//!   module in a remote call. This one *does* go through Gleam's atom
+//!   escaper (`atom_string` -> `escape_atom_string`), so it is the column
+//!   that pins `ModuleRef::write_erlang_atom_form`.
 //! - `cache_stem` -- the file stem of the module's `.cache`
-//!   (`CacheFiles::new`, `compiler-core/src/build/package_loader.rs:1809`).
+//!   (`CacheFiles::new`, `compiler-core/src/build/package_loader.rs`).
 //!
 //! **Only the last of those is independently derived.** The first three
-//! all funnel through one function -- `module_erlang_name`,
-//! `compiler-core/src/build.rs:414`, whose whole body is
-//! `gleam_name.replace("/", "@")` -- so they witness the rule once each
-//! rather than three times over, and their pairwise agreement is true by
-//! construction. What they do carry separately is the *use*: whether the
-//! result was escaped, and whether it was written into an attribute, a
+//! all funnel through one function -- `module_erlang_name`, whose whole
+//! body is `gleam_name.replace("/", "@")` -- so they witness the rule once
+//! each rather than three times over, and their pairwise agreement is true
+//! by construction. What they do carry separately is the *use*: whether
+//! the result was escaped, and whether it was written into an attribute, a
 //! file name, or a call site. `cache_stem` is the one column whose value
 //! comes from a second implementation of the mangling
 //! (`module_name.replace("/", "@")` inline in `CacheFiles::new`), so it is
 //! the only pair whose disagreement would be news.
 //!
-//! Its linkage to an input has to avoid the rule under test: a `.cache` is
-//! bincode, so the generator locates it by searching for the uniquely-named
-//! function that input's module exports, not by looking up a mangled name.
+//! Linkage to an input avoids the rule under test: both the textual `.erl`
+//! (`-export([f_<index>/0]).`) and the `.cache` (raw exported value name)
+//! are located by the uniquely-named function that input's module exports,
+//! not by looking up a mangled name.
 //!
 //! ## Corpus caveat
 //!
 //! A single-segment Gleam module named after an Erlang reserved word
-//! (`div`, `after`, `receive`, ...) cannot be in the corpus: Gleam emits
-//! `-module(div).` unescaped and erlc rejects the file, so the project
-//! does not build. That is an upstream defect, recorded in
+//! (`div`, `after`, `receive`, ...) cannot be in the corpus: Gleam's
+//! textual Erlang emitter writes `-module(div).` unescaped, which erlc
+//! rejects. That is an upstream defect, recorded in
 //! `docs/upstream-issues.md`; it is not a gap we chose. Reserved words as
 //! a *segment* of a multi-segment name do build and are covered.
 //!
 //! Requires `gleam` on PATH at the version pinned in `mise.toml`, plus the
-//! pinned OTP (Gleam shells out to `escript`/`erlc` during `gleam build`).
-//! No network access: the generated project declares no dependencies.
+//! pinned OTP (`gleam build` compiles the emitted `.abstr` forms through
+//! OTP). No network access: the generated project declares no dependencies.
 
 use std::fs;
 use std::path::Path;
@@ -71,7 +72,7 @@ const GLEAM_MODULE_ORACLE_REL: &str = "../erly-symbols/tests/fixtures/gleam_modu
 
 /// The Gleam release the oracle is generated with. Keep in step with the
 /// `gleam` entry in `mise.toml`; a bump means regenerating this fixture.
-const GLEAM_VERSION: &str = "1.18.1";
+const GLEAM_VERSION: &str = "1.19.2";
 
 /// Name of the throwaway project, and of its aggregator module. Chosen so
 /// it cannot collide with a curated input.
@@ -119,35 +120,46 @@ pub fn gen_gleam_module_oracle() -> Result<(), String> {
     let project_dir = tmpdir.path().join(PROJECT);
     write_project(&project_dir, &inputs)?;
 
+    // Full build: compiles `.abstr` to `.beam` via OTP and writes `.cache`.
     run_command(
         Command::new("gleam").arg("build").current_dir(&project_dir),
         "gleam build (gleam-module oracle project)",
     )?;
 
-    let artefacts = project_dir
+    // Textual Erlang emission (`ErlangOutput::Textual`): writes `.erl`
+    // files so `-module(...)` and remote-call escaping can be read back
+    // directly from Gleam's source codegen.
+    let textual_out = tmpdir.path().join("textual_out");
+    let empty_lib = tmpdir.path().join("empty_lib");
+    fs::create_dir_all(&textual_out)
+        .map_err(|e| format!("creating {}: {e}", textual_out.display()))?;
+    fs::create_dir_all(&empty_lib).map_err(|e| format!("creating {}: {e}", empty_lib.display()))?;
+    run_command(
+        Command::new("gleam")
+            .args(["compile-package", "--target", "erlang", "--no-beam"])
+            .arg("--package")
+            .arg(&project_dir)
+            .arg("--out")
+            .arg(&textual_out)
+            .arg("--lib")
+            .arg(&empty_lib),
+        "gleam compile-package --no-beam (gleam-module oracle project)",
+    )?;
+
+    let build_artefacts = project_dir
         .join("build/dev/erlang")
         .join(PROJECT)
         .join("_gleam_artefacts");
+    let textual_artefacts = textual_out.join("_gleam_artefacts");
 
-    let aggregator = fs::read_to_string(artefacts.join(format!("{PROJECT}.erl")))
+    let aggregator = fs::read_to_string(textual_artefacts.join(format!("{PROJECT}.erl")))
         .map_err(|e| format!("reading aggregator .erl: {e}"))?;
-    let by_source = index_artefacts_by_source(&artefacts)?;
-    let caches = read_caches(&artefacts)?;
+    let erls = read_curated_erls(&textual_artefacts)?;
+    let caches = read_caches(&build_artefacts)?;
 
     let mut entries: Vec<GleamModuleEntry> = Vec::with_capacity(inputs.len());
     for (index, input) in inputs.iter().enumerate() {
-        let source = format!("src/{}.gleam", input.gleam_module);
-        let (artefact_stem, module_attr) = by_source
-            .iter()
-            .find(|(_, (src, _))| *src == source)
-            .map(|(stem, (_, attr))| (stem.clone(), attr.clone()))
-            .ok_or_else(|| {
-                format!(
-                    "no generated .erl declares `-define(FILEPATH, \"{source}\")`; \
-                     did `gleam build` skip {:?}?",
-                    input.gleam_module
-                )
-            })?;
+        let (artefact_stem, module_attr) = erl_for(&erls, index, &input.gleam_module)?;
         let call_form = call_form_for(&aggregator, index).ok_or_else(|| {
             format!(
                 "aggregator .erl contains no call to `f_{index}` for {:?}",
@@ -191,11 +203,11 @@ pub fn gen_gleam_module_oracle() -> Result<(), String> {
          #   cache_stem    -- file stem of the module's .cache\n\
          #\n\
          # The first three columns all route through one function,\n\
-         # `module_erlang_name` (compiler-core/src/build.rs:414), so their\n\
+         # `module_erlang_name` (compiler-core/src/build.rs), so their\n\
          # agreement is true by construction; what they carry separately is\n\
          # whether the result was escaped and what it was written into.\n\
          # `cache_stem` comes from a second implementation of the same rule\n\
-         # (`CacheFiles::new`, compiler-core/src/build/package_loader.rs:1809),\n\
+         # (`CacheFiles::new`, compiler-core/src/build/package_loader.rs),\n\
          # and is the only column whose disagreement would be news.\n",
     );
     let count = entries.len();
@@ -225,7 +237,7 @@ fn check_inputs(inputs: &[GleamModuleInput]) -> Result<(), String> {
         seen.push(&input.gleam_module);
 
         // Mirrors `is_gleam_path` in
-        // compiler-core/src/build/package_loader.rs (Gleam v1.16.0):
+        // compiler-core/src/build/package_loader.rs:
         // every segment matches `[a-z][_a-z0-9]*`. Checking here turns a
         // silently-skipped source file into a named error.
         for segment in input.gleam_module.split('/') {
@@ -285,15 +297,13 @@ fn write_project(project_dir: &Path, inputs: &[GleamModuleInput]) -> Result<(), 
     Ok(())
 }
 
-/// Map each generated `.erl` file stem to its source path and `-module`
-/// attribute text.
+/// Every curated module's generated `.erl` in `artefacts`, as
+/// `(file stem, source text)`.
 ///
-/// Modules Gleam synthesises for itself (`gleam@@compile`, `<pkg>@@main`)
-/// carry no `-file(...)` annotation and are skipped.
-type ArtefactIndex = Vec<(String, (String, String))>;
-
-fn index_artefacts_by_source(artefacts: &Path) -> Result<ArtefactIndex, String> {
-    let mut index: ArtefactIndex = Vec::new();
+/// The aggregator and any synthesised entrypoint (`gleam@@compile`,
+/// `<pkg>@@main`) are skipped.
+fn read_curated_erls(artefacts: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut erls: Vec<(String, String)> = Vec::new();
     let dir =
         fs::read_dir(artefacts).map_err(|e| format!("reading {}: {e}", artefacts.display()))?;
     for entry in dir {
@@ -303,28 +313,61 @@ fn index_artefacts_by_source(artefacts: &Path) -> Result<ArtefactIndex, String> 
         if path.extension().and_then(|e| e.to_str()) != Some("erl") {
             continue;
         }
-        let text =
-            fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        let (Some(source), Some(module_attr)) = (filepath_define(&text), module_attr(&text)) else {
-            continue;
-        };
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| format!("non-UTF-8 artefact name {}", path.display()))?
             .to_string();
-        index.push((stem, (source.to_string(), module_attr.to_string())));
+        if stem == PROJECT || stem.contains("@@") {
+            continue;
+        }
+        let text =
+            fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        erls.push((stem, text));
     }
-    Ok(index)
+    if erls.is_empty() {
+        return Err(format!(
+            "no curated .erl artefacts under {}; did `gleam compile-package --no-beam` \
+             change where it writes them?",
+            artefacts.display()
+        ));
+    }
+    Ok(erls)
+}
+
+/// Locate the `.erl` stem and `-module(...)` attribute for the input at
+/// `index` by matching its unique `-export([f_<index>/0]).` declaration,
+/// without using the mangling rule.
+fn erl_for(
+    erls: &[(String, String)],
+    index: usize,
+    gleam_module: &str,
+) -> Result<(String, String), String> {
+    let export_line = format!("-export([f_{index}/0]).");
+    let matches: Vec<(&str, &str)> = erls
+        .iter()
+        .filter(|(_, text)| text.lines().any(|line| line.trim() == export_line))
+        .filter_map(|(stem, text)| Some((stem.as_str(), module_attr(text)?)))
+        .collect();
+    match matches.as_slice() {
+        [(stem, attr)] => Ok(((*stem).to_string(), (*attr).to_string())),
+        [] => Err(format!(
+            "no generated .erl declares `{export_line}` for {gleam_module:?}; \
+             did `gleam compile-package --no-beam` skip it?"
+        )),
+        many => Err(format!(
+            "`{export_line}` for {gleam_module:?} matched {many:?}; the marker \
+             is no longer unique"
+        )),
+    }
 }
 
 /// Every curated module's `.cache` in the artefact directory, as
 /// (file stem, raw bytes).
 ///
-/// The stem is what `CacheFiles::new` derived
-/// (`compiler-core/src/build/package_loader.rs:1809-1810`) -- the one place
-/// Gleam mangles a module name without going through `module_erlang_name`,
-/// and therefore the only column of this oracle that is a second witness of
+/// The stem is what `CacheFiles::new` derived -- the one place Gleam
+/// mangles a module name without going through `module_erlang_name`, and
+/// therefore the only column of this oracle that is a second witness of
 /// the rule rather than a second reading of the same one.
 ///
 /// The aggregator's own cache is skipped: it records the modules it imports
@@ -365,13 +408,13 @@ fn read_caches(artefacts: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 /// The `.cache` stem for the input at `index`, found without using the
 /// mangling rule.
 ///
-/// A `.cache` is bincode, but it carries the module's exported value names
-/// verbatim, and `write_project` gives every input's module a function whose
-/// name no other module has. Searching for that name is the linkage; the
-/// stem is then read off the file. Requiring exactly one match is what makes
-/// it a linkage rather than a guess: `f_1` is a prefix of `f_10`, so the
-/// search also refuses a match followed by a digit, and any remaining
-/// ambiguity fails generation instead of picking one.
+/// A `.cache` is bitcode, which stores string payloads as raw UTF-8 bytes,
+/// and `write_project` gives every input's module a function whose name no
+/// other module has. Searching for that name is the linkage; the stem is
+/// then read off the file. Requiring exactly one match is what makes it a
+/// linkage rather than a guess: `f_1` is a prefix of `f_10`, so the search
+/// also refuses a match followed by a digit, and any remaining ambiguity
+/// fails generation instead of picking one.
 fn cache_stem_for(
     caches: &[(String, Vec<u8>)],
     index: usize,
@@ -410,18 +453,6 @@ fn contains_exported_name(haystack: &[u8], needle: &[u8]) -> bool {
         })
 }
 
-/// The source path out of the first `-file("src/a/b.gleam", Line).`
-/// attribute. Gleam 1.18 replaced the older `-define(FILEPATH, "...").`
-/// header with OTP 27 `-file(...)` annotations emitted before each
-/// function; the first one names the module's own source file.
-fn filepath_define(erl: &str) -> Option<&str> {
-    erl.lines().find_map(|line| {
-        let rest = line.strip_prefix("-file(\"")?;
-        let end = rest.find('"')?;
-        Some(&rest[..end])
-    })
-}
-
 /// The module text out of `-module(a@b).` -- verbatim, so a quoted
 /// `-module('a b').` is recorded with its quotes.
 fn module_attr(erl: &str) -> Option<&str> {
@@ -457,7 +488,7 @@ fn call_form_for(erl: &str, index: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GleamModuleInput, cache_stem_for, call_form_for, contains_exported_name, filepath_define,
+        GleamModuleInput, cache_stem_for, call_form_for, contains_exported_name, erl_for,
         module_attr,
     };
 
@@ -517,14 +548,22 @@ mod tests {
     }
 
     #[test]
-    fn extracts_module_attr_and_filepath() {
-        // Gleam 1.18+ emits a `-file("path", Line).` attribute per function
-        // instead of the older `-define(FILEPATH, "path").` header.
-        let erl = "-module(alpha@beta).\n\
-                   -compile([no_auto_import]).\n\
-                   -file(\"src/alpha/beta.gleam\", 1).\n";
-        assert_eq!(module_attr(erl), Some("alpha@beta"));
-        assert_eq!(filepath_define(erl), Some("src/alpha/beta.gleam"));
+    fn extracts_module_attr_and_links_by_export() {
+        let erls = vec![
+            (
+                "alpha".to_string(),
+                "-module(alpha).\n-export([f_0/0]).\n".to_string(),
+            ),
+            (
+                "alpha@beta".to_string(),
+                "-module(alpha@beta).\n-export([f_1/0]).\n".to_string(),
+            ),
+        ];
+        assert_eq!(module_attr(&erls[1].1), Some("alpha@beta"));
+        assert_eq!(
+            erl_for(&erls, 1, "alpha/beta").unwrap(),
+            ("alpha@beta".to_string(), "alpha@beta".to_string())
+        );
     }
 
     #[test]

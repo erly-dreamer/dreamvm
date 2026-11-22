@@ -10,7 +10,7 @@
 //! Regenerate the corpus with `cargo xtask gen-gleam-cache-fixtures`.
 
 use erly_gleam_cache::types::{
-    Constant, Opaque, Origin, Publicity, Purity, Type, ValueConstructorVariant,
+    BinOp, Constant, Deprecation, Opaque, Origin, Publicity, Purity, Type, ValueConstructorVariant,
 };
 use erly_gleam_cache::{encode, parse};
 
@@ -34,14 +34,12 @@ fn round_trips_through_encode() {
         let redecoded = parse(&reencoded).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(module, redecoded, "{name}: decode(encode(x)) != x");
 
-        // Map-valued fields are re-encoded in sorted key order, which is not
-        // the order Gleam's `HashMap` iteration produced, so the bytes need
-        // not match. `bincode` writes each entry independently, so the total
-        // length is order-independent and must.
+        // Re-encoding `redecoded` a second time is deterministic because
+        // `BTreeMap` and `BTreeSet` iterate in sorted order.
+        let reencoded_again = encode(&redecoded).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(
-            reencoded.len(),
-            bytes.len(),
-            "{name}: re-encoding changed the byte length"
+            reencoded, reencoded_again,
+            "{name}: erly's own encoding is not deterministic"
         );
     }
 }
@@ -71,6 +69,7 @@ fn decodes_a_two_variant_type() {
         .collect();
     assert_eq!(names, ["Some", "None"]);
     assert_eq!(variants.variants[0].parameters.len(), 1);
+    assert_eq!(variants.variants[0].deprecation, Deprecation::NotDeprecated);
     assert_eq!(variants.variants[1].parameters.len(), 0);
 }
 
@@ -219,7 +218,10 @@ fn decodes_constants_of_every_shape() {
     }
     assert!(matches!(
         literal("concatenated"),
-        Constant::StringConcatenation { .. }
+        Constant::BinaryOperator {
+            operator: BinOp::Concatenate,
+            ..
+        }
     ));
     match literal("a_tuple") {
         Constant::Tuple { elements, .. } => assert_eq!(elements.len(), 3),
@@ -284,30 +286,8 @@ fn decodes_replayed_warnings() {
 }
 
 #[test]
-fn decodes_inlinable_function_bodies() {
-    use erly_gleam_cache::inline::InlinableExpression;
-
-    let module = parse(&common::fixture("gleam_inline_result")).expect("decode");
-    assert_eq!(module.name, "gleam/result");
-
-    let try_ = module
-        .inline_functions
-        .get("try")
-        .expect("result.try is inlinable");
-    assert_eq!(try_.parameters.len(), 2);
-
-    // `try` is a `case` over the result, so its body carries a compiled
-    // decision tree -- the only construct that reaches `exhaustiveness.rs`.
-    let has_case = try_
-        .body
-        .iter()
-        .any(|expression| matches!(expression, InlinableExpression::Case { .. }));
-    assert!(has_case, "expected result.try's body to be a case");
-}
-
-#[test]
 fn decodes_type_variables_and_function_types() {
-    let module = parse(&common::fixture("gleam_inline_result")).expect("decode");
+    let module = parse(&common::fixture("gleam_stdlib_result")).expect("decode");
 
     let map = module.values.get("map").expect("result.map");
     let Type::Fn { arguments, return_ } = &map.type_ else {

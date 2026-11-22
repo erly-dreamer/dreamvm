@@ -365,24 +365,23 @@
 //!   gen-gleam-cache-fixtures   Regenerate the erly-gleam-cache real-fixture corpus.
 //!                              Builds each fixture project from the committed
 //!                              `.gleam` source files under `tests/fixtures/`
-//!                              via `gleam build` in /tmp and copies the resulting
-//!                              .cache files into
-//!                              `crates/erly-gleam-cache/tests/fixtures/`, plus
-//!                              `gleam/result` out of `gleam_stdlib` (the only
-//!                              reachable source of inlinable function bodies).
-//!                              Requires Gleam on PATH at the mise-pinned version
-//!                              and network access for the stdlib fixture.
-//!   gen-gleam-module-oracle    Regenerate the erly-symbols Gleam-module oracle.
-//!                              Writes a dependency-free Gleam project in /tmp
-//!                              containing one module per curated input in
-//!                              `oracles/gleam-module/inputs.toml` plus an
-//!                              aggregator that calls into all of them, runs
-//!                              `gleam build`, and records the `-module`
-//!                              attribute, artefact file stem, and remote-call
-//!                              spelling the compiler emitted for each.
+//!                              via `gleam build` in a temp directory and copies
+//!                              the resulting `.cache` files into
+//!                              `crates/erly-gleam-cache/tests/fixtures/`.
 //!                              Requires Gleam on PATH at the mise-pinned
-//!                              version and the pinned OTP (`gleam build`
-//!                              shells out to erlc). No network access.
+//!                              version. No network access.
+//!   gen-gleam-module-oracle    Regenerate the erly-symbols Gleam-module oracle.
+//!                              Writes a dependency-free Gleam project in a temp
+//!                              directory containing one module per curated input
+//!                              in `oracles/gleam-module/inputs.toml` plus an
+//!                              aggregator that calls into all of them, runs
+//!                              `gleam build` and `gleam compile-package --target
+//!                              erlang --no-beam`, and records the `-module`
+//!                              attribute, artefact file stem, remote-call
+//!                              spelling, and `.cache` stem the compiler emitted
+//!                              for each. Requires Gleam on PATH at the
+//!                              mise-pinned version and the pinned OTP. No
+//!                              network access.
 //!   gen-core-erlang-oracle     Regenerate the erly-core-erlang differential oracle by
 //!                              driving `oracles/core-erlang/probe.erl` against every
 //!                              `.erl` input in `oracles/core-erlang/inputs/`

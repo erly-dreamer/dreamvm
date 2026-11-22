@@ -477,11 +477,13 @@ implemented or classified as out-of-domain above.
     Gleam compiler emits for a set of curated module names.
     `mise exec -- cargo xtask gen-gleam-module-oracle` writes a
     dependency-free Gleam project with one module per input plus
-    an aggregator that calls into all of them, runs `gleam build`,
-    and reads four answers out of what the compiler wrote: the
-    `-module` attribute, the stem it wrote the `.erl` under, how a
-    remote call in another module spells the module, and the stem
-    of the module's `.cache`. Asserted in
+    an aggregator that calls into all of them, runs `gleam build`
+    (for `.cache` and OTP compilation) and
+    `gleam compile-package --target erlang --no-beam` (for textual
+    `.erl` emission), and reads four answers out of what the
+    compiler wrote: the `-module` attribute, the stem it wrote the
+    `.erl` under, how a remote call in another module spells the
+    module, and the stem of the module's `.cache`. Asserted in
     `tests/gleam_module_oracle.rs`, which pins
     `gleam_module_to_erlang_atom`, `ModuleRef::to_atom`,
     `erlang_atom_to_gleam_module`, `ModuleRef::from_atom`, and
@@ -491,20 +493,20 @@ implemented or classified as out-of-domain above.
 
     The first three columns are not independent witnesses of the
     rule. Gleam mangles a module name in one function,
-    `module_erlang_name` (`compiler-core/src/build.rs:414`), and
+    `module_erlang_name` (`compiler-core/src/build.rs:431`), and
     the `-module` attribute, the `.erl` stem and the remote call
     all call it, so their pairwise agreement is true by
     construction; what they carry separately is whether the result
     was escaped and what it was written into. `cache_stem` is the
     one column Gleam derives elsewhere -- `CacheFiles::new`
-    (`compiler-core/src/build/package_loader.rs:1809-1810`) has its
+    (`compiler-core/src/build/package_loader.rs:1814-1815`) has its
     own inline `replace("/", "@")` -- so it is the only pair whose
     disagreement would mean the rule had forked inside Gleam.
 
     The oracle is generated from the shipped compiler binary
     rather than from a `gleam-core` dev-dependency (the pattern
     `erly-gleam-cache` uses). There the fixture genuinely cannot
-    catch what the differential can: a positional bincode
+    catch what the differential can: a positional `bitcode`
     encoding drifts by field order without changing the byte
     count, so a committed fixture agrees with a wrong mirror.
     Here the mangling rule is a total function of the segment

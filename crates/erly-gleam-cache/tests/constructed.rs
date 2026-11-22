@@ -6,10 +6,8 @@
 //! corpus actually produces -- but a name is only recorded when the variant
 //! carrying it is present, so a variant the corpus never reaches is not
 //! pinned by it at all. And the corpus cannot reach most of them: Gleam only
-//! writes `inline_functions` for the five functions on its inlining allowlist
-//! (`compiler-core/src/inline.rs`, `is_inlinable`), only writes an `Origin`
-//! other than `Src` for a `test/` or `dev/` module, and only writes a given
-//! `Warning` when a program triggers it.
+//! writes an `Origin` other than `Src` for a `test/` or `dev/` module, and
+//! only writes a given `Warning` when a program triggers it.
 //!
 //! So this suite goes the other way: build an erly value, encode it, decode
 //! *that* with `gleam-core`, and compare the shapes. Every variant a
@@ -22,39 +20,23 @@
 //! *names in declaration order*, so a single instance of a struct pins every
 //! field of it regardless of what the fields hold. Enums need one instance
 //! per variant because an absent variant contributes no name.
-//!
-//! `gleam_core::inline::InlinableFunction` is `pub(crate)` and therefore
-//! unnameable from here, but that does not exclude it: the values are built
-//! on erly's side and the compiler-side value is only ever handled as a whole
-//! `ModuleInterface`, whose derived `Serialize` walks into the inlining IR
-//! without anyone having to name its types.
 
-use bincode::config::{Configuration, Fixint, LittleEndian};
 use gleam_core::type_::ModuleInterface as GleamModuleInterface;
 
 use erly_gleam_cache::bigint::{BigInt, Sign};
-use erly_gleam_cache::bits::{BitIdx, BitSeq};
 use erly_gleam_cache::encode;
-use erly_gleam_cache::exhaustiveness::{
-    BitArrayMatchedValue, BitArrayTest, Body, BoundValue, CompiledCase, Decision, FallbackCheck,
-    IntToBitsError, MatchTest, Offset, OffsetCalculation, ReadAction, ReadSize, ReadType,
-    RuntimeCheck, SizeOperator, SizeTest, StringEncoding, Variable, VariableUsage, VariantMatch,
-};
-use erly_gleam_cache::inline::{
-    InlinableArgument, InlinableClause, InlinableExpression, InlinableFunction, InlinableParameter,
-    InlinablePattern, InlinableType, InlinableValueConstructor,
-};
 use erly_gleam_cache::types::{
-    AccessorsMap, AssertImpossiblePattern, BitArrayOption, BitArraySegment,
+    AccessorsMap, AssertImpossiblePattern, BinOp, BitArrayOption, BitArraySegment,
     BitArraySegmentTruncation, CallArg, Character, ComparisonOutcome, Constant, Deprecation,
-    EmptyListCheckKind, Endianness, FeatureKind, FieldMap, FloatValue, Implementations,
-    ImplicitCallArgOrigin, ImpossibleBitArraySegmentPattern, Inferred, IntOperator,
-    InvalidExpression, Layer, LineNumbers, LiteralCollectionKind, ModuleInterface, Names, Opaque,
-    Origin, PanicPosition, Publicity, Purity, RecordAccessor, RecordBeingUpdated, RecordUpdateArg,
-    Reference, ReferenceKind, References, SrcSpan, TodoKind, TodoOrPanic, Type,
-    TypeAliasConstructor, TypeConstructor, TypeValueConstructor, TypeValueConstructorField,
-    TypeVar, TypeVariantConstructors, UnreachablePatternReason, ValueConstructor,
-    ValueConstructorVariant, VariableDeclaration, VariableOrigin, VariableSyntax, Warning,
+    EmptyListCheckKind, FeatureKind, FieldMap, FloatValue, Implementations, ImplicitCallArgOrigin,
+    ImpossibleBitArraySegmentPattern, Inferred, InvalidExpression, LabelDefinition, LabelKey,
+    LabelOwner, LabelReference, LabelSyntax, Layer, LineNumbers, LiteralCollectionKind,
+    ModuleInterface, ModuleNameReference, Names, Opaque, Origin, PanicPosition, Publicity, Purity,
+    RecordAccessor, RecordBeingUpdated, RecordUpdateArg, Reference, ReferenceKind, References,
+    SrcSpan, TodoKind, TodoOrPanic, Type, TypeAliasConstructor, TypeConstructor,
+    TypeValueConstructor, TypeValueConstructorField, TypeVar, TypeVariantConstructors,
+    UnreachablePatternReason, ValueConstructor, ValueConstructorVariant, VariableDeclaration,
+    VariableOrigin, VariableSyntax, Warning,
 };
 use erly_gleam_cache::version::{Identifier, Version};
 
@@ -62,21 +44,11 @@ mod common;
 
 use common::shape::assert_same_shape;
 
-fn config() -> Configuration<LittleEndian, Fixint> {
-    bincode::config::legacy()
-}
-
 /// Encode with erly, decode with `gleam-core`, and compare shapes.
 fn round_trips(context: &str, module: &ModuleInterface) {
     let bytes = encode(module).unwrap_or_else(|e| panic!("{context}: erly failed to encode: {e}"));
-    let (gleam, consumed): (GleamModuleInterface, usize) =
-        bincode::serde::decode_from_slice(&bytes, config())
-            .unwrap_or_else(|e| panic!("{context}: gleam-core could not decode erly's bytes: {e}"));
-    assert_eq!(
-        consumed,
-        bytes.len(),
-        "{context}: gleam-core left trailing bytes"
-    );
+    let gleam: GleamModuleInterface = bitcode::deserialize(&bytes)
+        .unwrap_or_else(|e| panic!("{context}: gleam-core could not decode erly's bytes: {e}"));
     assert_same_shape(context, module, &gleam);
 }
 
@@ -208,7 +180,10 @@ fn every_variable_origin() -> Vec<VariableOrigin> {
     let syntaxes = [
         VariableSyntax::Variable("name".into()),
         VariableSyntax::LabelShorthand("label".into()),
-        VariableSyntax::AssignmentPattern(span(0, 0)),
+        VariableSyntax::AssignmentPattern {
+            name: "alias".into(),
+            location: span(0, 4),
+        },
         VariableSyntax::Generated,
     ];
     let declarations = [
@@ -279,7 +254,35 @@ fn int_constant() -> Constant {
     }
 }
 
-/// Every [`Constant`] variant, and through them [`CallArg`],
+/// Every [`BinOp`] variant.
+fn every_bin_op() -> Vec<BinOp> {
+    vec![
+        BinOp::And,
+        BinOp::Or,
+        BinOp::Eq,
+        BinOp::NotEq,
+        BinOp::LtInt,
+        BinOp::LtEqInt,
+        BinOp::LtFloat,
+        BinOp::LtEqFloat,
+        BinOp::GtEqInt,
+        BinOp::GtInt,
+        BinOp::GtEqFloat,
+        BinOp::GtFloat,
+        BinOp::AddInt,
+        BinOp::AddFloat,
+        BinOp::SubInt,
+        BinOp::SubFloat,
+        BinOp::MultInt,
+        BinOp::MultFloat,
+        BinOp::DivInt,
+        BinOp::DivFloat,
+        BinOp::RemainderInt,
+        BinOp::Concatenate,
+    ]
+}
+
+/// Every [`Constant`] variant, and through them [`BinOp`], [`CallArg`],
 /// [`ImplicitCallArgOrigin`], [`Inferred`], [`RecordBeingUpdated`],
 /// [`RecordUpdateArg`], [`BitArraySegment`], [`BitArrayOption`], and
 /// [`InvalidExpression`].
@@ -304,109 +307,130 @@ fn every_constant() -> Constant {
         .collect::<Vec<_>>()
     };
 
+    let mut elements = vec![
+        int_constant(),
+        Constant::Float {
+            location: at,
+            value: "2.5".into(),
+            float_value: float(),
+        },
+        Constant::String {
+            location: at,
+            value: "hello".into(),
+        },
+        Constant::List {
+            location: at,
+            elements: vec![int_constant()],
+            type_: named_type("List"),
+            tail: Some(Box::new(int_constant())),
+        },
+        Constant::List {
+            location: at,
+            elements: Vec::new(),
+            type_: named_type("List"),
+            tail: None,
+        },
+        Constant::Record {
+            location: at,
+            arguments_start_position: 0,
+            module: Some(("other".into(), at)),
+            name: "Circle".into(),
+            arguments: Some(call_args(int_constant())),
+            type_: named_type("Shape"),
+            field_map: Inferred::Known(field_map()),
+            record_constructor: Some(Box::new(value_constructor(record_variant()))),
+        },
+        Constant::RecordUpdate {
+            location: at,
+            constructor_location: at,
+            module: None,
+            name: "Circle".into(),
+            record: RecordBeingUpdated {
+                base: Box::new(int_constant()),
+                location: at,
+            },
+            arguments: vec![RecordUpdateArg {
+                label: "radius".into(),
+                location: at,
+                value: int_constant(),
+            }],
+            type_: named_type("Shape"),
+            field_map: Inferred::Unknown,
+        },
+        Constant::BitArray {
+            location: at,
+            segments: vec![BitArraySegment {
+                location: at,
+                value: Box::new(int_constant()),
+                options: every_bit_array_option(),
+                type_: named_type("BitArray"),
+            }],
+        },
+        Constant::Var {
+            location: at,
+            module: Some(("other".into(), at)),
+            name: "shared".into(),
+            constructor: Some(Box::new(value_constructor(module_constant_variant(
+                int_constant(),
+            )))),
+            type_: named_type("Int"),
+        },
+        Constant::Invalid {
+            location: at,
+            type_: named_type("Int"),
+            extra_information: Some(InvalidExpression::ModuleSelect {
+                module_name: "other".into(),
+                label: "thing".into(),
+            }),
+        },
+        Constant::Invalid {
+            location: at,
+            type_: named_type("Int"),
+            extra_information: Some(InvalidExpression::UnknownVariable {
+                name: "nope".into(),
+            }),
+        },
+        Constant::Invalid {
+            location: at,
+            type_: named_type("Int"),
+            extra_information: None,
+        },
+        Constant::Todo {
+            location: at,
+            type_: named_type("Int"),
+            message: Some(Box::new(Constant::String {
+                location: at,
+                value: "later".into(),
+            })),
+        },
+        Constant::Todo {
+            location: at,
+            type_: named_type("Int"),
+            message: None,
+        },
+    ];
+
+    for operator in every_bin_op() {
+        elements.push(Constant::BinaryOperator {
+            location: at,
+            operator_start: 6,
+            operator,
+            left: Box::new(Constant::String {
+                location: at,
+                value: "a".into(),
+            }),
+            right: Box::new(Constant::String {
+                location: at,
+                value: "b".into(),
+            }),
+            type_: named_type("String"),
+        });
+    }
+
     Constant::Tuple {
         location: at,
         type_: every_type(),
-        elements: vec![
-            int_constant(),
-            Constant::Float {
-                location: at,
-                value: "2.5".into(),
-                float_value: float(),
-            },
-            Constant::String {
-                location: at,
-                value: "hello".into(),
-            },
-            Constant::List {
-                location: at,
-                elements: vec![int_constant()],
-                type_: named_type("List"),
-                tail: Some(Box::new(int_constant())),
-            },
-            Constant::List {
-                location: at,
-                elements: Vec::new(),
-                type_: named_type("List"),
-                tail: None,
-            },
-            Constant::Record {
-                location: at,
-                arguments_start_position: 0,
-                module: Some(("other".into(), at)),
-                name: "Circle".into(),
-                arguments: Some(call_args(int_constant())),
-                type_: named_type("Shape"),
-                field_map: Inferred::Known(field_map()),
-                record_constructor: Some(Box::new(value_constructor(record_variant()))),
-            },
-            Constant::RecordUpdate {
-                location: at,
-                constructor_location: at,
-                module: None,
-                name: "Circle".into(),
-                record: RecordBeingUpdated {
-                    base: Box::new(int_constant()),
-                    location: at,
-                },
-                arguments: vec![RecordUpdateArg {
-                    label: "radius".into(),
-                    location: at,
-                    value: int_constant(),
-                }],
-                type_: named_type("Shape"),
-                field_map: Inferred::Unknown,
-            },
-            Constant::BitArray {
-                location: at,
-                segments: vec![BitArraySegment {
-                    location: at,
-                    value: Box::new(int_constant()),
-                    options: every_bit_array_option(),
-                    type_: named_type("BitArray"),
-                }],
-            },
-            Constant::Var {
-                location: at,
-                module: Some(("other".into(), at)),
-                name: "shared".into(),
-                constructor: Some(Box::new(value_constructor(module_constant_variant(
-                    int_constant(),
-                )))),
-                type_: named_type("Int"),
-            },
-            Constant::StringConcatenation {
-                location: at,
-                left: Box::new(Constant::String {
-                    location: at,
-                    value: "a".into(),
-                }),
-                right: Box::new(Constant::String {
-                    location: at,
-                    value: "b".into(),
-                }),
-            },
-            Constant::Invalid {
-                location: at,
-                type_: named_type("Int"),
-                extra_information: Some(InvalidExpression::ModuleSelect {
-                    module_name: "other".into(),
-                    label: "thing".into(),
-                }),
-            },
-            Constant::Invalid {
-                location: at,
-                type_: named_type("Int"),
-                extra_information: Some(InvalidExpression::UnknownVariable {
-                    name: "nope".into(),
-                }),
-            },
-            Constant::Invalid {
-                location: at,
-                type_: named_type("Int"),
-                extra_information: None,
-            },
-        ],
+        elements,
     }
 }
 
@@ -496,7 +520,28 @@ fn every_value() -> Vec<(String, ValueConstructor)> {
     values
 }
 
-/// Every [`Warning`] variant, and through them [`TodoKind`],
+fn populated_names() -> Box<Names> {
+    Box::new(Names {
+        local_types: [(("other".into(), "Thing".into()), "ThingAlias".into())]
+            .into_iter()
+            .collect(),
+        imported_modules: [("other".into(), ("o".into(), span(1, 2)))]
+            .into_iter()
+            .collect(),
+        type_variables: [(1u64, "a".into())].into_iter().collect(),
+        local_value_constructors: [(("other".into(), "make".into()), "make_alias".into())]
+            .into_iter()
+            .collect(),
+        reexport_aliases: [(
+            ("other/internal".into(), "Secret".into()),
+            ("other".into(), "Public".into()),
+        )]
+        .into_iter()
+        .collect(),
+    })
+}
+
+/// Every [`Warning`] variant, and through them [`Names`], [`TodoKind`],
 /// [`TodoOrPanic`], [`PanicPosition`], [`EmptyListCheckKind`],
 /// [`LiteralCollectionKind`], [`ComparisonOutcome`], [`Layer`],
 /// [`FeatureKind`], [`AssertImpossiblePattern`],
@@ -516,7 +561,7 @@ fn every_warning() -> Vec<Warning> {
             kind: TodoKind::Keyword,
             location: at,
             type_: named_type("Int"),
-            names: Names::default(),
+            names: populated_names(),
         },
         Warning::Todo {
             kind: TodoKind::EmptyFunction {
@@ -524,19 +569,19 @@ fn every_warning() -> Vec<Warning> {
             },
             location: at,
             type_: named_type("Int"),
-            names: Names::default(),
+            names: Box::default(),
         },
         Warning::Todo {
             kind: TodoKind::IncompleteUse,
             location: at,
             type_: named_type("Int"),
-            names: Names::default(),
+            names: Box::default(),
         },
         Warning::Todo {
             kind: TodoKind::EmptyBlock,
             location: at,
             type_: named_type("Int"),
-            names: Names::default(),
+            names: Box::default(),
         },
         Warning::ImplicitlyDiscardedResult { location: at },
         Warning::UnusedLiteral { location: at },
@@ -706,6 +751,7 @@ fn every_warning() -> Vec<Warning> {
             location: at,
             size: bigint(64),
         },
+        Warning::EmptyStringBitArraySegment { location: at },
     ];
 
     for feature_kind in every_feature_kind() {
@@ -748,446 +794,8 @@ fn every_feature_kind() -> Vec<FeatureKind> {
         FeatureKind::ExternalCustomType,
         FeatureKind::ConstantRecordUpdate,
         FeatureKind::ExpressionInSegmentSize,
+        FeatureKind::ConstantListWithTail,
     ]
-}
-
-// ---------------------------------------------------------------------------
-// The inlining IR and the compiled decision tree
-// ---------------------------------------------------------------------------
-
-fn tree_variable(id: u64) -> Variable {
-    Variable {
-        id,
-        type_: named_type("Int"),
-    }
-}
-
-/// Every [`VariableUsage`] variant. Keys of the `im::HashMap` on Gleam's side,
-/// so they have to stay distinct.
-fn every_variable_usage() -> Vec<VariableUsage> {
-    vec![
-        VariableUsage::PatternSegment("segment".into(), read_action(ReadType::Int)),
-        VariableUsage::OutsideVariable("outside".into()),
-    ]
-}
-
-/// An [`Offset`], reaching [`OffsetCalculation`], [`VariableUsage`], and
-/// [`IntOperator`].
-fn offset(with_calculations: bool) -> Offset {
-    Offset {
-        constant: bigint(8),
-        variables: every_variable_usage()
-            .into_iter()
-            .enumerate()
-            .map(|(index, usage)| (usage, index as u64 + 1))
-            .collect(),
-        calculations: if with_calculations {
-            [
-                IntOperator::Add,
-                IntOperator::Subtract,
-                IntOperator::Multiply,
-                IntOperator::Divide,
-                IntOperator::Remainder,
-            ]
-            .into_iter()
-            .map(|operator| OffsetCalculation {
-                left: offset(false),
-                right: offset(false),
-                operator,
-            })
-            .collect()
-        } else {
-            Vec::new()
-        },
-    }
-}
-
-fn read_action(type_: ReadType) -> ReadAction {
-    ReadAction {
-        from: Offset {
-            constant: bigint(0),
-            variables: Vec::new(),
-            calculations: Vec::new(),
-        },
-        size: ReadSize::ConstantBits(bigint(8)),
-        type_,
-        endianness: Endianness::Big,
-        signed: false,
-    }
-}
-
-/// Every [`ReadSize`] variant, and through them [`IntOperator`].
-fn every_read_size() -> Vec<ReadSize> {
-    vec![
-        ReadSize::ConstantBits(bigint(16)),
-        ReadSize::VariableBits {
-            variable: Box::new(VariableUsage::OutsideVariable("n".into())),
-            unit: 8,
-        },
-        ReadSize::BinaryOperator {
-            left: Box::new(ReadSize::RemainingBits),
-            right: Box::new(ReadSize::RemainingBytes),
-            operator: IntOperator::Multiply,
-        },
-        ReadSize::RemainingBits,
-        ReadSize::RemainingBytes,
-    ]
-}
-
-/// Every [`ReadType`] and [`Endianness`] variant, spread over the read sizes.
-fn every_read_action() -> Vec<ReadAction> {
-    let types = [
-        ReadType::Float,
-        ReadType::Int,
-        ReadType::String,
-        ReadType::BitArray,
-        ReadType::UtfCodepoint,
-    ];
-    let endiannesses = [Endianness::Big, Endianness::Little];
-    types
-        .into_iter()
-        .zip(every_read_size().into_iter().cycle())
-        .zip(endiannesses.into_iter().cycle())
-        .map(|((type_, size), endianness)| ReadAction {
-            from: offset(true),
-            size,
-            type_,
-            endianness,
-            signed: true,
-        })
-        .chain(every_read_size().into_iter().map(|size| ReadAction {
-            from: offset(false),
-            size,
-            type_: ReadType::Int,
-            endianness: Endianness::Little,
-            signed: false,
-        }))
-        .collect()
-}
-
-/// A [`BitSeq`], which is the one corner of the format whose bytes depend on
-/// a Rust type path (`bitvec` writes `core::any::type_name::<Msb0>()`).
-/// Gleam's decoder is `bitvec`'s own, which validates the order string, the
-/// register width, the head index, and that the live bits fit the backing
-/// store -- so this round trip is what proves erly's mirror satisfies those
-/// invariants rather than merely resembling them.
-/// The bits outside `[head, head + bits)` have to be zero. `bitvec`'s
-/// `Domain` serialiser masks the dead bits of a partial edge element on the
-/// way out, so a `BitSeq` carrying nonzero dead bits would come back from the
-/// compiler with them cleared -- a difference in the test's data, not in the
-/// mirror. With `head = 3` and `bits = 9` the live range is bit 3 of the first
-/// element through bit 3 of the second, so the first element's top three bits
-/// and the second's bottom four have to be clear.
-fn bit_seq() -> BitSeq {
-    BitSeq::new(
-        erly_gleam_cache::bits::MSB0_ORDER.to_string(),
-        BitIdx::new(8, 3).expect("head index 3 fits a u8 store"),
-        9,
-        vec![0b0001_1011, 0b1100_0000],
-    )
-    .expect("3 + 9 bits fit two bytes")
-}
-
-/// Every [`BitArrayMatchedValue`] variant, and through them
-/// [`IntToBitsError`], [`StringEncoding`], and [`BitSeq`].
-fn every_matched_value() -> Vec<BitArrayMatchedValue> {
-    let at = span(19, 20);
-    let mut values = vec![
-        BitArrayMatchedValue::LiteralFloat("1.5".into()),
-        BitArrayMatchedValue::Variable("x".into()),
-        BitArrayMatchedValue::Discard("_x".into()),
-        BitArrayMatchedValue::Assign {
-            name: "y".into(),
-            value: Box::new(BitArrayMatchedValue::Variable("x".into())),
-        },
-    ];
-    for bits in [
-        Ok(bit_seq()),
-        Err(IntToBitsError::Unrepresentable { size: 8 }),
-        Err(IntToBitsError::ExceedsMaximumSize),
-        Err(IntToBitsError::NonConstantSize),
-    ] {
-        values.push(BitArrayMatchedValue::LiteralInt {
-            value: bigint(300),
-            location: at,
-            bits,
-        });
-    }
-    for encoding in [
-        StringEncoding::Utf8,
-        StringEncoding::Utf16,
-        StringEncoding::Utf32,
-    ] {
-        values.push(BitArrayMatchedValue::LiteralString {
-            value: "hi".into(),
-            encoding,
-            bytes: vec![0x68, 0x69],
-        });
-    }
-    values
-}
-
-/// Every [`BitArrayTest`] variant, and through them [`SizeTest`],
-/// [`SizeOperator`], [`MatchTest`], and [`BitArrayMatchedValue`].
-fn every_bit_array_test() -> Vec<BitArrayTest> {
-    let mut tests = vec![
-        BitArrayTest::Size(SizeTest {
-            operator: SizeOperator::GreaterEqual,
-            size: offset(true),
-        }),
-        BitArrayTest::Size(SizeTest {
-            operator: SizeOperator::Equal,
-            size: offset(false),
-        }),
-        BitArrayTest::CatchAllIsBytes {
-            size_so_far: offset(false),
-        },
-    ];
-    for size in every_read_size() {
-        tests.push(BitArrayTest::ReadSizeIsNotNegative { size });
-    }
-    for read_action in every_read_action() {
-        tests.push(BitArrayTest::SegmentIsFiniteFloat { read_action });
-    }
-    for (value, read_action) in every_matched_value()
-        .into_iter()
-        .zip(every_read_action().into_iter().cycle())
-    {
-        tests.push(BitArrayTest::Match(MatchTest { value, read_action }));
-    }
-    tests
-}
-
-/// Every [`RuntimeCheck`] variant, and through them [`VariantMatch`] and the
-/// bit-array test machinery.
-fn every_runtime_check() -> Vec<RuntimeCheck> {
-    let mut checks = vec![
-        RuntimeCheck::Int {
-            int_value: bigint(7),
-        },
-        RuntimeCheck::Float {
-            float_value: float(),
-        },
-        RuntimeCheck::String { value: "s".into() },
-        RuntimeCheck::StringPrefix {
-            prefix: "pre".into(),
-            rest: tree_variable(1),
-        },
-        RuntimeCheck::Tuple {
-            size: 2,
-            elements: vec![tree_variable(2), tree_variable(3)],
-        },
-        RuntimeCheck::Variant {
-            match_: VariantMatch::ExplicitlyMatchedOn {
-                used_name: "Ok".into(),
-                name: "Ok".into(),
-                module: Some("gleam".into()),
-            },
-            index: 0,
-            labels: vec![(0, "value".to_string())],
-            fields: vec![tree_variable(4)],
-        },
-        RuntimeCheck::Variant {
-            match_: VariantMatch::ExplicitlyMatchedOn {
-                used_name: "Error".into(),
-                name: "Error".into(),
-                module: None,
-            },
-            index: 1,
-            labels: Vec::new(),
-            fields: Vec::new(),
-        },
-        RuntimeCheck::Variant {
-            match_: VariantMatch::NeverExplicitlyMatchedOn {
-                name: "Hidden".into(),
-            },
-            index: 2,
-            labels: Vec::new(),
-            fields: Vec::new(),
-        },
-        RuntimeCheck::NonEmptyList {
-            first: tree_variable(5),
-            rest: tree_variable(6),
-        },
-        RuntimeCheck::EmptyList,
-    ];
-    for test in every_bit_array_test() {
-        checks.push(RuntimeCheck::BitArray { test });
-    }
-    checks
-}
-
-/// Every [`BoundValue`] variant, and through it [`ReadAction`].
-fn every_bound_value() -> Vec<(String, BoundValue)> {
-    vec![
-        ("a".to_string(), BoundValue::Variable(tree_variable(7))),
-        ("b".to_string(), BoundValue::LiteralString("literal".into())),
-        ("c".to_string(), BoundValue::LiteralInt(bigint(9))),
-        ("d".to_string(), BoundValue::LiteralFloat("1.25".into())),
-        (
-            "e".to_string(),
-            BoundValue::BitArraySlice {
-                bit_array: tree_variable(8),
-                read_action: read_action(ReadType::BitArray),
-            },
-        ),
-    ]
-}
-
-fn body(clause_index: u64) -> Body {
-    Body {
-        bindings: every_bound_value(),
-        clause_index,
-    }
-}
-
-/// Every [`Decision`] and [`FallbackCheck`] variant, and through them
-/// [`RuntimeCheck`], [`Body`], [`BoundValue`], and [`Variable`].
-fn every_decision() -> Decision {
-    let checks = every_runtime_check();
-
-    let innermost = Decision::Switch {
-        var: tree_variable(9),
-        choices: vec![(RuntimeCheck::EmptyList, Decision::Fail)],
-        fallback: Box::new(Decision::Guard {
-            guard: 0,
-            if_true: body(1),
-            if_false: Box::new(Decision::Run { body: body(2) }),
-        }),
-        fallback_check: Box::new(FallbackCheck::InfiniteCatchAll),
-    };
-
-    let middle = Decision::Switch {
-        var: tree_variable(10),
-        choices: vec![(RuntimeCheck::EmptyList, innermost)],
-        fallback: Box::new(Decision::Run { body: body(3) }),
-        fallback_check: Box::new(FallbackCheck::RuntimeCheck {
-            check: Box::new(RuntimeCheck::EmptyList),
-        }),
-    };
-
-    Decision::Switch {
-        var: tree_variable(11),
-        choices: checks
-            .iter()
-            .cloned()
-            .map(|check| (check, Decision::Run { body: body(4) }))
-            .collect(),
-        fallback: Box::new(middle),
-        fallback_check: Box::new(FallbackCheck::CatchAll {
-            ignored_checks: checks,
-        }),
-    }
-}
-
-/// Every [`InlinableType`] variant.
-fn every_inlinable_type() -> InlinableType {
-    InlinableType::Function {
-        arguments: vec![
-            InlinableType::BitArray,
-            InlinableType::Bool,
-            InlinableType::Float,
-            InlinableType::Int,
-            InlinableType::List(Box::new(InlinableType::Nil)),
-            InlinableType::Nil,
-            InlinableType::Result {
-                ok: Box::new(InlinableType::Int),
-                error: Box::new(InlinableType::String),
-            },
-            InlinableType::String,
-            InlinableType::UtfCodepoint,
-            InlinableType::Other,
-        ],
-        return_: Box::new(InlinableType::Nil),
-    }
-}
-
-/// Every type in the inlining IR: [`InlinableFunction`],
-/// [`InlinableParameter`], [`InlinableExpression`], [`InlinableClause`],
-/// [`InlinablePattern`], [`InlinableValueConstructor`],
-/// [`InlinableArgument`], [`InlinableType`], and the whole compiled decision
-/// tree hanging off [`CompiledCase`].
-fn every_inlinable_function() -> InlinableFunction {
-    let variable = |name: &str, constructor| InlinableExpression::Variable {
-        name: name.to_string(),
-        constructor,
-        type_: every_inlinable_type(),
-    };
-
-    InlinableFunction {
-        parameters: vec![
-            InlinableParameter {
-                label: Some("first".into()),
-                name: "a".into(),
-            },
-            InlinableParameter {
-                label: None,
-                name: "b".into(),
-            },
-        ],
-        body: vec![
-            variable("a", InlinableValueConstructor::LocalVariable),
-            variable(
-                "map",
-                InlinableValueConstructor::Function {
-                    name: "map".into(),
-                    module: "gleam/result".into(),
-                },
-            ),
-            variable(
-                "Ok",
-                InlinableValueConstructor::Record {
-                    name: "Ok".into(),
-                    module: "gleam".into(),
-                },
-            ),
-            InlinableExpression::Call {
-                function: Box::new(variable("f", InlinableValueConstructor::LocalVariable)),
-                arguments: vec![
-                    InlinableArgument {
-                        label: Some("x".into()),
-                        value: variable("a", InlinableValueConstructor::LocalVariable),
-                    },
-                    InlinableArgument {
-                        label: None,
-                        value: variable("b", InlinableValueConstructor::LocalVariable),
-                    },
-                ],
-                type_: InlinableType::Nil,
-            },
-            InlinableExpression::Case {
-                subjects: vec![variable("a", InlinableValueConstructor::LocalVariable)],
-                clauses: vec![InlinableClause {
-                    pattern: vec![
-                        InlinablePattern::Constructor {
-                            name: "Ok".into(),
-                            module: "gleam".into(),
-                            arguments: vec![
-                                InlinableArgument {
-                                    label: Some("value".into()),
-                                    value: InlinablePattern::Variable { name: "v".into() },
-                                },
-                                InlinableArgument {
-                                    label: None,
-                                    value: InlinablePattern::Variable { name: "w".into() },
-                                },
-                            ],
-                        },
-                        InlinablePattern::Variable {
-                            name: "other".into(),
-                        },
-                    ],
-                    body: variable("v", InlinableValueConstructor::LocalVariable),
-                }],
-                compiled_case: Box::new(CompiledCase {
-                    tree: every_decision(),
-                    subject_variables: vec![tree_variable(12), tree_variable(13)],
-                }),
-                type_: InlinableType::Nil,
-            },
-        ],
-        inlinable_parameters: vec!["a".into()],
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1224,7 +832,6 @@ fn skeleton(origin: Origin) -> ModuleInterface {
         documentation: vec![" module docs\n".into()],
         contains_echo: true,
         references: References::default(),
-        inline_functions: std::collections::BTreeMap::new(),
     }
 }
 
@@ -1247,7 +854,16 @@ fn everything() -> ModuleInterface {
         },
     );
 
-    for (name, opaque) in [("Wibble", Opaque::NotOpaque), ("Hidden", Opaque::Opaque)] {
+    for (name, opaque, deprecation) in [
+        ("Wibble", Opaque::NotOpaque, Deprecation::NotDeprecated),
+        (
+            "Hidden",
+            Opaque::Opaque,
+            Deprecation::Deprecated {
+                message: "old variant".into(),
+            },
+        ),
+    ] {
         module.types_value_constructors.insert(
             name.to_string(),
             TypeVariantConstructors {
@@ -1268,6 +884,7 @@ fn everything() -> ModuleInterface {
                         },
                     ],
                     documentation: Some(" a constructor\n".into()),
+                    deprecation,
                 }],
             },
         );
@@ -1341,6 +958,20 @@ fn everything() -> ModuleInterface {
             kind,
         })
         .collect();
+    let record_label = LabelKey {
+        owner: LabelOwner::Record {
+            module: "my/mod".into(),
+            name: "Wibble".into(),
+        },
+        label: "first".into(),
+    };
+    let function_label = LabelKey {
+        owner: LabelOwner::Function {
+            module: "my/mod".into(),
+            name: "function_0".into(),
+        },
+        label: "label".into(),
+    };
     module.references = References {
         imported_modules: ["other".to_string(), "another".to_string()]
             .into_iter()
@@ -1354,14 +985,61 @@ fn everything() -> ModuleInterface {
         type_references: [(("other".to_string(), "Thing".to_string()), references)]
             .into_iter()
             .collect(),
-        module_references: Default::default(),
-        label_references: Default::default(),
-        label_definitions: Default::default(),
+        module_references: [(
+            "other".to_string(),
+            vec![
+                ModuleNameReference::ModuleSelect(span(25, 30)),
+                ModuleNameReference::AliasedModuleSelect(span(31, 32)),
+                ModuleNameReference::Import {
+                    module_location: span(0, 5),
+                    import_end: 12,
+                },
+                ModuleNameReference::AliasedImport {
+                    module_location: span(0, 5),
+                    alias_location: span(9, 10),
+                    alias: "o".into(),
+                },
+            ],
+        )]
+        .into_iter()
+        .collect(),
+        label_references: [
+            (
+                record_label.clone(),
+                vec![LabelReference {
+                    location: span(1, 6),
+                    syntax: LabelSyntax::Longhand,
+                }],
+            ),
+            (
+                function_label.clone(),
+                vec![LabelReference {
+                    location: span(7, 12),
+                    syntax: LabelSyntax::Shorthand,
+                }],
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        label_definitions: [
+            (
+                record_label,
+                vec![LabelDefinition {
+                    location: span(1, 6),
+                    variant: Some("Wibble".into()),
+                }],
+            ),
+            (
+                function_label,
+                vec![LabelDefinition {
+                    location: span(7, 12),
+                    variant: None,
+                }],
+            ),
+        ]
+        .into_iter()
+        .collect(),
     };
-
-    module
-        .inline_functions
-        .insert("inlined".to_string(), every_inlinable_function());
 
     module
 }

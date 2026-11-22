@@ -3,11 +3,10 @@
 //! `erly-gleam-cache` hand-mirrors `gleam_core::type_::ModuleInterface` so
 //! it can decode a `.cache` file without depending on the compiler. The
 //! mirror is only correct if it agrees with the compiler field for field, and
-//! `bincode`'s `legacy()` configuration is positional -- a swapped field or
-//! a widened integer produces plausible-looking garbage rather than an
-//! error. Committed fixtures alone cannot catch that: they pin what Gleam
-//! emitted at one moment, and only the person who regenerates them finds
-//! out when it changes.
+//! `bitcode`'s serde encoding is positional -- a swapped same-typed field
+//! produces plausible-looking data rather than an error. Committed fixtures
+//! alone cannot catch that: they pin what Gleam emitted at one moment, and
+//! only the person who regenerates them finds out when it changes.
 //!
 //! So this suite runs `gleam-core` as a **dev-dependency oracle**. It is
 //! never a runtime dependency -- `gleam-core` is the whole compiler plus its
@@ -19,9 +18,6 @@
 //!
 //! ## The comparison is by name, not by bytes
 //!
-//! The obvious differential -- decode with erly, re-encode with erly, decode
-//! *that* with `gleam-core`, assert the two compiler-side values are equal --
-//! is much weaker than it looks, and this suite used to be exactly that.
 //! Under a positional encoding, a decode/re-encode round trip is the identity
 //! on the bug class it is meant to catch. If erly's mirror declares two
 //! same-typed fields in the opposite order to Gleam's, erly reads Gleam's
@@ -30,9 +26,7 @@
 //! exactly. The compiler decodes them to the value it started with and the
 //! assertion passes. Any permutation of enum variants with identical payloads
 //! behaves the same way: wire index *i* in, erly's *i*-th variant, wire index
-//! *i* out. What such a round trip actually proves is that erly's total byte
-//! layout matches Gleam's -- which `tests/fixtures.rs` already asserts, by
-//! comparing re-encoded length against the committed fixture.
+//! *i* out.
 //!
 //! What breaks the symmetry is the one thing the wire does not carry: the
 //! names. `serde`'s data model *does* carry them, so this suite records both
@@ -51,40 +45,23 @@
 //! - `tests/constructed.rs` runs it over hand-built values, which is the only
 //!   way to reach the variants no Gleam program in the corpus produces.
 //!
-//! `bincode::serde::decode_from_slice` is called directly rather than
+//! `bitcode::deserialize` is called directly rather than
 //! `gleam_core::metadata::decode`, because the latter post-processes with
 //! `remap_type_variable_ids`, which rewrites type-variable ids through a
 //! fresh `UniqueIdGenerator`. That pass runs *after* decoding and is not
 //! part of the wire format, so including it would make two decodes of the
 //! same bytes differ for reasons that have nothing to do with the format.
 
-use bincode::config::Configuration;
-use bincode::config::Fixint;
-use bincode::config::LittleEndian;
 use gleam_core::type_::ModuleInterface as GleamModuleInterface;
 
 mod common;
 
 use common::shape::assert_same_shape;
 
-/// The configuration Gleam encodes and decodes caches with
-/// (`compiler-core/src/metadata.rs`).
-fn config() -> Configuration<LittleEndian, Fixint> {
-    bincode::config::legacy()
-}
-
 /// Decode with the Gleam compiler's own types, skipping the post-decode
 /// type-variable renumbering (see the module docs).
 fn gleam_decode(bytes: &[u8]) -> GleamModuleInterface {
-    let (module, consumed): (GleamModuleInterface, usize) =
-        bincode::serde::decode_from_slice(bytes, config()).expect("gleam-core decodes the fixture");
-    assert_eq!(
-        consumed,
-        bytes.len(),
-        "gleam-core left {} trailing bytes",
-        bytes.len() - consumed
-    );
-    module
+    bitcode::deserialize(bytes).expect("gleam-core decodes the fixture")
 }
 
 /// The main check: erly's decode of each fixture has the same *named* shape
@@ -99,20 +76,14 @@ fn erly_and_gleam_agree_on_every_fixture() {
 
         assert_same_shape(&format!("{name}: decoding the fixture"), &erly, &gleam);
 
-        // The second leg is weaker than the first but not redundant: it is
-        // what proves erly's *encoder* writes the fields the decoder read,
-        // and it is the only leg that exercises `encode`.
+        // The second leg proves erly's *encoder* writes the fields the
+        // decoder read, and exercises `encode` against `gleam-core`.
         let reencoded = erly_gleam_cache::encode(&erly)
             .unwrap_or_else(|e| panic!("{name}: erly failed to encode: {e}"));
-        let (gleam_after, consumed): (GleamModuleInterface, usize) =
-            bincode::serde::decode_from_slice(&reencoded, config()).unwrap_or_else(|e| {
+        let gleam_after: GleamModuleInterface =
+            bitcode::deserialize(&reencoded).unwrap_or_else(|e| {
                 panic!("{name}: gleam-core could not decode erly's re-encoding: {e}")
             });
-        assert_eq!(
-            consumed,
-            reencoded.len(),
-            "{name}: gleam-core left trailing bytes in erly's re-encoding"
-        );
         assert_same_shape(
             &format!("{name}: gleam-core decoding erly's re-encoding"),
             &erly,
@@ -176,11 +147,6 @@ fn erly_and_gleam_agree_field_by_field() {
             erly.warnings.len(),
             gleam.warnings.len(),
             "{name}: warnings"
-        );
-        assert_eq!(
-            erly.inline_functions.len(),
-            gleam.inline_functions.len(),
-            "{name}: inline_functions"
         );
         assert_eq!(
             erly.line_numbers.line_starts, gleam.line_numbers.line_starts,
@@ -248,24 +214,14 @@ fn the_shape_comparison_catches_a_transposition() {
     );
 }
 
-/// The fixture corpus has to keep reaching the parts of the format that are
-/// easiest to get wrong: a module with replayed warnings, and one with
-/// inlinable function bodies (which carry the compiled-case decision tree).
-/// Without these, `Warning` and most of `inline.rs` and
-/// `exhaustiveness.rs` would be dead weight that no test exercises.
+/// The fixture corpus has to keep reaching replayed warnings; otherwise
+/// `Warning` and `Names` would only be exercised on synthetic inputs.
 #[test]
-fn corpus_reaches_warnings_and_inline_functions() {
+fn corpus_reaches_warnings() {
     let warnings = common::fixture("gleam_warnings");
     let warnings = gleam_decode(&warnings);
     assert!(
         !warnings.warnings.is_empty(),
         "the gleam_warnings fixture no longer carries warnings"
-    );
-
-    let inline = common::fixture("gleam_inline_result");
-    let inline = gleam_decode(&inline);
-    assert!(
-        !inline.inline_functions.is_empty(),
-        "the gleam_inline_result fixture no longer carries inline functions"
     );
 }
