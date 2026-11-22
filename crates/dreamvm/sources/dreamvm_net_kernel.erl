@@ -336,67 +336,38 @@ handle_info({dreamvm_cookie_request, Id, _Node}, bare = State) ->
 handle_info({dreamvm_cookie_request, Id, Node}, State) ->
     _ = spawn_link(fun() -> dreamvm_internal:cookie_reply(Id, handshake_cookie(Node)) end),
     {noreply, State};
-%% A dial asks where its peer listens. As in OTP, a setup-check process first asks
-%% the protocol whether it can reach the node (`net_kernel.erl:2338`,
-%% `inet_tcp_dist:fam_select/2`), and only then does a setup process resolve the
-%% address it connects to (`inet_tcp_dist:do_setup/7`). Neither runs in
-%% `net_kernel`, so a slow `epmd_module` stalls only that dial, whose connect
-%% deadline then fails it.
+%% A dial asks where its peer listens. One linked helper process resolves the
+%% peer through the configured `epmd_module` (`address_please/3`, followed by
+%% `port_please/2` when only an IP is returned), keeping `net_kernel` free so
+%% a slow `epmd_module` stalls only that dial.
 handle_info({dreamvm_address_request, Id, Node}, State) ->
     _ = spawn_link(fun() ->
-                           case selectable(Node) of
-                               true ->
-                                   %% Linked to this check process, which waits
-                                   %% for it, so it too dies with `net_kernel`.
-                                   {_, M} = spawn_opt(
-                                              fun() ->
-                                                      dreamvm_internal:address_reply(
-                                                        Id, peer_address(Node))
-                                              end, [link, monitor]),
-                                   receive {'DOWN', M, process, _, _} -> ok end;
-                               false ->
-                                   dreamvm_internal:address_reply(Id, error)
-                           end
+                           dreamvm_internal:address_reply(Id, peer_address(Node))
                    end),
     {noreply, State};
 handle_info(_Msg, State) ->
     {noreply, State}.
 
-%% `inet_tcp_dist:fam_select/2` (`inet_tcp_dist.erl:69`).
-selectable(Node) ->
+%% Resolve `{Name, Host}` via the configured `epmd_module`'s `address_please/3`
+%% (and `port_please/2` when only an address comes back). Any other answer or
+%% exception leaves the node unreachable.
+peer_address(Node) ->
     try dist_util:split_node(Node) of
         {node, Name, Host} ->
-            case call_epmd_function(net_kernel:epmd_module(), address_please,
-                                    [Name, Host, inet]) of
-                {ok, _Addr} -> true;
-                {ok, _Addr, _Port, _Creation} -> true;
-                _ -> false
+            EpmdMod = net_kernel:epmd_module(),
+            case call_epmd_function(EpmdMod, address_please, [Name, Host, inet]) of
+                {ok, Ip, TcpPort, _Version} ->
+                    {ok, Ip, TcpPort};
+                {ok, Ip} ->
+                    case EpmdMod:port_please(Name, Ip) of
+                        {port, TcpPort, _Version} -> {ok, Ip, TcpPort};
+                        _ -> error
+                    end;
+                _ ->
+                    error
             end;
         _ ->
-            false
-    catch
-        _:_ -> false
-    end.
-
-%% `inet_tcp_dist:fam_setup/4` (`inet_tcp_dist.erl:452`): the `epmd_module`'s
-%% `address_please/3` answers the address and port, or an address whose port
-%% `port_please/2` then answers. Any other answer, or a failing call, leaves the
-%% node unreachable.
-peer_address(Node) ->
-    try
-        [Name, Host] = string:split(atom_to_list(Node), "@"),
-        EpmdMod = net_kernel:epmd_module(),
-        case call_epmd_function(EpmdMod, address_please, [Name, Host, inet]) of
-            {ok, Ip, TcpPort, _Version} ->
-                {ok, Ip, TcpPort};
-            {ok, Ip} ->
-                case EpmdMod:port_please(Name, Ip) of
-                    {port, TcpPort, _Version} -> {ok, Ip, TcpPort};
-                    _ -> error
-                end;
-            _ ->
-                error
-        end
+            error
     catch
         _:_ -> error
     end.

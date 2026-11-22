@@ -1089,6 +1089,16 @@ impl CoreWriteHalf {
         }
     }
 
+    async fn write_vectored_some(
+        &mut self,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(wr) => wr.write_vectored(bufs).await,
+            Self::Tls(wr) => wr.write_vectored(bufs).await,
+        }
+    }
+
     async fn shutdown(&mut self) {
         let _ = match self {
             Self::Plain(wr) => time::timeout(Duration::from_millis(500), wr.shutdown()).await,
@@ -3749,8 +3759,7 @@ async fn run_core_peer_task(
     let (mut rd, mut wr) = stream.into_split();
     let mut rx_buf: Vec<u8> = remainder;
     let mut read_scratch = vec![0u8; 64 * 1024];
-    let mut pending_tx: Vec<u8> = Vec::new();
-    let mut pending_tx_off: usize = 0;
+    let mut pending_tx = PendingTxBatch::new();
 
     let mut tick_interval = compute_tick_interval(net_ticktime, tick_intensity);
     let mut last_write_at = Instant::now();
@@ -3788,14 +3797,8 @@ async fn run_core_peer_task(
     let exit_cause: Option<CoreNodeDownCause>;
 
     loop {
-        if pending_tx_off >= pending_tx.len() {
-            pending_tx.clear();
-            pending_tx_off = 0;
-            if let Some(frame) = core_peer.pop_next_wire_frame() {
-                pending_tx = frame;
-            }
-        }
-        update_tx_gauge(&core_peer, &pending_tx, pending_tx_off, &wire_tx_bytes);
+        pending_tx.refill_from(&mut core_peer);
+        update_tx_gauge(&core_peer, pending_tx.bytes, &wire_tx_bytes);
         resume_senders(false);
 
         // Enforce tick emission, silence timeout, and write-stall timeout at the top of every
@@ -3811,7 +3814,7 @@ async fn run_core_peer_task(
             exit_cause = Some(CoreNodeDownCause::SendNetTickFailed);
             break;
         }
-        let mut has_pending_tx = pending_tx_off < pending_tx.len();
+        let mut has_pending_tx = !pending_tx.is_empty();
         if now >= next_tick_at {
             let should_tick = if visible {
                 now.saturating_duration_since(last_write_at) >= tick_interval
@@ -3824,12 +3827,9 @@ async fn run_core_peer_task(
             if should_tick {
                 core_peer.queue_heartbeat_tick();
                 bytes_received_at_last_tick = bytes_received_total;
-                if !has_pending_tx && let Some(frame) = core_peer.pop_next_wire_frame() {
-                    pending_tx = frame;
-                    pending_tx_off = 0;
-                    has_pending_tx = !pending_tx.is_empty();
-                    update_tx_gauge(&core_peer, &pending_tx, pending_tx_off, &wire_tx_bytes);
-                }
+                pending_tx.refill_from(&mut core_peer);
+                has_pending_tx = !pending_tx.is_empty();
+                update_tx_gauge(&core_peer, pending_tx.bytes, &wire_tx_bytes);
             }
             next_tick_at = now + tick_interval;
         }
@@ -3911,34 +3911,31 @@ async fn run_core_peer_task(
                 }
                 // Publish framed `wire_tx_bytes` BEFORE releasing `pending_cmd_bytes` so
                 // concurrent `enqueue_cmd` callers never observe an artificial zero-byte dip.
-                update_tx_gauge(&core_peer, &pending_tx, pending_tx_off, &wire_tx_bytes);
+                update_tx_gauge(&core_peer, pending_tx.bytes, &wire_tx_bytes);
                 if released_est > 0 {
                     pending_cmd_bytes.fetch_sub(released_est, Ordering::AcqRel);
                 }
             }
 
-            write_res = async {
-                let slice = pending_tx.get(pending_tx_off..).unwrap_or(&[]);
-                wr.write_some(slice).await
-            }, if has_pending_tx => {
+            write_res = pending_tx.write_some(&mut wr), if has_pending_tx => {
                 match write_res {
                     Ok(0) => {
                         exit_cause = Some(CoreNodeDownCause::ConnectionClosed);
                         break;
                     }
                     Ok(n) => {
-                        pending_tx_off += n;
+                        pending_tx.advance(n);
                         let t_now = Instant::now();
                         last_write_at = t_now;
                         next_tick_at = t_now + tick_interval;
-                        if pending_tx_off < pending_tx.len() || !core_peer.tx_queue.is_empty() {
+                        if !pending_tx.is_empty() || !core_peer.tx_queue.is_empty() {
                             write_stall_deadline = Some(t_now + net_ticktime);
                         } else {
                             write_stall_deadline = None;
                         }
                     }
                     Err(_) => {
-                        let only_tick = pending_tx.get(pending_tx_off..) == Some(&[0, 0, 0, 0][..]);
+                        let only_tick = pending_tx.is_only_tick();
                         exit_cause = Some(if only_tick {
                             CoreNodeDownCause::SendNetTickFailed
                         } else {
@@ -4027,16 +4024,112 @@ fn compute_tick_interval(net_ticktime: Duration, tick_intensity: u32) -> Duratio
     (net_ticktime / div).max(Duration::from_millis(1))
 }
 
-fn update_tx_gauge(
-    core_peer: &CoreDistPeer,
-    pending_tx: &[u8],
-    pending_tx_off: usize,
-    gauge: &AtomicUsize,
-) {
+struct PendingTxBatch {
+    frames: VecDeque<([u8; 4], Vec<u8>)>,
+    front_off: usize,
+    bytes: usize,
+}
+
+impl PendingTxBatch {
+    fn new() -> Self {
+        Self {
+            frames: VecDeque::with_capacity(8),
+            front_off: 0,
+            bytes: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    fn refill_from(&mut self, peer: &mut CoreDistPeer) {
+        const MAX_BATCH_FRAMES: usize = 8;
+        const MAX_BATCH_BYTES: usize = 512 * 1024;
+        while self.frames.len() < MAX_BATCH_FRAMES
+            && (self.frames.is_empty() || self.bytes < MAX_BATCH_BYTES)
+        {
+            let Some((hdr, body)) = peer.tx_queue.pop_next_wire_parts() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_add(4 + body.len());
+            self.frames.push_back((hdr, body));
+        }
+    }
+
+    fn is_only_tick(&self) -> bool {
+        self.frames.len() == 1
+            && self.front_off == 0
+            && self
+                .frames
+                .front()
+                .is_some_and(|(hdr, body)| *hdr == [0, 0, 0, 0] && body.is_empty())
+    }
+
+    fn advance(&mut self, mut n: usize) {
+        self.bytes = self.bytes.saturating_sub(n);
+        while n > 0 {
+            let Some((_, body)) = self.frames.front() else {
+                self.front_off = 0;
+                self.bytes = 0;
+                break;
+            };
+            let rem = (4 + body.len()).saturating_sub(self.front_off);
+            if n < rem {
+                self.front_off += n;
+                break;
+            }
+            n -= rem;
+            self.frames.pop_front();
+            self.front_off = 0;
+        }
+    }
+
+    async fn write_some(&self, wr: &mut CoreWriteHalf) -> std::io::Result<usize> {
+        let mut slices = [std::io::IoSlice::new(&[]); 16];
+        let mut count = 0usize;
+        for (idx, (hdr, body)) in self.frames.iter().enumerate() {
+            if idx == 0 {
+                if self.front_off < 4 {
+                    slices[count] = std::io::IoSlice::new(&hdr[self.front_off..]);
+                    count += 1;
+                    if !body.is_empty() && count < slices.len() {
+                        slices[count] = std::io::IoSlice::new(body);
+                        count += 1;
+                    }
+                } else {
+                    let body_off = self.front_off - 4;
+                    if body_off < body.len() {
+                        slices[count] = std::io::IoSlice::new(&body[body_off..]);
+                        count += 1;
+                    }
+                }
+            } else {
+                let needed = 1 + usize::from(!body.is_empty());
+                if count + needed > slices.len() {
+                    break;
+                }
+                slices[count] = std::io::IoSlice::new(hdr);
+                count += 1;
+                if !body.is_empty() {
+                    slices[count] = std::io::IoSlice::new(body);
+                    count += 1;
+                }
+            }
+        }
+        match count {
+            0 => Ok(0),
+            1 => wr.write_some(&slices[0]).await,
+            _ => wr.write_vectored_some(&slices[..count]).await,
+        }
+    }
+}
+
+fn update_tx_gauge(core_peer: &CoreDistPeer, pending_bytes: usize, gauge: &AtomicUsize) {
     let total = core_peer
         .tx_queue
         .queued_bytes()
-        .saturating_add(pending_tx.len().saturating_sub(pending_tx_off));
+        .saturating_add(pending_bytes);
     gauge.store(total, Ordering::Release);
 }
 
@@ -4630,17 +4723,30 @@ fn apply_peer_cmd(
             payload,
             trace_token,
         } => {
-            let mut ext_slab = DetachedEtfSlab::new();
-            let to_w = alloc_external_pid_into_slab(&mut ext_slab, to_slot, remote_id_serial);
-            with_merged_slab_and_detached(
-                &ext_slab,
-                to_w,
-                &payload,
-                trace_token.as_ref(),
-                |tr, to_word, pay_word, tok_word| {
-                    core_peer.send_dop_send(tr, to_word, pay_word, tok_word, atoms, nodes)
-                },
-            )
+            if trace_token.is_none() {
+                with_detached_term_read(&payload, |tr, pay_word| {
+                    core_peer.send_dop_send_ext_pid_detached(
+                        tr,
+                        to_slot,
+                        remote_id_serial,
+                        pay_word,
+                        atoms,
+                        nodes,
+                    )
+                })
+            } else {
+                let mut ext_slab = DetachedEtfSlab::new();
+                let to_w = alloc_external_pid_into_slab(&mut ext_slab, to_slot, remote_id_serial);
+                with_merged_slab_and_detached(
+                    &ext_slab,
+                    to_w,
+                    &payload,
+                    trace_token.as_ref(),
+                    |tr, to_word, pay_word, tok_word| {
+                        core_peer.send_dop_send(tr, to_word, pay_word, tok_word, atoms, nodes)
+                    },
+                )
+            }
         }
         CorePeerCmd::RegSend {
             from_local_pid,

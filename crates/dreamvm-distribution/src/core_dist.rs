@@ -510,6 +510,27 @@ pub fn core_dist_ctrl_opcode_probe(body: &[u8]) -> ScalarPair {
 // Outbound Frame Queue (`FairPeerTxQueue`)
 // ============================================================================
 
+/// One length-prefixed wire frame stored as its 4-byte BE header plus owned body
+/// so fragmented sends never copy 64 KiB chunks a second time just to prepend the length.
+struct WireFrame {
+    hdr: [u8; 4],
+    body: Vec<u8>,
+}
+
+impl WireFrame {
+    #[inline]
+    fn wire_len(&self) -> usize {
+        4 + self.body.len()
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.wire_len());
+        out.extend_from_slice(&self.hdr);
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
 /// The outbound frames of one connection, in the order they are written.
 ///
 /// Heartbeat ticks and `DOP_UNLINK_ID_ACK` go first. Every other frame keeps the
@@ -519,8 +540,8 @@ pub fn core_dist_ctrl_opcode_probe(body: &[u8]) -> ScalarPair {
 /// earlier large one.
 #[derive(Default)]
 pub struct FairPeerTxQueue {
-    lane0_urgent: VecDeque<Vec<u8>>,
-    ordered: VecDeque<Vec<u8>>,
+    lane0_urgent: VecDeque<WireFrame>,
+    ordered: VecDeque<WireFrame>,
     total_queued_bytes: usize,
 }
 
@@ -542,18 +563,21 @@ impl FairPeerTxQueue {
 
     /// Enqueues an urgent frame body ahead of ordinary traffic.
     pub fn push_urgent_frame(&mut self, raw_frame_body: &[u8]) {
-        let mut wire = Vec::with_capacity(4 + raw_frame_body.len());
-        wire.extend_from_slice(&(raw_frame_body.len() as u32).to_be_bytes());
-        wire.extend_from_slice(raw_frame_body);
-        self.total_queued_bytes = self.total_queued_bytes.saturating_add(wire.len());
-        self.lane0_urgent.push_back(wire);
+        let frame = WireFrame {
+            hdr: (raw_frame_body.len() as u32).to_be_bytes(),
+            body: raw_frame_body.to_vec(),
+        };
+        self.total_queued_bytes = self.total_queued_bytes.saturating_add(frame.wire_len());
+        self.lane0_urgent.push_back(frame);
     }
 
     /// Enqueues a raw 4-byte heartbeat tick (`[0, 0, 0, 0]`) ahead of ordinary traffic.
     pub fn push_tick(&mut self) {
         self.total_queued_bytes = self.total_queued_bytes.saturating_add(4);
-        self.lane0_urgent
-            .push_back(FragmentFramer::encode_heartbeat_tick().to_vec());
+        self.lane0_urgent.push_back(WireFrame {
+            hdr: FragmentFramer::encode_heartbeat_tick(),
+            body: Vec::new(),
+        });
     }
 
     /// Enqueues `frames` (produced by `FragmentFramer::encode_dist_frames`), ahead of
@@ -567,13 +591,14 @@ impl FairPeerTxQueue {
         urgent: bool,
     ) -> Result<(), CoreDistErr> {
         let urgent = urgent && frames.len() <= 1;
-        for frame in frames {
-            let len32 = u32::try_from(frame.len())
+        for body in frames {
+            let len32 = u32::try_from(body.len())
                 .map_err(|_| CoreDistErr::Encode(EtfEncodeErr::SystemLimit))?;
-            let mut wire = Vec::with_capacity(4 + frame.len());
-            wire.extend_from_slice(&len32.to_be_bytes());
-            wire.extend_from_slice(&frame);
-            self.total_queued_bytes = self.total_queued_bytes.saturating_add(wire.len());
+            let wire = WireFrame {
+                hdr: len32.to_be_bytes(),
+                body,
+            };
+            self.total_queued_bytes = self.total_queued_bytes.saturating_add(wire.wire_len());
             if urgent {
                 self.lane0_urgent.push_back(wire);
             } else {
@@ -583,21 +608,32 @@ impl FairPeerTxQueue {
         Ok(())
     }
 
+    /// Pops the next frame as `(be_len_header, body)` without copying the body.
+    pub fn pop_next_wire_parts(&mut self) -> Option<([u8; 4], Vec<u8>)> {
+        let frame = self
+            .lane0_urgent
+            .pop_front()
+            .or_else(|| self.ordered.pop_front())?;
+        self.total_queued_bytes = self.total_queued_bytes.saturating_sub(frame.wire_len());
+        Some((frame.hdr, frame.body))
+    }
+
     /// Pops the next length-prefixed wire frame: urgent frames first, then in order.
     pub fn pop_next_wire_frame(&mut self) -> Option<Vec<u8>> {
         let frame = self
             .lane0_urgent
             .pop_front()
             .or_else(|| self.ordered.pop_front())?;
-        self.total_queued_bytes = self.total_queued_bytes.saturating_sub(frame.len());
-        Some(frame)
+        self.total_queued_bytes = self.total_queued_bytes.saturating_sub(frame.wire_len());
+        Some(frame.into_vec())
     }
 
     /// Drains all currently queued wire frames in write order.
     pub fn drain_all_wire_bytes(&mut self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.total_queued_bytes);
-        while let Some(frame) = self.pop_next_wire_frame() {
-            out.extend_from_slice(&frame);
+        while let Some((hdr, body)) = self.pop_next_wire_parts() {
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(&body);
         }
         out
     }
@@ -790,6 +826,11 @@ impl CoreDistPeer {
     /// Queues a `0x00000000` keepalive tick into Lane 0.
     pub fn queue_heartbeat_tick(&mut self) {
         self.tx_queue.push_tick();
+    }
+
+    /// Pops the next frame as `(be_len_header, body)` without copying the body.
+    pub fn pop_next_wire_parts(&mut self) -> Option<([u8; 4], Vec<u8>)> {
+        self.tx_queue.pop_next_wire_parts()
     }
 
     /// Pops the next length-prefixed wire frame: ticks first, then send order.
@@ -1641,6 +1682,69 @@ impl CoreDistPeer {
             EtfEncodeOpts::default(),
         )?;
         self.tx_queue.push_dist_frames(frames, false)
+    }
+
+    /// Encodes `DOP_SEND` directly from a `SPACE_DETACHED` payload `TurnRead`
+    /// (such as a `DetachedTerm`) without allocating any intermediate `DetachedEtfSlab`
+    /// or copying payload words.
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if ETF encoding fails.
+    pub fn send_dop_send_ext_pid_detached(
+        &mut self,
+        payload_read: &TurnRead<'_, '_>,
+        to_slot: NodeSlot,
+        remote_id_serial: u64,
+        payload: RawWord,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        let young = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0).0);
+        if young.is_empty() {
+            let ext_hdr = RawWord(
+                HeaderWord::new(HeaderSubtag::ExternalId, EXT_KIND_PID, u64::from(to_slot.0)).0,
+            );
+            let ext_pid_word = RawWord::direct(TAG_BOXED, SPACE_YOUNG, 1);
+            let ctrl_young = [
+                RawWord::NIL,
+                ext_hdr,
+                RawWord(remote_id_serial),
+                RawWord::tuple_header(3),
+                RawWord::small(i64::from(DOP_SEND)),
+                RawWord::atom(self.atoms_id.empty),
+                ext_pid_word,
+            ];
+            let ctrl = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 3);
+            let old = payload_read.space_slice(RawWord::direct(TAG_TUPLE, 0b01, 0).0);
+            let lit = payload_read.space_slice(RawWord::direct(TAG_TUPLE, 0b10, 0).0);
+            let det = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0).0);
+            let merged = TurnRead::new([&ctrl_young, old, lit, det], payload_read.bins());
+            let ctx = EtfContext {
+                atoms,
+                nodes,
+                local_id: &self.local_id,
+                cold_table: None,
+            };
+            let frames = self.framer.encode_dist_frames(
+                &merged,
+                ctrl,
+                Some(payload),
+                ctx,
+                EtfEncodeOpts::default(),
+            )?;
+            return self.tx_queue.push_dist_frames(frames, false);
+        }
+        let mut ctrl_slab = DetachedEtfSlab::new();
+        let to_w = alloc_external_pid_into_slab(&mut ctrl_slab, to_slot, remote_id_serial);
+        let ctrl = alloc_slab_tuple(
+            &mut ctrl_slab,
+            &[
+                RawWord::small(i64::from(DOP_SEND)),
+                RawWord::atom(self.atoms_id.empty),
+                to_w,
+            ],
+        );
+        self.encode_ctrl_and_payload(&ctrl_slab, ctrl, payload_read, payload, atoms, nodes)
     }
 
     /// Encodes `DOP_SEND` / `DOP_REG_SEND` with **zero payload copy** when `payload_src` is a
@@ -3355,7 +3459,7 @@ fn parse_spawn_opts_iter(
     let mut opts = CoreSpawnOpts::default();
     let name = |w: RawWord| w.as_atom().and_then(|a| atoms.resolve(a));
     let non_negative_small = |w: RawWord| w.as_small().filter(|&n| n >= 0);
-    let mut min_heap_size = OTP_MIN_HEAP_SIZE;
+    let mut min_heap_size = 0u64;
     let mut max_heap_size = 0u64;
     while cur.tag() == TAG_CONS {
         let idx = cur.ptr_index();
@@ -3390,7 +3494,7 @@ fn parse_spawn_opts_iter(
             }
             Some("min_heap_size") if val.as_small().is_some() => non_negative_small(val)
                 .is_some_and(|n| {
-                    min_heap_size = next_otp_heap_size(n as u64);
+                    min_heap_size = n as u64;
                     true
                 }),
             Some("max_heap_size") => read_max_heap_size(slab, val, &name).is_some_and(|n| {
@@ -3429,21 +3533,6 @@ fn parse_spawn_opts_iter(
         opts.badopt = true;
     }
     opts
-}
-
-/// OTP's minimum heap size in words (`H_MIN_SIZE`, the default `min_heap_size`).
-const OTP_MIN_HEAP_SIZE: u64 = 233;
-
-/// `erts_next_heap_size/2`: the first entry of OTP's heap-size sequence that holds `needed`.
-fn next_otp_heap_size(needed: u64) -> u64 {
-    let (mut prev, mut cur) = (142u64, OTP_MIN_HEAP_SIZE);
-    while cur < needed {
-        let Some(next) = prev.checked_add(cur).and_then(|s| s.checked_add(1)) else {
-            return needed;
-        };
-        (prev, cur) = (cur, next);
-    }
-    cur
 }
 
 /// `erts_max_heap_size/3` (`erl_gc.c:3794`): a non-negative size, or a map with a mandatory
