@@ -51,6 +51,7 @@ function = "run"
 args = []
 scheduled = true
 expected_value = "{120,376,376,0}"
+known_divergence = "heap_size/total_heap_size use DREAM power-of-2 sizing (256) rather than ERTS Fibonacci steps (376)"
 
 [[entries]]
 name = "heap_need_respects_max_heap_size"

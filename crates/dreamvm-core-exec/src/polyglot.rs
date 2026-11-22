@@ -923,6 +923,7 @@ fn enter_same_pid_beam_apply(
         call_frames: Vec::new_in(OriginAlloc::new()),
         catch_frames: Vec::new_in(OriginAlloc::new()),
         saved_words: Vec::new_in(OriginAlloc::new()),
+        young_stack_watermark: 0,
     };
 
     actor

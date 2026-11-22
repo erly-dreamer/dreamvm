@@ -30,7 +30,7 @@ use dreamvm_core_code::{
 use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
 use dreamvm_core_heap::literal_release::CLA_SCAN_WORDS_PER_RED;
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
-use dreamvm_core_heap::term_size::{TermWords, otp_term_words};
+use dreamvm_core_heap::term_size::{TermWords, dream_term_words};
 use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADFUN, ATOM_ERROR, ATOM_EXIT, ATOM_FALSE, ATOM_NORMAL, ATOM_OK, ATOM_PORT,
@@ -426,7 +426,7 @@ fn message_copy_words(heap: &mut RegionOwner, msg: RawWord) -> usize {
         return 0;
     }
     let limit = MSG_COPY_WORDS_PER_REDUCTION * (CONTEXT_REDS + 1);
-    heap.with_heap_mut(|h| otp_term_words(h, msg, TermWords::Copied, limit))
+    heap.with_heap_mut(|h| dream_term_words(h, msg, TermWords::Copied, limit))
         .map_or(0, |(words, _)| words)
 }
 
@@ -462,7 +462,7 @@ fn altact_copy_reductions(
             .map_or(RawWord::nil(), |tok| tok.label);
         let label_words = env
             .heap
-            .with_heap_mut(|h| otp_term_words(h, label, TermWords::Flat, usize::MAX))
+            .with_heap_mut(|h| dream_term_words(h, label, TermWords::Flat, usize::MAX))
             .map_or(0, |(words, _)| words);
         words += 1 + 6 + label_words;
     }
@@ -3671,9 +3671,7 @@ pub fn try_eval_literal_area_collector_bif(
     env.saved_words.pop();
     let ok = replies.ok.clone();
     let area = cs.literal_pool().active_area();
-    let old_block_words = area
-        .as_ref()
-        .map_or(0, |a| dreamvm_core_code::otp_next_heap_size(a.otp_words));
+    let old_block_words = area.as_ref().map_or(0, |a| a.len().max(64));
     let requester = env.self_pid;
     let sent = kctx.dir.send_signal(
         target,
@@ -6791,10 +6789,8 @@ fn eval_one_process_info_item(
                 ) + overdraft;
                 RawWord::small(kctx.total_reds_base.saturating_add(spent) as i64)
             }
-            "heap_size" => RawWord::small(env.heap.heap_block_words() as i64),
-            // The heap block, the old heap block and the fragments (`process_info_aux`,
-            // erl_bif_info.c).
-            "total_heap_size" => RawWord::small(env.heap.total_heap_otp_words() as i64),
+            "heap_size" => RawWord::small(env.heap.young.len() as i64),
+            "total_heap_size" => RawWord::small(env.heap.total_heap_words() as i64),
             "stack_size" => RawWord::small(env.stack_words() as i64),
             "garbage_collection" => {
                 let (min_bv, min_h) = env
@@ -7106,12 +7102,7 @@ fn eval_one_process_info_item(
             "initial_call" => initial_call_word(env, kctx.dir, target, atoms),
             "backtrace" => crate::beam_ops::alloc_binary_gc(env, b"").unwrap_or(RawWord::nil()),
             "memory" => {
-                let stack_w = env.stack_words();
-                let comb = (env.heap.heap_block_words() + env.heap.fragment_otp_words())
-                    .max(next_otp_heap_size(env.heap.young_otp_words() + stack_w));
-                // The old heap counts as its block, and an off-heap queue's unread
-                // messages with the queue (`erts_process_memory`, erl_process_dump.c).
-                let words = comb + env.heap.old.len() + env.heap.queued_otp_words();
+                let words = env.heap.young.len() + env.heap.old.len() + env.saved_words.len();
                 RawWord::small((words * 8) as i64)
             }
             "min_heap_size" => RawWord::small(
@@ -7484,6 +7475,7 @@ fn eval_hibernate<'code>(
     env.call_frames.clear();
     env.catch_frames.clear();
     env.saved_words.clear();
+    *env.young_stack_watermark = 0;
     *env.save_cursor = 0;
 
     gc_turn_roots_full(env, 0, true);
@@ -7824,7 +7816,7 @@ impl SchedulerShard {
             offline_bound: Vec::new(),
             guests: HashMap::new(),
             timer_wheel: LocalTimerWheel::new(now_ms),
-            default_young_cap: 233,
+            default_young_cap: 64,
             default_old_cap: 0,
             xregs: XRegFile::new(),
             fregs: [0.0; NUM_F_REGS],
@@ -8504,14 +8496,11 @@ impl SchedulerShard {
                 let tramp = Arc::new(CodeModule::new_ext_call_trampoline(
                     mod_atom, fun_atom, arity,
                 ));
-                let mut actor = Actor::new_beam(pid, tramp, young_cap, old_cap);
-                actor.exec.heap = temp_heap;
+                let mut actor = Actor::new_beam_with_heap(pid, tramp, temp_heap);
                 if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
                     beam.active_mod_id = u32::MAX;
                 }
                 actor.hot.pc = 0;
-                actor.hot.young_top = actor.exec.heap.young_used() as u32;
-                actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
                 return Ok(actor);
             }
             // Without current code the child runs `erlang:apply(M, F, Args)`, as every OTP
@@ -8526,14 +8515,11 @@ impl SchedulerShard {
                 let no_args = DetachedTerm::immediate(RawWord::nil());
                 return Ok(self.apply_actor(pid, young_cap, old_cap, mod_atom, fun_atom, &no_args));
             };
-            let mut actor = Actor::new_beam(pid, Arc::clone(mod_arc), young_cap, old_cap);
-            actor.exec.heap = temp_heap;
+            let mut actor = Actor::new_beam_with_heap(pid, Arc::clone(mod_arc), temp_heap);
             if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
                 beam.active_mod_id = mod_id;
             }
             actor.hot.pc = entry_pc;
-            actor.hot.young_top = actor.exec.heap.young_used() as u32;
-            actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
             return Ok(actor);
         }
 
@@ -8551,16 +8537,13 @@ impl SchedulerShard {
                 self.atoms.intern("apply"),
                 2,
             ));
-            let mut actor = Actor::new_beam(pid, apply, young_cap, old_cap);
-            actor.exec.heap = temp_heap;
+            let mut actor = Actor::new_beam_with_heap(pid, apply, temp_heap);
             if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
                 beam.active_mod_id = u32::MAX;
             }
             actor.hot.pc = 0;
             actor.set_reg(0, fun_w);
             actor.set_reg(1, RawWord::nil());
-            actor.hot.young_top = actor.exec.heap.young_used() as u32;
-            actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
             return Ok(actor);
         }
 
@@ -8582,8 +8565,7 @@ impl SchedulerShard {
         let Some(&lam) = mod_arc.lambdas.get(lam_idx) else {
             return Err(DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)));
         };
-        let mut actor = Actor::new_beam(pid, Arc::clone(mod_arc), young_cap, old_cap);
-        actor.exec.heap = temp_heap;
+        let mut actor = Actor::new_beam_with_heap(pid, Arc::clone(mod_arc), temp_heap);
         if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
             beam.active_mod_id = mod_id;
         }
@@ -8592,8 +8574,6 @@ impl SchedulerShard {
         for (i, &w) in env_words.iter().enumerate() {
             actor.set_reg(i, w);
         }
-        actor.hot.young_top = actor.exec.heap.young_used() as u32;
-        actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
         Ok(actor)
     }
 
@@ -8650,10 +8630,8 @@ impl SchedulerShard {
             0
         };
         ps.cur_mfa_packed.store(cur_mfa, Ordering::Release);
-        ps.total_heap_words.store(
-            actor.exec.heap.total_heap_otp_words() as u64,
-            Ordering::Release,
-        );
+        ps.total_heap_words
+            .store(actor.exec.heap.total_heap_words() as u64, Ordering::Release);
         ps.minor_gc_count
             .store(actor.exec.heap.minor_gc_count as u64, Ordering::Release);
         ps.msg_queue_len.store(
@@ -9245,6 +9223,7 @@ impl SchedulerShard {
                             call_frames: &mut beam.call_frames,
                             catch_frames: &mut beam.catch_frames,
                             saved_words: &mut beam.saved_words,
+                            young_stack_watermark: &mut beam.young_stack_watermark,
                             ic_table: &mut beam.ic_table,
                             module: active_mod,
                             active_mod_id: &mut active_id,
@@ -10806,7 +10785,7 @@ impl SimCluster {
             initial_link: None,
             initial_remote_link: None,
             initial_monitor: None,
-            young_cap: 233,
+            young_cap: 64,
             old_cap: 0,
             mem_opts,
             group_leader: None,
@@ -12108,7 +12087,7 @@ impl MultiSchedulerPool {
                             initial_link: None,
                             initial_remote_link: None,
                             initial_monitor: None,
-                            young_cap: 233,
+                            young_cap: 64,
                             old_cap: 0,
                             mem_opts: SpawnMemOpts::default(),
                             group_leader: None,
@@ -12221,7 +12200,7 @@ impl MultiSchedulerPool {
             initial_link: None,
             initial_remote_link: None,
             initial_monitor: None,
-            young_cap: 233,
+            young_cap: 64,
             old_cap: 0,
             mem_opts,
             group_leader: None,
@@ -12792,7 +12771,7 @@ fn pool_service_code_traps(
             initial_link: None,
             initial_remote_link: None,
             initial_monitor: None,
-            young_cap: 233,
+            young_cap: 64,
             old_cap: 0,
             mem_opts: SpawnMemOpts::default(),
             group_leader: None,
@@ -13288,7 +13267,7 @@ fn detached_list(args: &[DetachedTerm], code_server: &CodeServer) -> DetachedTer
 /// OTP would run there happen at the process's next heap test instead: its
 /// heap fragments also hold the unread messages, which OTP's test leaves out.
 fn gc_desired_at_schedule_in(actor: &Actor) -> bool {
-    let (ExecutionHome::Beam(beam), Some(cold)) =
+    let (ExecutionHome::Beam(_), Some(cold)) =
         (&actor.exec.home, actor.exec.cold_suspended.as_ref())
     else {
         return false;
@@ -13304,10 +13283,6 @@ fn gc_desired_at_schedule_in(actor: &Actor) -> bool {
     }
     let heap = &actor.exec.heap;
     heap.needs_gc
-        || heap.heap_free_words(dreamvm_core_actor::stack_words(
-            &beam.saved_words,
-            &beam.call_frames,
-        )) < heap.fragment_words
 }
 
 /// OTP's `ERTS_SIG_REDS_CNT_FACTOR` (erl_proc_sig_queue.c): signal handling
@@ -13463,6 +13438,7 @@ fn with_signal_env<R>(
             call_frames: &mut beam.call_frames,
             catch_frames: &mut beam.catch_frames,
             saved_words: &mut beam.saved_words,
+            young_stack_watermark: &mut beam.young_stack_watermark,
             ic_table: &mut beam.ic_table,
             module: active_mod,
             active_mod_id: &mut active_id,
@@ -13583,6 +13559,7 @@ fn answer_rust_home_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: 
         call_frames: Vec::new_in(OriginAlloc::new()),
         catch_frames: Vec::new_in(OriginAlloc::new()),
         saved_words: Vec::new_in(OriginAlloc::new()),
+        young_stack_watermark: 0,
     });
     let rust_home = core::mem::replace(&mut actor.exec.home, placeholder);
     answer_process_info(actor, ask, scope, true);
@@ -13711,7 +13688,7 @@ fn copy_unread_message_literals(
     let mut changed = false;
     for entry in roots.mailbox_mut() {
         let copy = if off_heap_queue || area.contains(*entry) {
-            env.heap.copy_message_literals(*entry, area, off_heap_queue)
+            env.heap.copy_message_literals(*entry, area)
         } else {
             *entry
         };
@@ -13774,11 +13751,11 @@ fn collect_on_request(
 ) -> Option<(usize, bool, Vec<KernelTurnEvent>)> {
     let ((reclaimed, killed), events) = with_signal_env(actor, &mut scope, |env, kctx| {
         clear_x_regs_at_wait(env);
-        let before = env.heap.young_otp_words() + env.heap.old_heap_words();
+        let before = env.heap.young_top + env.heap.old_top;
         crate::trace_ops::run_gc_with_trace(env, Some(kctx), |e| {
             crate::interp::gc_on_request(e, major);
         });
-        let after = env.heap.young_otp_words() + env.heap.old_heap_words();
+        let after = env.heap.young_top + env.heap.old_top;
         (before.saturating_sub(after), exceeds_max_heap_kill(env))
     })?;
     Some((reclaimed, killed, events))

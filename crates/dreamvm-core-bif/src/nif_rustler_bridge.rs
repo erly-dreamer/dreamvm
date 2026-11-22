@@ -363,7 +363,7 @@ impl<'a> ResourceTableRef<'a> {
         match self {
             Self::BorrowedMut(tbl) => Some(tbl.alloc_resource_arc(arc, dtor)),
             Self::Shared(tbl) => {
-                let (cold, holder) = tbl.alloc_resource_arc(arc, dtor, 0);
+                let (cold, holder) = tbl.alloc_resource_arc(arc, dtor);
                 Some((cold.id(), holder))
             }
             Self::None | Self::Borrowed(_) => None,

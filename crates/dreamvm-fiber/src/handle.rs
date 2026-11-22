@@ -663,7 +663,7 @@ fn materialize_slab_into_owner(
                 owner.young_top = saved_top;
                 owner.bin_vheap_young = saved_vheap;
                 owner.needs_gc = saved_gc;
-                owner.reserve_fragment(ov.words.len() + 64);
+                owner.grow_young(ov.words.len() + 64);
             }
             (None, None) => return None,
         }

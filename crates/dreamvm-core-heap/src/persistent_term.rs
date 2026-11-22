@@ -39,7 +39,6 @@ use crate::literal_pool::LiteralPool;
 use crate::literal_release::{shift_literal_block, shift_literal_ptr};
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{HeapErr, HeapMut, decode_header_layout, pack_bytes_le_into_slice};
-use crate::term_size::{TermWords, otp_terms_words};
 
 /// Outcome of `CorePersistentTermTable::put_new`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,12 +49,6 @@ pub enum PersistentPutNewResult {
     Conflict,
 }
 
-/// `sizeof(HashTable)` in `erl_bif_persistent.c` on a 64-bit build, counting one bucket.
-const OTP_TABLE_BYTES: usize = 104;
-/// OTP's bucket count for an empty table (`INITIAL_SIZE`).
-const OTP_INITIAL_BUCKETS: usize = 8;
-/// `offsetof(ErtsLiteralArea, start)`: the area's `off_heap` and `end` pointers.
-const OTP_AREA_HEADER_BYTES: usize = 16;
 const WORD_BYTES: usize = core::mem::size_of::<RawWord>();
 
 struct PersistentEntry {
@@ -63,8 +56,8 @@ struct PersistentEntry {
     /// The stored key and value: `SPACE_LITERAL` pointers or immediates.
     key: RawWord,
     value: RawWord,
-    /// `ERTS_LITERAL_AREA_SIZE` of OTP's area for `{Key, Value}`.
-    area_bytes: usize,
+    /// Physical words stored in `LiteralPool` for this binding.
+    words_len: usize,
     /// The pool block holding the stored words.
     base: usize,
     /// One carrier per cold handle in the stored words, shared with the block.
@@ -86,9 +79,8 @@ impl Drop for PersistentEntry {
 struct PersistentTermSnapshot {
     entries: Vec<Arc<PersistentEntry>>,
     buckets: HashMap<u64, Vec<usize>>,
-    /// OTP's bucket count (`allocated`), which `info/0` reports as table memory.
-    buckets_allocated: usize,
-    area_bytes: usize,
+    /// Total literal-pool bytes backing the active entries.
+    pool_bytes: usize,
     /// The literal snapshot version that resolves every entry.
     lit_version: u64,
 }
@@ -98,8 +90,7 @@ impl PersistentTermSnapshot {
         Self {
             entries: Vec::new(),
             buckets: HashMap::new(),
-            buckets_allocated: OTP_INITIAL_BUCKETS,
-            area_bytes: 0,
+            pool_bytes: 0,
             lit_version,
         }
     }
@@ -116,21 +107,16 @@ impl PersistentTermSnapshot {
         (hash, pos)
     }
 
-    fn reindexed(
-        entries: Vec<Arc<PersistentEntry>>,
-        buckets_allocated: usize,
-        lit_version: u64,
-    ) -> Self {
+    fn reindexed(entries: Vec<Arc<PersistentEntry>>, lit_version: u64) -> Self {
         let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(entries.len());
         for (idx, entry) in entries.iter().enumerate() {
             buckets.entry(entry.hash).or_default().push(idx);
         }
-        let area_bytes = entries.iter().map(|e| e.area_bytes).sum();
+        let pool_bytes = entries.iter().map(|e| e.words_len * WORD_BYTES).sum();
         Self {
             entries,
             buckets,
-            buckets_allocated,
-            area_bytes,
+            pool_bytes,
             lit_version,
         }
     }
@@ -286,9 +272,6 @@ impl CorePersistentTermTable {
                 }
             }
 
-            // The `{Key, Value}` tuple and what `copy_shared_calculate` adds for it.
-            let area_words =
-                3 + otp_terms_words(heap, &[key, value], TermWords::CopyLiterals, usize::MAX);
             let mut cold_refs = Vec::new();
             // The block is built addressed from `0`, then shifted to where the pool
             // places it.
@@ -301,20 +284,18 @@ impl CorePersistentTermTable {
                 &mut |cold| push_unique(&mut cold_refs, cold),
             )?;
             let cold_refs: Arc<[ColdRef]> = Arc::from(cold_refs);
-            let block = self.literals.insert(
-                words.len(),
-                area_words,
-                Arc::clone(&cold_refs),
-                |base, dst| {
+            let words_len = words.len();
+            let block = self
+                .literals
+                .insert(words_len, Arc::clone(&cold_refs), |base, dst| {
                     dst.copy_from_slice(&words);
                     shift_literal_block(dst, base);
-                },
-            );
+                });
             let entry = Arc::new(PersistentEntry {
                 hash,
                 key: shift_literal_ptr(stored[0], block.base),
                 value: shift_literal_ptr(stored[1], block.base),
-                area_bytes: OTP_AREA_HEADER_BYTES + area_words * WORD_BYTES,
+                words_len,
                 base: block.base,
                 cold_refs,
                 release_on_drop: OnceLock::new(),
@@ -322,22 +303,13 @@ impl CorePersistentTermTable {
             let lit_version = block.version.max(prev.lit_version);
 
             let mut entries = prev.entries.clone();
-            let mut buckets_allocated = prev.buckets_allocated;
             let retired = if let Some(pos) = existing {
                 Some(core::mem::replace(&mut entries[pos], entry))
             } else {
-                // `MUST_GROW` before the insert: the table doubles at half load.
-                if 100 * entries.len() >= 50 * buckets_allocated {
-                    buckets_allocated *= 2;
-                }
                 entries.push(entry);
                 None
             };
-            self.publish(PersistentTermSnapshot::reindexed(
-                entries,
-                buckets_allocated,
-                lit_version,
-            ));
+            self.publish(PersistentTermSnapshot::reindexed(entries, lit_version));
             if let Some(old) = retired {
                 self.retire(&old);
             }
@@ -357,20 +329,9 @@ impl CorePersistentTermTable {
         let Some(pos) = found else {
             return false;
         };
-        // `MUST_SHRINK` on the table before the erase halves it.
-        let mut buckets_allocated = prev.buckets_allocated;
-        if 200 * prev.entries.len() <= 50 * buckets_allocated
-            && buckets_allocated > OTP_INITIAL_BUCKETS
-        {
-            buckets_allocated /= 2;
-        }
         let mut entries = prev.entries.clone();
         let removed = entries.remove(pos);
-        self.publish(PersistentTermSnapshot::reindexed(
-            entries,
-            buckets_allocated,
-            prev.lit_version,
-        ));
+        self.publish(PersistentTermSnapshot::reindexed(entries, prev.lit_version));
         self.retire(&removed);
         true
     }
@@ -386,13 +347,14 @@ impl CorePersistentTermTable {
         prev.entries.len()
     }
 
-    /// Returns `(count, memory_bytes)` for `persistent_term:info/0`: OTP's table
-    /// (`sizeof(HashTable)` plus its buckets) and each binding's literal area.
+    /// Returns `(count, memory_bytes)` for `persistent_term:info/0`: DREAM's table entries
+    /// plus the literal-pool bytes storing each binding.
     #[must_use]
     pub fn info(&self) -> (usize, usize) {
         let snap = self.snapshot();
-        let table = OTP_TABLE_BYTES + (snap.buckets_allocated - 1) * WORD_BYTES;
-        (snap.entries.len(), table + snap.area_bytes)
+        let table_bytes = core::mem::size_of::<PersistentTermSnapshot>()
+            + snap.entries.len() * core::mem::size_of::<PersistentEntry>();
+        (snap.entries.len(), table_bytes + snap.pool_bytes)
     }
 
     /// Materializes `#{count => Count, memory => Bytes}` onto `heap`.
@@ -582,16 +544,18 @@ mod tests {
     }
 
     #[test]
-    fn equal_puts_keep_identity_and_info_follows_otp_sizes() {
+    fn equal_puts_keep_identity_and_info_tracks_physical_memory() {
         let (table, mut owner) = table_and_heap();
-        assert_eq!(table.info(), (0, 160));
+        let (c0, m0) = table.info();
+        assert_eq!(c0, 0);
         let ((), _) = owner
             .with_heap_mut(|heap| {
                 table.put(heap, RawWord::atom(1), RawWord::atom(2)).unwrap();
             })
             .unwrap();
-        // `{a, b}`: the area header and a 3-word tuple.
-        assert_eq!(table.info(), (1, 200));
+        let (c1, m1) = table.info();
+        assert_eq!(c1, 1);
+        assert!(m1 > m0);
         let (first, _) = owner
             .with_heap_mut(|heap| {
                 let v =
@@ -600,7 +564,9 @@ mod tests {
                 table.get(heap, RawWord::atom(3)).unwrap()
             })
             .unwrap();
-        assert_eq!(table.info(), (2, 272));
+        let (c2, m2) = table.info();
+        assert_eq!(c2, 2);
+        assert!(m2 > m1);
         let (again, _) = owner
             .with_heap_mut(|heap| {
                 let v =
@@ -616,14 +582,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(first, again);
-        assert_eq!(table.info(), (2, 272));
+        assert_eq!(table.info(), (2, m2));
         let ((), _) = owner
             .with_heap_mut(|heap| {
                 assert!(table.erase(heap, RawWord::atom(3)));
                 assert!(!table.erase(heap, RawWord::atom(3)));
             })
             .unwrap();
-        assert_eq!(table.info(), (1, 200));
+        assert_eq!(table.info(), (1, m1));
     }
 
     #[test]

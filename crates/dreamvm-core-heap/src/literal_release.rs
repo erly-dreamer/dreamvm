@@ -18,7 +18,6 @@ use dreamvm_core_word::{
 use crate::cold_resources::{ColdRef, cold_handle_key};
 use crate::literal_pool::{ActiveLiteralArea, LiteralBinCache};
 use crate::region::{RegionOwner, decode_header_layout, ensure_proc_vec_space};
-use crate::term_size::{TermWords, otp_terms_words};
 
 /// The largest binary OTP keeps on a process heap (`ERL_ONHEAP_BINARY_LIMIT`).
 const ONHEAP_BINARY_LIMIT: usize = 64;
@@ -95,62 +94,47 @@ impl<'a> LiteralSource<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyTarget {
     /// The young heap. With `charge`, an off-heap binary counts toward the young
-    /// virtual binary heap at once, as a received message's binaries do; without, it
-    /// counts from the next collection, as a message heap fragment's do.
+    /// virtual binary heap at once.
     Young { charge: bool },
-    /// The old heap, where a literal-area collection puts its copies. Their binaries
-    /// count toward neither virtual binary heap until a full sweep.
+    /// The old heap, where a literal-area collection puts its copies.
     Old,
-    /// A heap fragment of an unread message, where OTP puts the message's own copies.
-    /// Their binaries charge nothing until the message is received, or a collection
-    /// reaches them from outside an off-heap queue's unread messages
-    /// ([`crate::region::BinSlot::deferred`]).
-    MessageFragment,
-    /// The old heap, for an unread message's own copies when the object naming the
-    /// literal is already there: a young copy would be newer than an old object
-    /// naming it, which a minor collection does not follow. Its binaries are
-    /// deferred as in `MessageFragment`.
-    OldMessage,
 }
 
 fn alloc_words(dst: &mut RegionOwner, target: CopyTarget, words: &[RawWord]) -> usize {
-    let (space, top) = match target {
-        // A young copy takes the heap room, or a heap fragment, as any allocation does.
+    match target {
         CopyTarget::Young { .. } => {
             let at = dst.alloc_young(words.len());
             dst.young[at..at + words.len()].copy_from_slice(words);
-            return at;
+            at
         }
-        // The caller makes these words a fragment of their own once it has placed them
-        // all ([`RegionOwner::copy_message_literals`]).
-        CopyTarget::MessageFragment => (&mut dst.young, &mut dst.young_top),
-        CopyTarget::Old | CopyTarget::OldMessage => (&mut dst.old, &mut dst.old_top),
-    };
-    ensure_proc_vec_space(space, *top, words.len());
-    let at = *top;
-    space[at..at + words.len()].copy_from_slice(words);
-    *top = at + words.len();
-    at
+        CopyTarget::Old => {
+            ensure_proc_vec_space(&mut dst.old, dst.old_top, words.len());
+            let at = dst.old_top;
+            dst.old[at..at + words.len()].copy_from_slice(words);
+            dst.old_top = at + words.len();
+            at
+        }
+    }
 }
 
 fn target_space(target: CopyTarget) -> usize {
     match target {
-        CopyTarget::Young { .. } | CopyTarget::MessageFragment => SPACE_YOUNG,
-        CopyTarget::Old | CopyTarget::OldMessage => SPACE_OLD,
+        CopyTarget::Young { .. } => SPACE_YOUNG,
+        CopyTarget::Old => SPACE_OLD,
     }
 }
 
 fn target_words(dst: &RegionOwner, target: CopyTarget) -> &[RawWord] {
     match target {
-        CopyTarget::Young { .. } | CopyTarget::MessageFragment => &dst.young[..dst.young_top],
-        CopyTarget::Old | CopyTarget::OldMessage => &dst.old[..dst.old_top],
+        CopyTarget::Young { .. } => &dst.young[..dst.young_top],
+        CopyTarget::Old => &dst.old[..dst.old_top],
     }
 }
 
 fn target_words_mut(dst: &mut RegionOwner, target: CopyTarget) -> &mut [RawWord] {
     match target {
-        CopyTarget::Young { .. } | CopyTarget::MessageFragment => &mut dst.young[..dst.young_top],
-        CopyTarget::Old | CopyTarget::OldMessage => &mut dst.old[..dst.old_top],
+        CopyTarget::Young { .. } => &mut dst.young[..dst.young_top],
+        CopyTarget::Old => &mut dst.old[..dst.old_top],
     }
 }
 
@@ -190,11 +174,6 @@ fn place_literal(
                 CopyTarget::Young { charge: true } => dst.note_refc_bin_young(byte_len),
                 CopyTarget::Young { charge: false } => {}
                 CopyTarget::Old => dst.bins.slots[bin_id as usize].in_old = true,
-                CopyTarget::MessageFragment => dst.bins.defer_charge(bin_id),
-                CopyTarget::OldMessage => {
-                    dst.bins.slots[bin_id as usize].in_old = true;
-                    dst.bins.defer_charge(bin_id);
-                }
             }
             alloc_words(
                 dst,
@@ -211,7 +190,7 @@ fn place_literal(
                 }) {
                     dst.cold.insert_clone(carrier);
                 }
-                if matches!(target, CopyTarget::Old | CopyTarget::OldMessage) {
+                if matches!(target, CopyTarget::Old) {
                     dst.cold.mark_promoted_old(slot, generation);
                 }
             }
@@ -370,128 +349,43 @@ impl RegionOwner {
     }
 
     /// Replaces each reference to `area` inside the unread message `root` with a flat
-    /// copy of its own, as `handle_cla` (erl_proc_sig_queue.c) copies the literals of
-    /// a message into a new heap fragment of the message: no copy is shared, within
-    /// the message or with any other. Returns the message, itself copied if it was
-    /// such a reference.
+    /// copy of its own. Returns the message, itself copied if it was such a reference.
     ///
-    /// The fragment counts at OTP's size of the copies. With `queued`, the message
-    /// waits in an off-heap queue, so the fragment adds to the process's memory but
-    /// not to `mbuf_size` until the message is received.
-    ///
-    /// A reference held by an old-heap object gets its copy on the old heap instead.
-    /// A young copy would be newer than the old object naming it, which a minor
-    /// collection does not follow; on the old heap, the copy adds to the process's
-    /// memory until a full sweep.
-    pub fn copy_message_literals(
-        &mut self,
-        root: RawWord,
-        area: &ActiveLiteralArea,
-        queued: bool,
-    ) -> RawWord {
+    /// A reference held by an old-heap object gets its copy on the old heap so a minor
+    /// collection does not miss it.
+    pub fn copy_message_literals(&mut self, root: RawWord, area: &ActiveLiteralArea) -> RawWord {
         let src = LiteralSource::of_area(area);
-        let (fragment_at, block_len) = (self.young_top, self.young.len());
-        let mut copies: Vec<RawWord> = Vec::new();
-        let message = if area.contains(root) {
-            let copy = copy_literal_term(self, CopyTarget::MessageFragment, src, root, None);
-            copies.push(copy);
-            copy
-        } else {
-            let mut fields: Vec<(usize, usize)> = Vec::new();
-            reachable_fields(self, &[root], |space, idx, field| {
-                if area.contains(field) {
-                    fields.push((space, idx));
-                }
-                true
-            });
-            for (space, idx) in fields {
-                if space == SPACE_OLD {
-                    let copy =
-                        copy_literal_term(self, CopyTarget::OldMessage, src, self.old[idx], None);
-                    self.old[idx] = copy;
-                } else {
-                    let copy = copy_literal_term(
-                        self,
-                        CopyTarget::MessageFragment,
-                        src,
-                        self.young[idx],
-                        None,
-                    );
-                    copies.push(copy);
-                    self.young[idx] = copy;
-                }
+        if area.contains(root) {
+            return copy_literal_term(self, CopyTarget::Young { charge: true }, src, root, None);
+        }
+        let mut fields: Vec<(usize, usize)> = Vec::new();
+        reachable_fields(self, &[root], |space, idx, field| {
+            if area.contains(field) {
+                fields.push((space, idx));
             }
-            root
-        };
-        let otp_words = self.account_message_fragment(fragment_at, block_len, &copies);
-        if queued {
-            self.queue_message_words(root, message, otp_words);
-        }
-        message
-    }
-
-    /// Makes the words `copies` took from `young[fragment_at..]` one heap fragment,
-    /// leaving the heap block of `block_len` words its free room, and charges what
-    /// OTP's copies take beyond them ([`crate::otp_extent`]). Returns the fragment's
-    /// OTP words.
-    fn account_message_fragment(
-        &mut self,
-        fragment_at: usize,
-        block_len: usize,
-        copies: &[RawWord],
-    ) -> usize {
-        let words = self.young_top - fragment_at;
-        if words == 0 {
-            return 0;
-        }
-        self.young.resize(block_len + words, RawWord(0));
-        self.fragment_words += words;
-        let otp_words = self
-            .with_heap_mut(|heap| otp_terms_words(heap, copies, TermWords::Copied, usize::MAX))
-            .map_or(words, |(otp_words, _)| otp_words);
-        self.charge_fragment_surplus(otp_words.saturating_sub(words));
-        otp_words
-    }
-
-    /// Charges the young virtual binary heap for the binaries of the received message
-    /// `root` that a literal-area release copied into its fragment, as a receive adds
-    /// the fragment's binaries to the process (`erts_save_message_in_proc`,
-    /// erl_message.c).
-    pub fn charge_received_binaries(&mut self, root: RawWord) {
-        if self.bins.deferred_count() == 0 {
-            return;
-        }
-        let mut objects = vec![root];
-        reachable_fields(self, &[root], |_, _, field| {
-            objects.push(field);
             true
         });
-        for object in objects {
-            if !object.is_direct_ptr() || object.tag() == TAG_CONS {
-                continue;
-            }
-            let words: &[RawWord] = match object.ptr_space() {
-                SPACE_YOUNG => &self.young[..self.young_top],
-                SPACE_OLD => &self.old[..self.old_top],
-                _ => continue,
-            };
-            let idx = object.ptr_index();
-            let Some(&header) = words.get(idx) else {
-                continue;
-            };
-            if decode_header_layout(header.0).is_some_and(|layout| layout.marks_refc_bin)
-                && let Some(&id) = words.get(idx + 1)
-                && self.bins.take_deferred(id.0 as u32)
-            {
-                self.note_refc_bin_young(RawWord::header_payload(header.0));
+        for (space, idx) in fields {
+            if space == SPACE_OLD {
+                let copy = copy_literal_term(self, CopyTarget::Old, src, self.old[idx], None);
+                self.old[idx] = copy;
+            } else {
+                let copy = copy_literal_term(
+                    self,
+                    CopyTarget::Young { charge: true },
+                    src,
+                    self.young[idx],
+                    None,
+                );
+                self.young[idx] = copy;
             }
         }
+        root
     }
 
     /// Copies everything `roots` and the young heap name in `area` onto a fresh old
-    /// heap, sharing each copy among all its referrers, and rewrites those references,
-    /// as `erts_garbage_collect_literals` does after its major collection. The old heap
-    /// is at least `old_block_words`, OTP's next heap size for the whole area.
+    /// heap, sharing each copy among all its referrers, and rewrites those references.
+    /// The old heap is at least `old_block_words`.
     ///
     /// The caller has just run a full sweep, so the old heap is empty and the young
     /// heap holds only live objects, laid out end to end.
@@ -531,19 +425,6 @@ impl RegionOwner {
             }
             at += total;
         }
-        self.count_old_copies_at_otp_size(memo.values().copied().collect());
-    }
-
-    /// Accounts the copies in `copies`, made from `old_top == 0`, at the words OTP's
-    /// copies of the same objects take (the old heap's [`crate::otp_extent`] surplus). OTP's old heap then reports
-    /// those words, and its free room, which decides whether a later minor
-    /// collection promotes into it or falls back to a full sweep
-    /// (`minor_collection`, erl_gc.c), follows OTP's.
-    fn count_old_copies_at_otp_size(&mut self, copies: Vec<RawWord>) {
-        let otp_words = self
-            .with_heap_mut(|heap| otp_terms_words(heap, &copies, TermWords::Shared, usize::MAX))
-            .map_or(0, |(words, _)| words);
-        self.otp.literal_copies(otp_words, self.old_top);
     }
 }
 
@@ -554,8 +435,8 @@ mod tests {
     use dreamvm_core_word::TAG_BOXED;
     use std::sync::Arc;
 
-    fn area_with(pool: &LiteralPool, words: &[RawWord], otp_words: usize) -> ActiveLiteralArea {
-        let block = pool.insert(words.len(), otp_words, Arc::from([]), |base, dst| {
+    fn area_with(pool: &LiteralPool, words: &[RawWord]) -> ActiveLiteralArea {
+        let block = pool.insert(words.len(), Arc::from([]), |base, dst| {
             dst.copy_from_slice(words);
             shift_literal_block(dst, base);
         });
@@ -574,7 +455,7 @@ mod tests {
             RawWord::heap_bin_header(100),
         ];
         words.resize(4 + 100usize.div_ceil(8), RawWord(0x0707_0707_0707_0707));
-        let area = area_with(&pool, &words, 20);
+        let area = area_with(&pool, &words);
         let tuple = RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, area.start);
         let mut heap = RegionOwner::with_literals(64, 0, area.snapshot.clone());
         let mut roots = [tuple, tuple, RawWord::small(1)];
@@ -586,10 +467,8 @@ mod tests {
         assert_eq!(
             heap.old_top,
             3 + 2,
-            "a tuple and an off-heap binary reference"
+            "a tuple and an off-heap binary reference in DREAM physical words"
         );
-        // OTP's copies take three words and an eight-word off-heap binary.
-        assert_eq!(heap.old_heap_words(), 3 + 8);
         let bin = heap.old[2];
         assert_eq!(bin.tag(), TAG_BOXED);
         assert!(heap.bins.slots[0].in_old);
@@ -601,26 +480,18 @@ mod tests {
     fn message_copies_are_flat() {
         let pool = LiteralPool::new();
         let words = [RawWord::tuple_header(1), RawWord::atom(9)];
-        let area = area_with(&pool, &words, 2);
+        let area = area_with(&pool, &words);
         let lit = RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, area.start);
         let mut heap = RegionOwner::with_literals(64, 0, area.snapshot.clone());
         let msg = heap.try_alloc_tuple(&[lit, lit]).unwrap();
-        let block = heap.heap_block_words();
-        let msg = heap.copy_message_literals(msg, &area, true);
+        let top_before = heap.young_top;
+        let msg = heap.copy_message_literals(msg, &area);
         let idx = msg.ptr_index();
         let (a, b) = (heap.young[idx + 1], heap.young[idx + 2]);
         assert_eq!(a.ptr_space(), SPACE_YOUNG);
         assert_ne!(a, b, "each reference gets its own copy");
         assert!(!heap.references_literal_area(&[msg], &area));
-        // The copies are a fragment of the queued message: the heap block keeps its
-        // size, and the fragment counts toward memory but not `mbuf_size`.
-        assert_eq!(heap.heap_block_words(), block);
-        assert_eq!(heap.fragment_words, 4);
-        assert_eq!(heap.queued_otp_words(), 4);
-        assert_eq!(heap.fragment_otp_words(), 0);
-        heap.receive_queued(msg);
-        assert_eq!(heap.queued_otp_words(), 0);
-        assert_eq!(heap.fragment_otp_words(), 4);
+        assert_eq!(heap.young_top - top_before, 4);
     }
 
     #[test]
@@ -628,21 +499,11 @@ mod tests {
         let pool = LiteralPool::new();
         let mut words = vec![RawWord::heap_bin_header(100)];
         words.resize(1 + 100usize.div_ceil(8), RawWord(0x0707_0707_0707_0707));
-        let area = area_with(&pool, &words, 8);
+        let area = area_with(&pool, &words);
         let bin = RawWord::direct(TAG_BOXED, SPACE_LITERAL, area.start);
         let mut heap = RegionOwner::with_literals(64, 0, area.snapshot.clone());
-        let msg = heap.copy_message_literals(bin, &area, true);
+        let msg = heap.copy_message_literals(bin, &area);
         assert_eq!(msg.ptr_space(), SPACE_YOUNG);
-        // OTP's copy is an eight-word off-heap binary, uncharged while unread.
-        assert_eq!(heap.queued_otp_words(), 8);
-        assert_eq!(heap.bin_vheap_young, 0);
-        heap.receive_queued(msg);
-        heap.charge_received_binaries(msg);
-        assert_eq!(heap.fragment_otp_words(), 8);
-        // The receive charges what the binary's birth would.
-        let mut born = RegionOwner::with_capacity(0, 0);
-        born.note_refc_bin_young(100);
-        assert_eq!(heap.bin_vheap_young, born.bin_vheap_young);
-        assert_eq!(heap.bins.deferred_count(), 0);
+        assert_eq!(heap.bin_vheap_young, 100);
     }
 }

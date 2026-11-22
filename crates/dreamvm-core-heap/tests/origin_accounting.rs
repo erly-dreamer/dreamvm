@@ -13,7 +13,8 @@ fn process_binary_and_ets_origin_alloc_categories_return_to_zero_on_drop() {
 
     {
         let mut owner = RegionOwner::with_capacity(64, 128);
-        assert_eq!(Processes::live_bytes(), (64 + 64 + 128) * 8);
+        // `spare_young` is allocated lazily on the first collection (`P5`).
+        assert_eq!(Processes::live_bytes(), (64 + 128) * 8);
 
         let dead_bin = owner.try_alloc_refc_bin(&[0xAA; 256]).unwrap();
         let live_bin = owner.try_alloc_refc_bin(&[0xBB; 512]).unwrap();

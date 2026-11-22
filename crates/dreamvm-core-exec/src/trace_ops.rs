@@ -1029,9 +1029,8 @@ fn profile_call(
     if time.is_none() && memory.is_none() {
         return;
     }
-    // `call_memory` counts the heap as OTP lays it out.
     let allocated = if memory.is_some() {
-        env.heap.otp_allocated_words()
+        env.heap.allocated_words()
     } else {
         0
     };
@@ -1140,7 +1139,7 @@ fn profile_return(
     resume: Option<(u32, u32, u8)>,
 ) {
     let allocated = if memory {
-        env.heap.otp_allocated_words()
+        env.heap.allocated_words()
     } else {
         0
     };
@@ -2282,10 +2281,6 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
         env.save_cursor,
         env.prio_save_cursor,
     );
-    // The message's heap fragments become the process's, with their binaries
-    // (`erts_save_message_in_proc`, erl_message.c).
-    env.heap.receive_queued(msg_word);
-    env.heap.charge_received_binaries(msg_word);
 
     let Some(kc) = kctx else {
         return;

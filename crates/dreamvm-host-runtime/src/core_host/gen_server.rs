@@ -75,7 +75,7 @@ pub(crate) fn encode_nif_on_owner<T: NifBeamEncode>(
         owner.young_top = saved_young_top;
         owner.bin_vheap_young = saved_bin_vheap;
         owner.needs_gc = saved_needs_gc;
-        owner.reserve_fragment(ov.words.len() + 64);
+        owner.grow_young(ov.words.len() + 64);
         let mut retry_err: Option<CoreEncodeError> = None;
         let retry_out = owner.with_heap_mut(|h: &mut HeapMut<'_>| {
             let mut sink = HeapMutSink::new(h, atoms);

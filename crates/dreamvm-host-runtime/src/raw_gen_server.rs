@@ -1748,7 +1748,7 @@ pub(crate) fn term_into_heap(
                 heap.young_top = top;
                 heap.bin_vheap_young = vheap;
                 heap.needs_gc = needs_gc;
-                heap.reserve_fragment(overflow.words.len() + 64);
+                heap.grow_young(overflow.words.len() + 64);
             }
         }
     }

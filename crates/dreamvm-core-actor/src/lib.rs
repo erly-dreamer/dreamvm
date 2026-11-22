@@ -550,6 +550,11 @@ impl Default for MailboxQueue {
 }
 
 impl MailboxQueue {
+    #[inline]
+    pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             entries: Vec::with_capacity_in(cap, OriginAlloc::new()),
@@ -1011,6 +1016,23 @@ impl MailboxQueue {
                 }
             }
             *msg_head = 0;
+        }
+    }
+
+    /// Visits every live mailbox root in place without allocating a temporary `Vec`.
+    #[inline]
+    pub fn visit_live_roots_mut(&mut self, msg_head: u32, visit: &mut dyn FnMut(&mut RawWord)) {
+        if let Some(tail) = self.entries.get_mut(msg_head as usize..) {
+            for slot in tail {
+                if *slot != MAILBOX_TOMBSTONE {
+                    visit(slot);
+                }
+            }
+        }
+        if let Some(side) = self.side.as_deref_mut() {
+            for slot in &mut side.self_sends {
+                visit(slot);
+            }
         }
     }
 
@@ -2210,6 +2232,10 @@ pub struct BeamHome {
     pub call_frames: Vec<CallFrame, OriginAlloc<Processes>>,
     pub catch_frames: Vec<CatchFrame, OriginAlloc<Processes>>,
     pub saved_words: Vec<RawWord, OriginAlloc<Processes>>,
+    /// Lowest index in `saved_words` that may still hold a `SPACE_YOUNG` pointer.
+    /// Minor GC scans only `saved_words[young_stack_watermark..]`, avoiding `O(depth)`
+    /// stack walks on deep recursion.
+    pub young_stack_watermark: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2346,15 +2372,9 @@ pub fn exchange_pdict_entry(
     previous.map(|word| DetachedTerm::from_owner(heap, word))
 }
 
-/// Delivers `payload` to an off-heap message queue, in its own heap fragment
-/// (`erts_alloc_message_heap_state`, erl_message.c). The fragment stays out of the
-/// process's `MBUF_SIZE` until the message is received.
+/// Delivers `payload` to an off-heap message queue directly onto `heap`.
 pub fn deliver_to_off_heap_queue(heap: &mut RegionOwner, payload: DetachedTerm) -> RawWord {
-    let before = heap.fragment_otp_words();
-    let message = payload.materialize_message(heap, usize::MAX);
-    let otp_words = heap.fragment_otp_words().saturating_sub(before);
-    heap.queue_message_words(message, message, otp_words);
-    message
+    payload.materialize_message(heap)
 }
 
 fn empty_x_ext() -> XExt {
@@ -2557,10 +2577,17 @@ impl Actor {
         young_cap: usize,
         old_cap: usize,
     ) -> Self {
+        let heap = RegionOwner::with_literals(young_cap, old_cap, module.literal_pool.clone());
+        Self::new_beam_with_heap(pid, module, heap)
+    }
+
+    #[cfg(feature = "beam")]
+    pub fn new_beam_with_heap(pid: RawWord, module: Arc<CodeModule>, heap: RegionOwner) -> Self {
         let mut ic_table: Vec<u32, OriginAlloc<Processes>> =
             Vec::with_capacity_in(module.ic_count, OriginAlloc::new());
         ic_table.resize(module.ic_count, 0u32);
-        let heap = RegionOwner::with_literals(young_cap, old_cap, module.literal_pool.clone());
+        let young_top = heap.young_used() as u32;
+        let young_limit = heap.young_alloc_limit() as u32;
         Self {
             hot: ActorHot {
                 pid,
@@ -2574,8 +2601,8 @@ impl Actor {
                 total_reds: 0,
                 active_timer: TimerToken::NONE,
                 reply_alias_token: (pid.0 >> 8) ^ 0xA5A5_0001,
-                young_top: 0,
-                young_limit: young_cap as u32,
+                young_top,
+                young_limit,
                 msg_head: 0,
                 save_cursor: 0,
                 x: [RawWord::nil(); 6],
@@ -2588,7 +2615,7 @@ impl Actor {
             exec: ActorColdExec {
                 x_ext: empty_x_ext(),
                 heap,
-                mailbox: MailboxQueue::with_capacity(8),
+                mailbox: MailboxQueue::new(),
                 monitors: Vec::new_in(OriginAlloc::new()),
                 links: Vec::new_in(OriginAlloc::new()),
                 cold_suspended: None,
@@ -2599,6 +2626,7 @@ impl Actor {
                     call_frames: Vec::new_in(OriginAlloc::new()),
                     catch_frames: Vec::new_in(OriginAlloc::new()),
                     saved_words: Vec::new_in(OriginAlloc::new()),
+                    young_stack_watermark: 0,
                 }),
                 signal_cnt: 0,
                 gc_reductions: 0,
@@ -2655,7 +2683,7 @@ impl Actor {
             exec: ActorColdExec {
                 x_ext: empty_x_ext(),
                 heap: RegionOwner::with_capacity(young_cap, old_cap),
-                mailbox: MailboxQueue::with_capacity(8),
+                mailbox: MailboxQueue::new(),
                 monitors: Vec::new_in(OriginAlloc::new()),
                 links: Vec::new_in(OriginAlloc::new()),
                 cold_suspended: None,
@@ -2726,22 +2754,9 @@ impl Actor {
         }
     }
 
-    /// Delivers `payload` as a message onto this process's heap, or into a heap
-    /// fragment when it does not fit above the stack and redzone
-    /// (`erts_try_alloc_message_on_heap`, erl_message.c). An off-heap queue keeps
-    /// every message in its own fragment (`erts_alloc_message_heap_state`).
+    /// Delivers `payload` as a message onto this process's heap.
     pub fn materialize_message(&mut self, payload: DetachedTerm) -> RawWord {
-        let off_heap = self
-            .exec
-            .cold_suspended
-            .as_ref()
-            .is_some_and(|cold| cold.off_heap_message_queue);
-        if off_heap {
-            deliver_to_off_heap_queue(&mut self.exec.heap, payload)
-        } else {
-            let reserved = self.stack_words() + dreamvm_core_heap::region::S_REDZONE;
-            payload.materialize_message(&mut self.exec.heap, reserved)
-        }
+        payload.materialize_message(&mut self.exec.heap)
     }
 
     /// Widens the saved window to at least `window` registers (`nil`-filled).
@@ -2790,9 +2805,8 @@ impl Actor {
                 heap.copy_literal_area(roots, area, old_block_words);
                 // The full sweep's cost and the copy's, as
                 // `erts_garbage_collect_literals` (erl_gc.c) adds them.
-                reds = dreamvm_core_heap::gc_cost(live, 0).saturating_add(
-                    dreamvm_core_heap::gc_cost(heap.heap_top_words() + area.otp_words, 0),
-                );
+                reds = dreamvm_core_heap::gc_cost(live, 0)
+                    .saturating_add(dreamvm_core_heap::gc_cost(heap.young_top + area.len(), 0));
                 stats
             });
             let cold = self.cold_mut();

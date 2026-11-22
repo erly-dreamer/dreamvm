@@ -102,12 +102,12 @@ pub(crate) fn gc_info_values(heap: &RegionOwner, stack_words: usize) -> [usize; 
     let bin_words = |bytes: usize| bytes / core::mem::size_of::<RawWord>();
     [
         heap.old.len(),
-        heap.heap_block_words(),
-        heap.fragment_otp_words(),
-        heap.mature_otp_words(),
+        heap.young.len(),
+        0,
+        heap.young_mature_limit,
         stack_words,
-        heap.old_heap_words(),
-        heap.heap_top_otp_words(),
+        heap.old_top,
+        heap.young_top,
         bin_words(heap.bin_vheap_young),
         bin_words(heap.bin_vheap_limit),
         bin_words(heap.bin_vheap_old),
@@ -128,7 +128,7 @@ pub(crate) fn max_heap_size_report(
         .as_ref()
         .and_then(|cold| cold.max_heap_reached)
         .unwrap_or(MaxHeapReached {
-            total_words: heap.total_heap_otp_words(),
+            total_words: heap.total_heap_words(),
             new_heap_words: 0,
             new_old_heap_words: 0,
         });

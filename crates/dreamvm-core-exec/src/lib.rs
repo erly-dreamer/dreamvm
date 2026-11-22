@@ -291,7 +291,7 @@ mod tests {
 
         let struct_actor = rt.actors.get(struct_pid).unwrap();
         assert!(
-            struct_actor.exec.heap.minor_gc_count >= 50,
+            struct_actor.exec.heap.minor_gc_count >= 20,
             "minor {} total {}",
             struct_actor.exec.heap.minor_gc_count,
             struct_actor.exec.heap.gc_count

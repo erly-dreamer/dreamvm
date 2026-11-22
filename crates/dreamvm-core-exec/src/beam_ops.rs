@@ -1188,97 +1188,95 @@ fn eval_core_bif_slot(
         ),
     };
     let self_pid = env.self_pid;
-    let heap_limit = env.stack_words() + dreamvm_core_heap::region::S_REDZONE;
     let heap_start = env.heap.young_top;
-    let (res, overflow) = env.heap.with_bif_ctx_below(
-        heap_limit,
-        |ctx| -> Option<Result<RawWord, CoreBifFailure>> {
-            let n = args_raw.len().min(MAX_ARG);
-            let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
-            let wide_args: Vec<dreamvm_core_bif::BifVal<'_>>;
-            let arg_slice: &[dreamvm_core_bif::BifVal<'_>] = if n <= 6 {
-                for i in 0..n {
-                    small_args[i] = ctx.brand_raw(args_raw[i]);
-                }
-                &small_args[..n]
-            } else {
-                wide_args = args_raw[..n].iter().map(|&w| ctx.brand_raw(w)).collect();
-                &wide_args
-            };
-            let mut cenv = CoreBifEnv {
-                ctx,
-                self_pid,
-                atoms,
-                ets: ets_ref,
-                resources: res_ref,
-                persistent_terms: pt_ref,
-                schedulers: env.code_server.map_or(1, |cs| {
-                    cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
-                }),
-                bad_culprit: RawWord::nil(),
-            };
-            let ret = CoreBifRegistry::call(slot, &mut cenv, arg_slice);
-            if ret == CompatOutcome::cold_bif_ret() {
-                let Some(cold) = take_pending_cold_outcome() else {
-                    return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
-                };
-                match *cold {
-                    BifColdOutcome::NotHandled => return None,
-                    BifColdOutcome::AwaitDirty => return Some(Err(CoreBifFailure::AwaitDirty)),
-                    BifColdOutcome::Trap {
-                        module,
-                        function,
-                        args,
-                    } => {
-                        let arity = u8::try_from(args.len()).unwrap_or(u8::MAX);
-                        return Some(Err(CoreBifFailure::Trap(Box::new(BifTrap {
-                            mfa: (atoms.intern(module), atoms.intern(function), arity),
-                            args,
-                        }))));
+    let (res, overflow) =
+        env.heap
+            .with_bif_ctx(|ctx| -> Option<Result<RawWord, CoreBifFailure>> {
+                let n = args_raw.len().min(MAX_ARG);
+                let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
+                let wide_args: Vec<dreamvm_core_bif::BifVal<'_>>;
+                let arg_slice: &[dreamvm_core_bif::BifVal<'_>] = if n <= 6 {
+                    for i in 0..n {
+                        small_args[i] = ctx.brand_raw(args_raw[i]);
                     }
-                    BifColdOutcome::Exception {
-                        class,
-                        reason_detached_or_raw,
-                        culprit_idx,
-                        spec,
-                    } => {
-                        return Some(Err(materialize_cold_exception_in_heap(
-                            cenv.ctx,
-                            atoms,
-                            args_raw,
+                    &small_args[..n]
+                } else {
+                    wide_args = args_raw[..n].iter().map(|&w| ctx.brand_raw(w)).collect();
+                    &wide_args
+                };
+                let mut cenv = CoreBifEnv {
+                    ctx,
+                    self_pid,
+                    atoms,
+                    ets: ets_ref,
+                    resources: res_ref,
+                    persistent_terms: pt_ref,
+                    schedulers: env.code_server.map_or(1, |cs| {
+                        cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
+                    }),
+                    bad_culprit: RawWord::nil(),
+                };
+                let ret = CoreBifRegistry::call(slot, &mut cenv, arg_slice);
+                if ret == CompatOutcome::cold_bif_ret() {
+                    let Some(cold) = take_pending_cold_outcome() else {
+                        return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
+                    };
+                    match *cold {
+                        BifColdOutcome::NotHandled => return None,
+                        BifColdOutcome::AwaitDirty => return Some(Err(CoreBifFailure::AwaitDirty)),
+                        BifColdOutcome::Trap {
+                            module,
+                            function,
+                            args,
+                        } => {
+                            let arity = u8::try_from(args.len()).unwrap_or(u8::MAX);
+                            return Some(Err(CoreBifFailure::Trap(Box::new(BifTrap {
+                                mfa: (atoms.intern(module), atoms.intern(function), arity),
+                                args,
+                            }))));
+                        }
+                        BifColdOutcome::Exception {
                             class,
                             reason_detached_or_raw,
                             culprit_idx,
                             spec,
-                        )));
-                    }
-                    BifColdOutcome::Yield { work, roots } => {
-                        let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
-                            args_raw.len(),
-                            dreamvm_core_heap::OriginAlloc::new(),
-                        );
-                        args.extend_from_slice(args_raw);
-                        return Some(Err(CoreBifFailure::Yield(Box::new(YieldingBif {
-                            work,
-                            args,
-                            roots,
-                        }))));
+                        } => {
+                            return Some(Err(materialize_cold_exception_in_heap(
+                                cenv.ctx,
+                                atoms,
+                                args_raw,
+                                class,
+                                reason_detached_or_raw,
+                                culprit_idx,
+                                spec,
+                            )));
+                        }
+                        BifColdOutcome::Yield { work, roots } => {
+                            let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
+                                args_raw.len(),
+                                dreamvm_core_heap::OriginAlloc::new(),
+                            );
+                            args.extend_from_slice(args_raw);
+                            return Some(Err(CoreBifFailure::Yield(Box::new(YieldingBif {
+                                work,
+                                args,
+                                roots,
+                            }))));
+                        }
                     }
                 }
-            }
-            match ret.into_result() {
-                Ok(v) => Some(Ok(v.raw())),
-                Err(e) => Some(Err(CoreBifFailure::Fast(e, cenv.bad_culprit))),
-            }
-        },
-    )?;
+                match ret.into_result() {
+                    Ok(v) => Some(Ok(v.raw())),
+                    Err(e) => Some(Err(CoreBifFailure::Fast(e, cenv.bad_culprit))),
+                }
+            })?;
 
     match res? {
         Ok(mut val) => {
             if let Some(ov) = overflow {
                 env.heap
                     .absorb_overflow(ov, heap_start, core::slice::from_mut(&mut val));
-                if bif_fragment_wants_gc(env.heap, env.stack_words()) {
+                if env.heap.needs_gc {
                     env.saved_words.push(val);
                     gc_turn_roots(env, None, 0);
                     val = env.saved_words.pop().unwrap_or(val);
@@ -1355,29 +1353,19 @@ pub fn charge_bif_call(
     }
 }
 
-/// Whether a BIF whose result went into a heap fragment collects at once: the
-/// fragments now exceed the heap's free space (`ERTS_IS_GC_AFTER_BIF_DESIRED`,
-/// erl_gc.h, checked after each BIF call).
-fn bif_fragment_wants_gc(heap: &RegionOwner, stack_words: usize) -> bool {
-    heap.heap_free_words(stack_words) < heap.fragment_otp_words()
-}
-
 pub enum FastJitBifOutcome {
     Ok(RawWord),
-    /// The result went into a heap fragment that leaves the heap wanting a
-    /// collection, which the caller runs with the result rooted.
+    /// The call set `needs_gc` (e.g., binary virtual heap exceeded), so the caller
+    /// runs a collection with the result rooted.
     Collect(RawWord),
     Failed(CoreBifFailure, Option<dreamvm_core_heap::OverflowScratch>),
     Skip,
 }
 
-/// Runs a core BIF on `heap` for a process whose stack holds `stack_words`.
-/// Its result goes on the heap when it fits below the stack and redzone, and
-/// otherwise into a heap fragment (`HAlloc`, erl_vm.h).
+/// Runs a core BIF directly on `heap` without syncing the full interpreter frame.
 #[inline]
 pub fn try_eval_jit_core_bif_fast(
     heap: &mut RegionOwner,
-    stack_words: usize,
     self_pid: RawWord,
     atoms: &AtomTable,
     code_server: Option<&CodeServer>,
@@ -1406,10 +1394,8 @@ pub fn try_eval_jit_core_bif_fast(
         ),
     };
     let heap_start = heap.young_top;
-    let heap_limit = stack_words + dreamvm_core_heap::region::S_REDZONE;
-    let Some((res, overflow)) = heap.with_bif_ctx_below(
-        heap_limit,
-        |ctx| -> Option<Result<RawWord, CoreBifFailure>> {
+    let Some((res, overflow)) =
+        heap.with_bif_ctx(|ctx| -> Option<Result<RawWord, CoreBifFailure>> {
             let n = args_raw.len();
             let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
             for i in 0..n {
@@ -1462,8 +1448,8 @@ pub fn try_eval_jit_core_bif_fast(
                 Ok(v) => Some(Ok(v.raw())),
                 Err(e) => Some(Err(CoreBifFailure::Fast(e, cenv.bad_culprit))),
             }
-        },
-    ) else {
+        })
+    else {
         return FastJitBifOutcome::Skip;
     };
     let Some(outcome) = res else {
@@ -1473,7 +1459,7 @@ pub fn try_eval_jit_core_bif_fast(
         (Ok(mut val), overflow) => match overflow {
             Some(ov) => {
                 heap.absorb_overflow(ov, heap_start, core::slice::from_mut(&mut val));
-                if bif_fragment_wants_gc(heap, stack_words) {
+                if heap.needs_gc {
                     FastJitBifOutcome::Collect(val)
                 } else {
                     FastJitBifOutcome::Ok(val)
@@ -2431,6 +2417,7 @@ pub fn raise_or_unwind(
     if let Some(cf) = env.catch_frames.last().copied() {
         env.call_frames.truncate(cf.call_depth as usize);
         env.saved_words.truncate(cf.y_stack_depth as usize);
+        env.clamp_young_stack_watermark();
         if cf.mod_id != *env.active_mod_id
             && let Some(cs) = env.code_server
             && let Some(handler_mod) = cs.get_by_id(cf.mod_id)
@@ -3153,16 +3140,10 @@ fn build_raw_trace_tuple(env: &mut InterpTurnEnv<'_, '_>, pc: usize, class_atom:
     halloc_tuple(env, &[RawWord::CATCH_VAL, RawWord::atom(class_atom), raw])
 }
 
-/// Allocates a tuple of `elems` as OTP's `HAlloc` (erl_vm.h) does: on the heap
-/// when it fits below the stack and redzone (`HEAP_LIMIT`), otherwise in a heap
-/// fragment, never collecting. The next collection counts the fragment as
-/// young usage.
+/// Allocates a tuple of `elems` onto `young`, growing `young` in place if needed.
 fn halloc_tuple(env: &mut InterpTurnEnv<'_, '_>, elems: &[RawWord]) -> RawWord {
     let words = 1 + elems.len();
-    let limit = env.stack_words() + dreamvm_core_heap::region::S_REDZONE;
-    if env.heap.heap_free_words(limit) < words {
-        env.heap.reserve_fragment(words);
-    }
+    env.heap.reserve_young(words);
     let top = env.heap.young_top;
     env.heap.young[top] = RawWord::tuple_header(elems.len());
     env.heap.young[top + 1..top + words].copy_from_slice(elems);
@@ -3666,6 +3647,7 @@ pub(crate) fn enter_breakpoint_handler(
     if !exported {
         if frame_pushed {
             env.call_frames.pop();
+            env.clamp_young_stack_watermark();
         }
         let args = ArgRegs::copy_of(&env.regs[..arity_u]);
         return raise_bif_error_with_frame(
@@ -4313,6 +4295,7 @@ fn finish_bif_call_return(
         }
         env.regs[0] = val;
         if let Some(frame) = env.call_frames.pop() {
+            env.clamp_young_stack_watermark();
             if frame.caller_mod_id != *env.active_mod_id
                 && let Some(cs) = env.code_server
                 && let Some(caller_mod) = cs.get_by_id(frame.caller_mod_id)
@@ -7209,9 +7192,6 @@ pub fn exec_beam_bs_init_writable(
         gc_turn_roots(env, Some(&ov_ref), 0);
         bin_w = env.saved_words.pop().unwrap_or(bin_w);
     }
-    // OTP's writable binary is an `ErlSubBits` and a `BinRef` (8 words) where
-    // DREAM's reference is 2 (`erts_bs_init_writable`, erl_bits.c).
-    env.heap.adjust_allocated_words(8 - 2);
     env.regs[0] = bin_w;
     Ok(pc + 1)
 }
@@ -7321,33 +7301,14 @@ fn finish_bs_create_bin(
         segs.push(resolved);
     }
 
-    // `call_memory` charges an append OTP's words for it.
-    let append = match segs.first() {
-        Some(&BsCreateSeg::Append { private, value, .. })
-            if env.heap.allocation_count.is_some() =>
-        {
-            Some((private, value))
-        }
-        _ => None,
-    };
     let mut copy_reductions = 0u64;
-    let Some(((ret, charge), ov)) = env.heap.with_heap_mut(|h| {
-        let writable = append.is_some_and(|(_, prefix)| {
-            dreamvm_core_heap::bs_create::append_prefix_writable(h, prefix)
-        });
-        let ret = bs_create_bin_raw(h, &segs, &mut copy_reductions);
-        let charge = match (append, ret.as_ref().ok()) {
-            (Some((private, prefix)), Some(&created)) => {
-                dreamvm_core_heap::bs_create::append_charge(h, private, writable, prefix, created)
-            }
-            _ => 0,
-        };
-        (ret, charge)
-    }) else {
+    let Some((ret, ov)) = env
+        .heap
+        .with_heap_mut(|h| bs_create_bin_raw(h, &segs, &mut copy_reductions))
+    else {
         return Err(TurnOutcome::fault(FAULT_BAD_INSN));
     };
     drop(segs);
-    env.heap.adjust_allocated_words(charge);
     charge_reductions(env, reds, copy_reductions);
     match ret {
         Ok(mut out_bin) => {
@@ -7621,6 +7582,7 @@ pub fn execute_beam_mfa(
                 call_frames: &mut beam.call_frames,
                 catch_frames: &mut beam.catch_frames,
                 saved_words: &mut beam.saved_words,
+                young_stack_watermark: &mut beam.young_stack_watermark,
                 ic_table: &mut beam.ic_table,
                 module: active_mod,
                 active_mod_id: &mut active_id,

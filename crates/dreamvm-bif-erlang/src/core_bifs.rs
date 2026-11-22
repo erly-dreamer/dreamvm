@@ -1236,36 +1236,9 @@ fn impl_code_coverage_unsupported<'call>(
 // 4. `atomics`, `counters`, & `prim_buffer` Resources
 // ============================================================================
 
-/// The `memory` that `atomics:info/1` and `counters:info/1` report: the
-/// magic binary's `orig_size` (`erl_bif_atomics.c`, `erl_bif_counters.c`),
-/// which is its data offset (`ERTS_MAGIC_DATA_OFFSET`, 24 bytes on a 64-bit
-/// build) plus the payload.
-const fn magic_bin_size(payload: usize) -> usize {
-    24 + payload
-}
-
-/// `offsetof(AtomicsRef, v)`: the `is_signed` and `vlen` words.
-const ATOMICS_REF_HEADER: usize = 16;
-
-/// `offsetof(CountersRef, u)`: the `arity` word.
-const COUNTERS_REF_HEADER: usize = 8;
-
-/// `orig_size` of an `atomics` array of `len` cells (`erts_internal_atomics_new_2`), which
-/// is also `counters.erl`'s default backend.
-const fn atomics_orig_size(len: usize) -> usize {
-    magic_bin_size(ATOMICS_REF_HEADER + len * 8)
-}
-
-/// `orig_size` of a `write_concurrency` counters array (`erts_internal_counters_new_1`):
-/// one 64-byte cache line of 8 counters per scheduler, plus one for the base values
-/// (`ATOMICS_PER_COUNTER` is `erts_no_schedulers + 1`). DREAM stripes the counters
-/// differently, but charges and reports OTP's size.
-fn write_concurrency_orig_size(len: usize, schedulers: usize) -> Option<usize> {
-    let cache_lines = len.div_ceil(8).checked_mul(schedulers.checked_add(1)?)?;
-    cache_lines
-        .checked_mul(64)?
-        .checked_add(COUNTERS_REF_HEADER)
-        .map(magic_bin_size)
+/// Physical memory reported by `atomics:info/1` for an array of `len` atomic cells.
+const fn atomics_memory_bytes(len: usize) -> usize {
+    core::mem::size_of::<CoreAtomicsRes>() + len * core::mem::size_of::<AtomicU64>()
 }
 
 struct CoreAtomicsRes {
@@ -1314,7 +1287,7 @@ fn impl_erts_internal_atomics_new_2<'call>(
         signed: (opts & 1) != 0,
         cells: cells.into_boxed_slice(),
     };
-    call.return_built(|b| b.magic_resource(res, atomics_orig_size(len), None))
+    call.return_built(|b| b.resource(res))
 }
 
 fn read_atomics_val(term: CompatTermRef<'_>, signed: bool) -> Option<u64> {
@@ -1545,7 +1518,7 @@ fn impl_atomics_info_1<'call>(
             b.u64(u64::MAX)?
         };
         let k_mem = b.atom_str("memory")?;
-        let v_mem = b.u64(atomics_orig_size(len) as u64)?;
+        let v_mem = b.u64(atomics_memory_bytes(len) as u64)?;
         let k_min = b.atom_str("min")?;
         let v_min = if signed { b.i64(i64::MIN)? } else { b.i64(0)? };
         let k_sz = b.atom_str("size")?;
@@ -1572,16 +1545,13 @@ impl Default for CounterCacheBlock {
 /// backend of OTP's `counters.erl`. Counters are signed 64-bit and wrap.
 struct CoreCountersRes {
     len: usize,
-    /// The OTP magic binary's `orig_size`, which `counters_info/1` reports as `memory`.
-    orig_size: usize,
     blocks_per_stripe: usize,
     retired: AtomicBool,
     blocks: Box<[CounterCacheBlock]>,
 }
 
 impl CoreCountersRes {
-    fn try_new(len: usize, schedulers: usize) -> Option<Arc<Self>> {
-        let orig_size = write_concurrency_orig_size(len, schedulers)?;
+    fn try_new(len: usize) -> Option<Arc<Self>> {
         let blocks_per_stripe = len.div_ceil(8);
         let total_blocks = blocks_per_stripe.checked_mul(COUNTER_WC_STRIPES)?;
         let mut blocks = Vec::new();
@@ -1589,11 +1559,14 @@ impl CoreCountersRes {
         blocks.resize_with(total_blocks, CounterCacheBlock::default);
         Some(Arc::new(Self {
             len,
-            orig_size,
             blocks_per_stripe,
             retired: AtomicBool::new(false),
             blocks: blocks.into_boxed_slice(),
         }))
+    }
+
+    fn memory_bytes(&self) -> usize {
+        core::mem::size_of::<Self>() + self.blocks.len() * core::mem::size_of::<CounterCacheBlock>()
     }
 
     #[inline(always)]
@@ -1806,19 +1779,18 @@ fn cbif_erts_internal_counters_new_1<'call>(
     // An array this host cannot allocate is refused rather than aborting the VM.
     let Some(arc) = usize::try_from(size)
         .ok()
-        .and_then(|len| CoreCountersRes::try_new(len, env.schedulers))
+        .and_then(CoreCountersRes::try_new)
     else {
         return BifRet::err(BifErr::SystemLimit);
     };
-    let orig_size = arc.orig_size;
     let dtor: ResourceDtor = Box::new(|any| {
         if let Some(slot) = any.downcast_ref::<CountersSlot>() {
             slot.0.retired.store(true, Ordering::Release);
         }
     });
-    let (cold, _holder) =
-        env.resources
-            .alloc_resource_arc(Arc::new(CountersSlot(arc)), Some(dtor), orig_size);
+    let (cold, _holder) = env
+        .resources
+        .alloc_resource_arc(Arc::new(CountersSlot(arc)), Some(dtor));
     let handle = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
     BifRet::ok(env.ctx.brand_raw(handle))
 }
@@ -1888,7 +1860,7 @@ fn impl_erts_internal_counters_info_1<'call>(
 ) -> CompatOutcome<'call> {
     let Some((len, memory)) = args
         .get(0)
-        .and_then(|r| r.with_resource::<CountersSlot, _>(|s| (s.0.len, s.0.orig_size)))
+        .and_then(|r| r.with_resource::<CountersSlot, _>(|s| (s.0.len, s.0.memory_bytes())))
     else {
         return call.raise(CompatExceptionSpec::Badarg);
     };

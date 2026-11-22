@@ -1445,14 +1445,14 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
     let (small_min_w, plus_2p59_w, minus_2p59_m1_w, u64_max_w, big128_dec, neg100_hex, bad_tail) =
         owner
             .with_bif_ctx(|ctx| {
-                let b_smin = ctx.binary(b"-576460752303423488"); // -(1 << 59) == SMALL_MIN
+                let b_smin = ctx.binary(b"-1152921504606846976"); // -(1 << 60) == SMALL_MIN
                 let smin = bif_binary_to_integer(ctx, b_smin).into_result().unwrap();
 
-                let b_p59 = ctx.binary(b"576460752303423488"); // +(1 << 59) == SMALL_MAX + 1 -> HDR_BIG_INT!
-                let p59 = bif_binary_to_integer(ctx, b_p59).into_result().unwrap();
+                let b_p60 = ctx.binary(b"1152921504606846976"); // +(1 << 60) == SMALL_MAX + 1 -> HDR_BIG_INT!
+                let p59 = bif_binary_to_integer(ctx, b_p60).into_result().unwrap();
 
-                let b_m59_1 = ctx.binary(b"-576460752303423489"); // -(1 << 59) - 1 -> HDR_BIG_INT!
-                let m59_1 = bif_binary_to_integer(ctx, b_m59_1).into_result().unwrap();
+                let b_m60_1 = ctx.binary(b"-1152921504606846977"); // -(1 << 60) - 1 -> HDR_BIG_INT!
+                let m59_1 = bif_binary_to_integer(ctx, b_m60_1).into_result().unwrap();
 
                 let b_u64 = ctx.binary(b"FFFFFFFFFFFFFFFF");
                 let u64_max = bif_binary_to_integer_base(ctx, b_u64, BifVal::small(16))
@@ -1548,7 +1548,7 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
          B2 = <<(Id(16#F123456789ABCDEF0)):68/little>>, \
          B3 = <<(Id(-(1 bsl 80))):96>>, \
          B4 = <<(Id(-(1 bsl 80))):96/little>>, \
-         B5 = <<(Id(1 bsl 59)):64/float>>, \
+         B5 = <<(Id(1 bsl 60)):64/float>>, \
          Fmt = fun(Bin) -> lists:join(\",\", [integer_to_list(X) || <<X:8>> <= Bin]) end, \
          Nib = fun(Bin) -> lists:join(\",\", [integer_to_list(X) || <<X:4>> <= Bin]) end, \
          io:format(\"~s|~s|~s|~s|~s\", [Fmt(B1), Nib(B2), Fmt(B3), Fmt(B4), Fmt(B5)]), halt().",

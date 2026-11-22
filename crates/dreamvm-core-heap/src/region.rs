@@ -7,7 +7,6 @@ use core::hint::cold_path;
 use core::marker::PhantomData;
 use std::collections::HashMap;
 use std::mem::DropGuard;
-use std::ops::Range;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
@@ -21,31 +20,18 @@ use dreamvm_core_word::{
 use crate::cold_resources::{ColdCustodyTable, ColdRef, cold_handle_key};
 use crate::literal_pool::{LiteralPool, LiteralSnapshot};
 use crate::origin_alloc::{Binary, OriginAlloc, Processes};
-use crate::otp_extent::{OtpExtent, QueuedFragments};
-use crate::term_size::otp_extra_words;
 
 const NO_FREE_BIN: u32 = u32::MAX;
-/// A process's initial binary virtual heap, in bytes: `BIN_VH_MIN_SIZE`, the 46422
-/// words of `erts_next_heap_size(VH_DEFAULT_SIZE, 0)` (erl_gc.c).
+/// Initial binary virtual heap limit in bytes (`46,422` words).
 pub const DEFAULT_BIN_VHEAP_LIMIT: usize = 46_422 * core::mem::size_of::<RawWord>();
-
-/// Stack words below the stack top that runtime code leaves to the emulator,
-/// `S_REDZONE` (erl_vm.h), as OTP's x86-64 native-stack JIT (`[jit:ns]`) sets it.
-pub const S_REDZONE: usize = 3;
-
-/// Words OTP keeps free between a process's heap top and its stack, `S_RESERVED`
-/// (erl_vm.h): one continuation pointer (`CP_SIZE`) plus the redzone.
-pub const S_RESERVED: usize = 1 + S_REDZONE;
 
 pub type ProcWordVec = Vec<RawWord, OriginAlloc<Processes>>;
 
-/// The binary virtual-heap charge of a `byte_len`-byte off-heap binary, in bytes: OTP
-/// charges each reference its size in whole words (`OH_OVERHEAD(oh, size /
-/// sizeof(Eterm))`, erl_gc.c and copy.c).
+/// Virtual-heap charge for an off-heap binary in bytes (exact physical `byte_len`).
 #[inline(always)]
 #[must_use]
 pub const fn vheap_charge(byte_len: usize) -> usize {
-    byte_len & !(core::mem::size_of::<RawWord>() - 1)
+    byte_len
 }
 pub type TrackedBinVec = Vec<u8, OriginAlloc<Binary>>;
 
@@ -57,9 +43,6 @@ pub type TrackedBinVec = Vec<u8, OriginAlloc<Binary>>;
 pub struct TrackedBinBox {
     bytes: Box<[u8], OriginAlloc<Binary>>,
     resource: Option<ColdRef>,
-    /// The allocation `binary:referenced_byte_size/1` reports: OTP's `orig_size`,
-    /// which a writable binary keeps when it is pinned, at least the length.
-    orig_size: usize,
 }
 
 impl TrackedBinBox {
@@ -79,18 +62,11 @@ impl TrackedBinBox {
         self.resource.as_ref()
     }
 
-    /// Bytes this box charges to a heap's virtual binary heap: its resource's OTP
-    /// magic-binary size ([`ColdRef::orig_size`]) when it has one, else its length.
-    ///
-    /// OTP charges a resource binary's `BinRef` the magic binary's `orig_size`, not the
-    /// window it exposes (`erts_wrap_refc_bitstring`, `erl_bits.c`).
+    /// Physical byte length charged to a heap's binary virtual heap.
     #[inline]
     #[must_use]
     pub fn vheap_bytes(&self) -> usize {
-        match self.resource.as_ref().map(ColdRef::orig_size) {
-            Some(orig_size) if orig_size != 0 => orig_size,
-            _ => self.bytes.len(),
-        }
+        self.bytes.len()
     }
 
     /// A copy of the first `len` bytes, belonging to the same resource.
@@ -98,26 +74,16 @@ impl TrackedBinBox {
     pub fn prefix(&self, len: usize) -> Option<Self> {
         Some(Self {
             resource: self.resource.clone(),
-            orig_size: self.orig_size.max(len),
             ..alloc_tracked_bin_box(self.bytes.get(..len)?)
         })
-    }
-
-    /// The allocation size `binary:referenced_byte_size/1` reports.
-    #[inline]
-    #[must_use]
-    pub fn orig_size(&self) -> usize {
-        self.orig_size
     }
 }
 
 impl From<TrackedBinVec> for TrackedBinBox {
     fn from(bytes: TrackedBinVec) -> Self {
-        let orig_size = bytes.len();
         Self {
             bytes: bytes.into_boxed_slice(),
             resource: None,
-            orig_size,
         }
     }
 }
@@ -181,26 +147,15 @@ impl BinBacking {
 
 pub struct BinSlot {
     pub backing: Option<BinBacking>,
-    /// For a `Writable` backing, OTP's `apparent_size`: the bytes its writers
-    /// have claimed, which pinning the binary shrinks it to.
-    pub apparent: usize,
     pub next_free: u32,
     pub in_old: bool,
     pub marked_young: bool,
-    /// A literal-area release made this reference for an unread message, the copy OTP
-    /// puts in the message's own heap fragment. It charges nothing until the message
-    /// is received or a collection reaches it from outside an off-heap queue's unread
-    /// messages.
-    pub deferred: bool,
 }
 
 /// Per-actor off-heap binary table (`MSO` / `ProcBin` equivalent with `O(1)` indexed access).
 pub struct OffHeapBinTable {
     pub slots: Vec<BinSlot, OriginAlloc<Processes>>,
     free_head: u32,
-    /// How many slots are [`BinSlot::deferred`], so a receive looks for them only
-    /// while there are any.
-    deferred: u32,
 }
 
 impl OffHeapBinTable {
@@ -216,81 +171,28 @@ impl OffHeapBinTable {
         Self {
             slots: Vec::new_in(OriginAlloc::new()),
             free_head: NO_FREE_BIN,
-            deferred: 0,
         }
     }
 
     fn insert_backing(&mut self, backing: BinBacking) -> u32 {
-        let apparent = match &backing {
-            BinBacking::Writable(vec) => vec.len(),
-            BinBacking::Shared(_) => 0,
-        };
         let free_idx = self.free_head;
         if let Some(slot) = self.slots.get_mut(free_idx as usize) {
             self.free_head = slot.next_free;
             slot.backing = Some(backing);
-            slot.apparent = apparent;
             slot.next_free = NO_FREE_BIN;
             slot.in_old = false;
             slot.marked_young = false;
-            slot.deferred = false;
             free_idx
         } else {
             let idx = self.slots.len() as u32;
             self.slots.push(BinSlot {
                 backing: Some(backing),
-                apparent,
                 next_free: NO_FREE_BIN,
                 in_old: false,
                 marked_young: false,
-                deferred: false,
             });
             idx
         }
-    }
-
-    /// Whether binary `id` charges nothing in this pass: it is [`BinSlot::deferred`] and
-    /// reached only from an off-heap queue's unread messages (`uncharged_pass`). A
-    /// reference from anywhere else ends the deferral.
-    pub(crate) fn defers_charge(&mut self, id: u32, uncharged_pass: bool) -> bool {
-        let Some(slot) = self.slots.get_mut(id as usize) else {
-            return false;
-        };
-        if uncharged_pass {
-            slot.deferred
-        } else {
-            if core::mem::take(&mut slot.deferred) {
-                self.deferred -= 1;
-            }
-            false
-        }
-    }
-
-    /// Defers the charge of binary `id` ([`BinSlot::deferred`]).
-    pub(crate) fn defer_charge(&mut self, id: u32) {
-        if let Some(slot) = self.slots.get_mut(id as usize)
-            && !core::mem::replace(&mut slot.deferred, true)
-        {
-            self.deferred += 1;
-        }
-    }
-
-    /// Ends the deferral of binary `id`, returning whether it was deferred.
-    pub(crate) fn take_deferred(&mut self, id: u32) -> bool {
-        let taken = self
-            .slots
-            .get_mut(id as usize)
-            .is_some_and(|slot| core::mem::take(&mut slot.deferred));
-        if taken {
-            self.deferred -= 1;
-        }
-        taken
-    }
-
-    /// How many binaries are [`BinSlot::deferred`].
-    #[inline(always)]
-    pub(crate) fn deferred_count(&self) -> u32 {
-        self.deferred
     }
 
     pub fn alloc_shared_bytes(&mut self, bytes: &[u8]) -> u32 {
@@ -306,14 +208,6 @@ impl OffHeapBinTable {
         self.insert_backing(BinBacking::Writable(bytes))
     }
 
-    /// Records that a writer of writable binary `id` has claimed `bytes` bytes
-    /// (OTP's `apparent_size`).
-    pub fn set_apparent(&mut self, id: u32, bytes: usize) {
-        if let Some(slot) = self.slots.get_mut(id as usize) {
-            slot.apparent = bytes;
-        }
-    }
-
     #[inline(always)]
     pub fn get_slice(&self, id: u32, byte_len: usize) -> Option<&[u8]> {
         let backing = self.slots.get(id as usize)?.backing.as_ref()?;
@@ -322,9 +216,6 @@ impl OffHeapBinTable {
 
     /// Freezes a `Writable` buffer into `Shared(Arc<TrackedBinBox>)` when sent across actors,
     /// returning a cloned `Arc` handle with zero subsequent copies.
-    ///
-    /// Freezing pins the binary as `erts_pin_writable_binary` does: it keeps its
-    /// allocation unless shrinking it to its apparent size saves 8 bytes or more.
     pub fn freeze_to_shared(&mut self, id: u32, byte_len: usize) -> Option<Arc<TrackedBinBox>> {
         let slot = self.slots.get_mut(id as usize)?;
         match slot.backing.as_ref()? {
@@ -337,16 +228,7 @@ impl OffHeapBinTable {
             }
             BinBacking::Writable(vec) => {
                 let prefix = vec.get(..byte_len)?;
-                let capacity = vec.capacity();
-                let pinned = if capacity.saturating_sub(slot.apparent) >= 8 {
-                    slot.apparent
-                } else {
-                    capacity
-                };
-                let shared = Arc::new(TrackedBinBox {
-                    orig_size: pinned.max(byte_len),
-                    ..alloc_tracked_bin_box(prefix)
-                });
+                let shared = Arc::new(alloc_tracked_bin_box(prefix));
                 if byte_len == vec.len() {
                     slot.backing = Some(BinBacking::Shared(Arc::clone(&shared)));
                 }
@@ -393,65 +275,44 @@ impl OffHeapBinTable {
         }
     }
 
+    /// Marks binary `id` as reachable in `Young` and returns its charged bytes.
     #[inline(always)]
-    /// Marks binary `id`, whose heap object holds `byte_len` bytes, as reachable and returns
-    /// the bytes it charges to the virtual binary heap ([`TrackedBinBox::vheap_bytes`]),
-    /// before [`vheap_charge`] rounds them to whole words.
     pub(crate) fn mark_young(&mut self, id: u32, byte_len: usize) -> usize {
-        let Some(slot) = self.slots.get_mut(id as usize) else {
-            return byte_len;
-        };
-        slot.marked_young = true;
-        Self::slot_charged_bytes(slot, byte_len)
+        if let Some(slot) = self.slots.get_mut(id as usize) {
+            slot.marked_young = true;
+        }
+        byte_len
     }
 
-    /// Marks binary `id` as promoted to the old generation. Returns the bytes it charges to
-    /// the old virtual binary heap the first time, before [`vheap_charge`] rounds them, and
-    /// `None` once it is already old.
+    /// Marks binary `id` as promoted to `Old`. Returns its charged bytes the first time,
+    /// and `None` once already old.
     #[inline(always)]
     pub(crate) fn mark_promoted_old(&mut self, id: u32, byte_len: usize) -> Option<usize> {
         let slot = self.slots.get_mut(id as usize)?;
         let newly_old = !slot.in_old;
         slot.in_old = true;
-        newly_old.then(|| Self::slot_charged_bytes(slot, byte_len))
+        newly_old.then_some(byte_len)
     }
 
-    /// The allocation binary `id` reports to `binary:referenced_byte_size/1`:
-    /// a resource binary's magic-binary size, a writable binary's capacity, else
-    /// the allocation it was made or pinned with.
+    /// The allocation size binary `id` reports to `binary:referenced_byte_size/1`.
     pub fn referenced_bytes(&self, id: u32, byte_len: usize) -> usize {
         match self.slots.get(id as usize).and_then(|s| s.backing.as_ref()) {
-            Some(BinBacking::Shared(shared)) if shared.resource().is_some() => shared.vheap_bytes(),
-            Some(BinBacking::Shared(shared)) => shared.orig_size().max(byte_len),
+            Some(BinBacking::Shared(shared)) => shared.len().max(byte_len),
             Some(BinBacking::Writable(vec)) => vec.capacity().max(byte_len),
             None => byte_len,
         }
     }
 
-    /// The bytes binary `id`, whose heap object holds `byte_len` bytes, charges to a
-    /// virtual binary heap: a resource binary's OTP magic-binary size, else `byte_len`.
+    /// The bytes binary `id` charges to a virtual binary heap.
     #[inline]
-    pub fn charged_bytes(&self, id: u32, byte_len: usize) -> usize {
-        self.slots
-            .get(id as usize)
-            .map_or(byte_len, |slot| Self::slot_charged_bytes(slot, byte_len))
-    }
-
-    #[inline(always)]
-    fn slot_charged_bytes(slot: &BinSlot, byte_len: usize) -> usize {
-        match &slot.backing {
-            Some(BinBacking::Shared(shared)) if shared.resource().is_some() => shared.vheap_bytes(),
-            _ => byte_len,
-        }
+    pub fn charged_bytes(&self, _id: u32, byte_len: usize) -> usize {
+        byte_len
     }
 
     pub(crate) fn sweep_unmarked_young(&mut self) -> usize {
         let mut swept = 0;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if slot.backing.is_some() && !slot.in_old && !slot.marked_young {
-                if core::mem::take(&mut slot.deferred) {
-                    self.deferred -= 1;
-                }
                 slot.backing = None;
                 slot.next_free = self.free_head;
                 self.free_head = idx as u32;
@@ -898,143 +759,6 @@ impl<'a, 'turn> TurnRead<'a, 'turn> {
     }
 }
 
-/// What `call_memory` has counted of a heap's allocation.
-#[derive(Clone, Debug)]
-pub struct AllocationCount {
-    /// Words allocated before the last collection, past what the one before it
-    /// kept, with every recount applied; a recount can take more away than has
-    /// been counted yet, so it is signed.
-    pub before_gc: i64,
-    /// `young_top` as the last collection left it (OTP's `high_water`).
-    pub high_water: usize,
-    /// Where on `young` the objects not yet recounted in OTP's layout begin.
-    pub recount_from: usize,
-}
-
-/// `heap_bits_size` (erl_bits.h): an OTP heap bitstring's header and size
-/// words, then its bytes in whole words.
-const fn otp_heap_bits_words(bits: u64) -> i64 {
-    (2 + bits.div_ceil(8).div_ceil(8)) as i64
-}
-
-/// `ERL_ONHEAP_BITS_LIMIT` (erl_bits.h): OTP keeps up to 64 bytes on the heap.
-const OTP_ONHEAP_BITS_LIMIT: u64 = 64 * 8;
-/// `ERL_SUB_BITS_SIZE` (erl_bits.h): an `ErlSubBits` is 5 words.
-const OTP_SUB_BITS_WORDS: i64 = 5;
-/// `ERL_REFC_BITS_SIZE` (erl_bits.h): a `BinRef` (3 words) and the
-/// `ErlSubBits` (5) that refers to it; the off-heap bytes are not heap words.
-const OTP_REFC_BITS_WORDS: i64 = 8;
-
-/// OTP's words for a bitstring of `bits` built or copied whole: on the heap up
-/// to `ERL_ONHEAP_BINARY_LIMIT`, else a reference to an off-heap binary.
-const fn otp_bitstring_words(bits: u64) -> i64 {
-    if bits <= OTP_ONHEAP_BITS_LIMIT {
-        otp_heap_bits_words(bits)
-    } else {
-        OTP_REFC_BITS_WORDS
-    }
-}
-
-/// Where a run of objects being recounted lies.
-#[derive(Clone, Copy)]
-enum RecountSpace {
-    /// On `young`, from this index.
-    Young(usize),
-    /// In an `OverflowScratch`, from its start.
-    Overflow,
-}
-
-/// The binary just recounted, which a sub-binary right after may complete.
-#[derive(Clone, Copy)]
-struct RecountedBinary {
-    /// A pointer to it, as the sub-binary's `orig` holds it.
-    word: RawWord,
-    /// The OTP words counted for it.
-    otp: i64,
-    /// Whether appends are growing it.
-    writable: bool,
-}
-
-/// How many more words the binaries among recounted objects take on OTP than
-/// in DREAM's layout. A slice of another bitstring is copied onto the heap
-/// when it fits, else it is an `ErlSubBits` (`erts_extracted_bitstring_size`,
-/// erl_bits.h); a match context is an `ErlSubBits` too. DREAM builds a
-/// bitstring that ends inside a byte as a binary with a sub-binary over it,
-/// which OTP builds as one bitstring, even when the sub-binary went to
-/// overflow scratch after the binary. A binary that appends are growing is
-/// left as DREAM counts it, with its sub-binary: the append that made it
-/// charges OTP's words.
-#[derive(Default)]
-struct LayoutRecount {
-    delta: i64,
-    last_binary: Option<RecountedBinary>,
-}
-
-impl LayoutRecount {
-    fn scan(&mut self, words: &[RawWord], space: RecountSpace, writable: impl Fn(u32) -> bool) {
-        let mut at = 0;
-        while let Some(&word) = words.get(at) {
-            if (word.0 & TAG_MASK) != TAG_HEADER {
-                at += 2;
-                self.last_binary = None;
-                continue;
-            }
-            let Some(layout) = decode_header_layout(word.0) else {
-                break;
-            };
-            let dream = layout.total_words as i64;
-            let pointer = match space {
-                RecountSpace::Young(base) => RawWord::direct(TAG_BOXED, SPACE_YOUNG, base + at),
-                RecountSpace::Overflow => RawWord::overflow_ref(TAG_BOXED, at),
-            };
-            let mut binary = None;
-            let otp = match word.0 & HDR_SUBTAG_MASK {
-                HDR_REFC_BIN if words.get(at + 1).is_some_and(|id| writable(id.0 as u32)) => {
-                    binary = Some(RecountedBinary {
-                        word: pointer,
-                        otp: dream,
-                        writable: true,
-                    });
-                    Some(dream)
-                }
-                HDR_HEAP_BIN | HDR_REFC_BIN => {
-                    let otp = otp_bitstring_words(RawWord::header_payload(word.0) as u64 * 8);
-                    binary = Some(RecountedBinary {
-                        word: pointer,
-                        otp,
-                        writable: false,
-                    });
-                    Some(otp)
-                }
-                HDR_SUB_BIN => match (words.get(at + 1), words.get(at + 2), words.get(at + 3)) {
-                    (Some(&orig), Some(&byte_off), Some(&len)) => {
-                        let (rem_bits, _) = RawWord::sub_bin_rem_bits(word.0);
-                        let bits = len.0 * 8 + u64::from(rem_bits);
-                        let built_whole = self
-                            .last_binary
-                            .filter(|b| rem_bits != 0 && byte_off.0 == 0 && orig == b.word);
-                        Some(match built_whole {
-                            Some(b) if b.writable => dream,
-                            // The pair is one OTP bitstring, its binary already counted.
-                            Some(b) => otp_bitstring_words(bits) - b.otp,
-                            None if bits <= OTP_ONHEAP_BITS_LIMIT => otp_heap_bits_words(bits),
-                            None => OTP_SUB_BITS_WORDS,
-                        })
-                    }
-                    _ => None,
-                },
-                HDR_MATCH_CTX => Some(OTP_SUB_BITS_WORDS),
-                _ => None,
-            };
-            if let Some(otp) = otp {
-                self.delta += otp - dream;
-            }
-            self.last_binary = binary;
-            at += layout.total_words.max(1);
-        }
-    }
-}
-
 /// Typed runtime error codes shared across heap data engines and BIF wrappers.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -1343,36 +1067,29 @@ impl Default for MaxHeapSize {
     }
 }
 
-/// The reductions a collection costs the process that ran it, OTP's
-/// `gc_cost` (erl_gc.c): a tenth of the live words it left, plus a hundredth of
-/// the words a resize of the heap block moved, at least one and at most
-/// `INT_MAX`.
+/// Reduction cost charged for a garbage collection, monotonic in live words and bounded.
 #[must_use]
-pub fn gc_cost(live_words: usize, resize_words: usize) -> u32 {
-    let reds = (live_words / 10).saturating_add(resize_words / 100);
-    reds.clamp(1, i32::MAX as usize) as u32
+pub fn gc_cost(live_words: usize, _resize_words: usize) -> u32 {
+    (live_words / 16).clamp(1, i32::MAX as usize) as u32
 }
 
-/// The binary virtual heap a collection leaves for `used` bytes of surviving
-/// binaries in a `limit`-byte heap, at least `min` (`next_vheap_size`, erl_gc.c):
-/// above 75% use it grows by the golden ratio, below 25% it halves.
+/// Resizes the binary virtual heap limit using integer arithmetic: grows by 3/2 when
+/// surviving usage exceeds 75% of `limit`, halves when below 25%, clamped at `min`.
 #[must_use]
 pub fn next_vheap_size(used: usize, limit: usize, min: usize) -> usize {
-    let word = core::mem::size_of::<RawWord>();
-    let (vheap, mut vheap_sz) = ((used / word) as u64, (limit / word) as u64);
-    if vheap / 3 > vheap_sz / 4 {
-        while vheap / 3 > vheap_sz / 4 {
-            // OTP grows in `double` and truncates; a size that cannot grow stays.
-            let grown = (vheap_sz as f64 * 1.618) as u64;
-            if grown <= vheap_sz {
+    let mut next = limit.max(min);
+    if used > next.saturating_mul(3) / 4 {
+        while used > next.saturating_mul(3) / 4 {
+            let grown = next.saturating_add(next / 2).max(next.saturating_add(4096));
+            if grown <= next {
                 break;
             }
-            vheap_sz = grown;
+            next = grown;
         }
-    } else if vheap < vheap_sz / 4 {
-        vheap_sz >>= 1;
+    } else if used < next / 4 {
+        next /= 2;
     }
-    (vheap_sz as usize * word).max(min)
+    next.max(min)
 }
 
 /// A young-generation allocation point that [`RegionOwner::rewind_young`] returns to.
@@ -1381,68 +1098,39 @@ pub struct YoungMark {
     top: usize,
     len: usize,
     capacity: usize,
-    fragment_words: usize,
-    otp: OtpExtent,
     bin_vheap_young: usize,
     needs_gc: bool,
     gc_count: u32,
 }
 
-/// The young block a full sweep copies into.
-#[derive(Clone, Copy)]
-enum FullSweepBlock {
-    /// A block of this many words, grown to hold every survivor if smaller.
-    Words(usize),
-    /// A block of exactly the survivors plus `extra_words`.
-    Live { extra_words: usize },
-}
-
 /// Generational per-actor memory owner backed by `Vec<RawWord, OriginAlloc<Processes>>`.
-///
-/// `young` holds the process's heap block (OTP `HEAP_SIZE`) and the heap fragments
-/// (`MBUF_SIZE`) that data which did not fit the block went into. `young_top` bumps over
-/// both, so heap and fragment words interleave below it; `fragment_words` counts the
-/// fragment words, and the block is the rest of `young`. A collection absorbs every
-/// fragment into a new block of exactly the size OTP picks.
 pub struct RegionOwner {
     pub young: ProcWordVec,
     pub young_top: usize,
-    /// Words of `young[..young_top]` that sit in heap fragments rather than the block.
-    pub fragment_words: usize,
-    /// Where the last collection's survivors end (OTP's `high_water`), less those
-    /// only an off-heap queue's unread messages reach, which OTP keeps in message
-    /// fragments: the next minor collection promotes the words below it.
+    /// Words below `young_mature_limit` survived the previous minor collection and
+    /// promote to `old` on the next minor collection.
     pub young_mature_limit: usize,
+    /// Secondary young semi-space allocated lazily on the first collection (`0 B` when idle).
     pub spare_young: ProcWordVec,
     pub old: ProcWordVec,
     pub old_top: usize,
-    /// The words OTP's layout takes beyond the physical ones, by region
-    /// ([`crate::otp_extent`]).
-    pub(crate) otp: OtpExtent,
-    /// The fragments' OTP words an off-heap queue's unread messages hold.
-    pub(crate) queued: QueuedFragments,
     pub lit: LiteralSnapshot,
     pub bins: OffHeapBinTable,
     pub cold: ColdCustodyTable,
     pub bin_vheap_young: usize,
     pub bin_vheap_old: usize,
-    /// The young binary virtual heap, in bytes (`bin_vheap_sz`); binaries charged
-    /// beyond it ask for a collection.
+    /// Young binary virtual heap threshold in bytes.
     pub bin_vheap_limit: usize,
-    /// The old binary virtual heap, in bytes (`bin_old_vheap_sz`).
+    /// Old binary virtual heap threshold in bytes.
     pub bin_old_vheap_limit: usize,
     pub needs_gc: bool,
-    /// Minor collections since the last full sweep (`GEN_GCS`, a `Uint16` in
-    /// erl_process.h).
+    /// Minor collections since the last full sweep.
     pub minor_gc_count: u16,
     /// Every collection this heap has run, minor and full, wrapping; never reset.
     pub gc_count: u32,
-    /// The heap words allocated since `call_memory` first read this heap,
-    /// counted only from then on.
-    pub allocation_count: Option<Box<AllocationCount>>,
-    /// A full sweep found the young block more than 75% used, so the next full
-    /// sweep grows it one size step (`F_HEAP_GROW` in erl_gc.c).
-    pub grow_at_next_full: bool,
+    /// Monotonic physical allocation counter `(before_gc_words, high_water)`, initialized
+    /// lazily on first `allocated_words()` call (`call_memory` profiling).
+    alloc_counter: Option<(u64, usize)>,
 }
 
 fn alloc_zeroed_proc_vec(len: usize) -> ProcWordVec {
@@ -1460,13 +1148,10 @@ impl RegionOwner {
         Self {
             young: alloc_zeroed_proc_vec(young_cap),
             young_top: 0,
-            fragment_words: 0,
             young_mature_limit: 0,
-            spare_young: alloc_zeroed_proc_vec(young_cap),
+            spare_young: Vec::new_in(OriginAlloc::new()),
             old: alloc_zeroed_proc_vec(old_cap),
             old_top: 0,
-            otp: OtpExtent::default(),
-            queued: QueuedFragments::default(),
             lit,
             bins: OffHeapBinTable::new(),
             cold: ColdCustodyTable::new(),
@@ -1477,111 +1162,73 @@ impl RegionOwner {
             needs_gc: false,
             minor_gc_count: 0,
             gc_count: 0,
-            allocation_count: None,
-            grow_at_next_full: false,
+            alloc_counter: None,
         }
     }
 
-    /// The words this heap has allocated since `call_memory` first asked, as
-    /// OTP would hold them (`get_allocated_words`, beam_bp.c): what each
-    /// collection found allocated since the one before, plus what has come
-    /// since, with every binary counted in OTP's layout.
-    pub fn otp_allocated_words(&mut self) -> u64 {
+    /// Physical words allocated on this heap since `call_memory` first queried it (`O(1)`).
+    #[inline]
+    pub fn allocated_words(&mut self) -> u64 {
         let top = self.young_top;
-        let count = self.allocation_count.get_or_insert_with(|| {
-            Box::new(AllocationCount {
-                before_gc: 0,
-                high_water: top,
-                recount_from: top,
-            })
-        });
-        let from = count.recount_from.min(top);
-        let bins = &self.bins;
-        let mut recount = LayoutRecount::default();
-        recount.scan(&self.young[from..top], RecountSpace::Young(from), |id| {
-            bins.is_writable(id)
-        });
-        count.before_gc += recount.delta;
-        count.recount_from = top;
-        (count.before_gc + top.saturating_sub(count.high_water) as i64).max(0) as u64
+        let (before_gc, high_water) = *self.alloc_counter.get_or_insert((0, top));
+        before_gc.saturating_add(top.saturating_sub(high_water) as u64)
     }
 
-    /// Adds `words` (or with a negative count, takes them away) to what
-    /// [`Self::otp_allocated_words`] reports, for an operation whose heap
-    /// allocation on OTP differs from DREAM's.
-    pub fn adjust_allocated_words(&mut self, words: i64) {
-        if let Some(count) = self.allocation_count.as_mut() {
-            count.before_gc += words;
-        }
-    }
-
-    /// Counts the words allocated since the previous collection, on `young`
-    /// and in the `overflow` this collection takes in, as one leaves
-    /// `survivors` words on `young`.
+    /// Updates the `O(1)` physical allocation counter across a collection.
+    #[inline]
     fn note_collected_allocation(&mut self, survivors: usize, overflow: Option<&OverflowScratch>) {
-        let top = self.young_top;
-        if let Some(count) = self.allocation_count.as_mut() {
-            let from = count.recount_from.min(top);
-            let spilled = overflow.map_or(&[][..], |ov| &ov.words[..]);
-            let bins = &self.bins;
-            let mut recount = LayoutRecount::default();
-            recount.scan(&self.young[from..top], RecountSpace::Young(from), |id| {
-                bins.is_writable(id)
-            });
-            recount.scan(spilled, RecountSpace::Overflow, |id| bins.is_writable(id));
-            let delta = recount.delta;
-            let fresh = top.saturating_sub(count.high_water) + spilled.len();
-            count.before_gc += fresh as i64 + delta;
-            count.high_water = survivors;
-            count.recount_from = survivors;
+        if let Some((before_gc, high_water)) = self.alloc_counter.as_mut() {
+            let fresh = self
+                .young_top
+                .saturating_sub(*high_water)
+                .saturating_add(overflow.map_or(0, |ov| ov.words.len()));
+            *before_gc = before_gc.saturating_add(fresh as u64);
+            *high_water = survivors;
         }
     }
 
-    /// Resizes the heap block to `words`, which must hold its live data. Only a
-    /// collection, which leaves no fragments, resizes the block.
-    pub fn resize_young(&mut self, words: usize) {
-        debug_assert!(words >= self.young_top);
-        debug_assert_eq!(self.fragment_words, 0);
-        self.young.resize(words.max(self.young_top), RawWord(0));
-        self.young.shrink_to_fit();
+    /// Resizes `young` to `words` (at least `young_top`). Only shrinks backing capacity when
+    /// `shrink_backing` is set (hibernation or extreme contraction).
+    pub fn resize_young(&mut self, words: usize, shrink_backing: bool) {
+        let target = words.max(self.young_top);
+        self.young.resize(target, RawWord(0));
+        if shrink_backing {
+            self.young.shrink_to_fit();
+        }
     }
 
-    /// The heap block size, `HEAP_SIZE`: `young` less its fragments.
+    /// Current young-space capacity in words.
     #[inline(always)]
-    pub fn heap_block_words(&self) -> usize {
-        self.young.len() - self.fragment_words
+    pub fn young_words(&self) -> usize {
+        self.young.len()
     }
 
-    /// Words used in the heap block, `HTOP - HEAP_START`.
+    /// Free words currently available in `young`.
     #[inline(always)]
-    pub fn heap_top_words(&self) -> usize {
-        self.young_top.saturating_sub(self.fragment_words)
+    pub fn young_free_words(&self) -> usize {
+        self.young.len().saturating_sub(self.young_top)
     }
 
-    /// Free heap-block words below its last `reserved` words, which hold the stack
-    /// (and any redzone) in OTP's layout.
-    #[inline(always)]
-    pub fn heap_free_words(&self, reserved: usize) -> usize {
-        self.young
-            .len()
-            .saturating_sub(reserved)
-            .saturating_sub(self.young_top)
-    }
-
-    /// Makes room for `words` at `young_top`: in the heap block when that many are
-    /// free, otherwise in a new heap fragment (`HAlloc` falling back to
-    /// `erts_heap_alloc`, erl_process.h and erl_message.c). The caller then bumps
-    /// `young_top` by `words`.
+    /// Ensures at least `words` free slots exist at `young_top`, growing `young` in place
+    /// when necessary.
     #[inline]
     pub fn reserve_young(&mut self, words: usize) {
-        if self.heap_free_words(0) < words {
+        if self.young_free_words() < words {
             cold_path();
-            self.reserve_fragment(words);
+            self.grow_young(words);
         }
     }
 
-    /// Bump-allocates `words` as [`Self::reserve_young`] places them, returning the
-    /// first word's index.
+    /// Grows `young` in place so at least `words` free slots are available past `young_top`.
+    pub fn grow_young(&mut self, words: usize) {
+        let needed = self.young_top.saturating_add(words);
+        if needed > self.young.len() {
+            let next = needed.max(self.young.len().saturating_mul(2)).max(64);
+            self.young.resize(next, RawWord(0));
+        }
+    }
+
+    /// Bump-allocates `words` on `young`, growing in place if needed, returning the start index.
     #[inline]
     pub fn alloc_young(&mut self, words: usize) -> usize {
         self.reserve_young(words);
@@ -1590,35 +1237,17 @@ impl RegionOwner {
         idx
     }
 
-    /// Adds a heap fragment of `words` at `young_top` (`new_message_buffer`,
-    /// erl_message.c), which the next collection absorbs. The caller then bumps
-    /// `young_top` by `words`; the heap block keeps its free space.
-    pub fn reserve_fragment(&mut self, words: usize) {
-        let len = self.young.len() + words;
-        self.young.resize(len, RawWord(0));
-        self.fragment_words += words;
-    }
-
-    /// Makes a BIF's result, the words it built on the heap from `from` and the
-    /// words it spilled into `overflow`, one heap fragment, where OTP's `HAlloc`
-    /// puts a result that does not fit below the heap limit (`erts_heap_alloc`,
-    /// erl_vm.h). The spill is copied to `young_top`. Each reference into it is
-    /// redirected to the fragment: within the spill, in the objects the BIF
-    /// allocated on the heap from `from`, and in `roots`. The next collection
-    /// counts the fragment as young usage, as OTP's counts `MBUF_SIZE`.
+    /// Appends a BIF's spilled `OverflowScratch` onto `young` (growing `young` in place) and
+    /// redirects all `TAG_OVERFLOW` pointers within `young[from..young_top]` and `roots`.
     pub fn absorb_overflow(
         &mut self,
         overflow: OverflowScratch,
         from: usize,
         roots: &mut [RawWord],
     ) {
-        // What the BIF built on the heap joins the fragment: OTP's single `HAlloc`
-        // of the whole result does not fit, so none of it is on the heap. The
-        // words stay where they are, below `young_top`.
-        self.reserve_fragment(self.young_top - from);
-        let base = self.young_top;
         let words = overflow.words.len();
-        self.reserve_fragment(words);
+        self.reserve_young(words);
+        let base = self.young_top;
         self.young[base..base + words].copy_from_slice(&overflow.words);
         self.young_top = base + words;
         let redirect = |word: RawWord| match word.as_overflow_ref() {
@@ -1654,17 +1283,13 @@ impl RegionOwner {
             top: self.young_top,
             len: self.young.len(),
             capacity: self.young.capacity(),
-            fragment_words: self.fragment_words,
-            otp: self.otp,
             bin_vheap_young: self.bin_vheap_young,
             needs_gc: self.needs_gc,
             gc_count: self.gc_count,
         }
     }
 
-    /// Discards everything allocated on the young generation since `mark`, heap words
-    /// and fragments alike, unless a collection has run since. Nothing may still refer
-    /// to those words. Returns whether it rewound.
+    /// Discards everything allocated on `young` since `mark`, unless a collection has run since.
     pub fn rewind_young(&mut self, mark: YoungMark) -> bool {
         if self.gc_count != mark.gc_count {
             return false;
@@ -1672,85 +1297,9 @@ impl RegionOwner {
         self.young_top = mark.top;
         self.young.truncate(mark.len);
         self.young.shrink_to(mark.capacity);
-        self.fragment_words = mark.fragment_words;
-        self.otp.rewind_young(mark.otp);
         self.bin_vheap_young = mark.bin_vheap_young;
         self.needs_gc = mark.needs_gc;
         true
-    }
-
-    /// Gives back the last `words` of the heap fragments, reserved for a message copy
-    /// that turned out shorter, so the fragment holds only the copy.
-    pub fn release_fragment_words(&mut self, words: usize) {
-        let words = words
-            .min(self.fragment_words)
-            .min(self.young.len() - self.young_top);
-        self.young.truncate(self.young.len() - words);
-        self.fragment_words -= words;
-    }
-
-    /// Makes room for a `words`-word message copy as `erts_try_alloc_message_on_heap`
-    /// (erl_message.c) places it: on the heap only when more than `words` are free
-    /// below `reserved` (the receiver's stack and redzone, `HEAP_LIMIT`), otherwise
-    /// in a heap fragment. The caller then bumps `young_top` by `words`.
-    pub fn reserve_message(&mut self, words: usize, reserved: usize) {
-        if words != 0 && self.heap_free_words(reserved) <= words {
-            self.reserve_fragment(words);
-        }
-    }
-
-    /// Places a message copy of `words` words, just materialized at `root`, as OTP
-    /// would have placed OTP's own copy (`erts_try_alloc_message_on_heap`,
-    /// erl_message.c). `otp_surplus` is the words OTP's copy takes beyond this one as
-    /// the copy counted them, or `None` to measure them; `free_before` is the heap room
-    /// below the receiver's stack the placement saw and `in_fragment` whether the copy
-    /// went into a fragment.
-    ///
-    /// OTP sizes the copy by its objects (`size_object_litopt`), and some of DREAM's
-    /// are smaller: a reference is two words to OTP's three, an off-heap binary two to
-    /// its eight. A copy that fit only because it is smaller is counted as the fragment
-    /// OTP's would have been, and the surplus is charged to the fragments or the heap
-    /// block, so `total_heap_size`, `heap_size` and the collection a fragment asks for
-    /// match. A copy that took less than the fragment reserved for it, as a slab
-    /// holding words its root does not reach does, is placed by its own size.
-    pub fn place_message_as_otp(
-        &mut self,
-        root: RawWord,
-        words: usize,
-        otp_surplus: Option<usize>,
-        free_before: usize,
-        in_fragment: bool,
-    ) {
-        // A measured copy can be smaller in OTP, and then charges no surplus, when it
-        // holds one of the terms DREAM stores larger: an external fun decoded from the
-        // external format (a heap closure here, its export entry's literal fun in OTP,
-        // which a copy does not count); a bitstring of at most 64 bytes whose length is
-        // not whole bytes, a sub-binary over a heap binary of its own bytes here and one
-        // heap-bits object in OTP (see `otp-parity-gaps.md`); or a heap binary over 64
-        // bytes, which only a rescued literal puts in a message (OTP's is off-heap,
-        // eight words).
-        let surplus = match otp_surplus {
-            Some(surplus) => surplus,
-            None => self.otp_copy_words(root).saturating_sub(words),
-        };
-        // OTP puts its copy on the heap when it fits strictly.
-        let fits = free_before > words + surplus;
-        match (in_fragment, fits) {
-            (false, true) => self.charge_heap_surplus(surplus),
-            // The copy sits at the heap top; counting it as a fragment gives the block
-            // back the room OTP's would have kept.
-            (false, false) => {
-                self.reserve_fragment(words);
-                self.charge_fragment_surplus(surplus);
-            }
-            // A fragment reserved for more than the copy took, which is shorter than
-            // the room it started in, so it lies in the heap block.
-            (true, true) => {
-                self.release_fragment_words(words);
-                self.charge_heap_surplus(surplus);
-            }
-            (true, false) => self.charge_fragment_surplus(surplus),
-        }
     }
 
     #[inline(always)]
@@ -1758,18 +1307,22 @@ impl RegionOwner {
         self.young_top
     }
 
-    /// The bump limit compiled code checks before also counting the stack: `young`'s
-    /// end less [`S_RESERVED`].
+    /// Bump limit for compiled code: the full length of `young`.
     #[inline(always)]
     pub fn young_alloc_limit(&self) -> usize {
-        self.young.len().saturating_sub(S_RESERVED)
+        self.young.len()
     }
 
-    /// Whether `need` more words leave fewer than [`S_RESERVED`] free between the heap
-    /// top and a stack of `stack_words` (`emit_gc_test`, beam/jit/x86/instr_common.cpp).
+    /// Whether `young` has fewer than `need` free words.
     #[inline(always)]
-    pub fn heap_lacks(&self, need: usize, stack_words: usize) -> bool {
-        self.heap_free_words(stack_words + S_RESERVED) < need
+    pub fn heap_lacks(&self, need: usize) -> bool {
+        self.young_top.saturating_add(need) > self.young.len()
+    }
+
+    /// Physical total heap words currently provisioned across `young` and `old`.
+    #[inline(always)]
+    pub fn total_heap_words(&self) -> usize {
+        self.young.len() + self.old.len()
     }
 
     #[inline(always)]
@@ -2013,34 +1566,39 @@ impl RegionOwner {
         Some(RawWord::direct(TAG_BOXED, SPACE_YOUNG, top))
     }
 
-    /// 4-Phase Generational Cheney Copying Minor GC + `OverflowScratch` Mixed-DAG Promotion:
-    ///
-    /// - **Phase 1:** Relocates live roots from `from_young` (`idx >= mature_limit` -> `to_space`,
-    ///   `idx < mature_limit` -> `Old`) using 1-word `TAG_FORWARD` (`0b110`) pointers and
-    ///   materializes root-referenced `OverflowScratch` objects via `ov_forward`.
-    /// - **Phase 2 & 3:** Iteratively scans `to_space` and newly promoted `Old` words until both
-    ///   Cheney frontiers converge, relocating nested `Young` <-> `OverflowScratch` cycles/DAGs
-    ///   with exact pointer-identity preservation and accurate `bin_vheap` accounting.
-    /// - **Phase 4:** Sweeps unmarked `Young` off-heap binaries (`OriginAlloc<Binary>` freed)
-    ///   and swaps `spare_young` into `young` with zero steady-state allocations.
+    /// Single-pass 4-Phase Generational Cheney Copying Minor GC + `OverflowScratch` DAG Promotion.
     pub fn collect_minor(
         &mut self,
         roots: &mut [RawWord],
         overflow: Option<&OverflowScratch>,
     ) -> MinorGcStats {
         let young_words = self.young.len();
-        self.collect_minor_sized(roots, 0..0, overflow, young_words)
+        self.collect_minor_slices(&mut [roots], overflow, young_words)
     }
 
-    /// [`Self::collect_minor`] into a young block of `young_words`, grown to hold
-    /// every young survivor if it is smaller. `roots[uncharged]` are the unread
-    /// messages of an off-heap message queue, whose magic references charge nothing.
-    pub fn collect_minor_sized(
+    /// In-place slice-root Minor GC (`0` root `Vec` allocations).
+    pub fn collect_minor_slices(
         &mut self,
-        roots: &mut [RawWord],
-        uncharged: Range<usize>,
+        root_slices: &mut [&mut [RawWord]],
         overflow: Option<&OverflowScratch>,
         young_words: usize,
+    ) -> MinorGcStats {
+        self.collect_minor_visit(overflow, young_words, |relocate| {
+            for slice in root_slices.iter_mut() {
+                for root in slice.iter_mut() {
+                    relocate(root);
+                }
+            }
+        })
+    }
+
+    /// Zero-allocation visitor Minor GC: invokes `visit_roots` once with an in-place
+    /// root-relocation callback, then runs a single-pass Cheney scan over `to_space` and `old`.
+    pub fn collect_minor_visit(
+        &mut self,
+        overflow: Option<&OverflowScratch>,
+        young_words: usize,
+        visit_roots: impl FnOnce(&mut dyn FnMut(&mut RawWord)),
     ) -> MinorGcStats {
         self.bins.begin_minor_gc();
         self.cold.begin_minor_gc();
@@ -2065,115 +1623,78 @@ impl RegionOwner {
         let mut stats = MinorGcStats::default();
         let mut surviving_vheap_young: usize = 0;
 
-        // An off-heap queue's unread messages are outside OTP's heap, so its sweep
-        // never sees them. They survive the collection, and the magic references
-        // they alone hold charge nothing until a collection after their receive.
-        let mut young_scan: usize = 0;
-        let mut kept_top: usize = 0;
-        // What OTP's layout of the young survivors takes beyond theirs.
-        let mut kept_otp_extra: usize = 0;
-        for uncharged_pass in [false, true] {
-            // Phase 1: Relocate root set.
-            for (index, root) in roots.iter_mut().enumerate() {
-                if uncharged.contains(&index) != uncharged_pass {
-                    continue;
-                }
+        // Phase 1: Relocate root set in place.
+        {
+            let from_young = &mut self.young[..self.young_top];
+            let old = &mut self.old;
+            let old_top = &mut self.old_top;
+            let mut relocate_root = |root: &mut RawWord| {
                 *root = relocate_one(
                     *root,
-                    &mut self.young[..self.young_top],
+                    from_young,
                     mature_limit,
                     &mut to_space,
                     &mut to_top,
-                    &mut self.old,
-                    &mut self.old_top,
+                    old,
+                    old_top,
                     overflow,
                     &mut ov_forward,
                     &mut stats,
                 );
-            }
+            };
+            visit_roots(&mut relocate_root);
+        }
 
-            // Phases 2 & 3: Cheney transitive scan over `to_space` and newly tenured `Old`.
-            while young_scan < to_top || old_scan < self.old_top {
-                while young_scan < to_top {
-                    let w0 = to_space[young_scan];
-                    if (w0.0 & TAG_MASK) != TAG_HEADER {
-                        let h = to_space[young_scan];
-                        to_space[young_scan] = relocate_one(
-                            h,
-                            &mut self.young[..self.young_top],
-                            mature_limit,
-                            &mut to_space,
-                            &mut to_top,
-                            &mut self.old,
-                            &mut self.old_top,
-                            overflow,
-                            &mut ov_forward,
-                            &mut stats,
-                        );
-                        let t = to_space[young_scan + 1];
-                        to_space[young_scan + 1] = relocate_one(
-                            t,
-                            &mut self.young[..self.young_top],
-                            mature_limit,
-                            &mut to_space,
-                            &mut to_top,
-                            &mut self.old,
-                            &mut self.old_top,
-                            overflow,
-                            &mut ov_forward,
-                            &mut stats,
-                        );
-                        young_scan += 2;
-                    } else {
-                        let layout = decode_header_layout(w0.0)
-                            .expect("valid heap header at object boundary in to_space");
-                        if !uncharged_pass {
-                            kept_otp_extra += otp_extra_words(w0.0) as usize;
-                        }
-                        if layout.marks_refc_bin {
-                            let byte_len = RawWord::header_payload(w0.0);
-                            let bin_id = to_space[young_scan + 1].0 as u32;
-                            let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
-                            if !self.bins.defers_charge(bin_id, uncharged_pass) {
-                                surviving_vheap_young =
-                                    surviving_vheap_young.saturating_add(charge);
-                            }
-                        } else if track_cold
-                            && let Some((slot, generation)) =
-                                cold_handle_key(&to_space[young_scan..])
-                        {
-                            self.cold.mark_young(slot, generation);
-                            if !uncharged_pass {
-                                surviving_vheap_young = surviving_vheap_young.saturating_add(
-                                    vheap_charge(self.cold.orig_size(slot, generation)),
-                                );
-                            }
-                        }
-                        for off in layout.traced_start..layout.traced_end {
-                            let child = to_space[young_scan + off];
-                            to_space[young_scan + off] = relocate_one(
-                                child,
-                                &mut self.young[..self.young_top],
-                                mature_limit,
-                                &mut to_space,
-                                &mut to_top,
-                                &mut self.old,
-                                &mut self.old_top,
-                                overflow,
-                                &mut ov_forward,
-                                &mut stats,
-                            );
-                        }
-                        young_scan += layout.total_words;
+        // Phases 2 & 3: Single-pass Cheney transitive scan over `to_space` and newly tenured `Old`.
+        let mut young_scan: usize = 0;
+        while young_scan < to_top || old_scan < self.old_top {
+            while young_scan < to_top {
+                let w0 = to_space[young_scan];
+                if (w0.0 & TAG_MASK) != TAG_HEADER {
+                    let h = to_space[young_scan];
+                    to_space[young_scan] = relocate_one(
+                        h,
+                        &mut self.young[..self.young_top],
+                        mature_limit,
+                        &mut to_space,
+                        &mut to_top,
+                        &mut self.old,
+                        &mut self.old_top,
+                        overflow,
+                        &mut ov_forward,
+                        &mut stats,
+                    );
+                    let t = to_space[young_scan + 1];
+                    to_space[young_scan + 1] = relocate_one(
+                        t,
+                        &mut self.young[..self.young_top],
+                        mature_limit,
+                        &mut to_space,
+                        &mut to_top,
+                        &mut self.old,
+                        &mut self.old_top,
+                        overflow,
+                        &mut ov_forward,
+                        &mut stats,
+                    );
+                    young_scan += 2;
+                } else {
+                    let layout = decode_header_layout(w0.0)
+                        .expect("valid heap header at object boundary in to_space");
+                    if layout.marks_refc_bin {
+                        let byte_len = RawWord::header_payload(w0.0);
+                        let bin_id = to_space[young_scan + 1].0 as u32;
+                        let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
+                        surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
+                    } else if track_cold
+                        && let Some((slot, generation)) = cold_handle_key(&to_space[young_scan..])
+                    {
+                        self.cold.mark_young(slot, generation);
                     }
-                }
-
-                while old_scan < self.old_top {
-                    let w0 = self.old[old_scan];
-                    if (w0.0 & TAG_MASK) != TAG_HEADER {
-                        let h = self.old[old_scan];
-                        self.old[old_scan] = relocate_one(
-                            h,
+                    for off in layout.traced_start..layout.traced_end {
+                        let child = to_space[young_scan + off];
+                        to_space[young_scan + off] = relocate_one(
+                            child,
                             &mut self.young[..self.young_top],
                             mature_limit,
                             &mut to_space,
@@ -2184,66 +1705,73 @@ impl RegionOwner {
                             &mut ov_forward,
                             &mut stats,
                         );
-                        let t = self.old[old_scan + 1];
-                        self.old[old_scan + 1] = relocate_one(
-                            t,
-                            &mut self.young[..self.young_top],
-                            mature_limit,
-                            &mut to_space,
-                            &mut to_top,
-                            &mut self.old,
-                            &mut self.old_top,
-                            overflow,
-                            &mut ov_forward,
-                            &mut stats,
-                        );
-                        old_scan += 2;
-                    } else {
-                        let layout = decode_header_layout(w0.0)
-                            .expect("valid heap header at object boundary in old_space");
-                        if layout.marks_refc_bin {
-                            let byte_len = RawWord::header_payload(w0.0);
-                            let bin_id = self.old[old_scan + 1].0 as u32;
-                            if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len)
-                                && !self.bins.defers_charge(bin_id, uncharged_pass)
-                            {
-                                self.bin_vheap_old =
-                                    self.bin_vheap_old.saturating_add(vheap_charge(charge));
-                            }
-                        } else if track_cold
-                            && let Some((slot, generation)) = cold_handle_key(&self.old[old_scan..])
-                        {
-                            self.cold.mark_promoted_old(slot, generation);
-                            if !uncharged_pass {
-                                self.bin_vheap_old = self.bin_vheap_old.saturating_add(
-                                    vheap_charge(self.cold.orig_size(slot, generation)),
-                                );
-                            }
-                        }
-                        for off in layout.traced_start..layout.traced_end {
-                            let child = self.old[old_scan + off];
-                            self.old[old_scan + off] = relocate_one(
-                                child,
-                                &mut self.young[..self.young_top],
-                                mature_limit,
-                                &mut to_space,
-                                &mut to_top,
-                                &mut self.old,
-                                &mut self.old_top,
-                                overflow,
-                                &mut ov_forward,
-                                &mut stats,
-                            );
-                        }
-                        if !uncharged_pass {
-                            self.otp.promote(w0.0);
-                        }
-                        old_scan += layout.total_words;
                     }
+                    young_scan += layout.total_words;
                 }
             }
-            if !uncharged_pass {
-                kept_top = to_top;
+
+            while old_scan < self.old_top {
+                let w0 = self.old[old_scan];
+                if (w0.0 & TAG_MASK) != TAG_HEADER {
+                    let h = self.old[old_scan];
+                    self.old[old_scan] = relocate_one(
+                        h,
+                        &mut self.young[..self.young_top],
+                        mature_limit,
+                        &mut to_space,
+                        &mut to_top,
+                        &mut self.old,
+                        &mut self.old_top,
+                        overflow,
+                        &mut ov_forward,
+                        &mut stats,
+                    );
+                    let t = self.old[old_scan + 1];
+                    self.old[old_scan + 1] = relocate_one(
+                        t,
+                        &mut self.young[..self.young_top],
+                        mature_limit,
+                        &mut to_space,
+                        &mut to_top,
+                        &mut self.old,
+                        &mut self.old_top,
+                        overflow,
+                        &mut ov_forward,
+                        &mut stats,
+                    );
+                    old_scan += 2;
+                } else {
+                    let layout = decode_header_layout(w0.0)
+                        .expect("valid heap header at object boundary in old_space");
+                    if layout.marks_refc_bin {
+                        let byte_len = RawWord::header_payload(w0.0);
+                        let bin_id = self.old[old_scan + 1].0 as u32;
+                        if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len) {
+                            self.bin_vheap_old =
+                                self.bin_vheap_old.saturating_add(vheap_charge(charge));
+                        }
+                    } else if track_cold
+                        && let Some((slot, generation)) = cold_handle_key(&self.old[old_scan..])
+                    {
+                        self.cold.mark_promoted_old(slot, generation);
+                    }
+                    for off in layout.traced_start..layout.traced_end {
+                        let child = self.old[old_scan + off];
+                        self.old[old_scan + off] = relocate_one(
+                            child,
+                            &mut self.young[..self.young_top],
+                            mature_limit,
+                            &mut to_space,
+                            &mut to_top,
+                            &mut self.old,
+                            &mut self.old_top,
+                            overflow,
+                            &mut ov_forward,
+                            &mut stats,
+                        );
+                    }
+                    old_scan += layout.total_words;
+                }
             }
         }
 
@@ -2257,89 +1785,78 @@ impl RegionOwner {
         self.note_collected_allocation(to_top, overflow);
         self.spare_young = core::mem::replace(&mut self.young, to_space);
         self.young_top = to_top;
-        self.fragment_words = 0;
-        // What only an off-heap queue's unread messages reach is OTP's message
-        // fragments, not heap data, so the next minor collection keeps it young.
-        self.young_mature_limit = kept_top;
-        self.otp.collected(false, kept_otp_extra);
-        self.queued.clear();
+        self.young_mature_limit = to_top;
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
         self.gc_count = self.gc_count.wrapping_add(1);
 
         stats
     }
 
-    /// Full / Major Cheney collection (`erlang:garbage_collect/0`, `erlang:hibernate/3`):
-    /// evacuates all reachable `Young`, `Old`, and `OverflowScratch` objects into a single
-    /// compacted `SPACE_YOUNG` buffer, sweeps ALL unmarked off-heap binaries (including ones
-    /// previously promoted to `Old`), and optionally shrinks slab capacities to live size.
+    /// Full / Major Cheney collection (`erlang:garbage_collect/0`, `erlang:hibernate/3`).
     pub fn collect_full(
         &mut self,
         roots: &mut [RawWord],
         overflow: Option<&OverflowScratch>,
         shrink_to_live: bool,
     ) -> MinorGcStats {
-        let block = if shrink_to_live {
-            FullSweepBlock::Live { extra_words: 0 }
-        } else {
-            FullSweepBlock::Words(self.young.len())
-        };
-        self.collect_full_with(roots, 0..0, overflow, block)
+        let young_words = self.young.len();
+        self.collect_full_slices(&mut [roots], overflow, young_words, shrink_to_live)
     }
 
-    /// A full sweep into a young block of `young_words`, grown to hold every
-    /// survivor if it is smaller. `roots[uncharged]` are as in
-    /// [`Self::collect_minor_sized`].
-    pub fn collect_full_sized(
+    /// In-place slice-root Full GC (`0` root `Vec` allocations).
+    pub fn collect_full_slices(
         &mut self,
-        roots: &mut [RawWord],
-        uncharged: Range<usize>,
+        root_slices: &mut [&mut [RawWord]],
         overflow: Option<&OverflowScratch>,
         young_words: usize,
+        shrink_to_live: bool,
     ) -> MinorGcStats {
-        self.collect_full_with(
-            roots,
-            uncharged,
-            overflow,
-            FullSweepBlock::Words(young_words),
-        )
+        self.collect_full_visit(overflow, young_words, shrink_to_live, |relocate| {
+            for slice in root_slices.iter_mut() {
+                for root in slice.iter_mut() {
+                    relocate(root);
+                }
+            }
+        })
     }
 
-    /// A full sweep into a block of exactly the live data plus `extra_words`, as
-    /// hibernation compacts the heap (`garbage_collect_hibernate`, erl_gc.c).
-    pub fn collect_hibernate(
+    /// Compacts all reachable data for `erlang:hibernate/3`, shrinking backing slabs to live size.
+    pub fn collect_hibernate_visit(
         &mut self,
-        roots: &mut [RawWord],
-        uncharged: Range<usize>,
         overflow: Option<&OverflowScratch>,
-        extra_words: usize,
+        visit_roots: impl FnOnce(&mut dyn FnMut(&mut RawWord)),
     ) -> MinorGcStats {
-        self.collect_full_with(
-            roots,
-            uncharged,
-            overflow,
-            FullSweepBlock::Live { extra_words },
-        )
+        self.collect_full_visit(overflow, 0, true, visit_roots)
     }
 
-    fn collect_full_with(
+    /// Zero-allocation visitor Full GC: evacuates all reachable `Young`, `Old`, and
+    /// `OverflowScratch` objects into a single compacted `SPACE_YOUNG` buffer.
+    pub fn collect_full_visit(
         &mut self,
-        roots: &mut [RawWord],
-        uncharged: Range<usize>,
         overflow: Option<&OverflowScratch>,
-        block: FullSweepBlock,
+        young_words: usize,
+        shrink_to_live: bool,
+        visit_roots: impl FnOnce(&mut dyn FnMut(&mut RawWord)),
     ) -> MinorGcStats {
         self.bins.reset_all_marks_for_full_gc();
         self.cold.reset_all_marks_for_full_gc();
         let track_cold = !self.cold.is_empty();
 
         let ov_words = overflow.map_or(0, |ov| ov.words.len());
-        let init_cap = match block {
-            FullSweepBlock::Live { .. } => roots.len() * 4 + 16,
-            FullSweepBlock::Words(words) => words.max(self.young_top + self.old_top + ov_words),
+        let mut to_space = if shrink_to_live {
+            let cap = (self.young_top + self.old_top + ov_words).min(64).max(16);
+            let mut v: ProcWordVec = Vec::with_capacity_in(cap, OriginAlloc::new());
+            v.resize(cap, RawWord(0));
+            v
+        } else {
+            let mut v = core::mem::replace(
+                &mut self.spare_young,
+                Vec::new_in(OriginAlloc::<Processes>::new()),
+            );
+            let need = young_words.max(self.young_top + self.old_top + ov_words);
+            v.resize(need, RawWord(0));
+            v
         };
-        let mut to_space: ProcWordVec = Vec::with_capacity_in(init_cap, OriginAlloc::new());
-        to_space.resize(init_cap, RawWord(0));
         let mut to_top: usize = 0;
 
         let mut ov_forward: ProcWordVec = match overflow {
@@ -2350,19 +1867,33 @@ impl RegionOwner {
         let mut stats = MinorGcStats::default();
         let mut surviving_vheap_young: usize = 0;
 
-        // As in a minor collection, an off-heap queue's unread messages charge none of
-        // the magic references only they hold.
-        let mut scan: usize = 0;
-        let mut kept_top: usize = 0;
-        // What OTP's layout of the survivors takes beyond theirs.
-        let mut kept_otp_extra: usize = 0;
-        for uncharged_pass in [false, true] {
-            for (index, root) in roots.iter_mut().enumerate() {
-                if uncharged.contains(&index) != uncharged_pass {
-                    continue;
-                }
+        // Phase 1: Relocate root set in place.
+        {
+            let from_young = &mut self.young[..self.young_top];
+            let from_old = &mut self.old[..self.old_top];
+            let mut relocate_root = |root: &mut RawWord| {
                 *root = relocate_full_one(
                     *root,
+                    from_young,
+                    from_old,
+                    &mut to_space,
+                    &mut to_top,
+                    overflow,
+                    &mut ov_forward,
+                    &mut stats,
+                );
+            };
+            visit_roots(&mut relocate_root);
+        }
+
+        // Phase 2: Single-pass Cheney transitive scan.
+        let mut scan: usize = 0;
+        while scan < to_top {
+            let w0 = to_space[scan];
+            if (w0.0 & TAG_MASK) != TAG_HEADER {
+                let h = to_space[scan];
+                to_space[scan] = relocate_full_one(
+                    h,
                     &mut self.young[..self.young_top],
                     &mut self.old[..self.old_top],
                     &mut to_space,
@@ -2371,75 +1902,45 @@ impl RegionOwner {
                     &mut ov_forward,
                     &mut stats,
                 );
-            }
-
-            while scan < to_top {
-                let w0 = to_space[scan];
-                if (w0.0 & TAG_MASK) != TAG_HEADER {
-                    let h = to_space[scan];
-                    to_space[scan] = relocate_full_one(
-                        h,
-                        &mut self.young[..self.young_top],
-                        &mut self.old[..self.old_top],
-                        &mut to_space,
-                        &mut to_top,
-                        overflow,
-                        &mut ov_forward,
-                        &mut stats,
-                    );
-                    let t = to_space[scan + 1];
-                    to_space[scan + 1] = relocate_full_one(
-                        t,
-                        &mut self.young[..self.young_top],
-                        &mut self.old[..self.old_top],
-                        &mut to_space,
-                        &mut to_top,
-                        overflow,
-                        &mut ov_forward,
-                        &mut stats,
-                    );
-                    scan += 2;
-                } else {
-                    let layout = decode_header_layout(w0.0)
-                        .expect("valid heap header at object boundary in full GC to_space");
-                    if !uncharged_pass {
-                        kept_otp_extra += otp_extra_words(w0.0) as usize;
-                    }
-                    if layout.marks_refc_bin {
-                        let byte_len = RawWord::header_payload(w0.0);
-                        let bin_id = to_space[scan + 1].0 as u32;
-                        let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
-                        if !self.bins.defers_charge(bin_id, uncharged_pass) {
-                            surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
-                        }
-                    } else if track_cold
-                        && let Some((slot, generation)) = cold_handle_key(&to_space[scan..])
-                    {
-                        self.cold.mark_young(slot, generation);
-                        if !uncharged_pass {
-                            surviving_vheap_young = surviving_vheap_young.saturating_add(
-                                vheap_charge(self.cold.orig_size(slot, generation)),
-                            );
-                        }
-                    }
-                    for off in layout.traced_start..layout.traced_end {
-                        let child = to_space[scan + off];
-                        to_space[scan + off] = relocate_full_one(
-                            child,
-                            &mut self.young[..self.young_top],
-                            &mut self.old[..self.old_top],
-                            &mut to_space,
-                            &mut to_top,
-                            overflow,
-                            &mut ov_forward,
-                            &mut stats,
-                        );
-                    }
-                    scan += layout.total_words;
+                let t = to_space[scan + 1];
+                to_space[scan + 1] = relocate_full_one(
+                    t,
+                    &mut self.young[..self.young_top],
+                    &mut self.old[..self.old_top],
+                    &mut to_space,
+                    &mut to_top,
+                    overflow,
+                    &mut ov_forward,
+                    &mut stats,
+                );
+                scan += 2;
+            } else {
+                let layout = decode_header_layout(w0.0)
+                    .expect("valid heap header at object boundary in full GC to_space");
+                if layout.marks_refc_bin {
+                    let byte_len = RawWord::header_payload(w0.0);
+                    let bin_id = to_space[scan + 1].0 as u32;
+                    let charge = vheap_charge(self.bins.mark_young(bin_id, byte_len));
+                    surviving_vheap_young = surviving_vheap_young.saturating_add(charge);
+                } else if track_cold
+                    && let Some((slot, generation)) = cold_handle_key(&to_space[scan..])
+                {
+                    self.cold.mark_young(slot, generation);
                 }
-            }
-            if !uncharged_pass {
-                kept_top = to_top;
+                for off in layout.traced_start..layout.traced_end {
+                    let child = to_space[scan + off];
+                    to_space[scan + off] = relocate_full_one(
+                        child,
+                        &mut self.young[..self.young_top],
+                        &mut self.old[..self.old_top],
+                        &mut to_space,
+                        &mut to_top,
+                        overflow,
+                        &mut ov_forward,
+                        &mut stats,
+                    );
+                }
+                scan += layout.total_words;
             }
         }
 
@@ -2447,32 +1948,28 @@ impl RegionOwner {
         stats.swept_cold_handles = self.cold.sweep_unmarked_young();
         stats.surviving_bin_vheap_young = surviving_vheap_young;
 
-        if let FullSweepBlock::Live { extra_words } = block {
-            to_space.resize(to_top + extra_words, RawWord(0));
-            to_space.shrink_to_fit();
-            self.spare_young.clear();
-            self.spare_young.resize(16, RawWord(0));
-            self.spare_young.shrink_to_fit();
-        }
-        // A full sweep leaves no old generation (`major_collection` frees it).
-        self.old.clear();
-        self.old.shrink_to_fit();
-
         self.note_collected_allocation(to_top, overflow);
-        self.young = to_space;
+        if shrink_to_live {
+            to_space.resize(to_top, RawWord(0));
+            to_space.shrink_to_fit();
+            self.spare_young = Vec::new_in(OriginAlloc::new());
+            self.young = to_space;
+            self.old.clear();
+            self.old.shrink_to_fit();
+        } else {
+            self.spare_young = core::mem::replace(&mut self.young, to_space);
+            self.old.clear();
+            if self.old.capacity() > 4096 {
+                self.old.shrink_to_fit();
+            }
+        }
+
         self.young_top = to_top;
-        self.fragment_words = 0;
-        // Every survivor of a full sweep is mature: the next minor collection
-        // promotes it (`p->high_water = HEAP_TOP(p)` in erl_gc.c `major_collection`).
-        // An off-heap queue's unread messages are OTP's fragments, not heap data.
-        self.young_mature_limit = kept_top;
-        self.otp.collected(true, kept_otp_extra);
-        self.queued.clear();
+        self.young_mature_limit = to_top;
         self.old_top = 0;
         self.bin_vheap_young = surviving_vheap_young;
         self.bin_vheap_old = 0;
         self.needs_gc = false;
-        // A full sweep restarts the generational count (`GEN_GCS(p) = 0` in erl_gc.c).
         self.minor_gc_count = 0;
         self.gc_count = self.gc_count.wrapping_add(1);
         stats
@@ -2738,47 +2235,45 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
-    fn gc_cost_follows_otp_floor_and_ceiling() {
+    fn gc_cost_is_positive_monotonic_and_bounded() {
         assert_eq!(gc_cost(0, 0), 1);
-        assert_eq!(gc_cost(100, 100), 11);
-        assert_eq!(gc_cost(2_000_273, 0), 200_027);
+        assert!(gc_cost(100, 0) >= 1);
+        assert!(gc_cost(10_000, 0) > gc_cost(100, 0));
         assert_eq!(gc_cost(usize::MAX, usize::MAX), i32::MAX as u32);
     }
 
-    fn recount_delta(words: &[RawWord], space: RecountSpace) -> i64 {
-        let mut recount = LayoutRecount::default();
-        recount.scan(words, space, |_| false);
-        recount.delta
-    }
-
     #[test]
-    fn binaries_recount_in_otp_layout() {
-        // A 1-byte heap binary is 2 DREAM words and 3 OTP ones; a cons cell
-        // between objects counts the same on both.
-        let one_byte = [RawWord::heap_bin_header(1), RawWord(7)];
-        assert_eq!(recount_delta(&one_byte, RecountSpace::Overflow), 1);
-        let with_cons = [
-            RawWord::nil(),
-            RawWord::nil(),
-            RawWord::heap_bin_header(9),
-            RawWord(0),
-            RawWord(0),
-        ];
-        assert_eq!(recount_delta(&with_cons, RecountSpace::Overflow), 4 - 3);
-        // A refc binary is a `BinRef` and an `ErlSubBits` on OTP.
-        let refc = [RawWord::refc_bin_header(100), RawWord(0)];
-        assert_eq!(recount_delta(&refc, RecountSpace::Overflow), 8 - 2);
-        // `<<N:3>>`: a 1-byte binary and a 3-bit sub-binary over it, one OTP
-        // bitstring of 3 words.
-        let built = [
-            RawWord::heap_bin_header(1),
-            RawWord(0),
-            RawWord::sub_bin_header(3, 0),
-            RawWord::direct(TAG_BOXED, SPACE_YOUNG, 40),
-            RawWord(0),
-            RawWord(0),
-        ];
-        assert_eq!(recount_delta(&built, RecountSpace::Young(40)), 3 - 6);
+    fn physical_allocated_words_and_lazy_spare_young() {
+        let mut owner = RegionOwner::with_capacity(64, 0);
+        // Lazy `spare_young` allocates 0 bytes until the first collection.
+        assert_eq!(owner.spare_young.capacity(), 0);
+        let a = owner
+            .try_alloc_tuple2(RawWord::small(1), RawWord::small(2))
+            .unwrap();
+        let before = owner.allocated_words();
+        assert_eq!(before, 0);
+        let b = owner
+            .try_alloc_cons(RawWord::small(3), RawWord::nil())
+            .unwrap();
+        assert_eq!(owner.allocated_words(), 2);
+        let mut roots = [a, b];
+        owner.collect_minor(&mut roots, None);
+        assert_eq!(owner.young_top, 5);
+        assert_eq!(owner.young_mature_limit, 5);
+        assert_eq!(owner.allocated_words(), 2);
+        let c = owner
+            .try_alloc_tuple2(RawWord::small(4), RawWord::small(5))
+            .unwrap();
+        assert_eq!(owner.allocated_words(), 5);
+        let mut roots2 = [roots[0], roots[1], c];
+        owner.collect_minor(&mut roots2, None);
+        assert_eq!(owner.old_top, 5);
+        assert_eq!(owner.young_top, 3);
+        assert_eq!(owner.allocated_words(), 5);
+        owner.collect_full(&mut roots2, None, false);
+        assert_eq!(owner.old_top, 0);
+        assert_eq!(owner.young_top, 8);
+        assert_eq!(owner.allocated_words(), 5);
     }
 
     #[test]

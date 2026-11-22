@@ -65,8 +65,6 @@ use std::sync::Arc;
 
 use dreamvm_core_bif::{Bif1Id, Bif2Id, Bif3Id};
 use dreamvm_core_heap::literal_pool::{LiteralPool, LiteralSnapshot};
-use dreamvm_core_heap::region::RegionOwner;
-use dreamvm_core_heap::term_size::{TermWords, otp_terms_words};
 use dreamvm_core_heap::{Code, MaxHeapSize, OriginAlloc};
 use dreamvm_core_word::{
     HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
@@ -3884,19 +3882,18 @@ impl CodeServer {
             module.literal_pool = self.shared.literals.snapshot();
             return;
         }
-        let otp_words = module_literal_area_words(module);
         // Module's literal pool reserves index `0` as `Nil` and places objects starting at `1`.
         let tail = &module.literal_pool[1..];
         let mut delta = 0;
-        let block =
-            self.shared
-                .literals
-                .insert(tail.len(), otp_words, Arc::from([]), |base, dst| {
-                    delta = base - 1;
-                    let mut out = Vec::with_capacity(tail.len());
-                    relocate_literal_words(tail, &mut out, delta, module.fun_entry_id);
-                    dst.copy_from_slice(&out);
-                });
+        let block = self
+            .shared
+            .literals
+            .insert(tail.len(), Arc::from([]), |base, dst| {
+                delta = base - 1;
+                let mut out = Vec::with_capacity(tail.len());
+                relocate_literal_words(tail, &mut out, delta, module.fun_entry_id);
+                dst.copy_from_slice(&out);
+            });
         module.literal_block = Some(block.base);
         for root in module.root_literals.iter_mut() {
             *root = shift_lit_ptr(*root, delta);
@@ -3920,18 +3917,6 @@ impl CodeServer {
         // it runs the module.
         module.literal_pool = self.shared.literals.snapshot();
     }
-}
-
-/// The size of OTP's literal area for `module`, in words: each literal decoded flat
-/// (`beam_load.c` decodes every `LitT` entry on its own), plus the attributes and
-/// compile info the area also holds.
-fn module_literal_area_words(module: &CodeModule) -> usize {
-    let mut roots: Vec<RawWord> = module.lit_table_roots.to_vec();
-    roots.extend([module.attributes_lit, module.compile_info_lit]);
-    let mut owner = RegionOwner::with_literals(0, 0, module.literal_pool.clone());
-    owner
-        .with_heap_mut(|heap| otp_terms_words(heap, &roots, TermWords::CopyLiterals, usize::MAX))
-        .map_or(module.literal_pool.len(), |(words, _)| words)
 }
 
 /// Appends a module's literal objects (`tail`, its pool after the reserved `[]`) to

@@ -65,6 +65,7 @@ const OFF_ACTOR_Y_TOP: i32 = offset_of!(ActorHot, y_top) as i32;
 const OFF_CTX_SPACES: i32 = offset_of!(JitTurnCtx<'static, 'static>, space_ptrs) as i32;
 const OFF_CTX_Y_STACK_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, y_stack_ptr) as i32;
 const OFF_CTX_Y_STACK_LEN: i32 = offset_of!(JitTurnCtx<'static, 'static>, y_stack_len) as i32;
+const OFF_CTX_Y_WATERMARK: i32 = offset_of!(JitTurnCtx<'static, 'static>, y_stack_watermark) as i32;
 const OFF_CTX_X_EXT_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, x_ext_ptr) as i32;
 const OFF_CTX_X_WINDOW: i32 = offset_of!(JitTurnCtx<'static, 'static>, x_window) as i32;
 const OFF_CTX_FREGS_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, fregs_ptr) as i32;
@@ -1088,26 +1089,6 @@ impl<'m> LowerState<'m> {
         }
     }
 
-    /// Loads the stack's words in OTP's layout, `actor.y_top + ctx.call_depth` plus the
-    /// process's bottom continuation pointer, which heap checks count against the heap
-    /// block (`dreamvm_core_actor::stack_words`).
-    fn emit_stack_words(&self, bx: &mut FunctionBuilder<'_>) -> Value {
-        let y_top = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_actor,
-            OFF_ACTOR_Y_TOP,
-        );
-        let depth = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_CALL_DEPTH,
-        );
-        let frames = bx.ins().iadd(y_top, depth);
-        bx.ins().iadd_imm(frames, 1)
-    }
-
     /// Pushes a BEAM `CallFrame` inline into pre-extended `ctx.call_frames_ptr` slack,
     /// calling `rt_push_beam_frame` only when `call_depth >= call_frames_cap`.
     fn emit_push_beam_frame_inline(&mut self, bx: &mut FunctionBuilder<'_>, ret_pc: u32) {
@@ -1186,6 +1167,51 @@ impl<'m> LowerState<'m> {
         bx.ins().jump(cont_blk, &[]);
 
         bx.switch_to_block(cont_blk);
+    }
+
+    fn emit_clamp_y_watermark(&self, bx: &mut FunctionBuilder<'_>, new_depth: Value) {
+        let is_zero = bx.ins().icmp_imm(IntCC::Equal, new_depth, 0);
+        let zero_blk = bx.create_block();
+        let load_blk = bx.create_block();
+        let done_blk = bx.create_block();
+        bx.ins().brif(is_zero, zero_blk, &[], load_blk, &[]);
+
+        bx.switch_to_block(zero_blk);
+        let z32 = bx.ins().iconst(types::I32, 0);
+        bx.ins()
+            .store(MemFlags::trusted(), z32, self.val_ctx, OFF_CTX_Y_WATERMARK);
+        bx.ins().jump(done_blk, &[]);
+
+        bx.switch_to_block(load_blk);
+        let top_idx = bx.ins().iadd_imm(new_depth, -1);
+        let top_idx64 = bx.ins().uextend(types::I64, top_idx);
+        let cf_base = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_CALL_FRAMES_PTR,
+        );
+        let cf_off = bx.ins().imul_imm(top_idx64, SIZE_CALL_FRAME);
+        let cf_ptr = bx.ins().iadd(cf_base, cf_off);
+        let saved_base = bx
+            .ins()
+            .load(types::I32, MemFlags::trusted(), cf_ptr, OFF_CF_SAVED_BASE);
+        let cur_wm = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_Y_WATERMARK,
+        );
+        let clamped = bx.ins().umin(cur_wm, saved_base);
+        bx.ins().store(
+            MemFlags::trusted(),
+            clamped,
+            self.val_ctx,
+            OFF_CTX_Y_WATERMARK,
+        );
+        bx.ins().jump(done_blk, &[]);
+
+        bx.switch_to_block(done_blk);
     }
 
     /// Emits a recursive binary-search block tree over unsigned-sorted `(key_u64, target_pc)` pairs.
@@ -1587,6 +1613,7 @@ impl<'m> LowerState<'m> {
                 self.val_ctx,
                 OFF_CTX_CALL_DEPTH,
             );
+            self.emit_clamp_y_watermark(bx, prev_depth);
             let out_of_reds = bx.ins().icmp_imm(IntCC::SignedLessThanOrEqual, nreds, 0);
             let post_yield_blk = bx.create_block();
             bx.ins().brif(out_of_reds, post_yield_blk, &[], cblk, &[]);
@@ -2372,19 +2399,16 @@ impl<'m> LowerState<'m> {
                     );
                     let y_overflow = bx.ins().icmp(IntCC::UnsignedGreaterThan, new_y64, y_cap64);
 
-                    // The frame and the heap words come out of one block, checked
-                    // before the stack grows (`emit_allocate_heap`).
+                    // DREAM keeps Y-stack and young heap separate: check `young_top + heap_need > young_limit`.
                     let cur_htop = bx.use_var(self.var_young_top);
-                    let stack = self.emit_stack_words(bx);
-                    let used = bx.ins().iadd(cur_htop, stack);
-                    let next_htop = bx.ins().iadd_imm(used, (stack_need + heap_need) as i64);
+                    let next_htop = bx.ins().iadd_imm(cur_htop, heap_need as i64);
                     let h_lim = bx.ins().load(
                         types::I32,
                         MemFlags::trusted(),
                         self.val_actor,
                         OFF_ACTOR_YOUNG_LIMIT,
                     );
-                    let h_overflow = if stack_need == 0 && heap_need == 0 {
+                    let h_overflow = if heap_need == 0 {
                         let ov = bx.ins().icmp(IntCC::UnsignedGreaterThan, next_htop, h_lim);
                         let lim_zero = bx.ins().icmp_imm(IntCC::Equal, h_lim, 0);
                         bx.ins().bor(ov, lim_zero)
@@ -2458,6 +2482,19 @@ impl<'m> LowerState<'m> {
                     self.val_actor,
                     OFF_ACTOR_Y_TOP,
                 );
+                let cur_wm = bx.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_Y_WATERMARK,
+                );
+                let clamped_wm = bx.ins().umin(cur_wm, new_y32);
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    clamped_wm,
+                    self.val_ctx,
+                    OFF_CTX_Y_WATERMARK,
+                );
                 false
             }
             x if x == Opcode::BTestHeap as u8 => {
@@ -2474,9 +2511,7 @@ impl<'m> LowerState<'m> {
                     return false;
                 }
                 let cur_ytop = bx.use_var(self.var_young_top);
-                let stack = self.emit_stack_words(bx);
-                let used = bx.ins().iadd(cur_ytop, stack);
-                let next_ytop = bx.ins().iadd_imm(used, heap_need as i64);
+                let next_ytop = bx.ins().iadd_imm(cur_ytop, heap_need as i64);
                 let limit = bx.ins().load(
                     types::I32,
                     MemFlags::trusted(),
@@ -2630,6 +2665,7 @@ impl<'m> LowerState<'m> {
                     self.val_ctx,
                     OFF_CTX_CALL_DEPTH,
                 );
+                self.emit_clamp_y_watermark(bx, prev_d);
                 let ret_pc32 =
                     bx.ins()
                         .load(types::I32, MemFlags::trusted(), cf_ptr, OFF_CF_RET_PC);
@@ -4589,6 +4625,7 @@ impl JitEngine {
                             call_frames: &mut beam.call_frames,
                             catch_frames: &mut beam.catch_frames,
                             saved_words: &mut beam.saved_words,
+                            young_stack_watermark: &mut beam.young_stack_watermark,
                             ic_table: &mut beam.ic_table,
                             module: active_mod,
                             active_mod_id: &mut active_id,
@@ -4814,6 +4851,7 @@ impl JitEngine {
                                 call_frames: &mut beam.call_frames,
                                 catch_frames: &mut beam.catch_frames,
                                 saved_words: &mut beam.saved_words,
+                                young_stack_watermark: &mut beam.young_stack_watermark,
                                 ic_table: &mut beam.ic_table,
                                 module: active_mod,
                                 active_mod_id: &mut active_id,
@@ -5167,6 +5205,7 @@ impl SharedJitEngine {
                                     call_frames: &mut beam.call_frames,
                                     catch_frames: &mut beam.catch_frames,
                                     saved_words: &mut beam.saved_words,
+                                    young_stack_watermark: &mut beam.young_stack_watermark,
                                     ic_table: &mut beam.ic_table,
                                     module: active_mod,
                                     active_mod_id: &mut active_id,

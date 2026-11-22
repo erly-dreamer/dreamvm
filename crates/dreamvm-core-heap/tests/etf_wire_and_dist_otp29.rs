@@ -446,12 +446,12 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
         })
         .unwrap();
 
-    // Verify OTP -> DREAM canonicalization of -(1<<59) (SMALL_MIN) vs +(1<<59) (SMALL_MAX + 1)
+    // Verify OTP -> DREAM canonicalization of -(1<<60) (SMALL_MIN) vs +(1<<60) (SMALL_MAX + 1)
     // and -0.0 vs +0.0!
-    let otp_neg_2_59 = eval_erl_hex("term_to_binary(-(1 bsl 59))");
-    let otp_pos_2_59 = eval_erl_hex("term_to_binary(1 bsl 59)");
+    let otp_neg_2_60 = eval_erl_hex("term_to_binary(-(1 bsl 60))");
+    let otp_pos_2_60 = eval_erl_hex("term_to_binary(1 bsl 60)");
     let (s_neg, _) = decode_etf_v131_to_detached(
-        &otp_neg_2_59,
+        &otp_neg_2_60,
         &atoms,
         &nodes,
         &local_id,
@@ -462,7 +462,7 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
     assert_eq!(s_neg.root, RawWord::small(SMALL_MIN));
 
     let (s_pos, _) = decode_etf_v131_to_detached(
-        &otp_pos_2_59,
+        &otp_pos_2_60,
         &atoms,
         &nodes,
         &local_id,

@@ -20,8 +20,7 @@ use core::any::Any;
 use core::fmt;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering as AtomicOrd};
-use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasherDefault, DefaultHasher};
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -31,7 +30,7 @@ use dreamvm_core_word::{
 };
 
 use crate::binary::{read_binary, read_bits_be_u64};
-use crate::origin_alloc::{Binary, OriginAlloc};
+use crate::origin_alloc::{Binary, OriginAlloc, Processes};
 use crate::region::{HeapMut, TurnRead};
 
 const NO_FREE_SLOT: u32 = u32::MAX;
@@ -76,10 +75,6 @@ pub const fn cold_handle_header(kind: ColdKind, generation: u32) -> RawWord {
 #[inline]
 pub fn alloc_cold_handle_in_heap(heap: &mut HeapMut<'_>, cold: &ColdRef) -> RawWord {
     heap.cold.insert_clone(cold);
-    // OTP charges a magic reference's binary at birth (`erts_mk_magic_ref`).
-    if cold.orig_size() != 0 {
-        heap.note_refc_bin_young(cold.orig_size());
-    }
     alloc_untracked_cold_handle_in_heap(heap, cold.id())
 }
 
@@ -164,9 +159,6 @@ pub struct ColdRef(Arc<ColdCustody>);
 struct ColdCustody {
     id: ColdHandleId,
     table: Weak<SharedColdInner>,
-    /// The magic binary's `orig_size` in bytes that OTP reports and charges to the virtual
-    /// heap for this handle, or `0` when the slot has no OTP-visible size.
-    orig_size: usize,
 }
 
 impl Drop for ColdCustody {
@@ -182,16 +174,6 @@ impl ColdRef {
     #[inline(always)]
     pub fn id(&self) -> ColdHandleId {
         self.0.id
-    }
-
-    /// The OTP magic-binary size of this slot in bytes, or `0` when it has none.
-    ///
-    /// It is what `binary:referenced_byte_size/1` reports for a resource binary and what each
-    /// handle and resource binary charges to its heap's virtual binary heap, as OTP charges
-    /// `orig_size` for every magic reference and binary reference (`erl_gc.c`).
-    #[inline(always)]
-    pub fn orig_size(&self) -> usize {
-        self.0.orig_size
     }
 
     /// Identity of the owning table ([`SharedColdResourceTable::table_id`]).
@@ -229,43 +211,86 @@ pub fn cold_handle_key(obj: &[RawWord]) -> Option<(u32, u32)> {
     Some((obj.get(1)?.0 as u32, HeaderWord(hdr).payload() as u32))
 }
 
+const CUSTODY_FLAG_IN_OLD: u8 = 1 << 0;
+const CUSTODY_FLAG_MARKED_YOUNG: u8 = 1 << 1;
+const CUSTODY_INDEX_THRESHOLD: usize = 16;
+
 struct CustodyEntry {
+    key: u64,
     carrier: ColdRef,
-    /// The same `(slot_idx, generation)` issued by another table (handles carry no table id).
-    others: Vec<ColdRef>,
-    in_old: bool,
-    marked_young: bool,
+    flags: u8,
 }
 
-impl CustodyEntry {
-    fn holds(&self, cold: &ColdRef) -> bool {
-        self.carrier.same_custody(cold) || self.others.iter().any(|c| c.same_custody(cold))
+#[inline(always)]
+const fn fib_hash_u64(key: u64, shift: u32) -> usize {
+    ((key ^ (key >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize
+}
+
+/// Open-addressed Fibonacci-hashed index allocated only when a process holds more than 16 handles.
+struct FlatU64Index {
+    /// Stores `entry_idx + 1`; `0` marks an empty slot.
+    slots: Vec<u32, OriginAlloc<Processes>>,
+    mask: usize,
+    shift: u32,
+}
+
+impl FlatU64Index {
+    fn build(entries: &[CustodyEntry]) -> Self {
+        let cap = (entries.len() * 2).next_power_of_two().max(64);
+        let shift = 64 - cap.trailing_zeros();
+        let mut slots: Vec<u32, OriginAlloc<Processes>> =
+            Vec::with_capacity_in(cap, OriginAlloc::new());
+        slots.resize(cap, 0);
+        let mask = cap - 1;
+        for (idx, e) in entries.iter().enumerate() {
+            let mut pos = fib_hash_u64(e.key, shift) & mask;
+            while slots[pos] != 0 {
+                pos = (pos + 1) & mask;
+            }
+            slots[pos] = (idx as u32) + 1;
+        }
+        Self { slots, mask, shift }
     }
 
-    fn carriers(&self) -> impl Iterator<Item = &ColdRef> {
-        core::iter::once(&self.carrier).chain(self.others.iter())
+    #[inline]
+    fn insert_entry(&mut self, key: u64, entry_idx: usize) {
+        let mut pos = fib_hash_u64(key, self.shift) & self.mask;
+        while self.slots[pos] != 0 {
+            pos = (pos + 1) & self.mask;
+        }
+        self.slots[pos] = (entry_idx as u32) + 1;
+    }
+
+    #[inline]
+    fn needs_grow(&self, entries_len: usize) -> bool {
+        entries_len * 2 >= self.slots.len()
     }
 }
 
 /// Per-heap custody of the cold handles a process heap names, beside its `OffHeapBinTable`.
 ///
-/// It follows the off-heap binary marking rules: minor GC clears young marks, copying a
-/// handle object marks its entry, promotion sets `in_old`, and the sweep drops unmarked
-/// young entries; a full GC also clears `in_old`. Dropping the table (process exit) drops
-/// every carrier.
-///
-/// The keys are handle identities the VM assigns, not program-chosen values, so the
-/// table hashes them with fixed keys: no per-table random state, which keeps the
-/// actor record within its size budget.
-#[derive(Default)]
+/// Uses a flat `Vec<CustodyEntry, OriginAlloc<Processes>>` (`0 B` when empty; cache-line linear
+/// scan up to 16 handles, promoting to a 1-instruction Fibonacci-hashed open-addressed index
+/// above 16 entries with zero SipHash and zero per-entry `Vec` allocations).
 pub struct ColdCustodyTable {
-    entries: HashMap<u64, CustodyEntry, BuildHasherDefault<DefaultHasher>>,
+    entries: Vec<CustodyEntry, OriginAlloc<Processes>>,
+    index: Option<Box<FlatU64Index, OriginAlloc<Processes>>>,
+}
+
+impl Default for ColdCustodyTable {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ColdCustodyTable {
     #[inline]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: Vec::new_in(OriginAlloc::new()),
+            index: None,
+        }
     }
 
     #[inline(always)]
@@ -278,92 +303,243 @@ impl ColdCustodyTable {
         self.entries.is_empty()
     }
 
+    #[inline]
+    fn has_custody(&self, key: u64, cold: &ColdRef) -> bool {
+        if let Some(idx) = self.index.as_deref() {
+            let mut pos = fib_hash_u64(key, idx.shift) & idx.mask;
+            while let Some(&raw) = idx.slots.get(pos)
+                && raw != 0
+            {
+                let e = &self.entries[(raw - 1) as usize];
+                if e.key == key && e.carrier.same_custody(cold) {
+                    return true;
+                }
+                pos = (pos + 1) & idx.mask;
+            }
+            false
+        } else {
+            self.entries
+                .iter()
+                .any(|e| e.key == key && e.carrier.same_custody(cold))
+        }
+    }
+
+    fn push_entry(&mut self, key: u64, carrier: ColdRef) {
+        let entry_idx = self.entries.len();
+        self.entries.push(CustodyEntry {
+            key,
+            carrier,
+            flags: 0,
+        });
+        if let Some(idx) = self.index.as_deref_mut() {
+            if idx.needs_grow(self.entries.len()) {
+                *idx = FlatU64Index::build(&self.entries);
+            } else {
+                idx.insert_entry(key, entry_idx);
+            }
+        } else if self.entries.len() > CUSTODY_INDEX_THRESHOLD {
+            self.index = Some(Box::new_in(
+                FlatU64Index::build(&self.entries),
+                OriginAlloc::new(),
+            ));
+        }
+    }
+
     /// Takes custody of `cold`. A heap keeps one carrier per handle, so a duplicate is dropped.
     pub fn insert(&mut self, cold: ColdRef) {
         let id = cold.id();
-        match self.entries.entry(custody_key(id.slot_idx, id.generation)) {
-            std::collections::hash_map::Entry::Occupied(mut e) => {
-                if !e.get().holds(&cold) {
-                    e.get_mut().others.push(cold);
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(CustodyEntry {
-                    carrier: cold,
-                    others: Vec::new(),
-                    in_old: false,
-                    marked_young: false,
-                });
-            }
+        let key = custody_key(id.slot_idx, id.generation);
+        if self.has_custody(key, &cold) {
+            return;
         }
+        self.push_entry(key, cold);
     }
 
     /// Takes custody of a clone of `cold` unless this heap already holds it.
     pub fn insert_clone(&mut self, cold: &ColdRef) {
         let id = cold.id();
-        if let Some(e) = self.entries.get(&custody_key(id.slot_idx, id.generation))
-            && e.holds(cold)
-        {
+        let key = custody_key(id.slot_idx, id.generation);
+        if self.has_custody(key, cold) {
             return;
         }
-        self.insert(cold.clone());
+        self.push_entry(key, cold.clone());
     }
 
     /// The carriers this heap holds for `(slot_idx, generation)`.
-    pub fn carriers(&self, slot_idx: u32, generation: u32) -> impl Iterator<Item = &ColdRef> {
-        self.entries
-            .get(&custody_key(slot_idx, generation))
-            .into_iter()
-            .flat_map(CustodyEntry::carriers)
-    }
-
-    /// The OTP magic-binary size of the handle `(slot_idx, generation)`, or `0`.
-    #[inline]
-    pub fn orig_size(&self, slot_idx: u32, generation: u32) -> usize {
-        self.entries
-            .get(&custody_key(slot_idx, generation))
-            .map_or(0, |e| e.carrier.orig_size())
+    pub fn carriers(&self, slot_idx: u32, generation: u32) -> ColdCarrierIter<'_> {
+        let key = custody_key(slot_idx, generation);
+        ColdCarrierIter(match self.index.as_deref() {
+            Some(idx) => ColdCarrierIterInner::Indexed {
+                entries: &self.entries,
+                index: idx,
+                key,
+                pos: fib_hash_u64(key, idx.shift) & idx.mask,
+                done: false,
+            },
+            None => ColdCarrierIterInner::Linear {
+                entries: &self.entries,
+                key,
+                pos: 0,
+            },
+        })
     }
 
     /// Whether this heap holds custody of `(slot_idx, generation)`.
     #[inline]
     pub fn contains(&self, slot_idx: u32, generation: u32) -> bool {
-        self.entries
-            .contains_key(&custody_key(slot_idx, generation))
+        let key = custody_key(slot_idx, generation);
+        if let Some(idx) = self.index.as_deref() {
+            let mut pos = fib_hash_u64(key, idx.shift) & idx.mask;
+            while let Some(&raw) = idx.slots.get(pos)
+                && raw != 0
+            {
+                if self.entries[(raw - 1) as usize].key == key {
+                    return true;
+                }
+                pos = (pos + 1) & idx.mask;
+            }
+            false
+        } else {
+            self.entries.iter().any(|e| e.key == key)
+        }
     }
 
     pub(crate) fn reset_all_marks_for_full_gc(&mut self) {
-        for e in self.entries.values_mut() {
-            e.in_old = false;
-            e.marked_young = false;
+        for e in &mut self.entries {
+            e.flags = 0;
         }
     }
 
     pub(crate) fn begin_minor_gc(&mut self) {
-        for e in self.entries.values_mut() {
-            e.marked_young = false;
+        for e in &mut self.entries {
+            e.flags &= !CUSTODY_FLAG_MARKED_YOUNG;
         }
     }
 
     #[inline]
     pub(crate) fn mark_young(&mut self, slot_idx: u32, generation: u32) {
-        if let Some(e) = self.entries.get_mut(&custody_key(slot_idx, generation)) {
-            e.marked_young = true;
+        let key = custody_key(slot_idx, generation);
+        if let Some(idx) = self.index.as_deref() {
+            let mut pos = fib_hash_u64(key, idx.shift) & idx.mask;
+            while let Some(&raw) = idx.slots.get(pos)
+                && raw != 0
+            {
+                let e = &mut self.entries[(raw - 1) as usize];
+                if e.key == key {
+                    e.flags |= CUSTODY_FLAG_MARKED_YOUNG;
+                }
+                pos = (pos + 1) & idx.mask;
+            }
+        } else {
+            for e in &mut self.entries {
+                if e.key == key {
+                    e.flags |= CUSTODY_FLAG_MARKED_YOUNG;
+                }
+            }
         }
     }
 
     #[inline]
     pub(crate) fn mark_promoted_old(&mut self, slot_idx: u32, generation: u32) {
-        if let Some(e) = self.entries.get_mut(&custody_key(slot_idx, generation)) {
-            e.in_old = true;
+        let key = custody_key(slot_idx, generation);
+        if let Some(idx) = self.index.as_deref() {
+            let mut pos = fib_hash_u64(key, idx.shift) & idx.mask;
+            while let Some(&raw) = idx.slots.get(pos)
+                && raw != 0
+            {
+                let e = &mut self.entries[(raw - 1) as usize];
+                if e.key == key {
+                    e.flags |= CUSTODY_FLAG_IN_OLD;
+                }
+                pos = (pos + 1) & idx.mask;
+            }
+        } else {
+            for e in &mut self.entries {
+                if e.key == key {
+                    e.flags |= CUSTODY_FLAG_IN_OLD;
+                }
+            }
         }
     }
 
     /// Drops every young entry the collection did not mark, returning how many it dropped.
     pub(crate) fn sweep_unmarked_young(&mut self) -> usize {
         let before = self.entries.len();
-        self.entries.retain(|_, e| e.in_old || e.marked_young);
-        before - self.entries.len()
+        self.entries
+            .retain(|e| (e.flags & (CUSTODY_FLAG_IN_OLD | CUSTODY_FLAG_MARKED_YOUNG)) != 0);
+        let dropped = before - self.entries.len();
+        if dropped > 0 {
+            if self.entries.len() > CUSTODY_INDEX_THRESHOLD {
+                self.index = Some(Box::new_in(
+                    FlatU64Index::build(&self.entries),
+                    OriginAlloc::new(),
+                ));
+            } else {
+                self.index = None;
+            }
+        }
+        dropped
+    }
+}
+
+/// Zero-allocation iterator over carriers matching a `(slot_idx, generation)` key.
+pub struct ColdCarrierIter<'a>(ColdCarrierIterInner<'a>);
+
+enum ColdCarrierIterInner<'a> {
+    Linear {
+        entries: &'a [CustodyEntry],
+        key: u64,
+        pos: usize,
+    },
+    Indexed {
+        entries: &'a [CustodyEntry],
+        index: &'a FlatU64Index,
+        key: u64,
+        pos: usize,
+        done: bool,
+    },
+}
+
+impl<'a> Iterator for ColdCarrierIter<'a> {
+    type Item = &'a ColdRef;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            ColdCarrierIterInner::Linear { entries, key, pos } => {
+                while let Some(e) = entries.get(*pos) {
+                    *pos += 1;
+                    if e.key == *key {
+                        return Some(&e.carrier);
+                    }
+                }
+                None
+            }
+            ColdCarrierIterInner::Indexed {
+                entries,
+                index,
+                key,
+                pos,
+                done,
+            } => {
+                if *done {
+                    return None;
+                }
+                while let Some(&raw) = index.slots.get(*pos) {
+                    if raw == 0 {
+                        *done = true;
+                        return None;
+                    }
+                    *pos = (*pos + 1) & index.mask;
+                    let e = &entries[(raw - 1) as usize];
+                    if e.key == *key {
+                        return Some(&e.carrier);
+                    }
+                }
+                *done = true;
+                None
+            }
+        }
     }
 }
 
@@ -1176,11 +1352,7 @@ impl SharedColdResourceTable {
     }
 
     /// Allocates in a round-robin shard and returns the slot's first custody.
-    fn alloc_with(
-        &self,
-        orig_size: usize,
-        alloc: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
-    ) -> ColdRef {
+    fn alloc_with(&self, alloc: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId) -> ColdRef {
         let shard_idx = self.pick_alloc_shard();
         let mut shard = self.inner.shards[shard_idx]
             .0
@@ -1192,7 +1364,6 @@ impl SharedColdResourceTable {
         let cold = ColdRef(Arc::new(ColdCustody {
             id,
             table: Arc::downgrade(&self.inner),
-            orig_size,
         }));
         if let Some(slot) = shard.slots.get_mut(local_slot as usize) {
             slot.custody = Arc::downgrade(&cold.0);
@@ -1201,7 +1372,7 @@ impl SharedColdResourceTable {
     }
 
     pub fn alloc_resource<T: Any + Send + Sync + 'static>(&self, value: T) -> ColdRef {
-        self.alloc_with(0, |shard| shard.alloc_resource(value))
+        self.alloc_with(|shard| shard.alloc_resource(value))
     }
 
     pub fn alloc_resource_with_dtor<T: Any + Send + Sync + 'static>(
@@ -1209,20 +1380,18 @@ impl SharedColdResourceTable {
         value: T,
         dtor: impl FnOnce(&dyn Any) + Send + 'static,
     ) -> ColdRef {
-        self.alloc_with(0, |shard| shard.alloc_resource_with_dtor(value, dtor))
+        self.alloc_with(|shard| shard.alloc_resource_with_dtor(value, dtor))
     }
 
     /// Allocates a resource slot and returns its custody with a keep-counted holder that also
-    /// carries the custody. `orig_size` is the slot's OTP magic-binary size
-    /// ([`ColdRef::orig_size`]), `0` for a resource with no OTP counterpart.
+    /// carries the custody.
     pub fn alloc_resource_arc<T: Any + Send + Sync + 'static>(
         &self,
         arc: Arc<T>,
         dtor: Option<ResourceDtor>,
-        orig_size: usize,
     ) -> (ColdRef, ResourceArc<T>) {
         let mut res_arc = None;
-        let cold = self.alloc_with(orig_size, |shard| {
+        let cold = self.alloc_with(|shard| {
             let (id, arc) = shard.alloc_resource_arc(arc, dtor);
             res_arc = Some(arc);
             id
@@ -1234,7 +1403,7 @@ impl SharedColdResourceTable {
     }
 
     pub fn alloc_magic_ref(&self, payload: MagicRefPayload) -> ColdRef {
-        self.alloc_with(0, |shard| shard.alloc_magic_ref(payload))
+        self.alloc_with(|shard| shard.alloc_magic_ref(payload))
     }
 
     /// Whether some custody still keeps the handle `id` alive: a term, a detached carrier, or a

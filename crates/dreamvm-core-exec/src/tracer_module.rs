@@ -114,7 +114,6 @@ fn call(
     let argv = args(&mut scratch);
     let outcome = crate::beam_ops::try_eval_jit_core_bif_fast(
         &mut scratch,
-        0,
         tracee,
         atoms,
         Some(cs),

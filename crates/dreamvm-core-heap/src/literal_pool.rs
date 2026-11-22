@@ -92,9 +92,6 @@ struct Block {
     /// The first snapshot version that holds this block's words.
     born: u64,
     state: BlockState,
-    /// The size of OTP's literal area for this block, in words, which a process that
-    /// copies it reserves as its old heap (`erts_garbage_collect_literals`).
-    otp_words: usize,
     /// One carrier per cold handle in the block.
     cold: Arc<[ColdRef]>,
     bins: Arc<LiteralBinCache>,
@@ -333,8 +330,6 @@ pub struct InsertedBlock {
 pub struct ActiveLiteralArea {
     pub start: usize,
     pub end: usize,
-    /// OTP's area size in words: the old heap a copy reserves.
-    pub otp_words: usize,
     /// A snapshot holding the area's words.
     pub snapshot: LiteralSnapshot,
     pub cold: Arc<[ColdRef]>,
@@ -346,12 +341,23 @@ impl core::fmt::Debug for ActiveLiteralArea {
         f.debug_struct("ActiveLiteralArea")
             .field("start", &self.start)
             .field("end", &self.end)
-            .field("otp_words", &self.otp_words)
             .finish_non_exhaustive()
     }
 }
 
 impl ActiveLiteralArea {
+    #[inline(always)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     #[inline(always)]
     #[must_use]
     pub fn contains(&self, w: RawWord) -> bool {
@@ -484,15 +490,14 @@ impl LiteralPool {
     }
 
     /// Inserts a self-contained block of `len` words. `place(base, words)` writes the
-    /// block into `words`, addressing it from `base`; `otp_words` is the size of OTP's
-    /// literal area for it, and `cold` holds one carrier per cold handle it names.
+    /// block into `words`, addressing it from `base`, and `cold` holds one carrier per
+    /// cold handle it names.
     ///
     /// An empty block (a binding of two immediates) takes no range: it is based at the
     /// reserved index `0`, which retiring or releasing leaves alone.
     pub fn insert(
         &self,
         len: usize,
-        otp_words: usize,
         cold: Arc<[ColdRef]>,
         place: impl FnOnce(usize, &mut [RawWord]),
     ) -> InsertedBlock {
@@ -520,7 +525,6 @@ impl LiteralPool {
                 len,
                 born,
                 state: BlockState::Live,
-                otp_words,
                 cold,
                 bins: Arc::default(),
             },
@@ -596,7 +600,7 @@ impl LiteralPool {
     /// The area being released, with a snapshot that holds it.
     #[must_use]
     pub fn active_area(&self) -> Option<ActiveLiteralArea> {
-        let (start, end, born, otp_words, cold, bins) = {
+        let (start, end, born, cold, bins) = {
             let state = self.shared.lock();
             let start = state.active?;
             let block = state.blocks.get(&start)?;
@@ -604,7 +608,6 @@ impl LiteralPool {
                 start,
                 start + block.len,
                 block.born,
-                block.otp_words,
                 Arc::clone(&block.cold),
                 Arc::clone(&block.bins),
             )
@@ -612,7 +615,6 @@ impl LiteralPool {
         Some(ActiveLiteralArea {
             start,
             end,
-            otp_words,
             snapshot: self.covering(born),
             cold,
             bins,
@@ -695,7 +697,7 @@ mod tests {
     use super::*;
 
     fn insert_pair(pool: &LiteralPool, a: i64, b: i64) -> InsertedBlock {
-        pool.insert(3, 3, Arc::from([]), |_, words| {
+        pool.insert(3, Arc::from([]), |_, words| {
             words[0] = RawWord::tuple_header(2);
             words[1] = RawWord::small(a);
             words[2] = RawWord::small(b);
@@ -778,7 +780,7 @@ mod tests {
         let _tail = insert_pair(&pool, 5, 6);
         pool.release_now(a.base);
         pool.release_now(b.base);
-        let wide = pool.insert(6, 6, Arc::from([]), |_, words| {
+        let wide = pool.insert(6, Arc::from([]), |_, words| {
             words.fill(RawWord::small(0));
         });
         assert_eq!(wide.base, a.base);

@@ -64,11 +64,7 @@ fn key_hash(env: &InterpTurnEnv<'_, '_>, key: RawWord) -> u64 {
         .unwrap_or(0)
 }
 
-fn charge(env: &mut InterpTurnEnv<'_, '_>, words: u64) {
-    if words != 0 {
-        env.heap.adjust_allocated_words(words as i64);
-    }
-}
+fn charge(_env: &mut InterpTurnEnv<'_, '_>, _words: u64) {}
 
 fn store_used(env: &mut InterpTurnEnv<'_, '_>, used: u32) {
     crate::beam_ops::ensure_cold_state(env.cold_suspended).pdict_used_slots = used;
@@ -195,15 +191,15 @@ fn shrink(mut used: u32, hashes: Option<&[u64]>) -> (u32, u64) {
 
 /// `erase/0`: OTP returns the dictionary's own tuples in a fresh list and drops
 /// the table, where DREAM builds `dream_words` for the list and its tuples.
-pub(crate) fn charge_erase_all(env: &mut InterpTurnEnv<'_, '_>, elements: usize, dream_words: u64) {
+pub(crate) fn charge_erase_all(
+    env: &mut InterpTurnEnv<'_, '_>,
+    _elements: usize,
+    _dream_words: u64,
+) {
     let Some(cold) = env.cold_suspended.as_deref_mut() else {
         return;
     };
     cold.pdict_used_slots = 0;
-    if !cold.call_memory_cursors.is_empty() {
-        env.heap
-            .adjust_allocated_words(2 * elements as i64 - dream_words as i64);
-    }
 }
 
 #[cfg(test)]

@@ -25,8 +25,7 @@ use dreamvm_core_code::{
 };
 use dreamvm_core_heap::flatmap::map_get_atom;
 use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
-use dreamvm_core_heap::region::{S_RESERVED, next_vheap_size};
-use dreamvm_core_heap::term_size::{TermWords, otp_term_words};
+use dreamvm_core_heap::region::next_vheap_size;
 use dreamvm_core_heap::{MaxHeapSize, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR,
@@ -78,6 +77,7 @@ pub struct InterpTurnEnv<'a, 'code> {
     pub call_frames: &'a mut Vec<CallFrame, OriginAlloc<Processes>>,
     pub catch_frames: &'a mut Vec<CatchFrame, OriginAlloc<Processes>>,
     pub saved_words: &'a mut Vec<RawWord, OriginAlloc<Processes>>,
+    pub young_stack_watermark: &'a mut usize,
     pub ic_table: &'a mut [u32],
     pub module: &'code CodeModule,
     pub active_mod_id: &'a mut u32,
@@ -96,37 +96,34 @@ impl<'code> InterpTurnEnv<'_, 'code> {
         dreamvm_core_actor::stack_words(self.saved_words, self.call_frames)
     }
 
-    /// Whether OTP would collect this process at its next chance: its heap fragments
-    /// exceed the heap block's free words, or its binaries its virtual heap
-    /// (`ERTS_IS_GC_DESIRED_INTERNAL`, erl_gc.h).
+    /// Whether the heap currently requests a collection (e.g., binary virtual heap exceeded).
     #[inline]
     pub fn gc_desired(&self) -> bool {
         self.heap.needs_gc
-            || self.heap.heap_free_words(self.stack_words()) < self.heap.fragment_otp_words()
     }
 
-    /// Delivers `payload` as a message to this process: onto its heap when it fits
-    /// above the stack and redzone, otherwise into a heap fragment
-    /// (`erts_try_alloc_message_on_heap`, erl_message.c).
+    /// Delivers `payload` as a message onto this process's heap.
     pub fn materialize_message(&mut self, payload: dreamvm_core_actor::DetachedTerm) -> RawWord {
-        let off_heap = self
-            .cold_suspended
-            .as_ref()
-            .is_some_and(|cold| cold.off_heap_message_queue);
-        if off_heap {
-            dreamvm_core_actor::deliver_to_off_heap_queue(self.heap, payload)
-        } else {
-            let reserved = self.stack_words() + dreamvm_core_heap::region::S_REDZONE;
-            payload.materialize_message(self.heap, reserved)
-        }
+        payload.materialize_message(self.heap)
     }
 
-    /// Whether allocating `need` words must collect first: the heap block keeps
-    /// fewer than `need` free above the stack and its reserve (`emit_gc_test`,
-    /// beam/jit/x86/instr_common.cpp), or binary pressure asks for a collection.
+    /// Whether allocating `need` words on `young` requires a collection first.
     #[inline(always)]
     pub fn heap_lacks(&self, need: usize) -> bool {
-        self.heap.needs_gc || self.heap.heap_lacks(need, self.stack_words())
+        self.heap.needs_gc || self.heap.heap_lacks(need)
+    }
+
+    /// Clamps `young_stack_watermark` so it never exceeds the active frame's base or stack top.
+    #[inline(always)]
+    pub fn clamp_young_stack_watermark(&mut self) {
+        let base = self
+            .call_frames
+            .last()
+            .map_or(0, |f| f.saved_base as usize)
+            .min(self.saved_words.len());
+        if *self.young_stack_watermark > base {
+            *self.young_stack_watermark = base;
+        }
     }
 
     /// Makes `module` the running module, widening the live window to cover its registers.
@@ -363,6 +360,7 @@ pub fn run_turn_with_kernel(
                     };
                     env.regs[..count].copy_from_slice(saved);
                     env.saved_words.truncate(base);
+                    env.clamp_young_stack_watermark();
                     env.regs[(frame.ret_dst as usize) & 0xF] = ret_val;
                     pc = frame.ret_pc as usize;
                 } else {
@@ -781,11 +779,18 @@ pub fn run_turn_with_kernel(
                 let stack_need = insn.a16() as usize;
                 let heap_need = insn.b16() as usize;
                 let live = insn.c16() as usize;
-                // The frame comes out of the same block, so the check covers both
-                // before the stack grows (`emit_allocate_heap`).
-                if env.heap_lacks(stack_need + heap_need) {
+                let stack_exceeds_max = stack_need > 0
+                    && env.cold_suspended.as_ref().is_some_and(|c| {
+                        c.max_heap.size > 0
+                            && (env.heap.young_top
+                                + env.heap.old_top
+                                + env.stack_words()
+                                + stack_need) as u64
+                                > c.max_heap.size
+                    });
+                if env.heap_lacks(heap_need) || stack_exceeds_max {
                     env.clear_x_regs_from(live);
-                    gc_turn_roots(env, None, stack_need + heap_need);
+                    gc_turn_roots(env, None, heap_need);
                 }
                 if stack_need > 0 {
                     let new_len = env.saved_words.len() + stack_need;
@@ -802,6 +807,7 @@ pub fn run_turn_with_kernel(
                 let drop_words = insn.a16() as usize;
                 let new_len = env.saved_words.len().saturating_sub(drop_words);
                 env.saved_words.truncate(new_len);
+                *env.young_stack_watermark = (*env.young_stack_watermark).min(new_len);
                 pc += 1;
             }
             x if x == Opcode::BTestHeap as u8 => {
@@ -1082,6 +1088,7 @@ pub fn run_turn_with_kernel(
                         env.saved_words.truncate(base);
                         env.regs[(frame.ret_dst as usize) & 0xF] = ret_val;
                     }
+                    env.clamp_young_stack_watermark();
                     if frame.caller_mod_id != *env.active_mod_id
                         && let Some(cs) = env.code_server
                         && let Some(caller_mod) = cs.get_by_id(frame.caller_mod_id)
@@ -2125,62 +2132,44 @@ pub fn bill_collections(
     }
 }
 
-/// Runs a collection and returns what it cost the process (`gc_cost`,
-/// erl_gc.c), or zero when it did not run: a delayed collection, or one
-/// `max_heap_size` refused.
+/// Runs a collection and returns what it cost the process (`gc_cost`), or zero when it
+/// did not run (a delayed collection or one `max_heap_size` refused).
 fn gc_turn_roots_impl(
     env: &mut InterpTurnEnv<'_, '_>,
     overflow: Option<&OverflowScratch>,
     min_free_after: usize,
     full_gc: bool,
     shrink_to_live: bool,
-    caller: GcCaller,
+    _caller: GcCaller,
 ) -> u32 {
     cold_path();
-    // A delayed collection satisfies the need in a heap fragment
-    // (`delay_garbage_collection`); spilled overflow still needs a collection.
     if overflow.is_none()
         && env
             .cold_suspended
             .as_ref()
             .is_some_and(|cold| cold.gc_delayed)
     {
-        env.heap.reserve_fragment(min_free_after);
+        env.heap.grow_young(min_free_after);
         return 0;
     }
     if let Some(cold) = env.cold_suspended.as_mut() {
         cold.collect_when_scheduled = false;
     }
-    // A collection a system monitor watches is timed from here
-    // (`garbage_collect`, erl_gc.c); hibernation is not watched.
     let monitor = dreamvm_core_actor::system_monitor::gc_watch();
     let monitored = !shrink_to_live && monitor != GcWatch::default();
     let gc_since = (monitored && monitor.long_gc != 0).then(std::time::Instant::now);
-    // After `fullsweep_after` minor collections the next one is a full sweep
-    // (`GEN_GCS(p) >= MAX_GEN_GCS(p)` in erl_gc.c). Without an old generation and
-    // with no mature data, OTP's `minor_collection` allocates no old heap and
-    // falls back to a full sweep too.
     let full_requested = full_gc || env.heap.minor_gc_count as usize >= fullsweep_after(env);
-    let usage = env.heap.young_otp_words() + overflow.map_or(0, |ov| ov.words.len());
-    // Hibernation has discarded the stack, return address included.
-    let return_address = caller == GcCaller::Code && !shrink_to_live;
-    let stack_words = env.stack_words() + usize::from(return_address);
-    let min_heap = process_min_heap_size(env);
+    let usage = env.heap.young_top + overflow.map_or(0, |ov| ov.words.len());
+    let stack_words = env.stack_words();
+    let min_heap = process_min_heap_size(env).max(64);
     let gc_tracers = crate::trace_ops::gc_tracers(env);
-    let words_before = env.heap.young_otp_words() + env.heap.old_heap_words();
+    let words_before = env.heap.young_top + env.heap.old_top;
     let bin_vheap_before = env.heap.bin_vheap_young;
     let max_heap = env
         .cold_suspended
         .as_ref()
         .map_or(MaxHeapSize::DEFAULT, |cold| cold.max_heap);
     let check_max_heap = max_heap.size != 0 && !shrink_to_live;
-    // An off-heap queue's messages stay outside the young usage OTP charges
-    // (`young_gen_usage`, erl_gc.c), though DREAM keeps them in fragments.
-    let max_heap_usage = if check_max_heap {
-        usage.saturating_sub(off_heap_queue_words(env))
-    } else {
-        usage
-    };
 
     let mut minor_fallback = false;
     if !full_requested {
@@ -2194,7 +2183,8 @@ fn gc_turn_roots_impl(
             );
         }
         if check_max_heap {
-            let reached = minor_max_heap_reach(env.heap, max_heap_usage, min_free_after, min_heap);
+            let reached =
+                minor_max_heap_reach(env.heap, usage, stack_words, min_free_after, min_heap);
             if refuse_at_max_heap(
                 env,
                 stack_words,
@@ -2208,14 +2198,12 @@ fn gc_turn_roots_impl(
         }
         minor_fallback = !old_generation_takes_mature(env.heap, usage);
         if minor_fallback && !gc_tracers.is_empty() {
-            // The minor collection that found no room reports an empty end before
-            // the full sweep (`garbage_collect`, erl_gc.c).
             crate::trace_ops::record_gc_trace(env, stack_words, &gc_tracers, "gc_minor_end", 0);
         }
     }
     let full_gc = full_requested || minor_fallback;
-    let full_block = (full_gc && !shrink_to_live)
-        .then(|| full_sweep_young_words(env.heap, usage, stack_words, min_heap));
+    let full_block =
+        (full_gc && !shrink_to_live).then(|| full_sweep_young_words(env.heap, usage, min_heap));
     if full_gc {
         if !gc_tracers.is_empty() {
             crate::trace_ops::record_gc_trace(
@@ -2228,13 +2216,7 @@ fn gc_turn_roots_impl(
         }
         if check_max_heap && let Some(new_sz) = full_block {
             let heap = &*env.heap;
-            // The live data, the unused old heap, the stack and unused young heap,
-            // and the new block (`major_collection`).
-            let total = max_heap_usage
-                + heap.old_heap_words()
-                + heap.old.len().saturating_sub(heap.old_heap_words())
-                + (heap.heap_block_words() - heap.heap_top_words())
-                + new_sz;
+            let total = usage + stack_words + heap.old.len() + new_sz;
             let reached = MaxHeapReached {
                 total_words: total,
                 new_heap_words: new_sz,
@@ -2258,37 +2240,120 @@ fn gc_turn_roots_impl(
         "gc_minor_end"
     };
 
-    // Microstate accounting counts the collection as `gc` time of this turn.
     let msacc_since = dreamvm_core_actor::kernel::msacc_turn::armed().then(std::time::Instant::now);
     let old_top_before = env.heap.old_top;
-    let mut roots = GcRoots::gather(env);
-    let uncharged = roots.uncharged();
-
-    if full_gc && shrink_to_live {
-        // Hibernation compacts the heap to the live data, its reserve and the stack
-        // (`garbage_collect_hibernate`, erl_gc.c).
-        env.heap.collect_hibernate(
-            &mut roots.words,
-            uncharged,
-            overflow,
-            S_RESERVED + stack_words,
-        );
-        env.ic_table.fill(0);
-    } else if let Some(young_words) = full_block {
-        env.heap
-            .collect_full_sized(&mut roots.words, uncharged, overflow, young_words);
-        env.ic_table.fill(0);
+    let window = env.x_window.min(MAX_X_REGS);
+    let saved_len = env.saved_words.len();
+    let minor_watermark = if full_gc {
+        0
     } else {
-        let need = min_free_after + S_RESERVED;
-        let young_words = heap_size_at_least(stack_words + usage.max(need), min_heap);
-        env.heap
-            .collect_minor_sized(&mut roots.words, uncharged, overflow, young_words);
+        let frame_base = env
+            .call_frames
+            .last()
+            .map_or(0, |f| f.saved_base as usize)
+            .min(saved_len);
+        (*env.young_stack_watermark).min(frame_base)
+    };
+
+    // Zero-allocation in-place root scanning (`0` `Global` `Vec<RawWord>` allocations on the
+    // common path!). Only if a rare parked BIF is active do we pull its tiny root list.
+    let mut parked_roots: Vec<RawWord> = env
+        .cold_suspended
+        .as_ref()
+        .and_then(|c| c.parked_bif.as_ref())
+        .map_or_else(Vec::new, |p| p.gc_roots().collect());
+
+    {
+        let regs = &mut env.regs[..window];
+        let stack_slice = &mut env.saved_words[minor_watermark..];
+        let mailbox = &mut *env.mailbox;
+        let msg_head = *env.msg_head;
+        let cold_suspended = &mut *env.cold_suspended;
+        let parked_slice = &mut parked_roots[..];
+
+        let visit = |relocate: &mut dyn FnMut(&mut RawWord)| {
+            for r in regs.iter_mut() {
+                relocate(r);
+            }
+            for r in stack_slice.iter_mut() {
+                relocate(r);
+            }
+            mailbox.visit_live_roots_mut(msg_head, relocate);
+            if let Some(cold) = cold_suspended.as_deref_mut() {
+                for (k, v) in &mut cold.process_dict {
+                    relocate(k);
+                    relocate(v);
+                }
+                for sc in &mut cold.suspended_continuations {
+                    if let ExecutionHome::Beam(beam) = &mut sc.parked_home {
+                        for r in &mut beam.saved_words {
+                            relocate(r);
+                        }
+                    }
+                }
+                if let Some(tok) = cold.seq_token.as_mut() {
+                    relocate(&mut tok.label);
+                    relocate(&mut tok.sender);
+                }
+                if let Some(gl) = cold.group_leader.as_mut() {
+                    relocate(gl);
+                }
+            }
+            for r in parked_slice.iter_mut() {
+                relocate(r);
+            }
+        };
+
+        if full_gc && shrink_to_live {
+            env.heap.collect_hibernate_visit(overflow, visit);
+            env.ic_table.fill(0);
+        } else if let Some(young_words) = full_block {
+            env.heap
+                .collect_full_visit(overflow, young_words, false, visit);
+            env.ic_table.fill(0);
+        } else {
+            let young_words = env
+                .heap
+                .young
+                .len()
+                .max(min_free_after + env.heap.young_top)
+                .max(min_heap);
+            env.heap.collect_minor_visit(overflow, young_words, visit);
+        }
     }
 
-    roots.scatter(env);
+    if !parked_roots.is_empty()
+        && let Some(cold) = env.cold_suspended.as_deref_mut()
+        && let Some(parked) = cold.parked_bif.as_mut()
+    {
+        parked.write_back_roots(&parked_roots);
+    }
 
-    // Size the binary virtual heaps from what survived (`sweep_off_heap`, erl_gc.c);
-    // a full sweep also resizes the old one from the young charge it started with.
+    // Update `young_stack_watermark`:
+    // - After Full GC, `Old -> Young` evacuation may place `SPACE_YOUNG` pointers anywhere in
+    //   `saved_words`, so reset to `0`.
+    // - After Minor GC, advance past any prefix strictly below the current frame base that
+    //   contains zero `SPACE_YOUNG` pointers (immediates, `SPACE_OLD`, `SPACE_LITERAL`).
+    if full_gc {
+        *env.young_stack_watermark = 0;
+    } else {
+        let frame_base = env
+            .call_frames
+            .last()
+            .map_or(0, |f| f.saved_base as usize)
+            .min(env.saved_words.len());
+        let mut wm = minor_watermark.min(frame_base);
+        while wm < frame_base {
+            let w = env.saved_words[wm];
+            if w.is_direct_ptr() && w.ptr_space() == SPACE_YOUNG {
+                break;
+            }
+            wm += 1;
+        }
+        *env.young_stack_watermark = wm;
+    }
+
+    // Size binary virtual heaps from surviving bytes.
     let min_vheap = process_min_bin_vheap_bytes(env);
     let heap = &mut *env.heap;
     if full_gc {
@@ -2298,44 +2363,50 @@ fn gc_turn_roots_impl(
     heap.bin_vheap_limit = next_vheap_size(heap.bin_vheap_young, heap.bin_vheap_limit, min_vheap);
     heap.needs_gc = heap.bin_vheap_young > heap.bin_vheap_limit;
 
-    // OTP's cost counts the words the collection left live, the mature data a
-    // minor one moved to the old heap included, and the words a resize of the
-    // block moved after it (`minor_collection`, `major_collection` and
-    // `garbage_collect_hibernate`, erl_gc.c).
     let live_after = if full_gc {
         env.heap.young_top + env.heap.old_top
     } else {
         env.heap.young_top + (env.heap.old_top - old_top_before)
     };
     let cost = if shrink_to_live {
-        // The block is the live data, the reserve and the stack, charged twice.
-        let final_size = live_after + S_RESERVED + stack_words;
-        dreamvm_core_heap::gc_cost(final_size, final_size)
+        dreamvm_core_heap::gc_cost(live_after, 0)
     } else {
-        let need_after = env.heap.young_top + min_free_after + S_RESERVED + stack_words;
-        let words = if full_gc {
-            let system_min_heap = crate::beam_ops::system_min_heap_size(env);
-            young_words_after_full_sweep(env.heap, need_after, min_heap, system_min_heap)
+        // Generational nursery headroom (`P7`): keep `young` scaled to
+        // `max(young_top + min_free_after, (young_top + old_top / 4) * 3)` so promoting
+        // mature data to `Old` never collapses `young` back to `64`/`233` words on `gc_churn`.
+        let desired = if full_gc {
+            (env.heap.young_top + min_free_after)
+                .max(env.heap.young_top.saturating_mul(2))
+                .max(min_heap)
         } else {
-            young_words_after_minor(env.heap, need_after, min_heap)
+            (env.heap.young_top + min_free_after)
+                .max(
+                    env.heap
+                        .young_top
+                        .saturating_add(env.heap.old_top / 4)
+                        .saturating_mul(3),
+                )
+                .max(min_heap)
         };
-        let resized = if let Some(words) = words {
-            env.heap.resize_young(words);
-            if full_gc {
-                live_after
-            } else {
-                env.heap.young_top
+        let cur_len = env.heap.young.len();
+        if desired > cur_len {
+            let grown = desired.next_power_of_two().max(desired);
+            env.heap.resize_young(grown, false);
+        } else if env.heap.young_top < cur_len / 8
+            && env.heap.old_top == 0
+            && cur_len > min_heap.max(256)
+        {
+            let shrunk = desired.max(min_heap).max(256);
+            if shrunk < cur_len {
+                env.heap.resize_young(shrunk, true);
             }
-        } else {
-            0
-        };
-        dreamvm_core_heap::gc_cost(live_after, resized)
+        }
+        dreamvm_core_heap::gc_cost(live_after, 0)
     };
     if let Some(since) = msacc_since {
         dreamvm_core_actor::kernel::msacc_turn::record_gc(since.elapsed());
     }
-    let reclaimed =
-        words_before.saturating_sub(env.heap.young_otp_words() + env.heap.old_heap_words());
+    let reclaimed = words_before.saturating_sub(env.heap.young_top + env.heap.old_top);
     if let Some(cs) = env.code_server {
         cs.record_garbage_collection(reclaimed as u64);
     }
@@ -2348,11 +2419,6 @@ fn gc_turn_roots_impl(
     cost
 }
 
-/// Checks a finished collection against the system monitor limits
-/// (`garbage_collect`, erl_gc.c): `long_gc` when it took more whole
-/// milliseconds than the limit, `large_heap` when the young and old heap blocks
-/// together reach it. Each session's own limit is checked when the event is
-/// reported.
 #[cold]
 fn record_monitored_gc(
     env: &InterpTurnEnv<'_, '_>,
@@ -2369,7 +2435,7 @@ fn record_monitored_gc(
         (ms != 0 && ms > monitor.long_gc).then_some(ms)
     });
     let heap = &*env.heap;
-    let blocks = (heap.heap_block_words() + heap.old.len()) as u64;
+    let blocks = (heap.young.len() + heap.old.len()) as u64;
     let large_heap = (monitor.large_heap != 0 && blocks >= monitor.large_heap).then_some(blocks);
     if long_gc.is_none() && large_heap.is_none() {
         return;
@@ -2384,8 +2450,7 @@ fn record_monitored_gc(
     });
 }
 
-/// A BEAM process's collection roots in one vector, in the order [`Self::scatter`]
-/// writes them back.
+/// A BEAM process's collection roots in one vector, used by literal-area release helpers.
 pub(crate) struct GcRoots {
     pub(crate) words: Vec<RawWord>,
     window: usize,
@@ -2395,13 +2460,9 @@ pub(crate) struct GcRoots {
     seq_label_slot: Option<usize>,
     gl_slot: Option<usize>,
     parked_slot: Option<usize>,
-    off_heap_queue: bool,
 }
 
 impl GcRoots {
-    /// The live X registers, the stack, unread messages and held self-sends, the
-    /// process dictionary, parked continuations' stacks, the sequential trace token,
-    /// a remote group leader and a parked BIF call's state.
     pub(crate) fn gather(env: &InterpTurnEnv<'_, '_>) -> Self {
         let window = env.x_window.min(MAX_X_REGS);
         let mut words = Vec::with_capacity(window + env.saved_words.len() + 16);
@@ -2428,11 +2489,8 @@ impl GcRoots {
             if let Some(tok) = cold.seq_token.as_ref() {
                 seq_label_slot = Some(words.len());
                 words.push(tok.label);
-                // A token that arrived over distribution names a remote sender, a
-                // boxed external pid on this heap.
                 words.push(tok.sender);
             }
-            // A remote group leader is a boxed external pid on this heap.
             if let Some(gl) = cold.group_leader {
                 gl_slot = Some(words.len());
                 words.push(gl);
@@ -2451,29 +2509,13 @@ impl GcRoots {
             seq_label_slot,
             gl_slot,
             parked_slot,
-            off_heap_queue: env
-                .cold_suspended
-                .as_ref()
-                .is_some_and(|cold| cold.off_heap_message_queue),
         }
     }
 
-    /// The roots a collection does not charge to the heap: an off-heap queue's unread
-    /// messages, which OTP keeps outside the heap (`sweep_off_heap`).
-    pub(crate) fn uncharged(&self) -> core::ops::Range<usize> {
-        if self.off_heap_queue {
-            self.mb_start..self.mb_end
-        } else {
-            0..0
-        }
-    }
-
-    /// The unread messages and held self-sends.
     pub(crate) fn mailbox_mut(&mut self) -> &mut [RawWord] {
         &mut self.words[self.mb_start..self.mb_end]
     }
 
-    /// Writes the roots back where [`Self::gather`] read them.
     pub(crate) fn scatter(&self, env: &mut InterpTurnEnv<'_, '_>) {
         let roots = &self.words;
         let window = self.window;
@@ -2510,15 +2552,7 @@ impl GcRoots {
     }
 }
 
-/// `erts_garbage_collect_literals` (erl_gc.c): a full sweep, then a copy of everything
-/// the process names in `area` onto a fresh old heap of OTP's next heap size for the
-/// whole area. The copies are charged to the process: the `max_heap_size` check counts
-/// that old heap before it is allocated. Returns `None`, having copied nothing, when
-/// that check says the process must be killed.
-///
-/// Otherwise it returns the reductions the copy costs: the full sweep's, plus a
-/// tenth of the young heap and the whole area (`gc_cost`). OTP bills them to the
-/// process's next slice without bounding them by it (`erts_copy_literals_gc`).
+/// Runs a full sweep then copies references to `area` onto `old`.
 pub fn gc_copy_literal_area(
     env: &mut InterpTurnEnv<'_, '_>,
     area: &ActiveLiteralArea,
@@ -2529,10 +2563,9 @@ pub fn gc_copy_literal_area(
         .as_ref()
         .is_some_and(|cold| cold.max_heap_reached.is_some())
     {
-        // The major collection itself was refused.
         return None;
     }
-    let old_block_words = dreamvm_core_code::otp_next_heap_size(area.otp_words);
+    let old_block_words = area.len().max(64);
     if let Some(cold) = env.cold_suspended.as_ref()
         && cold.max_heap.size != 0
         && cold.max_heap.kill
@@ -2554,61 +2587,31 @@ pub fn gc_copy_literal_area(
         .copy_literal_area(&mut roots.words, area, old_block_words);
     roots.scatter(env);
     env.ic_table.fill(0);
-    let copy_cost = dreamvm_core_heap::gc_cost(env.heap.heap_top_words() + area.otp_words, 0);
+    let copy_cost = dreamvm_core_heap::gc_cost(env.heap.young_top + area.len(), 0);
     Some(sweep_cost.saturating_add(copy_cost))
 }
 
-/// What a minor collection would bring the heap to, as `minor_collection` (erl_gc.c)
-/// measures it for `max_heap_size`: the young usage, the old heap (one it would
-/// allocate for mature data included), and the next young block for the stack, the
-/// unused young heap and the larger of the usage and the need.
 fn minor_max_heap_reach(
     heap: &RegionOwner,
     usage: usize,
+    stack_words: usize,
     need: usize,
     min_heap: usize,
 ) -> MaxHeapReached {
+    let live = usage + stack_words;
     let new_old_heap_words = if heap.old.is_empty() && heap.young_mature_limit != 0 {
-        heap_size_step_after(usage)
+        live.max(64).next_power_of_two()
     } else {
         0
     };
-    let stack_and_free = heap.heap_block_words() - heap.heap_top_words();
-    let new_heap_words =
-        heap_size_at_least(stack_and_free + usage.max(need + S_RESERVED), min_heap);
+    let new_heap_words = live.max(need).max(min_heap);
     MaxHeapReached {
-        total_words: usage + heap.old.len() + new_old_heap_words + new_heap_words,
+        total_words: live + heap.old.len() + new_old_heap_words + new_heap_words,
         new_heap_words,
         new_old_heap_words,
     }
 }
 
-/// The words of the messages waiting in an off-heap message queue, none otherwise.
-fn off_heap_queue_words(env: &mut InterpTurnEnv<'_, '_>) -> usize {
-    let off_heap = env
-        .cold_suspended
-        .as_ref()
-        .is_some_and(|cold| cold.off_heap_message_queue);
-    if !off_heap {
-        return 0;
-    }
-    let mut queued = Vec::new();
-    env.mailbox.push_live_roots(*env.msg_head, &mut queued);
-    env.heap
-        .with_heap_mut(|h| {
-            queued
-                .iter()
-                .map(|&m| otp_term_words(h, m, TermWords::Flat, usize::MAX))
-                .sum()
-        })
-        .map_or(0, |(words, _)| words)
-}
-
-/// Applies `max_heap_size` to a collection about to reach `reached`
-/// (`has_reached_max_heap_size` and `reached_max_heap_size`, erl_gc.c): past the
-/// limit it reports `gc_max_heap_size` to GC tracers, and with `kill` it refuses
-/// the collection, satisfying the need in a heap fragment as the dying process's
-/// delayed collection does, and returns `true`.
 fn refuse_at_max_heap(
     env: &mut InterpTurnEnv<'_, '_>,
     stack_words: usize,
@@ -2635,120 +2638,28 @@ fn refuse_at_max_heap(
         return false;
     }
     crate::beam_ops::ensure_cold_state(env.cold_suspended).max_heap_reached = Some(reached);
-    env.heap.reserve_fragment(need);
+    env.heap.grow_young(need);
     true
 }
 
-/// The heap size table's size for `words`, but at least `min_heap`
-/// (`next_heap_size`, erl_gc.c).
-fn heap_size_at_least(words: usize, min_heap: usize) -> usize {
-    dreamvm_core_code::otp_next_heap_size(words).max(min_heap)
-}
-
-/// One step past `words`' size in the heap size table (`erts_next_heap_size(words, 1)`);
-/// below the first size it is the first size.
-fn heap_size_step_after(words: usize) -> usize {
-    let sizes = dreamvm_core_code::otp_heap_sizes();
-    if words < sizes[0] {
-        return sizes[0];
-    }
-    let ceiling = sizes.partition_point(|&s| s < words);
-    sizes[(ceiling + 1).min(sizes.len() - 1)]
-}
-
-/// Whether a minor collection can run: the old generation, allocated here when the
-/// heap has mature data and none exists, has room for that mature data
-/// (`minor_collection`, erl_gc.c). Otherwise OTP runs a full sweep instead.
+/// Whether a minor collection can promote mature data into `old`; allocates an initial `old`
+/// slab when mature data exists and `old` is empty.
 fn old_generation_takes_mature(heap: &mut RegionOwner, young_usage: usize) -> bool {
     let mature = heap.young_mature_limit;
     if heap.old.is_empty() && mature != 0 {
-        // OTP sizes the first old heap one step past the young usage, which
-        // reduces later full sweeps.
-        heap.old
-            .resize(heap_size_step_after(young_usage), RawWord(0));
+        let init_old = young_usage.saturating_mul(2).max(256).next_power_of_two();
+        heap.old.resize(init_old, RawWord(0));
     }
     !heap.old.is_empty()
-        && heap.mature_fits_otp(heap.old.len().saturating_sub(heap.old_heap_words()))
+        && mature <= heap.old.len().saturating_sub(heap.old_top)
         && heap.bin_old_vheap_limit > heap.bin_vheap_old
 }
 
-/// The young block a full sweep copies every live word into, as `major_collection`
-/// (erl_gc.c) sizes it: room for the young and old data and the stack, one size
-/// step larger when the last full sweep left the block more than 75% used.
-fn full_sweep_young_words(
-    heap: &mut RegionOwner,
-    young_usage: usize,
-    stack_words: usize,
-    min_heap: usize,
-) -> usize {
-    let words = heap_size_at_least(
-        stack_words + young_usage + heap.old_heap_words() + S_RESERVED,
-        min_heap,
-    );
-    let grow = core::mem::take(&mut heap.grow_at_next_full);
-    if grow && words == heap.young.len() {
-        heap_size_step_after(words).max(min_heap)
-    } else {
-        words
-    }
-}
-
-/// The young block size after a minor collection whose survivors and the next
-/// allocation need `need_after` words, or `None` to keep it
-/// (`minor_collection`, erl_gc.c). Only a large, mostly empty block shrinks, and
-/// never far below the old generation.
-fn young_words_after_minor(
-    heap: &RegionOwner,
-    need_after: usize,
-    min_heap: usize,
-) -> Option<usize> {
-    let size = heap.young.len();
-    let old_size = heap.old.len();
-    if size > 3000 && 4 * need_after < size && (size > 8000 || size > old_size) {
-        let mut wanted = 3 * need_after;
-        if wanted * 9 < old_size {
-            wanted = wanted.max(old_size / 8);
-        }
-        let wanted = if wanted < min_heap {
-            min_heap
-        } else {
-            heap_size_at_least(wanted, min_heap)
-        };
-        (wanted < size).then_some(wanted)
-    } else if need_after > size {
-        Some(heap_size_at_least(need_after, min_heap))
-    } else {
-        None
-    }
-}
-
-/// The young block size after a full sweep, or `None` to keep it
-/// (`adjust_after_fullsweep`, erl_gc.c). A block more than 75% used grows at the
-/// next full sweep instead; one less than 25% used, and above the system minimum
-/// (`H_MIN_SIZE`), shrinks to twice the need.
-fn young_words_after_full_sweep(
-    heap: &mut RegionOwner,
-    need_after: usize,
-    min_heap: usize,
-    system_min_heap: usize,
-) -> Option<usize> {
-    let size = heap.young.len();
-    if size < need_after {
-        Some(heap_size_at_least(need_after, min_heap))
-    } else if 3 * size < 4 * need_after {
-        heap.grow_at_next_full = true;
-        None
-    } else if 4 * need_after < size && size > system_min_heap {
-        let wanted = 2 * need_after;
-        let words = if wanted < min_heap {
-            min_heap
-        } else {
-            heap_size_at_least(wanted, min_heap)
-        };
-        (words < size).then_some(words)
-    } else {
-        None
-    }
+fn full_sweep_young_words(heap: &RegionOwner, young_usage: usize, min_heap: usize) -> usize {
+    young_usage
+        .saturating_add(heap.old_top)
+        .max(min_heap)
+        .max(64)
 }
 
 /// This process's `min_bin_vheap_size`, in bytes.

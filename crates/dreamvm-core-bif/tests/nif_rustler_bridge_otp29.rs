@@ -667,7 +667,6 @@ fn resource_arc_keep_ref_survives_retire_until_both_nif_env_and_owned_env_drop()
             dtor_flag.store(true, AtomicOrd::SeqCst);
             dtor_cnt.fetch_add(1, AtomicOrd::SeqCst);
         })),
-        0,
     );
 
     let atoms = Arc::new(AtomTable::with_bootstrap());

@@ -108,12 +108,10 @@ pub fn alloc_writable_bin_raw(
     alloc_refc_header(heap, byte_len, bin_id)
 }
 
-/// `bs_init_writable`: an empty writable binary of `size` bytes, all of them
-/// claimed (`erts_bs_init_writable` sets the apparent size to the allocation).
+/// `bs_init_writable`: an empty writable binary of `size` bytes.
 pub fn alloc_init_writable_raw(heap: &mut HeapMut<'_>, size: usize) -> RawWord {
     let vec: TrackedBinVec = Vec::with_capacity_in(size, OriginAlloc::new());
     let bin_id = heap.bins.alloc_writable(vec);
-    heap.bins.set_apparent(bin_id, size);
     alloc_refc_header(heap, 0, bin_id)
 }
 
@@ -495,8 +493,7 @@ pub fn extract_otp_bitstring_raw(
 }
 
 /// OTP `binary:referenced_byte_size/1` over any bitstring (`HeapBin`, `RefcBin`, `SubBin`, `MatchCtx`):
-/// - For a `RefcBin`-backed window, reports the retained `RefcBin` allocation byte size, or
-///   for a resource binary the resource's magic-binary size, as OTP reports `orig_size`.
+/// - For a `RefcBin`-backed window, reports the retained `RefcBin` allocation byte size.
 /// - For an inline `HeapBin`-backed value, reports complete bytes (`bit_len >> 3`, excluding partial tail bits).
 pub fn bitstring_referenced_byte_size_raw(
     heap: &HeapMut<'_>,
@@ -835,18 +832,21 @@ mod tests {
     use crate::region::RegionOwner;
 
     #[test]
-    fn call_memory_counts_an_extracted_bitstring_as_one_otp_bitstring() {
+    fn extract_bitstring_tracks_physical_allocation() {
         let mut owner = RegionOwner::with_capacity(256, 256);
         let (b, _) = owner
             .with_heap_mut(|h| alloc_binary_raw(h, &[1, 2, 3, 4]))
             .unwrap();
-        let before = owner.otp_allocated_words();
-        // A 29-bit tail at bit 3 is a 2-word copy and a 4-word sub-binary in
-        // DREAM, one 3-word heap bitstring on OTP (`heap_bits_size`).
-        let _ = owner
+        let before = owner.allocated_words();
+        let (extracted, _) = owner
             .with_heap_mut(|h| extract_otp_bitstring_raw(h, b, 3, 29))
             .unwrap();
-        assert_eq!(owner.otp_allocated_words() - before, 3);
+        let extracted = extracted.unwrap();
+        assert!(owner.allocated_words() > before);
+        let (win, _) = owner
+            .with_heap_mut(|h| unwrap_bit_window_in_heap(h, extracted))
+            .unwrap();
+        assert_eq!(win.map(|(_, _, bit_len)| bit_len), Some(29));
     }
 
     #[test]

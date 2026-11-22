@@ -333,10 +333,10 @@ fn bigint_twos_complement_bitwise_and_shifts() {
             let r1 = bigint_band(heap, RawWord::small(-17), RawWord::small(30)).unwrap();
             assert_eq!(r1, RawWord::small(14));
 
-            // `(-1 bsl 70) bsr 11 == -(1 << 59) == SMALL_MIN` (must demote back to Small!)
+            // `(-1 bsl 70) bsr 10 == -(1 << 60) == SMALL_MIN` (must demote back to Small!)
             let neg1_shl70 = bigint_bsl_i64(heap, RawWord::small(-1), 70).unwrap();
             assert_eq!(neg1_shl70.tag(), TAG_BOXED);
-            let demoted_min = bigint_bsr_i64(heap, neg1_shl70, 11).unwrap();
+            let demoted_min = bigint_bsr_i64(heap, neg1_shl70, 10).unwrap();
             assert_eq!(demoted_min, RawWord::small(SMALL_MIN));
 
             // `-5 bsr 1 == -3`, `-5 bsr 100 == -1`, `5 bsr 100 == 0`

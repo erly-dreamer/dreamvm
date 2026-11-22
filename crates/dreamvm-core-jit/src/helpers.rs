@@ -206,6 +206,7 @@ pub struct JitTurnCtx<'turn, 'code> {
     pub space_ptrs: [*const RawWord; 4],
     pub y_stack_ptr: *mut RawWord,
     pub y_stack_len: usize,
+    pub y_stack_watermark: u32,
     /// `X6` of the scheduler's [`XRegFile`].
     pub x_ext_ptr: *mut RawWord,
     /// Live register window (`InterpTurnEnv::x_window`), widened on every module entry.
@@ -330,6 +331,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             space_ptrs: [core::ptr::null(); 4],
             y_stack_ptr: core::ptr::null_mut(),
             y_stack_len: 0,
+            y_stack_watermark: 0,
             x_ext_ptr: core::ptr::null_mut(),
             x_window,
             fregs_ptr: core::ptr::null_mut(),
@@ -365,6 +367,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         if let ExecutionHome::Beam(beam) = &ctx.rust_env.exec.home {
             ctx.call_depth = beam.call_frames.len() as u32;
             ctx.catch_depth = beam.catch_frames.len() as u32;
+            ctx.y_stack_watermark = beam.young_stack_watermark as u32;
         }
         ctx.refresh_raw_views();
         ctx
@@ -396,6 +399,12 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             beam.catch_frames.truncate(self.catch_depth as usize);
             beam.saved_words
                 .resize(actor.y_top as usize, RawWord::nil());
+            let frame_base = beam
+                .call_frames
+                .last()
+                .map_or(0, |f| f.saved_base as usize)
+                .min(beam.saved_words.len());
+            beam.young_stack_watermark = (self.y_stack_watermark as usize).min(frame_base);
         }
     }
 
@@ -475,6 +484,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                 beam.saved_words.len()
             };
             self.y_stack_ptr = beam.saved_words.as_mut_ptr();
+            self.y_stack_watermark = beam.young_stack_watermark as u32;
             let needed_ics = self.max_ic_count.max(self.rust_env.module.ic_count).max(1);
             if beam.ic_table.len() < needed_ics {
                 beam.ic_table.resize(needed_ics, 0);
@@ -534,6 +544,7 @@ fn with_synced_env<R>(
             call_frames: &mut beam.call_frames,
             catch_frames: &mut beam.catch_frames,
             saved_words: &mut beam.saved_words,
+            young_stack_watermark: &mut beam.young_stack_watermark,
             ic_table: &mut beam.ic_table,
             module: ctx.rust_env.module,
             active_mod_id: &mut active_id,
@@ -572,6 +583,7 @@ fn with_synced_env<R>(
         ctx.active_mod_id = active_id;
         ctx.call_depth = beam.call_frames.len() as u32;
         ctx.catch_depth = beam.catch_frames.len() as u32;
+        ctx.y_stack_watermark = beam.young_stack_watermark as u32;
         actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
         // The native code reloads `reds` after the callout, so a collection's
         // cost reaches its next reduction check.
@@ -656,11 +668,17 @@ pub extern "C" fn rt_allocate_stack_heap(
         let sn = stack_need as usize;
         let hn = (packed_live_and_heap & 0xFFFF_FFFF) as usize;
         let live_plus_one = packed_live_and_heap >> 32;
-        if env.heap_lacks(sn + hn) {
+        let stack_exceeds_max = sn > 0
+            && env.cold_suspended.as_ref().is_some_and(|c| {
+                c.max_heap.size > 0
+                    && (env.heap.young_top + env.heap.old_top + env.stack_words() + sn) as u64
+                        > c.max_heap.size
+            });
+        if env.heap_lacks(hn) || stack_exceeds_max {
             if live_plus_one > 0 {
                 env.clear_x_regs_from((live_plus_one - 1) as usize);
             }
-            gc_turn_roots(env, None, sn + hn);
+            gc_turn_roots(env, None, hn);
         }
         if sn > 0 {
             env.saved_words
@@ -713,6 +731,13 @@ pub extern "C" fn rt_pop_beam_frame(
     let popped = if let ExecutionHome::Beam(beam) = &mut ctx.rust_env.exec.home {
         let f = beam.call_frames.pop();
         ctx.call_depth = beam.call_frames.len() as u32;
+        let frame_base = beam
+            .call_frames
+            .last()
+            .map_or(0, |cf| cf.saved_base as usize)
+            .min(beam.saved_words.len());
+        beam.young_stack_watermark = beam.young_stack_watermark.min(frame_base);
+        ctx.y_stack_watermark = beam.young_stack_watermark as u32;
         f
     } else {
         None
@@ -823,11 +848,8 @@ pub extern "C" fn rt_call_ext(
         {
             ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
             let arity_u = ext.arity as usize;
-            // The stack in OTP's layout, as compiled heap checks count it.
-            let stack_words = actor.y_top as usize + ctx.call_depth as usize + 1;
             let outcome = dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_fast(
                 &mut ctx.rust_env.exec.heap,
-                stack_words,
                 actor.pid,
                 atoms,
                 ctx.rust_env.code_server,

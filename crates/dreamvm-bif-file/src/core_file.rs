@@ -407,7 +407,7 @@ impl CoreFileRegistry {
             read_access,
             write_access,
         ));
-        let (cold, _arc) = self.table.alloc_resource_arc(res, None, 0);
+        let (cold, _arc) = self.table.alloc_resource_arc(res, None);
         if owner_pid != RawWord::NIL {
             let mut owners = self
                 .owners

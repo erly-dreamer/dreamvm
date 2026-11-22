@@ -158,6 +158,7 @@ pub fn poll_actor_turn_with_code(
                 call_frames: &mut beam.call_frames,
                 catch_frames: &mut beam.catch_frames,
                 saved_words: &mut beam.saved_words,
+                young_stack_watermark: &mut beam.young_stack_watermark,
                 ic_table: &mut beam.ic_table,
                 module: active_mod,
                 active_mod_id: &mut active_id,

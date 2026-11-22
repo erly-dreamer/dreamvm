@@ -803,17 +803,14 @@ impl CompatFrameState<'_> {
     /// The heap takes custody of a shared-table slot. The frame also keeps the holder until it
     /// ends, so an explicit retire during the call defers the destructor.
     ///
-    /// `orig_size` is the byte size of the OTP magic binary the resource stands for, charged to
-    /// the binary virtual heap like OTP's `erts_mk_magic_ref`; `0` for a resource without one.
     fn alloc_resource_handle<T: Any + Send + Sync + 'static>(
         &mut self,
         arc: Arc<T>,
         dtor: Option<ResourceDtor>,
-        orig_size: usize,
     ) -> Result<(RawWord, ResourceArc<T>), CompatBuildErr> {
         let (id, holder, cold) = match &mut self.resources {
             ResourceTableRef::Shared(tbl) => {
-                let (cold, holder) = tbl.alloc_resource_arc(arc, dtor, orig_size);
+                let (cold, holder) = tbl.alloc_resource_arc(arc, dtor);
                 (cold.id(), holder, Some(cold))
             }
             ResourceTableRef::BorrowedMut(tbl) => {
@@ -2670,7 +2667,9 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         &mut self,
         value: T,
     ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
-        self.magic_resource(value, 0, None)
+        let mut st = self.frame.state.borrow_mut();
+        let (raw, _holder) = st.alloc_resource_handle(Arc::new(value), None)?;
+        Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 
     pub fn resource_with_dtor<T: Any + Send + Sync + 'static>(
@@ -2678,21 +2677,8 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         value: T,
         dtor: impl FnOnce(&dyn Any) + Send + 'static,
     ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
-        self.magic_resource(value, 0, Some(Box::new(dtor)))
-    }
-
-    /// A resource standing for an OTP magic binary of `orig_size` bytes, such as an
-    /// `atomics` or `counters` array. Like `erts_mk_magic_ref`, the new reference charges
-    /// `orig_size` to this process's binary virtual heap, and collections keep charging it
-    /// while the reference lives (`erl_gc.c` `sweep_off_heap`).
-    pub fn magic_resource<T: Any + Send + Sync + 'static>(
-        &mut self,
-        value: T,
-        orig_size: usize,
-        dtor: Option<ResourceDtor>,
-    ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
-        let (raw, _holder) = st.alloc_resource_handle(Arc::new(value), dtor, orig_size)?;
+        let (raw, _holder) = st.alloc_resource_handle(Arc::new(value), Some(Box::new(dtor)))?;
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 
@@ -2702,7 +2688,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         dtor: Option<ResourceDtor>,
     ) -> Result<(CompatBuilt<'call>, ResourceArc<T>), CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
-        let (raw, holder) = st.alloc_resource_handle(arc, dtor, 0)?;
+        let (raw, holder) = st.alloc_resource_handle(arc, dtor)?;
         Ok((CompatBuilt(BifVal::from_raw_unchecked_call(raw)), holder))
     }
 
@@ -2734,7 +2720,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
             let raw = alloc_untracked_cold_handle_in_heap(&mut st.heap, id);
             return Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)));
         }
-        let (raw, _holder) = st.alloc_resource_handle(Arc::clone(res.as_arc()), None, 0)?;
+        let (raw, _holder) = st.alloc_resource_handle(Arc::clone(res.as_arc()), None)?;
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 

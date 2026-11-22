@@ -966,7 +966,7 @@ impl CoreSocketRegistry {
             Arc::clone(&self.open_count),
             self.armed.clone(),
         ));
-        let (cold, arc) = self.table.alloc_resource_arc(res, None, 0);
+        let (cold, arc) = self.table.alloc_resource_arc(res, None);
         let id = cold.id();
         let _ = arc.as_arc().id.set(id);
         let mut guard = self

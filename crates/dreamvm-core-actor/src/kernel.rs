@@ -445,65 +445,43 @@ impl DetachedTerm {
         }
     }
 
-    /// Delivers `self` as a message to a receiver whose heap block ends in `reserved`
-    /// words of stack and redzone: on its heap when the copy fits strictly, otherwise
-    /// in a heap fragment (`erts_try_alloc_message_on_heap`, erl_message.c).
-    pub fn materialize_message(self, dst: &mut RegionOwner, reserved: usize) -> RawWord {
-        let fragments = dst.fragment_words;
-        let free_before = dst.heap_free_words(reserved);
-        let top = dst.young_top;
-        let (mut words, mut in_fragment) = (0, false);
-        let (root, otp_surplus) = self.materialize_owned(dst, |dst, copy_words| {
-            dst.reserve_message(copy_words, reserved);
-            (words, in_fragment) = (copy_words, dst.fragment_words != fragments);
-        });
-        // A slab can hold objects its root does not reach: a distribution message is
-        // decoded with its control message, whose other terms stay behind. The copy is
-        // what the message takes, and a fragment reserved for the whole slab gives the
-        // rest back, as OTP's holds only the message (`erts_decode_dist_ext`).
-        let copied = dst.young_top - top;
-        if in_fragment {
-            dst.release_fragment_words(words - copied);
-        }
-        dst.place_message_as_otp(root, copied, otp_surplus, free_before, in_fragment);
-        root
+    /// Delivers `self` as a message onto `dst.young`.
+    pub fn materialize_message(self, dst: &mut RegionOwner) -> RawWord {
+        self.materialize_owned(dst, |dst, copy_words| {
+            dst.reserve_young(copy_words);
+        })
     }
 
     /// Delivers `self` onto `dst.young` like [`Self::materialize_into`], moving the slab's
     /// cold-handle custody into `dst` instead of cloning it. `reserve` first makes room
-    /// for the words the copy takes at most. Also returns the words OTP's copy takes
-    /// beyond this one, counted as it copies, or `None` when the copy must be measured
-    /// (`RegionOwner::otp_copy_words`).
+    /// for the words the copy takes at most.
     fn materialize_owned(
         self,
         dst: &mut RegionOwner,
         reserve: impl FnOnce(&mut RegionOwner, usize),
-    ) -> (RawWord, Option<usize>) {
+    ) -> RawWord {
         match self {
             Self::Slab(slab) => {
-                let (root, otp_surplus) = {
+                let root = {
                     let mut cx = SlabCopy::new(&slab);
-                    // OTP copies the literals of an area being released at the send, so
-                    // they are part of the message (`in_literal_purge_area`, copy.c).
                     reserve(dst, slab.words.len() + cx.rescued_words(&slab));
                     if let Some(lit) = slab.custody.literals() {
                         dst.adopt_literals(lit);
                     }
-                    let root = copy_slab_to_owner_rec(dst, &slab, slab.root, &mut cx);
-                    (root, cx.otp_surplus)
+                    copy_slab_to_owner_rec(dst, &slab, slab.root, &mut cx)
                 };
                 for cold in slab.custody {
                     dst.cold.insert(cold);
                 }
-                (root, otp_surplus)
+                root
             }
             Self::Immediate(word) => {
                 reserve(dst, 0);
-                (word, Some(0))
+                word
             }
             inline @ Self::InlineWords { .. } => {
                 reserve(dst, inline.heap_words());
-                (inline.materialize_into(dst), None)
+                inline.materialize_into(dst)
             }
         }
     }
@@ -630,22 +608,9 @@ fn copy_owner_to_slab_rec(src: &mut RegionOwner, word: RawWord, out: &mut SlabBu
 struct SlabCopy<'s> {
     memo: HashMap<u64, RawWord>,
     rescue: Option<LiteralRescue<'s>>,
-    /// The words OTP's layout of the objects copied so far takes beyond theirs
-    /// ([`dreamvm_core_heap::term_size::otp_object_words`]), or `None` once an
-    /// object's OTP size depends on more than its header, or a literal was copied.
-    otp_surplus: Option<usize>,
 }
 
 impl<'s> SlabCopy<'s> {
-    /// Adds the OTP surplus of a copied boxed object of `words` words with header `hdr`.
-    fn count_otp(&mut self, hdr: u64, words: usize) {
-        self.otp_surplus = self.otp_surplus.and_then(|surplus| {
-            // No object it sizes is smaller in OTP than here.
-            let otp = dreamvm_core_heap::term_size::otp_object_words(hdr)?;
-            Some(surplus + otp.saturating_sub(words))
-        });
-    }
-
     /// The words copying `slab`'s root rescues out of released literal areas
     /// ([`LiteralRescue`]), deciding which literals it copies.
     fn rescued_words(&mut self, slab: &ProcessSlab) -> usize {
@@ -695,7 +660,6 @@ impl<'s> SlabCopy<'s> {
         Self {
             memo: HashMap::new(),
             rescue,
-            otp_surplus: Some(0),
         }
     }
 }
@@ -769,13 +733,7 @@ fn copy_slab_to_owner_rec(
     // A shared literal stays a pointer; the receiver has adopted its snapshot.
     if word.ptr_space() == SPACE_LITERAL {
         return match cx.rescue.as_mut() {
-            Some(rescue) => {
-                let rescued = rescue.rescue(dst, word);
-                if rescued != word {
-                    cx.otp_surplus = None;
-                }
-                rescued
-            }
+            Some(rescue) => rescue.rescue(dst, word),
             None => word,
         };
     }
@@ -818,7 +776,6 @@ fn copy_slab_to_owner_rec(
         let arc = Arc::clone(&slab.shared_bins[slab_bin_id]);
         let dst_bin_id = dst.bins.alloc_shared_arc(arc);
         dst.note_refc_bin_young(byte_len);
-        cx.count_otp(hdr.0, 2);
         let base = dst.alloc_young(2);
         dst.young[base] = RawWord::refc_bin_header(byte_len);
         dst.young[base + 1] = RawWord(dst_bin_id as u64);
@@ -835,9 +792,6 @@ fn copy_slab_to_owner_rec(
         } else {
             staged.push(w);
         }
-    }
-    if ptr_tag == TAG_BOXED {
-        cx.count_otp(hdr.0, layout.total_words);
     }
     let base = dst.alloc_young(layout.total_words);
     dst.young[base..base + layout.total_words].copy_from_slice(&staged);
@@ -4878,7 +4832,7 @@ pub fn collect_for_request(
     dir: &PidSlotDirectory,
 ) -> usize {
     let heap = &actor.exec.heap;
-    let before = heap.young_otp_words() + heap.old_heap_words();
+    let before = heap.young_top + heap.old_top;
     let old_before = heap.old_top;
     if major {
         let _ = actor.collect_full_all(None, false);
@@ -4886,7 +4840,7 @@ pub fn collect_for_request(
         let _ = actor.collect_minor_all(None);
     }
     let heap = &mut actor.exec.heap;
-    let reclaimed = before.saturating_sub(heap.young_otp_words() + heap.old_heap_words());
+    let reclaimed = before.saturating_sub(heap.young_top + heap.old_top);
     // The live words it left, the mature ones a minor collection moved to the
     // old heap included (`gc_cost`, erl_gc.c); neither resizes the block.
     let live = if major {
@@ -5120,162 +5074,15 @@ pub fn install_seq_token(
 #[cfg(test)]
 mod message_copy_tests {
     use dreamvm_core_heap::literal_pool::LiteralPool;
-    use dreamvm_core_word::{SPACE_DETACHED, SPACE_LITERAL, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE};
+    use dreamvm_core_word::{SPACE_LITERAL, SPACE_YOUNG, TAG_TUPLE};
 
     use super::*;
-
-    /// A detached tuple of `refs` local references, and its words.
-    fn detached_refs(refs: usize) -> (DetachedTerm, usize) {
-        let mut src = RegionOwner::with_capacity(4 + 3 * refs, 0);
-        let mut at = 1 + refs;
-        src.young[0] = RawWord::tuple_header(refs);
-        for i in 0..refs {
-            src.young[at] = RawWord::local_ref_header();
-            src.young[at + 1] = RawWord(i as u64 + 1);
-            src.young[1 + i] = RawWord::direct(TAG_BOXED, SPACE_YOUNG, at);
-            at += 2;
-        }
-        src.young_top = at;
-        let tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0);
-        (DetachedTerm::from_owner(&mut src, tuple), at)
-    }
-
-    #[test]
-    fn the_copy_counts_otp_surplus_without_measuring() {
-        let (term, words) = detached_refs(10);
-        let mut dst = RegionOwner::with_capacity(1024, 0);
-        let (_, surplus) = term.materialize_owned(&mut dst, |_, _| {});
-        assert_eq!(surplus, Some(10), "a reference is three words in OTP");
-        assert_eq!(dst.young_top, words);
-    }
-
-    #[test]
-    fn a_delivered_message_on_a_roomy_heap_counts_at_otp_size() {
-        let (term, words) = detached_refs(10);
-        let mut dst = RegionOwner::with_capacity(1024, 0);
-        term.materialize_message(&mut dst, 0);
-        assert_eq!(dst.heap_top_otp_words(), words + 10);
-        assert_eq!(dst.fragment_otp_words(), 0);
-    }
-
-    /// A slab whose first `dead` words are a tuple its root, a reference, does not
-    /// reach, as a distribution payload keeps its control message's terms.
-    fn ref_behind_dead_words(dead: usize) -> DetachedTerm {
-        let mut words: ProcWordVec = Vec::new_in(OriginAlloc::new());
-        words.push(RawWord::tuple_header(dead - 1));
-        words.extend((1..dead).map(|_| RawWord::nil()));
-        words.push(RawWord::local_ref_header());
-        words.push(RawWord(7));
-        DetachedTerm::Slab(ProcessSlab {
-            words,
-            shared_bins: Vec::new_in(OriginAlloc::new()),
-            custody: SlabCustody::default(),
-            root: RawWord::direct(TAG_BOXED, SPACE_DETACHED, dead),
-        })
-    }
-
-    #[test]
-    fn a_message_slab_with_unreached_words_is_placed_at_its_copy() {
-        // On the heap: the copy is the reference's two words, which OTP's are three.
-        let mut dst = RegionOwner::with_capacity(1024, 0);
-        ref_behind_dead_words(8).materialize_message(&mut dst, 0);
-        assert_eq!(dst.young_top, 2);
-        assert_eq!(dst.heap_top_otp_words(), 3);
-
-        // Four free words take OTP's three-word copy, though not the slab's ten.
-        let mut dst = RegionOwner::with_capacity(4, 0);
-        ref_behind_dead_words(8).materialize_message(&mut dst, 0);
-        assert_eq!((dst.fragment_words, dst.young.len()), (0, 4));
-        assert_eq!(dst.heap_top_otp_words(), 3);
-
-        // Three do not: only the copy's words stay reserved, at OTP's size.
-        let mut dst = RegionOwner::with_capacity(3, 0);
-        ref_behind_dead_words(8).materialize_message(&mut dst, 0);
-        assert_eq!((dst.fragment_words, dst.young.len()), (2, 3 + 2));
-        assert_eq!(dst.fragment_otp_words(), 3);
-    }
-
-    /// An external fun decoded from the external format is a heap closure here; OTP's
-    /// is its export entry's literal fun, which a copy does not count.
-    #[test]
-    fn a_decoded_external_fun_charges_no_surplus() {
-        let mut sender = RegionOwner::with_capacity(16, 0);
-        let (fun, _) = sender
-            .with_heap_mut(|heap| {
-                heap.alloc_closure(
-                    dreamvm_core_word::CLOSURE_FLAG_EXT_FUN,
-                    (1 << 32) | 2,
-                    &[RawWord::small(0)],
-                )
-            })
-            .expect("room for the fun");
-        let message = DetachedTerm::from_owner(&mut sender, fun);
-        let words = message.heap_words();
-        let mut receiver = RegionOwner::with_capacity(words + 1, 0);
-        message.materialize_message(&mut receiver, 0);
-        assert_eq!(receiver.young_top, words);
-        assert_eq!(
-            receiver.young_otp_words(),
-            words,
-            "no surplus and no underflow"
-        );
-    }
-
-    /// A sub-binary over a heap binary larger than it, which a copy measures at OTP's
-    /// heap-bits size: here a two-byte window over 56 bytes, 12 words to OTP's 3.
-    /// DREAM extracts such regions when it makes them, so in practice this is a short
-    /// bitstring over its own bytes, three words over OTP's.
-    #[test]
-    fn a_small_window_over_a_heap_binary_charges_no_surplus() {
-        let mut sender = RegionOwner::with_capacity(16, 0);
-        sender.young[0] = RawWord::heap_bin_header(56);
-        sender.young[8] = RawWord::sub_bin_header(0, 0);
-        sender.young[9] = RawWord::direct(TAG_BOXED, SPACE_YOUNG, 0);
-        sender.young[10] = RawWord(0);
-        sender.young[11] = RawWord(2);
-        sender.young_top = 12;
-        let window = RawWord::direct(TAG_BOXED, SPACE_YOUNG, 8);
-        assert_eq!(sender.otp_copy_words(window), 3);
-        let message = DetachedTerm::from_owner(&mut sender, window);
-        let mut receiver = RegionOwner::with_capacity(64, 0);
-        message.materialize_message(&mut receiver, 0);
-        assert_eq!(receiver.young_top, 12);
-        assert_eq!(
-            receiver.young_otp_words(),
-            12,
-            "no surplus and no underflow"
-        );
-    }
-
-    /// A receive moves only its own message's fragments out of the off-heap queue's
-    /// share (`erts_save_message_in_proc`, erl_message.c), even when a collection has
-    /// absorbed that message's since it arrived.
-    #[test]
-    fn a_receive_leaves_later_messages_queued() {
-        let mut heap = RegionOwner::with_capacity(16, 0);
-        let (a, _) = detached_refs(30);
-        let a = crate::deliver_to_off_heap_queue(&mut heap, a);
-        assert_eq!(heap.queued_otp_words(), 1 + 30 + 30 * 3);
-        let mut roots = [a];
-        heap.collect_full(&mut roots, None, false);
-        assert_eq!(heap.queued_otp_words(), 0, "the collection absorbed A");
-        let (b, _) = detached_refs(1);
-        let b = crate::deliver_to_off_heap_queue(&mut heap, b);
-        assert_eq!(heap.queued_otp_words(), 2 + 3);
-        let unread_fragments = heap.fragment_otp_words();
-        heap.receive_queued(roots[0]);
-        assert_eq!(heap.queued_otp_words(), 2 + 3, "B is still unread");
-        assert_eq!(heap.fragment_otp_words(), unread_fragments);
-        heap.receive_queued(b);
-        assert_eq!(heap.queued_otp_words(), 0);
-        assert_eq!(heap.fragment_otp_words(), unread_fragments + 2 + 3);
-    }
 
     /// A message `{Lit}` sharing the literal tuple `Lit = {1, 2, 3}` of a block whose
     /// area its sender's pool then starts to release, before the message is delivered.
     fn message_naming_a_released_literal() -> (LiteralPool, DetachedTerm) {
         let pool = LiteralPool::new();
-        let block = pool.insert(4, 4, Arc::from([]), |_, words| {
+        let block = pool.insert(4, Arc::from([]), |_, words| {
             words[0] = RawWord::tuple_header(3);
             for (i, word) in words[1..].iter_mut().enumerate() {
                 *word = RawWord::small(i as i64 + 1);
@@ -5292,43 +5099,35 @@ mod message_copy_tests {
         (pool, message)
     }
 
-    /// The literal copied out of a released area is part of the message, as OTP's
-    /// copy at the send makes it (`in_literal_purge_area`, copy.c): a fragment holds
-    /// both, and the heap block keeps its size.
     #[test]
     fn a_rescued_literal_is_part_of_the_message() {
         let (_pool, message) = message_naming_a_released_literal();
         assert_eq!(message.heap_words(), 2);
         let mut receiver = RegionOwner::with_capacity(2, 0);
-        let root = message.materialize_message(&mut receiver, 0);
+        let root = message.materialize_message(&mut receiver);
         assert_eq!(receiver.young_top, 2 + 4);
-        assert_eq!(
-            (receiver.heap_block_words(), receiver.fragment_words),
-            (2, 6)
-        );
-        assert_eq!(receiver.fragment_otp_words(), 6);
         let field = receiver.young[root.ptr_index() + 1];
         assert_eq!(field.ptr_space(), SPACE_YOUNG, "the literal was copied");
 
-        // With room for the copy and its literal, both go on the heap.
         let (_pool, message) = message_naming_a_released_literal();
         let mut receiver = RegionOwner::with_capacity(7, 0);
-        message.materialize_message(&mut receiver, 0);
+        let root = message.materialize_message(&mut receiver);
+        assert_eq!(receiver.young_top, 2 + 4);
         assert_eq!(
-            (receiver.heap_block_words(), receiver.fragment_words),
-            (7, 0)
+            receiver.young[root.ptr_index() + 1].ptr_space(),
+            SPACE_YOUNG
         );
-        assert_eq!(receiver.heap_top_otp_words(), 6);
     }
 
-    /// A copy outside a message delivery that rescues a literal grows the young
-    /// generation by a fragment, never by a larger heap block.
     #[test]
-    fn a_rescued_literal_never_grows_the_heap_block() {
+    fn a_rescued_literal_materializes_into_receiver() {
         let (_pool, message) = message_naming_a_released_literal();
         let mut receiver = RegionOwner::with_capacity(2, 0);
-        message.materialize_into(&mut receiver);
+        let root = message.materialize_into(&mut receiver);
         assert_eq!(receiver.young_top, 2 + 4);
-        assert_eq!(receiver.heap_block_words(), 2);
+        assert_eq!(
+            receiver.young[root.ptr_index() + 1].ptr_space(),
+            SPACE_YOUNG
+        );
     }
 }

@@ -956,7 +956,7 @@ fn value_or_too_large(env: &mut InterpTurnEnv<'_, '_>, value: RawWord, max_size:
     let size = env
         .heap
         .with_heap_mut(|h| {
-            dreamvm_core_heap::term_size::otp_term_words(
+            dreamvm_core_heap::term_size::dream_term_words(
                 h,
                 value,
                 dreamvm_core_heap::term_size::TermWords::Flat,
