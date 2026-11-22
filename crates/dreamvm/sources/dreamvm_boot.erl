@@ -15,8 +15,10 @@
 %% start the `dream.toml [boot] start_apps` and `--start` applications in order
 %% with their dependencies.
 %%
-%% Once those applications run, if `init` already reports `started` (as after
-%% a standard boot script's `{progress, started}`), `boot/2` records readiness
+%% Once those applications run, `boot/2` lifts the boot-script JIT suppression
+%% (`dreamvm_internal:boot_script_done/0`) before any user `-s`, `-run`, `-eval`
+%% or `run_entry` instruction runs, and if `init` already reports `started` (as
+%% after a standard boot script's `{progress, started}`), records readiness
 %% synchronously without spawning a transient process; otherwise a watcher awaits
 %% `started` first (`init:boot_loop/2`, `init:do_boot/3`).
 %%
@@ -52,6 +54,7 @@ boot(Applications, RingBuffer) ->
         false -> ok
     end,
     lists:foreach(fun ensure_started/1, Applications),
+    ok = dreamvm_internal:boot_script_done(),
     case init_is_started() of
         true -> ok = dreamvm_internal:boot_started();
         false -> _ = spawn(fun announce_started/0)

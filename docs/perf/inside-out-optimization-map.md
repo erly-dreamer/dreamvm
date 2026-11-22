@@ -119,7 +119,7 @@ and Elixir modules compile without quadratic register-allocation cliffs:
    functions.
 3. **Boot suppression and small-unit-first LIFO scheduling:**
    `CodeServer::boot_in_progress` suppresses tier-up claims while one-shot
-   `init:boot/1` runs (cleared via `dreamvm_internal:boot_started/0`), and
+   `init:boot/1` runs (cleared via `dreamvm_internal:boot_script_done/0`), and
    `BackgroundCompiles` pops small units (`<= 256` instructions) LIFO ahead of
    large background functions so post-boot hot loops enter native code within a
    few milliseconds.
@@ -165,7 +165,7 @@ documents the curve harness.
 | Large fragmented RPC (`256 KiB`, `1,000` rts) | `12,766.35 msg/s` (`2.01x`) | `7,756.54 msg/s` (`3.51x`) | `18,183.46 msg/s` (`4.77 GB/s`) | `27,091.46 msg/s` | `1.49x` | `Pass 3` | Retain pre-sized `DFLAG_FRAGMENTS` reassembly and vectored socket writes |
 | Small RPC (`8 B`, `10,000` rts) | `44,294.86 msg/s` (`1.56x`) | `48,260.69 msg/s` (`1.46x`) | `58,536.51 msg/s` (`15 us` `p50`) | `70,799.97 msg/s` (`14 us` `p50`) | `1.21x` | `Pass 3` | Retain direct `TurnRead` wire encoding |
 | `tls_record` (`+S1`) | `1.661 B` (`0.55x`) | `6.998 B` (`2.30x`) | `5.076 B` ins | `3.041 B` ins | `1.67x` ins / `1.63x` cyc | `Pass 2` | Allocate output `RefcBin` once and seal/open TLS records in place without temporary `Vec<u8>` copy |
-| `crypto_aead` (`1 MiB`, `+S1`) | `1.12x` | `5.054 B` (`2.29x`) | `6.292 B` ins | `2.207 B` ins | `2.85x` ins / `2.94x` cyc | `Pass 2` | Thread-local 1-entry `(alg, key_bytes) -> LessSafeKey` cache + uninitialized/in-place `RefcBin` destination buffer |
+| `crypto_aead` (`1 MiB`, `+S1`) | `1.12x` | `5.054 B` (`2.29x`) | `6.292 B` ins | `2.207 B` ins | `2.85x` ins / `2.94x` cyc | `Pass 2` | Thread-local 1-entry `(alg, key_bytes) -> LessSafeKey` cache + pre-sized in-place `RefcBin` destination buffer |
 | `etf_roundtrip` (`+S1`) | `12.790 B` (`4.69x`) | `5.020 B` (`1.84x`) | `4.626 B` ins | `2.729 B` ins | `1.69x` ins / `2.25x` cyc | `Pass 2` | Specialize `TAG_TUPLE` / `TAG_SMALL` / `HDR_HEAP_BIN` tight loop in `etf_wire` |
 | `jiffy_decode` / `jiffy_encode` (`+S1`) | `4.09x` / `1.30x` | `1.58x` / `1.45x` | `3.796 B` / `3.586 B` ins | `3.286 B` / `2.294 B` ins | `1.16x` / `1.56x` ins | `Pass 3` | Within `<= 2.0x` NIF budget on both instructions and cycles (`1.23x` / `1.95x`) |
 

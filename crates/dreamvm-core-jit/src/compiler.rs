@@ -7109,8 +7109,8 @@ impl JitEngine {
                     let Some(active_mod) = cs.get_by_id(active_mod_id) else {
                         return TurnOutcome::fault(FAULT_BAD_PC);
                     };
-                    if tiered_warmup && let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc)
-                    {
+                    let allow_tierup = tiered_warmup && !cs.boot_in_progress();
+                    if allow_tierup && let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc) {
                         let res = match claim {
                             JitTierClaim::WholeModule => self.get_or_compile(cs, active_mod_id),
                             JitTierClaim::Function(fi) => {
@@ -7190,7 +7190,7 @@ impl JitEngine {
                             let o = run_turn_with_kernel_osr_tracked(
                                 &mut env,
                                 Some(&mut kctx),
-                                tiered_warmup,
+                                allow_tierup,
                                 &mut osr_yielded,
                             );
                             let x_window = env.x_window;
@@ -7338,6 +7338,9 @@ impl JitEngine {
                                 break p;
                             };
                             if tiered_warmup && next_mod.rx_entry_for_pc(actor.hot.pc) == 0 {
+                                if cs.boot_in_progress() {
+                                    break p;
+                                }
                                 next_mod.note_warmup_call(actor.hot.pc);
                                 if let Some(claim) = next_mod.try_claim_tierup(actor.hot.pc) {
                                     let res = match claim {
@@ -7448,6 +7451,10 @@ impl Drop for CompileSenderGuard {
     fn drop(&mut self) {
         let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         st.closed = true;
+        st.jobs.clear();
+        if st.in_flight == 0 {
+            self.0.settled.notify_all();
+        }
         self.0.work_ready.notify_all();
     }
 }
@@ -7456,6 +7463,10 @@ impl BackgroundCompiles {
     fn pop_next(&self) -> Option<CompileJob> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            if st.closed {
+                st.jobs.clear();
+                return None;
+            }
             // Prioritize small hot loops/modules (`<= 256` insns) in LIFO order so sub-millisecond
             // loops never wait behind multi-thousand-instruction library functions, then pop LIFO.
             if let Some(pos) = st.jobs.iter().rposition(|j| j.unit_insns <= 256) {
@@ -7466,9 +7477,6 @@ impl BackgroundCompiles {
             if let Some(job) = st.jobs.pop_back() {
                 st.in_flight += 1;
                 return Some(job);
-            }
-            if st.closed {
-                return None;
             }
             st = self.work_ready.wait(st).unwrap_or_else(|e| e.into_inner());
         }
@@ -7492,6 +7500,20 @@ impl Drop for FinishOnDrop<'_> {
     }
 }
 
+/// Marks the queue closed and wakes any `compiled_module_count` waiter if the worker exits.
+struct WorkerExitGuard<'a>(&'a BackgroundCompiles);
+
+impl Drop for WorkerExitGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        st.jobs.clear();
+        if st.in_flight == 0 {
+            self.0.settled.notify_all();
+        }
+    }
+}
+
 impl SharedJitEngine {
     pub fn new(want_disasm: bool) -> Result<Self, JitCompileError> {
         let inner = Arc::new(Mutex::new(JitEngine::new(want_disasm)?));
@@ -7510,6 +7532,7 @@ impl SharedJitEngine {
         std::thread::Builder::new()
             .name("dream-jit".to_owned())
             .spawn(move || {
+                let _worker_exit = WorkerExitGuard(&worker_compiles);
                 while let Some(job) = worker_compiles.pop_next() {
                     let _finished = FinishOnDrop(&worker_compiles);
                     let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());

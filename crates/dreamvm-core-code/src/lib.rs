@@ -3143,14 +3143,21 @@ impl CodeServer {
             .clone()
     }
 
-    /// Marks that an OTP `init:boot/1` sequence with `dreamvm_boot` is running until
-    /// [`Self::set_boot_started`] clears it.
+    /// Marks that an OTP `init:boot/1` sequence with `-s dreamvm_boot start|daemon` is running
+    /// until [`Self::clear_boot_in_progress`] or [`Self::set_boot_started`] clears it.
     pub fn set_boot_in_progress(&self) {
         self.boot_in_progress
             .store(true, core::sync::atomic::Ordering::Release);
     }
 
-    /// Whether an OTP `init:boot/1` sequence is still running before `dreamvm_boot` readiness.
+    /// Clears the `init:boot/1` JIT suppression window once `dreamvm_boot:boot/2` finishes.
+    pub fn clear_boot_in_progress(&self) {
+        self.boot_in_progress
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether an OTP `init:boot/1` sequence is still running before `dreamvm_boot:boot/2`
+    /// completes.
     #[inline(always)]
     pub fn boot_in_progress(&self) -> bool {
         self.boot_in_progress
@@ -3173,6 +3180,7 @@ impl CodeServer {
             .load(core::sync::atomic::Ordering::Acquire)
     }
 
+    /// Records the crash-dump slogan of an `erlang:halt(Slogan)` call.
     pub fn set_halt_slogan(&self, slogan: String) {
         *self.halt_slogan.lock().unwrap_or_else(|e| e.into_inner()) = Some(slogan);
     }

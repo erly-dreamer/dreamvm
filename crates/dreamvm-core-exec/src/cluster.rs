@@ -3379,6 +3379,10 @@ pub fn try_eval_dreamvm_internal_bif<'code>(
                 )),
             })
         }
+        ("dreamvm_internal", "boot_script_done", 0) => {
+            env.code_server?.clear_boot_in_progress();
+            Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
+        }
         ("dreamvm_internal", "boot_started", 0) => {
             env.code_server?.set_boot_started();
             Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))

@@ -44,8 +44,9 @@ qualification:
    `i61` `BDiv`/`BRem`/`BBsl`/`BBsr`, core guard BIFs, `MapKeyIC` multi-key
    `BGetMapElements`, and selective-receive instructions (`BRecvMarker`,
    `BLoopRec`, `BLoopRecEnd`, `BRemoveMessage`), suppressed JIT warmup during
-   one-shot `init:boot/1` (`CodeServer::boot_in_progress`), prioritized small
-   units (`<= 256` instructions) LIFO on `dream-jit`, and settled
+   one-shot `init:boot/1` (`CodeServer::boot_in_progress`, cleared by
+   `dreamvm_internal:boot_script_done/0`), prioritized small units (`<= 256`
+   instructions) LIFO on `dream-jit`, and settled
    `dreamvm_boot:init_is_started/0` inline without spawning a transient watcher
    process.
 5. **Multi-scheduler signaling, burst socket readiness, fragmented

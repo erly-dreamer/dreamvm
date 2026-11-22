@@ -116,7 +116,7 @@ The [performance plan](../plans/otp-performance-gap-closure.md) and
 [inside-out optimization map](../perf/inside-out-optimization-map.md) require
 every original pre-C1/C3 row to recover on its own workload and metric, with
 bounded, preemptible BEAM reduction behavior (not exact ERTS reduction counts),
-through the `Ring 0` to `Ring 5` (`P1` to `P12`) queue. The
+through the `Ring 0` to `Ring 5` (`N1` to `N6`) continuation queue. The
 [status page](../perf/status.md) separates qualified campaigns from spike
 results. [Recovery lessons](../perf/c1-c3-recovery-lessons.md) preserve what
 complete runtime measurements reveal about copying, generic operation

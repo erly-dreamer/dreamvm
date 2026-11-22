@@ -3,7 +3,8 @@
 Status: active. This plan coordinates post-Wave-6 performance recovery and ERTS
 de-mirroring across the unified `dreamvm-core-*` runtime. The
 [inside-out optimization map](../perf/inside-out-optimization-map.md) owns the
-per-ring baseline tables and `P1` through `P12` root-cause queue;
+per-ring baseline tables and `N1` through `N6` continuation queue (`P1` through
+`P12` shipped);
 [performance status](../perf/status.md) owns qualified numerical claims and
 [dated runs](../perf/runs/) retain provenance. Rust interop and performance are
 equal shipping requirements under

@@ -855,7 +855,7 @@ impl CoreVm {
         use dreamvm_core_actor::ProcessPriority::{High, Normal};
 
         self.preload_boot_support_modules()?;
-        if boot_args.iter().any(|a| a == "dreamvm_boot") {
+        if boot_args_invoke_dreamvm_boot_start(boot_args) {
             self.shared_cs.set_boot_in_progress();
         }
         let args = EtfTerm::List {
@@ -886,7 +886,85 @@ impl CoreVm {
         self.set_boot_initial_call(pid, "erl_init", "start", args.len());
         pid
     }
+}
 
+/// Returns `true` when `boot_args` (before `-extra`) contains an OTP `-s` flag group
+/// invoking `dreamvm_boot:start` or `dreamvm_boot:daemon` (which calls
+/// `dreamvm_internal:boot_script_done/0` once boot applications finish starting).
+fn boot_args_invoke_dreamvm_boot_start(boot_args: &[String]) -> bool {
+    let mut it = boot_args
+        .iter()
+        .map(String::as_str)
+        .take_while(|&a| a != "-extra")
+        .peekable();
+    while let Some(tok) = it.next() {
+        if tok == "-s" {
+            let mut vals = Vec::new();
+            while let Some(&v) = it.peek() {
+                if v.starts_with('-') {
+                    break;
+                }
+                vals.push(v);
+                it.next();
+            }
+            if vals.first().copied() == Some("dreamvm_boot")
+                && matches!(vals.get(1).copied(), None | Some("start" | "daemon"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod boot_in_progress_arg_tests {
+    use super::boot_args_invoke_dreamvm_boot_start;
+
+    fn s(args: &[&str]) -> Vec<String> {
+        args.iter().map(|&a| a.to_owned()).collect()
+    }
+
+    #[test]
+    fn matches_only_pre_extra_dreamvm_boot_start_or_daemon() {
+        assert!(boot_args_invoke_dreamvm_boot_start(&s(&[
+            "-noshell",
+            "-s",
+            "dreamvm_boot",
+            "start",
+        ])));
+        assert!(boot_args_invoke_dreamvm_boot_start(&s(&[
+            "-s",
+            "dreamvm_boot",
+            "daemon",
+            "kernel",
+        ])));
+        assert!(boot_args_invoke_dreamvm_boot_start(&s(&[
+            "-s",
+            "dreamvm_boot",
+            "-eval",
+            "ok.",
+        ])));
+        assert!(!boot_args_invoke_dreamvm_boot_start(&s(&[
+            "-s",
+            "dreamvm_boot",
+            "run_entry",
+        ])));
+        assert!(!boot_args_invoke_dreamvm_boot_start(&s(&[
+            "-noshell",
+            "-extra",
+            "-s",
+            "dreamvm_boot",
+            "start",
+        ])));
+        assert!(!boot_args_invoke_dreamvm_boot_start(&s(&[
+            "-eval",
+            "dreamvm_boot",
+        ])));
+    }
+}
+
+impl CoreVm {
     /// `erl_system_process_otp`: `module:start()` as a system process at `priority`.
     fn spawn_system_process(
         &mut self,

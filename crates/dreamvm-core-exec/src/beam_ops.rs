@@ -11361,6 +11361,7 @@ pub fn is_native_bif_mfa_with_cs(
                 ("connect_node", 1)
                     | ("get_net_ticktime", 0)
                     | ("set_net_ticktime", 2)
+                    | ("boot_script_done", 0)
                     | ("boot_started", 0)
             ))
         || (m == "erts_literal_area_collector"
