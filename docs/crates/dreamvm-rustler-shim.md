@@ -363,7 +363,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   the empty historical `derive` spelling is accepted. The feature-gated
   `rustler::serde` module and root `SerdeTerm` implement Rustler 0.37.4's
   complete high-level conversion table for normal and dirty calls, including
-  borrowed strings/bytes, detailed errors, and exact wrapper panic behavior.
+  borrowed strings/bytes, bulk map and struct construction over stack-inline
+  buffers (up to 32 entries), borrowed `&str` atom deserialization from the
+  atom table without per-field `String` allocations, detailed errors, and exact
+  wrapper panic behavior.
   Dirty `SerdeTerm` uses the worker arena and its borrowed exact-VM atom
   capability for atom-bearing shapes. Direct initialization conversion uses
   the load caller's bounded exact-VM atom capability, so atom-bearing shapes

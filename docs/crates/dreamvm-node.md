@@ -39,7 +39,9 @@ over [`dreamvm-core-word`](dreamvm-core-word.md),
   simultaneous-connect arbitration so concurrent dials converge on one shared
   connection.
 - **Zero-AST routing and backpressure**: normalizes `'p'` pass-through and
-  `DIST_HEADER` / `DIST_FRAG_*` frames directly into `CoreDistPeer`, delivers
+  `DIST_HEADER` / `DIST_FRAG_*` frames directly into `CoreDistPeer`, encodes
+  detached `DOP_SEND` payloads directly without intermediate slab copies,
+  flushes length-prefixed wire frames in vectored `writev` batches, delivers
   inbound `SignalEnvelope`s straight into `PidSlotDirectory`, enforces per-peer
   `max_tx_queue_bytes` backpressure, and fans out `net_kernel:monitor_nodes/1,2`
   and `erlang:monitor_node/2,3` notifications.
@@ -79,9 +81,9 @@ table, and a `NodeVmIdentity` for the name and creation it runs under), so the
   the `epmd_module` picks the port, `dist_listen` binds it, the `epmd_module`
   registers the name, and `dist_publish` names the node with that creation and
   starts accepting. Such a node also dials through the `epmd_module`: a
-  `CorePeerResolver` asks `net_kernel`, whose setup-check and setup processes
-  call `address_please/3` (and `port_please/2` when only an address comes back)
-  as `inet_tcp_dist` does, so a node can run without EPMD. A stop, or a failed registration, releases it and restores
+  `CorePeerResolver` asks `net_kernel`, whose linked helper process calls
+  `address_please/3` once (and `port_please/2` when only an address comes back)
+  so a node can run without EPMD. A stop, or a failed registration, releases it and restores
   the replaced identity. With `dist_listen` false the node only dials out, and
   one named `undefined` takes its name from its first peer, as `erl -remsh`
   without `-sname` needs.

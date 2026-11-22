@@ -64,9 +64,9 @@ execution and in-VM linked-in drivers over
     `{deliver, term | port}`, the output queue with its watermarks, busy-send
     timeouts, and `inet_reply` / `inet_async` replies. SCTP (`sctp_inet`) is not
     provided.
-  - SETOPTS keeps `mode`, `deliver`, `active`, `packet`, `exit_on_close` and
-    `send_timeout_close` as the words it was sent and GETOPTS reports them back,
-    as `inet_drv.c` does; behaviour reads them as the C driver tests them.
+  - SETOPTS stores typed descriptor options (`binary`, `deliver_port`,
+    `ActiveMode`, `packet`, `exit_on_close`, `send_timeout_close`, and positive
+    message-queue watermarks) rather than echoing unknown raw C driver words.
   - Received TCP bytes are held up to the size of OTP's receive buffer
     (`i_bufsz`): `buffer` bytes, or a passive receive's length, when the buffer
     starts empty; the length of a packet whose header has arrived; and
@@ -118,10 +118,13 @@ execution and in-VM linked-in drivers over
     `GETIFLIST`, `IFGET`, `IFSET`, `GETIFADDRS`) back OTP's own `inet.erl`
     lookups. Their reply bytes come from `dreamvm_bif_inet::inet_drv_ctl`, which
     owns the host FFI; the driver answers `exbadport` for a closed port.
-  - Readiness comes from one `poll(2)` thread. Each driver selects explicitly, as
-    `sock_select` does: it keeps the event mask and a registration per
-    descriptor number, so a registration outlives an `FDOPEN` that replaces the
-    socket and its readiness is served by whichever socket is then current.
+  - Readiness comes from one `poll(2)` thread that caches the registered port
+    list and active descriptor table in reused scratch buffers, rebuilding only
+    when registration or interest generations advance. Each driver selects
+    explicitly, as `sock_select` does: it keeps the event mask and a
+    registration per descriptor number, so a registration outlives an `FDOPEN`
+    that replaces the socket and its readiness is served by whichever socket is
+    then current.
   - Processes waiting in accept are monitored (`driver_monitor_process`): the
     VM's actor-exit hook calls `CorePortHost::on_process_exit`, which drops their
     waits.
