@@ -211,17 +211,35 @@ pub fn run_turn_with_kernel(
 }
 
 /// Like [`run_turn_with_kernel`], but when `allow_osr` is `true`, a loop backedge whose
-/// enclosing function already has a published native RX entry returns `TurnOutcome::YIELD`
-/// with remaining `reds > 0` so the JIT driver can switch into native code mid-turn.
+/// enclosing function already has a published native RX entry (or just reached tier-up warmup)
+/// returns `TurnOutcome::YIELD` with remaining `reds > 0` so the JIT driver can switch into
+/// native code or claim compilation mid-turn.
 pub fn run_turn_with_kernel_osr(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+    allow_osr: bool,
+) -> TurnOutcome {
+    let mut osr_yielded = false;
+    run_turn_with_kernel_osr_tracked(env, kctx, allow_osr, &mut osr_yielded)
+}
+
+/// Like [`run_turn_with_kernel_osr`], setting `*osr_yielded = true` when the turn returned
+/// `TurnOutcome::YIELD` specifically from a loop backedge tier-up / OSR check.
+pub fn run_turn_with_kernel_osr_tracked(
     env: &mut InterpTurnEnv<'_, '_>,
     mut kctx: Option<&mut KernelTurnCtx<'_>>,
     allow_osr: bool,
+    osr_yielded: &mut bool,
 ) -> TurnOutcome {
+    *osr_yielded = false;
     let mut pc = *env.pc as usize;
     let mut reds = *env.reductions_left;
+    let boot_suppress = env.code_server.is_some_and(|cs| cs.boot_in_progress());
+    let mut backedge_cache: (u32, u32, u32, usize) = (u32::MAX, 0, 0, 0);
     env.reserve_x_regs(env.module.x_regs_needed as usize);
-    let _ = env.module.note_warmup_call(pc as u32);
+    if !boot_suppress {
+        let _ = env.module.note_warmup_call(pc as u32);
+    }
     // A BIF that yielded its last turn (`BIF_TRAP`) resumes before anything else.
     if let Some(resumed) = crate::beam_ops::resume_parked_bif(env, &mut reds, kctx.as_deref_mut()) {
         match resumed {
@@ -303,8 +321,16 @@ pub fn run_turn_with_kernel_osr(
                 let target = insn.imm_u32() as usize;
                 if target <= pc {
                     reds = reds.saturating_sub(1);
-                    if backedge_ready_for_osr(env, kctx.as_deref(), target as u32, reds, allow_osr)
-                    {
+                    if backedge_ready_for_osr(
+                        env,
+                        kctx.as_deref(),
+                        target as u32,
+                        reds,
+                        allow_osr,
+                        boot_suppress,
+                        &mut backedge_cache,
+                    ) {
+                        *osr_yielded = true;
                         *env.pc = target as u32;
                         *env.reductions_left = reds;
                         return TurnOutcome::YIELD;
@@ -329,7 +355,10 @@ pub fn run_turn_with_kernel_osr(
                             target as u32,
                             reds,
                             allow_osr,
+                            boot_suppress,
+                            &mut backedge_cache,
                         ) {
+                            *osr_yielded = true;
                             *env.pc = target as u32;
                             *env.reductions_left = reds;
                             return TurnOutcome::YIELD;
@@ -351,7 +380,10 @@ pub fn run_turn_with_kernel_osr(
                             target as u32,
                             reds,
                             allow_osr,
+                            boot_suppress,
+                            &mut backedge_cache,
                         ) {
+                            *osr_yielded = true;
                             *env.pc = target as u32;
                             *env.reductions_left = reds;
                             return TurnOutcome::YIELD;
@@ -928,13 +960,22 @@ pub fn run_turn_with_kernel_osr(
                 }
                 reds = reds.saturating_sub(1);
                 if (target_pc as usize) <= pc
-                    && backedge_ready_for_osr(env, kctx.as_deref(), target_pc, reds, allow_osr)
+                    && backedge_ready_for_osr(
+                        env,
+                        kctx.as_deref(),
+                        target_pc,
+                        reds,
+                        allow_osr,
+                        boot_suppress,
+                        &mut backedge_cache,
+                    )
                 {
+                    *osr_yielded = true;
                     *env.pc = target_pc;
                     *env.reductions_left = reds;
                     return TurnOutcome::YIELD;
                 }
-                if (target_pc as usize) > pc {
+                if (target_pc as usize) > pc && !boot_suppress {
                     let _ = env.module.note_warmup_call(target_pc);
                 }
                 pc = target_pc as usize;
@@ -972,13 +1013,22 @@ pub fn run_turn_with_kernel_osr(
                 }
                 reds = reds.saturating_sub(1);
                 if (target_pc as usize) <= pc
-                    && backedge_ready_for_osr(env, kctx.as_deref(), target_pc, reds, allow_osr)
+                    && backedge_ready_for_osr(
+                        env,
+                        kctx.as_deref(),
+                        target_pc,
+                        reds,
+                        allow_osr,
+                        boot_suppress,
+                        &mut backedge_cache,
+                    )
                 {
+                    *osr_yielded = true;
                     *env.pc = target_pc;
                     *env.reductions_left = reds;
                     return TurnOutcome::YIELD;
                 }
-                if (target_pc as usize) > pc {
+                if (target_pc as usize) > pc && !boot_suppress {
                     let _ = env.module.note_warmup_call(target_pc);
                 }
                 pc = target_pc as usize;
@@ -1087,7 +1137,9 @@ pub fn run_turn_with_kernel_osr(
                         env.enter_module(next_mod);
                         *env.active_mod_id = target_mod_id;
                     }
-                    let _ = env.module.note_warmup_call(entry_pc);
+                    if !boot_suppress {
+                        let _ = env.module.note_warmup_call(entry_pc);
+                    }
                     reds = reds.saturating_sub(1);
                     pc = entry_pc as usize;
                 } else {
@@ -1203,7 +1255,10 @@ pub fn run_turn_with_kernel_osr(
                             target as u32,
                             reds,
                             allow_osr,
+                            boot_suppress,
+                            &mut backedge_cache,
                         ) {
+                            *osr_yielded = true;
                             *env.pc = target as u32;
                             *env.reductions_left = reds;
                             return TurnOutcome::YIELD;
@@ -1837,7 +1892,16 @@ pub fn run_turn_with_kernel_osr(
                 *env.save_cursor = env.save_cursor.saturating_add(1);
                 reds = reds.saturating_sub(1);
                 let target = insn.imm_u32();
-                if backedge_ready_for_osr(env, kctx.as_deref(), target, reds, allow_osr) {
+                if backedge_ready_for_osr(
+                    env,
+                    kctx.as_deref(),
+                    target,
+                    reds,
+                    allow_osr,
+                    boot_suppress,
+                    &mut backedge_cache,
+                ) {
+                    *osr_yielded = true;
                     *env.pc = target;
                     *env.reductions_left = reds;
                     return TurnOutcome::YIELD;
@@ -2108,10 +2172,40 @@ fn backedge_ready_for_osr(
     target_pc: u32,
     reds: u32,
     allow_osr: bool,
+    boot_suppress: bool,
+    backedge_cache: &mut (u32, u32, u32, usize),
 ) -> bool {
-    let rx_ready = env.module.note_backedge(target_pc);
+    if boot_suppress {
+        return false;
+    }
+    let rx_or_claim_ready = if env
+        .module
+        .module_rx_entry_ptr
+        .load(core::sync::atomic::Ordering::Relaxed)
+        != 0
+    {
+        true
+    } else if env.module.uses_whole_module_jit() {
+        env.module.note_backedge_for_slot(0)
+    } else {
+        let cur_mod_id = *env.active_mod_id;
+        let slot_idx = if backedge_cache.0 == cur_mod_id
+            && target_pc >= backedge_cache.1
+            && target_pc < backedge_cache.2
+        {
+            Some(backedge_cache.3)
+        } else if let Some(idx) = env.module.func_slot_index_containing_pc(target_pc) {
+            if let Some((s, e)) = env.module.function_pc_range(idx) {
+                *backedge_cache = (cur_mod_id, s as u32, e as u32, idx);
+            }
+            Some(idx)
+        } else {
+            None
+        };
+        slot_idx.is_some_and(|idx| env.module.note_backedge_for_slot(idx))
+    };
     allow_osr
-        && rx_ready
+        && rx_or_claim_ready
         && reds > 0
         && env.module.debug_line_sites.is_empty()
         && !crate::trace_ops::breakpoints_armed(env, kctx)

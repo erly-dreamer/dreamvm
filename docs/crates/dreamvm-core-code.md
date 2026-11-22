@@ -57,8 +57,8 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `JitTierClaim` (`WholeModule` up to `JIT_WHOLE_MODULE_INSN_LIMIT = 512`
   instructions, or per-function `Function(usize)` up to
   `JIT_FUNC_INSN_LIMIT = 8,192` instructions per function in modules of any
-  size once `hotness` reaches `JIT_FUNC_WARMUP_HOTNESS = 32` across function
-  entries and loop backedges).
+  size once `hotness` reaches `JIT_FUNC_WARMUP_HOTNESS = 256` with
+  `JIT_FUNC_ENTRY_WEIGHT = 8` per function entry and `1` per loop backedge).
 - **Two-generation `(curr, old, pending)` `CodeServer` with `on_load` isolation and purge.**
   Indexes modules by `u32` `mod_id` (`O(1)` lookup without `Arc` cloning on
   `ExportIC` hits), tracks global code `epoch`, isolates `pending` `on_load`

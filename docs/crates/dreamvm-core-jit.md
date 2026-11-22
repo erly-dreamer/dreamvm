@@ -74,8 +74,9 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   `CodeModule::func_jit_slots`, reuses one `JitTurnCtx` in place across
   intra-turn `RAW_KIND_MODULE_SWITCH` transitions without rebuilding module
   views or saving/reloading extended X registers, and promotes hot units from
-  interpreter execution via lock-free `FuncJitSlot` warmup (`hotness >= 32`
-  across function entries and loop backedges) with mid-turn OSR re-entry on
+  interpreter execution via lock-free `FuncJitSlot` warmup (`hotness >= 256`
+  across weighted function entries and loop backedges, suppressed while OTP
+  `init` boot is in progress) with mid-turn OSR claim and re-entry on
   backward jumps.
   A single function over `JIT_UNIT_INSN_LIMIT` (`8,192` loaded instructions)
   stays interpreted (`admits_function` returns `false` and `compile_function`

@@ -1372,8 +1372,12 @@ pub const JIT_WHOLE_MODULE_INSN_LIMIT: usize = 512;
 /// Single-function safety cap for per-function Cranelift lowering.
 pub const JIT_FUNC_INSN_LIMIT: usize = 8_192;
 
-/// Per-function hotness threshold (entries + loop backedges) for functions in large modules.
-pub const JIT_FUNC_WARMUP_HOTNESS: u32 = 32;
+/// Per-function entry hotness weight for functions in large modules (`32` entries reach `256`).
+pub const JIT_FUNC_ENTRY_WEIGHT: u32 = 8;
+
+/// Per-function hotness threshold (`JIT_FUNC_ENTRY_WEIGHT` per entry + `1` per loop backedge)
+/// for functions in large modules.
+pub const JIT_FUNC_WARMUP_HOTNESS: u32 = 256;
 
 /// Compilation unit claimed by [`CodeModule::try_claim_tierup`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2041,33 +2045,52 @@ impl CodeModule {
 
     /// Lock-free warmup counter incremented on interpreter function entry:
     /// - Small modules (`<= 512` insns): increments `slot.state` (`0..7 -> 8`) for whole-module tier-up.
-    /// - Larger modules (`> 512` insns): increments per-function `slot.hotness` (`>= 32 -> state 8`)
-    ///   for per-function Cranelift compilation.
+    /// - Larger modules (`> 512` insns): adds `JIT_FUNC_ENTRY_WEIGHT` (`8`) to `slot.hotness`
+    ///   (`>= 256 -> state 8`) for per-function Cranelift compilation.
     #[inline]
     pub fn note_warmup_call(&self, entry_pc: u32) -> u8 {
         if self.module_rx_entry_ptr.load(Ordering::Relaxed) != 0 {
             return JIT_STATE_READY;
         }
-        let Some(idx) = self
-            .func_slot_index_for_pc(entry_pc)
-            .or_else(|| self.func_slot_index_containing_pc(entry_pc))
-        else {
+        let Some(idx) = (if self.uses_whole_module_jit() {
+            (!self.func_jit_slots.is_empty()).then_some(0)
+        } else {
+            self.func_slot_index_for_pc(entry_pc)
+                .or_else(|| self.func_slot_index_containing_pc(entry_pc))
+        }) else {
             return 0;
         };
-        self.bump_slot_hotness(idx, 1)
+        self.bump_slot_hotness(idx, JIT_FUNC_ENTRY_WEIGHT).0
     }
 
     /// Increments hotness on a loop backedge (`target_pc <= pc`) and returns `true` when
-    /// native RX code covering `target_pc` is already published (mid-turn OSR ready).
+    /// native RX code covering `target_pc` is already published (mid-turn OSR ready) or
+    /// this backedge just reached `JIT_WARMUP_THRESHOLD` so the driver can claim tier-up mid-turn.
     #[inline]
     pub fn note_backedge(&self, target_pc: u32) -> bool {
         if self.module_rx_entry_ptr.load(Ordering::Relaxed) != 0 {
             return true;
         }
+        if self.uses_whole_module_jit() {
+            return self.note_backedge_for_slot(0);
+        }
         let Some(idx) = self.func_slot_index_containing_pc(target_pc) else {
             return false;
         };
-        let state = self.bump_slot_hotness(idx, 1);
+        self.note_backedge_for_slot(idx)
+    }
+
+    /// Slot-indexed fast path for [`Self::note_backedge`], avoiding binary search when the caller
+    /// already knows or caches the enclosing function slot index.
+    #[inline]
+    pub fn note_backedge_for_slot(&self, idx: usize) -> bool {
+        if self.module_rx_entry_ptr.load(Ordering::Relaxed) != 0 {
+            return true;
+        }
+        let (state, just_warmed) = self.bump_slot_hotness(idx, 1);
+        if just_warmed {
+            return true;
+        }
         if state == JIT_STATE_READY {
             return self
                 .func_jit_slots
@@ -2078,13 +2101,13 @@ impl CodeModule {
     }
 
     #[inline]
-    fn bump_slot_hotness(&self, idx: usize, delta: u32) -> u8 {
+    fn bump_slot_hotness(&self, idx: usize, delta: u32) -> (u8, bool) {
         let Some(slot) = self
             .func_jit_slots
             .get(idx)
             .or_else(|| self.func_jit_slots.first())
         else {
-            return 0;
+            return (0, false);
         };
         let cur = slot.state.load(Ordering::Relaxed);
         if cur >= JIT_WARMUP_THRESHOLD {
@@ -2099,7 +2122,7 @@ impl CodeModule {
                     Ordering::Relaxed,
                 );
             }
-            return cur;
+            return (cur, false);
         }
         if self.uses_whole_module_jit() {
             let mut st = cur;
@@ -2110,11 +2133,14 @@ impl CodeModule {
                     Ordering::AcqRel,
                     Ordering::Relaxed,
                 ) {
-                    Ok(_) => return st + 1,
+                    Ok(_) => {
+                        let next = st + 1;
+                        return (next, next == JIT_WARMUP_THRESHOLD);
+                    }
                     Err(actual) => st = actual,
                 }
             }
-            st
+            (st, false)
         } else {
             let h = slot
                 .hotness
@@ -2133,11 +2159,11 @@ impl CodeModule {
                 {
                     self.pending_func_tierup
                         .store(idx as u32, Ordering::Release);
-                    return JIT_WARMUP_THRESHOLD;
+                    return (JIT_WARMUP_THRESHOLD, true);
                 }
-                return slot.state.load(Ordering::Relaxed);
+                return (slot.state.load(Ordering::Relaxed), false);
             }
-            cur
+            (cur, false)
         }
     }
 
@@ -2525,6 +2551,9 @@ pub struct CodeServerShared {
     init_args: std::sync::RwLock<Vec<(String, Vec<Vec<String>>)>>,
     plain_args: std::sync::RwLock<Vec<String>>,
     halt_slogan: std::sync::Mutex<Option<String>>,
+    /// Set while OTP's `init:boot/1` script is executing so one-shot boot functions do not
+    /// flood the background JIT compiler before application code starts.
+    boot_in_progress: core::sync::atomic::AtomicBool,
     /// Set when OTP's `init` reports `started` (see [`CodeServer::set_boot_started`]).
     boot_started: core::sync::atomic::AtomicBool,
     host_writer: std::sync::RwLock<Option<HostWriteFn>>,
@@ -2778,6 +2807,7 @@ impl CodeServer {
                 init_args: std::sync::RwLock::new(Vec::new()),
                 plain_args: std::sync::RwLock::new(Vec::new()),
                 halt_slogan: std::sync::Mutex::new(None),
+                boot_in_progress: core::sync::atomic::AtomicBool::new(false),
                 boot_started: core::sync::atomic::AtomicBool::new(false),
                 host_writer: std::sync::RwLock::new(None),
                 virtual_reader: std::sync::RwLock::new(None),
@@ -3113,12 +3143,26 @@ impl CodeServer {
             .clone()
     }
 
-    /// Records the crash-dump slogan of an `erlang:halt(Slogan)` before its halt trap. The
-    /// embedder that stops the VM prints it and writes the crash dump, as ERTS does.
+    /// Marks that an OTP `init:boot/1` sequence with `dreamvm_boot` is running until
+    /// [`Self::set_boot_started`] clears it.
+    pub fn set_boot_in_progress(&self) {
+        self.boot_in_progress
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether an OTP `init:boot/1` sequence is still running before `dreamvm_boot` readiness.
+    #[inline(always)]
+    pub fn boot_in_progress(&self) -> bool {
+        self.boot_in_progress
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Records that OTP's `init` has finished booting: the boot script and the start
     /// instructions ran and `init:get_status/0` reports `started`. The launcher publishes
     /// readiness from it.
     pub fn set_boot_started(&self) {
+        self.boot_in_progress
+            .store(false, core::sync::atomic::Ordering::Release);
         self.boot_started
             .store(true, core::sync::atomic::Ordering::Release);
     }

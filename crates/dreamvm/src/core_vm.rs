@@ -855,6 +855,9 @@ impl CoreVm {
         use dreamvm_core_actor::ProcessPriority::{High, Normal};
 
         self.preload_boot_support_modules()?;
+        if boot_args.iter().any(|a| a == "dreamvm_boot") {
+            self.shared_cs.set_boot_in_progress();
+        }
         let args = EtfTerm::List {
             elements: boot_args
                 .iter()

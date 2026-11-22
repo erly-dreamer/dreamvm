@@ -15,11 +15,10 @@
 %% start the `dream.toml [boot] start_apps` and `--start` applications in order
 %% with their dependencies.
 %%
-%% Once those applications run, a watcher tells the runtime when `init` reports
-%% `started`, and the launcher's readiness follows. `init` reports `started`
-%% at the boot script's `{progress, started}`, before it runs any `-s`
-%% instruction (`init:boot_loop/2`, `init:do_boot/3`), so a watcher spawned
-%% earlier would report readiness before the applications had started.
+%% Once those applications run, if `init` already reports `started` (as after
+%% a standard boot script's `{progress, started}`), `boot/2` records readiness
+%% synchronously without spawning a transient process; otherwise a watcher awaits
+%% `started` first (`init:boot_loop/2`, `init:do_boot/3`).
 %%
 %% `dreamvm run` ends the start instructions with `-s dreamvm_boot run_entry`, so
 %% its entry function runs where `init` runs `-run` and `-eval`: in init's boot
@@ -53,8 +52,19 @@ boot(Applications, RingBuffer) ->
         false -> ok
     end,
     lists:foreach(fun ensure_started/1, Applications),
-    _ = spawn(fun announce_started/0),
+    case init_is_started() of
+        true -> ok = dreamvm_internal:boot_started();
+        false -> _ = spawn(fun announce_started/0)
+    end,
     ok.
+
+init_is_started() ->
+    whereis(init) =/= undefined andalso
+        case init:get_status() of
+            {started, _} -> true;
+            {_, started} -> true;
+            _ -> false
+        end.
 
 named_boot() ->
     init:get_argument(sname) =/= error orelse init:get_argument(name) =/= error.

@@ -39,7 +39,7 @@ use dreamvm_core_code::{
 };
 use dreamvm_core_exec::beam_ops::BeamExecResult;
 use dreamvm_core_exec::cluster::SimCluster;
-use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn_with_kernel_osr};
+use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn_with_kernel_osr_tracked};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, CATCH_VAL_RAW, EMPTY_TUPLE_RAW, ERR_SENTINEL_TAG,
     HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
@@ -1899,10 +1899,21 @@ impl<'m> LowerState<'m> {
     }
 
     fn emit_clamp_y_watermark(&self, bx: &mut FunctionBuilder<'_>, new_depth: Value) {
-        let is_zero = bx.ins().icmp_imm(IntCC::Equal, new_depth, 0);
+        let cur_wm = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_Y_WATERMARK,
+        );
+        let wm_nz = bx.ins().icmp_imm(IntCC::NotEqual, cur_wm, 0);
+        let check_depth_blk = bx.create_block();
         let zero_blk = bx.create_block();
         let load_blk = bx.create_block();
         let done_blk = bx.create_block();
+        bx.ins().brif(wm_nz, check_depth_blk, &[], done_blk, &[]);
+
+        bx.switch_to_block(check_depth_blk);
+        let is_zero = bx.ins().icmp_imm(IntCC::Equal, new_depth, 0);
         bx.ins().brif(is_zero, zero_blk, &[], load_blk, &[]);
 
         bx.switch_to_block(zero_blk);
@@ -1925,12 +1936,6 @@ impl<'m> LowerState<'m> {
         let saved_base = bx
             .ins()
             .load(types::I32, MemFlags::trusted(), cf_ptr, OFF_CF_SAVED_BASE);
-        let cur_wm = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_Y_WATERMARK,
-        );
         let clamped = bx.ins().umin(cur_wm, saved_base);
         bx.ins().store(
             MemFlags::trusted(),
@@ -3705,13 +3710,19 @@ impl<'m> LowerState<'m> {
                     self.val_ctx,
                     OFF_CTX_Y_WATERMARK,
                 );
-                let clamped_wm = bx.ins().umin(cur_wm, new_y32);
+                let above = bx.ins().icmp(IntCC::UnsignedGreaterThan, cur_wm, new_y32);
+                let clamp_blk = bx.create_block();
+                let cont_blk = bx.create_block();
+                bx.ins().brif(above, clamp_blk, &[], cont_blk, &[]);
+                bx.switch_to_block(clamp_blk);
                 bx.ins().store(
                     MemFlags::trusted(),
-                    clamped_wm,
+                    new_y32,
                     self.val_ctx,
                     OFF_CTX_Y_WATERMARK,
                 );
+                bx.ins().jump(cont_blk, &[]);
+                bx.switch_to_block(cont_blk);
                 false
             }
             x if x == Opcode::BTestHeap as u8 => {
@@ -6802,6 +6813,7 @@ impl JitEngine {
 
                 if !use_native {
                     stats.interp_turns += 1;
+                    let mut osr_yielded = false;
                     let out = {
                         let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
                             unreachable!()
@@ -6835,7 +6847,12 @@ impl JitEngine {
                             timer_wheel: &mut wheel,
                             outbox: &mut outbox,
                         };
-                        let o = run_turn_with_kernel_osr(&mut env, None, tiered_warmup);
+                        let o = run_turn_with_kernel_osr_tracked(
+                            &mut env,
+                            None,
+                            tiered_warmup,
+                            &mut osr_yielded,
+                        );
                         let x_window = env.x_window;
                         beam.active_mod_id = active_id;
                         xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
@@ -6887,9 +6904,10 @@ impl JitEngine {
                     if out == TurnOutcome::YIELD
                         && actor.hot.reds > 0
                         && actor.parked_bif_mfa().is_none()
-                        && code_server
-                            .get_by_id(post_id)
-                            .is_some_and(|m| m.rx_entry_for_pc(actor.hot.pc) != 0)
+                        && (osr_yielded
+                            || code_server
+                                .get_by_id(post_id)
+                                .is_some_and(|m| m.rx_entry_for_pc(actor.hot.pc) != 0))
                     {
                         continue;
                     }
@@ -7121,6 +7139,7 @@ impl JitEngine {
                         && actor.parked_bif_mfa().is_none();
 
                     if !use_native {
+                        let mut osr_yielded = false;
                         let out = {
                             let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
                                 return TurnOutcome::fault(FAULT_BAD_PC);
@@ -7168,8 +7187,12 @@ impl JitEngine {
                                 turn_budget: reduction_budget,
                                 answering_for_rust_home: false,
                             };
-                            let o =
-                                run_turn_with_kernel_osr(&mut env, Some(&mut kctx), tiered_warmup);
+                            let o = run_turn_with_kernel_osr_tracked(
+                                &mut env,
+                                Some(&mut kctx),
+                                tiered_warmup,
+                                &mut osr_yielded,
+                            );
                             let x_window = env.x_window;
                             *terminate_self = kctx.terminate_self;
                             beam.active_mod_id = active_id;
@@ -7187,34 +7210,38 @@ impl JitEngine {
                             ExecutionHome::Beam(b) => b.active_mod_id,
                             _ => active_mod_id,
                         };
-                        if let Some(post_mod) = cs.get_by_id(post_id)
-                            && let Some(claim) = post_mod.try_claim_tierup(actor.hot.pc)
-                        {
-                            let res = match claim {
-                                JitTierClaim::WholeModule => self.get_or_compile(cs, post_id),
-                                JitTierClaim::Function(fi) => {
-                                    self.get_or_compile_function(cs, post_id, fi)
-                                }
-                            };
-                            if let Err(e) = res
-                                && !matches!(e, JitCompileError::NotAdmitted { .. })
+                        if !cs.boot_in_progress() {
+                            if let Some(post_mod) = cs.get_by_id(post_id)
+                                && let Some(claim) = post_mod.try_claim_tierup(actor.hot.pc)
                             {
-                                compile_err = Some(e);
-                                return TurnOutcome::fault(FAULT_BAD_PC);
+                                let res = match claim {
+                                    JitTierClaim::WholeModule => self.get_or_compile(cs, post_id),
+                                    JitTierClaim::Function(fi) => {
+                                        self.get_or_compile_function(cs, post_id, fi)
+                                    }
+                                };
+                                if let Err(e) = res
+                                    && !matches!(e, JitCompileError::NotAdmitted { .. })
+                                {
+                                    compile_err = Some(e);
+                                    return TurnOutcome::fault(FAULT_BAD_PC);
+                                }
                             }
-                        }
-                        if let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc) {
-                            let res = match claim {
-                                JitTierClaim::WholeModule => self.get_or_compile(cs, active_mod_id),
-                                JitTierClaim::Function(fi) => {
-                                    self.get_or_compile_function(cs, active_mod_id, fi)
+                            if let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc) {
+                                let res = match claim {
+                                    JitTierClaim::WholeModule => {
+                                        self.get_or_compile(cs, active_mod_id)
+                                    }
+                                    JitTierClaim::Function(fi) => {
+                                        self.get_or_compile_function(cs, active_mod_id, fi)
+                                    }
+                                };
+                                if let Err(e) = res
+                                    && !matches!(e, JitCompileError::NotAdmitted { .. })
+                                {
+                                    compile_err = Some(e);
+                                    return TurnOutcome::fault(FAULT_BAD_PC);
                                 }
-                            };
-                            if let Err(e) = res
-                                && !matches!(e, JitCompileError::NotAdmitted { .. })
-                            {
-                                compile_err = Some(e);
-                                return TurnOutcome::fault(FAULT_BAD_PC);
                             }
                         }
                         if out == TurnOutcome::YIELD
@@ -7222,9 +7249,10 @@ impl JitEngine {
                             && terminate_self.is_none()
                             && actor.parked_bif_mfa().is_none()
                             && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0
-                            && cs
-                                .get_by_id(post_id)
-                                .is_some_and(|m| m.rx_entry_for_pc(actor.hot.pc) != 0)
+                            && (osr_yielded
+                                || cs
+                                    .get_by_id(post_id)
+                                    .is_some_and(|m| m.rx_entry_for_pc(actor.hot.pc) != 0))
                         {
                             continue;
                         }
@@ -7391,20 +7419,67 @@ impl JitEngine {
 pub struct SharedJitEngine {
     inner: Arc<Mutex<JitEngine>>,
     compiles: Arc<BackgroundCompiles>,
+    _sender: Arc<CompileSenderGuard>,
 }
 
-/// The `dream-jit` thread's queue, and how many queued compilation units it has not finished.
+struct CompileJob {
+    mod_id: u32,
+    module: Arc<CodeModule>,
+    claim: JitTierClaim,
+    unit_insns: usize,
+}
+
+struct CompileQueueState {
+    jobs: std::collections::VecDeque<CompileJob>,
+    in_flight: usize,
+    closed: bool,
+}
+
+/// The `dream-jit` thread's small-first LIFO queue and in-flight compile counter.
 struct BackgroundCompiles {
-    queue: std::sync::mpsc::Sender<(u32, Arc<CodeModule>, JitTierClaim)>,
-    pending: Mutex<usize>,
+    state: Mutex<CompileQueueState>,
+    work_ready: std::sync::Condvar,
     settled: std::sync::Condvar,
 }
 
+struct CompileSenderGuard(Arc<BackgroundCompiles>);
+
+impl Drop for CompileSenderGuard {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        self.0.work_ready.notify_all();
+    }
+}
+
 impl BackgroundCompiles {
+    fn pop_next(&self) -> Option<CompileJob> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            // Prioritize small hot loops/modules (`<= 256` insns) in LIFO order so sub-millisecond
+            // loops never wait behind multi-thousand-instruction library functions, then pop LIFO.
+            if let Some(pos) = st.jobs.iter().rposition(|j| j.unit_insns <= 256) {
+                let job = st.jobs.remove(pos);
+                st.in_flight += 1;
+                return job;
+            }
+            if let Some(job) = st.jobs.pop_back() {
+                st.in_flight += 1;
+                return Some(job);
+            }
+            if st.closed {
+                return None;
+            }
+            st = self.work_ready.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     fn finish_one(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        *pending = pending.saturating_sub(1);
-        self.settled.notify_all();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight = st.in_flight.saturating_sub(1);
+        if st.jobs.is_empty() && st.in_flight == 0 {
+            self.settled.notify_all();
+        }
     }
 }
 
@@ -7420,36 +7495,42 @@ impl Drop for FinishOnDrop<'_> {
 impl SharedJitEngine {
     pub fn new(want_disasm: bool) -> Result<Self, JitCompileError> {
         let inner = Arc::new(Mutex::new(JitEngine::new(want_disasm)?));
-        let (queue, jobs) = std::sync::mpsc::channel::<(u32, Arc<CodeModule>, JitTierClaim)>();
         let compiles = Arc::new(BackgroundCompiles {
-            queue,
-            pending: Mutex::new(0),
+            state: Mutex::new(CompileQueueState {
+                jobs: std::collections::VecDeque::new(),
+                in_flight: 0,
+                closed: false,
+            }),
+            work_ready: std::sync::Condvar::new(),
             settled: std::sync::Condvar::new(),
         });
-        // The thread holds the queue state weakly, so dropping the last engine
-        // handle drops the sender and ends the thread.
+        let sender = Arc::new(CompileSenderGuard(Arc::clone(&compiles)));
         let engine = Arc::clone(&inner);
-        let state = Arc::downgrade(&compiles);
+        let worker_compiles = Arc::clone(&compiles);
         std::thread::Builder::new()
             .name("dream-jit".to_owned())
             .spawn(move || {
-                for (mod_id, module, claim) in jobs {
-                    let Some(state) = state.upgrade() else { break };
-                    let _finished = FinishOnDrop(&state);
+                while let Some(job) = worker_compiles.pop_next() {
+                    let _finished = FinishOnDrop(&worker_compiles);
                     let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
                     // A unit the compiler refuses stays interpreted.
-                    match claim {
+                    match job.claim {
                         JitTierClaim::WholeModule => {
-                            let _ = eng.get_or_compile_module(mod_id, &module);
+                            let _ = eng.get_or_compile_module(job.mod_id, &job.module);
                         }
                         JitTierClaim::Function(func_idx) => {
-                            let _ = eng.get_or_compile_func_module(mod_id, &module, func_idx);
+                            let _ =
+                                eng.get_or_compile_func_module(job.mod_id, &job.module, func_idx);
                         }
                     }
                 }
             })
             .map_err(|e| JitCompileError::CodegenError(format!("spawn dream-jit: {e}")))?;
-        Ok(Self { inner, compiles })
+        Ok(Self {
+            inner,
+            compiles,
+            _sender: sender,
+        })
     }
 
     /// Queues `(mod_id, claim)` for the `dream-jit` thread; the caller has already won
@@ -7458,32 +7539,41 @@ impl SharedJitEngine {
         let Some(module) = cs.get_arc_by_id(mod_id) else {
             return;
         };
-        *self
+        let unit_insns = match claim {
+            JitTierClaim::WholeModule => module.insns.len(),
+            JitTierClaim::Function(fi) => module
+                .function_pc_range(fi)
+                .map_or(usize::MAX, |(s, e)| e.saturating_sub(s)),
+        };
+        let mut st = self
             .compiles
-            .pending
+            .state
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) += 1;
-        if self
-            .compiles
-            .queue
-            .send((mod_id, Arc::clone(module), claim))
-            .is_err()
-        {
-            self.compiles.finish_one();
+            .unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return;
         }
+        st.jobs.push_back(CompileJob {
+            mod_id,
+            module: Arc::clone(module),
+            claim,
+            unit_insns,
+        });
+        drop(st);
+        self.compiles.work_ready.notify_one();
     }
 
     /// The number of compiled modules once every queued compile has finished.
     pub fn compiled_module_count(&self) -> usize {
-        let pending = self
+        let st = self
             .compiles
-            .pending
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let settled = self
             .compiles
             .settled
-            .wait_while(pending, |n| *n > 0)
+            .wait_while(st, |q| !q.jobs.is_empty() || q.in_flight > 0)
             .unwrap_or_else(|e| e.into_inner());
         drop(settled);
         self.inner
@@ -7549,7 +7639,10 @@ impl SharedJitEngine {
                         let Some(active_mod) = cs.get_by_id(active_mod_id) else {
                             return TurnOutcome::fault(FAULT_BAD_PC);
                         };
-                        if let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc) {
+                        let boot_suppress = cs.boot_in_progress();
+                        if !boot_suppress
+                            && let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc)
+                        {
                             shared_c.compile_in_background(cs, active_mod_id, claim);
                         }
 
@@ -7563,6 +7656,7 @@ impl SharedJitEngine {
                         };
 
                         let Some(compiled) = compiled_opt else {
+                            let mut osr_yielded = false;
                             let out = {
                                 let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
                                     return TurnOutcome::fault(FAULT_BAD_PC);
@@ -7610,7 +7704,12 @@ impl SharedJitEngine {
                                     turn_budget: reduction_budget,
                                     answering_for_rust_home: false,
                                 };
-                                let o = run_turn_with_kernel_osr(&mut env, Some(&mut kctx), true);
+                                let o = run_turn_with_kernel_osr_tracked(
+                                    &mut env,
+                                    Some(&mut kctx),
+                                    !boot_suppress,
+                                    &mut osr_yielded,
+                                );
                                 let x_window = env.x_window;
                                 *terminate_self = kctx.terminate_self;
                                 beam.active_mod_id = active_id;
@@ -7628,26 +7727,29 @@ impl SharedJitEngine {
                                 ExecutionHome::Beam(b) => b.active_mod_id,
                                 _ => active_mod_id,
                             };
-                            if let Some(post_mod) = cs.get_by_id(post_id)
-                                && let Some(claim) = post_mod.try_claim_tierup(actor.hot.pc)
-                            {
-                                shared_c.compile_in_background(cs, post_id, claim);
+                            if !cs.boot_in_progress() {
+                                if let Some(post_mod) = cs.get_by_id(post_id)
+                                    && let Some(claim) = post_mod.try_claim_tierup(actor.hot.pc)
+                                {
+                                    shared_c.compile_in_background(cs, post_id, claim);
+                                }
+                                if let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc) {
+                                    shared_c.compile_in_background(cs, active_mod_id, claim);
+                                }
                             }
-                            if let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc) {
-                                shared_c.compile_in_background(cs, active_mod_id, claim);
-                            }
-                            // Mid-turn OSR: if a loop backedge yielded with remaining reds
-                            // because native RX code for `(post_id, pc)` is now published,
-                            // switch immediately into native execution on this turn.
+                            // Mid-turn OSR / claim: if a loop backedge yielded with remaining reds
+                            // to claim tier-up or enter a newly published native RX entry, continue
+                            // this actor's slice without dropping remaining reductions.
                             if out == TurnOutcome::YIELD
                                 && actor.hot.reds > 0
                                 && terminate_self.is_none()
                                 && actor.parked_bif_mfa().is_none()
                                 && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
                                     == 0
-                                && cs
-                                    .get_by_id(post_id)
-                                    .is_some_and(|m| m.jit_keepalive_for_pc(actor.hot.pc).is_some())
+                                && (osr_yielded
+                                    || cs.get_by_id(post_id).is_some_and(|m| {
+                                        m.jit_keepalive_for_pc(actor.hot.pc).is_some()
+                                    }))
                             {
                                 continue;
                             }
@@ -7729,9 +7831,12 @@ impl SharedJitEngine {
                                 let Some(next_c) = next_compiled else {
                                     // Warm up straight-line or cold callees entered from native
                                     // code so they tier up and become direct native calls.
-                                    next_mod.note_warmup_call(actor.hot.pc);
-                                    if let Some(claim) = next_mod.try_claim_tierup(actor.hot.pc) {
-                                        shared_c.compile_in_background(cs, next_mod_id, claim);
+                                    if !cs.boot_in_progress() {
+                                        next_mod.note_warmup_call(actor.hot.pc);
+                                        if let Some(claim) = next_mod.try_claim_tierup(actor.hot.pc)
+                                        {
+                                            shared_c.compile_in_background(cs, next_mod_id, claim);
+                                        }
                                     }
                                     break p;
                                 };
