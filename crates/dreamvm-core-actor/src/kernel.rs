@@ -10,9 +10,10 @@
 //!   `Monitor`, `Demonitor`, `Down`, and `Exit` (`process_flag(trap_exit, bool)` conversion
 //!   to `{'EXIT', From, Reason}` and `kill -> killed` propagation).
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_heap::cold_resources::{ColdRef, SharedColdResourceTable, cold_handle_key};
@@ -3156,9 +3157,50 @@ impl MultiSchedulingBlockers {
 /// OTP's default `+zdbbl` (`ERTS_DE_BUSY_LIMIT`, 1024 KB).
 pub const DEFAULT_DIST_BUF_BUSY_LIMIT: usize = 1024 * 1024;
 
+/// Number of lock-striped BIF timer shards (`erlang:start_timer` / `send_after` / `cancel_timer`).
+const BIF_TIMER_SHARDS: usize = 16;
+
+#[derive(Default)]
+struct BifTimerShardInner {
+    entries: HashMap<u64, ScheduledBifTimer>,
+    /// Min-heap of `(deadline_ms, ref_id)`; cancelled entries are skipped lazily.
+    heap: BinaryHeap<Reverse<(u64, u64)>>,
+}
+
+impl BifTimerShardInner {
+    fn peek_live_deadline(&mut self) -> u64 {
+        while let Some(&Reverse((deadline_ms, ref_id))) = self.heap.peek() {
+            if let Some(entry) = self.entries.get(&ref_id)
+                && entry.deadline_ms == deadline_ms
+            {
+                return deadline_ms;
+            }
+            self.heap.pop();
+        }
+        u64::MAX
+    }
+}
+
+struct BifTimerShard {
+    next_deadline_ms: AtomicU64,
+    inner: Mutex<BifTimerShardInner>,
+}
+
+impl BifTimerShard {
+    fn new() -> Self {
+        Self {
+            next_deadline_ms: AtomicU64::new(u64::MAX),
+            inner: Mutex::new(BifTimerShardInner::default()),
+        }
+    }
+}
+
 /// Shared multi-scheduler generational `PidSlot` directory.
 pub struct PidSlotDirectory {
     pub shards: Vec<SchedulerShardDir>,
+    /// `true` when each scheduler shard runs on its own OS worker thread (`MultiSchedulerPool`),
+    /// so cross-shard wakeups notify only the owning shard's doorbell (never `shards[0]`).
+    per_shard_threads: AtomicBool,
     online_schedulers: AtomicUsize,
     /// `dirty_cpu_schedulers_online`, out of one dirty CPU scheduler per scheduler.
     dirty_cpu_online: AtomicUsize,
@@ -3199,9 +3241,12 @@ pub struct PidSlotDirectory {
     seq_reset_epoch: AtomicU64,
     virtual_clock_ms: AtomicU64,
     use_real_time: AtomicBool,
-    real_time_origin: RwLock<Option<Instant>>,
-    has_bif_timers: AtomicBool,
-    bif_timers: Mutex<HashMap<u64, ScheduledBifTimer>>,
+    real_time_origin: OnceLock<Instant>,
+    /// Global earliest BIF timer deadline (`u64::MAX` when no BIF timers are armed).
+    next_bif_timer_deadline_ms: AtomicU64,
+    bif_timer_epoch: AtomicU64,
+    bif_min_lock: Mutex<()>,
+    bif_timer_shards: [BifTimerShard; BIF_TIMER_SHARDS],
     /// BIF timers addressed by pid to a suspended process, as `(time_left_ms, message)`.
     /// OTP 29 cancels them on suspend and re-creates them with fresh references on
     /// resume (`erts_pause_bif_timers`, `erts_resume_paused_bif_timers`).
@@ -3227,6 +3272,7 @@ impl PidSlotDirectory {
             .collect();
         Arc::new(Self {
             shards,
+            per_shard_threads: AtomicBool::new(false),
             online_schedulers: AtomicUsize::new(count),
             dirty_cpu_online: AtomicUsize::new(count),
             multi_scheduling: Mutex::new(MultiSchedulingBlockers::default()),
@@ -3251,9 +3297,11 @@ impl PidSlotDirectory {
             seq_reset_epoch: AtomicU64::new(1),
             virtual_clock_ms: AtomicU64::new(0),
             use_real_time: AtomicBool::new(false),
-            real_time_origin: RwLock::new(None),
-            has_bif_timers: AtomicBool::new(false),
-            bif_timers: Mutex::new(HashMap::new()),
+            real_time_origin: OnceLock::new(),
+            next_bif_timer_deadline_ms: AtomicU64::new(u64::MAX),
+            bif_timer_epoch: AtomicU64::new(0),
+            bif_min_lock: Mutex::new(()),
+            bif_timer_shards: core::array::from_fn(|_| BifTimerShard::new()),
             has_paused_bif_timers: AtomicBool::new(false),
             paused_bif_timers: Mutex::new(HashMap::new()),
             has_subsystems: AtomicBool::new(false),
@@ -3261,6 +3309,12 @@ impl PidSlotDirectory {
             subsystems: RwLock::new(None),
             statistics: VmStatistics::new(),
         })
+    }
+
+    /// Marks whether every scheduler shard runs on its own dedicated OS thread
+    /// (`MultiSchedulerPool`), avoiding spurious Shard-0 wakeups on remote sends.
+    pub fn set_per_shard_threads(&self, enabled: bool) {
+        self.per_shard_threads.store(enabled, Ordering::Release);
     }
 
     /// `system_flag(scheduler_wall_time, Enabled)`: returns the previous
@@ -3346,13 +3400,9 @@ impl PidSlotDirectory {
     /// Switches `current_clock_ms()` from deterministic virtual time to monotonic wall-clock time
     /// anchored on `dreamvm_core_heap::clock::core_monotonic_epoch()` (matching `erlang:monotonic_time`).
     pub fn enable_real_time_clock(&self) {
-        let mut guard = self
+        let _ = self
             .real_time_origin
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(dreamvm_core_heap::clock::core_monotonic_epoch());
-        }
+            .set(dreamvm_core_heap::clock::core_monotonic_epoch());
         self.use_real_time.store(true, Ordering::Release);
     }
 
@@ -3364,10 +3414,7 @@ impl PidSlotDirectory {
     #[inline]
     pub fn current_clock_ms(&self) -> u64 {
         if self.use_real_time.load(Ordering::Acquire)
-            && let Some(origin) = *self
-                .real_time_origin
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
+            && let Some(origin) = self.real_time_origin.get()
         {
             return u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
         }
@@ -3377,7 +3424,7 @@ impl PidSlotDirectory {
     /// The precise time on `current_clock_ms`'s clock, for timeout rounding.
     fn clock_now(&self) -> Duration {
         if self.use_real_time.load(Ordering::Acquire)
-            && let Some(origin) = self.real_time_origin()
+            && let Some(origin) = self.real_time_origin.get()
         {
             return origin.elapsed();
         }
@@ -3385,11 +3432,43 @@ impl PidSlotDirectory {
     }
 
     /// The instant the real clock counts from, once real time is enabled.
+    #[inline]
     pub fn real_time_origin(&self) -> Option<Instant> {
-        *self
-            .real_time_origin
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+        self.real_time_origin.get().copied()
+    }
+
+    #[inline(always)]
+    fn bif_timer_shard(&self, ref_id: u64) -> &BifTimerShard {
+        &self.bif_timer_shards[(ref_id as usize) & (BIF_TIMER_SHARDS - 1)]
+    }
+
+    /// Earliest armed BIF timer deadline in milliseconds, or `u64::MAX` when idle
+    /// (single relaxed/acquire atomic load; zero locks, zero syscalls).
+    #[inline(always)]
+    pub fn next_bif_timer_deadline_ms(&self) -> u64 {
+        self.next_bif_timer_deadline_ms.load(Ordering::Acquire)
+    }
+
+    fn recompute_global_bif_min(&self) {
+        let _guard = self
+            .bif_min_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            let ep = self.bif_timer_epoch.load(Ordering::SeqCst);
+            let mut min = u64::MAX;
+            for shard in &self.bif_timer_shards {
+                let d = shard.next_deadline_ms.load(Ordering::SeqCst);
+                if d < min {
+                    min = d;
+                }
+            }
+            self.next_bif_timer_deadline_ms
+                .store(min, Ordering::SeqCst);
+            if self.bif_timer_epoch.load(Ordering::SeqCst) == ep {
+                break;
+            }
+        }
     }
 
     pub fn schedule_bif_timer(
@@ -3417,21 +3496,37 @@ impl PidSlotDirectory {
                 return;
             }
         }
-        let mut guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(
-            ref_id,
-            ScheduledBifTimer {
-                dest,
-                deadline_ms,
-                payload,
-            },
-        );
-        self.has_bif_timers.store(true, Ordering::Release);
-        drop(guard);
-        if self.use_real_time.load(Ordering::Acquire)
-            && let Some(first_shard) = self.shards.first()
+        let shard = self.bif_timer_shard(ref_id);
         {
-            first_shard.doorbell.notify();
+            let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.entries.insert(
+                ref_id,
+                ScheduledBifTimer {
+                    dest,
+                    deadline_ms,
+                    payload,
+                },
+            );
+            guard.heap.push(Reverse((deadline_ms, ref_id)));
+            let live_min = guard.peek_live_deadline();
+            shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
+        }
+        self.bif_timer_epoch.fetch_add(1, Ordering::SeqCst);
+        let prev_min = self
+            .next_bif_timer_deadline_ms
+            .fetch_min(deadline_ms, Ordering::SeqCst);
+        if deadline_ms < prev_min && self.use_real_time.load(Ordering::Acquire) {
+            let wake_idx = if self.per_shard_threads.load(Ordering::Relaxed) {
+                dest.as_pid()
+                    .map(|(sched, _, _)| sched as usize)
+                    .filter(|&idx| idx < self.shards.len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if let Some(target_shard) = self.shards.get(wake_idx) {
+                target_shard.doorbell.notify();
+            }
         }
     }
 
@@ -3439,9 +3534,14 @@ impl PidSlotDirectory {
     pub fn pause_bif_timers(&self, pid: RawWord) {
         let now = self.clock_now();
         let mut paused_list = Vec::new();
-        {
-            let mut guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|_, t| {
+        let mut removed_any = false;
+        for shard in &self.bif_timer_shards {
+            if shard.next_deadline_ms.load(Ordering::Acquire) == u64::MAX {
+                continue;
+            }
+            let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.entries.len();
+            guard.entries.retain(|_, t| {
                 if t.dest == pid {
                     paused_list.push((
                         crate::timeout::left(now, t.deadline_ms),
@@ -3452,9 +3552,14 @@ impl PidSlotDirectory {
                     true
                 }
             });
-            if guard.is_empty() {
-                self.has_bif_timers.store(false, Ordering::Release);
+            if guard.entries.len() != before {
+                removed_any = true;
+                let live_min = guard.peek_live_deadline();
+                shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
             }
+        }
+        if removed_any {
+            self.recompute_global_bif_min();
         }
         let mut paused = self
             .paused_bif_timers
@@ -3494,51 +3599,64 @@ impl PidSlotDirectory {
 
     pub fn cancel_bif_timer(&self, ref_id: u64) -> Option<u64> {
         let now = self.clock_now();
-        let mut guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.remove(&ref_id)?;
-        if guard.is_empty() {
-            self.has_bif_timers.store(false, Ordering::Release);
+        let shard = self.bif_timer_shard(ref_id);
+        let (deadline_ms, was_earliest) = {
+            let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entries.remove(&ref_id)?;
+            let prev_shard_min = shard.next_deadline_ms.load(Ordering::Relaxed);
+            let live_min = guard.peek_live_deadline();
+            shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
+            (entry.deadline_ms, entry.deadline_ms <= prev_shard_min)
+        };
+        if was_earliest && deadline_ms <= self.next_bif_timer_deadline_ms.load(Ordering::Acquire) {
+            self.recompute_global_bif_min();
         }
-        Some(crate::timeout::left(now, entry.deadline_ms))
+        Some(crate::timeout::left(now, deadline_ms))
     }
 
     pub fn read_bif_timer(&self, ref_id: u64) -> Option<u64> {
         let now = self.clock_now();
-        let guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get(&ref_id)?;
+        let shard = self.bif_timer_shard(ref_id);
+        let guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entries.get(&ref_id)?;
         Some(crate::timeout::left(now, entry.deadline_ms))
     }
 
+    #[inline]
     pub fn earliest_bif_timer_deadline(&self) -> Option<u64> {
-        if !self.has_bif_timers.load(Ordering::Acquire) {
-            return None;
-        }
-        let guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
-        guard.values().map(|t| t.deadline_ms).min()
+        let d = self.next_bif_timer_deadline_ms.load(Ordering::Acquire);
+        (d != u64::MAX).then_some(d)
     }
 
     pub fn advance_bif_timers_to(&self, target_ms: u64) -> usize {
-        self.virtual_clock_ms.fetch_max(target_ms, Ordering::AcqRel);
-        if !self.has_bif_timers.load(Ordering::Acquire) {
+        if !self.use_real_time.load(Ordering::Relaxed) {
+            self.virtual_clock_ms.fetch_max(target_ms, Ordering::AcqRel);
+        }
+        if target_ms < self.next_bif_timer_deadline_ms.load(Ordering::Acquire) {
             return 0;
         }
-        let expired: Vec<ScheduledBifTimer> = {
-            let mut guard = self.bif_timers.lock().unwrap_or_else(|e| e.into_inner());
-            let due_ids: Vec<u64> = guard
-                .iter()
-                .filter_map(|(&id, t)| (t.deadline_ms <= target_ms).then_some(id))
-                .collect();
-            let mut out = Vec::with_capacity(due_ids.len());
-            for id in due_ids {
-                if let Some(t) = guard.remove(&id) {
-                    out.push(t);
+        let mut expired: Vec<ScheduledBifTimer> = Vec::new();
+        for shard in &self.bif_timer_shards {
+            if shard.next_deadline_ms.load(Ordering::Acquire) > target_ms {
+                continue;
+            }
+            let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(&Reverse((deadline_ms, ref_id))) = guard.heap.peek() {
+                if deadline_ms > target_ms {
+                    break;
+                }
+                guard.heap.pop();
+                if let Some(entry) = guard.entries.get(&ref_id)
+                    && entry.deadline_ms == deadline_ms
+                    && let Some(t) = guard.entries.remove(&ref_id)
+                {
+                    expired.push(t);
                 }
             }
-            if guard.is_empty() {
-                self.has_bif_timers.store(false, Ordering::Release);
-            }
-            out
-        };
+            let live_min = guard.peek_live_deadline();
+            shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
+        }
+        self.recompute_global_bif_min();
         let count = expired.len();
         for t in expired {
             let resolved_pid = if t.dest.as_pid().is_some() {
@@ -3754,6 +3872,32 @@ impl PidSlotDirectory {
             return None;
         }
         Some(self.reserve_admitted_pid_on(self.next_round_robin_scheduler()))
+    }
+
+    /// [`Self::try_reserve_pid_round_robin`] with locality preference: places the
+    /// child on `preferred_sched` when its run queue is shallow (`<= 2` runnable
+    /// actors), spilling across online peer schedulers when busy.
+    #[inline]
+    pub fn try_reserve_pid_local_or_round_robin(
+        &self,
+        preferred_sched: u16,
+    ) -> Option<(u16, RawWord, u32)> {
+        let online = self.online_schedulers();
+        let target = if (preferred_sched as usize) < online
+            && self.shards[preferred_sched as usize]
+                .stats
+                .run_queue_length()
+                <= 2
+        {
+            preferred_sched
+        } else {
+            let mut pick = self.next_round_robin_scheduler();
+            if online > 1 && pick == preferred_sched {
+                pick = ((pick as usize + 1) % online) as u16;
+            }
+            pick
+        };
+        self.try_reserve_pid_on(target)
     }
 
     /// [`Self::try_reserve_pid_round_robin`] for a process bound to scheduler
@@ -4154,6 +4298,7 @@ impl PidSlotDirectory {
         shard.notify_slot_dirty(slot, index);
         shard.doorbell.notify();
         if owner != 0
+            && !self.per_shard_threads.load(Ordering::Relaxed)
             && self.use_real_time.load(Ordering::Relaxed)
             && let Some(first) = self.shards.first()
         {

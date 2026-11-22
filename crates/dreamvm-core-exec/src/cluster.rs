@@ -3639,8 +3639,13 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            let Some((target_sched, child_pid, slot_idx)) = kctx.dir.try_reserve_pid_round_robin()
-            else {
+            let preferred = dreamvm_core_actor::kernel::scheduler_thread::current()
+                .map(|id| (id - 1) as u16)
+                .or_else(|| env.self_pid.as_pid().map(|(s, _, _)| s));
+            let Some((target_sched, child_pid, slot_idx)) = (match preferred {
+                Some(sched) => kctx.dir.try_reserve_pid_local_or_round_robin(sched),
+                None => kctx.dir.try_reserve_pid_round_robin(),
+            }) else {
                 return Some(Err(raise_process_table_full(env, kctx, pc, reds)));
             };
             // The first `erts_literal_area_collector:start/0` system process is the VM's
@@ -5507,7 +5512,15 @@ fn reserve_spawn_pid(
     mem_opts: &SpawnMemOpts,
 ) -> Option<(u16, RawWord, u32)> {
     let reserved = match mem_opts.bound_scheduler {
-        0 => dir.try_reserve_pid_round_robin(),
+        0 => {
+            let preferred = dreamvm_core_actor::kernel::scheduler_thread::current()
+                .map(|id| (id - 1) as u16)
+                .or_else(|| env.self_pid.as_pid().map(|(s, _, _)| s));
+            match preferred {
+                Some(sched) => dir.try_reserve_pid_local_or_round_robin(sched),
+                None => dir.try_reserve_pid_round_robin(),
+            }
+        }
         n => dir.try_reserve_pid_on(n - 1),
     }?;
     if let Some(slot) = dir.slot_for_pid(reserved.1) {
@@ -8507,93 +8520,98 @@ impl SchedulerShard {
             } else {
                 return;
             };
-        let is_hib = actor
-            .exec
-            .cold_suspended
-            .as_ref()
-            .is_some_and(|c| c.hibernated)
+        let cold = actor.exec.cold_suspended.as_deref();
+        let is_hib = cold.is_some_and(|c| c.hibernated)
             && actor.hot.status == ActorStatus::WaitingRecv;
-        let cur_mfa = if is_hib {
-            let erl_a = self.atoms.intern("erlang");
-            let hib_a = self.atoms.intern("hibernate");
-            (1u64 << 63)
-                | (3u64 << 48)
-                | (((erl_a as u64) & 0xFF_FFFF) << 24)
-                | ((hib_a as u64) & 0xFF_FFFF)
-        } else if let Some(parked) = actor
-            .exec
-            .cold_suspended
-            .as_deref()
-            .and_then(|c| c.parked_bif.as_ref())
-        {
-            // A parked BIF call is in its trap export (`c_p->current`).
-            let (m_atom, f_atom, arity) = parked.trap_mfa;
-            (1u64 << 63)
-                | (u64::from(arity) << 48)
-                | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
-                | (u64::from(f_atom) & 0xFF_FFFF)
+        let parked_bif = cold.and_then(|c| c.parked_bif.as_ref());
+        // Skip `CodeServer` lookup + `current_mfa` binary search whenever the actor
+        // parks at the same `(active_mod_id, pc)` as its previous turn.
+        let mod_pc_key = if is_hib {
+            u64::MAX - 1
+        } else if parked_bif.is_some() {
+            u64::MAX
         } else if let ExecutionHome::Beam(beam) = &actor.exec.home {
-            let m = self
-                .code_server
-                .get_by_id(beam.active_mod_id)
-                .unwrap_or(&beam.module);
-            if let Some((m_atom, f_atom, arity)) = m.current_mfa(actor.hot.pc) {
+            (u64::from(beam.active_mod_id) << 32) | u64::from(actor.hot.pc)
+        } else {
+            u64::MAX - 2
+        };
+        if mod_pc_key == u64::MAX || ps.cur_mod_pc.load(Ordering::Relaxed) != mod_pc_key {
+            let cur_mfa = if is_hib {
+                let erl_a = self.atoms.intern("erlang");
+                let hib_a = self.atoms.intern("hibernate");
+                (1u64 << 63)
+                    | (3u64 << 48)
+                    | (((erl_a as u64) & 0xFF_FFFF) << 24)
+                    | ((hib_a as u64) & 0xFF_FFFF)
+            } else if let Some(parked) = parked_bif {
+                let (m_atom, f_atom, arity) = parked.trap_mfa;
                 (1u64 << 63)
                     | (u64::from(arity) << 48)
                     | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
                     | (u64::from(f_atom) & 0xFF_FFFF)
+            } else if let ExecutionHome::Beam(beam) = &actor.exec.home {
+                let m = self
+                    .code_server
+                    .get_by_id(beam.active_mod_id)
+                    .unwrap_or(&beam.module);
+                if let Some((m_atom, f_atom, arity)) = m.current_mfa(actor.hot.pc) {
+                    (1u64 << 63)
+                        | (u64::from(arity) << 48)
+                        | ((u64::from(m_atom) & 0xFF_FFFF) << 24)
+                        | (u64::from(f_atom) & 0xFF_FFFF)
+                } else {
+                    0
+                }
             } else {
                 0
+            };
+            if ps.cur_mfa_packed.load(Ordering::Relaxed) != cur_mfa {
+                ps.cur_mfa_packed.store(cur_mfa, Ordering::Release);
             }
-        } else {
-            0
-        };
-        ps.cur_mfa_packed.store(cur_mfa, Ordering::Release);
-        ps.total_heap_words
-            .store(actor.exec.heap.total_heap_words() as u64, Ordering::Release);
-        ps.minor_gc_count
-            .store(actor.exec.heap.minor_gc_count as u64, Ordering::Release);
-        ps.msg_queue_len.store(
-            actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32,
-            Ordering::Release,
-        );
+            ps.cur_mod_pc.store(mod_pc_key, Ordering::Relaxed);
+        }
+        let heap_words = actor.exec.heap.total_heap_words() as u64;
+        if ps.total_heap_words.load(Ordering::Relaxed) != heap_words {
+            ps.total_heap_words.store(heap_words, Ordering::Release);
+        }
+        let minor_gcs = actor.exec.heap.minor_gc_count as u64;
+        if ps.minor_gc_count.load(Ordering::Relaxed) != minor_gcs {
+            ps.minor_gc_count.store(minor_gcs, Ordering::Release);
+        }
+        let qlen = actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32;
+        if ps.msg_queue_len.load(Ordering::Relaxed) != qlen {
+            ps.msg_queue_len.store(qlen, Ordering::Release);
+        }
         let waiting = matches!(
             actor.hot.status,
             ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
         );
-        let parked_on_port = actor
-            .exec
-            .cold_suspended
-            .as_ref()
-            .is_some_and(|c| c.parked_on_busy_port);
+        let parked_on_port = cold.is_some_and(|c| c.parked_on_busy_port);
         let suspended_bit = if actor.hot.status == ActorStatus::Suspended || parked_on_port {
             dreamvm_core_actor::PROC_FLAG_SUSPENDED
         } else {
             0
         };
-        ps.proc_flags_bits.store(
-            dreamvm_core_actor::pack_proc_flags(actor.hot.trap_exit, waiting, actor.native_state())
-                | suspended_bit
-                | (u32::from(actor.priority_messages())
-                    * dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES)
-                | (u32::from(
-                    actor
-                        .exec
-                        .cold_suspended
-                        .as_ref()
-                        .is_some_and(|c| c.system_process),
-                ) * dreamvm_core_actor::PROC_FLAG_SYSTEM),
-            Ordering::Release,
-        );
-        let cold = actor.exec.cold_suspended.as_deref();
-        ps.max_heap_packed.store(
-            cold.map_or(MaxHeapSize::DEFAULT, |c| c.max_heap).pack(),
-            Ordering::Release,
-        );
-        ps.off_heap_message_queue.store(
-            cold.is_some_and(|c| c.off_heap_message_queue),
-            Ordering::Release,
-        );
+        let flags = dreamvm_core_actor::pack_proc_flags(
+            actor.hot.trap_exit,
+            waiting,
+            actor.native_state(),
+        ) | suspended_bit
+            | (u32::from(actor.priority_messages())
+                * dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES)
+            | (u32::from(cold.is_some_and(|c| c.system_process))
+                * dreamvm_core_actor::PROC_FLAG_SYSTEM);
+        if ps.proc_flags_bits.load(Ordering::Relaxed) != flags {
+            ps.proc_flags_bits.store(flags, Ordering::Release);
+        }
+        let max_heap = cold.map_or(MaxHeapSize::DEFAULT, |c| c.max_heap).pack();
+        if ps.max_heap_packed.load(Ordering::Relaxed) != max_heap {
+            ps.max_heap_packed.store(max_heap, Ordering::Release);
+        }
+        let off_heap = cold.is_some_and(|c| c.off_heap_message_queue);
+        if ps.off_heap_message_queue.load(Ordering::Relaxed) != off_heap {
+            ps.off_heap_message_queue.store(off_heap, Ordering::Release);
+        }
     }
 
     /// Sends `{profile, Pid, active | inactive, Where, Ts}` for a runnable-state edge
@@ -9638,9 +9656,34 @@ impl SchedulerShard {
                 payload,
                 priority,
             } => {
-                let _ = self
-                    .dir
-                    .send_alias_reply_ext(from_pid, alias_ref, payload, priority);
+                if let Some((sched, slot_idx, _)) = dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
+                    && sched == self.sched_id
+                {
+                    let sig = SignalEnvelope::AliasReply {
+                        from: from_pid,
+                        alias_ref,
+                        payload,
+                        priority_send: priority,
+                        seq_token: None,
+                    };
+                    if let Err(sig) = self.try_direct_local_fold(slot_idx, None, sig)
+                        && let SignalEnvelope::AliasReply {
+                            from,
+                            alias_ref,
+                            payload,
+                            priority_send,
+                            ..
+                        } = sig
+                    {
+                        let _ = self
+                            .dir
+                            .send_alias_reply_ext(from, alias_ref, payload, priority_send);
+                    }
+                } else {
+                    let _ = self
+                        .dir
+                        .send_alias_reply_ext(from_pid, alias_ref, payload, priority);
+                }
             }
             KernelTurnEvent::TracedAliasSend {
                 alias_ref,
@@ -9648,13 +9691,42 @@ impl SchedulerShard {
                 priority,
                 seq_token,
             } => {
-                let _ = self.dir.send_alias_reply_with_seq(
-                    from_pid,
-                    alias_ref,
-                    payload,
-                    priority,
-                    Some(seq_token),
-                );
+                if let Some((sched, slot_idx, _)) = dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
+                    && sched == self.sched_id
+                {
+                    let sig = SignalEnvelope::AliasReply {
+                        from: from_pid,
+                        alias_ref,
+                        payload,
+                        priority_send: priority,
+                        seq_token: Some(seq_token),
+                    };
+                    if let Err(sig) = self.try_direct_local_fold(slot_idx, None, sig)
+                        && let SignalEnvelope::AliasReply {
+                            from,
+                            alias_ref,
+                            payload,
+                            priority_send,
+                            seq_token,
+                        } = sig
+                    {
+                        let _ = self.dir.send_alias_reply_with_seq(
+                            from,
+                            alias_ref,
+                            payload,
+                            priority_send,
+                            seq_token,
+                        );
+                    }
+                } else {
+                    let _ = self.dir.send_alias_reply_with_seq(
+                        from_pid,
+                        alias_ref,
+                        payload,
+                        priority,
+                        Some(seq_token),
+                    );
+                }
             }
             KernelTurnEvent::TraceDeliver { tracer, payload } => {
                 if dreamvm_core_actor::trace_registry::is_module_tracer(tracer) {
@@ -9889,7 +9961,96 @@ impl SchedulerShard {
         }
     }
 
+    /// Fast path for folding a signal directly into a local actor owned by this
+    /// scheduler shard (`0` `RwLock`, `0` inbox `Mutex`, `0` `dirty_slots` lock,
+    /// `0` `SchedulerDoorbell`). Falls back (`Err(sig)`) whenever the slot has
+    /// pending cross-shard signals, active tracing/monitoring, or special
+    /// system-task envelopes handled by `drain_signals_for_slot`.
+    fn try_direct_local_fold(
+        &mut self,
+        slot_idx: u32,
+        expected_pid: Option<RawWord>,
+        sig: SignalEnvelope,
+    ) -> Result<(), SignalEnvelope> {
+        let fast_sig = matches!(
+            sig,
+            SignalEnvelope::Message { .. }
+                | SignalEnvelope::TracedMessage { .. }
+                | SignalEnvelope::AliasReply { .. }
+                | SignalEnvelope::Link { .. }
+                | SignalEnvelope::Unlink { .. }
+                | SignalEnvelope::Monitor { .. }
+                | SignalEnvelope::Demonitor { .. }
+                | SignalEnvelope::Down { .. }
+                | SignalEnvelope::Exit {
+                    direct_kill: false,
+                    ..
+                }
+                | SignalEnvelope::AliasExit { .. }
+        );
+        if !fast_sig
+            || (self.dir.monitor_flags.get()
+                & dreamvm_core_actor::trace_registry::MONITOR_TURN_MASK)
+                != 0
+        {
+            return Err(sig);
+        }
+        let idx = slot_idx as usize;
+        let has_pending = self
+            .slot_arcs
+            .get(idx)
+            .and_then(Option::as_ref)
+            .is_none_or(|ps| ps.has_pending_signals() || ps.is_killed());
+        if has_pending {
+            return Err(sig);
+        }
+        let Some(Some(actor)) = self.slots.get_mut(idx) else {
+            return Err(sig);
+        };
+        if let Some(pid) = expected_pid
+            && actor.hot.pid != pid
+        {
+            return Err(sig);
+        }
+        if (actor.hot.gates & (gate_bits::TRACE_SEND_RECV | gate_bits::TRACE_PROCS)) != 0 {
+            return Err(sig);
+        }
+        let folded = fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel);
+        match folded {
+            SignalFoldResult::KeepRunning { woke } => {
+                if let Some(Some(ps)) = self.slot_arcs.get(idx) {
+                    let qlen = actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32;
+                    if ps.msg_queue_len.load(Ordering::Relaxed) != qlen {
+                        ps.msg_queue_len.store(qlen, Ordering::Release);
+                    }
+                    if woke {
+                        ps.proc_flags_bits
+                            .fetch_and(!dreamvm_core_actor::PROC_FLAG_WAITING, Ordering::Release);
+                    }
+                }
+                if woke {
+                    self.run_queue.push_back(slot_idx);
+                    if self.profile.is_some() {
+                        self.emit_profile_proc(slot_idx, true);
+                    }
+                }
+            }
+            SignalFoldResult::Terminate { reason } => {
+                self.terminate_actor(slot_idx, false, None, None, reason);
+            }
+        }
+        Ok(())
+    }
+
     fn route_signal(&mut self, target_pid: RawWord, sig: SignalEnvelope) -> bool {
+        if let Some((sched, _, slot_idx)) = target_pid.as_pid()
+            && sched == self.sched_id
+        {
+            match self.try_direct_local_fold(slot_idx, Some(target_pid), sig) {
+                Ok(()) => return true,
+                Err(sig) => return self.dir.send_signal(target_pid, sig),
+            }
+        }
         self.dir.send_signal(target_pid, sig)
     }
 
@@ -11629,6 +11790,7 @@ impl MultiSchedulerPool {
         let atom_local_node = atoms.intern("nonode@nohost");
         let dir = PidSlotDirectory::new(num_schedulers, atom_kill, atom_killed, atom_noproc);
         dir.set_local_node_atom(atom_local_node);
+        dir.set_per_shard_threads(true);
         dir.enable_real_time_clock();
         let count = dir.num_schedulers();
         let flight_ring = Arc::new(FlightRing::with_capacity_pow2(1024));
@@ -11726,9 +11888,17 @@ impl MultiSchedulerPool {
                             drain_resource_finalizers(&dir_c, &shard.code_server.resources);
                         }
 
-                        let now_ms = dir_c.current_clock_ms();
-                        let _ = dir_c.advance_bif_timers_to(now_ms);
-                        shard.advance_timers_to(now_ms);
+                        let next_bif = dir_c.next_bif_timer_deadline_ms();
+                        let next_local = shard.timer_wheel.next_deadline_hint_ms;
+                        if next_bif != u64::MAX || next_local != u64::MAX {
+                            let now_ms = dir_c.current_clock_ms();
+                            if next_bif <= now_ms {
+                                let _ = dir_c.advance_bif_timers_to(now_ms);
+                            }
+                            if next_local <= now_ms {
+                                shard.advance_timers_to(now_ms);
+                            }
+                        }
 
                         let prev_terminated = shard.terminated_count;
                         let stepped = shard.step_one_turn_with(
@@ -11789,11 +11959,27 @@ impl MultiSchedulerPool {
                             continue;
                         }
 
+                        if count > 1 && !dir_c.statistics.msacc_enabled() {
+                            let mut woke_on_spin = false;
+                            for _ in 0..32 {
+                                core::hint::spin_loop();
+                                if shard.has_work()
+                                    || dir_c.shards[i].has_pending_code_events()
+                                    || shutdown_c.load(Ordering::Relaxed)
+                                {
+                                    woke_on_spin = true;
+                                    break;
+                                }
+                            }
+                            if woke_on_spin {
+                                continue;
+                            }
+                        }
+
                         if shard.code_server.resources.pending_count() > 0 {
                             drain_resource_finalizers(&dir_c, &shard.code_server.resources);
                         }
 
-                        let now_ms = dir_c.current_clock_ms();
                         let wheel_min = shard.timer_wheel.earliest_active_deadline();
                         let bif_min = dir_c.earliest_bif_timer_deadline();
                         let earliest = match (wheel_min, bif_min) {
@@ -11802,14 +11988,15 @@ impl MultiSchedulerPool {
                             (None, Some(b)) => Some(b),
                             (None, None) => None,
                         };
-                        if let Some(d) = earliest
-                            && d <= now_ms
-                        {
-                            continue;
-                        }
-                        let wait_ms = earliest
-                            .map(|d| d.saturating_sub(now_ms).clamp(1, 25))
-                            .unwrap_or(25);
+                        let wait_ms = if let Some(d) = earliest {
+                            let now_ms = dir_c.current_clock_ms();
+                            if d <= now_ms {
+                                continue;
+                            }
+                            d.saturating_sub(now_ms).clamp(1, 25)
+                        } else {
+                            25
+                        };
                         dir_c.shards[i].park(
                             Duration::from_millis(wait_ms),
                             dir_c.statistics.msacc_enabled(),
