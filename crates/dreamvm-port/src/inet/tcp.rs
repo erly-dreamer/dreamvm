@@ -1150,7 +1150,7 @@ impl Desc {
         if let Some(caller) = self.caller.take() {
             cx.inet_reply_error(caller, cx.atoms().timeout);
         }
-        if self.opts.send_timeout_close != 0 {
+        if self.opts.send_timeout_close {
             if self.opts.is_active() {
                 self.tcp_closed_message(cx);
                 if self.opts.exit_on_close() {
@@ -1447,7 +1447,6 @@ mod tests {
 
     use super::*;
     use crate::inet::Ignored;
-    use crate::inet::opts::active;
     use crate::inet::testing::{CALLER, Harness, command, connected};
 
     const OK_REPLY: &str = "Caller ! {inet_reply,Port,ok,7}";
@@ -1730,7 +1729,7 @@ mod tests {
         let mut cx = harness.ctx();
         let (mut desc, peer) = connected();
         desc.opts.htype = pb::FOUR;
-        desc.opts.mode = 1;
+        desc.opts.binary = true;
         desc.op = receiving(pb::FOUR).op;
         let body: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
         let wire = [&(body.len() as u32).to_be_bytes()[..], &body].concat();
@@ -1749,7 +1748,7 @@ mod tests {
         let harness = Harness::new();
         let mut cx = harness.ctx();
         let (mut desc, peer) = connected();
-        desc.opts.mode = 1;
+        desc.opts.binary = true;
         let body: Vec<u8> = (0..3 << 20).map(|i| (i % 249) as u8).collect();
         desc.op = receiving(pb::RAW).op.map(|op| AsyncOp {
             len: body.len(),
@@ -1964,7 +1963,7 @@ mod tests {
         let harness = Harness::new();
         let mut cx = harness.ctx();
         let (mut desc, _peer) = queueing();
-        desc.opts.send_timeout_close = 1;
+        desc.opts.send_timeout_close = true;
         time_out(&mut desc, &mut cx);
         assert_eq!(harness.take_messages(&mut cx), [OK_REPLY, TIMEOUT_REPLY]);
         assert_eq!(desc.state, STATE_CLOSED);
@@ -1977,8 +1976,8 @@ mod tests {
         let harness = Harness::new();
         let mut cx = harness.ctx();
         let (mut desc, _peer) = queueing();
-        desc.opts.send_timeout_close = 1;
-        desc.opts.active = active::ONCE;
+        desc.opts.send_timeout_close = true;
+        desc.opts.active = super::super::opts::ActiveMode::Once;
         time_out(&mut desc, &mut cx);
         assert_eq!(
             harness.take_messages(&mut cx),
@@ -1989,9 +1988,9 @@ mod tests {
         // With exit_on_close false the port stays, its socket closed.
         let mut cx = harness.ctx();
         let (mut desc, _peer) = queueing();
-        desc.opts.send_timeout_close = 1;
-        desc.opts.active = active::ONCE;
-        desc.opts.exitf = 0;
+        desc.opts.send_timeout_close = true;
+        desc.opts.active = super::super::opts::ActiveMode::Once;
+        desc.opts.exit_on_close = false;
         time_out(&mut desc, &mut cx);
         assert_eq!(harness.take_messages(&mut cx).len(), 3);
         assert!(cx.exit.is_none());

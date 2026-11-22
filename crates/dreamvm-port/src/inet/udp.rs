@@ -347,7 +347,7 @@ mod tests {
     use rustix::net::{SocketAddrUnix, SocketType};
 
     use super::*;
-    use crate::inet::opts::active;
+    use crate::inet::opts::ActiveMode;
     use crate::inet::testing::{Harness, LocalDir, binary, bound_local};
     use crate::inet::{InetProto, REP_OK};
 
@@ -390,7 +390,7 @@ mod tests {
         let local = format!("{{local,{}}}", binary(&source));
         for recv_cmsgflags in [0, 1] {
             send();
-            desc.opts.active = active::ONCE;
+            desc.opts.active = ActiveMode::Once;
             desc.opts.recv_cmsgflags = recv_cmsgflags;
             assert_eq!(desc.udp_input(&mut cx), 1);
             let anc = if recv_cmsgflags == 0 { "" } else { "[]," };

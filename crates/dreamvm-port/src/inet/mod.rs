@@ -42,7 +42,7 @@ use dreamvm_core_word::{AtomTable, RawWord};
 
 use addr::{Addr, Family};
 use opts::Opts;
-use reactor::{Fired, Interest, Reactor, Ready};
+use reactor::{Fired, Reactor, Ready, WatchSlot};
 use term::Term;
 
 /// `ERTS_INET_DRV_CONTROL_MAGIC_NUMBER`, added to every request code.
@@ -442,6 +442,8 @@ struct Desc {
     event_mask: u8,
     /// What the poller watches for this port (`driver_select`).
     selections: Vec<Selection>,
+    /// Incremented whenever `selections` changes so the reactor knows when to rebuild.
+    selections_rev: u64,
     /// Sockets a later `FDOPEN` replaced; OTP never closes them.
     replaced: Vec<Arc<OwnedFd>>,
     /// The descriptor number `FDOPEN` was given, which `GETFD` reports.
@@ -498,6 +500,7 @@ impl Desc {
             fake_peer: None,
             event_mask: 0,
             selections: Vec::new(),
+            selections_rev: 0,
             replaced: Vec::new(),
             donor_fd: None,
             ignored: None,
@@ -557,19 +560,27 @@ impl Desc {
                 let mode = apply(self.selections[at].mode);
                 if mode == 0 {
                     self.selections.swap_remove(at);
+                    self.selections_rev = self.selections_rev.wrapping_add(1);
                 } else {
-                    self.selections[at].mode = mode;
+                    if self.selections[at].mode != mode {
+                        self.selections[at].mode = mode;
+                        self.selections_rev = self.selections_rev.wrapping_add(1);
+                    }
                     if on {
                         self.selections[at].stamp = next_stamp();
+                        self.selections_rev = self.selections_rev.wrapping_add(1);
                     }
                 }
             }
-            None if on => self.selections.push(Selection {
-                event,
-                fd: Arc::clone(fd),
-                mode,
-                stamp: next_stamp(),
-            }),
+            None if on => {
+                self.selections.push(Selection {
+                    event,
+                    fd: Arc::clone(fd),
+                    mode,
+                    stamp: next_stamp(),
+                });
+                self.selections_rev = self.selections_rev.wrapping_add(1);
+            }
             None => {}
         }
     }
@@ -922,30 +933,37 @@ impl Desc {
         }
     }
 
-    /// What the reactor should wait for. A port writing out its queue before it
-    /// closes takes no more input.
-    fn interest(&self) -> Interest {
-        let sockets = self
-            .selections
-            .iter()
-            .map(|s| reactor::Watch {
+    fn earliest_deadline(&self) -> Option<Instant> {
+        [
+            self.timer,
+            self.op.and_then(|op| op.deadline),
+            self.accepts.iter().filter_map(|op| op.deadline).min(),
+            self.send_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn has_deferred(&self) -> bool {
+        self.deferred_exit.is_some() || self.deferred_unbusy
+    }
+
+    /// Appends what the reactor should wait for into `out` and returns
+    /// `(earliest_deadline, has_deferred)`. A port writing out its queue before
+    /// it closes takes no more input.
+    fn fill_interest(&self, port_idx: usize, out: &mut Vec<WatchSlot>) -> (Option<Instant>, bool) {
+        for s in &self.selections {
+            out.push(WatchSlot {
+                port_idx,
                 event: s.event,
                 stamp: s.stamp,
                 fd: Arc::clone(&s.fd),
                 read: s.mode & SEL_READ != 0 && !self.flushing,
                 write: s.mode & SEL_WRITE != 0,
-            })
-            .collect();
-        let deadlines = [
-            self.timer,
-            self.op.and_then(|op| op.deadline),
-            self.accepts.iter().filter_map(|op| op.deadline).min(),
-            self.send_deadline,
-        ];
-        Interest {
-            sockets,
-            deadline: deadlines.into_iter().flatten().min(),
+            });
         }
+        (self.earliest_deadline(), self.has_deferred())
     }
 
     /// Readiness and timeouts from the reactor.
@@ -1203,25 +1221,43 @@ impl InetPort {
         }
     }
 
-    pub(crate) fn interest(&self) -> Interest {
-        self.lock().interest()
+    pub(crate) fn fill_interest(
+        &self,
+        port_idx: usize,
+        out: &mut Vec<WatchSlot>,
+    ) -> (Option<Instant>, bool) {
+        self.lock().fill_interest(port_idx, out)
     }
 
-    /// Runs the port for the readiness in `fired`, or for its timers alone when
-    /// nothing fired. A readiness event is a scheduled execution of the port,
-    /// which `running_ports` tracers see as `in` and `out` around it.
-    pub(crate) fn on_event(&self, fired: &[Fired], now: Instant) {
+    /// Runs the port for the readiness in `fired`, or for its timers/deferred
+    /// work when nothing fired. Returns `true` if the port's watch set,
+    /// flushing state, or deadlines changed and the reactor should rebuild.
+    pub(crate) fn on_event(&self, fired: &[Fired], now: Instant) -> bool {
         let scheduled = !fired.is_empty();
         let (table, trap, port) = (&self.host.table, self.host.trap.as_ref(), self.port());
         if scheduled {
             table.trace_scheduled(port, true, trap);
         }
-        self.with(RawWord::NIL, false, |desc, cx| {
-            desc.on_event(cx, fired, now)
+        let changed = self.with(RawWord::NIL, false, |desc, cx| {
+            let before = (
+                desc.selections_rev,
+                desc.flushing,
+                desc.earliest_deadline(),
+                desc.has_deferred(),
+            );
+            desc.on_event(cx, fired, now);
+            let after = (
+                desc.selections_rev,
+                desc.flushing,
+                desc.earliest_deadline(),
+                desc.has_deferred(),
+            );
+            before != after || before.3 || cx.exit.is_some() || cx.finish_close
         });
         if scheduled {
             table.trace_scheduled(port, false, trap);
         }
+        changed
     }
 }
 
@@ -1263,7 +1299,12 @@ impl PortDriver for InetDriver {
             && desc.event_mask & SEL_WRITE != 0
             && !desc.opts.linger_zero
             && desc.sendfile.is_none();
-        desc.flushing
+        let flushing = desc.flushing;
+        drop(desc);
+        if flushing {
+            self.0.host.reactor.wake();
+        }
+        flushing
     }
 
     fn control(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
