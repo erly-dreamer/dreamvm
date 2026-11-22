@@ -50,8 +50,14 @@
 //!   application `ebin` directories.
 //! - [`ElixirInstallation`] resolves an Elixir root and its application
 //!   `ebin` directories.
-//! - `discover()` on either type reads the environment and `PATH`;
-//!   `from_root()` selects an explicit root without environment access.
+//! - `discover()` on either type reads the environment and `PATH` and caches
+//!   successful results per `(DREAM_*_ROOT, PATH)` snapshot; `from_root()`
+//!   selects an explicit root without environment access.
+//! - [`run_bounded`], [`output_bounded`], and [`spawn_bounded`] run child
+//!   processes in dedicated process groups with event-driven pipe-EOF wakeup.
+//! - [`OtpOraclePool`] maintains a bounded, self-healing pool of persistent
+//!   canonical C-BEAM workers over loopback `{packet, 4}` TCP for millisecond
+//!   differential evaluation and deterministic `compile:forms/2` compilation.
 //!
 //! # Related crates
 //!
@@ -68,10 +74,43 @@
 //! feature flags.
 
 mod bounded;
+mod oracle_pool;
+mod sha256;
 pub use bounded::{BoundedChild, Run, output_bounded, run_bounded, spawn_bounded};
+pub use oracle_pool::{OtpCompiledModule, OtpOracleError, OtpOracleOutcome, OtpOraclePool};
+#[doc(hidden)]
+pub use sha256::sha256_chunks;
 
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::SystemTime;
+
+type EnvCacheKey = (Option<OsString>, Option<OsString>);
+
+fn otp_discover_cache() -> &'static Mutex<HashMap<EnvCacheKey, OtpInstallation>> {
+    static CACHE: OnceLock<Mutex<HashMap<EnvCacheKey, OtpInstallation>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_beam_cache() -> &'static Mutex<HashSet<PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn elixir_discover_cache() -> &'static Mutex<HashMap<EnvCacheKey, ElixirInstallation>> {
+    static CACHE: OnceLock<Mutex<HashMap<EnvCacheKey, ElixirInstallation>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type EbinCacheKey = (PathBuf, Option<SystemTime>);
+
+fn ebin_dirs_cache() -> &'static Mutex<HashMap<EbinCacheKey, Vec<PathBuf>>> {
+    static CACHE: OnceLock<Mutex<HashMap<EbinCacheKey, Vec<PathBuf>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// The OTP release this workspace pins, read from `mise.toml` at compile time.
 ///
@@ -117,24 +156,10 @@ impl ElixirInstallation {
     /// Returns [`ElixirToolchainError::Discovery`] when neither source
     /// identifies an on-disk Elixir root.
     pub fn discover() -> Result<Self, ElixirToolchainError> {
-        let environment_root = std::env::var_os("DREAM_ELIXIR_ROOT").map(PathBuf::from);
-        if let Some(root) = environment_root.as_deref()
-            && is_elixir_root(root)
-        {
-            return Ok(Self {
-                root: root.to_path_buf(),
-            });
-        }
-
-        let elixir_result = query_elixir_root();
-        if let Ok(root) = elixir_result {
-            return Ok(Self { root });
-        }
-
-        Err(ElixirToolchainError::Discovery {
-            environment_root,
-            elixir_error: elixir_result.expect_err("the success case returned above"),
-        })
+        discover_elixir_with_env(
+            std::env::var_os("DREAM_ELIXIR_ROOT"),
+            std::env::var_os("PATH"),
+        )
     }
 
     /// Select a known Elixir root without reading environment variables or
@@ -205,35 +230,7 @@ impl OtpInstallation {
     /// before it is returned. A present-but-wrong release is a hard error, not
     /// a reason to skip: see [`OtpToolchainError::is_absent`].
     pub fn discover() -> Result<Self, OtpToolchainError> {
-        let environment_root = std::env::var_os("DREAM_OTP_ROOT").map(PathBuf::from);
-        if let Some(root) = environment_root.as_deref()
-            && root.is_dir()
-        {
-            let installation = Self {
-                root: root.to_path_buf(),
-                identity: None,
-            };
-            installation.require_pinned_version()?;
-            return Ok(installation);
-        }
-
-        let erl_result = query_erl();
-        if let Ok(query) = erl_result {
-            let installation = Self {
-                root: query.root,
-                identity: Some(ObservedEngine {
-                    erl: query.erl,
-                    flavor: query.flavor,
-                }),
-            };
-            installation.require_pinned_version()?;
-            return Ok(installation);
-        }
-
-        Err(OtpToolchainError::Discovery {
-            environment_root,
-            erl_error: erl_result.expect_err("the success case returned above"),
-        })
+        discover_otp_with_env(std::env::var_os("DREAM_OTP_ROOT"), std::env::var_os("PATH"))
     }
 
     /// Select a known OTP root without reading environment variables or PATH.
@@ -346,14 +343,27 @@ impl OtpInstallation {
     /// installation has no `erl`.
     pub fn require_canonical_beam(&self) -> Result<(), OtpToolchainError> {
         let erl = self.executable("erl")?;
+        let canonical_erl = erl.canonicalize().ok();
         let observed = self
             .identity
             .as_ref()
-            .filter(|engine| erl.canonicalize().is_ok_and(|erl| erl == engine.erl))
+            .filter(|engine| {
+                canonical_erl
+                    .as_ref()
+                    .is_some_and(|canon| *canon == engine.erl)
+            })
             .map(|engine| engine.flavor.clone());
         let flavor = match observed {
             Some(flavor) => flavor,
             None => {
+                if let Some(canon) = canonical_erl.as_ref()
+                    && canonical_beam_cache()
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains(canon)
+                {
+                    return Ok(());
+                }
                 let output = scrubbed_erl(&erl)
                     .args([
                         "-noshell",
@@ -371,6 +381,12 @@ impl OtpInstallation {
             }
         };
         if flavor == "jit" {
+            if let Some(canon) = canonical_erl {
+                canonical_beam_cache()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(canon);
+            }
             return Ok(());
         }
         Err(OtpToolchainError::NotCanonicalBeam {
@@ -621,7 +637,7 @@ struct ErlQuery {
 
 /// An `erl` command that ignores the caller's emulator flags, so a stray
 /// `ERL_FLAGS` cannot change what discovery observes.
-fn scrubbed_erl(erl: &Path) -> Command {
+pub(crate) fn scrubbed_erl(erl: &Path) -> Command {
     let mut command = Command::new(erl);
     command
         .env_remove("ERL_FLAGS")
@@ -630,10 +646,116 @@ fn scrubbed_erl(erl: &Path) -> Command {
     command
 }
 
-/// Resolve `erl` on `PATH` to an absolute, canonical path.
-fn resolve_erl_on_path() -> Result<PathBuf, String> {
-    let path = std::env::var_os("PATH").ok_or_else(|| "PATH is unset".to_owned())?;
-    std::env::split_paths(&path)
+fn discover_otp_with_env(
+    dream_otp_root: Option<OsString>,
+    path_env: Option<OsString>,
+) -> Result<OtpInstallation, OtpToolchainError> {
+    let key = (dream_otp_root.clone(), path_env.clone());
+    if let Some(cached) = otp_discover_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+
+    let environment_root = dream_otp_root.map(PathBuf::from);
+    if let Some(root) = environment_root.as_deref()
+        && root.is_dir()
+    {
+        let installation = OtpInstallation {
+            root: root.to_path_buf(),
+            identity: None,
+        };
+        installation.require_pinned_version()?;
+        otp_discover_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, installation.clone());
+        return Ok(installation);
+    }
+
+    let erl_result = query_erl_from_path(path_env.as_deref());
+    if let Ok(query) = erl_result {
+        if query.flavor == "jit" {
+            canonical_beam_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(query.erl.clone());
+        }
+        let installation = OtpInstallation {
+            root: query.root,
+            identity: Some(ObservedEngine {
+                erl: query.erl,
+                flavor: query.flavor,
+            }),
+        };
+        installation.require_pinned_version()?;
+        otp_discover_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, installation.clone());
+        return Ok(installation);
+    }
+
+    Err(OtpToolchainError::Discovery {
+        environment_root,
+        erl_error: erl_result.expect_err("the success case returned above"),
+    })
+}
+
+fn discover_elixir_with_env(
+    dream_elixir_root: Option<OsString>,
+    path_env: Option<OsString>,
+) -> Result<ElixirInstallation, ElixirToolchainError> {
+    let key = (dream_elixir_root.clone(), path_env.clone());
+    if let Some(cached) = elixir_discover_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+
+    let environment_root = dream_elixir_root.map(PathBuf::from);
+    if let Some(root) = environment_root.as_deref()
+        && is_elixir_root(root)
+    {
+        let installation = ElixirInstallation {
+            root: root.to_path_buf(),
+        };
+        elixir_discover_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, installation.clone());
+        return Ok(installation);
+    }
+
+    let elixir_result = match path_env.as_deref() {
+        Some(path) => query_elixir_root_from_path(path),
+        None => Err("PATH is unset".to_owned()),
+    };
+    if let Ok(root) = elixir_result {
+        let installation = ElixirInstallation { root };
+        elixir_discover_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, installation.clone());
+        return Ok(installation);
+    }
+
+    Err(ElixirToolchainError::Discovery {
+        environment_root,
+        elixir_error: elixir_result.expect_err("the success case returned above"),
+    })
+}
+
+/// Resolve `erl` on `path` to an absolute, canonical path.
+fn resolve_erl_on_path(path: Option<&OsStr>) -> Result<PathBuf, String> {
+    let path = path.ok_or_else(|| "PATH is unset".to_owned())?;
+    std::env::split_paths(path)
         .map(|directory| directory.join(format!("erl{}", std::env::consts::EXE_SUFFIX)))
         .find(|candidate| candidate.is_file())
         .ok_or_else(|| "no `erl` executable on PATH".to_owned())?
@@ -642,8 +764,8 @@ fn resolve_erl_on_path() -> Result<PathBuf, String> {
 }
 
 /// Boot `erl` once for both its root directory and its engine flavor.
-fn query_erl() -> Result<ErlQuery, String> {
-    let erl = resolve_erl_on_path()?;
+fn query_erl_from_path(path: Option<&OsStr>) -> Result<ErlQuery, String> {
+    let erl = resolve_erl_on_path(path)?;
     let output = scrubbed_erl(&erl)
         .args([
             "-noshell",
@@ -676,11 +798,6 @@ fn query_erl() -> Result<ErlQuery, String> {
     })
 }
 
-fn query_elixir_root() -> Result<PathBuf, String> {
-    let path = std::env::var_os("PATH").ok_or_else(|| "PATH is unset".to_owned())?;
-    query_elixir_root_from_path(&path)
-}
-
 fn query_elixir_root_from_path(path: &std::ffi::OsStr) -> Result<PathBuf, String> {
     for directory in std::env::split_paths(path) {
         let executable = directory.join(format!("elixir{}", std::env::consts::EXE_SUFFIX));
@@ -706,6 +823,17 @@ fn is_elixir_root(root: &Path) -> bool {
 
 fn collect_ebin_dirs(root: &Path) -> Result<Vec<PathBuf>, CodePathError> {
     let lib = root.join("lib");
+    let lib_mtime = std::fs::metadata(&lib).and_then(|m| m.modified()).ok();
+    let cache_key = (root.to_path_buf(), lib_mtime);
+    if let Some(cached) = ebin_dirs_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&cache_key)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+
     let entries =
         std::fs::read_dir(&lib).map_err(|source| CodePathError::ReadDir { path: lib, source })?;
     let mut ebins: Vec<_> = entries
@@ -717,6 +845,10 @@ fn collect_ebin_dirs(root: &Path) -> Result<Vec<PathBuf>, CodePathError> {
     if ebins.is_empty() {
         return Err(CodePathError::Empty(root.to_path_buf()));
     }
+    ebin_dirs_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(cache_key, ebins.clone());
     Ok(ebins)
 }
 
@@ -1176,5 +1308,83 @@ mod tests {
             query_elixir_root_from_path(&path).unwrap(),
             temp.path().canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn otp_discovery_cache_hits_and_keys_by_env_snapshot() {
+        let first = root_recording_version(PINNED_OTP_VERSION);
+        let second = root_recording_version(PINNED_OTP_VERSION);
+
+        let discovered_first =
+            discover_otp_with_env(Some(first.path().as_os_str().to_owned()), None)
+                .expect("first OTP root discovers");
+        assert_eq!(discovered_first.root(), first.path());
+
+        // Removing the marker file proves the second lookup with the same env
+        // snapshot hits the process-local cache without re-reading disk.
+        std::fs::remove_file(first.path().join("releases/29/OTP_VERSION"))
+            .expect("remove marker after first discovery");
+        let cached_first = discover_otp_with_env(Some(first.path().as_os_str().to_owned()), None)
+            .expect("cached OTP root hits without re-reading OTP_VERSION");
+        assert_eq!(cached_first, discovered_first);
+
+        // Changing DREAM_OTP_ROOT bypasses the previous cache key cleanly.
+        let discovered_second =
+            discover_otp_with_env(Some(second.path().as_os_str().to_owned()), None)
+                .expect("second OTP root discovers under its own key");
+        assert_eq!(discovered_second.root(), second.path());
+        assert_ne!(discovered_second.root(), discovered_first.root());
+
+        // Changing PATH also uses a distinct key (and observes the removed
+        // marker on `first` as an unreadable version rather than stale cache).
+        let err = discover_otp_with_env(
+            Some(first.path().as_os_str().to_owned()),
+            Some(OsString::from("/nonexistent-path-key")),
+        )
+        .expect_err("distinct PATH key must bypass previous cache entry");
+        assert!(matches!(err, OtpToolchainError::UnreadableVersion(_)));
+    }
+
+    #[test]
+    fn elixir_discovery_cache_hits_and_keys_by_env_snapshot() {
+        let first = tempfile::tempdir().expect("first Elixir root");
+        let second = tempfile::tempdir().expect("second Elixir root");
+        std::fs::create_dir_all(first.path().join("lib/elixir/ebin")).expect("first ebin");
+        std::fs::create_dir_all(second.path().join("lib/elixir/ebin")).expect("second ebin");
+
+        let discovered_first =
+            discover_elixir_with_env(Some(first.path().as_os_str().to_owned()), None)
+                .expect("first Elixir root discovers");
+        assert_eq!(discovered_first.root(), first.path());
+
+        // Removing lib/elixir/ebin proves the repeat call is served from cache.
+        std::fs::remove_dir(first.path().join("lib/elixir/ebin")).expect("remove ebin");
+        let cached_first =
+            discover_elixir_with_env(Some(first.path().as_os_str().to_owned()), None)
+                .expect("cached Elixir root hits");
+        assert_eq!(cached_first, discovered_first);
+
+        // Changing DREAM_ELIXIR_ROOT resolves the new root cleanly.
+        let discovered_second =
+            discover_elixir_with_env(Some(second.path().as_os_str().to_owned()), None)
+                .expect("second Elixir root discovers");
+        assert_eq!(discovered_second.root(), second.path());
+    }
+
+    #[test]
+    fn canonical_beam_check_caches_verified_binary_path() {
+        let temp = root_with_erl_printing("jit");
+        let install = OtpInstallation::from_root(temp.path()).expect("valid root");
+        install
+            .require_canonical_beam()
+            .expect("first check runs script and caches canonical erl");
+
+        // Replace script with one that reports `emu`; the cached canonical path
+        // must still pass without spawning the script again.
+        let erl = temp.path().join("bin/erl");
+        std::fs::write(&erl, "#!/bin/sh\nprintf emu\n").expect("overwrite erl script");
+        install
+            .require_canonical_beam()
+            .expect("cached canonical erl avoids second subprocess");
     }
 }
