@@ -681,7 +681,10 @@ eight-byte `Copy` `CoreEnv`, sixteen-byte `Copy` `CoreTerm`, call-pinned binary
 slices, zero-copy `OwnedBinary::release` handoff for off-heap binaries,
 `KeepGuard`-backed `CoreResourceArc` destructors and process monitors, staged
 `on_load` resource transactions with allocation-veto rollback, detached
-`DirtyCpu`/`DirtyIo` worker slabs with dead-caller discard, and direct
+`DirtyCpu`/`DirtyIo` worker slabs executed on lazy-initialized persistent
+bounded thread pools (`available_parallelism()` clamped to `1..=64` for
+`DirtyCpu`, `16` threads for `DirtyIo`, spawning zero extra threads for
+pure-BEAM workloads) with panic containment and dead-caller discard, and direct
 `Serializer`/`Deserializer` traversal. `#[nif]` and `init!` emit companion
 `CoreBifRegistration` and `CoreRustlerModuleInit` descriptors so unchanged
 Rustler crates register into both runtime dispatch tables without source edits.

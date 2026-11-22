@@ -50,8 +50,15 @@ heap, and one causal message/monitor/link/alias contract.
   move. The directory also reserves guest indices for moved processes and
   holds each scheduler's immigrant inbox. It enforces atomic
   unconditional `exit(Pid, kill)` (`SLOT_KILLED`), transports `<= 4`-word
-  terms inline in `DetachedTerm` (spilling larger DAGs to `ProcessSlab`),
-  parks idle schedulers via `SeqCst` `SchedulerDoorbell`, and folds `Message`,
+  terms (including nested relative `SPACE_DETACHED` pointers) inline in
+  `DetachedTerm`, copies larger DAGs into `ProcessSlab` iteratively without
+  staged per-node `Vec`s and materializes slabs via linear `copy_from_slice`
+  plus in-place structured rebasing (zero `HashMap`s), parks idle schedulers
+  via `SeqCst` `SchedulerDoorbell` (suppressing spurious Shard-0 wakeups when
+  `set_per_shard_threads(true)` is active), supports locality-aware spawn
+  reservation (`try_reserve_pid_local_or_round_robin`), tracks per-slot
+  `pending_signal_len` and cached `cur_mod_pc` for lazy `current_function`
+  resolution, and folds `Message`,
   `AliasReply`, `Link`, `Unlink`, `Monitor`, `Demonitor`, `Down`, and `Exit`
   signals in FIFO causal order (converting exits into `{'EXIT', From, Reason}`
   tuples when `trap_exit` is enabled). A non-linked `normal` exit never
@@ -141,7 +148,11 @@ heap, and one causal message/monitor/link/alias contract.
   from the precise clock, so `receive after`, BIF timers and Rust homes' sleeps
   never fire early, and `read_timer`/`cancel_timer` report time left as OTP
   does. A wheel on a real clock reads it through its `origin`; a virtual
-  clock keeps whole-millisecond deadlines.
+  clock keeps whole-millisecond deadlines. Cross-scheduler BIF timers
+  (`start_timer`, `send_after`, `cancel_timer`, `read_timer`) are striped
+  across 16 per-shard min-heaps with a lock-free `OnceLock<Instant>` monotonic
+  origin and an atomic earliest-deadline fast check so idle scheduler turns
+  skip timer locks and clock syscalls.
 - **Generational `PortTable` and nonblocking `IoTrapHost` (`io_port_driver`).**
   Manages Erlang ports (`open_port`, `port_command`, `port_control`,
   `port_connect`, `port_close`, bidirectional links, and `erlang:monitor(port,
