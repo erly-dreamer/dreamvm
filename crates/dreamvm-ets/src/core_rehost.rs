@@ -5,7 +5,9 @@
 //! heir/gift terms, compiled match specifications, and continuations live in
 //! `SPACE_DETACHED` `DetachedRow` slabs accounted under `OriginAlloc<Ets>`.
 
-use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use core::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
+};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
@@ -184,25 +186,55 @@ struct CoreEtsFixationState {
 /// The processes `erts_internal:ets_super_user(true)` marked
 /// (`F_ETS_SUPER_USER` in `erl_db.c`): no table's access mode denies them.
 #[derive(Default)]
-struct EtsSuperUsers(RwLock<Vec<RawWord>>);
+struct EtsSuperUsers {
+    has_any: AtomicBool,
+    pids: RwLock<Vec<RawWord>>,
+}
 
 impl EtsSuperUsers {
+    #[inline(always)]
     fn contains(&self, pid: RawWord) -> bool {
-        self.0
+        if !self.has_any.load(AtomicOrdering::Acquire) {
+            return false;
+        }
+        self.pids
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&pid)
     }
 
     fn set(&self, pid: RawWord, on: bool) {
+        if !on && !self.has_any.load(AtomicOrdering::Acquire) {
+            return;
+        }
         let mut pids = self
-            .0
+            .pids
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pids.retain(|&p| p != pid);
         if on {
             pids.push(pid);
         }
+        self.has_any
+            .store(!pids.is_empty(), AtomicOrdering::Release);
+    }
+}
+
+#[inline(always)]
+const fn access_to_u8(access: AccessMode) -> u8 {
+    match access {
+        AccessMode::Public => 0,
+        AccessMode::Protected => 1,
+        AccessMode::Private => 2,
+    }
+}
+
+#[inline(always)]
+const fn u8_to_access(raw: u8) -> AccessMode {
+    match raw {
+        0 => AccessMode::Public,
+        1 => AccessMode::Protected,
+        _ => AccessMode::Private,
     }
 }
 
@@ -222,6 +254,8 @@ pub struct CoreEtsTable {
     boot_instant: Instant,
     base_ets_bytes: usize,
     tracked_ets_bytes: AtomicUsize,
+    owner_pid_raw: AtomicU64,
+    access_raw: AtomicU8,
     metadata: RwLock<CoreEtsTableMetadata>,
     fixation: Mutex<CoreEtsFixationState>,
     mutation_lock: Mutex<()>,
@@ -249,11 +283,13 @@ impl CoreEtsTable {
         }
         let after = Ets::live_bytes();
         let delta = (after as isize).wrapping_sub(before as isize);
-        let _ = self.tracked_ets_bytes.try_update(
-            AtomicOrdering::Relaxed,
-            AtomicOrdering::Relaxed,
-            |cur| Some(cur.saturating_add_signed(delta).max(self.base_ets_bytes)),
-        );
+        if delta != 0 {
+            let _ = self.tracked_ets_bytes.try_update(
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+                |cur| Some(cur.saturating_add_signed(delta).max(self.base_ets_bytes)),
+            );
+        }
         out
     }
 
@@ -331,23 +367,17 @@ impl CoreEtsTable {
     }
 
     /// Current owner process pid word.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn owner_pid(&self) -> RawWord {
-        self.metadata
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .owner_pid
+        RawWord(self.owner_pid_raw.load(AtomicOrdering::Acquire))
     }
 
     /// Current access mode (`Public`, `Protected`, `Private`).
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn access(&self) -> AccessMode {
-        self.metadata
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .access
+        u8_to_access(self.access_raw.load(AtomicOrdering::Acquire))
     }
 
     /// Current heir pid, if configured.
@@ -366,12 +396,8 @@ impl CoreEtsTable {
     #[inline(always)]
     #[must_use]
     pub fn can_read(&self, caller: RawWord) -> bool {
-        let meta = self
-            .metadata
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        meta.access != AccessMode::Private
-            || meta.owner_pid == caller
+        self.access() != AccessMode::Private
+            || self.owner_pid() == caller
             || self.super_users.contains(caller)
     }
 
@@ -379,12 +405,8 @@ impl CoreEtsTable {
     #[inline(always)]
     #[must_use]
     pub fn can_write(&self, caller: RawWord) -> bool {
-        let meta = self
-            .metadata
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        meta.access == AccessMode::Public
-            || meta.owner_pid == caller
+        self.access() == AccessMode::Public
+            || self.owner_pid() == caller
             || self.super_users.contains(caller)
     }
 
@@ -1877,6 +1899,8 @@ impl CoreEtsRegistry {
             boot_instant: self.boot_instant,
             base_ets_bytes,
             tracked_ets_bytes: AtomicUsize::new(base_ets_bytes),
+            owner_pid_raw: AtomicU64::new(owner_pid.0),
+            access_raw: AtomicU8::new(access_to_u8(opts.access)),
             metadata: RwLock::new(CoreEtsTableMetadata {
                 name_atom,
                 owner_pid,
@@ -2130,6 +2154,9 @@ impl CoreEtsRegistry {
             return Err(HeapErr::BadArg);
         }
         meta.owner_pid = recipient;
+        table
+            .owner_pid_raw
+            .store(recipient.0, AtomicOrdering::Release);
         let name_atom = meta.name_atom;
         drop(meta);
         drop(guard);
@@ -2251,6 +2278,9 @@ impl CoreEtsRegistry {
         }
         if let Some(acc) = new_access {
             meta.access = acc;
+            table
+                .access_raw
+                .store(access_to_u8(acc), AtomicOrdering::Release);
         }
         if let Some(h) = new_heir {
             meta.heir = h;
@@ -2367,6 +2397,9 @@ impl CoreEtsRegistry {
 
                 if let Some((heir_pid, maybe_data)) = live_heir {
                     meta.owner_pid = heir_pid;
+                    table
+                        .owner_pid_raw
+                        .store(heir_pid.0, AtomicOrdering::Release);
                     let name_atom = meta.name_atom;
                     drop(meta);
                     if let Some(data) = maybe_data {
@@ -5295,12 +5328,23 @@ pub fn ets_bif_all<'call>(
 // Unified Direct & `#[bif]` / `CoreBifFn` Compat Dispatch Tables
 // ============================================================================
 
+struct LazyCoreEtsEntry {
+    key: usize,
+    epoch: u64,
+    weak: Weak<CoreEtsRegistry>,
+}
+
 thread_local! {
     static ACTIVE_CORE_ETS: RefCell<Option<Arc<CoreEtsRegistry>>> = const { RefCell::new(None) };
+    static LAZY_CORE_ETS: RefCell<Option<LazyCoreEtsEntry>> = const { RefCell::new(None) };
 }
 
 static BOUND_CORE_ETS: LazyLock<RwLock<HashMap<usize, Weak<CoreEtsRegistry>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Monotonic generation bumped on every `bind_core_ets_registry` / `CoreEtsBindingGuard::drop`
+/// so thread-local `LAZY_CORE_ETS` caches invalidate immediately without holding strong `Arc`s.
+static BOUND_ETS_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Runs `f` with `registry` installed as the thread-local active [`CoreEtsRegistry`]
 /// for `CoreBifFn` / `#[bif]` calls.
@@ -5347,6 +5391,7 @@ impl Drop for CoreEtsBindingGuard {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.key);
+        BOUND_ETS_EPOCH.fetch_add(1, AtomicOrdering::Release);
     }
 }
 
@@ -5361,12 +5406,14 @@ pub fn bind_core_ets_registry(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(key, Arc::downgrade(&core_ets));
+    BOUND_ETS_EPOCH.fetch_add(1, AtomicOrdering::Release);
     CoreEtsBindingGuard {
         key,
         _keep: core_ets,
     }
 }
 
+#[inline]
 fn resolve_core_ets_for_env(
     heap_ets: &dreamvm_core_heap::ets::EtsRegistry,
 ) -> Arc<CoreEtsRegistry> {
@@ -5374,34 +5421,111 @@ fn resolve_core_ets_for_env(
         return arc;
     }
     let key = core::ptr::from_ref(heap_ets) as usize;
-    if let Some(arc) = BOUND_CORE_ETS
+    let epoch = BOUND_ETS_EPOCH.load(AtomicOrdering::Acquire);
+    if let Some(arc) = LAZY_CORE_ETS.with(|cell| {
+        let borrow = cell.borrow();
+        let entry = borrow.as_ref()?;
+        if entry.key == key && entry.epoch == epoch {
+            entry.weak.upgrade()
+        } else {
+            None
+        }
+    }) {
+        return arc;
+    }
+    resolve_core_ets_for_env_slow(key)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_core_ets_for_env_slow(key: usize) -> Arc<CoreEtsRegistry> {
+    let epoch = BOUND_ETS_EPOCH.load(AtomicOrdering::Acquire);
+    let arc = if let Some(arc) = BOUND_CORE_ETS
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&key)
         .and_then(Weak::upgrade)
     {
-        return arc;
-    }
-    if let Some(arc) = FALLBACK_CORE_ETS
+        arc
+    } else if let Some(arc) = FALLBACK_CORE_ETS
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&key)
         .cloned()
     {
-        return arc;
-    }
-    let mut guard = FALLBACK_CORE_ETS
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(
-        guard
-            .entry(key)
-            .or_insert_with(|| Arc::new(CoreEtsRegistry::new())),
+        arc
+    } else {
+        let mut guard = FALLBACK_CORE_ETS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(CoreEtsRegistry::new())),
+        )
+    };
+    let weak = Arc::downgrade(&arc);
+    LAZY_CORE_ETS.with(|cell| {
+        *cell.borrow_mut() = Some(LazyCoreEtsEntry { key, epoch, weak });
+    });
+    arc
+}
+
+/// Returns `true` only for lifecycle/control ETS BIFs that consult `host_hooks`
+/// (`new` with heir liveness, `give_away`, `setopts`, `internal_request_all`).
+const fn bif_needs_host_hooks(name: &str) -> bool {
+    matches!(
+        name.as_bytes(),
+        b"new" | b"give_away" | b"setopts" | b"internal_request_all"
     )
 }
 
+#[cold]
+#[inline(never)]
+fn attach_ets_error_cause(
+    ets_env: &mut CoreEtsBifEnv<'_, '_, '_>,
+    mfa: (&str, usize),
+    args: &[BifVal<'_>],
+) {
+    if let Some(cause) = ets_error_cause(ets_env, mfa, args) {
+        dreamvm_core_bif::registry::set_error_cause(cause);
+    }
+}
+
 #[inline]
-fn dispatch_via_core_bif_env<'call>(
+fn dispatch_via_core_bif_env<'call, const NEEDS_HOOKS: bool>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    f: CoreEtsBifFn,
+    mfa: (&str, usize),
+) -> BifRet<'call> {
+    if NEEDS_HOOKS {
+        return dispatch_via_core_bif_env_with_hooks(env, args, f, mfa);
+    }
+    let core_ets = resolve_core_ets_for_env(env.ets);
+    let mut ets_env = CoreEtsBifEnv {
+        ctx: env.ctx,
+        self_pid: env.self_pid,
+        atoms: env.atoms,
+        ets: &core_ets,
+        cold: env.resources,
+        is_process_alive: None,
+        on_transfer: None,
+        on_self_message: None,
+        scheduler_count: 1,
+        bad_culprit: env.bad_culprit,
+    };
+    let ret = f(&mut ets_env, args);
+    if ret.is_err() {
+        attach_ets_error_cause(&mut ets_env, mfa, args);
+    }
+    env.bad_culprit = ets_env.bad_culprit;
+    ret
+}
+
+#[cold]
+#[inline(never)]
+fn dispatch_via_core_bif_env_with_hooks<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
     f: CoreEtsBifFn,
@@ -5444,10 +5568,8 @@ fn dispatch_via_core_bif_env<'call>(
         bad_culprit: env.bad_culprit,
     };
     let ret = f(&mut ets_env, args);
-    if ret.is_err()
-        && let Some(cause) = ets_error_cause(&mut ets_env, mfa, args)
-    {
-        dreamvm_core_bif::registry::set_error_cause(cause);
+    if ret.is_err() {
+        attach_ets_error_cause(&mut ets_env, mfa, args);
     }
     env.bad_culprit = ets_env.bad_culprit;
     ret
@@ -5674,7 +5796,12 @@ macro_rules! declare_core_ets_bifs {
                 env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
                 args: &[BifVal<'call>],
             ) -> BifRet<'call> {
-                dispatch_via_core_bif_env(env, args, $direct_fn, ($bif_name, $arity))
+                dispatch_via_core_bif_env::<{ bif_needs_host_hooks($bif_name) }>(
+                    env,
+                    args,
+                    $direct_fn,
+                    ($bif_name, $arity),
+                )
             }
         )*
 

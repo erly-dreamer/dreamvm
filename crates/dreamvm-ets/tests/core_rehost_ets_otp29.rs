@@ -1970,3 +1970,140 @@ fn compiled_match_spec_lives_exactly_as_long_as_its_terms() {
         "the last term's custody retires the slot"
     );
 }
+
+#[test]
+fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
+    let _mem_write_guard = TEST_MEM_RWLOCK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base_ets = Ets::live_bytes();
+
+    let compat_new = lookup_compat_bif("new", 2);
+    let compat_insert = lookup_compat_bif("insert", 2);
+    let compat_lookup = lookup_compat_bif("lookup", 2);
+    let compat_all = lookup_compat_bif("all", 0);
+    let compat_give_away = lookup_compat_bif("give_away", 3);
+
+    // Run on a dedicated worker thread with NO `with_active_core_ets_registry` installed:
+    // the first ETS call lazily populates TLS from `BOUND_CORE_ETS` and subsequent calls
+    // hit TLS directly without dropping/leaking registries across VM lifetimes.
+    thread::spawn(move || {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let owner = pid(10);
+        let recipient = pid(20);
+        let transfers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transfers_sink = Arc::clone(&transfers);
+
+        let stub_a = CoreHeapStubRegistry::new();
+        let stub_b = CoreHeapStubRegistry::new();
+        let reg_a = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+        reg_a.set_host_hooks(dreamvm_ets::core_rehost::CoreEtsHostHooks {
+            is_alive: Some(Arc::new(|_| true)),
+            on_transfer: Some(Arc::new(move |tr| {
+                transfers_sink.lock().unwrap().push(tr.recipient);
+            })),
+            on_self_message: None,
+            scheduler_count: 2,
+        });
+        let reg_b = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+
+        let guard_a = bind_core_ets_registry(&stub_a, Arc::clone(&reg_a));
+        let guard_b = bind_core_ets_registry(&stub_b, Arc::clone(&reg_b));
+
+        let mut region = RegionOwner::with_capacity(4096, 1024);
+        region
+            .with_bif_ctx(|ctx| {
+                // Create table in VM A via compat BIF (populates lazy TLS cache for stub_a).
+                let mut env_a = CoreBifEnv::with_defaults(ctx, owner, &atoms, &stub_a);
+                let opts_a = list(
+                    &mut env_a.ctx.heap,
+                    &[atom(&atoms, "set"), atom(&atoms, "public")],
+                );
+                let tab_a = (compat_new.func)(
+                    &mut env_a,
+                    &[
+                        BifVal::from_raw_unchecked_call(atom(&atoms, "t_a")),
+                        BifVal::from_raw_unchecked_call(opts_a),
+                    ],
+                )
+                .into_result()
+                .expect("new in A")
+                .raw();
+                let row_a = env_a
+                    .ctx
+                    .heap
+                    .alloc_tuple2(RawWord::small(1), RawWord::small(111));
+                (compat_insert.func)(
+                    &mut env_a,
+                    &[
+                        BifVal::from_raw_unchecked_call(tab_a),
+                        BifVal::from_raw_unchecked_call(row_a),
+                    ],
+                )
+                .into_result()
+                .expect("insert in A");
+                let got_a = (compat_lookup.func)(
+                    &mut env_a,
+                    &[
+                        BifVal::from_raw_unchecked_call(tab_a),
+                        BifVal::from_raw_unchecked_call(RawWord::small(1)),
+                    ],
+                )
+                .into_result()
+                .expect("lookup in A")
+                .raw();
+                assert!(!got_a.is_nil());
+
+                // Verify lazy host_hooks still fires on give_away/3.
+                (compat_give_away.func)(
+                    &mut env_a,
+                    &[
+                        BifVal::from_raw_unchecked_call(tab_a),
+                        BifVal::from_raw_unchecked_call(recipient),
+                        BifVal::from_raw_unchecked_call(RawWord::small(42)),
+                    ],
+                )
+                .into_result()
+                .expect("give_away in A");
+
+                // Switch to VM B on the same thread: lazy TLS must refresh cleanly.
+                let mut env_b = CoreBifEnv::with_defaults(env_a.ctx, owner, &atoms, &stub_b);
+                let all_b = (compat_all.func)(&mut env_b, &[])
+                    .into_result()
+                    .expect("all in B")
+                    .raw();
+                assert!(all_b.is_nil(), "VM B must not see VM A's tables");
+            })
+            .unwrap();
+
+        assert_eq!(*transfers.lock().unwrap(), vec![recipient]);
+
+        // Drop VM A and VM B; Weak in TLS must not keep either registry alive!
+        drop(guard_a);
+        drop(guard_b);
+        drop(reg_a);
+        drop(reg_b);
+
+        // Rebind a fresh VM C onto stub_a's exact address: epoch bump must invalidate stale TLS!
+        let reg_c = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+        let _guard_c = bind_core_ets_registry(&stub_a, Arc::clone(&reg_c));
+        region
+            .with_bif_ctx(|ctx| {
+                let mut env_c = CoreBifEnv::with_defaults(ctx, owner, &atoms, &stub_a);
+                let all_c = (compat_all.func)(&mut env_c, &[])
+                    .into_result()
+                    .expect("all in C")
+                    .raw();
+                assert!(all_c.is_nil(), "rebound VM C must start empty");
+            })
+            .unwrap();
+    })
+    .join()
+    .expect("worker thread");
+
+    assert_eq!(
+        Ets::live_bytes(),
+        base_ets,
+        "lazy TLS Weak cache must not leak ETS bytes after VMs drop"
+    );
+}

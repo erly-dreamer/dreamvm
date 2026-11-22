@@ -171,7 +171,37 @@ pub(crate) fn row_cold_carriers(
     })
 }
 
+#[inline(always)]
+const fn is_immediate_word(w: RawWord) -> bool {
+    !w.is_direct_ptr() && (w.0 & TAG_MASK) != TAG_OVERFLOW
+}
+
 impl DetachedRow {
+    /// Builds a compact `DetachedRow` for a tuple whose elements are all immediates
+    /// (`0` `HashMap`, `0` worklist `Vec`, `1` exact-size `EtsWordVec`).
+    #[inline]
+    fn from_flat_immediate_tuple(obj: &[RawWord], target_space: usize) -> Self {
+        let mut words: EtsWordVec = Vec::with_capacity_in(obj.len(), OriginAlloc::new());
+        words.extend_from_slice(obj);
+        Self {
+            words,
+            shared_bins: Vec::new_in(OriginAlloc::new()),
+            cold_refs: Vec::new_in(OriginAlloc::new()),
+            root: RawWord::direct(TAG_TUPLE, target_space, 0),
+        }
+    }
+
+    /// Overwrites this row in place with a flat immediate tuple, reusing the existing
+    /// `EtsWordVec` capacity (`0` heap allocations when capacity suffices).
+    #[inline]
+    fn overwrite_with_flat_immediate_tuple(&mut self, obj: &[RawWord]) {
+        self.shared_bins.clear();
+        self.cold_refs.clear();
+        self.words.clear();
+        self.words.extend_from_slice(obj);
+        self.root = RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0);
+    }
+
     /// Extracts a 1-based element `RawWord` directly from the detached root tuple in `O(1)`.
     #[inline(always)]
     pub fn root_tuple_element_1based(&self, pos_1based: usize) -> Option<RawWord> {
@@ -330,6 +360,29 @@ fn build_detached_with(
     target_space: usize,
     literals: LiteralCopy,
 ) -> Result<DetachedRow, HeapErr> {
+    if is_immediate_word(root) {
+        return Ok(DetachedRow {
+            words: Vec::new_in(OriginAlloc::new()),
+            shared_bins: Vec::new_in(OriginAlloc::new()),
+            cold_refs: Vec::new_in(OriginAlloc::new()),
+            root,
+        });
+    }
+    let keep_literal =
+        literals == LiteralCopy::Keep && root.is_direct_ptr() && root.ptr_space() == SPACE_LITERAL;
+    if !keep_literal
+        && let Some(tail) = src.0.object_tail(root, TAG_TUPLE)
+        && let Some(&hdr) = tail.first()
+        && (hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
+    {
+        let arity = RawWord::header_payload(hdr.0);
+        if let Some(obj) = tail.get(..1 + arity)
+            && obj[1..].iter().all(|&w| is_immediate_word(w))
+        {
+            return Ok(DetachedRow::from_flat_immediate_tuple(obj, target_space));
+        }
+    }
+
     let mut words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
     words.push(RawWord::nil());
     let mut shared_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
@@ -500,6 +553,72 @@ pub(crate) fn copy_term_source_to_heap<'a, S: TermSource<'a>>(
     root: RawWord,
     heap: &mut HeapMut<'_>,
 ) -> RawWord {
+    if !root.is_direct_ptr() {
+        return root;
+    }
+
+    // Zero-alloc fast paths for flat immediate tuples and non-traced boxed leaves
+    // (floats, bignums, heap binaries, local refs, external ids, cold handles).
+    if let Some(ptr_tag) = src.ptr_tag(root) {
+        if ptr_tag == TAG_TUPLE {
+            if let Some(tail) = src.object_tail(root, TAG_TUPLE)
+                && let Some(&hdr) = tail.first()
+                && (hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
+            {
+                let arity = RawWord::header_payload(hdr.0);
+                if let Some(obj) = tail.get(..1 + arity)
+                    && obj[1..].iter().all(|&w| is_immediate_word(w))
+                {
+                    let top = heap.young_top;
+                    if let Some(dst) = heap
+                        .young
+                        .get_mut(top..)
+                        .and_then(|s| s.get_mut(..obj.len()))
+                    {
+                        dst.copy_from_slice(obj);
+                        heap.young_top = top + obj.len();
+                        return RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top);
+                    }
+                    return spill_staged_raw_obj(heap, TAG_TUPLE, obj);
+                }
+            }
+        } else if ptr_tag == TAG_BOXED
+            && let Some(tail) = src.object_tail(root, TAG_BOXED)
+            && let Some(&hdr) = tail.first()
+            && let Some(layout) = decode_layout_ext(hdr.0)
+            && !layout.marks_refc_bin
+            && layout.traced_start >= layout.traced_end
+            && let Some(obj) = tail.get(..layout.total_words)
+        {
+            if let Some((slot, generation)) = cold_handle_key(obj) {
+                src.each_cold_carrier(root, slot, generation, &mut |cold| {
+                    heap.cold.insert_clone(cold);
+                });
+            }
+            let top = heap.young_top;
+            if let Some(dst) = heap
+                .young
+                .get_mut(top..)
+                .and_then(|s| s.get_mut(..obj.len()))
+            {
+                dst.copy_from_slice(obj);
+                heap.young_top = top + obj.len();
+                return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+            }
+            return spill_staged_raw_obj(heap, TAG_BOXED, obj);
+        }
+    }
+
+    copy_term_source_to_heap_dag(src, root, heap)
+}
+
+#[cold]
+#[inline(never)]
+fn copy_term_source_to_heap_dag<'a, S: TermSource<'a>>(
+    src: S,
+    root: RawWord,
+    heap: &mut HeapMut<'_>,
+) -> RawWord {
     enum Frame {
         Enter(RawWord),
         Assemble {
@@ -509,10 +628,6 @@ pub(crate) fn copy_term_source_to_heap<'a, S: TermSource<'a>>(
             traced_end: usize,
             template: Vec<RawWord>,
         },
-    }
-
-    if !root.is_direct_ptr() {
-        return root;
     }
 
     let mut memo: HashMap<u64, RawWord> = HashMap::new();
@@ -619,10 +734,10 @@ pub(crate) fn copy_term_source_to_heap<'a, S: TermSource<'a>>(
                     ptr_tag,
                     traced_start: layout.traced_start,
                     traced_end: layout.traced_end,
-                    template: template.clone(),
+                    template,
                 });
                 for off in (layout.traced_start..layout.traced_end).rev() {
-                    stack.push(Frame::Enter(template[off]));
+                    stack.push(Frame::Enter(obj_slice[off]));
                 }
             }
             Frame::Assemble {
@@ -1358,6 +1473,27 @@ impl SetShard {
             key_word,
             row,
         });
+    }
+
+    /// Upserts a flat immediate tuple into the shard: overwrites an existing entry's
+    /// `DetachedRow` buffer in place (`0` heap allocations) or allocates one exact row.
+    #[inline]
+    fn upsert_flat_immediate_tuple(&mut self, key_hash: u64, key_word: RawWord, obj: &[RawWord]) {
+        let mask = self.slots.len() - 1;
+        let mut idx = ((key_hash >> 4) as usize) & mask;
+        for _ in 0..self.slots.len() {
+            match &mut self.slots[idx] {
+                SetSlot::Occupied(cur) if cur.key_hash == key_hash && cur.key_word == key_word => {
+                    cur.row.overwrite_with_flat_immediate_tuple(obj);
+                    cur.key_word = key_word;
+                    return;
+                }
+                SetSlot::Occupied(_) | SetSlot::Tombstone => idx = (idx + 1) & mask,
+                SetSlot::Empty => break,
+            }
+        }
+        let row = DetachedRow::from_flat_immediate_tuple(obj, SPACE_DETACHED);
+        self.insert_row(key_hash, key_word, row);
     }
 
     fn remove_at(&mut self, idx: usize) -> Option<DetachedRow> {
@@ -2719,7 +2855,52 @@ impl EtsTable {
         heap: &mut HeapMut<'_>,
         tuple_root: RawWord,
     ) -> Result<(), HeapErr> {
-        self.validate_tuple_root(heap, tuple_root)?;
+        let Some(tail) = heap.object_tail(tuple_root, TAG_TUPLE) else {
+            return Err(HeapErr::BadArg);
+        };
+        let Some(&hdr) = tail.first() else {
+            return Err(HeapErr::BadArg);
+        };
+        if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
+            return Err(HeapErr::BadArg);
+        }
+        let arity = RawWord::header_payload(hdr.0);
+        if self.keypos_1based > arity {
+            return Err(HeapErr::BadArg);
+        }
+        let Some(obj) = tail.get(..1 + arity) else {
+            return Err(HeapErr::BadArg);
+        };
+        if obj[1..].iter().all(|&w| is_immediate_word(w)) {
+            let key_word = obj[self.keypos_1based];
+            match &self.storage {
+                EtsStorage::Set(shards) => {
+                    let hash = key_word.phash2_mix32() as u64;
+                    let shard_idx = (hash as usize) & ETS_SHARD_MASK;
+                    let mut guard = shards[shard_idx].write().unwrap();
+                    guard.upsert_flat_immediate_tuple(hash, key_word, obj);
+                }
+                EtsStorage::OrderedSet(store) => {
+                    let mut guard = store.write().unwrap();
+                    if let Some(existing) = guard.get_mut(&*heap, key_word, self.atoms.as_deref()) {
+                        existing.row.overwrite_with_flat_immediate_tuple(obj);
+                        existing.key_word = key_word;
+                    } else {
+                        let row = DetachedRow::from_flat_immediate_tuple(obj, SPACE_DETACHED);
+                        guard.insert(OrderedEntry { key_word, row }, true, self.atoms.as_deref());
+                    }
+                }
+                EtsStorage::Bag { shards, dedup_rows } => {
+                    let hash = key_word.phash2_mix32() as u64;
+                    let shard_idx = (hash as usize) & ETS_SHARD_MASK;
+                    let row = DetachedRow::from_flat_immediate_tuple(obj, SPACE_DETACHED);
+                    let mut guard = shards[shard_idx].write().unwrap();
+                    guard.insert_row(hash, key_word, row, *dedup_rows);
+                }
+            }
+            return Ok(());
+        }
+
         let row = DetachedRow::from_heap_mut(heap, tuple_root)?;
         let key_word = row
             .root_tuple_element_1based(self.keypos_1based)
@@ -3114,6 +3295,20 @@ impl EtsTable {
                 if updates.is_empty() {
                     return Ok(true);
                 }
+                let root_idx = entry.row.root.ptr_index();
+                if updates.iter().all(|&(pos, new_val)| {
+                    is_immediate_word(new_val)
+                        && entry
+                            .row
+                            .words
+                            .get(root_idx + pos)
+                            .is_some_and(|&old| is_immediate_word(old))
+                }) {
+                    for &(pos, new_val) in updates {
+                        entry.row.words[root_idx + pos] = new_val;
+                    }
+                    return Ok(true);
+                }
                 let updated = rebuild_row_with_updates(&entry.row, heap, updates)?;
                 let new_key = updated
                     .root_tuple_element_1based(self.keypos_1based)
@@ -3134,6 +3329,20 @@ impl EtsTable {
                     }
                 }
                 if updates.is_empty() {
+                    return Ok(true);
+                }
+                let root_idx = entry.row.root.ptr_index();
+                if updates.iter().all(|&(pos, new_val)| {
+                    is_immediate_word(new_val)
+                        && entry
+                            .row
+                            .words
+                            .get(root_idx + pos)
+                            .is_some_and(|&old| is_immediate_word(old))
+                }) {
+                    for &(pos, new_val) in updates {
+                        entry.row.words[root_idx + pos] = new_val;
+                    }
                     return Ok(true);
                 }
                 let updated = rebuild_row_with_updates(&entry.row, heap, updates)?;
@@ -4623,5 +4832,60 @@ mod tests {
             // insert_new with integer 1 must return false when 1.0 is present.
             assert!(!tab.insert_new_in_heap(h, r1).unwrap());
         });
+    }
+
+    #[test]
+    fn flat_immediate_tuple_overwrite_and_update_element_allocate_zero_ets_bytes() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let ok = RawWord::atom(atoms.intern("ok"));
+        let next = RawWord::atom(atoms.intern("next"));
+        for ty in [EtsTableType::Set, EtsTableType::OrderedSet] {
+            let tab = EtsTable::with_atoms(ty, 1, Arc::clone(&atoms)).unwrap();
+            let mut owner = RegionOwner::with_capacity(2048, 512);
+            let _ = owner.with_heap_mut(|h| {
+                let row1 = h.alloc_tuple(&[RawWord::small(7), RawWord::small(10), ok]);
+                tab.insert_in_heap(h, row1).unwrap();
+                let ets_after_insert = Ets::live_bytes();
+
+                // Overwriting the existing key with a same-arity flat immediate tuple reuses
+                // the existing row slab in place (zero ETS byte delta).
+                let row2 = h.alloc_tuple(&[RawWord::small(7), RawWord::small(20), next]);
+                tab.insert_in_heap(h, row2).unwrap();
+                assert_eq!(
+                    Ets::live_bytes(),
+                    ets_after_insert,
+                    "flat immediate overwrite must not allocate for {ty:?}"
+                );
+                assert_eq!(
+                    tab.lookup_element_in_heap(h, RawWord::small(7), 2).unwrap(),
+                    RawWord::small(20)
+                );
+                assert_eq!(
+                    tab.lookup_element_in_heap(h, RawWord::small(7), 3).unwrap(),
+                    next
+                );
+
+                // In-place immediate update_element also allocates zero ETS bytes.
+                assert!(
+                    tab.update_element_in_heap(
+                        h,
+                        RawWord::small(7),
+                        &[(2, RawWord::small(99)), (3, ok)]
+                    )
+                    .unwrap()
+                );
+                assert_eq!(
+                    Ets::live_bytes(),
+                    ets_after_insert,
+                    "immediate update_element must not allocate for {ty:?}"
+                );
+                let found = tab.lookup_in_heap(h, RawWord::small(7));
+                let cell = h.object_tail(found, TAG_CONS).unwrap();
+                let tup = h.object_tail(cell[0], TAG_TUPLE).unwrap();
+                assert_eq!(tup[1], RawWord::small(7));
+                assert_eq!(tup[2], RawWord::small(99));
+                assert_eq!(tup[3], ok);
+            });
+        }
     }
 }
