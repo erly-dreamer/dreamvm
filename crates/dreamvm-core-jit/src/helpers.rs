@@ -118,6 +118,8 @@ pub struct JitHelperTable {
     pub raise_clause: JitHelperFn,
     pub exec_complex: JitHelperFn,
     pub cache_refc_bin: JitHelperFn,
+    pub put_map_exact_1: JitHelperFn,
+    pub map_get: JitHelperFn,
 }
 
 pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
@@ -134,6 +136,8 @@ pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
     raise_clause: rt_raise_clause,
     exec_complex: rt_exec_complex,
     cache_refc_bin: rt_cache_refc_bin,
+    put_map_exact_1: rt_put_map_exact_1,
+    map_get: rt_map_get,
 };
 
 /// Per-module view enabling zero-callout `JitTurnCtx` switching across direct
@@ -239,6 +243,8 @@ pub struct JitTurnCtx<'turn, 'code> {
     pub cached_refc_ptr: *const u8,
     pub cached_refc_len: usize,
     pub native_ext_calls: u64,
+    /// Cached `RawWord::atom(local_node)` for zero-callout `erlang:node/0`, or `NON_VALUE_RAW` if unknown.
+    pub local_node_atom: RawWord,
     cache_view_stamp: u64,
     max_ic_count: usize,
     mod_views_storage: Vec<JitModView>,
@@ -331,6 +337,18 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         }
         let init_mod_id = rust_env.active_mod_id;
         let has_cs = u32::from(rust_env.code_server.is_some());
+        let local_node_id = rust_env
+            .kernel
+            .as_ref()
+            .map(|k| k.dir.local_node_atom())
+            .filter(|&a| a != 0)
+            .or_else(|| rust_env.atoms.map(|a| a.intern("nonode@nohost")))
+            .unwrap_or(0);
+        let local_node_atom = if local_node_id != 0 {
+            RawWord::atom(local_node_id)
+        } else {
+            RawWord::NON_VALUE
+        };
         let x_window = rust_env.xregs.load_ext(&rust_env.exec.x_ext) as u64;
         let mut ctx = Self {
             space_ptrs: [core::ptr::null(); 4],
@@ -365,6 +383,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             cached_refc_ptr: core::ptr::null(),
             cached_refc_len: 0,
             native_ext_calls: 0,
+            local_node_atom,
             cache_view_stamp,
             max_ic_count,
             mod_views_storage,
@@ -443,6 +462,12 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         self.root_lits_ptr = self.rust_env.module.root_literals.as_ptr();
         self.export_ics_ptr = self.rust_env.module.export_ics.as_ptr();
         self.func_jit_slots_ptr = self.rust_env.module.func_jit_slots.as_ptr();
+        if let Some(k) = self.rust_env.kernel.as_ref() {
+            let node_id = k.dir.local_node_atom();
+            if node_id != 0 {
+                self.local_node_atom = RawWord::atom(node_id);
+            }
+        }
 
         // Refresh cached `RefcBin` slice pointer in case `bins` compacted during Minor GC!
         if self.cached_refc_bin_id != u64::MAX {
@@ -2103,5 +2128,166 @@ pub extern "C" fn rt_cache_refc_bin(
         slice.as_ptr() as usize as u64
     } else {
         0
+    }
+}
+
+/// Fast-path single-key `BPutMapExact` (`%{map | k := v}`) for `FlatMap`s with immediate keys:
+/// avoids `with_synced_env`, `Vec` allocation, and key sorting. Returns the updated `RawWord`
+/// on hit, or `RawWord::NON_VALUE.0` so the JIT falls back cleanly to `rt_exec_complex` on
+/// HAMT, GC, compound keys, or `badmap`/`badkey` errors.
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn rt_put_map_exact_1(
+    actor: &mut ActorHot,
+    ctx: &mut JitTurnCtx<'_, '_>,
+    desc_idx: u64,
+    _unused: u64,
+) -> u64 {
+    let entry_mod_id = ctx.active_mod_id;
+    if entry_mod_id != ctx.rust_env.active_mod_id {
+        ctx.rust_env.active_mod_id = entry_mod_id;
+        if let Some(cs) = ctx.rust_env.code_server
+            && let Some(m) = cs.get_by_id(entry_mod_id)
+        {
+            ctx.rust_env.module = m;
+        }
+    }
+    if ctx
+        .rust_env
+        .exec
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|c| c.max_heap.size > 0)
+        || ctx.rust_env.exec.heap.needs_gc
+    {
+        return RawWord::NON_VALUE.0;
+    }
+    let Some(desc) = ctx.rust_env.module.map_ops.get(desc_idx as usize) else {
+        return RawWord::NON_VALUE.0;
+    };
+    if desc.entries.len() != 1 {
+        return RawWord::NON_VALUE.0;
+    }
+    let (k_op, v_u16, ic_idx) = desc.entries[0];
+    let src_map = read_op16_from_jit(actor, ctx, desc.src);
+    let key_w = read_op16_from_jit(actor, ctx, k_op);
+    let val_w = read_op16_from_jit(actor, ctx, dreamvm_core_code::Op16(v_u16));
+    if (src_map.0 & dreamvm_core_word::TAG_MASK) != dreamvm_core_word::TAG_BOXED
+        || key_w.is_direct_ptr()
+    {
+        return RawWord::NON_VALUE.0;
+    }
+
+    let heap = &mut ctx.rust_env.exec.heap;
+    heap.young_top = actor.young_top as usize;
+
+    // Locate `FlatMap` header, keys tuple, and matching key position (probing `ic_table` first).
+    let found = {
+        let Some(map_slice) = (match src_map.ptr_space() {
+            dreamvm_core_word::SPACE_YOUNG => Some(&heap.young[..heap.young_top]),
+            dreamvm_core_word::SPACE_OLD => Some(&heap.old[..heap.old_top]),
+            dreamvm_core_word::SPACE_LITERAL => Some(&heap.lit[..]),
+            _ => None,
+        }) else {
+            return RawWord::NON_VALUE.0;
+        };
+        let idx = src_map.ptr_index();
+        let Some(&hdr_w) = map_slice.get(idx) else {
+            return RawWord::NON_VALUE.0;
+        };
+        if (hdr_w.0 & HDR_SUBTAG_MASK) != dreamvm_core_word::HDR_FLATMAP {
+            return RawWord::NON_VALUE.0;
+        }
+        let arity = RawWord::header_payload(hdr_w.0);
+        if idx + 2 + arity > map_slice.len() {
+            return RawWord::NON_VALUE.0;
+        }
+        let kt_word = map_slice[idx + 1];
+        let Some(kt_slice) = (match kt_word.ptr_space() {
+            dreamvm_core_word::SPACE_YOUNG => Some(&heap.young[..heap.young_top]),
+            dreamvm_core_word::SPACE_OLD => Some(&heap.old[..heap.old_top]),
+            dreamvm_core_word::SPACE_LITERAL => Some(&heap.lit[..]),
+            _ => None,
+        }) else {
+            return RawWord::NON_VALUE.0;
+        };
+        let kt_idx = kt_word.ptr_index();
+        let Some(keys) = kt_slice.get(kt_idx + 1..kt_idx + 1 + arity) else {
+            return RawWord::NON_VALUE.0;
+        };
+
+        // Try cached slot hint first; otherwise scan the small FlatMap keys slice (<= 32 entries).
+        let mut pos_opt = None;
+        if let ExecutionHome::Beam(beam) = &ctx.rust_env.exec.home
+            && let Some(&ic_val) = beam.ic_table.get(ic_idx as usize)
+            && ic_val != 0
+        {
+            let hint = (ic_val & 0x1F) as usize;
+            if keys.get(hint).copied() == Some(key_w) {
+                pos_opt = Some(hint);
+            }
+        }
+        if pos_opt.is_none() {
+            pos_opt = keys.iter().position(|&k| k == key_w);
+        }
+        pos_opt.map(|pos| (hdr_w, kt_word, arity, pos))
+    };
+
+    let Some((hdr_w, kt_word, arity, pos)) = found else {
+        return RawWord::NON_VALUE.0;
+    };
+    let need = 2 + arity;
+    let top = heap.young_top;
+    let alloc_lim = heap.young_alloc_limit();
+    if top + need > alloc_lim || top + need > heap.young.len() {
+        return RawWord::NON_VALUE.0;
+    }
+
+    // Copy `[hdr, kt, vals..]` directly onto `heap.young[top..top + need]` with zero heap `Vec`!
+    let src_idx = src_map.ptr_index();
+    match src_map.ptr_space() {
+        dreamvm_core_word::SPACE_YOUNG => {
+            heap.young.copy_within(src_idx..src_idx + need, top);
+        }
+        dreamvm_core_word::SPACE_OLD => {
+            heap.young[top..top + need].copy_from_slice(&heap.old[src_idx..src_idx + need]);
+        }
+        dreamvm_core_word::SPACE_LITERAL => {
+            heap.young[top..top + need].copy_from_slice(&heap.lit[src_idx..src_idx + need]);
+        }
+        _ => return RawWord::NON_VALUE.0,
+    }
+    heap.young[top] = hdr_w;
+    heap.young[top + 1] = kt_word;
+    heap.young[top + 2 + pos] = val_w;
+    heap.young_top = top + need;
+    actor.young_top = heap.young_top as u32;
+
+    RawWord::direct(
+        dreamvm_core_word::TAG_BOXED,
+        dreamvm_core_word::SPACE_YOUNG,
+        top,
+    )
+    .0
+}
+
+/// Fast single-key map lookup (`rt_map_get`) for multi-key `BGetMapElements` without entering
+/// `rt_exec_complex` / `with_synced_env`. Returns the found `RawWord`, or `NON_VALUE_RAW` on miss
+/// or non-map input.
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn rt_map_get(
+    actor: &mut ActorHot,
+    ctx: &mut JitTurnCtx<'_, '_>,
+    map_raw: u64,
+    key_raw: u64,
+) -> u64 {
+    let heap = &mut ctx.rust_env.exec.heap;
+    heap.young_top = actor.young_top as usize;
+    let map_w = RawWord(map_raw);
+    let key_w = RawWord(key_raw);
+    match heap.with_turn_read(map_w, |read, _| {
+        dreamvm_core_heap::term_cmp::map_get_general(read, map_w, key_w, None)
+    }) {
+        Some(Ok(Some(val))) => val.0,
+        _ => RawWord::NON_VALUE.0,
     }
 }

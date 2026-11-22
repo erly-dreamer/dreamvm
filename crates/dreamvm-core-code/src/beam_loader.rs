@@ -34,10 +34,10 @@ use crate::{
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsBinaryDesc, BsCreateBinDesc,
     BsCreateSegOp, BsGeneralDesc, BsGeneralOp, BsTailDesc, CodeModule, DebugLineSite,
     DisasmFunDesc, ExportIC, ExtCallDesc, FunLabelDesc, FuncJitSlot, FunctionDesc, ImportDesc,
-    Insn, JumpTableDesc, LambdaDesc, LineSpanEntry, MAX_ARG, MAX_X_REGS, MakeFunDesc, MapKeyIC,
-    MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24, NUM_F_REGS, NativeRecordOp, Op16, Opcode, RecordDefDesc,
-    RecvMarkerTable, Reg16, TaggedTupleDesc, TupleBuildDesc, TypeTestKind, UpdateRecordDesc,
-    alloc_code_slice, alloc_code_vec_with,
+    InlineBifKind, Insn, JumpTableDesc, LambdaDesc, LineSpanEntry, MAX_ARG, MAX_X_REGS,
+    MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24, NUM_F_REGS, NativeRecordOp, Op16,
+    Opcode, RecordDefDesc, RecvMarkerTable, Reg16, TaggedTupleDesc, TupleBuildDesc, TypeTestKind,
+    UpdateRecordDesc, alloc_code_slice, alloc_code_vec_with,
 };
 
 const FLATMAP_LITERAL_LIMIT: usize = 32;
@@ -640,6 +640,7 @@ struct LowerCtx<'a> {
     bif_ic_keys: Vec<u64>,
     map_key_ic_atoms: Vec<u32>,
     bif_sites: Vec<BifSiteDesc>,
+    bif_inline_kinds: Vec<InlineBifKind>,
     tagged_tuples: Vec<TaggedTupleDesc>,
     tuple_builds: Vec<TupleBuildDesc>,
     update_records: Vec<UpdateRecordDesc>,
@@ -681,6 +682,7 @@ impl<'a> LowerCtx<'a> {
             bif_ic_keys: Vec::new(),
             map_key_ic_atoms: Vec::new(),
             bif_sites: Vec::new(),
+            bif_inline_kinds: Vec::new(),
             tagged_tuples: Vec::new(),
             tuple_builds: Vec::new(),
             update_records: Vec::new(),
@@ -807,6 +809,7 @@ impl<'a> LowerCtx<'a> {
             exports,
             ext_calls: alloc_code_slice(&self.ext_calls),
             bif_sites: alloc_code_slice(&self.bif_sites),
+            bif_inline_kinds: alloc_code_slice(&self.bif_inline_kinds),
             tagged_tuples: alloc_code_slice(&self.tagged_tuples),
             tuple_builds: tb,
             update_records: ur,
@@ -1373,6 +1376,28 @@ impl<'a> LowerCtx<'a> {
         let bif_ic_idx = self.bif_ic_keys.len() as u32;
         let mfa_packed = ((mod_atom as u64) << 32) | ((fun_atom as u64) << 8) | (arity as u64);
         self.bif_ic_keys.push(mfa_packed);
+        let inline_kind = if self
+            .atoms
+            .with_str(mod_atom, |m| m == "erlang")
+            .unwrap_or(false)
+        {
+            self.atoms
+                .with_str(fun_atom, |f| match (f, arity) {
+                    ("self", 0) => InlineBifKind::Self0,
+                    ("node", 0) => InlineBifKind::Node0,
+                    ("hd", 1) => InlineBifKind::Hd1,
+                    ("tl", 1) => InlineBifKind::Tl1,
+                    ("tuple_size", 1) => InlineBifKind::TupleSize1,
+                    ("map_size", 1) => InlineBifKind::MapSize1,
+                    ("byte_size", 1) => InlineBifKind::ByteSize1,
+                    ("bit_size", 1) => InlineBifKind::BitSize1,
+                    ("element", 2) => InlineBifKind::Element2,
+                    _ => InlineBifKind::None,
+                })
+                .unwrap_or(InlineBifKind::None)
+        } else {
+            InlineBifKind::None
+        };
         let site_idx = self.bif_sites.len() as u32;
         self.bif_sites.push(BifSiteDesc {
             mod_atom,
@@ -1384,6 +1409,7 @@ impl<'a> LowerCtx<'a> {
             args,
             bif_ic_idx,
         });
+        self.bif_inline_kinds.push(inline_kind);
         site_idx
     }
 

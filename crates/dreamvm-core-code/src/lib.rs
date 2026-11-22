@@ -1044,6 +1044,23 @@ pub struct ExtCallDesc {
     pub bif_ic_idx: u32,
 }
 
+/// Guard or scalar BIF lowered directly in Cranelift SSA without helper callouts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InlineBifKind {
+    #[default]
+    None = 0,
+    Self0 = 1,
+    Node0 = 2,
+    Hd1 = 3,
+    Tl1 = 4,
+    TupleSize1 = 5,
+    MapSize1 = 6,
+    ByteSize1 = 7,
+    BitSize1 = 8,
+    Element2 = 9,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BifSiteDesc {
     pub mod_atom: u32,
@@ -1751,6 +1768,7 @@ pub struct CodeModule {
     pub exports: HashMap<(u32, u8), u32>,
     pub ext_calls: Box<[ExtCallDesc], OriginAlloc<Code>>,
     pub bif_sites: Box<[BifSiteDesc], OriginAlloc<Code>>,
+    pub bif_inline_kinds: Box<[InlineBifKind], OriginAlloc<Code>>,
     pub tagged_tuples: Box<[TaggedTupleDesc], OriginAlloc<Code>>,
     pub tuple_builds: Vec<TupleBuildDesc, OriginAlloc<Code>>,
     pub update_records: Vec<UpdateRecordDesc, OriginAlloc<Code>>,
@@ -1852,6 +1870,7 @@ impl CodeModule {
             exports: HashMap::new(),
             ext_calls: alloc_code_slice(&[]),
             bif_sites: alloc_code_slice(&[]),
+            bif_inline_kinds: alloc_code_slice(&[]),
             tagged_tuples: alloc_code_slice(&[]),
             tuple_builds: Vec::new_in(OriginAlloc::new()),
             update_records: Vec::new_in(OriginAlloc::new()),

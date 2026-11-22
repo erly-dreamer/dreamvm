@@ -21,7 +21,7 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types;
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, FuncRef, Function, InstBuilder, JumpTableData,
-    MemFlagsData as MemFlags, Signature, Value,
+    MemFlagsData as MemFlags, Signature, TrapCode, Value,
 };
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
@@ -31,10 +31,11 @@ use dreamvm_core_actor::{
     Actor, ActorHot, ExecutionHome, LocalTimerWheel, TurnOutcome, TurnOutcomeView, XRegFile,
 };
 use dreamvm_core_code::{
-    BS_START_PC24_RESUME, CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CatchFrame,
-    CatchKind, CodeModule, CodeServer, ExportIC, FAULT_BAD_INSN, FAULT_BAD_LITERAL, FAULT_BAD_PC,
-    FAULT_UNCAUGHT_EXCEPTION, FuncJitSlot, Insn, JIT_FUNC_INSN_LIMIT, JitTierClaim, JumpTableDesc,
-    MAX_X_REGS, NO_FAIL_PC, NUM_F_REGS, Op16, Opcode, Reg16, TypeTestKind,
+    BS_START_PC24_RESUME, BsGeneralOp, CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame,
+    CatchFrame, CatchKind, CodeModule, CodeServer, ExportIC, FAULT_BAD_INSN, FAULT_BAD_LITERAL,
+    FAULT_BAD_PC, FAULT_UNCAUGHT_EXCEPTION, FuncJitSlot, InlineBifKind, Insn, JIT_FUNC_INSN_LIMIT,
+    JitTierClaim, JumpTableDesc, MAX_X_REGS, NO_FAIL_PC, NUM_F_REGS, Op16, Opcode, Reg16,
+    TypeTestKind,
 };
 use dreamvm_core_exec::beam_ops::BeamExecResult;
 use dreamvm_core_exec::cluster::SimCluster;
@@ -42,10 +43,12 @@ use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn_with_kernel_osr};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, CATCH_VAL_RAW, EMPTY_TUPLE_RAW, ERR_SENTINEL_TAG,
     HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
-    HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUBTAG_MASK, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG,
-    IMM_PORT_TAG, NIL_RAW, NON_VALUE_RAW, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_MASK,
-    TAG_SMALL, TAG_TUPLE,
+    HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, IMM_ATOM_TAG, IMM_BYTE_MASK,
+    IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NON_VALUE_RAW, RawWord, SPACE_DETACHED, TAG_BOXED,
+    TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
 };
+
+const HAMT_HEAD_BIT: u64 = RawWord::hamt_head_header(0).0 ^ HDR_HAMT_NODE;
 
 use crate::helpers::{
     JitHelperTable, JitKernelHooks, JitModView, JitRustEnv, JitTurnCtx, RAW_KIND_FAULT,
@@ -55,6 +58,7 @@ use crate::helpers::{
 use crate::safe_loader::{SafeLoaderError, SealedNativeArtifact};
 
 // Compile-time verified struct byte offsets (`#![forbid(unsafe_code)]` `offset_of!`).
+const OFF_ACTOR_PID: i32 = offset_of!(ActorHot, pid) as i32;
 const OFF_ACTOR_PC: i32 = offset_of!(ActorHot, pc) as i32;
 const OFF_ACTOR_REDS: i32 = offset_of!(ActorHot, reds) as i32;
 const OFF_ACTOR_YOUNG_TOP: i32 = offset_of!(ActorHot, young_top) as i32;
@@ -104,6 +108,8 @@ const OFF_CTX_CACHED_REFC_PTR: i32 =
     offset_of!(JitTurnCtx<'static, 'static>, cached_refc_ptr) as i32;
 const OFF_CTX_NATIVE_EXT_CALLS: i32 =
     offset_of!(JitTurnCtx<'static, 'static>, native_ext_calls) as i32;
+const OFF_CTX_LOCAL_NODE_ATOM: i32 =
+    offset_of!(JitTurnCtx<'static, 'static>, local_node_atom) as i32;
 
 const OFF_H_GC_ALLOC: i32 = offset_of!(JitHelperTable, gc_alloc) as i32;
 const OFF_H_ALLOC_STACK_HEAP: i32 = offset_of!(JitHelperTable, allocate_stack_heap) as i32;
@@ -118,6 +124,8 @@ const OFF_H_SELECT_JUMP: i32 = offset_of!(JitHelperTable, select_jump) as i32;
 const OFF_H_RAISE_CLAUSE: i32 = offset_of!(JitHelperTable, raise_clause) as i32;
 const OFF_H_EXEC_COMPLEX: i32 = offset_of!(JitHelperTable, exec_complex) as i32;
 const OFF_H_CACHE_REFC_BIN: i32 = offset_of!(JitHelperTable, cache_refc_bin) as i32;
+const OFF_H_PUT_MAP_EXACT_1: i32 = offset_of!(JitHelperTable, put_map_exact_1) as i32;
+const OFF_H_MAP_GET: i32 = offset_of!(JitHelperTable, map_get) as i32;
 
 const OFF_EIC_EPOCH: i32 = offset_of!(ExportIC, cached_epoch) as i32;
 const OFF_EIC_RX_PTR: i32 = offset_of!(ExportIC, target_rx_ptr) as i32;
@@ -292,7 +300,18 @@ impl JitCompiler {
 
         let code_bytes = compiled.code_buffer();
         let reloc_count = compiled.buffer.relocs().len();
-        let trap_count = compiled.buffer.traps().len();
+        // Inline `BDiv`/`BRem` emit `sdiv`/`srem` only on `i61` (`lhs >> 3`, never `i64::MIN`)
+        // after an explicit `rhs != 0` guard; Cranelift's x64 backend still emits static trap
+        // records on `idiv`, so filter those two unreachable hardware trap codes while keeping
+        // every other trap fail-closed rejected.
+        let trap_count = compiled
+            .buffer
+            .traps()
+            .iter()
+            .filter(|t| {
+                t.code != TrapCode::INTEGER_DIVISION_BY_ZERO && t.code != TrapCode::INTEGER_OVERFLOW
+            })
+            .count();
         let stackmap_count = compiled.buffer.user_stack_maps().len();
         let disasm = compiled.vcode.clone().unwrap_or_default();
 
@@ -318,31 +337,54 @@ struct LowerState<'m> {
     sig_helper: cranelift_codegen::ir::SigRef,
     sig_entry_ref: cranelift_codegen::ir::SigRef,
     var_young_top: Variable,
+    var_y_top: Variable,
     var_reds: Variable,
     var_disp_pc: Variable,
     var_x: [Variable; 6],
     var_fr: [Variable; NUM_F_REGS],
     block_at: Vec<Option<Block>>,
     dispatch_blk: Block,
+    breturn_dispatch_blk: Block,
     out_of_range_switch_blk: Block,
     ext_target_blks: HashMap<u32, Block>,
     fault_bad_pc_blk: Block,
+    /// Remaining `Young` heap words already guaranteed free in the current basic block by a
+    /// dominating `BTestHeap` or `BAllocate` (reset to `0` at every block leader and callout).
+    block_verified_slack: u32,
+    /// Bitmask (`bits 0..6`) of `X0..X5` proven to hold `TAG_SMALL` at the current IR point.
+    known_small_mask: u8,
+    /// Per-block forward-propagated `known_small_mask` meet (`&`) for non-dispatch/non-backedge leaders.
+    block_small_in: Vec<Option<u8>>,
+    /// Leaders reachable from dispatch or any backward branch (`src_pc >= target_pc`); never inherit `known_small_mask`.
+    no_small_inherit: Vec<bool>,
     inline_fast_ops: usize,
     helper_callouts_emitted: usize,
 }
 
-fn discover_cfg_range(
-    module: &CodeModule,
-    range_start: usize,
-    range_end: usize,
-) -> (Vec<bool>, Vec<bool>, Vec<u32>) {
+struct CfgRangeInfo {
+    is_leader: Vec<bool>,
+    is_dispatch: Vec<bool>,
+    no_small_inherit: Vec<bool>,
+    call_ret_pcs: Vec<u32>,
+    ext_targets: Vec<u32>,
+}
+
+fn discover_cfg_range(module: &CodeModule, range_start: usize, range_end: usize) -> CfgRangeInfo {
     let n_total = module.insns.len();
     let len = range_end.saturating_sub(range_start);
     let mut is_leader = vec![false; len];
     let mut is_dispatch = vec![false; len];
+    let mut no_small_inherit = vec![false; len];
+    let mut call_ret_pcs_set = std::collections::BTreeSet::new();
     let mut ext_targets = std::collections::BTreeSet::new();
     if len == 0 {
-        return (is_leader, is_dispatch, Vec::new());
+        return CfgRangeInfo {
+            is_leader,
+            is_dispatch,
+            no_small_inherit,
+            call_ret_pcs: Vec::new(),
+            ext_targets: Vec::new(),
+        };
     }
 
     let mark_leader = |pc: usize, ld: &mut [bool], ext: &mut std::collections::BTreeSet<u32>| {
@@ -352,20 +394,41 @@ fn discover_cfg_range(
             ext.insert(pc as u32);
         }
     };
-    let mark_disp =
-        |pc: usize, ld: &mut [bool], dp: &mut [bool], ext: &mut std::collections::BTreeSet<u32>| {
-            if pc >= range_start && pc < range_end {
-                ld[pc - range_start] = true;
-                dp[pc - range_start] = true;
-            } else if pc < n_total {
-                ext.insert(pc as u32);
+    let mark_disp = |pc: usize,
+                     ld: &mut [bool],
+                     dp: &mut [bool],
+                     nsi: &mut [bool],
+                     ext: &mut std::collections::BTreeSet<u32>| {
+        if pc >= range_start && pc < range_end {
+            let rel = pc - range_start;
+            ld[rel] = true;
+            dp[rel] = true;
+            nsi[rel] = true;
+        } else if pc < n_total {
+            ext.insert(pc as u32);
+        }
+    };
+    let mark_edge = |from_pc: usize,
+                     to_pc: usize,
+                     ld: &mut [bool],
+                     nsi: &mut [bool],
+                     ext: &mut std::collections::BTreeSet<u32>| {
+        if to_pc >= range_start && to_pc < range_end {
+            let rel = to_pc - range_start;
+            ld[rel] = true;
+            if to_pc <= from_pc {
+                nsi[rel] = true;
             }
-        };
+        } else if to_pc < n_total {
+            ext.insert(to_pc as u32);
+        }
+    };
 
     mark_disp(
         range_start,
         &mut is_leader,
         &mut is_dispatch,
+        &mut no_small_inherit,
         &mut ext_targets,
     );
     mark_leader(range_end, &mut is_leader, &mut ext_targets);
@@ -375,6 +438,7 @@ fn discover_cfg_range(
                 f.func_info_pc as usize,
                 &mut is_leader,
                 &mut is_dispatch,
+                &mut no_small_inherit,
                 &mut ext_targets,
             );
         }
@@ -383,6 +447,7 @@ fn discover_cfg_range(
                 f.entry_pc as usize,
                 &mut is_leader,
                 &mut is_dispatch,
+                &mut no_small_inherit,
                 &mut ext_targets,
             );
         }
@@ -393,6 +458,7 @@ fn discover_cfg_range(
                 l.entry_pc as usize,
                 &mut is_leader,
                 &mut is_dispatch,
+                &mut no_small_inherit,
                 &mut ext_targets,
             );
         }
@@ -416,6 +482,7 @@ fn discover_cfg_range(
                         *fail_pc as usize,
                         &mut is_leader,
                         &mut is_dispatch,
+                        &mut no_small_inherit,
                         &mut ext_targets,
                     );
                 }
@@ -425,6 +492,7 @@ fn discover_cfg_range(
                             t as usize,
                             &mut is_leader,
                             &mut is_dispatch,
+                            &mut no_small_inherit,
                             &mut ext_targets,
                         );
                     }
@@ -444,8 +512,20 @@ fn discover_cfg_range(
                 || x == Opcode::RecvNextCursor as u8 =>
             {
                 let t = insn.imm_u32() as usize;
-                mark_disp(t, &mut is_leader, &mut is_dispatch, &mut ext_targets);
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    t,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::SelectValJump as u8
                 || x == Opcode::BSelectVal as u8
@@ -469,6 +549,7 @@ fn discover_cfg_range(
                                 *fail_pc as usize,
                                 &mut is_leader,
                                 &mut is_dispatch,
+                                &mut no_small_inherit,
                                 &mut ext_targets,
                             );
                             for &t in &**targets {
@@ -476,6 +557,7 @@ fn discover_cfg_range(
                                     t as usize,
                                     &mut is_leader,
                                     &mut is_dispatch,
+                                    &mut no_small_inherit,
                                     &mut ext_targets,
                                 );
                             }
@@ -489,15 +571,26 @@ fn discover_cfg_range(
                     insn.imm_u32() as usize,
                     &mut is_leader,
                     &mut is_dispatch,
+                    &mut no_small_inherit,
                     &mut ext_targets,
                 );
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
+                if pc + 1 < range_end {
+                    call_ret_pcs_set.insert((pc + 1) as u32);
+                }
             }
             x if x == Opcode::BCallOnly as u8 => {
                 mark_disp(
                     insn.imm_u32() as usize,
                     &mut is_leader,
                     &mut is_dispatch,
+                    &mut no_small_inherit,
                     &mut ext_targets,
                 );
                 mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
@@ -506,19 +599,52 @@ fn discover_cfg_range(
                 || x == Opcode::BCallFun as u8
                 || x == Opcode::BApply as u8 =>
             {
-                mark_disp(pc, &mut is_leader, &mut is_dispatch, &mut ext_targets);
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
+                if pc + 1 < range_end {
+                    call_ret_pcs_set.insert((pc + 1) as u32);
+                }
             }
             x if x == Opcode::BCallExtOnly as u8 => {
-                mark_disp(pc, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
                 mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
             }
             x if x == Opcode::Return as u8 || x == Opcode::BReturn as u8 => {
                 mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
             }
             x if x == Opcode::BIsType as u8 => {
-                mark_leader(insn.imm_u32() as usize, &mut is_leader, &mut ext_targets);
-                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
+                mark_edge(
+                    pc,
+                    insn.imm_u32() as usize,
+                    &mut is_leader,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
+                mark_edge(
+                    pc,
+                    pc + 1,
+                    &mut is_leader,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BIsFunction2 as u8
                 || x == Opcode::BIsLt as u8
@@ -531,25 +657,67 @@ fn discover_cfg_range(
             {
                 let t = insn.target_pc24() as usize;
                 if t <= pc {
-                    mark_disp(t, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                    mark_disp(
+                        t,
+                        &mut is_leader,
+                        &mut is_dispatch,
+                        &mut no_small_inherit,
+                        &mut ext_targets,
+                    );
                 } else {
-                    mark_leader(t, &mut is_leader, &mut ext_targets);
+                    mark_edge(
+                        pc,
+                        t,
+                        &mut is_leader,
+                        &mut no_small_inherit,
+                        &mut ext_targets,
+                    );
                 }
-                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
+                mark_edge(
+                    pc,
+                    pc + 1,
+                    &mut is_leader,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BIsTaggedTuple as u8 => {
                 if let Some(d) = module.tagged_tuples.get(insn.imm_u32() as usize) {
-                    mark_leader(d.fail_pc as usize, &mut is_leader, &mut ext_targets);
+                    mark_edge(
+                        pc,
+                        d.fail_pc as usize,
+                        &mut is_leader,
+                        &mut no_small_inherit,
+                        &mut ext_targets,
+                    );
                 }
-                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
+                mark_edge(
+                    pc,
+                    pc + 1,
+                    &mut is_leader,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BBifCall as u8 => {
                 if let Some(site) = module.bif_sites.get(insn.imm_u32() as usize)
                     && site.fail_pc != NO_FAIL_PC
                 {
-                    mark_leader(site.fail_pc as usize, &mut is_leader, &mut ext_targets);
+                    mark_edge(
+                        pc,
+                        site.fail_pc as usize,
+                        &mut is_leader,
+                        &mut no_small_inherit,
+                        &mut ext_targets,
+                    );
                 }
-                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
+                mark_edge(
+                    pc,
+                    pc + 1,
+                    &mut is_leader,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BPutMapAssoc as u8
                 || x == Opcode::BPutMapExact as u8
@@ -563,19 +731,33 @@ fn discover_cfg_range(
                         desc.fail_pc as usize,
                         &mut is_leader,
                         &mut is_dispatch,
+                        &mut no_small_inherit,
                         &mut ext_targets,
                     );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BCatch as u8 || x == Opcode::BTry as u8 => {
                 mark_disp(
                     insn.imm_u32() as usize,
                     &mut is_leader,
                     &mut is_dispatch,
+                    &mut no_small_inherit,
                     &mut ext_targets,
                 );
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BMakeFun3 as u8
                 || x == Opcode::BCatchEnd as u8
@@ -589,7 +771,13 @@ fn discover_cfg_range(
                 || x == Opcode::BsGetU32Be as u8
                 || x == Opcode::BsGetBinaryReg as u8 =>
             {
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BBsStartMatch4 as u8 => {
                 let pc24 = insn.target_pc24();
@@ -598,10 +786,17 @@ fn discover_cfg_range(
                         pc24 as usize,
                         &mut is_leader,
                         &mut is_dispatch,
+                        &mut no_small_inherit,
                         &mut ext_targets,
                     );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BBsGetU8 as u8
                 || x == Opcode::BBsGetU16Be as u8
@@ -611,9 +806,16 @@ fn discover_cfg_range(
                     insn.target_pc24() as usize,
                     &mut is_leader,
                     &mut is_dispatch,
+                    &mut no_small_inherit,
                     &mut ext_targets,
                 );
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BBsTestTail as u8 => {
                 if let Some(d) = module.bs_tails.get(insn.imm_u32() as usize) {
@@ -621,10 +823,17 @@ fn discover_cfg_range(
                         d.fail_pc as usize,
                         &mut is_leader,
                         &mut is_dispatch,
+                        &mut no_small_inherit,
                         &mut ext_targets,
                     );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BBsGetBinary as u8 => {
                 if let Some(d) = module.bs_binaries.get(insn.imm_u32() as usize)
@@ -634,10 +843,17 @@ fn discover_cfg_range(
                         d.fail_pc as usize,
                         &mut is_leader,
                         &mut is_dispatch,
+                        &mut no_small_inherit,
                         &mut ext_targets,
                     );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BBsGeneral as u8 => {
                 if let Some(d) = module.bs_generals.get(insn.imm_u32() as usize)
@@ -647,10 +863,17 @@ fn discover_cfg_range(
                         d.fail_pc as usize,
                         &mut is_leader,
                         &mut is_dispatch,
+                        &mut no_small_inherit,
                         &mut ext_targets,
                     );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BBsCreateBin as u8 => {
                 if let Some(d) = module.bs_creates.get(insn.imm_u32() as usize)
@@ -660,13 +883,26 @@ fn discover_cfg_range(
                         d.fail_pc as usize,
                         &mut is_leader,
                         &mut is_dispatch,
+                        &mut no_small_inherit,
                         &mut ext_targets,
                     );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BBsInitWritable as u8 || x == Opcode::BRecvMarker as u8 => {
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BNativeRecord as u8 => {
                 if let Some(d) = module.native_record_ops.get(insn.imm_u32() as usize)
@@ -676,10 +912,17 @@ fn discover_cfg_range(
                         d.fail_pc() as usize,
                         &mut is_leader,
                         &mut is_dispatch,
+                        &mut no_small_inherit,
                         &mut ext_targets,
                     );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BFadd as u8
                 || x == Opcode::BFsub as u8
@@ -688,9 +931,21 @@ fn discover_cfg_range(
             {
                 let fpc = insn.imm_u32();
                 if fpc != NO_FAIL_PC {
-                    mark_leader(fpc as usize, &mut is_leader, &mut ext_targets);
+                    mark_edge(
+                        pc,
+                        fpc as usize,
+                        &mut is_leader,
+                        &mut no_small_inherit,
+                        &mut ext_targets,
+                    );
                 }
-                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
+                mark_edge(
+                    pc,
+                    pc + 1,
+                    &mut is_leader,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             x if x == Opcode::BFuncInfo as u8
                 || x == Opcode::BBadmatch as u8
@@ -715,16 +970,35 @@ fn discover_cfg_range(
                     insn.imm_u32() as usize,
                     &mut is_leader,
                     &mut is_dispatch,
+                    &mut no_small_inherit,
                     &mut ext_targets,
                 );
-                mark_disp(pc, &mut is_leader, &mut is_dispatch, &mut ext_targets);
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(
+                    pc,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
+                mark_disp(
+                    pc + 1,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut no_small_inherit,
+                    &mut ext_targets,
+                );
             }
             _ => {}
         }
     }
 
-    (is_leader, is_dispatch, ext_targets.into_iter().collect())
+    CfgRangeInfo {
+        is_leader,
+        is_dispatch,
+        no_small_inherit,
+        call_ret_pcs: call_ret_pcs_set.into_iter().collect(),
+        ext_targets: ext_targets.into_iter().collect(),
+    }
 }
 
 fn lower_pc_range(
@@ -757,6 +1031,7 @@ fn lower_pc_range(
     let val_ctx = bx.block_params(entry_blk)[1];
 
     let var_young_top = bx.declare_var(types::I32);
+    let var_y_top = bx.declare_var(types::I32);
     let var_reds = bx.declare_var(types::I32);
     let var_disp_pc = bx.declare_var(types::I32);
     let var_x = core::array::from_fn(|_| bx.declare_var(types::I64));
@@ -768,6 +1043,9 @@ fn lower_pc_range(
         val_actor,
         OFF_ACTOR_YOUNG_TOP,
     );
+    let init_y_stack_top =
+        bx.ins()
+            .load(types::I32, MemFlags::trusted(), val_actor, OFF_ACTOR_Y_TOP);
     let init_reds = bx
         .ins()
         .load(types::I32, MemFlags::trusted(), val_actor, OFF_ACTOR_REDS);
@@ -775,6 +1053,7 @@ fn lower_pc_range(
         .ins()
         .load(types::I32, MemFlags::trusted(), val_actor, OFF_ACTOR_PC);
     bx.def_var(var_young_top, init_ytop);
+    bx.def_var(var_y_top, init_y_stack_top);
     bx.def_var(var_reds, init_reds);
     bx.def_var(var_disp_pc, init_pc);
     for (i, &vx) in var_x.iter().enumerate() {
@@ -791,7 +1070,13 @@ fn lower_pc_range(
         bx.def_var(vf, zero_f64);
     }
 
-    let (is_leader, is_dispatch, ext_targets) = discover_cfg_range(module, range_start, range_end);
+    let CfgRangeInfo {
+        is_leader,
+        is_dispatch,
+        no_small_inherit,
+        call_ret_pcs,
+        ext_targets,
+    } = discover_cfg_range(module, range_start, range_end);
     let range_len = range_end.saturating_sub(range_start);
     let is_whole_module = range_start == 0 && range_end == module.insns.len();
     let mut block_at = vec![None; range_len];
@@ -802,6 +1087,8 @@ fn lower_pc_range(
     }
 
     let dispatch_blk = bx.create_block();
+    let breturn_dispatch_blk = bx.create_block();
+    bx.append_block_param(breturn_dispatch_blk, types::I32);
     let out_of_range_switch_blk = bx.create_block();
     bx.append_block_param(out_of_range_switch_blk, types::I32);
     let fault_bad_pc_blk = bx.create_block();
@@ -869,6 +1156,32 @@ fn lower_pc_range(
         bx.ins().br_table(rel_pc, jt);
     }
 
+    // Scoped `BReturn` dispatch: inline compare chain for `<= 4` call-return sites instead of
+    // routing every intra-module return through the full `N_insns`-wide `br_table`.
+    bx.switch_to_block(breturn_dispatch_blk);
+    let bret_pc32 = bx.block_params(breturn_dispatch_blk)[0];
+    if call_ret_pcs.len() <= 4 {
+        for &rpc in &call_ret_pcs {
+            let rel = (rpc as usize) - range_start;
+            if let Some(tblk) = block_at[rel] {
+                let next_chk = bx.create_block();
+                let eq = bx.ins().icmp_imm(IntCC::Equal, bret_pc32, rpc as i64);
+                bx.ins().brif(eq, tblk, &[], next_chk, &[]);
+                bx.switch_to_block(next_chk);
+            }
+        }
+        if is_whole_module {
+            bx.def_var(var_disp_pc, bret_pc32);
+            bx.ins().jump(dispatch_blk, &[]);
+        } else {
+            bx.ins()
+                .jump(out_of_range_switch_blk, &[BlockArg::Value(bret_pc32)]);
+        }
+    } else {
+        bx.def_var(var_disp_pc, bret_pc32);
+        bx.ins().jump(dispatch_blk, &[]);
+    }
+
     let mut st = LowerState {
         module,
         range_start,
@@ -878,15 +1191,21 @@ fn lower_pc_range(
         sig_helper,
         sig_entry_ref,
         var_young_top,
+        var_y_top,
         var_reds,
         var_disp_pc,
         var_x,
         var_fr,
         block_at,
         dispatch_blk,
+        breturn_dispatch_blk,
         out_of_range_switch_blk,
         ext_target_blks,
         fault_bad_pc_blk,
+        block_verified_slack: 0,
+        known_small_mask: 0,
+        block_small_in: vec![None; range_len],
+        no_small_inherit,
         inline_fast_ops: 0,
         helper_callouts_emitted: 0,
     };
@@ -918,13 +1237,22 @@ fn lower_pc_range(
         let rel = pc - range_start;
         if let Some(b) = st.block_at[rel] {
             if !block_terminated {
+                st.propagate_small_mask_to(pc as u32, st.known_small_mask);
                 bx.ins().jump(b, &[]);
             }
             bx.switch_to_block(b);
+            st.block_verified_slack = 0;
+            st.known_small_mask = if st.no_small_inherit[rel] {
+                0
+            } else {
+                st.block_small_in[rel].unwrap_or(0)
+            };
         } else if block_terminated {
             // Unreachable non-leader instruction after an unconditional terminator.
             let dead_blk = bx.create_block();
             bx.switch_to_block(dead_blk);
+            st.block_verified_slack = 0;
+            st.known_small_mask = 0;
         }
         let insn = module.insns[pc];
         block_terminated = st.lower_insn(bx, pc, insn);
@@ -963,6 +1291,102 @@ impl<'m> LowerState<'m> {
         t >= self.range_start && t < self.range_end
     }
 
+    #[inline]
+    fn op_is_known_small(&self, op: Op16) -> bool {
+        match op.kind() {
+            Op16::KIND_SMALL14 => true,
+            Op16::KIND_LIT14 => self
+                .module
+                .root_literals
+                .get(op.payload_u16() as usize)
+                .is_some_and(|w| w.as_small().is_some()),
+            Op16::KIND_X => {
+                let idx = (op.payload_u16() as usize) & (MAX_X_REGS - 1);
+                idx < 6 && (self.known_small_mask & (1u8 << idx)) != 0
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn op_is_known_immediate(&self, op: Op16) -> bool {
+        match op.kind() {
+            Op16::KIND_SMALL14 => true,
+            Op16::KIND_LIT14 => self
+                .module
+                .root_literals
+                .get(op.payload_u16() as usize)
+                .is_some_and(|w| (w.0 & 7) < 2),
+            Op16::KIND_X => {
+                let idx = (op.payload_u16() as usize) & (MAX_X_REGS - 1);
+                idx < 6 && (self.known_small_mask & (1u8 << idx)) != 0
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn set_x_small(&mut self, idx: usize, known: bool) {
+        if idx < 6 {
+            if known {
+                self.known_small_mask |= 1u8 << idx;
+            } else {
+                self.known_small_mask &= !(1u8 << idx);
+            }
+        }
+    }
+
+    #[inline]
+    fn set_reg16_small(&mut self, reg: Reg16, known: bool) {
+        if !reg.is_y() {
+            self.set_x_small(reg.index(), known);
+        }
+    }
+
+    #[inline]
+    fn propagate_small_mask_to(&mut self, target_pc: u32, mask: u8) {
+        let t = target_pc as usize;
+        if t >= self.range_start && t < self.range_end {
+            let rel = t - self.range_start;
+            if !self.no_small_inherit[rel] {
+                match self.block_small_in[rel] {
+                    None => self.block_small_in[rel] = Some(mask),
+                    Some(prev) => self.block_small_in[rel] = Some(prev & mask),
+                }
+            }
+        }
+    }
+
+    /// Returns `None` if both operands are statically proven `TAG_SMALL`, else returns a boolean
+    /// SSA `Value` (`i8`) checking only the operand(s) not yet proven `TAG_SMALL`.
+    fn emit_check_both_small(
+        &self,
+        bx: &mut FunctionBuilder<'_>,
+        op_a: Op16,
+        val_a: Value,
+        op_b: Op16,
+        val_b: Value,
+    ) -> Option<Value> {
+        let a_sm = self.op_is_known_small(op_a);
+        let b_sm = self.op_is_known_small(op_b);
+        match (a_sm, b_sm) {
+            (true, true) => None,
+            (true, false) => {
+                let tag = bx.ins().band_imm(val_b, TAG_MASK as i64);
+                Some(bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64))
+            }
+            (false, true) => {
+                let tag = bx.ins().band_imm(val_a, TAG_MASK as i64);
+                Some(bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64))
+            }
+            (false, false) => {
+                let both_or = bx.ins().bor(val_a, val_b);
+                let tags = bx.ins().band_imm(both_or, TAG_MASK as i64);
+                Some(bx.ins().icmp_imm(IntCC::Equal, tags, TAG_SMALL as i64))
+            }
+        }
+    }
+
     fn emit_sync_to_actor(&self, bx: &mut FunctionBuilder<'_>, pc_opt: Option<u32>) {
         let ytop = bx.use_var(self.var_young_top);
         bx.ins().store(
@@ -970,6 +1394,13 @@ impl<'m> LowerState<'m> {
             ytop,
             self.val_actor,
             OFF_ACTOR_YOUNG_TOP,
+        );
+        let y_stack = bx.use_var(self.var_y_top);
+        bx.ins().store(
+            MemFlags::trusted(),
+            y_stack,
+            self.val_actor,
+            OFF_ACTOR_Y_TOP,
         );
         let reds = bx.use_var(self.var_reds);
         bx.ins()
@@ -991,7 +1422,7 @@ impl<'m> LowerState<'m> {
     }
 
     /// Emits the Zero-Stackmap Pre-Callout Sync, calls `[ctx.helpers_ptr + helper_off]`,
-    /// and reloads `young_top`, `reds`, and relocated `X[0..5]`.
+    /// and reloads `young_top`, `y_top`, `reds`, and relocated `X[0..5]`.
     fn emit_callout(
         &mut self,
         bx: &mut FunctionBuilder<'_>,
@@ -1000,6 +1431,22 @@ impl<'m> LowerState<'m> {
         arg_b: Value,
     ) -> Value {
         self.helper_callouts_emitted += 1;
+        self.block_verified_slack = 0;
+        let preserves_x_small = matches!(
+            helper_off,
+            OFF_H_GC_ALLOC
+                | OFF_H_ALLOC_STACK_HEAP
+                | OFF_H_PUSH_FRAME
+                | OFF_H_BODY_BINOP
+                | OFF_H_BODY_UNOP
+                | OFF_H_CMP_OR_TEST
+                | OFF_H_CACHE_REFC_BIN
+                | OFF_H_PUT_MAP_EXACT_1
+                | OFF_H_MAP_GET
+        );
+        if !preserves_x_small {
+            self.known_small_mask = 0;
+        }
         self.emit_sync_to_actor(bx, None);
 
         let helpers_ptr = bx.ins().load(
@@ -1025,6 +1472,13 @@ impl<'m> LowerState<'m> {
             OFF_ACTOR_YOUNG_TOP,
         );
         bx.def_var(self.var_young_top, new_ytop);
+        let new_y_stack = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_actor,
+            OFF_ACTOR_Y_TOP,
+        );
+        bx.def_var(self.var_y_top, new_y_stack);
         let new_reds = bx.ins().load(
             types::I32,
             MemFlags::trusted(),
@@ -1126,8 +1580,9 @@ impl<'m> LowerState<'m> {
         }
     }
 
-    fn write_x(&self, bx: &mut FunctionBuilder<'_>, idx: usize, val: Value) {
+    fn write_x(&mut self, bx: &mut FunctionBuilder<'_>, idx: usize, val: Value) {
         if idx < 6 {
+            self.known_small_mask &= !(1u8 << idx);
             bx.def_var(self.var_x[idx], val);
         } else if idx < MAX_X_REGS {
             let x_ext = bx.ins().load(
@@ -1142,12 +1597,7 @@ impl<'m> LowerState<'m> {
     }
 
     fn read_y(&self, bx: &mut FunctionBuilder<'_>, y_idx: usize) -> Value {
-        let y_top32 = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_actor,
-            OFF_ACTOR_Y_TOP,
-        );
+        let y_top32 = bx.use_var(self.var_y_top);
         let y_top64 = bx.ins().uextend(types::I64, y_top32);
         let pos = bx.ins().iadd_imm(y_top64, -((1 + y_idx) as i64));
         let byte_off = bx.ins().ishl_imm(pos, 3);
@@ -1162,12 +1612,7 @@ impl<'m> LowerState<'m> {
     }
 
     fn write_y(&self, bx: &mut FunctionBuilder<'_>, y_idx: usize, val: Value) {
-        let y_top32 = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_actor,
-            OFF_ACTOR_Y_TOP,
-        );
+        let y_top32 = bx.use_var(self.var_y_top);
         let y_top64 = bx.ins().uextend(types::I64, y_top32);
         let pos = bx.ins().iadd_imm(y_top64, -((1 + y_idx) as i64));
         let byte_off = bx.ins().ishl_imm(pos, 3);
@@ -1189,7 +1634,7 @@ impl<'m> LowerState<'m> {
         }
     }
 
-    fn write_reg16(&self, bx: &mut FunctionBuilder<'_>, reg: Reg16, val: Value) {
+    fn write_reg16(&mut self, bx: &mut FunctionBuilder<'_>, reg: Reg16, val: Value) {
         if !reg.is_y() {
             self.write_x(bx, reg.index(), val);
         } else {
@@ -1250,13 +1695,33 @@ impl<'m> LowerState<'m> {
     }
 
     /// Ensures `young_top + need_words <= actor.young_limit`, emitting the cold `rt_gc_alloc`
-    /// callout on overflow, and returns `(slot_ptr_in_young, old_young_top_i64)` while advancing
-    /// `var_young_top += need_words`.
+    /// callout on overflow (or consuming straight from `block_verified_slack` when a dominating
+    /// `BTestHeap`/`BAllocate` in the same basic block already verified the space), and returns
+    /// `(slot_ptr_in_young, old_young_top_i64)` while advancing `var_young_top += need_words`.
     fn emit_young_bump_alloc(
         &mut self,
         bx: &mut FunctionBuilder<'_>,
         need_words: u32,
     ) -> (Value, Value) {
+        if self.block_verified_slack >= need_words {
+            self.block_verified_slack -= need_words;
+            let cur_ytop32 = bx.use_var(self.var_young_top);
+            let new_ytop32 = bx.ins().iadd_imm(cur_ytop32, need_words as i64);
+            bx.def_var(self.var_young_top, new_ytop32);
+
+            let cur_ytop64 = bx.ins().uextend(types::I64, cur_ytop32);
+            let byte_off = bx.ins().ishl_imm(cur_ytop64, 3);
+            let young_base = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                self.val_ctx,
+                OFF_CTX_SPACES,
+            );
+            let slot_ptr = bx.ins().iadd(young_base, byte_off);
+            return (slot_ptr, cur_ytop64);
+        }
+        self.block_verified_slack = 0;
+
         let check_ytop = bx.use_var(self.var_young_top);
         let next_check = bx.ins().iadd_imm(check_ytop, need_words as i64);
         let limit = bx.ins().load(
@@ -1394,12 +1859,7 @@ impl<'m> LowerState<'m> {
             OFF_CTX_ACTIVE_MOD_ID,
         );
         let ret_pc32 = bx.ins().iconst(types::I32, ret_pc as i64);
-        let y_top32 = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_actor,
-            OFF_ACTOR_Y_TOP,
-        );
+        let y_top32 = bx.use_var(self.var_y_top);
         let marker8 = bx.ins().iconst(types::I8, CALL_FRAME_BEAM_MARKER as i64);
         let zero8 = bx.ins().iconst(types::I8, 0);
         bx.ins()
@@ -1423,12 +1883,7 @@ impl<'m> LowerState<'m> {
 
         bx.switch_to_block(slow_blk);
         let ret_pc_v = bx.ins().iconst(types::I64, ret_pc as i64);
-        let y_s = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_actor,
-            OFF_ACTOR_Y_TOP,
-        );
+        let y_s = bx.use_var(self.var_y_top);
         let y_s64 = bx.ins().uextend(types::I64, y_s);
         let _ = self.emit_callout(bx, OFF_H_PUSH_FRAME, ret_pc_v, y_s64);
         bx.ins().jump(cont_blk, &[]);
@@ -1540,6 +1995,8 @@ impl<'m> LowerState<'m> {
         target_pc: u32,
         is_tail: bool,
     ) -> bool {
+        self.block_verified_slack = 0;
+        self.known_small_mask = 0;
         let Some(callee_idx) = self.module.func_slot_index_for_pc(target_pc) else {
             if !is_tail {
                 self.emit_push_beam_frame_inline(bx, (pc + 1) as u32);
@@ -1622,12 +2079,7 @@ impl<'m> LowerState<'m> {
             let cf_off = bx.ins().imul_imm(d64, SIZE_CALL_FRAME);
             let cf_ptr = bx.ins().iadd(cf_base, cf_off);
             let ret_pc32 = bx.ins().iconst(types::I32, (pc + 1) as i64);
-            let y_top32 = bx.ins().load(
-                types::I32,
-                MemFlags::trusted(),
-                self.val_actor,
-                OFF_ACTOR_Y_TOP,
-            );
+            let y_top32 = bx.use_var(self.var_y_top);
             let marker8 = bx.ins().iconst(types::I8, CALL_FRAME_BEAM_MARKER as i64);
             let zero8 = bx.ins().iconst(types::I8, 0);
             bx.ins().store(
@@ -1702,6 +2154,13 @@ impl<'m> LowerState<'m> {
             OFF_ACTOR_YOUNG_TOP,
         );
         bx.def_var(self.var_young_top, nytop);
+        let ny_stack = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_actor,
+            OFF_ACTOR_Y_TOP,
+        );
+        bx.def_var(self.var_y_top, ny_stack);
         let nreds = bx.ins().load(
             types::I32,
             MemFlags::trusted(),
@@ -1809,6 +2268,13 @@ impl<'m> LowerState<'m> {
             OFF_ACTOR_YOUNG_TOP,
         );
         bx.def_var(self.var_young_top, lytop);
+        let ly_stack = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_actor,
+            OFF_ACTOR_Y_TOP,
+        );
+        bx.def_var(self.var_y_top, ly_stack);
         bx.def_var(self.var_reds, now_reds);
         for i in 0..6 {
             let lx = bx.ins().load(
@@ -1849,6 +2315,8 @@ impl<'m> LowerState<'m> {
         insn: Insn,
         is_tail: bool,
     ) -> bool {
+        self.block_verified_slack = 0;
+        self.known_small_mask = 0;
         let Some(&ext) = self.module.ext_calls.get(insn.imm_u32() as usize) else {
             bx.ins().jump(self.fault_bad_pc_blk, &[]);
             return true;
@@ -2011,12 +2479,7 @@ impl<'m> LowerState<'m> {
             let cf_off = bx.ins().imul_imm(d64, SIZE_CALL_FRAME);
             let cf_ptr = bx.ins().iadd(cf_base, cf_off);
             let ret_pc32 = bx.ins().iconst(types::I32, (pc + 1) as i64);
-            let y_top32 = bx.ins().load(
-                types::I32,
-                MemFlags::trusted(),
-                self.val_actor,
-                OFF_ACTOR_Y_TOP,
-            );
+            let y_top32 = bx.use_var(self.var_y_top);
             let marker8 = bx.ins().iconst(types::I8, CALL_FRAME_BEAM_MARKER as i64);
             let zero8 = bx.ins().iconst(types::I8, 0);
             bx.ins().store(
@@ -2189,6 +2652,13 @@ impl<'m> LowerState<'m> {
             OFF_ACTOR_YOUNG_TOP,
         );
         bx.def_var(self.var_young_top, nytop);
+        let ny_stack = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_actor,
+            OFF_ACTOR_Y_TOP,
+        );
+        bx.def_var(self.var_y_top, ny_stack);
         let nreds = bx.ins().load(
             types::I32,
             MemFlags::trusted(),
@@ -2306,6 +2776,13 @@ impl<'m> LowerState<'m> {
             OFF_ACTOR_YOUNG_TOP,
         );
         bx.def_var(self.var_young_top, lytop);
+        let ly_stack = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_actor,
+            OFF_ACTOR_Y_TOP,
+        );
+        bx.def_var(self.var_y_top, ly_stack);
         bx.def_var(self.var_reds, now_reds);
         for i in 0..6 {
             let lx = bx.ins().load(
@@ -2408,7 +2885,12 @@ impl<'m> LowerState<'m> {
         let is_hb = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_HEAP_BIN as i64);
         let is_rb = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_REFC_BIN as i64);
         let is_root_bin = bx.ins().bor(is_hb, is_rb);
-        bx.ins().brif(is_root_bin, alloc_mc_blk, &[], slow_blk, &[]);
+        let check_sub_blk = bx.create_block();
+        let alloc_sub_blk = bx.create_block();
+        let check_mc_blk = bx.create_block();
+        let reuse_mc_blk = bx.create_block();
+        bx.ins()
+            .brif(is_root_bin, alloc_mc_blk, &[], check_sub_blk, &[]);
 
         bx.switch_to_block(alloc_mc_blk);
         let (slot_ptr, old_top) = self.emit_young_bump_alloc(bx, 4);
@@ -2437,6 +2919,117 @@ impl<'m> LowerState<'m> {
             self.write_x(bx, insn.a(), mc_word);
         }
         bx.ins().jump(cont_blk, &[]);
+
+        // Inline `HDR_SUB_BIN` -> 4-word `HDR_MATCH_CTX` (`P6` `binary_parse` recovery):
+        // unpacks `(orig, byte_off * 8 + bit_off_rem, bit_off + byte_len * 8 + bit_len_rem)`.
+        bx.switch_to_block(check_sub_blk);
+        let is_sub = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_SUB_BIN as i64);
+        bx.ins().brif(is_sub, alloc_sub_blk, &[], check_mc_blk, &[]);
+
+        bx.switch_to_block(alloc_sub_blk);
+        let (sub_slot_ptr, sub_old_top) = self.emit_young_bump_alloc(bx, 4);
+        let post_sub_src = if is_beam {
+            self.read_op16(bx, insn.op_b16())
+        } else {
+            self.read_x(bx, insn.b())
+        };
+        let post_sub_ptr = self.resolve_direct_ptr(bx, post_sub_src);
+        let post_sub_hdr = bx
+            .ins()
+            .load(types::I64, MemFlags::trusted(), post_sub_ptr, 0);
+        let sub_orig = bx
+            .ins()
+            .load(types::I64, MemFlags::trusted(), post_sub_ptr, 8);
+        let sub_byte_off = bx
+            .ins()
+            .load(types::I64, MemFlags::trusted(), post_sub_ptr, 16);
+        let sub_byte_len = bx
+            .ins()
+            .load(types::I64, MemFlags::trusted(), post_sub_ptr, 24);
+        let sub_flags = bx.ins().ushr_imm(post_sub_hdr, 7);
+        let sub_bit_len_rem = bx.ins().band_imm(sub_flags, 7);
+        let sub_flags_hi = bx.ins().ushr_imm(sub_flags, 3);
+        let sub_bit_off_rem = bx.ins().band_imm(sub_flags_hi, 7);
+        let sub_off_bits_base = bx.ins().ishl_imm(sub_byte_off, 3);
+        let sub_bit_off = bx.ins().iadd(sub_off_bits_base, sub_bit_off_rem);
+        let sub_len_bits_base = bx.ins().ishl_imm(sub_byte_len, 3);
+        let sub_bit_len = bx.ins().iadd(sub_len_bits_base, sub_bit_len_rem);
+        let sub_bit_lim = bx.ins().iadd(sub_bit_off, sub_bit_len);
+        let sub_mc_hdr = bx
+            .ins()
+            .iconst(types::I64, RawWord::match_ctx_header().0 as i64);
+        bx.ins()
+            .store(MemFlags::trusted(), sub_mc_hdr, sub_slot_ptr, 0);
+        bx.ins()
+            .store(MemFlags::trusted(), sub_orig, sub_slot_ptr, 8);
+        bx.ins()
+            .store(MemFlags::trusted(), sub_bit_off, sub_slot_ptr, 16);
+        bx.ins()
+            .store(MemFlags::trusted(), sub_bit_lim, sub_slot_ptr, 24);
+        let sub_shifted = bx.ins().ishl_imm(sub_old_top, 5);
+        let sub_mc_word = bx.ins().bor_imm(sub_shifted, TAG_BOXED as i64);
+        if is_beam {
+            self.write_reg16(bx, insn.reg_a16(), sub_mc_word);
+        } else {
+            self.write_x(bx, insn.a(), sub_mc_word);
+        }
+        bx.ins().jump(cont_blk, &[]);
+
+        // Inline `HDR_MATCH_CTX`: zero-allocation reuse in place when `src == dst`,
+        // or 4-word inline bump copy when `src != dst` to preserve alias safety.
+        bx.switch_to_block(check_mc_blk);
+        let is_mc = bx
+            .ins()
+            .icmp_imm(IntCC::Equal, pre_hdr, HDR_MATCH_CTX as i64);
+        let low5_yo = bx.ins().band_imm(pre_src, 0x17);
+        let is_yo_mc = bx.ins().icmp_imm(IntCC::Equal, low5_yo, TAG_BOXED as i64);
+        let ok_mc = bx.ins().band(is_mc, is_yo_mc);
+        bx.ins().brif(ok_mc, reuse_mc_blk, &[], slow_blk, &[]);
+
+        bx.switch_to_block(reuse_mc_blk);
+        let same_reg = is_beam
+            && ((insn.op_b16().kind() == Op16::KIND_X
+                && !insn.reg_a16().is_y()
+                && (insn.op_b16().payload_u16() as usize) == insn.reg_a16().index())
+                || (insn.op_b16().kind() == Op16::KIND_Y
+                    && insn.reg_a16().is_y()
+                    && (insn.op_b16().payload_u16() as usize) == insn.reg_a16().index()));
+        if same_reg {
+            bx.ins().jump(cont_blk, &[]);
+        } else {
+            let (mc_slot_ptr, mc_old_top) = self.emit_young_bump_alloc(bx, 4);
+            let post_mc_src = if is_beam {
+                self.read_op16(bx, insn.op_b16())
+            } else {
+                self.read_x(bx, insn.b())
+            };
+            let post_mc_ptr = self.resolve_direct_ptr(bx, post_mc_src);
+            let mc_orig = bx
+                .ins()
+                .load(types::I64, MemFlags::trusted(), post_mc_ptr, 8);
+            let mc_off = bx
+                .ins()
+                .load(types::I64, MemFlags::trusted(), post_mc_ptr, 16);
+            let mc_lim = bx
+                .ins()
+                .load(types::I64, MemFlags::trusted(), post_mc_ptr, 24);
+            let mc_hdr_w = bx
+                .ins()
+                .iconst(types::I64, RawWord::match_ctx_header().0 as i64);
+            bx.ins()
+                .store(MemFlags::trusted(), mc_hdr_w, mc_slot_ptr, 0);
+            bx.ins().store(MemFlags::trusted(), mc_orig, mc_slot_ptr, 8);
+            bx.ins().store(MemFlags::trusted(), mc_off, mc_slot_ptr, 16);
+            bx.ins().store(MemFlags::trusted(), mc_lim, mc_slot_ptr, 24);
+            let mc_shifted = bx.ins().ishl_imm(mc_old_top, 5);
+            let mc_copy_w = bx.ins().bor_imm(mc_shifted, TAG_BOXED as i64);
+            if is_beam {
+                self.write_reg16(bx, insn.reg_a16(), mc_copy_w);
+            } else {
+                self.write_x(bx, insn.a(), mc_copy_w);
+            }
+            bx.ins().jump(cont_blk, &[]);
+        }
 
         bx.switch_to_block(slow_blk);
         let a = bx.ins().iconst(types::I64, pc as i64);
@@ -2624,6 +3217,11 @@ impl<'m> LowerState<'m> {
         bx.ins().jump(cont_blk, &[]);
 
         bx.switch_to_block(cont_blk);
+        if is_beam {
+            self.set_reg16_small(insn.reg_a16(), true);
+        } else {
+            self.set_x_small(insn.a(), true);
+        }
         false
     }
 
@@ -2641,7 +3239,7 @@ impl<'m> LowerState<'m> {
                 bx.ins().jump(self.fault_bad_pc_blk, &[]);
                 return true;
             };
-            if d.unit != 8 || d.preserve_pos {
+            if d.unit != 8 && d.unit != 1 {
                 let a = bx.ins().iconst(types::I64, pc as i64);
                 let b = bx.ins().iconst(types::I64, insn.0 as i64);
                 let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
@@ -2695,7 +3293,7 @@ impl<'m> LowerState<'m> {
             let lim_rem8 = bx.ins().band_imm(bit_lim, 7);
             let lim_aligned = bx.ins().icmp_imm(IntCC::Equal, lim_rem8, 0);
             let bits_needed = bx.ins().isub(bit_lim, bit_off);
-            if d.fail_pc != NO_FAIL_PC {
+            if d.unit == 8 && d.fail_pc != NO_FAIL_PC {
                 let go_blk = bx.create_block();
                 self.emit_branch_with_backedge_check(bx, lim_aligned, pc, go_blk, d.fail_pc);
                 bx.switch_to_block(go_blk);
@@ -2704,6 +3302,8 @@ impl<'m> LowerState<'m> {
                     &[BlockArg::Value(bits_needed), BlockArg::Value(bit_lim)],
                 );
             } else {
+                // For `unit == 1`, an unaligned tail is a valid bitstring (not a match failure!),
+                // so route unaligned tails to `slow_blk` while byte-aligned tails run inline.
                 bx.ins().brif(
                     lim_aligned,
                     alloc_sub_blk,
@@ -2730,8 +3330,20 @@ impl<'m> LowerState<'m> {
             bx.ins().brif(sz_ok, check_end_blk, &[], slow_blk, &[]);
 
             bx.switch_to_block(check_end_blk);
-            // Since `TAG_SMALL == 0`, `sz_w == (byte_len << 3) == bits_needed`!
-            let end_bit = bx.ins().iadd(bit_off, sz_w);
+            let bits_needed = if beam_desc.is_some_and(|d| d.unit == 1) {
+                let b_n = bx.ins().ushr_imm(sz_w, 3);
+                let b_rem8 = bx.ins().band_imm(b_n, 7);
+                let b_aligned = bx.ins().icmp_imm(IntCC::Equal, b_rem8, 0);
+                let aligned_end_blk = bx.create_block();
+                bx.ins()
+                    .brif(b_aligned, aligned_end_blk, &[], slow_blk, &[]);
+                bx.switch_to_block(aligned_end_blk);
+                b_n
+            } else {
+                // Since `TAG_SMALL == 0`, `sz_w == (byte_len << 3) == bits_needed`!
+                sz_w
+            };
+            let end_bit = bx.ins().iadd(bit_off, bits_needed);
             let fits = bx
                 .ins()
                 .icmp(IntCC::UnsignedLessThanOrEqual, end_bit, bit_lim);
@@ -2743,13 +3355,13 @@ impl<'m> LowerState<'m> {
                 bx.switch_to_block(go_blk);
                 bx.ins().jump(
                     alloc_sub_blk,
-                    &[BlockArg::Value(sz_w), BlockArg::Value(end_bit)],
+                    &[BlockArg::Value(bits_needed), BlockArg::Value(end_bit)],
                 );
             } else {
                 bx.ins().brif(
                     fits,
                     alloc_sub_blk,
-                    &[BlockArg::Value(sz_w), BlockArg::Value(end_bit)],
+                    &[BlockArg::Value(bits_needed), BlockArg::Value(end_bit)],
                     slow_blk,
                     &[],
                 );
@@ -2777,8 +3389,10 @@ impl<'m> LowerState<'m> {
         let orig_post = bx
             .ins()
             .load(types::I64, MemFlags::trusted(), mc_post_ptr, 8);
-        bx.ins()
-            .store(MemFlags::trusted(), end_bit, mc_post_ptr, 16);
+        if !beam_desc.is_some_and(|d| d.preserve_pos) {
+            bx.ins()
+                .store(MemFlags::trusted(), end_bit, mc_post_ptr, 16);
+        }
 
         let sub_hdr = bx
             .ins()
@@ -2822,6 +3436,7 @@ impl<'m> LowerState<'m> {
                     .ins()
                     .iconst(types::I64, RawWord::small(insn.imm_i32() as i64).0 as i64);
                 self.write_x(bx, insn.a(), v);
+                self.set_x_small(insn.a(), true);
                 false
             }
             x if x == Opcode::LoadAtom as u8 => {
@@ -2837,6 +3452,9 @@ impl<'m> LowerState<'m> {
                     self.inline_fast_ops += 1;
                     let v = bx.ins().iconst(types::I64, lit.0 as i64);
                     self.write_x(bx, insn.a(), v);
+                    if lit.as_small().is_some() {
+                        self.set_x_small(insn.a(), true);
+                    }
                     false
                 } else {
                     self.emit_sync_to_actor(bx, Some(pc as u32));
@@ -2848,8 +3466,11 @@ impl<'m> LowerState<'m> {
             }
             x if x == Opcode::Move as u8 => {
                 self.inline_fast_ops += 1;
-                let v = self.read_x(bx, insn.b());
+                let src_idx = insn.b();
+                let src_is_small = src_idx < 6 && (self.known_small_mask & (1u8 << src_idx)) != 0;
+                let v = self.read_x(bx, src_idx);
                 self.write_x(bx, insn.a(), v);
+                self.set_x_small(insn.a(), src_is_small);
                 false
             }
             x if x == Opcode::AddSmall as u8 || x == Opcode::SubSmall as u8 => {
@@ -2990,12 +3611,7 @@ impl<'m> LowerState<'m> {
                 let heap_need = insn.b16() as usize;
                 if stack_need <= 8 {
                     self.inline_fast_ops += 1;
-                    let y_top32 = bx.ins().load(
-                        types::I32,
-                        MemFlags::trusted(),
-                        self.val_actor,
-                        OFF_ACTOR_Y_TOP,
-                    );
+                    let y_top32 = bx.use_var(self.var_y_top);
                     let new_y32 = bx.ins().iadd_imm(y_top32, stack_need as i64);
                     let new_y64 = bx.ins().uextend(types::I64, new_y32);
                     let y_cap64 = bx.ins().load(
@@ -3045,12 +3661,7 @@ impl<'m> LowerState<'m> {
                             bx.ins()
                                 .store(MemFlags::trusted(), nil_v, dst_ptr, (slot * 8) as i32);
                         }
-                        bx.ins().store(
-                            MemFlags::trusted(),
-                            new_y32,
-                            self.val_actor,
-                            OFF_ACTOR_Y_TOP,
-                        );
+                        bx.def_var(self.var_y_top, new_y32);
                     }
                     bx.ins().jump(cont_blk, &[]);
 
@@ -3063,6 +3674,7 @@ impl<'m> LowerState<'m> {
                     bx.ins().jump(cont_blk, &[]);
 
                     bx.switch_to_block(cont_blk);
+                    self.block_verified_slack = heap_need as u32;
                     false
                 } else {
                     let packed = (((insn.c16() as u64) + 1) << 32) | (heap_need as u64);
@@ -3070,25 +3682,16 @@ impl<'m> LowerState<'m> {
                     let hn_v = bx.ins().iconst(types::I64, packed as i64);
                     let r = self.emit_callout(bx, OFF_H_ALLOC_STACK_HEAP, sn_v, hn_v);
                     self.emit_check_sentinel(bx, r, None);
+                    self.block_verified_slack = heap_need as u32;
                     false
                 }
             }
             x if x == Opcode::BDeallocate as u8 || x == Opcode::BTrim as u8 => {
                 self.inline_fast_ops += 1;
                 let drop_w = insn.a16() as i64;
-                let y_top32 = bx.ins().load(
-                    types::I32,
-                    MemFlags::trusted(),
-                    self.val_actor,
-                    OFF_ACTOR_Y_TOP,
-                );
+                let y_top32 = bx.use_var(self.var_y_top);
                 let new_y32 = bx.ins().iadd_imm(y_top32, -drop_w);
-                bx.ins().store(
-                    MemFlags::trusted(),
-                    new_y32,
-                    self.val_actor,
-                    OFF_ACTOR_Y_TOP,
-                );
+                bx.def_var(self.var_y_top, new_y32);
                 let cur_wm = bx.ins().load(
                     types::I32,
                     MemFlags::trusted(),
@@ -3115,6 +3718,7 @@ impl<'m> LowerState<'m> {
                     let live_v = bx.ins().iconst(types::I64, live_plus_one as i64);
                     let r = self.emit_callout(bx, OFF_H_GC_ALLOC, hn_v, live_v);
                     self.emit_check_sentinel(bx, r, None);
+                    self.block_verified_slack = heap_need;
                     return false;
                 }
                 let cur_ytop = bx.use_var(self.var_young_top);
@@ -3144,6 +3748,7 @@ impl<'m> LowerState<'m> {
                 bx.ins().jump(cont_blk, &[]);
 
                 bx.switch_to_block(cont_blk);
+                self.block_verified_slack = heap_need;
                 false
             }
             x if x == Opcode::BInitYreg as u8 => {
@@ -3154,18 +3759,29 @@ impl<'m> LowerState<'m> {
             }
             x if x == Opcode::BMove as u8 => {
                 self.inline_fast_ops += 1;
-                let v = self.read_op16(bx, insn.op_b16());
+                let src_op = insn.op_b16();
+                let src_is_small = self.op_is_known_small(src_op);
+                let v = self.read_op16(bx, src_op);
                 self.write_reg16(bx, insn.reg_a16(), v);
+                self.set_reg16_small(insn.reg_a16(), src_is_small);
                 false
             }
             x if x == Opcode::BSwap as u8 => {
                 self.inline_fast_ops += 1;
                 let ra = insn.reg_a16();
                 let rb = insn.reg_b16();
+                let a_small = !ra.is_y()
+                    && ra.index() < 6
+                    && (self.known_small_mask & (1u8 << ra.index())) != 0;
+                let b_small = !rb.is_y()
+                    && rb.index() < 6
+                    && (self.known_small_mask & (1u8 << rb.index())) != 0;
                 let va = self.read_reg16(bx, ra);
                 let vb = self.read_reg16(bx, rb);
                 self.write_reg16(bx, ra, vb);
                 self.write_reg16(bx, rb, va);
+                self.set_reg16_small(ra, b_small);
+                self.set_reg16_small(rb, a_small);
                 false
             }
             x if x == Opcode::BCall as u8 => {
@@ -3278,8 +3894,8 @@ impl<'m> LowerState<'m> {
                 let ret_pc32 =
                     bx.ins()
                         .load(types::I32, MemFlags::trusted(), cf_ptr, OFF_CF_RET_PC);
-                bx.def_var(self.var_disp_pc, ret_pc32);
-                bx.ins().jump(self.dispatch_blk, &[]);
+                bx.ins()
+                    .jump(self.breturn_dispatch_blk, &[BlockArg::Value(ret_pc32)]);
 
                 bx.switch_to_block(slow_pop_blk);
                 let c_pc = bx.ins().iconst(types::I64, pc as i64);
@@ -3298,10 +3914,18 @@ impl<'m> LowerState<'m> {
                     bx.ins().return_(&[k, c]);
                     return true;
                 };
-                let val = self.read_op16(bx, insn.op_a16());
+                let val_op = insn.op_a16();
+                let val = self.read_op16(bx, val_op);
+                let out_mask = self.known_small_mask;
+                self.propagate_small_mask_to((pc + 1) as u32, out_mask);
+                self.propagate_small_mask_to(insn.imm_u32(), out_mask);
                 match kind {
                     TypeTestKind::Integer | TypeTestKind::Number => {
                         self.inline_fast_ops += 1;
+                        if self.op_is_known_small(val_op) {
+                            bx.ins().jump(pass_blk, &[]);
+                            return true;
+                        }
                         let tag = bx.ins().band_imm(val, TAG_MASK as i64);
                         let is_sm = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64);
                         let box_blk = bx.create_block();
@@ -3457,10 +4081,44 @@ impl<'m> LowerState<'m> {
             x if x == Opcode::BIsEqExact as u8 || x == Opcode::BIsNeExact as u8 => {
                 self.inline_fast_ops += 1;
                 let is_eq_op = x == Opcode::BIsEqExact as u8;
-                let lhs = self.read_op16(bx, insn.op_a16());
-                let rhs = self.read_op16(bx, insn.op_b16());
+                let op_a = insn.op_a16();
+                let op_b = insn.op_b16();
+                let lhs = self.read_op16(bx, op_a);
+                let rhs = self.read_op16(bx, op_b);
                 let pass_blk = self.target_block((pc + 1) as u32);
                 let fail_pc = insn.target_pc24();
+
+                let mut pass_mask = self.known_small_mask;
+                let fail_mask = self.known_small_mask;
+                if is_eq_op {
+                    if op_a.kind() == Op16::KIND_X
+                        && (op_a.payload_u16() as usize) < 6
+                        && self.op_is_known_small(op_b)
+                    {
+                        pass_mask |= 1u8 << (op_a.payload_u16() as usize);
+                    }
+                    if op_b.kind() == Op16::KIND_X
+                        && (op_b.payload_u16() as usize) < 6
+                        && self.op_is_known_small(op_a)
+                    {
+                        pass_mask |= 1u8 << (op_b.payload_u16() as usize);
+                    }
+                }
+                self.propagate_small_mask_to((pc + 1) as u32, pass_mask);
+                self.propagate_small_mask_to(fail_pc, fail_mask);
+
+                // If either operand is statically known immediate (`Small14`, immediate literal,
+                // or `known_small_mask`), exact equality is a single raw bit comparison!
+                if self.op_is_known_immediate(op_a) || self.op_is_known_immediate(op_b) {
+                    let cc = if is_eq_op {
+                        IntCC::Equal
+                    } else {
+                        IntCC::NotEqual
+                    };
+                    let ok = bx.ins().icmp(cc, lhs, rhs);
+                    self.emit_branch_with_backedge_check(bx, ok, pc, pass_blk, fail_pc);
+                    return true;
+                }
 
                 let same_bits = bx.ins().icmp(IntCC::Equal, lhs, rhs);
                 let diff_blk = bx.create_block();
@@ -3500,19 +4158,16 @@ impl<'m> LowerState<'m> {
                 || x == Opcode::BIsNe as u8 =>
             {
                 self.inline_fast_ops += 1;
-                let lhs = self.read_op16(bx, insn.op_a16());
-                let rhs = self.read_op16(bx, insn.op_b16());
+                let op_a = insn.op_a16();
+                let op_b = insn.op_b16();
+                let lhs = self.read_op16(bx, op_a);
+                let rhs = self.read_op16(bx, op_b);
                 let pass_blk = self.target_block((pc + 1) as u32);
                 let fail_pc = insn.target_pc24();
+                let out_mask = self.known_small_mask;
+                self.propagate_small_mask_to((pc + 1) as u32, out_mask);
+                self.propagate_small_mask_to(fail_pc, out_mask);
 
-                let both_or = bx.ins().bor(lhs, rhs);
-                let tags = bx.ins().band_imm(both_or, TAG_MASK as i64);
-                let both_small = bx.ins().icmp_imm(IntCC::Equal, tags, TAG_SMALL as i64);
-                let fast_blk = bx.create_block();
-                let slow_blk = bx.create_block();
-                bx.ins().brif(both_small, fast_blk, &[], slow_blk, &[]);
-
-                bx.switch_to_block(fast_blk);
                 let cc = if x == Opcode::BIsLt as u8 {
                     IntCC::SignedLessThan
                 } else if x == Opcode::BIsGe as u8 {
@@ -3522,15 +4177,26 @@ impl<'m> LowerState<'m> {
                 } else {
                     IntCC::NotEqual
                 };
-                let ok_fast = bx.ins().icmp(cc, lhs, rhs);
-                self.emit_branch_with_backedge_check(bx, ok_fast, pc, pass_blk, fail_pc);
 
-                bx.switch_to_block(slow_blk);
-                let a = bx.ins().iconst(types::I64, x as i64);
-                let b = bx.ins().iconst(types::I64, insn.0 as i64);
-                let res = self.emit_callout(bx, OFF_H_CMP_OR_TEST, a, b);
-                let ok_slow = bx.ins().icmp_imm(IntCC::NotEqual, res, 0);
-                self.emit_branch_with_backedge_check(bx, ok_slow, pc, pass_blk, fail_pc);
+                if let Some(both_small) = self.emit_check_both_small(bx, op_a, lhs, op_b, rhs) {
+                    let fast_blk = bx.create_block();
+                    let slow_blk = bx.create_block();
+                    bx.ins().brif(both_small, fast_blk, &[], slow_blk, &[]);
+
+                    bx.switch_to_block(fast_blk);
+                    let ok_fast = bx.ins().icmp(cc, lhs, rhs);
+                    self.emit_branch_with_backedge_check(bx, ok_fast, pc, pass_blk, fail_pc);
+
+                    bx.switch_to_block(slow_blk);
+                    let a = bx.ins().iconst(types::I64, x as i64);
+                    let b = bx.ins().iconst(types::I64, insn.0 as i64);
+                    let res = self.emit_callout(bx, OFF_H_CMP_OR_TEST, a, b);
+                    let ok_slow = bx.ins().icmp_imm(IntCC::NotEqual, res, 0);
+                    self.emit_branch_with_backedge_check(bx, ok_slow, pc, pass_blk, fail_pc);
+                } else {
+                    let ok_fast = bx.ins().icmp(cc, lhs, rhs);
+                    self.emit_branch_with_backedge_check(bx, ok_fast, pc, pass_blk, fail_pc);
+                }
                 true
             }
             x if x == Opcode::BTestArity as u8 => {
@@ -3853,19 +4519,38 @@ impl<'m> LowerState<'m> {
             {
                 self.inline_fast_ops += 1;
                 let dst = insn.reg_a16();
-                let lhs = self.read_op16(bx, insn.op_b16());
-                let rhs = self.read_op16(bx, insn.op_c16());
-                let both_or = bx.ins().bor(lhs, rhs);
-                let tags = bx.ins().band_imm(both_or, TAG_MASK as i64);
-                let both_small = bx.ins().icmp_imm(IntCC::Equal, tags, TAG_SMALL as i64);
+                let op_b = insn.op_b16();
+                let op_c = insn.op_c16();
+                let lhs = self.read_op16(bx, op_b);
+                let rhs = self.read_op16(bx, op_c);
+                let is_bitwise =
+                    x == Opcode::BBand as u8 || x == Opcode::BBor as u8 || x == Opcode::BBxor as u8;
+                let tag_check = self.emit_check_both_small(bx, op_b, lhs, op_c, rhs);
+
+                if is_bitwise && tag_check.is_none() {
+                    let res = if x == Opcode::BBand as u8 {
+                        bx.ins().band(lhs, rhs)
+                    } else if x == Opcode::BBor as u8 {
+                        bx.ins().bor(lhs, rhs)
+                    } else {
+                        bx.ins().bxor(lhs, rhs)
+                    };
+                    self.write_reg16(bx, dst, res);
+                    self.set_reg16_small(dst, true);
+                    return false;
+                }
 
                 let fast_blk = bx.create_block();
                 let slow_blk = bx.create_block();
                 let cont_blk = bx.create_block();
-                bx.ins().brif(both_small, fast_blk, &[], slow_blk, &[]);
+                if let Some(both_small) = tag_check {
+                    bx.ins().brif(both_small, fast_blk, &[], slow_blk, &[]);
+                } else {
+                    bx.ins().jump(fast_blk, &[]);
+                }
 
                 bx.switch_to_block(fast_blk);
-                if x == Opcode::BBand as u8 || x == Opcode::BBor as u8 || x == Opcode::BBxor as u8 {
+                if is_bitwise {
                     let res = if x == Opcode::BBand as u8 {
                         bx.ins().band(lhs, rhs)
                     } else if x == Opcode::BBor as u8 {
@@ -3904,12 +4589,52 @@ impl<'m> LowerState<'m> {
                 bx.switch_to_block(cont_blk);
                 false
             }
-            x if x == Opcode::BDiv as u8
-                || x == Opcode::BRem as u8
-                || x == Opcode::BBsl as u8
-                || x == Opcode::BBsr as u8 =>
-            {
+            x if x == Opcode::BDiv as u8 || x == Opcode::BRem as u8 => {
+                self.inline_fast_ops += 1;
                 let dst = insn.reg_a16();
+                let op_b = insn.op_b16();
+                let op_c = insn.op_c16();
+                let lhs = self.read_op16(bx, op_b);
+                let rhs = self.read_op16(bx, op_c);
+
+                let check_nz_blk = bx.create_block();
+                let div_blk = bx.create_block();
+                let slow_blk = bx.create_block();
+                let cont_blk = bx.create_block();
+
+                if let Some(both_small) = self.emit_check_both_small(bx, op_b, lhs, op_c, rhs) {
+                    bx.ins().brif(both_small, check_nz_blk, &[], slow_blk, &[]);
+                } else {
+                    bx.ins().jump(check_nz_blk, &[]);
+                }
+
+                bx.switch_to_block(check_nz_blk);
+                let nz = bx.ins().icmp_imm(IntCC::NotEqual, rhs, 0);
+                if x == Opcode::BDiv as u8 {
+                    // Guard `SMALL_MIN div -1` (`+2^60` overflows `i61` into a `BigInt`).
+                    let is_min = bx.ins().icmp_imm(IntCC::Equal, lhs, i64::MIN);
+                    let is_m1 = bx.ins().icmp_imm(IntCC::Equal, rhs, -8i64);
+                    let ovf = bx.ins().band(is_min, is_m1);
+                    let not_ovf = bx.ins().icmp_imm(IntCC::Equal, ovf, 0);
+                    let ok_div = bx.ins().band(nz, not_ovf);
+                    bx.ins().brif(ok_div, div_blk, &[], slow_blk, &[]);
+                } else {
+                    bx.ins().brif(nz, div_blk, &[], slow_blk, &[]);
+                }
+
+                bx.switch_to_block(div_blk);
+                let lhs_u = bx.ins().sshr_imm(lhs, 3);
+                let rhs_u = bx.ins().sshr_imm(rhs, 3);
+                let res_u = if x == Opcode::BDiv as u8 {
+                    bx.ins().sdiv(lhs_u, rhs_u)
+                } else {
+                    bx.ins().srem(lhs_u, rhs_u)
+                };
+                let res = bx.ins().ishl_imm(res_u, 3);
+                self.write_reg16(bx, dst, res);
+                bx.ins().jump(cont_blk, &[]);
+
+                bx.switch_to_block(slow_blk);
                 let packed = bx
                     .ins()
                     .iconst(types::I64, ((pc as i64) << 32) | (x as i64));
@@ -3917,18 +4642,89 @@ impl<'m> LowerState<'m> {
                 let r = self.emit_callout(bx, OFF_H_BODY_BINOP, packed, raw_i);
                 self.emit_check_sentinel(bx, r, None);
                 self.write_reg16(bx, dst, r);
+                bx.ins().jump(cont_blk, &[]);
+
+                bx.switch_to_block(cont_blk);
+                false
+            }
+            x if x == Opcode::BBsl as u8 || x == Opcode::BBsr as u8 => {
+                self.inline_fast_ops += 1;
+                let dst = insn.reg_a16();
+                let op_b = insn.op_b16();
+                let op_c = insn.op_c16();
+                let lhs = self.read_op16(bx, op_b);
+                let rhs = self.read_op16(bx, op_c);
+
+                let check_sh_blk = bx.create_block();
+                let shift_blk = bx.create_block();
+                let slow_blk = bx.create_block();
+                let cont_blk = bx.create_block();
+
+                if let Some(both_small) = self.emit_check_both_small(bx, op_b, lhs, op_c, rhs) {
+                    bx.ins().brif(both_small, check_sh_blk, &[], slow_blk, &[]);
+                } else {
+                    bx.ins().jump(check_sh_blk, &[]);
+                }
+
+                bx.switch_to_block(check_sh_blk);
+                let sh = bx.ins().sshr_imm(rhs, 3);
+                // Unsigned `< 58` rejects negative shifts and wide shifts (`>= 58`) to `slow_blk`.
+                let sh_ok = bx.ins().icmp_imm(IntCC::UnsignedLessThan, sh, 58);
+                bx.ins().brif(sh_ok, shift_blk, &[], slow_blk, &[]);
+
+                bx.switch_to_block(shift_blk);
+                if x == Opcode::BBsr as u8 {
+                    let lhs_u = bx.ins().sshr_imm(lhs, 3);
+                    let shifted_u = bx.ins().sshr(lhs_u, sh);
+                    let res = bx.ins().ishl_imm(shifted_u, 3);
+                    self.write_reg16(bx, dst, res);
+                    bx.ins().jump(cont_blk, &[]);
+                } else {
+                    let shifted = bx.ins().ishl(lhs, sh);
+                    let back = bx.ins().sshr(shifted, sh);
+                    let fits = bx.ins().icmp(IntCC::Equal, back, lhs);
+                    let ok_blk = bx.create_block();
+                    bx.ins().brif(fits, ok_blk, &[], slow_blk, &[]);
+                    bx.switch_to_block(ok_blk);
+                    self.write_reg16(bx, dst, shifted);
+                    bx.ins().jump(cont_blk, &[]);
+                }
+
+                bx.switch_to_block(slow_blk);
+                let packed = bx
+                    .ins()
+                    .iconst(types::I64, ((pc as i64) << 32) | (x as i64));
+                let raw_i = bx.ins().iconst(types::I64, insn.0 as i64);
+                let r = self.emit_callout(bx, OFF_H_BODY_BINOP, packed, raw_i);
+                self.emit_check_sentinel(bx, r, None);
+                self.write_reg16(bx, dst, r);
+                bx.ins().jump(cont_blk, &[]);
+
+                bx.switch_to_block(cont_blk);
                 false
             }
             x if x == Opcode::BNeg as u8 || x == Opcode::BBnot as u8 => {
                 self.inline_fast_ops += 1;
                 let dst = insn.reg_a16();
-                let arg = self.read_op16(bx, insn.op_b16());
-                let tag = bx.ins().band_imm(arg, TAG_MASK as i64);
-                let is_sm = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64);
+                let op_b = insn.op_b16();
+                let arg = self.read_op16(bx, op_b);
+                if x == Opcode::BBnot as u8 && self.op_is_known_small(op_b) {
+                    let mask = bx.ins().iconst(types::I64, !7i64);
+                    let res = bx.ins().bxor(arg, mask);
+                    self.write_reg16(bx, dst, res);
+                    self.set_reg16_small(dst, true);
+                    return false;
+                }
                 let fast_blk = bx.create_block();
                 let slow_blk = bx.create_block();
                 let cont_blk = bx.create_block();
-                bx.ins().brif(is_sm, fast_blk, &[], slow_blk, &[]);
+                if self.op_is_known_small(op_b) {
+                    bx.ins().jump(fast_blk, &[]);
+                } else {
+                    let tag = bx.ins().band_imm(arg, TAG_MASK as i64);
+                    let is_sm = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64);
+                    bx.ins().brif(is_sm, fast_blk, &[], slow_blk, &[]);
+                }
 
                 bx.switch_to_block(fast_blk);
                 if x == Opcode::BBnot as u8 {
@@ -3966,6 +4762,305 @@ impl<'m> LowerState<'m> {
                     return true;
                 };
                 let guard_fail = (site.fail_pc != NO_FAIL_PC).then_some(site.fail_pc);
+                let inline_kind = self
+                    .module
+                    .bif_inline_kinds
+                    .get(site_idx as usize)
+                    .copied()
+                    .unwrap_or(InlineBifKind::None);
+                if inline_kind != InlineBifKind::None {
+                    self.inline_fast_ops += 1;
+                    let emit_slow = |this: &mut Self, bx: &mut FunctionBuilder<'_>, cont: Block| {
+                        let a = bx.ins().iconst(types::I64, site_idx as i64);
+                        let b = bx.ins().iconst(types::I64, pc as i64);
+                        let r = this.emit_callout(bx, OFF_H_CALL_BIF, a, b);
+                        this.emit_check_sentinel(bx, r, guard_fail);
+                        this.write_reg16(bx, site.dst, r);
+                        bx.ins().jump(cont, &[]);
+                    };
+                    match inline_kind {
+                        InlineBifKind::Self0 => {
+                            let pid = bx.ins().load(
+                                types::I64,
+                                MemFlags::trusted(),
+                                self.val_actor,
+                                OFF_ACTOR_PID,
+                            );
+                            self.write_reg16(bx, site.dst, pid);
+                            return false;
+                        }
+                        InlineBifKind::Node0 => {
+                            let node = bx.ins().load(
+                                types::I64,
+                                MemFlags::trusted(),
+                                self.val_ctx,
+                                OFF_CTX_LOCAL_NODE_ATOM,
+                            );
+                            let ok = bx
+                                .ins()
+                                .icmp_imm(IntCC::NotEqual, node, NON_VALUE_RAW as i64);
+                            let fast_blk = bx.create_block();
+                            let slow_blk = bx.create_block();
+                            let cont_blk = bx.create_block();
+                            bx.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
+                            bx.switch_to_block(fast_blk);
+                            self.write_reg16(bx, site.dst, node);
+                            bx.ins().jump(cont_blk, &[]);
+                            bx.switch_to_block(slow_blk);
+                            emit_slow(self, bx, cont_blk);
+                            bx.switch_to_block(cont_blk);
+                            return false;
+                        }
+                        InlineBifKind::Hd1 | InlineBifKind::Tl1 => {
+                            let arg = self.read_op16(bx, site.args[0]);
+                            let tag = bx.ins().band_imm(arg, TAG_MASK as i64);
+                            let is_cons = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_CONS as i64);
+                            let ok_blk = bx.create_block();
+                            let fail_blk = bx.create_block();
+                            let cont_blk = bx.create_block();
+                            bx.ins().brif(is_cons, ok_blk, &[], fail_blk, &[]);
+                            bx.switch_to_block(ok_blk);
+                            let ptr = self.resolve_direct_ptr(bx, arg);
+                            let off = if inline_kind == InlineBifKind::Hd1 {
+                                0
+                            } else {
+                                8
+                            };
+                            let val = bx.ins().load(types::I64, MemFlags::trusted(), ptr, off);
+                            self.write_reg16(bx, site.dst, val);
+                            bx.ins().jump(cont_blk, &[]);
+                            bx.switch_to_block(fail_blk);
+                            if let Some(fpc) = guard_fail {
+                                self.emit_jump_with_backedge_check(bx, pc, fpc);
+                            } else {
+                                emit_slow(self, bx, cont_blk);
+                            }
+                            bx.switch_to_block(cont_blk);
+                            return false;
+                        }
+                        InlineBifKind::TupleSize1 => {
+                            let arg = self.read_op16(bx, site.args[0]);
+                            let is_empty =
+                                bx.ins().icmp_imm(IntCC::Equal, arg, EMPTY_TUPLE_RAW as i64);
+                            let empty_blk = bx.create_block();
+                            let check_tup_blk = bx.create_block();
+                            let tup_blk = bx.create_block();
+                            let fail_blk = bx.create_block();
+                            let cont_blk = bx.create_block();
+                            bx.ins().brif(is_empty, empty_blk, &[], check_tup_blk, &[]);
+                            bx.switch_to_block(empty_blk);
+                            let z = bx.ins().iconst(types::I64, 0);
+                            self.write_reg16(bx, site.dst, z);
+                            bx.ins().jump(cont_blk, &[]);
+                            bx.switch_to_block(check_tup_blk);
+                            let tag = bx.ins().band_imm(arg, TAG_MASK as i64);
+                            let is_tup = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_TUPLE as i64);
+                            bx.ins().brif(is_tup, tup_blk, &[], fail_blk, &[]);
+                            bx.switch_to_block(tup_blk);
+                            let ptr = self.resolve_direct_ptr(bx, arg);
+                            let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                            let arity = bx.ins().ushr_imm(hdr, 15);
+                            let sm = bx.ins().ishl_imm(arity, 3);
+                            self.write_reg16(bx, site.dst, sm);
+                            bx.ins().jump(cont_blk, &[]);
+                            bx.switch_to_block(fail_blk);
+                            if let Some(fpc) = guard_fail {
+                                self.emit_jump_with_backedge_check(bx, pc, fpc);
+                            } else {
+                                emit_slow(self, bx, cont_blk);
+                            }
+                            bx.switch_to_block(cont_blk);
+                            self.set_reg16_small(site.dst, true);
+                            return false;
+                        }
+                        InlineBifKind::MapSize1 => {
+                            let arg = self.read_op16(bx, site.args[0]);
+                            let tag = bx.ins().band_imm(arg, TAG_MASK as i64);
+                            let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+                            let hdr_blk = bx.create_block();
+                            let flat_blk = bx.create_block();
+                            let hamt_chk_blk = bx.create_block();
+                            let hamt_blk = bx.create_block();
+                            let fail_blk = bx.create_block();
+                            let slow_blk = bx.create_block();
+                            let cont_blk = bx.create_block();
+                            bx.ins().brif(is_box, hdr_blk, &[], fail_blk, &[]);
+                            bx.switch_to_block(hdr_blk);
+                            let low5 = bx.ins().band_imm(arg, 0x1F);
+                            let not_det = bx.ins().icmp_imm(
+                                IntCC::NotEqual,
+                                low5,
+                                ((SPACE_DETACHED as i64) << 3) | (TAG_BOXED as i64),
+                            );
+                            let load_hdr_blk = bx.create_block();
+                            bx.ins().brif(not_det, load_hdr_blk, &[], slow_blk, &[]);
+                            bx.switch_to_block(load_hdr_blk);
+                            let ptr = self.resolve_direct_ptr(bx, arg);
+                            let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                            let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                            let is_flat = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLATMAP as i64);
+                            bx.ins().brif(is_flat, flat_blk, &[], hamt_chk_blk, &[]);
+                            bx.switch_to_block(flat_blk);
+                            let sz = bx.ins().ushr_imm(hdr, 15);
+                            let sm = bx.ins().ishl_imm(sz, 3);
+                            self.write_reg16(bx, site.dst, sm);
+                            bx.ins().jump(cont_blk, &[]);
+                            bx.switch_to_block(hamt_chk_blk);
+                            let is_hamt =
+                                bx.ins().icmp_imm(IntCC::Equal, sub, HDR_HAMT_NODE as i64);
+                            let is_head_bit = bx.ins().band_imm(hdr, HAMT_HEAD_BIT as i64);
+                            let is_head = bx.ins().icmp_imm(IntCC::NotEqual, is_head_bit, 0);
+                            let ok_hamt = bx.ins().band(is_hamt, is_head);
+                            bx.ins().brif(ok_hamt, hamt_blk, &[], fail_blk, &[]);
+                            bx.switch_to_block(hamt_blk);
+                            let hamt_sm = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 8);
+                            self.write_reg16(bx, site.dst, hamt_sm);
+                            bx.ins().jump(cont_blk, &[]);
+                            bx.switch_to_block(fail_blk);
+                            if let Some(fpc) = guard_fail {
+                                self.emit_jump_with_backedge_check(bx, pc, fpc);
+                            } else {
+                                bx.ins().jump(slow_blk, &[]);
+                            }
+                            bx.switch_to_block(slow_blk);
+                            emit_slow(self, bx, cont_blk);
+                            bx.switch_to_block(cont_blk);
+                            self.set_reg16_small(site.dst, true);
+                            return false;
+                        }
+                        InlineBifKind::ByteSize1 | InlineBifKind::BitSize1 => {
+                            let is_bits = inline_kind == InlineBifKind::BitSize1;
+                            let arg = self.read_op16(bx, site.args[0]);
+                            let tag = bx.ins().band_imm(arg, TAG_MASK as i64);
+                            let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+                            let det_chk_blk = bx.create_block();
+                            let hdr_blk = bx.create_block();
+                            let root_blk = bx.create_block();
+                            let sub_chk_blk = bx.create_block();
+                            let sub_blk = bx.create_block();
+                            let mc_chk_blk = bx.create_block();
+                            let mc_blk = bx.create_block();
+                            let fail_blk = bx.create_block();
+                            let slow_blk = bx.create_block();
+                            let cont_blk = bx.create_block();
+                            bx.ins().brif(is_box, det_chk_blk, &[], fail_blk, &[]);
+                            bx.switch_to_block(det_chk_blk);
+                            let low5 = bx.ins().band_imm(arg, 0x1F);
+                            let not_det = bx.ins().icmp_imm(
+                                IntCC::NotEqual,
+                                low5,
+                                ((SPACE_DETACHED as i64) << 3) | (TAG_BOXED as i64),
+                            );
+                            bx.ins().brif(not_det, hdr_blk, &[], slow_blk, &[]);
+                            bx.switch_to_block(hdr_blk);
+                            let ptr = self.resolve_direct_ptr(bx, arg);
+                            let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                            let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                            let is_hb = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_HEAP_BIN as i64);
+                            let is_rb = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_REFC_BIN as i64);
+                            let is_root = bx.ins().bor(is_hb, is_rb);
+                            bx.ins().brif(is_root, root_blk, &[], sub_chk_blk, &[]);
+                            bx.switch_to_block(root_blk);
+                            let byte_len = bx.ins().ushr_imm(hdr, 15);
+                            let root_sm = if is_bits {
+                                bx.ins().ishl_imm(byte_len, 6)
+                            } else {
+                                bx.ins().ishl_imm(byte_len, 3)
+                            };
+                            self.write_reg16(bx, site.dst, root_sm);
+                            bx.ins().jump(cont_blk, &[]);
+                            bx.switch_to_block(sub_chk_blk);
+                            let is_sub = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_SUB_BIN as i64);
+                            bx.ins().brif(is_sub, sub_blk, &[], mc_chk_blk, &[]);
+                            bx.switch_to_block(sub_blk);
+                            let s_bytes = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 24);
+                            let s_flags = bx.ins().ushr_imm(hdr, 7);
+                            let s_rem = bx.ins().band_imm(s_flags, 7);
+                            let sub_sm = if is_bits {
+                                let b8 = bx.ins().ishl_imm(s_bytes, 3);
+                                let total = bx.ins().iadd(b8, s_rem);
+                                bx.ins().ishl_imm(total, 3)
+                            } else {
+                                let has_rem = bx.ins().icmp_imm(IntCC::NotEqual, s_rem, 0);
+                                let add1 = bx.ins().uextend(types::I64, has_rem);
+                                let total = bx.ins().iadd(s_bytes, add1);
+                                bx.ins().ishl_imm(total, 3)
+                            };
+                            self.write_reg16(bx, site.dst, sub_sm);
+                            bx.ins().jump(cont_blk, &[]);
+                            bx.switch_to_block(mc_chk_blk);
+                            let is_mc = bx.ins().icmp_imm(IntCC::Equal, hdr, HDR_MATCH_CTX as i64);
+                            bx.ins().brif(is_mc, mc_blk, &[], fail_blk, &[]);
+                            bx.switch_to_block(mc_blk);
+                            let bit_off = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 16);
+                            let bit_lim = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 24);
+                            let rem = bx.ins().isub(bit_lim, bit_off);
+                            let mc_sm = if is_bits {
+                                bx.ins().ishl_imm(rem, 3)
+                            } else {
+                                let plus7 = bx.ins().iadd_imm(rem, 7);
+                                let b = bx.ins().ushr_imm(plus7, 3);
+                                bx.ins().ishl_imm(b, 3)
+                            };
+                            self.write_reg16(bx, site.dst, mc_sm);
+                            bx.ins().jump(cont_blk, &[]);
+                            bx.switch_to_block(fail_blk);
+                            if let Some(fpc) = guard_fail {
+                                self.emit_jump_with_backedge_check(bx, pc, fpc);
+                            } else {
+                                bx.ins().jump(slow_blk, &[]);
+                            }
+                            bx.switch_to_block(slow_blk);
+                            emit_slow(self, bx, cont_blk);
+                            bx.switch_to_block(cont_blk);
+                            self.set_reg16_small(site.dst, true);
+                            return false;
+                        }
+                        InlineBifKind::Element2 => {
+                            let idx_op = site.args[0];
+                            let idx_w = self.read_op16(bx, idx_op);
+                            let tup_w = self.read_op16(bx, site.args[1]);
+                            let tup_tag = bx.ins().band_imm(tup_w, TAG_MASK as i64);
+                            let is_tup = bx.ins().icmp_imm(IntCC::Equal, tup_tag, TAG_TUPLE as i64);
+                            let ok_types = if self.op_is_known_small(idx_op) {
+                                is_tup
+                            } else {
+                                let idx_tag = bx.ins().band_imm(idx_w, TAG_MASK as i64);
+                                let is_sm =
+                                    bx.ins().icmp_imm(IntCC::Equal, idx_tag, TAG_SMALL as i64);
+                                bx.ins().band(is_sm, is_tup)
+                            };
+                            let bounds_blk = bx.create_block();
+                            let load_blk = bx.create_block();
+                            let fail_blk = bx.create_block();
+                            let cont_blk = bx.create_block();
+                            bx.ins().brif(ok_types, bounds_blk, &[], fail_blk, &[]);
+                            bx.switch_to_block(bounds_blk);
+                            let idx_1 = bx.ins().sshr_imm(idx_w, 3);
+                            let idx_0 = bx.ins().iadd_imm(idx_1, -1);
+                            let ptr = self.resolve_direct_ptr(bx, tup_w);
+                            let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                            let arity = bx.ins().ushr_imm(hdr, 15);
+                            let in_b = bx.ins().icmp(IntCC::UnsignedLessThan, idx_0, arity);
+                            bx.ins().brif(in_b, load_blk, &[], fail_blk, &[]);
+                            bx.switch_to_block(load_blk);
+                            let byte_off = bx.ins().ishl_imm(idx_1, 3);
+                            let elem_ptr = bx.ins().iadd(ptr, byte_off);
+                            let elem = bx.ins().load(types::I64, MemFlags::trusted(), elem_ptr, 0);
+                            self.write_reg16(bx, site.dst, elem);
+                            bx.ins().jump(cont_blk, &[]);
+                            bx.switch_to_block(fail_blk);
+                            if let Some(fpc) = guard_fail {
+                                self.emit_jump_with_backedge_check(bx, pc, fpc);
+                            } else {
+                                emit_slow(self, bx, cont_blk);
+                            }
+                            bx.switch_to_block(cont_blk);
+                            return false;
+                        }
+                        InlineBifKind::None => unreachable!(),
+                    }
+                }
                 let a = bx.ins().iconst(types::I64, site_idx as i64);
                 let b = bx.ins().iconst(types::I64, pc as i64);
                 let r = self.emit_callout(bx, OFF_H_CALL_BIF, a, b);
@@ -4050,23 +5145,30 @@ impl<'m> LowerState<'m> {
                 false
             }
             x if x == Opcode::BGetMapElements as u8 => {
-                // Inline `MapKeyIC` (`decode_ic`) fast path for 1-key atom struct/FlatMap lookup!
+                // Multi-key (`1..=8`) inline `MapKeyIC` fast path for atom-key `FlatMap`s, plus
+                // zero-`with_synced_env` `rt_map_get` loop for general multi-key lookups!
                 let desc_opt = self.module.map_ops.get(insn.imm_u32() as usize);
-                let single_atom_ic = desc_opt.and_then(|d| {
-                    if d.entries.len() == 1 {
-                        let (k_op, dst_u16, ic_idx) = d.entries[0];
-                        if k_op.kind() == Op16::KIND_LIT14
-                            && let Some(&kw) =
-                                self.module.root_literals.get(k_op.payload_u16() as usize)
-                            && kw.is_atom()
-                        {
-                            return Some((Reg16(dst_u16), ic_idx as usize, kw));
+                let atom_ic_entries: Option<Vec<(Reg16, usize, RawWord)>> =
+                    desc_opt.and_then(|d| {
+                        if d.entries.is_empty() || d.entries.len() > 8 {
+                            return None;
                         }
-                    }
-                    None
-                });
+                        let mut out = Vec::with_capacity(d.entries.len());
+                        for &(k_op, dst_u16, ic_idx) in &*d.entries {
+                            if k_op.kind() == Op16::KIND_LIT14
+                                && let Some(&kw) =
+                                    self.module.root_literals.get(k_op.payload_u16() as usize)
+                                && kw.is_atom()
+                            {
+                                out.push((Reg16(dst_u16), ic_idx as usize, kw));
+                            } else {
+                                return None;
+                            }
+                        }
+                        Some(out)
+                    });
 
-                if let Some((dst_reg, ic_idx, expected_kw)) = single_atom_ic {
+                if let Some(entries) = atom_ic_entries {
                     self.inline_fast_ops += 1;
                     let map_w = self.read_op16(bx, insn.op_a16());
                     let tag = bx.ins().band_imm(map_w, TAG_MASK as i64);
@@ -4091,35 +5193,118 @@ impl<'m> LowerState<'m> {
                         self.val_ctx,
                         OFF_CTX_IC_TABLE_PTR,
                     );
-                    let ic32 = bx
-                        .ins()
-                        .uload32(MemFlags::trusted(), ic_base, (ic_idx * 4) as i32);
-                    let ic_shr = bx.ins().ushr_imm(ic32, 2);
-                    let ic_masked = bx.ins().band_imm(ic_shr, !7i64);
-                    let expected_kt = bx.ins().bxor_imm(ic_masked, 0x1C);
                     let actual_kt = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 8);
-                    let nz_ic = bx.ins().icmp_imm(IntCC::NotEqual, ic32, 0);
-                    let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
-                    let hit = bx.ins().band(nz_ic, kt_eq);
-                    let hit_blk = bx.create_block();
-                    bx.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
-
-                    bx.switch_to_block(hit_blk);
-                    let val_idx = bx.ins().band_imm(ic32, 0x1F);
-                    let val_off = bx.ins().ishl_imm(val_idx, 3);
                     let kt_ptr = self.resolve_direct_ptr(bx, actual_kt);
-                    let key_ptr = bx.ins().iadd(kt_ptr, val_off);
-                    let actual_key = bx.ins().load(types::I64, MemFlags::trusted(), key_ptr, 8);
-                    let key_ok = bx
-                        .ins()
-                        .icmp_imm(IntCC::Equal, actual_key, expected_kw.0 as i64);
-                    let store_blk = bx.create_block();
-                    bx.ins().brif(key_ok, store_blk, &[], slow_blk, &[]);
+                    let mut fetched = Vec::with_capacity(entries.len());
 
-                    bx.switch_to_block(store_blk);
-                    let val_ptr = bx.ins().iadd(obj_ptr, val_off);
-                    let hit_val = bx.ins().load(types::I64, MemFlags::trusted(), val_ptr, 16);
-                    self.write_reg16(bx, dst_reg, hit_val);
+                    for (dst_reg, ic_idx, expected_kw) in entries {
+                        let ic32 =
+                            bx.ins()
+                                .uload32(MemFlags::trusted(), ic_base, (ic_idx * 4) as i32);
+                        let ic_shr = bx.ins().ushr_imm(ic32, 2);
+                        let ic_masked = bx.ins().band_imm(ic_shr, !7i64);
+                        let expected_kt = bx.ins().bxor_imm(ic_masked, 0x1C);
+                        let nz_ic = bx.ins().icmp_imm(IntCC::NotEqual, ic32, 0);
+                        let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
+                        let hit = bx.ins().band(nz_ic, kt_eq);
+                        let hit_blk = bx.create_block();
+                        bx.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
+
+                        bx.switch_to_block(hit_blk);
+                        let val_idx = bx.ins().band_imm(ic32, 0x1F);
+                        let val_off = bx.ins().ishl_imm(val_idx, 3);
+                        let key_ptr = bx.ins().iadd(kt_ptr, val_off);
+                        let actual_key = bx.ins().load(types::I64, MemFlags::trusted(), key_ptr, 8);
+                        let key_ok =
+                            bx.ins()
+                                .icmp_imm(IntCC::Equal, actual_key, expected_kw.0 as i64);
+                        let next_blk = bx.create_block();
+                        bx.ins().brif(key_ok, next_blk, &[], slow_blk, &[]);
+
+                        bx.switch_to_block(next_blk);
+                        let val_ptr = bx.ins().iadd(obj_ptr, val_off);
+                        let hit_val = bx.ins().load(types::I64, MemFlags::trusted(), val_ptr, 16);
+                        fetched.push((dst_reg, hit_val));
+                    }
+
+                    // Store destinations only after ALL keys matched so misses never clobber regs.
+                    for (dst_reg, hit_val) in fetched {
+                        self.write_reg16(bx, dst_reg, hit_val);
+                    }
+                    bx.ins().jump(cont_blk, &[]);
+
+                    bx.switch_to_block(slow_blk);
+                    let a = bx.ins().iconst(types::I64, pc as i64);
+                    let b = bx.ins().iconst(types::I64, insn.0 as i64);
+                    let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
+                    self.emit_check_sentinel(bx, r, None);
+                    bx.ins().jump(cont_blk, &[]);
+
+                    bx.switch_to_block(cont_blk);
+                    false
+                } else if let Some(desc) = desc_opt
+                    && desc.fail_pc != NO_FAIL_PC
+                    && !desc.entries.is_empty()
+                    && desc.entries.len() <= 8
+                {
+                    // Multi-key / non-atom `BGetMapElements` via direct `rt_map_get` loop.
+                    self.inline_fast_ops += 1;
+                    let fail_pc = desc.fail_pc;
+                    let pairs: Vec<(Op16, Reg16)> = desc
+                        .entries
+                        .iter()
+                        .map(|&(k_op, dst_u16, _)| (k_op, Reg16(dst_u16)))
+                        .collect();
+                    let map_w = self.read_op16(bx, insn.op_a16());
+                    let key_vals: Vec<(Value, Reg16)> = pairs
+                        .into_iter()
+                        .map(|(k_op, dst_reg)| (self.read_op16(bx, k_op), dst_reg))
+                        .collect();
+                    let mut fetched = Vec::with_capacity(key_vals.len());
+                    for (key_w, dst_reg) in key_vals {
+                        let val = self.emit_callout(bx, OFF_H_MAP_GET, map_w, key_w);
+                        let found = bx
+                            .ins()
+                            .icmp_imm(IntCC::NotEqual, val, NON_VALUE_RAW as i64);
+                        let next_blk = bx.create_block();
+                        self.emit_branch_with_backedge_check(bx, found, pc, next_blk, fail_pc);
+                        bx.switch_to_block(next_blk);
+                        fetched.push((dst_reg, val));
+                    }
+                    for (dst_reg, val) in fetched {
+                        self.write_reg16(bx, dst_reg, val);
+                    }
+                    false
+                } else {
+                    let a = bx.ins().iconst(types::I64, pc as i64);
+                    let b = bx.ins().iconst(types::I64, insn.0 as i64);
+                    let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
+                    self.emit_check_sentinel(bx, r, None);
+                    false
+                }
+            }
+            x if x == Opcode::BPutMapExact as u8 => {
+                let desc_idx = insn.imm_u32() as usize;
+                if self
+                    .module
+                    .map_ops
+                    .get(desc_idx)
+                    .is_some_and(|d| d.entries.len() == 1)
+                {
+                    self.inline_fast_ops += 1;
+                    let d_arg = bx.ins().iconst(types::I64, desc_idx as i64);
+                    let z_arg = bx.ins().iconst(types::I64, 0);
+                    let fast_res = self.emit_callout(bx, OFF_H_PUT_MAP_EXACT_1, d_arg, z_arg);
+                    let ok = bx
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, fast_res, NON_VALUE_RAW as i64);
+                    let ok_blk = bx.create_block();
+                    let slow_blk = bx.create_block();
+                    let cont_blk = bx.create_block();
+                    bx.ins().brif(ok, ok_blk, &[], slow_blk, &[]);
+
+                    bx.switch_to_block(ok_blk);
+                    self.write_reg16(bx, insn.reg_a16(), fast_res);
                     bx.ins().jump(cont_blk, &[]);
 
                     bx.switch_to_block(slow_blk);
@@ -4598,12 +5783,7 @@ impl<'m> LowerState<'m> {
                     self.val_ctx,
                     OFF_CTX_CALL_DEPTH,
                 );
-                let ydepth = bx.ins().load(
-                    types::I32,
-                    MemFlags::trusted(),
-                    self.val_actor,
-                    OFF_ACTOR_Y_TOP,
-                );
+                let ydepth = bx.use_var(self.var_y_top);
                 bx.ins()
                     .store(MemFlags::trusted(), kind8, kf_ptr, OFF_KF_KIND);
                 bx.ins()
@@ -4815,6 +5995,7 @@ impl<'m> LowerState<'m> {
                 bx.ins().jump(cont_blk, &[]);
 
                 bx.switch_to_block(cont_blk);
+                self.set_reg16_small(insn.reg_a16(), true);
                 false
             }
             x if x == Opcode::BBsSetPos as u8 => {
@@ -4941,6 +6122,98 @@ impl<'m> LowerState<'m> {
                 self.emit_check_sentinel(bx, r, None);
                 bx.ins().jump(pass_blk, &[]);
                 true
+            }
+            x if x == Opcode::BBsGeneral as u8 => {
+                let skip_info = self
+                    .module
+                    .bs_generals
+                    .get(insn.imm_u32() as usize)
+                    .and_then(|d| {
+                        if let BsGeneralOp::Skip {
+                            ctx,
+                            size_units,
+                            unit,
+                        } = d.op
+                        {
+                            Some((d.fail_pc, ctx, size_units, unit))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((fail_pc, ctx_op, size_op, unit)) = skip_info {
+                    self.inline_fast_ops += 1;
+                    let mc = self.read_op16(bx, ctx_op);
+                    let sz_w = self.read_op16(bx, size_op);
+                    let low5 = bx.ins().band_imm(mc, 0x17);
+                    let is_yo = bx.ins().icmp_imm(IntCC::Equal, low5, TAG_BOXED as i64);
+                    let non_neg = bx.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, sz_w, 0);
+                    let sane_cap =
+                        bx.ins()
+                            .icmp_imm(IntCC::UnsignedLessThanOrEqual, sz_w, 1i64 << 48);
+                    let sz_range_ok = bx.ins().band(non_neg, sane_cap);
+                    let pre_ok = if self.op_is_known_small(size_op) {
+                        bx.ins().band(is_yo, sz_range_ok)
+                    } else {
+                        let sz_tag = bx.ins().band_imm(sz_w, TAG_MASK as i64);
+                        let is_sm = bx.ins().icmp_imm(IntCC::Equal, sz_tag, TAG_SMALL as i64);
+                        let sz_ok = bx.ins().band(is_sm, sz_range_ok);
+                        bx.ins().band(is_yo, sz_ok)
+                    };
+                    let hdr_blk = bx.create_block();
+                    let skip_blk = bx.create_block();
+                    let store_blk = bx.create_block();
+                    let slow_blk = bx.create_block();
+                    let cont_blk = bx.create_block();
+                    bx.ins().brif(pre_ok, hdr_blk, &[], slow_blk, &[]);
+
+                    bx.switch_to_block(hdr_blk);
+                    let ptr = self.resolve_direct_ptr(bx, mc);
+                    let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                    let is_mc = bx.ins().icmp_imm(IntCC::Equal, hdr, HDR_MATCH_CTX as i64);
+                    bx.ins().brif(is_mc, skip_blk, &[], slow_blk, &[]);
+
+                    bx.switch_to_block(skip_blk);
+                    let skip_bits = if unit == 8 {
+                        sz_w
+                    } else if unit == 1 {
+                        bx.ins().ushr_imm(sz_w, 3)
+                    } else {
+                        let sz_u = bx.ins().ushr_imm(sz_w, 3);
+                        bx.ins().imul_imm(sz_u, unit as i64)
+                    };
+                    let bit_off = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 16);
+                    let bit_lim = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 24);
+                    let rem = bx.ins().isub(bit_lim, bit_off);
+                    let fits = bx
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThanOrEqual, rem, skip_bits);
+                    if fail_pc != NO_FAIL_PC {
+                        self.emit_branch_with_backedge_check(bx, fits, pc, store_blk, fail_pc);
+                    } else {
+                        bx.ins().brif(fits, store_blk, &[], slow_blk, &[]);
+                    }
+
+                    bx.switch_to_block(store_blk);
+                    let new_off = bx.ins().iadd(bit_off, skip_bits);
+                    bx.ins().store(MemFlags::trusted(), new_off, ptr, 16);
+                    bx.ins().jump(cont_blk, &[]);
+
+                    bx.switch_to_block(slow_blk);
+                    let a = bx.ins().iconst(types::I64, pc as i64);
+                    let b = bx.ins().iconst(types::I64, insn.0 as i64);
+                    let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
+                    self.emit_check_sentinel(bx, r, None);
+                    bx.ins().jump(cont_blk, &[]);
+
+                    bx.switch_to_block(cont_blk);
+                    false
+                } else {
+                    let a = bx.ins().iconst(types::I64, pc as i64);
+                    let b = bx.ins().iconst(types::I64, insn.0 as i64);
+                    let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
+                    self.emit_check_sentinel(bx, r, None);
+                    false
+                }
             }
             x if x == Opcode::BNop as u8 && insn.flags_u8() == 0 => {
                 self.inline_fast_ops += 1;
