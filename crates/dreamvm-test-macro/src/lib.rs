@@ -1,44 +1,50 @@
 //! Remove repeated VM setup from synchronous DREAM tests.
 //!
 //! `#[dreamvm_test::test]` is an attribute re-exported by the `dreamvm-test`
-//! crate. Each annotated test receives a fresh, minimal `dreamvm_test::Vm` and
-//! runs as an ordinary `#[test]`, so a suite of self-contained fixture tests
-//! does not repeat the same construction in every body.
+//! crate. Each annotated test receives a fresh `&mut Vm`, `&mut LiveVm`, or
+//! `&mut SimVm` and runs as an ordinary `#[test]`, so a suite does not repeat
+//! the same VM construction or deterministic seed loop in every body.
 //!
 //! # Quick start
 //!
 //! ```ignore
-//! use dreamvm_test::{Term, Vm};
+//! use dreamvm_test::{LiveVm, OwnedTerm, SimVm, Vm};
 //!
 //! #[dreamvm_test::test]
-//! fn my_test(vm: &mut Vm) {
+//! fn minimal_fixture(vm: &mut Vm) {
 //!     vm.load_beam(BYTES).unwrap();
-//!     assert_eq!(vm.call("m", "f", &[]).unwrap(), Term::from(42i64));
+//!     let out = vm.call("m", "f", &[]).unwrap();
+//!     assert_eq!(vm.decode::<i64>(&out).unwrap(), 42);
+//! }
+//!
+//! #[dreamvm_test::test(otp)]
+//! fn with_otp_code_path(vm: &mut LiveVm) -> Result<(), dreamvm_test::TestVmError> {
+//!     let sum = vm.eval_erl("lists:sum([20, 22]).", std::time::Duration::from_secs(2))?;
+//!     assert_eq!(sum.decode::<i64>()?, 42);
+//!     Ok(())
+//! }
+//!
+//! #[dreamvm_test::test(sim, schedulers = 4, seeds = 8)]
+//! fn schedule_invariant(sim: &mut SimVm) -> i64 {
+//!     sim.load_beam(BYTES).unwrap();
+//!     sim.call::<i64, i64>("m", "f", &[16], 10_000).unwrap()
 //! }
 //! ```
 //!
-//! # Background
+//! # Supported options
 //!
-//! A proc-macro attribute cannot share types with the crate it targets, so the
-//! generated code refers to `dreamvm_test` by absolute path and resolves in the
-//! consumer. The expansion wraps the original body in a call to
-//! `dreamvm_test::Vm::boot_test`, which constructs the VM with `Vm::new()`:
-//!
-//! ```ignore
-//! #[test]
-//! fn my_test() {
-//!     ::dreamvm_test::Vm::boot_test(|vm| {
-//!         vm.load_beam(BYTES).unwrap();
-//!         assert_eq!(vm.call("m", "f", &[]).unwrap(), Term::from(42i64));
-//!     })
-//! }
-//! ```
-//!
-//! The resulting VM is minimal: it has no OTP or Elixir code path. The
-//! attribute takes no arguments, and the annotated function must be synchronous
-//! and take exactly one simple `&mut Vm` binding (`&mut Vm` or a qualified path
-//! such as `&mut dreamvm_test::Vm`). Invalid signatures produce a spanned error
-//! rather than a silent rewrite.
+//! - No arguments: minimal runtime (`Vm::new()`, `LiveVm::new()`, or default
+//!   simulated schedulers and seeds on `SimVm`).
+//! - `otp`: discovered OTP code path (`Vm::boot_test_otp` /
+//!   `LiveVm::boot_test_otp`).
+//! - `elixir`: discovered OTP and Elixir code path (`Vm::boot_test_elixir` /
+//!   `LiveVm::boot_test_elixir`).
+//! - `embedded_otp` / `embedded_elixir`: hermetic embedded archive constructors
+//!   (when enabled by the consumer's `dreamvm-test` features).
+//! - `sim`, `schedulers = N`, `seeds = K`: deterministic multi-seed execution
+//!   on `&mut SimVm`. Return `()` for assertion-only bodies, any
+//!   `T: PartialEq + Debug` to assert cross-seed value equality, or
+//!   `Result<T, E>` to propagate errors and assert cross-seed equality on `Ok`.
 //!
 //! # Main entry points
 //!
@@ -47,47 +53,180 @@
 //! # Related crates
 //!
 //! - `dreamvm-test`: re-exports this attribute as `dreamvm_test::test` and
-//!   provides the `Vm`, `Term`, and fixture infrastructure the generated test
-//!   drives.
+//!   provides the `Vm`, `LiveVm`, `SimVm`, and fixture infrastructure the
+//!   generated test drives.
 //!
 //! # Limitations
 //!
 //! This is a compile-time proc-macro crate: it owns syntax parsing, signature
 //! validation, and expansion. VM behavior, fixtures, OTP discovery, and test
-//! error reporting belong to `dreamvm-test`. Use a normal `#[test]` when a test
-//! needs a different VM constructor, an async body, or arguments the attribute
-//! does not carry.
+//! error reporting belong to `dreamvm-test`. Use a normal `#[test]` (or
+//! `#[tokio::test]`) when a test needs an async body or custom construction.
 
 use proc_macro::TokenStream;
+use proc_macro2::Span;
 use quote::quote;
-use syn::{FnArg, ItemFn, Pat, Type, parse_macro_input, spanned::Spanned};
+use syn::parse::{Parse, ParseStream};
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
+use syn::{
+    FnArg, GenericArgument, Ident, ItemFn, LitInt, Pat, PathArguments, ReturnType, Token, Type,
+    parse_macro_input,
+};
 
-/// Give a synchronous test function a fresh, minimal `&mut dreamvm_test::Vm`.
+const DEFAULT_SIM_SCHEDULERS: usize = 4;
+const DEFAULT_SIM_SEEDS: usize = 4;
+
+/// Give a synchronous test function a fresh `&mut Vm`, `&mut LiveVm`, or
+/// multi-seed `&mut SimVm`.
 ///
-/// The generated test calls `dreamvm_test::Vm::new()`. It does not discover an
-/// OTP or Elixir installation. The annotated function must take exactly one
-/// simple VM binding and the attribute takes no arguments.
+/// Supports optional environment and simulation selectors:
 ///
-/// See the crate-level example for the generated shape.
+/// - `#[dreamvm_test::test]` on `&mut Vm`, `&mut LiveVm`, or `&mut SimVm`
+/// - `#[dreamvm_test::test(otp)]` on `&mut Vm` or `&mut LiveVm`
+/// - `#[dreamvm_test::test(elixir)]` on `&mut Vm` or `&mut LiveVm`
+/// - `#[dreamvm_test::test(embedded_otp)]` / `#[dreamvm_test::test(embedded_elixir)]`
+///   on `&mut Vm` or `&mut LiveVm`
+/// - `#[dreamvm_test::test(sim)]`, `#[dreamvm_test::test(sim, schedulers = N, seeds = K)]`
+///   (or `schedulers = N` / `seeds = K` directly) on `&mut SimVm`
+///
+/// Invalid parameter types, incompatible options, zero counts, or unsupported
+/// function modifiers produce spanned compile errors.
 #[proc_macro_attribute]
 pub fn test(attr: TokenStream, item: TokenStream) -> TokenStream {
-    if !attr.is_empty() {
-        let msg = "#[dreamvm_test::test] takes no arguments";
-        let span = proc_macro2::TokenStream::from(attr).span();
-        return syn::Error::new(span, msg).to_compile_error().into();
-    }
-
+    let args = parse_macro_input!(attr as TestArgs);
     let func = parse_macro_input!(item as ItemFn);
-    expand(func)
+    expand(args, func)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
 
-fn expand(func: ItemFn) -> Result<proc_macro2::TokenStream, syn::Error> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnvMode {
+    Otp,
+    Elixir,
+    EmbeddedOtp,
+    EmbeddedElixir,
+    Sim,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetKind {
+    Vm,
+    LiveVm,
+    SimVm,
+}
+
+#[derive(Debug, Default)]
+struct TestArgs {
+    mode: Option<(EnvMode, Span)>,
+    schedulers: Option<(usize, Span)>,
+    seeds: Option<(usize, Span)>,
+}
+
+enum TestArgItem {
+    Mode(EnvMode, Span),
+    Schedulers(usize, Span),
+    Seeds(usize, Span),
+}
+
+impl Parse for TestArgItem {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let ident: Ident = input.parse()?;
+        let name = ident.to_string();
+        if input.peek(Token![=]) {
+            let _eq: Token![=] = input.parse()?;
+            let lit: LitInt = input.parse()?;
+            let value = lit.base10_parse::<usize>().map_err(|_| {
+                syn::Error::new(
+                    lit.span(),
+                    format!("`{name}` expects a positive integer literal"),
+                )
+            })?;
+            if value == 0 {
+                return Err(syn::Error::new(
+                    lit.span(),
+                    format!("`{name}` must be at least 1"),
+                ));
+            }
+            match name.as_str() {
+                "schedulers" => Ok(Self::Schedulers(value, ident.span())),
+                "seeds" => Ok(Self::Seeds(value, ident.span())),
+                _ => Err(syn::Error::new(
+                    ident.span(),
+                    format!(
+                        "unknown #[dreamvm_test::test] key `{name}`; expected `schedulers` or `seeds`"
+                    ),
+                )),
+            }
+        } else {
+            let mode = match name.as_str() {
+                "otp" => EnvMode::Otp,
+                "elixir" => EnvMode::Elixir,
+                "embedded_otp" => EnvMode::EmbeddedOtp,
+                "embedded_elixir" => EnvMode::EmbeddedElixir,
+                "sim" => EnvMode::Sim,
+                _ => {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        format!(
+                            "unknown #[dreamvm_test::test] option `{name}`; expected one of \
+                             `otp`, `elixir`, `embedded_otp`, `embedded_elixir`, `sim`, \
+                             `schedulers = N`, or `seeds = K`"
+                        ),
+                    ));
+                }
+            };
+            Ok(Self::Mode(mode, ident.span()))
+        }
+    }
+}
+
+impl Parse for TestArgs {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let mut args = Self::default();
+        if input.is_empty() {
+            return Ok(args);
+        }
+        let items = Punctuated::<TestArgItem, Token![,]>::parse_terminated(input)?;
+        for item in items {
+            match item {
+                TestArgItem::Mode(mode, span) => {
+                    if args.mode.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "#[dreamvm_test::test] accepts at most one environment or mode selector",
+                        ));
+                    }
+                    args.mode = Some((mode, span));
+                }
+                TestArgItem::Schedulers(value, span) => {
+                    if args.schedulers.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "duplicate `schedulers` option in #[dreamvm_test::test]",
+                        ));
+                    }
+                    args.schedulers = Some((value, span));
+                }
+                TestArgItem::Seeds(value, span) => {
+                    if args.seeds.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "duplicate `seeds` option in #[dreamvm_test::test]",
+                        ));
+                    }
+                    args.seeds = Some((value, span));
+                }
+            }
+        }
+        Ok(args)
+    }
+}
+
+fn expand(args: TestArgs, func: ItemFn) -> Result<proc_macro2::TokenStream, syn::Error> {
     let sig = &func.sig;
 
-    // The expanded body runs on the standard test thread; async test fns need a
-    // runtime the facade does not own, so reject them with a clear message.
     if sig.asyncness.is_some() {
         return Err(syn::Error::new(
             sig.fn_token.span(),
@@ -109,13 +248,12 @@ fn expand(func: ItemFn) -> Result<proc_macro2::TokenStream, syn::Error> {
         ));
     }
 
-    // Exactly one parameter, the VM binding. The return type, body, attributes,
-    // and visibility are preserved verbatim.
-    let vm_pat = match sig.inputs.len() {
+    let (target, vm_pat, vm_ty) = match sig.inputs.len() {
         1 => match &sig.inputs[0] {
             FnArg::Typed(pat) => {
-                validate_vm_type(&pat.ty)?;
-                match &*pat.pat {
+                let target = classify_vm_type(&pat.ty)?;
+                let ty = (*pat.ty).clone();
+                let pat = match &*pat.pat {
                     Pat::Ident(_) | Pat::Wild(_) => (*pat.pat).clone(),
                     other => {
                         return Err(syn::Error::new(
@@ -124,7 +262,8 @@ fn expand(func: ItemFn) -> Result<proc_macro2::TokenStream, syn::Error> {
                              `fn t(vm: &mut Vm)`",
                         ));
                     }
-                }
+                };
+                (target, pat, ty)
             }
             FnArg::Receiver(recv) => {
                 return Err(syn::Error::new(
@@ -136,8 +275,8 @@ fn expand(func: ItemFn) -> Result<proc_macro2::TokenStream, syn::Error> {
         _ => {
             return Err(syn::Error::new(
                 sig.paren_token.span.join(),
-                "#[dreamvm_test::test] wants exactly one parameter: the VM, \
-                 e.g. `fn t(vm: &mut Vm)`",
+                "#[dreamvm_test::test] wants exactly one parameter: `&mut Vm`, \
+                 `&mut LiveVm`, or `&mut SimVm`",
             ));
         }
     };
@@ -148,16 +287,145 @@ fn expand(func: ItemFn) -> Result<proc_macro2::TokenStream, syn::Error> {
     let output = &sig.output;
     let block = &func.block;
 
-    Ok(quote! {
-        #[test]
-        #(#attrs)*
-        #vis fn #ident() #output {
-            ::dreamvm_test::Vm::boot_test(|#vm_pat| #block)
+    match target {
+        TargetKind::Vm | TargetKind::LiveVm => {
+            if let Some((_, span)) = args.schedulers {
+                return Err(syn::Error::new(
+                    span,
+                    "`schedulers` is only valid with a `&mut SimVm` parameter",
+                ));
+            }
+            if let Some((_, span)) = args.seeds {
+                return Err(syn::Error::new(
+                    span,
+                    "`seeds` is only valid with a `&mut SimVm` parameter",
+                ));
+            }
+            let boot_fn = match args.mode {
+                None => quote! { boot_test },
+                Some((EnvMode::Otp, _)) => quote! { boot_test_otp },
+                Some((EnvMode::Elixir, _)) => quote! { boot_test_elixir },
+                Some((EnvMode::EmbeddedOtp, _)) => quote! { boot_test_embedded_otp },
+                Some((EnvMode::EmbeddedElixir, _)) => quote! { boot_test_embedded_elixir },
+                Some((EnvMode::Sim, span)) => {
+                    return Err(syn::Error::new(
+                        span,
+                        "`sim` requires a `&mut SimVm` parameter",
+                    ));
+                }
+            };
+            let target_type = match target {
+                TargetKind::Vm => quote! { Vm },
+                TargetKind::LiveVm => quote! { LiveVm },
+                TargetKind::SimVm => unreachable!(),
+            };
+            Ok(quote! {
+                #[test]
+                #(#attrs)*
+                #vis fn #ident() #output {
+                    ::dreamvm_test::#target_type::#boot_fn(|#vm_pat: #vm_ty| #block)
+                }
+            })
         }
-    })
+        TargetKind::SimVm => {
+            if let Some((mode, span)) = args.mode
+                && mode != EnvMode::Sim
+            {
+                return Err(syn::Error::new(
+                    span,
+                    "OTP/Elixir environment selectors are not supported with `&mut SimVm`; \
+                     use `&mut Vm` or `&mut LiveVm`, or use `sim` with `&mut SimVm`",
+                ));
+            }
+            let schedulers = args.schedulers.map_or(DEFAULT_SIM_SCHEDULERS, |(n, _)| n);
+            let seeds = args.seeds.map_or(DEFAULT_SIM_SEEDS, |(n, _)| n);
+
+            match classify_sim_return(output) {
+                SimReturn::Unit => Ok(quote! {
+                    #[test]
+                    #(#attrs)*
+                    #vis fn #ident() {
+                        ::dreamvm_test::SimVm::boot_test(#schedulers, #seeds, |#vm_pat: #vm_ty| #block)
+                    }
+                }),
+                SimReturn::Value(ty) => Ok(quote! {
+                    #[test]
+                    #(#attrs)*
+                    #vis fn #ident() {
+                        let _ = ::dreamvm_test::SimVm::boot_test_value(
+                            #schedulers,
+                            #seeds,
+                            |#vm_pat: #vm_ty| -> #ty #block,
+                        );
+                    }
+                }),
+                SimReturn::ResultWithErr(ty, err_ty) => Ok(quote! {
+                    #[test]
+                    #(#attrs)*
+                    #vis fn #ident() -> ::std::result::Result<(), #err_ty> {
+                        ::dreamvm_test::SimVm::boot_test_result(
+                            #schedulers,
+                            #seeds,
+                            |#vm_pat: #vm_ty| -> #ty #block,
+                        )
+                    }
+                }),
+                SimReturn::ResultAlias(ty) => Ok(quote! {
+                    #[test]
+                    #(#attrs)*
+                    #vis fn #ident() {
+                        ::dreamvm_test::SimVm::boot_test_result(
+                            #schedulers,
+                            #seeds,
+                            |#vm_pat: #vm_ty| -> #ty #block,
+                        )
+                        .expect("simulated test returned Err");
+                    }
+                }),
+            }
+        }
+    }
 }
 
-fn validate_vm_type(ty: &Type) -> Result<(), syn::Error> {
+enum SimReturn<'a> {
+    Unit,
+    Value(&'a Type),
+    ResultWithErr(&'a Type, &'a Type),
+    ResultAlias(&'a Type),
+}
+
+fn classify_sim_return(output: &ReturnType) -> SimReturn<'_> {
+    let ReturnType::Type(_, ty) = output else {
+        return SimReturn::Unit;
+    };
+    if let Type::Tuple(tuple) = ty.as_ref()
+        && tuple.elems.is_empty()
+    {
+        return SimReturn::Unit;
+    }
+    if let Type::Path(path) = ty.as_ref()
+        && let Some(last) = path.path.segments.last()
+        && last.ident == "Result"
+    {
+        if let PathArguments::AngleBracketed(ref angle) = last.arguments {
+            let type_args: Vec<&Type> = angle
+                .args
+                .iter()
+                .filter_map(|arg| match arg {
+                    GenericArgument::Type(ty) => Some(ty),
+                    _ => None,
+                })
+                .collect();
+            if type_args.len() == 2 {
+                return SimReturn::ResultWithErr(ty.as_ref(), type_args[1]);
+            }
+        }
+        return SimReturn::ResultAlias(ty.as_ref());
+    }
+    SimReturn::Value(ty.as_ref())
+}
+
+fn classify_vm_type(ty: &Type) -> Result<TargetKind, syn::Error> {
     let Type::Reference(reference) = ty else {
         return Err(vm_type_error(ty));
     };
@@ -170,32 +438,201 @@ fn validate_vm_type(ty: &Type) -> Result<(), syn::Error> {
     let Some(last) = path.path.segments.last() else {
         return Err(vm_type_error(ty));
     };
-    if last.ident != "Vm" || !last.arguments.is_empty() {
+    if !last.arguments.is_empty() {
         return Err(vm_type_error(ty));
     }
-    Ok(())
+    match last.ident.to_string().as_str() {
+        "Vm" => Ok(TargetKind::Vm),
+        "LiveVm" => Ok(TargetKind::LiveVm),
+        "SimVm" => Ok(TargetKind::SimVm),
+        _ => Err(vm_type_error(ty)),
+    }
 }
 
 fn vm_type_error(ty: &Type) -> syn::Error {
     syn::Error::new(
         ty.span(),
-        "#[dreamvm_test::test] expects one `&mut Vm` parameter",
+        "#[dreamvm_test::test] expects one `&mut Vm`, `&mut LiveVm`, or `&mut SimVm` parameter",
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::expand;
+    use super::{TestArgs, expand};
     use syn::{ItemFn, parse_quote};
 
     #[test]
     fn accepts_qualified_mutable_vm_path() {
+        let args: TestArgs = parse_quote!();
         let item: ItemFn = parse_quote! {
             fn works(vm: &mut dreamvm_test::Vm) {
                 let _ = vm;
             }
         };
-        assert!(expand(item).is_ok());
+        let tokens = expand(args, item)
+            .expect("qualified Vm expands")
+            .to_string();
+        assert!(tokens.contains("Vm :: boot_test"), "{tokens}");
+    }
+
+    #[test]
+    fn expands_otp_elixir_and_embedded_modes_for_vm_and_live_vm() {
+        let cases: &[(TestArgs, ItemFn, &str)] = &[
+            (
+                parse_quote!(otp),
+                parse_quote!(
+                    fn t(vm: &mut Vm) -> Result<(), E> {
+                        Ok(())
+                    }
+                ),
+                "Vm :: boot_test_otp",
+            ),
+            (
+                parse_quote!(elixir),
+                parse_quote!(
+                    fn t(vm: &mut LiveVm) {
+                        let _ = vm;
+                    }
+                ),
+                "LiveVm :: boot_test_elixir",
+            ),
+            (
+                parse_quote!(embedded_otp),
+                parse_quote!(
+                    fn t(vm: &mut Vm) {
+                        let _ = vm;
+                    }
+                ),
+                "Vm :: boot_test_embedded_otp",
+            ),
+            (
+                parse_quote!(embedded_elixir),
+                parse_quote!(
+                    fn t(vm: &mut LiveVm) {
+                        let _ = vm;
+                    }
+                ),
+                "LiveVm :: boot_test_embedded_elixir",
+            ),
+        ];
+        for (args, item, expected) in cases {
+            let parsed_args = TestArgs {
+                mode: args.mode,
+                schedulers: args.schedulers,
+                seeds: args.seeds,
+            };
+            let tokens = expand(parsed_args, item.clone())
+                .expect("mode must expand")
+                .to_string();
+            assert!(
+                tokens.contains(expected),
+                "expected `{expected}` in `{tokens}`"
+            );
+        }
+    }
+
+    #[test]
+    fn expands_sim_return_shapes_for_unit_value_and_result() {
+        let unit_tokens = expand(
+            parse_quote!(sim, schedulers = 2, seeds = 5),
+            parse_quote!(
+                fn t(sim: &mut SimVm) {
+                    let _ = sim;
+                }
+            ),
+        )
+        .expect("unit sim expands")
+        .to_string();
+        assert!(
+            unit_tokens.contains("SimVm :: boot_test (2usize , 5usize"),
+            "{unit_tokens}"
+        );
+
+        let value_tokens = expand(
+            parse_quote!(schedulers = 4, seeds = 8),
+            parse_quote!(
+                fn t(sim: &mut SimVm) -> i64 {
+                    let _ = sim;
+                    42
+                }
+            ),
+        )
+        .expect("value sim expands")
+        .to_string();
+        assert!(
+            value_tokens.contains("SimVm :: boot_test_value (4usize , 8usize"),
+            "{value_tokens}"
+        );
+        assert!(
+            !value_tokens.contains("fn t () -> i64"),
+            "outer #[test] must return (), got: {value_tokens}"
+        );
+
+        let result_tokens = expand(
+            parse_quote!(sim, seeds = 3),
+            parse_quote!(
+                fn t(sim: &mut SimVm) -> Result<i64, dreamvm_test::TestVmError> {
+                    let _ = sim;
+                    Ok(42)
+                }
+            ),
+        )
+        .expect("result sim expands")
+        .to_string();
+        assert!(
+            result_tokens.contains("Result < () , dreamvm_test :: TestVmError >"),
+            "{result_tokens}"
+        );
+        assert!(
+            result_tokens.contains("SimVm :: boot_test_result"),
+            "{result_tokens}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_mode_and_parameter_combinations() {
+        let err = expand(
+            parse_quote!(otp),
+            parse_quote!(
+                fn bad(sim: &mut SimVm) {
+                    let _ = sim;
+                }
+            ),
+        )
+        .expect_err("otp on SimVm must fail");
+        assert!(err.to_string().contains("SimVm"), "{err}");
+
+        let err = expand(
+            parse_quote!(sim),
+            parse_quote!(
+                fn bad(vm: &mut Vm) {
+                    let _ = vm;
+                }
+            ),
+        )
+        .expect_err("sim on Vm must fail");
+        assert!(err.to_string().contains("SimVm"), "{err}");
+
+        let err = expand(
+            parse_quote!(schedulers = 2),
+            parse_quote!(
+                fn bad(vm: &mut LiveVm) {
+                    let _ = vm;
+                }
+            ),
+        )
+        .expect_err("schedulers on LiveVm must fail");
+        assert!(err.to_string().contains("schedulers"), "{err}");
+    }
+
+    #[test]
+    fn rejects_zero_counts_and_unknown_or_duplicate_options() {
+        assert!(syn::parse_str::<TestArgs>("schedulers = 0").is_err());
+        assert!(syn::parse_str::<TestArgs>("seeds = 0").is_err());
+        assert!(syn::parse_str::<TestArgs>("otp, elixir").is_err());
+        assert!(syn::parse_str::<TestArgs>("seeds = 2, seeds = 3").is_err());
+        assert!(syn::parse_str::<TestArgs>("bogus").is_err());
+        assert!(syn::parse_str::<TestArgs>("bogus = 1").is_err());
     }
 
     #[test]
@@ -205,10 +642,11 @@ mod tests {
                 let _ = value;
             }
         };
-        let error = expand(item).expect_err("a non-VM parameter must be rejected");
+        let error =
+            expand(TestArgs::default(), item).expect_err("a non-VM parameter must be rejected");
         assert_eq!(
             error.to_string(),
-            "#[dreamvm_test::test] expects one `&mut Vm` parameter"
+            "#[dreamvm_test::test] expects one `&mut Vm`, `&mut LiveVm`, or `&mut SimVm` parameter"
         );
     }
 
@@ -219,17 +657,25 @@ mod tests {
                 let _ = vm;
             }
         };
-        assert!(expand(item).is_err());
+        assert!(expand(TestArgs::default(), item).is_err());
     }
 
     #[test]
-    fn rejects_signature_modifiers_the_expansion_cannot_preserve() {
+    fn rejects_async_and_signature_modifiers_the_expansion_cannot_preserve() {
+        let async_item: ItemFn = parse_quote! {
+            async fn wrong(vm: &mut Vm) {
+                let _ = vm;
+            }
+        };
+        assert!(expand(TestArgs::default(), async_item).is_err());
+
         let item: ItemFn = parse_quote! {
             unsafe fn wrong<T>(vm: &mut Vm) where T: Clone {
                 let _ = vm;
             }
         };
-        let error = expand(item).expect_err("unsupported modifiers must be rejected");
+        let error =
+            expand(TestArgs::default(), item).expect_err("unsupported modifiers must be rejected");
         assert_eq!(
             error.to_string(),
             "#[dreamvm_test::test] requires an ordinary, non-generic Rust function"

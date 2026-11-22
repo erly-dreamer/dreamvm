@@ -131,6 +131,99 @@ impl SimVm {
                 .unwrap_or_else(|| format!("{reason:?}")),
         })
     }
+
+    /// Run a unit-returning simulated test across `seed_count` deterministic
+    /// seeds (replaying each seed twice to catch non-determinism).
+    ///
+    /// This is the expansion target of `#[dreamvm_test::test(sim, ...)]` on a
+    /// `&mut SimVm` function returning `()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `seed_count` is zero or the scenario panics.
+    pub fn boot_test(schedulers: usize, seed_count: usize, mut f: impl FnMut(&mut Self)) {
+        let seeds = default_seeds(seed_count);
+        assert_deterministic_across_seeds(&seeds, schedulers, |sim| f(sim));
+    }
+
+    /// Run a value-returning simulated test across `seed_count` deterministic
+    /// seeds, asserting both same-seed replay determinism and cross-seed value
+    /// equality.
+    ///
+    /// This is the expansion target of `#[dreamvm_test::test(sim, ...)]` on a
+    /// `&mut SimVm` function returning a non-`Result` value `R: PartialEq + Debug`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `seed_count` is zero or any two runs disagree.
+    pub fn boot_test_value<R>(
+        schedulers: usize,
+        seed_count: usize,
+        f: impl FnMut(&mut Self) -> R,
+    ) -> R
+    where
+        R: PartialEq + std::fmt::Debug,
+    {
+        let seeds = default_seeds(seed_count);
+        assert_deterministic_across_seeds(&seeds, schedulers, f)
+    }
+
+    /// Run a fallible simulated test across `seed_count` deterministic seeds,
+    /// propagating any `Err(e)` immediately and asserting same-seed replay
+    /// determinism plus cross-seed equality on `Ok(value)`.
+    ///
+    /// This is the expansion target of `#[dreamvm_test::test(sim, ...)]` on a
+    /// `&mut SimVm` function returning `Result<T, E>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first `Err(e)` produced by `f`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `seed_count` is zero or any two `Ok` runs disagree.
+    pub fn boot_test_result<T, E>(
+        schedulers: usize,
+        seed_count: usize,
+        mut f: impl FnMut(&mut Self) -> Result<T, E>,
+    ) -> Result<(), E>
+    where
+        T: PartialEq + std::fmt::Debug,
+        E: std::fmt::Debug,
+    {
+        let seeds = default_seeds(seed_count);
+        let Some((&first, rest)) = seeds.split_first() else {
+            panic!("SimVm::boot_test_result needs at least one seed");
+        };
+        let mut run_twice = |seed: u64| -> Result<T, E> {
+            let a = f(&mut Self::new(schedulers, seed))?;
+            let b = f(&mut Self::new(schedulers, seed))?;
+            assert_eq!(a, b, "same-seed replay diverged for seed {seed:#x}");
+            Ok(a)
+        };
+        let expected = run_twice(first)?;
+        for &seed in rest {
+            let outcome = run_twice(seed)?;
+            assert_eq!(
+                outcome, expected,
+                "outcome for seed {seed:#x} differed from seed {first:#x}"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn default_seeds(count: usize) -> Vec<u64> {
+    assert!(count > 0, "simulated tests require at least one seed");
+    (0..count as u64)
+        .map(|i| {
+            // SplitMix64 mixing so sequential indices produce well-spread seeds.
+            let mut z = i.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        })
+        .collect()
 }
 
 /// Run `scenario` twice per seed and assert that every run returns the same

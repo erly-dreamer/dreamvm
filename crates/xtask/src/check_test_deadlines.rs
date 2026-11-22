@@ -260,9 +260,12 @@ pub(crate) fn test_budgets(source: &str, file: &Path) -> Vec<TestBudget> {
             continue;
         }
 
-        let is_test = attributes
-            .iter()
-            .any(|attribute| attribute.contains("[test]") || attribute.contains("::test]"));
+        let is_test = attributes.iter().any(|attribute| {
+            attribute.contains("[test]")
+                || attribute.contains("::test]")
+                || attribute.contains("[test(")
+                || attribute.contains("::test(")
+        });
         let is_ignored = attributes
             .iter()
             .any(|attribute| attribute.starts_with("#[ignore"));
@@ -1898,5 +1901,26 @@ fn borrows_with_a_lifetime() {
         let found = test_budgets(source, Path::new("probe.rs"));
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(240));
+    }
+
+    #[test]
+    fn parameterized_dreamvm_test_attributes_are_scanned() {
+        let source = r#"
+#[dreamvm_test::test(otp)]
+fn otp_case(vm: &mut Vm) {
+    let _ = vm.call_with_timeout("m", "f", &[], Duration::from_secs(45));
+}
+
+#[dreamvm_test::test(sim, schedulers = 4, seeds = 8)]
+fn sim_case(sim: &mut SimVm) {
+    let _ = (sim, Duration::from_secs(12));
+}
+"#;
+        let found = test_budgets(source, Path::new("probe.rs"));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].name, "otp_case");
+        assert_eq!(found[0].budget, Duration::from_secs(45));
+        assert_eq!(found[1].name, "sim_case");
+        assert_eq!(found[1].budget, Duration::from_secs(12));
     }
 }

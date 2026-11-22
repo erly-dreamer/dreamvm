@@ -56,7 +56,9 @@
 //! - [`SimVm`] runs modules on seed-deterministic simulated schedulers with
 //!   virtual time; [`assert_deterministic_across_seeds`] checks that a scenario
 //!   does not depend on scheduling.
-//! - [`replay`] applies a committed TOML oracle to one loaded function.
+//! - [`replay`] applies a committed TOML oracle to one loaded function;
+//!   [`OtpOracle`] and [`Vm::assert_matches_otp`] run live differential checks
+//!   against a warm canonical C-BEAM worker pool.
 //! - [`TestCluster`] boots a hermetic in-process full mesh of distribution
 //!   nodes for membership, partition, and message-fault tests.
 //!
@@ -114,7 +116,8 @@
 //! - `dreamvm-native` is the public embedding facade an application depends on
 //!   at runtime; `dreamvm-test` wraps the same runtime for the test side.
 //! - [`test`] (from `dreamvm-test-macro`) supplies the `#[dreamvm_test::test]`
-//!   attribute for the no-OTP case.
+//!   attribute for minimal, `otp`, `elixir`, and deterministic `sim` tests
+//!   across [`Vm`], [`LiveVm`], and [`SimVm`].
 //! - [`OwnedTerm`] carries call inputs and results independently of any process
 //!   heap. The [`Encode`] / [`Decode`] / [`Request`] derives use the same
 //!   conversion as application code.
@@ -134,20 +137,26 @@
 //! scheduler slot cannot be preempted; keep a test-runner timeout as a final
 //! bound for native code under test. Only [`SimVm`] has virtual time.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use dreamvm_core_code::{CodePath, CodePathSources};
 
 mod cluster;
 mod live;
+mod oracle;
 mod sim;
 mod source;
 
 pub use cluster::{TestCapability, TestCluster, TestClusterConfig, TestClusterError};
+/// Embedded archive handle accepted by [`Vm::with_embedded_archives`].
+pub use dreamvm_core_code::EmbeddedArchive;
 /// Cluster members and their configuration, as [`TestCluster`] exposes them.
 pub use dreamvm_node::{CoreDreamNode, CoreNodesKind, LocalClusterNodeConfig};
 pub use live::{LiveVm, StubServerError, stub_server};
+pub use oracle::{DifferentialOutcome, OracleCallOutcome, OtpOracle};
 pub use sim::{
     SimVm, assert_deterministic_across_seeds, assert_resource_live_count,
     assert_resource_live_delta, live_resource_count,
@@ -162,6 +171,8 @@ pub use dreamvm_host_runtime::EvalError;
 pub use dreamvm_host_runtime::ShutdownOutcome;
 /// Host handles exposed by [`LiveVm`] and [`stub_server`].
 pub use dreamvm_host_runtime::{Node, ProcessHandle};
+/// Exception class carried by [`OracleCallOutcome::Raised`] and [`EvalError::Raised`].
+pub use dreamvm_nif::ExceptionClass;
 /// Process-independent BEAM value used for call inputs and results.
 pub use dreamvm_nif::OwnedTerm;
 /// Codec traits and derives, and the request-to-reply association used by
@@ -171,6 +182,8 @@ pub use dreamvm_nif::{Decode, DecodeError, Encode, EncodeError, Request};
 pub use dreamvm_test_harness::OracleParseError;
 /// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
 pub use dreamvm_test_macro::test;
+/// Failure communicating with the canonical C-BEAM oracle pool.
+pub use dreamvm_test_toolchain::{OtpOracleError, OtpToolchainError};
 /// Atom, pid, and node-name identities used by the test facade.
 pub use erly_symbols::{Atom, NodeName, Pid};
 
@@ -341,6 +354,10 @@ pub enum TestVmError {
          an OTP code path (use Vm::with_otp / Vm::with_otp_root)"
     )]
     ModuleNotOnCodePath(String),
+
+    /// Failure from the live canonical C-BEAM differential oracle pool.
+    #[error("live OTP oracle error: {0}")]
+    Oracle(#[from] OtpOracleError),
 }
 
 impl From<BootError> for TestVmError {
@@ -362,8 +379,9 @@ impl From<BootError> for TestVmError {
 /// [`LiveVm::start`] to carry this configuration into one.
 #[derive(Clone, Default)]
 pub struct Vm {
-    modules: Vec<Vec<u8>>,
+    modules: Vec<(String, Vec<u8>)>,
     library_dirs: Vec<PathBuf>,
+    embedded_archives: Vec<EmbeddedArchive>,
     applications: Vec<String>,
 }
 
@@ -414,14 +432,30 @@ impl Vm {
     pub fn with_otp_root(root: impl AsRef<Path>) -> Result<Self, TestVmError> {
         let root = root.as_ref();
         let otp_lib = root.join("lib");
-        if code_path(std::slice::from_ref(&otp_lib)).is_empty() {
+        if code_path(std::slice::from_ref(&otp_lib), &[]).is_empty() {
             return Err(TestVmError::EmptyOtpRoot(root.to_path_buf()));
         }
         Ok(Self {
             modules: Vec::new(),
             library_dirs: vec![otp_lib],
+            embedded_archives: Vec::new(),
             applications: Vec::new(),
         })
+    }
+
+    /// Create a VM whose code path serves modules from one or more in-memory
+    /// [`EmbeddedArchive`]s (such as embedded OTP or Elixir runtime archives).
+    ///
+    /// Archives are installed onto [`replay`] code paths and hashed into the
+    /// inline-source compilation cache fingerprint.
+    #[must_use]
+    pub fn with_embedded_archives(archives: impl IntoIterator<Item = EmbeddedArchive>) -> Self {
+        Self {
+            modules: Vec::new(),
+            library_dirs: Vec::new(),
+            embedded_archives: archives.into_iter().collect(),
+            applications: Vec::new(),
+        }
     }
 
     /// Create a VM whose code path can resolve installed OTP and Elixir modules.
@@ -501,9 +535,10 @@ impl Vm {
     /// [`TestVmError::BeamLoad`] when `bytes` is not a valid module.
     pub fn load_beam(&mut self, bytes: &[u8]) -> Result<(), TestVmError> {
         let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
-        dreamvm_core_code::beam_loader::load_beam_module(bytes, &atoms)
+        let loaded = dreamvm_core_code::beam_loader::load_beam_module(bytes, &atoms)
             .map_err(|error| TestVmError::BeamLoad(format!("{error:?}")))?;
-        self.modules.push(bytes.to_vec());
+        let name = atoms.resolve(loaded.name_atom).unwrap_or_default();
+        self.modules.push((name, bytes.to_vec()));
         Ok(())
     }
 
@@ -535,14 +570,49 @@ impl Vm {
 
     /// Create a minimal VM, pass it to `f`, and return the closure's result.
     ///
-    /// This is the expansion target of the [`macro@test`] attribute:
-    /// `#[dreamvm_test::test] fn t(vm: &mut Vm) { .. }` expands to a plain
-    /// `#[test]` that calls `Vm::boot_test`.
-    ///
-    /// The generated VM uses [`Vm::new`] and therefore has no OTP code path.
-    /// Write a normal `#[test]` and call [`Vm::with_otp`] when OTP is required.
+    /// This is the expansion target of `#[dreamvm_test::test]` on `&mut Vm`.
     pub fn boot_test<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
         f(&mut Vm::new())
+    }
+
+    /// Create an OTP-backed VM via [`Vm::with_otp`], pass it to `f`, and return
+    /// the closure's result.
+    ///
+    /// This is the expansion target of `#[dreamvm_test::test(otp)]` on `&mut Vm`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Vm::with_otp`] cannot locate a usable OTP installation.
+    pub fn boot_test_otp<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
+        let mut vm = Vm::with_otp().unwrap_or_else(|error| panic!("boot test VM: {error}"));
+        f(&mut vm)
+    }
+
+    /// Create an OTP + Elixir-backed VM via [`Vm::with_elixir`], pass it to
+    /// `f`, and return the closure's result.
+    ///
+    /// This is the expansion target of `#[dreamvm_test::test(elixir)]` on
+    /// `&mut Vm`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Vm::with_elixir`] cannot locate usable OTP and Elixir
+    /// installations.
+    pub fn boot_test_elixir<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
+        let mut vm = Vm::with_elixir().unwrap_or_else(|error| panic!("boot test VM: {error}"));
+        f(&mut vm)
+    }
+
+    /// Construct `count` independent `Vm` configurations in one step.
+    ///
+    /// Useful for parallel multi-VM isolation tests where each index configures
+    /// its own modules or applications without sharing mutable VM state.
+    #[must_use]
+    pub fn boot_many<F>(count: usize, mut configure: F) -> Vec<Self>
+    where
+        F: FnMut(usize) -> Self,
+    {
+        (0..count).map(&mut configure).collect()
     }
 
     /// Apply an exported `module:function` and return its result.
@@ -628,6 +698,17 @@ impl Vm {
     /// (the compiler's own diagnostics), or [`TestVmError::ModuleNotOnCodePath`]
     /// on a VM without an OTP code path.
     pub fn compile_erl(&self, source: &str) -> Result<Compiled, TestVmError> {
+        if let Some(fp) = self.code_path_fingerprint() {
+            let key = compile_erl_cache_key(fp, source);
+            if let Some(cached) = compile_erl_cache_get(&key) {
+                return Ok(cached);
+            }
+            let compiled = self.with_runtime(|node| {
+                source::SourceCall::new(node, DEFAULT_CALL_TIMEOUT).compile_erl(source)
+            })?;
+            compile_erl_cache_insert(key, compiled.clone());
+            return Ok(compiled);
+        }
         self.with_runtime(|node| {
             source::SourceCall::new(node, DEFAULT_CALL_TIMEOUT).compile_erl(source)
         })
@@ -735,20 +816,42 @@ impl Vm {
         })
     }
 
+    /// Deterministic fingerprint of this VM's configured code path, or `None`
+    /// when neither library directories nor embedded archives are configured.
+    pub(crate) fn code_path_fingerprint(&self) -> Option<[u8; 32]> {
+        if self.library_dirs.is_empty() && self.embedded_archives.is_empty() {
+            return None;
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"dirs\0");
+        for dir in &self.library_dirs {
+            buf.extend_from_slice(dir.as_os_str().as_encoded_bytes());
+            buf.push(0);
+        }
+        buf.extend_from_slice(b"archives\0");
+        for archive in &self.embedded_archives {
+            buf.extend_from_slice(archive.root().as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(archive.sha256().as_bytes());
+            buf.push(0);
+        }
+        Some(dreamvm_test_toolchain::sha256_chunks(&[&buf]))
+    }
+
     /// The runtime configuration this VM's modules and code path describe.
     pub(crate) fn runtime_config(&self) -> dreamvm_host_runtime::VmConfig {
         let mut config = dreamvm_host_runtime::VmConfig::new();
         for dir in &self.library_dirs {
             config = config.library_dir(dir);
         }
-        for bytes in &self.modules {
+        for (_name, bytes) in &self.modules {
             config = config.with_beam_bytes(bytes.clone());
         }
         config.start_applications(&self.applications)
     }
 
     /// Run `f` against a fresh runtime, then stop the runtime.
-    fn with_runtime<T>(
+    pub(crate) fn with_runtime<T>(
         &self,
         f: impl FnOnce(&Node) -> Result<T, TestVmError>,
     ) -> Result<T, TestVmError> {
@@ -759,13 +862,91 @@ impl Vm {
     }
 }
 
-/// The code path the OTP library directories in `library_dirs` produce, using
-/// the code server's own `ERL_LIBS` rule.
-fn code_path(library_dirs: &[PathBuf]) -> CodePath {
-    CodePath::from_sources(&CodePathSources {
+#[derive(Hash, PartialEq, Eq)]
+struct CodePathCacheKey {
+    library_dirs: Vec<(PathBuf, Option<SystemTime>)>,
+    archives: Vec<(String, String)>,
+}
+
+fn code_path_cache() -> &'static Mutex<HashMap<CodePathCacheKey, CodePath>> {
+    static CACHE: OnceLock<Mutex<HashMap<CodePathCacheKey, CodePath>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn compile_erl_cache_key(code_path_fingerprint: [u8; 32], source: &str) -> [u8; 32] {
+    dreamvm_test_toolchain::sha256_chunks(&[
+        env!("CARGO_PKG_VERSION").as_bytes(),
+        b"\0",
+        &code_path_fingerprint,
+        b"\0",
+        source.as_bytes(),
+    ])
+}
+
+fn compile_erl_cache() -> &'static Mutex<HashMap<[u8; 32], Compiled>> {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Compiled>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn compile_erl_cache_get(key: &[u8; 32]) -> Option<Compiled> {
+    compile_erl_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(key)
+        .cloned()
+}
+
+pub(crate) fn compile_erl_cache_insert(key: [u8; 32], compiled: Compiled) {
+    compile_erl_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, compiled);
+}
+
+/// The code path the OTP library directories in `library_dirs` and any
+/// [`EmbeddedArchive`]s produce, cached per `(library_dirs, mtimes, archives)`.
+fn code_path(library_dirs: &[PathBuf], embedded_archives: &[EmbeddedArchive]) -> CodePath {
+    if library_dirs.is_empty() && embedded_archives.is_empty() {
+        return CodePath::default();
+    }
+    let key = CodePathCacheKey {
+        library_dirs: library_dirs
+            .iter()
+            .map(|dir| {
+                let mtime = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+                (dir.clone(), mtime)
+            })
+            .collect(),
+        archives: embedded_archives
+            .iter()
+            .map(|archive| (archive.root().to_owned(), archive.sha256()))
+            .collect(),
+    };
+    if let Some(cached) = code_path_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return cached;
+    }
+
+    let mut cp = CodePath::from_sources(&CodePathSources {
         library_dirs: library_dirs.to_vec(),
         ..Default::default()
-    })
+    });
+    for archive in embedded_archives {
+        for ebin in archive.lib_ebin_dirs() {
+            cp.add_pathz(ebin);
+        }
+        cp.add_embedded_archive(archive.clone());
+    }
+
+    code_path_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, cp.clone());
+    cp
 }
 
 // ---------------------------------------------------------------------------
@@ -827,8 +1008,8 @@ pub fn replay(
     })?;
 
     let mut replay_vm = dreamvm::Vm::new();
-    replay_vm.configure_code_path(code_path(&vm.library_dirs));
-    for bytes in &vm.modules {
+    replay_vm.configure_code_path(code_path(&vm.library_dirs, &vm.embedded_archives));
+    for (_name, bytes) in &vm.modules {
         replay_vm
             .load_bytes(bytes, "staged module")
             .map_err(|error| TestVmError::BeamLoad(error.to_string()))?;

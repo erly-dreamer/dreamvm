@@ -49,6 +49,7 @@ pub struct LiveVm {
     sink_rx: Receiver<DetachedTerm>,
     sink: CoreProcessHandle,
     node: Node,
+    code_path_fingerprint: Option<[u8; 32]>,
     vm: Option<dreamvm_host_runtime::Vm>,
 }
 
@@ -118,6 +119,7 @@ impl LiveVm {
     /// Returns [`TestVmError::Boot`] when the runtime or a staged module cannot
     /// start, and [`TestVmError::Spawn`] when the message sink cannot register.
     pub fn start(vm: Vm) -> Result<Self, TestVmError> {
+        let code_path_fingerprint = vm.code_path_fingerprint();
         let runtime = dreamvm_host_runtime::Vm::start_blocking(vm.runtime_config())
             .map_err(|error| TestVmError::Boot(Box::new(error)))?;
         let node = runtime.node().clone();
@@ -139,8 +141,58 @@ impl LiveVm {
             sink_rx,
             sink,
             node,
+            code_path_fingerprint,
             vm: Some(runtime),
         })
+    }
+
+    /// Start a minimal [`LiveVm`], pass it to `f`, stop it cleanly, and return
+    /// the closure's result.
+    ///
+    /// This is the expansion target of `#[dreamvm_test::test]` on `&mut LiveVm`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the runtime cannot start.
+    pub fn boot_test<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        let mut vm = Self::new();
+        let out = f(&mut vm);
+        let _ = vm.stop();
+        out
+    }
+
+    /// Start an OTP-backed [`LiveVm`], pass it to `f`, stop it cleanly, and
+    /// return the closure's result.
+    ///
+    /// This is the expansion target of `#[dreamvm_test::test(otp)]` on
+    /// `&mut LiveVm`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`LiveVm::with_otp`] cannot locate a usable OTP installation
+    /// or start the runtime.
+    pub fn boot_test_otp<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        let mut vm = Self::with_otp().unwrap_or_else(|error| panic!("boot test VM: {error}"));
+        let out = f(&mut vm);
+        let _ = vm.stop();
+        out
+    }
+
+    /// Start an OTP + Elixir-backed [`LiveVm`], pass it to `f`, stop it
+    /// cleanly, and return the closure's result.
+    ///
+    /// This is the expansion target of `#[dreamvm_test::test(elixir)]` on
+    /// `&mut LiveVm`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`LiveVm::with_elixir`] cannot locate usable OTP and Elixir
+    /// installations or start the runtime.
+    pub fn boot_test_elixir<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        let mut vm = Self::with_elixir().unwrap_or_else(|error| panic!("boot test VM: {error}"));
+        let out = f(&mut vm);
+        let _ = vm.stop();
+        out
     }
 
     /// The node handle for sending, calling, spawning processes, starting
@@ -274,6 +326,27 @@ impl LiveVm {
         Ok(self.node.load_beam_bytes(bytes)?)
     }
 
+    /// Compile inline Erlang module source inside this VM without loading it.
+    ///
+    /// When this VM was started with an OTP code path, successful compilations
+    /// are cached in memory by content hash across tests in the same binary.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::compile_erl`], plus [`TestVmError::CallTimeout`].
+    pub fn compile_erl(&self, source: &str, timeout: Duration) -> Result<Compiled, TestVmError> {
+        if let Some(fp) = self.code_path_fingerprint {
+            let key = crate::compile_erl_cache_key(fp, source);
+            if let Some(cached) = crate::compile_erl_cache_get(&key) {
+                return Ok(cached);
+            }
+            let compiled = SourceCall::new(&self.node, timeout).compile_erl(source)?;
+            crate::compile_erl_cache_insert(key, compiled.clone());
+            return Ok(compiled);
+        }
+        SourceCall::new(&self.node, timeout).compile_erl(source)
+    }
+
     /// Compile inline Erlang module source inside this VM and load it.
     ///
     /// All compiler stages share `timeout`.
@@ -283,7 +356,7 @@ impl LiveVm {
     /// As [`Vm::compile_erl`], plus [`TestVmError::CallTimeout`] and
     /// [`TestVmError::Eval`] when the image cannot be loaded.
     pub fn load_erl(&self, source: &str, timeout: Duration) -> Result<Compiled, TestVmError> {
-        let compiled = SourceCall::new(&self.node, timeout).compile_erl(source)?;
+        let compiled = self.compile_erl(source, timeout)?;
         self.load_beam(&compiled.bytes)?;
         Ok(compiled)
     }
