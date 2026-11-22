@@ -618,12 +618,20 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
         let value: i32 = match code {
             BUFFER => o.bufsz as i32,
             HEADER => o.hsz as i32,
-            MODE => if o.binary { MODE_BINARY } else { MODE_LIST },
-            DELIVER => if o.deliver_port {
-                DELIVER_PORT
-            } else {
-                DELIVER_TERM
-            },
+            MODE => {
+                if o.binary {
+                    MODE_BINARY
+                } else {
+                    MODE_LIST
+                }
+            }
+            DELIVER => {
+                if o.deliver_port {
+                    DELIVER_PORT
+                } else {
+                    DELIVER_TERM
+                }
+            }
             ACTIVE => {
                 out.push(code);
                 out.extend_from_slice(&o.active.wire_code().to_be_bytes());
