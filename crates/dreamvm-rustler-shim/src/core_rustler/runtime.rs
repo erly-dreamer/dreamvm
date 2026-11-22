@@ -1260,9 +1260,25 @@ where
 
     let domain = Arc::clone(domain);
     pool.submit(Box::new(move || {
+        struct CompleteOnUnwind<F: FnOnce(DirtyCoreNifOutcome)>(Option<F>);
+        impl<F: FnOnce(DirtyCoreNifOutcome)> CompleteOnUnwind<F> {
+            fn finish(mut self, outcome: DirtyCoreNifOutcome) {
+                if let Some(f) = self.0.take() {
+                    f(outcome);
+                }
+            }
+        }
+        impl<F: FnOnce(DirtyCoreNifOutcome)> Drop for CompleteOnUnwind<F> {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.take() {
+                    f(DirtyCoreNifOutcome::Panicked);
+                }
+            }
+        }
+        let complete_guard = CompleteOnUnwind(Some(complete));
         let _caught = CaughtDispatch::new();
         let Ok(arg_slabs) = detached_args else {
-            complete(DirtyCoreNifOutcome::BadArg);
+            complete_guard.finish(DirtyCoreNifOutcome::BadArg);
             return;
         };
         let outcome = with_core_resource_domain(&domain, || {
@@ -1383,7 +1399,7 @@ where
                 out
             })
         });
-        complete(outcome);
+        complete_guard.finish(outcome);
     }));
     true
 }

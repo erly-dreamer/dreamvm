@@ -7683,6 +7683,7 @@ pub struct SchedulerShard {
     autoload_waiters: Vec<(u32, u32)>,
     load_binary_waiters: Vec<(u32, u32)>,
     deferred_spawns: Vec<(u32, PendingSpawn)>,
+    in_progress_slot: Option<u32>,
     pub halt_status: Option<i32>,
     pub terminated_count: u64,
     drain_signals: Vec<SignalEnvelope, OriginAlloc<Processes>>,
@@ -7759,6 +7760,7 @@ impl SchedulerShard {
             autoload_waiters: Vec::new(),
             load_binary_waiters: Vec::new(),
             deferred_spawns: Vec::new(),
+            in_progress_slot: None,
             halt_status: None,
             terminated_count: 0,
             drain_signals: Vec::new_in(OriginAlloc::new()),
@@ -8945,6 +8947,19 @@ impl SchedulerShard {
             shard_stats.idle();
             return false;
         };
+        let prev_in_progress = self.in_progress_slot.replace(slot_idx);
+        let stepped = self.step_popped_slot_with(slot_idx, reduction_budget, custom_beam);
+        self.in_progress_slot = prev_in_progress;
+        stepped
+    }
+
+    fn step_popped_slot_with<'a>(
+        &mut self,
+        slot_idx: u32,
+        reduction_budget: u32,
+        custom_beam: Option<&mut CustomBeamFn<'a>>,
+    ) -> bool {
+        let shard_stats = &self.dir.shards[self.sched_id as usize].stats;
         // One relaxed load decides whether this turn is timed at all.
         let sampling = self.dir.statistics.sampling();
         let busy_since = (sampling & dreamvm_core_actor::kernel::SAMPLE_WALL_TIME != 0)
@@ -9581,6 +9596,17 @@ impl SchedulerShard {
     }
 
     fn dispatch_turn_event(&mut self, sender_slot: u32, from_pid: RawWord, ev: KernelTurnEvent) {
+        let prev_in_progress = self.in_progress_slot.replace(sender_slot);
+        self.dispatch_turn_event_inner(sender_slot, from_pid, ev);
+        self.in_progress_slot = prev_in_progress;
+    }
+
+    fn dispatch_turn_event_inner(
+        &mut self,
+        sender_slot: u32,
+        from_pid: RawWord,
+        ev: KernelTurnEvent,
+    ) {
         let sender_gates = self
             .slots
             .get(sender_slot as usize)
@@ -9993,13 +10019,21 @@ impl SchedulerShard {
         {
             return Some(sig);
         }
+        if self.in_progress_slot == Some(slot_idx) {
+            return Some(sig);
+        }
         let idx = slot_idx as usize;
-        let has_pending = self
+        let unavailable = self
             .slot_arcs
             .get(idx)
             .and_then(Option::as_ref)
-            .is_none_or(|ps| ps.has_pending_signals() || ps.is_killed());
-        if has_pending {
+            .is_none_or(|ps| {
+                ps.has_pending_signals()
+                    || ps.is_killed()
+                    || ps.live_generation().is_none()
+                    || ps.route() != (self.sched_id, slot_idx)
+            });
+        if unavailable {
             return Some(sig);
         }
         let Some(Some(actor)) = self.slots.get_mut(idx) else {

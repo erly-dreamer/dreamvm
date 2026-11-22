@@ -3244,7 +3244,6 @@ pub struct PidSlotDirectory {
     real_time_origin: OnceLock<Instant>,
     /// Global earliest BIF timer deadline (`u64::MAX` when no BIF timers are armed).
     next_bif_timer_deadline_ms: AtomicU64,
-    bif_timer_epoch: AtomicU64,
     bif_min_lock: Mutex<()>,
     bif_timer_shards: [BifTimerShard; BIF_TIMER_SHARDS],
     /// BIF timers addressed by pid to a suspended process, as `(time_left_ms, message)`.
@@ -3299,7 +3298,6 @@ impl PidSlotDirectory {
             use_real_time: AtomicBool::new(false),
             real_time_origin: OnceLock::new(),
             next_bif_timer_deadline_ms: AtomicU64::new(u64::MAX),
-            bif_timer_epoch: AtomicU64::new(0),
             bif_min_lock: Mutex::new(()),
             bif_timer_shards: core::array::from_fn(|_| BifTimerShard::new()),
             has_paused_bif_timers: AtomicBool::new(false),
@@ -3449,25 +3447,20 @@ impl PidSlotDirectory {
         self.next_bif_timer_deadline_ms.load(Ordering::Acquire)
     }
 
-    fn recompute_global_bif_min(&self) {
+    fn recompute_global_bif_min(&self) -> (u64, u64) {
         let _guard = self
             .bif_min_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            let ep = self.bif_timer_epoch.load(Ordering::SeqCst);
-            let mut min = u64::MAX;
-            for shard in &self.bif_timer_shards {
-                let d = shard.next_deadline_ms.load(Ordering::SeqCst);
-                if d < min {
-                    min = d;
-                }
-            }
-            self.next_bif_timer_deadline_ms.store(min, Ordering::SeqCst);
-            if self.bif_timer_epoch.load(Ordering::SeqCst) == ep {
-                break;
+        let mut min = u64::MAX;
+        for shard in &self.bif_timer_shards {
+            let d = shard.next_deadline_ms.load(Ordering::Acquire);
+            if d < min {
+                min = d;
             }
         }
+        let prev = self.next_bif_timer_deadline_ms.swap(min, Ordering::AcqRel);
+        (prev, min)
     }
 
     pub fn schedule_bif_timer(
@@ -3496,8 +3489,9 @@ impl PidSlotDirectory {
             }
         }
         let shard = self.bif_timer_shard(ref_id);
-        {
+        let shard_min_lowered = {
             let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_shard_min = shard.next_deadline_ms.load(Ordering::Relaxed);
             guard.entries.insert(
                 ref_id,
                 ScheduledBifTimer {
@@ -3508,23 +3502,25 @@ impl PidSlotDirectory {
             );
             guard.heap.push(Reverse((deadline_ms, ref_id)));
             let live_min = guard.peek_live_deadline();
-            shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
-        }
-        self.bif_timer_epoch.fetch_add(1, Ordering::SeqCst);
-        let prev_min = self
-            .next_bif_timer_deadline_ms
-            .fetch_min(deadline_ms, Ordering::SeqCst);
-        if deadline_ms < prev_min && self.use_real_time.load(Ordering::Acquire) {
-            let wake_idx = if self.per_shard_threads.load(Ordering::Relaxed) {
-                dest.as_pid()
-                    .map(|(sched, _, _)| sched as usize)
-                    .filter(|&idx| idx < self.shards.len())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            if let Some(target_shard) = self.shards.get(wake_idx) {
-                target_shard.doorbell.notify();
+            shard.next_deadline_ms.store(live_min, Ordering::Release);
+            live_min < prev_shard_min
+        };
+        if shard_min_lowered {
+            let (prev_global, new_global) = self.recompute_global_bif_min();
+            if (deadline_ms < prev_global || deadline_ms <= new_global)
+                && self.use_real_time.load(Ordering::Acquire)
+            {
+                let wake_idx = if self.per_shard_threads.load(Ordering::Relaxed) {
+                    dest.as_pid()
+                        .map(|(sched, _, _)| sched as usize)
+                        .filter(|&idx| idx < self.shards.len())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if let Some(target_shard) = self.shards.get(wake_idx) {
+                    target_shard.doorbell.notify();
+                }
             }
         }
     }
