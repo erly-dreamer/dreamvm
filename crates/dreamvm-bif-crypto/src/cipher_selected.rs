@@ -2328,13 +2328,14 @@ where
 }
 
 // One stateless expanded key per scheduler thread, with bounded secret retention.
-struct CachedAesGcmKey {
+struct CachedRingAeadKey {
+    is_chacha: bool,
     key_len: u8,
     key_bytes: [u8; 32],
     key: ring::aead::LessSafeKey,
 }
 
-impl Drop for CachedAesGcmKey {
+impl Drop for CachedRingAeadKey {
     fn drop(&mut self) {
         use p256::elliptic_curve::zeroize::Zeroize;
         self.key_bytes.zeroize();
@@ -2342,9 +2343,252 @@ impl Drop for CachedAesGcmKey {
 }
 
 thread_local! {
-    static AES_GCM_KEY: std::cell::RefCell<Option<CachedAesGcmKey>> = const {
+    static AES_GCM_KEY: std::cell::RefCell<Option<CachedRingAeadKey>> = const {
         std::cell::RefCell::new(None)
     };
+}
+
+/// Binary output from direct zero-copy crypto NIF fast paths:
+/// - `Inline` avoids heap allocation completely for `<= 64 B` outputs (`HeapBin` direct write).
+/// - `Tracked` encrypts/decrypts directly into a `TrackedBinVec` (`OriginAlloc<Binary>`) whose
+///   `into_boxed_slice()` converts to `Arc<TrackedBinBox>` with zero copy.
+/// - `Owned` bridges legacy fallback algorithms that return `Vec<u8>`.
+pub(crate) enum DirectBinOut {
+    Inline {
+        buf: [u8; dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT],
+        len: u8,
+    },
+    Tracked(dreamvm_core_heap::region::TrackedBinVec),
+    Owned(Vec<u8>),
+}
+
+impl DirectBinOut {
+    #[inline]
+    pub(crate) fn alloc_on_heap(
+        self,
+        heap: &mut dreamvm_core_heap::HeapMut<'_>,
+    ) -> dreamvm_core_word::RawWord {
+        match self {
+            Self::Inline { buf, len } => {
+                dreamvm_core_heap::binary::alloc_binary_raw(heap, &buf[..usize::from(len)])
+            }
+            Self::Tracked(vec) => {
+                if vec.len() <= dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT {
+                    dreamvm_core_heap::binary::alloc_binary_raw(heap, &vec)
+                } else {
+                    let shared =
+                        std::sync::Arc::new(dreamvm_core_heap::region::TrackedBinBox::from(vec));
+                    dreamvm_core_heap::binary::alloc_shared_refc_bin_raw(heap, shared)
+                }
+            }
+            Self::Owned(vec) => dreamvm_core_heap::binary::alloc_binary_raw(heap, &vec),
+        }
+    }
+}
+
+pub(crate) enum AeadDirectOutput {
+    Encrypted {
+        ciphertext: DirectBinOut,
+        tag: DirectBinOut,
+    },
+    Plain(DirectBinOut),
+    AuthenticationFailed,
+}
+
+pub(crate) enum AeadAppendedDirectOutput {
+    Bytes(DirectBinOut),
+    AuthenticationFailed,
+}
+
+fn ring_aead_algorithm(
+    algo: AeadAlgorithm,
+    key_len: usize,
+) -> Option<(&'static ring::aead::Algorithm, bool)> {
+    match (algo, key_len) {
+        (AeadAlgorithm::AesGcm, 16) => Some((&ring::aead::AES_128_GCM, false)),
+        (AeadAlgorithm::AesGcm, 32) => Some((&ring::aead::AES_256_GCM, false)),
+        (AeadAlgorithm::ChaCha20Poly1305, 32) => Some((&ring::aead::CHACHA20_POLY1305, true)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn ring_domain_ok_for(algo: AeadAlgorithm, payload_len: usize) -> bool {
+    match algo {
+        AeadAlgorithm::AesGcm => (payload_len as u64) <= (1u64 << 36) - 64,
+        AeadAlgorithm::ChaCha20Poly1305 => {
+            const {
+                assert!(usize::BITS <= u64::BITS);
+            }
+            payload_len.div_ceil(64) < u32::MAX as usize
+        }
+        _ => false,
+    }
+}
+
+fn with_cached_ring_aead_key<R>(
+    algo: AeadAlgorithm,
+    key: &[u8],
+    f: impl FnOnce(&ring::aead::LessSafeKey) -> R,
+) -> Option<R> {
+    use ring::aead::{LessSafeKey, UnboundKey};
+    let (algorithm, is_chacha) = ring_aead_algorithm(algo, key.len())?;
+    AES_GCM_KEY.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if !slot.as_ref().is_some_and(|cached| {
+            cached.is_chacha == is_chacha
+                && usize::from(cached.key_len) == key.len()
+                && cached.key_bytes[..key.len()] == *key
+        }) {
+            let expanded = UnboundKey::new(algorithm, key).ok()?;
+            let mut key_bytes = [0; 32];
+            key_bytes[..key.len()].copy_from_slice(key);
+            *slot = Some(CachedRingAeadKey {
+                is_chacha,
+                key_len: key.len() as u8,
+                key_bytes,
+                key: LessSafeKey::new(expanded),
+            });
+        }
+        let cached = slot.as_ref()?;
+        Some(f(&cached.key))
+    })
+}
+
+/// Fused AES-GCM / ChaCha20-Poly1305 directly into stack inline buffers (`<= 64 B`) or
+/// `TrackedBinVec` (`OriginAlloc<Binary>`) with zero intermediate `Vec<u8>` output copies.
+fn ring_aead_direct_fast(
+    algo: AeadAlgorithm,
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+    aad: &[u8],
+    tag: &AeadTag<'_>,
+) -> Result<Option<AeadDirectOutput>, CipherFailure> {
+    use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
+    use dreamvm_core_heap::origin_alloc::OriginAlloc;
+    use ring::aead::{self, Aad, Nonce};
+
+    if !matches!(tag, AeadTag::Length(16))
+        && !matches!(tag, AeadTag::Bytes(expected) if expected.len() == 16)
+    {
+        return Ok(None);
+    }
+    let Ok(nonce) = Nonce::try_assume_unique_for_key(iv) else {
+        return Ok(None);
+    };
+    if (aad.len() as u64) > u64::MAX / 8 || !ring_domain_ok_for(algo, data.len()) {
+        return Ok(None);
+    }
+    let Some(res) = with_cached_ring_aead_key(algo, key, |ring_key| match tag {
+        AeadTag::Length(_) => {
+            let mut tag_buf = [0u8; ON_HEAP_BIN_LIMIT];
+            if data.len() <= ON_HEAP_BIN_LIMIT {
+                let mut ct_buf = [0u8; ON_HEAP_BIN_LIMIT];
+                ct_buf[..data.len()].copy_from_slice(data);
+                let Ok(t) = ring_key.seal_in_place_separate_tag(
+                    nonce,
+                    Aad::from(aad),
+                    &mut ct_buf[..data.len()],
+                ) else {
+                    return Ok(None);
+                };
+                let t_bytes = t.as_ref();
+                tag_buf[..t_bytes.len()].copy_from_slice(t_bytes);
+                Ok(Some(AeadDirectOutput::Encrypted {
+                    ciphertext: DirectBinOut::Inline {
+                        buf: ct_buf,
+                        len: data.len() as u8,
+                    },
+                    tag: DirectBinOut::Inline {
+                        buf: tag_buf,
+                        len: t_bytes.len() as u8,
+                    },
+                }))
+            } else {
+                let mut ct: dreamvm_core_heap::region::TrackedBinVec =
+                    Vec::new_in(OriginAlloc::new());
+                ct.try_reserve_exact(data.len())
+                    .map_err(|_| CipherFailure::Allocation)?;
+                ct.extend_from_slice(data);
+                let Ok(t) = ring_key.seal_in_place_separate_tag(nonce, Aad::from(aad), &mut ct)
+                else {
+                    return Ok(None);
+                };
+                let t_bytes = t.as_ref();
+                tag_buf[..t_bytes.len()].copy_from_slice(t_bytes);
+                Ok(Some(AeadDirectOutput::Encrypted {
+                    ciphertext: DirectBinOut::Tracked(ct),
+                    tag: DirectBinOut::Inline {
+                        buf: tag_buf,
+                        len: t_bytes.len() as u8,
+                    },
+                }))
+            }
+        }
+        AeadTag::Bytes(expected) => {
+            let expected =
+                aead::Tag::try_from(*expected).expect("the fast path admits only complete tags");
+            if data.len() <= ON_HEAP_BIN_LIMIT {
+                let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+                buf[..data.len()].copy_from_slice(data);
+                if ring_key
+                    .open_in_place_separate_tag(
+                        nonce,
+                        Aad::from(aad),
+                        expected,
+                        &mut buf[..data.len()],
+                        0..,
+                    )
+                    .is_err()
+                {
+                    return Ok(Some(AeadDirectOutput::AuthenticationFailed));
+                }
+                Ok(Some(AeadDirectOutput::Plain(DirectBinOut::Inline {
+                    buf,
+                    len: data.len() as u8,
+                })))
+            } else {
+                let mut buf: dreamvm_core_heap::region::TrackedBinVec =
+                    Vec::new_in(OriginAlloc::new());
+                buf.try_reserve_exact(data.len())
+                    .map_err(|_| CipherFailure::Allocation)?;
+                buf.extend_from_slice(data);
+                if ring_key
+                    .open_in_place_separate_tag(nonce, Aad::from(aad), expected, &mut buf, 0..)
+                    .is_err()
+                {
+                    return Ok(Some(AeadDirectOutput::AuthenticationFailed));
+                }
+                Ok(Some(AeadDirectOutput::Plain(DirectBinOut::Tracked(buf))))
+            }
+        }
+    }) else {
+        return Ok(None);
+    };
+    res
+}
+
+/// Direct zero-copy AEAD execution returning [`AeadDirectOutput`].
+pub(crate) fn aead_run_direct(
+    algo: AeadAlgorithm,
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+    aad: &[u8],
+    tag: &AeadTag<'_>,
+) -> Result<AeadDirectOutput, CipherFailure> {
+    if let Some(output) = ring_aead_direct_fast(algo, key, iv, data, aad, tag)? {
+        return Ok(output);
+    }
+    match aead_run_resolved(algo, key, iv, data, aad, tag)? {
+        AeadOutput::Encrypted { ciphertext, tag } => Ok(AeadDirectOutput::Encrypted {
+            ciphertext: DirectBinOut::Owned(ciphertext),
+            tag: DirectBinOut::Owned(tag),
+        }),
+        AeadOutput::Plain(plain) => Ok(AeadDirectOutput::Plain(DirectBinOut::Owned(plain))),
+        AeadOutput::AuthenticationFailed => Ok(AeadDirectOutput::AuthenticationFailed),
+    }
 }
 
 /// Fused AES-GCM for the standard nonce and full tag. Other wire shapes
@@ -2356,12 +2600,7 @@ fn aes_gcm_ring_fast(
     aad: &[u8],
     tag: &AeadTag<'_>,
 ) -> Result<Option<AeadOutput>, CipherFailure> {
-    use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
-    let algorithm = match key.len() {
-        16 => &aead::AES_128_GCM,
-        32 => &aead::AES_256_GCM,
-        _ => return Ok(None),
-    };
+    use ring::aead::{self, Aad, Nonce};
     if !matches!(tag, AeadTag::Length(16))
         && !matches!(tag, AeadTag::Bytes(expected) if expected.len() == 16)
     {
@@ -2377,60 +2616,41 @@ fn aes_gcm_ring_fast(
     {
         return Ok(None);
     }
-    AES_GCM_KEY.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if !slot.as_ref().is_some_and(|cached| {
-            usize::from(cached.key_len) == key.len() && cached.key_bytes[..key.len()] == *key
-        }) {
-            let Ok(expanded) = UnboundKey::new(algorithm, key) else {
+    let Some(res) = with_cached_ring_aead_key(AeadAlgorithm::AesGcm, key, |key| match tag {
+        AeadTag::Length(_) => {
+            let mut ciphertext = Vec::new();
+            ciphertext
+                .try_reserve_exact(data.len())
+                .map_err(|_| CipherFailure::Allocation)?;
+            ciphertext.extend_from_slice(data);
+            let Ok(tag) = key.seal_in_place_separate_tag(nonce, Aad::from(aad), &mut ciphertext)
+            else {
                 return Ok(None);
             };
-            let mut key_bytes = [0; 32];
-            key_bytes[..key.len()].copy_from_slice(key);
-            *slot = Some(CachedAesGcmKey {
-                key_len: key.len() as u8,
-                key_bytes,
-                key: LessSafeKey::new(expanded),
-            });
+            Ok(Some(AeadOutput::Encrypted {
+                ciphertext,
+                tag: tag.as_ref().to_vec(),
+            }))
         }
-        let key = &slot
-            .as_ref()
-            .expect("the admitted key occupies the cache")
-            .key;
-        match tag {
-            AeadTag::Length(_) => {
-                let mut ciphertext = Vec::new();
-                ciphertext
-                    .try_reserve_exact(data.len())
-                    .map_err(|_| CipherFailure::Allocation)?;
-                ciphertext.extend_from_slice(data);
-                let Ok(tag) =
-                    key.seal_in_place_separate_tag(nonce, Aad::from(aad), &mut ciphertext)
-                else {
-                    return Ok(None);
-                };
-                Ok(Some(AeadOutput::Encrypted {
-                    ciphertext,
-                    tag: tag.as_ref().to_vec(),
-                }))
+        AeadTag::Bytes(expected) => {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(data.len())
+                .map_err(|_| CipherFailure::Allocation)?;
+            buf.extend_from_slice(data);
+            let expected =
+                aead::Tag::try_from(*expected).expect("the fast path admits only complete tags");
+            if key
+                .open_in_place_separate_tag(nonce, Aad::from(aad), expected, &mut buf, 0..)
+                .is_err()
+            {
+                return Ok(Some(AeadOutput::AuthenticationFailed));
             }
-            AeadTag::Bytes(expected) => {
-                let mut buf = Vec::new();
-                buf.try_reserve_exact(data.len())
-                    .map_err(|_| CipherFailure::Allocation)?;
-                buf.extend_from_slice(data);
-                let expected = aead::Tag::try_from(*expected)
-                    .expect("the fast path admits only complete tags");
-                if key
-                    .open_in_place_separate_tag(nonce, Aad::from(aad), expected, &mut buf, 0..)
-                    .is_err()
-                {
-                    return Ok(Some(AeadOutput::AuthenticationFailed));
-                }
-                Ok(Some(AeadOutput::Plain(buf)))
-            }
+            Ok(Some(AeadOutput::Plain(buf)))
         }
-    })
+    }) else {
+        return Ok(None);
+    };
+    res
 }
 
 #[cfg(test)]
@@ -2549,6 +2769,117 @@ impl AeadState {
                 payload_len.div_ceil(64) < u32::MAX as usize
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn run_appended_direct(
+        &self,
+        iv: &[u8],
+        data_bytes: &[u8],
+        aad: &[u8],
+        split: Option<usize>,
+    ) -> Result<AeadAppendedDirectOutput, CipherFailure> {
+        use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
+        use dreamvm_core_heap::origin_alloc::OriginAlloc;
+
+        if let Some(ring_key) = self.ring_key.as_ref()
+            && let Ok(nonce) = ring::aead::Nonce::try_assume_unique_for_key(iv)
+            && (aad.len() as u64) <= u64::MAX / 8
+        {
+            match split {
+                None if self.ring_domain_ok(data_bytes.len()) => {
+                    let total = data_bytes
+                        .len()
+                        .checked_add(16)
+                        .ok_or(CipherFailure::Allocation)?;
+                    if total <= ON_HEAP_BIN_LIMIT {
+                        let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+                        buf[..data_bytes.len()].copy_from_slice(data_bytes);
+                        if let Ok(tag) = ring_key.seal_in_place_separate_tag(
+                            nonce,
+                            ring::aead::Aad::from(aad),
+                            &mut buf[..data_bytes.len()],
+                        ) {
+                            buf[data_bytes.len()..total].copy_from_slice(tag.as_ref());
+                            return Ok(AeadAppendedDirectOutput::Bytes(DirectBinOut::Inline {
+                                buf,
+                                len: total as u8,
+                            }));
+                        }
+                    } else {
+                        let mut out: dreamvm_core_heap::region::TrackedBinVec =
+                            Vec::new_in(OriginAlloc::new());
+                        out.try_reserve_exact(total)
+                            .map_err(|_| CipherFailure::Allocation)?;
+                        out.extend_from_slice(data_bytes);
+                        if let Ok(tag) = ring_key.seal_in_place_separate_tag(
+                            nonce,
+                            ring::aead::Aad::from(aad),
+                            &mut out[..data_bytes.len()],
+                        ) {
+                            out.extend_from_slice(tag.as_ref());
+                            return Ok(AeadAppendedDirectOutput::Bytes(DirectBinOut::Tracked(out)));
+                        }
+                    }
+                }
+                Some(split) if self.ring_domain_ok(split) => {
+                    let (ciphertext, tag_bytes) = data_bytes.split_at(split);
+                    let expected = ring::aead::Tag::try_from(tag_bytes)
+                        .expect("stateful ring fast path admits only 16-byte tags");
+                    if ciphertext.len() <= ON_HEAP_BIN_LIMIT {
+                        let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+                        buf[..ciphertext.len()].copy_from_slice(ciphertext);
+                        return if ring_key
+                            .open_in_place_separate_tag(
+                                nonce,
+                                ring::aead::Aad::from(aad),
+                                expected,
+                                &mut buf[..ciphertext.len()],
+                                0..,
+                            )
+                            .is_ok()
+                        {
+                            Ok(AeadAppendedDirectOutput::Bytes(DirectBinOut::Inline {
+                                buf,
+                                len: ciphertext.len() as u8,
+                            }))
+                        } else {
+                            Ok(AeadAppendedDirectOutput::AuthenticationFailed)
+                        };
+                    }
+                    let mut plain: dreamvm_core_heap::region::TrackedBinVec =
+                        Vec::new_in(OriginAlloc::new());
+                    plain
+                        .try_reserve_exact(ciphertext.len())
+                        .map_err(|_| CipherFailure::Allocation)?;
+                    plain.extend_from_slice(ciphertext);
+                    return if ring_key
+                        .open_in_place_separate_tag(
+                            nonce,
+                            ring::aead::Aad::from(aad),
+                            expected,
+                            &mut plain,
+                            0..,
+                        )
+                        .is_ok()
+                    {
+                        Ok(AeadAppendedDirectOutput::Bytes(DirectBinOut::Tracked(
+                            plain,
+                        )))
+                    } else {
+                        Ok(AeadAppendedDirectOutput::AuthenticationFailed)
+                    };
+                }
+                _ => {}
+            }
+        }
+        match self.run_appended(iv, data_bytes, aad, split)? {
+            AeadAppendedOutput::Bytes(bytes) => {
+                Ok(AeadAppendedDirectOutput::Bytes(DirectBinOut::Owned(bytes)))
+            }
+            AeadAppendedOutput::AuthenticationFailed => {
+                Ok(AeadAppendedDirectOutput::AuthenticationFailed)
+            }
         }
     }
 

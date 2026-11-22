@@ -36,9 +36,13 @@ byte-slice cryptographic backends:
   streaming contexts (in-place resource mutation for block and stream modes,
   `crypto_get_data/1` with initial `-1` padding size) and one-shot block,
   stream, and AEAD (`AES-GCM`, `AES-CCM`, `SM4-GCM`, `SM4-CCM`,
-  `ChaCha20-Poly1305`) operations. The cipher table matches OTP 29.0.5's
-  exactly: there is no generic `aes_ofb` alias, and naming it takes OTP's
-  `Unknown cipher` rejection.
+  `ChaCha20-Poly1305`) operations. Hot binary inputs to `aead_cipher_nif/7`,
+  `aead_cipher_nif/4`, and `ng_crypto_one_time_nif/5` borrow `&[u8]` directly
+  through `TurnRead` without input `Vec<u8>` copies and write outputs straight
+  into `HeapBin` or `TrackedBinVec`, delegating iodata lists and error cases to
+  the compat path to preserve exact OTP 29 `error_info`. The cipher table
+  matches OTP 29.0.5's exactly: there is no generic `aes_ofb` alias, and naming
+  it takes OTP's `Unknown cipher` rejection.
 - **Public-key and modular arithmetic (`pkey_selected.rs`,
   `rsa_crypt_selected.rs`, `generate_key.rs`, `der.rs`)**: `mod_exp_nif/4`,
   `pkey_sign_nif/5`, `pkey_verify_nif/6`, `pkey_crypt_nif/6` (PKCS#1 v1.5, OAEP
