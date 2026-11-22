@@ -49,6 +49,9 @@ time.
 - `Vm::with_elixir` adds installed OTP and Elixir applications to the code
   path.
 - `Vm::with_elixir_roots` selects both installations explicitly.
+- `Vm::with_embedded_archives` configures one or more in-memory
+  `EmbeddedArchive` bundles for code-path resolution and oracle replay.
+- `Vm::boot_many` builds multiple independent `Vm` configurations in one step.
 - `load` and `load_beam` add an existing module.
 - `load_erl` compiles and loads a short Erlang module in memory.
 - `call` starts a fresh runtime with the configured modules, applies one
@@ -57,6 +60,9 @@ time.
 - `call_with_timeout` is `call` with an explicit deadline covering startup,
   execution, and the reply wait. The deadline is observed at scheduler slot
   boundaries; blocking native work or teardown may delay the return.
+- `compare_with_otp`, `assert_matches_otp`, and `compare_with_otp_eval` run the
+  same call or expression on DREAM and on a warm canonical C-BEAM worker pool
+  (`OtpOracle`) and compare results or exceptions under exact BEAM equality.
 - `eval_erl`, `eval_ex`, and their `_with` variants evaluate short expressions
   through the installed language modules, optionally with Rust-supplied
   variable bindings.
@@ -87,10 +93,11 @@ operations.
 - `kill` sends an untrappable `kill` exit signal to a local pid. The signal is
   asynchronous, so a test that needs the process gone waits for an observable
   effect, such as `receive` reporting `SinkStopped` for the sink.
-- `load_beam`, `load_erl`, `eval_erl`, and `eval_ex` run against the persistent
-  VM, so inline code can call registered native services. Each source helper
-  accepts an explicit timeout; multi-stage source operations share one
-  deadline.
+- `load_beam`, `compile_erl`, `load_erl`, `eval_erl`, and `eval_ex` run against
+  the persistent VM, so inline code can call registered native services. Each
+  source helper accepts an explicit timeout; multi-stage source operations share
+  one deadline. `compile_erl` and `load_erl` share the process-local
+  content-hashed compilation cache when the VM has an OTP code path.
 - `drain_resource_finalizers` runs the destructors of resources whose last
   handle was dropped, before a resource-count assertion.
 - `stop` drains the runtime and reports how shutdown ended; dropping the
@@ -226,14 +233,19 @@ atom, and returns a VM-scoped `ProcessHandle`. Mailbox delivery, registration,
 monitoring, and replies use the normal runtime paths. The closure may keep
 small state between calls and must be `Send + 'static`.
 
-`#[dreamvm_test::test]` supplies a fresh `&mut Vm` created with `Vm::new`. It is
-only for the no-OTP stateless case. Tests that need another constructor use a
-normal `#[test]`.
+`#[dreamvm_test::test]` supports `&mut Vm`, `&mut LiveVm`, and `&mut SimVm`
+parameters with optional environment (`otp`, `elixir`, `embedded_otp`,
+`embedded_elixir`) and deterministic simulation (`sim`, `schedulers = N`,
+`seeds = K`) arguments. Tests that need an async body or custom construction
+use an ordinary `#[test]` or `#[tokio::test]`.
 
 All constructors use the production term authority. OTP and Elixir
-installations are runtime inputs selected by the constructor.
+installations are runtime inputs selected by the constructor. Resolved code
+paths and deterministic `compile_erl` outputs are cached in-process by code-path
+fingerprint and source hash so repeated tests in the same binary avoid
+redundant filesystem walks and compilations.
 
-## Differential replay
+## Differential replay and live C-BEAM oracle
 
 `replay` reads the shared TOML oracle format from `dreamvm-test-harness`. One
 file describes arguments and expected values or exceptions for one function;
@@ -241,6 +253,18 @@ the caller supplies that module and function because the format does not store
 them. Replay does not start C BEAM or compare the recorded OTP version with the
 project's pin. Generate and review oracle data with the selected reference OTP,
 then check its provenance in the project CI.
+
+For live differential checks against the pinned canonical C BEAM, `OtpOracle`
+wraps `dreamvm-test-toolchain`'s persistent loopback worker pool:
+
+- `OtpOracle::compile_erl_fixture` compiles inline Erlang source through C
+  BEAM's own `compile:forms/2` (cached by OTP version and source hash),
+  producing independent reference bytecode without spawning `erlc` per test.
+- `Vm::compare_with_otp` and `Vm::assert_matches_otp` execute the same module
+  and arguments on DREAM and on C BEAM, comparing returned `OwnedTerm` values
+  and `{class, reason}` exceptions under exact BEAM equality (`=:=`).
+- `Vm::compare_with_otp_eval` compares an inline Erlang expression against the
+  same canonical C-BEAM oracle.
 
 File, TOML, and argument parsing failures return `TestVmError`. A result that
 differs from the oracle panics as a test assertion. DREAM's repository xtasks
@@ -301,7 +325,6 @@ a larger development-dependency graph.
   raise `undef`, as on any VM; the facade is driven from Rust only.
 - Oracle replay applies one module and function to every entry. A richer format
   belongs in the shared oracle owner, not a crate-local parser.
-- The test attribute has no OTP or Elixir options.
 
 ## Verification
 

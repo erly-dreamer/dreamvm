@@ -40,6 +40,42 @@ the module under test calls into the standard library, use `Vm::with_otp()` (or
 `with_elixir()`), which adds an installed OTP tree to the code path. Discovery
 reads `DREAM_OTP_ROOT`, then asks the `erl` on `PATH`.
 
+For concise test declarations, `#[dreamvm_test::test]` injects `&mut Vm`,
+`&mut LiveVm`, or `&mut SimVm` directly and accepts `otp`, `elixir`, or
+deterministic simulation options:
+
+```rust,no_run
+use std::time::Duration;
+use dreamvm_test::{Atom, LiveVm, OwnedTerm, SimVm, TestVmError, Vm};
+
+#[dreamvm_test::test(otp)]
+fn inline_module_runs_on_otp_vm(vm: &mut Vm) -> Result<(), TestVmError> {
+    vm.load_erl("-module(calc).\n-export([add/2]).\nadd(A, B) -> A + B.\n")?;
+    let sum = vm.call("calc", "add", &[OwnedTerm::from_i64(20), OwnedTerm::from_i64(22)])?;
+    assert_eq!(vm.decode::<i64>(&sum)?, 42);
+    Ok(())
+}
+
+#[dreamvm_test::test(otp)]
+fn live_vm_receives_message(vm: &mut LiveVm) -> Result<(), TestVmError> {
+    vm.eval_erl("dreamvm_test_sink ! {hello, 42}.", Duration::from_secs(2))?;
+    let (tag, n): (Atom, i64) = vm.assert_received();
+    assert_eq!((tag.as_str(), n), ("hello", 42));
+    Ok(())
+}
+
+#[dreamvm_test::test(sim, schedulers = 4, seeds = 4)]
+fn simulated_call_is_schedule_invariant(sim: &mut SimVm) -> i64 {
+    let beam = std::fs::read("tests/fixtures/factorial.beam").unwrap();
+    sim.load_beam(&beam).unwrap();
+    sim.call::<i64, i64>("factorial", "fact", &[10], 500).unwrap()
+}
+```
+
+Because each DREAM VM is an ordinary Rust value, you can also build several
+isolated instances in one test with `Vm::boot_many(count, |idx| ...)` without
+spawning separate OS processes.
+
 ## Choose `Vm` or `LiveVm`
 
 The two facades differ in whether anything survives between operations:
@@ -117,6 +153,27 @@ values captured from real OTP; the test replays them:
 let mut vm = Vm::new();
 vm.load_beam(FACTORIAL_BEAM)?;
 replay(&vm, "factorial", "fact", oracle_path)?;
+# Ok(())
+# }
+```
+
+When the pinned OTP toolchain is available locally or in CI, you can also run a
+live differential check against a persistent canonical C-BEAM oracle pool and
+compile independent reference fixtures with `OtpOracle::compile_erl_fixture`:
+
+```rust,no_run
+# use dreamvm_test::{OtpOracle, OwnedTerm, TestVmError, Vm};
+# fn main() -> Result<(), TestVmError> {
+let fixture = OtpOracle::compile_erl_fixture(
+    "-module(win).\n-export([sum3/1]).\n\
+     sum3([A, B, C | Rest]) -> [A + B + C | sum3([B, C | Rest])];\n\
+     sum3(_) -> [].\n",
+)?;
+let mut vm = Vm::with_otp()?;
+vm.load_beam(&fixture.bytes)?;
+let input = OwnedTerm::encode(&vec![1_i64, 2, 3, 4, 5])?;
+let out = vm.assert_matches_otp("win", "sum3", &[input])?;
+assert_eq!(vm.decode::<Vec<i64>>(&out)?, vec![6, 9, 12]);
 # Ok(())
 # }
 ```
