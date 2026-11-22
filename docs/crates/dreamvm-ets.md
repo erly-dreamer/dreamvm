@@ -14,21 +14,28 @@ compiled match specifications in `SPACE_DETACHED` slabs backed by
 `DetachedRow`, and `CompiledMatchSpec`) and
 [`dreamvm-core-word`](dreamvm-core-word.md). Table memory is accounted per
 table under `OriginAlloc<Ets>` and remains independent of individual process
-heaps.
+heaps. Hash tables (`set`, `bag`, and `duplicate_bag`) use 16 sharded open-addressed
+tables; `ordered_set` tables use a safe-Rust order-statistic B-tree in
+`OriginAlloc<Ets>` with `O(log N)` lookup, mutation, `first`/`last`/`next`/`prev`,
+`slot`, and bounded range iteration with zero internal read mutexes. Flat tuples
+whose elements are all immediates use a zero-`HashMap`, zero-worklist fast path
+on `DetachedRow` construction, in-place key overwrite, heap copy-out, and
+immediate `update_element`.
 
 Chunked `select/3`, `select_reverse/3`, `match/3`, and `match_object/3` return
-OTP's own continuation terms: `{Tid, LastKey, EndCondition, ChunkSize,
-MatchSpec, Accum, Reverse, Got}` for an ordered set (`erl_db_tree.c`) and
-`{Tid, Slot, ChunkSize, MatchSpec, Rest, RestCount}` for a hash table
-(`erl_db_hash.c`), so a continuation survives `term_to_binary/1`, can be
-edited or repaired, and resumes as OTP's does. The heads' key bounds choose
-the range or slots walked, and `ets:slot/2` numbers a hash table's buckets. The
-`MatchSpec` element, like the result of `ets:match_spec_compile/1`, is a magic
-reference: a cold handle in the VM's `SharedColdResourceTable` whose payload is
-the compiled spec. Term custody keeps it alive exactly as long as some heap,
-message, row, or `persistent_term` value names it, so an old continuation
-resumes and `is_compiled_ms/1` stays true until the last such term is gone
-(see [cold handle lifetime](../design/term/cold-handle-lifetime.md)).
+OTP-compatible continuation terms: `{Tid, LastKey, EndCondition, ChunkSize,
+MatchSpec, Accum, Reverse, Got}` for an `ordered_set` and
+`{Tid, Slot, ChunkSize, MatchSpec, Rest, RestCount}` for a hash table, so a
+continuation survives `term_to_binary/1`, works with `ets:repair_continuation/2`,
+and resumes cleanly over bounded B-tree ranges or hash buckets without simulated
+trap rounds. The heads' key bounds choose the range or slots walked, and
+`ets:slot/2` indexes `ordered_set` entries by B-tree rank and hash tables by
+bucket. The `MatchSpec` element, like the result of `ets:match_spec_compile/1`,
+is a magic reference: a cold handle in the VM's `SharedColdResourceTable` whose
+payload is the compiled spec. Term custody keeps it alive exactly as long as
+some heap, message, row, or `persistent_term` value names it, so an old
+continuation resumes and `is_compiled_ms/1` stays true until the last such term
+is gone (see [cold handle lifetime](../design/term/cold-handle-lifetime.md)).
 
 ## Ownership and Table Lifecycle
 
@@ -67,7 +74,12 @@ resumes and `is_compiled_ms/1` stays true until the last such term is gone
 [`dreamvm-core-bif`](dreamvm-core-bif.md) (`BifCtx`, `CoreBifEnv`, and
 `CoreBifEntry`), paired with `#[bif]`-registered wrappers in
 `CORE_ETS_COMPAT_BIF_TABLE` bound via `bind_core_ets_registry` or
-`with_active_core_ets_registry`:
+`with_active_core_ets_registry`. Worker threads lazily populate a
+generation-tagged thread-local `Weak<CoreEtsRegistry>` cache on their first ETS
+call (invalidating cleanly on binding changes without retaining dropped VMs),
+check table access and ownership via lock-free atomics, and read
+`CoreEtsHostHooks` only on lifecycle operations (`new`, `give_away`, `setopts`,
+and `internal_request_all`):
 
 - **Creation and directory management**: `new/2`, `all/0`, `whereis/1`,
   `delete/1`, `rename/2`, `give_away/3`, `setopts/2`, `info/1,2`, and
@@ -86,8 +98,9 @@ resumes and `is_compiled_ms/1` stays true until the last such term is gone
   `match_spec_compile/1`, `is_compiled_ms/1`, and `match_spec_run_r/3`.
 - **`erts_internal` helpers**: `ets_raw_first/1`, `ets_raw_next/2`,
   `ets_super_user/1`, and `ets_lookup_binary_info/2`, which reports the
-  `{Id, Size, Refc}` descriptors of the binaries in the objects under one key,
-  as `info(Tab, binary)` reports them for the whole table.
+  `{Id, Size, Refc}` descriptors of the off-heap reference-counted binaries
+  held by objects under one key, as `info(Tab, binary)` reports them for the
+  whole table.
   Numbered variable compaction above OTP's 25-slot threshold follows
   `erl_db_util.c::match_compact`; map-key variable rewrites that would collapse
   constant keys return a typed compiler refusal rather than producing duplicate
