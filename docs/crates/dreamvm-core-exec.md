@@ -35,76 +35,51 @@ execution across all five polyglot Rust process homes (`polyglot`) with
   `LocalTimerWheel` `after` timeouts, multi-segment `BsCreateBin`, and
   `bs_match` bit-syntax parsing.
 - **BIFs that yield across turns (`beam_ops::park_or_finish_yielding_bif`).**
-  A BIF that returns a `CoreYieldingBif` continuation (OTP's `BIF_TRAP`) runs
-  its slices against the turn's remaining reductions. When they run out, the
-  call parks on the process as `ParkedBif` with its arguments and the
-  continuation's words, and the next turn resumes it in the interpreter before
-  any other instruction, so other processes run in between. Every collection
-  while the call is in flight roots and writes back those words. The JIT parks
-  a call through the same path and leaves the resumed turn to the interpreter.
-  Guard BIF sites cannot give up the turn and finish the work inline. While
-  the call is parked the process is in `ParkedBif::trap_mfa`: the export OTP's
-  BIF traps to (`CoreYieldingBif::trap_mfa`, such as `maps:merge_trap/1` or
-  `erts_internal:binary_to_term_trap/1`), or the BIF itself for one that traps
-  to its own export (`maps:from_list/1`). A `running` trace reports it in the
-  `out` and `in` events, and `process_info(_, current_function)` returns it.
+  A BIF that returns a `CoreYieldingBif` continuation runs its slices against
+  the turn's remaining reductions. When the budget is exhausted, the call parks
+  on the process as `ParkedBif` with its arguments and GC-traced `roots`, and
+  the next turn resumes it in the interpreter before any other instruction so
+  sibling processes run in between. Every collection while the call is in
+  flight traces and relocates those `roots`. The JIT parks a call through the
+  same path and leaves the resumed turn to the interpreter. Guard BIF sites
+  cannot yield and finish inline. While parked, `ParkedBif::trap_mfa` reports
+  the real public BIF MFA (`erlang:term_to_binary/1,2`,
+  `erlang:term_to_iovec/1,2`, `erlang:binary_to_term/1,2`, `maps:merge/2`,
+  `lists:reverse/2`, and so on) in `running` trace events and
+  `process_info(_, current_function)`.
 - **BIFs that trap to Erlang code (`beam_ops::trap_to_export`).** A
   `CoreBifFailure::Trap` continues the call as a call to the named export with
   the BIF's trap arguments, tail or not as the BIF call was, so call trace and
-  the export's own reductions see it as OTP does. The JIT fast path leaves such
-  a BIF to the general call path. Every BIF call site charges its reductions
-  through `charge_bif_call`: what a call bills past the end of the slice is
-  kept as overdraft on the process, as `BUMP_REDS` drives OTP's `fcalls`
-  negative.
-  `binary_to_term/1,2` (`yielding_b2t`) decodes a binary whose work could
-  exceed 64 reductions into a detached slab in such slices and copies the
-  term onto the heap at the end, so a collection while it is parked has
-  nothing of it to trace. It bills OTP's units (`external.c`), inflating a
-  compressed binary first and paying for that over its first slices.
-  `term_to_binary/1,2` and `term_to_iovec/1,2` encode at once and bill OTP's
-  `erts_term_to_binary_int` units (`core_wire::term_to_binary_units`) at 32 a
-  reduction, two reductions for a binary of at most 64 bytes; past 64
-  reductions the call pays them in slices parked in
-  `erts_internal:term_to_binary_trap/1`. A call that trapped and leaves a
-  collection due (the result overran the binary virtual heap) ends one more
-  slice in `erlang:bif_return_trap/2` before returning, with the rest of that
-  slice unbilled (`CoreYieldStep::GiveUp`, OTP's `ERTS_BIF_YIELD_RETURN`).
-  Compression is not billed. `binary:copy` gives up its first slice the same
-  way (`ERTS_BIF_YIELD3` in `do_binary_copy`), and its trap then bills the
-  rest of the copy, at most a slice.
-- **BIF call reductions.** A direct call to a light BIF charges its entry; a
-  tail call to one also charges the calling function's `return`, as OTP's
-  loader expands it (`call_light_bif | deallocate | return`). A BIF reached
-  through `apply`, a fun or an export pays neither, and a heavy BIF pays no
-  entry (`finish_bif_call_return`, `dispatch_mfa_dynamic_with_kernel`).
+  the export's own reductions observe it cleanly. Every BIF call site charges
+  its reductions through `charge_bif_call`: one base reduction plus any
+  `O(1)` bulk work charge (`work >> K`).
+  `binary_to_term/1,2` (`yielding_b2t`) decodes inputs up to `128 KiB` directly
+  onto `heap.young` in Slice 0 with zero `DetachedEtfSlab` copy; larger
+  binaries decode across turns into a detached slab and copy onto the heap on
+  completion.
+  `term_to_binary/1,2` and `term_to_iovec/1,2` run a single-pass
+  `dreamvm_etf::core_wire::CoreTermEncoder`: terms finishing within `128 KiB`
+  and `32,768` nodes complete inline in Slice 0 with zero continuation
+  allocation and charge `encoded_bytes >> 8` reductions. Larger terms suspend
+  the live encoder workstack as a `CoreYieldingBif` continuation and resume in
+  bounded chunks across turns.
+- **Uniform BIF call reductions.** Every function call and BIF/NIF call costs
+  one reduction uniformly (including `put/2`, `erase/1`, tail-called BIFs, and
+  indirect calls through `apply` or funs), with zero `CANONICAL_BIFS` runtime
+  billing lookups. Process dictionary entries stay off-heap and `call_memory`
+  reports DREAM's actual heap word delta.
 - **Raw stacktraces (`beam_ops::build_raw_trace_tuple`, `build_stacktrace`).**
-  A raise keeps `{CATCH_VAL, Class, Frames}`, where `Frames` is a tuple of
-  the size of OTP's raw `StackTrace` (`save_stacktrace`, beam_common.c) that
-  holds each frame's module version and instruction. Both tuples are allocated
-  as OTP's `HAlloc` places them, in a heap fragment when the heap is full,
-  after a collection when earlier fragments outgrew the free heap. The
-  `[{M, F, A, Location}]` list is built only when a catch, `catch`, an uncaught
-  exit or `erlang:raise/3` asks for it (`build_stacktrace`). A frame whose code
-  version was purged since is left out; frames in code the code server does not
-  hold are built at once. A BIF error, `error/2,3` and a failed binary
-  construction rewrite their top frame and build theirs at once.
+  A raise keeps `{CATCH_VAL, Class, Frames}`, where `Frames` stores the frame
+  count followed by the exact `frames.len()` packed `(mod_id << 32 | pc)`
+  small integers. The `[{M, F, A, Location}]` list is built lazily only when a
+  `try`/`catch`, uncaught exit, or `erlang:raise/3` requests it
+  (`build_stacktrace`). A frame whose code version was purged since is omitted;
+  frames in code outside the code server are materialized immediately. A BIF
+  error, `error/2,3`, and a failed binary construction rewrite their top frame
+  and materialize immediately.
 - **Collection reductions (`interp::gc_turn_roots`, `bill_collections`).**
-  A collection costs its process OTP's `gc_cost` (`erl_gc.c`): a tenth of the
-  live words it left, the mature words a minor collection moved included, plus
-  a hundredth of the words a resize of the block moved; hibernation's is
-  `gc_cost(final, final)` of the compacted block. The cost waits in
-  `ActorColdExec::gc_reductions` until the running slice takes it, at most what
-  is left: the interpreter at its next instruction, JIT code when a helper
-  returns, the scheduler at the end of the turn. A collection that takes the
-  rest leaves one reduction, billed as overdraft, for the call at which the
-  process then yields, as OTP's `fcalls` reaches zero and its next call takes
-  it below. The scheduler bills requested collections (`scheduler_gc_proc`) to
-  the next slice after the signals handled before it, and literal copies
-  (`erts_copy_literals_gc`) past its end when they exceed it. A call that gave
-  up its turn to return through `erlang:bif_return_trap/2` is collected as the
-  process is next scheduled in (`ERTS_IS_GC_DESIRED` in `erts_schedule`), and
-  the process gives up that slice without running when the collection took
-  all of it.
+  Collections run on real nursery or `bin_vheap` pressure and bill live-work
+  reductions without synthetic schedule-in trap cycles.
 - **Multi-scheduler cluster, `SimDriver`, and `RealDriver` (`cluster`, `runtime`).**
   `MultiSchedulerPool` drives `N` OS scheduler threads over `PidSlotDirectory`,
   `SignalEnvelope`, `DetachedTerm`, and `SchedulerDoorbell`, preserving causal
@@ -253,8 +228,8 @@ free.
 - `tests/full_origin_accounting.rs`: verifies zero leaked bytes across
   `Processes`, `Binary`, `Code`, and `Ets` in `OriginAlloc` after runtime drop.
 - `tests/trace_flag_atoms_oracle.rs`: verifies `trace_ops::flags` flag-atom
-  acceptance, rejection, bit layout, and `[all]` read-back order against
-  pinned OTP.
+  acceptance, rejection, distinct flag bits, and sorted `[all]` read-back set
+  against pinned OTP.
 - `dreamvm-cli` differentials with real `.beam` fixtures on 1 and 4 schedulers:
   `dream_process_exit_signal_options_diff` (exit signals, priority aliases and
   links, `link` trace order, `badopt` shapes),

@@ -56,22 +56,29 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   `BifColdOutcome::Trap` with that function and its arguments; the runtime
   calls it through the export in the BIF's place, so it returns to the BIF's
   caller. A global `re:run/3` continues in `re:grun/3` this way.
-- **Map BIFs that build in slices (`yielding_maps`).** `maps:from_list/1` and
-  `maps:from_keys/2` over more than 32 elements, `maps:merge/2` when either
-  map is a hash trie, and `maps:keys/1` and `maps:values/1` of a hash trie
-  return a `CoreYieldingBif` continuation (`yield_core_bif`) that the runtime
-  spreads across the caller's turns, as OTP's trapping map BIFs do. Each keeps
-  the heap words it needs between slices in its roots and bills reductions
-  per OTP's trap-driver iterations (`erl_map.c`): 15 a reduction for keys and
-  values, 8 for merging (OTP's structural `hashmap_merge`, which reuses a
-  subtree only one map has), and 40 for building. `from_list` and
-  `from_keys` share OTP's validate-then-build path
-  (`hashmap_from_validated_list`): they build in bulk, never one put at a
-  time, and bill OTP's mean, twelve iterations a pair plus a random-pivot
-  quicksort's `2 ln 2 * log2(n)` comparisons; OTP's own figure varies a few
-  percent between runs because its pivots follow addresses.
-  `erts_internal:map_next/3` over a trie seeks OTP's integer path with
-  `HamtWalk` and reads one chunk, so maps:fold and iterators stay linear.
+- **Cooperative chunked BIFs (`yielding_lists`, `yielding_maps`,
+  `yielding_iodata`, `yielding_binary`, `oracle_bifs`).** Bulk BIFs complete
+  inline with zero continuation allocation below generous power-of-two
+  thresholds (`16,384` cells or bytes for `lists:reverse/1,2` and
+  `erlang:binary_to_list/1,3`; `64 KiB` for `iolist_to_binary/1`,
+  `list_to_binary/1`, `binary:split/2,3`, `binary:matches/2,3`, and streaming
+  checksums; `512` pairs for `maps:from_list/1`, `maps:from_keys/2`,
+  `maps:merge/2`, `maps:keys/1`, and `maps:values/1`; `32,768` elements for
+  `unicode:characters_to_binary/1,2`). Larger inputs enter a
+  `CoreYieldingBif` continuation (`yield_core_bif`) that keeps all live heap
+  words in its GC-traced `roots`, bills power-of-two `work >> K` reductions,
+  and reports the real public BIF MFA rather than synthetic trap names.
+  `BinarySearch` uses SIMD `memchr::memmem::Finder`, `binary_to_list/1,3`
+  bulk-writes cons cells directly into `young` or a single pre-reserved
+  `overflow` span without intermediate `Vec`s, and `phash2`, `binary:copy`,
+  and `binary:longest_common_{prefix,suffix}` complete inline in a single pass
+  with O(1) reduction charges. `CoreBifRegistry::declines_to_erlang` marks
+  native fast paths (`lists:seq/2,3` and `counters:{add,sub,get,put}`) that
+  decline invalid or oversized calls to their BEAM modules via `decline_call`
+  so OTP `error_info` formatting stays intact.
+  `erts_internal:map_next/3` over a trie walks `HamtWalk` in chunks so
+  `maps:fold` and iterators stay linear. `CANONICAL_BIFS` serves
+  `erlang:is_builtin/3` only.
 - **Pending distribution entries (`dist_entries`).** The per-VM state behind
   `erts_internal:new_connection/1` and `abort_pending_connection/2`: a node's
   entry is idle or pending under a connection id, and a dist handle
