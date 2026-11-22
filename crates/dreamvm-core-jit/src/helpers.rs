@@ -988,13 +988,31 @@ pub extern "C" fn rt_call_ext(
                     }
                     return 0;
                 }
-                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Collect(val) => {
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Collect(val, heap_start, ov) => {
                     actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
                     let relocated = with_synced_env(actor, ctx, |env, _| {
                         let mut w = val;
-                        env.saved_words.push(w);
-                        dreamvm_core_exec::interp::gc_turn_roots(env, None, 0);
-                        w = env.saved_words.pop().unwrap_or(w);
+                        let gc_delayed = env
+                            .cold_suspended
+                            .as_ref()
+                            .is_some_and(|cold| cold.gc_delayed);
+                        if let Some(ov) = ov {
+                            if gc_delayed {
+                                env.heap.absorb_overflow(
+                                    ov,
+                                    heap_start,
+                                    core::slice::from_mut(&mut w),
+                                );
+                            } else {
+                                env.saved_words.push(w);
+                                dreamvm_core_exec::interp::gc_turn_roots(env, Some(&ov), 0);
+                                w = env.saved_words.pop().unwrap_or(w);
+                            }
+                        } else if !gc_delayed {
+                            env.saved_words.push(w);
+                            dreamvm_core_exec::interp::gc_turn_roots(env, None, 0);
+                            w = env.saved_words.pop().unwrap_or(w);
+                        }
                         dreamvm_core_exec::beam_ops::save_call(
                             env,
                             dreamvm_core_actor::SavedCall::Export {
@@ -1007,8 +1025,12 @@ pub extern "C" fn rt_call_ext(
                             env.reductions_left,
                             env.cold_suspended,
                         );
-                        w
+                        (w, exceeds_max_heap_kill(env))
                     });
+                    if relocated.1 {
+                        return ctx.set_exit_outcome(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+                    }
+                    let relocated = relocated.0;
                     actor.x[0] = relocated;
                     if is_tail {
                         return finish_fast_tail_bif_return(
@@ -1145,7 +1167,9 @@ pub extern "C" fn rt_call_ext(
                     bif_ic,
                     kctx,
                 );
-                *env.reductions_left = reds;
+                if r.is_ok() {
+                    *env.reductions_left = reds;
+                }
                 r
             }
         },
@@ -1153,7 +1177,12 @@ pub extern "C" fn rt_call_ext(
 
     match res {
         Ok(Some(next_pc)) => {
-            if (actor.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0 {
+            if (actor.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+                || ctx
+                    .rust_env
+                    .code_server
+                    .is_some_and(|cs| cs.has_every_process_breakpoints())
+            {
                 actor.pc = next_pc as u32;
                 ctx.set_exit_outcome(TurnOutcome::YIELD)
             } else if ctx.active_mod_id != entry_mod_id || ctx.call_depth < ctx.native_floor_depth {
@@ -1336,13 +1365,31 @@ pub extern "C" fn rt_call_bif_site(
                     }
                     return val.0;
                 }
-                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Collect(val) => {
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Collect(val, heap_start, ov) => {
                     actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
                     let relocated = with_synced_env(actor, ctx, |env, _| {
                         let mut w = val;
-                        env.saved_words.push(w);
-                        dreamvm_core_exec::interp::gc_turn_roots(env, None, 0);
-                        w = env.saved_words.pop().unwrap_or(w);
+                        let gc_delayed = env
+                            .cold_suspended
+                            .as_ref()
+                            .is_some_and(|cold| cold.gc_delayed);
+                        if let Some(ov) = ov {
+                            if gc_delayed {
+                                env.heap.absorb_overflow(
+                                    ov,
+                                    heap_start,
+                                    core::slice::from_mut(&mut w),
+                                );
+                            } else {
+                                env.saved_words.push(w);
+                                dreamvm_core_exec::interp::gc_turn_roots(env, Some(&ov), 0);
+                                w = env.saved_words.pop().unwrap_or(w);
+                            }
+                        } else if !gc_delayed {
+                            env.saved_words.push(w);
+                            dreamvm_core_exec::interp::gc_turn_roots(env, None, 0);
+                            w = env.saved_words.pop().unwrap_or(w);
+                        }
                         w
                     });
                     return relocated.0;
@@ -1363,7 +1410,13 @@ pub extern "C" fn rt_call_bif_site(
             return Err(Err(TurnOutcome::fault(FAULT_BAD_INSN)));
         };
         match eval_bif_site_with_kernel(env, &site, kctx) {
-            Ok(val) => Ok(val),
+            Ok(val) => {
+                if exceeds_max_heap_kill(env) {
+                    Err(Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED)))
+                } else {
+                    Ok(val)
+                }
+            }
             Err(reason_word) => {
                 if site.fail_pc != NO_FAIL_PC {
                     Err(Ok(usize::MAX))

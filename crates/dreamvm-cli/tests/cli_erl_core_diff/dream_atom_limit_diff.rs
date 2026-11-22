@@ -7,11 +7,13 @@
 //! `erts_exit`, which prints `no more index entries in atom_tab (max=20000)` and
 //! stops the emulator with status 1.
 //!
-//! DREAM deliberately keeps running there (see the intentional deviations in
+//! DREAM deliberately enforces the exact `+t` limit without ERTS's `index.c`
+//! 1024-entry page rounding (`20000` vs OTP's `20480`) and keeps running once the
+//! table is full (see the intentional deviations in
 //! `docs/reference/otp-parity-gaps.md`): the creating process gets a catchable
 //! `error:system_limit`, code loading reports `{error, system_limit}`, and atoms
-//! that already exist keep resolving. The probe proves both VMs fill exactly the
-//! same capacity, that OTP still aborts at the next atom, and what DREAM does from
+//! that already exist keep resolving. The probe proves each VM fills to its exact
+//! table capacity, that OTP still aborts at the next atom, and what DREAM does from
 //! that point on.
 
 #[allow(unused_imports)]
@@ -59,11 +61,11 @@ limit() ->
 
 %% `Payload` is a .beam whose module name the probe already names here, but whose
 %% other atoms appear nowhere else.
-main([Payload]) ->
+main([Payload, CapStr]) ->
     Limit = erlang:system_info(atom_limit),
     line("atom_limit", Limit),
     {ok, Beam} = file:read_file(Payload),
-    Capacity = (Limit + 1023) div 1024 * 1024,
+    Capacity = list_to_integer(CapStr),
     Next = step(step(step(fill(0, Capacity - 3)))),
     line("count_is_capacity", erlang:system_info(atom_count) =:= Capacity),
     %% OTP's emulator stops here; DREAM raises system_limit and keeps running.
@@ -134,13 +136,22 @@ fn creating_atoms_past_the_atom_limit_matches_pinned_otp_up_to_the_documented_de
         &[(PROBE, PROBE_SRC), (PAYLOAD, PAYLOAD_SRC)],
     );
     let payload = dir.join(format!("{PAYLOAD}.beam"));
-    let eval = format!("{PROBE}:main([\"{}\"]).", payload.display());
+    let otp_eval = format!("{PROBE}:main([\"{}\", \"20480\"]).", payload.display());
+    let dream_eval = format!("{PROBE}:main([\"{}\", \"20000\"]).", payload.display());
     let flags = ["+t", "20000"];
-    let filled = [
+    let otp_filled = [
         "atom_limit -> 20000",
         "count -> 20478",
         "count -> 20479",
         "count -> 20480",
+        "count_is_capacity -> true",
+    ]
+    .join("\n");
+    let dream_filled = [
+        "atom_limit -> 20000",
+        "count -> 19998",
+        "count -> 19999",
+        "count -> 20000",
         "count_is_capacity -> true",
     ]
     .join("\n");
@@ -151,11 +162,11 @@ fn creating_atoms_past_the_atom_limit_matches_pinned_otp_up_to_the_documented_de
         &otp_root,
         &dir,
         &flags,
-        &eval,
+        &otp_eval,
     ));
     assert_eq!(
         support::verdicts(&oracle, " -> "),
-        filled,
+        otp_filled,
         "OTP fills the page-rounded capacity and stops at the next atom\n{oracle}"
     );
     assert_eq!(
@@ -175,7 +186,7 @@ fn creating_atoms_past_the_atom_limit_matches_pinned_otp_up_to_the_documented_de
         &otp_root,
         &dir,
         &flags,
-        &eval,
+        &dream_eval,
     ));
     assert!(
         dream_out.status.success(),
@@ -196,8 +207,8 @@ fn creating_atoms_past_the_atom_limit_matches_pinned_otp_up_to_the_documented_de
     .join("\n");
     assert_eq!(
         support::verdicts(&dream, " -> "),
-        format!("{filled}\n{survived}"),
-        "DREAM must fill the same capacity, then raise system_limit and stay up\n{dream}"
+        format!("{dream_filled}\n{survived}"),
+        "DREAM must fill its exact +t capacity, then raise system_limit and stay up\n{dream}"
     );
 }
 

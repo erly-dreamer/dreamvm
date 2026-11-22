@@ -2540,6 +2540,10 @@ pub struct CodeServerShared {
     failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
     /// Modules whose autoloaded image's `on_load` did not return `ok`.
     failed_on_loads: std::sync::RwLock<std::collections::HashSet<u32>>,
+    /// Export stubs created by `make_fun/3`, distribution, or trusted `binary_to_term`
+    /// while no code change is in progress; merged into `active_export_stubs` on the next
+    /// module load, delete, or purge.
+    staged_export_stubs: std::sync::Mutex<std::collections::HashSet<(u32, u32, u8)>>,
     dynamic_code_paths: std::sync::RwLock<Vec<String>>,
     staged_binary_loads: std::sync::Mutex<std::collections::VecDeque<StagedBinaryLoad>>,
     has_staged_loads: core::sync::atomic::AtomicBool,
@@ -2660,6 +2664,9 @@ pub struct CodeServer {
     /// a module does not publish its literals; the first reader that needs them does
     /// ([`Self::global_literals`]), so loads between two turns share one publication.
     global_lit_version: u64,
+    /// Permanent export-entry identities admitted by loaded modules (exports, imports, and
+    /// `LitT` external funs), `make_fun/3`, distribution, and trusted `binary_to_term`.
+    active_export_stubs: Arc<std::collections::HashSet<(u32, u32, u8)>>,
     pub shared: Arc<CodeServerShared>,
 }
 
@@ -2762,6 +2769,7 @@ impl CodeServer {
             module_atoms_by_id: Vec::new(),
             pending_on_load_count: 0,
             global_lit_version,
+            active_export_stubs: Arc::new(std::collections::HashSet::new()),
             shared: Arc::new(CodeServerShared {
                 mod_gen_epochs,
                 ets: dreamvm_core_heap::ets::EtsRegistry::new(),
@@ -2796,6 +2804,7 @@ impl CodeServer {
                 fun_entries: std::sync::RwLock::new(HashMap::new()),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 failed_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),
+                staged_export_stubs: std::sync::Mutex::new(std::collections::HashSet::new()),
                 dynamic_code_paths: std::sync::RwLock::new(Vec::new()),
                 staged_binary_loads: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 has_staged_loads: core::sync::atomic::AtomicBool::new(false),
@@ -3729,17 +3738,63 @@ impl CodeServer {
         }
     }
 
-    /// Whether `M:F/A` is an active export of a currently loaded module.
-    /// Built-in functions are checked separately by the caller.
+    /// Whether `M:F/A` has an active export entry (currently exported by a loaded module or
+    /// committed into `active_export_stubs` from a previously loaded module, import, literal,
+    /// or committed [`Self::make_export_stub`]). Built-in functions are checked separately by
+    /// the caller.
     #[must_use]
     pub fn export_entry_active(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> bool {
         self.resolve_export(mod_atom, fun_atom, arity).is_some()
+            || self
+                .active_export_stubs
+                .contains(&(mod_atom, fun_atom, arity))
     }
 
-    /// Retained as a no-op compatibility hook for callers that previously staged
-    /// export stubs; DREAM checks active module exports and existing atoms directly.
-    #[inline(always)]
-    pub fn make_export_stub(&self, _mod_atom: u32, _fun_atom: u32, _arity: u8) {}
+    /// Stages an export stub for `M:F/A` (`make_fun/3`, distribution, trusted `binary_to_term`);
+    /// as in OTP's staging export table, it becomes active for safe `binary_to_term([safe])`
+    /// when the next code change commits (`stage_on_load`, `commit_on_load`, `delete_module`,
+    /// `soft_purge`, or `purge`).
+    pub fn make_export_stub(&self, mod_atom: u32, fun_atom: u32, arity: u8) {
+        if self.resolve_export(mod_atom, fun_atom, arity).is_none()
+            && !self
+                .active_export_stubs
+                .contains(&(mod_atom, fun_atom, arity))
+        {
+            self.shared
+                .staged_export_stubs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((mod_atom, fun_atom, arity));
+        }
+    }
+
+    fn commit_export_stubs(&mut self) {
+        let staged = core::mem::take(
+            &mut *self
+                .shared
+                .staged_export_stubs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if !staged.is_empty() {
+            Arc::make_mut(&mut self.active_export_stubs).extend(staged);
+        }
+    }
+
+    fn retain_export_entries(
+        entries: &mut Arc<std::collections::HashSet<(u32, u32, u8)>>,
+        name_atom: u32,
+        module: &CodeModule,
+    ) {
+        if !module.exports.is_empty() {
+            Arc::make_mut(entries).extend(
+                module
+                    .exports
+                    .keys()
+                    .map(|&(fun_atom, arity)| (name_atom, fun_atom, arity)),
+            );
+        }
+    }
 
     /// Resolves `(mod_atom, fun_atom, arity)` to `(mod_id, entry_pc)` for public `curr` callers.
     pub fn resolve_export(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> Option<(u32, u32)> {
@@ -3835,6 +3890,16 @@ impl CodeServer {
             .unwrap_or_else(|e| e.into_inner())
             .entry((name_atom, module.md5))
             .or_insert(mod_id);
+        self.commit_export_stubs();
+        if !module.imports_table.is_empty() {
+            Arc::make_mut(&mut self.active_export_stubs).extend(
+                module.imports_table.iter().filter_map(|imp| {
+                    u8::try_from(imp.arity)
+                        .ok()
+                        .map(|a| (imp.mod_atom, imp.fun_atom, a))
+                }),
+            );
+        }
         self.relocate_module_literals(&mut module);
 
         let slot = self
@@ -3874,6 +3939,7 @@ impl CodeServer {
     /// Commits a staged `pending` module (`curr -> old`, `pending -> curr`), clearing
     /// `MODULE_FLAG_ON_LOAD_PENDING` and bumping both `vm_epoch` and `ModuleEpoch`.
     pub fn commit_on_load(&mut self, name_atom: u32) -> Result<Arc<CodeModule>, CodeLoadError> {
+        self.commit_export_stubs();
         let Some(slot) = self.slots.get_mut(&name_atom) else {
             return Err(CodeLoadError::NoPendingOnLoad);
         };
@@ -3887,6 +3953,7 @@ impl CodeServer {
             .fetch_and(!MODULE_FLAG_ON_LOAD_PENDING, Ordering::AcqRel);
 
         if let Some((prev_id, prev_arc)) = slot.curr.take() {
+            Self::retain_export_entries(&mut self.active_export_stubs, name_atom, &prev_arc);
             prev_arc
                 .flags
                 .fetch_or(MODULE_FLAG_OLD_GEN, Ordering::AcqRel);
@@ -4030,6 +4097,7 @@ impl CodeServer {
     /// (`undefined`), and `Err(CodeLoadError::NotPurged)` that `old` is still occupied. A module
     /// that was loaded once keeps its entry, so deleting it again after a purge is `Ok(true)`.
     pub fn delete_module(&mut self, name_atom: u32) -> Result<bool, CodeLoadError> {
+        self.commit_export_stubs();
         // A refused delete leaves the code, and so its breakpoints, in place.
         if self.slots.get(&name_atom).is_some_and(|s| s.old.is_none()) {
             self.forget_breakpoints(name_atom);
@@ -4043,6 +4111,7 @@ impl CodeServer {
         let Some((prev_id, prev_arc)) = slot.curr.take() else {
             return Ok(true);
         };
+        Self::retain_export_entries(&mut self.active_export_stubs, name_atom, &prev_arc);
         prev_arc
             .flags
             .fetch_or(MODULE_FLAG_OLD_GEN, Ordering::AcqRel);
@@ -4058,6 +4127,7 @@ impl CodeServer {
 
     /// OTP `code:soft_purge/1`: purges `old` iff `any_lingering(old_mod_id)` returns `false`.
     pub fn soft_purge(&mut self, name_atom: u32, any_lingering: impl FnOnce(u32) -> bool) -> bool {
+        self.commit_export_stubs();
         let Some(slot) = self.slots.get_mut(&name_atom) else {
             return true;
         };
@@ -4083,6 +4153,7 @@ impl CodeServer {
     /// process holding `old_mod_id` with reason `:killed`, drops `old`, and returns `true` iff
     /// at least one lingering process was killed.
     pub fn purge(&mut self, name_atom: u32, kill_lingering: impl FnOnce(u32) -> usize) -> bool {
+        self.commit_export_stubs();
         let Some(slot) = self.slots.get_mut(&name_atom) else {
             return false;
         };
@@ -4136,15 +4207,19 @@ impl CodeServer {
         // Module's literal pool reserves index `0` as `Nil` and places objects starting at `1`.
         let tail = &module.literal_pool[1..];
         let mut delta = 0;
+        let mut ext_funs: Vec<(u32, u32, u8)> = Vec::new();
         let block = self
             .shared
             .literals
             .insert(tail.len(), Arc::from([]), |base, dst| {
                 delta = base - 1;
                 let mut out = Vec::with_capacity(tail.len());
-                relocate_literal_words(tail, &mut out, delta, module.fun_entry_id);
+                relocate_literal_words(tail, &mut out, delta, module.fun_entry_id, &mut ext_funs);
                 dst.copy_from_slice(&out);
             });
+        if !ext_funs.is_empty() {
+            Arc::make_mut(&mut self.active_export_stubs).extend(ext_funs);
+        }
         module.literal_block = Some(block.base);
         for root in module.root_literals.iter_mut() {
             *root = shift_lit_ptr(*root, delta);
@@ -4173,7 +4248,13 @@ impl CodeServer {
 /// Appends a module's literal objects (`tail`, its pool after the reserved `[]`) to
 /// `out`, shifting each literal pointer by `delta` and stamping local funs with their fun
 /// entry's `mod_id`.
-fn relocate_literal_words(tail: &[RawWord], out: &mut Vec<RawWord>, delta: usize, mod_id: u32) {
+fn relocate_literal_words(
+    tail: &[RawWord],
+    out: &mut Vec<RawWord>,
+    delta: usize,
+    mod_id: u32,
+    ext_funs: &mut Vec<(u32, u32, u8)>,
+) {
     let mut cursor = 0usize;
     while cursor < tail.len() {
         let w0 = tail[cursor];
@@ -4199,6 +4280,18 @@ fn relocate_literal_words(tail: &[RawWord], out: &mut Vec<RawWord>, delta: usize
             }
             cursor += 2 + payload;
         } else {
+            if (w0.0 & HDR_SUBTAG_MASK) == HDR_CLOSURE {
+                let flags = ((w0.0 >> 7) & 0xFF) as u8;
+                if (flags & dreamvm_core_word::CLOSURE_FLAG_EXT_FUN) != 0
+                    && let Some(&packed_w) = tail.get(cursor + 1)
+                    && let Some(arity) = tail
+                        .get(cursor + 2)
+                        .and_then(|w| w.as_small())
+                        .and_then(|n| u8::try_from(n).ok())
+                {
+                    ext_funs.push(((packed_w.0 >> 32) as u32, packed_w.0 as u32, arity));
+                }
+            }
             let payload = RawWord::header_payload(w0.0);
             let (total, traced_start, traced_end) = match w0.0 & HDR_SUBTAG_MASK {
                 HDR_TUPLE => (1 + payload, 1, 1 + payload),
@@ -4245,7 +4338,7 @@ mod tests {
     use dreamvm_core_heap::AllocCategory;
 
     #[test]
-    fn export_entry_active_tracks_loaded_exports_directly() {
+    fn export_entry_active_retains_loaded_exports_and_staged_stubs() {
         let mut cs = CodeServer::new();
         let (m, f, a) = (7_001, 7_002, 1);
         assert!(!cs.export_entry_active(m, f, a));
@@ -4261,7 +4354,11 @@ mod tests {
         assert!(cs.export_entry_active(m, f, a));
         assert!(!cs.export_entry_active(m, f, a + 1));
         assert_eq!(cs.delete_module(m), Ok(true));
-        assert!(!cs.export_entry_active(m, f, a));
+        assert!(cs.export_entry_active(m, f, a));
+        cs.make_export_stub(m, f, a + 1);
+        assert!(!cs.export_entry_active(m, f, a + 1));
+        assert!(cs.soft_purge(m, |_| false));
+        assert!(cs.export_entry_active(m, f, a + 1));
     }
 
     #[test]

@@ -1783,6 +1783,10 @@ impl RegionOwner {
         self.bin_vheap_young = surviving_vheap_young;
         self.needs_gc = self.bin_vheap_young > self.bin_vheap_limit;
         self.note_collected_allocation(to_top, overflow);
+        let target_len = young_words.max(to_top);
+        if to_space.len() > target_len {
+            to_space.truncate(target_len);
+        }
         self.spare_young = core::mem::replace(&mut self.young, to_space);
         self.young_top = to_top;
         self.young_mature_limit = to_top;
@@ -1957,6 +1961,10 @@ impl RegionOwner {
             self.old.clear();
             self.old.shrink_to_fit();
         } else {
+            let target_len = young_words.max(to_top);
+            if to_space.len() > target_len {
+                to_space.truncate(target_len);
+            }
             self.spare_young = core::mem::replace(&mut self.young, to_space);
             self.old.clear();
             if self.old.capacity() > 4096 {

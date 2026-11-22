@@ -617,6 +617,11 @@ print_bif_prebody(shape, {current_function, Current}, Count, Registers, Frames) 
         {Caller, 2, [{value, -7}, {value, C}],
          [{1, [{function, Caller}, {line, 603}], #{code := {opaque, 1}, slots := []}},
           {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} -> C;
+        {Caller, 1, [{value, {Mega, Sec, Micro}}],
+         [{1, [{function, Caller}, {line, L}],
+           #{code := {opaque, 1}, slots := [{value, C}, {value, -7}]}},
+          {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]}
+          when (L =:= 604 orelse L =:= 605), is_integer(Mega), is_integer(Sec), is_integer(Micro) -> C;
         {{os, timestamp, 0}, 0, [],
          [{1, [{function, Caller}, {line, 604}],
            #{code := {opaque, 1}, slots := [{value, C}, {value, -7}]}},
@@ -690,10 +695,15 @@ print_process_prebody(shape, {current_function, Current}, Count, Registers, Fram
     Caller = {?MODULE, process_prebody_spin, 2},
     Counter = case {Current, Count, Registers, frame_shape(Frames)} of
         {Caller, 2, [{value, -7}, {value, C}],
-         [{1, [{function, Caller}, {line, 678}], #{code := {opaque, 1}, slots := []}},
+         [{1, [{function, Caller}, {line, 683}], #{code := {opaque, 1}, slots := []}},
           {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} -> C;
+        {Caller, 1, [{value, undefined}],
+         [{1, [{function, Caller}, {line, L}],
+           #{code := {opaque, 1}, slots := [{value, C}, {value, -7}]}},
+          {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]}
+          when L =:= 684; L =:= 685 -> C;
         {{erl_debugger, whereis, 0}, 0, [],
-         [{1, [{function, Caller}, {line, 679}],
+         [{1, [{function, Caller}, {line, 684}],
            #{code := {opaque, 1}, slots := [{value, C}, {value, -7}]}},
           {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} -> C
     end,
@@ -768,16 +778,22 @@ print_unauthored(shape, {current_function, Current}, Count, Again, Registers, Fr
     Caller = {?MODULE, unauthored_spin, 3},
     {State, Counter} = case {Current, Count, Again, Registers, frame_shape(Frames)} of
         {Caller, 3, 3, [{value, "erlang"}, {value, -7}, {value, C}],
-         [{1, [{function, Caller}, {line, 756}], #{code := {opaque, 1}, slots := []}},
+         [{1, [{function, Caller}, {line, 766}], #{code := {opaque, 1}, slots := []}},
           {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} ->
             {context_preserved, C};
+        {Caller, 1, 1, [{value, erlang}],
+         [{1, [{function, Caller}, {line, L}],
+           #{code := {opaque, 1}, slots := [{value, C}, {value, -7}, {value, "erlang"}]}},
+          {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]}
+          when L =:= 767; L =:= 768 ->
+            {context_preserved, C};
         {{erlang, list_to_existing_atom, 1}, 1, 1, [{value, "erlang"}],
-         [{1, [{function, Caller}, {line, 757}],
+         [{1, [{function, Caller}, {line, 767}],
            #{code := {opaque, 1}, slots := [{value, C}, {value, -7}, {value, "erlang"}]}},
           {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} ->
             {context_preserved, C};
         {Caller, {error, system_limit}, {error, system_limit}, {error, system_limit},
-         [{1, [{function, Caller}, {line, 757}],
+         [{1, [{function, Caller}, {line, 767}],
            #{code := {opaque, 1}, slots := [{value, C}, {value, -7}, {value, "erlang"}]}},
           {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} ->
             {context_unavailable_target_preserved, C}
@@ -799,7 +815,7 @@ select_unauthored_stop(Pid, Deadline) ->
     Frames = erl_debugger:stack_frames(Pid, 100),
     true = lists:all(fun({_, _, Info}) -> map_size(Info) =:= 2 end, Frames),
     case frame_shape(Frames) of
-        [{1, [{function, {?MODULE, unauthored_spin, 3}}, {line, 756}],
+        [{1, [{function, {?MODULE, unauthored_spin, 3}}, {line, 766}],
           #{code := {opaque, 1}, slots := []}},
          {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}] ->
             {current_function, {?MODULE, unauthored_spin, 3}} =
@@ -811,10 +827,11 @@ select_unauthored_stop(Pid, Deadline) ->
             true = is_integer(C) andalso C >= 0,
             true = erlang:resume_process(Pid),
             select_unauthored_stop(Pid, Deadline);
-        [{1, [{function, {?MODULE, unauthored_spin, 3}}, {line, 757}],
+        [{1, [{function, {?MODULE, unauthored_spin, 3}}, {line, L}],
           #{code := {opaque, 1},
             slots := [{value, C}, {value, -7}, {value, "erlang"}]}},
-         {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}] ->
+         {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]
+          when L =:= 767; L =:= 768 ->
             true = is_integer(C) andalso C >= 0,
             ok
     end.

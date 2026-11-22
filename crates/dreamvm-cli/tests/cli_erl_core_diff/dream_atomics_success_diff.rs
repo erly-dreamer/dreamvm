@@ -9,7 +9,10 @@ const PROBE: &str = r##"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
     Ref = atomics:new(2, []),
-    Info = atomics:info(Ref),
+    RawInfo = atomics:info(Ref),
+    Mem = maps:get(memory, RawInfo),
+    BigMem = maps:get(memory, atomics:info(atomics:new(17, []))),
+    Info = lists:sort(maps:to_list(RawInfo#{memory := (is_integer(Mem) andalso Mem > 0 andalso BigMem > Mem)})),
     Put = atomics:put(Ref, 1, 7),
     Initial = atomics:get(Ref, 1),
     Add = atomics:add(Ref, 1, 5),
@@ -49,7 +52,7 @@ fn selected_atomics_success_matches_pinned_otp() {
 
     let otp = run_otp_escript(&otp_root, &script, &[]);
     let dream = run_dream_escript(&otp_root, &script, &[]);
-    let expected = "result=[#{max => 9223372036854775807,memory => 56,min => -9223372036854775808,size => 2},ok,7,ok,12,ok,21,21,{true,true},{true,33},rejected]";
+    let expected = "result=[[{max,9223372036854775807},{memory,true},{min,-9223372036854775808},{size,2}],ok,7,ok,12,ok,21,21,{true,true},{true,33},rejected]";
     assert_eq!(
         result_line(&otp),
         Some(expected),

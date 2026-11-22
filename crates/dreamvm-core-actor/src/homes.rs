@@ -1101,7 +1101,7 @@ impl AsyncFutureHome {
         pid: RawWord,
         arm: bool,
     ) -> bool {
-        let now = wheel.current_ms;
+        let now = u64::try_from(wheel.now().as_millis()).unwrap_or(u64::MAX);
         let mut g = self.shared.lock().unwrap();
         let requests = &mut g.sleeps;
         for (id, delay_ms) in requests.armed.drain(..) {

@@ -1580,7 +1580,7 @@ pub fn try_eval_kernel_bif<'code>(
         ("process_info", 1) | ("process_info", 2) => {
             Some(eval_process_info(env, kctx, pc, reds, arity))
         }
-        ("hibernate", 3) => Some(eval_hibernate(env, pc, *reds)),
+        ("hibernate", 3) => Some(eval_hibernate(env, pc, reds)),
         ("list_to_port", 1) => {
             // `make_internal_port(num)`: the number names the port, live or not.
             let port = parse_port_text(env.heap, env.regs[0]).and_then(RawWord::port_from_number);
@@ -7389,17 +7389,18 @@ fn process_info_monitors(env: &mut InterpTurnEnv<'_, '_>, kctx: &KernelTurnCtx<'
 fn eval_hibernate<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
     pc: usize,
-    reds: u32,
+    reds: &mut u32,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
     let (Some(m_atom), Some(f_atom), Some(args)) = (
         env.regs[0].as_atom(),
         env.regs[1].as_atom(),
         unpack_proper_list(env.heap, env.regs[2]),
     ) else {
+        *reds = reds.saturating_sub(1);
         return Err(raise_beam_error(
             env,
             pc,
-            reds,
+            *reds,
             ATOM_ERROR,
             RawWord::atom(ATOM_BADARG),
         ));
@@ -7407,13 +7408,14 @@ fn eval_hibernate<'code>(
     // `hibernate_3` (`bif.c`) counts at most `MAX_ARG + 1` elements, so one more argument
     // than any function takes still hibernates; a longer list is `system_limit`.
     if args.len() > MAX_ARG + 1 {
+        *reds = reds.saturating_sub(1);
         let (r0, r1, r2) = (env.regs[0], env.regs[1], env.regs[2]);
         let reason = RawWord::atom(env.atoms.map_or(ATOM_BADARG, |a| a.intern("system_limit")));
         let hibernate = env.atoms.map_or(ATOM_UNDEFINED, |a| a.intern("hibernate"));
         return Err(crate::beam_ops::raise_bif_error_with_frame(
             env,
             pc,
-            reds,
+            *reds,
             reason,
             dreamvm_core_word::ATOM_ERLANG,
             hibernate,
@@ -7451,6 +7453,7 @@ fn eval_hibernate<'code>(
         && let Some(cs) = env.code_server
         && cs.has_autoload_candidate(m_atom)
     {
+        *reds = 0;
         *env.pc = pc as u32;
         *env.reductions_left = 0;
         return Err(Err(TurnOutcome {
@@ -7468,15 +7471,17 @@ fn eval_hibernate<'code>(
         }
     }
     let Some((target_mod_id, target_mod, entry_pc)) = resolved else {
+        *reds = reds.saturating_sub(1);
         return Err(raise_beam_error(
             env,
             pc,
-            reds,
+            *reds,
             ATOM_ERROR,
             RawWord::atom(ATOM_UNDEF),
         ));
     };
 
+    *reds = reds.saturating_sub(1);
     env.reserve_x_regs(args.len());
     env.regs[..args.len()].copy_from_slice(&args);
     env.clear_x_regs_from(args.len());
@@ -7489,7 +7494,7 @@ fn eval_hibernate<'code>(
     gc_turn_roots_full(env, 0, true);
     if exceeds_max_heap_kill(env) {
         *env.pc = pc as u32;
-        *env.reductions_left = reds;
+        *env.reductions_left = *reds;
         return Err(Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED)));
     }
     let cold = ensure_cold_state(env.cold_suspended);
@@ -7498,7 +7503,7 @@ fn eval_hibernate<'code>(
     env.enter_module(target_mod);
     *env.active_mod_id = target_mod_id;
     *env.pc = entry_pc;
-    *env.reductions_left = reds;
+    *env.reductions_left = *reds;
     Err(Err(TurnOutcome::WAITING_RECV))
 }
 
@@ -7808,6 +7813,12 @@ impl SchedulerShard {
         code_server
             .schedulers
             .store(dir.num_schedulers(), Ordering::Release);
+        let mut timer_wheel = LocalTimerWheel::new(now_ms);
+        if dir.is_real_time_clock()
+            && let Some(origin) = dir.real_time_origin()
+        {
+            timer_wheel.set_origin(origin);
+        }
         Self {
             sched_id,
             dir,
@@ -7824,7 +7835,7 @@ impl SchedulerShard {
             profile: None,
             offline_bound: Vec::new(),
             guests: HashMap::new(),
-            timer_wheel: LocalTimerWheel::new(now_ms),
+            timer_wheel,
             default_young_cap: 64,
             default_old_cap: 0,
             xregs: XRegFile::new(),
@@ -11452,6 +11463,11 @@ impl SimCluster {
         mut custom_beam: Option<&mut CustomBeamFn<'a>>,
     ) -> Option<i32> {
         self.dir.enable_real_time_clock();
+        if let Some(origin) = self.dir.real_time_origin() {
+            for shard in &mut self.shards {
+                shard.timer_wheel.set_origin(origin);
+            }
+        }
         let mut ready_scheds: Vec<usize> = Vec::with_capacity(self.shards.len());
         while !stop_flag.load(Ordering::Acquire) {
             let now_ms = self.dir.current_clock_ms();

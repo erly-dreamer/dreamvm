@@ -1351,11 +1351,26 @@ fn trace_call_for_session(
     }
 
     // `erts_call_trace`: `return_to` applies to `local` patterns of a process traced
-    // with the `return_to` flag; no process flag affects a meta trace.
+    // with the `return_to` flag; no process flag affects a meta trace. At most one
+    // `return_to` hook is armed per `(session, call_depth_for_return)` continuation,
+    // matching OTP's `!IsReturnToTrace(*c_p->stop)` check across tail-call chains.
     let return_to = meta_tracer.is_none()
         && local_pattern
         && (trace_flags & actor_trace_flags::TF_RETURN_TO) != 0;
-    if matched_out.return_trace || return_to {
+    let already_return_to = return_to
+        && env.cold_suspended.as_ref().is_some_and(|c| {
+            c.return_trace_frames
+                .iter()
+                .rev()
+                .take_while(|h| h.call_depth >= call_depth_for_return)
+                .any(|h| {
+                    h.call_depth == call_depth_for_return
+                        && h.session == session
+                        && matches!(h.action, ReturnHookAction::Trace(ref t) if t.return_to)
+                })
+        });
+    let arm_return_to = return_to && !already_return_to;
+    if matched_out.return_trace || arm_return_to {
         ensure_cold_state(env.cold_suspended)
             .return_trace_frames
             .push(ReturnTraceHook {
@@ -1367,7 +1382,7 @@ fn trace_call_for_session(
                     arity,
                     exception_trace: matched_out.exception_trace,
                     return_from: matched_out.return_trace,
-                    return_to,
+                    return_to: arm_return_to,
                     meta_tracer,
                 }),
             });

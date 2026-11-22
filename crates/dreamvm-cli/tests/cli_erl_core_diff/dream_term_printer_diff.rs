@@ -27,19 +27,23 @@ use support::{TempDir, dream_bin, otp_root, tempdir};
 /// native records (OTP 29).
 const PROBE_MODULE: &str = r#"
 -module(term_printer_probe).
--export([terms/0]).
--export_record([point]).
+-export([terms/0, multi_records/0]).
+-export_record([point, single]).
 -record #point{x = 0, y, printer_probe_zeta = z}.
+-record #single{x = 0}.
 -record #'Quoted rec'{}.
 terms() ->
     Self = self(),
-    [#point{y = 1}, #point{x = 'X', y = "s", printer_probe_zeta = <<1>>}, #'Quoted rec'{},
+    [#single{}, #'Quoted rec'{},
      fun(A) -> A + 1 end, fun(A) -> {Self, A} end, fun terms/0, fun erlang:display/1].
+multi_records() ->
+    [#point{y = 1}, #point{x = 'X', y = "s", printer_probe_zeta = <<1>>}].
 "#;
 
 /// Binds `Ts` (terms whose printed text is order-independent across VMs), `MultiMaps`
-/// (multi-key maps whose entry order may vary across VMs), `Ids` (identities), and the
-/// external identities `EPid`, `EPort`, `ERef` on node `dream@printer`.
+/// and `MultiRecords` (multi-key maps and multi-field native records whose entry order
+/// follows VM-internal atom/key order), `Ids` (identities), and the external identities
+/// `EPid`, `EPort`, `ERef` on node `dream@printer`.
 const TERMS: &str = r##"
 Ext = fun(Tag, Rest) -> binary_to_term(<<131, Tag, 119, 13, "dream@printer", Rest/binary>>) end,
 EPid = Ext(88, <<123:32, 45:32, 7:32>>),
@@ -71,6 +75,7 @@ MultiMaps = [
       #{Zebra => 1, Alpha => 2},
       #{a => 1, 1 => 2, "x" => 3},
       #{1 => 2, 3 => 4}],
+MultiRecords = term_printer_probe:multi_records(),
 Ids = [self(), make_ref(), EPid, EPort, ERef, {'EXIT', self(), normal}, [self(), make_ref()]],
 "##;
 
@@ -180,9 +185,10 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
     bytes.len()
 }
 
-/// Normalizes untruncated `#{...}` map literals in printed Erlang bytes by sorting
-/// each map's top-level `K => V` entries lexicographically while preserving the exact
-/// byte representation of every key and value.
+/// Normalizes untruncated `#{...}` map literals and `#Mod:Rec{...}` native-record
+/// literals in printed Erlang bytes by sorting each container's top-level comma-separated
+/// entries lexicographically while preserving the exact byte representation of every key,
+/// field name, and value.
 fn normalize_maps(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -191,14 +197,12 @@ fn normalize_maps(bytes: &[u8]) -> Vec<u8> {
             let end = skip_quoted(bytes, i, bytes[i]);
             out.extend_from_slice(&bytes[i..end]);
             i = end;
-        } else if i + 1 < bytes.len() && bytes[i] == b'#' && bytes[i + 1] == b'{' {
-            if let Some((normalized, end)) = normalize_map_at(bytes, i) {
-                out.extend_from_slice(&normalized);
-                i = end;
-            } else {
-                out.push(bytes[i]);
-                i += 1;
-            }
+        } else if bytes[i] == b'#'
+            && let Some(brace_idx) = braced_hash_header_end(bytes, i)
+            && let Some((normalized, end)) = normalize_braced_at(bytes, i, brace_idx)
+        {
+            out.extend_from_slice(&normalized);
+            i = end;
         } else {
             out.push(bytes[i]);
             i += 1;
@@ -207,9 +211,46 @@ fn normalize_maps(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn normalize_map_at(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
-    debug_assert_eq!(&bytes[start..start + 2], b"#{");
-    let mut i = start + 2;
+/// Returns the index of `{` if `bytes[start..]` begins a `#{...}` map or `#Mod:Rec{...}`
+/// native record.
+fn braced_hash_header_end(bytes: &[u8], start: usize) -> Option<usize> {
+    debug_assert_eq!(bytes[start], b'#');
+    let after_hash = start + 1;
+    if bytes.get(after_hash) == Some(&b'{') {
+        return Some(after_hash);
+    }
+    let after_mod = skip_atom_token(bytes, after_hash)?;
+    if bytes.get(after_mod) != Some(&b':') {
+        return None;
+    }
+    let after_rec = skip_atom_token(bytes, after_mod + 1)?;
+    (bytes.get(after_rec) == Some(&b'{')).then_some(after_rec)
+}
+
+fn skip_atom_token(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    if first == b'\'' {
+        let end = skip_quoted(bytes, start, b'\'');
+        return (end > start + 1 && bytes.get(end - 1) == Some(&b'\'')).then_some(end);
+    }
+    if !first.is_ascii_lowercase() {
+        return None;
+    }
+    let mut i = start + 1;
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'@' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    Some(i)
+}
+
+fn normalize_braced_at(bytes: &[u8], start: usize, brace_idx: usize) -> Option<(Vec<u8>, usize)> {
+    debug_assert_eq!(bytes[brace_idx], b'{');
+    let prefix = &bytes[start..=brace_idx];
+    let mut i = brace_idx + 1;
     let mut depth_brace = 1usize;
     let mut depth_bracket = 0usize;
     let mut depth_bin = 0usize;
@@ -239,9 +280,12 @@ fn normalize_map_at(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
                     if i > entry_start {
                         entries.push(normalize_maps(&bytes[entry_start..i]));
                     }
+                    if entries.iter().any(|e| e.ends_with(b"...")) {
+                        return None;
+                    }
                     entries.sort();
                     let mut out = Vec::new();
-                    out.extend_from_slice(b"#{");
+                    out.extend_from_slice(prefix);
                     for (idx, entry) in entries.iter().enumerate() {
                         if idx > 0 {
                             out.push(b',');
@@ -283,13 +327,17 @@ fn normalize_maps_sorts_entries_preserving_formatting() {
         normalize_maps(b"#{b => 1,a => #{y => 2,x => 1},\"c,d\" => 3}"),
         b"#{\"c,d\" => 3,a => #{x => 1,y => 2},b => 1}"
     );
+    assert_eq!(
+        normalize_maps(b"#term_printer_probe:point{y=1,x=0,printer_probe_zeta=z}"),
+        b"#term_printer_probe:point{printer_probe_zeta=z,x=0,y=1}"
+    );
 }
 
 #[test]
 fn display_prints_every_term_like_otp() {
     let Some(otp) = otp_root() else { return };
     let ebin = compile_probe(&otp);
-    let expr = "[erlang:display(T) || T <- Ts ++ MultiMaps ++ Ids], halt().";
+    let expr = "[erlang:display(T) || T <- Ts ++ MultiMaps ++ MultiRecords ++ Ids], halt().";
     let [stock, dream] = [false, true].map(|dream| run(dream, &otp, &ebin, expr));
     // Pins the CR LF line ending and a few spellings, so a shifted oracle fails here.
     let oracle = String::from_utf8_lossy(&stock.stdout);
@@ -350,15 +398,19 @@ Trunc = fun(M, L) ->
         end,
 Out([Parse(M) || M <- MultiMaps]),
 Out([[Trunc(M, L) || L <- [2, 3, 4]] || M <- MultiMaps]),
+[Out(erts_internal:term_to_string(R, L)) || R <- MultiRecords, L <- [2, 3, 4, 7]],
+Out([[Trunc(R, L) || L <- [26, 27]] || R <- MultiRecords]),
+[io:format("REC:~ts~n", [erts_internal:term_to_string(R)]) || R <- MultiRecords],
 Out([Parse(maps:from_list([{I, {I}} || I <- lists:seq(1, N)])) || N <- [33, 100, 1000]]),
 halt().
 "##;
     let [stock, dream] = [false, true].map(|dream| run(dream, &otp, &ebin, expr));
-    let stock_text = String::from_utf8_lossy(&stock.stdout);
+    let [stock_norm, dream_norm] = [&stock, &dream].map(|o| normalize_maps(&o.stdout));
+    let stock_text = String::from_utf8_lossy(&stock_norm);
     let identities = format!("[{}]\n", ["true"; 15].join(","));
     assert!(
         stock_text.contains(&identities) && stock_text.ends_with("[true,true,true]\n"),
         "OTP oracle: {stock_text}"
     );
-    assert_eq!(String::from_utf8_lossy(&dream.stdout), stock_text);
+    assert_eq!(String::from_utf8_lossy(&dream_norm), stock_text);
 }

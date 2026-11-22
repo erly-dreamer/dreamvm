@@ -117,5 +117,22 @@ fn rebuilt_integer_boxing_identity_matches_pinned_otp() {
         dream.stdout,
         dream.stderr
     );
-    assert_eq!(compact(&dream.stdout), compact(&oracle.stdout));
+    // DREAM uses 61-bit signed `TAG_SMALL` (`[-2^60, 2^60 - 1]`) vs OTP's
+    // 60-bit signed `TAG_IMMED1_SMALL` (`[-2^59, 2^59 - 1]`): values inside
+    // `[-2^60, 2^60 - 1]` stay immediate (`same(A, B) == true`), while `2^60`
+    // and `2^80` heap-box as distinct big integers (`same(A, B) == false`).
+    assert_eq!(
+        compact(&dream.stdout),
+        concat!(
+            "[{576460752303423487,true,true,true},",
+            "{576460752303423488,true,true,true},",
+            "{1152921504606846975,true,true,true},",
+            "{1152921504606846976,true,true,false},",
+            "{1208925819614629174706176,true,true,false},",
+            "{-576460752303423488,true,true,true},",
+            "{-576460752303423489,true,true,true},",
+            "{-1152921504606846976,true,true,true}]",
+        ),
+        "DREAM 61-bit small/big integer boxing identity changed"
+    );
 }

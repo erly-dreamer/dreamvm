@@ -1155,12 +1155,19 @@ pub fn run_turn_with_kernel_osr_tracked(
                         bif_ic,
                         kctx.as_deref_mut(),
                     );
-                    if *env.gc_reductions != 0 {
-                        bill_collections(env.gc_reductions, &mut reds, env.cold_suspended);
-                    }
                     match r {
-                        Ok(Some(next_pc)) => pc = next_pc,
-                        Ok(None) => pc += 1,
+                        Ok(Some(next_pc)) => {
+                            if *env.gc_reductions != 0 {
+                                bill_collections(env.gc_reductions, &mut reds, env.cold_suspended);
+                            }
+                            pc = next_pc;
+                        }
+                        Ok(None) => {
+                            if *env.gc_reductions != 0 {
+                                bill_collections(env.gc_reductions, &mut reds, env.cold_suspended);
+                            }
+                            pc += 1;
+                        }
                         Err(out) => return out,
                     }
                 }
@@ -1517,6 +1524,14 @@ pub fn run_turn_with_kernel_osr_tracked(
                 };
                 match eval_bif_site_with_kernel(env, &site, kctx.as_deref_mut()) {
                     Ok(res) => {
+                        if *env.gc_reductions != 0 {
+                            bill_collections(env.gc_reductions, &mut reds, env.cold_suspended);
+                        }
+                        if exceeds_max_heap_kill(env) {
+                            *env.pc = pc as u32;
+                            *env.reductions_left = reds;
+                            return TurnOutcome::fault(FAULT_MAX_HEAP_KILLED);
+                        }
                         write_reg16(env.regs, env.saved_words, site.dst, res);
                         pc += 1;
                     }
@@ -2340,7 +2355,7 @@ fn gc_turn_roots_impl(
     let stack_words = env.stack_words();
     let min_heap = process_min_heap_size(env).max(64);
     let gc_tracers = crate::trace_ops::gc_tracers(env);
-    let words_before = env.heap.young_top + env.heap.old_top;
+    let words_before = usage + env.heap.old_top;
     let bin_vheap_before = env.heap.bin_vheap_young;
     let max_heap = env
         .cold_suspended
@@ -2458,12 +2473,7 @@ fn gc_turn_roots_impl(
                 .collect_full_visit(overflow, young_words, false, visit);
             env.ic_table.fill(0);
         } else {
-            let young_words = env
-                .heap
-                .young
-                .len()
-                .max(min_free_after + env.heap.young_top)
-                .max(min_heap);
+            let young_words = env.heap.young.len().max(min_heap);
             env.heap.collect_minor_visit(overflow, young_words, visit);
         }
     }
@@ -2524,7 +2534,13 @@ fn gc_turn_roots_impl(
         let desired = if full_gc {
             required.max(env.heap.young_top.saturating_mul(2))
         } else {
-            required.max(
+            let floor =
+                if !check_max_heap && env.code_server.is_some() && env.heap.minor_gc_count >= 16 {
+                    512
+                } else {
+                    0
+                };
+            required.max(floor).max(
                 env.heap
                     .young_top
                     .saturating_add(env.heap.old_top / 4)
@@ -2547,10 +2563,10 @@ fn gc_turn_roots_impl(
             let grown = desired.next_power_of_two().max(desired);
             env.heap.resize_young(grown, false);
         } else if env.heap.young_top < cur_len / 8
-            && env.heap.old_top == 0
-            && cur_len > min_heap.max(256)
+            && cur_len > desired.saturating_mul(2)
+            && cur_len > min_heap.max(512)
         {
-            let shrunk = desired.max(min_heap).max(256);
+            let shrunk = desired.max(min_heap).max(512);
             if shrunk < cur_len {
                 env.heap.resize_young(shrunk, true);
             }

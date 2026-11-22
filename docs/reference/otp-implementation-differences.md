@@ -44,8 +44,10 @@ integers 61 payload bits (`[-1_152_921_504_606_846_976, 1_152_921_504_606_846_97
 
 - **Intentional side effects:** Integers in `[2^59, 2^60 - 1]` and
   `[-2^60, -2^59 - 1]` allocate `0` heap words on DREAM (`erts_debug:flat_size/1`
-  returns `0`), never trigger garbage collection, and compare identical under
-  `erts_debug:same/2`.
+  returns `0`), never trigger garbage collection, compare identical under
+  `erts_debug:same/2`, and take small-integer paths in `lists:keyfind/3`
+  (tuple-position bounds and `f64` key comparison) and match-spec
+  `{current_stacktrace, Depth}` linting.
 - **Must match OTP (audit check):**
   - Overflow past `SMALL_MIN..=SMALL_MAX` promotes seamlessly to heap `BigInt`,
     and results shrinking back into `SMALL_MIN..=SMALL_MAX` demote back to
@@ -189,9 +191,11 @@ apply strict scrutiny here.
     or intermediate pure-Erlang GC cadence.
   - `backtrace_depth` defaults to `8` and truncates captured stacktraces as in
     OTP.
-  - Under `+D` suspended debugger inspection (`erl_debugger`), a process
-    inspected at a tail-called BIF boundary has already popped its caller frame
-    (noted in [Known limitations](known-limitations.md#deep-debugger-inspection)).
+  - Under `+D` suspended debugger inspection (`erl_debugger`), synchronous BIF
+    slice boundaries yield at `pc + 1` in the caller with `x0` holding the BIF
+    return value, and a process inspected at a tail-called BIF boundary has
+    already popped its caller frame (noted in
+    [Known limitations](known-limitations.md#deep-debugger-inspection)).
 
 ### 7. Process dictionary, ETS trees, and networking defaults
 

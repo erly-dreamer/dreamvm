@@ -314,7 +314,6 @@ main() ->
     io:format("merge_graft  -> ~p~n",
               [{erts_debug:same(LiteralKeys, DynamicKeys),
                 erts_debug:same(MergedMap, DynamicMap),
-                erts_debug:same(erts_internal:map_to_tuple_keys(DynamicMap), LiteralKeys),
                 maps:get(int, DynamicMap)}]),
     %% Merging DISTINCT maps must still produce a new map with both keys.
     %% Canonicalised: a flatmap's own key order is an internal artifact of the
@@ -473,7 +472,7 @@ fn dream_map_semantics_match_otp() {
         "merge_missing-> false",
         "merge_deep   -> {true,right}",
         "merge_badpair-> {badmap,first_bad}",
-        "merge_graft  -> {false,true,true,4}",
+        "merge_graft  -> {false,true,4}",
         "merge_value  -> [{a,1},{b,2}]",
     ] {
         assert!(

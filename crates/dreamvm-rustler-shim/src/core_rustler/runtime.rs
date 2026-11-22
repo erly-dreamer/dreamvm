@@ -643,7 +643,12 @@ impl CoreResourceDomain {
             type_instance,
             holder: dyn_holder,
         });
-        let (_id, cold) = self.table.alloc_resource_arc(erased, None);
+        let backing_bytes = 4 * core::mem::size_of::<usize>()
+            + core::mem::size_of::<CoreResHolder<T>>()
+            + core::mem::size_of::<CoreErasedResource>();
+        let (_id, cold) = self
+            .table
+            .alloc_resource_arc_sized(erased, None, backing_bytes);
         ResourceArc {
             cold,
             _marker: core::marker::PhantomData,

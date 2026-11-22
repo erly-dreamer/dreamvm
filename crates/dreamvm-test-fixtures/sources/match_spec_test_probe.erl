@@ -113,7 +113,7 @@ main(_) ->
     [Run("trace_guard_" ++ atom_to_list(F), [TrG(Call) || Call <- Calls(F)]) || F <- Forms],
     Run(stacktrace, [
         TrB([{current_stacktrace, a}]), TrB([{current_stacktrace, -1}]), TrB([{current_stacktrace, 1.0}]),
-        TrB([{current_stacktrace, 100000000000000000000}]), TrB([{current_stacktrace, 576460752303423488}]),
+        TrB([{current_stacktrace, 100000000000000000000}]), TrB([{current_stacktrace, 1152921504606846976}]),
         TrB([{current_stacktrace, '$1'}]), TrB([{current_stacktrace, {const, 1}}])
     ]),
     %% Arguments of calls are linted, last to first; errors accumulate within a clause

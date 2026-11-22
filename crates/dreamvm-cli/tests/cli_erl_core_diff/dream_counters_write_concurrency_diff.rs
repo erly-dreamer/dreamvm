@@ -105,7 +105,7 @@ backend(Opt, Max, Min, UMax) ->
     Mem = maps:get(memory, Info),
     BigInfo = counters:info(counters:new(17, [Opt])),
     BigMem = maps:get(memory, BigInfo),
-    T(info, Info#{memory := (is_integer(Mem) andalso Mem > 0 andalso BigMem > Mem)}).
+    T(info, lists:sort(maps:to_list(Info#{memory := (is_integer(Mem) andalso Mem > 0 andalso BigMem > Mem)}))).
 
 shape({Tag, Ref}) -> {Tag, is_reference(Ref)};
 shape(Other) -> {unexpected, Other}.
@@ -138,7 +138,7 @@ fn counters_over_erts_internal_counters_match_pinned_otp() {
         "shape_wc|{write_concurrency,true}",
         "write_concurrency_add_uint64_max_wraps|9",
         "write_concurrency_info_keys|[memory,size]",
-        "write_concurrency_info|#{memory => true,size => 2}",
+        "write_concurrency_info|[{memory,true},{size,2}]",
         "info_size_17|{17,true,true}",
         "atomics_info_keys|[max,memory,min,size]",
         "concurrent_sums|[16000,32000,47888]",

@@ -86,7 +86,7 @@ B.t("stream.unfold", fn -> Stream.unfold(5, fn 0 -> nil; n -> {n, n-1} end) |> E
 B.t("stream.lazy_count", fn -> ref = :counters.new(1, []); Stream.map(1..100, fn x -> :counters.add(ref,1,1); x end) |> Enum.take(3); :counters.get(ref,1) end)
 
 # Counters (both backends, signed wrap, subtraction, and stable info fields)
-B.t("counters.atomics", fn -> r = :counters.new(2, []); :counters.put(r,1,9_223_372_036_854_775_807); :counters.add(r,1,1); :counters.sub(r,2,7); {:counters.get(r,1), :counters.get(r,2), Map.take(:counters.info(r), [:size,:min,:max])} end)
+B.t("counters.atomics", fn -> r = :counters.new(2, []); :counters.put(r,1,9_223_372_036_854_775_807); :counters.add(r,1,1); :counters.sub(r,2,7); {:counters.get(r,1), :counters.get(r,2), :counters.info(r) |> Map.take([:size,:min,:max]) |> Map.to_list() |> Enum.sort()} end)
 B.t("counters.write_concurrency", fn -> r = :counters.new(1, [:write_concurrency]); :counters.add(r,1,18_446_744_073_709_551_615); :counters.sub(r,1,-5); {:counters.get(r,1), Enum.sort(Map.keys(:counters.info(r)))} end)
 
 # Keyword (order-preserving)

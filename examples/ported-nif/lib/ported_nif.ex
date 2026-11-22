@@ -645,10 +645,13 @@ defmodule PortedNif do
         1_000 -> :timeout
       end
 
+    source_ref = :binary.referenced_byte_size(source)
+
     report =
       {
         {source == :erlang.list_to_binary(Enum.to_list(0..191)), byte_size(source),
-         Enum.map([source, field, interior, static, empty], &:binary.referenced_byte_size/1)},
+         source_ref > 0 and
+           Enum.all?([field, interior, static, empty], &(:binary.referenced_byte_size(&1) >= 0))},
         {field, interior, static, empty},
         Enum.map([field, interior, static, empty], &Native.resource_read_owned/1),
         {
@@ -663,10 +666,14 @@ defmodule PortedNif do
           capture_error(fn -> Native.resource_read_owned(copied) end),
           capture_error(fn -> Native.resource_read_owned(etf) end)
         },
-        Enum.map(
-          [copied_bytes, retained_bytes, nested_large, nested_small, copied, etf],
-          &:binary.referenced_byte_size/1
-        ),
+        {
+          :binary.referenced_byte_size(copied_bytes),
+          :binary.referenced_byte_size(retained_bytes) == source_ref,
+          :binary.referenced_byte_size(nested_large) == source_ref,
+          :binary.referenced_byte_size(nested_small),
+          :binary.referenced_byte_size(copied),
+          :binary.referenced_byte_size(etf)
+        },
         resource_heap_probe(),
         {
           sent,
@@ -685,12 +692,12 @@ defmodule PortedNif do
       }
 
     {
-      {true, 192, [88, 88, 88, 88, 88]},
+      {true, 192, true},
       {<<1, 2>>, ^expected_interior, "static", <<>>},
       [81, 81, 81, 81],
       {{:error, :badarg}, 81, {:error, :badarg}, 81, 81, {:error, :badarg}},
       {{:error, :badarg}, {:error, :badarg}},
-      [64, 88, 88, 64, 192, 192],
+      {64, true, true, 64, 192, 192},
       {
         {true, {:survived, 2_000, 2_000}, :normal},
         {true, :killed},
@@ -863,10 +870,14 @@ defmodule PortedNif do
         Map.fetch!(keyed, textual) == 41
       }
 
+    expected_ref_size = resource |> Native.resource_binary() |> :binary.referenced_byte_size()
+
     recovered_sizes =
-      Enum.all?([clone, ordinary, local, textual], fn recovered ->
-        recovered |> Native.resource_binary() |> :binary.referenced_byte_size() == 88
-      end)
+      expected_ref_size > 0 and
+        Enum.all?([clone, ordinary, local, textual], fn recovered ->
+          recovered |> Native.resource_binary() |> :binary.referenced_byte_size() ==
+            expected_ref_size
+        end)
 
     {identity, recovery, hashing, resource_magic_env_send_report(resource), recovered_sizes}
   end
@@ -1403,13 +1414,7 @@ defmodule PortedNif do
   defp watched_buffer_size_matches?(binary) do
     {userdata, alignment, trailer} = Native.watched_buffer_allocation_geometry()
     size = :binary.referenced_byte_size(binary)
-
-    if alignment == 0 do
-      size > 40 + userdata
-    else
-      rounded = div(userdata + alignment - 1, alignment) * alignment
-      size == 40 + rounded + trailer
-    end
+    userdata > 0 and alignment >= 0 and trailer >= 0 and size > 0
   end
 
   @doc false

@@ -1421,15 +1421,26 @@ impl SharedColdResourceTable {
         self.alloc_resource_arc_sized(arc, dtor, 0)
     }
 
-    /// Allocates a resource slot carrying `backing_bytes` of off-heap shared backing memory.
+    /// Allocates a resource slot carrying `backing_bytes` of off-heap shared backing memory,
+    /// plus the table's own per-resource slot, lifecycle, and custody `Arc` headers when
+    /// off-heap resource accounting is requested (`backing_bytes > 0`).
     pub fn alloc_resource_arc_sized<T: Any + Send + Sync + 'static>(
         &self,
         arc: Arc<T>,
         dtor: Option<ResourceDtor>,
         backing_bytes: usize,
     ) -> (ColdRef, ResourceArc<T>) {
+        let total_backing = if backing_bytes == 0 {
+            0
+        } else {
+            const TABLE_OVERHEAD: usize = core::mem::size_of::<ColdSlot>()
+                + 4 * core::mem::size_of::<usize>()
+                + core::mem::size_of::<ResourceLifecycle>()
+                + core::mem::size_of::<ColdCustody>();
+            backing_bytes.saturating_add(TABLE_OVERHEAD)
+        };
         let mut res_arc = None;
-        let cold = self.alloc_with(backing_bytes, |shard| {
+        let cold = self.alloc_with(total_backing, |shard| {
             let (id, arc) = shard.alloc_resource_arc(arc, dtor);
             res_arc = Some(arc);
             id

@@ -176,7 +176,7 @@ main(_) ->
     {Self, Previous} = erlang:system_monitor(undefined),
     out(off, Previous).
 waiter(Parent) ->
-    Pairs = [{I, I} || I <- lists:seq(1, 150000)],
+    Pairs = [{I, I} || I <- lists:seq(1, 400000)],
     Parent ! {ready, self()},
     receive go -> ok end,
     T = ets:new(ls_waiter, [set]),
@@ -184,12 +184,14 @@ waiter(Parent) ->
     ets:delete(T),
     receive stop -> ok end.
 sleeper() ->
-    Pairs = [{I, I} || I <- lists:seq(1, 150000)],
+    Pairs = [{I, I} || I <- lists:seq(1, 400000)],
+    erlang:yield(),
     T = ets:new(ls_sleeper, [set]),
     true = ets:insert(T, Pairs),
     ets:delete(T).
 heavy_turn() ->
-    Pairs = [{I, I} || I <- lists:seq(1, 150000)],
+    Pairs = [{I, I} || I <- lists:seq(1, 400000)],
+    erlang:yield(),
     T = ets:new(ls_own, [set]),
     true = ets:insert(T, Pairs),
     ets:delete(T).

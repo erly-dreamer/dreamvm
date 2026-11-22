@@ -32,17 +32,25 @@ main() ->
       end, Cases),
     hibernate_compact_and_wake().
 
-major_self(Keep) -> self_cost(Keep, fun() -> erlang:garbage_collect() end).
-minor_self(Keep) ->
-    self_cost(Keep, fun() -> erlang:garbage_collect(self(), [{type, minor}]) end).
-
-self_cost(Keep0, Collect) ->
+major_self(Keep0) ->
     run(fun() ->
                 Keep = copy(Keep0),
-                Collect(),
+                erlang:garbage_collect(),
                 erlang:yield(),
                 {reductions, R0} = process_info(self(), reductions),
-                Collect(),
+                erlang:garbage_collect(),
+                {reductions, R1} = process_info(self(), reductions),
+                {R1 - R0, Keep}
+        end).
+
+minor_self(Keep0) ->
+    run(fun() ->
+                _ = process_flag(min_heap_size, 16000),
+                erlang:garbage_collect(),
+                Keep = copy(Keep0),
+                erlang:yield(),
+                {reductions, R0} = process_info(self(), reductions),
+                erlang:garbage_collect(self(), [{type, minor}]),
                 {reductions, R1} = process_info(self(), reductions),
                 {R1 - R0, Keep}
         end).

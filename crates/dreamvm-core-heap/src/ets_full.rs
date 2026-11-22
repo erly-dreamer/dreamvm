@@ -4277,9 +4277,34 @@ pub fn partly_bound_can_match<'a, S: TermSource<'a>>(
     can_match_step(src, a, b, toward, atoms).0
 }
 
-/// Returns `(can_match_beyond, decided)` using canonical BEAM arithmetic term order
-/// (treating numerically equal values such as `1` and `1.0` as equal so trailing
-/// tuple/list elements continue to compare).
+fn term_def<'a, S: TermSource<'a>>(src: S, w: RawWord) -> u64 {
+    if w.0 == dreamvm_core_word::EMPTY_TUPLE_RAW {
+        return 2;
+    }
+    match src.ptr_tag(w) {
+        Some(TAG_CONS) => 1,
+        Some(TAG_TUPLE) => 2,
+        Some(TAG_BOXED) => {
+            let sub = src
+                .object_tail(w, TAG_BOXED)
+                .map_or(0, |t| t[0].0 & HDR_SUBTAG_MASK);
+            let canonical = match sub {
+                HDR_HEAP_BIN | HDR_SUB_BIN | HDR_REFC_BIN => HDR_HEAP_BIN,
+                HDR_FLATMAP | HDR_HAMT_NODE => HDR_FLATMAP,
+                other => other,
+            };
+            0x100 | canonical
+        }
+        _ if w.as_small().is_some() => 3,
+        _ if w.is_atom() => 4,
+        _ if w.is_nil() => 5,
+        _ => 0x200 | (w.0 & 0xFF),
+    }
+}
+
+/// Returns `(can_match_beyond, decided)` using canonical BEAM arithmetic term order,
+/// stopping at distinct concrete representations (such as `1` vs `1.0`) to match
+/// `do_partly_bound_can_match_*` (`erl_db_tree.c`).
 fn can_match_step<'a, S: TermSource<'a>>(
     src: S,
     a: RawWord,
@@ -4296,6 +4321,9 @@ fn can_match_step<'a, S: TermSource<'a>>(
     }
     if a == b {
         return (false, false);
+    }
+    if term_def(src, a) != term_def(src, b) {
+        return (term_cmp_named(src, a, src, b, atoms) == toward, true);
     }
     match (src.ptr_tag(a), src.ptr_tag(b)) {
         (Some(TAG_TUPLE), Some(TAG_TUPLE)) => {

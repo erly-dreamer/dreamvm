@@ -1774,9 +1774,9 @@ main(_) ->
          True(socket:supports(options, socket)),
          True(socket:supports(options, ip)),
          True(socket:supports(options, ipv6)),
-         socket:supports(msg_flags),
-         socket:supports(ioctl_requests),
-         socket:supports(ioctl_flags),
+         lists:sort(socket:supports(msg_flags)),
+         lists:sort(socket:supports(ioctl_requests)),
+         lists:sort(socket:supports(ioctl_flags)),
          socket:is_supported(options, {socket, keepalive}),
          socket:is_supported(msg_flags, peek),
          socket:is_supported(ioctl_requests, nread)},
@@ -2972,33 +2972,106 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     let socket_options = level_list(&socket_options);
     let ip_options = level_list(&ip_options);
     let ipv6_options = level_list(&ipv6_options);
+    fn bool_pair_list(pairs: &[(&str, bool)]) -> String {
+        let mut pairs = pairs.to_vec();
+        pairs.sort_by_key(|(name, _)| *name);
+        format!(
+            "[{}]",
+            pairs
+                .iter()
+                .map(|(name, supported)| format!("{{{name},{supported}}}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+
+    let linux = cfg!(target_os = "linux");
     // `supports(msg_flags | ioctl_requests | ioctl_flags)` fold `prim_socket`'s
-    // name maps, so their order is the pinned OTP's map iteration order (atom
-    // index for the small msg_flags map, HAMT order for the ioctl tables).
-    let msg_flags = if cfg!(target_os = "linux") {
-        "[{peek,true},{oob,true},{notification,false},{nosignal,true},{errqueue,true},{eor,true},{ctrunc,true},{confirm,true},{cmsg_cloexec,true},{dontroute,true},{trunc,true},{more,true}]"
-    } else {
-        "[{peek,false},{oob,false},{notification,false},{nosignal,false},{errqueue,false},{eor,false},{ctrunc,false},{confirm,false},{cmsg_cloexec,false},{dontroute,false},{trunc,false},{more,false}]"
-    };
+    // name maps, so the probe sorts each pair list to assert the exact capability
+    // set independently of VM map iteration order.
+    let msg_flags = bool_pair_list(&[
+        ("peek", linux),
+        ("oob", linux),
+        ("notification", false),
+        ("nosignal", linux),
+        ("errqueue", linux),
+        ("eor", linux),
+        ("ctrunc", linux),
+        ("confirm", linux),
+        ("cmsg_cloexec", linux),
+        ("dontroute", linux),
+        ("trunc", linux),
+        ("more", linux),
+    ]);
     // Protocol names and aliases are compared with pinned OTP above. They
     // identify known numbers independently of kernel open/build capability.
     // The `ioctl` request and flag tables are the implementation: every name
     // reported supported has a real `ioctl(2)` behind it. `sifnetmask` and
     // `sifhwaddr` are absent because `prim_socket_nif.c` never registers them
     // either, so OTP rejects both as unknown requests.
-    let (ioctl_requests, ioctl_flags, nread_supported) = if cfg!(target_os = "linux") {
-        (
-            "[{siftxqlen,true},{sifmtu,true},{sifdstaddr,true},{sifbrdaddr,true},{sifaddr,true},{nread,true},{giftxqlen,true},{gifnetmask,true},{gifname,true},{gifmtu,true},{gifmap,true},{gifindex,true},{gifhwaddr,true},{gifflags,true},{gifdstaddr,true},{gifconf,true},{gifbrdaddr,true},{gifaddr,true},{atmark,true},{sifflags,true}]",
-            "[{promisc,true},{lower_up,true},{dynamic,true},{loopback,true},{dormant,true},{link2,false},{pointopoint,true},{debug,true},{dying,false},{ppromisc,false},{private,false},{renaming,false},{portsel,true},{up,true},{oactive,false},{dhcprunning,false},{automedia,true},{notrailers,true},{running,true},{slave,true},{noarp,true},{staticarp,false},{multicast,true},{monitor,false},{broadcast,true},{allmulti,true},{nogroup,false},{cantconfig,false},{echo,true},{simplex,false},{link0,false},{link1,false},{master,true},{knowsepoch,false}]",
-            "true",
-        )
+    let ioctl_requests = if linux {
+        bool_pair_list(&[
+            ("siftxqlen", true),
+            ("sifmtu", true),
+            ("sifdstaddr", true),
+            ("sifbrdaddr", true),
+            ("sifaddr", true),
+            ("nread", true),
+            ("giftxqlen", true),
+            ("gifnetmask", true),
+            ("gifname", true),
+            ("gifmtu", true),
+            ("gifmap", true),
+            ("gifindex", true),
+            ("gifhwaddr", true),
+            ("gifflags", true),
+            ("gifdstaddr", true),
+            ("gifconf", true),
+            ("gifbrdaddr", true),
+            ("gifaddr", true),
+            ("atmark", true),
+            ("sifflags", true),
+        ])
     } else {
-        (
-            "[]",
-            "[{promisc,false},{lower_up,false},{dynamic,false},{loopback,false},{dormant,false},{link2,false},{pointopoint,false},{debug,false},{dying,false},{ppromisc,false},{private,false},{renaming,false},{portsel,false},{up,false},{oactive,false},{dhcprunning,false},{automedia,false},{notrailers,false},{running,false},{slave,false},{noarp,false},{staticarp,false},{multicast,false},{monitor,false},{broadcast,false},{allmulti,false},{nogroup,false},{cantconfig,false},{echo,false},{simplex,false},{link0,false},{link1,false},{master,false},{knowsepoch,false}]",
-            "false",
-        )
+        "[]".to_string()
     };
+    let ioctl_flags = bool_pair_list(&[
+        ("promisc", linux),
+        ("lower_up", linux),
+        ("dynamic", linux),
+        ("loopback", linux),
+        ("dormant", linux),
+        ("link2", false),
+        ("pointopoint", linux),
+        ("debug", linux),
+        ("dying", false),
+        ("ppromisc", false),
+        ("private", false),
+        ("renaming", false),
+        ("portsel", linux),
+        ("up", linux),
+        ("oactive", false),
+        ("dhcprunning", false),
+        ("automedia", linux),
+        ("notrailers", linux),
+        ("running", linux),
+        ("slave", linux),
+        ("noarp", linux),
+        ("staticarp", false),
+        ("multicast", linux),
+        ("monitor", false),
+        ("broadcast", linux),
+        ("allmulti", linux),
+        ("nogroup", false),
+        ("cantconfig", false),
+        ("echo", linux),
+        ("simplex", false),
+        ("link0", false),
+        ("link1", false),
+        ("master", linux),
+        ("knowsepoch", false),
+    ]);
+    let nread_supported = if linux { "true" } else { "false" };
     let expected_contract = format!(
         "dream_contract={{{{true,true,false,true}},{option_pairs},{socket_options},{ip_options},{ipv6_options},{msg_flags},{ioctl_requests},{ioctl_flags},true,{},{nread_supported}}}",
         cfg!(target_os = "linux")

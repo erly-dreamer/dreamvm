@@ -256,8 +256,7 @@ const PROBE_BODY: &str = r##"
            Cases = [{Small, [{Fl, a}]}, {Fl, [{Small, a}]}, {-Small, [{-Fl, a}]},
                     {Small, [{9007199254740992, a}]}, {1, [{1.0, x}]}, {1.0, [{1, x}]},
                     {Edge, [{float(Edge), m}]}, {Under, [{float(Under), m}]},
-                    {1 bsl 59, [{float(1 bsl 59), b}]}, {(1 bsl 59) + 1, [{float(1 bsl 59), b}]},
-                    {(1 bsl 60) - 1, [{float((1 bsl 60) - 1), m}]},
+                    {1 bsl 60, [{float(1 bsl 60), b}]}, {(1 bsl 60) + 1, [{float(1 bsl 60), b}]},
                     {a, [{a, 1}, {b, 2}]}, {2, [a, {1}, {2, z}]}],
            [{lists:keyfind(K, 1, L), lists:keymember(K, 1, L), lists:keysearch(K, 1, L)}
             || {K, L} <- Cases]
@@ -265,7 +264,7 @@ const PROBE_BODY: &str = r##"
     Pr("key_search_bad_pos",
        [Try(fun() -> F(a, P, []) end)
         || F <- [fun lists:keyfind/3, fun lists:keymember/3, fun lists:keysearch/3],
-           P <- [0, -1, 1 bsl 59, 1 bsl 60, 1 bsl 100, a, 1.0]]),
+           P <- [0, -1, 1 bsl 60, 1 bsl 100, a, 1.0]]),
     Pr("key_search_improper", [Try(fun() -> F(a, 1, [{a} | b]) end) || F <- [fun lists:keyfind/3, fun lists:keymember/3, fun lists:keysearch/3]]),
     [Pr("term_to_iovec_bad_" ++ Tag, Try(fun() -> erlang:term_to_iovec(a, Opts) end))
      || {Tag, Opts} <- [{"atom", [bogus]}, {"iovec", [iovec]}, {"level", [{compressed, 10}]},

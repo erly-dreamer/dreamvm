@@ -123,8 +123,13 @@ fn call(
     // A tracer module's sends are not the tracee's signals; they leave at once.
     crate::beam_ops::take_turn_signals(None);
     match outcome {
-        crate::beam_ops::FastJitBifOutcome::Ok(word)
-        | crate::beam_ops::FastJitBifOutcome::Collect(word) => Some(word),
+        crate::beam_ops::FastJitBifOutcome::Ok(word) => Some(word),
+        crate::beam_ops::FastJitBifOutcome::Collect(mut word, heap_start, ov) => {
+            if let Some(ov) = ov {
+                scratch.absorb_overflow(ov, heap_start, core::slice::from_mut(&mut word));
+            }
+            Some(word)
+        }
         _ => None,
     }
 }

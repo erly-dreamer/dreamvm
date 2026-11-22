@@ -6958,6 +6958,7 @@ impl JitEngine {
                             || actor.hot.reds == 0
                             || ctx.has_parked_bif()
                             || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+                            || code_server.has_every_process_breakpoints()
                         {
                             break p;
                         }
@@ -7014,6 +7015,7 @@ impl JitEngine {
                 if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
                     if actor.hot.reds == 0
                         || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+                        || code_server.has_every_process_breakpoints()
                     {
                         break TurnOutcome::YIELD;
                     }
@@ -7249,6 +7251,7 @@ impl JitEngine {
                             && terminate_self.is_none()
                             && actor.parked_bif_mfa().is_none()
                             && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0
+                            && !cs.has_every_process_breakpoints()
                             && (osr_yielded
                                 || cs
                                     .get_by_id(post_id)
@@ -7325,6 +7328,7 @@ impl JitEngine {
                                 || ctx.has_parked_bif()
                                 || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
                                     != 0
+                                || cs.has_every_process_breakpoints()
                                 || ctx
                                     .rust_env
                                     .kernel
@@ -7392,6 +7396,7 @@ impl JitEngine {
                         if terminate_self.is_some()
                             || actor.hot.reds == 0
                             || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+                            || cs.has_every_process_breakpoints()
                         {
                             return TurnOutcome::YIELD;
                         }
@@ -7769,6 +7774,7 @@ impl SharedJitEngine {
                                 && actor.parked_bif_mfa().is_none()
                                 && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
                                     == 0
+                                && !cs.has_every_process_breakpoints()
                                 && (osr_yielded
                                     || cs.get_by_id(post_id).is_some_and(|m| {
                                         m.jit_keepalive_for_pc(actor.hot.pc).is_some()
@@ -7836,6 +7842,7 @@ impl SharedJitEngine {
                                     || (actor.hot.gates
                                         & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
                                         != 0
+                                    || cs.has_every_process_breakpoints()
                                     || ctx
                                         .rust_env
                                         .kernel
@@ -7882,6 +7889,7 @@ impl SharedJitEngine {
                                 || actor.hot.reds == 0
                                 || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
                                     != 0
+                                || cs.has_every_process_breakpoints()
                             {
                                 return TurnOutcome::YIELD;
                             }

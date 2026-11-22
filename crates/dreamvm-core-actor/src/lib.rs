@@ -472,11 +472,14 @@ impl LocalTimerWheel {
     }
 
     pub fn advance_to(&mut self, target_ms: u64, expired_pids: &mut Vec<RawWord>) {
-        if target_ms <= self.current_ms {
+        if target_ms < self.current_ms
+            || (target_ms == self.current_ms && self.next_deadline_hint_ms > target_ms)
+        {
             return;
         }
         let steps = (target_ms - self.current_ms).min(WHEEL_SLOTS as u64);
-        for step in 1..=steps {
+        let first_step = u64::from(self.next_deadline_hint_ms > self.current_ms);
+        for step in first_step..=steps {
             let tick = if step == steps {
                 target_ms
             } else {

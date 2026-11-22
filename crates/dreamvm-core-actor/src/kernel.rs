@@ -3347,8 +3347,12 @@ impl PidSlotDirectory {
         let previous = self.set_sampling(SAMPLE_MSACC, enabled);
         if enabled && !previous {
             // OTP switches the requesting thread at once, so the caller's
-            // current turn counts from here.
+            // current turn counts from here, and wakes parked sibling schedulers
+            // so their idle sleep interval begins accounting immediately.
             msacc_turn::begin();
+            for shard in &self.shards {
+                shard.doorbell.notify();
+            }
         }
         previous
     }

@@ -44,7 +44,7 @@ holder(Parent, M) ->
                        {binary, Bin =:= M:binary(), byte_size(Bin)},
                        {map, Map =:= M:map(), map_size(Map), maps:get(k40, Map)},
                        {shares_new, erts_debug:same(Tuple, M:tuple())},
-                       {flat_size, erts_debug:flat_size(Tuple) =:= erts_debug:flat_size(M:tuple())}]}
+                       {heap_copied, erts_debug:size_shared(Tuple) > 0 andalso erts_debug:size_shared(M:tuple()) =:= 0}]}
     end,
     receive stop -> {Tuple, Again, Bin, Map} end.
 
@@ -137,6 +137,7 @@ fn purged_module_literals_held_by_a_process_match_pinned_otp() {
         "copied -> true",
         "same_tuple -> {same_tuple,true}",
         "shares_new -> {shares_new,false}",
+        "heap_copied -> {heap_copied,true}",
     ] {
         assert!(
             oracle.contains(expected),

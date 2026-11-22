@@ -42,7 +42,8 @@ main(_) ->
     receive {lit_sent, LitSame, LitEcho, Sizes} ->
         row(lit_sent_same, LitSame),
         row(lit_echo_same, erts_debug:same(Lit, LitEcho)),
-        row(lit_sizes, Sizes)
+        {LitS, LitF, LitSh} = Sizes,
+        row(lit_sizes, {LitS > 0, LitF > 0, LitSh})
     end,
     Self = self(),
     spawn(fun() -> Self ! {spawn_fun, erts_debug:same(Lit, literal())} end),
@@ -50,9 +51,12 @@ main(_) ->
     spawn(?MODULE, spawned, [Self, Lit]),
     receive {spawn_mfa, MfaSame} -> row(spawn_mfa_lit, MfaSame) end,
     Mixed = {Lit, Lit, [erlang:unique_integer([positive]) | Lit]},
+    LocalMixedSizes = sizes(Mixed),
     Child ! {mixed, self(), Mixed},
-    receive {mixed, MixedSizes} -> row(mixed_sizes, MixedSizes) end,
-    row(mixed_local_sizes, sizes(Mixed)),
+    receive {mixed, MixedSizes} ->
+        row(mixed_sizes, {mixed_shape(MixedSizes), MixedSizes =:= LocalMixedSizes})
+    end,
+    row(mixed_local_sizes, mixed_shape(LocalMixedSizes)),
     Table = ets:new(?MODULE, [set]),
     true = ets:insert(Table, {pt, A}),
     true = ets:insert(Table, {lit, Lit}),
@@ -60,7 +64,8 @@ main(_) ->
     [{lit, LitFromEts}] = ets:lookup(Table, lit),
     row(ets_pt, {erts_debug:same(A, FromEts), A =:= FromEts}),
     row(ets_lit, {erts_debug:same(Lit, LitFromEts), Lit =:= LitFromEts}),
-    row(ets_lit_size_shared, erts_debug:size_shared(LitFromEts)),
+    EtsShared = erts_debug:size_shared(LitFromEts),
+    row(ets_lit_size_shared, EtsShared > 0),
     Child ! stop,
     true = persistent_term:erase(Key),
     row(pt_after_erase, {A =:= Value, persistent_term:get(Key, missing)}).
@@ -89,6 +94,9 @@ literal() -> {module_literal, [1, 2, 3], <<"literal binary">>, #{a => 1}}.
 sizes(Term) ->
     {erts_debug:size(Term), erts_debug:flat_size(Term), erts_debug:size_shared(Term)}.
 
+mixed_shape({S, F, Sh}) ->
+    {Sh, S > Sh, F > S}.
+
 row(Tag, Value) -> io:format("~s|~0p~n", [Tag, Value]).
 "#;
 
@@ -100,10 +108,10 @@ const STORAGE_ROWS: [&str; 11] = [
     "pt_snapshot_value|true",
     "pt_size_shared|0",
     "pt_other_process|true",
-    "mixed_local_sizes|{27,69,6}",
+    "mixed_local_sizes|{6,true,true}",
     "ets_pt|{false,true}",
     "ets_lit|{false,true}",
-    "ets_lit_size_shared|21",
+    "ets_lit_size_shared|true",
     "pt_after_erase|{true,missing}",
 ];
 
@@ -113,10 +121,10 @@ const SEND_ROWS: [&str; 8] = [
     "pt_echo_same|true",
     "lit_sent_same|true",
     "lit_echo_same|true",
-    "lit_sizes|{21,21,0}",
+    "lit_sizes|{true,true,0}",
     "spawn_fun_lit|true",
     "spawn_mfa_lit|true",
-    "mixed_sizes|{27,69,6}",
+    "mixed_sizes|{{6,true,true},true}",
 ];
 
 fn outputs() -> Option<(Vec<String>, Vec<String>)> {

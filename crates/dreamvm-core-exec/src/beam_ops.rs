@@ -1269,14 +1269,23 @@ fn eval_core_bif_slot(
 
     match res? {
         Ok(mut val) => {
+            let gc_delayed = env
+                .cold_suspended
+                .as_ref()
+                .is_some_and(|cold| cold.gc_delayed);
             if let Some(ov) = overflow {
-                env.heap
-                    .absorb_overflow(ov, heap_start, core::slice::from_mut(&mut val));
-                if env.heap.needs_gc {
+                if gc_delayed {
+                    env.heap
+                        .absorb_overflow(ov, heap_start, core::slice::from_mut(&mut val));
+                } else {
                     env.saved_words.push(val);
-                    gc_turn_roots(env, None, 0);
+                    gc_turn_roots(env, Some(&ov), 0);
                     val = env.saved_words.pop().unwrap_or(val);
                 }
+            } else if env.heap.needs_gc && !gc_delayed {
+                env.saved_words.push(val);
+                gc_turn_roots(env, None, 0);
+                val = env.saved_words.pop().unwrap_or(val);
             }
             Some(Ok(val))
         }
@@ -1351,9 +1360,9 @@ pub fn charge_bif_call(
 
 pub enum FastJitBifOutcome {
     Ok(RawWord),
-    /// The call set `needs_gc` (e.g., binary virtual heap exceeded), so the caller
-    /// runs a collection with the result rooted.
-    Collect(RawWord),
+    /// The call spilled into `OverflowScratch` or set `needs_gc`, so the caller
+    /// runs a collection (or absorbs when `gc_delayed`) with the result rooted.
+    Collect(RawWord, usize, Option<dreamvm_core_heap::OverflowScratch>),
     Failed(CoreBifFailure, Option<dreamvm_core_heap::OverflowScratch>),
     Skip,
 }
@@ -1452,17 +1461,9 @@ pub fn try_eval_jit_core_bif_fast(
         return FastJitBifOutcome::Skip;
     };
     match (outcome, overflow) {
-        (Ok(mut val), overflow) => match overflow {
-            Some(ov) => {
-                heap.absorb_overflow(ov, heap_start, core::slice::from_mut(&mut val));
-                if heap.needs_gc {
-                    FastJitBifOutcome::Collect(val)
-                } else {
-                    FastJitBifOutcome::Ok(val)
-                }
-            }
-            None => FastJitBifOutcome::Ok(val),
-        },
+        (Ok(val), Some(ov)) => FastJitBifOutcome::Collect(val, heap_start, Some(ov)),
+        (Ok(val), None) if heap.needs_gc => FastJitBifOutcome::Collect(val, heap_start, None),
+        (Ok(val), None) => FastJitBifOutcome::Ok(val),
         (Err(fail), ov) => FastJitBifOutcome::Failed(fail, ov),
     }
 }
@@ -4238,13 +4239,20 @@ fn finish_bif_call_return(
 ) -> Result<Option<usize>, TurnOutcome> {
     if is_tail {
         let cur_depth = env.call_frames.len() as u32;
-        if let Some(kc) = kctx
-            && crate::trace_ops::has_pending_return_trace(env, cur_depth)
-        {
-            // A traced BIF reports `return_to` as the function that called it, tail
-            // call or not, as OTP's BIF trace wrapper does.
-            let site = Some((*env.active_mod_id, pc as u32));
-            val = crate::trace_ops::on_return_traced(env, kc, cur_depth, val, site);
+        let bif_depth = cur_depth + 1;
+        if let Some(kc) = kctx {
+            if crate::trace_ops::has_pending_return_trace(env, bif_depth) {
+                // A traced BIF reports `return_to` as the function that called it,
+                // tail call or not, as OTP's BIF trace wrapper does.
+                let bif_site = Some((*env.active_mod_id, pc as u32));
+                val = crate::trace_ops::on_return_traced(env, kc, bif_depth, val, bif_site);
+            }
+            if crate::trace_ops::has_pending_return_trace(env, cur_depth) {
+                // Then pop the tail-calling function's own continuation so its caller
+                // receives its `return_to` trace.
+                let caller_site = env.call_frames.last().map(|f| (f.caller_mod_id, f.ret_pc));
+                val = crate::trace_ops::on_return_traced(env, kc, cur_depth, val, caller_site);
+            }
         }
         env.regs[0] = val;
         if let Some(frame) = env.call_frames.pop() {
@@ -5455,10 +5463,15 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 };
                 env.raising_bif = None;
                 if let Some(kres) = kernel {
-                    *reds = reds.saturating_sub(1);
                     return match kres {
-                        Ok(val) => finish_bif_call_return(env, pc, reds, val, is_tail, kctx),
-                        Err(Ok(handler_pc)) => Ok(Some(handler_pc)),
+                        Ok(val) => {
+                            *reds = reds.saturating_sub(1);
+                            finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
+                        }
+                        Err(Ok(handler_pc)) => {
+                            *reds = reds.saturating_sub(1);
+                            Ok(Some(handler_pc))
+                        }
                         Err(Err(turn_out)) => Err(turn_out),
                     };
                 }

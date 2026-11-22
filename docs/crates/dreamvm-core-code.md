@@ -85,21 +85,24 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   the code server's `load_options`; `finish_loading/1` hands that module to the
   coordinator, which installs it without decoding it again, as OTP's prepared
   code does.
-- **Export entries (`export_entry_active`).** `export_entry_active` queries
-  loaded `curr` module exports directly (`resolve_export`) rather than
-  maintaining two-phase staged and active export-stub `HashSet` clones across
-  code changes. `make_export_stub` is retained as a compatibility no-op while
-  external callers complete migration.
+- **Export entries (`export_entry_active`).** `CodeServer` retains permanent
+  export-entry identities (`active_export_stubs` behind `Arc<HashSet>` for `O(1)`
+  version clones) admitted by module loads (exports, `ImpT` imports, and `LitT`
+  external funs), `make_fun/3`, distribution, and trusted `binary_to_term`.
+  `make_export_stub` stages entries in `staged_export_stubs` and commits them on
+  the next module load, delete, or purge, matching OTP's staging export table.
 - **Function breakpoints (`breakpoints`).** One record per trace session on
   each loaded function, as OTP's `GenericBp`: the `global` and `local` call
   traces with their match specifications, a `meta` trace with its tracer, and
-  the `call_count`, `call_time` and `call_memory` profiles. Pausing a profile
-  updates only existing profile records rather than installing absent ones. The
-  legacy session's record also carries `erts_debug:breakpoint/2`'s debug mark,
-  which matching skips for BIFs and a global `trace_pattern` clears.
-  `CodeServer` applies each `trace_pattern` change or debug mark to the matched
-  functions and publishes whether any breakpoint exists and whether one acts on
-  every process.
+  the `call_count`, `call_time` and `call_memory` profiles. When a function
+  already carries another non-`global` breakpoint class, `pause` or `restart` on
+  an absent profile class materializes it active (`set_function_break` in
+  `beam_bp.c`); without an existing function breakpoint, `pause` and `restart`
+  leave absent profiles uninstalled. The legacy session's record also carries
+  `erts_debug:breakpoint/2`'s debug mark, which matching skips for BIFs and a
+  global `trace_pattern` clears. `CodeServer` applies each `trace_pattern`
+  change or debug mark to the matched functions and publishes whether any
+  breakpoint exists and whether one acts on every process.
 - **Fun entries.** ERTS shares one fun entry between loads of the same code,
   so a generation's funs carry the `mod_id` of the first generation of their
   module published with the same `uniq` (MD5), `CodeModule::fun_entry_id`.
