@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 #[path = "build_support.rs"]
 mod build_support;
 
-use build_support::pack_source_workspaces;
+use build_support::{emit_source_rerun_and_stamp, pack_source_workspaces};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -31,8 +31,10 @@ fn main() {
 fn embed_source() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
     let output = out_dir.join("embedded_source.zip");
+    let stamp_out = out_dir.join("embedded_source.stamp");
     if std::env::var_os("CARGO_FEATURE_EMBEDDED_SOURCE").is_none() {
         write_if_changed(&output, &[]);
+        let _ = std::fs::remove_file(&stamp_out);
         return;
     }
 
@@ -52,11 +54,39 @@ fn embed_source() {
             )
         });
 
+    let want_stamp = emit_source_rerun_and_stamp(build_script_hash(), &dream_root, &erly_root)
+        .unwrap_or_else(|error| {
+            panic!("dreamvm-cli: failed to scan distributable runtime sources: {error}")
+        });
+    if let Some(ref stamp) = want_stamp
+        && std::fs::metadata(&output).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(stamp.as_str())
+    {
+        return;
+    }
+
     let bytes = pack_source_workspaces(&dream_root, &erly_root).unwrap_or_else(|error| {
         panic!("dreamvm-cli: failed to package distributable runtime sources: {error}")
     });
-    write_if_changed(&output, &bytes);
-    emit_size_note("embedded-source", &output);
+    let changed = write_if_changed(&output, &bytes);
+    if let Some(stamp) = want_stamp {
+        write_if_changed(&stamp_out, stamp.as_bytes());
+    } else {
+        let _ = std::fs::remove_file(&stamp_out);
+    }
+    if changed {
+        emit_size_note("embedded-source", &output);
+    }
+}
+
+fn build_script_hash() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for name in ["build.rs", "build_support.rs"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+        std::fs::read(&path).unwrap_or_default().hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn emit_size_note(kind: &str, zip: &Path) {
@@ -70,10 +100,13 @@ fn emit_size_note(kind: &str, zip: &Path) {
 
 /// Write `bytes` to `path` only if the content differs, to avoid touching the
 /// file's mtime (and thus a needless `include_bytes!` recompile) when nothing
-/// changed.
-fn write_if_changed(path: &Path, bytes: &[u8]) {
-    if std::fs::read(path).ok().as_deref() == Some(bytes) {
-        return;
+/// changed. Returns `true` when the file was written.
+fn write_if_changed(path: &Path, bytes: &[u8]) -> bool {
+    if std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+        && std::fs::read(path).ok().as_deref() == Some(bytes)
+    {
+        return false;
     }
     std::fs::write(path, bytes).expect("write build output");
+    true
 }

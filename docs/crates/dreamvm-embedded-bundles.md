@@ -37,6 +37,9 @@ embedded OTP and Elixir ZIP archives.
     `DREAM_EMBED_ELIXIR_ROOT` / `DREAM_ELIXIR_ROOT` / `elixir` on `PATH`)
     against `mise.toml` and short-circuits repacking via a `.stamp` keyed by
     build-script source hash, root, version, license mtime, and ZIP policy.
+    Stamp hits also reuse the cached OTP ZIP policy metadata and SHA-256
+    sidecars with write-if-changed semantics so unchanged archives never re-read
+    blobs or bump sidecar modification timestamps.
 - **Process-wide cached archive handles (`src/lib.rs`).**
   - Re-exports `EmbeddedArchive` from `dreamvm-core-code`.
   - Exports `SUPPORTED_OTP_RELEASE`, `MISE_PIN_REBAR`, `MISE_PIN_GLEAM`, and

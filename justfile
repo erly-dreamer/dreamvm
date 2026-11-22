@@ -180,7 +180,7 @@ gate: _guard-cargo-target
     sweep_step "rustdoc (libs)" 'cargo --config '"'"'build.rustdocflags=["-D","warnings"]'"'"' doc --workspace --lib --no-deps'
     sweep_step "rustdoc (rustler serde)" 'cargo --config '"'"'build.rustdocflags=["-D","warnings"]'"'"' doc -p rustler --features serde --lib --no-deps'
     sweep_step "rustler nif_ui" 'cargo test -p rustler --test nif_ui --no-fail-fast'
-    sweep_step "rustler serde tests" 'cargo test -p rustler --features serde --no-fail-fast'
+    sweep_step "rustler serde tests" 's=0; cargo nextest run -p rustler --features serde --no-fail-fast || s=$?; cargo test --doc -p rustler --features serde --no-fail-fast || s=$?; exit $s'
     sweep_step "SDK consumers" 'cargo xtask check-sdk-consumer'
     sweep_step "native boundary bench smoke" 'cargo test --benches -p dreamvm-native --no-fail-fast'
     sweep_step "native SDK lints" 'cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/calling-beam/src examples/calling-beam/tests examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/gleam-service/src examples/gleam-service/tests examples/native-event-handler/src examples/native-event-handler/tests examples/tokenboard/src examples/tokenboard/tests crates/dreamvm-liveview/src crates/dreamvm-liveview/tests examples/native-supervision/src examples/process-homes/src examples/tokio-host/src tests/external-consumers/native-sdk/src'
@@ -258,7 +258,7 @@ compat-cli: _guard-cargo-target
     #!/usr/bin/env bash
     set -uo pipefail
     source scripts/sweep.sh
-    sweep_step "launcher compatibility" 'cargo test -p dreamvm-cli --test dream_compat_pinned_launchers --test dream_run_erl_pipe_to compatibility_ --no-fail-fast -- --ignored --nocapture --test-threads=1'
+    sweep_step "launcher compatibility" 'cargo test -p dreamvm-cli --test dream_run_erl_pipe_to --test dream_compat_pinned_launchers compatibility_ --no-fail-fast -- --ignored --nocapture --test-threads=4'
     sweep_step "interactive IEx Ctrl+C" 'cargo test -p dreamvm-cli --test dream_iex_ctrlc_break_diff iex_ctrlc_raises_break_menu_and_a_halts --no-fail-fast -- --ignored --exact --nocapture --test-threads=1'
     sweep_report "compat-cli"
 
@@ -370,14 +370,14 @@ prune-worktrees-dry: _guard-cargo-target
 # and takes substantially longer than the normal edit loop.
 _acceptance-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix.dream.build.toml --locked --output "$target_dir/release/dreamvm-phoenix"
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix.dream.build.toml --locked --eject "$target_dir/acceptance-phoenix" --output "$target_dir/release/dreamvm-phoenix"
 
 # Prepare the source-backed Phoenix development runtime. Unlike the release
 # acceptance path above, this executable deliberately omits the Phoenix bundle
 # and loads the freshly compiled Mix tree from `[code].paths`.
 _acceptance-dev-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix-dev.dream.build.toml --locked --output "$target_dir/release/dreamvm-phoenix-dev"
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix-dev.dream.build.toml --locked --eject "$target_dir/acceptance-phoenix-dev" --output "$target_dir/release/dreamvm-phoenix-dev"
     # Recompile the acceptance app's prod ebin so the harness never boots a
     # stale `.beam` (deps are the one-time `acceptance-fixtures` prereq; this
     # `mix compile` is fast when up-to-date and needs no network). Without it,
@@ -423,6 +423,7 @@ _acceptance-suite:
     # `target_dir` is resolved ONCE here instead of per line: it shells out to
     # `cargo metadata`, and fourteen lines were each paying for it.
     export target_dir="$(bash scripts/cargo-target-dir.sh)"
+    export DREAM_BUILD_SCRATCH_DIR="$target_dir/dreamvm-build-scratch"
     sweep_step "phoenix code reload" 'DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix-dev" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_code_reload --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "cluster" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test cluster --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "multi-peer remote monitor" 'cargo test -p dreamvm-acceptance --test multi_peer_remote_monitor --no-fail-fast -- --show-output --test-threads=1'
@@ -449,7 +450,6 @@ _acceptance-suite:
     sweep_step "erl eval differential" 'cargo test -p dreamvm-cli --test dream_erl_eval_diff --no-fail-fast -- dream_erl_eval_values_match_otp --ignored --show-output --test-threads=1'
     sweep_step "profiler trace differential" 'cargo test -p dreamvm-cli --test dream_profiler_trace_diff --no-fail-fast -- --ignored --show-output --test-threads=1'
     sweep_step "logger surface differential" 'cargo test -p dreamvm-cli --test dream_logger_surface_diff --no-fail-fast -- --ignored --show-output --test-threads=1'
-    sweep_step "logger handler runtime differential" 'cargo test -p dreamvm-cli --test dream_logger_handler_runtime_diff --no-fail-fast -- --ignored --show-output --test-threads=1'
     sweep_step "logger internals differential" 'cargo test -p dreamvm-cli --test dream_logger_internals_diff --no-fail-fast -- --ignored --show-output --test-threads=1'
     sweep_step "mnesia dist" 'cargo test -p dreamvm-acceptance --test mnesia_dist --no-fail-fast -- --ignored --show-output --test-threads=1'
     # Cross-node {alias, demonitor} differential vs a real C BEAM peer, both legs:

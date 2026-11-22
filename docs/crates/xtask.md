@@ -170,8 +170,10 @@ External consumer and oracle gates:
 - `check-rustler-oracle`: validate the retained Rustler NIF oracle under stock
   BEAM. `--dream-executable PATH` also runs the same value, resource-lifecycle
   and custom-tracer probes against an already assembled DREAM application and
-  compares exact output. Assembly remains the ordinary `dreamvm build` operation.
-  The stock oracle is a preflight stage.
+  compares exact output; `--save-stock` and `--reuse-stock` allow `preflight` to
+  capture the stock BEAM output once and compare the assembled binary without
+  rebuilding or re-running the stock Mix probes. Assembly remains the ordinary
+  `dreamvm build` operation. The stock oracle is a preflight stage.
 
 Oracle generation + verification (ADR 0008):
 

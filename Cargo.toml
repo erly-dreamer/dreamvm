@@ -509,3 +509,43 @@ opt-level = 2
 opt-level = 2
 [profile.test.package.fancy-regex]
 opt-level = 2
+[profile.test.package.x509-parser]
+opt-level = 2
+[profile.test.package.der-parser]
+opt-level = 2
+[profile.test.package.asn1-rs]
+opt-level = 2
+[profile.test.package.rustls]
+opt-level = 2
+[profile.test.package.rustls-webpki]
+opt-level = 2
+[profile.test.package.aes]
+opt-level = 2
+[profile.test.package.ghash]
+opt-level = 2
+[profile.test.package.chacha20]
+opt-level = 2
+[profile.test.package.chacha20poly1305]
+opt-level = 2
+[profile.test.package.ctr]
+opt-level = 2
+[profile.test.package.poly1305]
+opt-level = 2
+[profile.test.package.argon2]
+opt-level = 2
+[profile.test.package.blake2]
+opt-level = 2
+[profile.test.package.scrypt]
+opt-level = 2
+[profile.test.package.salsa20]
+opt-level = 2
+[profile.test.package.bcrypt]
+opt-level = 2
+[profile.test.package.pbkdf2]
+opt-level = 2
+[profile.test.package.num-bigint]
+opt-level = 2
+[profile.test.package.num-bigint-dig]
+opt-level = 2
+[profile.test.package.crypto-bigint]
+opt-level = 2

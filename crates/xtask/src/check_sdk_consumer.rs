@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cargo_metadata::{DependencyKind, MetadataCommand};
 
@@ -17,10 +18,144 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
     let declined_allocator_manifest = root
         .workspace_root
         .join("tests/external-consumers/rustler-allocator-declined/Cargo.toml");
-    match MetadataCommand::new()
-        .manifest_path(&declined_allocator_manifest)
-        .exec()
-    {
+
+    let native_only = HashSet::from([("dreamvm-native".to_owned(), DependencyKind::Normal)]);
+    let embedded_rules = HashSet::from([
+        ("dreamvm-native".to_owned(), DependencyKind::Normal),
+        ("dreamvm-build".to_owned(), DependencyKind::Build),
+    ]);
+    let native_with_tokio = HashSet::from([
+        ("dreamvm-native".to_owned(), DependencyKind::Normal),
+        ("tokio".to_owned(), DependencyKind::Normal),
+    ]);
+    let interop_test = HashSet::from([
+        ("dreamvm-native".to_owned(), DependencyKind::Normal),
+        ("dreamvm-test".to_owned(), DependencyKind::Development),
+    ]);
+    let examples = [
+        (
+            "native-counter",
+            "dreamvm-native-counter-example",
+            native_only.clone(),
+        ),
+        (
+            "native-supervision",
+            "dreamvm-native-supervision-example",
+            native_only.clone(),
+        ),
+        (
+            "gleam-service",
+            "dreamvm-gleam-service-example",
+            HashSet::from([
+                ("dreamvm-native".to_owned(), DependencyKind::Normal),
+                ("dreamvm-build".to_owned(), DependencyKind::Build),
+                (
+                    "dreamvm-test-toolchain".to_owned(),
+                    DependencyKind::Development,
+                ),
+                ("tempfile".to_owned(), DependencyKind::Development),
+            ]),
+        ),
+        (
+            "native-event-handler",
+            "dreamvm-native-event-handler-example",
+            HashSet::from([
+                ("dreamvm-native".to_owned(), DependencyKind::Normal),
+                (
+                    "dreamvm-test-fixtures".to_owned(),
+                    DependencyKind::Development,
+                ),
+                (
+                    "dreamvm-test-toolchain".to_owned(),
+                    DependencyKind::Development,
+                ),
+                ("tempfile".to_owned(), DependencyKind::Development),
+            ]),
+        ),
+        (
+            "tokenboard",
+            "dreamvm-tokenboard-example",
+            HashSet::from([
+                ("dreamvm-native".to_owned(), DependencyKind::Normal),
+                ("dreamvm-liveview".to_owned(), DependencyKind::Normal),
+                ("dreamvm-acceptance".to_owned(), DependencyKind::Development),
+                (
+                    "dreamvm-test-toolchain".to_owned(),
+                    DependencyKind::Development,
+                ),
+                ("tokio".to_owned(), DependencyKind::Development),
+                ("serde_json".to_owned(), DependencyKind::Development),
+            ]),
+        ),
+        (
+            "embedded-rules",
+            "dreamvm-embedded-rules-example",
+            embedded_rules,
+        ),
+        (
+            "embedded-elixir",
+            "dreamvm-embedded-elixir-example",
+            native_with_tokio.clone(),
+        ),
+        (
+            "calling-beam",
+            "dreamvm-calling-beam-example",
+            native_only.clone(),
+        ),
+        (
+            "process-homes",
+            "dreamvm-process-homes-example",
+            native_only.clone(),
+        ),
+        (
+            "tokio-host",
+            "dreamvm-tokio-host-example",
+            native_with_tokio,
+        ),
+        (
+            "interop-testing",
+            "dreamvm-interop-testing-example",
+            interop_test,
+        ),
+    ];
+
+    // Resolve the standalone consumer and example graphs concurrently, once per
+    // manifest (`graph.packages` already holds each package's declared
+    // dependencies, avoiding a redundant `--no-deps` pass).
+    let (declined_result, feature_graph_result, example_graph_results) = std::thread::scope(|s| {
+        let declined_handle = s.spawn(|| {
+            MetadataCommand::new()
+                .manifest_path(&declined_allocator_manifest)
+                .exec()
+        });
+        let fixture_handle = s.spawn(|| MetadataCommand::new().manifest_path(&manifest).exec());
+        let example_handles: Vec<_> = examples
+            .iter()
+            .map(|(name, _, _)| {
+                let example_manifest = root
+                    .workspace_root
+                    .join(format!("examples/{name}/Cargo.toml"));
+                s.spawn(move || {
+                    MetadataCommand::new()
+                        .manifest_path(&example_manifest)
+                        .exec()
+                        .map_err(|error| format!("could not resolve {name} graph: {error}"))
+                })
+            })
+            .collect();
+        let declined = declined_handle.join().expect("declined metadata worker");
+        let fixture = fixture_handle
+            .join()
+            .expect("external consumer metadata worker")
+            .map_err(|error| format!("could not resolve external consumer feature graph: {error}"));
+        let example_graphs: Vec<_> = example_handles
+            .into_iter()
+            .map(|handle| handle.join().expect("example metadata worker"))
+            .collect();
+        (declined, fixture, example_graphs)
+    });
+
+    match declined_result {
         Ok(_) => {
             return Err(
                 "Rustler's permanently declined allocator feature unexpectedly resolved".to_owned(),
@@ -38,11 +173,8 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         }
     }
 
-    let fixture = MetadataCommand::new()
-        .manifest_path(&manifest)
-        .no_deps()
-        .exec()
-        .map_err(|error| format!("could not read external consumer metadata: {error}"))?;
+    let feature_graph = feature_graph_result?;
+    let fixture = &feature_graph;
     let native = fixture
         .packages
         .iter()
@@ -239,10 +371,6 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         ));
     }
 
-    let feature_graph = MetadataCommand::new()
-        .manifest_path(&manifest)
-        .exec()
-        .map_err(|error| format!("could not resolve external consumer feature graph: {error}"))?;
     let rustler_package = feature_graph
         .packages
         .iter()
@@ -340,116 +468,11 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         ));
     }
 
-    let native_only = HashSet::from([("dreamvm-native".to_owned(), DependencyKind::Normal)]);
-    let embedded_rules = HashSet::from([
-        ("dreamvm-native".to_owned(), DependencyKind::Normal),
-        ("dreamvm-build".to_owned(), DependencyKind::Build),
-    ]);
-    let native_with_tokio = HashSet::from([
-        ("dreamvm-native".to_owned(), DependencyKind::Normal),
-        ("tokio".to_owned(), DependencyKind::Normal),
-    ]);
-    let interop_test = HashSet::from([
-        ("dreamvm-native".to_owned(), DependencyKind::Normal),
-        ("dreamvm-test".to_owned(), DependencyKind::Development),
-    ]);
-    let examples = [
-        (
-            "native-counter",
-            "dreamvm-native-counter-example",
-            native_only.clone(),
-        ),
-        (
-            "native-supervision",
-            "dreamvm-native-supervision-example",
-            native_only.clone(),
-        ),
-        (
-            "gleam-service",
-            "dreamvm-gleam-service-example",
-            HashSet::from([
-                ("dreamvm-native".to_owned(), DependencyKind::Normal),
-                ("dreamvm-build".to_owned(), DependencyKind::Build),
-                (
-                    "dreamvm-test-toolchain".to_owned(),
-                    DependencyKind::Development,
-                ),
-                ("tempfile".to_owned(), DependencyKind::Development),
-            ]),
-        ),
-        (
-            "native-event-handler",
-            "dreamvm-native-event-handler-example",
-            HashSet::from([
-                ("dreamvm-native".to_owned(), DependencyKind::Normal),
-                (
-                    "dreamvm-test-fixtures".to_owned(),
-                    DependencyKind::Development,
-                ),
-                (
-                    "dreamvm-test-toolchain".to_owned(),
-                    DependencyKind::Development,
-                ),
-                ("tempfile".to_owned(), DependencyKind::Development),
-            ]),
-        ),
-        (
-            "tokenboard",
-            "dreamvm-tokenboard-example",
-            HashSet::from([
-                ("dreamvm-native".to_owned(), DependencyKind::Normal),
-                ("dreamvm-liveview".to_owned(), DependencyKind::Normal),
-                ("dreamvm-acceptance".to_owned(), DependencyKind::Development),
-                (
-                    "dreamvm-test-toolchain".to_owned(),
-                    DependencyKind::Development,
-                ),
-                ("tokio".to_owned(), DependencyKind::Development),
-                ("serde_json".to_owned(), DependencyKind::Development),
-            ]),
-        ),
-        (
-            "embedded-rules",
-            "dreamvm-embedded-rules-example",
-            embedded_rules,
-        ),
-        (
-            "embedded-elixir",
-            "dreamvm-embedded-elixir-example",
-            native_with_tokio.clone(),
-        ),
-        (
-            "calling-beam",
-            "dreamvm-calling-beam-example",
-            native_only.clone(),
-        ),
-        (
-            "process-homes",
-            "dreamvm-process-homes-example",
-            native_only.clone(),
-        ),
-        (
-            "tokio-host",
-            "dreamvm-tokio-host-example",
-            native_with_tokio,
-        ),
-        (
-            "interop-testing",
-            "dreamvm-interop-testing-example",
-            interop_test,
-        ),
-    ];
-
-    for (name, package_name, expected_dependencies) in &examples {
-        let example_manifest = root
-            .workspace_root
-            .join(format!("examples/{name}/Cargo.toml"));
-        let example = MetadataCommand::new()
-            .manifest_path(&example_manifest)
-            .no_deps()
-            .exec()
-            .map_err(|error| format!("could not read {name} metadata: {error}"))?;
-        let example_package = example
+    for ((name, package_name, expected_dependencies), graph_result) in
+        examples.iter().zip(example_graph_results)
+    {
+        let graph = graph_result?;
+        let example_package = graph
             .packages
             .iter()
             .find(|package| package.name.as_str() == *package_name)
@@ -478,10 +501,6 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             }
         }
 
-        let graph = MetadataCommand::new()
-            .manifest_path(&example_manifest)
-            .exec()
-            .map_err(|error| format!("could not resolve {name} graph: {error}"))?;
         if graph
             .packages
             .iter()
@@ -652,36 +671,67 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         ));
     }
 
-    for (name, _, _) in examples {
-        let example_manifest = root
-            .workspace_root
-            .join(format!("examples/{name}/Cargo.toml"));
-        let mut command = Command::new("cargo");
-        command
-            .current_dir(&root.workspace_root)
-            .env("CARGO_TARGET_DIR", root.target_directory.as_str())
-            .args([
-                "test",
-                "--frozen",
-                "--manifest-path",
-                example_manifest.as_str(),
-                "--all-targets",
-            ]);
-        // Tokenboard's real HTTP/WebSocket differential needs an explicitly
-        // prepared Phoenix application. Compile it here; its documented wire
-        // command runs against that fixture without implicit network setup.
-        if name == "tokenboard" {
-            command.arg("--no-run");
+    // Run the standalone example test suites with bounded concurrency: Cargo
+    // serializes its brief fingerprint check on `CARGO_TARGET_DIR`, then drops
+    // the build lock while the isolated test binaries execute in parallel.
+    let next_index = AtomicUsize::new(0);
+    let worker_count = examples.len().min(4);
+    let results: Vec<std::sync::Mutex<Option<Result<(), String>>>> = (0..examples.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    std::thread::scope(|s| {
+        let results_ref = &results;
+        let next_ref = &next_index;
+        let examples_ref = &examples;
+        let root_ref = &root;
+        for _ in 0..worker_count {
+            s.spawn(move || {
+                loop {
+                    let index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if index >= examples_ref.len() {
+                        break;
+                    }
+                    let (name, _, _) = &examples_ref[index];
+                    let example_manifest = root_ref
+                        .workspace_root
+                        .join(format!("examples/{name}/Cargo.toml"));
+                    let mut command = Command::new("cargo");
+                    command
+                        .current_dir(&root_ref.workspace_root)
+                        .env("CARGO_TARGET_DIR", root_ref.target_directory.as_str())
+                        .args([
+                            "test",
+                            "--frozen",
+                            "--manifest-path",
+                            example_manifest.as_str(),
+                            "--all-targets",
+                        ]);
+                    // Tokenboard's real HTTP/WebSocket differential needs an explicitly
+                    // prepared Phoenix application. Compile it here; its documented wire
+                    // command runs against that fixture without implicit network setup.
+                    if *name == "tokenboard" {
+                        command.arg("--no-run");
+                    }
+                    let outcome = match command.output() {
+                        Ok(output) if output.status.success() => Ok(()),
+                        Ok(output) => Err(format!(
+                            "{name} example failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+                            output.status.code().unwrap_or(-1),
+                            String::from_utf8_lossy(&output.stdout),
+                            String::from_utf8_lossy(&output.stderr),
+                        )),
+                        Err(error) => Err(format!("failed to check {name} example: {error}")),
+                    };
+                    *results_ref[index].lock().expect("example slot lock") = Some(outcome);
+                }
+            });
         }
-        let example_status = command
-            .status()
-            .map_err(|error| format!("failed to check {name} example: {error}"))?;
-        if !example_status.success() {
-            return Err(format!(
-                "{name} example failed (exit {})",
-                example_status.code().unwrap_or(-1)
-            ));
-        }
+    });
+    for outcome in results
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().expect("example slot lock"))
+    {
+        outcome?;
     }
 
     eprintln!("check-sdk-consumer: ok");

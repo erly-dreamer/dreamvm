@@ -608,6 +608,14 @@ fn cmd_preflight() -> Result<(), String> {
     preflight::prepare_release_dependencies()?;
     preflight::check_release_prerequisites()?;
 
+    let workspace_root = workspace::workspace_root()?;
+    let cargo_target = target_dir(&workspace_root);
+    let ported_nif_eject = cargo_target.join("preflight-ported-nif");
+    let ported_nif_eject_str = ported_nif_eject.to_string_lossy().into_owned();
+    let stock_oracle_cache = cargo_target.join("ported-nif-stock-oracle.txt");
+    let stock_oracle_cache_str = stock_oracle_cache.to_string_lossy().into_owned();
+    let _ = std::fs::remove_file(&stock_oracle_cache);
+
     // Everything from here down is COLLECTED rather than aborted on, so one
     // red stage does not hide the other forty-four. See `Sweep`.
     //
@@ -627,7 +635,7 @@ fn cmd_preflight() -> Result<(), String> {
     // Each stage is (label, cargo args, optional RUSTFLAGS). The RUSTFLAGS
     // slot lets a stage lint/build code that only compiles under a `--cfg`
     // the workspace default never sets; `None` uses the ambient environment.
-    let stages: &[(&str, &[&str], Option<&str>)] = &[
+    let pre_and_main_stages: &[(&str, &[&str], Option<&str>)] = &[
         (
             "clippy",
             &[
@@ -715,7 +723,20 @@ fn cmd_preflight() -> Result<(), String> {
         ),
         (
             "Rustler serde tests",
-            &["test", "-p", "rustler", "--features", "serde"],
+            &[
+                "nextest",
+                "run",
+                "-p",
+                "rustler",
+                "--features",
+                "serde",
+                "--no-fail-fast",
+            ],
+            None,
+        ),
+        (
+            "Rustler serde doctests",
+            &["test", "--doc", "-p", "rustler", "--features", "serde"],
             None,
         ),
         // The dreamvm-acceptance cluster/channels/liveview harnesses sit behind
@@ -768,43 +789,54 @@ fn cmd_preflight() -> Result<(), String> {
             &["nextest", "run", "--workspace", "--no-fail-fast"],
             None,
         ),
+    ];
+
+    let stock_oracle_args = [
+        "xtask",
+        "check-rustler-oracle",
+        "--save-stock",
+        stock_oracle_cache_str.as_str(),
+    ];
+    let ported_nif_build_args = [
+        "run",
+        "--quiet",
+        "-p",
+        "dreamvm-cli",
+        "--",
+        "build",
+        "--locked",
+        "--manifest",
+        "examples/ported-nif/dream.build.toml",
+        "--eject",
+        ported_nif_eject_str.as_str(),
+    ];
+    let dream_oracle_args = [
+        "xtask",
+        "check-rustler-oracle",
+        "--dream-executable",
+        "examples/ported-nif/dreamvm",
+        "--reuse-stock",
+        stock_oracle_cache_str.as_str(),
+    ];
+    let post_nextest_stages: &[(&str, &[&str], Option<&str>)] = &[
         ("doctest", &["test", "--workspace", "--doc"], None),
         (
             "default, native-only, and feature-unified Rust consumers",
             &["xtask", "check-sdk-consumer"],
             None,
         ),
-        (
-            "stock BEAM Rustler NIF oracle",
-            &["xtask", "check-rustler-oracle"],
-            None,
-        ),
+        ("stock BEAM Rustler NIF oracle", &stock_oracle_args, None),
         // The same Rustler source linked into a `dreamvm build` executable is the
         // only exercise of the CLI VM's Rustler runtime, so it runs against the
-        // committed lock and is compared with the stock oracle.
+        // committed lock and is compared with the captured stock oracle.
         (
             "assemble the ported-nif example",
-            &[
-                "run",
-                "--quiet",
-                "-p",
-                "dreamvm-cli",
-                "--",
-                "build",
-                "--locked",
-                "--manifest",
-                "examples/ported-nif/dream.build.toml",
-            ],
+            &ported_nif_build_args,
             None,
         ),
         (
             "assembled DREAM Rustler NIF oracle",
-            &[
-                "xtask",
-                "check-rustler-oracle",
-                "--dream-executable",
-                "examples/ported-nif/dreamvm",
-            ],
+            &dream_oracle_args,
             None,
         ),
         // Criterion's test mode runs one smoke iteration for every native
@@ -1007,7 +1039,36 @@ fn cmd_preflight() -> Result<(), String> {
     if let Err(error) = run_preflight_stage("build", &["build", "--workspace"], None) {
         return Err(sweep.abort(&error));
     }
-    for (label, args, rustflags) in stages {
+    for (label, args, rustflags) in pre_and_main_stages {
+        sweep.stage(label, args, *rustflags);
+    }
+
+    // Overlap the 60-second idle `RUN_ERL_LOG_ALIVE_MINUTES=1` heartbeat wait
+    // in `dream_run_erl_pipe_to` with the post-nextest doctest, SDK consumer,
+    // Rustler oracle, and release regression stages. The test binaries are
+    // already compiled by `nextest` above and run in isolated tempdirs via
+    // `run_command_bounded` (so process-group reaping still covers Ctrl+C).
+    #[cfg(unix)]
+    let launcher_compat_handle = spawn_background_cargo_stage(
+        "pinned launcher compatibility differential",
+        &[
+            "test",
+            "-p",
+            "dreamvm-cli",
+            "--test",
+            "dream_run_erl_pipe_to",
+            "--test",
+            "dream_compat_pinned_launchers",
+            "compatibility_",
+            "--no-fail-fast",
+            "--",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=4",
+        ],
+    );
+
+    for (label, args, rustflags) in post_nextest_stages {
         sweep.stage(label, args, *rustflags);
     }
     sweep.report_tier(
@@ -1023,24 +1084,13 @@ fn cmd_preflight() -> Result<(), String> {
     let unix_mark = sweep.mark();
 
     #[cfg(unix)]
-    sweep.stage(
-        "pinned launcher compatibility differential",
-        &[
-            "test",
-            "-p",
-            "dreamvm-cli",
-            "--test",
-            "dream_compat_pinned_launchers",
-            "--test",
-            "dream_run_erl_pipe_to",
-            "compatibility_",
-            "--",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ],
-        None,
-    );
+    {
+        let outcome = join_background_cargo_stage(
+            "pinned launcher compatibility differential",
+            launcher_compat_handle,
+        );
+        sweep.record("pinned launcher compatibility differential", outcome);
+    }
 
     #[cfg(unix)]
     sweep.stage(
@@ -1213,11 +1263,25 @@ fn run_preflight_stage(label: &str, args: &[&str], rustflags: Option<&str>) -> R
     eprintln!("preflight: {label} ...");
     let mut cmd = Command::new("cargo");
     cmd.args(args);
-    // Workspace BEAM fixtures drive Scheduler directly on libtest threads.
-    // Match BEAM_INTERP_STACK_SIZE without changing isolated native or SDK
-    // caller-boundary stages, or imposing a process-wide environment setting.
-    if args.starts_with(&["nextest", "run"]) && args.contains(&"--workspace") {
-        cmd.env("RUST_MIN_STACK", "16777216");
+    if args.starts_with(&["nextest", "run"]) {
+        // Ensure failing test names and captured stdout/stderr are always
+        // emitted in non-TTY / piped preflight logs while keeping passing
+        // noise suppressed.
+        if !args.contains(&"--status-level") {
+            cmd.args(["--status-level", "fail"]);
+        }
+        if !args.contains(&"--final-status-level") {
+            cmd.args(["--final-status-level", "fail"]);
+        }
+        if !args.contains(&"--failure-output") {
+            cmd.args(["--failure-output", "immediate-final"]);
+        }
+        // Workspace BEAM fixtures drive Scheduler directly on libtest threads.
+        // Match BEAM_INTERP_STACK_SIZE without changing isolated native or SDK
+        // caller-boundary stages, or imposing a process-wide environment setting.
+        if args.contains(&"--workspace") {
+            cmd.env("RUST_MIN_STACK", "16777216");
+        }
     }
     if let Some(flags) = rustflags {
         cmd.env("RUSTFLAGS", flags);
@@ -1234,6 +1298,83 @@ fn run_preflight_stage(label: &str, args: &[&str], rustflags: Option<&str>) -> R
     eprintln!(
         "preflight: {label} ok ({:.1}s)",
         stage_start.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+struct BackgroundStageResult {
+    elapsed: std::time::Duration,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    outcome: Result<(), String>,
+}
+
+#[cfg(unix)]
+fn spawn_background_cargo_stage(
+    label: &'static str,
+    args: &[&str],
+) -> std::thread::JoinHandle<BackgroundStageResult> {
+    let owned_args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    std::thread::spawn(move || {
+        let stage_start = Instant::now();
+        let mut cmd = Command::new("cargo");
+        cmd.args(&owned_args);
+        let (stdout, stderr, outcome) =
+            match run_command_bounded(&mut cmd, std::time::Duration::from_secs(300)) {
+                Ok(output) if output.status.success() => (output.stdout, output.stderr, Ok(())),
+                Ok(output) => (
+                    output.stdout,
+                    output.stderr,
+                    Err(format!(
+                        "stage `{label}` failed (exit {})",
+                        output.status.code().unwrap_or(-1)
+                    )),
+                ),
+                Err(BoundedCommandError::Io(error)) => (
+                    Vec::new(),
+                    Vec::new(),
+                    Err(format!(
+                        "failed to spawn cargo for stage `{label}`: {error}"
+                    )),
+                ),
+                Err(error) => {
+                    let message = error.to_string();
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        Err(format!("stage `{label}` {message}")),
+                    )
+                }
+            };
+        BackgroundStageResult {
+            elapsed: stage_start.elapsed(),
+            stdout,
+            stderr,
+            outcome,
+        }
+    })
+}
+
+#[cfg(unix)]
+fn join_background_cargo_stage(
+    label: &str,
+    handle: std::thread::JoinHandle<BackgroundStageResult>,
+) -> Result<(), String> {
+    eprintln!("preflight: {label} ...");
+    let result = handle
+        .join()
+        .map_err(|_| format!("background worker for stage `{label}` panicked"))?;
+    if !result.stdout.is_empty() {
+        print!("{}", String::from_utf8_lossy(&result.stdout));
+    }
+    if !result.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&result.stderr));
+    }
+    result.outcome?;
+    eprintln!(
+        "preflight: {label} ok ({:.1}s)",
+        result.elapsed.as_secs_f32()
     );
     Ok(())
 }

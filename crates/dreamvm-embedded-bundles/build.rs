@@ -75,23 +75,6 @@ fn main() {
 
     embed_otp();
     embed_elixir();
-    write_archive_digest(&OTP);
-    write_archive_digest(&ELIXIR);
-}
-
-/// Write the SHA-256 of a finished embedded archive beside it, as 32 raw bytes
-/// (empty for a placeholder). The runtime reads it back instead of hashing the
-/// archive on every run.
-fn write_archive_digest(cfg: &EmbedConfig) {
-    use sha2::{Digest, Sha256};
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
-    let zip = out_dir.join(cfg.zip_name);
-    let digest: Vec<u8> = match std::fs::read(&zip) {
-        Ok(bytes) if !bytes.is_empty() => Sha256::digest(&bytes).to_vec(),
-        _ => Vec::new(),
-    };
-    std::fs::write(out_dir.join(format!("{}.sha256", cfg.zip_name)), digest)
-        .unwrap_or_else(|error| panic!("write {} digest: {error}", cfg.kind));
 }
 
 /// Static description of one embedded archive (the bits that differ between the
@@ -101,6 +84,8 @@ struct EmbedConfig {
     zip_name: &'static str,
     /// `$OUT_DIR`-relative stamp name (the incremental cache key sidecar).
     stamp_name: &'static str,
+    /// `$OUT_DIR`-relative metadata sidecar for cached `cargo:rustc-env` replay.
+    meta_name: &'static str,
     /// In-repo `licenses/<subdir>` attribution dir, always embedded.
     license_subdir: &'static str,
     /// Human label for the size / diagnostic notes.
@@ -110,6 +95,7 @@ struct EmbedConfig {
 const OTP: EmbedConfig = EmbedConfig {
     zip_name: "embedded_otp.zip",
     stamp_name: "embedded_otp.stamp",
+    meta_name: "embedded_otp.meta",
     license_subdir: "otp",
     kind: "embedded-otp",
 };
@@ -117,6 +103,7 @@ const OTP: EmbedConfig = EmbedConfig {
 const ELIXIR: EmbedConfig = EmbedConfig {
     zip_name: "embedded_elixir.zip",
     stamp_name: "embedded_elixir.stamp",
+    meta_name: "embedded_elixir.meta",
     license_subdir: "elixir",
     kind: "embedded-elixir",
 };
@@ -241,9 +228,13 @@ fn embed_elixir() {
 /// mismatches and forces a repack even when the source root/version is
 /// unchanged. No `rerun-if-changed` over the source tree.
 fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: OtpZipPolicy) {
+    use sha2::{Digest, Sha256};
+
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
     let zip_out = out_dir.join(cfg.zip_name);
+    let sha_out = out_dir.join(format!("{}.sha256", cfg.zip_name));
     let stamp_out = out_dir.join(cfg.stamp_name);
+    let meta_out = out_dir.join(cfg.meta_name);
 
     let script_hash = build_script_hash();
     let licenses_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -251,12 +242,22 @@ fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: OtpZipPoli
     let licenses_mtime = newest_mtime(&licenses_dir);
     let want_stamp =
         build_support::archive_stamp(script_hash, root, version, licenses_mtime, policy);
-    if zip_out.is_file()
+    let zip_ready = std::fs::metadata(&zip_out).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let sha_ready = std::fs::metadata(&sha_out).is_ok_and(|m| m.is_file() && m.len() == 32);
+    if zip_ready
+        && sha_ready
         && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
     {
-        emit_size_note(cfg.kind, &zip_out);
-        emit_archive_metadata(cfg, "packed-root", policy, &zip_out);
-        return;
+        if cfg.kind == OTP.kind {
+            if let Some((cached_policy, stats)) = read_otp_meta(&meta_out)
+                && cached_policy == policy
+            {
+                emit_otp_rustc_metadata("packed-root", cached_policy, stats);
+                return;
+            }
+        } else {
+            return;
+        }
     }
 
     let zip_bytes = build_support::pack_tree(root, &licenses_dir, cfg.license_subdir, policy)
@@ -267,11 +268,29 @@ fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: OtpZipPoli
                 root.display()
             )
         });
-    std::fs::write(&zip_out, &zip_bytes).unwrap_or_else(|e| panic!("write {}: {e}", cfg.zip_name));
-    std::fs::write(&stamp_out, want_stamp)
-        .unwrap_or_else(|e| panic!("write {}: {e}", cfg.stamp_name));
-    emit_size_note(cfg.kind, &zip_out);
-    emit_archive_metadata(cfg, "packed-root", policy, &zip_out);
+    let digest = Sha256::digest(&zip_bytes);
+    let changed = write_if_changed(&zip_out, &zip_bytes);
+    write_if_changed(&sha_out, digest.as_slice());
+    if cfg.kind == OTP.kind {
+        let stats = build_support::inspect_archive(&zip_bytes)
+            .unwrap_or_else(|error| panic!("inspect {} metadata: {error}", cfg.zip_name));
+        let actual_policy = build_support::classify_otp_archive_policy(&zip_bytes)
+            .unwrap_or_else(|error| panic!("classify {} policy: {error}", cfg.zip_name));
+        assert_eq!(
+            actual_policy, policy,
+            "{} ZIP method set does not match requested policy",
+            cfg.kind
+        );
+        write_otp_meta(&meta_out, actual_policy, stats);
+        if changed {
+            emit_size_note(cfg.kind, &zip_out);
+            emit_policy_note(cfg.kind, actual_policy, stats);
+        }
+        emit_otp_rustc_metadata("packed-root", actual_policy, stats);
+    } else if changed {
+        emit_size_note(cfg.kind, &zip_out);
+    }
+    write_if_changed(&stamp_out, want_stamp.as_bytes());
 }
 
 fn configured_archive(key: &str) -> Option<PathBuf> {
@@ -290,8 +309,39 @@ fn configured_archive(key: &str) -> Option<PathBuf> {
 /// pinned runtime and avoids an ambient OTP or Elixir installation becoming an
 /// undeclared build input.
 fn install_archive(cfg: &EmbedConfig, source: &Path, requested_policy: Option<OtpZipPolicy>) {
+    use sha2::{Digest, Sha256};
+
     println!("cargo:rerun-if-changed={}", source.display());
-    let (bytes, _) = build_support::read_configured_archive(source).unwrap_or_else(|error| {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let output = out_dir.join(cfg.zip_name);
+    let sha_out = out_dir.join(format!("{}.sha256", cfg.zip_name));
+    let stamp_out = out_dir.join(cfg.stamp_name);
+    let meta_out = out_dir.join(cfg.meta_name);
+
+    let prepacked_stamp = prepacked_archive_stamp(build_script_hash(), source, requested_policy);
+    if let Some((ref want_stamp, expected_len)) = prepacked_stamp {
+        let zip_ready =
+            std::fs::metadata(&output).is_ok_and(|m| m.is_file() && m.len() == expected_len);
+        let sha_ready = std::fs::metadata(&sha_out).is_ok_and(|m| m.is_file() && m.len() == 32);
+        if zip_ready
+            && sha_ready
+            && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
+        {
+            if cfg.kind == OTP.kind {
+                if let Some((cached_actual, stats)) = read_otp_meta(&meta_out)
+                    && let Ok(policy) =
+                        build_support::resolve_configured_policy(requested_policy, cached_actual)
+                {
+                    emit_otp_rustc_metadata("configured-prepacked", policy, stats);
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    let (bytes, stats) = build_support::read_configured_archive(source).unwrap_or_else(|error| {
         panic!(
             "dreamvm-embedded-bundles: configured {} archive {} is invalid: {error}",
             cfg.kind,
@@ -318,12 +368,24 @@ fn install_archive(cfg: &EmbedConfig, source: &Path, requested_policy: Option<Ot
         OtpZipPolicy::Deflated
     };
 
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
-    let output = out_dir.join(cfg.zip_name);
-    write_if_changed(&output, &bytes);
-    let _ = std::fs::remove_file(out_dir.join(cfg.stamp_name));
-    emit_size_note(cfg.kind, &output);
-    emit_archive_metadata(cfg, "configured-prepacked", policy, &output);
+    let digest = Sha256::digest(&bytes);
+    let changed = write_if_changed(&output, &bytes);
+    write_if_changed(&sha_out, digest.as_slice());
+    if cfg.kind == OTP.kind {
+        write_otp_meta(&meta_out, policy, stats);
+        if changed {
+            emit_size_note(cfg.kind, &output);
+            emit_policy_note(cfg.kind, policy, stats);
+        }
+        emit_otp_rustc_metadata("configured-prepacked", policy, stats);
+    } else if changed {
+        emit_size_note(cfg.kind, &output);
+    }
+    if let Some((want_stamp, _)) = prepacked_stamp {
+        write_if_changed(&stamp_out, want_stamp.as_bytes());
+    } else {
+        let _ = std::fs::remove_file(&stamp_out);
+    }
 }
 
 /// Feature OFF: no build-time dependency. Write an empty placeholder so
@@ -332,7 +394,9 @@ fn install_archive(cfg: &EmbedConfig, source: &Path, requested_policy: Option<Ot
 fn write_placeholder(cfg: &EmbedConfig) {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
     write_if_changed(&out_dir.join(cfg.zip_name), &[]);
+    write_if_changed(&out_dir.join(format!("{}.sha256", cfg.zip_name)), &[]);
     let _ = std::fs::remove_file(out_dir.join(cfg.stamp_name));
+    let _ = std::fs::remove_file(out_dir.join(cfg.meta_name));
 }
 
 fn emit_size_note(kind: &str, zip: &Path) {
@@ -344,32 +408,80 @@ fn emit_size_note(kind: &str, zip: &Path) {
     }
 }
 
-fn emit_archive_metadata(cfg: &EmbedConfig, source: &str, policy: OtpZipPolicy, zip_path: &Path) {
-    if cfg.kind != OTP.kind {
-        return;
-    }
-    let bytes = std::fs::read(zip_path)
-        .unwrap_or_else(|error| panic!("read {} metadata: {error}", cfg.zip_name));
-    let stats = build_support::inspect_archive(&bytes)
-        .unwrap_or_else(|error| panic!("inspect {} metadata: {error}", cfg.zip_name));
-    let actual_policy = build_support::classify_otp_archive_policy(&bytes)
-        .unwrap_or_else(|error| panic!("classify {} policy: {error}", cfg.zip_name));
-    assert_eq!(
-        actual_policy, policy,
-        "{} ZIP method set does not match requested policy",
-        cfg.kind
-    );
+fn emit_policy_note(kind: &str, policy: OtpZipPolicy, stats: build_support::ArchiveStats) {
     println!(
-        "cargo:warning={}: ZIP policy {} has {} Stored and {} Deflated entries",
-        cfg.kind,
-        actual_policy.as_str(),
+        "cargo:warning={kind}: ZIP policy {} has {} Stored and {} Deflated entries",
+        policy.as_str(),
         stats.stored.entries,
         stats.deflated.entries
     );
+}
+
+fn emit_otp_rustc_metadata(source: &str, policy: OtpZipPolicy, stats: build_support::ArchiveStats) {
     emit_otp_rustc_env("SOURCE", source);
-    emit_otp_rustc_env("POLICY", actual_policy.as_str());
+    emit_otp_rustc_env("POLICY", policy.as_str());
     emit_method_env("STORED", stats.stored);
     emit_method_env("DEFLATED", stats.deflated);
+}
+
+fn write_otp_meta(path: &Path, policy: OtpZipPolicy, stats: build_support::ArchiveStats) {
+    let text = format!(
+        "{}\n{}\t{}\t{}\n{}\t{}\t{}\n",
+        policy.as_str(),
+        stats.stored.entries,
+        stats.stored.compressed_bytes,
+        stats.stored.uncompressed_bytes,
+        stats.deflated.entries,
+        stats.deflated.compressed_bytes,
+        stats.deflated.uncompressed_bytes,
+    );
+    write_if_changed(path, text.as_bytes());
+}
+
+fn read_otp_meta(path: &Path) -> Option<(OtpZipPolicy, build_support::ArchiveStats)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let policy = OtpZipPolicy::parse(Some(std::ffi::OsStr::new(lines.next()?))).ok()?;
+    let parse_method = |line: &str| -> Option<build_support::MethodStats> {
+        let mut parts = line.split('\t');
+        Some(build_support::MethodStats {
+            entries: parts.next()?.parse().ok()?,
+            compressed_bytes: parts.next()?.parse().ok()?,
+            uncompressed_bytes: parts.next()?.parse().ok()?,
+        })
+    };
+    let stored = parse_method(lines.next()?)?;
+    let deflated = parse_method(lines.next()?)?;
+    if lines.next().is_some() {
+        return None;
+    }
+    Some((policy, build_support::ArchiveStats { stored, deflated }))
+}
+
+fn prepacked_archive_stamp(
+    script_hash: u64,
+    source: &Path,
+    requested_policy: Option<OtpZipPolicy>,
+) -> Option<(String, u64)> {
+    let meta = std::fs::metadata(source).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let requested = requested_policy.map_or("auto", OtpZipPolicy::as_str);
+    Some((
+        format!(
+            "prepacked\n{script_hash:016x}\n{}\n{}\n{modified}\n{requested}\n",
+            source.display(),
+            meta.len()
+        ),
+        meta.len(),
+    ))
 }
 
 fn emit_method_env(method: &str, stats: build_support::MethodStats) {
@@ -575,10 +687,13 @@ fn newest_mtime(dir: &Path) -> u128 {
 
 /// Write `bytes` to `path` only if the content differs, to avoid touching the
 /// file's mtime (and thus a needless `include_bytes!` recompile) when nothing
-/// changed.
-fn write_if_changed(path: &Path, bytes: &[u8]) {
-    if std::fs::read(path).ok().as_deref() == Some(bytes) {
-        return;
+/// changed. Returns `true` when the file was written.
+fn write_if_changed(path: &Path, bytes: &[u8]) -> bool {
+    if std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+        && std::fs::read(path).ok().as_deref() == Some(bytes)
+    {
+        return false;
     }
     std::fs::write(path, bytes).expect("write build output");
+    true
 }

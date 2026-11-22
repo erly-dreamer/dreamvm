@@ -72,7 +72,8 @@ fn dependencies() -> Option<PtyDependencies> {
 /// Hard wall-clock caps everywhere so the harness itself can never hang.
 const PTY_DRIVER: &str = r#"
 import os, sys, pty, select, time, signal, errno
-CMD = sys.argv[1:]
+CHECK_HALT = sys.argv[1] == "1"
+CMD = sys.argv[2:]
 # Timing budgets sized for full-workspace parallel load: DREAM's interpreted
 # iex boot and break-menu render are CPU-heavy; under 30x+ parallel contention
 # the prompt arrives at ~15-20s and the break-menu render takes ~5-8s after
@@ -91,11 +92,12 @@ def alive():
         w, _ = os.waitpid(pid, os.WNOHANG); return w == 0
     except OSError:
         return False
-def drain(t):
+def drain(t, until=None, stop_on_exit=False):
     got = b""; dl = time.time() + t
     while time.time() < dl:
         if time.time() - start > HARD_CAP: break
-        r,_,_ = select.select([fd], [], [], 0.2)
+        wait = 0.05 if (until is not None and until in got) else 0.1
+        r,_,_ = select.select([fd], [], [], wait)
         if fd in r:
             try: ch = os.read(fd, 8192)
             except OSError as e:
@@ -103,6 +105,9 @@ def drain(t):
                 raise
             if not ch: break
             got += ch
+        else:
+            if until is not None and until in got: break
+            if stop_on_exit and not alive(): break
     return got
 def kill():
     try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
@@ -112,23 +117,23 @@ dl = start + PROMPT_WAIT
 while b"iex(1)>" not in buf:
     if time.time() > dl or time.time() - start > HARD_CAP:
         sys.stderr.write("NO_PROMPT\n"); kill(); sys.exit(2)
-    buf += drain(1.0)
+    buf += drain(1.0, until=b"iex(1)>")
 # First Ctrl+C: should raise the BREAK menu.
 os.write(fd, b"\x03")
-menu = drain(10.0)
-# Then 'a' (abort) at the menu: should HALT the VM.
-try:
-    os.write(fd, b"a\r")
-except OSError:
-    pass
-drain(10.0)
-# Give the process a beat to exit, then poll liveness.
+menu = drain(10.0, until=b"(d)istribution")
 halted = 0
-for _ in range(20):
-    if not alive():
-        halted = 1
-        break
-    time.sleep(0.2)
+if CHECK_HALT:
+    # Then 'a' (abort) at the menu: should HALT the VM.
+    try:
+        os.write(fd, b"a\r")
+    except OSError:
+        pass
+    drain(10.0, stop_on_exit=True)
+    for _ in range(20):
+        if not alive():
+            halted = 1
+            break
+        time.sleep(0.1)
 kill()
 sys.stdout.write("MENU_HEX=" + menu.hex() + "\n")
 sys.stdout.write("HALTED=" + str(halted) + "\n")
@@ -147,6 +152,7 @@ fn capture_ctrlc(
     driver: &Path,
     bin: &Path,
     via_argv0: bool,
+    check_halt: bool,
     dir: &Path,
     reference_path: &OsStr,
 ) -> Option<CtrlcResult> {
@@ -163,6 +169,7 @@ fn capture_ctrlc(
     let out = support::output_bounded(
         Command::new(py)
             .arg(driver)
+            .arg(if check_halt { "1" } else { "0" })
             .arg(&target)
             .env("PATH", reference_path)
             .env("RUST_LOG", "off")
@@ -205,11 +212,13 @@ fn iex_ctrlc_raises_break_menu_and_a_halts() {
         .expect("write driver body");
     drop(f);
 
-    // OTP oracle: render the menu, halt on `a`.
+    // OTP oracle: render the menu (OTP's unpaused `user_drv` reader races `a`
+    // in `pty.fork()`, as documented below, so skip the post-menu `a` wait here).
     let otp = capture_ctrlc(
         &deps.python,
         &driver,
         &deps.iex,
+        false,
         false,
         &dir,
         &deps.reference_path,
@@ -243,6 +252,7 @@ fn iex_ctrlc_raises_break_menu_and_a_halts() {
         &deps.python,
         &driver,
         &dream_bin(),
+        true,
         true,
         &dir,
         &deps.reference_path,
@@ -282,11 +292,12 @@ def alive():
         w, _ = os.waitpid(pid, os.WNOHANG); return w == 0
     except OSError:
         return False
-def drain(t):
+def drain(t, until=None, stop_on_exit=False):
     got = b""; dl = time.time() + t
     while time.time() < dl:
         if time.time() - start > HARD_CAP: break
-        r,_,_ = select.select([fd], [], [], 0.2)
+        wait = 0.05 if (until is not None and until in got) else 0.1
+        r,_,_ = select.select([fd], [], [], wait)
         if fd in r:
             try: ch = os.read(fd, 8192)
             except OSError as e:
@@ -294,6 +305,9 @@ def drain(t):
                 raise
             if not ch: break
             got += ch
+        else:
+            if until is not None and until in got: break
+            if stop_on_exit and not alive(): break
     return got
 def kill():
     try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
@@ -303,19 +317,19 @@ dl = start + PROMPT_WAIT
 while b"iex(1)>" not in buf:
     if time.time() > dl or time.time() - start > HARD_CAP:
         sys.stderr.write("NO_PROMPT\n"); kill(); sys.exit(2)
-    buf += drain(1.0)
+    buf += drain(1.0, until=b"iex(1)>")
 # Ctrl+C: raise the BREAK menu, then drain (and discard) the menu render.
 os.write(fd, b"\x03")
-drain(10.0)
+drain(10.0, until=b"(d)istribution")
 # 'v': print the emulator version, returning to the shell.
 os.write(fd, b"v\r")
-vout = drain(10.0)
+vout = drain(10.0, until=b"Erlang (BEAM) emulator version ")
 # Clean shutdown: Ctrl+C then 'a' (abort) so no child is left running.
 try:
-    os.write(fd, b"\x03"); drain(1.0); os.write(fd, b"a\r")
+    os.write(fd, b"\x03"); drain(5.0, until=b"(d)istribution"); os.write(fd, b"a\r")
 except OSError:
     pass
-drain(6.0)
+drain(6.0, stop_on_exit=True)
 kill()
 sys.stdout.write("VOUT_HEX=" + vout.hex() + "\n")
 "#;
@@ -441,11 +455,12 @@ def alive():
         w, _ = os.waitpid(pid, os.WNOHANG); return w == 0
     except OSError:
         return False
-def drain(t):
+def drain(t, until=None, stop_on_exit=False):
     got = b""; dl = time.time() + t
     while time.time() < dl:
         if time.time() - start > HARD_CAP: break
-        r,_,_ = select.select([fd], [], [], 0.2)
+        wait = 0.05 if (until is not None and until in got) else 0.1
+        r,_,_ = select.select([fd], [], [], wait)
         if fd in r:
             try: ch = os.read(fd, 8192)
             except OSError as e:
@@ -453,6 +468,9 @@ def drain(t):
                 raise
             if not ch: break
             got += ch
+        else:
+            if until is not None and until in got: break
+            if stop_on_exit and not alive(): break
     return got
 def kill():
     try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
@@ -462,19 +480,19 @@ dl = start + PROMPT_WAIT
 while b"iex(1)>" not in buf:
     if time.time() > dl or time.time() - start > HARD_CAP:
         sys.stderr.write("NO_PROMPT\n"); kill(); sys.exit(2)
-    buf += drain(1.0)
+    buf += drain(1.0, until=b"iex(1)>")
 # Ctrl+C: raise the BREAK menu, then drain (and discard) the menu render.
 os.write(fd, b"\x03")
-drain(10.0)
+drain(10.0, until=b"(d)istribution")
 # 'l': dump loaded modules, returning to the shell.
 os.write(fd, b"l\r")
-lout = drain(10.0)
+lout = drain(10.0, until=b"Old code:")
 # Clean shutdown: Ctrl+C then 'a' (abort) so no child is left running.
 try:
-    os.write(fd, b"\x03"); drain(1.0); os.write(fd, b"a\r")
+    os.write(fd, b"\x03"); drain(5.0, until=b"(d)istribution"); os.write(fd, b"a\r")
 except OSError:
     pass
-drain(6.0)
+drain(6.0, stop_on_exit=True)
 kill()
 sys.stdout.write("LOUT_HEX=" + lout.hex() + "\n")
 "#;
@@ -574,11 +592,12 @@ def alive():
         w, _ = os.waitpid(pid, os.WNOHANG); return w == 0
     except OSError:
         return False
-def drain(t):
+def drain(t, until=None, stop_on_exit=False):
     got = b""; dl = time.time() + t
     while time.time() < dl:
         if time.time() - start > HARD_CAP: break
-        r,_,_ = select.select([fd], [], [], 0.2)
+        wait = 0.05 if (until is not None and until in got) else 0.1
+        r,_,_ = select.select([fd], [], [], wait)
         if fd in r:
             try: ch = os.read(fd, 8192)
             except OSError as e:
@@ -586,6 +605,9 @@ def drain(t):
                 raise
             if not ch: break
             got += ch
+        else:
+            if until is not None and until in got: break
+            if stop_on_exit and not alive(): break
     return got
 def kill():
     try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
@@ -595,22 +617,22 @@ dl = start + PROMPT_WAIT
 while b"iex(1)>" not in buf:
     if time.time() > dl or time.time() - start > HARD_CAP:
         sys.stderr.write("NO_PROMPT\n"); kill(); sys.exit(2)
-    buf += drain(1.0)
+    buf += drain(1.0, until=b"iex(1)>")
 # Raise the BREAK menu, drain the render.
 os.write(fd, b"\x03")
-drain(10.0)
+drain(10.0, until=b"(d)istribution")
 # Send the control-path exit input under test.
 try:
     os.write(fd, AFTER)
 except OSError:
     pass
-drain(10.0)
+drain(10.0, stop_on_exit=True)
 halted = 0
 for _ in range(20):
     if not alive():
         halted = 1
         break
-    time.sleep(0.2)
+    time.sleep(0.1)
 kill()
 sys.stdout.write("HALTED=" + str(halted) + "\n")
 "#;
@@ -753,11 +775,12 @@ def alive():
         w, _ = os.waitpid(pid, os.WNOHANG); return w == 0
     except OSError:
         return False
-def drain(t):
+def drain(t, until=None, stop_on_exit=False):
     got = b""; dl = time.time() + t
     while time.time() < dl:
         if time.time() - start > HARD_CAP: break
-        r,_,_ = select.select([fd], [], [], 0.2)
+        wait = 0.05 if (until is not None and until in got) else 0.1
+        r,_,_ = select.select([fd], [], [], wait)
         if fd in r:
             try: ch = os.read(fd, 8192)
             except OSError as e:
@@ -765,6 +788,9 @@ def drain(t):
                 raise
             if not ch: break
             got += ch
+        else:
+            if until is not None and until in got: break
+            if stop_on_exit and not alive(): break
     return got
 def kill():
     try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
@@ -783,23 +809,23 @@ dl = start + PROMPT_WAIT
 while b"iex(1)>" not in buf:
     if time.time() > dl or time.time() - start > HARD_CAP:
         sys.stderr.write("NO_PROMPT\n"); kill(); sys.exit(2)
-    buf += drain(1.0)
+    buf += drain(1.0, until=b"iex(1)>")
 before = mode()
 # Raise (e.g. the BREAK menu), then send the exit input under test.
 if RAISE:
     os.write(fd, RAISE)
-    drain(10.0)
+    drain(10.0, until=b"(d)istribution")
 try:
     os.write(fd, EXIT)
 except OSError:
     pass
-drain(10.0)
+drain(10.0, stop_on_exit=True)
 halted = 0
 for _ in range(25):
     if not alive():
         halted = 1
         break
-    time.sleep(0.2)
+    time.sleep(0.1)
 after = mode()
 kill()
 sys.stdout.write("BEFORE=%d,%d\n" % before)

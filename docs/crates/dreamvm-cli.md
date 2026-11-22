@@ -91,13 +91,17 @@ from [`dreamvm-embedded-bundles`](dreamvm-embedded-bundles.md):
 - `elixir`: both embedded OTP and embedded Elixir (`embedded_elixir.zip`)
   archives.
 
-`dreamvm build` copies the exact runtime archives into `.dreamvm/runtime/`,
-extracts the bundled workspace source archive into `.dreamvm/source/`, packs
-each declared OTP application into `.dreamvm/applications/`, links declared
-native crates via `use <crate> as _;`, stamps `BuildInfo`, and delegates `main`
-to `dreamvm_cli::run_with_bundle(bundle)`. Ejected projects carry relative
+`dreamvm build` packs each declared OTP application into `.dreamvm/applications/`,
+links declared native crates via `use <crate> as _;`, stamps `BuildInfo`, and
+delegates `main` to `dreamvm_cli::run_with_bundle(bundle)`. Ejected projects
+(`--eject`) copy the exact runtime archives into `.dreamvm/runtime/`, extract
+the bundled workspace source archive into `.dreamvm/source/`, and carry relative
 `.cargo/config.toml` archive paths so rebuilding a copied directory never
-depends on ambient host toolchains.
+depends on ambient host toolchains. Non-ejected builds reuse content-addressed
+source, runtime-archive, and Cargo target caches under the selected build
+scratch directory while keeping each generated crate isolated. `build.rs`
+short-circuits `embedded_source.zip` repacking via an `embedded_source.stamp`
+sidecar when included workspace source metadata is unchanged.
 
 ### Daemon, `erlexec`, and tool launchers
 

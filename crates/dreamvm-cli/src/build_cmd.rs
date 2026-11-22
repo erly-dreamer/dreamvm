@@ -255,7 +255,12 @@ impl CrateEntry {
     }
 
     /// The generated `Cargo.toml` dependency line body (right of `name = `).
-    fn cargo_dep_value(&self, manifest_dir: &Path, generated_dir: &Path) -> String {
+    fn cargo_dep_value(
+        &self,
+        manifest_dir: &Path,
+        generated_dir: &Path,
+        source_prefix: &str,
+    ) -> String {
         let default_features = if self.default_features {
             String::new()
         } else {
@@ -307,7 +312,7 @@ impl CrateEntry {
                 // that can make lockfile generation fail on duplicate package
                 // identities.
                 let relative_source = path.canonicalize().unwrap_or_else(|_| path.clone());
-                let path = bundled_dream_workspace_path(&path)
+                let path = bundled_dream_workspace_path(&path, source_prefix)
                     .or_else(|| relative_path(generated_dir, &relative_source))
                     .unwrap_or(path);
                 format!(
@@ -324,9 +329,11 @@ impl CrateEntry {
     }
 }
 
-fn bundled_dream_workspace_path(path: &Path) -> Option<PathBuf> {
+const DEFAULT_SOURCE_PREFIX: &str = ".dreamvm/source";
+
+fn bundled_dream_workspace_path(path: &Path, source_prefix: &str) -> Option<PathBuf> {
     let relative = dream_workspace_relative(path)?;
-    Some(Path::new(".dreamvm/source/dreamvm").join(relative))
+    Some(Path::new(source_prefix).join("dreamvm").join(relative))
 }
 
 fn dream_workspace_relative(path: &Path) -> Option<PathBuf> {
@@ -698,21 +705,23 @@ fn generated_runtime_features(profile: ManifestRuntimeProfile) -> Vec<&'static s
 /// is deliberate: `--eject` output can be copied or checked into another
 /// repository without retaining a path to the generator's build machine.
 /// Once the crates are published this becomes a bare exact registry pin.
-fn cli_dep_line(profile: ManifestRuntimeProfile) -> String {
+fn cli_dep_line(profile: ManifestRuntimeProfile, source_prefix: &str) -> String {
     let features = generated_runtime_features(profile)
         .iter()
         .map(|feature| format!("\"{feature}\""))
         .collect::<Vec<_>>()
         .join(", ");
+    let cli_path = toml_string(&format!("{source_prefix}/dreamvm/crates/dreamvm-cli"));
     format!(
-        "dreamvm-cli = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-cli\", default-features = false, features = [{features}] }}\n",
+        "dreamvm-cli = {{ version = \"={}\", path = {cli_path}, default-features = false, features = [{features}] }}\n",
         cli_version(),
     )
 }
 
-fn native_facade_patch() -> String {
+fn native_facade_patch(source_prefix: &str) -> String {
+    let facade_path = toml_string(&format!("{source_prefix}/dreamvm/crates/dreamvm-native"));
     format!(
-        "dreamvm-native = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native\" }}\n",
+        "dreamvm-native = {{ version = \"={}\", path = {facade_path} }}\n",
         cli_version()
     )
 }
@@ -723,35 +732,37 @@ fn native_facade_patch() -> String {
 /// No version is written here: the shim's own crate version (the Rustler
 /// release it mirrors) must already satisfy the consuming crate's `rustler`
 /// requirement for the patch to bind, exactly like a normal Cargo patch.
-fn rustler_shim_patch() -> String {
-    "rustler = { path = \".dreamvm/source/dreamvm/crates/dreamvm-rustler-shim\" }\n".to_string()
+fn rustler_shim_patch(source_prefix: &str) -> String {
+    let shim_path = toml_string(&format!(
+        "{source_prefix}/dreamvm/crates/dreamvm-rustler-shim"
+    ));
+    format!("rustler = {{ path = {shim_path} }}\n")
 }
 
 static EMBEDDED_SOURCE_ZIP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/embedded_source.zip"));
 
+fn embedded_source_sha256(archive_bytes: &[u8]) -> String {
+    if std::ptr::eq(archive_bytes, EMBEDDED_SOURCE_ZIP) {
+        static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        return DIGEST.get_or_init(|| sha256_hex(archive_bytes)).clone();
+    }
+    sha256_hex(archive_bytes)
+}
+
 pub(crate) fn materialize_runtime_source(crate_dir: &Path) -> Result<(), String> {
     materialize_runtime_source_from(crate_dir, EMBEDDED_SOURCE_ZIP)
 }
 
-fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Result<(), String> {
+fn decode_source_archive(
+    archive_bytes: &[u8],
+) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>, String> {
     if archive_bytes.is_empty() {
         return Err(
             "this dreamvm executable was built without the `embedded-source` feature; install a distribution build that includes project-generation sources"
                 .to_string(),
         );
     }
-
-    let source_dir = crate_dir.join(".dreamvm/source");
-    let archive_hash = sha256_hex(archive_bytes);
-    let hash_marker = source_dir.join(".bundle-sha256");
-    ensure_generated_subdirectory(crate_dir, &[".dreamvm", "source"]).map_err(|error| {
-        format!(
-            "cannot create bundled source directory {}: {error}",
-            source_dir.display()
-        )
-    })?;
-
     let cursor = std::io::Cursor::new(archive_bytes);
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|error| format!("invalid embedded source archive: {error}"))?;
@@ -786,6 +797,20 @@ fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Re
             ));
         }
     }
+    Ok(files)
+}
+
+fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Result<(), String> {
+    let files = decode_source_archive(archive_bytes)?;
+    let source_dir = crate_dir.join(".dreamvm/source");
+    let archive_hash = embedded_source_sha256(archive_bytes);
+    let hash_marker = source_dir.join(".bundle-sha256");
+    ensure_generated_subdirectory(crate_dir, &[".dreamvm", "source"]).map_err(|error| {
+        format!(
+            "cannot create bundled source directory {}: {error}",
+            source_dir.display()
+        )
+    })?;
 
     let expected: std::collections::BTreeSet<_> = files.keys().cloned().collect();
     prune_generated_source_tree(&source_dir, &source_dir, &expected)?;
@@ -803,6 +828,66 @@ fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Re
         .map(|_| ())
         .map_err(|error| format!("cannot write {}: {error}", hash_marker.display()))?;
     Ok(())
+}
+
+/// Materialize the embedded source bundle once under `<scratch_root>/sources/<sha256>/`
+/// so temporary `dreamvm build` invocations share stable path-dependency coordinates
+/// and avoid re-extracting ~11 MB of workspace sources on every build.
+fn materialize_cached_runtime_source(
+    scratch_root: &Path,
+    archive_bytes: &[u8],
+) -> Result<(PathBuf, String), String> {
+    if archive_bytes.is_empty() {
+        return Err(
+            "this dreamvm executable was built without the `embedded-source` feature; install a distribution build that includes project-generation sources"
+                .to_string(),
+        );
+    }
+    let archive_hash = embedded_source_sha256(archive_bytes);
+    let sources_root = scratch_root.join("sources");
+    let cached_dir = sources_root.join(&archive_hash);
+    if cached_dir.join(".bundle-sha256").is_file() {
+        return Ok((cached_dir, archive_hash));
+    }
+
+    let files = decode_source_archive(archive_bytes)?;
+    std::fs::create_dir_all(&sources_root)
+        .map_err(|error| format!("cannot create {}: {error}", sources_root.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".source-staging-")
+        .tempdir_in(&sources_root)
+        .map_err(|error| {
+            format!(
+                "cannot stage bundled sources in {}: {error}",
+                sources_root.display()
+            )
+        })?;
+    for (relative, bytes) in files {
+        let output = staging.path().join(relative);
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+        std::fs::write(&output, &bytes)
+            .map_err(|error| format!("cannot extract {}: {error}", output.display()))?;
+    }
+    std::fs::write(
+        staging.path().join(".bundle-sha256"),
+        format!("{archive_hash}\n"),
+    )
+    .map_err(|error| format!("cannot write source bundle marker: {error}"))?;
+
+    match std::fs::rename(staging.path(), &cached_dir) {
+        Ok(()) => {
+            let _ = staging.keep();
+            Ok((cached_dir, archive_hash))
+        }
+        Err(_) if cached_dir.join(".bundle-sha256").is_file() => Ok((cached_dir, archive_hash)),
+        Err(error) => Err(format!(
+            "cannot publish cached source bundle {}: {error}",
+            cached_dir.display()
+        )),
+    }
 }
 
 fn prune_generated_source_tree(
@@ -978,6 +1063,147 @@ fn remove_generated_file(path: &Path) -> Result<(), String> {
     }
 }
 
+fn materialize_cached_runtime_archives(
+    crate_dir: &Path,
+    scratch_root: &Path,
+    profile: ManifestRuntimeProfile,
+) -> Result<MaterializedRuntimeArchives, String> {
+    materialize_cached_runtime_archives_from(
+        crate_dir,
+        scratch_root,
+        profile,
+        crate::embedded_otp::embedded_otp_zip(),
+        crate::embedded_elixir::embedded_elixir_zip(),
+    )
+}
+
+fn materialize_cached_runtime_archives_from(
+    crate_dir: &Path,
+    scratch_root: &Path,
+    profile: ManifestRuntimeProfile,
+    otp_archive: Option<&[u8]>,
+    elixir_archive: Option<&[u8]>,
+) -> Result<MaterializedRuntimeArchives, String> {
+    let runtimes_dir = scratch_root.join("runtimes");
+    let mut otp_cached_path = None;
+    let mut elixir_cached_path = None;
+    let provenance = match profile {
+        ManifestRuntimeProfile::Minimal => MaterializedRuntimeArchives::default(),
+        ManifestRuntimeProfile::Otp => {
+            let (path, sha256) =
+                write_cached_archive(&runtimes_dir, "otp", otp_archive, "OTP", "embedded-otp")?;
+            otp_cached_path = Some(path);
+            MaterializedRuntimeArchives {
+                otp_sha256: Some(sha256),
+                elixir_sha256: None,
+            }
+        }
+        ManifestRuntimeProfile::Elixir => {
+            let (otp_path, otp_sha256) =
+                write_cached_archive(&runtimes_dir, "otp", otp_archive, "OTP", "embedded-otp")?;
+            let (elixir_path, elixir_sha256) = write_cached_archive(
+                &runtimes_dir,
+                "elixir",
+                elixir_archive,
+                "Elixir",
+                "embedded-elixir",
+            )?;
+            otp_cached_path = Some(otp_path);
+            elixir_cached_path = Some(elixir_path);
+            MaterializedRuntimeArchives {
+                otp_sha256: Some(otp_sha256),
+                elixir_sha256: Some(elixir_sha256),
+            }
+        }
+    };
+
+    let cargo_dir = crate_dir.join(".cargo");
+    ensure_generated_subdirectory(crate_dir, &[".cargo"]).map_err(|error| {
+        format!(
+            "cannot create generated Cargo configuration directory {}: {error}",
+            cargo_dir.display()
+        )
+    })?;
+    let mut config = String::from(
+        "# GENERATED by `dreamvm build` -- do not edit.\n\
+         [env]\n",
+    );
+    if let Some(otp_path) = otp_cached_path {
+        config.push_str(&format!(
+            "DREAM_EMBED_OTP_ARCHIVE = {{ value = {}, force = true }}\n",
+            toml_string(&otp_path.display().to_string())
+        ));
+    }
+    if let Some(elixir_path) = elixir_cached_path {
+        config.push_str(&format!(
+            "DREAM_EMBED_ELIXIR_ARCHIVE = {{ value = {}, force = true }}\n",
+            toml_string(&elixir_path.display().to_string())
+        ));
+    }
+    write_bytes_if_changed(&cargo_dir.join("config.toml"), config.as_bytes())
+        .map(|_| ())
+        .map_err(|error| {
+            format!(
+                "cannot write generated Cargo runtime configuration {}: {error}",
+                cargo_dir.join("config.toml").display()
+            )
+        })?;
+    Ok(provenance)
+}
+
+fn write_cached_archive(
+    runtimes_dir: &Path,
+    prefix: &str,
+    bytes: Option<&[u8]>,
+    runtime_name: &str,
+    feature: &str,
+) -> Result<(PathBuf, String), String> {
+    let bytes = bytes.ok_or_else(|| {
+        format!(
+            "the selected runtime needs {runtime_name}, but this distribution executable was built without `{feature}`; use a DREAM distribution that carries the selected runtime"
+        )
+    })?;
+    let sha256 = sha256_hex(bytes);
+    let target = runtimes_dir.join(format!("{prefix}-{sha256}.zip"));
+    if std::fs::metadata(&target)
+        .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+    {
+        return Ok((target, sha256));
+    }
+    std::fs::create_dir_all(runtimes_dir).map_err(|error| {
+        format!(
+            "cannot create cached runtime directory {}: {error}",
+            runtimes_dir.display()
+        )
+    })?;
+    let mut staged = tempfile::NamedTempFile::new_in(runtimes_dir).map_err(|error| {
+        format!(
+            "cannot stage cached runtime archive in {}: {error}",
+            runtimes_dir.display()
+        )
+    })?;
+    std::io::Write::write_all(&mut staged, bytes).map_err(|error| {
+        format!(
+            "cannot write staged runtime archive {}: {error}",
+            target.display()
+        )
+    })?;
+    match staged.persist(&target) {
+        Ok(_) => Ok((target, sha256)),
+        Err(_)
+            if std::fs::metadata(&target)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64) =>
+        {
+            Ok((target, sha256))
+        }
+        Err(error) => Err(format!(
+            "cannot publish cached runtime archive {}: {}",
+            target.display(),
+            error.error
+        )),
+    }
+}
+
 /// Generate the `Cargo.toml` for the thin bin crate.
 ///
 /// Pins `dreamvm-cli` to an exact `=X.Y.Z` (ABI lockstep with the generator),
@@ -989,12 +1215,26 @@ pub(crate) fn generate_cargo_toml(
     manifest_dir: &Path,
     generated_dir: &Path,
 ) -> String {
-    let mut deps = cli_dep_line(manifest.runtime.profile);
+    generate_cargo_toml_with_source_prefix(
+        manifest,
+        manifest_dir,
+        generated_dir,
+        DEFAULT_SOURCE_PREFIX,
+    )
+}
+
+fn generate_cargo_toml_with_source_prefix(
+    manifest: &BuildManifest,
+    manifest_dir: &Path,
+    generated_dir: &Path,
+    source_prefix: &str,
+) -> String {
+    let mut deps = cli_dep_line(manifest.runtime.profile, source_prefix);
     for entry in &manifest.native.crates {
         deps.push_str(&format!(
             "{} = {}\n",
             entry.name,
-            entry.cargo_dep_value(manifest_dir, generated_dir)
+            entry.cargo_dep_value(manifest_dir, generated_dir, source_prefix)
         ));
     }
     let needs_facade_patch = manifest
@@ -1024,10 +1264,10 @@ pub(crate) fn generate_cargo_toml(
         .any(|entry| entry.rustler_shim);
     let mut patch_body = String::new();
     if needs_facade_patch {
-        patch_body.push_str(&native_facade_patch());
+        patch_body.push_str(&native_facade_patch(source_prefix));
     }
     if needs_rustler_patch {
-        patch_body.push_str(&rustler_shim_patch());
+        patch_body.push_str(&rustler_shim_patch(source_prefix));
     }
     let facade_patch = if patch_body.is_empty() {
         String::new()
@@ -1400,17 +1640,46 @@ fn generate_and_build(
         eprintln!("dreamvm build: cannot create {}: {e}", src_dir.display());
         return Err(EXIT_BUILD_FAILED);
     }
-    if let Err(error) = materialize_runtime_source(crate_dir.path()) {
-        eprintln!("dreamvm build: cannot prepare distributable runtime sources: {error}");
-        return Err(EXIT_BUILD_FAILED);
-    }
-    let runtime_archives =
-        match materialize_runtime_archives(crate_dir.path(), effective_manifest.runtime.profile) {
-            Ok(provenance) => provenance,
-            Err(error) => {
+    let (source_prefix, bundled_lock, runtime_archives) =
+        if let Some(scratch_root) = crate_dir.scratch_root() {
+            let (cached_source, archive_hash) = materialize_cached_runtime_source(
+                scratch_root,
+                EMBEDDED_SOURCE_ZIP,
+            )
+            .map_err(|error| {
+                eprintln!("dreamvm build: cannot prepare distributable runtime sources: {error}");
+                EXIT_BUILD_FAILED
+            })?;
+            let runtime_archives = materialize_cached_runtime_archives(
+                crate_dir.path(),
+                scratch_root,
+                effective_manifest.runtime.profile,
+            )
+            .map_err(|error| {
                 eprintln!("dreamvm build: cannot prepare runtime archives: {error}");
+                EXIT_BUILD_FAILED
+            })?;
+            (
+                format!("../sources/{archive_hash}"),
+                cached_source.join("dreamvm/Cargo.lock"),
+                runtime_archives,
+            )
+        } else {
+            if let Err(error) = materialize_runtime_source(crate_dir.path()) {
+                eprintln!("dreamvm build: cannot prepare distributable runtime sources: {error}");
                 return Err(EXIT_BUILD_FAILED);
             }
+            let runtime_archives =
+                materialize_runtime_archives(crate_dir.path(), effective_manifest.runtime.profile)
+                    .map_err(|error| {
+                        eprintln!("dreamvm build: cannot prepare runtime archives: {error}");
+                        EXIT_BUILD_FAILED
+                    })?;
+            (
+                DEFAULT_SOURCE_PREFIX.to_string(),
+                crate_dir.path().join(".dreamvm/source/dreamvm/Cargo.lock"),
+                runtime_archives,
+            )
         };
 
     let generated_dir = std::path::absolute(crate_dir.path()).map_err(|error| {
@@ -1435,7 +1704,16 @@ fn generate_and_build(
         &crate_dir.path().join("build.rs"),
         generate_static_build_rs().as_bytes(),
     )?;
-    let cargo_toml = generate_cargo_toml(&effective_manifest, &manifest_dir, &generated_dir);
+    let cargo_toml = if source_prefix == DEFAULT_SOURCE_PREFIX {
+        generate_cargo_toml(&effective_manifest, &manifest_dir, &generated_dir)
+    } else {
+        generate_cargo_toml_with_source_prefix(
+            &effective_manifest,
+            &manifest_dir,
+            &generated_dir,
+            &source_prefix,
+        )
+    };
     write_file(&crate_dir.path().join("Cargo.toml"), cargo_toml.as_bytes())?;
 
     // Phase 1: a placeholder main so `cargo fetch` can resolve the complete
@@ -1455,7 +1733,6 @@ fn generate_and_build(
         write_file(&main_rs, placeholder.as_bytes())?;
     }
 
-    let bundled_lock = crate_dir.path().join(".dreamvm/source/dreamvm/Cargo.lock");
     if let Some(seed_lock) = locked_seed.as_deref() {
         write_file(&crate_dir.path().join("Cargo.lock"), seed_lock)?;
     } else if let Ok(seed_lock) =
@@ -1505,12 +1782,35 @@ fn generate_and_build(
 
     // Pin the generated crate's target directory so a caller-level
     // CARGO_TARGET_DIR cannot move the artifact away from the path below.
-    let built_binary = run_cargo_build(crate_dir.path(), &target, options.locked)?;
-    let output = options
-        .output
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| default_output_path(manifest_path, &built_binary));
-    publish_artifact(&built_binary, &output)?;
+    // Temporary builds share `<scratch_root>/cargo-target` under an exclusive
+    // advisory lock held through artifact publication so compiled dependencies
+    // persist across invocations without racing on the linked `dreamvm` binary.
+    if let Some(scratch_root) = crate_dir.scratch_root() {
+        let shared_target_dir = scratch_root.join("cargo-target");
+        let _target_lock = acquire_shared_target_lock(scratch_root)?;
+        let built_binary = run_cargo_build_in_target(
+            crate_dir.path(),
+            &target,
+            options.locked,
+            &shared_target_dir,
+        )?;
+        let output = options
+            .output
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| default_output_path(manifest_path, &built_binary));
+        publish_artifact(&built_binary, &output)?;
+    } else {
+        let built_binary = run_cargo_build(crate_dir.path(), &target, options.locked)?;
+        let output = options
+            .output
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| default_output_path(manifest_path, &built_binary));
+        publish_artifact(&built_binary, &output)?;
+    }
+    let output = options.output.map(Path::to_path_buf).unwrap_or_else(|| {
+        let suffix = std::env::consts::EXE_SUFFIX;
+        manifest_path.with_file_name(format!("dreamvm{suffix}"))
+    });
 
     // Tier-A lint warn hook (E6, docs/reference/native-lints.md): scan each
     // named native crate's source for the footgun catalog. Warn-only and
@@ -2057,16 +2357,55 @@ struct BuildScratchSelection {
 /// self-cleaning workspace under the user's build scratch root.
 enum CrateDir {
     Ejected(PathBuf),
-    Temp(tempfile::TempDir),
+    Temp {
+        dir: tempfile::TempDir,
+        scratch_root: PathBuf,
+    },
 }
 
 impl CrateDir {
     fn path(&self) -> &Path {
         match self {
             CrateDir::Ejected(p) => p,
-            CrateDir::Temp(t) => t.path(),
+            CrateDir::Temp { dir, .. } => dir.path(),
         }
     }
+
+    fn scratch_root(&self) -> Option<&Path> {
+        match self {
+            CrateDir::Ejected(_) => None,
+            CrateDir::Temp { scratch_root, .. } => Some(scratch_root),
+        }
+    }
+}
+
+struct SharedTargetLock {
+    _file: std::fs::File,
+}
+
+fn acquire_shared_target_lock(scratch_root: &Path) -> Result<SharedTargetLock, u8> {
+    let lock_path = scratch_root.join("cargo-target.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| {
+            eprintln!(
+                "dreamvm build: cannot open build cache lock {}: {error}",
+                lock_path.display()
+            );
+            EXIT_BUILD_FAILED
+        })?;
+    #[cfg(unix)]
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).map_err(|error| {
+        eprintln!(
+            "dreamvm build: cannot lock build cache {}: {error}",
+            lock_path.display()
+        );
+        EXIT_BUILD_FAILED
+    })?;
+    Ok(SharedTargetLock { _file: file })
 }
 
 fn select_build_scratch_root(
@@ -2191,7 +2530,10 @@ fn resolve_crate_dir(eject: Option<&Path>, scratch: Option<&Path>) -> Result<Cra
             tempfile::Builder::new()
                 .prefix("dreamvm-build-")
                 .tempdir_in(&root)
-                .map(CrateDir::Temp)
+                .map(|dir| CrateDir::Temp {
+                    dir,
+                    scratch_root: root.clone(),
+                })
                 .map_err(|error| {
                     format!(
                         "cannot create build workspace in {} selected by {}: {error}",
@@ -4142,5 +4484,62 @@ mod tests {
             .find(|package| package["name"].as_str() == Some("zip"))
             .expect("generated application retains ZIP support");
         assert_eq!(resolved_zip, seeded_zip, "resolution preserves the ZIP pin");
+    }
+
+    #[test]
+    fn shared_scratch_caches_preserve_stable_paths_across_temp_builds() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let archive = source_archive(&[
+            ("dreamvm/Cargo.toml", b"[workspace]\n"),
+            ("dreamvm/Cargo.lock", b"# lock\n"),
+            ("erly/Cargo.toml", b"[workspace]\n"),
+        ]);
+
+        let (first_dir, first_hash) =
+            materialize_cached_runtime_source(scratch.path(), &archive).unwrap();
+        let (second_dir, second_hash) =
+            materialize_cached_runtime_source(scratch.path(), &archive).unwrap();
+        assert_eq!(first_dir, second_dir);
+        assert_eq!(first_hash, second_hash);
+        assert!(first_dir.join("dreamvm/Cargo.lock").is_file());
+
+        let ws_a = resolve_crate_dir(None, Some(scratch.path())).unwrap();
+        let ws_b = resolve_crate_dir(None, Some(scratch.path())).unwrap();
+        assert_ne!(ws_a.path(), ws_b.path());
+        assert_eq!(ws_a.scratch_root(), Some(scratch.path()));
+
+        let prov_a = materialize_cached_runtime_archives_from(
+            ws_a.path(),
+            scratch.path(),
+            ManifestRuntimeProfile::Elixir,
+            Some(b"otp-bytes"),
+            Some(b"elixir-bytes"),
+        )
+        .unwrap();
+        let prov_b = materialize_cached_runtime_archives_from(
+            ws_b.path(),
+            scratch.path(),
+            ManifestRuntimeProfile::Elixir,
+            Some(b"otp-bytes"),
+            Some(b"elixir-bytes"),
+        )
+        .unwrap();
+        assert_eq!(prov_a, prov_b);
+        assert_eq!(
+            std::fs::read_to_string(ws_a.path().join(".cargo/config.toml")).unwrap(),
+            std::fs::read_to_string(ws_b.path().join(".cargo/config.toml")).unwrap(),
+            "temp workspaces must share identical prepacked archive paths so embedded-bundles stays warm"
+        );
+
+        let manifest = BuildManifest::parse("[runtime]\nprofile = \"elixir\"\n").unwrap();
+        let prefix = format!("../sources/{first_hash}");
+        let toml_a =
+            generate_cargo_toml_with_source_prefix(&manifest, scratch.path(), ws_a.path(), &prefix);
+        let toml_b =
+            generate_cargo_toml_with_source_prefix(&manifest, scratch.path(), ws_b.path(), &prefix);
+        assert_eq!(toml_a, toml_b);
+        assert!(toml_a.contains(&format!(
+            "path = \"../sources/{first_hash}/dreamvm/crates/dreamvm-cli\""
+        )));
     }
 }
