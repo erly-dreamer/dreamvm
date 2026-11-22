@@ -1170,6 +1170,7 @@ dependencies = [
  "dreamvm-core-jit",
  "dreamvm-core-word",
  "dreamvm-distribution",
+ "dreamvm-embedded-bundles",
  "dreamvm-ets",
  "dreamvm-host-runtime",
  "dreamvm-logging",
@@ -1248,6 +1249,7 @@ dependencies = [
  "flate2",
  "inventory",
  "libm",
+ "memchr",
  "num-bigint",
  "num-traits",
 ]
@@ -1339,6 +1341,15 @@ dependencies = [
  "thiserror",
  "tracing",
  "x509-parser",
+]
+
+[[package]]
+name = "dreamvm-embedded-bundles"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-code",
+ "sha2",
+ "zip",
 ]
 
 [[package]]
