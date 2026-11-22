@@ -340,50 +340,14 @@ impl DetachedTerm {
             }));
         }
 
-        // Fast inline `<= 4`-word probe (`0` heap allocations!).
-        if word.is_direct_ptr() {
-            if tag == TAG_CONS {
-                let h = read_owner_word(src, word, 0);
-                let t = read_owner_word(src, word, 1);
-                if !h.is_direct_ptr() && !t.is_direct_ptr() {
-                    let mut words = [RawWord::nil(); 4];
-                    words[0] = h;
-                    words[1] = t;
-                    return Ok(Self::InlineWords {
-                        root: RawWord::direct(TAG_CONS, SPACE_DETACHED, 0),
-                        len: 2,
-                        words,
-                    });
-                }
-            } else {
-                let hdr = read_owner_word(src, word, 0);
-                if let Some(layout) = decode_header_layout(hdr.0)
-                    && !layout.marks_refc_bin
-                    && (hdr.0 & HDR_SUBTAG_MASK) != HDR_COLD_HANDLE
-                    && layout.total_words <= 4
-                {
-                    let mut all_imm = true;
-                    let mut words = [RawWord::nil(); 4];
-                    for (off, slot) in words.iter_mut().enumerate().take(layout.total_words) {
-                        let w = read_owner_word(src, word, off);
-                        if off >= layout.traced_start
-                            && off < layout.traced_end
-                            && w.is_direct_ptr()
-                        {
-                            all_imm = false;
-                            break;
-                        }
-                        *slot = w;
-                    }
-                    if all_imm {
-                        return Ok(Self::InlineWords {
-                            root: RawWord::direct(tag, SPACE_DETACHED, 0),
-                            len: layout.total_words as u8,
-                            words,
-                        });
-                    }
-                }
-            }
+        // Fast inline `<= 4`-word probe (`0` heap allocations!), supporting
+        // both immediate-only nodes and nested `SPACE_DETACHED` relative pointers
+        // (e.g. `{Ref}`, `[Ref]`, `[[X]]`, `{{X}}`) with no literals, refc bins,
+        // or cold handles.
+        if word.is_direct_ptr()
+            && let Some(inline) = try_detach_inline_4(src, word, share_literals)
+        {
+            return Ok(inline);
         }
 
         let mut out = SlabBuilder {
@@ -394,7 +358,7 @@ impl DetachedTerm {
             shares_literal: false,
             malformed: false,
         };
-        let root = copy_owner_to_slab_rec(src, word, &mut out);
+        let root = copy_owner_to_slab(src, word, &mut out);
         if out.malformed {
             return Err(MalformedTerm);
         }
@@ -415,10 +379,7 @@ impl DetachedTerm {
         match self {
             Self::Immediate(w) => *w,
             Self::InlineWords { root, len, words } => {
-                let count = (*len as usize).min(4);
-                let base = dst.alloc_young(count);
-                dst.young[base..base + count].copy_from_slice(&words[..count]);
-                rebase_inline_word(*root, base)
+                materialize_inline_words(dst, *root, *len, words)
             }
             Self::Slab(slab) => {
                 for cold in slab.custody.iter() {
@@ -428,7 +389,9 @@ impl DetachedTerm {
                 if let Some(lit) = slab.custody.literals() {
                     dst.adopt_literals(lit);
                 }
-                copy_slab_to_owner_rec(dst, slab, slab.root, &mut cx)
+                let rescued = cx.rescued_words(slab);
+                dst.reserve_young(slab.words.len() + rescued);
+                materialize_slab_into(dst, slab, &mut cx)
             }
         }
     }
@@ -468,7 +431,7 @@ impl DetachedTerm {
                     if let Some(lit) = slab.custody.literals() {
                         dst.adopt_literals(lit);
                     }
-                    copy_slab_to_owner_rec(dst, &slab, slab.root, &mut cx)
+                    materialize_slab_into(dst, &slab, &mut cx)
                 };
                 for cold in slab.custody {
                     dst.cold.insert(cold);
@@ -479,21 +442,160 @@ impl DetachedTerm {
                 reserve(dst, 0);
                 word
             }
-            inline @ Self::InlineWords { .. } => {
-                reserve(dst, inline.heap_words());
-                inline.materialize_into(dst)
+            Self::InlineWords { root, len, words } => {
+                let count = (len as usize).min(4);
+                reserve(dst, count);
+                materialize_inline_words(dst, root, len, &words)
             }
         }
     }
 }
 
-#[inline(always)]
-fn rebase_inline_word(w: RawWord, young_base: usize) -> RawWord {
-    if w.is_direct_ptr() && w.ptr_space() == SPACE_DETACHED {
-        RawWord::direct(w.tag(), SPACE_YOUNG, young_base + w.ptr_index())
-    } else {
-        w
+/// Attempts to detach a small (`<= 4`-word) tree containing no `RefcBin`,
+/// `ColdHandle`, or shared `SPACE_LITERAL` pointers directly into
+/// [`DetachedTerm::InlineWords`] with zero heap allocations.
+fn try_detach_inline_4(
+    src: &RegionOwner,
+    root_src: RawWord,
+    share_literals: bool,
+) -> Option<DetachedTerm> {
+    let mut words = [RawWord::nil(); 4];
+    let mut len = 0usize;
+    let mut stack = [(0usize, RawWord::nil()); 4];
+    let mut sp = 0usize;
+
+    let copy_one = |w: RawWord,
+                    words: &mut [RawWord; 4],
+                    len: &mut usize,
+                    stack: &mut [(usize, RawWord); 4],
+                    sp: &mut usize|
+     -> Option<RawWord> {
+        if !w.is_direct_ptr() {
+            return Some(w);
+        }
+        if share_literals && w.ptr_space() == SPACE_LITERAL {
+            return None;
+        }
+        let ptr_tag = w.tag();
+        if ptr_tag == TAG_CONS {
+            if *len + 2 > 4 {
+                return None;
+            }
+            let dst = *len;
+            let h = read_owner_word(src, w, 0);
+            let t = read_owner_word(src, w, 1);
+            words[dst] = h;
+            words[dst + 1] = t;
+            *len = dst + 2;
+            if t.is_direct_ptr() {
+                if *sp >= 4 {
+                    return None;
+                }
+                stack[*sp] = (dst + 1, t);
+                *sp += 1;
+            }
+            if h.is_direct_ptr() {
+                if *sp >= 4 {
+                    return None;
+                }
+                stack[*sp] = (dst, h);
+                *sp += 1;
+            }
+            return Some(RawWord::direct(TAG_CONS, SPACE_DETACHED, dst));
+        }
+        let hdr = read_owner_word(src, w, 0);
+        let layout = decode_header_layout(hdr.0)?;
+        if layout.marks_refc_bin
+            || (hdr.0 & HDR_SUBTAG_MASK) == HDR_COLD_HANDLE
+            || *len + layout.total_words > 4
+        {
+            return None;
+        }
+        let dst = *len;
+        for off in 0..layout.total_words {
+            let field = read_owner_word(src, w, off);
+            words[dst + off] = field;
+            if off >= layout.traced_start && off < layout.traced_end && field.is_direct_ptr() {
+                if *sp >= 4 {
+                    return None;
+                }
+                stack[*sp] = (dst + off, field);
+                *sp += 1;
+            }
+        }
+        *len = dst + layout.total_words;
+        Some(RawWord::direct(ptr_tag, SPACE_DETACHED, dst))
+    };
+
+    let root = copy_one(root_src, &mut words, &mut len, &mut stack, &mut sp)?;
+    while sp > 0 {
+        sp -= 1;
+        let (patch_idx, child_src) = stack[sp];
+        words[patch_idx] = copy_one(child_src, &mut words, &mut len, &mut stack, &mut sp)?;
     }
+    Some(DetachedTerm::InlineWords {
+        root,
+        len: len as u8,
+        words,
+    })
+}
+
+/// Copies `InlineWords` onto `dst.young`, rebasing both `root` and any traced
+/// internal `SPACE_DETACHED` pointers without touching untagged payload words.
+fn materialize_inline_words(
+    dst: &mut RegionOwner,
+    root: RawWord,
+    len: u8,
+    words: &[RawWord; 4],
+) -> RawWord {
+    let count = (len as usize).min(4);
+    let base = dst.alloc_young(count);
+    dst.young[base..base + count].copy_from_slice(&words[..count]);
+    if !root.is_direct_ptr() || root.ptr_space() != SPACE_DETACHED {
+        return root;
+    }
+    let mut visited_mask = 0u8;
+    let mut stack = [RawWord::nil(); 4];
+    let mut sp = 1usize;
+    stack[0] = root;
+    while sp > 0 {
+        sp -= 1;
+        let w = stack[sp];
+        let idx = w.ptr_index();
+        if idx >= count || (visited_mask & (1u8 << idx)) != 0 {
+            continue;
+        }
+        visited_mask |= 1u8 << idx;
+        if w.tag() == TAG_CONS {
+            for off in 0..2 {
+                let child = dst.young[base + idx + off];
+                if child.is_direct_ptr() && child.ptr_space() == SPACE_DETACHED {
+                    dst.young[base + idx + off] =
+                        RawWord::direct(child.tag(), SPACE_YOUNG, base + child.ptr_index());
+                    if sp < 4 {
+                        stack[sp] = child;
+                        sp += 1;
+                    }
+                }
+            }
+        } else {
+            let hdr = dst.young[base + idx];
+            if let Some(layout) = decode_header_layout(hdr.0) {
+                for off in layout.traced_start..layout.traced_end {
+                    let child = dst.young[base + idx + off];
+                    if child.is_direct_ptr() && child.ptr_space() == SPACE_DETACHED {
+                        dst.young[base + idx + off] =
+                            RawWord::direct(child.tag(), SPACE_YOUNG, base + child.ptr_index());
+                        if sp < 4 {
+                            stack[sp] = child;
+                            sp += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    RawWord::direct(root.tag(), SPACE_YOUNG, base + root.ptr_index())
 }
 
 #[inline(always)]
@@ -507,11 +609,21 @@ fn read_owner_word(src: &RegionOwner, ptr: RawWord, off: usize) -> RawWord {
     }
 }
 
+#[inline(always)]
+fn owner_space_slice(src: &RegionOwner, ptr: RawWord) -> &[RawWord] {
+    match ptr.ptr_space() {
+        SPACE_YOUNG => &src.young,
+        SPACE_OLD => &src.old,
+        SPACE_LITERAL => &src.lit,
+        _ => &[],
+    }
+}
+
 /// A word that names no valid term in the heap it was read from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MalformedTerm;
 
-/// The slab [`copy_owner_to_slab_rec`] builds, and how it treats literals.
+/// The slab [`copy_owner_to_slab`] builds, and how it treats literals.
 struct SlabBuilder {
     words: ProcWordVec,
     shared_bins: ProcBinVec,
@@ -532,10 +644,69 @@ impl SlabBuilder {
     }
 }
 
-/// Copies `word` into `out`, expanding sharing as OTP's `copy_struct` does: each
-/// edge to a shared non-literal subterm gets its own copy. Literals stay shared
-/// pointers when `out.share_literals` is set (`copy_struct_litopt`, copy.c).
-fn copy_owner_to_slab_rec(src: &mut RegionOwner, word: RawWord, out: &mut SlabBuilder) -> RawWord {
+/// Small stack-backed worklist that avoids heap allocation for shallow terms
+/// while remaining unbounded in depth (spilling to `Vec` past `N` items).
+struct SmallWorklist<T: Copy, const N: usize> {
+    inline: [T; N],
+    len: usize,
+    overflow: Vec<T>,
+}
+
+impl<T: Copy, const N: usize> SmallWorklist<T, N> {
+    #[inline]
+    fn new(zero: T) -> Self {
+        Self {
+            inline: [zero; N],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, item: T) {
+        if self.len < N {
+            self.inline[self.len] = item;
+            self.len += 1;
+        } else {
+            self.overflow.push(item);
+        }
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<T> {
+        if let Some(item) = self.overflow.pop() {
+            return Some(item);
+        }
+        if self.len > 0 {
+            self.len -= 1;
+            Some(self.inline[self.len])
+        } else {
+            None
+        }
+    }
+}
+
+/// Iteratively copies `word` into `out` with zero `staged` `Vec`s, zero `heads`
+/// `Vec`s, and zero native call-stack recursion. Expands non-literal sharing
+/// (`copy_struct_litopt`) and shares literals when `out.share_literals` is set.
+fn copy_owner_to_slab(src: &mut RegionOwner, root_word: RawWord, out: &mut SlabBuilder) -> RawWord {
+    let mut work: SmallWorklist<(usize, RawWord), 16> =
+        SmallWorklist::new((0usize, RawWord::nil()));
+
+    let root = copy_owner_node_to_slab(src, root_word, out, &mut work);
+    while let Some((patch_idx, child_word)) = work.pop() {
+        let copied = copy_owner_node_to_slab(src, child_word, out, &mut work);
+        out.words[patch_idx] = copied;
+    }
+    root
+}
+
+fn copy_owner_node_to_slab(
+    src: &mut RegionOwner,
+    word: RawWord,
+    out: &mut SlabBuilder,
+    work: &mut SmallWorklist<(usize, RawWord), 16>,
+) -> RawWord {
     if !word.is_direct_ptr() {
         return word;
     }
@@ -545,21 +716,38 @@ fn copy_owner_to_slab_rec(src: &mut RegionOwner, word: RawWord, out: &mut SlabBu
     }
     let ptr_tag = word.tag();
     if ptr_tag == TAG_CONS {
-        let mut heads: Vec<RawWord> = Vec::new();
+        let first_dst = out.words.len();
         let mut cur = word;
+        let mut prev_tail_slot: Option<usize> = None;
         while cur.is_direct_ptr() && cur.tag() == TAG_CONS && !out.shares(cur) {
+            let dst = out.words.len();
+            if let Some(tail_slot) = prev_tail_slot {
+                out.words[tail_slot] = RawWord::direct(TAG_CONS, SPACE_DETACHED, dst);
+            }
             let h = read_owner_word(src, cur, 0);
-            heads.push(copy_owner_to_slab_rec(src, h, out));
-            cur = read_owner_word(src, cur, 1);
+            let t = read_owner_word(src, cur, 1);
+            out.words.push(h);
+            out.words.push(t);
+            if h.is_direct_ptr() {
+                if out.shares(h) {
+                    out.shares_literal = true;
+                } else {
+                    work.push((dst, h));
+                }
+            }
+            prev_tail_slot = Some(dst + 1);
+            cur = t;
         }
-        let mut acc = copy_owner_to_slab_rec(src, cur, out);
-        for h2 in heads.into_iter().rev() {
-            let dst_idx = out.words.len();
-            out.words.push(h2);
-            out.words.push(acc);
-            acc = RawWord::direct(TAG_CONS, SPACE_DETACHED, dst_idx);
+        if let Some(tail_slot) = prev_tail_slot
+            && cur.is_direct_ptr()
+        {
+            if out.shares(cur) {
+                out.shares_literal = true;
+            } else {
+                work.push((tail_slot, cur));
+            }
         }
-        return acc;
+        return RawWord::direct(TAG_CONS, SPACE_DETACHED, first_dst);
     }
 
     let hdr = read_owner_word(src, word, 0);
@@ -589,24 +777,32 @@ fn copy_owner_to_slab_rec(src: &mut RegionOwner, word: RawWord, out: &mut SlabBu
             out.custody.push_unique(cold);
         }
     }
-    let mut staged: ProcWordVec = Vec::with_capacity_in(layout.total_words, OriginAlloc::new());
-    for off in 0..layout.total_words {
-        let w = read_owner_word(src, word, off);
-        if off >= layout.traced_start && off < layout.traced_end {
-            staged.push(copy_owner_to_slab_rec(src, w, out));
-        } else {
-            staged.push(w);
+    let dst_idx = out.words.len();
+    let src_idx = word.ptr_index();
+    let space = owner_space_slice(src, word);
+    if let Some(slice) = space.get(src_idx..src_idx + layout.total_words) {
+        out.words.extend_from_slice(slice);
+    } else {
+        for off in 0..layout.total_words {
+            out.words.push(read_owner_word(src, word, off));
         }
     }
-    let dst_idx = out.words.len();
-    out.words.extend_from_slice(&staged);
+    for off in layout.traced_start..layout.traced_end {
+        let field = out.words[dst_idx + off];
+        if field.is_direct_ptr() {
+            if out.shares(field) {
+                out.shares_literal = true;
+            } else {
+                work.push((dst_idx + off, field));
+            }
+        }
+    }
     RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx)
 }
 
-/// The state of one slab's materialization: the copies made so far, and the literals
-/// the slab may no longer share.
+/// The state of one slab's materialization: only tracks literals the slab may
+/// no longer share (zero `HashMap` allocation in the common case).
 struct SlabCopy<'s> {
-    memo: HashMap<u64, RawWord>,
     rescue: Option<LiteralRescue<'s>>,
 }
 
@@ -657,9 +853,41 @@ impl<'s> SlabCopy<'s> {
                 decided: HashMap::new(),
                 memo: HashMap::new(),
             });
-        Self {
-            memo: HashMap::new(),
-            rescue,
+        Self { rescue }
+    }
+}
+
+/// Compact visited-index bitset: zero heap allocations for slabs `<= 256` words,
+/// falling back to a packed `Vec<u64>` (`1` bit per slab word) for larger slabs.
+enum SlabVisited {
+    Inline([u64; 4]),
+    Heap(Vec<u64>),
+}
+
+impl SlabVisited {
+    #[inline]
+    fn new(word_count: usize) -> Self {
+        if word_count <= 256 {
+            Self::Inline([0u64; 4])
+        } else {
+            Self::Heap(vec![0u64; word_count.div_ceil(64)])
+        }
+    }
+
+    /// Marks `idx` visited, returning `true` if it was newly visited.
+    #[inline(always)]
+    fn insert(&mut self, idx: usize) -> bool {
+        let word_i = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        let slot = match self {
+            Self::Inline(arr) => &mut arr[word_i],
+            Self::Heap(vec) => &mut vec[word_i],
+        };
+        if (*slot & bit) != 0 {
+            false
+        } else {
+            *slot |= bit;
+            true
         }
     }
 }
@@ -721,83 +949,110 @@ impl LiteralRescue<'_> {
     }
 }
 
-fn copy_slab_to_owner_rec(
+/// Materializes `slab` onto `dst.young` via a single linear `copy_from_slice`
+/// followed by in-place structured pointer rebasing (`0` `HashMap`s, `0`
+/// `staged` `Vec`s, `0` `spine` `Vec`s, and `0` heap allocations for slabs
+/// `<= 256` words).
+fn materialize_slab_into(
     dst: &mut RegionOwner,
     slab: &ProcessSlab,
-    word: RawWord,
     cx: &mut SlabCopy<'_>,
 ) -> RawWord {
-    if !word.is_direct_ptr() {
-        return word;
+    let root = slab.root;
+    if !root.is_direct_ptr() {
+        return root;
     }
-    // A shared literal stays a pointer; the receiver has adopted its snapshot.
-    if word.ptr_space() == SPACE_LITERAL {
+    if root.ptr_space() == SPACE_LITERAL {
         return match cx.rescue.as_mut() {
-            Some(rescue) => rescue.rescue(dst, word),
-            None => word,
+            Some(rescue) => rescue.rescue(dst, root),
+            None => root,
         };
     }
-    if let Some(&cached) = cx.memo.get(&word.0) {
-        return cached;
-    }
-    let ptr_tag = word.tag();
-    let src_idx = word.ptr_index();
 
-    if ptr_tag == TAG_CONS {
-        let mut spine: Vec<(RawWord, RawWord)> = Vec::new();
-        let mut cur = word;
-        while cur.is_direct_ptr()
-            && cur.tag() == TAG_CONS
-            && cur.ptr_space() != SPACE_LITERAL
-            && !cx.memo.contains_key(&cur.0)
-        {
-            let c_idx = cur.ptr_index();
-            let h = copy_slab_to_owner_rec(dst, slab, slab.words[c_idx], cx);
-            spine.push((cur, h));
-            cur = slab.words[c_idx + 1];
+    let n = slab.words.len();
+    let base = dst.alloc_young(n);
+    dst.young[base..base + n].copy_from_slice(&slab.words);
+
+    let mut visited = SlabVisited::new(n);
+    let mut work: SmallWorklist<RawWord, 32> = SmallWorklist::new(RawWord::nil());
+    work.push(root);
+
+    while let Some(w) = work.pop() {
+        let idx = w.ptr_index();
+        if !visited.insert(idx) {
+            continue;
         }
-        let mut acc = copy_slab_to_owner_rec(dst, slab, cur, cx);
-        dst.reserve_young(spine.len().saturating_mul(2));
-        for (orig_w, h) in spine.into_iter().rev() {
-            let base = dst.alloc_young(2);
-            dst.young[base] = h;
-            dst.young[base + 1] = acc;
-            acc = RawWord::direct(TAG_CONS, SPACE_YOUNG, base);
-            cx.memo.insert(orig_w.0, acc);
+        if w.tag() == TAG_CONS {
+            let mut cur_idx = idx;
+            loop {
+                let h = dst.young[base + cur_idx];
+                if h.is_direct_ptr() {
+                    let sp = h.ptr_space();
+                    if sp == SPACE_DETACHED {
+                        let h_idx = h.ptr_index();
+                        dst.young[base + cur_idx] =
+                            RawWord::direct(h.tag(), SPACE_YOUNG, base + h_idx);
+                        work.push(h);
+                    } else if sp == SPACE_LITERAL
+                        && let Some(rescue) = cx.rescue.as_mut()
+                    {
+                        dst.young[base + cur_idx] = rescue.rescue(dst, h);
+                    }
+                }
+                let t = dst.young[base + cur_idx + 1];
+                if t.is_direct_ptr() {
+                    let sp = t.ptr_space();
+                    if sp == SPACE_DETACHED {
+                        let t_idx = t.ptr_index();
+                        dst.young[base + cur_idx + 1] =
+                            RawWord::direct(t.tag(), SPACE_YOUNG, base + t_idx);
+                        if t.tag() == TAG_CONS && visited.insert(t_idx) {
+                            cur_idx = t_idx;
+                            continue;
+                        }
+                        work.push(t);
+                    } else if sp == SPACE_LITERAL
+                        && let Some(rescue) = cx.rescue.as_mut()
+                    {
+                        dst.young[base + cur_idx + 1] = rescue.rescue(dst, t);
+                    }
+                }
+                break;
+            }
+            continue;
         }
-        return acc;
+
+        let hdr = dst.young[base + idx];
+        let layout = decode_header_layout(hdr.0).expect("valid header in ProcessSlab");
+        if layout.marks_refc_bin {
+            let byte_len = RawWord::header_payload(hdr.0);
+            let slab_bin_id = dst.young[base + idx + 1].0 as usize;
+            let arc = Arc::clone(&slab.shared_bins[slab_bin_id]);
+            let dst_bin_id = dst.bins.alloc_shared_arc(arc);
+            dst.note_refc_bin_young(byte_len);
+            dst.young[base + idx + 1] = RawWord(dst_bin_id as u64);
+            continue;
+        }
+
+        for off in layout.traced_start..layout.traced_end {
+            let field = dst.young[base + idx + off];
+            if field.is_direct_ptr() {
+                let sp = field.ptr_space();
+                if sp == SPACE_DETACHED {
+                    let f_idx = field.ptr_index();
+                    dst.young[base + idx + off] =
+                        RawWord::direct(field.tag(), SPACE_YOUNG, base + f_idx);
+                    work.push(field);
+                } else if sp == SPACE_LITERAL
+                    && let Some(rescue) = cx.rescue.as_mut()
+                {
+                    dst.young[base + idx + off] = rescue.rescue(dst, field);
+                }
+            }
+        }
     }
 
-    let hdr = slab.words[src_idx];
-    let layout = decode_header_layout(hdr.0).expect("valid header in ProcessSlab");
-    if layout.marks_refc_bin {
-        let byte_len = RawWord::header_payload(hdr.0);
-        let slab_bin_id = slab.words[src_idx + 1].0 as usize;
-        let arc = Arc::clone(&slab.shared_bins[slab_bin_id]);
-        let dst_bin_id = dst.bins.alloc_shared_arc(arc);
-        dst.note_refc_bin_young(byte_len);
-        let base = dst.alloc_young(2);
-        dst.young[base] = RawWord::refc_bin_header(byte_len);
-        dst.young[base + 1] = RawWord(dst_bin_id as u64);
-        let out = RawWord::direct(TAG_BOXED, SPACE_YOUNG, base);
-        cx.memo.insert(word.0, out);
-        return out;
-    }
-
-    let mut staged: ProcWordVec = Vec::with_capacity_in(layout.total_words, OriginAlloc::new());
-    for off in 0..layout.total_words {
-        let w = slab.words[src_idx + off];
-        if off >= layout.traced_start && off < layout.traced_end {
-            staged.push(copy_slab_to_owner_rec(dst, slab, w, cx));
-        } else {
-            staged.push(w);
-        }
-    }
-    let base = dst.alloc_young(layout.total_words);
-    dst.young[base..base + layout.total_words].copy_from_slice(&staged);
-    let out = RawWord::direct(ptr_tag, SPACE_YOUNG, base);
-    cx.memo.insert(word.0, out);
-    out
+    RawWord::direct(root.tag(), SPACE_YOUNG, base + root.ptr_index())
 }
 
 // ============================================================================
@@ -1194,9 +1449,14 @@ pub struct PidSlot {
     route: AtomicU64,
     inbox: Mutex<Vec<SignalEnvelope, OriginAlloc<Processes>>>,
     pub cur_mfa_packed: AtomicU64,
+    /// Cached `(active_mod_id << 32) | pc` matching `cur_mfa_packed` so repeated
+    /// turns parking at the same PC skip `CodeServer` lookup and binary search.
+    pub cur_mod_pc: AtomicU64,
     pub total_heap_words: AtomicU64,
     pub minor_gc_count: AtomicU64,
     pub msg_queue_len: AtomicU32,
+    /// Signals queued in `inbox` awaiting drain by the owning scheduler.
+    pending_signals: AtomicU32,
     pub proc_flags_bits: AtomicU32,
     /// [`MaxHeapSize::pack`] of the owner's setting, for foreign `process_info`.
     pub max_heap_packed: AtomicU64,
@@ -1217,9 +1477,11 @@ impl PidSlot {
             route: AtomicU64::new(0),
             inbox: Mutex::new(Vec::new_in(OriginAlloc::new())),
             cur_mfa_packed: AtomicU64::new(0),
+            cur_mod_pc: AtomicU64::new(u64::MAX),
             total_heap_words: AtomicU64::new(0),
             minor_gc_count: AtomicU64::new(0),
             msg_queue_len: AtomicU32::new(0),
+            pending_signals: AtomicU32::new(0),
             proc_flags_bits: AtomicU32::new(0),
             max_heap_packed: AtomicU64::new(MaxHeapSize::DEFAULT.pack()),
             off_heap_message_queue: AtomicBool::new(false),
@@ -1279,11 +1541,13 @@ impl PidSlot {
             q.clear();
         }
         self.cur_mfa_packed.store(0, Ordering::Relaxed);
+        self.cur_mod_pc.store(u64::MAX, Ordering::Relaxed);
         self.initial_call_mf.store(0, Ordering::Relaxed);
         self.initial_call_arity.store(0, Ordering::Relaxed);
         self.total_heap_words.store(0, Ordering::Relaxed);
         self.minor_gc_count.store(0, Ordering::Relaxed);
         self.msg_queue_len.store(0, Ordering::Relaxed);
+        self.pending_signals.store(0, Ordering::Relaxed);
         self.proc_flags_bits.store(0, Ordering::Relaxed);
         self.max_heap_packed
             .store(MaxHeapSize::DEFAULT.pack(), Ordering::Relaxed);
@@ -1307,6 +1571,7 @@ impl PidSlot {
         let prev = self.state.load(Ordering::Acquire);
         self.state.store(prev & SLOT_GEN_MASK, Ordering::Release);
         let residual = core::mem::replace(&mut *q, Vec::new_in(OriginAlloc::new()));
+        self.pending_signals.store(0, Ordering::Release);
         self.has_signals.store(false, Ordering::Release);
         self.dirty_queued.store(0, Ordering::Release);
         residual
@@ -1388,12 +1653,20 @@ impl PidSlot {
         self.has_signals.load(Ordering::Acquire)
     }
 
+    /// Number of queued signals currently awaiting drain in this slot's inbox.
+    #[inline(always)]
+    pub fn pending_signal_len(&self) -> u32 {
+        self.pending_signals.load(Ordering::Acquire)
+    }
+
     pub fn push_signal(&self, generation: u16, sig: SignalEnvelope) -> bool {
         let mut guard = self.inbox.lock().unwrap();
         if !self.matches_live(generation) {
             return false;
         }
         guard.push(sig);
+        self.pending_signals
+            .store(guard.len() as u32, Ordering::Release);
         self.has_signals.store(true, Ordering::SeqCst);
         drop(guard);
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -1406,6 +1679,8 @@ impl PidSlot {
             return false;
         }
         guard.push(sig);
+        self.pending_signals
+            .store(guard.len() as u32, Ordering::Release);
         self.has_signals.store(true, Ordering::SeqCst);
         drop(guard);
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -1418,6 +1693,7 @@ impl PidSlot {
             return;
         }
         let mut guard = self.inbox.lock().unwrap();
+        self.pending_signals.store(0, Ordering::Release);
         self.has_signals.store(false, Ordering::Release);
         core::mem::swap(&mut *guard, out);
     }
@@ -5129,5 +5405,50 @@ mod message_copy_tests {
             receiver.young[root.ptr_index() + 1].ptr_space(),
             SPACE_YOUNG
         );
+    }
+
+    #[test]
+    fn nested_four_word_terms_detach_inline_and_rebase() {
+        let mut sender = RegionOwner::with_capacity(32, 0);
+        let ref_id = alloc_kernel_ref_id();
+        let r = alloc_local_ref_on_owner(&mut sender, ref_id);
+        let idx = sender.alloc_young(2);
+        sender.young[idx] = RawWord::tuple_header(1);
+        sender.young[idx + 1] = r;
+        let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+
+        let det = DetachedTerm::from_owner(&mut sender, tup);
+        assert!(matches!(det, DetachedTerm::InlineWords { len: 4, .. }));
+
+        let mut receiver = RegionOwner::with_capacity(16, 0);
+        // Offset young_top so rebasing must add a non-zero base.
+        let _ = receiver.alloc_young(3);
+        let mat = det.materialize_message(&mut receiver);
+        assert_eq!(mat.tag(), TAG_TUPLE);
+        let inner = receiver.young[mat.ptr_index() + 1];
+        assert_eq!(read_local_ref_id(&receiver, inner), Some(ref_id));
+    }
+
+    #[test]
+    fn long_list_slab_copies_and_materializes_without_hashmap() {
+        let mut sender = RegionOwner::with_capacity(8192, 0);
+        let mut list = RawWord::nil();
+        for i in (0..2000i64).rev() {
+            let idx = sender.alloc_young(2);
+            sender.young[idx] = RawWord::small(i);
+            sender.young[idx + 1] = list;
+            list = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
+        }
+        let det = DetachedTerm::from_owner_sharing_literals(&mut sender, list);
+        assert_eq!(det.heap_words(), 4000);
+        let mut receiver = RegionOwner::with_capacity(16, 0);
+        let mut cur = det.materialize_message(&mut receiver);
+        for expected in 0..2000i64 {
+            assert_eq!(cur.tag(), TAG_CONS);
+            let h = receiver.young[cur.ptr_index()];
+            assert_eq!(h.as_small(), Some(expected));
+            cur = receiver.young[cur.ptr_index() + 1];
+        }
+        assert_eq!(cur, RawWord::nil());
     }
 }

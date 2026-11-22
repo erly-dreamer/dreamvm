@@ -30,7 +30,6 @@ use dreamvm_core_code::{
 use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
 use dreamvm_core_heap::literal_release::CLA_SCAN_WORDS_PER_RED;
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
-use dreamvm_core_heap::term_size::{TermWords, dream_term_words};
 use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADFUN, ATOM_ERROR, ATOM_EXIT, ATOM_FALSE, ATOM_NORMAL, ATOM_OK, ATOM_PORT,
@@ -397,37 +396,15 @@ impl SentMessage {
 }
 
 /// Words copied per reduction a sender pays (`ERTS_MSG_COPY_WORDS_PER_REDUCTION`,
-/// erl_message.h, in a non-debug emulator).
-const MSG_COPY_WORDS_PER_REDUCTION: usize = 64;
-
 /// [`dreamvm_core_actor::CONTEXT_REDS`] as a word count.
 const CONTEXT_REDS: usize = dreamvm_core_actor::CONTEXT_REDS as usize;
 
-/// The words of the pid-bearing reference an alias is (`ERTS_PID_REF_THING_SIZE`,
-/// erl_term.h, on a 64-bit emulator).
-const PID_REF_THING_WORDS: usize = 4;
-
-/// The reductions a sender pays for copying `words` into a message: one per 64
-/// words once the copy exceeds 64, at most a time slice (`erts_send_message`,
-/// erl_message.c; `erts_proc_sig_send_altact_msg`, erl_proc_sig_queue.c).
-fn send_copy_reductions(words: usize) -> u32 {
-    if words > MSG_COPY_WORDS_PER_REDUCTION {
-        (words / MSG_COPY_WORDS_PER_REDUCTION).min(CONTEXT_REDS) as u32
-    } else {
-        0
-    }
-}
-
-/// The words a send copies for `msg` (`size_object_litopt`, copy.c): each
-/// occurrence of a shared subterm again and literals not at all. Counting stops
-/// once the charge can no longer grow.
-fn message_copy_words(heap: &mut RegionOwner, msg: RawWord) -> usize {
-    if !msg.is_direct_ptr() && msg.tag() != dreamvm_core_word::TAG_OVERFLOW {
-        return 0;
-    }
-    let limit = MSG_COPY_WORDS_PER_REDUCTION * (CONTEXT_REDS + 1);
-    heap.with_heap_mut(|h| dream_term_words(h, msg, TermWords::Copied, limit))
-        .map_or(0, |(words, _)| words)
+/// Computes the reduction charge directly from the already-detached word count
+/// (`0` for immediates, `SPACE_LITERAL` terms, and `< 64`-word messages;
+/// `copied_words >> 6` capped at one time slice for large heap copies).
+#[inline(always)]
+fn copy_words_to_reductions(copied_words: usize) -> u32 {
+    (copied_words >> 6).min(CONTEXT_REDS) as u32
 }
 
 fn own_queue_off_heap(env: &InterpTurnEnv<'_, '_>) -> bool {
@@ -436,60 +413,9 @@ fn own_queue_off_heap(env: &InterpTurnEnv<'_, '_>) -> bool {
         .is_some_and(|c| c.off_heap_message_queue)
 }
 
-/// The copy charge `erts_proc_sig_send_altact_msg` (erl_proc_sig_queue.c) makes
-/// for a message to an alias, or sent with `priority`: a 3-word info tuple, the
-/// alias and its tuple slot, the sender's sequential trace token and its slot, the
-/// message, and two more slots when an on-heap queue takes it in a heap fragment.
-/// Only the sender's own heap is known here, so another receiver is taken to have
-/// room for it, as an idle receiver with a fitting free heap does.
-fn altact_copy_reductions(
-    env: &mut InterpTurnEnv<'_, '_>,
-    msg: RawWord,
-    alias: bool,
-    with_token: bool,
-    to_self: bool,
-) -> u32 {
-    let mut words = 3 + message_copy_words(env.heap, msg);
-    if alias {
-        words += 1 + PID_REF_THING_WORDS;
-    }
-    if with_token {
-        // `{Flags, Label, Serial, From, LastCnt}`, sized with `size_object`.
-        let label = env
-            .cold_suspended
-            .as_ref()
-            .and_then(|c| c.seq_token.as_ref())
-            .map_or(RawWord::nil(), |tok| tok.label);
-        let label_words = env
-            .heap
-            .with_heap_mut(|h| dream_term_words(h, label, TermWords::Flat, usize::MAX))
-            .map_or(0, |(words, _)| words);
-        words += 1 + 6 + label_words;
-    }
-    if to_self && !own_queue_off_heap(env) {
-        // `erts_try_alloc_message_on_heap`: the heap takes the message and both slots
-        // only when more than that is free between its top and the stack.
-        let stack_words = env.stack_words();
-        let free = env
-            .heap
-            .young
-            .len()
-            .saturating_sub(env.heap.young_top + stack_words);
-        if free <= words + 2 {
-            words += 2;
-        }
-    }
-    send_copy_reductions(words)
-}
-
-/// Queues `msg` for the local process `target` and returns what its copy costs the
-/// sender. `to` is the destination as written, which the send trace reports.
-///
-/// An ordinary send copies the message (`erts_send_message`, erl_message.c) unless
-/// the process sends to itself with its queue on the heap and no sequential trace
-/// token: then the message stays where it is, uncopied, until its send is handled.
-/// A `priority` send takes the alternative path, which always copies
-/// (`erts_proc_sig_send_altact_msg`).
+/// Queues `msg` for the local process `target` and returns the copy reduction
+/// charge derived directly from the detached word count (`0` second traversal).
+/// `to` is the destination as written, which the send trace reports.
 fn send_local_message(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -505,21 +431,11 @@ fn send_local_message(
         kctx.events.push(KernelTurnEvent::HeldSelfSend { target });
         return 0;
     }
+    if !to_self && !kctx.dir.is_alive(target) {
+        return 0;
+    }
     let payload = DetachedTerm::from_owner_sharing_literals(env.heap, msg);
-    let charge = if priority {
-        altact_copy_reductions(env, msg, false, seq_token.is_some(), to_self)
-    } else if matches!(payload, DetachedTerm::Slab(_)) {
-        send_copy_reductions(message_copy_words(env.heap, msg))
-    } else {
-        // A message of at most four words is far below the first charge.
-        0
-    };
-    // `do_send` copies nothing for a process that is gone.
-    let copy_reductions = if charge == 0 || to_self || kctx.dir.is_alive(target) {
-        charge
-    } else {
-        0
-    };
+    let copy_reductions = copy_words_to_reductions(payload.heap_words());
     kctx.events.push(match seq_token {
         Some(seq_token) => KernelTurnEvent::TracedSend {
             target,
@@ -835,19 +751,16 @@ pub fn emit_beam_send_with_opts(
             return Ok(SentMessage::uncharged("ok"));
         }
         let seq_token = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
-        let det = DetachedTerm::from_owner_sharing_literals(env.heap, msg);
         let prio = priority && (ref_id & ALIAS_PRIORITY_FLAG) != 0;
         let self_slot = env.self_pid.as_pid().map(|(sc, _, sl)| (sc, sl));
         let to_self = dreamvm_core_actor::unpack_alias_ref_id(ref_id)
             .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot);
-        // An alias whose owner is gone copies nothing; an inactive alias of a live
-        // owner is copied and then dropped by the owner.
-        let charge = altact_copy_reductions(env, msg, true, seq_token.is_some(), to_self);
-        let copy_reductions = if charge == 0 || to_self || kctx.dir.alias_owner_alive(ref_id) {
-            charge
-        } else {
-            0
-        };
+        // An alias whose owner is gone copies nothing and charges 0 copy reductions.
+        if !to_self && !kctx.dir.alias_owner_alive(ref_id) {
+            return Ok(SentMessage::uncharged("ok"));
+        }
+        let det = DetachedTerm::from_owner_sharing_literals(env.heap, msg);
+        let copy_reductions = copy_words_to_reductions(det.heap_words());
         kctx.events.push(match seq_token {
             Some(tok) => KernelTurnEvent::TracedAliasSend {
                 alias_ref: ref_id,
@@ -6996,7 +6909,11 @@ fn eval_one_process_info_item(
             }
             "message_queue_len" => {
                 flush_self_turn_signals(env, kctx, false);
-                RawWord::small(env.mailbox.unread_len(*env.msg_head) as i64)
+                let queued = kctx
+                    .dir
+                    .slot_for_pid(env.self_pid)
+                    .map_or(0, |s| s.pending_signal_len() as usize);
+                RawWord::small((env.mailbox.unread_len(*env.msg_head) + queued) as i64)
             }
             "messages" => {
                 flush_self_turn_signals(env, kctx, false);
@@ -7160,7 +7077,9 @@ fn eval_one_process_info_item(
                 message_queue_data_atom(atoms, slot.off_heap_message_queue.load(Ordering::Acquire))
             }
             "message_queue_len" => {
-                RawWord::small(slot.msg_queue_len.load(Ordering::Acquire) as i64)
+                let unread = slot.msg_queue_len.load(Ordering::Acquire);
+                let queued = slot.pending_signal_len();
+                RawWord::small(i64::from(unread.saturating_add(queued)))
             }
             "trap_exit" => bool_word((slot.proc_flags_bits.load(Ordering::Acquire) & 1) != 0),
             "priority_messages" => bool_word(
@@ -8769,9 +8688,6 @@ impl SchedulerShard {
                 }
                 let mut receive_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
                 while let Some(sig) = batch.pop() {
-                    if let Some(count) = otp_signal_count(actor, &sig) {
-                        actor.exec.signal_cnt = actor.exec.signal_cnt.saturating_add(count);
-                    }
                     let changes_tracing = matches!(sig, SignalEnvelope::SetTrace { .. });
                     if matches!(sig, SignalEnvelope::DisplayBacktrace { .. }) {
                         display_backtrace_of(actor, &self.code_server, &self.atoms);
@@ -9129,40 +9045,6 @@ impl SchedulerShard {
                 heap.refresh_literals(self.code_server.literal_pool());
             }
 
-            // A process that gave up its last turn for a collection runs it before its
-            // code, and gives up the slice without running when the collection took
-            // all of it (`ERTS_IS_GC_DESIRED` in `erts_schedule`, erl_process.c).
-            let mut collected_out = None;
-            if actor.hot.reds != 0 && gc_desired_at_schedule_in(actor) {
-                let mut scope = SignalScope {
-                    xregs: &mut self.xregs,
-                    fregs: &mut self.fregs,
-                    code_server: &self.code_server,
-                    atoms: &self.atoms,
-                    dir: &self.dir,
-                    timer_wheel: &mut self.timer_wheel,
-                    outbox: &mut self.outbox,
-                    young_cap: self.default_young_cap,
-                    old_cap: self.default_old_cap,
-                };
-                if let Some((killed, events)) = with_signal_env(actor, &mut scope, |env, kctx| {
-                    crate::trace_ops::run_gc_with_trace(env, Some(kctx), |e| {
-                        crate::interp::gc_on_schedule_in(e);
-                    });
-                    exceeds_max_heap_kill(env)
-                }) {
-                    self.turn_events.extend(events);
-                    actor.hot.young_top = actor.exec.heap.young_used() as u32;
-                    actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
-                    actor.bill_unpaid_collections();
-                    if killed {
-                        collected_out = Some(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
-                    } else if actor.hot.reds == 0 {
-                        collected_out = Some(TurnOutcome::YIELD);
-                    }
-                }
-            }
-
             let active_beam_oversized = match &actor.exec.home {
                 ExecutionHome::Beam(beam) => match self.code_server.get_by_id(beam.active_mod_id) {
                     Some(m) => m.insns.len() > 8_192,
@@ -9170,9 +9052,7 @@ impl SchedulerShard {
                 },
                 _ => false,
             };
-            let outcome = if let Some(outcome) = collected_out {
-                outcome
-            } else if matches!(actor.exec.home, ExecutionHome::Beam(_))
+            let outcome = if matches!(actor.exec.home, ExecutionHome::Beam(_))
                 && (actor.hot.gates & gate_bits::JIT_EXCLUDE) == 0
                 // Every process's calls hit `meta` and `call_count` breakpoints at
                 // interpreter call seams only.
@@ -13257,51 +13137,12 @@ fn detached_list(args: &[DetachedTerm], code_server: &CodeServer) -> DetachedTer
     DetachedTerm::from_owner_sharing_literals(&mut heap, list)
 }
 
-/// Whether this BEAM process collects as it is scheduled in, before it runs
-/// (`ERTS_IS_GC_DESIRED`, erl_gc.h): a receive since its last collection left
-/// its heap fragments larger than the free heap, or its parked call gave up the
-/// turn to return through `erlang:bif_return_trap/2` and its heap fragments
-/// exceed the heap block's free words or its binaries its virtual heap.
-///
-/// OTP checks every process it schedules in. DREAM's other collections that
-/// OTP would run there happen at the process's next heap test instead: its
-/// heap fragments also hold the unread messages, which OTP's test leaves out.
-fn gc_desired_at_schedule_in(actor: &Actor) -> bool {
-    let (ExecutionHome::Beam(_), Some(cold)) =
-        (&actor.exec.home, actor.exec.cold_suspended.as_ref())
-    else {
-        return false;
-    };
-    if cold.gc_delayed {
-        return false;
-    }
-    if cold.collect_when_scheduled {
-        return true;
-    }
-    if !cold.parked_bif.as_ref().is_some_and(|p| p.collect_first) {
-        return false;
-    }
-    let heap = &actor.exec.heap;
-    heap.needs_gc
-}
-
-/// OTP's `ERTS_SIG_REDS_CNT_FACTOR` (erl_proc_sig_queue.c): signal handling
-/// counts work in quarter reductions.
-const SIG_REDS_CNT_FACTOR: u32 = 4;
-
-/// Bills what the signals and system tasks handled since the process last ran
-/// cost to a slice of `budget`, as `erts_schedule` (erl_process.c) does before
-/// the process runs: the signals' `cnt / 4 + 1`, then the requested collections
-/// (`scheduler_gc_proc`), at most what is left, then the literal-copying
-/// collections, which can run past the slice (`erts_copy_literals_gc`). Returns
-/// the reductions left and those billed past the slice.
+/// Bills what the collections and literal-copying tasks handled since the
+/// process last ran cost to a slice of `budget`. Returns the reductions left
+/// and those billed past the slice.
 fn bill_between_turns(actor: &mut Actor, budget: u32) -> (u32, u64) {
-    let signals = match core::mem::take(&mut actor.exec.signal_cnt) {
-        0 => 0,
-        cnt => cnt / SIG_REDS_CNT_FACTOR + 1,
-    };
     let collections = core::mem::take(&mut actor.exec.gc_reductions);
-    let left = budget.saturating_sub(signals).saturating_sub(collections);
+    let left = budget.saturating_sub(collections);
     let copies = actor
         .exec
         .cold_suspended
@@ -13311,73 +13152,6 @@ fn bill_between_turns(actor: &mut Actor, budget: u32) -> (u32, u64) {
         left.saturating_sub(copies),
         u64::from(copies.saturating_sub(left)),
     )
-}
-
-/// What handling `sig` adds to `cnt` in OTP's `erts_proc_sig_handle_incoming`
-/// (erl_proc_sig_queue.c), including the one every handled non-message signal
-/// adds, or `None` for what OTP does not handle there: ordinary messages, the
-/// system tasks (`garbage_collect`, `check_process_code`, literal copying),
-/// state OTP sets without a signal, and DREAM's own wake-ups.
-fn otp_signal_count(actor: &Actor, sig: &SignalEnvelope) -> Option<u32> {
-    let count = match sig {
-        SignalEnvelope::Message { .. }
-        | SignalEnvelope::TracedMessage { .. }
-        | SignalEnvelope::ProcessInfoReply { .. }
-        // OTP's caller changes the tracee under its lock; no signal answers it.
-        | SignalEnvelope::TraceChanged
-        | SignalEnvelope::GarbageCollect { .. }
-        | SignalEnvelope::CheckProcessCode { .. }
-        | SignalEnvelope::CopyLiterals { .. }
-        // `erl_create_process` installs the token; `register/2` traces from the
-        // registering process.
-        | SignalEnvelope::InitSeqToken { .. }
-        | SignalEnvelope::ProcTrace { .. }
-        | SignalEnvelope::DirtyNifDone
-        | SignalEnvelope::PollHome => return None,
-        // The `erl_debugger` BIFs read a suspended target under its lock
-        // (`suspended_proc_lock`, erl_debugger.c), sending no signal.
-        SignalEnvelope::ProcessInfoRequest { arity, .. } if *arity == DEBUGGER_INSPECT_ASK => {
-            return None;
-        }
-        // `trace_info/2` is an RPC (`handle_rpc`) whose `trace_info_tracee` spends
-        // three reductions.
-        SignalEnvelope::ProcessInfoRequest { arity, .. } if *arity == TRACE_INFO_ASK => {
-            3 * SIG_REDS_CNT_FACTOR + 1
-        }
-        // `handle_process_info`'s own reductions are not counted.
-        SignalEnvelope::ProcessInfoRequest { .. } => 1,
-        // `process_display` is an RPC spending one reduction.
-        SignalEnvelope::DisplayBacktrace { .. } => SIG_REDS_CNT_FACTOR + 1,
-        // `handle_trace_clean_rpc` spends none.
-        SignalEnvelope::TraceClean { .. } => 1,
-        // An alias message converted in place (`handle_altact_msg`).
-        SignalEnvelope::AliasReply { .. } => 2,
-        // `ERTS_SIG_Q_OP_TRACE_CHANGE_STATE`, `ERTS_SIG_Q_OP_GROUP_LEADER`,
-        // `ERTS_SIG_Q_OP_LINK` and `ERTS_SIG_Q_OP_SYNC_SUSPEND`.
-        SignalEnvelope::SetTrace { .. }
-        | SignalEnvelope::SetGroupLeader { .. }
-        | SignalEnvelope::Link { .. }
-        | SignalEnvelope::RemoteLinked { .. }
-        | SignalEnvelope::Suspend(SuspendSignal::Sync { .. } | SuspendSignal::SuspendeeGone { .. }) => 1,
-        // Removing a link adds 4 (8 for a distributed one).
-        SignalEnvelope::Unlink { from, .. } => {
-            if actor.exec.links.contains(from) { 5 } else { 1 }
-        }
-        SignalEnvelope::RemoteUnlinked { .. } => 10,
-        // `ERTS_SIG_Q_OP_MONITOR` adds 2; a demonitor that finds its monitor 2.
-        SignalEnvelope::Monitor { .. }
-        | SignalEnvelope::Demonitor { .. }
-        | SignalEnvelope::Suspend(SuspendSignal::Monitor { .. } | SuspendSignal::Demonitor { .. }) => {
-            3
-        }
-        // `convert_to_down_message` adds 4.
-        SignalEnvelope::Down { .. } => 5,
-        // `handle_exit_signal` starts at 1.
-        SignalEnvelope::Exit { .. } | SignalEnvelope::RemoteExit { .. } | SignalEnvelope::AliasExit { .. } => {
-            2
-        }
-    };
-    Some(count)
 }
 
 /// A `process_info` request a target answers between its turns.

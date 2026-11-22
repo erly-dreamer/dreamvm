@@ -2338,14 +2338,9 @@ pub struct ActorColdExec {
     pub links: Vec<RawWord, OriginAlloc<Processes>>,
     pub cold_suspended: Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
     pub home: ExecutionHome,
-    /// OTP's signal-handling count (`cnt` in `erts_proc_sig_handle_incoming`,
-    /// erl_proc_sig_queue.c) of the non-message signals handled since the
-    /// process last ran, or `0` when none were. The next turn starts with
-    /// `cnt / 4 + 1` fewer reductions, as `erts_schedule` subtracts them.
-    pub signal_cnt: u32,
     /// What the collections run since the scheduler last billed them cost in
-    /// reductions ([`dreamvm_core_heap::gc_cost`]), for it to take from the
-    /// process's slice with `signal_cnt`'s charge.
+    /// reductions ([`dreamvm_core_heap::gc_cost`]), for the scheduler to take
+    /// from the process's slice.
     pub gc_reductions: u32,
 }
 
@@ -2628,7 +2623,6 @@ impl Actor {
                     saved_words: Vec::new_in(OriginAlloc::new()),
                     young_stack_watermark: 0,
                 }),
-                signal_cnt: 0,
                 gc_reductions: 0,
             },
         }
@@ -2688,7 +2682,6 @@ impl Actor {
                 links: Vec::new_in(OriginAlloc::new()),
                 cold_suspended: None,
                 home,
-                signal_cnt: 0,
                 gc_reductions: 0,
             },
         }
