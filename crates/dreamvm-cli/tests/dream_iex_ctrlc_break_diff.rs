@@ -296,7 +296,8 @@ def drain(t, until=None, stop_on_exit=False):
     got = b""; dl = time.time() + t
     while time.time() < dl:
         if time.time() - start > HARD_CAP: break
-        wait = 0.05 if (until is not None and until in got) else 0.1
+        matched = (until(got) if callable(until) else (until in got)) if until is not None else False
+        wait = 0.05 if matched else 0.1
         r,_,_ = select.select([fd], [], [], wait)
         if fd in r:
             try: ch = os.read(fd, 8192)
@@ -306,9 +307,12 @@ def drain(t, until=None, stop_on_exit=False):
             if not ch: break
             got += ch
         else:
-            if until is not None and until in got: break
+            if matched: break
             if stop_on_exit and not alive(): break
     return got
+def has_version_line(b):
+    i = b.find(b"Erlang (BEAM) emulator version ")
+    return i != -1 and b"\n" in b[i:]
 def kill():
     try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
     except OSError: pass
@@ -323,7 +327,7 @@ os.write(fd, b"\x03")
 drain(10.0, until=b"(d)istribution")
 # 'v': print the emulator version, returning to the shell.
 os.write(fd, b"v\r")
-vout = drain(10.0, until=b"Erlang (BEAM) emulator version ")
+vout = drain(10.0, until=has_version_line)
 # Clean shutdown: Ctrl+C then 'a' (abort) so no child is left running.
 try:
     os.write(fd, b"\x03"); drain(5.0, until=b"(d)istribution"); os.write(fd, b"a\r")

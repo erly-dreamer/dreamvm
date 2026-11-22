@@ -463,24 +463,41 @@ fn prepacked_archive_stamp(
     source: &Path,
     requested_policy: Option<OtpZipPolicy>,
 ) -> Option<(String, u64)> {
-    let meta = std::fs::metadata(source).ok()?;
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(source).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 {
         return None;
     }
-    let modified = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut len = 0u64;
+    loop {
+        let read = file.read(&mut buf).ok()?;
+        if read == 0 {
+            break;
+        }
+        len += read as u64;
+        hasher.update(&buf[..read]);
+    }
+    if len == 0 {
+        return None;
+    }
+    let digest = hasher.finalize();
+    let mut digest_hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(digest_hex, "{byte:02x}");
+    }
     let requested = requested_policy.map_or("auto", OtpZipPolicy::as_str);
     Some((
         format!(
-            "prepacked\n{script_hash:016x}\n{}\n{}\n{modified}\n{requested}\n",
+            "prepacked-v2\n{script_hash:016x}\n{}\n{len}\n{digest_hex}\n{requested}\n",
             source.display(),
-            meta.len()
         ),
-        meta.len(),
+        len,
     ))
 }
 

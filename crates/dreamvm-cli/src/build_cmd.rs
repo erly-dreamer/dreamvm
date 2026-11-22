@@ -1785,7 +1785,7 @@ fn generate_and_build(
     // Temporary builds share `<scratch_root>/cargo-target` under an exclusive
     // advisory lock held through artifact publication so compiled dependencies
     // persist across invocations without racing on the linked `dreamvm` binary.
-    if let Some(scratch_root) = crate_dir.scratch_root() {
+    let output = if let Some(scratch_root) = crate_dir.scratch_root() {
         let shared_target_dir = scratch_root.join("cargo-target");
         let _target_lock = acquire_shared_target_lock(scratch_root)?;
         let built_binary = run_cargo_build_in_target(
@@ -1799,6 +1799,7 @@ fn generate_and_build(
             .map(Path::to_path_buf)
             .unwrap_or_else(|| default_output_path(manifest_path, &built_binary));
         publish_artifact(&built_binary, &output)?;
+        output
     } else {
         let built_binary = run_cargo_build(crate_dir.path(), &target, options.locked)?;
         let output = options
@@ -1806,11 +1807,8 @@ fn generate_and_build(
             .map(Path::to_path_buf)
             .unwrap_or_else(|| default_output_path(manifest_path, &built_binary));
         publish_artifact(&built_binary, &output)?;
-    }
-    let output = options.output.map(Path::to_path_buf).unwrap_or_else(|| {
-        let suffix = std::env::consts::EXE_SUFFIX;
-        manifest_path.with_file_name(format!("dreamvm{suffix}"))
-    });
+        output
+    };
 
     // Tier-A lint warn hook (E6, docs/reference/native-lints.md): scan each
     // named native crate's source for the footgun catalog. Warn-only and
@@ -2387,6 +2385,7 @@ fn acquire_shared_target_lock(scratch_root: &Path) -> Result<SharedTargetLock, u
     let lock_path = scratch_root.join("cargo-target.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .write(true)
         .truncate(false)
         .open(&lock_path)
@@ -2397,8 +2396,7 @@ fn acquire_shared_target_lock(scratch_root: &Path) -> Result<SharedTargetLock, u
             );
             EXIT_BUILD_FAILED
         })?;
-    #[cfg(unix)]
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).map_err(|error| {
+    file.lock().map_err(|error| {
         eprintln!(
             "dreamvm build: cannot lock build cache {}: {error}",
             lock_path.display()

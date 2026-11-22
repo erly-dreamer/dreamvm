@@ -16,38 +16,27 @@ const TOP_LEVEL_FILES: &[&str] = &[
 const TOP_LEVEL_TREES_OR_FILES: &[&str] = &["mise.toml", "licenses", "crates"];
 
 /// Emit Cargo `rerun-if-changed` directives over the included DREAM and erly
-/// inputs while building a deterministic metadata stamp (`script_hash` plus the
-/// sorted list of `(archive_path, byte_len, mtime_secs, mtime_nanos)`).
-///
-/// Returns `Ok(None)` if any included file lacks a readable modification
-/// timestamp, forcing a safe repack.
+/// inputs while building a deterministic content stamp (`script_hash` plus the
+/// sorted list of `(archive_path, byte_len, sha256_hex)`).
 pub(crate) fn emit_source_rerun_and_stamp(
     script_hash: u64,
     dream_root: &Path,
     erly_root: &Path,
-) -> std::io::Result<Option<String>> {
+) -> std::io::Result<String> {
     let mut files = Vec::new();
     collect_workspace_inputs(dream_root, "dreamvm", true, &mut files)?;
     collect_workspace_inputs(erly_root, "erly", true, &mut files)?;
 
-    let mut stamp = format!("embedded-source-v1\n{script_hash:016x}\n");
+    let mut stamp = format!("embedded-source-v2\n{script_hash:016x}\n");
     for (archive_path, file) in files {
-        let meta = std::fs::metadata(&file)?;
-        let Ok(modified) = meta.modified() else {
-            return Ok(None);
-        };
-        let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH) else {
-            return Ok(None);
-        };
-        let _ = writeln!(
-            stamp,
-            "{archive_path}\t{}\t{}.{:09}",
-            meta.len(),
-            since_epoch.as_secs(),
-            since_epoch.subsec_nanos()
-        );
+        let (len, digest) = sha256_file(&file)?;
+        let _ = write!(stamp, "{archive_path}\t{len}\t");
+        for byte in digest {
+            let _ = write!(stamp, "{byte:02x}");
+        }
+        stamp.push('\n');
     }
-    Ok(Some(stamp))
+    Ok(stamp)
 }
 
 pub(crate) fn pack_source_workspaces(
@@ -167,6 +156,204 @@ fn sorted_dir(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
+fn sha256_file(path: &Path) -> std::io::Result<(u64, [u8; 32])> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256State::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        hasher.update(&buf[..read]);
+    }
+    Ok((total, hasher.finalize()))
+}
+
+struct Sha256State {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256State {
+    const H0: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::H0,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_bytes += input.len() as u64;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(input.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
+            self.buf_len += take;
+            input = &input[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        let (blocks, rest) = input.as_chunks::<64>();
+        for block in blocks {
+            self.compress(block);
+        }
+        if !rest.is_empty() {
+            self.buf[..rest.len()].copy_from_slice(rest);
+            self.buf_len = rest.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes * 8;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+
+        let mut out = [0u8; 32];
+        for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *slot = word.to_be_bytes();
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (word, bytes) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (&k, &word) in Self::K.iter().zip(&w) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +361,23 @@ mod tests {
     fn write_fixture(path: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(path.parent().expect("fixture parent")).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn sha256_state_matches_sha2_across_block_boundaries() {
+        use sha2::{Digest, Sha256};
+
+        for len in [0usize, 1, 3, 55, 56, 63, 64, 65, 119, 128, 1024, 20_000] {
+            let payload: Vec<u8> = (0..len)
+                .map(|idx| ((idx.wrapping_mul(31)).wrapping_add(7)) as u8)
+                .collect();
+            let mut state = Sha256State::new();
+            for chunk in payload.chunks(37) {
+                state.update(chunk);
+            }
+            let expected: [u8; 32] = Sha256::digest(&payload).into();
+            assert_eq!(state.finalize(), expected, "sha256 mismatch at len={len}");
+        }
     }
 
     #[test]
@@ -189,28 +393,32 @@ mod tests {
             );
         }
 
-        let first = emit_source_rerun_and_stamp(42, &dream, &erly)
-            .unwrap()
-            .expect("regular tempfiles expose mtimes");
-        let second = emit_source_rerun_and_stamp(42, &dream, &erly)
-            .unwrap()
-            .unwrap();
+        let first = emit_source_rerun_and_stamp(42, &dream, &erly).unwrap();
+        let second = emit_source_rerun_and_stamp(42, &dream, &erly).unwrap();
         assert_eq!(first, second);
         assert_ne!(
             first,
-            emit_source_rerun_and_stamp(43, &dream, &erly)
-                .unwrap()
-                .unwrap()
+            emit_source_rerun_and_stamp(43, &dream, &erly).unwrap()
         );
-        write_fixture(
-            &dream.join("crates/example/src/lib.rs"),
-            b"pub fn run() { let _ = 1; }\n",
-        );
+
+        // Equal-byte-length edit must still change the content-hashed stamp even
+        // within a coarse filesystem mtime tick or mtime-preserving copy.
+        let lib_rs = dream.join("crates/example/src/lib.rs");
+        let original_mtime = std::fs::metadata(&lib_rs).unwrap().modified().unwrap();
+        write_fixture(&lib_rs, b"pub fn bar() {}\n");
+        std::fs::File::options()
+            .write(true)
+            .open(&lib_rs)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        let same_len_edit = emit_source_rerun_and_stamp(42, &dream, &erly).unwrap();
+        assert_ne!(first, same_len_edit);
+
+        write_fixture(&lib_rs, b"pub fn run() { let _ = 1; }\n");
         assert_ne!(
-            first,
-            emit_source_rerun_and_stamp(42, &dream, &erly)
-                .unwrap()
-                .unwrap()
+            same_len_edit,
+            emit_source_rerun_and_stamp(42, &dream, &erly).unwrap()
         );
     }
 }

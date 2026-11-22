@@ -58,9 +58,8 @@ fn embed_source() {
         .unwrap_or_else(|error| {
             panic!("dreamvm-cli: failed to scan distributable runtime sources: {error}")
         });
-    if let Some(ref stamp) = want_stamp
-        && std::fs::metadata(&output).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
-        && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(stamp.as_str())
+    if std::fs::metadata(&output).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
     {
         return;
     }
@@ -69,11 +68,7 @@ fn embed_source() {
         panic!("dreamvm-cli: failed to package distributable runtime sources: {error}")
     });
     let changed = write_if_changed(&output, &bytes);
-    if let Some(stamp) = want_stamp {
-        write_if_changed(&stamp_out, stamp.as_bytes());
-    } else {
-        let _ = std::fs::remove_file(&stamp_out);
-    }
+    write_if_changed(&stamp_out, want_stamp.as_bytes());
     if changed {
         emit_size_note("embedded-source", &output);
     }
