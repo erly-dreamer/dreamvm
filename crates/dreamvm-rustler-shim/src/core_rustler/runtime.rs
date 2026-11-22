@@ -6,8 +6,7 @@ use core::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
-use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, Weak};
 
 use dreamvm_core_bif::nif_rustler_bridge::{
     DetachedArena, DetachedTermSlab, ResourceTableRef, with_nif_env,
@@ -1135,13 +1134,93 @@ pub enum DirtyResumeStatus<'call> {
     CallerDeadDiscarded,
 }
 
-/// Detach `args` from `ctx` on the scheduler thread and spawn a `DirtyCpu` or `DirtyIo`
-/// worker thread executing `nif_fn` over a worker-local `DetachedArena`. The worker
-/// hands its outcome to `complete`; the scheduler thread does not wait for it.
+type DirtyJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct DirtyPoolState {
+    queue: Mutex<VecDeque<DirtyJob>>,
+    ready: Condvar,
+}
+
+/// Persistent bounded worker thread pool for `DirtyCpu` and `DirtyIo` Rustler NIFs.
+/// Spawned lazily on first dirty NIF call so pure-BEAM workloads spawn `0` extra threads.
+struct DirtyWorkerPool {
+    state: Arc<DirtyPoolState>,
+}
+
+impl DirtyWorkerPool {
+    fn new(name_prefix: &'static str, workers: usize) -> Self {
+        let state = Arc::new(DirtyPoolState {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+        });
+        for idx in 0..workers {
+            let state_c = Arc::clone(&state);
+            std::thread::Builder::new()
+                .name(format!("{name_prefix}-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let mut q = state_c
+                                .queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            while q.is_empty() {
+                                q = state_c
+                                    .ready
+                                    .wait(q)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                            q.pop_front()
+                        };
+                        if let Some(job) = job {
+                            let _ = catch_unwind(AssertUnwindSafe(job));
+                        }
+                    }
+                })
+                .expect("spawning persistent dirty NIF worker thread succeeded");
+        }
+        Self { state }
+    }
+
+    fn submit(&self, job: DirtyJob) {
+        let mut q = self
+            .state
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.push_back(job);
+        drop(q);
+        self.state.ready.notify_one();
+    }
+}
+
+static DIRTY_CPU_POOL: OnceLock<DirtyWorkerPool> = OnceLock::new();
+static DIRTY_IO_POOL: OnceLock<DirtyWorkerPool> = OnceLock::new();
+
+fn dirty_worker_pool(flags: SchedulerFlags) -> &'static DirtyWorkerPool {
+    match flags {
+        SchedulerFlags::DirtyCpu => DIRTY_CPU_POOL.get_or_init(|| {
+            let workers = std::thread::available_parallelism()
+                .map(core::num::NonZeroUsize::get)
+                .unwrap_or(4)
+                .clamp(1, 64);
+            DirtyWorkerPool::new("dream-dirty-cpu", workers)
+        }),
+        SchedulerFlags::DirtyIo => {
+            DIRTY_IO_POOL.get_or_init(|| DirtyWorkerPool::new("dream-dirty-io", 16))
+        }
+        SchedulerFlags::Normal => panic!("spawn_dirty_core_nif requires DirtyCpu or DirtyIo"),
+    }
+}
+
+/// Detach `args` from `ctx` on the scheduler thread and submit `nif_fn` to the
+/// persistent bounded `DirtyCpu` or `DirtyIo` worker pool over a worker-local
+/// `DetachedArena`. The worker hands its outcome to `complete`; the scheduler
+/// thread does not wait for it.
 ///
 /// # Panics
 ///
-/// Panics if `flags` is `SchedulerFlags::Normal` or if OS thread creation fails.
+/// Panics if `flags` is `SchedulerFlags::Normal`.
 pub fn spawn_dirty_core_nif<'call, F, C>(
     flags: SchedulerFlags,
     ctx: &mut BifCtx<'call>,
@@ -1150,16 +1229,12 @@ pub fn spawn_dirty_core_nif<'call, F, C>(
     args: &[BifVal<'call>],
     nif_fn: F,
     complete: C,
-) -> JoinHandle<()>
+) -> bool
 where
     F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
     C: FnOnce(DirtyCoreNifOutcome) + Send + 'static,
 {
-    let thread_tag = match flags {
-        SchedulerFlags::DirtyCpu => "dream-dirty-cpu",
-        SchedulerFlags::DirtyIo => "dream-dirty-io",
-        SchedulerFlags::Normal => panic!("spawn_dirty_core_nif requires DirtyCpu or DirtyIo"),
-    };
+    let pool = dirty_worker_pool(flags);
 
     let detached_args: Result<Vec<DetachedTermSlab>, ()> = with_nif_env(
         ctx,
@@ -1184,138 +1259,133 @@ where
     );
 
     let domain = Arc::clone(domain);
-    std::thread::Builder::new()
-        .name(thread_tag.to_owned())
-        .spawn(move || {
-            let _caught = CaughtDispatch::new();
-            let Ok(arg_slabs) = detached_args else {
-                complete(DirtyCoreNifOutcome::BadArg);
-                return;
-            };
-            let outcome = with_core_resource_domain(&domain, || {
-                dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
-                    let mut worker_arena = DetachedArena::with_atoms_and_resources(
-                        Arc::clone(&domain.atoms),
-                        Arc::clone(&domain.table),
-                    );
-                    enum StagedDirtyResult {
-                        Return(dreamvm_core_bif::nif_rustler_bridge::SavedTerm),
-                        BadArg,
-                        RaiseAtom(u32, BifErr),
-                        RaiseTerm(dreamvm_core_bif::nif_rustler_bridge::SavedTerm),
-                        Panicked,
-                    }
-                    let staged = worker_arena.run(|bridge_env| {
-                        let holder = BridgeHolder { bridge: bridge_env };
-                        let frame = CoreEnvFrame {
-                            bridge: &holder,
-                            atoms: &domain.atoms,
-                            arc_pins: CoreArcPinArena::new(),
-                            ctx: RefCell::new(CoreCallContext {
-                                domain_id: domain.domain_id,
-                                caller_pid,
-                                is_dirty: true,
-                                domain: Some(domain.as_ref()),
-                                host: None,
-                                staging: None,
-                            }),
-                        };
-                        let env = Env(&frame);
-                        let mut terms = Vec::with_capacity(arg_slabs.len());
-                        for slab in &arg_slabs {
-                            let Ok(nif_t) = slab.copy_into_env(bridge_env) else {
-                                return StagedDirtyResult::BadArg;
-                            };
-                            terms.push(Term {
-                                env,
-                                raw: nif_t.raw(),
-                            });
-                        }
-                        let res = catch_unwind(AssertUnwindSafe(|| nif_fn(env, &terms)));
-                        match res {
-                            Ok(Ok(term)) => {
-                                if bridge_env.is_badarg_marked() {
-                                    StagedDirtyResult::BadArg
-                                } else {
-                                    match bridge_env.save(bridge_env.brand_raw(term.raw)) {
-                                        Ok(s) => StagedDirtyResult::Return(s),
-                                        Err(_) => StagedDirtyResult::BadArg,
-                                    }
-                                }
-                            }
-                            Ok(Err(Error::BadArg)) => StagedDirtyResult::BadArg,
-                            Ok(Err(Error::Atom(name))) => {
-                                if bridge_env.is_badarg_marked() {
-                                    StagedDirtyResult::BadArg
-                                } else {
-                                    match bridge_env.intern_atom(name) {
-                                        Ok(a) => match bridge_env.save(a.to_term(bridge_env)) {
-                                            Ok(s) => StagedDirtyResult::Return(s),
-                                            Err(_) => StagedDirtyResult::BadArg,
-                                        },
-                                        Err(_) => StagedDirtyResult::BadArg,
-                                    }
-                                }
-                            }
-                            Ok(Err(Error::Term(enc))) => {
-                                let payload = enc.encode(env);
-                                if bridge_env.is_badarg_marked() {
-                                    StagedDirtyResult::BadArg
-                                } else {
-                                    let tup =
-                                        holder.tuple2_raw(RawWord::atom(ATOM_ERROR), payload.raw);
-                                    match bridge_env.save(bridge_env.brand_raw(tup)) {
-                                        Ok(s) => StagedDirtyResult::Return(s),
-                                        Err(_) => StagedDirtyResult::BadArg,
-                                    }
-                                }
-                            }
-                            Ok(Err(Error::RaiseAtom(name))) => match bridge_env.intern_atom(name) {
-                                Ok(a) => StagedDirtyResult::RaiseAtom(
-                                    a.as_u32(),
-                                    map_raise_atom_to_bif_err(name),
-                                ),
-                                Err(_) => StagedDirtyResult::BadArg,
-                            },
-                            Ok(Err(Error::RaiseTerm(enc))) => {
-                                let payload = enc.encode(env);
-                                if bridge_env.is_badarg_marked() {
-                                    StagedDirtyResult::BadArg
-                                } else {
-                                    match bridge_env.save(bridge_env.brand_raw(payload.raw)) {
-                                        Ok(s) => StagedDirtyResult::RaiseTerm(s),
-                                        Err(_) => StagedDirtyResult::BadArg,
-                                    }
-                                }
-                            }
-                            Err(_) => StagedDirtyResult::Panicked,
-                        }
-                    });
-                    drop(arg_slabs);
-                    let out = match staged {
-                        StagedDirtyResult::Return(s) => match worker_arena.extract_detached(&s) {
-                            Ok(slab) => DirtyCoreNifOutcome::Return(slab),
-                            Err(_) => DirtyCoreNifOutcome::BadArg,
-                        },
-                        StagedDirtyResult::BadArg => DirtyCoreNifOutcome::BadArg,
-                        StagedDirtyResult::RaiseAtom(atom_id, err) => {
-                            DirtyCoreNifOutcome::RaiseAtom { atom_id, err }
-                        }
-                        StagedDirtyResult::RaiseTerm(s) => {
-                            match worker_arena.extract_detached(&s) {
-                                Ok(slab) => DirtyCoreNifOutcome::RaiseTerm(slab),
-                                Err(_) => DirtyCoreNifOutcome::BadArg,
-                            }
-                        }
-                        StagedDirtyResult::Panicked => DirtyCoreNifOutcome::Panicked,
+    pool.submit(Box::new(move || {
+        let _caught = CaughtDispatch::new();
+        let Ok(arg_slabs) = detached_args else {
+            complete(DirtyCoreNifOutcome::BadArg);
+            return;
+        };
+        let outcome = with_core_resource_domain(&domain, || {
+            dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
+                let mut worker_arena = DetachedArena::with_atoms_and_resources(
+                    Arc::clone(&domain.atoms),
+                    Arc::clone(&domain.table),
+                );
+                enum StagedDirtyResult {
+                    Return(dreamvm_core_bif::nif_rustler_bridge::SavedTerm),
+                    BadArg,
+                    RaiseAtom(u32, BifErr),
+                    RaiseTerm(dreamvm_core_bif::nif_rustler_bridge::SavedTerm),
+                    Panicked,
+                }
+                let staged = worker_arena.run(|bridge_env| {
+                    let holder = BridgeHolder { bridge: bridge_env };
+                    let frame = CoreEnvFrame {
+                        bridge: &holder,
+                        atoms: &domain.atoms,
+                        arc_pins: CoreArcPinArena::new(),
+                        ctx: RefCell::new(CoreCallContext {
+                            domain_id: domain.domain_id,
+                            caller_pid,
+                            is_dirty: true,
+                            domain: Some(domain.as_ref()),
+                            host: None,
+                            staging: None,
+                        }),
                     };
-                    worker_arena.clear();
-                    out
-                })
-            });
-            complete(outcome);
-        })
-        .expect("spawning dirty NIF worker thread succeeded")
+                    let env = Env(&frame);
+                    let mut terms = Vec::with_capacity(arg_slabs.len());
+                    for slab in &arg_slabs {
+                        let Ok(nif_t) = slab.copy_into_env(bridge_env) else {
+                            return StagedDirtyResult::BadArg;
+                        };
+                        terms.push(Term {
+                            env,
+                            raw: nif_t.raw(),
+                        });
+                    }
+                    let res = catch_unwind(AssertUnwindSafe(|| nif_fn(env, &terms)));
+                    match res {
+                        Ok(Ok(term)) => {
+                            if bridge_env.is_badarg_marked() {
+                                StagedDirtyResult::BadArg
+                            } else {
+                                match bridge_env.save(bridge_env.brand_raw(term.raw)) {
+                                    Ok(s) => StagedDirtyResult::Return(s),
+                                    Err(_) => StagedDirtyResult::BadArg,
+                                }
+                            }
+                        }
+                        Ok(Err(Error::BadArg)) => StagedDirtyResult::BadArg,
+                        Ok(Err(Error::Atom(name))) => {
+                            if bridge_env.is_badarg_marked() {
+                                StagedDirtyResult::BadArg
+                            } else {
+                                match bridge_env.intern_atom(name) {
+                                    Ok(a) => match bridge_env.save(a.to_term(bridge_env)) {
+                                        Ok(s) => StagedDirtyResult::Return(s),
+                                        Err(_) => StagedDirtyResult::BadArg,
+                                    },
+                                    Err(_) => StagedDirtyResult::BadArg,
+                                }
+                            }
+                        }
+                        Ok(Err(Error::Term(enc))) => {
+                            let payload = enc.encode(env);
+                            if bridge_env.is_badarg_marked() {
+                                StagedDirtyResult::BadArg
+                            } else {
+                                let tup = holder.tuple2_raw(RawWord::atom(ATOM_ERROR), payload.raw);
+                                match bridge_env.save(bridge_env.brand_raw(tup)) {
+                                    Ok(s) => StagedDirtyResult::Return(s),
+                                    Err(_) => StagedDirtyResult::BadArg,
+                                }
+                            }
+                        }
+                        Ok(Err(Error::RaiseAtom(name))) => match bridge_env.intern_atom(name) {
+                            Ok(a) => StagedDirtyResult::RaiseAtom(
+                                a.as_u32(),
+                                map_raise_atom_to_bif_err(name),
+                            ),
+                            Err(_) => StagedDirtyResult::BadArg,
+                        },
+                        Ok(Err(Error::RaiseTerm(enc))) => {
+                            let payload = enc.encode(env);
+                            if bridge_env.is_badarg_marked() {
+                                StagedDirtyResult::BadArg
+                            } else {
+                                match bridge_env.save(bridge_env.brand_raw(payload.raw)) {
+                                    Ok(s) => StagedDirtyResult::RaiseTerm(s),
+                                    Err(_) => StagedDirtyResult::BadArg,
+                                }
+                            }
+                        }
+                        Err(_) => StagedDirtyResult::Panicked,
+                    }
+                });
+                drop(arg_slabs);
+                let out = match staged {
+                    StagedDirtyResult::Return(s) => match worker_arena.extract_detached(&s) {
+                        Ok(slab) => DirtyCoreNifOutcome::Return(slab),
+                        Err(_) => DirtyCoreNifOutcome::BadArg,
+                    },
+                    StagedDirtyResult::BadArg => DirtyCoreNifOutcome::BadArg,
+                    StagedDirtyResult::RaiseAtom(atom_id, err) => {
+                        DirtyCoreNifOutcome::RaiseAtom { atom_id, err }
+                    }
+                    StagedDirtyResult::RaiseTerm(s) => match worker_arena.extract_detached(&s) {
+                        Ok(slab) => DirtyCoreNifOutcome::RaiseTerm(slab),
+                        Err(_) => DirtyCoreNifOutcome::BadArg,
+                    },
+                    StagedDirtyResult::Panicked => DirtyCoreNifOutcome::Panicked,
+                };
+                worker_arena.clear();
+                out
+            })
+        });
+        complete(outcome);
+    }));
+    true
 }
 
 /// Resume a completed [`DirtyCoreNifOutcome`] onto `ctx` if `caller_alive` is `true`,
@@ -1402,7 +1472,7 @@ where
     F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
 {
     let (sender, receiver) = std::sync::mpsc::channel();
-    let handle = spawn_dirty_core_nif(
+    let _ = spawn_dirty_core_nif(
         opts.flags,
         ctx,
         domain,
@@ -1414,7 +1484,6 @@ where
         },
     );
     let outcome = receiver.recv().unwrap_or(DirtyCoreNifOutcome::Panicked);
-    let _ = handle.join();
     resume_dirty_core_nif_on_caller(
         ctx,
         domain,

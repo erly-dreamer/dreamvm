@@ -468,9 +468,29 @@ impl ArmedSockets {
     }
 }
 
+const INTEREST_READ: u8 = 1 << 0;
+const INTEREST_WRITE: u8 = 1 << 1;
+
+const TLS_RECV_BUF_LEN: usize = 65_536;
+
+thread_local! {
+    static TLS_RECV_BUF: std::cell::RefCell<Box<[u8; TLS_RECV_BUF_LEN]>> =
+        std::cell::RefCell::new(
+            vec![0u8; TLS_RECV_BUF_LEN]
+                .into_boxed_slice()
+                .try_into()
+                .expect("TLS_RECV_BUF_LEN box"),
+        );
+}
+
 /// Safe nonblocking `socket2::Socket` wrapper stored in [`SharedColdResourceTable`].
 pub struct CoreSocketResource {
     inner: Mutex<Option<Socket>>,
+    /// Persistent duplicated descriptor polled by the reactor thread (`0` per-wakeup `dup`/`close`).
+    #[cfg(unix)]
+    poll_fd: Mutex<Option<Arc<std::os::fd::OwnedFd>>>,
+    /// Active reactor interest mask (`INTEREST_READ | INTEREST_WRITE`); avoids `selects` mutex on poll.
+    interest_bits: std::sync::atomic::AtomicU8,
     /// This socket's handle, set once the registry allocates it.
     id: std::sync::OnceLock<ColdHandleId>,
     armed: ArmedSockets,
@@ -509,8 +529,16 @@ impl CoreSocketResource {
     ) -> Self {
         let raw_fd = sock.as_raw_fd();
         let _ = sock.set_nonblocking(true);
+        #[cfg(unix)]
+        let poll_fd = sock
+            .try_clone()
+            .ok()
+            .map(|s| Arc::new(std::os::fd::OwnedFd::from(s)));
         Self {
             inner: Mutex::new(Some(sock)),
+            #[cfg(unix)]
+            poll_fd: Mutex::new(poll_fd),
+            interest_bits: std::sync::atomic::AtomicU8::new(0),
             id: std::sync::OnceLock::new(),
             armed,
             domain,
@@ -645,6 +673,15 @@ impl CoreSocketResource {
     /// Records whether this socket has a pending select, for the reactor.
     /// Called with the `selects` lock held, after each change to `selects`.
     fn sync_armed(&self, selects: &[CorePendingSelect]) {
+        let mut bits = 0u8;
+        for w in selects {
+            match w.interest {
+                CoreIoInterest::Read => bits |= INTEREST_READ,
+                CoreIoInterest::Write => bits |= INTEREST_WRITE,
+                CoreIoInterest::ReadWrite => bits |= INTEREST_READ | INTEREST_WRITE,
+            }
+        }
+        self.interest_bits.store(bits, Ordering::Release);
         let Some(&id) = self.id.get() else {
             return;
         };
@@ -661,6 +698,15 @@ impl CoreSocketResource {
     }
 
     fn close_and_take_waiters(&self) -> (bool, Vec<CorePendingSelect>, Vec<(RawWord, u64)>) {
+        self.interest_bits.store(0, Ordering::Release);
+        #[cfg(unix)]
+        let taken_poll_fd = {
+            let mut p_guard = self
+                .poll_fd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            p_guard.take()
+        };
         let taken = {
             let mut guard = self
                 .inner
@@ -697,6 +743,8 @@ impl CoreSocketResource {
         };
         let was_open = taken.is_some();
         self.decrement_open_once();
+        #[cfg(unix)]
+        drop(taken_poll_fd);
         self.release_descriptor(taken);
         (was_open, pending_selects, pending_monitors)
     }
@@ -721,7 +769,16 @@ impl CoreSocketResource {
 
 impl Drop for CoreSocketResource {
     fn drop(&mut self) {
+        self.interest_bits.store(0, Ordering::Release);
         self.decrement_open_once();
+        #[cfg(unix)]
+        {
+            let _ = self
+                .poll_fd
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+        }
         let taken = self
             .inner
             .get_mut()
@@ -1313,6 +1370,8 @@ fn run_core_socket_reactor(
     use rustix::event::{PollFd, PollFlags, poll};
 
     let mut drain_buf = [0u8; 64];
+    let mut watched: Vec<(ColdHandleId, Arc<std::os::fd::OwnedFd>, PollFlags)> = Vec::new();
+    let mut ready_events: Vec<(ColdHandleId, PollFlags)> = Vec::new();
     loop {
         if stop.load(Ordering::Acquire) {
             break;
@@ -1322,70 +1381,56 @@ fn run_core_socket_reactor(
             break;
         }
 
-        let watched: Vec<(ColdHandleId, std::os::fd::OwnedFd, PollFlags)> = {
+        watched.clear();
+        {
             let Some(reg) = weak_reg.upgrade() else {
                 break;
             };
-            let mut list = Vec::new();
             for id in reg.armed.ids() {
                 let Some(arc) = reg.get_socket(id) else {
                     reg.armed.remove(id);
                     continue;
                 };
-                let flags = {
-                    let s_guard = arc
-                        .selects
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let mut f = PollFlags::empty();
-                    for w in s_guard.iter() {
-                        match w.interest {
-                            CoreIoInterest::Read => f |= PollFlags::IN,
-                            CoreIoInterest::Write => f |= PollFlags::OUT,
-                            CoreIoInterest::ReadWrite => f |= PollFlags::IN | PollFlags::OUT,
-                        }
-                    }
-                    f
-                };
-                if flags.is_empty() {
+                let bits = arc.interest_bits.load(Ordering::Acquire);
+                if bits == 0 || arc.is_closed() {
                     continue;
                 }
-                let cloned = {
-                    let inner_guard = arc
-                        .inner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    inner_guard
-                        .as_ref()
-                        .and_then(|sock| sock.try_clone().ok())
-                        .map(std::os::fd::OwnedFd::from)
-                };
-                if let Some(fd) = cloned {
-                    list.push((id, fd, flags));
+                let mut flags = PollFlags::empty();
+                if (bits & INTEREST_READ) != 0 {
+                    flags |= PollFlags::IN;
+                }
+                if (bits & INTEREST_WRITE) != 0 {
+                    flags |= PollFlags::OUT;
+                }
+                let poll_fd = arc
+                    .poll_fd
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(fd) = poll_fd {
+                    watched.push((id, fd, flags));
                 }
             }
-            list
-        };
+        }
 
-        let ready_events: Vec<(ColdHandleId, PollFlags)> = {
+        ready_events.clear();
+        {
             let mut poll_fds = Vec::with_capacity(1 + watched.len());
             poll_fds.push(PollFd::new(&rx_fd, PollFlags::IN));
             for (_, fd, flags) in &watched {
-                poll_fds.push(PollFd::new(fd, *flags));
+                poll_fds.push(PollFd::new(fd.as_ref(), *flags));
             }
             let _ = poll(&mut poll_fds, None);
-            let mut ready = Vec::new();
             for (idx, (id, _, _)) in watched.iter().enumerate() {
                 if let Some(pfd) = poll_fds.get(idx + 1) {
                     let rev = pfd.revents();
                     if !rev.is_empty() {
-                        ready.push((*id, rev));
+                        ready_events.push((*id, rev));
                     }
                 }
             }
-            ready
-        };
-        drop(watched);
+        }
+        watched.clear();
 
         if ready_events.is_empty() || stop.load(Ordering::Acquire) {
             continue;
@@ -1393,7 +1438,7 @@ fn run_core_socket_reactor(
         let Some(reg) = weak_reg.upgrade() else {
             break;
         };
-        for (id, rev) in ready_events {
+        for &(id, rev) in &ready_events {
             let err_or_hup = rev.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL);
             let rd = err_or_hup || rev.contains(PollFlags::IN);
             let wr = err_or_hup || rev.contains(PollFlags::OUT);
@@ -2843,28 +2888,125 @@ pub fn cbif_prim_socket_send_4<'ctx, 'call, 'vm>(
     cbif_socket_send_common(env, args, true)
 }
 
-/// `prim_socket:nif_sendv/3` (`(SRef, IOV, Ref)`)
+/// `prim_socket:nif_sendv/3` (`(SRef, IOV, Ref)`) using vectored `writev` (`IoSlice`)
+/// without flattening borrowed binaries into a temporary `Vec<u8>`.
 pub fn cbif_prim_socket_nif_sendv_3<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(2)) else {
+        return cbif_prim_socket_nif_sendv_3_now(env, args);
+    };
+    queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
+        cbif_prim_socket_nif_sendv_3_now(env, args)
+    })
+}
+
+fn cbif_prim_socket_nif_sendv_3_now<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let [sock_v, iov_v, ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    // OTP's `enif_inspect_iovec` admits only a proper list of binaries.
-    let mut cur = iov_v.raw();
-    while let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) {
-        if read_bin_bytes(&env.ctx.heap, hd.raw()).is_none() {
-            cur = RawWord::atom(ATOM_FALSE);
-            break;
+    let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+        Ok(p) => p,
+        Err(ret) => return ret,
+    };
+    let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
+    res.counters.write_tries.fetch_add(1, Ordering::Relaxed);
+
+    let (send_res, total_len) = {
+        let read = turn_read_for(&env.ctx.heap);
+        let mut views = Vec::new();
+        let mut total_len = 0usize;
+        let mut cur = iov_v.raw();
+        let mut invalid_iov = false;
+        let mut elems = 0usize;
+        while let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) {
+            elems += 1;
+            if elems > MAX_INET_LIST_ELEMS {
+                return BifRet::err(BifErr::SystemLimit);
+            }
+            let Some(view) = read_binary(&read, read.brand(hd.raw())) else {
+                invalid_iov = true;
+                break;
+            };
+            let len = bin_view_slice(&view).len();
+            if total_len.saturating_add(len) > MAX_INET_IO_BYTES {
+                return BifRet::err(BifErr::SystemLimit);
+            }
+            total_len += len;
+            views.push(view);
+            cur = tl.raw();
         }
-        cur = tl.raw();
+        if invalid_iov || cur != RawWord::NIL {
+            return alloc_invalid_setopt(env.ctx, env.atoms, true, "iov");
+        }
+        let slices: Vec<io::IoSlice<'_>> = views
+            .iter()
+            .filter_map(|v| {
+                let s = bin_view_slice(v);
+                (!s.is_empty()).then(|| io::IoSlice::new(s))
+            })
+            .collect();
+        let guard = res
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sock) = guard.as_ref() else {
+            return alloc_error_atom(env.ctx, env.atoms, "closed");
+        };
+        let r = if slices.is_empty() {
+            sock.send(&[])
+        } else {
+            sock.send_vectored(&slices)
+        };
+        (r, total_len)
+    };
+
+    match send_res {
+        Ok(n) if n >= total_len => {
+            res.counters
+                .write_bytes
+                .fetch_add(n as u64, Ordering::Relaxed);
+            res.counters.write_packets.fetch_add(1, Ordering::Relaxed);
+            BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+        }
+        Ok(n) => {
+            res.counters
+                .write_bytes
+                .fetch_add(n as u64, Ordering::Relaxed);
+            if let Some(ref_id) = select_ref {
+                res.register_select(CorePendingSelect {
+                    caller_pid: env.self_pid,
+                    interest: CoreIoInterest::Write,
+                    select_ref: ref_id,
+                });
+                let reg = current_core_socket_registry();
+                reg.ensure_reactor();
+                reg.wake_reactor();
+                let written_w = alloc_u64_word(&mut env.ctx.heap, n as u64);
+                let sel = RawWord::atom(env.atoms.intern("select"));
+                let tup = alloc_tuple2_raw(env.ctx, sel, written_w);
+                BifRet::ok(env.ctx.brand_raw(tup))
+            } else {
+                res.counters.write_packets.fetch_add(1, Ordering::Relaxed);
+                let written_w = alloc_u64_word(&mut env.ctx.heap, n as u64);
+                alloc_ok_tuple(env.ctx, written_w)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => handle_socket_would_block(
+            env,
+            &res,
+            id,
+            CoreIoOp::Send,
+            CoreIoInterest::Write,
+            total_len,
+            select_ref,
+        ),
+        Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
     }
-    if cur != RawWord::NIL {
-        return alloc_invalid_setopt(env.ctx, env.atoms, true, "iov");
-    }
-    let flags_w = env.ctx.brand_raw(RawWord::small(0));
-    cbif_prim_socket_nif_send_4(env, &[*sock_v, *iov_v, flags_w, *ref_v])
 }
 
 fn cbif_socket_sendto_common<'ctx, 'call, 'vm>(
@@ -3322,68 +3464,93 @@ fn cbif_prim_socket_nif_recv_4_now<'ctx, 'call, 'vm>(
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
     res.counters.read_tries.fetch_add(1, Ordering::Relaxed);
 
-    let attempt = {
-        let guard = res
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(sock) = guard.as_ref() else {
-            return alloc_error_atom(env.ctx, env.atoms, "closed");
+    TLS_RECV_BUF.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let attempt = {
+            let guard = res
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(sock) = guard.as_ref() else {
+                return alloc_error_atom(env.ctx, env.atoms, "closed");
+            };
+            if res.socktype == libc::SOCK_STREAM {
+                read_stream_now(
+                    sock.as_raw_fd(),
+                    req_len,
+                    zero_plan,
+                    msg_flags,
+                    scratch.as_mut_slice(),
+                )
+            } else {
+                read_message_now(
+                    sock.as_raw_fd(),
+                    req_len,
+                    zero_plan.1,
+                    msg_flags,
+                    scratch.as_mut_slice(),
+                )
+            }
         };
-        if res.socktype == libc::SOCK_STREAM {
-            read_stream_now(sock.as_raw_fd(), req_len, zero_plan, msg_flags)
-        } else {
-            read_message_now(sock.as_raw_fd(), req_len, zero_plan.1, msg_flags)
-        }
-    };
-    match attempt {
-        ReadNow::Data(bytes) => {
-            res.counters
-                .read_bytes
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            res.counters.read_packets.fetch_add(1, Ordering::Relaxed);
-            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-            alloc_received(env, &res, select_ref, bin)
-        }
-        ReadNow::Error(reason, bytes) => alloc_recv_error(env, reason, &bytes),
-        ReadNow::WouldBlock(bytes) if poll => alloc_recv_partial(env, "timeout", &bytes),
-        ReadNow::WouldBlock(bytes) if select_ref.is_some() && !bytes.is_empty() => {
-            res.counters
-                .read_bytes
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            let ret = handle_socket_would_block(
+        match attempt {
+            ReadNow::InScratch(n) => {
+                res.counters
+                    .read_bytes
+                    .fetch_add(n as u64, Ordering::Relaxed);
+                res.counters.read_packets.fetch_add(1, Ordering::Relaxed);
+                let bin = alloc_binary_raw(&mut env.ctx.heap, &scratch[..n]);
+                alloc_received(env, &res, select_ref, bin)
+            }
+            ReadNow::Data(bytes) => {
+                res.counters
+                    .read_bytes
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                res.counters.read_packets.fetch_add(1, Ordering::Relaxed);
+                let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+                alloc_received(env, &res, select_ref, bin)
+            }
+            ReadNow::Error(reason, bytes) => alloc_recv_error(env, reason, &bytes),
+            ReadNow::WouldBlock(bytes) if poll => alloc_recv_partial(env, "timeout", &bytes),
+            ReadNow::WouldBlock(bytes) if select_ref.is_some() && !bytes.is_empty() => {
+                res.counters
+                    .read_bytes
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                let ret = handle_socket_would_block(
+                    env,
+                    &res,
+                    id,
+                    CoreIoOp::Recv,
+                    CoreIoInterest::Read,
+                    req_len - bytes.len(),
+                    select_ref,
+                );
+                if ret.is_cold_outcome() {
+                    return ret;
+                }
+                alloc_recv_partial(env, "select", &bytes)
+            }
+            ReadNow::WouldBlock(bytes) if !bytes.is_empty() => {
+                let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+                alloc_ok_tuple(env.ctx, bin)
+            }
+            ReadNow::WouldBlock(_) => handle_socket_would_block(
                 env,
                 &res,
                 id,
                 CoreIoOp::Recv,
                 CoreIoInterest::Read,
-                req_len - bytes.len(),
+                req_len,
                 select_ref,
-            );
-            if ret.is_cold_outcome() {
-                return ret;
-            }
-            alloc_recv_partial(env, "select", &bytes)
+            ),
         }
-        ReadNow::WouldBlock(bytes) if !bytes.is_empty() => {
-            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-            alloc_ok_tuple(env.ctx, bin)
-        }
-        ReadNow::WouldBlock(_) => handle_socket_would_block(
-            env,
-            &res,
-            id,
-            CoreIoOp::Recv,
-            CoreIoInterest::Read,
-            req_len,
-            select_ref,
-        ),
-    }
+    })
 }
 
 /// One nonblocking receive attempt; bytes already consumed travel with every
 /// outcome so a stream never loses data it read before blocking or failing.
 enum ReadNow {
+    /// Complete single-shot read stored in `&scratch[..n]` (`0` `Vec<u8>` allocs).
+    InScratch(usize),
     Data(Vec<u8>),
     Error(&'static str, Vec<u8>),
     WouldBlock(Vec<u8>),
@@ -3398,10 +3565,63 @@ fn read_stream_now(
     want: usize,
     (reads, size): (usize, usize),
     flags: nix::sys::socket::MsgFlags,
+    scratch: &mut [u8],
 ) -> ReadNow {
     let peek = flags.contains(nix::sys::socket::MsgFlags::MSG_PEEK);
+    let chunk_cap = DEFAULT_RECV_CHUNK_BYTES.min(scratch.len());
+    // Fast single-shot path (`0` Vec allocation on common recv / WouldBlock).
+    if want == 0 && reads == 1 && size <= chunk_cap {
+        return match nix::sys::socket::recv(fd, &mut scratch[..size], flags) {
+            Ok(0) => ReadNow::Error("closed", Vec::new()),
+            Ok(n) => ReadNow::InScratch(n),
+            Err(errno) => {
+                let e = io::Error::from_raw_os_error(errno as i32);
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    ReadNow::WouldBlock(Vec::new())
+                } else {
+                    ReadNow::Error(io_reason(&e), Vec::new())
+                }
+            }
+        };
+    }
+    if want > 0 && want <= chunk_cap {
+        match nix::sys::socket::recv(fd, &mut scratch[..want], flags) {
+            Ok(0) => return ReadNow::Error("closed", Vec::new()),
+            Ok(n) if n >= want || peek => return ReadNow::InScratch(n),
+            Ok(n) => {
+                let mut output = Vec::with_capacity(want);
+                output.extend_from_slice(&scratch[..n]);
+                loop {
+                    let take = (want - output.len()).min(chunk_cap);
+                    match nix::sys::socket::recv(fd, &mut scratch[..take], flags) {
+                        Ok(0) => return ReadNow::Error("closed", output),
+                        Ok(m) => {
+                            output.extend_from_slice(&scratch[..m]);
+                            if output.len() >= want || peek {
+                                return ReadNow::Data(output);
+                            }
+                        }
+                        Err(errno) => {
+                            let e = io::Error::from_raw_os_error(errno as i32);
+                            if e.kind() == io::ErrorKind::WouldBlock {
+                                return ReadNow::WouldBlock(output);
+                            }
+                            return ReadNow::Error(io_reason(&e), output);
+                        }
+                    }
+                }
+            }
+            Err(errno) => {
+                let e = io::Error::from_raw_os_error(errno as i32);
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    return ReadNow::WouldBlock(Vec::new());
+                }
+                return ReadNow::Error(io_reason(&e), Vec::new());
+            }
+        }
+    }
+
     let mut output = Vec::new();
-    let mut scratch = vec![0u8; if want == 0 { size } else { want }.min(DEFAULT_RECV_CHUNK_BYTES)];
     let mut recv_into = |output: &mut Vec<u8>, take: usize| -> Result<usize, io::Error> {
         let n = nix::sys::socket::recv(fd, &mut scratch[..take], flags)
             .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
@@ -3413,7 +3633,7 @@ fn read_stream_now(
         'reads: for _ in 0..reads {
             let mut remaining = size;
             while remaining > 0 {
-                let take = remaining.min(DEFAULT_RECV_CHUNK_BYTES);
+                let take = remaining.min(chunk_cap);
                 match recv_into(&mut output, take) {
                     Ok(0) => return closed(output),
                     Ok(n) => {
@@ -3435,7 +3655,7 @@ fn read_stream_now(
         return ReadNow::Data(output);
     }
     loop {
-        let take = (want - output.len()).min(DEFAULT_RECV_CHUNK_BYTES);
+        let take = (want - output.len()).min(chunk_cap);
         match recv_into(&mut output, take) {
             Ok(0) => return closed(output),
             Ok(_) if output.len() >= want || peek => return ReadNow::Data(output),
@@ -3452,8 +3672,23 @@ fn read_message_now(
     want: usize,
     default_size: usize,
     flags: nix::sys::socket::MsgFlags,
+    scratch: &mut [u8],
 ) -> ReadNow {
-    let mut output = vec![0u8; if want == 0 { default_size } else { want }];
+    let cap = if want == 0 { default_size } else { want };
+    if cap <= scratch.len() {
+        return match nix::sys::socket::recv(fd, &mut scratch[..cap], flags) {
+            Ok(n) => ReadNow::InScratch(n.min(cap)),
+            Err(errno) => {
+                let e = io::Error::from_raw_os_error(errno as i32);
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    ReadNow::WouldBlock(Vec::new())
+                } else {
+                    ReadNow::Error(io_reason(&e), Vec::new())
+                }
+            }
+        };
+    }
+    let mut output = vec![0u8; cap];
     match nix::sys::socket::recv(fd, &mut output, flags) {
         Ok(n) => {
             // MSG_TRUNC may report the original length; keep initialized bytes.
@@ -3554,48 +3789,79 @@ fn cbif_prim_socket_nif_recvfrom_safe_4_now<'ctx, 'call, 'vm>(
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
     res.counters.read_tries.fetch_add(1, Ordering::Relaxed);
 
-    let mut buf = vec![0u8; cap];
-    let recv_res = {
-        let guard = res
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(sock) = guard.as_ref() else {
-            return alloc_error_atom(env.ctx, env.atoms, "closed");
+    let mut finish_recvfrom =
+        |recv_res: Option<io::Result<crate::raw_sockopt::ReceivedMessage>>,
+         buf: &[u8]|
+         -> BifRet<'call> {
+            let Some(recv_res) = recv_res else {
+                return alloc_error_atom(env.ctx, env.atoms, "closed");
+            };
+            match recv_res {
+                Ok(message) => {
+                    // MSG_TRUNC may report the original length; keep initialized bytes.
+                    let n = message.count.min(buf.len());
+                    res.counters
+                        .read_bytes
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                    res.counters.read_packets.fetch_add(1, Ordering::Relaxed);
+                    let bin = alloc_binary_raw(&mut env.ctx.heap, &buf[..n]);
+                    let src_w = ancillary::alloc_native_sockaddr(env, &message.address);
+                    let pair = alloc_tuple2_raw(env.ctx, src_w, bin);
+                    alloc_received(env, &res, select_ref, pair)
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && atom_eq(env.atoms, ref_v.raw(), "zero") =>
+                {
+                    BifRet::ok(
+                        env.ctx
+                            .brand_raw(RawWord::atom(env.atoms.intern("timeout"))),
+                    )
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => handle_socket_would_block(
+                    env,
+                    &res,
+                    id,
+                    CoreIoOp::RecvFrom,
+                    CoreIoInterest::Read,
+                    req_len,
+                    select_ref,
+                ),
+                Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
+            }
         };
-        crate::raw_sockopt::recvmsg_ordinal(sock.as_raw_fd(), &mut buf, 0, flags)
-    };
-    match recv_res {
-        Ok(message) => {
-            // MSG_TRUNC may report the original length; keep initialized bytes.
-            let n = message.count.min(buf.len());
-            res.counters
-                .read_bytes
-                .fetch_add(n as u64, Ordering::Relaxed);
-            res.counters.read_packets.fetch_add(1, Ordering::Relaxed);
-            let bin = alloc_binary_raw(&mut env.ctx.heap, &buf[..n]);
-            let src_w = ancillary::alloc_native_sockaddr(env, &message.address);
-            let pair = alloc_tuple2_raw(env.ctx, src_w, bin);
-            alloc_received(env, &res, select_ref, pair)
-        }
-        Err(e)
-            if e.kind() == io::ErrorKind::WouldBlock && atom_eq(env.atoms, ref_v.raw(), "zero") =>
-        {
-            BifRet::ok(
-                env.ctx
-                    .brand_raw(RawWord::atom(env.atoms.intern("timeout"))),
-            )
-        }
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => handle_socket_would_block(
-            env,
-            &res,
-            id,
-            CoreIoOp::RecvFrom,
-            CoreIoInterest::Read,
-            req_len,
-            select_ref,
-        ),
-        Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
+
+    if cap <= TLS_RECV_BUF_LEN {
+        TLS_RECV_BUF.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let recv_res = {
+                let guard = res
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.as_ref().map(|sock| {
+                    crate::raw_sockopt::recvmsg_ordinal(
+                        sock.as_raw_fd(),
+                        &mut scratch[..cap],
+                        0,
+                        flags,
+                    )
+                })
+            };
+            finish_recvfrom(recv_res, &scratch[..cap])
+        })
+    } else {
+        let mut buf = vec![0u8; cap];
+        let recv_res = {
+            let guard = res
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_ref().map(|sock| {
+                crate::raw_sockopt::recvmsg_ordinal(sock.as_raw_fd(), &mut buf, 0, flags)
+            })
+        };
+        finish_recvfrom(recv_res, &buf)
     }
 }
 
