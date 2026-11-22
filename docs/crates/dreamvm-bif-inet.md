@@ -29,10 +29,12 @@ TLS runs as OTP's `ssl.beam` bytecode over this crate's sockets and
 lives in `dreamvm-distribution`. VM composition roots install a per-VM
 `CoreSocketRegistry` into `CoreBifEnv`, give it a process liveness query
 (`set_process_liveness`, so control passed to a dead process closes the socket
-as in OTP) and a raw-file descriptor source (`set_file_descriptor_source`, for
-`socket:sendfile`), query host resolver configuration via
-`resolver_identity()` (`ResolverIdentity`), and retain static BIF registrations
-via `dreamvm_bif_inet::core_bif_link_anchor()`.
+as in OTP) and a sendfile source lookup (`set_sendfile_source_lookup`, for
+`socket:sendfile` over both host descriptors and immutable bundled archive
+bytes; see [Embedded asset sendfile](../design/embedded-asset-sendfile.md)),
+query host resolver configuration via `resolver_identity()`
+(`ResolverIdentity`), and retain static BIF registrations via
+`dreamvm_bif_inet::core_bif_link_anchor()`.
 
 ## Architecture and module layout
 

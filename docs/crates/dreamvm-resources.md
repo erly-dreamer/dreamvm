@@ -61,13 +61,14 @@ The crate has two related jobs:
 - provide low-level queues, registries, counters, and policy stores whose
   producers and consumers live in different higher-level crates.
 
-`sendfile_duplication` transports one admitted writer's actual file resource
-and the existing bounded blocking task result as an owned `std::fs::File`.
-It owns neither the socket writer nor file operations. The issuing wait owns
-cooperative cancellation; an abandoned result retires its duplicated file
-through ordinary drop. The socket provider must retain and revalidate its
-exact writer reservation before publication. A Unix consumer converts to its
-descriptor type only where needed.
+`sendfile_source` defines `SendfileSource` (`OsFd(OwnedFd)` or
+`ImmutableBytes(Arc<[u8]>)`), `SendfileSourceLookup`, and the `12`-byte
+immutable handle token used by `dreamvm-bif-file`, `dreamvm-bif-inet`, and
+`dreamvm-port` so `file:sendfile/2,5` and `socket:sendfile/5` transfer both host
+descriptors and immutable bundled archive assets without introducing a
+file/socket dependency cycle. The enum contains no socket, resource registry, or
+direct I/O implementation, and dropping a retained source releases its
+duplicated descriptor or shared byte slice cleanly.
 
 `net_ticktime` is one such shared queue. It carries no socket or scheduler:
 the BIF and native-host surfaces publish requests, while the node coordinator

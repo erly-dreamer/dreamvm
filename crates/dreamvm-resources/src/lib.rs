@@ -56,6 +56,7 @@ mod owner_grant;
 pub mod owner_grant;
 #[doc(hidden)]
 pub mod process_exit;
+pub mod sendfile_source;
 pub mod vm_services;
 pub mod vm_settings;
 
@@ -79,6 +80,10 @@ pub use native_registration::{
 #[doc(hidden)]
 pub use nif_resource::load_count;
 pub use nif_resource::{NifResource, ResourceTypeInfo, resource_info_all, resource_info_one};
+pub use sendfile_source::{
+    IMMUTABLE_SENDFILE_HANDLE_MAGIC, SendfileSource, SendfileSourceLookup,
+    decode_immutable_sendfile_handle, encode_immutable_sendfile_handle,
+};
 
 /// Typed, reference-counted resource handle backed by `ColdResourceTable`.
 pub type Resource<T> = CoreResource<T>;

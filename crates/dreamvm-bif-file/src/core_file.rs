@@ -219,9 +219,17 @@ struct CoreOpenModes {
     skip_type_check: bool,
 }
 
+/// Underlying storage of an open [`CoreFileResource`].
+enum CoreFileBacking {
+    /// Host OS file descriptor.
+    Host(File),
+    /// Shared immutable bytes from an embedded runtime or application archive.
+    Immutable(std::io::Cursor<Arc<[u8]>>),
+}
+
 /// Safe open-file handle stored in [`SharedColdResourceTable`].
 pub struct CoreFileResource {
-    inner: Mutex<Option<File>>,
+    inner: Mutex<Option<CoreFileBacking>>,
     closed: AtomicBool,
     owner_pid: RawWord,
     open_count: Arc<AtomicU64>,
@@ -233,14 +241,14 @@ pub struct CoreFileResource {
 
 impl CoreFileResource {
     fn new(
-        file: File,
+        backing: CoreFileBacking,
         owner_pid: RawWord,
         open_count: Arc<AtomicU64>,
         read_access: bool,
         write_access: bool,
     ) -> Self {
         Self {
-            inner: Mutex::new(Some(file)),
+            inner: Mutex::new(Some(backing)),
             closed: AtomicBool::new(false),
             owner_pid,
             open_count,
@@ -398,10 +406,25 @@ impl CoreFileRegistry {
         read_access: bool,
         write_access: bool,
     ) -> ColdRef {
+        self.insert_backing(
+            CoreFileBacking::Host(file),
+            owner_pid,
+            read_access,
+            write_access,
+        )
+    }
+
+    fn insert_backing(
+        &self,
+        backing: CoreFileBacking,
+        owner_pid: RawWord,
+        read_access: bool,
+        write_access: bool,
+    ) -> ColdRef {
         self.open_count.fetch_add(1, Ordering::Relaxed);
         self.total_opened.fetch_add(1, Ordering::Relaxed);
         let res = Arc::new(CoreFileResource::new(
-            file,
+            backing,
             owner_pid,
             Arc::clone(&self.open_count),
             read_access,
@@ -418,8 +441,9 @@ impl CoreFileRegistry {
         cold
     }
 
-    /// Duplicates the descriptor of the open file `id` names, for a socket
-    /// `sendfile`. The duplicate stays valid after the file itself closes.
+    /// Duplicates the descriptor of the open host file `id` names, for a socket
+    /// `sendfile`. Returns `None` for closed or non-host backings; prefer
+    /// [`Self::duplicate_sendfile_source`] so immutable archive files transfer too.
     #[must_use]
     pub fn duplicate_descriptor(&self, id: ColdHandleId) -> Option<std::os::fd::OwnedFd> {
         let file = self.get_file(id)?;
@@ -427,11 +451,36 @@ impl CoreFileRegistry {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .as_ref()?
-            .try_clone()
-            .ok()
-            .map(std::os::fd::OwnedFd::from)
+        match guard.as_ref()? {
+            CoreFileBacking::Host(f) => f.try_clone().ok().map(std::os::fd::OwnedFd::from),
+            CoreFileBacking::Immutable(_) => None,
+        }
+    }
+
+    /// Selects a [`dreamvm_resources::SendfileSource`] for the open file `id`
+    /// names: either a duplicated OS file descriptor or cloned shared immutable
+    /// archive bytes. Both survive closing the original file handle.
+    #[must_use]
+    pub fn duplicate_sendfile_source(
+        &self,
+        id: ColdHandleId,
+    ) -> Option<dreamvm_resources::SendfileSource> {
+        let file = self.get_file(id)?;
+        let guard = file
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref()? {
+            #[cfg(unix)]
+            CoreFileBacking::Host(f) => f.try_clone().ok().map(|dup| {
+                dreamvm_resources::SendfileSource::OsFd(std::os::fd::OwnedFd::from(dup))
+            }),
+            #[cfg(not(unix))]
+            CoreFileBacking::Host(_) => None,
+            CoreFileBacking::Immutable(cursor) => Some(
+                dreamvm_resources::SendfileSource::ImmutableBytes(Arc::clone(cursor.get_ref())),
+            ),
+        }
     }
 
     fn get_file(&self, id: ColdHandleId) -> Option<Arc<CoreFileResource>> {
@@ -1183,61 +1232,50 @@ fn list_dir_with_virtual(path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
     fs_ops::list_dir(path)
 }
 
-fn open_os_file(path: &Path, modes: CoreOpenModes) -> Result<File, PosixError> {
+fn open_file_backing(path: &Path, modes: CoreOpenModes) -> Result<CoreFileBacking, PosixError> {
     if path.as_os_str().is_empty() {
         return Err(PosixError::Enoent);
     }
     let hooks = current_core_file_registry().virtual_hooks();
     if hooks.owns.as_ref().is_some_and(|owns| owns(path)) {
         if modes.write || modes.append || modes.exclusive {
-            return Err(PosixError::Erofs);
+            return Err(PosixError::Eacces);
         }
-        if hooks
-            .stat_file
-            .as_ref()
-            .and_then(|sf| sf(path))
-            .is_some_and(|(_, is_dir, _)| is_dir)
-        {
-            return Err(PosixError::Eisdir);
-        }
-        if let Some(mf) = &hooks.materialize_file {
-            match mf(path) {
-                Ok(Some(mat_path)) => return open_os_file_direct(&mat_path, modes),
-                Ok(None) => return Err(PosixError::Enoent),
-                Err(e) => return Err(io_error_to_posix(&e)),
+        let Some((_size, is_dir, _mode)) = hooks.stat_file.as_ref().and_then(|sf| sf(path)) else {
+            return Err(PosixError::Enoent);
+        };
+        if is_dir {
+            if !modes.directory && !modes.skip_type_check {
+                return Err(PosixError::Eisdir);
             }
+            return Err(PosixError::Enotsup);
         }
-        return Err(PosixError::Enoent);
+        if modes.directory {
+            return Err(PosixError::Enotdir);
+        }
+        let Some(bytes) = hooks.read_file.as_ref().and_then(|rf| rf(path)) else {
+            return Err(PosixError::Enoent);
+        };
+        return Ok(CoreFileBacking::Immutable(std::io::Cursor::new(Arc::from(
+            bytes,
+        ))));
     }
-    if let Ok(file) = open_os_file_direct(path, modes) {
-        return Ok(file);
-    }
-    if !modes.write
-        && !modes.append
-        && !modes.exclusive
-        && !modes.directory
-        && let Some(rf) = &hooks.read_file
-        && let Some(bytes) = rf(path)
-        && let Some(file) = materialize_bytes_temp_file(&bytes)
-    {
-        return Ok(file);
-    }
-    open_os_file_direct(path, modes)
-}
-
-fn materialize_bytes_temp_file(bytes: &[u8]) -> Option<File> {
-    #[cfg(target_os = "linux")]
-    {
-        let fd = rustix::fs::memfd_create(c"dream-vfile", rustix::fs::MemfdFlags::CLOEXEC).ok()?;
-        let mut f = File::from(fd);
-        f.write_all(bytes).ok()?;
-        f.seek(SeekFrom::Start(0)).ok()?;
-        Some(f)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = bytes;
-        None
+    match open_os_file_direct(path, modes) {
+        Ok(file) => Ok(CoreFileBacking::Host(file)),
+        Err(host_err) => {
+            if !modes.write
+                && !modes.append
+                && !modes.exclusive
+                && !modes.directory
+                && let Some(rf) = &hooks.read_file
+                && let Some(bytes) = rf(path)
+            {
+                return Ok(CoreFileBacking::Immutable(std::io::Cursor::new(Arc::from(
+                    bytes,
+                ))));
+            }
+            Err(host_err)
+        }
     }
 }
 
@@ -1456,7 +1494,7 @@ fn do_read_handle(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = guard.as_mut() else {
+    let Some(backing) = guard.as_mut() else {
         return Err(PosixError::Einval);
     };
     // `read_nif_impl` and `pread_nif_impl` answer `eof` when no byte was read,
@@ -1473,7 +1511,11 @@ fn do_read_handle(
         let Some(dst) = chunk.get_mut(..want) else {
             break;
         };
-        match file.read(dst) {
+        let r = match backing {
+            CoreFileBacking::Host(file) => file.read(dst),
+            CoreFileBacking::Immutable(cursor) => cursor.read(dst),
+        };
+        match r {
             Ok(0) => break,
             Ok(n) => {
                 if let Some(got) = dst.get(..n) {
@@ -1516,8 +1558,11 @@ fn do_write_handle(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = guard.as_mut() else {
+    let Some(backing) = guard.as_mut() else {
         return Err(PosixError::Einval);
+    };
+    let CoreFileBacking::Host(file) = backing else {
+        return Err(PosixError::Ebadf);
     };
     let mut written = 0usize;
     while written < data.len() {
@@ -1560,7 +1605,7 @@ fn do_pread_handle(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = guard.as_ref() else {
+    let Some(backing) = guard.as_ref() else {
         return Err(PosixError::Einval);
     };
     // `read_nif_impl` and `pread_nif_impl` answer `eof` when no byte was read,
@@ -1569,32 +1614,55 @@ fn do_pread_handle(
         res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
         return Ok(None);
     }
-    let mut buf = vec![0u8; size];
-    let mut total = 0usize;
-    while total < size {
-        let Some(slice) = buf.get_mut(total..) else {
-            break;
-        };
-        #[cfg(unix)]
-        let r = file.read_at(slice, offset.saturating_add(total as u64));
-        #[cfg(not(unix))]
-        let r = Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
-        match r {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(io_error_to_posix(&e)),
+    match backing {
+        CoreFileBacking::Host(file) => {
+            let mut buf = vec![0u8; size];
+            let mut total = 0usize;
+            while total < size {
+                let Some(slice) = buf.get_mut(total..) else {
+                    break;
+                };
+                #[cfg(unix)]
+                let r = file.read_at(slice, offset.saturating_add(total as u64));
+                #[cfg(not(unix))]
+                let r = Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+                match r {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(io_error_to_posix(&e)),
+                }
+            }
+            res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
+            if total == 0 {
+                Ok(None)
+            } else {
+                buf.truncate(total);
+                res.counters
+                    .bytes_read
+                    .fetch_add(total as u64, Ordering::Relaxed);
+                Ok(Some(buf))
+            }
         }
-    }
-    res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
-    if total == 0 {
-        Ok(None)
-    } else {
-        buf.truncate(total);
-        res.counters
-            .bytes_read
-            .fetch_add(total as u64, Ordering::Relaxed);
-        Ok(Some(buf))
+        CoreFileBacking::Immutable(cursor) => {
+            res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
+            let bytes = cursor.get_ref();
+            let Some(start) = usize::try_from(offset).ok() else {
+                return Ok(None);
+            };
+            let Some(avail) = bytes.get(start..) else {
+                return Ok(None);
+            };
+            let take = avail.len().min(size);
+            if take == 0 {
+                Ok(None)
+            } else {
+                res.counters
+                    .bytes_read
+                    .fetch_add(take as u64, Ordering::Relaxed);
+                Ok(Some(avail[..take].to_vec()))
+            }
+        }
     }
 }
 
@@ -1620,8 +1688,11 @@ fn do_pwrite_handle(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = guard.as_ref() else {
+    let Some(backing) = guard.as_ref() else {
         return Err(PosixError::Einval);
+    };
+    let CoreFileBacking::Host(file) = backing else {
+        return Err(PosixError::Ebadf);
     };
     let mut written = 0usize;
     while written < data.len() {
@@ -1677,10 +1748,10 @@ fn cbif_prim_file_open_common<'ctx, 'call, 'vm>(
         }
         Err(e) => return BifRet::err(e),
     };
-    match open_os_file(&path, modes) {
-        Ok(file) => {
+    match open_file_backing(&path, modes) {
+        Ok(backing) => {
             let reg = current_core_file_registry();
-            let cold = reg.insert_file(file, env.self_pid, modes.read, modes.write);
+            let cold = reg.insert_backing(backing, env.self_pid, modes.read, modes.write);
             let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
             if native_binary_only {
                 alloc_ok_tuple(env.ctx, handle_w)
@@ -1802,7 +1873,7 @@ pub fn cbif_prim_file_read_line_1<'ctx, 'call, 'vm>(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = guard.as_mut() else {
+    let Some(backing) = guard.as_mut() else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
     let mut line = Vec::new();
@@ -1811,7 +1882,11 @@ pub fn cbif_prim_file_read_line_1<'ctx, 'call, 'vm>(
         if line.len() >= MAX_FILE_IO_BYTES {
             return BifRet::err(BifErr::SystemLimit);
         }
-        match file.read(&mut byte) {
+        let r = match backing {
+            CoreFileBacking::Host(file) => file.read(&mut byte),
+            CoreFileBacking::Immutable(cursor) => cursor.read(&mut byte),
+        };
+        match r {
             Ok(0) => break,
             Ok(_) => {
                 line.push(byte[0]);
@@ -2037,10 +2112,14 @@ fn do_seek(res: &CoreFileResource, mark: SeekFrom) -> Result<u64, PosixError> {
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = guard.as_mut() else {
+    let Some(backing) = guard.as_mut() else {
         return Err(PosixError::Einval);
     };
-    file.seek(mark).map_err(|e| io_error_to_posix(&e))
+    let r = match backing {
+        CoreFileBacking::Host(file) => file.seek(mark),
+        CoreFileBacking::Immutable(cursor) => cursor.seek(mark),
+    };
+    r.map_err(|e| io_error_to_posix(&e))
 }
 
 /// `prim_file:seek_nif/3`
@@ -2153,13 +2232,18 @@ pub fn cbif_prim_file_sync_nif_2<'ctx, 'call, 'vm>(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = guard.as_ref() else {
+    let Some(backing) = guard.as_ref() else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
-    let r = if data_only == 0 {
-        file.sync_all()
-    } else {
-        file.sync_data()
+    let r = match backing {
+        CoreFileBacking::Host(file) => {
+            if data_only == 0 {
+                file.sync_all()
+            } else {
+                file.sync_data()
+            }
+        }
+        CoreFileBacking::Immutable(_) => Ok(()),
     };
     match r {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
@@ -2203,16 +2287,19 @@ pub fn cbif_prim_file_truncate_1<'ctx, 'call, 'vm>(
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
-    if !res.write_access {
-        return alloc_error_atom(env.ctx, env.atoms, "eacces");
-    }
     let mut guard = res
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = guard.as_mut() else {
+    let Some(backing) = guard.as_mut() else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
+    let CoreFileBacking::Host(file) = backing else {
+        return alloc_error_atom(env.ctx, env.atoms, "ebadf");
+    };
+    if !res.write_access {
+        return alloc_error_atom(env.ctx, env.atoms, "eacces");
+    }
     let pos = match file.stream_position() {
         Ok(p) => p,
         Err(e) => return alloc_posix_error(env.ctx, env.atoms, io_error_to_posix(&e)),
@@ -2251,8 +2338,11 @@ pub fn cbif_prim_file_allocate_3<'ctx, 'call, 'vm>(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = guard.as_ref() else {
+    let Some(backing) = guard.as_ref() else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
+    };
+    let CoreFileBacking::Host(file) = backing else {
+        return alloc_error_atom(env.ctx, env.atoms, "enotsup");
     };
     #[cfg(target_os = "linux")]
     {
@@ -2300,25 +2390,33 @@ pub fn cbif_prim_file_advise_4<'ctx, 'call, 'vm>(
     let Some(adv_name) = atom_name_owned(env.atoms, adv_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    #[cfg(target_os = "linux")]
-    let advice = match adv_name.as_str() {
-        "normal" => rustix::fs::Advice::Normal,
-        "random" => rustix::fs::Advice::Random,
-        "sequential" => rustix::fs::Advice::Sequential,
-        "will_need" => rustix::fs::Advice::WillNeed,
-        "dont_need" => rustix::fs::Advice::DontNeed,
-        "no_reuse" => rustix::fs::Advice::NoReuse,
-        _ => return alloc_error_atom(env.ctx, env.atoms, "einval"),
-    };
+    if !matches!(
+        adv_name.as_str(),
+        "normal" | "random" | "sequential" | "will_need" | "dont_need" | "no_reuse"
+    ) {
+        return alloc_error_atom(env.ctx, env.atoms, "einval");
+    }
     let guard = res
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = guard.as_ref() else {
+    let Some(backing) = guard.as_ref() else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
+    };
+    let CoreFileBacking::Host(file) = backing else {
+        return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
     };
     #[cfg(target_os = "linux")]
     {
+        let advice = match adv_name.as_str() {
+            "normal" => rustix::fs::Advice::Normal,
+            "random" => rustix::fs::Advice::Random,
+            "sequential" => rustix::fs::Advice::Sequential,
+            "will_need" => rustix::fs::Advice::WillNeed,
+            "dont_need" => rustix::fs::Advice::DontNeed,
+            "no_reuse" => rustix::fs::Advice::NoReuse,
+            _ => unreachable!("advice validated above"),
+        };
         match rustix::fs::fadvise(
             file,
             off as u64,
@@ -2355,8 +2453,11 @@ pub fn cbif_prim_file_read_handle_info_nif_1<'ctx, 'call, 'vm>(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = guard.as_ref() else {
+    let Some(backing) = guard.as_ref() else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
+    };
+    let CoreFileBacking::Host(file) = backing else {
+        return alloc_error_atom(env.ctx, env.atoms, "enotsup");
     };
     match fs_ops::read_handle_info(file, FileTimeFormat::Posix) {
         Ok(info) => {
@@ -2375,7 +2476,7 @@ pub fn cbif_prim_file_get_handle_1<'ctx, 'call, 'vm>(
     let [fd_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
@@ -2383,22 +2484,31 @@ pub fn cbif_prim_file_get_handle_1<'ctx, 'call, 'vm>(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(file) = guard.as_ref() else {
+    let Some(backing) = guard.as_ref() else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        // `efile_get_handle` answers the descriptor's bytes, unwrapped.
-        let fd_num = file.as_raw_fd();
-        let bytes = fd_num.to_ne_bytes();
-        let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-        BifRet::ok(env.ctx.brand_raw(bin))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        alloc_error_atom(env.ctx, env.atoms, "enotsup")
+    match backing {
+        CoreFileBacking::Host(file) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                // `efile_get_handle` answers the descriptor's bytes, unwrapped.
+                let fd_num = file.as_raw_fd();
+                let bytes = fd_num.to_ne_bytes();
+                let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+                BifRet::ok(env.ctx.brand_raw(bin))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = file;
+                alloc_error_atom(env.ctx, env.atoms, "enotsup")
+            }
+        }
+        CoreFileBacking::Immutable(_) => {
+            let bytes = dreamvm_resources::encode_immutable_sendfile_handle(id);
+            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+            BifRet::ok(env.ctx.brand_raw(bin))
+        }
     }
 }
 

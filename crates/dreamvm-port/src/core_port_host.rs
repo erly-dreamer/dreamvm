@@ -890,6 +890,17 @@ impl CorePortHost {
         self
     }
 
+    /// Supply the `SendfileSource` lookup so classic `file:sendfile/2,5` on
+    /// `tcp_inet` streams immutable bundled archive files as well as host FDs.
+    #[must_use]
+    pub fn with_sendfile_source_lookup(
+        self,
+        lookup: dreamvm_resources::SendfileSourceLookup,
+    ) -> Self {
+        self.inet.set_sendfile_source_lookup(Some(lookup));
+        self
+    }
+
     /// Lock-free `16 B` port lookup probe (`0` `sret` spill).
     #[inline(never)]
     pub fn lookup_probe(&self, port: RawWord) -> PortProbeResult {

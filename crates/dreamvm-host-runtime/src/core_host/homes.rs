@@ -5054,47 +5054,35 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             .port_host
             .port_name_and_os_pid(port)
             .unwrap_or_else(|| ("port".to_owned(), None));
+        let alloc_cons_on = |h: &mut RegionOwner, head: RawWord, tail: RawWord| -> RawWord {
+            h.reserve_young(2);
+            let idx = h.young_top;
+            h.young[idx] = head;
+            h.young[idx + 1] = tail;
+            h.young_top = idx + 2;
+            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_YOUNG, idx)
+        };
         let charlist = |h: &mut RegionOwner, s: &str| -> RawWord {
             let mut cur = RawWord::nil();
             for &b in s.as_bytes().iter().rev() {
-                cur = h
-                    .with_heap_mut(|hm| {
-                        hm.overflow_mut()
-                            .alloc_cons(RawWord::small(i64::from(b)), cur)
-                    })
-                    .map(|(mut w, ov)| {
-                        if ov.is_some() {
-                            h.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
-                        }
-                        w
-                    })
-                    .unwrap_or(RawWord::nil());
+                cur = alloc_cons_on(h, RawWord::small(i64::from(b)), cur);
             }
             cur
         };
         let tup2 = |h: &mut RegionOwner, k: &str, vw: RawWord| -> RawWord {
             let kw = RawWord::atom(atoms.intern(k));
-            h.with_heap_mut(|hm| hm.overflow_mut().alloc_tuple(&[kw, vw]))
-                .map(|(mut w, ov)| {
-                    if ov.is_some() {
-                        h.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
-                    }
-                    w
-                })
-                .unwrap_or(RawWord::nil())
+            h.reserve_young(3);
+            let idx = h.young_top;
+            h.young[idx] = RawWord::tuple_header(2);
+            h.young[idx + 1] = kw;
+            h.young[idx + 2] = vw;
+            h.young_top = idx + 3;
+            RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
         };
         let build_pid_list = |h: &mut RegionOwner, pids: &[RawWord]| -> RawWord {
             let mut cur = RawWord::nil();
             for &p in pids.iter().rev() {
-                cur = h
-                    .with_heap_mut(|hm| hm.overflow_mut().alloc_cons(p, cur))
-                    .map(|(mut w, ov)| {
-                        if ov.is_some() {
-                            h.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
-                        }
-                        w
-                    })
-                    .unwrap_or(RawWord::nil());
+                cur = alloc_cons_on(h, p, cur);
             }
             cur
         };
@@ -5167,21 +5155,38 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         ];
         let mut cur = RawWord::nil();
         for &it in items.iter().rev() {
-            cur = heap
-                .with_heap_mut(|hm| hm.overflow_mut().alloc_cons(it, cur))
-                .map(|(mut w, ov)| {
-                    if ov.is_some() {
-                        heap.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
-                    }
-                    w
-                })
-                .unwrap_or(RawWord::nil());
+            cur = alloc_cons_on(heap, it, cur);
         }
         Ok(cur)
     }
 
     fn live_ports(&self) -> Vec<RawWord> {
         self.port_host.live_ports()
+    }
+
+    fn port_set_data(&self, port: RawWord, data: DetachedTerm) -> Result<(), u32> {
+        if self.port_host.set_port_data(port, data) {
+            Ok(())
+        } else {
+            Err(dreamvm_core_word::ATOM_BADARG)
+        }
+    }
+
+    fn port_get_data(&self, port: RawWord, heap: &mut RegionOwner) -> Result<RawWord, u32> {
+        self.port_host
+            .with_port_data(port, |cell| match cell {
+                Some(data) => data.materialize_into(heap),
+                None => RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
+            })
+            .ok_or(dreamvm_core_word::ATOM_BADARG)
+    }
+
+    fn is_port_alive(&self, port: RawWord) -> bool {
+        self.port_host.port_info(port).is_some()
+    }
+
+    fn port_connected_owner(&self, port: RawWord) -> Option<RawWord> {
+        self.port_host.port_info(port).map(|i| i.connected_owner)
     }
 
     fn link_port(
@@ -5549,8 +5554,8 @@ impl CoreVm {
                 socket_registry
                     .set_process_liveness(Some(Arc::new(move |pid| dir_live.is_alive(pid))));
                 let files = Arc::clone(&file_registry);
-                socket_registry.set_file_descriptor_source(Some(Arc::new(move |file| {
-                    files.duplicate_descriptor(file)
+                socket_registry.set_sendfile_source_lookup(Some(Arc::new(move |file| {
+                    files.duplicate_sendfile_source(file)
                 })));
                 let dir_sink = Arc::clone(&dir);
                 let atoms_sink = Arc::clone(&atoms);
@@ -5603,6 +5608,7 @@ impl CoreVm {
 
             // Port host. Children start from the VM's environment table.
             let port_code = pool.code_server_view();
+            let port_files = Arc::clone(&file_registry);
             let port_host = Arc::new(
                 dreamvm_port::core_port_host::CorePortHost::new(
                     Arc::clone(&dir),
@@ -5611,7 +5617,10 @@ impl CoreVm {
                     dreamvm_core_exec::beam_ops::default_port_limit(),
                     64 * 1024 * 1024,
                 )
-                .with_environment(Arc::clone(&env_store)),
+                .with_environment(Arc::clone(&env_store))
+                .with_sendfile_source_lookup(Arc::new(move |file| {
+                    port_files.duplicate_sendfile_source(file)
+                })),
             );
 
             let dir_alive = Arc::clone(&dir);

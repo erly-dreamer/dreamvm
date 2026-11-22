@@ -21,9 +21,10 @@ retain static BIF registrations via `dreamvm_bif_file::core_bif_link_anchor()`.
   process checks (`error:not_on_controlling_process`), owner-exit handle
   cleanup, and all registered `prim_file:*`, `erl_prim_loader:*`, and
   `file:native_name_encoding/0` `CoreBifRegistration` leaves. Its
-  `duplicate_descriptor` hands the socket host a duplicate of an open raw
-  file's descriptor for `socket:sendfile`, as OTP's `prim_file` `dup` call
-  does.
+  `duplicate_sendfile_source` hands the modern `socket` and classic `tcp_inet`
+  writers a [`SendfileSource`](dreamvm-resources.md) (either a duplicated OS
+  descriptor or shared `Arc<[u8]>` immutable archive bytes) that survives
+  closing the original handle without extracting a host file.
 - **`src/encoding.rs`**: implements per-VM `+fnu` / `+fnl` / `+fna` filename
   encoding (`NativeNameEncoding`) and `+fn{u,l}{w,i,e}` undecodable-filename
   warning modes (`FilenameWarningMode`), plus `prim_file:internal_name2native/1`
@@ -60,12 +61,16 @@ retain static BIF registrations via `dreamvm_bif_file::core_bif_link_anchor()`.
   `rename/2`, `make_link/2`, `make_symlink/2`, `read_link/1`, `read_link_all/1`,
   `get_cwd/0`, `set_cwd/1`, `get_device_cwd_nif/1` (`{error, enotsup}` on Unix
   after integer validation), and `altname/1`.
-- **Virtual/embedded archive files**: read-only `open`, `read`, `pread`, `seek`,
-  `read_file`, `list_dir`, and `read_file_info` seamlessly serve embedded
-  application archive entries (`write`/`append` return `{error, eacces}`).
+- **Virtual/embedded archive files**: read-only `open`, `read`, `read_line`,
+  `pread`, `seek`, `advise`, `sync`, `read_file`, `list_dir`, `read_file_info`,
+  `file:sendfile/2,5`, and `socket:sendfile/5` seamlessly serve embedded
+  application archive entries in memory (`write`/`append` opens return
+  `{error, eacces}`, descriptor writes and `truncate` return `{error, ebadf}`,
+  and `read_handle_info_nif/1` returns `{error, enotsup}`).
   An entry reports access `read` and `undefined` times in every time format,
   since bundles carry no timestamps. A host file's access comes from
-  `access(2)`, as OTP's `efile_read_info` reports it.
+  `access(2)`, as OTP's `efile_read_info` reports it. See
+  [Embedded asset sendfile](../design/embedded-asset-sendfile.md).
 - **Boot loader leaves**: `erl_prim_loader:read_file/1`, `get_file/1`,
   `list_dir/1`, `read_file_info/1`, and `get_cwd/0` returning OTP's bare `error`
   atom on host failure.

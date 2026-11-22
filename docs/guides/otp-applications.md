@@ -11,9 +11,13 @@ what that means and where it shows up in DREAM.
 Embedded application files are readable through the ordinary file API.
 A read-only `file:open/2` or `file:consult/1` on a resolved archive filename
 uses its immutable bundled bytes without extracting a host file. Write and
-append opens on that backing return `{error, eacces}`. Operations requiring a
-host file descriptor, such as sendfile and native handle metadata, return an
-unsupported error for bundled bytes.
+append opens on that backing return `{error, eacces}`. Bundled `priv` assets
+also work with ordinary `file:sendfile/2,5` and `socket:sendfile/5`, including
+nonblocking continuations. The transfer shares the opened immutable bytes,
+preserves the file cursor, and stays under the socket's existing writer and
+cancellation lifecycle. Framework static-file handlers can serve these assets
+without extracting them to a host directory. Native handle metadata still
+requires a host descriptor and returns an unsupported error for bundled bytes.
 
 ## What an application is
 

@@ -11,6 +11,7 @@ description = "Native Erlang TCP, inet, and socket operations for DREAM"
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
+dreamvm-resources = { path = "../dreamvm-resources" }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 socket2 = { workspace = true }

@@ -177,7 +177,7 @@ const SENDFILE_CHUNK: u64 = (1 << 30) - 1;
 /// `desc->sendfile`: a file the port sends from a descriptor it was handed.
 pub(super) struct Sendfile {
     /// The port's own duplicate of the descriptor; dropping it closes it.
-    file: OwnedFd,
+    source: dreamvm_resources::SendfileSource,
     /// Bytes queued when the transfer began, which are written before the file.
     ioq_skip: usize,
     offset: u64,
@@ -471,34 +471,45 @@ impl Desc {
         }
     }
 
-    /// `TCP_REQ_SENDFILE`: `<<Fd:32/native, Offset:64, Length:64>>`, with `Fd` a
-    /// descriptor of this OS process. The port sends from its own duplicate and
-    /// reports to the connected process with `{sendfile, S, Result}`.
+    /// `TCP_REQ_SENDFILE`: `<<FileHandle/binary, Offset:64, Length:64>>`, with
+    /// `FileHandle` either a `4`-byte native descriptor of this OS process or a
+    /// `12`-byte immutable archive handle token. The port retains its own
+    /// duplicate or shared slice and reports `{sendfile, S, Result}`.
     fn sendfile_request(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
-        let request = data.split_first_chunk::<4>().and_then(|(fd, rest)| {
-            let (offset, length) = rest.split_first_chunk::<8>()?;
-            let length: &[u8; 8] = length.try_into().ok()?;
-            Some((
-                i32::from_ne_bytes(*fd),
-                u64::from_be_bytes(*offset),
-                u64::from_be_bytes(*length),
-            ))
-        });
-        let Some((raw, offset, length)) = request else {
+        let Some(handle_len) = data.len().checked_sub(16) else {
             return error("einval");
         };
+        let (handle_bytes, tail) = data.split_at(handle_len);
+        let Some((offset_bytes, length_bytes)) = tail.split_first_chunk::<8>() else {
+            return error("einval");
+        };
+        let Ok(length_bytes): Result<&[u8; 8], _> = length_bytes.try_into() else {
+            return error("einval");
+        };
+        let offset = u64::from_be_bytes(*offset_bytes);
+        let length = u64::from_be_bytes(*length_bytes);
         if !self.is_connected() {
             return error("enotconn");
         }
         if self.sendfile.is_some() {
             return error("einval");
         }
-        let file = match cx.host.dup_own_fd(raw) {
-            Ok(file) => file,
-            Err(e) => return errno_reply(e),
+        let source = if let Ok(raw_bytes) = <[u8; 4]>::try_from(handle_bytes) {
+            let raw = i32::from_ne_bytes(raw_bytes);
+            match cx.host.dup_own_fd(raw) {
+                Ok(file) => dreamvm_resources::SendfileSource::OsFd(file),
+                Err(e) => return errno_reply(e),
+            }
+        } else if let Some(id) = dreamvm_resources::decode_immutable_sendfile_handle(handle_bytes) {
+            match cx.host.dup_sendfile_handle(id) {
+                Some(src) => src,
+                None => return error("ebadf"),
+            }
+        } else {
+            return error("einval");
         };
         self.sendfile = Some(Sendfile {
-            file,
+            source,
             ioq_skip: self.output_len,
             offset,
             length,
@@ -1099,21 +1110,69 @@ impl Desc {
                 Err(e) => return Err(e),
             }
         }
-        while transfer.length > 0 {
-            let count = transfer.length.min(SENDFILE_CHUNK) as usize;
-            let mut offset = transfer.offset;
-            match rustix::fs::sendfile(fd, &transfer.file, Some(&mut offset), count) {
-                // The end of the file.
-                Ok(0) => transfer.length = 0,
-                Ok(n) => {
-                    let n = n as u64;
-                    transfer.sent += n;
-                    transfer.offset += n;
-                    transfer.length -= n;
+        match &transfer.source {
+            dreamvm_resources::SendfileSource::OsFd(file) => {
+                while transfer.length > 0 {
+                    let count = transfer.length.min(SENDFILE_CHUNK) as usize;
+                    let mut offset = transfer.offset;
+                    match rustix::fs::sendfile(fd, file, Some(&mut offset), count) {
+                        // The end of the file.
+                        Ok(0) => transfer.length = 0,
+                        Ok(n) => {
+                            let n = n as u64;
+                            transfer.sent += n;
+                            transfer.offset += n;
+                            transfer.length -= n;
+                        }
+                        Err(Errno::INTR) => {}
+                        Err(Errno::AGAIN) => break,
+                        Err(e) => return Err(e),
+                    }
                 }
-                Err(Errno::INTR) => {}
-                Err(Errno::AGAIN) => break,
-                Err(e) => return Err(e),
+            }
+            dreamvm_resources::SendfileSource::ImmutableBytes(bytes) => {
+                const IMMUTABLE_QUANTUM: usize = 64 * 1024;
+                const IMMUTABLE_ATTEMPTS: usize = 4;
+                let mut turn_sent = 0usize;
+                let mut attempts = 0usize;
+                while transfer.length > 0 {
+                    let Some(start) = usize::try_from(transfer.offset).ok() else {
+                        transfer.length = 0;
+                        break;
+                    };
+                    let Some(avail) = bytes.get(start..) else {
+                        transfer.length = 0;
+                        break;
+                    };
+                    let want = avail
+                        .len()
+                        .min(transfer.length.min(usize::MAX as u64) as usize);
+                    if want == 0 {
+                        transfer.length = 0;
+                        break;
+                    }
+                    if turn_sent >= IMMUTABLE_QUANTUM || attempts >= IMMUTABLE_ATTEMPTS {
+                        break;
+                    }
+                    let step = want.min(IMMUTABLE_QUANTUM - turn_sent);
+                    match rustix::net::send(fd, &avail[..step], SendFlags::NOSIGNAL) {
+                        Ok(0) => {
+                            transfer.length = 0;
+                            break;
+                        }
+                        Ok(n) => {
+                            attempts += 1;
+                            turn_sent += n;
+                            let n64 = n as u64;
+                            transfer.sent += n64;
+                            transfer.offset += n64;
+                            transfer.length -= n64;
+                        }
+                        Err(Errno::INTR) => {}
+                        Err(Errno::AGAIN) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         }
         Ok(())

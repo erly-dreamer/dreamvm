@@ -303,6 +303,9 @@ pub type CoreProcessLiveness = Arc<dyn Fn(RawWord) -> bool + Send + Sync>;
 pub type CoreFileDescriptorSource =
     Arc<dyn Fn(ColdHandleId) -> Option<std::os::fd::OwnedFd> + Send + Sync>;
 
+/// Selects an OS descriptor or shared immutable archive bytes for `socket:sendfile`.
+pub type CoreSendfileSourceLookup = dreamvm_resources::SendfileSourceLookup;
+
 fn alloc_local_ref_in_heap(heap: &mut HeapMut<'_>, ref_id: u64) -> RawWord {
     let words = [RawWord::local_ref_header(), RawWord(ref_id)];
     let top = heap.young_top;
@@ -511,8 +514,8 @@ pub struct CoreSocketResource {
     otp_opts: Mutex<CoreSocketOtpOpts>,
     /// Set for `socket:open(FD, Opts)`: OTP's `origFD` and `closeOnClose`.
     from_fd: std::sync::OnceLock<CoreSocketFromFd>,
-    /// The duplicated file of an ongoing `sendfile`, kept across selects.
-    sendfile_source: Mutex<Option<std::os::fd::OwnedFd>>,
+    /// The selected source of an ongoing `sendfile`, kept across selects.
+    sendfile_source: Mutex<Option<dreamvm_resources::SendfileSource>>,
     /// Per-socket counters.
     pub counters: CoreSocketCounters,
 }
@@ -756,9 +759,15 @@ impl CoreSocketResource {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             core::mem::take(&mut *m_guard)
         };
+        let taken_sendfile = self
+            .sendfile_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let was_open = taken.is_some();
         #[cfg(unix)]
         drop(taken_poll_fd);
+        drop(taken_sendfile);
         self.release_descriptor(taken);
         (was_open, pending_selects, pending_monitors)
     }
@@ -853,7 +862,7 @@ pub struct CoreSocketRegistry {
     closed_info: Mutex<HashMap<(u32, u32), ClosedCoreSocketInfo>>,
     sink: RwLock<Option<CoreSocketSignalSink>>,
     liveness: RwLock<Option<CoreProcessLiveness>>,
-    file_descriptors: RwLock<Option<CoreFileDescriptorSource>>,
+    file_descriptors: RwLock<Option<CoreSendfileSourceLookup>>,
     reactor_started: AtomicBool,
     reactor_stop: Arc<AtomicBool>,
     /// Dekker-ordered wakeup coalescing flag: avoids global pipe-write mutex storms under burst fanout.
@@ -964,13 +973,25 @@ impl CoreSocketRegistry {
 
     /// Installs the raw-file descriptor source used by `socket:sendfile`.
     pub fn set_file_descriptor_source(&self, source: Option<CoreFileDescriptorSource>) {
+        let mapped = source.map(|src| -> CoreSendfileSourceLookup {
+            Arc::new(move |id| src(id).map(dreamvm_resources::SendfileSource::OsFd))
+        });
+        self.set_sendfile_source_lookup(mapped);
+    }
+
+    /// Installs the `SendfileSource` lookup used by `socket:sendfile`, covering
+    /// both OS file descriptors and immutable bundled archive bytes.
+    pub fn set_sendfile_source_lookup(&self, source: Option<CoreSendfileSourceLookup>) {
         *self
             .file_descriptors
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = source;
     }
 
-    fn duplicate_file_descriptor(&self, file: ColdHandleId) -> Option<std::os::fd::OwnedFd> {
+    fn duplicate_sendfile_source(
+        &self,
+        file: ColdHandleId,
+    ) -> Option<dreamvm_resources::SendfileSource> {
         self.file_descriptors
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6275,15 +6296,20 @@ fn cbif_prim_socket_nif_sendfile_5_now<'ctx, 'call, 'vm>(
     if busy {
         return alloc_error_invalid(env, "state");
     }
-    let source = read_cold_handle_in_heap(&env.ctx.heap, file_v.raw())
-        .and_then(|file| current_core_socket_registry().duplicate_file_descriptor(file));
-    let Some(source) = source else {
+    let Some(file_id) = read_cold_handle_in_heap(&env.ctx.heap, file_v.raw()) else {
         return alloc_error_invalid(env, "efile");
     };
+    let Some(source) = current_core_socket_registry().duplicate_sendfile_source(file_id) else {
+        return alloc_error_atom(env.ctx, env.atoms, "einval");
+    };
+    if offset < 0 {
+        drop(source);
+        return alloc_error_atom(env.ctx, env.atoms, "einval");
+    }
     *res.sendfile_source
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
-    send_file_now(env, id, &res, *ref_v, offset, count)
+    send_file_now(env, id, &res, *ref_v, offset as u64, count)
 }
 
 /// `prim_socket:nif_sendfile/4` (`(SRef, SendRef, Offset, Count)`): continue
@@ -6328,7 +6354,15 @@ fn cbif_prim_socket_nif_sendfile_4_now<'ctx, 'call, 'vm>(
         let state = RawWord::atom(env.atoms.intern("state"));
         return raise_cold_raw(ExcClass::Error, alloc_tuple2_raw(env.ctx, inv, state));
     }
-    send_file_now(env, id, &res, *ref_v, offset, count)
+    if offset < 0 {
+        let _ = res
+            .sendfile_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        return alloc_error_atom(env.ctx, env.atoms, "einval");
+    }
+    send_file_now(env, id, &res, *ref_v, offset as u64, count)
 }
 
 /// `prim_socket:nif_sendfile/1`: close the duplicated file after an
@@ -6362,8 +6396,8 @@ fn sendfile_range(
     env: &CoreBifEnv<'_, '_, '_>,
     offset_v: BifVal<'_>,
     count_v: BifVal<'_>,
-) -> Option<(u64, usize)> {
-    let offset = read_int_i64(&env.ctx.heap, offset_v.raw()).and_then(|v| u64::try_from(v).ok())?;
+) -> Option<(i64, usize)> {
+    let offset = read_int_i64(&env.ctx.heap, offset_v.raw())?;
     let count = read_int_i64(&env.ctx.heap, count_v.raw()).and_then(|v| usize::try_from(v).ok())?;
     Some((offset, count))
 }
@@ -6379,8 +6413,9 @@ fn alloc_error_invalid<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, what: &str) -
 }
 
 /// Transfer until `count` bytes (or end of file when `count` is 0), stopping
-/// with `{select, Sent}` when the socket would block. A finished or failed
-/// transfer closes the duplicated file. OTP: `essio_sendfile`.
+/// with `{select, Sent}` when the socket would block or when an immutable
+/// source exhausts its per-slot quantum. A finished or failed transfer closes
+/// the selected source. OTP: `essio_sendfile`.
 fn send_file_now<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     id: ColdHandleId,
@@ -6390,6 +6425,8 @@ fn send_file_now<'call>(
     mut remaining: usize,
 ) -> BifRet<'call> {
     const CHUNK: usize = 0x2000_0000;
+    const IMMUTABLE_QUANTUM: usize = 64 * 1024;
+    const IMMUTABLE_ATTEMPTS: usize = 4;
     let whole_file = remaining == 0;
     let mut sent = 0usize;
     let outcome = {
@@ -6407,28 +6444,72 @@ fn send_file_now<'call>(
         let Some(input) = source.as_ref() else {
             return alloc_error_atom(env.ctx, env.atoms, "closed");
         };
-        loop {
-            let chunk = if whole_file {
-                CHUNK
-            } else {
-                remaining.min(CHUNK)
-            };
-            match sendfile_chunk(sock.as_fd(), input.as_fd(), &mut offset, chunk) {
-                Ok(0) => break Ok(()),
-                Ok(n) => {
-                    sent += n;
-                    res.counters
-                        .write_bytes
-                        .fetch_add(n as u64, Ordering::Relaxed);
-                    if !whole_file {
-                        remaining -= n;
-                        if remaining == 0 {
-                            break Ok(());
+        match input {
+            dreamvm_resources::SendfileSource::OsFd(fd) => loop {
+                let chunk = if whole_file {
+                    CHUNK
+                } else {
+                    remaining.min(CHUNK)
+                };
+                match sendfile_chunk(sock.as_fd(), fd.as_fd(), &mut offset, chunk) {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => {
+                        sent += n;
+                        res.counters
+                            .write_bytes
+                            .fetch_add(n as u64, Ordering::Relaxed);
+                        if !whole_file {
+                            remaining -= n;
+                            if remaining == 0 {
+                                break Ok(());
+                            }
                         }
                     }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => break Err(e),
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => break Err(e),
+            },
+            dreamvm_resources::SendfileSource::ImmutableBytes(bytes) => {
+                let available = usize::try_from(offset)
+                    .ok()
+                    .and_then(|start| bytes.len().checked_sub(start))
+                    .unwrap_or(0);
+                let target_total = if whole_file {
+                    available
+                } else {
+                    remaining.min(available)
+                };
+                let mut attempts = 0usize;
+                loop {
+                    if sent >= target_total {
+                        break Ok(());
+                    }
+                    if sent >= IMMUTABLE_QUANTUM || attempts >= IMMUTABLE_ATTEMPTS {
+                        break Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
+                    let step = (target_total - sent).min(IMMUTABLE_QUANTUM - sent);
+                    let start = offset as usize;
+                    match rustix::net::send(
+                        sock.as_fd(),
+                        &bytes[start..start + step],
+                        rustix::net::SendFlags::NOSIGNAL,
+                    ) {
+                        Ok(0) => break Ok(()),
+                        Ok(n) => {
+                            attempts += 1;
+                            offset += n as u64;
+                            sent += n;
+                            res.counters
+                                .write_bytes
+                                .fetch_add(n as u64, Ordering::Relaxed);
+                            if !whole_file {
+                                remaining -= n;
+                            }
+                        }
+                        Err(rustix::io::Errno::INTR) => {}
+                        Err(e) => break Err(io::Error::from(e)),
+                    }
+                }
             }
         }
     };

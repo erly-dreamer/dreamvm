@@ -165,6 +165,8 @@ pub struct InetHost {
     /// entry stays until the process exits; a port it no longer waits on ignores
     /// the notice.
     monitors: Mutex<HashMap<u64, Vec<u64>>>,
+    /// Lookup for immutable bundled `prim_file` handles passed to `TCP_REQ_SENDFILE`.
+    sendfile_sources: std::sync::RwLock<Option<dreamvm_resources::SendfileSourceLookup>>,
 }
 
 impl InetHost {
@@ -205,7 +207,31 @@ impl InetHost {
             reactor: Arc::new(Reactor::default()),
             own_pidfd: OnceLock::new(),
             monitors: Mutex::new(HashMap::new()),
+            sendfile_sources: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Installs the `SendfileSource` lookup used by `TCP_REQ_SENDFILE` for
+    /// immutable bundled archive handles.
+    pub fn set_sendfile_source_lookup(
+        &self,
+        lookup: Option<dreamvm_resources::SendfileSourceLookup>,
+    ) {
+        *self
+            .sendfile_sources
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = lookup;
+    }
+
+    fn dup_sendfile_handle(
+        &self,
+        id: dreamvm_core_heap::cold_resources::ColdHandleId,
+    ) -> Option<dreamvm_resources::SendfileSource> {
+        self.sendfile_sources
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|lookup| lookup(id))
     }
 
     /// Watches `pid` for `port` (`driver_monitor_process`).

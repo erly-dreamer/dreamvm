@@ -347,8 +347,8 @@ impl CoreVm {
         install_socket_notification_sink(&socket_registry, &dir, &atoms, &shared_lits);
         {
             let files = Arc::clone(&file_registry);
-            socket_registry.set_file_descriptor_source(Some(Arc::new(move |file| {
-                files.duplicate_descriptor(file)
+            socket_registry.set_sendfile_source_lookup(Some(Arc::new(move |file| {
+                files.duplicate_sendfile_source(file)
             })));
         }
         install_tty_select_sink(&dir, &atoms);
@@ -360,6 +360,7 @@ impl CoreVm {
             CoreClusterBackend::Multi(pool) => pool.code_server_view(),
         };
         let port_code = code_view.clone();
+        let port_files = Arc::clone(&file_registry);
         let port_host = Arc::new(
             dreamvm_port::core_port_host::CorePortHost::new(
                 Arc::clone(&dir),
@@ -368,7 +369,10 @@ impl CoreVm {
                 dreamvm_core_exec::beam_ops::default_port_limit(),
                 64 * 1024 * 1024,
             )
-            .with_environment(Arc::clone(vm_context.env())),
+            .with_environment(Arc::clone(vm_context.env()))
+            .with_sendfile_source_lookup(Arc::new(move |file| {
+                port_files.duplicate_sendfile_source(file)
+            })),
         );
         let rustler_lease = attach_rustler_lease_to_core_vm(
             res_key,

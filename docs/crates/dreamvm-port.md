@@ -105,13 +105,16 @@ execution and in-VM linked-in drivers over
     it; timer expiries and commands from processes are not reported as
     executions.
   - `TCP_REQ_SENDFILE` backs `file:sendfile/2,5` on a classic socket, through
-    OTP's own `file.erl` and `prim_file:sendfile/8`. The port duplicates the raw
-    file's descriptor with `pidfd_getfd`, writes the output queued before the
-    request, then sends the file with `sendfile(2)`, selecting for writing when
-    the socket would block. Sends made meanwhile only queue. The connected
-    process gets `{sendfile, S, {ok, Low, High}}` or `{sendfile, S, {error,
-    Reason}}`. A port closed mid-transfer discards its queue instead of
-    flushing it, and like OTP the byte statistics leave the file uncounted.
+    OTP's own `file.erl` and `prim_file:sendfile/8`. The port duplicates a host
+    file's descriptor with `pidfd_getfd` or clones shared `Arc<[u8]>` bytes for
+    an immutable bundled archive handle (`with_sendfile_source_lookup`), writes
+    the output queued before the request, then streams the source with
+    `sendfile(2)` or bounded nonblocking `send(2)` slices, selecting for writing
+    when the socket would block or a `64 KiB` immutable quantum ends. Sends made
+    meanwhile only queue. The connected process gets
+    `{sendfile, S, {ok, Low, High}}` or `{sendfile, S, {error, Reason}}`. A port
+    closed mid-transfer discards its queue instead of flushing it, and like OTP
+    the byte statistics leave the file uncounted.
   - `{netns, Path}` creates the socket (and answers `GETIFADDRS`) on the calling
     thread inside that namespace, through `dreamvm_bif_inet::in_network_namespace`.
   - The service and interface requests (`GETSERVBYNAME`, `GETSERVBYPORT`,
