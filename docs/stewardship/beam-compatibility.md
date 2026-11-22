@@ -1,8 +1,9 @@
-# BEAM compatibility
+# BEAM compatibility: OTP parity
 
 DREAM runs BEAM bytecode on a Rust implementation. A `.beam` file loaded by
 DREAM should produce the same observable result as it does on the pinned OTP
-release unless it explicitly uses an additive DREAM feature.
+release unless it explicitly uses an additive DREAM feature. The goal is OTP
+parity of observable behaviour, not a re-implementation of ERTS's internals.
 
 ## Observable contract
 
@@ -87,4 +88,20 @@ surface.
 DREAM may choose different data structures, scheduling internals, allocation
 strategies, diagnostics, and instrumentation. When a choice is not observable
 to BEAM code or standard tools, clarity and performance decide it. When the
-choice is observable or uncertain, match OTP and add a test.
+choice is observable, match OTP's observable behaviour and add a test.
+
+Copying OTP's internal mechanisms locks DREAM into OTP's designs, and an exact
+re-implementation of ERTS is not a goal. Some quantities OTP documents as
+unspecified, implementation-dependent or non-deterministic, and they do not
+become parity targets because a probe can read them:
+
+- map iteration order (OTP's own atom-keyed order varies between VM starts);
+- exact reduction counts and time-slice boundaries;
+- GC timing and frequency;
+- heap sizes;
+- internal hash values;
+- `erts_internal` details.
+
+For these, DREAM keeps its own design and differential tests compare behaviour:
+expensive work stays bounded and preemptible, memory grows and is reclaimed
+comparably, and unspecified order is normalised.

@@ -102,10 +102,10 @@ Pre-1.0: no backcompat, right design wins, dead variants get deleted.
 Post-1.0: stability obligations begin; ADR 0007 specifies the trigger and
 coordinated API review. The shipped milestone prerequisites alone do not set a
 1.0 date; external use and a sustained period without major API restructuring
-are also required. BEAM-compat is non-negotiable: `.beam` files DREAM loads must
-produce behaviourally-equivalent results to C BEAM on the same inputs.
-Differential testing against the pinned OTP version (per ADR 0008) is
-the discipline.
+are also required. OTP parity is non-negotiable: `.beam` files DREAM loads must
+produce the same observable behaviour as the pinned OTP on the same inputs.
+DREAM's internals are its own design. Differential testing against the pinned
+OTP version (per ADR 0008) is the discipline.
 
 ### Disciplines (non-negotiable)
 
@@ -169,16 +169,36 @@ construction). DREAM is user-facing infrastructure: a crashing VM is
 worse than a typed error, so degrade gracefully on user-supplied
 bytecode and configuration. See `docs/stewardship/resilience.md`.
 
-### BEAM compatibility
+### OTP parity and compatibility
 
-Non-negotiable. DREAM's behaviour on a given `.beam` input must match
-C BEAM's behaviour on the same input: not approximate, not "close
-enough." Deviations are flagged loud, never silent. The discipline
-spans bytecode execution, error semantics, mailbox ordering,
-distribution wire format, and BIF behaviour. Where DREAM extends BEAM
-(typed mailboxes, native Rust processes), the extensions are
-*additive*: pure-BEAM code observes BEAM semantics unchanged. See
-`docs/stewardship/beam-compatibility.md`.
+Non-negotiable. DREAM's observable behaviour on a given `.beam` input matches
+the pinned OTP's. That covers:
+
+- results and error semantics;
+- mailbox and signal ordering;
+- link, monitor and exit semantics;
+- the term format and the distribution wire format;
+- documented BIF contracts.
+
+Deviations from that contract are flagged loud, never silent.
+
+Parity is not a re-implementation of ERTS. DREAM is a ground-up implementation
+and owns its internals, which clarity and performance decide:
+
+- data-structure layouts, hashing, atom-table order, and map layout and
+  iteration order;
+- heap and GC policy;
+- reduction costs, BIF slicing and trap mechanics.
+
+Some quantities OTP leaves unspecified or non-deterministic: map iteration
+order, exact reduction counts, GC timing and frequency, heap sizes and internal
+hash values. DREAM does not copy OTP's mechanism to reproduce OTP's value there.
+Differential tests on such quantities compare behaviour (bounds, growth,
+ordering, yield) and normalise unspecified order.
+
+Where DREAM extends BEAM (typed mailboxes, native Rust processes), the
+extensions are *additive*: pure-BEAM code observes BEAM semantics unchanged.
+See `docs/stewardship/beam-compatibility.md`.
 
 ### Test discipline
 
@@ -243,7 +263,10 @@ No silent OTP-version drift: the supported OTP is named in
   -> decline at the foundation tier; runtime adapters live in their
   own crates per ADR 0002.
 - "Diverge from BEAM semantics on a pure-BEAM input" -> decline;
-  BEAM-compat is non-negotiable. Extensions are additive.
+  OTP parity is non-negotiable. Extensions are additive.
+- "Copy an ERTS internal mechanism so an unspecified quantity (map order,
+  reduction count, GC count, heap size) equals OTP's" -> decline; parity
+  covers observable behaviour, and DREAM's internals are its own design.
 - "Add `#[non_exhaustive]` / API hardening pre-1.0" -> decline;
   1.0 sweep (ADR 0007).
 - "Land a user-visible behavior or API change with only tests or internal plan
@@ -345,9 +368,10 @@ of creating another progress ledger.
   assert on its output is asserting on the mock, not the VM. Use a
   real `.beam` fixture compiled from `.erl` source against the
   `mise.toml`-pinned OTP. See `docs/stewardship/test-discipline.md`.
-- **Silent BEAM divergence.** If DREAM's behaviour on a `.beam`
-  input differs from C BEAM's, that is a bug unless explicitly
-  documented as an additive extension. The differential oracle
+- **Silent BEAM divergence.** If DREAM's observable behaviour on a
+  `.beam` input differs from C BEAM's, that is a bug unless explicitly
+  documented as an additive extension. A difference in a quantity OTP
+  leaves unspecified is not, by itself, a divergence. The differential oracle
   exists to catch this; do not work around a failing oracle by
   changing the oracle. See ADR 0008.
 - **Treating "out of scope" as code for "we'll get to it later."**
@@ -410,7 +434,7 @@ of checkpoints forms an integrated production candidate. A production
 authority candidate also runs workspace nextest. Run one serialized `just
 preflight` after the integrated switch and deletion series, before accepting
 the result. There is no per-commit gate or preflight-capable requirement.
-Acceptance still requires a green tip with exact BEAM behavior, one runtime
+Acceptance still requires a green tip with OTP parity, one runtime
 authority, and the required ownership, resource, failure, and deletion proof.
 
 `just preflight` delegates to `cargo xtask preflight`, which runs many stages

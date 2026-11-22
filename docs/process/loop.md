@@ -51,8 +51,8 @@ guard against lost findings, not a reporting ritual.
   Run one serialized `just preflight` at final integrated acceptance or an
   explicit release boundary. Do not use broad sweeps as the iteration loop.
 - Review an integrated candidate for accidental API growth, stale comments,
-  missing error context, and claims unsupported by tests. Preserve exact OTP
-  behavior and safety at the accepted boundary even when intermediate branch
+  missing error context, and claims unsupported by tests. Preserve OTP
+  parity and safety at the accepted boundary even when intermediate branch
   history is incomplete.
 - Keep useful checkpoint commits in branch history. Do not require a second
   branch, squash, or retrospective rework merely to make intermediate commits
