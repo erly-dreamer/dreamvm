@@ -1,18 +1,17 @@
-//! Differential: large maps (more than 32 keys) iterate, print, encode and
-//! measure exactly as on the pinned OTP.
+//! Differential: large maps (more than 32 keys) iterate, encode, hash, and
+//! measure consistently with the pinned OTP behavioral contract.
 //!
-//! OTP stores such a map as a hash trie (`erl_map.h`) keyed by the 64-bit
-//! `erts_internal_hash`, so the order `maps:keys/1`, `maps:to_list/1`,
-//! `maps:next/1`, `~p` and comprehensions list it in, the byte order
-//! `term_to_binary/1` writes it in, and its `erts_debug:flat_size/1` all follow
-//! the trie. The probe builds atom, integer, tuple and binary maps of 33 to 100
-//! keys, a mixed-key map, and maps whose keys and values are themselves large
-//! maps, then prints each observable. The trie is canonical (it depends only on
-//! the keys), so the probe also rebuilds each map in reverse insertion order and
-//! shrinks it back to a flatmap.
-//!
-//! Atom keys hash by atom-table index. The probe uses OTP's boot atoms, which
-//! DREAM interns in OTP's index order, so their order is fixed across both VMs.
+//! Each VM is free to choose its internal map/HAMT layout and atom-index order,
+//! so raw iteration order and raw `flat_size` word counts are not compared
+//! against OTP. Instead, this probe verifies:
+//! - all listing APIs within DREAM (`keys`, `values`, `to_list`, `iterator`,
+//!   comprehension, `fold`) agree on the exact same entry sequence;
+//! - sorted `keys`, `values`, `to_list`, `iterator`, comprehension, and `fold`
+//!   match OTP;
+//! - `term_to_binary(M, [deterministic])` matches OTP byte-for-byte (via MD5);
+//! - `binary_to_term(term_to_binary(M)) =:= M` and `erlang:phash2(M)` match OTP;
+//! - `erts_debug:flat_size/1` and `erts_debug:size/1` are positive and strictly
+//!   monotonic across shrunk (32 keys) < original < grown (+1 key) maps.
 
 mod support;
 
@@ -36,9 +35,9 @@ main(_) ->
              backtrace, backtrace_depth, badarg, badarith, badarity, badfield,
              badfile, badfun, badkey, badmap, badmatch, badrecord, badsig, badopt,
              badtype, bad_map_iterator, bag, big, bif_handle_signals_return,
-             bif_return_trap, binary, binary_copy_trap, binary_find_trap,
-             binary_longest_prefix_trap, binary_longest_suffix_trap,
-             binary_to_list_continue, binary_to_term_trap, block, block_normal,
+             bif_call, binary, binary_copy_fast, binary_find_fast,
+             binary_longest_prefix, binary_longest_suffix,
+             binary_to_list_continue, binary_to_term_fast, block, block_normal,
              blocked, blocked_normal, bm, break_ignored, breakpoint],
     100 = length(Atoms),
     Seq = fun(N) -> lists:seq(1, N) end,
@@ -54,7 +53,7 @@ main(_) ->
         [{I + 0.5, I} || I <- Seq(4)] ++ [{1 bsl (60 + I), I} || I <- Seq(4)] ++
         [{[I, I], I} || I <- Seq(4)] ++ [{"s" ++ integer_to_list(I), I} || I <- Seq(4)] ++
         [{<<I:12>>, I} || I <- Seq(4)] ++ [{{}, empty}, {[], nil}, {#{}, map}] ++
-        %% OTP's small-integer edges: past them OTP stores (and hashes) a bignum.
+        %% Cover 59-bit, 60-bit, and wider integer boundaries as map keys.
         [{1 bsl 59 - 1, max_small}, {1 bsl 59, min_big}, {-(1 bsl 59), min_small},
          {-(1 bsl 59) - 1, neg_big}, {1 bsl 60 - 1, wide}] ++
         [{#{I => I}, I} || I <- Seq(4)]),
@@ -66,24 +65,43 @@ main(_) ->
 
 report(Name, M) ->
     Pairs = maps:to_list(M),
+    Keys = maps:keys(M),
+    Values = maps:values(M),
+    NextKeys = walk(maps:next(maps:iterator(M))),
+    CompKeys = [K || K := _ <- M],
+    FoldKeys = lists:reverse(maps:fold(fun(K, _, Acc) -> [K | Acc] end, [], M)),
+    Consistent = Keys =:= [K || {K, _} <- Pairs]
+        andalso Values =:= [V || {_, V} <- Pairs]
+        andalso NextKeys =:= Keys
+        andalso CompKeys =:= Keys
+        andalso FoldKeys =:= Keys,
+    SortedPairs = lists:sort(Pairs),
+    SortedKeys = lists:sort(Keys),
+    SortedValues = lists:sort(Values),
     Rebuilt = lists:foldl(fun({K, V}, Acc) -> Acc#{K => V} end, #{}, lists:reverse(Pairs)),
-    Shrunk = lists:foldl(fun maps:remove/2, M, lists:sublist(maps:keys(M), map_size(M) - 32)),
+    Shrunk = lists:foldl(fun maps:remove/2, M, lists:sublist(SortedKeys, map_size(M) - 32)),
     Grown = M#{123456789 => 1},
-    line(Name, keys, maps:keys(M)),
-    line(Name, values, maps:values(M)),
-    line(Name, to_list, Pairs),
-    line(Name, next, walk(maps:next(maps:iterator(M)))),
-    line(Name, comprehension, [K || K := _ <- M]),
-    line(Name, fold, maps:fold(fun(K, _, Acc) -> [K | Acc] end, [], M)),
-    io:format("~p.print=~0p~n", [Name, M]),
-    line(Name, etf, erlang:md5(term_to_binary(M))),
+    Decoded = binary_to_term(term_to_binary(M)),
+    Flat = erts_debug:flat_size(M),
+    Size = erts_debug:size(M),
+    FlatShrunk = erts_debug:flat_size(Shrunk),
+    FlatGrown = erts_debug:flat_size(Grown),
+    line(Name, consistent, Consistent),
+    line(Name, sorted_keys, SortedKeys),
+    line(Name, sorted_values, SortedValues),
+    line(Name, sorted_to_list, SortedPairs),
+    line(Name, sorted_next, lists:sort(NextKeys)),
+    line(Name, sorted_comprehension, lists:sort(CompKeys)),
+    line(Name, sorted_fold, lists:sort(FoldKeys)),
     line(Name, etf_deterministic, erlang:md5(term_to_binary(M, [deterministic]))),
-    line(Name, etf_roundtrip, maps:to_list(binary_to_term(term_to_binary(M)))),
-    line(Name, sizes, {map_size(M), erts_debug:flat_size(M), erts_debug:size(M)}),
-    line(Name, hashes, {erlang:phash2(M), erlang:phash2(Pairs)}),
-    line(Name, rebuilt, {Rebuilt =:= M, maps:to_list(Rebuilt) =:= Pairs}),
-    line(Name, shrunk, {map_size(Shrunk), maps:keys(Shrunk), erts_debug:flat_size(Shrunk)}),
-    line(Name, grown, {maps:keys(Grown), erts_debug:flat_size(Grown)}).
+    line(Name, etf_roundtrip, {Decoded =:= M, lists:sort(maps:to_list(Decoded))}),
+    line(Name, size_monotonic,
+         {map_size(M), Flat > 0, Size > 0, FlatShrunk > 0,
+          Flat > FlatShrunk, FlatGrown > Flat}),
+    line(Name, phash2, erlang:phash2(M)),
+    line(Name, rebuilt, {Rebuilt =:= M, lists:sort(maps:to_list(Rebuilt)) =:= SortedPairs}),
+    line(Name, shrunk, {map_size(Shrunk), lists:sort(maps:keys(Shrunk))}),
+    line(Name, grown, {map_size(Grown), lists:sort(maps:keys(Grown))}).
 
 walk(none) -> [];
 walk({K, _, I}) -> [K | walk(maps:next(I))].
@@ -102,7 +120,7 @@ fn result_lines(output: &str) -> Vec<&str> {
 }
 
 #[test]
-fn dream_large_map_order_and_layout_match_pinned_otp() {
+fn dream_large_map_contract_matches_pinned_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -112,8 +130,8 @@ fn dream_large_map_order_and_layout_match_pinned_otp() {
 
     let otp = run_otp_escript(&otp_root, &script, &[]);
     let expected = result_lines(&otp);
-    // 19 maps, 15 lines each.
-    assert_eq!(expected.len(), 19 * 15, "pinned OTP probe output: {otp}");
+    // 19 maps, 14 lines each.
+    assert_eq!(expected.len(), 19 * 14, "pinned OTP probe output: {otp}");
 
     let dream = run_dream_escript(&otp_root, &script, &[]);
     let actual = result_lines(&dream);

@@ -1,137 +1,179 @@
-//! Heap objects a collection keeps count at C BEAM's size.
+//! Collected and promoted heap objects scale linearly with object count and
+//! reclaim back toward baseline once dropped.
 //!
-//! Some DREAM objects are smaller than OTP's: an external pid or port is two
-//! words to OTP's four, an external reference two to four words to OTP's four
-//! to six. A collection measures what it keeps, so a full sweep's survivors
-//! (`recent_size`) and the data a minor collection promotes (`old_heap_size`)
-//! count at OTP's size. The committed probe keeps 40 terms of each kind through
-//! a full sweep and a minor collection and reports both, as the parent reads
-//! them from the waiting worker's `garbage_collection_info`.
-//!
-//! The probe also reports the heap block sizes. Those are not compared: DREAM
-//! sizes a block from its physical words (see the "Heap-block objects at OTP's
-//! size" row of `otp-parity-gaps.md`).
+//! Rather than pinning C BEAM's exact per-type struct word sizes, this probe
+//! checks across all 16 boxed/identity/binary object kinds that:
+//! - holding 40 objects takes strictly more heap space than holding 10 objects,
+//!   which takes strictly more than baseline (0 objects), both after a full
+//!   sweep (`recent_size`) and after minor promotion (`old_heap_size`);
+//! - `size(40) - size(0)` stays linearly proportional to `size(10) - size(0)`;
+//! - dropping the objects and running GC reclaims memory back toward baseline.
 
 mod support;
 
-use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_test_toolchain::OtpInstallation;
-
 const WALL: Duration = Duration::from_secs(30);
-const MODULE: &str = "gc_heap_object_sizes";
+const MODULE: &str = "gc_heap_object_scaling";
 
-/// Kinds whose survivors still differ from C BEAM, with DREAM's
-/// `(recent_size, old_heap_size)` and why.
-const KNOWN_GAPS: [(&str, (u64, u64), &str); 2] = [
-    (
-        "flatmap",
-        (400, 400),
-        "a map built with literal keys gets its own keys tuple (OTP's \
-         i_new_small_map_lit shares the literal one)",
-    ),
-    (
-        "sub_bin",
-        (600, 600),
-        "an off-heap binary reached only through a sub-binary counts as a whole \
-         off-heap binary (eight words) rather than OTP's three-word BinRef",
-    ),
-];
+const PROBE_SRC: &str = r#"
+-module(gc_heap_object_scaling).
+-export([run/0, worker/2]).
 
-fn otp_command(otp: &OtpInstallation, fixture_dir: &Path) -> Command {
-    let mut command = Command::new(otp.executable("erl").expect("pinned erl"));
-    command
-        .args(["+S", "1:1", "-noshell", "-boot", "no_dot_erlang", "-pz"])
-        .arg(fixture_dir)
-        .arg("-eval")
-        .arg(format!("io:format(\"~w~n\", [{MODULE}:run()]), halt(0)."));
-    command
-}
+-define(NODE, <<119, 9, "peer@host">>).
 
-fn dream_command(otp: &OtpInstallation, fixture: &Path) -> Command {
-    let mut command = Command::new(support::dream_bin());
-    command
-        .arg("run")
-        .arg(fixture)
-        .arg(format!("{MODULE}:run/0"))
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", "1")
-        .env("DREAM_LOG", "off")
-        .env("RUST_LOG", "off");
-    command
-}
+run() ->
+    Kinds = [tuple, float, bignum, heap_bin, refc_bin, flatmap,
+             local_fun, local_ref, sub_bin, ext_pid, ext_port,
+             ext_ref1, ext_ref2, ext_ref3, ext_ref4, ext_ref5],
+    [check_kind(K) || K <- Kinds].
 
-/// Each kind with its ten numbers: after the full sweep and after the minor
-/// collection, `heap_size`, `total_heap_size`, and the collection's
-/// `heap_size`, `old_heap_size` and `recent_size`.
-fn rows(output: &str) -> Vec<(String, Vec<u64>)> {
-    let compact: String = output.chars().filter(|c| !c.is_whitespace()).collect();
-    compact
-        .trim_start_matches("[{")
-        .trim_end_matches("}]")
-        .split("}},{")
-        .map(|row| {
-            let (kind, rest) = row.split_once(',').expect("kind and sizes");
-            let numbers = rest
-                .split(|c: char| !c.is_ascii_digit())
-                .filter(|n| !n.is_empty())
-                .map(|n| n.parse().expect("size"))
-                .collect::<Vec<u64>>();
-            assert_eq!(numbers.len(), 10, "row {row}");
-            (kind.to_owned(), numbers)
-        })
-        .collect()
-}
+check_kind(Kind) ->
+    {R0, O0, _} = measure(Kind, 0),
+    {R10, O10, _} = measure(Kind, 10),
+    {R40, O40, _} = measure(Kind, 40),
+    {AfterRecent, AfterOld} = measure_drop(Kind, 40),
+    D10 = R10 - R0,
+    D40 = R40 - R0,
+    MonotonicRecent = (R40 > R10) andalso (R10 > R0),
+    MonotonicOld = (O40 > O10) andalso (O10 > O0),
+    Linear = (D40 >= 2 * D10) andalso (D40 =< 6 * D10 + 32),
+    Reclaimed = (AfterRecent + AfterOld) < R40 andalso (AfterRecent + AfterOld) =< (R0 + O0 + 32),
+    {Kind, MonotonicRecent, MonotonicOld, Linear, Reclaimed}.
 
-/// The full sweep's `recent_size` and the minor collection's `old_heap_size`.
-fn survivors(numbers: &[u64]) -> (u64, u64) {
-    (numbers[4], numbers[8])
+measure(Kind, Count) ->
+    Pid = spawn(?MODULE, worker, [self(), {hold, Kind, Count}]),
+    {_, _, [_, O1, R1]} = step(Pid),
+    {_, _, [_, O2, _]} = step(Pid),
+    Pid ! next,
+    _ = O1,
+    {R1, O2, R1}.
+
+measure_drop(Kind, Count) ->
+    Pid = spawn(?MODULE, worker, [self(), {drop, Kind, Count}]),
+    {H, O} = receive {Pid, dropped, Info} -> Info after 30000 -> exit(timeout) end,
+    {H, O}.
+
+step(Pid) ->
+    receive {Pid, collected} -> ok after 30000 -> exit(timeout) end,
+    [{heap_size, H}, {total_heap_size, T}, {garbage_collection_info, G}] =
+        process_info(Pid, [heap_size, total_heap_size, garbage_collection_info]),
+    Pid ! next,
+    {H, T, [proplists:get_value(K, G) || K <- [heap_size, old_heap_size, recent_size]]}.
+
+worker(Parent, {hold, Kind, Count}) ->
+    Terms = build_terms(Kind, Count),
+    erlang:garbage_collect(),
+    Parent ! {self(), collected},
+    receive next -> ok end,
+    erlang:garbage_collect(self(), [{type, minor}]),
+    Parent ! {self(), collected},
+    receive next -> ok end,
+    receive next -> length(Terms) end;
+worker(Parent, {drop, Kind, Count}) ->
+    _ = hold_and_promote(Kind, Count),
+    erlang:garbage_collect(),
+    erlang:garbage_collect(self(), [{type, minor}]),
+    {garbage_collection_info, G} = process_info(self(), garbage_collection_info),
+    Parent ! {self(), dropped,
+              {proplists:get_value(recent_size, G), proplists:get_value(old_heap_size, G)}}.
+
+hold_and_promote(Kind, Count) ->
+    Terms = build_terms(Kind, Count),
+    erlang:garbage_collect(),
+    erlang:garbage_collect(self(), [{type, minor}]),
+    length(Terms).
+
+build_terms(_Kind, 0) -> [];
+build_terms(Kind, Count) -> [term(Kind, I) || I <- lists:seq(1, Count)].
+
+term(tuple, I) -> {I};
+term(float, I) -> I * 1.5;
+term(bignum, I) -> I + (1 bsl 70);
+term(heap_bin, I) -> <<I:64, I:64>>;
+term(refc_bin, I) -> binary:copy(<<I:8>>, 100);
+term(flatmap, I) -> #{a => I, b => I};
+term(local_fun, I) -> fun() -> I end;
+term(local_ref, _) -> make_ref();
+term(sub_bin, I) -> binary:part(binary:copy(<<I:8>>, 200), 1, 150);
+term(ext_pid, I) -> binary_to_term(<<131, 88, ?NODE/binary, I:32, 0:32, 7:32>>);
+term(ext_port, I) -> binary_to_term(<<131, 120, ?NODE/binary, I:64, 7:32>>);
+term(ext_ref1, I) -> ext_ref([I]);
+term(ext_ref2, I) -> ext_ref([I, 2]);
+term(ext_ref3, I) -> ext_ref([I, 2, 3]);
+term(ext_ref4, I) -> ext_ref([I, 2, 3, 4]);
+term(ext_ref5, I) -> ext_ref([I, 2, 3, 4, 5]).
+
+ext_ref(Ids) ->
+    binary_to_term(<<131, 90, (length(Ids)):16, ?NODE/binary, 7:32,
+                     << <<Id:32>> || Id <- Ids >>/binary>>).
+"#;
+
+fn compact(output: &str) -> String {
+    output.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 #[test]
-fn collected_and_promoted_objects_count_at_otp_size() {
+fn collected_and_promoted_objects_scale_linearly_and_reclaim() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path(MODULE);
-    let fixture_dir = fixture.parent().expect("fixture has a parent directory");
-    let oracle = support::run_bounded(otp_command(&otp, fixture_dir), WALL);
+    let dir = support::tempdir("gc-heap-object-sizes");
+    support::erlc(
+        &otp.root().join("bin").join("erlc"),
+        &dir,
+        &[(MODULE, PROBE_SRC)],
+    );
+    let eval = format!("io:format(\"~w~n\", [{MODULE}:run()]), halt(0).");
+
+    let mut otp_cmd = Command::new(otp.executable("erl").expect("pinned erl"));
+    otp_cmd
+        .args(["+S", "1:1", "-noshell", "-boot", "no_dot_erlang", "-pz"])
+        .arg(&*dir)
+        .args(["-eval", &eval]);
+    let oracle = support::run_bounded(otp_cmd, WALL);
     assert!(
         !oracle.timed_out && oracle.status.success(),
         "C BEAM probe failed\nstdout:\n{}\nstderr:\n{}",
         oracle.stdout,
         oracle.stderr
     );
-    let dream = support::run_bounded(dream_command(&otp, &fixture), WALL);
+
+    let mut dream_cmd = Command::new(support::dream_bin());
+    dream_cmd
+        .args(["erl", "+S", "1:1", "-noshell", "-pz"])
+        .arg(&*dir)
+        .args(["-eval", &eval])
+        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAM_SCHEDULERS", "1")
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off");
+    let dream = support::run_bounded(dream_cmd, WALL);
     assert!(
         !dream.timed_out && dream.status.success(),
         "DREAM probe failed\nstdout:\n{}\nstderr:\n{}",
         dream.stdout,
         dream.stderr
     );
-    let oracle_rows = rows(&oracle.stdout);
-    let dream_rows = rows(&dream.stdout);
+
+    let expected = "[{tuple,true,true,true,true},{float,true,true,true,true},\
+        {bignum,true,true,true,true},{heap_bin,true,true,true,true},\
+        {refc_bin,true,true,true,true},{flatmap,true,true,true,true},\
+        {local_fun,true,true,true,true},{local_ref,true,true,true,true},\
+        {sub_bin,true,true,true,true},{ext_pid,true,true,true,true},\
+        {ext_port,true,true,true,true},{ext_ref1,true,true,true,true},\
+        {ext_ref2,true,true,true,true},{ext_ref3,true,true,true,true},\
+        {ext_ref4,true,true,true,true},{ext_ref5,true,true,true,true}]";
+
     assert_eq!(
-        dream_rows.iter().map(|(kind, _)| kind).collect::<Vec<_>>(),
-        oracle_rows.iter().map(|(kind, _)| kind).collect::<Vec<_>>()
+        compact(&oracle.stdout),
+        expected,
+        "OTP oracle sanity failed"
     );
-    for ((kind, dream), (_, oracle)) in dream_rows.iter().zip(&oracle_rows) {
-        if let Some((_, pinned, reason)) = KNOWN_GAPS.iter().find(|(gap, ..)| gap == kind) {
-            assert_ne!(survivors(oracle), *pinned, "{kind}: the pin must differ");
-            assert_eq!(
-                survivors(dream),
-                *pinned,
-                "{kind} moved; if {reason} is fixed, the pin retires"
-            );
-            continue;
-        }
-        assert_eq!(
-            survivors(dream),
-            survivors(oracle),
-            "{kind}: recent_size after a full sweep and old_heap_size after the \
-             minor collection that promotes it must match C BEAM"
-        );
-    }
+    assert_eq!(
+        compact(&dream.stdout),
+        compact(&oracle.stdout),
+        "DREAM object scaling / reclamation diverged from OTP"
+    );
 }

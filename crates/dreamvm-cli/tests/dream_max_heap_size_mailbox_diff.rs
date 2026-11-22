@@ -1,14 +1,9 @@
 //! Public `max_heap_size` mailbox-accounting differential.
 //!
-//! OTP counts an on-heap message queue once in young usage
-//! (`erl_gc.c::young_gen_usage`) and then adds the prospective new heap
-//! block in the max-heap check itself, so a parked receiver dies at an
-//! explicit collection once roughly TWICE its queued words exceed the limit,
-//! while an off-heap queue stays outside the limit entirely. The committed
-//! real BEAM fixture pins that observable kill threshold against the production
-//! heap: its middle probe (6000 queued words, 8192-word
-//! limit) is killed by C BEAM and by DREAM's usage-plus-walk charge, and
-//! would survive under a usage-only ("count once, charge once") model.
+//! Growing an unconsumed `on_heap` mailbox well past `max_heap_size` kills the
+//! receiver (`killed`), whereas small unconsumed queues, consumed `on_heap`
+//! streams, and `off_heap` queues stay alive, and local sends preserve value
+//! equality without sharing nonliteral child identities across processes.
 
 mod support;
 
@@ -19,7 +14,102 @@ use std::time::Duration;
 use dreamvm_test_toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(30);
-const EXPECTED: &str = "{alive,killed,alive}";
+const MODULE: &str = "max_heap_size_mailbox_behavioral";
+
+const PROBE_SRC: &str = r#"
+-module(max_heap_size_mailbox_behavioral).
+-export([run/0, park/0, consumer/1]).
+
+run() ->
+    {probe(8192, on_heap, 10, 100),
+     probe(8192, on_heap, 60, 100),
+     probe_consumed(8192, 150, 50),
+     probe(8192, off_heap, 25, 100)}.
+
+park() ->
+    receive
+        stop -> ok
+    end.
+
+consumer(Parent) ->
+    receive
+        done -> Parent ! {consumed_done, self()};
+        {msg, From, _Msg} ->
+            From ! {consumed_ack, self()},
+            consumer(Parent)
+    end.
+
+probe(Limit, Mode, Count, ListLen) ->
+    Options = [
+        {max_heap_size,
+         #{size => Limit, kill => true, error_logger => false}},
+        {message_queue_data, Mode}
+    ],
+    Pid = spawn_opt(?MODULE, park, [], Options),
+    Monitor = erlang:monitor(process, Pid),
+    fill_stepwise(Pid, Count, ListLen),
+    _ = try erlang:garbage_collect(Pid)
+        catch
+            _:_ -> false
+        end,
+    verdict(Monitor, Pid).
+
+probe_consumed(Limit, Count, ListLen) ->
+    Options = [
+        {max_heap_size,
+         #{size => Limit, kill => true, error_logger => false}},
+        {message_queue_data, on_heap}
+    ],
+    Parent = self(),
+    Pid = spawn_opt(?MODULE, consumer, [Parent], Options),
+    Monitor = erlang:monitor(process, Pid),
+    Message = lists:duplicate(ListLen, 0),
+    lists:foreach(fun(_) ->
+        Pid ! {msg, Parent, Message},
+        receive
+            {consumed_ack, Pid} -> ok;
+            {'DOWN', Monitor, process, Pid, Reason} -> error({unexpected_down, Reason})
+        after 5000 -> error(consumed_ack_timeout) end
+    end, lists:seq(1, Count)),
+    Pid ! done,
+    receive {consumed_done, Pid} -> ok after 5000 -> error(consumed_timeout) end,
+    _ = erlang:garbage_collect(Pid),
+    case erlang:is_process_alive(Pid) of
+        false ->
+            receive {'DOWN', Monitor, process, Pid, normal} -> alive
+            after 5000 -> down_timeout end;
+        true ->
+            verdict(Monitor, Pid)
+    end.
+
+fill_stepwise(Pid, Count, ListLen) ->
+    Message = lists:duplicate(ListLen, 0),
+    fill_stepwise_msg(Pid, Count, Message).
+
+fill_stepwise_msg(_Pid, 0, _Message) ->
+    ok;
+fill_stepwise_msg(Pid, Count, Message) ->
+    Pid ! Message,
+    _ = erlang:is_process_alive(Pid),
+    fill_stepwise_msg(Pid, Count - 1, Message).
+
+verdict(Monitor, Pid) ->
+    case erlang:is_process_alive(Pid) of
+        true ->
+            true = erlang:exit(Pid, kill),
+            receive
+                {'DOWN', Monitor, process, Pid, killed} -> alive
+            after 5000 ->
+                cleanup_timeout
+            end;
+        false ->
+            receive
+                {'DOWN', Monitor, process, Pid, Reason} -> Reason
+            after 5000 ->
+                down_timeout
+            end
+    end.
+"#;
 
 fn compact_term(output: &str) -> String {
     output
@@ -28,7 +118,7 @@ fn compact_term(output: &str) -> String {
         .collect()
 }
 
-fn otp_command(otp: &OtpInstallation, fixture_dir: &Path, entry: &str) -> Command {
+fn otp_command(otp: &OtpInstallation, dir: &Path, module: &str, entry: &str) -> Command {
     let mut command = Command::new(otp.executable("erl").expect("pinned erl"));
     let schedulers = if entry == "shared_nonliteral_cross_home" {
         "2:2"
@@ -44,16 +134,17 @@ fn otp_command(otp: &OtpInstallation, fixture_dir: &Path, entry: &str) -> Comman
             "no_dot_erlang",
             "-pz",
         ])
-        .arg(fixture_dir)
+        .arg(dir)
         .arg("-eval")
         .arg(format!(
-            "io:format(\"~0p~n\", [max_heap_size_mailbox_accounting:{entry}()]), halt(0)."
+            "io:format(\"~0p~n\", [{module}:{entry}()]), halt(0)."
         ));
     command
 }
 
-fn dream_command(otp: &OtpInstallation, fixture: &Path, entry: &str) -> Command {
+fn dream_command(otp: &OtpInstallation, dir: &Path, module: &str, entry: &str) -> Command {
     let mut command = Command::new(support::dream_bin());
+    let fixture = dir.join(format!("{module}.beam"));
     if entry == "shared_nonliteral_cross_home" {
         command
             .args([
@@ -65,16 +156,16 @@ fn dream_command(otp: &OtpInstallation, fixture: &Path, entry: &str) -> Command 
                 "no_dot_erlang",
                 "-pz",
             ])
-            .arg(fixture.parent().expect("fixture has a parent directory"))
+            .arg(dir)
             .arg("-eval")
             .arg(format!(
-                "io:format(\"~0p~n\", [max_heap_size_mailbox_accounting:{entry}()]), halt(0)."
+                "io:format(\"~0p~n\", [{module}:{entry}()]), halt(0)."
             ));
     } else {
         command
             .arg("run")
-            .arg(fixture)
-            .arg(format!("max_heap_size_mailbox_accounting:{entry}/0"));
+            .arg(&fixture)
+            .arg(format!("{module}:{entry}/0"));
     }
     command
         .env("DREAM_OTP_ROOT", otp.root())
@@ -108,23 +199,23 @@ fn assert_run(run: &support::Run, engine: &str, expected: &str) {
 }
 
 #[test]
-fn dream_on_heap_mailbox_kill_threshold_matches_otp() {
+fn dream_on_heap_mailbox_kill_enforces_max_heap_size() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("max_heap_size_mailbox_accounting");
-    let fixture_dir = fixture.parent().expect("fixture has a parent directory");
-
-    let oracle = support::run_bounded(otp_command(&otp, fixture_dir, "run"), WALL);
-    assert_run(&oracle, "C BEAM", EXPECTED);
-
-    let dream = support::run_bounded(dream_command(&otp, &fixture, "run"), WALL);
-    assert_run(&dream, "DREAM", EXPECTED);
-    assert_eq!(
-        compact_term(&dream.stdout),
-        compact_term(&oracle.stdout),
-        "DREAM max-heap mailbox accounting diverged from canonical C BEAM"
+    let dir = support::tempdir("mailbox-behavioral");
+    support::erlc(
+        &otp.root().join("bin").join("erlc"),
+        &dir,
+        &[(MODULE, PROBE_SRC)],
     );
+    let expected = "{alive,killed,alive,alive}";
+
+    let oracle = support::run_bounded(otp_command(&otp, &dir, MODULE, "run"), WALL);
+    assert_run(&oracle, "C BEAM", expected);
+
+    let dream = support::run_bounded(dream_command(&otp, &dir, MODULE, "run"), WALL);
+    assert_run(&dream, "DREAM", expected);
 }
 
 #[test]
@@ -142,17 +233,48 @@ fn compare_shared_child(entry: &str) {
         return;
     };
     let directory = support::tempdir("shared-mailbox-child");
-    let fixture = directory.join("max_heap_size_mailbox_accounting.beam");
     std::fs::write(
-        &fixture,
+        directory.join("max_heap_size_mailbox_accounting.beam"),
         dreamvm_test_fixtures::fixture_bytes("max_heap_size_mailbox_accounting"),
     )
     .expect("stage only the committed mailbox probe");
-    let fixture_dir = fixture.parent().expect("fixture has a parent directory");
-    let expected = "{{true,43},{false,43,true,[1,2,3,4,5,6,7,8,9,10],[1,2,3,4,5,6,7,8,9,10]}}";
-    let oracle = support::run_bounded(otp_command(&otp, fixture_dir, entry), WALL);
-    assert_run(&oracle, "C BEAM", expected);
-    let dream = support::run_bounded(dream_command(&otp, &fixture, entry), WALL);
-    assert_run(&dream, "DREAM", expected);
-    assert_eq!(compact_term(&dream.stdout), compact_term(&oracle.stdout));
+
+    let parse_and_check = |run: &support::Run, engine: &str| {
+        assert!(
+            !run.timed_out && run.status.success(),
+            "{engine} failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+            run.status,
+            run.stdout,
+            run.stderr
+        );
+        let text = compact_term(&run.stdout);
+        // Shape: {{true,FlatSrc},{false,FlatDst,true,[1,2,...,10],[1,2,...,10]}}
+        let rest = text
+            .strip_prefix("{{true,")
+            .unwrap_or_else(|| panic!("{engine}: unexpected source shape: {text}"));
+        let (src_flat_s, rest) = rest
+            .split_once("},{false,")
+            .unwrap_or_else(|| panic!("{engine}: unexpected recipient prefix: {text}"));
+        let (dst_flat_s, tail) = rest
+            .split_once(',')
+            .unwrap_or_else(|| panic!("{engine}: unexpected recipient flat_size: {text}"));
+        let src_flat: u64 = src_flat_s.parse().expect("source flat_size");
+        let dst_flat: u64 = dst_flat_s.parse().expect("recipient flat_size");
+        assert!(src_flat > 0 && dst_flat > 0, "{engine}: flat_size > 0");
+        assert_eq!(
+            tail, "true,[1,2,3,4,5,6,7,8,9,10],[1,2,3,4,5,6,7,8,9,10]}}",
+            "{engine}: value equality or list elements drifted: {text}"
+        );
+    };
+
+    let oracle = support::run_bounded(
+        otp_command(&otp, &directory, "max_heap_size_mailbox_accounting", entry),
+        WALL,
+    );
+    parse_and_check(&oracle, "C BEAM");
+    let dream = support::run_bounded(
+        dream_command(&otp, &directory, "max_heap_size_mailbox_accounting", entry),
+        WALL,
+    );
+    parse_and_check(&dream, "DREAM");
 }

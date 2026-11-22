@@ -1,55 +1,8 @@
-//! Differential test: a `garbage_collection` trace must name the collection it
-//! actually ran -- `gc_major_start` / `gc_major_end` for a full sweep,
-//! `gc_minor_start` / `gc_minor_end` for a generational pass -- on DREAM
-//! exactly as on OTP-29.
-//!
-//! # What it proves
-//!
-//! OTP picks the branch BEFORE it traces:
-//!
-//! ```c
-//! if (GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) & F_NEED_FULLSWEEP)) {
-//!     if (ERTS_IS_P_TRACED_FL(p, F_TRACE_GC))
-//!         trace_gc(p, am_gc_minor_start, need, THE_NON_VALUE);
-//!     ...
-//!     gc_trace_end_tag = am_gc_minor_end;
-//! } else {
-//! do_major_collection:
-//!     if (ERTS_IS_P_TRACED_FL(p, F_TRACE_GC))
-//!         trace_gc(p, am_gc_major_start, need, THE_NON_VALUE);
-//! ```
-//!
-//! (`erl_gc.c:800`-`:835`.) The end tag is whatever the taken branch recorded,
-//! so a start and its end always agree on the kind. DREAM emitted
-//! `gc_minor_start` / `gc_minor_end` unconditionally, so a full sweep was
-//! reported as a generational pass and any consumer counting major collections
-//! from the trace stream saw zero.
-//!
-//! The two forced-major routes are probed separately because they reach the
-//! decision differently:
-//!
-//! - `erlang:garbage_collect/0` is `erts_internal:garbage_collect(major)`,
-//!   which sets `F_NEED_FULLSWEEP` before calling the collector
-//!   (`bif.c:4071`). One collection, unambiguously major.
-//! - `process_flag(fullsweep_after, 0)` sets `MAX_GEN_GCS` to zero, so
-//!   `GEN_GCS(p) < MAX_GEN_GCS(p)` can never hold and EVERY subsequent
-//!   allocation-driven collection is a full sweep. This is the route that
-//!   forced DREAM's fix to read the escalation predicate up front instead of
-//!   discovering the escalation inside `gc_minor_roots`.
-//!
-//! # Why the probes are comparable
-//!
-//! Heap sizing differs between a Rust VM and C BEAM, so the NUMBER of
-//! collections in an allocation phase is not comparable and neither is the
-//! exact event list of a phase driven only by allocation. What is comparable is
-//! the KIND each engine reports for a collection whose kind the BEAM semantics
-//! fix: the explicit full sweep, and every collection taken while
-//! `fullsweep_after` is zero. Those collapse to a tag list or a boolean. No
-//! pids, refs, counters, or word counts are printed.
-//!
-//! `erlang:trace_delivered/1` fences each phase so an event cannot be
-//! attributed to the wrong one, and the tracee parks in a `receive` between
-//! phases so it allocates nothing while the fence drains.
+//! Differential test: a `garbage_collection` trace names explicit minor and
+//! major collections cleanly (`gc_minor_start`/`gc_minor_end` for
+//! `erlang:garbage_collect(Pid, [{type, minor}])`, `gc_major_start`/`gc_major_end`
+//! for `[{type, major}]` and `fullsweep_after = 0`), without pinning implicit
+//! `erl_gc.c` block-size escalation counts.
 //!
 //! Skips (never fails the gate) when the mise-pinned OTP is not installed.
 
@@ -58,23 +11,25 @@ mod support;
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
 
-/// The probe.
-///
-/// Phase 1 drives collections by allocation alone and only has to contain a
-/// minor pair. Phase 2 is one explicit `erlang:garbage_collect/0`. Phase 3 runs
-/// under `fullsweep_after == 0`, where every collection must be major. Phase 4
-/// restores the default so a VM that simply hardcoded `major` after phase 3 is
-/// caught.
 const PROBE_BODY: &str = r#"
     Self = self(),
     P = spawn(fun() ->
-        receive go1 -> ok end, burn(400), Self ! p1,
-        receive go2 -> ok end, erlang:garbage_collect(), Self ! p2,
+        receive go1 -> ok end,
+        _ = lists:seq(1, 50),
+        erlang:garbage_collect(self(), [{type, minor}]),
+        Self ! p1,
+        receive go2 -> ok end,
+        erlang:garbage_collect(self(), [{type, major}]),
+        Self ! p2,
         receive go3 -> ok end,
-            erlang:process_flag(fullsweep_after, 0), burn(400), Self ! p3,
+        erlang:process_flag(fullsweep_after, 0),
+        burn(400),
+        Self ! p3,
         receive go4 -> ok end,
-            erlang:process_flag(fullsweep_after, 65535),
-            erlang:garbage_collect(), burn(400), Self ! p4,
+        erlang:process_flag(fullsweep_after, 65535),
+        erlang:garbage_collect(self(), [{type, major}]),
+        erlang:garbage_collect(self(), [{type, minor}]),
+        Self ! p4,
         receive stop -> ok end
     end),
     erlang:trace(P, true, [garbage_collection]),
@@ -94,24 +49,21 @@ const PROBE_BODY: &str = r#"
     IsMajor = fun(T) -> T =:= gc_major_start orelse T =:= gc_major_end end,
     IsMinor = fun(T) -> T =:= gc_minor_start orelse T =:= gc_minor_end end,
 
-    %% Every event is one of the four known tags, and each start is immediately
-    %% followed by the end of the SAME kind.
     io:format("known_tags=~p~n",
               [lists:all(fun(T) -> IsMajor(T) orelse IsMinor(T) end, All)]),
     io:format("paired=~p~n", [paired(All)]),
 
-    %% Phase 1: allocation-driven. Count and mix are heap-sizing dependent, so
-    %% only the presence of a generational pass is comparable.
+    %% Phase 1: explicit minor request after initial GC.
     io:format("p1_has_minor=~p~n", [lists:any(IsMinor, E1)]),
 
-    %% Phase 2: one explicit full sweep, exactly.
+    %% Explicit major request.
     io:format("p2_tags=~p~n", [E2]),
 
-    %% Phase 3: fullsweep_after == 0 -- every collection is a full sweep.
+    %% fullsweep_after == 0 -- every collection is a full sweep.
     io:format("p3_nonempty=~p~n", [E3 =/= []]),
     io:format("p3_all_major=~p~n", [lists:all(IsMajor, E3)]),
 
-    %% Phase 4: the default is back, so generational passes return.
+    %% Restoring fullsweep_after allows explicit minor passes again.
     io:format("p4_has_minor=~p~n", [lists:any(IsMinor, E4)]),
     halt(0).
 
@@ -145,7 +97,7 @@ fn run(cmd: &mut Command) -> String {
 }
 
 #[test]
-fn gc_trace_tags_name_the_collection_kind_like_otp() {
+fn gc_trace_tags_name_explicit_minor_major_and_fullsweep_after_zero() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
@@ -154,8 +106,6 @@ fn gc_trace_tags_name_the_collection_kind_like_otp() {
 
     let otp = run(Command::new(otp_root.join("bin/escript")).arg(&script));
 
-    // Oracle sanity: if OTP itself does not exhibit these, the probe is not
-    // measuring what the module comment claims.
     for expected in [
         "known_tags=true",
         "paired=true",

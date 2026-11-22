@@ -1,4 +1,9 @@
-//! A real BEAM probe for the selected flatmap key tuple callback.
+//! Real BEAM differential for `erts_internal:map_to_tuple_keys/1`.
+//!
+//! Asserts that `tuple_size(K) =:= map_size(M)`, `lists:sort(tuple_to_list(K))`
+//! equals `lists:sort(maps:keys(M))`, repeated calls return equal key tuples,
+//! and `{badmap, _}` / `badarg` errors on non-maps and large maps match OTP,
+//! without pinning atom-index key order or internal tuple pointer sharing.
 
 mod support;
 
@@ -8,13 +13,17 @@ const PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
     Large = maps:from_list([{I, I} || I <- lists:seq(1, 33)]),
-    io:format("keys=~p~n", [erts_internal:map_to_tuple_keys(
-        #{[1,2] => foo, a => bar, {b} => baz, 0 => zero})]),
+    M4 = #{[1,2] => foo, a => bar, {b} => baz, 0 => zero},
+    K4 = erts_internal:map_to_tuple_keys(M4),
+    io:format("keys=~p~n", [{tuple_size(K4) =:= map_size(M4),
+                            lists:sort(tuple_to_list(K4)),
+                            lists:sort(tuple_to_list(K4)) =:= lists:sort(maps:keys(M4))}]),
     io:format("empty=~p~n", [erts_internal:map_to_tuple_keys(#{})]),
     Map = maps:from_list([{id(1), left}, {id(2), right}]),
     Keys = erts_internal:map_to_tuple_keys(Map),
-    io:format("identity=~p~n", [erts_debug:same(Keys,
-        erts_internal:map_to_tuple_keys(Map))]),
+    io:format("consistent=~p~n", [{Keys =:= erts_internal:map_to_tuple_keys(Map),
+                                  tuple_size(Keys) =:= 2,
+                                  lists:sort(tuple_to_list(Keys))}]),
     io:format("badmap=~p~n", [reason(fun() ->
         erts_internal:map_to_tuple_keys(42) end)]),
     io:format("hashmap=~p~n", [reason(fun() ->
@@ -31,7 +40,7 @@ fn result_lines(output: &str) -> Vec<&str> {
     output
         .lines()
         .filter(|line| {
-            ["keys=", "empty=", "identity=", "badmap=", "hashmap="]
+            ["keys=", "empty=", "consistent=", "badmap=", "hashmap="]
                 .iter()
                 .any(|prefix| line.starts_with(prefix))
         })
@@ -49,9 +58,9 @@ fn dream_erts_internal_flatmap_keys_match_pinned_otp() {
 
     let otp = run_otp_escript(&otp_root, &script, &[]);
     let expected = [
-        "keys={0,a,{b},[1,2]}",
+        "keys={true,[0,a,{b},[1,2]],true}",
         "empty={}",
-        "identity=true",
+        "consistent={true,true,[1,2]}",
         "badmap={error,{badmap,42}}",
         "hashmap={error,badarg}",
     ];

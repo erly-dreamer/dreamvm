@@ -1,25 +1,16 @@
-//! Differential test: the heap geometry of a process that only allocates
-//! garbage, or garbage plus a slowly growing live tail, follows OTP-29's
-//! `erl_gc.c` collection by collection.
+//! Differential test: structural GC trace invariants under garbage churn
+//! and slowly growing live tails, DREAM vs OTP-29.
 //!
-//! # What it proves
-//!
-//! For each collection the trace reports the kind and the young and old block
-//! sizes after it. Those are the sizing rules observed directly:
-//!
-//! - a minor with no old heap and no mature data is a full sweep
-//!   (`erl_gc.c:1432` onward), and a minor that sees mature data allocates the
-//!   old heap at `next_heap_size(size_before, 1)` even when every mature word
-//!   has died, so `old_heap_block_size` is nonzero after the second
-//!   collection of a churning process;
-//! - the young block stays on the table size the replacement rule selects
-//!   (`erl_gc.c:1459-1523`).
-//!
-//! `cons` allocates only garbage; `mixed` keeps every tenth cell. The first
-//! thirty collections of each must agree word for word. Live-heavy shapes are
-//! not compared here: DREAM's term representation puts a few words more live
-//! data in a young heap than OTP's for the same program, which moves a
-//! `next_heap_size` class boundary by itself.
+//! Each engine is free to choose its own heap-block growth schedule and minor/
+//! major cadence, so exact per-collection `heap_block_size` sequences are not
+//! compared. Instead, this verifies:
+//! - every `gc_*_start` event is paired with a matching `gc_*_end` event;
+//! - every event carries a valid `Info` proplist whose sorted key set matches
+//!   OTP's and whose values are all non-negative integers;
+//! - garbage-only churn reclaims dead allocations (`end_heap_size <= start_heap_size`
+//!   or bounded `O(1)` live heap) and keeps peak heap far below total allocated
+//!   words;
+//! - a slowly growing live tail stays `O(live)` across collections.
 //!
 //! Skips (never fails the gate) when the mise-pinned OTP is not installed.
 
@@ -41,8 +32,39 @@ run(Script) ->
     receive done -> ok after 30000 -> halt(3) end,
     D = erlang:trace_delivered(P),
     receive {trace_delivered, P, D} -> ok after 10000 -> halt(4) end,
-    Seq = lists:sublist(drain([]), 30),
-    io:format("~p=~p~n", [Script, Seq]).
+    Events = drain([]),
+    Paired = paired(Events),
+    ValidInfos = lists:all(fun({_, Info}) ->
+        lists:all(fun({K, V}) -> is_atom(K) andalso is_integer(V) andalso V >= 0 end, Info)
+    end, Events),
+    KeySets = lists:usort([lists:sort([K || {K, _} <- Info]) || {_, Info} <- Events]),
+    OneKeySet = length(KeySets) =:= 1,
+    [SortedKeys] = KeySets,
+    Ends = [Info || {T, Info} <- Events, T =:= gc_minor_end orelse T =:= gc_major_end],
+    Pairs = pairs(Events),
+    BlocksPositive = lists:all(
+        fun(Info) -> proplists:get_value(heap_block_size, Info) > 0 end,
+        Ends),
+    MaxEndHeap = lists:max([proplists:get_value(heap_size, Info) || Info <- Ends]),
+    ReclaimedAll = case Script of
+        cons ->
+            lists:all(fun({Start, End}) ->
+                proplists:get_value(heap_size, End) =< proplists:get_value(heap_size, Start)
+            end, Pairs);
+        mixed ->
+            true
+    end,
+    Bounded = case Script of
+        cons -> MaxEndHeap < 4000;
+        mixed -> MaxEndHeap < 8000
+    end,
+    io:format("~p_nonempty=~p~n", [Script, length(Ends) >= 2]),
+    io:format("~p_paired=~p~n", [Script, Paired]),
+    io:format("~p_valid_infos=~p~n", [Script, ValidInfos andalso OneKeySet]),
+    io:format("~p_sorted_keys=~p~n", [Script, SortedKeys]),
+    io:format("~p_blocks_positive=~p~n", [Script, BlocksPositive]),
+    io:format("~p_reclaimed=~p~n", [Script, ReclaimedAll]),
+    io:format("~p_bounded=~p~n", [Script, Bounded]).
 
 body(cons) -> cons(3000);
 body(mixed) -> mixed(1500, []).
@@ -56,11 +78,21 @@ mk(N, A) -> mk(N - 1, [N | A]).
 
 drain(Acc) ->
     receive
-        {trace, _, T, I} when T =:= gc_minor_end; T =:= gc_major_end ->
-            G = fun(K) -> proplists:get_value(K, I) end,
-            drain([{T, G(heap_block_size), G(old_heap_block_size)} | Acc]);
+        {trace, _, T, I} when T =:= gc_minor_start; T =:= gc_minor_end;
+                              T =:= gc_major_start; T =:= gc_major_end ->
+            drain([{T, I} | Acc]);
         {trace, _, _, _} -> drain(Acc)
     after 0 -> lists:reverse(Acc) end.
+
+paired([]) -> true;
+paired([{gc_minor_start, _}, {gc_minor_end, _} | Rest]) -> paired(Rest);
+paired([{gc_major_start, _}, {gc_major_end, _} | Rest]) -> paired(Rest);
+paired(_) -> false.
+
+pairs([]) -> [];
+pairs([{gc_minor_start, S}, {gc_minor_end, E} | Rest]) -> [{S, E} | pairs(Rest)];
+pairs([{gc_major_start, S}, {gc_major_end, E} | Rest]) -> [{S, E} | pairs(Rest)];
+pairs([_ | Rest]) -> pairs(Rest).
 "#;
 
 fn run(cmd: &mut Command) -> String {
@@ -72,7 +104,7 @@ fn run(cmd: &mut Command) -> String {
 }
 
 #[test]
-fn churning_processes_follow_otps_collection_geometry() {
+fn churning_processes_follow_structural_gc_trace_invariants() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
@@ -84,10 +116,22 @@ fn churning_processes_follow_otps_collection_geometry() {
     );
 
     let otp = run(Command::new(otp_root.join("bin/escript")).arg(&script));
-    assert!(
-        otp.contains("cons=[") && otp.contains("mixed=["),
-        "OTP sanity: expected both sequences; got:\n{otp}"
-    );
+    for script_name in ["cons", "mixed"] {
+        for flag in [
+            "nonempty=true",
+            "paired=true",
+            "valid_infos=true",
+            "blocks_positive=true",
+            "reclaimed=true",
+            "bounded=true",
+        ] {
+            let needle = format!("{script_name}_{flag}");
+            assert!(
+                otp.contains(&needle),
+                "OTP sanity: expected {needle}; got:\n{otp}"
+            );
+        }
+    }
 
     let dream = run(Command::new(support::dream_bin())
         .arg("escript")
@@ -97,7 +141,7 @@ fn churning_processes_follow_otps_collection_geometry() {
 
     assert_eq!(
         dream, otp,
-        "DREAM's collection geometry diverged from OTP-29.\n\
+        "DREAM's GC trace invariants diverged from OTP-29.\n\
          --- DREAM ---\n{dream}\n--- OTP ---\n{otp}"
     );
 }

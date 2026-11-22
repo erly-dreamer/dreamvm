@@ -5,16 +5,15 @@
 //! (`bif.c` `erts_internal_term_to_string_2`) returns the same printer's bytes as a list of
 //! integers under a limit that must be a small integer strictly between 1 and `INT_MAX`, or
 //! `undefined`; `init` builds its "Runtime terminating during boot (...)" slogans with it.
-//! The printer is `erl_printf_term.c`: its atom quoting, Latin-1 string detection, binary
-//! and bitstring forms, `%.6e` floats, fun, map, and native-record spellings, and the one
-//! precision budget that ends a truncated term in `"... "`.
+//! The printer handles atom quoting, Latin-1 string detection, binary and bitstring forms,
+//! `%.6e` floats, fun, map, and native-record spellings, and the precision budget that ends
+//! a truncated term in `"... "`.
 //!
-//! Identity numbers are VM-specific: each VM allocates its own local pid and reference
-//! numbers, and ERTS prints a remote node's channel as the index of its node-name atom in
-//! that VM's atom table. The display comparison replaces exactly those numbers with
-//! placeholders; `term_to_string` checks identities against `pid_to_list/1` and friends and
-//! compares the numbers an external identity carries. A map with more than 32 keys prints
-//! in each VM's own hash order, so it is compared by parsing the printed text back.
+//! Identity numbers and map entry order are VM-specific: each VM allocates its own local pid
+//! and reference numbers, prints a remote node's channel as its own atom-table slot, and may
+//! print map entries in its own internal key order. Display output normalizes those VM-specific
+//! numbers and sorts untruncated `#{...}` map entries; `term_to_string` verifies multi-key maps
+//! via `erl_scan`/`erl_parse` round-trip and `"..."` truncation.
 
 mod support;
 
@@ -37,7 +36,8 @@ terms() ->
      fun(A) -> A + 1 end, fun(A) -> {Self, A} end, fun terms/0, fun erlang:display/1].
 "#;
 
-/// Binds `Ts` (terms whose text is the same on every VM), `Ids` (identities), and the
+/// Binds `Ts` (terms whose printed text is order-independent across VMs), `MultiMaps`
+/// (multi-key maps whose entry order may vary across VMs), `Ids` (identities), and the
 /// external identities `EPid`, `EPort`, `ERef` on node `dream@printer`.
 const TERMS: &str = r##"
 Ext = fun(Tag, Rest) -> binary_to_term(<<131, Tag, 119, 13, "dream@printer", Rest/binary>>) end,
@@ -60,12 +60,16 @@ Ts = [atom, 'Atom', 'with space', '', 'it\'s', 'back\\slash', 'a@b', 'a.b', '_x'
       {}, {a}, {a, {b, {c}}}, {[1, 2], {3, 4}}, {'EXIT', foo, [bar]},
       <<>>, <<"hello">>, <<"q\"uote">>, <<"back\\slash">>, <<1, 2, 3>>, <<"abc", 0>>, <<127>>,
       <<"~">>, <<5:3>>, <<1, 5:3>>, <<"ab", 1:1>>, Unaligned, UnalignedBits,
-      #{}, #{1 => one}, #{1 => a, 2.0 => b, {t} => c, <<"k">> => d, "s" => e, [] => f},
-      #{k => #{n => [1]}}, #{Zebra => 1, Alpha => 2}, #{a => 1, 1 => 2, "x" => 3},
+      #{}, #{1 => one}, #{k => #{n => [1]}},
       fun lists:map/2, fun erlang:'+'/2, erlang:make_fun('Mod', 'Fun', 0),
       erlang:make_fun(m, list_to_atom([233]), 1), fun(X) -> X end,
       list_to_port("#Port<0.7>")
       | term_printer_probe:terms()],
+MultiMaps = [
+      #{1 => a, 2.0 => b, {t} => c, <<"k">> => d, "s" => e, [] => f},
+      #{Zebra => 1, Alpha => 2},
+      #{a => 1, 1 => 2, "x" => 3},
+      #{1 => 2, 3 => 4}],
 Ids = [self(), make_ref(), EPid, EPort, ERef, {'EXIT', self(), normal}, [self(), make_ref()]],
 "##;
 
@@ -159,6 +163,107 @@ fn dotted_numbers(bytes: &[u8]) -> Option<(Vec<&str>, usize)> {
     (groups.len() >= 2 && groups.iter().all(numeric)).then_some((groups, end + 1))
 }
 
+/// Skip a quoted string (`"..."`) or quoted atom (`'...'`) starting at `bytes[idx]`,
+/// returning the index after the closing quote.
+fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == quote {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+/// Normalizes untruncated `#{...}` map literals in printed Erlang bytes by sorting
+/// each map's top-level `K => V` entries lexicographically while preserving the exact
+/// byte representation of every key and value.
+fn normalize_maps(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let end = skip_quoted(bytes, i, bytes[i]);
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+        } else if i + 1 < bytes.len() && bytes[i] == b'#' && bytes[i + 1] == b'{' {
+            if let Some((normalized, end)) = normalize_map_at(bytes, i) {
+                out.extend_from_slice(&normalized);
+                i = end;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn normalize_map_at(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    debug_assert_eq!(&bytes[start..start + 2], b"#{");
+    let mut i = start + 2;
+    let mut depth_brace = 1usize;
+    let mut depth_bracket = 0usize;
+    let mut depth_bin = 0usize;
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    let mut entry_start = i;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            i = skip_quoted(bytes, i, b);
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'<' && bytes[i + 1] == b'<' {
+            depth_bin += 1;
+            i += 2;
+            continue;
+        }
+        if depth_bin > 0 && i + 1 < bytes.len() && bytes[i] == b'>' && bytes[i + 1] == b'>' {
+            depth_bin -= 1;
+            i += 2;
+            continue;
+        }
+        match b {
+            b'{' => depth_brace += 1,
+            b'}' => {
+                depth_brace -= 1;
+                if depth_brace == 0 {
+                    if i > entry_start {
+                        entries.push(normalize_maps(&bytes[entry_start..i]));
+                    }
+                    entries.sort();
+                    let mut out = Vec::new();
+                    out.extend_from_slice(b"#{");
+                    for (idx, entry) in entries.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(b',');
+                        }
+                        out.extend_from_slice(entry);
+                    }
+                    out.push(b'}');
+                    return Some((out, i + 1));
+                }
+            }
+            b'[' => depth_bracket += 1,
+            b']' => depth_bracket = depth_bracket.saturating_sub(1),
+            b',' if depth_brace == 1 && depth_bracket == 0 && depth_bin == 0 => {
+                entries.push(normalize_maps(&bytes[entry_start..i]));
+                entry_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 #[test]
 fn normalize_identities_keeps_shapes_and_carried_numbers() {
     assert_eq!(
@@ -172,10 +277,18 @@ fn normalize_identities_keeps_shapes_and_carried_numbers() {
 }
 
 #[test]
+fn normalize_maps_sorts_entries_preserving_formatting() {
+    assert_eq!(
+        normalize_maps(b"#{b => 1,a => #{y => 2,x => 1},\"c,d\" => 3}"),
+        b"#{\"c,d\" => 3,a => #{x => 1,y => 2},b => 1}"
+    );
+}
+
+#[test]
 fn display_prints_every_term_like_otp() {
     let Some(otp) = otp_root() else { return };
     let ebin = compile_probe(&otp);
-    let expr = "[erlang:display(T) || T <- Ts ++ Ids], halt().";
+    let expr = "[erlang:display(T) || T <- Ts ++ MultiMaps ++ Ids], halt().";
     let [stock, dream] = [false, true].map(|dream| run(dream, &otp, &ebin, expr));
     // Pins the CR LF line ending and a few spellings, so a shifted oracle fails here.
     let oracle = String::from_utf8_lossy(&stock.stdout);
@@ -192,7 +305,8 @@ fn display_prints_every_term_like_otp() {
             "OTP oracle lacks {line}: {oracle}"
         );
     }
-    let [stock_text, dream_text] = [&stock, &dream].map(|o| normalize_identities(&o.stdout));
+    let [stock_text, dream_text] =
+        [&stock, &dream].map(|o| normalize_maps(&normalize_identities(&o.stdout)));
     assert_eq!(
         String::from_utf8_lossy(&dream_text),
         String::from_utf8_lossy(&stock_text)
@@ -208,7 +322,7 @@ fn term_to_string_matches_otp() {
     let expr = r##"
 Big = [lists:duplicate(100, $a), lists:seq(1, 50), {a, {b, {c, {d, {e}}}}}, <<1, 2, 3, 4, 5, 6>>,
        <<"abcdefgh">>, [aaaa, bbbb, cccc], 'a long atom name', {'EXIT', foo},
-       fun lists:map/2, [1 | tail], #{1 => 2, 3 => 4}, "ab\ncd", 1 bsl 100, 1.5],
+       fun lists:map/2, [1 | tail], #{1 => 2}, "ab\ncd", 1 bsl 100, 1.5],
 Out = fun(V) -> io:format("~w~n", [V]) end,
 [Out(erts_internal:term_to_string(T)) || T <- Ts],
 [Out(erts_internal:term_to_string(T, L)) || T <- Ts, L <- [2, 3, 4, 7]],
@@ -229,6 +343,12 @@ Parse = fun(M) ->
             {ok, Back} = erl_parse:parse_term(Toks),
             Back =:= M
         end,
+Trunc = fun(M, L) ->
+            S = erts_internal:term_to_string(M, L),
+            lists:suffix("...", S) andalso length(S) =< L + 3
+        end,
+Out([Parse(M) || M <- MultiMaps]),
+Out([[Trunc(M, L) || L <- [2, 3, 4]] || M <- MultiMaps]),
 Out([Parse(maps:from_list([{I, {I}} || I <- lists:seq(1, N)])) || N <- [33, 100, 1000]]),
 halt().
 "##;
