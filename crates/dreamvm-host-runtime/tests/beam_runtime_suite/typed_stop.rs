@@ -1,0 +1,525 @@
+//! Typed services stop with full OTP reason terms, observed from stock OTP calls.
+
+use std::time::Duration;
+
+use dreamvm_core_word::RawWord;
+use dreamvm_host_runtime::{
+    CompiledNativeChildRegistration, HandleCall, NoMessage, ServiceContext, ServiceSpec,
+    ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig, atom,
+    prepare_registered_service,
+};
+use dreamvm_nif::Request;
+use dreamvm_nif::core_codec::{
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TermSink, TurnDecoder,
+};
+use erly_symbols::{Atom, Pid};
+
+/// The only request this service accepts: `finish`.
+struct Finish;
+
+impl BeamEncode for Finish {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        atom("finish").encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for Finish {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match Atom::decode_beam(dec, word)? {
+            name if name.as_str() == "finish" => Ok(Self),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "finish",
+                actual: "atom",
+            }),
+        }
+    }
+}
+
+impl Request for Finish {
+    type Reply = Atom;
+}
+
+struct Finisher;
+
+impl TypedGenServer for Finisher {
+    type Calls = Finish;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<Finish> for Finisher {
+    fn handle_call(&mut self, _: Finish, _: &mut ServiceContext<'_>) -> TypedCallReply<Atom, Self> {
+        let reason = OwnedTerm::encode(&(atom("shutdown"), atom("done"))).expect("reason term");
+        TypedCallReply::stop(atom("stopped"), reason)
+    }
+}
+
+fn boot() -> Vm {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(dreamvm_test_fixtures::fixture_bytes("typed_stop_contract").to_vec()),
+    )
+    .expect("VM boots with OTP on the code path")
+}
+
+#[test]
+fn unknown_typed_call_stops_with_bad_call() {
+    let vm = boot();
+    let node = vm.node();
+    node.spawn_service_blocking(ServiceSpec::typed(|| Finisher).named("finisher"))
+        .expect("typed service starts");
+    let (call_reason, down): ((Atom, Atom), (Atom, Atom)) = node
+        .eval_blocking(
+            "typed_stop_contract",
+            "unknown_call",
+            &[atom("finisher")],
+            Duration::from_secs(10),
+        )
+        .expect("contract runs");
+    assert_eq!(call_reason, (atom("bad_call"), atom("not_a_request")));
+    assert_eq!(down, (atom("bad_call"), atom("not_a_request")));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn typed_stop_with_reply_keeps_the_full_reason() {
+    let vm = boot();
+    let node = vm.node();
+    node.spawn_service_blocking(ServiceSpec::typed(|| Finisher).named("finisher"))
+        .expect("typed service starts");
+    let (reply, down): (Atom, (Atom, Atom)) = node
+        .eval_blocking(
+            "typed_stop_contract",
+            "stop_reason",
+            &[atom("finisher"), atom("finish")],
+            Duration::from_secs(10),
+        )
+        .expect("contract runs");
+    assert_eq!(reply, atom("stopped"));
+    assert_eq!(down, (atom("shutdown"), atom("done")));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// `{finish, Observer}`: stop with reply `stopped`; `terminate` tells `Observer`.
+struct FinishFor {
+    observer: Pid,
+}
+
+impl BeamEncode for FinishFor {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        (atom("finish"), self.observer.clone()).encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for FinishFor {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match <(Atom, Pid)>::decode_beam(dec, word)? {
+            (tag, observer) if tag.as_str() == "finish" => Ok(Self { observer }),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "{finish, Pid}",
+                actual: "tuple",
+            }),
+        }
+    }
+}
+
+impl Request for FinishFor {
+    type Reply = Atom;
+}
+
+/// Reports its own `terminate` to the observer the stop request named.
+struct ReportingFinisher {
+    observer: Option<Pid>,
+}
+
+impl TypedGenServer for ReportingFinisher {
+    type Calls = FinishFor;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn terminate(self, _reason: OwnedTerm, context: &mut ServiceContext<'_>) {
+        if let Some(observer) = self.observer {
+            context
+                .node()
+                .core()
+                .send(observer, &atom("terminated"))
+                .expect("observer is alive");
+        }
+    }
+}
+
+impl HandleCall<FinishFor> for ReportingFinisher {
+    fn handle_call(
+        &mut self,
+        request: FinishFor,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Atom, Self> {
+        self.observer = Some(request.observer);
+        TypedCallReply::stop(atom("stopped"), atom("normal"))
+    }
+}
+
+/// Runs `contract` against the OTP reference server `reference` under pinned
+/// `erl` and returns what it printed with `~0p`.
+fn otp_reference(contract: &str) -> String {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    // Only this module joins OTP's code path; the fixture directory shadows OTP.
+    let code_dir = tempfile::tempdir().expect("scratch code directory");
+    std::fs::write(
+        code_dir.path().join("typed_stop_contract.beam"),
+        dreamvm_test_fixtures::fixture_bytes("typed_stop_contract"),
+    )
+    .expect("write the contract module");
+    let oracle = std::process::Command::new(otp.executable("erl").expect("pinned erl"))
+        .arg("-noshell")
+        .arg("-pa")
+        .arg(code_dir.path())
+        .arg("-eval")
+        .arg(format!(
+            "logger:set_primary_config(level, none), \
+             ok = typed_stop_contract:start_reference(reference), \
+             io:format(\"~0p\", [{contract}]), halt()."
+        ))
+        .output()
+        .expect("run the OTP reference");
+    String::from_utf8(oracle.stdout).expect("UTF-8 output")
+}
+
+/// What the OTP reference server shows the contract: terminate, reply, exit.
+const OTP_STOP_ORDER: &str = "{normal,[terminated,{reply,stopped}]}";
+
+#[test]
+fn typed_stop_with_reply_terminates_before_replying_like_otp() {
+    assert_eq!(
+        otp_reference("typed_stop_contract:stop_order(reference)"),
+        OTP_STOP_ORDER
+    );
+
+    let vm = boot();
+    let node = vm.node();
+    node.spawn_service_blocking(
+        ServiceSpec::typed(|| ReportingFinisher { observer: None }).named("reporter"),
+    )
+    .expect("typed service starts");
+    let (down, arrivals): (Atom, (Atom, (Atom, Atom))) = node
+        .eval_blocking(
+            "typed_stop_contract",
+            "stop_order",
+            &[atom("reporter")],
+            Duration::from_secs(10),
+        )
+        .map(|(down, [first, second]): (Atom, [OwnedTerm; 2])| {
+            let first = first.decode::<Atom>().expect("terminate's message");
+            let second = second.decode::<(Atom, Atom)>().expect("the reply");
+            (down, (first, second))
+        })
+        .expect("contract runs");
+    assert_eq!(
+        (down, arrivals),
+        (
+            atom("normal"),
+            (atom("terminated"), (atom("reply"), atom("stopped")))
+        ),
+        "DREAM matches {OTP_STOP_ORDER}"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// Started by `dreamvm:spawn_native/2` with the pid its `terminate` tells;
+/// traps exits when `TRAP` is true.
+struct ParentLinked<const TRAP: bool> {
+    observer: Pid,
+}
+
+impl<const TRAP: bool> TypedGenServer for ParentLinked<TRAP> {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn trap_exit() -> bool {
+        TRAP
+    }
+
+    fn terminate(self, _reason: OwnedTerm, context: &mut ServiceContext<'_>) {
+        context
+            .node()
+            .core()
+            .send(self.observer, &atom("terminated"))
+            .expect("observer is alive");
+    }
+}
+
+fn parent_linked<const TRAP: bool>(observer: &Pid) -> ServiceSpec {
+    let observer = observer.clone();
+    ServiceSpec::typed(move || ParentLinked::<TRAP> {
+        observer: observer.clone(),
+    })
+}
+
+inventory::submit! {
+    CompiledNativeChildRegistration {
+        name: "parent_exit_trapping",
+        prepare: |arguments, atoms, resources, nodes, local_node, creation| {
+            prepare_registered_service(
+                arguments, atoms, resources, nodes, local_node, creation, parent_linked::<true>,
+            )
+        },
+    }
+}
+
+inventory::submit! {
+    CompiledNativeChildRegistration {
+        name: "parent_exit_plain",
+        prepare: |arguments, atoms, resources, nodes, local_node, creation| {
+            prepare_registered_service(
+                arguments, atoms, resources, nodes, local_node, creation, parent_linked::<false>,
+            )
+        },
+    }
+}
+
+/// A parent's `shutdown` runs `terminate` only in a server that traps exits:
+/// gen_server.erl stops on `{'EXIT', Parent, Reason}` through terminate, and
+/// without trap_exit the exit signal ends the process at once.
+#[test]
+fn a_parent_shutdown_runs_terminate_only_when_the_service_traps_exits_like_otp() {
+    for (trap, expected) in [(true, "{shutdown,[terminated]}"), (false, "{shutdown,[]}")] {
+        assert_eq!(
+            otp_reference(&format!(
+                "typed_stop_contract:parent_shutdown(\
+                 typed_stop_contract:start_linked_reference({trap}))"
+            )),
+            expected,
+            "OTP reference with trap_exit {trap}"
+        );
+    }
+
+    let vm = boot();
+    for (service, expected) in [
+        ("parent_exit_trapping", vec![atom("terminated")]),
+        ("parent_exit_plain", vec![]),
+    ] {
+        let observed: (Atom, Vec<Atom>) = vm
+            .node()
+            .eval_blocking(
+                "typed_stop_contract",
+                "native_parent_shutdown",
+                &[atom(service)],
+                Duration::from_secs(10),
+            )
+            .expect("contract runs");
+        assert_eq!(observed, (atom("shutdown"), expected), "{service}");
+    }
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// Panics in its call handler.
+struct Exploding;
+
+impl TypedGenServer for Exploding {
+    type Calls = Explode;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+/// The request `explode`.
+struct Explode;
+
+impl BeamEncode for Explode {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        atom("explode").encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for Explode {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match Atom::decode_beam(dec, word)? {
+            name if name.as_str() == "explode" => Ok(Self),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "explode",
+                actual: "atom",
+            }),
+        }
+    }
+}
+
+impl Request for Explode {
+    type Reply = Atom;
+}
+
+impl HandleCall<Explode> for Exploding {
+    fn handle_call(
+        &mut self,
+        _: Explode,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Atom, Self> {
+        panic!("call callback panicked");
+    }
+}
+
+/// An OTP server that exits with the same reason inside `handle_call`.
+const OTP_CALL_CRASH: &str =
+    "{{rust_panic,<<\"call callback panicked\">>},{rust_panic,<<\"call callback panicked\">>}}";
+
+#[test]
+fn a_panicking_typed_call_fails_a_stock_gen_server_call_like_an_otp_crash() {
+    assert_eq!(
+        otp_reference("typed_stop_contract:call_crash(reference, explode)"),
+        OTP_CALL_CRASH
+    );
+
+    let vm = boot();
+    let node = vm.node();
+    node.spawn_service_blocking(ServiceSpec::typed(|| Exploding).named("exploding"))
+        .expect("typed service starts");
+    let (call_reason, down): ((Atom, String), (Atom, String)) = node
+        .eval_blocking(
+            "typed_stop_contract",
+            "call_crash",
+            &[atom("exploding"), atom("explode")],
+            Duration::from_secs(10),
+        )
+        .expect("contract runs");
+    let panic = (atom("rust_panic"), "call callback panicked".to_owned());
+    assert_eq!(
+        (call_reason, down),
+        (panic.clone(), panic),
+        "DREAM matches {OTP_CALL_CRASH}"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+// ---------------------------------------------------------------------------
+// `sys` requests reach a typed service as they reach a gen_server
+// ---------------------------------------------------------------------------
+
+/// Counts casts and replies with the count.
+struct Tally {
+    count: i64,
+}
+
+/// `count`: the number of casts handled so far.
+struct Count;
+
+impl BeamEncode for Count {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        atom("count").encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for Count {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match Atom::decode_beam(dec, word)? {
+            name if name.as_str() == "count" => Ok(Self),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "count",
+                actual: "atom",
+            }),
+        }
+    }
+}
+
+impl Request for Count {
+    type Reply = i64;
+}
+
+impl TypedGenServer for Tally {
+    type Calls = Count;
+    type Cast = Atom;
+    type Info = NoMessage;
+
+    fn handle_cast(
+        &mut self,
+        _cast: Atom,
+        _context: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        self.count += 1;
+        dreamvm_host_runtime::TypedAction::Continue
+    }
+}
+
+impl HandleCall<Count> for Tally {
+    fn handle_call(&mut self, _: Count, _: &mut ServiceContext<'_>) -> TypedCallReply<i64, Self> {
+        TypedCallReply::Reply(self.count)
+    }
+}
+
+fn sys<R: for<'a> BeamDecode<'a>>(
+    node: &dreamvm_host_runtime::Node,
+    function: &str,
+    args: &[OwnedTerm],
+) -> R {
+    node.eval_blocking("sys", function, args, Duration::from_secs(10))
+        .unwrap_or_else(|e| panic!("sys:{function} answers: {e}"))
+}
+
+#[test]
+fn typed_services_answer_sys_like_a_gen_server() {
+    let vm = boot();
+    let node = vm.node();
+    let service = node
+        .spawn_service_blocking(ServiceSpec::typed(|| Tally { count: 0 }).named("tally"))
+        .expect("typed service starts");
+    let name = OwnedTerm::from_atom(atom("tally"));
+
+    let ok: Atom = sys(node, "suspend", std::slice::from_ref(&name));
+    assert_eq!(ok, atom("ok"));
+    // While suspended, ordinary messages wait (sys.erl suspend_loop).
+    service.cast_blocking(atom("bump")).expect("cast");
+    let status: (Atom, Pid, (Atom, Atom), Vec<OwnedTerm>) =
+        sys(node, "get_status", std::slice::from_ref(&name));
+    assert_eq!(status.0, atom("status"));
+    assert_eq!(status.1, service.pid());
+    assert_eq!(status.2, (atom("module"), atom("dreamvm_native_service")));
+    let [pdict, sys_state, parent, debug, misc] =
+        <[OwnedTerm; 5]>::try_from(status.3).expect("[PDict, SysState, Parent, Debug, Misc]");
+    assert!(!pdict.decode::<Vec<OwnedTerm>>().expect("PDict").is_empty());
+    assert_eq!(
+        [sys_state, parent, misc].map(|term| term.as_atom()),
+        [
+            Some(atom("suspended")),
+            Some(atom("undefined")),
+            Some(atom("$opaque"))
+        ]
+    );
+    assert!(debug.decode::<Vec<OwnedTerm>>().expect("Debug").is_empty());
+    let state: Atom = sys(node, "get_state", std::slice::from_ref(&name));
+    assert_eq!(state, atom("$opaque"));
+
+    let ok: Atom = sys(node, "resume", std::slice::from_ref(&name));
+    assert_eq!(ok, atom("ok"));
+    assert_eq!(
+        service
+            .call_blocking(Count, Duration::from_secs(5))
+            .expect("call"),
+        1
+    );
+
+    let ok: Atom = sys(
+        node,
+        "terminate",
+        &[name, OwnedTerm::from_atom(atom("normal"))],
+    );
+    assert_eq!(ok, atom("ok"));
+    // The reply precedes the exit (sys.erl handle_system_msg); a call after it
+    // sees the service down.
+    assert!(matches!(
+        service.call_blocking(Count, Duration::from_secs(5)),
+        Err(dreamvm_host_runtime::CallError::ServerDown(_))
+    ));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

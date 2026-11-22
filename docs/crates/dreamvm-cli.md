@@ -161,7 +161,7 @@ drive all CLI execution paths over `CoreVm`:
   SIGHUP reopens a stderr log file, and a ready daemon without a kernel stops
   in order on SIGTERM. `sd_notify` sends `READY=1` and `STOPPING=1`.
 
-See [On-demand distribution differential](../../crates/dreamvm-cli/tests/dream_net_kernel_start_diff.rs)
+See [On-demand distribution differential](../../crates/dreamvm-cli/tests/cli_dist_cluster_diff/dream_net_kernel_start_diff.rs)
 and [Building a mixed Rust and BEAM application](../reference/rust-sdk/assembly.md)
 for end-to-end distribution and assembly coverage.
 
@@ -189,7 +189,7 @@ OTP and Elixir toolchains across `run`, `erl`, `erlc`, `escript`, `elixir`,
 
 ```sh
 cargo nextest run -p dreamvm-cli --lib
-cargo nextest run -p dreamvm-cli --test wave4_core_cli_otp29
+cargo nextest run -p dreamvm-cli --test cli_erl_core_diff wave4_core_cli_otp29
 just compat-cli
 just gate
 just preflight

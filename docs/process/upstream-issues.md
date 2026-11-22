@@ -379,7 +379,7 @@ ok = inet:setopts(Socket, [{multicast_if, Index}]),
 The source fix should leave the IPv6 index in host order and propagate a
 failed write. DREAM currently preserves the pinned public result and raw
 descriptor state. The behavior is pinned by the
-[classic IPv6 multicast differential](../../crates/dreamvm-cli/tests/dream_inet_udp_ipv6_multicast_diff.rs).
+[classic IPv6 multicast differential](../../crates/dreamvm-cli/tests/cli_net_crypto_diff/dream_inet_udp_ipv6_multicast_diff.rs).
 
 <a id="otp-inet-ipv6-multicast-if-read"></a>
 

@@ -1,0 +1,30 @@
+//! Consolidated `dreamvm-host-runtime` BEAM-runtime integration suite.
+
+#![cfg(feature = "beam")]
+
+mod application_boot;
+mod bif_contract;
+mod compile_and_load;
+mod distribution_seams;
+mod dreamvm_native_get_state;
+mod embed_runtime_compile;
+mod eval_errors;
+mod global_beam_names;
+mod host_init;
+mod late_reply;
+mod multi_vm_isolation;
+mod native_crash_report;
+mod native_receive_trace;
+mod native_spawn;
+mod on_load_failure;
+mod otp_services_from_rust;
+mod owned_term_eval;
+mod pg_beam_membership;
+mod raw_gen_server;
+mod same_pid_apply;
+mod same_pid_apply_lifecycle;
+mod same_pid_apply_unread;
+mod scheduler_topology;
+mod typed_stop;
+mod vm_context_isolation;
+mod vm_limits;

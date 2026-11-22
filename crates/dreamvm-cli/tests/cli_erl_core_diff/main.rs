@@ -1,0 +1,163 @@
+//! Consolidated `dreamvm-cli` `cli_erl_core_diff` integration suite.
+
+#[path = "../support/mod.rs"]
+pub(crate) mod support;
+
+mod dream_alias_reply_demonitor_diff;
+mod dream_allocator_sizes_list_diff;
+mod dream_atom_limit_diff;
+mod dream_atomics_success_diff;
+mod dream_backtrace_depth_zero_diff;
+mod dream_bif_oracle_replay;
+mod dream_binary_append_growth_diff;
+mod dream_binary_construct_error_diff;
+mod dream_binary_module_parity_diff;
+mod dream_bs_construct_parity_diff;
+mod dream_builtin_resource_magic_ref_diff;
+mod dream_call_fun_badarg_diff;
+mod dream_classic_driver_diff;
+mod dream_cli_help;
+mod dream_counters_write_concurrency_diff;
+#[cfg(unix)]
+mod dream_ct_event_handler_diff;
+#[cfg(unix)]
+mod dream_ct_master_diff;
+mod dream_custom_error_handler_diff;
+mod dream_delete_module_diff;
+#[cfg(unix)]
+mod dream_display_broken_pipe_diff;
+mod dream_dreamvm_info;
+#[cfg(unix)]
+mod dream_effect_script_diff;
+mod dream_erl_ddll_static_drivers_diff;
+mod dream_erl_lineedit_diff;
+#[cfg(unix)]
+mod dream_erl_man_diff;
+mod dream_erl_master_diff;
+mod dream_erl_scan_parse_pp_diff;
+mod dream_erl_source_tooling_diff;
+mod dream_erl_tracer_nif_diff;
+mod dream_erlang_memory_diff;
+mod dream_error_info_frames_diff;
+mod dream_error_info_rest_diff;
+mod dream_erts_debug_breakpoint_diff;
+mod dream_erts_debug_internal_state_diff;
+mod dream_erts_debug_surface_diff;
+mod dream_erts_internal_binary_integer_diff;
+mod dream_erts_internal_breakpoint_diff;
+mod dream_erts_internal_collectors_diff;
+mod dream_erts_internal_crasher_diff;
+mod dream_erts_internal_map_keys_diff;
+mod dream_erts_internal_term_type_diff;
+mod dream_etf_parity_diff;
+mod dream_etf_term_count_diff;
+mod dream_etop_user_drv_diff;
+mod dream_ets_advanced_diff;
+mod dream_ets_error_semantics_diff;
+mod dream_ets_hash_last_prev_diff;
+mod dream_ets_info_stats_binary_diff;
+mod dream_ets_lookup_binary_info_super_user_diff;
+mod dream_ets_match_spec_nesting_diff;
+mod dream_ets_parity_diff;
+mod dream_ets_persistence_diff;
+mod dream_eval_multi_scheduler_stdout_drain;
+mod dream_existing_atom_diff;
+mod dream_external_fun_undef_diff;
+mod dream_external_size_diff;
+mod dream_flat_size_diff;
+mod dream_gc_geometry_trace_diff;
+mod dream_gc_heap_object_sizes_diff;
+mod dream_gc_stale_register_diff;
+mod dream_gc_trace_info_diff;
+mod dream_gc_trace_major_tag_diff;
+mod dream_hibernate_into_bif_diff;
+mod dream_identity_provenance_lifecycle_diff;
+mod dream_inbound_call_diff;
+mod dream_inline_copy_blowup_diff;
+mod dream_inspect_native_costs;
+mod dream_inspect_rustler_compatibility;
+mod dream_intercept_send_trace_diff;
+mod dream_large_heap_need_diff;
+mod dream_list_to_bitstring_diff;
+mod dream_literal_identity_diff;
+#[cfg(unix)]
+mod dream_loader_candidate_diff;
+mod dream_local_ext_diff;
+mod dream_map_merge_diff;
+mod dream_map_query_semantics_diff;
+mod dream_map_query_slot_exit_diff;
+mod dream_map_scaling_diff;
+mod dream_map_semantics_diff;
+mod dream_match_spec_test_diff;
+mod dream_max_heap_size_mailbox_diff;
+mod dream_max_heap_size_policy_diff;
+mod dream_memory_query_diff;
+#[cfg(unix)]
+mod dream_monitor_down_delivery_diff;
+mod dream_monitor_tag_diff;
+mod dream_native_dispatch_trace_diff;
+mod dream_native_get_state;
+mod dream_net_module_diff;
+mod dream_network_services_smoke_diff;
+mod dream_new_native;
+mod dream_pending_spawn_suspend_diff;
+mod dream_persistent_term_resident_reuse_diff;
+mod dream_preloaded_module_info_diff;
+mod dream_prim_buffer_new_size_diff;
+mod dream_process_edge_parity_diff;
+mod dream_process_limit_diff;
+mod dream_process_ring_diff;
+mod dream_process_suspend_resume_diff;
+mod dream_purge_module_kill_phase_diff;
+mod dream_receive_trace_pattern_diff;
+mod dream_recv_marker_diff;
+mod dream_remote_exit_sender_diff;
+mod dream_remote_gc_diff;
+mod dream_remote_identity_diff;
+#[cfg(unix)]
+mod dream_resource_table_diagnostics_diff;
+mod dream_run_inspect;
+mod dream_running_trace_diff;
+mod dream_save_calls_diff;
+mod dream_scheduler_binding_diff;
+mod dream_scheduler_count_default_diff;
+mod dream_send_binary_vheap_diff;
+mod dream_send_identity_message_diff;
+mod dream_seq_trace_exit_reset_diff;
+mod dream_seq_trace_send_reset_diff;
+mod dream_size_shared_diff;
+mod dream_spawn_group_leader_diff;
+mod dream_stacktrace_call_line_diff;
+mod dream_system_monitor_events_diff;
+mod dream_system_task_liveness_diff;
+#[cfg(unix)]
+mod dream_t2b_deterministic_diff;
+mod dream_term_ops_diff;
+mod dream_term_printer_diff;
+mod dream_term_to_binary_trap_diff; // parity-hygiene: ok (existing test module filename; tests cooperative yielding without pinning trap MFAs)
+mod dream_trace_builtin_module_diff;
+mod dream_trace_cleaner_diff;
+mod dream_trace_info_existence_diff;
+mod dream_trace_inheritance_diff;
+mod dream_trace_ip_drv_diff;
+mod dream_trace_match_context_arg_diff;
+mod dream_trace_meta_diff;
+mod dream_trace_observability_diff;
+mod dream_trace_pattern_on_load_diff;
+mod dream_trace_scheduler_id_diff;
+mod dream_trace_sync_diff;
+mod dream_trace_tracer_conflict_diff;
+mod dream_trace_wrapper_diff;
+mod dream_tuple_bifs_diff;
+mod dream_uds_abstract_diff;
+mod dream_uds_datagram_diff;
+mod dream_uds_stream_diff;
+mod dream_undefined_lambda_diff;
+mod dream_waiting_suspend_diff;
+mod dream_yield_diff;
+mod dream_yielding_bif_slot_exit_diff;
+mod dream_yielding_map_interleave_diff;
+mod dream_young_heap_growth_diff;
+#[cfg(unix)]
+mod dreamvm_link_copy_anywhere;
+mod eval_path_stream_wedge_diff;

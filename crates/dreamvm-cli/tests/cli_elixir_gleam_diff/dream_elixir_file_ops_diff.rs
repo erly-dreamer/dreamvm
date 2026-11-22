@@ -1,0 +1,157 @@
+//! Differential sweep of Elixir `File` copy operations on DREAM vs the pinned
+//! OTP 29.0.5 + Elixir 1.20.2.
+//!
+//! ## The `File.cp` regression this guards
+//!
+//! Elixir's `File.cp/2,3` (and therefore `File.cp!`, `File.cp_r`) opens the
+//! destination with the `{Filename, [:exclusive]}` tuple form of
+//! `:file.copy/2` (`lib/elixir/lib/file.ex` `do_cp_file/4`). DREAM intercepts
+//! only the bare-filename form and runs its open/transfer/close sequence as
+//! dirty I/O. Feeding the tuple form to that path would produce
+//! `{error, badarg}` instead of copying, so tuple and handle forms must
+//! continue through `file.beam`.
+//!
+//! OTP's `file:copy_int/3` accepts each of Source/Destination as a bare
+//! filename, an open-file Pid, a `#file_descriptor{}`, or a `{Filename, Modes}`
+//! tuple. DREAM's intercept falls through to `file.beam` for any
+//! non-bare-filename argument, so the real `copy_int` machinery (file-server
+//! open + `prim_file:copy/3`) drives the `{Name, Opts}` form. The
+//! `dispatch_file_bif_copy*_tuple_*` unit tests in `dreamvm-interp` pin that
+//! decision; this differential pins the end-to-end Elixir-level contract.
+//!
+//! ## Encoding discipline
+//!
+//! Both VMs run with `ELIXIR_ERL_OPTIONS=+fnu` (matching the other
+//! `dream_elixir_*_diff` batteries) so standard_io is `latin1` on both and the
+//! `inspect`-rendered output is byte-identical.
+//!
+//! ## Why `#[ignore]`
+//!
+//! Each run boots the full Elixir runtime on DREAM (~1.5s cold) plus the OTP
+//! reference. support::Run explicitly with
+//! `cargo test -p dreamvm-cli --test dream_elixir_file_ops_diff -- --ignored`.
+
+#[allow(unused_imports)]
+use crate::support;
+
+use support::{elixir_root, otp_root};
+
+use std::process::Command;
+use std::time::Duration;
+
+/// The File-copy battery. Each VM gets its OWN scratch dir (passed as argv[0])
+/// so the two runs never share filesystem state. Every probe prints
+/// `label => inspect(value)`; paths are stripped to basenames so the absolute
+/// scratch-dir prefix does not leak into the compared output.
+const BATTERY: &str = r#"
+[base | _] = System.argv()
+src = Path.join(base, "src.txt")
+File.write!(src, "the quick brown fox\n")
+
+t = fn label, fun ->
+  res = try do
+    inspect(fun.(), limit: :infinity)
+  rescue
+    e -> "RAISE " <> inspect(e.__struct__)
+  end
+  IO.puts(label <> " => " <> res)
+end
+
+# :file.copy with the {Name, Opts} tuple forms the fix targets (the exact
+# shapes File.cp uses internally).
+t.("copy_str_to_tuple_excl", fn -> :file.copy(src, {Path.join(base, "a.txt"), [:exclusive]}) end)
+t.("copy_tuple_to_str", fn -> :file.copy({src, [:read]}, Path.join(base, "b.txt")) end)
+t.("copy_tuple_to_tuple", fn -> :file.copy({src, [:read]}, {Path.join(base, "c.txt"), [:write]}) end)
+t.("copy_tuple_empty_opts", fn -> :file.copy(src, {Path.join(base, "d.txt"), []}) end)
+# bare-filename dirty-I/O path stays correct
+t.("copy_plain", fn -> :file.copy(src, Path.join(base, "e.txt")) end)
+# :file.copy/3 with a byte cap through the tuple form
+t.("copy_tuple_capped", fn -> :file.copy(src, {Path.join(base, "f.txt"), []}, 3) end)
+
+# Elixir File.cp / cp! / cp_r (all route through the tuple form above)
+t.("File.cp", fn -> File.cp(src, Path.join(base, "cp.txt")) end)
+t.("File.cp_content", fn -> File.read!(Path.join(base, "cp.txt")) end)
+t.("File.cp!", fn -> File.cp!(src, Path.join(base, "cpb.txt")) end)
+t.("File.cp_overwrite", fn ->
+  d = Path.join(base, "ow.txt")
+  File.write!(d, "old contents that are longer\n")
+  File.cp!(src, d)
+  File.read!(d)
+end)
+t.("File.cp_enoent", fn -> File.cp(Path.join(base, "nope.txt"), Path.join(base, "x.txt")) end)
+t.("File.cp_bang_enoent", fn -> File.cp!(Path.join(base, "nope.txt"), Path.join(base, "y.txt")) end)
+
+# File.cp_r over a directory tree
+t.("File.cp_r_status", fn ->
+  d = Path.join(base, "tree")
+  File.mkdir_p!(Path.join(d, "sub"))
+  File.write!(Path.join(d, "top.txt"), "top\n")
+  File.write!(Path.join(d, "sub/deep.txt"), "deep\n")
+  File.cp_r(d, Path.join(base, "tree_copy")) |> elem(0)
+end)
+t.("File.cp_r_top", fn -> File.read!(Path.join(base, "tree_copy/top.txt")) end)
+t.("File.cp_r_deep", fn -> File.read!(Path.join(base, "tree_copy/sub/deep.txt")) end)
+"#;
+
+#[test]
+fn elixir_file_copy_battery_matches_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
+        return;
+    };
+
+    let script_path = support::tempfile("elixir-file-ops", ".exs", BATTERY);
+
+    // Per-engine scratch dirs: the two runs must not share filesystem state
+    // (an `:exclusive` open would otherwise see the other VM's file).
+    let otp_scratch = support::tempdir("fileops-otp");
+    let dream_scratch = support::tempdir("fileops-dream");
+
+    // Reference: pinned OTP + Elixir.
+    let mut sys = Command::new(elixir_root.join("bin").join("elixir"));
+    sys.arg(&script_path)
+        .arg(&otp_scratch)
+        .env("PATH", support::toolchains_path(&[&otp_root, &elixir_root]))
+        .env("ELIXIR_ERL_OPTIONS", "+fnu");
+    let reference = support::run_bounded(sys, Duration::from_secs(20));
+    assert!(!reference.timed_out, "system elixir timed out");
+    assert_eq!(
+        reference.code(),
+        0,
+        "system elixir stderr:\n{}",
+        reference.stderr
+    );
+
+    // DREAM consuming the same pinned Elixir ebins.
+    let mut dream = Command::new(support::dream_bin());
+    dream
+        .arg("elixir")
+        .arg(&script_path)
+        .arg(&dream_scratch)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .env("RUST_LOG", "off");
+    let actual = support::run_bounded(dream, Duration::from_secs(40));
+
+    assert!(
+        !actual.timed_out,
+        "dreamvm elixir timed out; stderr:\n{}",
+        actual.stderr
+    );
+    assert_eq!(
+        actual.code(),
+        0,
+        "dreamvm elixir stderr:\n{}",
+        actual.stderr
+    );
+
+    assert_eq!(
+        actual.stdout, reference.stdout,
+        "DREAM Elixir File-copy output diverged from OTP.\n\
+         --- OTP ---\n{}\n--- DREAM ---\n{}",
+        reference.stdout, actual.stdout
+    );
+}

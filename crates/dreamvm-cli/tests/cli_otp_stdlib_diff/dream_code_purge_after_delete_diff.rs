@@ -1,0 +1,102 @@
+//! Differential coverage for `code:purge/1` after `code:delete/1`.
+//!
+//! `code:delete/1` moves current code to the old generation. A subsequent
+//! `code:purge/1` frees it and reports whether a lingering process had to be
+//! killed. This test loads the committed `arith` fixture, runs the same
+//! expression on the pinned OTP release and DREAM, and checks both the result
+//! and the fact that the call returns.
+//!
+//! The probe is run via `erl -eval`, so the `code:purge/1` call reaches the
+//! interpreter through `erl_eval` and `erlang:apply/3`, rather than a compiled
+//! `call_ext`. That distinction matters because the apply continuation resumes
+//! at a different instruction after the purge scan completes.
+
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+#[allow(unused_imports)]
+use crate::support;
+
+use support::{dream_bin, otp_root, tool_bin};
+
+/// Load `arith`, delete it, then purge it. Emits one `RESULT:` line
+/// carrying the `code:purge/1` return value. The bounded process also verifies
+/// that the call returns instead of wedging the VM.
+fn probe_eval(dir: &Path) -> String {
+    format!(
+        "true = code:add_patha(\"{dir}\"), \
+         {{module, arith}} = code:ensure_loaded(arith), \
+         42 = arith:add(20, 22), \
+         true = code:delete(arith), \
+         Purged = code:purge(arith), \
+         io:format(\"RESULT: purge=~p~n\", [Purged]), \
+         halt().",
+        dir = dir.to_string_lossy(),
+    )
+}
+
+fn result_line(stdout: &str) -> Option<&str> {
+    stdout
+        .lines()
+        .find(|l| l.trim_start().starts_with("RESULT:"))
+}
+
+#[test]
+fn code_purge_after_delete_returns_like_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let fixture = dreamvm_test_fixtures::fixture_path("arith");
+    let dir = fixture.parent().expect("arith fixture must have a parent");
+
+    let eval = probe_eval(dir);
+
+    // Reference: pinned OTP. `code:purge/1` after a delete on a freshly-loaded
+    // module (no lingering process in the old code) returns `false`.
+    let mut sys = Command::new(tool_bin(&otp_root, "erl"));
+    sys.arg("-noshell").arg("-eval").arg(&eval);
+    let reference = support::run_bounded(sys, Duration::from_secs(20));
+    assert!(
+        !reference.timed_out,
+        "OTP erl timed out; stderr:\n{}",
+        reference.stderr
+    );
+    assert_eq!(reference.code(), 0, "OTP erl stderr:\n{}", reference.stderr);
+
+    let ref_line = result_line(&reference.stdout).unwrap_or_else(|| {
+        panic!("no RESULT line in OTP stdout:\n{}", reference.stdout);
+    });
+    assert_eq!(
+        ref_line, "RESULT: purge=false",
+        "unexpected OTP code:purge contract"
+    );
+
+    // The bounded DREAM run also checks that the purge call does not wedge the
+    // scheduler.
+    let mut dream = Command::new(dream_bin());
+    dream
+        .arg("erl")
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(&eval)
+        .env("DREAM_EMBED_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off");
+    let actual = support::run_bounded(dream, Duration::from_secs(40));
+    assert!(
+        !actual.timed_out,
+        "DREAM hung on code:purge after code:delete (the liveness defect); stdout:\n{}\nstderr:\n{}",
+        actual.stdout, actual.stderr
+    );
+    assert_eq!(actual.code(), 0, "dreamvm erl stderr:\n{}", actual.stderr);
+
+    let dream_line = result_line(&actual.stdout).unwrap_or_else(|| {
+        panic!("no RESULT line in DREAM stdout:\n{}", actual.stdout);
+    });
+    assert_eq!(
+        dream_line, ref_line,
+        "DREAM code:purge-after-delete diverged from OTP.\n\
+         --- OTP ---\n{}\n--- DREAM ---\n{}",
+        reference.stdout, actual.stdout
+    );
+}

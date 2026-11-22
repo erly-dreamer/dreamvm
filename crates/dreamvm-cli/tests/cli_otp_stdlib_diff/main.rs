@@ -1,0 +1,121 @@
+//! Consolidated `dreamvm-cli` `cli_otp_stdlib_diff` integration suite.
+
+#[path = "../support/mod.rs"]
+pub(crate) mod support;
+
+mod dream_application_master_io_relay_diff;
+mod dream_apply_opcode_badarg_diff;
+mod dream_apply_opcode_trace_diff;
+mod dream_binary_unicode_diff;
+mod dream_call_profile_breakpoint_diff;
+mod dream_caller_action_diff;
+mod dream_capture_io_device_diff;
+mod dream_code_delete_reload_diff;
+mod dream_code_delete_same_slot_reload_diff;
+mod dream_code_delete_selected_diff;
+mod dream_code_ensure_loaded_selected_diff;
+mod dream_code_ensure_modules_loaded_selected_diff;
+mod dream_code_get_debug_info_diff;
+mod dream_code_load_caller_mail_diff;
+mod dream_code_load_file_selected_diff;
+mod dream_code_module_status_selected_diff;
+#[cfg(unix)]
+mod dream_code_path_pz_precedence_diff;
+mod dream_code_purge_after_delete_diff;
+mod dream_code_purge_module_diff;
+mod dream_code_query_latency_diff;
+mod dream_code_reload_diff;
+mod dream_code_reload_literal_release_diff;
+mod dream_code_stick_module_selected_diff;
+mod dream_code_sticky_diff;
+mod dream_code_where_is_file_selected_diff;
+mod dream_code_which_selected_diff;
+mod dream_compression_pkg_diff;
+mod dream_convert_time_unit_bignum_diff;
+mod dream_deep_fun_recursion_diff;
+mod dream_default_logger_handler_diff;
+mod dream_digraph_sofs_diff;
+#[cfg(unix)]
+mod dream_eldap_bind_diff;
+mod dream_erlang_otp_application_diff;
+mod dream_error_info_enumeration_diff;
+mod dream_erts_internal_beamfile_md5_diff;
+mod dream_etf_reductions_diff;
+mod dream_ets_raw_navigation_diff;
+mod dream_ets_slot_continuation_diff;
+#[cfg(unix)]
+mod dream_eunit_runtime_diff;
+mod dream_exunit_assertions_diff;
+mod dream_file_compressed_diff;
+#[cfg(unix)]
+mod dream_file_device_cwd_diff;
+#[cfg(unix)]
+mod dream_file_info_access_diff;
+mod dream_file_sendfile_diff;
+mod dream_filename_sweep_diff;
+#[cfg(unix)]
+mod dream_ftp_client_diff;
+mod dream_fun_generation_lifecycle_diff;
+mod dream_fun_term_order_diff;
+mod dream_gc_reductions_diff;
+mod dream_gen_server_pingpong_diff;
+mod dream_guard_bif_reductions_diff;
+mod dream_identity_order_lifecycle_diff;
+mod dream_identity_term_order_diff;
+mod dream_intercept_profile_charge_diff;
+mod dream_io_device_error_info_diff;
+mod dream_io_lib_format_sweep_diff;
+mod dream_io_unicode_tc_diff;
+mod dream_iolist_bit_offset_diff;
+mod dream_jiffy_json_diff;
+mod dream_jiffy_pinned_semantics;
+#[cfg(unix)]
+mod dream_large_map_etf_decode_diff;
+mod dream_large_map_order_diff;
+mod dream_literal_operand_slot_diff;
+mod dream_locale_stdio_encoding_diff;
+mod dream_logger_formatter_regex_split_diff;
+mod dream_map_iteration_order_diff;
+mod dream_megaco_session_diff;
+mod dream_monitor_down_before_reply_diff;
+mod dream_native_call_trace_and_profile_diff;
+mod dream_otp_behaviour_edges_diff;
+mod dream_perf_rig_completion;
+mod dream_preloaded_atom_order_diff;
+mod dream_prim_file_controller_diff;
+mod dream_prim_file_pread_pwrite_diff;
+mod dream_prim_file_read_size_diff;
+mod dream_priority_messages_diff;
+mod dream_process_info_ordering_diff;
+mod dream_qlc_engine_diff;
+mod dream_ram_file_diff;
+mod dream_rand_seeded_sequence_diff;
+mod dream_re_capture_none_diff;
+mod dream_receive_mailbox_order_diff;
+mod dream_receive_timeout_bound_diff;
+mod dream_receive_timeout_diff;
+mod dream_received_fragment_collection_diff;
+mod dream_records_diff;
+mod dream_reduction_model_diff;
+mod dream_remote_call_code_change_diff;
+mod dream_run_code_path_diff;
+mod dream_run_stdlib_ebin_diff;
+mod dream_sftp_differential;
+mod dream_snmp_agent_runtime_diff;
+mod dream_stdlib_corners_diff;
+mod dream_stdlib_runtime_tools_diff;
+mod dream_time_calendar_os_diff;
+mod dream_time_offset_monitor_diff;
+mod dream_timeout_never_early_diff;
+mod dream_trace_exit_sessions_diff;
+mod dream_trace_pattern_code_load_diff;
+mod dream_trace_pattern_profile_diff;
+mod dream_trace_receive_enqueue_diff;
+mod dream_trace_session_function_diff;
+mod dream_trace_session_info_diff;
+mod dream_uds_datagram_options_diff;
+mod dream_xmerl_differential;
+mod dream_yielding_bif_reductions_diff;
+mod dreamvm_module_resolution;
+mod otp_root_resolution_parity;
+mod wave4_core_cli_otp29;

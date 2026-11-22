@@ -1,0 +1,78 @@
+//! Consolidated `dreamvm-cli` `cli_net_crypto_diff` integration suite.
+
+#[path = "../support/mod.rs"]
+pub(crate) mod support;
+
+#[cfg(unix)]
+mod dream_asn1_per_runtime_diff;
+mod dream_crypto_aes_ofb_diff;
+mod dream_inet_active_count_diff;
+mod dream_inet_close_recv_diff;
+mod dream_inet_connect_active_boot_diff;
+mod dream_inet_controlling_process_flush_diff;
+mod dream_inet_db_config_diff;
+mod dream_inet_deliver_port_diff;
+mod dream_inet_dns_codec_diff;
+mod dream_inet_gethost_tm_diff;
+mod dream_inet_header_packet_diff;
+mod dream_inet_http_active_diff;
+mod dream_inet_info_diff;
+mod dream_inet_info_monitors_diff;
+mod dream_inet_ip_resolve_diff;
+mod dream_inet_large_packet_diff;
+mod dream_inet_linked_control_diff;
+mod dream_inet_listen_bind_opts_diff;
+mod dream_inet_listener_getopts_diff;
+mod dream_inet_local_full_path_diff;
+mod dream_inet_monitor_diff;
+mod dream_inet_multicast_getopts_diff;
+mod dream_inet_option_sweep_diff;
+mod dream_inet_packet_framing_getstat_diff;
+mod dream_inet_packet_size_diff;
+mod dream_inet_parse_address_diff;
+mod dream_inet_recv_list_leak;
+mod dream_inet_reuseport_diff;
+mod dream_inet_send_queue_diff;
+mod dream_inet_socket_opts_diff;
+mod dream_inet_tcp_listen_ipv6_diff;
+mod dream_inet_udp_active_passive_diff;
+mod dream_inet_udp_ancillary_diff;
+mod dream_inet_udp_connect_recv_diff;
+mod dream_inet_udp_getstat_diff;
+mod dream_inet_udp_ipv6_multicast_diff;
+#[cfg(unix)]
+mod dream_inets_httpc_diff;
+mod dream_jwt_jose_crypto_diff;
+mod dream_net_adm_names_diff;
+mod dream_prim_inet_open_diff;
+mod dream_pubkey_ssh_csr_diff;
+mod dream_scram_postgrex_crypto_diff;
+mod dream_socket_closed_info_diff;
+mod dream_socket_flags_linger_diff;
+mod dream_socket_ip_structured_opts_diff;
+mod dream_socket_local_datagram_diff;
+mod dream_socket_module_diff;
+mod dream_socket_nowait_diff;
+mod dream_socket_operation_queue_diff;
+mod dream_socket_option_table_diff;
+mod dream_socket_otp_option_level_diff;
+mod dream_socket_recv_reason_diff;
+mod dream_socket_sctp_caps_diff;
+mod dream_socket_sendfile_diff;
+mod dream_socket_sockaddr_ctype_diff;
+mod dream_ssh_client_otp_daemon;
+mod dream_ssh_pubkey_auth_diff;
+mod dream_ssh_tunnel_hostkey_diff;
+mod dream_tcp_abortive_close_econnreset_diff;
+mod dream_tcp_close_recv_diff;
+mod gentcp_deadlock_diff;
+mod ssl_accept_active_inherit_diff;
+mod ssl_bufopts_parity_diff;
+mod ssl_eccs_diff;
+mod ssl_export_key_materials_diff;
+mod ssl_listener_close_accept_diff;
+mod ssl_session_id_diff;
+mod ssl_socket_close_recv_diff;
+mod ssl_staged_handshake_diff;
+mod ssl_transport_accept_handshake_diff;
+mod ssl_update_keys_diff;
