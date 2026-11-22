@@ -7,14 +7,6 @@
 # without deleting its entry here, and fails immediately when any unlisted file
 # introduces a new violation.
 
-crates/dreamvm-core-bif/src/lib.rs # transitional (yielding_paid)
-crates/dreamvm-core-bif/src/oracle_bifs.rs # transitional (yielding_paid)
-crates/dreamvm-core-bif/src/registry.rs # transitional (yielding_paid)
-crates/dreamvm-core-bif/src/yielding_paid.rs # transitional (PaidWork)
-crates/dreamvm-core-exec/src/beam_ops.rs # transitional (PaidWork, TAIL_BIF_RETURNED, pdict_words, stops_before_bif_body, term_to_binary_units, yielding_paid)
-crates/dreamvm-core-exec/src/cluster.rs # transitional (otp_signal_count)
+crates/dreamvm-core-exec/src/beam_ops.rs # transitional (stops_before_bif_body)
 crates/dreamvm-core-exec/src/interp.rs # transitional (stops_before_bif_body)
-crates/dreamvm-core-exec/src/lib.rs # transitional (pdict_words)
-crates/dreamvm-core-exec/tests/trace_flag_atoms_oracle.rs # transitional (flag_bit_values_match_otp)
 crates/dreamvm-core-jit/src/helpers.rs # transitional (stops_before_bif_body)
-crates/dreamvm-etf/src/core_wire.rs # transitional (term_to_binary_units)
