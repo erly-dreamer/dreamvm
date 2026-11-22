@@ -90,15 +90,6 @@ items:
   group (the NIF backend) being the slow part; that is host load, not the
   driver.
 
-### Add `cargo xtask check-parity-hygiene` to `just integrity-core`
-
-Add a fast shrink-only-baseline check in `crates/xtask` blocking new
-unnormalized differential assertions on unspecified ERTS internals (map or
-`trace_info(_, flags)` order without sorting, `2%` reduction bands, private
-`erts_internal:*_trap` MFAs, `OtpExtent` word counts), preventing reintroduced
-ERTS-costume identifiers once unwound, and catching retired C1/C3 crate names
-in active documentation.
-
 <a id="1-the-interop-buildout"></a>
 
 ### Unsettled self-alias ordering needs a focused differential

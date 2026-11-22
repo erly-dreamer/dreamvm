@@ -101,6 +101,7 @@ integrity-core: _guard-cargo-target
     sweep_step "compat matrix"         'cargo xtask check-compat-matrix'
     sweep_step "doc links"             'cargo xtask check-doc-links'
     sweep_step "doc style"             'cargo xtask check-doc-style'
+    sweep_step "parity hygiene"        'cargo xtask check-parity-hygiene'
     sweep_step "surface inventory"     'cargo xtask surface-inventory'
     sweep_step "fixture provenance"    'cargo xtask check-fixture-provenance'
     sweep_step "trace oracle"          'cargo xtask check-trace-oracle'

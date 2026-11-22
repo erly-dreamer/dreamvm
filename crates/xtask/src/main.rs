@@ -215,6 +215,7 @@ mod check_compat_matrix;
 mod check_doc_links;
 mod check_doc_style;
 mod check_layers;
+mod check_parity_hygiene;
 mod check_rustler_oracle;
 mod check_sdk_consumer;
 mod check_shim_callers;
@@ -313,6 +314,10 @@ pub(crate) fn main() {
         Some("check-compat-matrix") => exit_on_err(check_compat_matrix::cmd_check_compat_matrix()),
         Some("check-doc-links") => exit_on_err(check_doc_links::cmd_check_doc_links()),
         Some("check-doc-style") => exit_on_err(check_doc_style::cmd_check_doc_style()),
+        Some("check-parity-hygiene") => {
+            let write = args.any(|a| a == "--write-baseline");
+            exit_on_err(check_parity_hygiene::cmd_check_parity_hygiene(write))
+        }
         Some("check-shim-callers") => exit_on_err(check_shim_callers::cmd_check_shim_callers()),
         Some("check-test-deadlines") => {
             exit_on_err(check_test_deadlines::cmd_check_test_deadlines())
@@ -559,6 +564,10 @@ pub(crate) fn usage() {
     eprintln!(
         "  check-doc-style       enforce the double-hyphen rule on docs/ and the top-level \
          *.md files; CLI flags, code blocks, tables and links are exempt; fast-fail gate"
+    );
+    eprintln!(
+        "  check-parity-hygiene  shrink-only anti-drift check blocking ERTS-costume symbols, \
+         over-pinned test assertions, and retired crate names; fast-fail gate"
     );
     eprintln!(
         "  surface-inventory     render/verify docs/reference/rust-sdk/surface-inventory.md; \
@@ -920,6 +929,11 @@ fn cmd_preflight() -> Result<(), String> {
         ),
         ("xtask check-doc-links", &["xtask", "check-doc-links"], None),
         ("xtask check-doc-style", &["xtask", "check-doc-style"], None),
+        (
+            "xtask check-parity-hygiene",
+            &["xtask", "check-parity-hygiene"],
+            None,
+        ),
         (
             "xtask surface-inventory",
             &["xtask", "surface-inventory"],

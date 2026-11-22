@@ -59,6 +59,17 @@ Layer + integrity gates (wired into `just gate`):
   exempt. Files still carrying violations are listed with a reason in
   `crates/xtask/doc-style-baseline.txt`, a ledger that only shrinks:
   a listed file that has been cleaned fails until its line is deleted.
+- `check-parity-hygiene`: mechanical anti-drift gate scanning tracked
+  Rust sources (`crates/*/src/**/*.rs`), test suites (`crates/*/tests/**/*.rs`),
+  and active documentation (`CLAUDE.md`, `docs/{stewardship,process,plans,crates}/`,
+  `docs/perf/inside-out-optimization-map.md`, `docs/reference/otp-parity-gaps.md`)
+  for ERTS-costume identifiers (`OtpExtent`, `PaidWork`, `term_to_binary_units`,
+  `small_result_out_of_range`, `pdict_words`, `AvlShape`), unnormalized ERTS
+  test-oracle pins (`term_to_binary_trap`, `bif_return_trap`, `F_TRACE_` bit
+  checks, `2^59` boxing), and retired pre-Wave-6 crate/type names (`dreamvm-sched`,
+  `RegionSetOwner`, `NifCallTermDocument`). Transitional files are carried in
+  the shrink-only `crates/xtask/parity-hygiene-baseline.txt` ledger (`--write-baseline`
+  rebuilds it deliberately). Wired into `just gate` and `just preflight`.
 - `check-fixture-provenance`: for every committed `.beam`, assert a
   provenance entry exists and the `.erl`/`.S` source SHA-256 matches
   the recorded hash; flag orphan provenance records. Escript recipes hash
