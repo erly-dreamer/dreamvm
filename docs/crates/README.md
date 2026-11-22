@@ -75,6 +75,8 @@ own.
 - [`dreamvm-core-code`](dreamvm-core-code.md) — OTP 29 `.beam` chunk loader,
   `BytecodeStream`, `SPACE_LITERAL` materializer, 24-byte `ExportIC`/`MapKeyIC`,
   and 2-generation `(curr, old, pending)` `CodeServer`.
+- [`dreamvm-embedded-bundles`](dreamvm-embedded-bundles.md): build-time
+  embedded OTP and Elixir runtime archives and `mise.toml` toolchain pins.
 
 ### Layer 7
 
