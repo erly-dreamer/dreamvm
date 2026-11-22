@@ -4,10 +4,11 @@
 use core::fmt::{Display, Formatter};
 use std::iter;
 
+use dreamvm_core_word::RawWord;
 use serde::{
     de::{
-        self, Deserialize, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess,
-        Visitor,
+        self, Deserialize, DeserializeSeed, Deserializer as _, EnumAccess, MapAccess, SeqAccess,
+        VariantAccess, Visitor,
     },
     forward_to_deserialize_any,
     ser::{self, Serialize},
@@ -590,44 +591,149 @@ impl<'a> ser::SerializeTupleVariant for SequenceSerializer<'a> {
     }
 }
 
+#[inline]
+fn visit_atom_str<'de, V: Visitor<'de>>(term: Term<'_>, visitor: V) -> Result<V::Value, Error> {
+    let id = term.raw.as_atom().ok_or(Error::InvalidAtom)? as usize;
+    term.env.0.atoms.with_read_slice(|slice| {
+        let name = slice.get(id).ok_or(Error::InvalidAtom)?;
+        visitor.visit_str(name.as_str())
+    })
+}
+
+const INLINE_MAP_CAP: usize = 32;
+
+// Intentionally stack-inline for maps/structs up to `INLINE_MAP_CAP` (32) entries
+// so common Elixir structs and maps serialize with zero temporary heap `Vec`s.
+#[allow(clippy::large_enum_variant)]
+enum RawWordBuf {
+    Inline {
+        buf: [RawWord; INLINE_MAP_CAP],
+        len: usize,
+    },
+    Heap(Vec<RawWord>),
+}
+
+impl RawWordBuf {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= INLINE_MAP_CAP {
+            Self::Inline {
+                buf: [RawWord::NIL; INLINE_MAP_CAP],
+                len: 0,
+            }
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, word: RawWord) {
+        match self {
+            Self::Inline { buf, len } if *len < INLINE_MAP_CAP => {
+                buf[*len] = word;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut v = Vec::with_capacity(INLINE_MAP_CAP * 2);
+                v.extend_from_slice(&buf[..*len]);
+                v.push(word);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(word),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[RawWord] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+fn build_map_bulk<'a>(
+    env: Env<'a>,
+    keys: &RawWordBuf,
+    vals: &RawWordBuf,
+    err: Error,
+) -> Result<Term<'a>, Error> {
+    let ks = keys.as_slice();
+    let vs = vals.as_slice();
+    if ks.is_empty() {
+        return Ok(Term::map_new(env));
+    }
+    if let Ok(raw) = env.0.bridge.map_from_arrays_raw(ks, vs) {
+        return Ok(Term { env, raw });
+    }
+    // Fallback for maps containing duplicate keys (last-write-wins, matching `map_put`).
+    let mut dedup_k = Vec::with_capacity(ks.len());
+    let mut dedup_v = Vec::with_capacity(vs.len());
+    for (&k, &v) in ks.iter().zip(vs.iter()) {
+        if let Some(pos) = dedup_k
+            .iter()
+            .position(|&existing| env.0.bridge.eq_exact(existing, k))
+        {
+            dedup_v[pos] = v;
+        } else {
+            dedup_k.push(k);
+            dedup_v.push(v);
+        }
+    }
+    let raw = env
+        .0
+        .bridge
+        .map_from_arrays_raw(&dedup_k, &dedup_v)
+        .or(Err(err))?;
+    Ok(Term { env, raw })
+}
+
 /// Map / Elixir Struct serializer state.
 pub struct CoreMapSerializer<'a> {
     ser: Serializer<'a>,
-    struct_name: Option<Term<'a>>,
-    keys: Vec<Term<'a>>,
-    vals: Vec<Term<'a>>,
+    is_struct: bool,
+    keys: RawWordBuf,
+    vals: RawWordBuf,
 }
 pub use self::CoreMapSerializer as MapSerializer;
 
 impl<'a> MapSerializer<'a> {
     fn new(ser: Serializer<'a>, len: Option<usize>, struct_name: Option<Term<'a>>) -> Self {
         let cap = len.unwrap_or(0) + usize::from(struct_name.is_some());
+        let mut keys = RawWordBuf::with_capacity(cap);
+        let mut vals = RawWordBuf::with_capacity(cap);
+        let is_struct = if let Some(name) = struct_name {
+            keys.push(atoms::__struct__().to_term(ser.env).raw);
+            vals.push(name.raw);
+            true
+        } else {
+            false
+        };
         Self {
             ser,
-            struct_name,
-            keys: Vec::with_capacity(cap),
-            vals: Vec::with_capacity(cap),
+            is_struct,
+            keys,
+            vals,
         }
     }
 
     fn finish_map(self) -> Result<Term<'a>, Error> {
-        let mut m = Term::map_new(self.ser.env);
-        for (k, v) in self.keys.into_iter().zip(self.vals) {
-            m = m.map_put(k, v).or(Err(Error::InvalidMap))?;
-        }
-        Ok(m)
+        build_map_bulk(self.ser.env, &self.keys, &self.vals, Error::InvalidMap)
     }
 
     fn finish_struct(self) -> Result<Term<'a>, Error> {
-        let name = self.struct_name.ok_or(Error::ExpectedStructName)?;
-        let struct_key = atoms::__struct__().to_term(self.ser.env);
-        let mut m = Term::map_new(self.ser.env)
-            .map_put(struct_key, name)
-            .or(Err(Error::InvalidStruct))?;
-        for (k, v) in self.keys.into_iter().zip(self.vals) {
-            m = m.map_put(k, v).or(Err(Error::InvalidStruct))?;
+        if !self.is_struct {
+            return Err(Error::ExpectedStructName);
         }
-        Ok(m)
+        build_map_bulk(self.ser.env, &self.keys, &self.vals, Error::InvalidStruct)
     }
 }
 
@@ -639,7 +745,7 @@ impl<'a> ser::SerializeMap for MapSerializer<'a> {
         if self.keys.len() != self.vals.len() {
             return Err(Error::InvalidMap);
         }
-        self.keys.push(key.serialize(self.ser)?);
+        self.keys.push(key.serialize(self.ser)?.raw);
         Ok(())
     }
 
@@ -647,7 +753,7 @@ impl<'a> ser::SerializeMap for MapSerializer<'a> {
         if self.keys.len() != self.vals.len() + 1 {
             return Err(Error::InvalidMap);
         }
-        self.vals.push(value.serialize(self.ser)?);
+        self.vals.push(value.serialize(self.ser)?.raw);
         Ok(())
     }
 
@@ -666,8 +772,8 @@ impl<'a> ser::SerializeStruct for MapSerializer<'a> {
         value: &T,
     ) -> Result<(), Error> {
         let key_term = atoms::str_to_term(&self.ser.env, key).or(Err(Error::InvalidStructKey))?;
-        self.keys.push(key_term);
-        self.vals.push(value.serialize(self.ser)?);
+        self.keys.push(key_term.raw);
+        self.vals.push(value.serialize(self.ser)?.raw);
         Ok(())
     }
 
@@ -732,7 +838,7 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
                 } else if let Ok(b) = parse_bool(&self.term) {
                     visitor.visit_bool(b)
                 } else {
-                    visitor.visit_string(atoms::term_to_string(&self.term)?)
+                    visit_atom_str(self.term, visitor)
                 }
             }
             TermType::Integer => {
@@ -984,7 +1090,7 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
 
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         match self.term.get_type() {
-            TermType::Atom => visitor.visit_string(atoms::term_to_string(&self.term)?),
+            TermType::Atom => visit_atom_str(self.term, visitor),
             TermType::Binary => self.deserialize_str(visitor),
             TermType::Integer => self.deserialize_i64(visitor),
             _ => Err(Error::ExpectedAtom),
@@ -1085,10 +1191,29 @@ enum EnumKind {
 struct CoreEnumDeserializer<'a> {
     kind: EnumKind,
     variant_term: Term<'a>,
-    variant_name: String,
+    variant_name: &'static str,
     full_term: Term<'a>,
 }
 use self::CoreEnumDeserializer as EnumDeserializer;
+
+struct VariantMatchVisitor(&'static [&'static str]);
+
+impl Visitor<'_> for VariantMatchVisitor {
+    type Value = &'static str;
+
+    fn expecting(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.write_str("enum variant identifier")
+    }
+
+    #[inline]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<&'static str, E> {
+        self.0
+            .iter()
+            .copied()
+            .find(|&cand| cand == v)
+            .ok_or_else(|| E::custom("unknown variant"))
+    }
+}
 
 impl<'a> EnumDeserializer<'a> {
     fn new(
@@ -1097,11 +1222,9 @@ impl<'a> EnumDeserializer<'a> {
         variants: &'static [&'static str],
         full_term: Term<'a>,
     ) -> Result<Self, Error> {
-        let variant_name = String::deserialize(VariantNameDeserializer(variant_term))
+        let variant_name = VariantNameDeserializer(variant_term)
+            .deserialize_str(VariantMatchVisitor(variants))
             .or(Err(Error::InvalidVariantName))?;
-        if !variants.contains(&variant_name.as_str()) {
-            return Err(Error::InvalidVariantName);
-        }
         Ok(Self {
             kind,
             variant_term,
@@ -1163,7 +1286,7 @@ impl<'de, 'a: 'de> VariantAccess<'de> for EnumDeserializer<'a> {
     ) -> Result<V::Value, Error> {
         match self.kind {
             EnumKind::Struct => {
-                validate_struct(&self.full_term, Some(&self.variant_name))?;
+                validate_struct(&self.full_term, Some(self.variant_name))?;
                 let iter = MapIterator::new(self.full_term).ok_or(Error::ExpectedStruct)?;
                 visitor.visit_map(MapDeserializer::new(iter, Some(self.variant_term)))
             }
@@ -1181,17 +1304,19 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for VariantNameDeserializer<'a> {
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         match self.0.get_type() {
             TermType::Atom => {
-                let s = atoms::term_to_string(&self.0).or(Err(Error::InvalidVariantName))?;
-                let mapped = match s.as_str() {
-                    "ok" => "Ok".to_owned(),
-                    "error" => "Err".to_owned(),
-                    _ => s,
-                };
-                visitor.visit_string(mapped)
+                let id = self.0.raw.as_atom().ok_or(Error::InvalidVariantName)? as usize;
+                self.0.env.0.atoms.with_read_slice(|slice| {
+                    let s = slice.get(id).ok_or(Error::InvalidVariantName)?.as_str();
+                    let mapped = match s {
+                        "ok" => "Ok",
+                        "error" => "Err",
+                        other => other,
+                    };
+                    visitor.visit_str(mapped)
+                })
             }
-            TermType::Binary | TermType::Integer | TermType::Float => {
-                visitor.visit_string(term_to_str(&self.0)?)
-            }
+            TermType::Binary => visitor.visit_borrowed_str(parse_str(self.0)?),
+            TermType::Integer | TermType::Float => visitor.visit_string(term_to_str(&self.0)?),
             _ => Err(Error::ExpectedStringable),
         }
     }
