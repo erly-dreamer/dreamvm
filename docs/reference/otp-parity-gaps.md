@@ -121,13 +121,6 @@ flagged inside a row is tracked in `backlog.md`.
   `erl_system_process_otp` do, and handing `user` to the processes `init`
   starts.
 
-- **`erts_debug:size_shared/1` of a large map.** OTP's `size_shared` counts a
-  large map's trie above its `flat_size` (216 against 148 words for 40 integer
-  keys); DREAM counts it at `flat_size`. Small maps, and maps reached through
-  their values, agree. `dream_erts_debug_surface_diff` keeps its large-map
-  terms out of `size_shared`. Closing the gap means reproducing
-  `size_shared`'s hashmap arm in `copy.c` against `term_size`.
-
 - **Rustler resource binaries copy their bytes once.** `ResourceArc::make_binary`
   copies the selected bytes when it builds the binary, which keeps the resource
   alive and decodes back to it. OTP's `enif_make_resource_binary` points the
@@ -184,83 +177,14 @@ flagged inside a row is tracked in `backlog.md`.
   that runs the call through BEAM code records the binding but stays on the
   scheduler its native side is attached to.
 
-- **A map built with literal keys holds its own keys tuple.** OTP's loader
-  turns a small map built from literal keys into `i_new_small_map_lit`, which
-  shares the module's literal keys tuple (`new_small_map_lit` in
-  `beam/jit/x86/ops.tab`). DREAM builds a keys tuple on the heap for each such
-  map, so the map takes `1 + Keys` more heap words: 40 `#{a => I, b => I}` maps
-  report `recent_size` 400 after a full sweep where OTP reports 280. Pinned by
-  `dream_gc_heap_object_sizes_diff`.
-
-- **An off-heap binary reached only through a sub-binary counts eight words.**
-  OTP's off-heap binary data is a three-word `BinRef` on the heap, and each
-  bitstring term over it is a five-word `ErlSubBits` (`erl_bits.h`), so a
-  sub-binary of a binary no other term holds takes eight words. DREAM's
-  off-heap binary object is both the `BinRef` and its own term, and a collection
-  counts it at `ERL_REFC_BITS_SIZE` 8 even when only a sub-binary refers to it:
-  40 150-byte parts of 200-byte binaries report `recent_size` 600 after a full
-  sweep where OTP reports 400. Pinned by `dream_gc_heap_object_sizes_diff`.
-
-- **Small bitstrings take three more heap words.** OTP keeps a bitstring of
-  at most 64 bytes on the heap as one heap-bits object, a header and a size
-  word before its data (`heap_bits_size`, `erl_bits.h`). DREAM's heap binary
-  holds whole bytes only, so a bitstring whose length is not a multiple of 8
-  is a four-word sub-binary over a heap binary of its own bytes: three words
-  more than OTP's in `heap_size`, `total_heap_size`, `memory` and the
-  collections they decide. The sub-binary refers only to that exact binary,
-  so it keeps nothing larger alive: every region taken from a binary, whether
-  by matching, `binary_part/3`, `split_binary/2` or `list_to_bitstring/1`, is
-  extracted as OTP's `erts_build_sub_bitstring` extracts it, and
-  `binary:referenced_byte_size/1` agrees. Whole-byte binaries have OTP's
-  size. When a test needs OTP's size here, the route is the OTP-size accounting
-  on `RegionOwner`, made signed so that a term DREAM stores larger reports OTP's
-  smaller size, as references report their larger one. A heap binary that
-  carries a bit length would change every binary BIF, the `bs_*` instructions
-  and the JIT, and needs its own design.
-
-- **Signal handling reductions.** As in OTP, the non-message signals a process
-  handled since it last ran cost it `cnt / 4 + 1` reductions of its next slice,
-  counted per signal as `erts_proc_sig_handle_incoming` counts them
-  (`erl_proc_sig_queue.c`), and a process that does not run after them is still
-  charged them (`erts_schedule`, `erl_process.c`). DREAM handles every pending
-  signal at once, where OTP stops near `ERTS_SIG_HANDLE_REDS_MAX_PREFERED`
-  reductions and handles the rest in later slices, and it charges nothing for
-  the `check_process_code` system task that OTP runs in the same scheduling.
-
-- **Collections at schedule-in and after BIF calls.** As in OTP, a
-  collection bills its process `gc_cost` (`erl_gc.c`) out of the running
-  slice, at most what is left of it; a collection another process requests
-  bills the next slice the same way, and the copy of a released literal area
-  bills it past its end (`dream_gc_reductions_diff`). OTP also collects any
-  process it schedules in whose heap fragments or binaries call for it
-  (`ERTS_IS_GC_DESIRED` in `erts_schedule`, `erl_process.c`). DREAM does so
-  only before a call that returns through `erlang:bif_return_trap/2`
-  (`ERTS_BIF_YIELD_RETURN`), because its heap fragments also hold the unread
-  messages that OTP's test leaves out. Its other collections happen at the
-  process's next heap test or receive, so their cost lands later in that
-  slice. A requested collection or literal copy runs at once while a call
-  that OTP runs with collection off (`erts_set_gc_state`) is parked, where
-  OTP defers it until the call returns. A hibernated process that copies
-  literals is not compacted again or billed for it. Before saving a raise's
-  trace, DREAM collects when heap fragments outgrow the free heap; OTP checks
-  that after every BIF call (`ERTS_IS_GC_AFTER_BIF_DESIRED`), where DREAM
-  checks only after one whose result spilled, and not before a raise by an
-  instruction.
-
-- **`max_heap_size` accounting and kill points.** The settings, the `killed`
-  exit, the logged report's shape, and the collection-time checks follow
-  `erl_gc.c` (`dream_max_heap_size_flag_diff`). A breach with `kill => false`
-  logs nothing, where OTP logs at each collection over the limit, and the
-  report's stacktrace is empty. The rows of `dream_max_heap_size_policy_diff`
-  and `dream_gc_trace_info_diff`'s raw counters still differ for these causes:
-
-  | Rows | Exact cause |
-  | --- | --- |
-  | Heap-block objects at OTP's size | Some DREAM objects are smaller than OTP's: a reference is 2 words to `ERTS_REF_THING_SIZE` 3, an external pid or port 2 to 4, an external reference 2 to 4 where OTP's takes 4 to 6, an off-heap binary 2 to `ERL_REFC_BITS_SIZE` 8. A collection counts what it keeps and what it promotes at OTP's size, and every delivered message copy charges OTP's surplus, so `heap_size`, `recent_size`, `old_heap_size` and the young usage that sizes the next heap block and a first old heap count them as OTP does (`dream_gc_heap_object_sizes_diff`). An object a process builds on its heap block after a collection counts at DREAM's size until the next collection. The heap test that decides when a process collects sees the block's physical room, which such objects and an on-heap message copy's surplus leave larger than OTP's, so the process collects later than OTP and keeps a different split of live data and garbage: an `erl_eval` receiver of ten references reports `heap_size` 196 where OTP reports 199. A full sweep sizes its block from the usage it saw, so it can pick a different size than OTP's. |
-  | `rebuilt_integer_boxing_identity_matches_otp`, `sequence_boxing_boundaries_match_otp` (`otp_edge`) | DREAM's small integers are 61-bit; OTP's are 60-bit (`MAX_SMALL` is 2^59 - 1). 2^59 through 2^60 - 1 stay immediate, so a rebuilt one is identical and a sequence of them allocates no bignums and is not killed. |
-  | Off-heap queue messages a collection kept | OTP keeps an off-heap queue's unread messages in their own heap fragments, outside `heap_size` and `mbuf_size` (`erts_process_gc_info`). DREAM does until a collection, which moves them into the heap block, where `heap_size` counts them. |
-  | `shared_map_siblings_keep_magic_backing_across_literal_release`, `shared_map_versions_and_unread_literal_obey_gc_and_heap_limits` | When a `persistent_term` binding is replaced or erased, OTP queues its literal area for release (`erts_queue_release_literals`) and the literal area collector makes each holder copy the area's terms onto its heap (`erts_copy_literals_gc`, beam_bif_load.c); these rows' shared map copies do not yet match OTP's. |
-  | Off-heap queue refc binaries | DREAM charges a refc binary in an off-heap queue's message when it is delivered. OTP charges it when the message is received (`erts_save_message_in_proc` adds the fragment's `overhead`). |
+- **`max_heap_size` non-killing breach log and stacktrace.** The settings, the
+  `killed` exit, the logged report's shape, and the collection-time checks
+  enforce `max_heap_size` (`dream_max_heap_size_flag_diff`). A breach with
+  `kill => false` currently logs nothing, where OTP logs at each collection over
+  the limit, and the report's stacktrace is empty. (Differences in physical
+  object word counts, 61-bit small integers, and unread message placement are
+  implementation-owned internals listed under `OUT-OF-DOMAIN` below rather than
+  parity gaps.)
 
 - **Same-pid apply with more than 255 arguments.** A Rust home's `apply` or
   `apply_caught` resolves like `erlang:apply/3` and raises `undef` for 256 to
@@ -401,7 +325,7 @@ observability answer).
 |---|---|---|
 | SLH-DSA | `dreamvm-bif-crypto` | A crate exists, but no mature, audited stable safe-Rust backend currently meets DREAM's security-primitive bar. Re-evaluate on backend maturity, not merely publication. |
 | Argon2 direct-MFA raw versions other than 16/19 | `dreamvm-bif-password` | The reference C NIF accepts any `u32` version; RustCrypto Argon2 models versions 16 and 19. DREAM is exact for those and the package wrapper normalizes to 19. |
-| Exact numeric value of large-map `erts_internal:map_next/3` paths | `dreamvm-bif-maps`, `dreamvm-term` | Large-map paths decode packed child indices against DREAM's canonical routing-hash trie. Negative Small paths use their unsigned immediate payload; negative boxed paths raise `badarg`. The map owner supplies bounded hashing, ordering and path selection under the original retained roots. OTP's private hash bits and raw numeric path sequence are not portable between VM implementations. Public `maps` iterators round-trip their own paths; hand-authored paths can select different associations or fail against different trie geometry. See the [map scope](../crates/dreamvm-bif-maps.md#resident-map-boundary) for supported behavior. |
+| Exact numeric value of large-map `erts_internal:map_next/3` paths | `dreamvm-bif-maps`, `dreamvm-core-heap` | Large-map paths decode packed child indices against DREAM's canonical routing-hash trie. Negative Small paths use their unsigned immediate payload; negative boxed paths raise `badarg`. The map owner supplies bounded hashing, ordering and path selection under the original retained roots. OTP's private hash bits and raw numeric path sequence are not portable between VM implementations. Public `maps` iterators round-trip their own paths; hand-authored paths can select different associations or fail against different trie geometry. See the [map scope](../crates/dreamvm-bif-maps.md#resident-map-boundary) for supported behavior. |
 | Backward (N-1) OTP stdlib selection | `backlog.md` | Post-1.0, and about running against older OTP, not a current-pinned-parity gap. |
 
 ### OUT-OF-DOMAIN: durable boundaries
@@ -451,8 +375,17 @@ Not parity gaps, but durable ownership boundaries:
   locks (`observability-o4-introspection.md`), so `process_info(P, K)` for a
   process homed on a sibling scheduler uses a request/reply signal round trip
   (~7 us at `+S 8`) rather than OTP's `erts_try_lock_sig_free_proc` in-place
-  read. Same-slot requester wakeup is locked by
-  `dreamvm-sched/tests/cross_sched_process_info_resume.rs`.
+  read.
+- Implementation-owned memory, hash, sizing, and reduction internals: per
+  [beam-compatibility.md](../stewardship/beam-compatibility.md#implementation-freedom),
+  DREAM owns its internal word widths (61-bit signed `TAG_SMALL` vs. OTP's
+  60-bit smalls), per-object word layouts (`RegionOwner` physical word sizes vs.
+  ERTS C struct sizes in `erts_debug:{flat_size,size_shared}` and `process_info`
+  heap metrics), atom-table creation order, internal map hashes and 32-way HAMT
+  geometry, heap-growth and GC trigger timing, and exact per-BIF / per-signal /
+  per-GC reduction numbers and trap mechanics. Differential tests on these
+  surfaces verify bounded growth, reclamation, and cooperative preemption rather
+  than reproducing ERTS's exact internal numbers.
 - Undefined map and ETS iteration order, including the exact sequence of a
   valid `digraph_utils:topsort/1` result. Within one map, `maps:keys/1` and
   `maps:values/1` preserve the association order of `maps:to_list/1` and the
@@ -566,10 +499,10 @@ actually returns.
   `erlang:apply(M, F, Args)` in `erts_internal:dist_spawn_init/1`. DREAM closes
   the carrying connection as a bad frame instead. The scheduler's inbound
   spawn path builds exactly one argument per list element, so carrying a
-  non-list needs a new spawn shape in `dreamvm-resources` and `dreamvm-sched`
-  for a frame no released VM emits. A conforming peer is unaffected; an
-  argument-count versus MFA-arity mismatch is not a deviation, because OTP
-  ignores the arity field and DREAM does too.
+  non-list would require a separate malformed-spawn carrier in
+  `dreamvm-core-actor` for a frame no released VM emits. A conforming peer is
+  unaffected; an argument-count versus MFA-arity mismatch is not a deviation,
+  because OTP ignores the arity field and DREAM does too.
 
 - Atom-table cap exhaustion raises catchable `error:system_limit` rather than
   aborting the emulator. Both VMs hold the same number of atoms: the `+t` value
@@ -654,8 +587,7 @@ actually returns.
   enable probe queries `enabled_call/3` (falling back to `enabled/3`) with 3
   arguments, and trace event delivery queries `trace_call/5` (falling back to
   `trace/5`) with 5 arguments. Qualified and pinned by
-  `crates/dreamvm-sched/src/selected_tracer_callback.rs` unit tests,
-  `dream_trace_meta_diff`, and
+  `dream_trace_meta_diff` and
   `dream_native_call_trace_and_profile_diff`; recorded in
   `upstream-issues.md` and `upstream-footguns.md`.
 

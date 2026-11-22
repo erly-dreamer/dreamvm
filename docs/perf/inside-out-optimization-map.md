@@ -10,7 +10,20 @@ advancing each ring up a four-pass maturity ladder (`Pass 0` through `Pass 3`).
 Baseline numbers in this map come from the serialized quiet-host
 [Wave 5 `dreamvm-core` runtime qualification](runs/wave5-core-qualification-2026-11-19.md)
 against the [historical pre-C1/C3 baseline](runs/pre-c1-c3-baseline-summary.md)
-and `mise.toml`-pinned OTP 29.0.5. Overall status lives in
+and `mise.toml`-pinned OTP 29.0.5. Wave 6 has now deleted all 20 legacy C1/C3
+runtime crates; however, the closing parity sweep on `integration/core-vm` also
+introduced several ERTS-mirroring regressions over Wave 5 (`60`-bit
+`small_result_out_of_range` clamping on `tailchain` to `5.392 B` ins, a
+`2,048`-instruction production JIT tier-up cap excluding `lists`, `erl_eval`,
+`Elixir.Enum`, and `Jason`, `PaidWork` and `term_to_binary_units` double-walks
+on `etf_roundtrip` to `8.872 B` ins, tail-call `with_synced_env` fallback and
+deleted direct `counters:add/3` registration on `counters_add` to `13.23 B` /
+`14.60 B` ins, `OtpExtent` shadow heap counters, `ColdCustodyTable` SipHash
+`HashMap` lookups, 16-way `otp_hash.rs` map tries, `ets_tree` C AVL static
+stacks, and unseeded `{inet_backend, socket}` routing `gen_tcp` to an `O(N)`
+`poll(2)` thread). Each ring pass below unwinds its ERTS-mirroring regressions
+and normalizes its over-pinned probe tests in the same batch as its `P1` through
+`P12` optimizations. Overall status lives in
 [performance status](status.md), and tournament rules live in
 [performance stewardship](../stewardship/performance.md).
 
@@ -200,8 +213,8 @@ and `Pass 1` rows above:
 
 | Priority | Ring | Traced mechanism | Safe-Rust remediation |
 | --- | --- | --- | --- |
-| `P1` | `Ring 1` | `map_get_general` (`dreamvm-core-heap`) and `exec_put_map` (`dreamvm-core-exec`) dump the entire 32-way `HAMT` via `collect_map_pairs` whenever a key is a pointer (`Binary` or `Tuple`), `etf_term_hash32` allocates a heap `Vec` per hash, and `erlang:map_size/1` walks pairs instead of reading the header count in `O(1)`. | Probe `HDR_HAMT_NODE` in `O(log_32 N)` via 5-bit hash slices, binary-search `HDR_FLATMAP` binary keys, use a `[RawWord; 16]` stack worklist in `etf_term_hash32`, route `exec_put_map` through `hamt::map_put_raw`, and read `FlatMap` arity or `HAMT` `count_hint` in `O(1)`. |
-| `P2` | `Ring 5` | `#[rustler::nif]` still routes through transitional `NifCallTermDocument` staging and per-call OS thread creation on dirty NIFs, while `serde_impl` constructs structs via `N` repeated `map_put` copies (`O(N^2)`), `collect_map_pairs`, and per-field `String` allocation. | Cut `#[rustler::nif]` directly over to `run_core_nif`, emit one bulk `alloc_flatmap_pairs_raw` with borrowed `FlatMap` slices and `AtomTable` `&str` views in `serde_impl`, and execute dirty NIFs on a persistent bounded worker pool. |
+| `P1` | `Ring 0` / `Ring 1` | `map_get_general` fixed `collect_map_pairs` on `HAMT`, but the 16-way `otp_hash.rs` trie allocates `Vec<u8>` on every `<= 64 B` `HDR_HEAP_BIN` key lookup and `2 * depth` `Vec`s per insert/remove, while `exec_put_map` and `alloc_flatmap_pairs_raw` still triple-sort `FlatMap` updates. | Restore the zero-transcode 32-way `popcnt` `HDR_HAMT_NODE` with in-place `[RawWord]` hashing for `HDR_HEAP_BIN` and stack `[RawWord; 33]` path copies, and build/update `FlatMap`s over stack `[RawWord; 32]` buffers with a single sort. |
+| `P2` | `Ring 5` | Normal `#[rustler::nif]` calls now run directly on `CoreBifEnv`, but dirty NIFs still spawn a fresh OS thread per call (`runtime.rs`) and `serde_impl` constructs structs via `N` repeated `map_put` copies (`O(N^2)`) plus per-field `String` allocation. | Emit one bulk `alloc_flatmap_pairs_raw` with borrowed `FlatMap` slices and `AtomTable` `&str` views in `serde_impl`, and execute dirty NIFs on a persistent bounded worker pool. |
 | `P3` | `Ring 3` | Unconditional round-robin spawn placement, missing same-shard signal bypass, spurious Shard-0 `doorbell.notify()` calls on cross-shard sends, a global `bif_timers` `Mutex<HashMap>` scanned twice per turn, `4`-word immediate-only `InlineWords`, and immediate `Condvar` parking. | Widen `InlineWords` to `[RawWord; 16]` with relative `SPACE_DETACHED` pointers, fold same-shard signals directly, spawn locally when `run_queue.len() <= 1`, shard BIF timers per scheduler with an `AtomicU64` earliest deadline, remove the Shard-0 wake bug, and add bounded micro-spin plus lazy `PidSlot` MFA updates. |
 | `P4` | `Ring 2` | `with_synced_env` resizes frame `Vec`s on helper callouts (it now syncs only `X0..X5`; `X6..` stay in the scheduler's `XRegFile`); `rt_call_bif_site` skips `try_eval_jit_core_bif_fast`; `compiler.rs` omits inline `BRem`/`BDiv`/`BBsl`/`BBsr`, core guard BIFs, multi-key `BGetMapElements`, `BPutMapExact`, `BBsSetPosition`, and modules above `JIT_MODULE_INSN_LIMIT` (12,000 instructions). | Inline `BRem`/`BDiv`/`BBsl`/`BBsr` and core guard BIFs, wire `try_eval_jit_core_bif_fast` into `rt_call_bif_site`, emit looped IC probes for multi-key `BGetMapElements`, add `rt_put_map_exact_1` and inline `BBsGetPosition`/`BBsSetPosition`, and compile large Elixir modules per function. |
 | `P5` | `Ring 0` | Freshly spawned actors eagerly zero-fault `spare_young` (`2,048 B` unused on idle processes), `young` (`2,048 B`), and `MailboxQueue(8)` (`ActorExec.x_ext` is now right-sized and empty while a process's register window fits in `ActorHot::x`), round `slots` to powers of two, and allocate `RegionOwner` twice in `build_closure_actor`. | Keep `spare_young` and `MailboxQueue` lazy until first use, start unhinted `young` at `64` to `128` words, move `ic_table` to `CodeModule`, and pass `temp_heap` directly into `Actor::new_beam_with_heap`. |
@@ -219,10 +232,12 @@ Every optimization batch on this map follows [performance stewardship](../stewar
 
 1. **One ring, one named lever per batch:** change one concrete data structure,
    codegen rule, or fast path with a stated hypothesis and stop condition.
-2. **Deletion-first binary hygiene:** once Wave 6 deletes the 20 retiring
-   legacy crates, re-run `elf_xray.py` to confirm `.text` drops by the retired
-   `dreamvm_{term,sched,interp,jit_cranelift,process}` footprint (`> 15 MiB` of
-   legacy `.text`) before starting `Ring 0` Pass 2 layout work.
+2. **Deletion-first binary and hot-path hygiene:** with the 20 legacy C1/C3
+   crates removed, delete post-cutover ERTS-mirroring overhead (`OtpExtent`,
+   `60`-bit `small_result_out_of_range`, per-return `FCALLS` checks,
+   `emit_stack_words`, `PaidWork`, `term_to_binary_units`, `pdict_words`, and
+   `ets_tree`'s static stack) alongside each ring's optimization pass so inner
+   layers settle once without carrying dead accounting.
 3. **Quiet-host serialized replay:** verify zero competing compiler, test, or
    BEAM processes (`pgrep -ax 'cargo|rustc|cargo-nextest|nextest|beam.smp'`),
    build ordinary `--release` artifacts into `TARGET_DIR`, and run only the

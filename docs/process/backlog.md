@@ -71,11 +71,14 @@ in `dream_code_coverage_diff` is the ignored acceptance test.
 `process_info(Pid, monitored_by)` and `monitors` for another process are
 still empty lists.
 
-### Finish the `tcp_inet` and `udp_inet` drivers
+### Restore default `socket` backend and scale classic `tcp_inet` / `udp_inet` polling
 
-The classic drivers live in `dreamvm-port/src/inet` (see its scope doc), written
-fresh from the pinned `inet_drv.c` and `prim_inet.erl`; `inet_backend = socket`
-is no longer seeded. Open items:
+Restore `{kernel, inet_backend} = socket` as DREAM's default so standard
+`gen_tcp`, `gen_udp`, and Phoenix/LiveView workloads run on `prim_socket` in
+`dreamvm-bif-inet`, while keeping `dreamvm-port/src/inet` (`tcp_inet`,
+`udp_inet`, and `inet_drv_ctl`) lean and backed by non-`O(N)` readiness polling
+for explicit `{inet_backend, inet}` and `prim_inet` callers. Remaining open
+items:
 - `dream_classic_driver_diff`'s two `wrapper_backend` cases expect `gen_tcp`
   and `gen_udp` to become undefined after `code:delete/1` and `code:purge/1`
   with an empty path; DREAM keeps them preloaded. That is code-authority work.
@@ -86,6 +89,15 @@ is no longer seeded. Open items:
   `gen_tcp_socket_SUITE` overruns its budget on a loaded host, its `socket`
   group (the NIF backend) being the slow part; that is host load, not the
   driver.
+
+### Add `cargo xtask check-parity-hygiene` to `just integrity-core`
+
+Add a fast shrink-only-baseline check in `crates/xtask` blocking new
+unnormalized differential assertions on unspecified ERTS internals (map or
+`trace_info(_, flags)` order without sorting, `2%` reduction bands, private
+`erts_internal:*_trap` MFAs, `OtpExtent` word counts), preventing reintroduced
+ERTS-costume identifiers once unwound, and catching retired C1/C3 crate names
+in active documentation.
 
 <a id="1-the-interop-buildout"></a>
 
@@ -194,9 +206,7 @@ map under `docs/perf/`.
     port's own `'receive'` events; that needs a trace sink through
     `port_call` and `port_info`, the port-call profile split into a
     before-and-after pair, and a late decision for a busy `port_command`,
-    which runs no in-line call and so reports no edge. Also name
-    a yielding BIF (`{erts_internal,
-    binary_to_term_trap, 1}`) in `running` events;
+    which runs no in-line call and so reports no edge;
   - keep process trace-session state ordered across explicit, `new`, spawn, and
     link inheritance, match-spec `silent` updates, and session destruction per
     [`beam-observability-surface.md`](../design/observability/beam-observability-surface.md)
@@ -220,44 +230,12 @@ consumer without duplicating canonical identity types (`ADR 0004`).
 
 ### Correctness and parity work
 
-- **A heap test sees physical room, not OTP's.** Some DREAM objects are
-  smaller than OTP's (a reference 2 words to `ERTS_REF_THING_SIZE` 3, an
-  off-heap binary 2 to `ERL_REFC_BITS_SIZE` 8). The OTP-size accounting
-  (`otp_extent.rs`) charges a measured message copy's surplus, but the heap test
-  that decides when a process collects still compares the block's physical free
-  words, so a process holding such objects collects later than OTP's and keeps a
-  different split of live data and garbage. An `erl_eval` receiver of ten
-  references reports `heap_size` 196 where OTP reports 199. Closing it means the
-  interpreter and JIT heap tests (`test_heap`, `gc_test` in
-  `jit/beam_jit_common.cpp`) compare OTP-size room, a hot-path change; objects
-  code builds on the heap would then also need their surplus counted as they
-  are built (a reference counts 4 where OTP's counts 5, a sub-binary 8 to 10).
-  See the "Heap-block objects at OTP's size" row of
-  [OTP parity gaps](../reference/otp-parity-gaps.md).
 - **A remote `process_info(P, garbage_collection)` builds on the target's
   heap.** OTP answers a process-info request from another process in a message
   heap or a self-contained message fragment (`handle_process_info` in
   `erl_proc_sig_queue.c` via `erts_alloc_message_heap`), so the reply never
   touches the target's heap. DREAM builds the reply on the target's heap and
-  rewinds it, which can make the target collect. The reply's earlier items are
-  already on that heap when a later one is read: asking for `heap_size`,
-  `total_heap_size` and `garbage_collection_info` together reports the
-  collection's `heap_size` 12 words above OTP's.
-- **A map built with literal keys allocates its keys tuple.** OTP's
-  `i_new_small_map_lit` shares the literal keys tuple; DREAM builds one per map
-  (see [OTP parity gaps](../reference/otp-parity-gaps.md)). Construction would
-  point the map at the literal tuple, as the flatmap merge already adopts one.
-- **An off-heap binary only a sub-binary holds counts as a whole binary.** A
-  collection counts every off-heap binary object at OTP's eight words, where
-  one only sub-binaries reach is OTP's three-word `BinRef`. The collector would
-  need to know whether a term refers to the binary directly, which per-object
-  counting does not see (see [OTP parity gaps](../reference/otp-parity-gaps.md)).
-- **A receive costs 2 reductions where OTP's costs 8.** On the pinned OTP a
-  probe's `receive` of one message is charged 8 reductions; DREAM charges 2.
-  The charge points are OTP's `loop_rec`, `remove_message` and their signal
-  handling (`beam_jit_remove_message` in `jit/beam_jit_common.cpp`,
-  `erts_proc_sig_handle_incoming`); find which part makes up the difference
-  before matching it.
+  rewinds it, which can make the target collect.
 - **A fun decoded before its code loads is not its entry's fun.** ERTS
   creates a decoded fun's entry at decode (`erts_put_fun_entry2`) and binds it
   when code with that `uniq` loads, so the decoded fun is `=:=` to, and hashes
@@ -270,20 +248,6 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   term a wire fun, so that re-bind does not close this. Closing it means
   reserving the `(module, uniq)` entry's id at decode, before any generation
   holds it, so decode and load mint the same words.
-- **Large-map order of local fun keys.** A map of more than 32 keys orders
-  them by `erts_internal_hash`, which hashes a local fun as its entry's
-  `index` and `old_uniq` and its module atom's `Eterm`
-  (`erl_term_hashing.c`). DREAM's `otp_map_hash` (`etf_wire/otp_hash.rs`)
-  hashes the closure's generation word instead: consistent with `=:=`, but
-  not OTP's value. Its callers, the HAMT build, lookup, insert, remove and
-  merge paths in `hamt.rs`, `hamt_build.rs`, `hamt_merge.rs` and ETF decode,
-  take a bare `RawWordSource` without the VM's `AtomTable`, so none of them
-  can reach the fun identity table. Even with it, a module atom's `Eterm` is
-  OTP's atom-table index, which DREAM reproduces only for the atoms OTP has at
-  start-up, so only funs of those modules could match. The fix threads the
-  fun table to these sites and mixes OTP's fields; a differential needs a
-  fun of an OTP module (`fun lists:reverse/1` is external, so a local fun an
-  OTP module returns) as a large-map key.
 - **Bounded diagnostic rendering.** Bound formatting of huge failing ETF terms
   in Common Test / CLI stderr without truncating the underlying Erlang
   exception value.
@@ -305,14 +269,10 @@ consumer without duplicating canonical identity types (`ADR 0004`).
 - **Argon2 direct-MFA version edge.** RustCrypto 0.5 models Argon2 versions 16
   and 19 (exact in DREAM) and returns `-26` for uncommon raw version integers;
   revisit when the upstream crate exposes arbitrary version numbers.
-- **Literal-area release residuals.** The release path follows OTP, but
-  `dream_max_heap_size_policy_diff`'s unread-message rows still differ where
-  DREAM keeps an off-heap queue's messages on the heap (no heap fragments, so
-  `mbuf_size` stays `0` and the copies land in `heap_size` or `old_heap_size`),
-  where its off-heap binary reference is two words instead of OTP's eight (so a
-  copy adds less to `memory`), and where `max_heap_size` checks a collection's
-  result rather than its prospective size. A message rescued after its area was
-  freed has lost the area's cold-handle carriers.
+- **Literal-area cold-handle rescue lifetime.** A message rescued after its
+  literal area was freed has lost the area's cold-handle carriers; preserve
+  cold-handle custody across in-flight message rescue until materialization
+  completes.
 - **Incremental literal publication (perf phase decision).** Each publication
   copies the whole pool into a new contiguous snapshot. A release-build Elixir
   boot (`dreamvm elixir -e 'IO.puts(:ok)'`) made 185 publications copying about

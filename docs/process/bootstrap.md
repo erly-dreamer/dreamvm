@@ -69,16 +69,19 @@ no separately loaded OTP erlang module. Fun-entry errors retain the real
 bridge frame; accepted callees eliminate it through ordinary tail-call rules.
 
 The [ProcessHome mailbox design](../design/process/process-home-mailbox.md)
-contains the repo-owned replacement for the external draft. RegionSet detachment
-now carries root validation, graph discovery, output construction, structural
-validation, and publication preparation in one budgeted session. Collection
-refreshes source coordinates while retaining prepared output, and pinning waits
-for final admission. Synchronous adapters drain the same session. Only runtime
-consumers that retain the continuation yield between advances; other callers
-remain synchronous. The [core-heap scope](../crates/dreamvm-core-heap.md) describes that
-boundary. Physical heap, mailbox and operation choices are revisable through
-actual consumers and measurements;
-[ADR 0058](../decisions/0058-deliver-interop-and-performance-together.md)
+contains the repo-owned replacement for the external draft. Across the unified
+`dreamvm-core-*` runtime, `RawWord(u64)` uses native 61-bit signed immediates
+and pointer-free `(SpaceId, word_idx)` slice coordinates across `Young`, `Old`,
+`Literal`, and `Detached` spaces; each actor owns a `128 B` cache-aligned
+`ActorHot` prefix, a generational `RegionOwner` heap, and causal `DetachedTerm`
+message transport; BIFs execute over register-returned `BifCtx<'call> ->
+BifRet<'call>` (`0` `sret` spills); and `dreamvm-core-jit` lowers bytecode to
+Cranelift native code without stackmaps. The
+[core-heap scope](../crates/dreamvm-core-heap.md) and
+[architecture map](../design/architecture.md) describe those boundaries. DREAM
+owns its internal layouts, hashes, map tries, heap sizing, and reduction costs
+for clarity and zero-cost Rust performance while preserving observable OTP
+parity; [ADR 0058](../decisions/0058-deliver-interop-and-performance-together.md)
 records this planning direction without granting a new unsafe exception.
 
 The [C1/C3 lessons](../perf/c1-c3-recovery-lessons.md) preserve why isolated

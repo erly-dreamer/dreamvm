@@ -120,8 +120,9 @@ execution tests (mocks that pass while reality is broken are an
 explicit anti-pattern); differential testing against C BEAM for any
 crate whose behaviour must match (ADR 0008); safe Rust is the default
 and swappable algorithmic `unsafe` is allowed only behind a per-crate Cargo
-feature gate with benchmark evidence (ADR 0009). Term and RegionSet now use
-safe initialized buffers and typed cold records; the former tagged-word and
+feature gate with benchmark evidence (ADR 0009). `RawWord` (`dreamvm-core-word`)
+and `RegionOwner` (`dreamvm-core-heap`) use safe initialized slices, base-relative
+`(SpaceId, word_idx)` coordinates, and typed cold records; the former tagged-word and
 coallocated B5 unsafe kernels are retired. ADRs 0013 and 0049 retain their
 historical decisions, not reusable unsafe permission. ADR 0052 selects one
 allocation-origin provider, which the CLI installs as its global allocator. No raw
@@ -196,6 +197,32 @@ hash values. DREAM does not copy OTP's mechanism to reproduce OTP's value there.
 Differential tests on such quantities compare behaviour (bounds, growth,
 ordering, yield) and normalise unspecified order.
 
+Before implementing an OTP detail or fixing a failing differential test, apply
+the three-bucket check:
+
+1. **Observable spec and real `.beam` or wire boundaries (must match):**
+   documented language and BIF semantics, causal message/signal FIFO, external
+   term and distribution wire formats, cross-node `(serial, number, node)` PID
+   order (required by `global:sync/0`), and entrypoints or tuple shapes directly
+   matched by unmodified OTP `.beam` modules (`code_server`, `erts_code_purger`,
+   `erts_literal_area_collector`, `erl_debugger`, `prim_buffer`,
+   `ets:repair_continuation/2`). Implement these with DREAM's cleanest, fastest
+   safe-Rust state machine rather than C structs.
+2. **Convergent natural designs (keep when simplest and fastest):** pointer-free
+   61-bit `TAG_SMALL` and `(SpaceId, word_idx)` `RawWord`s, `128 B` `ActorHot`
+   with per-scheduler `XRegFile`, `4,000`-reduction slice budgets, pre-work
+   resumable continuations for large inputs, 32-way bitmap `HAMT`s, per-function
+   Cranelift JIT compilation, and truthful `RegionOwner` / `OriginAlloc` byte
+   accounting.
+3. **Forbidden ERTS costumes (anti-goals; delete on sight and never write):**
+   crash-dump boot atom tables (`otp_atoms.rs`), 60-bit `TAG_SMALL` clamps,
+   shadow C word-size ledgers (`OtpExtent`, `place_message_as_otp`, `S_REDZONE`),
+   16-way `Eterm`-transcoding map hashes, post-hoc fake trap parking (`PaidWork`,
+   `bif_return_trap/2`), second-pass billing walks (`term_to_binary_units`,
+   `send_copy_reductions`), simulated C process-dict or AVL static-stack
+   structures (`pdict_words`, `ets_tree`), and deleting fast native BIFs
+   (`lists:seq`, `counters:add`) to imitate GC or wrapper side effects.
+
 Where DREAM extends BEAM (typed mailboxes, native Rust processes), the
 extensions are *additive*: pure-BEAM code observes BEAM semantics unchanged.
 See `docs/stewardship/beam-compatibility.md`.
@@ -265,8 +292,16 @@ No silent OTP-version drift: the supported OTP is named in
 - "Diverge from BEAM semantics on a pure-BEAM input" -> decline;
   OTP parity is non-negotiable. Extensions are additive.
 - "Copy an ERTS internal mechanism so an unspecified quantity (map order,
-  reduction count, GC count, heap size) equals OTP's" -> decline; parity
-  covers observable behaviour, and DREAM's internals are its own design.
+  reduction count, GC count, heap size, internal trap MFA, C struct `sizeof`)
+  equals OTP's" -> decline; parity covers observable behaviour, and DREAM's
+  internals are its own design. If an existing test fails solely because it
+  asserts exact equality on an unspecified ERTS internal, normalize the test to
+  assert the behavioural contract (`docs/stewardship/test-discipline.md`) rather
+  than transcribing ERTS.
+- "Clamp 61-bit `TAG_SMALL` to 60 bits, add shadow `OtpExtent` word counters,
+  walk a term a second time just to bill reductions, park an already-computed
+  result in a fake trap, or delete a fast Rust BIF to match GC cadence" ->
+  decline; these are explicit anti-goals that degrade DREAM's core architecture.
 - "Add `#[non_exhaustive]` / API hardening pre-1.0" -> decline;
   1.0 sweep (ADR 0007).
 - "Land a user-visible behavior or API change with only tests or internal plan

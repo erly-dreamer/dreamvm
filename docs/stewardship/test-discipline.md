@@ -49,6 +49,32 @@ diffs as compatibility changes, not formatting churn.
 An oracle must come from the pinned reference implementation or its source. A
 second implementation of DREAM's own assumptions is not an oracle.
 
+### Normalizing unspecified quantities in differentials
+
+Differential tests must verify observable BEAM contracts without locking DREAM
+into ERTS's unspecified internal mechanisms (see
+[beam-compatibility.md](beam-compatibility.md#implementation-freedom)):
+
+- **Unordered collections and proplists:** sort `maps:to_list/1`, `maps:keys/1`,
+  `maps:values/1`, `ets:tab2list/1` on unordered tables, `trace_info(_, flags)`,
+  and `garbage_collection` or `system_monitor` info proplist keys before
+  comparing with OTP, while separately asserting internal consistency across
+  DREAM's own accessors on the same value.
+- **Reductions, traps, and preemption:** assert linear `Theta(N)` growth on bulk
+  operations, `O(1)` cost on scalar operations, balanced `out`/`in` trace pairs,
+  and live sibling progress under `+S 1` concurrency. Never assert `2%` exact
+  reduction bands against OTP or pin private `erts_internal:*_trap` /
+  `erlang:bif_return_trap/2` MFA names.
+- **Heap sizes, GC cadence, and word widths:** assert `O(live)` bounded memory,
+  garbage reclamation after churn, DAG sharing (`size_shared({X, X}) <
+  flat_size({X, X})`), and `max_heap_size` termination (`killed` when exceeded)
+  rather than exact C struct word counts, `mbuf_size` splits, per-collection
+  Fibonacci block sequences, or 60-bit vs. 61-bit small-integer boxing points.
+- **Repairing over-pinned tests:** if an existing test fails solely because it
+  pinned one of these unspecified ERTS quantities, normalize the test assertion
+  to the documented behavioral invariant in the same change rather than copying
+  ERTS's internal mechanism into DREAM.
+
 ## Constructed and property tests
 
 Constructed inputs are a good fit for DREAM-owned invariants such as term
@@ -121,8 +147,8 @@ deterministic case possible. Prefer the real component whenever it is practical.
 
 ## BEAM driver stack
 
-Tests that construct and drive a low-level `Scheduler` need the interpreter's
-recommended thread stack, `dreamvm_sched::BEAM_INTERP_STACK_SIZE` (16 MiB).
+Tests that construct and drive a low-level scheduler runtime need a 16 MiB
+thread stack (`RUST_MIN_STACK=16777216`).
 Ordinary OTP boot and callback execution can exceed libtest's default stack.
 The workspace test commands in `just test`, `just check`, and preflight's
 nextest stage set `RUST_MIN_STACK=16777216` for that command only. Isolated

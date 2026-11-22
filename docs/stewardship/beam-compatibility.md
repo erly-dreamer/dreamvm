@@ -105,3 +105,34 @@ become parity targets because a probe can read them:
 For these, DREAM keeps its own design and differential tests compare behaviour:
 expensive work stays bounded and preemptible, memory grows and is reclaimed
 comparably, and unspecified order is normalised.
+
+### Three-bucket decision rule
+
+When evaluating an OTP detail or a failing differential probe, classify it into
+one of three buckets before changing code:
+
+1. **Observable specification and `.beam` or wire boundary (must match):**
+   documented language and BIF results/exceptions, causal signal and message
+   FIFO (including native NIF sends ordered with caller signals), ETF and
+   distribution wire framing (`[deterministic]` map order, `18/32/32`-bit wire
+   reference numbers, cross-node `(serial, number, node)` PID ordering required
+   by `global:sync/0`, portable `phash2` values), and private BIFs or tuple
+   arities directly called or pattern-matched by unmodified OTP `.beam` bytecode
+   (`code_server`, `erts_code_purger`, `erts_literal_area_collector`,
+   `erl_debugger`, `prim_buffer`, `ets:repair_continuation/2`). Serve the
+   boundary with DREAM's cleanest Rust state machine rather than C structs.
+2. **Convergent first-principles design (keep when simplest and fastest):**
+   designs DREAM chooses on its own engineering merits, such as pointer-free
+   61-bit `TAG_SMALL` and `(SpaceId, word_idx)` `RawWord`s, per-scheduler
+   `XRegFile` windows, a `4,000`-reduction turn budget, pre-work chunked BIF
+   continuations for large inputs, lazy `(mod_id, pc)` stacktraces, 32-way
+   bitmap `HAMT`s, per-function Cranelift JIT compilation, and truthful
+   `RegionOwner` / `OriginAlloc` byte accounting.
+3. **Unforced ERTS internal costumes (anti-goals; decline and remove):**
+   crash-dump boot atom tables, 60-bit small-integer clamps, shadow C word-size
+   ledgers (`OtpExtent`, `place_message_as_otp`, `S_REDZONE`), 16-way `Eterm`
+   hash transcoding, post-hoc fake trap parking (`PaidWork`, `bif_return_trap`),
+   extra billing-only term walks (`term_to_binary_units`,
+   `send_copy_reductions`), C process-dictionary or AVL static-stack mirrors,
+   and deleting fast Rust BIFs (`lists:seq`, `counters:add`) so GC timing or
+   wrapper call counts match ERTS.

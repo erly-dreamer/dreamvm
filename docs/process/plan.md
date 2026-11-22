@@ -2,61 +2,65 @@
 
 ## Direction
 
-DREAM is completing its Wave 6 single-authority cutover onto the seven
-`dreamvm-core-*` runtime crates (`Rust 1.100.0`) before continuing its v0.8
-Rust/BEAM interoperability and inside-out performance program. Native Rust
-interop and performance remain equal shipping requirements under
+DREAM has completed its Wave 6 single-authority cutover onto the seven
+`dreamvm-core-*` runtime crates (`Rust 1.100.0`, all 20 legacy C1/C3 runtime
+crates and `dreamvm-boot-image` deleted) on `integration/core-vm`, and is now
+executing its post-cutover ERTS de-mirroring, test-oracle normalization, and
+Ring 0 through Ring 5 inside-out performance program alongside v0.8 Rust/BEAM
+interoperability. Native Rust interop and performance remain equal shipping
+requirements under
 [ADR 0058](../decisions/0058-deliver-interop-and-performance-together.md) and
 [ADR 0048](../decisions/0048-direct-runtime-authority-cutovers.md).
 The [plan index](../plans/README.md) routes specialized work; the
 [backlog](backlog.md) owns durable follow-up items.
 
-## Immediate Wave 6 cutover closure (active priority)
+## Immediate post-Wave-6 realignment and performance queue (active priority)
 
-Waves 0 through 5 (micro-core foundation, actor kernel, register-pinned
-Cranelift JIT, peripheral crate re-hosting, and quiet-host paired-slope
-qualification recorded in [status.md](../perf/status.md)) and Wave 6 Phases 6.1
-through 6.3a (`CoreVm` sole CLI/VM engine, all 12 `dreamvm-bif-*` crates,
-`dreamvm-{ets,etf,distribution,port,node,build,code-server-cluster,acceptance}`,
-`dreamvm-{resources,nif,rustler-shim,fiber,host-runtime,liveview}`, `xtask`,
-CI, and retired scope documentation) are integrated on `integration/core-vm`
-across both `dreamvm` and `erly`.
+Waves 0 through 6 (`dreamvm-core-*` micro-core foundation, actor kernel,
+register-pinned Cranelift JIT, peripheral crate re-hosting, Wave 5 quiet-host
+paired-slope qualification recorded in [status.md](../perf/status.md), `CoreVm`
+sole CLI/VM engine, clean-slate `dreamvm-native` and `dreamvm-test` facades,
+`surface-inventory.md`, and complete deletion of the 20 legacy C1/C3 crates) are
+integrated on `integration/core-vm` across both `dreamvm` and `erly`.
 
-Three concrete steps remain to close Wave 6 and merge to `main`:
+Before fast-forwarding `integration/core-vm` to `main`, execution proceeds
+strictly inside-out from `Ring 0` (`dreamvm-core-word` and `dreamvm-core-heap`)
+through `Ring 5` (`dreamvm-rustler-shim`, `dreamvm-native`, and full-stack
+Elixir/Phoenix):
 
-1. Finish promoting the clean-slate `dreamvm-native` (`Cargo.toml`, `src/lib.rs`,
-   and `benches/native_boundary.rs`, removing leaked `RegionSet*`, `DecodeCursor`,
-   `TermRecipe`, and `__private::{bif_traits,error,messaging,process,term}`
-   exports) and `dreamvm-test` (`Cargo.toml`, `src/lib.rs`, and `src/cluster.rs`,
-   deleting `src/{live,source_selected,stub}.rs` and `tests/zstd_diff.rs`), then
-   update the 12 standalone `examples/*` crates, the 11
-   `tests/external-consumers/*` fixtures, and their SDK guides/scopes.
-2. Regenerate `docs/reference/rust-sdk/surface-inventory.md` via
-   `cargo xtask surface-inventory --write` and refresh `Cargo.lock`, the three
-   `dream.build*.lock` files, and standalone example lockfiles.
-3. Run `just gate`, workspace `nextest`, fresh-eyes review, one serialized
-   `just preflight`, and `just acceptance`, then fast-forward `erly` `main` and
-   `dreamvm` `main`.
-
-## Performance continuation
-
-Once the single-authority cutover lands on `main`, performance work walks up
-the stack from `Ring 0` (`dreamvm-core-word` and `dreamvm-core-heap`) through
-`Ring 5` (`#[rustler::nif]` and full-stack Elixir/Phoenix) using the tracked
-`Pass 0` through `Pass 3` maturity table and `P1` through `P12` safe-Rust
-root-cause queue in
-[inside-out-optimization-map.md](../perf/inside-out-optimization-map.md). The
-[performance plan](../plans/otp-performance-gap-closure.md) and
-[first-class interop design](../plans/first-class-rust-beam-interop.md) remain
-companion authorities.
+1. **Normalize over-pinned differential and unit tests**
+   ([test-discipline.md](../stewardship/test-discipline.md)) so probes compare
+   documented observable behaviour (sorted unordered collections, `O(live)`
+   memory bounds, monotonic `Theta(N)` work scaling, and `+S 1` cooperative
+   preemption) rather than unspecified ERTS map order, `OtpExtent` word counts,
+   60-bit integer boxing thresholds, `2%` reduction bands, or private
+   `erts_internal:*_trap` MFAs.
+2. **Unwind post-cutover ERTS internal mirrors and execute `P1` through `P12`
+   together per ring**
+   ([inside-out-optimization-map.md](../perf/inside-out-optimization-map.md)):
+   restore native 61-bit `TAG_SMALL`, delete `otp_atoms.rs` and `OtpExtent` in
+   favor of truthful `RegionOwner` accounting, restore the zero-transcode 32-way
+   bitmap `HAMT` (`P1`), replace `ColdCustodyTable`'s `HashMap` with flat
+   custody, land lazy actor density and generational GC (`P5`, `P7`, `P10`),
+   lift the `2,048`-instruction production JIT cap via per-function Cranelift
+   compilation (`P4`, `P6`, `P12`), remove `PaidWork` and `term_to_binary_units`
+   double-walks, restore native `lists:seq/2,3` and fast `counters:add/3`,
+   replace `ets_tree`'s C AVL static stack with a clean Rust B-tree (`P8`),
+   restore `{kernel, inet_backend} = socket` default (`P3`, `P9`, `P11`), and
+   finish dirty NIF worker pooling and bulk `serde_impl` map codecs (`P2`).
+3. **Certify and merge to `main`:** run `just gate`, workspace `nextest`,
+   fresh-eyes review, serialized `just preflight`, `just acceptance`, and
+   quiet-host paired-slope qualification ([status.md](../perf/status.md)), then
+   fast-forward `erly` `main` and `dreamvm` `main`.
 
 ## Runtime delivery
 
-Current C1/C3 establishes inert words, explicit heap and Fragment ownership,
-complete roots, ingress, resident storage, and exclusive execution. That
-accepted authority cut does not establish performance recovery or broader
-generated execution. Those outcomes still need their own integrated
-qualification beyond the supported same-pid endpoints.
+The unified `dreamvm-core-*` runtime establishes pointer-free `RawWord`s,
+explicit `RegionOwner` and `DetachedTerm` ownership, complete roots, causal
+signal ingress, and exclusive scheduler execution. Functional completion of the
+single-authority cutover does not by itself establish performance recovery or
+99%+ native JIT coverage; those outcomes are owned by the inside-out
+optimization program above.
 
 Async, Thread, and Fiber homes use one resident mailbox and interpreter-based
 same-pid apply for exported MFAs and owned local or external funs. Initial
@@ -111,10 +115,11 @@ The [process contract](../design/process/rust-beam-process-convergence.md) and
 consumer. Public imports and process-home references describe its active
 endpoints. Functional completion does not establish joint shipping evidence.
 
-The [performance plan](../plans/otp-performance-gap-closure.md) requires every
-original pre-C1/C3 row to recover on its own workload and metric, with exact
-OTP reductions, through five structural deletions (S1 to S5), a tunables track
-and a boot track. The
+The [performance plan](../plans/otp-performance-gap-closure.md) and
+[inside-out optimization map](../perf/inside-out-optimization-map.md) require
+every original pre-C1/C3 row to recover on its own workload and metric, with
+bounded, preemptible BEAM reduction behavior (not exact ERTS reduction counts),
+through the `Ring 0` to `Ring 5` (`P1` to `P12`) queue. The
 [status page](../perf/status.md) separates qualified campaigns from spike
 results. [Recovery lessons](../perf/c1-c3-recovery-lessons.md) preserve what
 complete runtime measurements reveal about copying, generic operation
