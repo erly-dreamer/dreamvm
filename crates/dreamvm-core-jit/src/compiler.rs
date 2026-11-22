@@ -191,7 +191,7 @@ impl std::error::Error for JitCompileError {}
 
 /// Single-function safety cap in loaded instructions. Modules of any total size
 /// are admitted via per-function compilation; modules up to
-/// [`JIT_WHOLE_MODULE_INSN_LIMIT`] lower as one multi-entry Cranelift unit.
+/// [`JIT_WHOLE_MODULE_LIMIT`] lower as one multi-entry Cranelift unit.
 pub use dreamvm_core_code::{
     JIT_FUNC_INSN_LIMIT as JIT_UNIT_INSN_LIMIT,
     JIT_WHOLE_MODULE_INSN_LIMIT as JIT_WHOLE_MODULE_LIMIT,

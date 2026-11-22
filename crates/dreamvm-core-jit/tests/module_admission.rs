@@ -22,18 +22,27 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 fn compile_beam_src(tag: &str, filename: &str, src: &str) -> Vec<u8> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover pinned OTP");
+    otp.require_canonical_beam()
+        .expect("canonical C BEAM installation");
+    let erlc = otp.executable("erlc").expect("locate pinned erlc");
     let dir = std::env::temp_dir().join(format!("dreamvm_w3a_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let src_path = dir.join(filename);
     std::fs::write(&src_path, src).expect("write source");
-    let status = std::process::Command::new("erlc")
-        .arg("-o")
-        .arg(&dir)
-        .arg(&src_path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "erlc failed on {filename}");
+    let output = dreamvm_test_toolchain::output_bounded(
+        std::process::Command::new(&erlc)
+            .arg("-o")
+            .arg(&dir)
+            .arg(&src_path),
+        Duration::from_secs(15),
+    );
+    assert!(
+        output.status.success(),
+        "erlc failed on {filename}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stem = filename.rsplit_once('.').map_or(filename, |(s, _)| s);
     let beam = std::fs::read(dir.join(format!("{stem}.beam"))).expect("read beam");
     let _ = std::fs::remove_dir_all(&dir);

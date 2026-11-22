@@ -2777,13 +2777,16 @@ impl Actor {
     }
 
     fn clear_all_ic_tables(&mut self) {
-        if let ExecutionHome::Beam(beam) = &mut self.exec.home {
-            beam.ic_table.fill(0);
-        }
-        if let Some(cold) = self.exec.cold_suspended.as_mut() {
-            for sc in &mut cold.suspended_continuations {
-                if let ExecutionHome::Beam(beam) = &mut sc.parked_home {
-                    beam.ic_table.fill(0);
+        #[cfg(feature = "beam")]
+        {
+            if let ExecutionHome::Beam(beam) = &mut self.exec.home {
+                beam.ic_table.fill(0);
+            }
+            if let Some(cold) = self.exec.cold_suspended.as_mut() {
+                for sc in &mut cold.suspended_continuations {
+                    if let ExecutionHome::Beam(beam) = &mut sc.parked_home {
+                        beam.ic_table.fill(0);
+                    }
                 }
             }
         }

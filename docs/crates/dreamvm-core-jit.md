@@ -65,7 +65,7 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   fail-closed rejected.
 - **Cross-module `ExportIC` native calls, per-function compilation, and OSR (`JitEngine`, `SharedJitEngine`).**
   Compiles and caches `SealedNativeArtifact` instances per `mod_id` for small
-  modules up to `JIT_WHOLE_MODULE_INSN_LIMIT` (`512` instructions, preserving
+  modules up to `JIT_WHOLE_MODULE_LIMIT` (`512` instructions, preserving
   zero-frame SSA jumps across intra-module mutual recursion) and per
   `(mod_id, func_idx)` for larger modules of any total size (`lists`, `string`,
   `erl_eval`, `json`, `Elixir.Enum`, `Elixir.Jason.*`, and `unicode_util`),
