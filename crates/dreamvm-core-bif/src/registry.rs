@@ -762,7 +762,12 @@ impl CoreBifRegistry {
     /// module's Erlang definition, which must then keep its own entry instruction.
     #[must_use]
     pub fn declines_to_erlang(module: &str, function: &str, arity: u8) -> bool {
-        matches!((module, function, arity), ("lists", "seq", 2 | 3))
+        matches!(
+            (module, function, arity),
+            ("lists", "seq", 2 | 3)
+                | ("counters", "add" | "sub" | "put", 3)
+                | ("counters", "get", 2)
+        )
     }
 
     pub fn resolve_nif_stub_atoms(

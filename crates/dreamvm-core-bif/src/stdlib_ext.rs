@@ -876,43 +876,13 @@ pub fn bif_list_to_tuple<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>
 /// `erlang:binary_to_list/1`
 pub fn bif_binary_to_list<'call>(ctx: &mut BifCtx<'call>, bin_val: BifVal<'call>) -> BifRet<'call> {
     let raw = bin_val.raw();
-    if let Some((read, young_free, top)) = ctx.split_young_for_write()
-        && let Some(tail) = read.object_tail(raw, TAG_BOXED)
-        && let Some(&hdr) = tail.first()
-        && (hdr.0 & HDR_SUBTAG_MASK) == HDR_REFC_BIN
-        && let Some(&id_w) = tail.get(1)
-    {
-        let total = RawWord::header_payload(hdr.0);
-        if let Some(src) = read.bins.get_slice(id_w.0 as u32, total) {
-            if src.is_empty() {
-                return BifRet::ok(BifVal::nil());
-            }
-            if let Some(need) = src.len().checked_mul(2)
-                && let Some(dst) = young_free.get_mut(..need)
-            {
-                let n = src.len();
-                for (i, (cell, &b)) in dst
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(src.iter())
-                    .enumerate()
-                {
-                    cell[0] = RawWord::small(i64::from(b));
-                    cell[1] = if i + 1 < n {
-                        RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
-                    } else {
-                        RawWord::nil()
-                    };
-                }
-                ctx.advance_young_top(top + need);
-                return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
-                    TAG_CONS,
-                    SPACE_YOUNG,
-                    top,
-                )));
-            }
-        }
+    if let Some(src_slice) = borrow_refc_bin_slice(&ctx.heap, raw, 0, None) {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(build_byte_list_from_refc(
+            &mut ctx.heap,
+            src_slice.0,
+            src_slice.1,
+            src_slice.2,
+        )));
     }
 
     enum Materialized {
@@ -955,43 +925,15 @@ pub fn bif_binary_to_list_range<'call>(
     let stop_idx = stop as usize;
 
     let raw = bin_val.raw();
-    if let Some((read, young_free, top)) = ctx.split_young_for_write()
-        && let Some(tail) = read.object_tail(raw, TAG_BOXED)
-        && let Some(&hdr) = tail.first()
-        && (hdr.0 & HDR_SUBTAG_MASK) == HDR_REFC_BIN
-        && let Some(&id_w) = tail.get(1)
+    if let Some((bin_id, off, len)) =
+        borrow_refc_bin_slice(&ctx.heap, raw, start_idx, Some(stop_idx))
     {
-        let total = RawWord::header_payload(hdr.0);
-        if let Some(full) = read.bins.get_slice(id_w.0 as u32, total) {
-            let Some(sub) = full.get(start_idx..stop_idx) else {
-                return BifRet::err(BifErr::BadArg);
-            };
-            if let Some(need) = sub.len().checked_mul(2)
-                && let Some(dst) = young_free.get_mut(..need)
-            {
-                let n = sub.len();
-                for (i, (cell, &b)) in dst
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(sub.iter())
-                    .enumerate()
-                {
-                    cell[0] = RawWord::small(i64::from(b));
-                    cell[1] = if i + 1 < n {
-                        RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
-                    } else {
-                        RawWord::nil()
-                    };
-                }
-                ctx.advance_young_top(top + need);
-                return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
-                    TAG_CONS,
-                    SPACE_YOUNG,
-                    top,
-                )));
-            }
-        }
+        return BifRet::ok(BifVal::from_raw_unchecked_call(build_byte_list_from_refc(
+            &mut ctx.heap,
+            bin_id,
+            off,
+            len,
+        )));
     }
 
     enum SubMat {
@@ -2390,33 +2332,151 @@ fn aligned_binary_byte_len(heap: &HeapMut<'_>, raw: RawWord) -> Option<usize> {
     }
 }
 
-#[inline(always)]
-fn build_byte_list_raw(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
-    if bytes.is_empty() {
+/// Resolves a `HDR_REFC_BIN` or byte-aligned `HDR_SUB_BIN` over `HDR_REFC_BIN`
+/// into `(bin_id, byte_offset, slice_len)` for zero-`Vec` bulk cons writing.
+#[inline]
+fn borrow_refc_bin_slice(
+    heap: &HeapMut<'_>,
+    raw: RawWord,
+    start_idx: usize,
+    stop_idx: Option<usize>,
+) -> Option<(u32, usize, usize)> {
+    let tail = heap.object_tail(raw, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    let (bin_id, base_off, total_len) = match hdr & HDR_SUBTAG_MASK {
+        HDR_REFC_BIN => (tail.get(1)?.0 as u32, 0usize, RawWord::header_payload(hdr)),
+        HDR_SUB_BIN => {
+            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            if bit_len_rem != 0 || bit_off_rem != 0 {
+                return None;
+            }
+            let orig = *tail.get(1)?;
+            let sub_off = tail.get(2)?.0 as usize;
+            let sub_len = tail.get(3)?.0 as usize;
+            let orig_tail = heap.object_tail(orig, TAG_BOXED)?;
+            let orig_hdr = orig_tail.first()?.0;
+            if (orig_hdr & HDR_SUBTAG_MASK) != HDR_REFC_BIN {
+                return None;
+            }
+            let orig_total = RawWord::header_payload(orig_hdr);
+            if sub_off.checked_add(sub_len)? > orig_total {
+                return None;
+            }
+            (orig_tail.get(1)?.0 as u32, sub_off, sub_len)
+        }
+        _ => return None,
+    };
+    let end = stop_idx.unwrap_or(total_len);
+    if start_idx > end || end > total_len {
+        return None;
+    }
+    let slice_len = end - start_idx;
+    let total_backing = base_off.checked_add(end)?;
+    heap.bins.get_slice(bin_id, total_backing)?;
+    Some((bin_id, base_off + start_idx, slice_len))
+}
+
+/// Builds a byte list directly from a borrowed `RefcBin` slice into `young`
+/// (or a single pre-reserved `overflow` span) with zero intermediate `Vec`s.
+#[inline]
+fn build_byte_list_from_refc(
+    heap: &mut HeapMut<'_>,
+    bin_id: u32,
+    off: usize,
+    len: usize,
+) -> RawWord {
+    if len == 0 {
         return RawWord::nil();
     }
-    if let Some((_, young_free, top_ref)) = heap.split_young_for_write()
-        && let Some(need) = bytes.len().checked_mul(2)
-        && let Some(dst) = young_free.get_mut(..need)
+    let need = len * 2;
+    let total = off + len;
+    let Some(src_full) = heap.bins.get_slice(bin_id, total) else {
+        return RawWord::nil();
+    };
+    let Some(src) = src_full.get(off..total) else {
+        return RawWord::nil();
+    };
+    let top = heap.young_top;
+    if let Some(end) = top.checked_add(need)
+        && let Some(dst) = heap.young.get_mut(top..end)
     {
-        let top = *top_ref;
-        let n = bytes.len();
         for (i, (cell, &b)) in dst
             .as_chunks_mut::<2>()
             .0
             .iter_mut()
-            .zip(bytes.iter())
+            .zip(src.iter())
             .enumerate()
         {
             cell[0] = RawWord::small(i64::from(b));
-            cell[1] = if i + 1 < n {
+            cell[1] = if i + 1 < len {
                 RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
             } else {
                 RawWord::nil()
             };
         }
-        *top_ref = top + need;
+        heap.young_top = end;
         return RawWord::direct(TAG_CONS, SPACE_YOUNG, top);
+    }
+
+    cold_path();
+    let ov = heap
+        .overflow
+        .get_or_insert_with(|| dreamvm_core_heap::OverflowScratch::with_capacity(need));
+    let start = ov.words.len();
+    ov.words.reserve(need);
+    for (i, &b) in src.iter().enumerate() {
+        ov.words.push(RawWord::small(i64::from(b)));
+        ov.words.push(if i + 1 < len {
+            RawWord::overflow_ref(TAG_CONS, start + (i + 1) * 2)
+        } else {
+            RawWord::nil()
+        });
+    }
+    RawWord::overflow_ref(TAG_CONS, start)
+}
+
+#[inline(always)]
+fn build_byte_list_raw(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
+    if bytes.is_empty() {
+        return RawWord::nil();
+    }
+    let n = bytes.len();
+    if let Some(need) = n.checked_mul(2) {
+        if let Some((_, young_free, top_ref)) = heap.split_young_for_write()
+            && let Some(dst) = young_free.get_mut(..need)
+        {
+            let top = *top_ref;
+            for (i, (cell, &b)) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(bytes.iter())
+                .enumerate()
+            {
+                cell[0] = RawWord::small(i64::from(b));
+                cell[1] = if i + 1 < n {
+                    RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
+                } else {
+                    RawWord::nil()
+                };
+            }
+            *top_ref = top + need;
+            return RawWord::direct(TAG_CONS, SPACE_YOUNG, top);
+        }
+
+        cold_path();
+        let ov = heap.overflow_mut();
+        let start = ov.words.len();
+        ov.words.reserve(need);
+        for (i, &b) in bytes.iter().enumerate() {
+            ov.words.push(RawWord::small(i64::from(b)));
+            ov.words.push(if i + 1 < n {
+                RawWord::overflow_ref(TAG_CONS, start + (i + 1) * 2)
+            } else {
+                RawWord::nil()
+            });
+        }
+        return RawWord::overflow_ref(TAG_CONS, start);
     }
 
     cold_path();

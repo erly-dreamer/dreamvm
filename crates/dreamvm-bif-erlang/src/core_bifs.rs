@@ -54,6 +54,94 @@ use crate::zlib_mod::{EosBehavior, ZlibMode};
 
 static NEXT_UNIQUE_INT: AtomicI64 = AtomicI64::new(1);
 
+/// Streams contiguous byte slices of Erlang `iodata` into `sink` without
+/// allocating a flattened `Vec<u8>`, batching list bytes into a 4 KiB stack
+/// buffer. Returns `false` if `root` is not valid iodata.
+fn stream_iodata_ref(root: CompatTermRef<'_>, mut sink: impl FnMut(&[u8])) -> bool {
+    if let Some(bytes) = root.as_aligned_bytes() {
+        sink(&bytes);
+        return true;
+    }
+    if root.is_nil() {
+        return true;
+    }
+    if root.list_head_tail().is_none() {
+        return false;
+    }
+    let mut buf = [0u8; 4096];
+    let mut buf_len = 0usize;
+    let mut stack = Vec::new();
+    let mut cur = root;
+    loop {
+        if cur.is_nil() {
+            let Some(next) = stack.pop() else {
+                break;
+            };
+            cur = next;
+            continue;
+        }
+        if let Some(bytes) = cur.as_aligned_bytes() {
+            if buf_len > 0 {
+                sink(&buf[..buf_len]);
+                buf_len = 0;
+            }
+            sink(&bytes);
+            let Some(next) = stack.pop() else {
+                break;
+            };
+            cur = next;
+            continue;
+        }
+        let mut iter = cur;
+        while let Some((head, tail)) = iter.list_head_tail() {
+            if let Some(byte) = head.as_u64().and_then(|v| u8::try_from(v).ok()) {
+                buf[buf_len] = byte;
+                buf_len += 1;
+                if buf_len == buf.len() {
+                    sink(&buf[..buf_len]);
+                    buf_len = 0;
+                }
+                iter = tail;
+            } else if let Some(bytes) = head.as_aligned_bytes() {
+                if buf_len > 0 {
+                    sink(&buf[..buf_len]);
+                    buf_len = 0;
+                }
+                sink(&bytes);
+                iter = tail;
+            } else if head.is_nil() {
+                iter = tail;
+            } else if head.list_head_tail().is_some() {
+                if !tail.is_nil() {
+                    stack.push(tail);
+                }
+                iter = head;
+            } else {
+                return false;
+            }
+        }
+        if !iter.is_nil() {
+            if let Some(bytes) = iter.as_aligned_bytes() {
+                if buf_len > 0 {
+                    sink(&buf[..buf_len]);
+                    buf_len = 0;
+                }
+                sink(&bytes);
+            } else {
+                return false;
+            }
+        }
+        let Some(next) = stack.pop() else {
+            break;
+        };
+        cur = next;
+    }
+    if buf_len > 0 {
+        sink(&buf[..buf_len]);
+    }
+    true
+}
+
 pub(crate) fn flatten_iodata_ref(root: CompatTermRef<'_>) -> Option<Vec<u8>> {
     if let Some(bytes) = root.as_aligned_bytes() {
         return Some(bytes.into_owned());
@@ -924,10 +1012,14 @@ fn impl_erlang_crc32_1<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let Some(data) = args.get(0).and_then(flatten_iodata_ref) else {
+    let Some(data) = args.get(0) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    call.return_u64(u64::from(crc32_bytes(0, &data)))
+    let mut crc = 0u32;
+    if !stream_iodata_ref(data, |chunk| crc = crc32_bytes(crc, chunk)) {
+        return call.raise(CompatExceptionSpec::Badarg);
+    }
+    call.return_u64(u64::from(crc))
 }
 
 fn impl_erlang_crc32_2<'call>(
@@ -937,10 +1029,14 @@ fn impl_erlang_crc32_2<'call>(
     let Some(old_crc) = args.get(0).and_then(read_u32_arg) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    let Some(data) = args.get(1).and_then(flatten_iodata_ref) else {
+    let Some(data) = args.get(1) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    call.return_u64(u64::from(crc32_bytes(old_crc, &data)))
+    let mut crc = old_crc;
+    if !stream_iodata_ref(data, |chunk| crc = crc32_bytes(crc, chunk)) {
+        return call.raise(CompatExceptionSpec::Badarg);
+    }
+    call.return_u64(u64::from(crc))
 }
 
 fn impl_erlang_crc32_combine_3<'call>(
@@ -961,10 +1057,14 @@ fn impl_erlang_adler32_1<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let Some(data) = args.get(0).and_then(flatten_iodata_ref) else {
+    let Some(data) = args.get(0) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    call.return_u64(u64::from(adler32_update(1, &data)))
+    let mut adler = 1u32;
+    if !stream_iodata_ref(data, |chunk| adler = adler32_update(adler, chunk)) {
+        return call.raise(CompatExceptionSpec::Badarg);
+    }
+    call.return_u64(u64::from(adler))
 }
 
 fn impl_erlang_adler32_2<'call>(
@@ -974,10 +1074,14 @@ fn impl_erlang_adler32_2<'call>(
     let Some(old_adler) = args.get(0).and_then(read_u32_arg) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    let Some(data) = args.get(1).and_then(flatten_iodata_ref) else {
+    let Some(data) = args.get(1) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    call.return_u64(u64::from(adler32_update(old_adler, &data)))
+    let mut adler = old_adler;
+    if !stream_iodata_ref(data, |chunk| adler = adler32_update(adler, chunk)) {
+        return call.raise(CompatExceptionSpec::Badarg);
+    }
+    call.return_u64(u64::from(adler))
 }
 
 fn impl_erlang_adler32_combine_3<'call>(
@@ -1771,9 +1875,7 @@ fn cbif_erts_internal_counters_new_1<'call>(
         Ok(size) => size,
         Err(err) => return BifRet::err(err),
     };
-    // OTP's guard, `cnt > ERTS_UWORD_MAX / (sizeof(erts_atomic64_t)*2*ATOMICS_PER_COUNTER)`.
-    let atomics_per_counter = env.schedulers as u64 + 1;
-    if size > u64::MAX / (8 * 2 * atomics_per_counter) {
+    if size > u64::MAX / (8 * COUNTER_WC_STRIPES as u64) {
         return BifRet::err(BifErr::SystemLimit);
     }
     // An array this host cannot allocate is refused rather than aborting the VM.
@@ -1854,6 +1956,235 @@ fn cbif_erts_internal_counters_put_3<'call>(
         BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
     } else {
         BifRet::err(BifErr::BadArg)
+    }
+}
+
+/// Runs `f` on the `CoreAtomicsRes` named by `ref_raw`, or returns `None`.
+#[inline]
+fn with_atomics<R>(
+    env: &CoreBifEnv<'_, '_, '_>,
+    ref_raw: RawWord,
+    f: impl FnOnce(&CoreAtomicsRes) -> Option<R>,
+) -> Option<R> {
+    use dreamvm_core_heap::cold_resources::{ColdKind, read_cold_handle};
+
+    let id = {
+        let read = env.turn_read();
+        let id = read_cold_handle(&read, read.brand(ref_raw))?;
+        if id.kind != ColdKind::Resource {
+            return None;
+        }
+        id
+    };
+    env.resources
+        .with_resource::<CoreAtomicsRes, _>(id.slot_idx, id.generation, f)
+        .flatten()
+}
+
+#[derive(Clone, Copy)]
+enum CounterBackend {
+    WriteConcurrency,
+    Atomics,
+}
+
+/// Unwraps a `{write_concurrency, Ref}` or `{atomics, Ref}` counter handle.
+#[inline]
+fn unwrap_counter_ref(
+    env: &CoreBifEnv<'_, '_, '_>,
+    ref_v: BifVal<'_>,
+) -> Option<(CounterBackend, RawWord)> {
+    use dreamvm_core_word::{HDR_SUBTAG_MASK, HDR_TUPLE, TAG_TUPLE};
+
+    let tail = env.ctx.heap.object_tail(ref_v.raw(), TAG_TUPLE)?;
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 2 {
+        return None;
+    }
+    let tag_atom = tail.get(1)?.as_atom()?;
+    let inner_ref = *tail.get(2)?;
+    let backend = env.atoms.with_str(tag_atom, |s| match s {
+        "write_concurrency" => Some(CounterBackend::WriteConcurrency),
+        "atomics" => Some(CounterBackend::Atomics),
+        _ => None,
+    })??;
+    Some((backend, inner_ref))
+}
+
+#[inline]
+fn counters_decr_as_add(env: &CoreBifEnv<'_, '_, '_>, v: BifVal<'_>) -> Option<i64> {
+    let raw = v.raw();
+    let decr = match raw.as_small() {
+        Some(s) => i128::from(s),
+        None => dreamvm_core_heap::bigint::to_i128_in_heap(&env.ctx.heap, raw)?,
+    };
+    let incr = decr.checked_neg()?;
+    (i128::from(i64::MIN)..=i128::from(u64::MAX))
+        .contains(&incr)
+        .then_some(incr as i64)
+}
+
+/// Direct fast path for `counters:add/3`, delegating to `counters.beam` via
+/// `decline_call()` on any invalid argument so `erl_erts_errors` `error_info`
+/// matches OTP.
+fn cbif_counters_add_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_bif::compat_v1_shim::decline_call;
+    use dreamvm_core_word::ATOM_OK;
+
+    let [ref_v, ix_v, incr_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let (Some((backend, inner_ref)), Some(idx), Some(incr)) = (
+        unwrap_counter_ref(env, *ref_v),
+        counters_index(env, *ix_v),
+        counters_incr(env, *incr_v),
+    ) else {
+        return decline_call();
+    };
+    let ok = match backend {
+        CounterBackend::WriteConcurrency => {
+            with_counters(env, env.ctx.brand_raw(inner_ref), |c, stripe| {
+                c.add(stripe, idx, incr)
+            })
+            .is_some()
+        }
+        CounterBackend::Atomics => with_atomics(env, inner_ref, |r| {
+            r.cells.get(idx)?.fetch_add(incr as u64, Ordering::SeqCst);
+            Some(())
+        })
+        .is_some(),
+    };
+    if ok {
+        BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+    } else {
+        decline_call()
+    }
+}
+
+/// Direct fast path for `counters:sub/3`, delegating to `counters.beam` on error.
+fn cbif_counters_sub_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_bif::compat_v1_shim::decline_call;
+    use dreamvm_core_word::ATOM_OK;
+
+    let [ref_v, ix_v, decr_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let (Some((backend, inner_ref)), Some(idx), Some(incr)) = (
+        unwrap_counter_ref(env, *ref_v),
+        counters_index(env, *ix_v),
+        counters_decr_as_add(env, *decr_v),
+    ) else {
+        return decline_call();
+    };
+    let ok = match backend {
+        CounterBackend::WriteConcurrency => {
+            with_counters(env, env.ctx.brand_raw(inner_ref), |c, stripe| {
+                c.add(stripe, idx, incr)
+            })
+            .is_some()
+        }
+        CounterBackend::Atomics => with_atomics(env, inner_ref, |r| {
+            r.cells.get(idx)?.fetch_add(incr as u64, Ordering::SeqCst);
+            Some(())
+        })
+        .is_some(),
+    };
+    if ok {
+        BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+    } else {
+        decline_call()
+    }
+}
+
+/// Direct fast path for `counters:get/2`, delegating to `counters.beam` on error.
+fn cbif_counters_get_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_bif::compat_v1_shim::decline_call;
+    use dreamvm_core_heap::bigint::{from_i64, from_u64};
+
+    let [ref_v, ix_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let (Some((backend, inner_ref)), Some(idx)) =
+        (unwrap_counter_ref(env, *ref_v), counters_index(env, *ix_v))
+    else {
+        return decline_call();
+    };
+    let raw = match backend {
+        CounterBackend::WriteConcurrency => {
+            let Some(val) = with_counters(env, env.ctx.brand_raw(inner_ref), |c, _| c.get(idx))
+            else {
+                return decline_call();
+            };
+            from_i64(&mut env.ctx.heap, val)
+        }
+        CounterBackend::Atomics => {
+            let Some((val, signed)) = with_atomics(env, inner_ref, |r| {
+                r.cells
+                    .get(idx)
+                    .map(|c| (c.load(Ordering::SeqCst), r.signed))
+            }) else {
+                return decline_call();
+            };
+            if signed {
+                from_i64(&mut env.ctx.heap, val as i64)
+            } else {
+                from_u64(&mut env.ctx.heap, val)
+            }
+        }
+    };
+    BifRet::ok(env.ctx.brand_raw(raw))
+}
+
+/// Direct fast path for `counters:put/3`, delegating to `counters.beam` on error.
+fn cbif_counters_put_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_bif::compat_v1_shim::decline_call;
+    use dreamvm_core_word::ATOM_OK;
+
+    let [ref_v, ix_v, val_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let (Some((backend, inner_ref)), Some(idx), Some(val)) = (
+        unwrap_counter_ref(env, *ref_v),
+        counters_index(env, *ix_v),
+        counters_sint64(env, *val_v),
+    ) else {
+        return decline_call();
+    };
+    let ok = match backend {
+        CounterBackend::WriteConcurrency => {
+            with_counters(env, env.ctx.brand_raw(inner_ref), |c, stripe| {
+                c.put(stripe, idx, val)
+            })
+            .is_some()
+        }
+        CounterBackend::Atomics => with_atomics(env, inner_ref, |r| {
+            if !r.signed {
+                return None;
+            }
+            r.cells.get(idx)?.store(val as u64, Ordering::SeqCst);
+            Some(())
+        })
+        .is_some(),
+    };
+    if ok {
+        BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+    } else {
+        decline_call()
     }
 }
 
@@ -4464,6 +4795,62 @@ register_erl_cbif!(
     1,
     true,
 );
+inventory::submit! {
+    CoreBifRegistration {
+        module: "counters",
+        function: "add",
+        arity: 3,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_counters_add_3,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_counters_add_3"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "counters",
+        function: "sub",
+        arity: 3,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_counters_sub_3,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_counters_sub_3"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "counters",
+        function: "get",
+        arity: 2,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_counters_get_2,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_counters_get_2"),
+    }
+}
+inventory::submit! {
+    CoreBifRegistration {
+        module: "counters",
+        function: "put",
+        arity: 3,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_counters_put_3,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_counters_put_3"),
+    }
+}
 
 register_erl_cbif!(
     cbif_pbuf_new_0,
@@ -5134,6 +5521,10 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_erts_internal_counters_add_3 as *const (),
         cbif_erts_internal_counters_put_3 as *const (),
         cbif_erts_internal_counters_info_1 as *const (),
+        cbif_counters_add_3 as *const (),
+        cbif_counters_sub_3 as *const (),
+        cbif_counters_get_2 as *const (),
+        cbif_counters_put_3 as *const (),
         cbif_pbuf_new_0 as *const (),
         cbif_pbuf_size_1 as *const (),
         cbif_pbuf_peek_1 as *const (),

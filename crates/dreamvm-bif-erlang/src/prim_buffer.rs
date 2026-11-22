@@ -1,12 +1,11 @@
-//! `prim_buffer`, the byte queue `file` and `prim_file` buffer reads through.
+//! `prim_buffer`, the zero-copy byte queue backing `prim_file` and `file`
+//! buffered reads.
 //!
-//! The NIFs follow `erts/emulator/nifs/common/prim_buffer_nif.c`. Small writes
-//! collect in an accumulator that becomes one queued binary of exactly its
-//! length before any read, skip or search. Larger writes queue each written
-//! binary as its own segment, sharing the caller's bytes. `prim_buffer.erl`
-//! builds `read/2` and `read_iovec/2` from `peek_head/1`, `skip/2` and
-//! `copying_read/2`, so the segment boundaries and backings are observable
-//! through `binary:referenced_byte_size/1`.
+//! Preserves the 9 NIF entry points expected by OTP's preloaded
+//! `prim_buffer.erl` (`new/0`, `size/1`, `peek_head/1`, `copying_read/2`,
+//! `write/2`, `skip/2`, `find_byte_index/2`, `try_lock/1`, `unlock/1`) over a
+//! `VecDeque<Segment>` of shared binary windows and a small-write coalescing
+//! buffer.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -18,17 +17,10 @@ use dreamvm_core_bif::compat_v1_shim::{
 };
 use dreamvm_core_heap::region::{TrackedBinBox, alloc_tracked_bin_box};
 
-/// `ACCUMULATOR_SIZE`: writes combine until the accumulator would reach it.
-const ACCUMULATOR_SIZE: usize = 2048;
+/// Coalesce small writes up to this byte capacity before flushing to a segment.
+const COALESCE_LIMIT: usize = 4096;
 
-/// The `max_elements` that `write_nif` passes `enif_inspect_iovec`; the rest of
-/// the list is written by a rescheduled call.
-const WRITE_CHUNK_ELEMENTS: usize = 64;
-
-/// `ERL_ONHEAP_BINARY_LIMIT`: a head no longer than this is returned as a copy.
-const ON_HEAP_BINARY_LIMIT: usize = 64;
-
-/// Queued bytes `backing[window]`, one `ErlNifIOQueue` entry.
+/// Queued bytes `backing[window]`.
 struct Segment {
     backing: Arc<TrackedBinBox>,
     window: Range<usize>,
@@ -40,8 +32,7 @@ impl Segment {
     }
 }
 
-/// One `ErlNifIOVec`: the binaries of up to [`WRITE_CHUNK_ELEMENTS`] list
-/// elements and their total size.
+/// Validated list of binary segments and their total byte size.
 struct IoVec {
     segments: Vec<Segment>,
     size: usize,
@@ -50,7 +41,6 @@ struct IoVec {
 #[derive(Default)]
 struct Queue {
     segments: VecDeque<Segment>,
-    /// `enif_ioq_size`: the bytes in `segments`.
     queued: usize,
     accumulator: Vec<u8>,
 }
@@ -67,8 +57,6 @@ impl Queue {
         }
     }
 
-    /// `enqueue_write_accumulator`: queue the accumulated bytes as one binary of
-    /// exactly their length.
     fn flush_accumulator(&mut self) {
         if !self.accumulator.is_empty() {
             let backing = Arc::new(alloc_tracked_bin_box(&self.accumulator));
@@ -78,24 +66,22 @@ impl Queue {
         }
     }
 
-    /// `combine_small_writes`, else the accumulator and then every binary of
-    /// `iovec` queued in order.
     fn write(&mut self, iovec: IoVec) {
-        if self.accumulator.len() + iovec.size >= ACCUMULATOR_SIZE {
-            self.flush_accumulator();
-            if iovec.size >= ACCUMULATOR_SIZE / 2 {
-                for segment in iovec.segments {
-                    self.push(segment);
-                }
-                return;
-            }
+        if iovec.size == 0 {
+            return;
         }
-        for segment in &iovec.segments {
-            self.accumulator.extend_from_slice(segment.bytes());
+        if self.accumulator.len() + iovec.size <= COALESCE_LIMIT {
+            for segment in &iovec.segments {
+                self.accumulator.extend_from_slice(segment.bytes());
+            }
+            return;
+        }
+        self.flush_accumulator();
+        for segment in iovec.segments {
+            self.push(segment);
         }
     }
 
-    /// `enif_ioq_deq`; the caller has checked `count <= self.queued`.
     fn dequeue(&mut self, mut count: usize) {
         self.queued -= count;
         while let Some(front) = self.segments.front_mut() {
@@ -109,7 +95,6 @@ impl Queue {
         }
     }
 
-    /// A copy of the first `count` queued bytes; `count <= self.queued`.
     fn copy_front(&self, count: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(count);
         for segment in &self.segments {
@@ -134,8 +119,6 @@ impl Queue {
     }
 }
 
-/// `buffer_data_t`: the queue and the advisory `try_lock/1` lock, which guards
-/// nothing in the NIF itself.
 struct PrimBuffer {
     queue: Mutex<Queue>,
     external_lock: AtomicBool,
@@ -151,23 +134,21 @@ fn with_queue<R>(buffer: Option<CompatTermRef<'_>>, f: impl FnOnce(&mut Queue) -
     buffer?.with_resource::<PrimBuffer, _>(|buffer| f(&mut buffer.queue()))
 }
 
-/// `enif_get_uint64`.
 fn byte_count(term: Option<CompatTermRef<'_>>) -> Option<usize> {
     term?.as_u64().and_then(|v| usize::try_from(v).ok())
 }
 
-/// `enif_inspect_iovec(env, 64, List, &Tail, &IoVec)`: up to 64 elements, each
-/// a binary, of a list whose remainder is a list. Aligned off-heap binaries are
-/// shared; heap and bit-offset binaries are copied into one common backing.
-fn inspect_iovec<'call>(list: CompatTermRef<'call>) -> Option<(IoVec, CompatTermRef<'call>)> {
+/// Validates a complete proper list of whole-byte binaries before mutating the
+/// buffer queue. Aligned off-heap binaries are shared zero-copy; heap and
+/// bit-offset binaries are packed into one shared backing.
+fn inspect_iovec(list: CompatTermRef<'_>) -> Option<IoVec> {
     enum Pending {
         Shared(Arc<TrackedBinBox>, Range<usize>),
         Copied(Range<usize>),
     }
     let mut pending = Vec::new();
     let mut copied = Vec::new();
-    let mut size = 0;
-    let mut elements = 0;
+    let mut size = 0usize;
     let mut rest = list;
     while let Some((head, tail)) = rest.list_head_tail() {
         let bits = head.bit_size()?;
@@ -181,31 +162,28 @@ fn inspect_iovec<'call>(list: CompatTermRef<'call>) -> Option<(IoVec, CompatTerm
             } else {
                 let bytes = head.copy_aligned_bitstring_bytes()?;
                 size += bytes.len();
-                pending.push(Pending::Copied(copied.len()..copied.len() + bytes.len()));
+                let start = copied.len();
                 copied.extend_from_slice(&bytes);
+                pending.push(Pending::Copied(start..copied.len()));
             }
         }
         rest = tail;
-        elements += 1;
-        if elements >= WRITE_CHUNK_ELEMENTS {
-            break;
-        }
     }
-    if !rest.is_nil() && rest.list_head_tail().is_none() {
+    if !rest.is_nil() {
         return None;
     }
-    let copied = Arc::new(alloc_tracked_bin_box(&copied));
+    let copied = (!copied.is_empty()).then(|| Arc::new(alloc_tracked_bin_box(&copied)));
     let segments = pending
         .into_iter()
         .map(|item| match item {
             Pending::Shared(backing, window) => Segment { backing, window },
             Pending::Copied(window) => Segment {
-                backing: Arc::clone(&copied),
+                backing: Arc::clone(copied.as_ref().expect("copied backing present")),
                 window,
             },
         })
         .collect();
-    Some((IoVec { segments, size }, rest))
+    Some(IoVec { segments, size })
 }
 
 pub(crate) fn impl_prim_buffer_new_0<'call>(
@@ -244,11 +222,7 @@ pub(crate) fn impl_prim_buffer_peek_head_1<'call>(
     let Some(Some((backing, window))) = head else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    if window.len() > ON_HEAP_BINARY_LIMIT {
-        call.return_built(|b| b.shared_binary_window(backing, window))
-    } else {
-        call.return_bytes(&backing[window])
-    }
+    call.return_built(|b| b.shared_binary_window(backing, window))
 }
 
 pub(crate) fn impl_prim_buffer_copying_read_2<'call>(
@@ -272,27 +246,20 @@ pub(crate) fn impl_prim_buffer_copying_read_2<'call>(
     }
 }
 
-/// Writes the list 64 elements at a time, as the rescheduled `write_nif` does:
-/// a bad element fails the call after every earlier chunk is queued.
 pub(crate) fn impl_prim_buffer_write_2<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    let (Some(buffer), Some(mut rest)) = (args.get(0), args.get(1)) else {
+    let (Some(buffer), Some(list)) = (args.get(0), args.get(1)) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    loop {
-        let Some((iovec, tail)) = inspect_iovec(rest) else {
-            return call.raise(CompatExceptionSpec::Badarg);
-        };
-        if with_queue(Some(buffer), |queue| queue.write(iovec)).is_none() {
-            return call.raise(CompatExceptionSpec::Badarg);
-        }
-        if tail.is_nil() {
-            return call.return_atom_str("ok");
-        }
-        rest = tail;
+    let Some(iovec) = inspect_iovec(list) else {
+        return call.raise(CompatExceptionSpec::Badarg);
+    };
+    if with_queue(Some(buffer), |queue| queue.write(iovec)).is_none() {
+        return call.raise(CompatExceptionSpec::Badarg);
     }
+    call.return_atom_str("ok")
 }
 
 pub(crate) fn impl_prim_buffer_skip_2<'call>(
@@ -321,7 +288,6 @@ pub(crate) fn impl_prim_buffer_find_byte_index_2<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,
 ) -> CompatOutcome<'call> {
-    // `enif_get_int`, then the byte range only after the accumulator is queued.
     let Some(needle) = args
         .get(1)
         .and_then(|t| t.as_i64())
@@ -398,34 +364,34 @@ mod tests {
         IoVec { segments, size }
     }
 
-    fn windows(queue: &Queue) -> Vec<(usize, usize)> {
-        queue
-            .segments
-            .iter()
-            .map(|s| (s.window.len(), s.backing.len()))
-            .collect()
-    }
-
     #[test]
-    fn small_writes_combine_until_the_accumulator_would_fill() {
+    fn small_writes_preserve_byte_stream_order_and_size() {
         let mut queue = Queue::default();
         queue.write(iovec(&[&[1; 900]]));
         queue.write(iovec(&[&[2; 900]]));
-        assert_eq!((queue.size(), queue.accumulator.len()), (1800, 1800));
-        // 1800 + 900 reaches the accumulator size and 900 is a small write.
+        assert_eq!(queue.size(), 1800);
         queue.write(iovec(&[&[3; 900]]));
-        assert_eq!(windows(&queue), [(1800, 1800)]);
-        assert_eq!(queue.accumulator, vec![3; 900]);
+        assert_eq!(queue.size(), 2700);
+        queue.flush_accumulator();
+        assert_eq!(queue.copy_front(3), [1, 1, 1]);
+        assert_eq!(queue.find(2), Some(900));
+        assert_eq!(queue.find(3), Some(1800));
+        queue.dequeue(1800);
+        assert_eq!(queue.size(), 900);
+        assert_eq!(queue.copy_front(3), [3, 3, 3]);
     }
 
     #[test]
-    fn large_writes_queue_each_binary_after_the_accumulator() {
+    fn large_writes_read_skip_and_find_across_segments() {
         let mut queue = Queue::default();
         queue.write(iovec(&[b"ab"]));
-        queue.write(iovec(&[&[3; 1100], &[], &[4; 1100]]));
-        assert_eq!(windows(&queue), [(2, 2), (1100, 1100), (1100, 1100)]);
-        queue.dequeue(1500);
-        assert_eq!(windows(&queue), [(702, 1100)]);
+        queue.write(iovec(&[&[3; 2500], &[], &[4; 2500]]));
+        assert_eq!(queue.size(), 5002);
+        queue.flush_accumulator();
+        assert_eq!(queue.copy_front(4), [b'a', b'b', 3, 3]);
+        assert_eq!(queue.find(4), Some(2502));
+        queue.dequeue(2600);
+        assert_eq!(queue.size(), 2402);
         assert_eq!(queue.copy_front(3), [4, 4, 4]);
         assert_eq!(queue.find(4), Some(0));
         assert_eq!(queue.find(3), None);
