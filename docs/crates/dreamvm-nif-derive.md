@@ -60,8 +60,8 @@ preserves Cargo dependency renames.
 ## Out of scope
 
 - **Runtime behaviour.** Codec semantics, error types, and the term
-  representation belong to `dreamvm-nif` and `dreamvm-term`. This crate only
-  emits calls into them.
+  representation belong to `dreamvm-nif`, `dreamvm-core-word`, and
+  `dreamvm-core-heap`. This crate only emits calls into them.
 - **The BIF surface.** `#[bif]` and `bif_module!` live in `dreamvm-bif-macro`
   (ADR 0003). The split is deliberate: the BIF macro is the BEAM-callable
   function surface, this crate is the value-conversion surface, and they have

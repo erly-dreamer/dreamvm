@@ -1197,9 +1197,8 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 - **Authority:** pinned OTP 29.0.5 `erts/emulator/beam/erl_trace.c`, lines
   1226-1240 (`erts_call_trace`), lines 3280-3303 (`call_enabled_tracer`), and
   line 3405 (`erts_is_tracer_ref_proc_enabled_send`).
-- **Test:** `custom_tracer_callback_family_qualification_and_fallback` in
-  `crates/dreamvm-sched/src/selected_tracer_callback.rs`, and
-  `crates/dreamvm-cli/tests/dream_trace_meta_diff.rs`.
+- **Test:** `crates/dreamvm-cli/tests/dream_trace_meta_diff.rs` and
+  `crates/dreamvm-cli/tests/dream_native_call_trace_and_profile_diff.rs`.
 
 
 ## Partial writes from a multi-key `get_map_elements`

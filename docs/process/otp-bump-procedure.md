@@ -55,11 +55,11 @@ compiler.
 
 ### 1. Fixture .beam files (high risk of diff)
 
-Every `.beam` in the three fixture locations is compiled by `erlc`
+Every `.beam` in the fixture locations is compiled by `erlc`
 against the pinned OTP:
 
 - `crates/dreamvm-test-fixtures/fixtures/` (~80+ modules)
-- `crates/dreamvm-sched/fixtures/` (boot protocol modules)
+- `crates/dreamvm/fixtures/` and `crates/dreamvm-core-exec/fixtures/` (boot and runtime support modules)
 - `crates/dreamvm-logging/fixtures/` (log handler)
 
 These must be regenerated against the new OTP via `cargo xtask
@@ -190,16 +190,14 @@ look against the new OTP source:
 - `erlang:statistics/1` keys, including `exact_reductions`.
 - `erlang:port_info/{1,2}` extended keys.
 - `erlang:system_info/1` newly-added keys.
-- The pinned-version constants in
-  `crates/dreamvm-interp/src/dispatch/runtime_system_info.rs`:
-  `PINNED_OTP_MAJOR` (`otp_release`), `PINNED_OTP_VERSION`
-  (`system_version` banner), and `PINNED_ERTS_VERSION`
-  (`system_info(version)`: the ERTS version the new OTP ships;
-  read it from the mise install's `releases/*/start_erl.data`, the
-  same authority `xtask/src/install.rs::erts_vsn_for_otp` uses).
-  The otp_release constant sat a full release behind once; tests in
-  `dreamvm-sched/tests/erlang_runtime_bifs.rs` pin all three now,
-  so a missed bump fails the suite.
+- The pinned-version strings in
+  `crates/dreamvm-core-exec/src/beam_ops.rs` (`otp_release`,
+  `system_version` banner, and `system_info(version)` — the ERTS version
+  the new OTP ships, read from the mise install's
+  `releases/*/start_erl.data`, the same authority
+  `xtask/src/install.rs::erts_vsn_for_otp` uses).
+  `cargo xtask check-version-stamps` and the runtime differential tests pin
+  all three now, so a missed bump fails the suite.
 
 
 ## Full procedure

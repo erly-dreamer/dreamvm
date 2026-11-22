@@ -32,8 +32,8 @@ useful change needs an upward dependency, move the shared type or service to
 its proper owner instead of adding an exception.
 
 Atoms, pids, references, ports, and node names remain canonical in
-`erly-symbols` under ADR 0004. `dreamvm-term` may pack or wrap those identities
-for VM storage; it does not define competing identities.
+`erly-symbols` under ADR 0004. `dreamvm-core-word` may pack or wrap those
+identities for VM storage; it does not define competing identities.
 
 ## Rust style
 

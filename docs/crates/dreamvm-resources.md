@@ -319,7 +319,8 @@ scheduler policy, or replace the current local-only residency policy.
 ## Typed resources
 
 `Resource<T>` wraps a `T: Send + Sync + 'static` in a reference-counted system
-allocation. `ResourceRef`, defined by `dreamvm-term` and re-exported here, is
+allocation. `ColdRef` (`HDR_COLD_HANDLE`), defined by `dreamvm-core-heap` and
+bridged here via `core_resource`, is
 the type-erased handle stored in a BEAM term. Built-in OTP resource emulations
 (`prim_buffer`, `prim_file`, `prim_socket`, `prim_tty`, `zlib`, `crypto`) wrap
 `ResourceRef` in a `MagicPayload`-backed reference term (`is_reference/1 == true`,
@@ -464,7 +465,7 @@ zero-length slices, and static bytes while rejecting bytes borrowed from an
 unrelated captured local. A term-layer `NativeResourceBinaryLease` yokes the
 selected window to the closed allocation manifest. The selector is consumed
 and no byte-provider, callback, finalizer, registry lookup, or raw-pointer
-reconstruction crosses into `dreamvm-term`. The initial binary keeps the exact
+reconstruction crosses into `dreamvm-core-heap`. The initial binary keeps the exact
 allocation and generation lease alive even for zero-length and short windows.
 Every selector mints a distinct BinRef-equivalent lease, so two selectors over
 one allocation remain separately accountable. Aligned derived windows and
@@ -508,7 +509,7 @@ callback. The Rustler shim invokes custom callbacks with a fresh
 process-independent environment. Callback-time allocation uses only the job's
 retained exact generation and is rejected after purge or while stopping. The selected `NifResourceCallbackEnv` exposes exact-VM identity, UTF-8 and
 Latin-1 atom admission, source-free ETF decoding, local liveness and name
-lookup, and no-sender delivery of an immutable `NifCallTermDocument`. Atom
+lookup, and no-sender delivery of an immutable `DetachedTerm` payload. Atom
 admission failure is a typed `system_limit`. It exposes no raw owning term,
 ProcessState, resident Store, general `EnvOps`, caller pid, or timeslice.
 
@@ -986,14 +987,9 @@ and allocation are unsafe in that state.
 
 ## Layer boundaries
 
-This crate depends on `dreamvm-term` for the canonical in-VM resource reference,
-`dreamvm-error` for the common trap outcome, `dreamvm-bif-traits` for the
-narrow process-independent Rustler destructor environment, and `erly-symbols`
-for identity types. The same-layer dependencies are acyclic: neither the error
-nor BIF-traits crate depends on resources. It uses `inventory` for NIF resource type
-registration and Tokio's runtime-neutral `Notify` for scheduler wakeups, plus
-entered-runtime launch of caller-supplied futures or blocking closures. The
-standard-worker fallback remains runtime-independent. This crate must stay free
+This crate depends on `dreamvm-core-word` and `dreamvm-core-heap` for cold
+resource custody, `erly-symbols` for identity types, `num-bigint`, and
+`inventory` for NIF resource type registration. This crate must stay free
 of higher DREAM runtime crates and direct I/O implementations.
 
 Concrete sockets, files, TLS sessions, HTTP clients, distribution connections,
@@ -1216,7 +1212,7 @@ A closed answer channel is not proof that the original wheel has retired.
 `core_resource` bridges typed `CoreResource<T>`, `NifResource` registry
 queries, owner-down callbacks, and `CaughtDispatch` panic containment directly
 onto `dreamvm-core-heap`'s generational `ColdResourceTable` and two-word
-`HDR_COLD_HANDLE` boxed slots without importing `dreamvm-term`. Active Rust
+`HDR_COLD_HANDLE` boxed slots. Active Rust
 `KeepGuard` leases defer finalizer execution past GC retirement until the last
 Rust handle drops, and queued destructors and owner-down callbacks drain
 outside table locks under `catch_unwind`.
