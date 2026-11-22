@@ -2578,9 +2578,6 @@ impl Actor {
 
     #[cfg(feature = "beam")]
     pub fn new_beam_with_heap(pid: RawWord, module: Arc<CodeModule>, heap: RegionOwner) -> Self {
-        let mut ic_table: Vec<u32, OriginAlloc<Processes>> =
-            Vec::with_capacity_in(module.ic_count, OriginAlloc::new());
-        ic_table.resize(module.ic_count, 0u32);
         let young_top = heap.young_used() as u32;
         let young_limit = heap.young_alloc_limit() as u32;
         Self {
@@ -2617,7 +2614,7 @@ impl Actor {
                 home: ExecutionHome::Beam(BeamHome {
                     module,
                     active_mod_id: u32::MAX,
-                    ic_table,
+                    ic_table: Vec::new_in(OriginAlloc::new()),
                     call_frames: Vec::new_in(OriginAlloc::new()),
                     catch_frames: Vec::new_in(OriginAlloc::new()),
                     saved_words: Vec::new_in(OriginAlloc::new()),
@@ -3594,5 +3591,48 @@ mod tests {
             space[at + 1..at + 3],
             [RawWord::small(7), RawWord::small(8)]
         );
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn parked_beam_actor_and_pid_directory_avoid_eager_reservations() {
+        let code = Arc::new(dreamvm_core_code::CodeModule::new(1, &[], [], &[], 128));
+        let dir = PidSlotDirectory::new(4, 1, 2, 3);
+        // Each shard begins with 8 pre-allocated slots and grows dynamically past 8.
+        let (table_bytes, used_bytes) = dir.process_table_bytes();
+        assert_eq!(used_bytes, 0);
+        let single_entry = table_bytes / (4 * 8);
+        assert_eq!(table_bytes, 4 * 8 * single_entry);
+
+        // Grow shard 0 past its initial 8-slot capacity dynamically.
+        let mut pids = Vec::new();
+        for _ in 0..20 {
+            let (pid, _, slot) = dir.shards[0].reserve_slot();
+            assert_eq!(slot.pending_signal_len(), 0);
+            pids.push(pid);
+        }
+        let (grown_bytes, grown_used) = dir.process_table_bytes();
+        assert_eq!(grown_used, 20 * single_entry);
+        assert_eq!(grown_bytes, (20 + 3 * 8) * single_entry);
+        for pid in pids {
+            let _ = dir.shards[0].release_slot(pid);
+        }
+
+        // Freshly spawned BEAM process starts with 0 capacity on all lazy vectors,
+        // including `ic_table` even when `module.ic_count == 128`.
+        let pid = ActorTable::new().alloc_pid();
+        let actor = Actor::new_beam(pid, code, 64, 0);
+        assert!(actor.exec.x_ext.is_empty());
+        assert_eq!(actor.exec.mailbox.entries.capacity(), 0);
+        assert_eq!(actor.exec.monitors.capacity(), 0);
+        assert_eq!(actor.exec.links.capacity(), 0);
+        assert!(actor.exec.cold_suspended.is_none());
+        let ExecutionHome::Beam(beam) = &actor.exec.home else {
+            panic!("expected beam home");
+        };
+        assert_eq!(beam.ic_table.capacity(), 0);
+        assert_eq!(beam.call_frames.capacity(), 0);
+        assert_eq!(beam.catch_frames.capacity(), 0);
+        assert_eq!(beam.saved_words.capacity(), 0);
     }
 }

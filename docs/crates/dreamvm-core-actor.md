@@ -35,10 +35,11 @@ heap, and one causal message/monitor/link/alias contract.
   (`TurnKind` + `u64` payload) fits `ScalarPair(u64, u64)` so turn returns
   stay in `(rax, rdx)` without `sret` spills.
 - **Unified BEAM and polyglot Rust process homes (`ExecutionHome`, `homes`).**
-  Supports `BeamHome` (active `CodeModule`, `ic_table`, `CallFrame`,
-  `CatchFrame`, and `Y` stack `saved_words`) alongside the native Rust
-  process homes (`AsyncFutureHome` / `AsyncTurnCtx`, `ThreadCtx` /
-  `ThreadTierPool`, `FiberCoroutine`, and `TypedGenServer` / `ServiceHome`).
+  Supports `BeamHome` (active `CodeModule`, lazy `ic_table` resized on demand,
+  `CallFrame`, `CatchFrame`, and `Y` stack `saved_words`, all starting at zero
+  capacity for parked-process density) alongside the native Rust process homes
+  (`AsyncFutureHome` / `AsyncTurnCtx`, `ThreadCtx` / `ThreadTierPool`,
+  `FiberCoroutine`, and `TypedGenServer` / `ServiceHome`).
   `AsyncFutureHome::external` backs `Node::with_process`: a caller's executor
   polls the body through its `AsyncHandle`, and dropping the home closes it.
 - **Generational `PidSlotDirectory` and causal MPSC signal kernel (`kernel`).**

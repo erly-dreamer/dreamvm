@@ -3267,7 +3267,7 @@ impl PidSlotDirectory {
     ) -> Arc<Self> {
         let count = num_schedulers.clamp(1, 1024);
         let shards = (0..count)
-            .map(|i| SchedulerShardDir::new(i as u16, 64))
+            .map(|i| SchedulerShardDir::new(i as u16, 8))
             .collect();
         Arc::new(Self {
             shards,
