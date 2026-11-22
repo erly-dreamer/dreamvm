@@ -1342,6 +1342,165 @@ fn hamt_insert_collision(
     Ok(Some((alloc_hamt_node(heap, hdr, &updated), true)))
 }
 
+/// Path-copying persistent update of an existing key in a 32-way trie (`O(log_32 N)` copied
+/// nodes, `0` `Vec` allocs on bitmap nodes):
+/// - Returns `Ok(None)` with zero allocations when `key` is absent.
+/// - Returns `Ok(Some(root))` with zero allocations when the existing value word already equals
+///   `val` (preserving OTP's identical-value map sharing while keeping `0` vs `0.0` distinct).
+/// - Otherwise path-copies only the `O(log_32 N)` spine keeping the head `size` unchanged.
+pub fn hamt_update_existing_raw(
+    heap: &mut HeapMut<'_>,
+    root: RawWord,
+    key: RawWord,
+    val: RawWord,
+) -> Result<Option<RawWord>, HeapErr> {
+    let hash = dream_map_hash64(heap, key);
+    match hamt_update_existing_rec(heap, root, key, val, hash, 0)? {
+        UpdateExisting::Absent => Ok(None),
+        UpdateExisting::Unchanged => Ok(Some(root)),
+        UpdateExisting::Replaced(new_root) => Ok(Some(new_root)),
+    }
+}
+
+enum UpdateExisting {
+    Absent,
+    Unchanged,
+    Replaced(RawWord),
+}
+
+fn hamt_update_existing_rec(
+    heap: &mut HeapMut<'_>,
+    node: RawWord,
+    key: RawWord,
+    val: RawWord,
+    hash: u64,
+    shift: u32,
+) -> Result<UpdateExisting, HeapErr> {
+    let (hdr, size, is_collision, child_len) = {
+        let Some(tail) = heap.object_tail(node, TAG_BOXED) else {
+            return Err(HeapErr::BadMap);
+        };
+        let Some(&hdr_w) = tail.first() else {
+            return Err(HeapErr::BadMap);
+        };
+        let hdr = hdr_w.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
+            return Err(HeapErr::BadMap);
+        }
+        let size = if RawWord::is_hamt_head(hdr) {
+            let Some(size) = tail.get(1).and_then(|w| w.as_small()) else {
+                return Err(HeapErr::BadMap);
+            };
+            Some(size)
+        } else {
+            None
+        };
+        let offset = RawWord::hamt_children_offset(hdr);
+        let words = RawWord::hamt_node_words(hdr);
+        if tail.len() < words || words < offset {
+            return Err(HeapErr::BadMap);
+        }
+        (hdr, size, RawWord::is_hamt_collision(hdr), words - offset)
+    };
+
+    if is_collision {
+        return hamt_update_existing_collision(heap, node, key, val, child_len);
+    }
+
+    let bitmap = RawWord::hamt_bitmap(hdr);
+    let bit = 1u32 << (hash.unbounded_shr(shift) & HAMT_MASK);
+    if (bitmap & bit) == 0 {
+        return Ok(UpdateExisting::Absent);
+    }
+    let slot = (bitmap & (bit - 1)).count_ones() as usize;
+    if child_len > HAMT_FANOUT || slot >= child_len {
+        return Err(HeapErr::BadMap);
+    }
+
+    let c_off = RawWord::hamt_children_offset(hdr);
+    let existing = {
+        let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+        *tail.get(c_off + slot).ok_or(HeapErr::BadMap)?
+    };
+
+    let new_child = if is_leaf(existing) {
+        let (old_k, old_v) = read_leaf_kv(heap, existing)?;
+        if !hamt_keys_eq_in_heap(heap, old_k, key) {
+            return Ok(UpdateExisting::Absent);
+        }
+        if old_v == val {
+            return Ok(UpdateExisting::Unchanged);
+        }
+        heap.alloc_cons(key, val)
+    } else {
+        match hamt_update_existing_rec(heap, existing, key, val, hash, shift + HAMT_BITS)? {
+            UpdateExisting::Absent => return Ok(UpdateExisting::Absent),
+            UpdateExisting::Unchanged => return Ok(UpdateExisting::Unchanged),
+            UpdateExisting::Replaced(child) => child,
+        }
+    };
+
+    let offset = usize::from(size.is_some());
+    let mut buf = [RawWord::nil(); HAMT_FANOUT + 1];
+    {
+        let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+        let slice = tail.get(c_off..c_off + child_len).ok_or(HeapErr::BadMap)?;
+        buf[offset..offset + child_len].copy_from_slice(slice);
+    }
+    buf[offset + slot] = new_child;
+
+    let new_node = match size {
+        Some(sz) => {
+            buf[0] = RawWord::small(sz);
+            alloc_hamt_node(
+                heap,
+                RawWord::hamt_head_header(bitmap),
+                &buf[..1 + child_len],
+            )
+        }
+        None => alloc_hamt_node(heap, RawWord::hamt_inner_header(bitmap), &buf[..child_len]),
+    };
+    Ok(UpdateExisting::Replaced(new_node))
+}
+
+#[cold]
+#[inline(never)]
+fn hamt_update_existing_collision(
+    heap: &mut HeapMut<'_>,
+    node: RawWord,
+    key: RawWord,
+    val: RawWord,
+    child_len: usize,
+) -> Result<UpdateExisting, HeapErr> {
+    let mut found = None;
+    for i in 0..child_len {
+        let leaf = {
+            let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+            *tail.get(1 + i).ok_or(HeapErr::BadMap)?
+        };
+        let (leaf_key, leaf_val) = read_leaf_kv(heap, leaf)?;
+        if hamt_keys_eq_in_heap(heap, leaf_key, key) {
+            if leaf_val == val {
+                return Ok(UpdateExisting::Unchanged);
+            }
+            found = Some(i);
+            break;
+        }
+    }
+    let Some(at) = found else {
+        return Ok(UpdateExisting::Absent);
+    };
+    let mut updated = {
+        let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+        tail.get(1..1 + child_len).ok_or(HeapErr::BadMap)?.to_vec()
+    };
+    updated[at] = heap.alloc_cons(key, val);
+    let hdr = RawWord::hamt_collision_header(updated.len());
+    Ok(UpdateExisting::Replaced(alloc_hamt_node(
+        heap, hdr, &updated,
+    )))
+}
+
 /// Path-copying persistent removal from a 32-way trie whose size stays above 32 (`O(log_32 N)`
 /// copied nodes, `0` `Vec` allocs on bitmap nodes); `None` when `key` is absent.
 pub fn hamt_remove_raw(
@@ -1352,15 +1511,74 @@ pub fn hamt_remove_raw(
     let hash = dream_map_hash64(heap, key);
     Ok(match hamt_remove_rec(heap, root, key, hash, 0)? {
         Removal::Absent => None,
-        Removal::Replaced(node) => Some(node),
-        Removal::Emptied => return Err(HeapErr::BadMap),
+        Removal::Replaced(_, node) => Some(node),
+        Removal::Emptied(_) => return Err(HeapErr::BadMap),
     })
+}
+
+/// Path-copying persistent `maps:take/2` on a 32-way trie returning `(removed_val, new_map)`, or
+/// `None` when `key` is absent:
+/// - When `size > 33`, removes in a single `O(log_32 N)` path-copying pass (`0` `Vec` allocs).
+/// - When `size <= 33` (shrinking `33 -> 32`), demotes directly into a sorted `FlatMap` using a
+///   stack `[(RawWord, RawWord); 32]` buffer (`0` `Vec` allocs).
+pub fn hamt_take_raw(
+    heap: &mut HeapMut<'_>,
+    root: RawWord,
+    key: RawWord,
+) -> Result<Option<(RawWord, RawWord)>, HeapErr> {
+    hamt_take_with_atoms_raw(heap, None, root, key)
+}
+
+/// [`hamt_take_raw`] with an optional [`dreamvm_core_word::AtomTable`] for canonical mixed-key
+/// `FlatMap` ordering when a `33`-entry trie demotes to `32` keys.
+pub fn hamt_take_with_atoms_raw(
+    heap: &mut HeapMut<'_>,
+    atoms: Option<&dreamvm_core_word::AtomTable>,
+    root: RawWord,
+    key: RawWord,
+) -> Result<Option<(RawWord, RawWord)>, HeapErr> {
+    let size = {
+        let tail = heap.object_tail(root, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+        hamt_head_size(tail).ok_or(HeapErr::BadMap)?
+    };
+    let hash = dream_map_hash64(heap, key);
+    if size > MAX_FLATMAP_ARITY + 1 {
+        return Ok(match hamt_remove_rec(heap, root, key, hash, 0)? {
+            Removal::Absent => None,
+            Removal::Replaced(val, new_root) => Some((val, new_root)),
+            Removal::Emptied(_) => return Err(HeapErr::BadMap),
+        });
+    }
+    let removed_val = match hamt_get_in_heap_with_hash(heap, root, key, hash) {
+        Ok(v) => v,
+        Err(HeapErr::BadKey) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut walk = HamtWalk::new();
+    let mut pairs = [(RawWord::nil(), RawWord::nil()); MAX_FLATMAP_ARITY];
+    let mut n = 0usize;
+    let mut overflow = false;
+    walk.next_leaves(heap, root, usize::MAX, |k, v| {
+        if !hamt_keys_eq_in_heap(heap, k, key) {
+            if n < MAX_FLATMAP_ARITY {
+                pairs[n] = (k, v);
+                n += 1;
+            } else {
+                overflow = true;
+            }
+        }
+    })?;
+    if overflow {
+        return Err(HeapErr::BadMap);
+    }
+    let flat = crate::flatmap::alloc_flatmap_pairs_with_atoms_raw(heap, atoms, &pairs[..n])?;
+    Ok(Some((removed_val, flat)))
 }
 
 enum Removal {
     Absent,
-    Emptied,
-    Replaced(RawWord),
+    Emptied(RawWord),
+    Replaced(RawWord, RawWord),
 }
 
 fn hamt_remove_rec(
@@ -1404,24 +1622,28 @@ fn hamt_remove_rec(
         };
         let mut found = None;
         for (i, &leaf) in children.iter().enumerate() {
-            if hamt_keys_eq_in_heap(heap, read_leaf_kv(heap, leaf)?.0, key) {
-                found = Some(i);
+            let (leaf_k, leaf_v) = read_leaf_kv(heap, leaf)?;
+            if hamt_keys_eq_in_heap(heap, leaf_k, key) {
+                found = Some((i, leaf_v));
                 break;
             }
         }
-        let Some(at) = found else {
+        let Some((at, removed_val)) = found else {
             return Ok(Removal::Absent);
         };
         children.remove(at);
-        return Ok(Removal::Replaced(if let [leaf] = children[..] {
-            leaf
-        } else {
-            alloc_hamt_node(
-                heap,
-                RawWord::hamt_collision_header(children.len()),
-                &children,
-            )
-        }));
+        return Ok(Removal::Replaced(
+            removed_val,
+            if let [leaf] = children[..] {
+                leaf
+            } else {
+                alloc_hamt_node(
+                    heap,
+                    RawWord::hamt_collision_header(children.len()),
+                    &children,
+                )
+            },
+        ));
     }
 
     let mut bitmap = RawWord::hamt_bitmap(hdr);
@@ -1445,42 +1667,45 @@ fn hamt_remove_rec(
 
     let existing = buf[offset + slot];
     let child = if is_leaf(existing) {
-        if !hamt_keys_eq_in_heap(heap, read_leaf_kv(heap, existing)?.0, key) {
+        let (old_k, old_v) = read_leaf_kv(heap, existing)?;
+        if !hamt_keys_eq_in_heap(heap, old_k, key) {
             return Ok(Removal::Absent);
         }
-        Removal::Emptied
+        Removal::Emptied(old_v)
     } else {
         hamt_remove_rec(heap, existing, key, hash, shift + HAMT_BITS)?
     };
 
     let mut new_len = child_len;
-    match child {
+    let removed_val = match child {
         Removal::Absent => return Ok(Removal::Absent),
-        Removal::Emptied => {
+        Removal::Emptied(v) => {
             buf.copy_within(offset + slot + 1..offset + child_len, offset + slot);
             new_len -= 1;
             bitmap &= !bit;
+            v
         }
-        Removal::Replaced(c) => buf[offset + slot] = c,
-    }
+        Removal::Replaced(v, c) => {
+            buf[offset + slot] = c;
+            v
+        }
+    };
 
     Ok(match size {
         Some(sz) => {
             buf[0] = RawWord::small(sz - 1);
-            Removal::Replaced(alloc_hamt_node(
-                heap,
-                RawWord::hamt_head_header(bitmap),
-                &buf[..1 + new_len],
-            ))
+            Removal::Replaced(
+                removed_val,
+                alloc_hamt_node(heap, RawWord::hamt_head_header(bitmap), &buf[..1 + new_len]),
+            )
         }
         None => match new_len {
-            0 => Removal::Emptied,
-            1 if is_leaf(buf[0]) => Removal::Replaced(buf[0]),
-            _ => Removal::Replaced(alloc_hamt_node(
-                heap,
-                RawWord::hamt_inner_header(bitmap),
-                &buf[..new_len],
-            )),
+            0 => Removal::Emptied(removed_val),
+            1 if is_leaf(buf[0]) => Removal::Replaced(removed_val, buf[0]),
+            _ => Removal::Replaced(
+                removed_val,
+                alloc_hamt_node(heap, RawWord::hamt_inner_header(bitmap), &buf[..new_len]),
+            ),
         },
     })
 }
@@ -2319,6 +2544,88 @@ mod tests {
                         list = heap.alloc_cons(RawWord::small(i64::from(b)), list);
                     }
                     assert_eq!(hamt_get_in_heap(heap, h, list), Ok(RawWord::small(idx)));
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn hamt_update_existing_and_take_preserve_sharing_exact_types_and_demote_at_33() {
+        let mut owner = RegionOwner::with_capacity(1 << 18, 1 << 10);
+        owner
+            .with_heap_mut(|heap| {
+                // Build a 40-key HAMT with key 0 mapped to integer 0.
+                let mut h = alloc_empty_hamt_raw(heap);
+                for k in 0..40i64 {
+                    h = hamt_insert_raw(heap, h, RawWord::small(k), RawWord::small(k)).unwrap();
+                }
+
+                // Absent key returns Ok(None) with zero allocations.
+                let before_absent = heap.young_top;
+                assert_eq!(
+                    hamt_update_existing_raw(heap, h, RawWord::small(999), RawWord::small(1))
+                        .unwrap(),
+                    None
+                );
+                assert_eq!(heap.young_top, before_absent);
+
+                // Identical immediate value returns the original root with zero allocations.
+                let before_same = heap.young_top;
+                assert_eq!(
+                    hamt_update_existing_raw(heap, h, RawWord::small(0), RawWord::small(0))
+                        .unwrap(),
+                    Some(h)
+                );
+                assert_eq!(heap.young_top, before_same);
+
+                // Updating integer 0 with float 0.0 MUST write 0.0 (exact equality `=:=`).
+                let float_zero = heap.alloc_float(0.0);
+                let updated = hamt_update_existing_raw(heap, h, RawWord::small(0), float_zero)
+                    .unwrap()
+                    .expect("present key");
+                assert_ne!(updated, h);
+                assert_eq!(
+                    hamt_get_in_heap(heap, updated, RawWord::small(0)).unwrap(),
+                    float_zero
+                );
+                assert_eq!(
+                    hamt_get_in_heap(heap, h, RawWord::small(0)).unwrap(),
+                    RawWord::small(0)
+                );
+
+                // Taking an absent key returns None with zero allocations.
+                let before_miss = heap.young_top;
+                assert_eq!(
+                    hamt_take_raw(heap, updated, RawWord::small(999)).unwrap(),
+                    None
+                );
+                assert_eq!(heap.young_top, before_miss);
+
+                // Taking keys 39..=32 shrinks 40 -> 33 as HAMT, then 33 -> 32 demotes to FlatMap!
+                let mut cur = updated;
+                for k in (32..=39i64).rev() {
+                    let (val, next) = hamt_take_raw(heap, cur, RawWord::small(k))
+                        .unwrap()
+                        .expect("present key");
+                    assert_eq!(val, RawWord::small(k));
+                    let hdr = heap.object_tail(next, TAG_BOXED).unwrap()[0].0;
+                    if k > 32 {
+                        assert_eq!(hdr & HDR_SUBTAG_MASK, HDR_HAMT_NODE);
+                    } else {
+                        assert_eq!(hdr & HDR_SUBTAG_MASK, HDR_FLATMAP);
+                        assert_eq!(RawWord::header_payload(hdr), MAX_FLATMAP_ARITY);
+                    }
+                    cur = next;
+                }
+                assert_eq!(
+                    flatmap_or_hamt_get_in_heap(heap, cur, RawWord::small(0)).unwrap(),
+                    float_zero
+                );
+                for k in 1..32i64 {
+                    assert_eq!(
+                        flatmap_or_hamt_get_in_heap(heap, cur, RawWord::small(k)).unwrap(),
+                        RawWord::small(k)
+                    );
                 }
             })
             .unwrap();
