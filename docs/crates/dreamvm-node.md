@@ -106,11 +106,25 @@ table, and a `NodeVmIdentity` for the name and creation it runs under), so the
 
 ### EPMD Ownership (`epmd`)
 
-`EpmdLease`, `EpmdStrategy` (`Auto`, `Embedded`, and `External`), and
+`EpmdLease`, `EpmdStrategy` (`Auto`, `Embedded`, `Private`, and `External`), and
 `EpmdOwnership` manage EPMD discovery daemons without process-global state.
 `Auto` probes a configured socket with an EPMD protocol request before deciding
 whether to borrow an external daemon or host an embedded `erly-epmd-host-tokio`
-instance; port `0` binds an isolated ephemeral port for hermetic tests.
+instance. `Embedded` always hosts one, binding every interface of the configured
+address's family at its port, matching OTP's `epmd` without `-address`.
+`Private` also always hosts one, but listens on exactly the configured address
+and nowhere else, and never probes or borrows a daemon that answers there:
+`127.0.0.1` with port `0` gives a daemon only this host can reach on an
+OS-assigned port no other daemon uses (the equivalent of OTP's
+`epmd -address 127.0.0.1 -port P`). `External` leaves the service to the
+application or operator.
+
+A named node registers with its EPMD at boot, and what it registered with is
+readable from the running VM through `VmNodeExt::named_node_epmd`, which returns
+`Option<(SocketAddr, EpmdOwnership)>` (`None` for a VM without a named node).
+Under `Embedded` or `Private` the VM owns the daemon, so its port is free once
+stop returns or the `NamedVm` is dropped; under `Auto` the ownership field
+reports whether the VM hosted or borrowed the daemon.
 
 ### Full-Mesh Clusters and Fault Injection (`cluster`, `link_fault`)
 
@@ -158,8 +172,11 @@ Integration and unit suites verify:
   echo and remote monitor `DOWN` against the `mise.toml`-pinned OTP `erl` node,
   simultaneous connect + `monitor_nodes` + backpressure, and mutual TLS +
   four-tick silence timeout;
-- `tests/epmd_visible_node.rs`, `tests/owned_epmd_cluster.rs`, and
-  `tests/erl_dist_port_bypass.rs`: EPMD registration, creation adoption,
+- `tests/epmd_visible_node.rs`, `tests/owned_epmd_cluster.rs`,
+  `tests/named_embed.rs`, `tests/idle_peer.rs`, and
+  `tests/erl_dist_port_bypass.rs`: EPMD registration, `EpmdStrategy::Private`
+  exact-address binding and port release on stop or drop, `VmNodeExt` reporting,
+  connected idle-peer eval/CPU/throughput isolation, creation adoption,
   deregistration, shared embedded EPMD, and fixed-port EPMD bypass;
 - `tests/local_cluster_embed.rs` and `src/link_fault.rs`: 3-node full-mesh
   startup, member kill/restart, partition/heal, and live TCP drop/duplicate/reorder

@@ -76,6 +76,7 @@ pub use cluster::{
     LocalClusterStartError,
 };
 pub use core_node::*;
+pub use embedded::VmNodeExt;
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 pub use link_fault::{LinkFaultController, LinkFaultMode};
 pub use vm_hooks::{

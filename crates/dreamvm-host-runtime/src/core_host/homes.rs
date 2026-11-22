@@ -865,6 +865,10 @@ pub(crate) struct CoreNodeInner {
     pub(crate) _ets_guard: Option<dreamvm_ets::core_rehost::CoreEtsBindingGuard>,
     #[cfg(feature = "beam")]
     pub(crate) subsystems: Option<Arc<HostBeamSubsystems>>,
+    #[cfg(feature = "beam")]
+    pub(crate) boot_reports: Mutex<Vec<Box<dyn std::any::Any + Send + Sync>>>,
+    #[cfg(feature = "beam")]
+    pub(crate) on_stop_hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     pub(crate) backend: CorePoolBackend,
     pub(crate) thread_joins: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -1178,9 +1182,20 @@ impl CoreNodeInner {
         // Only a VM that installed its BEAM subsystems clears them; an attached
         // host leaves the owning runtime's subsystems in place.
         #[cfg(feature = "beam")]
-        if let Some(ref subs) = self.subsystems {
-            subs.close_all_on_vm_stop(&self.dir);
-            self.dir.set_subsystems(None);
+        {
+            let stop_hooks: Vec<Box<dyn FnOnce() + Send>> = core::mem::take(
+                &mut *self
+                    .on_stop_hooks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for hook in stop_hooks {
+                hook();
+            }
+            if let Some(ref subs) = self.subsystems {
+                subs.close_all_on_vm_stop(&self.dir);
+                self.dir.set_subsystems(None);
+            }
         }
         self.wake_queue.shutdown_and_join();
         self.timers.shutdown_and_join();
@@ -5792,6 +5807,10 @@ impl CoreVm {
             _ets_guard: ets_guard,
             #[cfg(feature = "beam")]
             subsystems: subsystems_opt,
+            #[cfg(feature = "beam")]
+            boot_reports: Mutex::new(Vec::new()),
+            #[cfg(feature = "beam")]
+            on_stop_hooks: Mutex::new(Vec::new()),
             backend,
             thread_joins: Mutex::new(Vec::new()),
         });
@@ -5872,6 +5891,10 @@ impl CoreVm {
             _ets_guard: None,
             #[cfg(feature = "beam")]
             subsystems: None,
+            #[cfg(feature = "beam")]
+            boot_reports: Mutex::new(Vec::new()),
+            #[cfg(feature = "beam")]
+            on_stop_hooks: Mutex::new(Vec::new()),
             backend: CorePoolBackend::Native(Mutex::new(Some(pool))),
             thread_joins: Mutex::new(Vec::new()),
         });
@@ -5930,6 +5953,8 @@ impl CoreVm {
             rustler_lease: Mutex::new(None),
             _ets_guard: None,
             subsystems: None,
+            boot_reports: Mutex::new(Vec::new()),
+            on_stop_hooks: Mutex::new(Vec::new()),
             backend: CorePoolBackend::Beam(Mutex::new(None)),
             thread_joins: Mutex::new(Vec::new()),
         });
@@ -6048,6 +6073,42 @@ impl CoreVm {
         subsystems.external.set(hooks)?;
         inner.dir.bump_subsystems_epoch();
         Ok(())
+    }
+
+    /// Records a typed boot report from an attached upper-layer subsystem (such
+    /// as the EPMD address and ownership of a named distribution node).
+    #[cfg(feature = "beam")]
+    pub fn record_boot_report<T: std::any::Any + Send + Sync>(&self, report: T) {
+        self.node
+            .inner
+            .boot_reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Box::new(report));
+    }
+
+    /// Returns the first recorded `Copy` boot report of type `T`, if any.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn boot_report<T: std::any::Any + Copy>(&self) -> Option<T> {
+        self.node
+            .inner
+            .boot_reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find_map(|entry| entry.downcast_ref::<T>().copied())
+    }
+
+    /// Registers a teardown hook executed once when this VM stops or drops.
+    #[cfg(feature = "beam")]
+    pub fn on_vm_stop(&self, callback: impl FnOnce() + Send + 'static) {
+        self.node
+            .inner
+            .on_stop_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Box::new(callback));
     }
 
     /// Performs a bounded graceful drain and joins all scheduler and `ThreadHome` threads.

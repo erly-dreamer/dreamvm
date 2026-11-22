@@ -757,6 +757,18 @@ impl NodeVmHooks {
         }
         ran
     }
+
+    /// Synchronously aborts any remaining distribution runtime and signals its
+    /// EPMD lease when teardown runs on a single-threaded Tokio reactor that
+    /// cannot block waiting for a background task on itself.
+    pub(crate) fn abort_shutdown(&self) {
+        let mut state = lock_dist(&self.dist.state);
+        state.boot_bound = None;
+        state.boot_prepared = None;
+        state.pending = None;
+        let _ = state.boot_runtime.take();
+        let _ = state.runtime.take();
+    }
 }
 
 impl NodeVmHooks {

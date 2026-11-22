@@ -515,8 +515,10 @@ pub mod distribution {
     //! an `erl -name` node. [`NamedNodeConfig`] sets the cookie, the EPMD
     //! [`EpmdStrategy`] and address, the listener, hidden-node mode,
     //! `net_ticktime`, TLS through [`CoreTlsConfig`], and per-peer cookies.
-    //! [`NamedVm::stop`] and [`VmCluster::stop`] close the listener and peer
-    //! connections and release the name before the VM drains.
+    //! [`VmNodeExt::named_node_epmd`] reports the EPMD address a running VM
+    //! registered with and its [`EpmdOwnership`]. [`NamedVm::stop`] and
+    //! [`VmCluster::stop`] close the listener and peer connections and release
+    //! the name before the VM drains.
     //!
     //! A start failure is a [`NamedNodeError`] carrying the VM's
     //! [`BootError`](crate::embed::BootError), an [`EpmdStartError`], or a
@@ -525,8 +527,11 @@ pub mod distribution {
     //! members that did not connect.
     pub use dreamvm_node::embedded::{
         NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError,
+        VmNodeExt,
     };
-    pub use dreamvm_node::{CoreNodeError, CoreTlsConfig, EpmdStartError, EpmdStrategy};
+    pub use dreamvm_node::{
+        CoreNodeError, CoreTlsConfig, EpmdOwnership, EpmdStartError, EpmdStrategy,
+    };
 }
 
 pub mod process {

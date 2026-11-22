@@ -16,8 +16,8 @@ use sdk::codec::{
     encode_to_bif_ctx,
 };
 use sdk::distribution::{
-    CoreNodeError, EpmdStartError, EpmdStrategy, NamedNodeConfig, NamedNodeError, NamedVm,
-    VmCluster, VmClusterConfig, VmClusterError,
+    CoreNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy, NamedNodeConfig, NamedNodeError,
+    NamedVm, VmCluster, VmClusterConfig, VmClusterError, VmNodeExt,
 };
 use sdk::embed::{
     AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
@@ -354,6 +354,20 @@ pub fn configure_vm_cluster() -> VmClusterConfig {
             NodeName::parse("consumer_b@127.0.0.1").expect("valid node name"),
             VmConfig::new(),
         )
+}
+
+/// Keep EPMD ownership exhaustive in a one-dependency consumer.
+pub fn classify_epmd_ownership(ownership: EpmdOwnership) -> &'static str {
+    match ownership {
+        EpmdOwnership::Embedded => "embedded",
+        EpmdOwnership::External => "external",
+    }
+}
+
+/// What a running VM registered with EPMD stays inspectable through the
+/// one-dependency SDK, with no node-implementation dependency.
+pub fn named_node_epmd_registration(vm: &Vm) -> Option<(std::net::SocketAddr, EpmdOwnership)> {
+    vm.named_node_epmd()
 }
 
 /// Retain the structured EPMD source behind VM cluster startup.

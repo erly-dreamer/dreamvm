@@ -16,8 +16,43 @@ use dreamvm_host_runtime::{BootError, Node, ShutdownError, ShutdownOutcome, Vm, 
 use erly_symbols::NodeName;
 
 use crate::core_node::{CoreDreamNode, CoreNodeError, CoreNodesKind, CoreTlsConfig};
-use crate::epmd::{EpmdLease, EpmdStartError, EpmdStrategy};
+use crate::epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 use crate::vm_hooks::{BootNode, BoundNode, NodeVmHooks, NodeVmIdentity, NodeVmParts};
+
+/// What a named node reports about the EPMD daemon it registered with.
+/// Private to this crate; callers read it through [`VmNodeExt`].
+#[derive(Debug, Clone, Copy)]
+struct NamedNodeEpmdReport {
+    address: SocketAddr,
+    ownership: EpmdOwnership,
+}
+
+/// What a running VM's named node registered with.
+///
+/// Implemented for [`dreamvm_host_runtime::Vm`] and [`NamedVm`]. Fixed at boot;
+/// if the VM's own code stops it (`init:stop`, `halt`), an owned EPMD address
+/// no longer answers.
+pub trait VmNodeExt {
+    /// The EPMD address this VM's named node registered with, and whether the
+    /// VM owns that daemon (it then stops when the VM stops, and its port is
+    /// free once stop returns or the VM is dropped). `None` when the VM has no
+    /// named node. Fixed when the VM booted.
+    fn named_node_epmd(&self) -> Option<(SocketAddr, EpmdOwnership)>;
+}
+
+impl VmNodeExt for Vm {
+    fn named_node_epmd(&self) -> Option<(SocketAddr, EpmdOwnership)> {
+        self.core()
+            .boot_report::<NamedNodeEpmdReport>()
+            .map(|report| (report.address, report.ownership))
+    }
+}
+
+impl VmNodeExt for NamedVm {
+    fn named_node_epmd(&self) -> Option<(SocketAddr, EpmdOwnership)> {
+        self.vm.named_node_epmd()
+    }
+}
 
 /// How long [`VmCluster::start`] waits for every member to see every other.
 const MESH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -288,6 +323,7 @@ async fn attach(
         .ok_or(NamedNodeError::Unavailable)?;
     let lease = EpmdLease::start(config.epmd_strategy, config.epmd_addr).await?;
     let epmd_addr = lease.address();
+    let epmd_ownership = lease.ownership();
 
     let mut node = CoreDreamNode::start(
         config.name.clone(),
@@ -328,7 +364,7 @@ async fn attach(
             longnames: config.longnames(),
         }),
         None,
-        Some(parts.tokio),
+        Some(parts.tokio.clone()),
     ));
     vm.core()
         .install_external_subsystem_hooks(Arc::clone(&hooks) as Arc<dyn CoreSubsystemHooks>)
@@ -336,7 +372,35 @@ async fn attach(
             CoreNodeError::InvalidConfig("the VM already has upper-layer hooks".to_owned())
         })?;
     hooks.ensure_boot_accepting()?;
+    vm.core().record_boot_report(NamedNodeEpmdReport {
+        address: epmd_addr,
+        ownership: epmd_ownership,
+    });
+    let stop_hooks = Arc::clone(&hooks);
+    let stop_tokio = parts.tokio;
+    vm.core().on_vm_stop(move || {
+        shutdown_hooks_blocking(&stop_tokio, &stop_hooks);
+    });
     Ok((hooks, node, listen_addr))
+}
+
+fn shutdown_hooks_blocking(tokio: &tokio::runtime::Handle, hooks: &Arc<NodeVmHooks>) {
+    match tokio::runtime::Handle::try_current() {
+        Err(_) => {
+            let _ = tokio.block_on(hooks.finish_shutdown());
+        }
+        Ok(current) if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            let tokio = tokio.clone();
+            let hooks = Arc::clone(hooks);
+            let _ = std::thread::spawn(move || {
+                let _ = tokio.block_on(hooks.finish_shutdown());
+            })
+            .join();
+        }
+        Ok(_) => {
+            hooks.abort_shutdown();
+        }
+    }
 }
 
 /// The host runtime's identity, seen through the trait the hooks use.
@@ -423,11 +487,8 @@ impl VmCluster {
     /// Returns [`VmClusterError`] when EPMD, a member, or a connection fails;
     /// members that started are stopped first.
     pub async fn start(config: VmClusterConfig) -> Result<Self, VmClusterError> {
-        let epmd = EpmdLease::start(
-            EpmdStrategy::Embedded,
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-        )
-        .await?;
+        let epmd =
+            EpmdLease::start(EpmdStrategy::Private, SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let mut cluster = Self {
             members: Vec::new(),
             epmd,

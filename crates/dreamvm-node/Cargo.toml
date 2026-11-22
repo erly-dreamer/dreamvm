@@ -31,6 +31,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 erly-erldist-tokio = { workspace = true }
 tempfile = { workspace = true }

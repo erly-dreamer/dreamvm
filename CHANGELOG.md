@@ -35,6 +35,12 @@ An embedded VM can run as a distributed Erlang node. `dreamvm_native::distributi
 adds `NamedVm`, which boots a VM under a node name, registers it with EPMD,
 and accepts connections from Erlang, Elixir, and DREAM nodes, and `VmCluster`,
 which starts several connected named VMs in one process over a private EPMD.
+`EpmdStrategy::Private` starts an EPMD that listens on exactly the configured
+address, never probes or borrows a daemon that answers there, and takes an
+OS-assigned port at port zero, so `127.0.0.1:0` gives a daemon only this host
+can reach on a port no other daemon uses. `VmNodeExt::named_node_epmd` reports
+the EPMD address a running `Vm` registered with and its `EpmdOwnership`, and a
+VM-owned daemon's port is free once the VM stops or drops.
 
 `dreamvm daemon` no longer halts when its standard input closes. Without
 `--shell` it boots as `erl -noinput`, so kernel no longer starts an Eshell that

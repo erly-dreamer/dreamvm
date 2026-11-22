@@ -19,8 +19,17 @@ pub enum EpmdStrategy {
     /// Reuse a reachable daemon, or host one when the address is unused.
     #[default]
     Auto,
-    /// Always host EPMD in the current Tokio runtime.
+    /// Always host EPMD in the current Tokio runtime, binding every interface
+    /// of the address's family at the address's port, as OTP's epmd does
+    /// without `-address`.
     Embedded,
+    /// Always host EPMD in the current Tokio runtime, listening on exactly the
+    /// configured address and nowhere else. Never probes or borrows a daemon
+    /// that answers there. `127.0.0.1` with port `0` gives a daemon that only
+    /// this host can reach, on a port no other daemon uses; [`EpmdLease::address`]
+    /// reports the bound port. OTP's `epmd -address 127.0.0.1 -port P` is the
+    /// equivalent.
+    Private,
     /// Use a separately managed daemon without probing or hosting it.
     External,
 }
@@ -85,10 +94,11 @@ impl std::fmt::Debug for EpmdLease {
 impl EpmdLease {
     /// Prepare EPMD at `address` according to `strategy`.
     ///
-    /// Embedded mode listens on all IPv4 interfaces when `address` is IPv4,
-    /// matching OTP's local EPMD behavior. The returned registration address
-    /// retains the configured IP and uses the actual bound port, which matters
-    /// when port `0` requests an ephemeral private EPMD.
+    /// Embedded mode listens on all interfaces of `address`'s family at its
+    /// port, matching OTP's local EPMD behavior; Private mode listens on
+    /// exactly `address` and never probes. Both retain the configured IP and
+    /// use the actual bound port as the returned registration address, which
+    /// matters when port `0` requests an ephemeral private EPMD.
     ///
     /// Auto mode probes the configured address for 250 ms. A successful probe
     /// returns an external lease. Otherwise DREAM tries to bind an embedded
@@ -109,28 +119,47 @@ impl EpmdLease {
         strategy: EpmdStrategy,
         address: SocketAddr,
     ) -> Result<Self, EpmdStartError> {
-        if strategy == EpmdStrategy::External {
-            return Ok(Self::external(address));
+        match strategy {
+            EpmdStrategy::External => Ok(Self::external(address)),
+            EpmdStrategy::Auto => {
+                if epmd_reachable(address).await {
+                    return Ok(Self::external(address));
+                }
+                match Self::hosted(Self::all_interfaces(address), address).await {
+                    Err(EpmdStartError::Bind { address, source }) => {
+                        if epmd_reachable(address).await {
+                            Ok(Self::external(address))
+                        } else {
+                            Err(EpmdStartError::Bind { address, source })
+                        }
+                    }
+                    other => other,
+                }
+            }
+            EpmdStrategy::Embedded => Self::hosted(Self::all_interfaces(address), address).await,
+            EpmdStrategy::Private => Self::hosted(address, address).await,
         }
-        if strategy == EpmdStrategy::Auto && epmd_reachable(address).await {
-            return Ok(Self::external(address));
-        }
+    }
 
-        let bind_address = match address.ip() {
+    /// The bind address `Embedded` and `Auto`'s embedded fallback use: every
+    /// interface of the address's family, at its port, matching OTP's local
+    /// EPMD behavior. `Private` binds the configured address instead.
+    fn all_interfaces(address: SocketAddr) -> SocketAddr {
+        match address.ip() {
             IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), address.port()),
             IpAddr::V6(_) => {
                 SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), address.port())
             }
-        };
-        let host = match EpmdHost::bind(bind_address).await {
-            Ok(host) => host,
-            Err(source) => {
-                if strategy == EpmdStrategy::Auto && epmd_reachable(address).await {
-                    return Ok(Self::external(address));
-                }
-                return Err(EpmdStartError::Bind { address, source });
-            }
-        };
+        }
+    }
+
+    /// Bind an embedded host at `bind_address`, report it at `address`, and
+    /// keep the serving task alive until shutdown. A bind failure is a typed
+    /// [`EpmdStartError::Bind`] naming `address`.
+    async fn hosted(bind_address: SocketAddr, address: SocketAddr) -> Result<Self, EpmdStartError> {
+        let host = EpmdHost::bind(bind_address)
+            .await
+            .map_err(|source| EpmdStartError::Bind { address, source })?;
         let bound = host
             .local_addr()
             .map_err(|source| EpmdStartError::LocalAddress { source })?;
@@ -228,6 +257,9 @@ async fn epmd_reachable(address: SocketAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[tokio::test]
@@ -258,6 +290,100 @@ mod tests {
         assert_eq!(borrowed.ownership(), EpmdOwnership::External);
         assert_eq!(borrowed.address(), owner.address());
         borrowed.shutdown().await;
+        owner.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn private_lease_binds_the_given_loopback_address() {
+        let requested = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let lease = EpmdLease::start(EpmdStrategy::Private, requested)
+            .await
+            .expect("start private EPMD");
+
+        assert_eq!(lease.ownership(), EpmdOwnership::Embedded);
+        assert_eq!(lease.address().ip(), requested.ip());
+        assert_ne!(lease.address().port(), 0);
+        lease.shutdown().await;
+    }
+
+    /// Private binds exactly the configured address. On Linux every address in
+    /// `127.0.0.0/8` is loopback, so a listener on `127.0.0.1` does not answer
+    /// at `127.0.0.2`, while `Embedded`'s all-interface bind does.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn private_listens_only_on_the_address_it_was_given() {
+        let off_address =
+            |port: u16| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), port);
+
+        let private = EpmdLease::start(
+            EpmdStrategy::Private,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await
+        .expect("start private EPMD");
+        let refused = tokio::net::TcpStream::connect(off_address(private.address().port())).await;
+        assert!(
+            refused.is_err(),
+            "a private EPMD must not answer off the address it was given"
+        );
+        private.shutdown().await;
+
+        let embedded = EpmdLease::start(
+            EpmdStrategy::Embedded,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await
+        .expect("start the embedded control");
+        let accepted = tokio::net::TcpStream::connect(off_address(embedded.address().port())).await;
+        assert!(
+            accepted.is_ok(),
+            "the embedded control must still bind every interface"
+        );
+        embedded.shutdown().await;
+    }
+
+    /// Private never probes and never borrows: a daemon already answering at
+    /// the configured address is a bind conflict, not an external adoption.
+    #[tokio::test]
+    async fn private_never_probes_or_borrows_a_daemon_at_its_address() {
+        let owner = EpmdLease::start(
+            EpmdStrategy::Embedded,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await
+        .expect("start the owner daemon");
+
+        let result = EpmdLease::start(EpmdStrategy::Private, owner.address()).await;
+        assert!(
+            matches!(result, Err(EpmdStartError::Bind { address, .. }) if address == owner.address()),
+            "a live daemon at the address is a bind conflict for Private"
+        );
+
+        let decoy = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind the decoy listener");
+        let decoy_address = decoy.local_addr().expect("decoy address");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&accepted);
+        let serving = tokio::spawn(async move {
+            while let Ok((stream, _)) = decoy.accept().await {
+                counting.fetch_add(1, Ordering::SeqCst);
+                std::mem::forget(stream);
+            }
+        });
+
+        let result = EpmdLease::start(EpmdStrategy::Private, decoy_address).await;
+        assert!(
+            matches!(result, Err(EpmdStartError::Bind { address, .. }) if address == decoy_address),
+            "a decoy holding the port is a bind conflict for Private"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "Private must not dial the address it was given"
+        );
+        serving.abort();
+
         owner.shutdown().await;
     }
 

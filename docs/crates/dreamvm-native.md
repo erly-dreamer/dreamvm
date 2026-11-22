@@ -96,9 +96,11 @@ home:
 - `embed::core`: the lower `CoreVm` owner, its config and builder, and (with
   `beam`) `CoreSimVm`.
 - `distribution` (with `beam`): named-node embedding from `dreamvm-node`:
-  `NamedVm`, `NamedNodeConfig`, `NamedNodeError`, `VmCluster`,
-  `VmClusterConfig`, `VmClusterError`, `EpmdStrategy`, `EpmdStartError`,
-  `CoreNodeError`, and `CoreTlsConfig`.
+  `NamedVm`, `NamedNodeConfig`, `NamedNodeError`, `VmNodeExt`, `VmCluster`,
+  `VmClusterConfig`, `VmClusterError`, `EpmdStrategy`, `EpmdOwnership`,
+  `EpmdStartError`, `CoreNodeError`, and `CoreTlsConfig`. `VmNodeExt::named_node_epmd`
+  reads the EPMD address a running `Vm` registered with and who owns that
+  daemon.
 - `bif` (with `beam`): `#[bif]`, `bif_module!`, `BifCtx`, `BifVal`, `BifRet`,
   `BifErr`, `CoreBifEnv`, and `register_nif_interception!`.
 - `imports`: `#[beam_module]`, `ImportError`, `ProcessImport`.

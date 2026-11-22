@@ -38,7 +38,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_liveview:render_dynamics/3` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:template/1` | `internal` | `dreamvm-liveview` |
 
-## The Rust SDK surface: `dreamvm-native` (214 items, 12 modules)
+## The Rust SDK surface: `dreamvm-native` (216 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -177,12 +177,13 @@ The named modules below remain the complete facade.
 | `CoreVmBuilder` | `dreamvm-host-runtime` |
 | `CoreVmConfig` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::distribution` (tier `experimental`, 10 items)
+### `dreamvm_native::distribution` (tier `experimental`, 12 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `CoreNodeError` | `dreamvm-node` |
 | `CoreTlsConfig` | `dreamvm-node` |
+| `EpmdOwnership` | `dreamvm-node` |
 | `EpmdStartError` | `dreamvm-node` |
 | `EpmdStrategy` | `dreamvm-node` |
 | `NamedNodeConfig` | `dreamvm-node` |
@@ -191,6 +192,7 @@ The named modules below remain the complete facade.
 | `VmCluster` | `dreamvm-node` |
 | `VmClusterConfig` | `dreamvm-node` |
 | `VmClusterError` | `dreamvm-node` |
+| `VmNodeExt` | `dreamvm-node` |
 
 ### `dreamvm_native::process` (tier `experimental`, 86 items)
 
