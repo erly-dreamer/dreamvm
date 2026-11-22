@@ -75,11 +75,11 @@ erlang_core_suite(Seed) ->
     H + Len + Tsz + E2 + E4 + SameSelf + DistinctRef + ByteSz + BitSz + MapSz + BadMapOk + BinHash.
 
 phash2_suite(Seed) ->
-    Big59Plus = (1 bsl 59) + Seed + 12345,
-    Neg59Plus = -((1 bsl 59) + Seed + 54321),
+    Big60Plus = (1 bsl 60) + Seed + 12345,
+    Neg60Plus = -((1 bsl 60) + Seed + 54321),
     H1 = erlang:phash2(?MODULE:id(Seed * -987654321)),
-    H2 = erlang:phash2(?MODULE:id(Big59Plus)),
-    H3 = erlang:phash2(?MODULE:id(Neg59Plus), 1000000),
+    H2 = erlang:phash2(?MODULE:id(Big60Plus)),
+    H3 = erlang:phash2(?MODULE:id(Neg60Plus), 1000000),
     H4 = erlang:phash2(?MODULE:id({atom_key, [1, 2, Seed], <<"hello world">>})),
     H5 = erlang:phash2(?MODULE:id(3.25)),
     H6 = erlang:phash2(?MODULE:id(0.0), 65536),

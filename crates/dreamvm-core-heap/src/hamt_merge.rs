@@ -300,7 +300,7 @@ impl HamtMerge {
             0 | 1 => top.a.word,
             2 => top.b.word,
             _ => {
-                let bitmap = (top.abm | top.bbm) as u16;
+                let bitmap = top.abm | top.bbm;
                 if lvl == 0 {
                     let mut words = Vec::with_capacity(1 + top.built.len());
                     words.push(RawWord::small(size));

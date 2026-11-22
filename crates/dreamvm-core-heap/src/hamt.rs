@@ -650,7 +650,6 @@ fn hamt_insert_rec(
         next[slot] = child;
         (bitmap, next, inserted)
     };
-    let next_bitmap = next_bitmap as u16;
     let new_node = match size {
         Some(size) => {
             let mut words = Vec::with_capacity(1 + next_children.len());
@@ -778,7 +777,6 @@ fn hamt_remove_rec(
         }
         Removal::Replaced(child) => children[slot] = child,
     }
-    let bitmap = bitmap as u16;
     Ok(match size {
         Some(size) => {
             let mut words = Vec::with_capacity(1 + children.len());
@@ -818,7 +816,7 @@ fn merge_two_leaves(
     let mut chain = Vec::new();
     let mut shift = shift;
     while shift < 64 && (h1.unbounded_shr(shift) & 0xF) == (h2.unbounded_shr(shift) & 0xF) {
-        chain.push(1u16 << (h1.unbounded_shr(shift) & 0xF));
+        chain.push(1u32 << (h1.unbounded_shr(shift) & 0xF));
         shift += 4;
     }
     let l1 = heap.alloc_cons(k1, v1);
@@ -833,7 +831,7 @@ fn merge_two_leaves(
     } else {
         let idx1 = h1.unbounded_shr(shift) & 0xF;
         let idx2 = h2.unbounded_shr(shift) & 0xF;
-        let bitmap = (1u16 << idx1) | (1u16 << idx2);
+        let bitmap = (1u32 << idx1) | (1u32 << idx2);
         let pair = if idx1 < idx2 { [l1, l2] } else { [l2, l1] };
         alloc_hamt_node(heap, RawWord::hamt_inner_header(bitmap), &pair)
     };

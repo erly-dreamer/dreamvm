@@ -821,17 +821,12 @@ impl CoreVm {
         Ok(())
     }
 
-    /// Loads OTP's preloaded modules from the code path before any BEAM code runs, as
-    /// the emulator does with `erts/preloaded/ebin`. Lazy loading would park the first
-    /// caller of each module on an autoload trap and reorder scheduling around it.
-    /// Without an OTP code path the modules are left to autoload.
-    ///
-    /// The emulator loads them in its `preload.c` order, the reverse of
-    /// `erlang:pre_loaded/0`. Loading interns each module's atoms, so keeping that order
-    /// gives the atoms they introduce (such as `stdout` in `init`) OTP's relative order.
+    /// Loads OTP's preloaded modules from the code path before any BEAM code runs.
+    /// Lazy loading would park the first caller of each module on an autoload trap and
+    /// reorder scheduling around it. Without an OTP code path the modules are left to autoload.
     fn preload_otp_modules(&mut self) -> Result<(), CoreVmError> {
         let cs = self.code_server();
-        for &name in dreamvm_core_code::OTP_PRELOADED_MODULES.iter().rev() {
+        for &name in dreamvm_core_code::OTP_PRELOADED_MODULES {
             let mod_atom = self.atoms.intern(name);
             if cs.active_id_of(mod_atom).is_some() {
                 continue;

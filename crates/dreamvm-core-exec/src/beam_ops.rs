@@ -2004,7 +2004,7 @@ fn eval_erlang_op_bif(
                     }
                 }
             };
-            // `SMALL_MIN` is -2^59, so its negation is the first value past `SMALL_MAX`.
+            // `SMALL_MIN` is -2^60, so its negation is the first value past `SMALL_MAX`.
             if v >= (SMALL_MIN as f64) && v < -(SMALL_MIN as f64) {
                 Ok(RawWord::small(v as i64))
             } else {
@@ -5437,7 +5437,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 *reds = reds.saturating_sub(1);
                 let mut list = RawWord::nil();
                 if let Some(atoms) = env.atoms {
-                    for &name in dreamvm_core_code::OTP_PRELOADED_MODULES.iter().rev() {
+                    for &name in dreamvm_core_code::OTP_PRELOADED_MODULES {
                         let a = RawWord::atom(atoms.intern(name));
                         env.saved_words.push(list);
                         let prev = env.saved_words.pop().unwrap_or(RawWord::nil());

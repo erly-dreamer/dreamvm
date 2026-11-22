@@ -68,11 +68,8 @@ fn tag_shifted_overflow_checks_match_exact_i128_i61_bounds() {
     let small_min_128 = i128::from(SMALL_MIN);
     let small_max_128 = i128::from(SMALL_MAX);
 
-    // A tagged small is its value shifted left by three, so a 64-bit word holds 61 value
-    // bits while OTP's small range is 60 bits. `compiler.rs` therefore combines the hardware
-    // overflow flag with a range check: an in-range tagged word survives `(w << 1) >> 1`.
-    let out_of_range = |res: i64, ovf: bool| ovf || (res << 1) >> 1 != res;
-
+    // A tagged small is its value shifted left by three, so hardware signed overflow
+    // on `raw << 3` directly detects leaving DREAM's native 61-bit small range.
     for &a in &boundary_vals {
         let wa = RawWord::small(a).0 as i64;
         let a_unshifted = wa >> 3;
@@ -83,7 +80,6 @@ fn tag_shifted_overflow_checks_match_exact_i128_i61_bounds() {
 
             // `sadd_overflow(lhs, rhs)`
             let (add_raw, add_ovf) = wa.overflowing_add(wb);
-            let add_ovf = out_of_range(add_raw, add_ovf);
             let add_i128 = i128::from(a) + i128::from(b);
             let add_in_range = (small_min_128..=small_max_128).contains(&add_i128);
             assert_eq!(
@@ -96,7 +92,6 @@ fn tag_shifted_overflow_checks_match_exact_i128_i61_bounds() {
 
             // `ssub_overflow(lhs, rhs)`
             let (sub_raw, sub_ovf) = wa.overflowing_sub(wb);
-            let sub_ovf = out_of_range(sub_raw, sub_ovf);
             let sub_i128 = i128::from(a) - i128::from(b);
             let sub_in_range = (small_min_128..=small_max_128).contains(&sub_i128);
             assert_eq!(
@@ -109,7 +104,6 @@ fn tag_shifted_overflow_checks_match_exact_i128_i61_bounds() {
 
             // `smul_overflow(lhs >> 3, rhs)` as emitted in `compiler.rs`
             let (mul_raw, mul_ovf) = a_unshifted.overflowing_mul(wb);
-            let mul_ovf = out_of_range(mul_raw, mul_ovf);
             let mul_i128 = i128::from(a) * i128::from(b);
             let mul_in_range = (small_min_128..=small_max_128).contains(&mul_i128);
             assert_eq!(
@@ -155,7 +149,7 @@ fn constant_arithmetic_boundary_check_necessity_over_i61() {
     assert_eq!(checks_needed(Some(-1), false, false), (true, false));
     assert_eq!(checks_needed(Some(-1), true, false), (false, true));
     assert_eq!(checks_needed(Some(0), false, false), (false, false));
-    // Notice `0 - SMALL_MIN = +2^59 > SMALL_MAX`!
+    // Notice `0 - SMALL_MIN = +2^60 > SMALL_MAX`!
     assert_eq!(checks_needed(Some(0), true, true), (false, true));
 
     for c in [SMALL_MIN, -1, 0, 1, SMALL_MAX] {
@@ -293,12 +287,12 @@ fn jit_and_interp_agree_on_exact_i61_boundary_arithmetic_and_never_silently_wrap
         ),
         (
             "do_mul",
-            [RawWord::small(1 << 30), RawWord::small((1 << 29) - 1)].as_slice(),
-            (1i64 << 30) * ((1i64 << 29) - 1),
+            [RawWord::small(1 << 30), RawWord::small((1 << 30) - 1)].as_slice(),
+            (1i64 << 30) * ((1i64 << 30) - 1),
         ),
         (
             "do_mul",
-            [RawWord::small(-(1 << 30)), RawWord::small(1 << 29)].as_slice(),
+            [RawWord::small(-(1 << 30)), RawWord::small(1 << 30)].as_slice(),
             SMALL_MIN,
         ),
         ("do_neg", [RawWord::small(SMALL_MAX)].as_slice(), -SMALL_MAX),
@@ -325,11 +319,11 @@ fn jit_and_interp_agree_on_exact_i61_boundary_arithmetic_and_never_silently_wrap
         ),
         (
             "do_mul",
-            [RawWord::small(1 << 30), RawWord::small(1 << 29)].as_slice(),
+            [RawWord::small(1 << 30), RawWord::small(1 << 30)].as_slice(),
         ),
         (
             "do_mul",
-            [RawWord::small(1 << 30), RawWord::small(1 << 30)].as_slice(),
+            [RawWord::small(1 << 31), RawWord::small(1 << 30)].as_slice(),
         ),
         ("do_neg", [RawWord::small(SMALL_MIN)].as_slice()),
     ] {

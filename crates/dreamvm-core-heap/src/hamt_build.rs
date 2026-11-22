@@ -179,9 +179,9 @@ impl HamtBulk {
                     let hdr = match head_size {
                         Some(size) => {
                             words.push(RawWord::small(size as i64));
-                            RawWord::hamt_head_header(bitmap)
+                            RawWord::hamt_head_header(bitmap as u32)
                         }
-                        None => RawWord::hamt_inner_header(bitmap),
+                        None => RawWord::hamt_inner_header(bitmap as u32),
                     };
                     words.extend_from_slice(&roots[split..]);
                     roots.truncate(split);

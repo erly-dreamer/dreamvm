@@ -569,7 +569,7 @@ overflow_guard_and_body(MaxSmall) ->
             "-pa",
             scratch_dir.to_str().unwrap(),
             "-eval",
-            "io:format(\"~w ~w~n\", [c10_loop:sum_tail(50000, 0), c10_loop:overflow_guard_and_body((1 bsl 59) - 1)]), halt(0).",
+            "io:format(\"~w ~w~n\", [c10_loop:sum_tail(50000, 0), c10_loop:overflow_guard_and_body((1 bsl 60) - 1)]), halt(0).",
             "-env",
             "ERL_CRASH_DUMP",
             "/dev/null",
@@ -603,7 +603,7 @@ overflow_guard_and_body(MaxSmall) ->
     );
     assert_eq!(val.as_small(), Some(expected_sum));
 
-    // 2. 60-bit `SMALL_MAX` (`(1 << 59) - 1`) `sadd_overflow` / `smul_overflow` -> `HDR_BIG_INT` promotion + `badarith` catch!
+    // 2. 61-bit `SMALL_MAX` (`(1 << 60) - 1`) `sadd_overflow` / `smul_overflow` -> `HDR_BIG_INT` promotion + `badarith` catch!
     let ovf_val = assert_jit_interp_parity(
         &mut jit,
         &server,

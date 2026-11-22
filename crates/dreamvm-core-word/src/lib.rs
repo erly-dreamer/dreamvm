@@ -16,14 +16,12 @@ use std::sync::RwLock;
 pub mod float_fmt;
 pub mod fun_identity;
 pub mod local_ref;
-mod otp_atoms;
 
 pub use float_fmt::{format_float, format_float_scientific};
 pub use fun_identity::{FunIdentity, FunIdentityTable, LocalFunEntry, local_fun_entry};
 pub use local_ref::{
     MAX_REFERENCE, REF_ID_LIMIT, alloc_ref_id, local_ref_from_numbers, local_ref_numbers,
 };
-use otp_atoms::OTP_BOOT_ATOMS;
 
 // ============================================================================
 // Primary 3-Bit Tag & 2-Bit SpaceId
@@ -98,26 +96,73 @@ pub const EMPTY_TUPLE_RAW: u64 = IMM_EMPTY_TUPLE_TAG;
 pub const NON_VALUE_RAW: u64 = IMM_NON_VALUE_TAG;
 pub const CATCH_VAL_RAW: u64 = IMM_CATCH_VAL_TAG;
 
-/// OTP's small-integer range on a 64-bit build (`MIN_SMALL`/`MAX_SMALL`,
-/// `SMALL_BITS` = 60 in `erl_term.h`). Every integer outside it is a bignum, so
-/// `is_small`, term size, hashing and the external format agree with OTP.
-pub const SMALL_MIN: i64 = -(1_i64 << 59);
-pub const SMALL_MAX: i64 = (1_i64 << 59) - 1;
+/// DREAM's native 61-bit signed small-integer range (`TAG_SMALL = 0b000`, 3-bit tag).
+/// Every integer outside `[-2^60, 2^60 - 1]` is boxed as an inline `HDR_BIG_INT`.
+pub const SMALL_MIN: i64 = -(1_i64 << 60);
+pub const SMALL_MAX: i64 = (1_i64 << 60) - 1;
 
-// Well-known atom ids. Every `AtomTable` starts with the atoms OTP has after preloading, in
-// OTP's order (`OTP_BOOT_ATOMS`), so these are fixed: OTP's atom index plus one, because
-// id `0` is reserved for the nil-atom sentinel.
+/// Compact VM-internal bootstrap atoms pre-seeded in every `AtomTable` (`1..=48`).
+const BOOTSTRAP_ATOMS: [&str; 48] = [
+    "ok",
+    "error",
+    "true",
+    "false",
+    "DOWN",
+    "process",
+    "normal",
+    "timeout",
+    "throw",
+    "exit",
+    "EXIT",
+    "badarg",
+    "badarith",
+    "badmatch",
+    "function_clause",
+    "case_clause",
+    "if_clause",
+    "try_clause",
+    "undef",
+    "badfun",
+    "badarity",
+    "infinity",
+    "badmap",
+    "badkey",
+    "erlang",
+    "badrecord",
+    "undefined",
+    "port",
+    "init",
+    "monitor",
+    "busy_port",
+    "trace",
+    "open",
+    "closed",
+    "close",
+    "command",
+    "connect",
+    "connected",
+    "data",
+    "tcp",
+    "send",
+    "receive",
+    "in",
+    "out",
+    "getting_linked",
+    "getting_unlinked",
+    "einval",
+    "control",
+];
 
-/// The id of one of OTP's boot atoms; fails to compile for any other name.
+/// The id of one of DREAM's bootstrap atoms; fails to compile for any other name.
 pub const fn static_atom(name: &str) -> u32 {
     let mut i = 0;
-    while i < OTP_BOOT_ATOMS.len() {
-        if str_eq(OTP_BOOT_ATOMS[i], name) {
+    while i < BOOTSTRAP_ATOMS.len() {
+        if str_eq(BOOTSTRAP_ATOMS[i], name) {
             return i as u32 + 1;
         }
         i += 1;
     }
-    panic!("not one of OTP's boot atoms");
+    panic!("not one of DREAM's bootstrap atoms");
 }
 
 const fn str_eq(a: &str, b: &str) -> bool {
@@ -578,23 +623,22 @@ impl RawWord {
         ((hdr >> 7) & (BIG_INT_FLAG_NEGATIVE as u64)) != 0
     }
 
-    /// Header of a large map's root (head) node: OTP's `HAMT_SUBTAG_HEAD_BITMAP`, or
-    /// `HAMT_SUBTAG_HEAD_ARRAY` when all 16 slots are occupied. The children start after one
-    /// size word, the map's entry count as a small integer, so the node takes OTP's
-    /// `2 + n` words.
+    /// Header of a large map's root (head) node: 32-bit child bitmap (`5` bits/level).
+    /// Children start after one size word (the map's entry count as a small integer), so
+    /// the node occupies `2 + n` words.
     #[inline(always)]
-    pub const fn hamt_head_header(bitmap: u16) -> Self {
+    pub const fn hamt_head_header(bitmap: u32) -> Self {
         Self(((bitmap as u64) << 32) | HAMT_HEAD_BIT | HDR_HAMT_NODE)
     }
 
-    /// Header of an inner large-map node (OTP's `HAMT_SUBTAG_NODE_BITMAP`, `1 + n` words).
+    /// Header of an inner large-map node (32-bit child bitmap, `1 + n` words).
     #[inline(always)]
-    pub const fn hamt_inner_header(bitmap: u16) -> Self {
+    pub const fn hamt_inner_header(bitmap: u32) -> Self {
         Self(((bitmap as u64) << 32) | HDR_HAMT_NODE)
     }
 
     /// Header of a collision node: `len` `[K|V]` leaves whose 64-bit hashes are equal
-    /// (OTP stores it as an arity-`len` tuple, `1 + len` words).
+    /// (`1 + len` words).
     #[inline(always)]
     pub const fn hamt_collision_header(len: usize) -> Self {
         Self((((len as u64) & 0x7F_FFFF) << 9) | HAMT_COLLISION_BIT | HDR_HAMT_NODE)
@@ -610,10 +654,10 @@ impl RawWord {
         (hdr & HDR_SUBTAG_MASK) == HDR_HAMT_NODE && (hdr & HAMT_HEAD_BIT) != 0
     }
 
-    /// The 16-bit slot bitmap of a head or inner node (`0` for a collision node).
+    /// The 32-bit slot bitmap of a head or inner node (`0` for a collision node).
     #[inline(always)]
     pub const fn hamt_bitmap(hdr: u64) -> u32 {
-        (hdr >> 32) as u16 as u32
+        (hdr >> 32) as u32
     }
 
     /// Number of child words: occupied slots, or a collision node's leaves.
@@ -622,7 +666,7 @@ impl RawWord {
         if (hdr & HAMT_COLLISION_BIT) != 0 {
             ((hdr >> 9) & 0x7F_FFFF) as usize
         } else {
-            ((hdr >> 32) as u16).count_ones() as usize
+            ((hdr >> 32) as u32).count_ones() as usize
         }
     }
 
@@ -823,13 +867,10 @@ impl NodeIdentityTable {
     }
 }
 
-/// Atom-table capacity selected by `erl +t`.
+/// Atom-table capacity selected by `+t`.
 ///
-/// OTP validates the request in `erl_init.c` against `MIN_ATOM_TABLE_SIZE` and
-/// `MAX_ATOM_TABLE_SIZE` (`atom.h`) and reports it unchanged as
-/// `erlang:system_info(atom_limit)`. The index table behind it (`index_put_entry` in
-/// `index.c`) grows in pages of `INDEX_PAGE_SIZE` entries and checks the limit only when
-/// it needs a new page, so the table actually holds the limit rounded up to a whole page.
+/// Validates requests against `[MIN_REQUEST, MAX_REQUEST]` and enforces the exact
+/// requested capacity without page rounding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AtomLimit(u32);
 
@@ -840,11 +881,8 @@ impl AtomLimit {
     pub const MAX_REQUEST: u64 = (1 << 31) - 1;
     /// `ATOM_LIMIT`.
     pub const DEFAULT: Self = Self(1 << 20);
-    /// `INDEX_PAGE_SIZE`.
-    const PAGE: u64 = 1 << 10;
 
-    /// Returns the limit for a `+t` request, or `None` when `erl` would reject it with
-    /// `bad atom table size`.
+    /// Returns the limit for a `+t` request, or `None` when outside `[MIN_REQUEST, MAX_REQUEST]`.
     #[must_use]
     pub const fn from_request(requested: u64) -> Option<Self> {
         if requested < Self::MIN_REQUEST || requested > Self::MAX_REQUEST {
@@ -859,10 +897,10 @@ impl AtomLimit {
         self.0
     }
 
-    /// The number of atoms the table can hold.
+    /// The exact number of atoms the table can hold.
     #[must_use]
     pub const fn capacity(self) -> u64 {
-        (self.0 as u64).div_ceil(Self::PAGE) * Self::PAGE
+        self.0 as u64
     }
 }
 
@@ -891,13 +929,12 @@ pub struct AtomTableFull {
     pub limit: u32,
 }
 
-/// Append-only VM-global atom interner. It starts with the atoms OTP has created by the end
-/// of emulator initialisation, in OTP's index order (ids `1..=OTP_BOOT_ATOMS.len()`), so
-/// atom-keyed maps, which order or hash their keys by atom index, iterate as on OTP.
+/// Append-only VM-global atom interner seeded with DREAM's compact `BOOTSTRAP_ATOMS`
+/// (`1..=BOOTSTRAP_ATOMS.len()`).
 ///
 /// [`Self::try_intern`] creates atoms named by BEAM code or external input and enforces
-/// the [`AtomLimit`]. [`Self::intern`] is for names the VM itself defines; OTP creates
-/// those at boot, so they never exhaust the table, and DREAM admits them past the limit.
+/// the [`AtomLimit`]. [`Self::intern`] is for names the VM itself defines and admits them
+/// past the limit.
 pub struct AtomTable {
     inner: RwLock<AtomTableInner>,
     limit: AtomLimit,
@@ -933,10 +970,10 @@ impl Default for AtomTable {
     }
 }
 
-/// The name of a boot atom id (see `OTP_BOOT_ATOMS`), without taking the table lock.
+/// The name of a bootstrap atom id (see `BOOTSTRAP_ATOMS`), without taking the table lock.
 #[inline(always)]
 fn static_name(id: u32) -> Option<&'static str> {
-    OTP_BOOT_ATOMS.get((id as usize).wrapping_sub(1)).copied()
+    BOOTSTRAP_ATOMS.get((id as usize).wrapping_sub(1)).copied()
 }
 
 impl AtomTable {
@@ -945,10 +982,10 @@ impl AtomTable {
     }
 
     pub fn with_limit(limit: AtomLimit) -> Self {
-        let mut by_id = Vec::with_capacity(OTP_BOOT_ATOMS.len() + 1024);
-        let mut by_str = HashMap::with_capacity(OTP_BOOT_ATOMS.len() + 1024);
+        let mut by_id = Vec::with_capacity(BOOTSTRAP_ATOMS.len() + 256);
+        let mut by_str = HashMap::with_capacity(BOOTSTRAP_ATOMS.len() + 256);
         by_id.push(String::new()); // id 0: the reserved nil-atom sentinel
-        for &name in &OTP_BOOT_ATOMS {
+        for &name in &BOOTSTRAP_ATOMS {
             by_str.insert(name.to_owned(), by_id.len() as u32);
             by_id.push(name.to_owned());
         }
@@ -1119,7 +1156,19 @@ mod tests {
             assert_eq!(w.as_small(), Some(v));
             assert_eq!(w.primary_tag(), PrimaryTag::Small);
         }
+        assert_eq!(SMALL_MIN, -(1_i64 << 60));
+        assert_eq!(SMALL_MAX, (1_i64 << 60) - 1);
         assert!(RawWord::try_from_i64(SMALL_MAX + 1).is_none());
+        assert!(RawWord::try_from_i64(SMALL_MIN - 1).is_none());
+
+        let h32 = RawWord::hamt_head_header(0x8000_0001);
+        assert!(RawWord::is_hamt_head(h32.0));
+        assert_eq!(RawWord::hamt_bitmap(h32.0), 0x8000_0001);
+        assert_eq!(RawWord::hamt_child_len(h32.0), 2);
+        let i32_hdr = RawWord::hamt_inner_header(0xFFFF_FFFF);
+        assert!(!RawWord::is_hamt_head(i32_hdr.0));
+        assert_eq!(RawWord::hamt_bitmap(i32_hdr.0), 0xFFFF_FFFF);
+        assert_eq!(RawWord::hamt_child_len(i32_hdr.0), 32);
 
         let a = RawWord::atom(0xDEAD_BEEF);
         assert_eq!(a.as_atom(), Some(0xDEAD_BEEF));
