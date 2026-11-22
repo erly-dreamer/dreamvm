@@ -104,7 +104,11 @@ become parity targets because a probe can read them:
 
 For these, DREAM keeps its own design and differential tests compare behaviour:
 expensive work stays bounded and preemptible, memory grows and is reclaimed
-comparably, and unspecified order is normalised.
+comparably, and unspecified order is normalised. The subsystem-by-subsystem
+reference of intentional side-effect and introspection differences lives in
+[otp-implementation-differences.md](../reference/otp-implementation-differences.md),
+alongside open parity gaps and crash-avoidance fixes in
+[otp-parity-gaps.md](../reference/otp-parity-gaps.md).
 
 ### Three-bucket decision rule
 

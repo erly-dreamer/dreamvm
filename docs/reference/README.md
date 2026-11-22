@@ -21,13 +21,14 @@ instead.
 
 ## Compatibility
 
-Five pages, five different questions:
+Six pages, six different questions:
 
 | Question | Page |
 | --- | --- |
 | Can I do X today? | [Known limitations](known-limitations.md) |
 | Is module X implemented? | [BEAM compatibility matrix](beam-compat-matrix.md) |
-| Does DREAM behave like OTP here? | [OTP parity gaps](otp-parity-gaps.md) |
+| Does DREAM behave like OTP here (open gaps and crash fixes)? | [OTP parity gaps](otp-parity-gaps.md) |
+| Where does DREAM intentionally differ in unspecified internals or side effects? | [Intentional implementation-defined differences](otp-implementation-differences.md) |
 | What is proven end to end, and by which test? | [What works today](what-works.md) |
 | What do the upstream projects' own test suites say? | [Conformance status](conformance/) |
 

@@ -6,9 +6,13 @@ The per-module coverage snapshot lives in
 [`beam-compat-matrix.md`](beam-compat-matrix.md).
 
 DREAM targets full OTP parity. A deviation is treated as a bug unless it is
-documented here as additive, intentional, or out-of-domain. Completed or
-rejected findings leave the live register; durable proof belongs in the
-compatibility matrix and the relevant crate's current-capability documentation.
+documented here as additive, intentional, or out-of-domain, or in
+[`otp-implementation-differences.md`](otp-implementation-differences.md) as an
+unspecified implementation-defined detail (such as 61-bit small integers, map
+and atom iteration order, physical heap word counts, or reduction scaling).
+Completed or rejected findings leave the live register; durable proof belongs in
+the compatibility matrix and the relevant crate's current-capability
+documentation.
 
 OTP pin: **29.0.5**.
 
@@ -62,11 +66,8 @@ This is enforced structurally: `backlog.md`'s "Triggered work" scope and
 `goals-and-non-goals.md`'s "speculative extension points" clause both exclude
 parity deferral, citing ADR 0005.
 
-The stock `dreamvm` CLI retains jemalloc and the embedded OTP/Elixir bundle.
-The retired `unsafe-jit` and arena mechanisms are not default runtime
-authorities. Selected generated execution uses the separate
-`execution-word-jit` backend feature; its qualification and default status
-belong to the current native execution scope. The curated C backends are
+The stock `dreamvm` CLI retains jemalloc, `dreamvm-core-jit` native execution,
+and the embedded OTP/Elixir bundle. The curated C backends are
 different: ADRs 0026 and
 0027 deliberately keep `c-openssl` and `c-pcre2` default-off, and
 [ADR 0047](../decisions/0047-cli-c-backend-forwarding.md) forwards them to the
@@ -253,7 +254,7 @@ of each surface matches pinned OTP:
 
 | Behavior | What is missing | Differential |
 |---|---|---|
-| Call profiles and meta traces | `eprof` reads back only the modules `code:all_loaded/0` lists, which omits modules DREAM loaded outside the code server. `call_memory` charges the words OTP's process dictionary allocates (its `{Key, Value}` tuples, bucket lists and rehashing) by following OTP's table layout, but an atom created at run time has another atom-table index than on OTP, so when such an atom is a key, or part of one, its bucket and the words a `put/2` or `erase/1` charges can differ. Appending twice to one kept prefix that does not end on a byte boundary, as in `P = <<X/binary, 1:3>>, A = <<P/bitstring, 1:1>>, B = <<P/bitstring, 1:1>>`, charges `call_memory` 5 words for `B` where OTP charges 8: OTP cleared `P`'s writable flag when it built `A`, and DREAM keeps no record of that. A message's words count when it reaches the mailbox, not at the `receive` that takes it, so `call_memory` charges them to the function the process was in then. Tracer modules (`{tracer, Module, State}`, `{meta, Module, State}` and a `{Module, State}` session tracer) run their `enabled` and `trace` callbacks as on OTP. `trace_info(MFA, call_time | call_memory)` lists processes in the order they were first charged, not in OTP's hash order. A dropped session handle is not destroyed by garbage collection. Function patterns, `meta` traces, and the `call_count`, `call_time` and `call_memory` breakpoints of each session, with their `trace_info/2` and `trace:info/3` readback, match OTP, as do `trace_pattern(on_load, ...)` requests, which arm each module that becomes current later. | `dream_trace_pattern_profile_diff`, `dream_profiler_trace_diff`, `dream_trace_meta_diff`, `dream_intercept_profile_charge_diff`, `dream_trace_pattern_on_load_diff` |
+| Call profiles and meta traces | `eprof` reads back only the modules `code:all_loaded/0` lists, which omits modules DREAM loaded outside the code server. `call_memory` charges DREAM's physical heap allocations during the call (`0` words for off-heap process-dictionary updates, and `5` words when appending twice to a non-byte-aligned bitstring prefix `P = <<X/binary, 1:3>>` where OTP clears `P`'s writable flag and charges `8`). A message's words count when received onto the process heap. Tracer modules (`{tracer, Module, State}`, `{meta, Module, State}` and a `{Module, State}` session tracer) run their `enabled` and `trace` callbacks as on OTP. `trace_info(MFA, call_time | call_memory)` lists processes in the order they were first charged, not in OTP's hash order. A dropped session handle is not destroyed by garbage collection. Function patterns, `meta` traces, and the `call_count`, `call_time` and `call_memory` breakpoints of each session, with their `trace_info/2` and `trace:info/3` readback, match OTP, as do `trace_pattern(on_load, ...)` requests, which arm each module that becomes current later. | `dream_trace_pattern_profile_diff`, `dream_profiler_trace_diff`, `dream_trace_meta_diff`, `dream_intercept_profile_charge_diff`, `dream_trace_pattern_on_load_diff` |
 | Order of `garbage_collection` trace events | A turn's GC events reach the tracer before the turn's other trace events, so a tracer that also gets `send`, `'receive'`, or `call` events from the process can see a GC event ahead of an event OTP reports first. | `dream_gc_trace_info_diff` |
 | `system_profile/2` with `runnable_ports` or `exclusive` | A signal a process runs on an open port reports its edges as OTP does. Port work the host runs on its own, such as output from a spawned program or a queued write, reports none, where OTP reports the port's run-queue edges. A port profiler receives no events. Under `exclusive`, the caller's `Where` names the function making the call, where OTP names the process's `current` pointer, which inside a BIF can be an internal function such as `erlang:bif_handle_signals_return/2`; around `Port ! Msg`, DREAM's `Where` is 0. | `dream_trace_observability_diff` |
 | Port tracing edge cases | A port keeps the entry of a tracer that has exited. OTP drops that entry at the port's next event of a flag the entry traces, so a later `trace(Port, true, Flags)` by another tracer leaves only `Flags`; DREAM keeps the union with the old flags. A port's events for a call wait for the end of the caller's turn when the caller already sent its tracer a signal earlier in that turn, and data the port reads back meanwhile can reach the tracer first. Two ports that trace each other differ too: OTP writes each trace frame to the other port as a command it traces in turn, and the pair livelocks, while DREAM does not trace a tracer port's own frame write. | `dream_port_trace_lifecycle_diff` |
@@ -377,7 +378,9 @@ Not parity gaps, but durable ownership boundaries:
   (~7 us at `+S 8`) rather than OTP's `erts_try_lock_sig_free_proc` in-place
   read.
 - Implementation-owned memory, hash, sizing, and reduction internals: per
-  [beam-compatibility.md](../stewardship/beam-compatibility.md#implementation-freedom),
+  [beam-compatibility.md](../stewardship/beam-compatibility.md#implementation-freedom)
+  and the full subsystem-by-subsystem callout table in
+  [otp-implementation-differences.md](otp-implementation-differences.md),
   DREAM owns its internal word widths (61-bit signed `TAG_SMALL` vs. OTP's
   60-bit smalls), per-object word layouts (`RegionOwner` physical word sizes vs.
   ERTS C struct sizes in `erts_debug:{flat_size,size_shared}` and `process_info`
@@ -505,9 +508,10 @@ actually returns.
   because OTP ignores the arity field and DREAM does too.
 
 - Atom-table cap exhaustion raises catchable `error:system_limit` rather than
-  aborting the emulator. Both VMs hold the same number of atoms: the `+t` value
-  rounded up to whole 1024-entry index pages (`+t 20000` holds 20 480). Creating
-  one more makes pinned OTP 29.0.5 terminate the entire emulator via `erts_exit`
+  aborting the emulator. DREAM enforces the configured `+t` capacity directly
+  (whereas OTP rounds `+t` up to whole 1024-entry `index.c` pages, so `+t 20000`
+  holds 20 000 on DREAM and 20 480 on OTP). Creating
+  one more past the cap makes pinned OTP 29.0.5 terminate the entire emulator via `erts_exit`
   (`erts/emulator/beam/index.c::index_put_entry`), writing a crash dump and
   killing every process on the node. DREAM's `AtomTable::try_intern`
   (`dreamvm-core-word`) refuses the atom instead, and its callers report the

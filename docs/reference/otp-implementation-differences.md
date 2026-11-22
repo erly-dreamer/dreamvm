@@ -1,0 +1,236 @@
+# Intentional implementation-defined differences from OTP
+
+DREAM targets observable semantic parity with the OTP version pinned in
+`mise.toml` (currently OTP 29.0.5) while owning its internal data structures,
+word tagging, hashing, heap layout, garbage collection, and scheduling costs in
+safe Rust.
+
+Where [OTP parity gaps](otp-parity-gaps.md) tracks missing features (`ADDRESS`),
+optional capabilities (`FEATURE-FLAG`), external library limits (`DEFERRED`),
+and crash-avoidance fixes, this page documents **intentional side-effect and
+introspection differences** where OTP leaves a quantity unspecified or
+implementation-dependent and DREAM deliberately uses its own design.
+
+Use this page for two purposes:
+
+1. **Application compatibility review:** verifying whether an Erlang, Elixir, or
+   Gleam library relies on an undocumented ERTS side effect.
+2. **Parity audits:** distinguishing an intentional, conforming design choice
+   from an accidental semantic mismatch — especially around stacktraces,
+   `error_info` maps, reduction counts, ordering, and memory introspection.
+
+## Quick reference by surface
+
+| Surface | ERTS (OTP 29.0.5) | DREAM | Real-world application impact |
+| --- | --- | --- | --- |
+| Immediate integer width | 60-bit signed (`[-2^59, 2^59 - 1]`) | 61-bit signed (`[-2^60, 2^60 - 1]`) | None for values, bitwise ops, `phash2`, or ETF wire bytes; `flat_size` is `0` and `erts_debug:same/2` is `true` across `[2^59, 2^60 - 1]` |
+| Boot atom table and `+t` cap | ~6,928 pre-generated boot atoms; `+t` rounded to 1,024-entry pages; `erts_exit` abort on cap | Compact VM bootstrap atom set; exact `+t` limit; catchable `error:system_limit` on exhaustion | None for `<` comparison or `phash2`; `system_info(atom_count)` starts smaller and node survives dynamic atom exhaustion |
+| Unordered map iteration | Atom-ID order up to 32 keys; 16-way internal-hash HAMT above 32 keys | Atom-ID order for all-atom flat maps (`<= 32`), term order for mixed flat maps (`<= 32`), 32-way `splitmix64` HAMT above 32 keys | Unordered `maps:to_list/1`, `keys/1`, `values/1`, `~p`, and plain `term_to_binary/1` order differs; `ordered`/`reversed` iterators, `=:=`, `phash2`, and `[deterministic]` ETF match OTP |
+| Reduction counts | Per-instruction/per-BIF C macro deductions (`FCALLS`, `ERTS_BIF_PREP_YIELD2`, `gc_cost`) | `4,000`-reduction budget: `1` per call, `0` per intra-body scalar op, `O(1)` `work >> K` BIF scaling, pre-work chunked yielding | `process_info(Pid, reductions)` scales with `Theta(calls + work)` rather than matching ERTS integers; `+S 1` fairness and preemption hold |
+| Yielding BIF `current_function` | Often exposes private `erts_internal:*_trap` or `erlang:bif_return_trap/2` frames | Reports the public BIF MFA being resumed; completes medium inputs inline without post-hoc parking | Profilers and `process_info` see real public MFAs instead of private ERTS trap helpers |
+| Heap, GC, and object sizes | Fibonacci heap blocks, C struct word sizes (`OtpExtent`), `copy_struct` tree unfolding | Generational `RegionOwner` slices (`young` + `old`), off-heap binary custody, DAG-preserving copy past threshold | `heap_size`, `flat_size`, `size_shared`, and GC counts report DREAM's physical storage; `max_heap_size` and reclamation contracts hold |
+| Process dictionary storage | Per-process C linear hash table charged to process heap words | Rust hash map outside the BEAM young/old word arena until materialized as terms | `get/0`, `get_keys/0,1`, and `erase/0` order differs; `call_memory` charges `0` words for pure `put/2` updates |
+| ETS `ordered_set` and continuations | C AVL tree with cached `static_stack`; opaque continuation tuples | Safe Rust B-tree; 8-tuple / 6-tuple continuations compatible with `ets:repair_continuation/2` | Exact BEAM arithmetic key order matches OTP; mutating private continuation elements via `setelement/3` is rejected |
+| Native fast-path stdlib BIFs | Pure-Erlang loops in `lists.beam` / `counters.beam` | Selected hot functions (`lists:seq/2,3`, `lists:reverse/2`, `counters:{add,sub,get,put}`) run natively | Exceptions still raise with the public MFA and `error_info` cause, without internal Erlang loop frames underneath |
+| Default `inet_backend` | Classic `inet` port driver (`tcp_inet` / `udp_inet`) unless overridden | `{kernel, inet_backend} = socket` (`prim_socket`), with `inet` driver retained when explicitly requested | Standard `gen_tcp` / `gen_udp` / `ssl` APIs match; explicit `{inet_backend, inet}` remains supported |
+
+## Detailed behavioral contracts and audit boundaries
+
+### 1. Immediate integers (`61`-bit `TAG_SMALL`) vs. boxed bignums
+
+DREAM uses a 3-bit low tag on 64-bit `RawWord`s, giving signed immediate
+integers 61 payload bits (`[-1_152_921_504_606_846_976, 1_152_921_504_606_846_975]`).
+64-bit ERTS uses a 4-bit immediate tag (`[-576_460_752_303_423_488, 576_460_752_303_423_487]`).
+
+- **Intentional side effects:** Integers in `[2^59, 2^60 - 1]` and
+  `[-2^60, -2^59 - 1]` allocate `0` heap words on DREAM (`erts_debug:flat_size/1`
+  returns `0`), never trigger garbage collection, and compare identical under
+  `erts_debug:same/2`.
+- **Must match OTP (audit check):**
+  - Overflow past `SMALL_MIN..=SMALL_MAX` promotes seamlessly to heap `BigInt`,
+    and results shrinking back into `SMALL_MIN..=SMALL_MAX` demote back to
+    `TAG_SMALL` (no unnormalized small-range bignums).
+  - `erlang:phash2/1,2` hashes integers by numeric value, producing identical
+    hashes to OTP across `2^27`, `2^32`, `2^59`, `2^60`, and `2^64` boundaries.
+  - External Term Format (`term_to_binary` / distribution) encodes `SMALL_INTEGER_EXT`
+    (`0..=255`), `INTEGER_EXT` (`i32::MIN..=i32::MAX`), and `SMALL_BIG_EXT` /
+    `LARGE_BIG_EXT` strictly by the wire specification, never leaking internal
+    tag width onto the wire.
+
+### 2. Atom table bootstrap, ordering, and `+t` exhaustion
+
+DREAM initializes its `AtomTable` with only the 48 static atoms referenced
+directly by the Rust VM core; OTP modules populate their atoms as `.beam` chunks
+load.
+
+- **Intentional side effects:**
+  - `erlang:system_info(atom_count)` at boot reflects actually loaded atoms
+    rather than ~6,928 pre-generated ERTS boot atoms.
+  - Internal atom indices depend on load and interning order, which changes the
+    iteration order of all-atom small maps (`<= 32` keys).
+  - `erlang:system_info(atom_limit)` reports the exact configured `+t` capacity
+    rather than rounding up to 1,024-entry `index.c` pages, and exceeding `+t`
+    raises catchable `error:system_limit` instead of crashing the OS process
+    (see [OTP parity gaps](otp-parity-gaps.md#intentional-deviations)).
+- **Must match OTP (audit check):**
+  - Term ordering (`Atom1 < Atom2`, `lists:sort/1`, `ordered_set` ETS keys,
+    `maps:iterator(M, ordered)`) compares atom names lexicographically by
+    Unicode codepoint, never by internal atom ID.
+  - Atom length caps (`255` codepoints) and `latin1` / `utf8` encoding errors
+    (`badarg`, `system_limit`) match OTP.
+
+### 3. Map representation, key hashing, and iteration order
+
+DREAM stores maps with `<= 32` entries as `FlatMap`s (sorted by atom ID when all
+keys are atoms for SIMD scan, or by canonical BEAM exact term order when mixed)
+and maps with `> 32` entries as 32-way `popcnt`-indexed HAMTs routed by a
+64-bit value hash.
+
+- **Intentional side effects:**
+  - Unordered traversal (`maps:to_list/1`, `maps:keys/1`, `maps:values/1`,
+    `maps:fold/3`, default `maps:iterator/1`, map comprehensions, formatted
+    output, and plain `term_to_binary/1`) yields keys in DREAM's layout order.
+    OTP explicitly documents map association order as arbitrary and varies its
+    own atom-key order across VM restarts.
+  - `erts_internal:map_next/3` cursor integers and `erts_debug:map_info/1`
+    reflect DREAM's 32-way trie rather than ERTS's 16-way trie.
+- **Must match OTP (audit check):**
+  - Within a single map value `M`, `maps:keys(M)`, `maps:values(M)`,
+    `maps:to_list(M)`, `maps:fold/3`, and default `maps:iterator(M)` visit
+    entries in the exact same consistent sequence.
+  - `maps:iterator(M, ordered)`, `maps:iterator(M, reversed)`, and custom
+    2-arity ordering functions produce the exact sequence OTP produces.
+  - Exact key matching (`=:=`) vs. arithmetic key ordering (`==`): `0`, `0.0`,
+    and `-0.0` are three distinct keys in a map on OTP 27+ (because `0.0 =/= -0.0`
+    under `=:=`), so `+0.0` and `-0.0` must hash and lookup distinctly while
+    compound keys containing equal values in different heaps (`Young`, `Old`,
+    `Literal`) hash identically by value.
+  - `erlang:phash2(M)` and `term_to_binary(M, [deterministic])` match OTP
+    byte-for-byte.
+
+### 4. Reduction model, preemption, and BIF yielding
+
+DREAM schedules processes on a `4,000`-reduction budget per turn with four rules:
+`1` reduction per BEAM or BIF call, `0` per intra-function scalar/move/return
+instruction, `O(1)` inline work scaling (`work_items >> K`) on medium BIF
+inputs, and pre-work resumable `CoreYieldingBif` continuations when input sizes
+cross large chunk thresholds.
+
+- **Intentional side effects:**
+  - `process_info(Pid, reductions)` and `erlang:statistics(reductions)` do not
+    equal ERTS's exact reduction counts, and DREAM applies no `save_calls`
+    refund, `hbif` process-dictionary surcharge, or quarter-reduction signal
+    deduction.
+  - DREAM never parks an already-computed BIF return value in a synthetic trap
+    (`erts_internal:term_to_binary_trap/1`, `erlang:bif_return_trap/2`) merely
+    to force extra scheduler turns. When a genuinely large BIF yields between
+    chunks, `current_function` and scheduler `out`/`in` traces report the public
+    BIF MFA rather than a private ERTS trap helper.
+- **Must match OTP (audit check):**
+  - Every recursive loop and every `O(N)` BIF (`term_to_binary`,
+    `binary_to_term`, `maps:from_list`, `maps:merge`, `lists:*`, `binary:*`,
+    `re:run`, `ets:select`, `erlang:phash2` on deep graphs) charges work
+    monotonically and yields cooperatively on large inputs so sibling processes
+    make progress on `+S 1` and `exit(Pid, kill)` takes effect promptly.
+  - `erlang:bump_reductions/1` advances the caller's turn cost and triggers
+    yielding once the turn budget is exhausted, raising `badarg` on negative or
+    non-integer inputs.
+
+### 5. Heap geometry, garbage collection, and size introspection
+
+Each BEAM actor owns a generational `RegionOwner` (`young` nursery, `old`
+mature space, and a flat `ColdCustodyTable` for off-heap binaries and resource
+handles) plus causal `DetachedTerm` mailbox items.
+
+- **Intentional side effects:**
+  - `process_info` memory keys (`heap_size`, `total_heap_size`, `stack_size`,
+    `memory`, `garbage_collection`, `garbage_collection_info`, `binary`),
+    `erts_debug:flat_size/1`, `erts_debug:size_shared/1`, `ets:info(T, memory)`,
+    `counters:info/1`, and `persistent_term:info/0` report DREAM's actual
+    allocated words and bytes rather than ERTS C struct sizes or Fibonacci
+    `heap_block_size` steps.
+  - Unsorted introspection proplists (`garbage_collection_info`,
+    `system_monitor` event info, `trace_info(Pid, flags)`) contain OTP's
+    documented keys and atoms, though key/flag list order may differ.
+  - Copying large DAGs across processes, ETS, or literals memoizes shared
+    subgraphs past a small threshold so exponentially shared terms stay compact
+    in memory (`erts_debug:size_shared/1` stays small while logical value and
+    `flat_size` semantics remain intact).
+- **Must match OTP (audit check):**
+  - `max_heap_size` (`size`, `kill`, `error_logger`, `include_shared_binaries`)
+    terminates processes that exceed their configured cap with reason `killed`.
+  - Unreferenced heap data and refc binaries are reclaimed across minor/major
+    GC and `erlang:hibernate/3` (`O(live)` steady-state retention).
+
+### 6. Stacktraces, exceptions, and `error_info` diagnostics
+
+Real-world Erlang and Elixir frameworks (`Elixir.Exception`, `ExUnit`,
+`Phoenix`, `Plug`, `logger`, `recon`) inspect exception classes, primary
+reasons, stacktrace tuples, and EEP-54 `error_info` maps closely. Audits must
+apply strict scrutiny here.
+
+- **Must match OTP (treat mismatches as bugs):**
+  - Exception class (`error`, `exit`, `throw`) and primary reason shape
+    (`badarg`, `badarith`, `{badmap, Term}`, `{badkey, Key}`,
+    `{badmatch, Term}`, `function_clause`, `{case_clause, Term}`, `if_clause`,
+    `{try_clause, Term}`, `undef`, `{badfun, Term}`, `{badarity, {Fun, Args}}`,
+    `{badrecord, Term}`, `noproc`, `timeout_value`, `system_limit`).
+  - Top stacktrace frame `{Module, Function, ArityOrArgs, Location}` including
+    `{file, Filename}` and `{line, Line}` metadata from `.beam` `Line` chunks,
+    and `error_info => #{module => ..., cause => ...}` entries consumed by
+    `erl_stdlib_errors`, `erl_kernel_errors`, and Elixir's `Exception.blame/3`.
+  - Tail-call frame replacement (`call_only` / `call_ext_only` / `apply_last`
+    replace the caller frame rather than growing the stack).
+- **Intentional slight differences:**
+  - When DREAM accelerates a pure-Erlang stdlib helper natively (such as
+    `lists:seq/2,3` or `lists:reverse/2`), invalid arguments still raise with
+    the public `{lists, seq, [From, To], ...}` top frame and EEP-54 `error_info`
+    cause, without private stdlib recursion frames (`lists:seq_loop/3`) below it
+    or intermediate pure-Erlang GC cadence.
+  - `backtrace_depth` defaults to `8` and truncates captured stacktraces as in
+    OTP.
+  - Under `+D` suspended debugger inspection (`erl_debugger`), a process
+    inspected at a tail-called BIF boundary has already popped its caller frame
+    (noted in [Known limitations](known-limitations.md#deep-debugger-inspection)).
+
+### 7. Process dictionary, ETS trees, and networking defaults
+
+- **Process dictionary:** Stored in a Rust hash map per process rather than on
+  the BEAM term heap. `get/0`, `get_keys/0,1`, and `erase/0` return keys in
+  unspecified hash order, and `put/2` charges `0` heap words to `call_memory`
+  profiling. All key/value semantics (`=:=` exact key identity) match OTP.
+- **ETS `ordered_set` and continuations:** Backed by a safe Rust B-tree ordered
+  by BEAM arithmetic term order (`==`, so `1` and `1.0` share one key slot in
+  `ordered_set` while remaining distinct in `set`, `bag`, and `duplicate_bag`,
+  matching OTP). `ets:select` and `ets:match` continuations preserve the
+  8-tuple (`ordered_set`) and 6-tuple (`set`/`bag`/`duplicate_bag`) external
+  format accepted by `ets:repair_continuation/2`, while rejecting synthetic
+  `setelement/3` corruption of internal continuation fields with `badarg`.
+- **Networking backend and `inet:getstat/1,2`:** DREAM defaults
+  `{kernel, inet_backend}` to `socket` (`prim_socket`) and retains classic
+  `tcp_inet` / `udp_inet` port drivers when `{inet_backend, inet}` is requested
+  explicitly. Exact packet, byte, and max-packet counters (`recv_cnt`,
+  `recv_oct`, `recv_max`, `send_cnt`, `send_oct`, `send_max`) match traffic
+  counts; smoothed running-average fields (`recv_avg`, `recv_dvi`, `send_avg`)
+  are bounded statistics (`0 <= avg <= max`) rather than bit-identical fixed-point
+  shifts from `inet_drv.c`.
+
+## Audit checklist when investigating a suspected OTP mismatch
+
+When a differential probe or third-party application exhibits different behavior
+between DREAM and `erl`, classify it in this order:
+
+1. **Does a documented return value, exception class/reason, `error_info` map,
+   top stacktrace MFA, wire encoding, or causal signal/message order differ?**
+   Treat it as a real bug (`ADDRESS` in [OTP parity gaps](otp-parity-gaps.md)),
+   reproduce it in a real `.beam` differential test, and fix DREAM.
+2. **Does an unmodified `.beam` module in OTP, Elixir, or Hex pattern-match an
+   `erts_internal` return shape or continuation tuple?**
+   Match that boundary contract cleanly in Rust without importing ERTS's
+   internal data structures.
+3. **Does the difference exist only in an unspecified internal quantity listed
+   above (map/atom/pdict order, `i61` immediate threshold, physical heap/object
+   word counts, exact reduction count, private `*_trap` MFA, or GC cadence)?**
+   Keep DREAM's native design, verify that the behavioral invariant (consistency,
+   bounded memory, monotonic cost, cooperative preemption) holds, and record any
+   newly discovered nuance on this page.
