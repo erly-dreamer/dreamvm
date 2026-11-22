@@ -6,7 +6,7 @@
 //! AST documents.
 
 use core::any::{Any, TypeId};
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -275,6 +275,17 @@ impl<'env> ErasedBridge for BridgeHolder<'env> {
     }
 
     fn make_tuple_raw(&self, elems: &[RawWord]) -> RawWord {
+        const INLINE: usize = 16;
+        if elems.is_empty() {
+            return RawWord::EMPTY_TUPLE;
+        }
+        if elems.len() <= INLINE {
+            let mut buf = [self.bridge.brand_raw(RawWord::NIL); INLINE];
+            for (dst, &w) in buf.iter_mut().zip(elems.iter()) {
+                *dst = self.bridge.brand_raw(w);
+            }
+            return NifTerm::make_tuple(self.bridge, &buf[..elems.len()]).raw();
+        }
         let mut terms = Vec::with_capacity(elems.len());
         for &w in elems {
             terms.push(self.bridge.brand_raw(w));
@@ -363,6 +374,21 @@ impl<'env> ErasedBridge for BridgeHolder<'env> {
     }
 
     fn encode_list_raw(&self, elems: &[RawWord]) -> RawWord {
+        const INLINE: usize = 16;
+        if elems.is_empty() {
+            return RawWord::nil();
+        }
+        if elems.len() <= INLINE {
+            let mut buf = [RawPassthrough(RawWord::NIL); INLINE];
+            for (dst, &w) in buf.iter_mut().zip(elems.iter()) {
+                *dst = RawPassthrough(w);
+            }
+            return dreamvm_core_bif::nif_rustler_bridge::Encoder::encode(
+                &buf[..elems.len()],
+                self.bridge,
+            )
+            .raw();
+        }
         let passthrough: Vec<RawPassthrough> = elems.iter().copied().map(RawPassthrough).collect();
         dreamvm_core_bif::nif_rustler_bridge::Encoder::encode(passthrough.as_slice(), self.bridge)
             .raw()
@@ -374,6 +400,24 @@ impl<'env> ErasedBridge for BridgeHolder<'env> {
     }
 
     fn map_from_arrays_raw(&self, keys: &[RawWord], vals: &[RawWord]) -> Result<RawWord, Error> {
+        const INLINE: usize = 32;
+        if keys.len() != vals.len() {
+            return Err(Error::BadArg);
+        }
+        if keys.len() <= INLINE {
+            let nil = self.bridge.brand_raw(RawWord::NIL);
+            let mut kt = [nil; INLINE];
+            let mut vt = [nil; INLINE];
+            for (dst, &w) in kt.iter_mut().zip(keys.iter()) {
+                *dst = self.bridge.brand_raw(w);
+            }
+            for (dst, &w) in vt.iter_mut().zip(vals.iter()) {
+                *dst = self.bridge.brand_raw(w);
+            }
+            return NifTerm::map_from_arrays(self.bridge, &kt[..keys.len()], &vt[..vals.len()])
+                .map(NifTerm::raw)
+                .map_err(map_bridge_err);
+        }
         let kt: Vec<NifTerm<'env>> = keys.iter().map(|&w| self.bridge.brand_raw(w)).collect();
         let vt: Vec<NifTerm<'env>> = vals.iter().map(|&w| self.bridge.brand_raw(w)).collect();
         NifTerm::map_from_arrays(self.bridge, &kt, &vt)
@@ -589,7 +633,9 @@ pub(crate) struct CoreEnvFrame<'a> {
     pub(crate) bridge: &'a dyn ErasedBridge,
     pub(crate) atoms: &'a Arc<AtomTable>,
     pub(crate) arc_pins: CoreArcPinArena,
-    pub(crate) ctx: RefCell<runtime::CoreCallContext<'a>>,
+    pub(crate) ctx: runtime::CoreCallContext<'a>,
+    /// Keeps `'a` invariant (and `CoreEnvFrame` `!Sync`) with zero runtime cost.
+    pub(crate) _brand: core::marker::PhantomData<Cell<&'a ()>>,
 }
 
 /// Zero-staging `8 B` `Copy` Rustler call environment.
@@ -637,11 +683,10 @@ impl<'a> Env<'a> {
     /// a process-independent resource destructor or monitor callback).
     #[inline]
     pub fn pid(self) -> LocalPid {
-        let domain_id = self.0.ctx.borrow().domain_id;
+        let domain_id = self.0.ctx.domain_id;
         let raw = self
             .0
             .ctx
-            .borrow()
             .caller_pid
             .or_else(|| self.0.bridge.pid_raw())
             .expect("Rustler Env::pid requires a process-bound NIF call");
@@ -651,7 +696,7 @@ impl<'a> Env<'a> {
     /// Check whether `pid` names a live local process in this VM.
     #[inline]
     pub fn is_process_alive(self, pid: LocalPid) -> bool {
-        let ctx = self.0.ctx.borrow();
+        let ctx = &self.0.ctx;
         if pid.domain_id != ctx.domain_id {
             return false;
         }
@@ -685,7 +730,7 @@ impl<'a> Env<'a> {
             );
         }
         let atom = term.decode::<Atom>().ok()?;
-        let ctx = self.0.ctx.borrow();
+        let ctx = &self.0.ctx;
         let pid_raw = if let Some(host) = ctx.host {
             let p = host.whereis_name(atom.as_str())?;
             if !host.is_process_alive(p) {
@@ -717,15 +762,12 @@ impl<'a> Env<'a> {
     ///
     /// Panics when `self` has no send capability attached.
     pub fn send(self, pid: &LocalPid, message: impl Encoder) -> Result<(), SendError> {
-        let (domain_id, has_sender) = {
-            let ctx = self.0.ctx.borrow();
-            (ctx.domain_id, ctx.host.is_some() || ctx.domain.is_some())
-        };
+        let ctx = &self.0.ctx;
         assert!(
-            has_sender,
+            ctx.host.is_some() || ctx.domain.is_some(),
             "Rustler Env::send requires an admitted NIF, load, or resource-callback environment"
         );
-        if pid.domain_id != domain_id {
+        if pid.domain_id != ctx.domain_id {
             return Err(SendError);
         }
         let term = message.encode(self);
@@ -734,7 +776,6 @@ impl<'a> Env<'a> {
             .bridge
             .detach_to_slab(term.raw, self.0.atoms)
             .map_err(|_| SendError)?;
-        let ctx = self.0.ctx.borrow();
         if let Some(host) = ctx.host {
             if host.send_slab(pid.raw, slab) {
                 return Ok(());
@@ -771,7 +812,6 @@ impl<'a> Env<'a> {
         let nodes = self
             .0
             .ctx
-            .borrow()
             .domain
             .and_then(crate::__private::vm_node_table)
             .unwrap_or_else(|| Arc::new(NodeIdentityTable::new()));
@@ -795,7 +835,7 @@ impl<'a> Env<'a> {
             local_hash_seed: Some(local_hash_seed(vm_id.creation)),
             ..CoreBinaryToTermOpts::default()
         };
-        let domain = self.0.ctx.borrow().domain;
+        let domain = self.0.ctx.domain;
         let ctx = EtfContext {
             atoms: self.0.atoms,
             nodes: &nodes,
@@ -844,9 +884,8 @@ impl<'a> Env<'a> {
     /// Returns [`ResourceInitError`] when called outside a module-load callback
     /// or when `T` has already been registered in the same transaction.
     pub fn register<T: Resource>(self) -> Result<(), ResourceInitError> {
-        let mut ctx = self.0.ctx.borrow_mut();
-        let staging = ctx.staging.as_mut().ok_or(ResourceInitError)?;
-        staging.register_type::<T>()
+        let staging = self.0.ctx.staging.as_ref().ok_or(ResourceInitError)?;
+        staging.borrow_mut().register_type::<T>()
     }
 
     /// Monitor a live local process on behalf of `resource`.
@@ -881,7 +920,7 @@ impl<'a> Env<'a> {
 
     #[inline]
     pub(crate) fn consume_timeslice(self, percent: i32) -> bool {
-        let ctx = self.0.ctx.borrow();
+        let ctx = &self.0.ctx;
         if ctx.is_dirty {
             return false;
         }
@@ -1133,7 +1172,7 @@ impl<'a> Term<'a> {
     /// Borrow a registered Rustler resource of type `T` for the duration of `'a`.
     pub fn try_get_resource<T: Resource>(&self) -> Option<&'a T> {
         let cold = self.env.0.bridge.decode_cold_resource(self.raw).ok()?;
-        let ctx = self.env.0.ctx.borrow();
+        let ctx = &self.env.0.ctx;
         if cold.domain_id != ctx.domain_id
             || cold.type_id != TypeId::of::<T>()
             || !ctx
@@ -1142,7 +1181,6 @@ impl<'a> Term<'a> {
         {
             return None;
         }
-        drop(ctx);
         let pinned = self.env.0.arc_pins.pin_any(Arc::clone(&cold.holder));
         pinned
             .downcast_ref::<runtime::CoreResHolder<T>>()
@@ -1302,8 +1340,22 @@ impl<'a> Term<'a> {
         keys: &[impl Encoder],
         vals: &[impl Encoder],
     ) -> NifResult<Self> {
+        const INLINE: usize = 32;
         if keys.len() != vals.len() {
             return Err(Error::BadArg);
+        }
+        if keys.len() <= INLINE {
+            let mut kr = [RawWord::NIL; INLINE];
+            let mut vr = [RawWord::NIL; INLINE];
+            for (i, (k, v)) in keys.iter().zip(vals.iter()).enumerate() {
+                kr[i] = k.encode(env).raw;
+                vr[i] = v.encode(env).raw;
+            }
+            let raw = env
+                .0
+                .bridge
+                .map_from_arrays_raw(&kr[..keys.len()], &vr[..vals.len()])?;
+            return Ok(Self { env, raw });
         }
         let mut kr = Vec::with_capacity(keys.len());
         let mut vr = Vec::with_capacity(vals.len());
@@ -1334,6 +1386,20 @@ impl<'a> Term<'a> {
     ///
     /// Returns [`Error::BadArg`] if duplicate keys exist.
     pub fn map_from_pairs(env: Env<'a>, pairs: &[(impl Encoder, impl Encoder)]) -> NifResult<Self> {
+        const INLINE: usize = 32;
+        if pairs.len() <= INLINE {
+            let mut kr = [RawWord::NIL; INLINE];
+            let mut vr = [RawWord::NIL; INLINE];
+            for (i, (k, v)) in pairs.iter().enumerate() {
+                kr[i] = k.encode(env).raw;
+                vr[i] = v.encode(env).raw;
+            }
+            let raw = env
+                .0
+                .bridge
+                .map_from_arrays_raw(&kr[..pairs.len()], &vr[..pairs.len()])?;
+            return Ok(Self { env, raw });
+        }
         let mut kr = Vec::with_capacity(pairs.len());
         let mut vr = Vec::with_capacity(pairs.len());
         for (k, v) in pairs {
@@ -2256,12 +2322,22 @@ impl Atom {
         if bytes.len() > 255 {
             return Err(Error::BadArg);
         }
-        let mut s = String::with_capacity(bytes.len());
-        for &b in bytes {
-            s.push(b as char);
-        }
-        let Some(id) = env.0.bridge.existing_atom(&s) else {
-            return Ok(None);
+        let id = if let Ok(s) = core::str::from_utf8(bytes)
+            && bytes.is_ascii()
+        {
+            let Some(id) = env.0.bridge.existing_atom(s) else {
+                return Ok(None);
+            };
+            id
+        } else {
+            let mut s = String::with_capacity(bytes.len());
+            for &b in bytes {
+                s.push(b as char);
+            }
+            let Some(id) = env.0.bridge.existing_atom(&s) else {
+                return Ok(None);
+            };
+            id
         };
         let resolved = env.0.atoms.resolve(id).ok_or(Error::BadArg)?;
         let atom = erly_symbols::Atom::from_utf8(resolved.as_bytes()).map_err(|_| Error::BadArg)?;
@@ -2299,7 +2375,14 @@ impl fmt::Debug for Atom {
 impl PartialEq<Term<'_>> for Atom {
     #[inline]
     fn eq(&self, other: &Term<'_>) -> bool {
-        other.atom_to_string().is_ok_and(|s| s == self.0.as_str())
+        let Some(id) = other.raw.as_atom() else {
+            return false;
+        };
+        other.env.0.atoms.with_read_slice(|slice| {
+            slice
+                .get(id as usize)
+                .is_some_and(|s| s.as_str() == self.0.as_str())
+        })
     }
 }
 
@@ -2477,7 +2560,7 @@ pub use self::CoreResource as Resource;
 /// Shared Rustler resource handle backed by `ColdResourceTable` `KeepGuard`s.
 pub struct CoreResourceArc<T: Resource> {
     pub(crate) cold: ColdResourceArc<runtime::CoreErasedResource>,
-    pub(crate) typed: Arc<runtime::CoreResHolder<T>>,
+    pub(crate) _marker: core::marker::PhantomData<Arc<runtime::CoreResHolder<T>>>,
 }
 pub use self::CoreResourceArc as ResourceArc;
 
@@ -2497,7 +2580,7 @@ impl<T: Resource> Clone for ResourceArc<T> {
     fn clone(&self) -> Self {
         Self {
             cold: self.cold.clone(),
-            typed: Arc::clone(&self.typed),
+            _marker: core::marker::PhantomData,
         }
     }
 }
@@ -2507,7 +2590,7 @@ impl<T: Resource> Deref for ResourceArc<T> {
 
     #[inline(always)]
     fn deref(&self) -> &T {
-        self.typed
+        self.holder_ref()
             .get()
             .expect("ResourceArc dereferenced while alive")
     }
@@ -2521,6 +2604,14 @@ impl<T: Resource> From<T> for ResourceArc<T> {
 }
 
 impl<T: Resource> ResourceArc<T> {
+    #[inline(always)]
+    fn holder_ref(&self) -> &runtime::CoreResHolder<T> {
+        self.cold
+            .holder
+            .downcast_ref::<runtime::CoreResHolder<T>>()
+            .expect("ResourceArc holder type invariant violated")
+    }
+
     /// Allocate `data` inside the active [`runtime::CoreResourceDomain`].
     ///
     /// # Panics
@@ -2569,7 +2660,7 @@ impl<T: Resource> ResourceArc<T> {
     where
         F: for<'a> FnOnce(&'a T) -> &'a [u8],
     {
-        let env_domain = env.0.ctx.borrow().domain_id;
+        let env_domain = env.0.ctx.domain_id;
         assert_eq!(
             self.cold.domain_id, env_domain,
             "ResourceArc::make_binary cannot expose a resource from another VM"
@@ -2603,8 +2694,8 @@ impl<T: Resource> ResourceArc<T> {
                 "ResourceArc::monitor requires Some(env) in a process NIF call"
             );
         }
-        let domain = self.typed.domain.upgrade()?;
-        domain.monitor_process::<T>(&self.cold, &self.typed, pid)
+        let domain = self.holder_ref().domain.upgrade()?;
+        domain.monitor_process::<T>(&self.cold, pid)
     }
 
     /// Remove an active process monitor created by this resource.
@@ -2623,7 +2714,7 @@ impl<T: Resource> ResourceArc<T> {
                 "ResourceArc::demonitor requires Some(env) in a process NIF call"
             );
         }
-        let Some(domain) = self.typed.domain.upgrade() else {
+        let Some(domain) = self.holder_ref().domain.upgrade() else {
             return false;
         };
         domain.demonitor_process(&self.cold, monitor)
@@ -2633,26 +2724,26 @@ impl<T: Resource> ResourceArc<T> {
         if !T::IMPLEMENTS_DOWN {
             return None;
         }
-        let env_domain_id = env.0.ctx.borrow().domain_id;
+        let env_domain_id = env.0.ctx.domain_id;
         if self.cold.domain_id != env_domain_id || pid.domain_id != env_domain_id {
             return None;
         }
         if !env.is_process_alive(pid.clone()) {
             return None;
         }
-        let domain = self.typed.domain.upgrade()?;
-        domain.monitor_process_checked::<T>(&self.cold, &self.typed, pid)
+        let domain = self.holder_ref().domain.upgrade()?;
+        domain.monitor_process_checked::<T>(&self.cold, pid)
     }
 
     fn demonitor_in_env(&self, env: Env<'_>, monitor: &Monitor) -> bool {
         if !T::IMPLEMENTS_DOWN {
             return false;
         }
-        let env_domain_id = env.0.ctx.borrow().domain_id;
+        let env_domain_id = env.0.ctx.domain_id;
         if self.cold.domain_id != env_domain_id {
             return false;
         }
-        let Some(domain) = self.typed.domain.upgrade() else {
+        let Some(domain) = self.holder_ref().domain.upgrade() else {
             return false;
         };
         domain.demonitor_process(&self.cold, monitor)
@@ -3092,7 +3183,7 @@ impl<'a> Decoder<'a> for Bitstring<'a> {
 impl Encoder for LocalPid {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        let env_domain = env.0.ctx.borrow().domain_id;
+        let env_domain = env.0.ctx.domain_id;
         assert_eq!(
             self.domain_id, env_domain,
             "LocalPid cannot be encoded into another VM's Env"
@@ -3105,7 +3196,7 @@ impl<'a> Decoder<'a> for LocalPid {
     #[inline]
     fn decode(term: Term<'a>) -> NifResult<Self> {
         if term.raw.as_pid().is_some() {
-            let domain_id = term.env.0.ctx.borrow().domain_id;
+            let domain_id = term.env.0.ctx.domain_id;
             Ok(Self {
                 raw: term.raw,
                 domain_id,
@@ -3150,6 +3241,20 @@ impl<'a> Decoder<'a> for MapIterator<'a> {
 
 impl<T: Encoder> Encoder for [T] {
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        const INLINE: usize = 16;
+        if self.is_empty() {
+            return Term::list_new_empty(env);
+        }
+        if self.len() <= INLINE {
+            let mut raws = [RawWord::NIL; INLINE];
+            for (dst, item) in raws.iter_mut().zip(self.iter()) {
+                *dst = item.encode(env).raw;
+            }
+            return Term {
+                env,
+                raw: env.0.bridge.encode_list_raw(&raws[..self.len()]),
+            };
+        }
         let mut raws = Vec::with_capacity(self.len());
         for item in self {
             raws.push(item.encode(env).raw);
@@ -3201,7 +3306,11 @@ impl<'a, T: Decoder<'a>> Decoder<'a> for Option<T> {
         if let Ok(v) = T::decode(term) {
             return Ok(Some(v));
         }
-        if term.atom_to_string().is_ok_and(|s| s == "nil") {
+        if let Some(id) = term.raw.as_atom()
+            && term.env.0.atoms.with_read_slice(|slice| {
+                slice.get(id as usize).is_some_and(|s| s.as_str() == "nil")
+            })
+        {
             return Ok(None);
         }
         Err(Error::BadArg)
@@ -3311,13 +3420,12 @@ macro_rules! impl_core_tuple {
 
         impl<'a, $($ty: Decoder<'a>),+> Decoder<'a> for ($($ty,)+) {
             fn decode(term: Term<'a>) -> NifResult<Self> {
-                let elems = term.env.0.bridge.get_tuple_raw(term.raw)?;
-                if elems.len() != $len {
+                if term.env.0.bridge.tuple_arity(term.raw)? != $len {
                     return Err(Error::BadArg);
                 }
                 Ok(($($ty::decode(Term {
                     env: term.env,
-                    raw: *elems.get($idx).ok_or(Error::BadArg)?,
+                    raw: term.env.0.bridge.tuple_element_raw(term.raw, $idx)?,
                 })?,)+))
             }
         }
@@ -3478,16 +3586,21 @@ impl Encoder for Truthy {
 impl<'a> Decoder<'a> for Truthy {
     #[inline]
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        let is_falsey = term
-            .atom_to_string()
-            .is_ok_and(|s| matches!(s.as_str(), "false" | "nil"));
+        let is_falsey = match term.raw.as_atom() {
+            Some(ATOM_FALSE) => true,
+            Some(id) => term.env.0.atoms.with_read_slice(|slice| {
+                slice.get(id as usize).is_some_and(|s| s.as_str() == "nil")
+            }),
+            None => false,
+        };
         Ok(Self(!is_falsey))
     }
 }
 
 impl<T: Resource> Encoder for ResourceArc<T> {
+    #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        let env_domain = env.0.ctx.borrow().domain_id;
+        let env_domain = env.0.ctx.domain_id;
         assert_eq!(
             self.cold.domain_id, env_domain,
             "ResourceArc cannot be encoded into another VM's Env"
@@ -3498,9 +3611,10 @@ impl<T: Resource> Encoder for ResourceArc<T> {
 }
 
 impl<'a, T: Resource + 'a> Decoder<'a> for ResourceArc<T> {
+    #[inline]
     fn decode(term: Term<'a>) -> NifResult<Self> {
         let cold = term.env.0.bridge.decode_cold_resource(term.raw)?;
-        let ctx = term.env.0.ctx.borrow();
+        let ctx = &term.env.0.ctx;
         if cold.domain_id != ctx.domain_id
             || cold.type_id != TypeId::of::<T>()
             || !ctx
@@ -3509,14 +3623,16 @@ impl<'a, T: Resource + 'a> Decoder<'a> for ResourceArc<T> {
         {
             return Err(Error::BadArg);
         }
-        drop(ctx);
         if cold.handle().map(|h| h.kind) != Some(ColdKind::Resource) {
             return Err(Error::BadArg);
         }
-        let typed = Arc::clone(&cold.holder)
-            .downcast::<runtime::CoreResHolder<T>>()
-            .map_err(|_| Error::BadArg)?;
-        Ok(Self { cold, typed })
+        if !cold.holder.is::<runtime::CoreResHolder<T>>() {
+            return Err(Error::BadArg);
+        }
+        Ok(Self {
+            cold,
+            _marker: core::marker::PhantomData,
+        })
     }
 }
 
@@ -3733,6 +3849,23 @@ pub mod types {
         /// Construct a tuple from `terms` in `env`.
         #[inline]
         pub fn make_tuple<'a>(env: Env<'a>, terms: &[Term<'_>]) -> Term<'a> {
+            const INLINE: usize = 16;
+            if terms.is_empty() {
+                return Term {
+                    env,
+                    raw: super::super::RawWord::EMPTY_TUPLE,
+                };
+            }
+            if terms.len() <= INLINE {
+                let mut raws = [super::super::RawWord::NIL; INLINE];
+                for (dst, t) in raws.iter_mut().zip(terms.iter()) {
+                    *dst = t.in_env(env).raw;
+                }
+                return Term {
+                    env,
+                    raw: env.0.bridge.make_tuple_raw(&raws[..terms.len()]),
+                };
+            }
             let mut raws = Vec::with_capacity(terms.len());
             for t in terms {
                 raws.push(t.in_env(env).raw);

@@ -1,8 +1,10 @@
 //! Hidden macro-expansion runtime glue for `#[rustler::nif]`, `#[rustler::resource_impl]`,
 //! and `rustler::init!`.
 
+use core::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::panic::RefUnwindSafe;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use dreamvm_core_bif::compat_v1_shim::{ExcClass, await_dirty_bif_ret, raise_cold_raw};
@@ -15,9 +17,9 @@ use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_word::{ATOM_ERROR, RawWord};
 
 use crate::core_rustler::runtime::{
-    CoreModuleNifLoader, CoreProcessHost, CoreResourceDomain, DirtyCallOpts, DirtyCoreNifOutcome,
-    DirtyResumeStatus, resume_dirty_core_nif_on_caller, run_core_nif_with_exception,
-    run_dirty_core_nif, spawn_dirty_core_nif,
+    CoreHostOps, CoreModuleNifLoader, CoreProcessHost, CoreResourceDomain, DirtyCallOpts,
+    DirtyCoreNifOutcome, DirtyResumeStatus, resume_dirty_core_nif_on_caller,
+    run_core_nif_with_host_ops, run_dirty_core_nif, spawn_dirty_core_nif,
 };
 use crate::{Encoder, Env, Error, NifResult, OwnedBinary, Resource, Return, SchedulerFlags, Term};
 
@@ -189,13 +191,153 @@ impl AttachedCoreVmState {
     }
 }
 
+static ATTACH_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 static ATTACHED_VM_HOSTS: LazyLock<Mutex<HashMap<usize, Weak<AttachedCoreVmState>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static STANDALONE_DOMAINS: LazyLock<Mutex<HashMap<usize, Arc<CoreResourceDomain>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Per-thread callsite cache holding only a [`Weak`] reference to the last attached VM
+/// so dropped VMs release all `OriginAlloc` bytes immediately.
+struct NifCallCache {
+    attach_gen: u64,
+    resources_key: usize,
+    weak_state: Weak<AttachedCoreVmState>,
+    verified_mod_ptr: usize,
+    verified_mod_len: usize,
+    verified_mod_epoch: u64,
+}
+
+impl NifCallCache {
+    const fn empty() -> Self {
+        Self {
+            attach_gen: 0,
+            resources_key: 0,
+            weak_state: Weak::new(),
+            verified_mod_ptr: 0,
+            verified_mod_len: 0,
+            verified_mod_epoch: 0,
+        }
+    }
+}
+
+std::thread_local! {
+    static NIF_CALL_CACHE: RefCell<NifCallCache> = const { RefCell::new(NifCallCache::empty()) };
+}
+
+enum CallVmAdmission {
+    Admitted(Arc<AttachedCoreVmState>),
+    NotLoaded,
+    Standalone,
+}
+
+#[inline]
+fn lookup_attached_vm_for_call(resources_key: usize, module: &'static str) -> CallVmAdmission {
+    let cur_attach_gen = ATTACH_GENERATION.load(Ordering::Acquire);
+    let mod_ptr = module.as_ptr() as usize;
+    let mod_len = module.len();
+
+    let fast = NIF_CALL_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        if cache.attach_gen == cur_attach_gen
+            && cache.resources_key == resources_key
+            && let Some(state) = cache.weak_state.upgrade()
+        {
+            let verified = cache.verified_mod_ptr == mod_ptr
+                && cache.verified_mod_len == mod_len
+                && cache.verified_mod_epoch == state.domain.module_epoch();
+            return Some((state, verified));
+        }
+        None
+    });
+
+    if let Some((state, true)) = fast {
+        return CallVmAdmission::Admitted(state);
+    }
+
+    lookup_attached_vm_for_call_slow(
+        resources_key,
+        module,
+        mod_ptr,
+        mod_len,
+        cur_attach_gen,
+        fast.map(|(state, _)| state),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn lookup_attached_vm_for_call_slow(
+    resources_key: usize,
+    module: &'static str,
+    mod_ptr: usize,
+    mod_len: usize,
+    fast_gen: u64,
+    upgraded: Option<Arc<AttachedCoreVmState>>,
+) -> CallVmAdmission {
+    let (state, gen_snap, had_cached_weak) = if let Some(state) = upgraded {
+        (state, fast_gen, true)
+    } else {
+        let map = ATTACHED_VM_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = ATTACH_GENERATION.load(Ordering::Acquire);
+        let Some(state) = map.get(&resources_key).and_then(Weak::upgrade) else {
+            return CallVmAdmission::Standalone;
+        };
+        drop(map);
+        (state, snap, false)
+    };
+
+    // Read `module_epoch` BEFORE checking `committed_module_generation` so a concurrent
+    // unload or replacement cannot land between the map probe and the cached epoch stamp.
+    let epoch_before = state.domain.module_epoch();
+    if state.domain.committed_module_generation(module).is_none() {
+        NIF_CALL_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if !had_cached_weak
+                || cache.attach_gen != gen_snap
+                || cache.resources_key != resources_key
+            {
+                cache.attach_gen = gen_snap;
+                cache.resources_key = resources_key;
+                cache.weak_state = Arc::downgrade(&state);
+            }
+            cache.verified_mod_ptr = 0;
+            cache.verified_mod_len = 0;
+            cache.verified_mod_epoch = 0;
+        });
+        return CallVmAdmission::NotLoaded;
+    }
+
+    NIF_CALL_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if !had_cached_weak || cache.attach_gen != gen_snap || cache.resources_key != resources_key
+        {
+            cache.attach_gen = gen_snap;
+            cache.resources_key = resources_key;
+            cache.weak_state = Arc::downgrade(&state);
+        }
+        cache.verified_mod_ptr = mod_ptr;
+        cache.verified_mod_len = mod_len;
+        cache.verified_mod_epoch = epoch_before;
+    });
+    CallVmAdmission::Admitted(state)
+}
+
 fn lookup_attached_vm_state(resources_key: usize) -> Option<Arc<AttachedCoreVmState>> {
+    let cur_attach_gen = ATTACH_GENERATION.load(Ordering::Acquire);
+    let cached = NIF_CALL_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        if cache.attach_gen == cur_attach_gen && cache.resources_key == resources_key {
+            cache.weak_state.upgrade()
+        } else {
+            None
+        }
+    });
+    if cached.is_some() {
+        return cached;
+    }
     ATTACHED_VM_HOSTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -245,16 +387,41 @@ fn standalone_domain_for_env(env: &CoreBifEnv<'_, '_, '_>) -> Arc<CoreResourceDo
 struct VmProcessHost<'a> {
     state: &'a AttachedCoreVmState,
     caller_pid: Option<RawWord>,
-    reductions_remaining: u32,
+    reductions_remaining: Cell<u32>,
 }
 
 impl<'a> VmProcessHost<'a> {
+    #[inline(always)]
     fn new(state: &'a AttachedCoreVmState, caller_pid: RawWord) -> Self {
         Self {
             state,
             caller_pid: caller_pid.as_pid().map(|_| caller_pid),
-            reductions_remaining: 4_000,
+            reductions_remaining: Cell::new(4_000),
         }
+    }
+
+    #[inline]
+    fn send_slab_shared(&self, target_pid: RawWord, slab: DetachedTermSlab) -> bool {
+        if let Some(caller) = self.caller_pid
+            && !(self.state.callbacks.is_alive)(caller)
+        {
+            return false;
+        }
+        if !(self.state.callbacks.is_alive)(target_pid) {
+            return false;
+        }
+        // The send is the calling process's signal, so it keeps order with the
+        // signals its turn has already queued.
+        let send_slab = Arc::clone(&self.state.callbacks.send_slab);
+        dreamvm_core_bif::turn_signals::send_in_order(move || send_slab(target_pid, slab))
+    }
+
+    #[inline]
+    fn consume_timeslice_shared(&self, percent_1_to_100: u32) -> bool {
+        let charge = percent_1_to_100.saturating_mul(40);
+        let rem = self.reductions_remaining.get().saturating_sub(charge);
+        self.reductions_remaining.set(rem);
+        rem == 0
     }
 }
 
@@ -276,29 +443,38 @@ impl CoreProcessHost for VmProcessHost<'_> {
 
     #[inline]
     fn send_slab(&mut self, target_pid: RawWord, slab: DetachedTermSlab) -> bool {
-        if let Some(caller) = self.caller_pid
-            && !(self.state.callbacks.is_alive)(caller)
-        {
-            return false;
-        }
-        if !(self.state.callbacks.is_alive)(target_pid) {
-            return false;
-        }
-        // The send is the calling process's signal, so it keeps order with the
-        // signals its turn has already queued.
-        let send_slab = Arc::clone(&self.state.callbacks.send_slab);
-        dreamvm_core_bif::turn_signals::send_in_order(move || send_slab(target_pid, slab))
+        self.send_slab_shared(target_pid, slab)
     }
 
     #[inline]
     fn consume_timeslice_percent(&mut self, percent_1_to_100: u32) -> bool {
-        let charge = percent_1_to_100.saturating_mul(40);
-        self.reductions_remaining = self.reductions_remaining.saturating_sub(charge);
-        self.reductions_remaining == 0
+        self.consume_timeslice_shared(percent_1_to_100)
     }
 }
 
-/// Execute a `#[rustler::nif]` body directly on `CoreBifEnv` (`run_core_nif_with_exception`
+impl CoreHostOps for VmProcessHost<'_> {
+    #[inline]
+    fn is_process_alive(&self, pid: RawWord) -> bool {
+        (self.state.callbacks.is_alive)(pid)
+    }
+
+    #[inline]
+    fn whereis_name(&self, name: &str) -> Option<RawWord> {
+        (self.state.callbacks.whereis)(name)
+    }
+
+    #[inline]
+    fn send_slab(&self, target_pid: RawWord, slab: DetachedTermSlab) -> bool {
+        self.send_slab_shared(target_pid, slab)
+    }
+
+    #[inline]
+    fn consume_timeslice_percent(&self, percent_1_to_100: u32) -> bool {
+        self.consume_timeslice_shared(percent_1_to_100)
+    }
+}
+
+/// Execute a `#[rustler::nif]` body directly on `CoreBifEnv` (`run_core_nif_with_host_ops`
 /// for `Normal`, `run_dirty_core_nif` for `DirtyCpu`/`DirtyIo`).
 #[doc(hidden)]
 pub fn invoke_core_nif_on_env<'ctx, 'call, 'vm, F>(
@@ -313,40 +489,48 @@ where
     F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
 {
     let res_key = env.resources.table_id();
-    let vm_opt = lookup_attached_vm_state(res_key);
+    let vm_opt = match lookup_attached_vm_for_call(res_key, module) {
+        CallVmAdmission::Admitted(vm_state) => Some(vm_state),
+        CallVmAdmission::NotLoaded => {
+            let not_loaded = RawWord::atom(env.atoms.intern("nif_not_loaded"));
+            return raise_cold_raw(ExcClass::Error, not_loaded);
+        }
+        CallVmAdmission::Standalone => None,
+    };
 
-    if let Some(ref vm_state) = vm_opt
-        && vm_state
-            .domain
-            .committed_module_generation(module)
-            .is_none()
-    {
-        let not_loaded = RawWord::atom(env.atoms.intern("nif_not_loaded"));
-        return raise_cold_raw(ExcClass::Error, not_loaded);
-    }
-
-    let domain = match &vm_opt {
-        Some(vm_state) => Arc::clone(&vm_state.domain),
-        None => standalone_domain_for_env(env),
+    let standalone_domain;
+    let domain: &Arc<CoreResourceDomain> = match &vm_opt {
+        Some(vm_state) => &vm_state.domain,
+        None => {
+            standalone_domain = standalone_domain_for_env(env);
+            &standalone_domain
+        }
     };
 
     let mut raised_out = None;
     let ret = match schedule {
         SchedulerFlags::Normal => match &vm_opt {
             Some(vm_state) => {
-                let mut host = VmProcessHost::new(vm_state, env.self_pid);
-                run_core_nif_with_exception(
+                let host = VmProcessHost::new(vm_state, env.self_pid);
+                run_core_nif_with_host_ops(
                     env.ctx,
-                    &domain,
-                    Some(&mut host),
+                    domain,
+                    host.caller_pid,
+                    Some(&host),
                     args,
                     &mut raised_out,
                     nif_fn,
                 )
             }
-            None => {
-                run_core_nif_with_exception(env.ctx, &domain, None, args, &mut raised_out, nif_fn)
-            }
+            None => run_core_nif_with_host_ops(
+                env.ctx,
+                domain,
+                None,
+                None,
+                args,
+                &mut raised_out,
+                nif_fn,
+            ),
         },
         SchedulerFlags::DirtyCpu | SchedulerFlags::DirtyIo => match &vm_opt {
             // The caller parks while its job runs off the scheduler, and the stub
@@ -375,7 +559,7 @@ where
                     let _ = spawn_dirty_core_nif(
                         schedule,
                         env.ctx,
-                        &domain,
+                        domain,
                         Some(caller),
                         args,
                         nif_fn,
@@ -385,7 +569,7 @@ where
                 };
                 match resume_dirty_core_nif_on_caller(
                     env.ctx,
-                    &domain,
+                    domain,
                     true,
                     outcome,
                     &mut raised_out,
@@ -406,7 +590,7 @@ where
                         caller_alive_on_resume: true,
                     },
                     env.ctx,
-                    &domain,
+                    domain,
                     args,
                     &mut raised_out,
                     nif_fn,
@@ -454,10 +638,9 @@ struct AttachedCoreRustlerVm {
 
 impl Drop for AttachedCoreRustlerVm {
     fn drop(&mut self) {
-        ATTACHED_VM_HOSTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.resources_key);
+        let mut map = ATTACHED_VM_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.resources_key);
+        ATTACH_GENERATION.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -599,10 +782,10 @@ fn attach_core_rustler_vm_impl(
         callbacks,
         dirty_calls: Mutex::new(HashMap::new()),
     });
-    ATTACHED_VM_HOSTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(resources_key, Arc::downgrade(&state));
+    let mut map = ATTACHED_VM_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(resources_key, Arc::downgrade(&state));
+    ATTACH_GENERATION.fetch_add(1, Ordering::AcqRel);
+    drop(map);
 
     Box::new(AttachedCoreRustlerVm {
         resources_key,
@@ -621,4 +804,229 @@ fn attach_core_rustler_vm_impl(
 #[doc(hidden)]
 pub fn retain_rustler_runtime_adapter() {
     let _ = core::hint::black_box(attach_core_rustler_vm_impl as *const ());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core_rustler::runtime::{
+        CoreModuleNifLoader, SimpleCoreProcessHost, with_core_resource_domain,
+    };
+    use crate::{Resource, ResourceArc};
+    use dreamvm_core_bif::compat_v1_shim::{
+        BifColdOutcome, CompatExceptionReason, take_pending_cold_outcome,
+    };
+    use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
+    use dreamvm_core_heap::ets::EtsRegistry;
+    use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
+    use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+
+    fn test_callbacks(
+        atoms: Arc<AtomTable>,
+        resources: SharedColdResourceTable,
+    ) -> CoreVmRustlerCallbacks {
+        CoreVmRustlerCallbacks {
+            atoms,
+            nodes: Arc::new(NodeIdentityTable::new()),
+            resources,
+            is_alive: Arc::new(|_| true),
+            whereis: Arc::new(|_| None),
+            send_slab: Arc::new(|_, _| true),
+            dirty_done: Arc::new(|_| true),
+            active_export: Arc::new(|_, _, _| false),
+            make_export_stub: Arc::new(|_, _, _| {}),
+            local_node: Arc::new(|| "nonode@nohost".to_owned()),
+        }
+    }
+
+    fn run_nif_via_private(
+        owner: &mut RegionOwner,
+        atoms: &AtomTable,
+        resources: &SharedColdResourceTable,
+        module: &'static str,
+        args: &[RawWord],
+        body: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
+    ) -> Result<RawWord, BifErr> {
+        let ets = EtsRegistry::new();
+        let persistent_terms = CorePersistentTermTable::new();
+        let mut out = Err(BifErr::BadArg);
+        let _ = owner.with_bif_ctx(|ctx| {
+            let mut core_env = CoreBifEnv {
+                ctx,
+                self_pid: RawWord::pid(1, 0),
+                atoms,
+                ets: &ets,
+                resources,
+                persistent_terms: &persistent_terms,
+                schedulers: 1,
+                bad_culprit: RawWord::nil(),
+            };
+            let bif_args: Vec<BifVal<'_>> = args
+                .iter()
+                .map(|&w| BifVal::from_raw_unchecked_call(w))
+                .collect();
+            let ret = invoke_core_nif_on_env(
+                &mut core_env,
+                &bif_args,
+                SchedulerFlags::Normal,
+                module,
+                "test_native_impl",
+                body,
+            );
+            out = ret.into_result().map(BifVal::raw);
+        });
+        out
+    }
+
+    fn assert_cold_exception_atom(atoms: &AtomTable, expected: &str) {
+        let pending = take_pending_cold_outcome().expect("pending cold exception");
+        match *pending {
+            BifColdOutcome::Exception {
+                reason_detached_or_raw: CompatExceptionReason::Raw(raw),
+                ..
+            } => {
+                let atom_id = raw.as_atom().expect("atom reason");
+                assert_eq!(atoms.resolve(atom_id).as_deref(), Some(expected));
+            }
+            _ => panic!("expected raw cold exception `{expected}`"),
+        }
+    }
+
+    #[test]
+    fn tls_call_cache_hits_rejects_unloaded_and_drops_domain_cleanly() {
+        static TEST_MOD: &str = "Elixir.TlsCacheTestMod";
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = SharedColdResourceTable::new();
+        let res_key = resources.table_id();
+
+        let lease = attach_core_rustler_vm_impl(
+            res_key,
+            test_callbacks(Arc::clone(&atoms), resources.clone()),
+        );
+        let vm_state = lookup_attached_vm_state(res_key).expect("attached vm registered");
+        let domain_weak = Arc::downgrade(&vm_state.domain);
+        let state_weak = Arc::downgrade(&vm_state);
+
+        let mut owner = RegionOwner::with_capacity(2048, 64);
+
+        // Before module load, `invoke_core_nif_on_env` raises `nif_not_loaded`.
+        let ret = run_nif_via_private(&mut owner, &atoms, &resources, TEST_MOD, &[], |env, _| {
+            Ok(42_i64.encode(env))
+        });
+        assert!(ret.is_err());
+        assert_cold_exception_atom(&atoms, "nif_not_loaded");
+
+        // Commit `TEST_MOD` via `CoreModuleNifLoader`.
+        let mut host = SimpleCoreProcessHost::new(Arc::clone(&vm_state.domain), None, 4_000);
+        let epoch_before = vm_state.domain.module_epoch();
+        let load_gen = CoreModuleNifLoader::new(TEST_MOD)
+            .run_on_load(
+                &vm_state.domain,
+                &mut host,
+                #[allow(clippy::redundant_closure)]
+                |env| Term::list_new_empty(env),
+                |_, _| true,
+            )
+            .expect("on_load commits");
+        assert_eq!(load_gen, 1);
+        let epoch_after = vm_state.domain.module_epoch();
+        assert!(epoch_after > epoch_before);
+        drop(host);
+
+        // First call populates the TLS cache; subsequent calls hit it lock-free.
+        for i in 0..8_i64 {
+            let ret = run_nif_via_private(
+                &mut owner,
+                &atoms,
+                &resources,
+                TEST_MOD,
+                &[RawWord::small(i)],
+                |env, args| {
+                    let x: i64 = args[0].decode()?;
+                    Ok((x + 10).encode(env))
+                },
+            )
+            .expect("admitted call succeeds");
+            assert_eq!(ret.as_small(), Some(i + 10));
+        }
+
+        NIF_CALL_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            assert_eq!(cache.resources_key, res_key);
+            assert_eq!(cache.verified_mod_ptr, TEST_MOD.as_ptr() as usize);
+            assert_eq!(cache.verified_mod_len, TEST_MOD.len());
+            assert_eq!(cache.verified_mod_epoch, epoch_after);
+        });
+
+        // Deactivating the module bumps `module_epoch` and immediately rejects calls.
+        assert!(vm_state.domain.deactivate_module(TEST_MOD));
+        assert!(vm_state.domain.module_epoch() > epoch_after);
+        let ret = run_nif_via_private(&mut owner, &atoms, &resources, TEST_MOD, &[], |env, _| {
+            Ok(99_i64.encode(env))
+        });
+        assert!(ret.is_err());
+        assert_cold_exception_atom(&atoms, "nif_not_loaded");
+
+        // Dropping the lease + local `Arc` MUST leave zero strong references in TLS!
+        drop(vm_state);
+        drop(lease);
+        assert_eq!(
+            state_weak.strong_count(),
+            0,
+            "TLS cache must not retain strong Arc<AttachedCoreVmState>"
+        );
+        assert_eq!(
+            domain_weak.strong_count(),
+            0,
+            "TLS domain slot must not retain strong Arc<CoreResourceDomain>"
+        );
+    }
+
+    struct NestedRes(u64);
+    impl Resource for NestedRes {}
+
+    #[test]
+    fn nested_domains_restore_outer_weak_and_release_both_on_drop() {
+        let dom_a = CoreResourceDomain::with_bootstrap_atoms();
+        let dom_b = CoreResourceDomain::with_bootstrap_atoms();
+        dom_a.register_resource_type::<NestedRes>();
+        dom_b.register_resource_type::<NestedRes>();
+
+        let weak_a = Arc::downgrade(&dom_a);
+        let weak_b = Arc::downgrade(&dom_b);
+
+        with_core_resource_domain(&dom_a, || {
+            let r1 = ResourceArc::new(NestedRes(1));
+            assert_eq!(*r1, NestedRes(1));
+            assert_eq!(r1.cold.domain_id, dom_a.domain_id());
+
+            with_core_resource_domain(&dom_b, || {
+                let r2 = ResourceArc::new(NestedRes(2));
+                assert_eq!(*r2, NestedRes(2));
+                assert_eq!(r2.cold.domain_id, dom_b.domain_id());
+            });
+
+            // Outer domain must still be active and resolvable after nested exit.
+            let r3 = ResourceArc::new(NestedRes(3));
+            assert_eq!(*r3, NestedRes(3));
+            assert_eq!(r3.cold.domain_id, dom_a.domain_id());
+        });
+
+        drop(dom_a);
+        drop(dom_b);
+        assert_eq!(weak_a.strong_count(), 0);
+        assert_eq!(weak_b.strong_count(), 0);
+    }
+
+    impl PartialEq for NestedRes {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+
+    impl core::fmt::Debug for NestedRes {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_tuple("NestedRes").field(&self.0).finish()
+        }
+    }
 }

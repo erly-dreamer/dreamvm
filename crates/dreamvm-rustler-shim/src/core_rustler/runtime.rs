@@ -5,7 +5,7 @@ use core::any::{Any, TypeId};
 use core::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrd};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, Weak};
 
 use dreamvm_core_bif::nif_rustler_bridge::{
@@ -28,37 +28,104 @@ static NEXT_CORE_MONITOR_ID: AtomicU64 = AtomicU64::new(1);
 static PROBE_DOMAIN: LazyLock<Arc<CoreResourceDomain>> =
     LazyLock::new(CoreResourceDomain::with_bootstrap_atoms);
 
+const TYPE_CACHE_SLOTS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct TypeInstanceCacheEntry {
+    domain_id: u64,
+    type_epoch: u64,
+    type_id: Option<TypeId>,
+    type_instance: u64,
+}
+
+impl TypeInstanceCacheEntry {
+    const EMPTY: Self = Self {
+        domain_id: 0,
+        type_epoch: 0,
+        type_id: None,
+        type_instance: 0,
+    };
+}
+
 std::thread_local! {
-    static ACTIVE_RESOURCE_DOMAIN: RefCell<Option<Arc<CoreResourceDomain>>> = const { RefCell::new(None) };
+    static ACTIVE_DOMAIN_ID: Cell<u64> = const { Cell::new(0) };
+    static CACHED_DOMAIN_ID: Cell<u64> = const { Cell::new(0) };
+    static CACHED_DOMAIN_WEAK: RefCell<Weak<CoreResourceDomain>> = const { RefCell::new(Weak::new()) };
+    static TYPE_INSTANCE_CACHE: [Cell<TypeInstanceCacheEntry>; TYPE_CACHE_SLOTS] = const {
+        [
+            Cell::new(TypeInstanceCacheEntry::EMPTY),
+            Cell::new(TypeInstanceCacheEntry::EMPTY),
+            Cell::new(TypeInstanceCacheEntry::EMPTY),
+            Cell::new(TypeInstanceCacheEntry::EMPTY),
+        ]
+    };
     static RESOURCE_CALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(crate) fn current_core_resource_domain() -> Option<Arc<CoreResourceDomain>> {
-    ACTIVE_RESOURCE_DOMAIN.with(|slot| slot.borrow().clone())
+    let active_id = ACTIVE_DOMAIN_ID.with(Cell::get);
+    if active_id == 0 || CACHED_DOMAIN_ID.with(Cell::get) != active_id {
+        return None;
+    }
+    CACHED_DOMAIN_WEAK.with(|slot| slot.borrow().upgrade())
 }
 
 pub(crate) fn in_core_resource_callback() -> bool {
     RESOURCE_CALLBACK_DEPTH.with(|d| d.get() != 0)
 }
 
-struct DomainScopeGuard(Option<Arc<CoreResourceDomain>>);
+struct DomainScopeGuard {
+    prev_active: u64,
+    restore_cached: Option<(u64, Weak<CoreResourceDomain>)>,
+}
 
 impl Drop for DomainScopeGuard {
+    #[inline]
     fn drop(&mut self) {
-        let prev = self.0.take();
-        ACTIVE_RESOURCE_DOMAIN.with(|slot| {
-            *slot.borrow_mut() = prev;
-        });
+        ACTIVE_DOMAIN_ID.with(|cell| cell.set(self.prev_active));
+        if let Some((prev_id, prev_weak)) = self.restore_cached.take() {
+            CACHED_DOMAIN_ID.with(|cell| cell.set(prev_id));
+            CACHED_DOMAIN_WEAK.with(|slot| {
+                *slot.borrow_mut() = prev_weak;
+            });
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn install_cached_domain_weak(
+    id: u64,
+    domain: &Arc<CoreResourceDomain>,
+    prev_active: u64,
+) -> Option<(u64, Weak<CoreResourceDomain>)> {
+    let prev_cached_id = CACHED_DOMAIN_ID.with(|cell| cell.replace(id));
+    let prev_weak = CACHED_DOMAIN_WEAK
+        .with(|slot| core::mem::replace(&mut *slot.borrow_mut(), Arc::downgrade(domain)));
+    if prev_active != 0 {
+        Some((prev_cached_id, prev_weak))
+    } else {
+        None
     }
 }
 
 /// Install `domain` as the active [`CoreResourceDomain`] on the current thread for `body`.
+#[inline]
 pub fn with_core_resource_domain<R>(
     domain: &Arc<CoreResourceDomain>,
     body: impl FnOnce() -> R,
 ) -> R {
-    let prev = ACTIVE_RESOURCE_DOMAIN.with(|slot| slot.borrow_mut().replace(Arc::clone(domain)));
-    let _guard = DomainScopeGuard(prev);
+    let id = domain.domain_id;
+    let prev_active = ACTIVE_DOMAIN_ID.with(|cell| cell.replace(id));
+    let restore_cached = if CACHED_DOMAIN_ID.with(Cell::get) == id {
+        None
+    } else {
+        install_cached_domain_weak(id, domain, prev_active)
+    };
+    let _guard = DomainScopeGuard {
+        prev_active,
+        restore_cached,
+    };
     body()
 }
 
@@ -194,6 +261,9 @@ pub struct CoreResourceDomain {
     pub atoms: Arc<AtomTable>,
     /// Underlying generational `SharedColdResourceTable` (`HDR_COLD_HANDLE`).
     pub table: Arc<SharedColdResourceTable>,
+    module_epoch: AtomicU64,
+    type_epoch: AtomicU64,
+    pending_callback_count: AtomicUsize,
     registered_types: RwLock<HashMap<TypeId, RegisteredTypeMeta>>,
     activated_modules: RwLock<HashMap<String, u64>>,
     live_pids: RwLock<HashSet<RawWord>>,
@@ -213,6 +283,9 @@ impl CoreResourceDomain {
             domain_id: NEXT_CORE_DOMAIN_ID.fetch_add(1, AtomicOrd::Relaxed),
             atoms,
             table,
+            module_epoch: AtomicU64::new(1),
+            type_epoch: AtomicU64::new(1),
+            pending_callback_count: AtomicUsize::new(0),
             registered_types: RwLock::new(HashMap::new()),
             activated_modules: RwLock::new(HashMap::new()),
             live_pids: RwLock::new(HashSet::new()),
@@ -240,23 +313,115 @@ impl CoreResourceDomain {
         self.domain_id
     }
 
+    /// Monotonic epoch incremented whenever committed module activations change.
+    #[inline(always)]
+    pub fn module_epoch(&self) -> u64 {
+        self.module_epoch.load(AtomicOrd::Acquire)
+    }
+
+    #[inline(always)]
+    fn type_epoch(&self) -> u64 {
+        self.type_epoch.load(AtomicOrd::Acquire)
+    }
+
     /// Directly commit resource type `T` (convenience helper for tests without `init!`).
     pub fn register_resource_type<T: Resource>(&self) {
         let meta = RegisteredTypeMeta::of::<T>();
-        self.registered_types
+        let mut reg = self
+            .registered_types
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(meta.type_id, meta);
+            .unwrap_or_else(|e| e.into_inner());
+        reg.insert(meta.type_id, meta);
+        self.type_epoch.fetch_add(1, AtomicOrd::AcqRel);
     }
 
     /// Whether `resource` was made by the registration of its type that is current
     /// in this domain.
+    #[inline]
     pub(crate) fn is_current_type_instance(&self, resource: &CoreErasedResource) -> bool {
-        self.registered_types
+        let epoch = self.type_epoch();
+        let slot_idx = (resource.type_instance as usize) & (TYPE_CACHE_SLOTS - 1);
+        let hit = TYPE_INSTANCE_CACHE.with(|slots| {
+            let entry = slots[slot_idx].get();
+            entry.domain_id == self.domain_id
+                && entry.type_epoch == epoch
+                && entry.type_instance == resource.type_instance
+                && entry.type_id == Some(resource.type_id)
+        });
+        if hit {
+            return true;
+        }
+        self.is_current_type_instance_slow(resource, epoch, slot_idx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_current_type_instance_slow(
+        &self,
+        resource: &CoreErasedResource,
+        epoch_before: u64,
+        slot_idx: usize,
+    ) -> bool {
+        let current = self
+            .registered_types
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&resource.type_id)
-            .is_some_and(|meta| meta.instance == resource.type_instance)
+            .is_some_and(|meta| meta.instance == resource.type_instance);
+        if current {
+            TYPE_INSTANCE_CACHE.with(|slots| {
+                slots[slot_idx].set(TypeInstanceCacheEntry {
+                    domain_id: self.domain_id,
+                    type_epoch: epoch_before,
+                    type_id: Some(resource.type_id),
+                    type_instance: resource.type_instance,
+                });
+            });
+        }
+        current
+    }
+
+    #[inline]
+    fn lookup_type_instance<T: Resource>(&self) -> Option<u64> {
+        let epoch = self.type_epoch();
+        let tid = TypeId::of::<T>();
+        let cached = TYPE_INSTANCE_CACHE.with(|slots| {
+            for slot in slots {
+                let entry = slot.get();
+                if entry.domain_id == self.domain_id
+                    && entry.type_epoch == epoch
+                    && entry.type_id == Some(tid)
+                {
+                    return Some(entry.type_instance);
+                }
+            }
+            None
+        });
+        if cached.is_some() {
+            return cached;
+        }
+        self.lookup_type_instance_slow(tid, epoch)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_type_instance_slow(&self, tid: TypeId, epoch_before: u64) -> Option<u64> {
+        let instance = self
+            .registered_types
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tid)
+            .map(|meta| meta.instance)?;
+        let slot_idx = (instance as usize) & (TYPE_CACHE_SLOTS - 1);
+        TYPE_INSTANCE_CACHE.with(|slots| {
+            slots[slot_idx].set(TypeInstanceCacheEntry {
+                domain_id: self.domain_id,
+                type_epoch: epoch_before,
+                type_id: Some(tid),
+                type_instance: instance,
+            });
+        });
+        Some(instance)
     }
 
     /// Return `true` when resource type `T` has been committed in this domain.
@@ -274,6 +439,22 @@ impl CoreResourceDomain {
             .unwrap_or_else(|e| e.into_inner())
             .get(module)
             .copied()
+    }
+
+    /// Remove `module` from the committed module table and bump [`Self::module_epoch`].
+    ///
+    /// Returns `true` when `module` was previously committed.
+    pub fn deactivate_module(&self, module: &str) -> bool {
+        let mut mods = self
+            .activated_modules
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if mods.remove(module).is_some() {
+            self.module_epoch.fetch_add(1, AtomicOrd::AcqRel);
+            true
+        } else {
+            false
+        }
     }
 
     /// Mark `pid_raw` as a live process in this domain and return its [`LocalPid`].
@@ -324,13 +505,9 @@ impl CoreResourceDomain {
     }
 
     /// Return `true` when any resource callbacks or table finalizers are queued.
+    #[inline(always)]
     pub fn has_pending_callbacks(&self) -> bool {
-        self.table.pending_count() > 0
-            || !self
-                .pending_callbacks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
+        self.table.pending_count() > 0 || self.pending_callback_count.load(AtomicOrd::Acquire) > 0
     }
 
     /// Take all messages sent from resource callbacks when using the default outbox.
@@ -425,6 +602,7 @@ impl CoreResourceDomain {
             .pending_callbacks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut pushed = 0usize;
         for entry in fired {
             // OTP's `erts_fire_nif_monitor` (`erl_nif.c`) runs `down` only while the resource's
             // reference count is above zero; a resource whose last term and holder are gone is
@@ -439,28 +617,26 @@ impl CoreResourceDomain {
                     pid: dead_pid.clone(),
                     monitor: entry.monitor,
                 });
+                pushed += 1;
             }
+        }
+        if pushed > 0 {
+            self.pending_callback_count
+                .fetch_add(pushed, AtomicOrd::Release);
         }
     }
 
     pub(crate) fn alloc_resource_arc<T: Resource>(self: &Arc<Self>, data: T) -> ResourceArc<T> {
-        let type_instance = self
-            .registered_types
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&TypeId::of::<T>())
-            .map(|meta| meta.instance)
-            .unwrap_or_else(|| {
-                panic!(
-                    "ResourceArc::new requires `{}` to be registered in CoreResourceDomain",
-                    core::any::type_name::<T>()
-                )
-            });
-        let typed = Arc::new(CoreResHolder {
+        let type_instance = self.lookup_type_instance::<T>().unwrap_or_else(|| {
+            panic!(
+                "ResourceArc::new requires `{}` to be registered in CoreResourceDomain",
+                core::any::type_name::<T>()
+            )
+        });
+        let dyn_holder: Arc<dyn Any + Send + Sync> = Arc::new(CoreResHolder {
             value: Some(data),
             domain: Arc::downgrade(self),
         });
-        let dyn_holder: Arc<dyn Any + Send + Sync> = Arc::clone(&typed) as _;
         let erased = Arc::new(CoreErasedResource {
             domain_id: self.domain_id,
             type_id: TypeId::of::<T>(),
@@ -468,25 +644,26 @@ impl CoreResourceDomain {
             holder: dyn_holder,
         });
         let (_id, cold) = self.table.alloc_resource_arc(erased, None);
-        ResourceArc { cold, typed }
+        ResourceArc {
+            cold,
+            _marker: core::marker::PhantomData,
+        }
     }
 
     pub(crate) fn monitor_process<T: Resource>(
         &self,
         cold: &ColdResourceArc<CoreErasedResource>,
-        typed: &Arc<CoreResHolder<T>>,
         pid: &LocalPid,
     ) -> Option<Monitor> {
         if !T::IMPLEMENTS_DOWN || pid.domain_id != self.domain_id || !self.is_pid_alive(pid.raw) {
             return None;
         }
-        self.monitor_process_checked::<T>(cold, typed, pid)
+        self.monitor_process_checked::<T>(cold, pid)
     }
 
     pub(crate) fn monitor_process_checked<T: Resource>(
         &self,
         cold: &ColdResourceArc<CoreErasedResource>,
-        typed: &Arc<CoreResHolder<T>>,
         pid: &LocalPid,
     ) -> Option<Monitor> {
         let handle = cold.handle()?;
@@ -503,7 +680,7 @@ impl CoreResourceDomain {
             return None;
         }
         let monitor = Monitor { id: mon_id, handle };
-        let weak_any: Weak<dyn Any + Send + Sync> = Arc::downgrade(typed) as _;
+        let weak_any = Arc::downgrade(&cold.holder);
         self.monitors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -542,17 +719,22 @@ impl CoreResourceDomain {
     }
 
     fn enqueue_destructor(&self, dtor: Box<dyn FnOnce(Env<'_>) + Send>) {
-        self.pending_callbacks
+        let mut queue = self
+            .pending_callbacks
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(PendingCoreResourceCallback::Destructor(dtor));
+            .unwrap_or_else(|e| e.into_inner());
+        queue.push_back(PendingCoreResourceCallback::Destructor(dtor));
+        self.pending_callback_count.fetch_add(1, AtomicOrd::Release);
     }
 
     fn pop_pending_callback(&self) -> Option<PendingCoreResourceCallback> {
-        self.pending_callbacks
+        let mut queue = self
+            .pending_callbacks
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
+            .unwrap_or_else(|e| e.into_inner());
+        let cb = queue.pop_front()?;
+        self.pending_callback_count.fetch_sub(1, AtomicOrd::AcqRel);
+        Some(cb)
     }
 
     /// Iteratively drain all retired resources in `SharedColdResourceTable` and execute
@@ -595,14 +777,15 @@ impl CoreResourceDomain {
                                     bridge: &holder,
                                     atoms: &self.atoms,
                                     arc_pins: CoreArcPinArena::new(),
-                                    ctx: RefCell::new(CoreCallContext {
+                                    ctx: CoreCallContext {
                                         domain_id: self.domain_id,
                                         caller_pid: None,
                                         is_dirty: false,
                                         domain: Some(self.as_ref()),
                                         host: None,
                                         staging: None,
-                                    }),
+                                    },
+                                    _brand: core::marker::PhantomData,
                                 };
                                 let env = Env(&frame);
                                 match cb {
@@ -763,6 +946,7 @@ impl CoreProcessHost for SimpleCoreProcessHost {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct CoreResourceStagingTx {
     staged: HashMap<TypeId, RegisteredTypeMeta>,
 }
@@ -791,7 +975,7 @@ pub(crate) struct CoreCallContext<'a> {
     pub(crate) is_dirty: bool,
     pub(crate) domain: Option<&'a CoreResourceDomain>,
     pub(crate) host: Option<&'a dyn CoreHostOps>,
-    pub(crate) staging: Option<CoreResourceStagingTx>,
+    pub(crate) staging: Option<RefCell<CoreResourceStagingTx>>,
 }
 
 // ============================================================================
@@ -882,19 +1066,24 @@ impl CoreModuleNifLoader {
                             bridge: &holder,
                             atoms: &domain.atoms,
                             arc_pins: CoreArcPinArena::new(),
-                            ctx: RefCell::new(CoreCallContext {
+                            ctx: CoreCallContext {
                                 domain_id: domain.domain_id,
                                 caller_pid,
                                 is_dirty: false,
                                 domain: Some(domain.as_ref()),
                                 host: Some(host_ops),
-                                staging: Some(tx),
-                            }),
+                                staging: Some(RefCell::new(tx)),
+                            },
+                            _brand: core::marker::PhantomData,
                         };
                         let env = Env(&frame);
                         let info = load_info_builder(env);
                         let accepted = load(env, info);
-                        committed_tx = frame.ctx.borrow_mut().staging.take();
+                        committed_tx = frame
+                            .ctx
+                            .staging
+                            .as_ref()
+                            .map(|s| core::mem::take(&mut *s.borrow_mut()));
                         accepted
                     })
                 })
@@ -911,7 +1100,9 @@ impl CoreModuleNifLoader {
             return Err(CoreOnLoadRejection::ReturnedFalse);
         }
 
-        if let Some(final_tx) = committed_tx {
+        if let Some(final_tx) = committed_tx
+            && !final_tx.staged.is_empty()
+        {
             let mut reg = domain
                 .registered_types
                 .write()
@@ -919,6 +1110,7 @@ impl CoreModuleNifLoader {
             for (tid, meta) in final_tx.staged {
                 reg.insert(tid, meta);
             }
+            domain.type_epoch.fetch_add(1, AtomicOrd::AcqRel);
         }
         let mut mods = domain
             .activated_modules
@@ -926,6 +1118,7 @@ impl CoreModuleNifLoader {
             .unwrap_or_else(|e| e.into_inner());
         let next_gen = mods.get(&self.module).copied().unwrap_or(0) + 1;
         mods.insert(self.module, next_gen);
+        domain.module_epoch.fetch_add(1, AtomicOrd::AcqRel);
         Ok(next_gen)
     }
 }
@@ -970,12 +1163,25 @@ pub fn run_core_nif_with_exception<'call>(
     raised_out: &mut Option<RawWord>,
     nif_fn: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>>,
 ) -> BifRet<'call> {
-    *raised_out = None;
     let caller_pid = host.as_ref().and_then(|h| h.self_pid());
     let host_adapter = host.map(|h| HostRefAdapter(RefCell::new(h)));
     let host_ops: Option<&dyn CoreHostOps> = host_adapter
         .as_ref()
         .map(|adapter| adapter as &dyn CoreHostOps);
+    run_core_nif_with_host_ops(ctx, domain, caller_pid, host_ops, args, raised_out, nif_fn)
+}
+
+#[inline]
+pub(crate) fn run_core_nif_with_host_ops<'call>(
+    ctx: &mut BifCtx<'call>,
+    domain: &Arc<CoreResourceDomain>,
+    caller_pid: Option<RawWord>,
+    host_ops: Option<&dyn CoreHostOps>,
+    args: &[BifVal<'call>],
+    raised_out: &mut Option<RawWord>,
+    nif_fn: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>>,
+) -> BifRet<'call> {
+    *raised_out = None;
 
     with_core_resource_domain(domain, || {
         dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
@@ -990,20 +1196,44 @@ pub fn run_core_nif_with_exception<'call>(
                         bridge: &holder,
                         atoms: &domain.atoms,
                         arc_pins: CoreArcPinArena::new(),
-                        ctx: RefCell::new(CoreCallContext {
+                        ctx: CoreCallContext {
                             domain_id: domain.domain_id,
                             caller_pid,
                             is_dirty: false,
                             domain: Some(domain.as_ref()),
                             host: host_ops,
                             staging: None,
-                        }),
+                        },
+                        _brand: core::marker::PhantomData,
                     };
                     let env = Env(&frame);
                     // A NIF panic becomes `nif_panicked`; OTP writes no crash dump for it.
                     let _caught = CaughtDispatch::new();
-                    let res = catch_unwind(AssertUnwindSafe(|| {
-                        if args.len() <= 8 {
+                    let res = catch_unwind(AssertUnwindSafe(|| match args {
+                        [] => nif_fn(env, &[]),
+                        [a0] => nif_fn(env, &[Term { env, raw: a0.raw() }]),
+                        [a0, a1] => nif_fn(
+                            env,
+                            &[Term { env, raw: a0.raw() }, Term { env, raw: a1.raw() }],
+                        ),
+                        [a0, a1, a2] => nif_fn(
+                            env,
+                            &[
+                                Term { env, raw: a0.raw() },
+                                Term { env, raw: a1.raw() },
+                                Term { env, raw: a2.raw() },
+                            ],
+                        ),
+                        [a0, a1, a2, a3] => nif_fn(
+                            env,
+                            &[
+                                Term { env, raw: a0.raw() },
+                                Term { env, raw: a1.raw() },
+                                Term { env, raw: a2.raw() },
+                                Term { env, raw: a3.raw() },
+                            ],
+                        ),
+                        _ if args.len() <= 8 => {
                             let mut stack = [Term {
                                 env,
                                 raw: RawWord::nil(),
@@ -1013,7 +1243,8 @@ pub fn run_core_nif_with_exception<'call>(
                             }
                             let slice = stack.get(..args.len()).unwrap_or(&[]);
                             nif_fn(env, slice)
-                        } else {
+                        }
+                        _ => {
                             let vec_args: Vec<Term<'_>> =
                                 args.iter().map(|a| Term { env, raw: a.raw() }).collect();
                             nif_fn(env, &vec_args)
@@ -1300,14 +1531,15 @@ where
                         bridge: &holder,
                         atoms: &domain.atoms,
                         arc_pins: CoreArcPinArena::new(),
-                        ctx: RefCell::new(CoreCallContext {
+                        ctx: CoreCallContext {
                             domain_id: domain.domain_id,
                             caller_pid,
                             is_dirty: true,
                             domain: Some(domain.as_ref()),
                             host: None,
                             staging: None,
-                        }),
+                        },
+                        _brand: core::marker::PhantomData,
                     };
                     let env = Env(&frame);
                     let mut terms = Vec::with_capacity(arg_slabs.len());
