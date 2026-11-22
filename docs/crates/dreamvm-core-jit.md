@@ -12,35 +12,67 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
 ## Scope
 
 - **Register-pinned Cranelift compiler (`compiler`).** `JitCompiler` lowers
-  `CodeModule::insns` into System V AMD64 `extern "C"` machine code (`fn(*mut
+  whole small modules or individual BEAM functions (`compile_module` /
+  `compile_function`) into System V AMD64 `extern "C"` machine code (`fn(*mut
   ActorHot, *mut JitTurnCtx) -> RawOutcomePair` in `(rax, rdx)`), pinning
-  `young_top`, `reds`, `X[0..5]`, and XMM `FR[0..15]` in SSA registers
+  `young_top`, `y_top`, `reds`, `X[0..5]`, and XMM `FR[0..15]` in SSA registers
   (`X6..` are addressed directly in the scheduler's `XRegFile`, whose live
-  window a native cross-module call widens to the callee's registers), using
-  branchless `space_ptrs[(w & 0x18)]` direct loads across `Young`, `Old`, and
-  `Literal`, inline `i61` overflow arithmetic, inline `Young` bump allocation
-  for `Cons`/`Tuple`/`Float`, inline `MapKeyIC` field loads, inline `BsMatch`
-  (`BsStartMatch4`, `BsGetInteger2` with native `bswap`, `BsGetBinary2`),
-  closures (`BMakeFun3`, `BCallFun`), `Catch`/`Try` exception landing paths,
-  intra-module `BCallOnly` tail loops, and `DenseInt` `br_table` plus
-  `SortedWord` / `BSelectTupleArity` binary-search jump trees.
+  window a native cross-module call widens to the callee's registers). The
+  compiler uses branchless `space_ptrs[(w & 0x18)]` direct loads across
+  `Young`, `Old`, and `Literal`, local `X[0..5]` `TAG_SMALL` tracking
+  (`known_small_mask` with forward DAG meet propagation and single-compare
+  immediate `BIsEqExact`/`BIsNeExact`), intra-block verified heap slack
+  (`block_verified_slack` from `BTestHeap`/`BAllocate`) to skip redundant
+  `young_limit` checks on following `Young` bump allocations, scoped `BReturn`
+  dispatch (inline compare chains for units with up to 4 call-return sites),
+  inline `i61` overflow arithmetic (`BAdd`/`BSub`/`BMul`/`BDiv`/`BRem` plus
+  `BBsl`/`BBsr` for shifts `0..58`), inline guard and scalar BIFs (`self/0`,
+  `node/0`, `hd/1`, `tl/1`, `tuple_size/1`, `map_size/1`, `byte_size/1`,
+  `bit_size/1`, `element/2`), multi-key (`1..=8`) `BGetMapElements` (`MapKeyIC`
+  fast path and direct `rt_map_get` loop) and single-key `BPutMapExact`
+  (`rt_put_map_exact_1`), inline `BsMatch` (`BsStartMatch4` over
+  `HDR_HEAP_BIN`/`HDR_REFC_BIN`/`HDR_SUB_BIN` plus in-place `HDR_MATCH_CTX`
+  reuse, `BsGetInteger2` with native `bswap`, `BsGetBinary2` for `unit` 1 or 8
+  including `preserve_pos` tail extraction, and `BBsGetPos`/`BBsSetPos`/
+  `BBsSkipBits2`), closures (`BMakeFun3`, `BCallFun`), `Catch`/`Try` exception
+  landing paths, intra-module `BCallOnly` tail loops, and `DenseInt` `br_table`
+  plus `SortedWord` / `BSelectTupleArity` binary-search jump trees. Reductions
+  are charged at calls and loop backedges, never at `BReturn`.
 - **Zero-Stackmap Pre-Callout Sync (`helpers`).** Before invoking any
   `extern "C"` helper in `JitHelperTable` (`JIT_HELPERS`), generated code
   flushes pinned `ActorHot` fields so `collect_minor_all` inspects only safe
   Rust slices without Cranelift stackmaps or pointer-walking ABI frames.
-  Helpers signal guard failure, intra-module jumps, or turn exit using
-  `ERR_SENTINEL_TAG` (`0x7D`) values in `rax`.
+  `refresh_raw_views` grows `call_frames`/`catch_frames` slack only when
+  needed, `rt_call_ext` and `rt_call_bif_site` run cacheable `CoreBifRegistry`
+  calls (including tail-called BIFs and `save_calls` ring recording) directly
+  without `with_synced_env` and refresh `space_ptrs` only if heap backing
+  pointers moved, and helpers signal guard failure, intra-module jumps, or turn
+  exit using `ERR_SENTINEL_TAG` (`0x7D`) values in `rax`.
 - **Audited W^X native loader (`safe_loader`, [ADR 0053](../decisions/0053-execution-word-integer-native-product.md)).**
   `SealedNativeArtifact::seal_wx` (under 250 lines in `safe_loader.rs`) rejects
   empty buffers, artifacts exceeding `MAX_ARTIFACT_BYTES` (`4 MiB`), any
   external relocations, any hardware traps, and any stackmaps, copies bytes into
   anonymous `MmapMut`, transitions to `PROT_READ | PROT_EXEC` (`make_exec`)
   before any call, and bounds-checks `entry_offset` on `enter_jit_module`.
-- **Cross-module `ExportIC` native calls and lock-free `FuncJitSlot` warmup tiering (`JitEngine`).**
-  Compiles and caches `SealedNativeArtifact` instances per `mod_id`, dispatches
-  cross-module `24`-byte `ExportIC` native calls with `ModuleEpoch` hot-reload
-  invalidation, and promotes hot functions from interpreter execution via
-  lock-free `AtomicU8` `FuncJitSlot` call-count warmup thresholds.
+  Before calling `seal_wx`, `compiler.rs` filters out Cranelift's static x64
+  `idiv` trap metadata (`INTEGER_DIVISION_BY_ZERO` and `INTEGER_OVERFLOW`),
+  which are unreachable because inline `BDiv`/`BRem` guard `rhs != 0` and
+  operate on sign-extended `i61` operands; all other trap codes remain
+  fail-closed rejected.
+- **Cross-module `ExportIC` native calls, per-function compilation, and OSR (`JitEngine`, `SharedJitEngine`).**
+  Compiles and caches `SealedNativeArtifact` instances per `mod_id` for small
+  modules up to `JIT_WHOLE_MODULE_LIMIT` (`512` instructions, preserving
+  zero-frame SSA jumps across intra-module mutual recursion) and per
+  `(mod_id, func_idx)` for larger modules of any total size (`lists`, `string`,
+  `erl_eval`, `json`, `Elixir.Enum`, `Elixir.Jason.*`, and `unicode_util`),
+  dispatches cross-module `24`-byte `ExportIC` native calls with `ModuleEpoch`
+  hot-reload invalidation and intra-module cross-function calls through
+  `CodeModule::func_jit_slots`, and promotes hot units from interpreter
+  execution via lock-free `FuncJitSlot` warmup (`hotness >= 32` across function
+  entries and loop backedges) with mid-turn OSR re-entry on backward jumps.
+  A single function over `JIT_UNIT_INSN_LIMIT` (`8,192` loaded instructions)
+  stays interpreted (`admits_function` returns `false` and `compile_function`
+  returns `JitCompileError::NotAdmitted`).
   A module loaded with line-breakpoint instrumentation (`+D`, see
   `dreamvm-core-code`) is never tiered up: its `debug_line` sites make the
   `erts_internal:breakpoint/4` call in the interpreter, so it stays
@@ -48,23 +80,13 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   Likewise, no process runs JIT code while a breakpoint that acts on every
   process's calls exists (`meta`, `call_count`, or an `erts_debug:breakpoint/2`
   mark): the interpreter's call seams hit those breakpoints.
-  `SharedJitEngine` compiles a module that wins its tier-up claim on its own
-  `dream-jit` thread, never on a scheduler thread: a compile can last far
-  longer than a time slice, and every process on that scheduler, its timers
-  included, would wait for it (a `receive ... after 500` once waited five
-  seconds). Turns keep interpreting the module until its native entry is
-  published; `compiled_module_count` waits for queued compiles to finish.
-  A module over `JIT_MODULE_INSN_LIMIT` (12,000 loaded instructions) is never
-  compiled: a whole module lowers to one Cranelift function, whose compile
-  cost climbs steeply past that size, and only compiler passes and generated
-  parsers and tables such as `unicode_util` are larger. `admits` gates every
-  compile, and `get_or_compile` refuses such a module with
-  `JitCompileError::NotAdmitted`. `SharedJitEngine`'s tiered path is
-  stricter: `CodeModule::try_claim_cluster_tierup` in `dreamvm-core-code`
-  claims only a module of at most 2,048 instructions, and above 192 only
-  after four module entries per instruction, so larger modules such as
-  `lists` and `erl_eval` stay interpreted in a running VM. The curve is in
-  `docs/perf/inside-out-optimization-map.md`.
+  `SharedJitEngine` compiles every claimed module or function on its own
+  `dream-jit` background thread, never on a scheduler thread: a compile can
+  last far longer than a time slice, and every process on that scheduler, its
+  timers included, would wait for it. Turns keep interpreting until the native
+  entry pointer is published into `module_rx_entry_ptr` or
+  `func_jit_slots[func_idx].rx_entry_ptr`; `compiled_module_count` waits for
+  queued compiles to finish.
 
 ## Out of scope
 

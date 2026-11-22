@@ -49,9 +49,16 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `Insn(u64)`, `Opcode`, `Reg16` (`X`/`Y` register tags), `Op16` (`XReg`,
   `YReg`, `SmallImm14`, `LiteralIdx14`), `JumpTableDesc` (`DenseInt` O(1)
   dispatch and `SortedWord` binary search), `FunctionDesc`, `BifSiteDesc`,
-  `LambdaDesc`, `MakeFunDesc`, `TupleBuildDesc`, `UpdateRecordDesc`, 24-byte
-  `ExportIC` and `MapKeyIC` descriptors, 16-byte `BifIC` descriptors, and
-  lock-free `AtomicU8` `FuncJitSlot` warmup tiering slots.
+  `InlineBifKind` (`CodeModule::bif_inline_kinds` for inline JIT guard/scalar
+  BIF lowering), `LambdaDesc`, `MakeFunDesc`, `TupleBuildDesc`,
+  `UpdateRecordDesc`, 24-byte `ExportIC` and `MapKeyIC` descriptors, 16-byte
+  `BifIC` descriptors, and lock-free `FuncJitSlot` tiering slots (`state:
+  AtomicU8`, `hotness: AtomicU32`, `rx_entry_ptr: AtomicU64`) paired with
+  `JitTierClaim` (`WholeModule` up to `JIT_WHOLE_MODULE_INSN_LIMIT = 512`
+  instructions, or per-function `Function(usize)` up to
+  `JIT_FUNC_INSN_LIMIT = 8,192` instructions per function in modules of any
+  size once `hotness` reaches `JIT_FUNC_WARMUP_HOTNESS = 32` across function
+  entries and loop backedges).
 - **Two-generation `(curr, old, pending)` `CodeServer` with `on_load` isolation and purge.**
   Indexes modules by `u32` `mod_id` (`O(1)` lookup without `Arc` cloning on
   `ExportIC` hits), tracks global code `epoch`, isolates `pending` `on_load`
@@ -78,28 +85,21 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   the code server's `load_options`; `finish_loading/1` hands that module to the
   coordinator, which installs it without decoding it again, as OTP's prepared
   code does.
-- **Export entries and stubs.** `export_entry_active` is OTP's
-  `erts_active_export_entry` for loaded code: an export of a `curr` module, or
-  an active stub. `make_export_stub` is `erts_export_get_or_make_stub`: a stub
-  for an `M:F/A` nothing exports is staged, as OTP places it in the staging
-  export table, and the next code change (a load, `on_load` commit, delete, or
-  purge) makes it active. Loading stages a stub for each import. No entry is
-  ever removed, as in `export.c`: when a `curr` generation is replaced or
-  deleted, its exports stay entries, so a `safe` decode still names an export
-  of deleted, purged, or reloaded-without-it code. Trusted
-  `binary_to_term` decodes, including a Rustler NIF's, `erlang:make_fun/3`, and
-  a distribution message carrying the fun make stubs, and a `safe`
-  decode admits only an active entry or a public BIF, so a fresh `safe` decode
-  of a private NIF's export is `badarg` until code that names it has loaded.
+- **Export entries (`export_entry_active`).** `export_entry_active` queries
+  loaded `curr` module exports directly (`resolve_export`) rather than
+  maintaining two-phase staged and active export-stub `HashSet` clones across
+  code changes. `make_export_stub` is retained as a compatibility no-op while
+  external callers complete migration.
 - **Function breakpoints (`breakpoints`).** One record per trace session on
   each loaded function, as OTP's `GenericBp`: the `global` and `local` call
   traces with their match specifications, a `meta` trace with its tracer, and
-  the `call_count`, `call_time` and `call_memory` profiles. The legacy
-  session's record also carries `erts_debug:breakpoint/2`'s debug mark, which
-  matching skips for BIFs and a global `trace_pattern` clears. `CodeServer`
-  applies each `trace_pattern` change or debug mark to the matched functions
-  and publishes whether any breakpoint exists and whether one acts on every
-  process.
+  the `call_count`, `call_time` and `call_memory` profiles. Pausing a profile
+  updates only existing profile records rather than installing absent ones. The
+  legacy session's record also carries `erts_debug:breakpoint/2`'s debug mark,
+  which matching skips for BIFs and a global `trace_pattern` clears.
+  `CodeServer` applies each `trace_pattern` change or debug mark to the matched
+  functions and publishes whether any breakpoint exists and whether one acts on
+  every process.
 - **Fun entries.** ERTS shares one fun entry between loads of the same code,
   so a generation's funs carry the `mod_id` of the first generation of their
   module published with the same `uniq` (MD5), `CodeModule::fun_entry_id`.
