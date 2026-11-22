@@ -6681,6 +6681,10 @@ impl JitEngine {
                 } else {
                     actor.exec.heap.young_alloc_limit() as u32
                 };
+                actor.hot.y_top = match &actor.exec.home {
+                    ExecutionHome::Beam(b) => b.saved_words.len() as u32,
+                    _ => 0,
+                };
 
                 let raw_pair = {
                     let mut ctx = JitTurnCtx::new(JitRustEnv {
