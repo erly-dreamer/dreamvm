@@ -462,9 +462,50 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(accepta
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 
+[profile.dev.build-override]
+opt-level = 2
+
 # Exercise the interpreter with optimization while retaining runtime invariant
-# and arithmetic checks. Workload deadlines and oracle comparisons stay intact.
+# and arithmetic checks on all dreamvm-* and erly-* crates. Line-table split
+# debuginfo preserves file:line backtraces while cutting test link I/O ~4x.
 [profile.test]
 opt-level = 1
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
 debug-assertions = true
 overflow-checks = true
+
+[profile.test.build-override]
+opt-level = 2
+
+# Optimize pure-compute third-party compiler, regalloc, crypto, compression,
+# and regex dependencies in test builds while keeping 100% of dreamvm-* and
+# erly-* crates under debug-assertions and overflow-checks.
+[profile.test.package.cranelift-codegen]
+opt-level = 2
+[profile.test.package.cranelift-frontend]
+opt-level = 2
+[profile.test.package.regalloc2]
+opt-level = 2
+[profile.test.package.ring]
+opt-level = 2
+[profile.test.package.rsa]
+opt-level = 2
+[profile.test.package.p256]
+opt-level = 2
+[profile.test.package.p384]
+opt-level = 2
+[profile.test.package.p521]
+opt-level = 2
+[profile.test.package.k256]
+opt-level = 2
+[profile.test.package.sha2]
+opt-level = 2
+[profile.test.package.sha3]
+opt-level = 2
+[profile.test.package.flate2]
+opt-level = 2
+[profile.test.package.zstd]
+opt-level = 2
+[profile.test.package.fancy-regex]
+opt-level = 2
