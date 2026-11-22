@@ -26,6 +26,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-11
 
+- [Post-Wave-6 inside-out runtime qualification, 2026-11-22](post-wave6-inside-out-qualification-2026-11-22.md)
 - [Time slice at OTP's 4,000 reductions, 2026-11-21](context-reds-4000-2026-11-21.md)
 - [Cold-handle custody instruction counts, 2026-11-21](cold-handle-custody-2026-11-21.md)
 - [NIF sends in signal order, hot BIF path cost, 2026-11-21](nif-send-order-2026-11-21.md)

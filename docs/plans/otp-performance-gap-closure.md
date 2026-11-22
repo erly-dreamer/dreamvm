@@ -27,78 +27,69 @@ ERTS quantity, normalize that test to assert the behavioral invariant
 ([test-discipline.md](../stewardship/test-discipline.md)) in the same batch that
 simplifies or optimizes the runtime.
 
-## Inside-out execution sequence (`Ring 0` through `Ring 5`)
+## Inside-out execution standing and next `Pass 3` queue (`Ring 0` through `Ring 5`)
 
-All 20 legacy C1/C3 runtime crates and `dreamvm-boot-image` are retired. Rather
-than redesigning outer layers around inner-layer bottlenecks, work proceeds
-strictly inside-out from `Ring 0` to `Ring 5`, combining ERTS-costume removal
-with the traced `P1` through `P12` safe-Rust (`#![forbid(unsafe_code)]`) cuts in
-[inside-out-optimization-map.md](../perf/inside-out-optimization-map.md):
+All 20 legacy C1/C3 runtime crates, `dreamvm-boot-image`, and the post-cutover
+ERTS internal mirrors (`otp_atoms.rs`, `60`-bit `TAG_SMALL` clamps, `OtpExtent`,
+`PaidWork`, `pdict_words`, `term_to_binary_units`, `stops_before_bif_body`, and
+`ets_tree`'s C AVL static stack) are deleted. The initial `P1` through `P12`
+safe-Rust (`#![forbid(unsafe_code)]`) cuts are integrated and qualified in
+[post-wave6-inside-out-qualification-2026-11-22.md](../perf/runs/post-wave6-inside-out-qualification-2026-11-22.md),
+cutting the `dreamvm` release binary by `54.9%` (`100.84 MiB`, `.text`
+`23.29 MiB`), dropping the 37-probe opcode geometric mean to `667.4`
+instructions/iteration (`-53.1%` vs Wave 5, `-73.8%` vs C1/C3), flattening
+multi-scheduler daemon `pingpong` and `mixed` from `+S1` to `+S4` (`3.50x` and
+`3.45x` OTP), and qualifying `tailchain` (`0.87x` wall), `ring` (`1.26x` wall),
+`1,000`-worker density (`2.100 KiB`, `0.66x` OTP), `socket_recv_binary` (`0.84x`
+cyc), `zlib_codec` (`1.43x` ins), `crypto_hash` (`1.28x` cyc), `jiffy_encode` /
+`jiffy_decode` (`1.56x` / `1.16x` ins), `zstd_rt` (`0.57x` ins), small and
+`256 KiB` fragmented distribution (`1.21x` and `1.49x` OTP), and Phoenix
+LiveView `fanout` (`0.77x`, `1.04x`, and `0.78x` OTP at `+S1`, `+S4`, and `+S32`
+with `0` errors).
 
-1. **`Ring 0` (`dreamvm-core-word`, `dreamvm-core-heap` - `P1`, `P5`, `P7`, `P10`):**
-   - Restore native 61-bit signed `TAG_SMALL` (`-(1 << 60)..=(1 << 60) - 1`) and
-     compact DREAM bootstrap atoms (deleting `otp_atoms.rs`).
-   - Delete shadow ERTS word-size accounting (`OtpExtent`, `LayoutRecount`,
-     `place_message_as_otp`, `S_REDZONE`, `S_RESERVED`, fake `persistent_term`
-     C-table bytes) in favor of truthful `RegionOwner` and `OriginAlloc`
-     physical word/byte accounting.
-   - Restore the zero-transcode 32-way bitmap `HDR_HAMT_NODE` with zero-alloc
-     `HDR_HEAP_BIN` key hashing, stack `[RawWord; 33]` path copies, and stack
-     `[RawWord; 32]` single-sort `FlatMap` construction (`P1`).
-   - Replace `ColdCustodyTable`'s SipHash `HashMap` with flat zero-hash custody.
-   - Make `spare_young` and `MailboxQueue` lazy and shrink unhinted initial
-     `young` to `64` words (`P5` `100K` density); pass `&mut [&mut [RawWord]]`
-     root slices in place to `collect_minor` with `young_stack_watermark` and
-     generational nursery headroom (`P7`); add in-place scalar `BigInt * u64`
-     and Karatsuba multiplication (`P10`).
-2. **`Ring 1` (`dreamvm-core-code`, `dreamvm-core-jit`, `dreamvm-core-exec` - `P4`, `P6`, `P12`):**
-   - Delete `small_result_out_of_range` (`tailchain` recovery), per-`BReturn`
-     `FCALLS` checks (`fib` and `mutual` recovery), `emit_stack_words`,
-     `stops_before_bif_body`, per-callout `refresh_raw_views` dummy resizing,
-     `staged_export_stubs`, and `pdict_words`.
-   - Lift the `2,048`-instruction production JIT cap by compiling per BEAM
-     function (`FuncJitSlot`) on the background `dream-jit` thread with `calls +
-     backedges` hotness and loop-backedge OSR entry so `lists`, `string`,
-     `erl_eval`, `json`, `Elixir.Enum`, `Elixir.Jason.*`, and `Elixir.Plug.Conn`
-     execute natively.
-   - Support tail-called BIFs in `rt_call_ext` and wire
-     `try_eval_jit_core_bif_fast` into `rt_call_bif_site` (`counters_add`
-     recovery); inline `BRem`, `BDiv`, `BBsl`, `BBsr`, core guard BIFs, and
-     multi-key `BGetMapElements` (`P4`); inline `bs_get_tail` (`preserve_pos`)
-     and reuse `HDR_SUB_BIN` / `HDR_MATCH_CTX` in place (`P6`); propagate local
-     `TAG_SMALL` proofs, pin `y_top` in SSA, and scope `BReturn` switches (`P12`).
-3. **`Ring 2` (`dreamvm-core-actor`, multi-scheduler `+S<N>` - `P3`, `P9`):**
-   - Delete `send_copy_reductions` second walks, `otp_signal_count`, and
-     `gc_on_schedule_in`.
-   - Expand `DetachedTerm::InlineWords` to `[RawWord; 16]` with internal
-     `SPACE_DETACHED` relative pointers and replace `SlabCopy.memo: HashMap`
-     with a linear two-pass slab copier (`P9`).
-   - Fold same-shard signals directly, spawn locally when `run_queue.len() <= 1`,
-     shard BIF timers per scheduler, delete the spurious Shard-0 doorbell notify,
-     compute `PidSlot` `current_function` lazily, and add bounded micro-spin
-     before `Condvar` parking (`P3`).
-4. **`Ring 3` (`dreamvm-core-bif`, `dreamvm-bif-*`, `dreamvm-ets` - `P8`):**
-   - Delete `PaidWork` post-hoc fake trap parking, C-`qsort` curve fits, and
-     `TAIL_BIF_RETURNED` / `hbif` tables; apply uniform `1`-per-call baseline
-     reductions, `O(1)` inline work charges from already-known sizes, and
-     pre-work `CoreYieldingBif` chunking only above real throughput thresholds.
-   - Restore native `lists:seq/2,3` and direct `counters:{add,sub,get,put}` fast
-     paths, SIMD `memchr::memmem` binary search, and zero-`Vec` `lists:reverse`.
-   - Replace `ets_tree`'s C AVL static stack with an `O(log N)` Rust B-tree
-     (retaining `ets:repair_continuation/2`'s tuple boundary), bind
-     `ACTIVE_CORE_ETS` TLS on worker threads, read `host_hooks` lazily, and add
-     flat-tuple zero-alloc `DetachedRow` copies (`P8`).
-5. **`Ring 4` and `Ring 5` (`dreamvm-etf`, `dreamvm-bif-inet`, `dreamvm-port`, `dreamvm-distribution`, `dreamvm-rustler-shim` - `P2`, `P9`, `P11`, `P12`):**
-   - Delete `core_wire::term_to_binary_units` so `term_to_binary` streams in a
-     single pass (`etf_roundtrip` recovery).
-   - Restore `{kernel, inet_backend} = socket` default while keeping a lean,
-     non-`O(N)` `tcp_inet` / `udp_inet` driver for explicit `{inet_backend,
-     inet}` callers; land `Arc<OwnedFd>` socket reactor registration, TLS `64
-     KiB` recv scratch, `writev` `nif_sendv` (`P11`), pre-grown `binary_to_list`,
-     streaming `crc32` (`P9`), and zero-copy `DFLAG_FRAGMENTS` framing (`P12`).
-   - Finish `P2` in `dreamvm-rustler-shim`: bulk `alloc_flatmap_pairs_raw` and
-     borrowed atom `&str` views in `serde_impl`, plus a persistent bounded dirty
-     NIF worker pool.
+Active inside-out continuation (`N1` through `N6` in
+[inside-out-optimization-map.md](../perf/inside-out-optimization-map.md)) owns
+the remaining `Pass 3` rows:
+
+1. **`Ring 0` (`dreamvm-core-word`, `dreamvm-core-heap` - `N2`, `N3`):**
+   - Specialize `TAG_CONS` spine evacuation in `RegionOwner::collect_minor` to
+     close `sieve(16K)` (`11.88x` wall).
+   - Reuse thread-local Karatsuba scratch buffers and tune the schoolbook
+     crossover in `bigint.rs` to move `factorial(50K)` from `1.62x` below the
+     `<= 1.5x` wall bar.
+   - Split cold execution fields out of `ActorColdExec` and compact `PidSlot`
+     entries to move `100,000`-worker idle residency from `5.629 KiB` to
+     `<= 3.0 KiB` PSS/proc.
+2. **`Ring 1` (`dreamvm-core-heap`, `dreamvm-ets`, `dreamvm-core-jit` - `N4`):**
+   - Keep `BsMatch` `bit_offset` in a Cranelift SSA register across consecutive
+     `BsGetInteger2` / `BsGetBinary2` segments (`binary_parse` `4.23x -> <= 1.5x`
+     ins) and build synchronous passive-recv byte lists directly in caller
+     `young` space (`socket_recv_list` `1.93x -> <= 1.5x`).
+   - Add direct `CoreBifRegistration` entrypoints for `ets:lookup/2` and
+     `ets:insert/2` (`ets_rw` `4.28x` ins) and inline immediate `phash2` fast
+     paths (`ehash` `3.98x` ins).
+3. **`Ring 2` (`dreamvm-core-code`, `dreamvm-core-jit` - `N1`):**
+   - Introduce a native-to-native Cranelift call convention (`call` / `ret`
+     with `X[0..3]` in registers) across intra-module functions and
+     `ExportIC`-cached cross-module targets so `fib` (`2.72x` ins), `mutual`
+     (`3.44x` ins), `callext` (`4.58x` ins), `json_rt` (`9.92x` ins), and
+     Elixir/Phoenix call chains avoid `StepOutcome` / `RAW_KIND_MODULE_SWITCH`
+     trampolines, plus a dedicated `BAppend` (`erlang:++/2`) helper for
+     `callext_bif` (`3.47x` ins) and direct `lists:reverse/2` (`3.91x` ins).
+4. **`Ring 3` (`dreamvm-core-actor`, `dreamvm-core-exec` - `N5`):**
+   - Inline uncontended `[alias]` `monitor/2` and `demonitor([flush])` fast
+     paths (`gen_server` `2.93x -> <= 1.5x` compute wall) and emit direct
+     Cranelift helpers for `counters:add/3` (`counters_add` `3.58x -> <= 1.5x`
+     ins) and indexed timer cancellation (`timer_churn` `1.95x -> <= 1.5x` ins).
+5. **`Ring 4` and `Ring 5` (`dreamvm-bif-crypto`, `dreamvm-bif-inet`,
+   `dreamvm-liveview` - `N6`):**
+   - Cache expanded stateless AES-GCM key schedules per thread and write AEAD /
+     TLS output `RefcBin` payloads in place (`crypto_aead` `2.85x -> <= 1.5x`,
+     `tls_record` `1.67x -> <= 1.5x`).
+   - Compound `Ring 2` native cross-module calls, `Ring 1` fused `BsMatch`
+     frame decoding, and `Ring 3` inline monitor/alias hops to bring full-stack
+     Phoenix LiveView `pingpong` (`6.94x` to `7.47x`) and `saturation` (`5.71x`
+     to `7.38x`) within the `<= 1.5x` bar.
 
 ## Resident footprint
 

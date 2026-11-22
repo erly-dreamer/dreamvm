@@ -4,54 +4,51 @@
 
 DREAM has completed its Wave 6 single-authority cutover onto the seven
 `dreamvm-core-*` runtime crates (`Rust 1.100.0`, all 20 legacy C1/C3 runtime
-crates and `dreamvm-boot-image` deleted) on `integration/core-vm`, and is now
-executing its post-cutover ERTS de-mirroring, test-oracle normalization, and
-Ring 0 through Ring 5 inside-out performance program alongside v0.8 Rust/BEAM
-interoperability. Native Rust interop and performance remain equal shipping
-requirements under
+crates and `dreamvm-boot-image` deleted), its post-cutover ERTS de-mirroring and
+test-oracle normalization, its `dreamvm-test` SDK and workspace test-suite
+acceleration (`dreamvm-embedded-bundles`, live `OtpOracle` / `OtpOraclePool`,
+`compile_erl` caching, parameterized `#[dreamvm_test::test]`, and consolidated
+CLI/host-runtime integration suites), and its initial `Ring 0` through `Ring 5`
+(`P1` through `P12`) inside-out performance program, qualified in
+[post-wave6-inside-out-qualification-2026-11-22.md](../perf/runs/post-wave6-inside-out-qualification-2026-11-22.md).
+Native Rust interop and performance remain equal shipping requirements under
 [ADR 0058](../decisions/0058-deliver-interop-and-performance-together.md) and
 [ADR 0048](../decisions/0048-direct-runtime-authority-cutovers.md).
 The [plan index](../plans/README.md) routes specialized work; the
 [backlog](backlog.md) owns durable follow-up items.
 
-## Immediate post-Wave-6 realignment and performance queue (active priority)
+## Inside-out `Pass 3` performance continuation (active priority)
 
 Waves 0 through 6 (`dreamvm-core-*` micro-core foundation, actor kernel,
-register-pinned Cranelift JIT, peripheral crate re-hosting, Wave 5 quiet-host
-paired-slope qualification recorded in [status.md](../perf/status.md), `CoreVm`
-sole CLI/VM engine, clean-slate `dreamvm-native` and `dreamvm-test` facades,
-`surface-inventory.md`, and complete deletion of the 20 legacy C1/C3 crates) are
-integrated on `integration/core-vm` across both `dreamvm` and `erly`.
+whole-module and per-function Cranelift JIT with mid-turn OSR, peripheral crate
+re-hosting, `CoreVm` sole CLI/VM engine, clean-slate `dreamvm-native` and
+`dreamvm-test` facades, `surface-inventory.md`, complete deletion of the 20
+legacy C1/C3 crates, ERTS de-mirroring, and `P1` through `P12` optimizations)
+are integrated and qualified in [status.md](../perf/status.md).
 
-Before fast-forwarding `integration/core-vm` to `main`, execution proceeds
-strictly inside-out from `Ring 0` (`dreamvm-core-word` and `dreamvm-core-heap`)
-through `Ring 5` (`dreamvm-rustler-shim`, `dreamvm-native`, and full-stack
-Elixir/Phoenix):
+Active performance continuation (`N1` through `N6` in
+[inside-out-optimization-map.md](../perf/inside-out-optimization-map.md))
+proceeds strictly inside-out to close the remaining `Pass 3` (`<= 1.5x` OTP)
+rows alongside v0.8 Rust/BEAM interop:
 
-1. **Normalize over-pinned differential and unit tests**
-   ([test-discipline.md](../stewardship/test-discipline.md)) so probes compare
-   documented observable behaviour (sorted unordered collections, `O(live)`
-   memory bounds, monotonic `Theta(N)` work scaling, and `+S 1` cooperative
-   preemption) rather than unspecified ERTS map order, `OtpExtent` word counts,
-   60-bit integer boxing thresholds, `2%` reduction bands, or private
-   `erts_internal:*_trap` MFAs.
-2. **Unwind post-cutover ERTS internal mirrors and execute `P1` through `P12`
-   together per ring**
-   ([inside-out-optimization-map.md](../perf/inside-out-optimization-map.md)):
-   restore native 61-bit `TAG_SMALL`, delete `otp_atoms.rs` and `OtpExtent` in
-   favor of truthful `RegionOwner` accounting, restore the zero-transcode 32-way
-   bitmap `HAMT` (`P1`), replace `ColdCustodyTable`'s `HashMap` with flat
-   custody, land lazy actor density and generational GC (`P5`, `P7`, `P10`),
-   lift the `2,048`-instruction production JIT cap via per-function Cranelift
-   compilation (`P4`, `P6`, `P12`), remove `PaidWork` and `term_to_binary_units`
-   double-walks, restore native `lists:seq/2,3` and fast `counters:add/3`,
-   replace `ets_tree`'s C AVL static stack with a clean Rust B-tree (`P8`),
-   restore `{kernel, inet_backend} = socket` default (`P3`, `P9`, `P11`), and
-   finish dirty NIF worker pooling and bulk `serde_impl` map codecs (`P2`).
-3. **Certify and merge to `main`:** run `just gate`, workspace `nextest`,
-   fresh-eyes review, serialized `just preflight`, `just acceptance`, and
-   quiet-host paired-slope qualification ([status.md](../perf/status.md)), then
-   fast-forward `erly` `main` and `dreamvm` `main`.
+1. **`Ring 2` native-to-native call ABI (`N1`):** emit direct native calls
+   across intra-module functions and `ExportIC`-cached cross-module targets so
+   non-tail `fib`, `mutual`, `callext`, `callext_bif`, `json_rt`, and
+   Elixir/Phoenix call chains stay in native frames without returning
+   `StepOutcome` / `RAW_KIND_MODULE_SWITCH` to Rust.
+2. **`Ring 0` cons-spine minor GC, `BigInt` scratch reuse, and `100K` actor
+   compaction (`N2`, `N3`):** specialize `TAG_CONS` spine evacuation in
+   `RegionOwner::collect_minor` (`sieve` `11.88x`), reuse thread-local Karatsuba
+   scratch (`factorial` `1.62x -> <= 1.5x`), and split cold fields out of
+   `ActorColdExec` (`100,000`-worker PSS `5.629 -> <= 3.0 KiB`).
+3. **`Ring 1`, `Ring 3`, and `Ring 4` targeted `Pass 3` closures (`N4`, `N5`,
+   `N6`):** fuse `BsMatch` SSA bit-offset checks (`binary_parse` `4.23x`), add
+   direct `ETS` `lookup`/`insert` entrypoints (`ets_rw` `4.28x`), inline
+   uncontended `monitor`/`demonitor` and `counters:add/3` (`gen_server` `2.93x`
+   wall, `counters_add` `3.58x` ins), and write AEAD/TLS output `RefcBin`
+   buffers in place with cached key schedules (`crypto_aead` `2.85x`,
+   `tls_record` `1.67x`), compounding into full-stack Phoenix LiveView
+   `pingpong` and `saturation` (`5.71x` to `7.47x` -> `<= 1.5x`).
 
 ## Runtime delivery
 
