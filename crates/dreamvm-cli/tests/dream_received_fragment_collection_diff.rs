@@ -12,71 +12,6 @@ const MODULE: &str = "received_fragment_reclaim";
 
 const PROBE_SRC: &str = r#"
 -module(received_fragment_reclaim).
--export([run/0, receiver/1]).
-
-run() ->
-    Live = 50,
-    Pid = spawn(?MODULE, receiver, [Live]),
-    {ok, Baseline} = query_heap(Pid),
-    [begin
-         Msg = lists:duplicate(500, make_ref()),
-         Pid ! {large, Msg},
-         receive {acked, Pid} -> ok after 5000 -> error(ack_timeout) end
-     end || _ <- lists:seq(1, 50)],
-    Pid ! collect,
-    receive {collected, Pid} -> ok after 5000 -> error(collect_timeout) end,
-    {ok, Final} = query_heap(Pid),
-    Pid ! stop,
-    Bounded = Final < 4000,
-    NearBaseline = Final =< Baseline + 512,
-    {Final > 0, Bounded, NearBaseline}.
-
-query_heap(Pid) ->
-    {garbage_collection_info, Info} = process_info(Pid, garbage_collection_info),
-    H = proplists:get_value(heap_size, Info),
-    M = proplists:get_value(mbuf_size, Info),
-    {ok, H + M}.
-
-receiver(LiveLen) ->
-    Live = lists:seq(1, LiveLen),
-    loop(Live).
-
-loop(Live) ->
-    receive
-        {large, Msg} ->
-            _ = length(Msg),
-            loop_ack(Live);
-        collect ->
-            erlang:garbage_collect(),
-            loop(Live);
-        stop ->
-            length(Live)
-    after 0 ->
-        loop_wait(Live)
-    end.
-
-loop_ack(Live) ->
-    receive
-        {From, ping} -> From ! {pong, self()}
-    after 0 -> ok
-    end,
-    loop(Live).
-
-loop_wait(Live) ->
-    receive
-        {large, Msg} ->
-            500 = length(Msg),
-            loop(Live);
-        collect ->
-            erlang:garbage_collect(),
-            loop(Live);
-        stop ->
-            length(Live)
-    end.
-"#;
-
-const CLEAN_PROBE_SRC: &str = r#"
--module(received_fragment_reclaim).
 -export([run/0, receiver/2]).
 
 run() ->
@@ -126,12 +61,11 @@ fn receiving_and_dropping_large_messages_reclaims_memory() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let _ = PROBE_SRC;
     let dir = support::tempdir("received-fragment-reclaim");
     support::erlc(
         &otp.root().join("bin").join("erlc"),
         &dir,
-        &[(MODULE, CLEAN_PROBE_SRC)],
+        &[(MODULE, PROBE_SRC)],
     );
     let eval = format!("io:format(\"~w~n\", [{MODULE}:run()]), halt(0).");
     let run = |dream: bool| {

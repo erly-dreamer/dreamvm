@@ -38,8 +38,18 @@ fn assert_flat_size_invariants(label: &str, sizes: &BTreeMap<String, u64>) {
             "{label}: immediate {imm} must have flat_size == 0 (got {sizes:?})"
         );
     }
+    // `boxed` in `debugger_inspection_probe:flat_sizes/0` is `1 bsl 59`: boxed
+    // on 64-bit OTP (60-bit smalls) and immediate (`0` words) on DREAM's native
+    // 61-bit `TAG_SMALL`.
+    if label == "OTP" {
+        assert!(sizes["boxed"] > 0, "OTP boxes 1 bsl 59");
+    } else {
+        assert_eq!(
+            sizes["boxed"], 0,
+            "DREAM 61-bit TAG_SMALL keeps 1 bsl 59 immediate"
+        );
+    }
     for compound in [
-        "boxed",
         "large_integer",
         "float",
         "list_literal",
@@ -71,7 +81,7 @@ fn assert_flat_size_invariants(label: &str, sizes: &BTreeMap<String, u64>) {
             "{label}: compound {compound} must have flat_size > 0"
         );
     }
-    assert!(sizes["large_integer"] >= sizes["boxed"]);
+    assert!(sizes["large_integer"] > sizes["boxed"]);
     assert!(sizes["hamt_map"] > sizes["flat_map"]);
     assert!(sizes["flat_map"] > sizes["empty_map"]);
     assert!(sizes["nested_literal_map"] > sizes["literal_hamt"]);
