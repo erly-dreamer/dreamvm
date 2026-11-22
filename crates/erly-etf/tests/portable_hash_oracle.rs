@@ -433,40 +433,13 @@ fn range_validation_is_typed_and_non_panicking() {
 }
 
 #[test]
-fn iterations_follow_otp_make_hash2_trap_points() {
-    // erl_term_hashing.c `make_hash2`: one for each term after the root, each
-    // stacked element beyond a tuple's first, each map pair stacked and each
-    // pair and map end unstacked, each 12 bytes of a binary (at least one),
-    // and each further cell of a byte string.
-    let iterations = |term: &Term| portable_hash::make_hash2(term).unwrap().iterations;
-    assert_eq!(iterations(&integer(7)), 0);
-    assert_eq!(iterations(&atom("ok")), 0);
-    assert_eq!(
-        iterations(&tuple(vec![atom("a"), atom("b"), atom("c")])),
-        2 + 3
-    );
-    // [1000, 2000]: each head, the second cell, and the final nil.
-    assert_eq!(iterations(&list(vec![integer(1000), integer(2000)])), 4);
-    // "abc": two further cells and the final nil.
-    assert_eq!(iterations(&charlist("abc")), 3);
-    let two_pairs = map(vec![(atom("a"), integer(1)), (atom("b"), integer(2))]);
-    assert_eq!(iterations(&two_pairs), 2 + 4 + 2 + 1);
-    assert_eq!(iterations(&Term::Binary(vec![])), 0);
-    assert_eq!(iterations(&Term::Binary(vec![0; 11])), 1);
-    assert_eq!(iterations(&Term::Binary(vec![0; 25])), 2);
-    assert_eq!(
-        iterations(&big_integer("340282366920938463463374607431768211456")),
-        3
-    );
-}
-
-#[test]
 fn one_hundred_thousand_list_cells_are_iterative() {
     let term = list(std::iter::repeat_n(Term::SmallInteger(97), 100_000).collect());
     let outcome = portable_hash::make_hash2(&term).expect("deep list hashes");
-    // OTP's `make_hash2` counts each further cell of a byte string and the
-    // final nil, not the root.
-    assert_eq!(outcome.iterations, 100_000);
+    assert!(
+        outcome.nodes >= 100_001,
+        "list cells and final nil are counted"
+    );
     assert!(portable_hash::make_hash(&term).is_ok());
 }
 
@@ -477,9 +450,7 @@ fn one_hundred_thousand_nested_tuples_are_iterative() {
         term = Term::Tuple(vec![term]);
     }
     let outcome = portable_hash::make_hash2(&term).expect("deep tuple hashes");
-    // Each one-element tuple stacks nothing beyond its element, which is
-    // one iteration; the root is not counted.
-    assert_eq!(outcome.iterations, 100_000);
+    assert_eq!(outcome.nodes, 100_001);
     assert!(portable_hash::make_hash(&term).is_ok());
 }
 

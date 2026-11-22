@@ -202,16 +202,8 @@ impl std::error::Error for HashError {}
 pub struct HashOutcome {
     /// Full 32-bit OTP hash word.
     pub hash: u32,
-    /// The iterations OTP's trapping `make_hash2` counts for the term
-    /// (`erl_term_hashing.c`), which `erlang:phash2/1,2` bills at 64 a
-    /// reduction: one for each term after the root, each further cell of a
-    /// byte string, each tuple element, record field and fun environment
-    /// value it stacks beyond the first, each map pair it stacks and each pair
-    /// and map end it unstacks, each bignum digit, and one for each 12 bytes
-    /// of a non-empty bitstring (`BLOCK_HASH_BYTES_PER_ITER`), at least one.
-    /// A map counts as a flatmap: OTP's count for a HAMT also includes its
-    /// inner nodes and slots, which a [`TermSource`] does not expose.
-    pub iterations: u64,
+    /// Saturating count of term nodes visited.
+    pub nodes: u32,
 }
 
 /// Borrowed adapter from a concrete term graph to the portable hash core.
@@ -596,16 +588,17 @@ where
     let mut xor_pairs = 0u32;
     let mut stack = Vec::new();
     let mut current = Some(root);
-    let mut iterations = 0u64;
+    let mut nodes = 0u32;
 
     loop {
         if let Some(node) = current.take() {
+            nodes = nodes.saturating_add(1);
             hash2_one(
                 source,
                 &mut hash,
                 &mut xor_pairs,
                 &mut stack,
-                &mut iterations,
+                &mut nodes,
                 node,
             )?;
         }
@@ -615,17 +608,14 @@ where
                 None => {
                     return Ok(HashOutcome {
                         hash: hash.hash,
-                        iterations,
+                        nodes,
                     });
                 }
                 Some(Hash2Work::Term(node)) => {
-                    // `hash2_common_3`: each term after the root.
-                    iterations = iterations.saturating_add(1);
                     current = Some(node);
                     break;
                 }
                 Some(Hash2Work::MapPair) => {
-                    iterations = iterations.saturating_add(1);
                     xor_pairs ^= hash.hash;
                     hash.hash = 0;
                 }
@@ -633,7 +623,6 @@ where
                     saved_hash,
                     saved_xor,
                 }) => {
-                    iterations = iterations.saturating_add(1);
                     hash.hash = saved_hash;
                     hash.uint32_hash(xor_pairs, HCONST_19);
                     xor_pairs = saved_xor;
@@ -652,7 +641,7 @@ fn hash2_one<'a, S>(
     hash: &mut Hash2Accumulator,
     xor_pairs: &mut u32,
     stack: &mut Vec<Hash2Work<S::Node>>,
-    iterations: &mut u64,
+    nodes: &mut u32,
     node: S::Node,
 ) -> Result<(), HashError>
 where
@@ -674,8 +663,6 @@ where
                     ),
                 };
                 hash_big_integer(hash, &integer);
-                // One 64-bit bignum digit (`neg_big_subtag`).
-                *iterations = iterations.saturating_add(1);
             }
         }
         TermView::BigInteger(integer) => {
@@ -683,9 +670,6 @@ where
                 hash_small_integer(hash, value);
             } else {
                 hash_big_integer(hash, &integer);
-                // `neg_big_subtag`: one for each 64-bit digit.
-                let digits = integer.magnitude_le.len().div_ceil(8).max(1);
-                *iterations = iterations.saturating_add(digits as u64);
             }
         }
         TermView::Float(value) => hash_float(hash, value),
@@ -704,8 +688,6 @@ where
         TermView::Reference(first) => hash.uint32_hash(first, HCONST_7),
         TermView::Tuple { arity } => {
             hash.uint32_hash(arity as u32, HCONST_9);
-            // `arityval_subtag`: each element stacked beyond the first.
-            *iterations = iterations.saturating_add(arity.saturating_sub(1) as u64);
             for index in (0..arity).rev() {
                 let child = source
                     .tuple_element(node, index)
@@ -714,7 +696,7 @@ where
             }
         }
         TermView::Cons { .. } => {
-            hash2_list(source, hash, stack, iterations, node)?;
+            hash2_list(source, hash, stack, nodes, node)?;
         }
         TermView::Map { size } => {
             hash.uint32_hash(size as u32, HCONST_16);
@@ -737,18 +719,15 @@ where
             if pair_count != size {
                 return Err(invalid("map pair count differs from map size"));
             }
-            // `hamt_subtag_head_flatmap`: each pair stacked.
-            *iterations = iterations.saturating_add(pair_count as u64);
         }
         TermView::Binary(bytes) => hash2_bitstring(
             hash,
-            iterations,
             &BitString {
                 bytes: Cow::Borrowed(bytes),
                 bit_len: bytes.len().saturating_mul(8),
             },
         )?,
-        TermView::BitString(bits) => hash2_bitstring(hash, iterations, &bits)?,
+        TermView::BitString(bits) => hash2_bitstring(hash, &bits)?,
         TermView::LocalFun {
             module,
             index,
@@ -757,8 +736,6 @@ where
         } => {
             hash.uint32_hash_2(env_len as u32, atom_hash(module), HCONST);
             hash.uint32_hash_2(index, old_uniq, HCONST);
-            // `fun_subtag`: each environment value stacked beyond the first.
-            *iterations = iterations.saturating_add(env_len.saturating_sub(1) as u64);
             for env_index in (0..env_len).rev() {
                 let child = source
                     .fun_environment(node, env_index)
@@ -785,7 +762,7 @@ where
                 source,
                 hash,
                 stack,
-                iterations,
+                nodes,
                 node,
                 module,
                 name,
@@ -798,11 +775,7 @@ where
     Ok(())
 }
 
-fn hash2_bitstring(
-    hash: &mut Hash2Accumulator,
-    iterations: &mut u64,
-    bits: &BitString<'_>,
-) -> Result<(), HashError> {
+fn hash2_bitstring(hash: &mut Hash2Accumulator, bits: &BitString<'_>) -> Result<(), HashError> {
     if bits.bit_len > bits.bytes.len().saturating_mul(8) {
         return Err(invalid("bit length exceeds supplied bytes"));
     }
@@ -815,8 +788,6 @@ fn hash2_bitstring(
         hash.hash = constant;
         return Ok(());
     }
-    // `iters_for_bin`: one for each 12 bytes, at least one.
-    *iterations = iterations.saturating_add((full_len / 12).max(1) as u64);
     hash.hash = block_hash(&bits.bytes[..full_len], constant);
     if tail_bits != 0 {
         let last = bits.bytes[full_len] >> (8 - tail_bits);
@@ -844,7 +815,7 @@ fn hash2_list<'a, S>(
     source: &'a S,
     hash: &mut Hash2Accumulator,
     stack: &mut Vec<Hash2Work<S::Node>>,
-    iterations: &mut u64,
+    nodes: &mut u32,
     first: S::Node,
 ) -> Result<(), HashError>
 where
@@ -863,9 +834,8 @@ where
             stack.push(Hash2Work::Term(current));
             return Ok(());
         };
-        // `tag_primary_list`: each further cell of a byte string.
         if !is_first {
-            *iterations = iterations.saturating_add(1);
+            *nodes = nodes.saturating_add(1);
         }
         is_first = false;
 
@@ -903,7 +873,7 @@ fn hash2_native_record<'a, S>(
     source: &'a S,
     hash: &mut Hash2Accumulator,
     stack: &mut Vec<Hash2Work<S::Node>>,
-    iterations: &mut u64,
+    nodes: &mut u32,
     node: S::Node,
     module: &[u8],
     name: &[u8],
@@ -928,8 +898,7 @@ where
         hash_atom(&mut definition, field.name);
         fields.push(field);
     }
-    // `record_subtag`: each field stacked beyond the first.
-    *iterations = iterations.saturating_add(field_count.saturating_sub(1) as u64);
+    *nodes = nodes.saturating_add((field_count + 3) as u32);
     hash.uint32_hash_2(field_count as u32, definition.hash, HCONST_23);
 
     match value_order {
