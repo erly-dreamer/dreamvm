@@ -4409,16 +4409,6 @@ pub fn save_call(env: &mut InterpTurnEnv<'_, '_>, call: dreamvm_core_actor::Save
     }
 }
 
-/// Temporary compatibility stub while `interp.rs` and `dreamvm-core-jit` remove
-/// their pre-body yield hooks in parallel.
-#[inline]
-pub fn stops_before_bif_body(
-    _env: &InterpTurnEnv<'_, '_>,
-    _ext: &dreamvm_core_code::ExtCallDesc,
-) -> bool {
-    false
-}
-
 /// The BIF a process stopped at `pc` is about to enter.
 pub(crate) fn bif_call_at(
     module: &CodeModule,

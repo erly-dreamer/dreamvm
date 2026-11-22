@@ -7,6 +7,3 @@
 # without deleting its entry here, and fails immediately when any unlisted file
 # introduces a new violation.
 
-crates/dreamvm-core-exec/src/beam_ops.rs # transitional (stops_before_bif_body)
-crates/dreamvm-core-exec/src/interp.rs # transitional (stops_before_bif_body)
-crates/dreamvm-core-jit/src/helpers.rs # transitional (stops_before_bif_body)
