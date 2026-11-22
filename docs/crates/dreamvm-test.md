@@ -50,7 +50,11 @@ time.
   path.
 - `Vm::with_elixir_roots` selects both installations explicitly.
 - `Vm::with_embedded_archives` configures one or more in-memory
-  `EmbeddedArchive` bundles for code-path resolution and oracle replay.
+  `EmbeddedArchive` bundles for stateless calls, `LiveVm`, and oracle replay.
+- `Vm::with_embedded_otp` and `Vm::with_embedded_elixir` (behind the optional,
+  default-off `embedded-otp` and `embedded-elixir` Cargo features) build
+  hermetic VMs backed by `dreamvm-embedded-bundles`, requiring no on-disk Erlang
+  or Elixir installation.
 - `Vm::boot_many` builds multiple independent `Vm` configurations in one step.
 - `load` and `load_beam` add an existing module.
 - `load_erl` compiles and loads a short Erlang module in memory.

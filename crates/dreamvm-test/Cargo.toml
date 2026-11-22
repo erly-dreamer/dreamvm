@@ -7,6 +7,17 @@ publish.workspace = true
 license.workspace = true
 description = "Test BEAM modules and native services inside an embedded DREAM VM"
 
+[features]
+# Default-off so SDK consumers and examples never pull embedded archives unless
+# explicitly requested.
+default = []
+# Provide hermetic zero-disk-install OTP code paths via `Vm::with_embedded_otp`
+# and `#[dreamvm_test::test(embedded_otp)]`.
+embedded-otp = ["dep:dreamvm-embedded-bundles", "dreamvm-embedded-bundles/embedded-otp"]
+# Provide hermetic zero-disk-install OTP + Elixir code paths via
+# `Vm::with_embedded_elixir` and `#[dreamvm_test::test(embedded_elixir)]`.
+embedded-elixir = ["embedded-otp", "dreamvm-embedded-bundles/embedded-elixir"]
+
 [dependencies]
 # The core VM that replays committed oracles with exact portable terms.
 dreamvm = { path = "../dreamvm", default-features = false }
@@ -14,6 +25,7 @@ dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-actor = { workspace = true }
 dreamvm-core-code = { workspace = true }
+dreamvm-embedded-bundles = { workspace = true, optional = true }
 # The production codec. Re-exporting its traits lets a test use the same term
 # boundary without adding the component crate separately.
 dreamvm-nif = { path = "../dreamvm-nif" }
@@ -42,6 +54,7 @@ thiserror = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 # Cluster tests drive the async `TestCluster` surface.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+zip = { workspace = true }
 
 [lints]
 workspace = true

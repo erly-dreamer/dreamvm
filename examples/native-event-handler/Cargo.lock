@@ -765,6 +765,7 @@ dependencies = [
  "flate2",
  "inventory",
  "libm",
+ "memchr",
  "num-bigint",
  "num-traits",
 ]

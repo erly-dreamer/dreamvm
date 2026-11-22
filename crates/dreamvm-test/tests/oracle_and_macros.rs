@@ -185,3 +185,47 @@ fn macro_otp_live_vm_receives_from_inline_erlang(vm: &mut LiveVm) -> Result<(), 
     assert_eq!((tag.as_str(), n), ("hello", 42));
     Ok(())
 }
+
+#[test]
+fn with_embedded_archives_resolves_modules_in_stateless_and_live_vms() {
+    use std::io::Write;
+
+    let beam = dreamvm_test_fixtures::fixture_bytes("arith");
+    let mut zip_bytes = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+        zip.start_file(
+            "lib/demo-1.0/ebin/arith.beam",
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored),
+        )
+        .expect("start zip entry");
+        zip.write_all(beam).expect("write beam bytes");
+        zip.finish().expect("finish zip");
+    }
+    let archive = dreamvm_test::EmbeddedArchive::from_zip_bytes(zip_bytes, "/dreamvm/embedded/otp");
+
+    let vm = Vm::with_embedded_archives([archive]);
+    let out = vm
+        .call(
+            "arith",
+            "add",
+            &[OwnedTerm::from_i64(19), OwnedTerm::from_i64(23)],
+        )
+        .expect("stateless Vm::call resolves from EmbeddedArchive");
+    assert_eq!(vm.decode::<i64>(&out).unwrap(), 42);
+
+    let live = LiveVm::start(vm).expect("LiveVm::start with EmbeddedArchive");
+    let live_sum: i64 = live
+        .node()
+        .eval_blocking("arith", "add", &[40_i64, 2_i64], Duration::from_secs(5))
+        .expect("LiveVm resolves from EmbeddedArchive");
+    assert_eq!(live_sum, 42);
+}
+
+#[cfg(feature = "embedded-otp")]
+#[dreamvm_test::test(embedded_otp)]
+fn macro_embedded_otp_runs_hermetically_without_host_otp(vm: &mut Vm) -> Result<(), TestVmError> {
+    let sum = vm.eval_erl("lists:sum([10, 14, 18]).")?;
+    assert_eq!(vm.decode::<i64>(&sum)?, 42);
+    Ok(())
+}

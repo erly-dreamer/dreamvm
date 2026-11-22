@@ -112,6 +112,29 @@ impl LiveVm {
         Self::start(Vm::with_elixir_roots(otp_root, elixir_root)?.start_application("elixir"))
     }
 
+    /// Start a persistent hermetic VM backed by the build-time embedded OTP
+    /// archive (`feature = "embedded-otp"`).
+    ///
+    /// # Errors
+    ///
+    /// As [`LiveVm::start`].
+    #[cfg(feature = "embedded-otp")]
+    pub fn with_embedded_otp() -> Result<Self, TestVmError> {
+        Self::start(Vm::with_embedded_otp())
+    }
+
+    /// Start a persistent hermetic VM backed by the build-time embedded OTP and
+    /// Elixir archives, with the `elixir` application started
+    /// (`feature = "embedded-elixir"`).
+    ///
+    /// # Errors
+    ///
+    /// As [`LiveVm::start`].
+    #[cfg(feature = "embedded-elixir")]
+    pub fn with_embedded_elixir() -> Result<Self, TestVmError> {
+        Self::start(Vm::with_embedded_elixir().start_application("elixir"))
+    }
+
     /// Start a persistent VM with the modules and code path configured on `vm`.
     ///
     /// # Errors
@@ -190,6 +213,44 @@ impl LiveVm {
     /// installations or start the runtime.
     pub fn boot_test_elixir<R>(f: impl FnOnce(&mut Self) -> R) -> R {
         let mut vm = Self::with_elixir().unwrap_or_else(|error| panic!("boot test VM: {error}"));
+        let out = f(&mut vm);
+        let _ = vm.stop();
+        out
+    }
+
+    /// Start a hermetic OTP-backed [`LiveVm`] via [`LiveVm::with_embedded_otp`],
+    /// pass it to `f`, stop it cleanly, and return the closure's result
+    /// (`feature = "embedded-otp"`).
+    ///
+    /// This is the expansion target of `#[dreamvm_test::test(embedded_otp)]` on
+    /// `&mut LiveVm`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`LiveVm::with_embedded_otp`] fails to start.
+    #[cfg(feature = "embedded-otp")]
+    pub fn boot_test_embedded_otp<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        let mut vm =
+            Self::with_embedded_otp().unwrap_or_else(|error| panic!("boot test VM: {error}"));
+        let out = f(&mut vm);
+        let _ = vm.stop();
+        out
+    }
+
+    /// Start a hermetic OTP + Elixir-backed [`LiveVm`] via
+    /// [`LiveVm::with_embedded_elixir`], pass it to `f`, stop it cleanly, and
+    /// return the closure's result (`feature = "embedded-elixir"`).
+    ///
+    /// This is the expansion target of `#[dreamvm_test::test(embedded_elixir)]`
+    /// on `&mut LiveVm`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`LiveVm::with_embedded_elixir`] fails to start.
+    #[cfg(feature = "embedded-elixir")]
+    pub fn boot_test_embedded_elixir<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        let mut vm =
+            Self::with_embedded_elixir().unwrap_or_else(|error| panic!("boot test VM: {error}"));
         let out = f(&mut vm);
         let _ = vm.stop();
         out

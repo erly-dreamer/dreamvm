@@ -446,8 +446,9 @@ impl Vm {
     /// Create a VM whose code path serves modules from one or more in-memory
     /// [`EmbeddedArchive`]s (such as embedded OTP or Elixir runtime archives).
     ///
-    /// Archives are installed onto [`replay`] code paths and hashed into the
-    /// inline-source compilation cache fingerprint.
+    /// Archives are installed onto [`Vm::call`], [`LiveVm::start`], and
+    /// [`replay`] code paths without auto-starting `kernel` or `stdlib`, and are
+    /// hashed into the inline-source compilation cache fingerprint.
     #[must_use]
     pub fn with_embedded_archives(archives: impl IntoIterator<Item = EmbeddedArchive>) -> Self {
         Self {
@@ -456,6 +457,37 @@ impl Vm {
             embedded_archives: archives.into_iter().collect(),
             applications: Vec::new(),
         }
+    }
+
+    /// Create a hermetic VM backed by the build-time embedded OTP archive
+    /// (`feature = "embedded-otp"`), requiring no on-disk Erlang installation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `embedded-otp` archive is empty.
+    #[cfg(feature = "embedded-otp")]
+    #[must_use]
+    pub fn with_embedded_otp() -> Self {
+        let otp = dreamvm_embedded_bundles::embedded_otp()
+            .expect("`embedded-otp` feature must provide a non-empty OTP archive");
+        Self::with_embedded_archives([otp])
+    }
+
+    /// Create a hermetic VM backed by the build-time embedded OTP and Elixir
+    /// archives (`feature = "embedded-elixir"`), requiring no on-disk Erlang or
+    /// Elixir installation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either embedded archive is empty.
+    #[cfg(feature = "embedded-elixir")]
+    #[must_use]
+    pub fn with_embedded_elixir() -> Self {
+        let otp = dreamvm_embedded_bundles::embedded_otp()
+            .expect("`embedded-elixir` feature must provide a non-empty OTP archive");
+        let elixir = dreamvm_embedded_bundles::embedded_elixir()
+            .expect("`embedded-elixir` feature must provide a non-empty Elixir archive");
+        Self::with_embedded_archives([otp, elixir])
     }
 
     /// Create a VM whose code path can resolve installed OTP and Elixir modules.
@@ -601,6 +633,27 @@ impl Vm {
     pub fn boot_test_elixir<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
         let mut vm = Vm::with_elixir().unwrap_or_else(|error| panic!("boot test VM: {error}"));
         f(&mut vm)
+    }
+
+    /// Create a hermetic OTP-backed VM via [`Vm::with_embedded_otp`], pass it to
+    /// `f`, and return the closure's result (`feature = "embedded-otp"`).
+    ///
+    /// This is the expansion target of `#[dreamvm_test::test(embedded_otp)]` on
+    /// `&mut Vm`.
+    #[cfg(feature = "embedded-otp")]
+    pub fn boot_test_embedded_otp<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
+        f(&mut Vm::with_embedded_otp())
+    }
+
+    /// Create a hermetic OTP + Elixir-backed VM via [`Vm::with_embedded_elixir`],
+    /// pass it to `f`, and return the closure's result
+    /// (`feature = "embedded-elixir"`).
+    ///
+    /// This is the expansion target of `#[dreamvm_test::test(embedded_elixir)]`
+    /// on `&mut Vm`.
+    #[cfg(feature = "embedded-elixir")]
+    pub fn boot_test_embedded_elixir<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
+        f(&mut Vm::with_embedded_elixir())
     }
 
     /// Construct `count` independent `Vm` configurations in one step.
@@ -841,6 +894,9 @@ impl Vm {
     /// The runtime configuration this VM's modules and code path describe.
     pub(crate) fn runtime_config(&self) -> dreamvm_host_runtime::VmConfig {
         let mut config = dreamvm_host_runtime::VmConfig::new();
+        for archive in &self.embedded_archives {
+            config = config.embedded_archive(archive.clone());
+        }
         for dir in &self.library_dirs {
             config = config.library_dir(dir);
         }
