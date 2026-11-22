@@ -22,117 +22,27 @@ pub fn command_output_with_timeout(
     timeout: std::time::Duration,
     context: &str,
 ) -> CapturedOutput {
-    use std::io::Read;
-    use std::process::Stdio;
-
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("spawn {context}: {e}"));
-
-    let deadline = std::time::Instant::now() + timeout;
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            break status;
-        }
-        if std::time::Instant::now() > deadline {
-            timed_out = true;
-            let _ = child.kill();
-            break child.wait().expect("wait after kill");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-
-    let mut stdout = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_string(&mut stdout).unwrap();
-    }
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        pipe.read_to_string(&mut stderr).unwrap();
-    }
-
-    if timed_out {
+    let run = dreamvm_test_toolchain::spawn_bounded(&mut command).wait(timeout);
+    if run.timed_out {
         panic!(
-            "{context} did not exit within {timeout:?}\nstatus: {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            "{context} did not exit within {timeout:?}\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
+            run.status, run.stdout, run.stderr
         );
     }
-
     CapturedOutput {
-        status,
-        stdout,
-        stderr,
+        status: run.status,
+        stdout: run.stdout,
+        stderr: run.stderr,
     }
 }
 
 #[cfg(unix)]
 pub fn command_output_with_timeout_drained(
-    mut command: std::process::Command,
+    command: std::process::Command,
     timeout: std::time::Duration,
     context: &str,
 ) -> CapturedOutput {
-    use std::io::Read;
-    use std::process::Stdio;
-
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("spawn {context}: {e}"));
-    let stdout = child
-        .stdout
-        .take()
-        .expect("Stdio::piped() must provide stdout");
-    let stderr = child
-        .stderr
-        .take()
-        .expect("Stdio::piped() must provide stderr");
-
-    let stdout_drain = std::thread::spawn(move || {
-        let mut pipe = stdout;
-        let mut bytes = Vec::new();
-        pipe.read_to_end(&mut bytes).expect("read stdout");
-        bytes
-    });
-    let stderr_drain = std::thread::spawn(move || {
-        let mut pipe = stderr;
-        let mut bytes = Vec::new();
-        pipe.read_to_end(&mut bytes).expect("read stderr");
-        bytes
-    });
-
-    let deadline = std::time::Instant::now() + timeout;
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            break status;
-        }
-        if std::time::Instant::now() > deadline {
-            timed_out = true;
-            let _ = child.kill();
-            break child.wait().expect("wait after kill");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-
-    let stdout =
-        String::from_utf8_lossy(&stdout_drain.join().expect("join stdout drain")).into_owned();
-    let stderr =
-        String::from_utf8_lossy(&stderr_drain.join().expect("join stderr drain")).into_owned();
-
-    if timed_out {
-        panic!(
-            "{context} did not exit within {timeout:?}\nstatus: {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
-    }
-
-    CapturedOutput {
-        status,
-        stdout,
-        stderr,
-    }
+    command_output_with_timeout(command, timeout, context)
 }
 
 #[cfg(unix)]
@@ -358,7 +268,7 @@ pub fn symlink_dispatch_then_sigterm(
                 let _ = child.kill();
                 panic!("{name} did not exit within 30s of SIGTERM");
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(2));
         };
 
         let mut stdout = String::new();
@@ -470,7 +380,7 @@ pub fn boot_then_sigterm(
                 let _ = child.kill();
                 panic!("{name} did not exit within 30s of SIGTERM");
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(2));
         };
 
         let mut stdout = String::new();

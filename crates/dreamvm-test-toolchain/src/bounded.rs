@@ -9,9 +9,35 @@
 
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+const STDOUT_DONE_BIT: u8 = 1 << 0;
+const STDERR_DONE_BIT: u8 = 1 << 1;
+
+#[derive(Default)]
+struct DrainState {
+    done_count: u8,
+    done_mask: u8,
+}
+
+#[derive(Default)]
+struct DrainNotifier {
+    state: Mutex<DrainState>,
+    cv: Condvar,
+}
+
+impl DrainNotifier {
+    fn mark_done(&self, bit: u8) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if (guard.done_mask & bit) == 0 {
+            guard.done_mask |= bit;
+            guard.done_count = guard.done_count.saturating_add(1);
+        }
+        self.cv.notify_all();
+    }
+}
 
 /// How long the output drains may run on after the child ends or is killed.
 /// Its group is dead by then, so only a process that left the group still
@@ -49,41 +75,69 @@ impl Run {
 struct Drain {
     bytes: Arc<Mutex<Vec<u8>>>,
     thread: JoinHandle<std::io::Result<()>>,
+    notifier: Arc<DrainNotifier>,
+    bit: u8,
 }
 
 impl Drain {
-    fn start(mut pipe: impl Read + Send + 'static) -> Self {
+    fn start(mut pipe: impl Read + Send + 'static, notifier: Arc<DrainNotifier>, bit: u8) -> Self {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&bytes);
+        let thread_notifier = Arc::clone(&notifier);
         let thread = std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
-            loop {
+            let result = loop {
                 match pipe.read(&mut chunk) {
-                    Ok(0) => return Ok(()),
+                    Ok(0) => break Ok(()),
                     Ok(n) => sink
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .extend_from_slice(&chunk[..n]),
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
+                    Err(e) => break Err(e),
                 }
-            }
+            };
+            thread_notifier.mark_done(bit);
+            result
         });
-        Self { bytes, thread }
+        Self {
+            bytes,
+            thread,
+            notifier,
+            bit,
+        }
     }
 
-    /// What the pipe carried, once its writers close or at `deadline`. `None`
-    /// for the flag when the pipe closed; `Some` when it was still open and the
+    /// What the pipe carried, once its writers close or at `deadline`. `false`
+    /// for the flag when the pipe closed; `true` when it was still open and the
     /// drain thread was left to finish on its own.
     ///
     /// # Panics
     ///
     /// Panics when the pipe cannot be read.
     fn finish(self, deadline: Instant) -> (String, bool) {
-        while !self.thread.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let held_open = !self.thread.is_finished();
+        let finished = {
+            let mut guard = self
+                .notifier
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while (guard.done_mask & self.bit) == 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next_guard, _) = self
+                    .notifier
+                    .cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
+            }
+            (guard.done_mask & self.bit) != 0
+        };
+        let held_open = !finished;
         if !held_open {
             self.thread
                 .join()
@@ -102,6 +156,7 @@ pub struct BoundedChild {
     start: Instant,
     stdout: Option<Drain>,
     stderr: Option<Drain>,
+    notifier: Arc<DrainNotifier>,
     group: rustix::process::Pid,
     armed: bool,
 }
@@ -112,13 +167,20 @@ impl BoundedChild {
         self.child.id()
     }
 
+    /// Non-blocking check for whether the child process has already exited.
+    pub(crate) fn try_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
     fn kill_group(&self) {
         let _ = rustix::process::kill_process_group(self.group, rustix::process::Signal::KILL);
     }
 
-    /// Poll every 10 ms until the child exits or `wall` passes. On exit the
-    /// rest of its process group is killed; on the deadline the whole group is
-    /// killed and the child reaped. The drains are then given two seconds
+    /// Wait until the child exits or `wall` passes, waking via a condvar as
+    /// soon as the child's output pipes close on exit (with bounded fallback
+    /// polling when a descendant keeps a pipe open). On exit the rest of its
+    /// process group is killed; on the deadline the whole group is killed and
+    /// the child reaped. The drains are then given two seconds
     /// (`DRAIN_GRACE`); a pipe a process outside the group still holds is left
     /// open, and `stderr` ends with a line naming it.
     ///
@@ -127,19 +189,42 @@ impl BoundedChild {
     /// Panics when the child cannot be polled or reaped, or its output cannot
     /// be read.
     pub fn wait(mut self, wall: Duration) -> Run {
+        let mut seen_done: u8 = 0;
+        let mut post_eof_polls: u32 = 0;
         let (status, timed_out) = loop {
-            match self.child.try_wait().expect("poll bounded command") {
-                Some(status) => {
-                    self.kill_group();
-                    break (status, false);
-                }
-                None if self.start.elapsed() >= wall => {
-                    self.kill_group();
-                    let _ = self.child.kill();
-                    break (self.child.wait().expect("reap timed-out command"), true);
-                }
-                None => std::thread::sleep(Duration::from_millis(10)),
+            if let Some(status) = self.child.try_wait().expect("poll bounded command") {
+                self.kill_group();
+                break (status, false);
             }
+            let elapsed = self.start.elapsed();
+            if elapsed >= wall {
+                self.kill_group();
+                let _ = self.child.kill();
+                break (self.child.wait().expect("reap timed-out command"), true);
+            }
+            let guard = self
+                .notifier
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.done_count != seen_done {
+                seen_done = guard.done_count;
+                drop(guard);
+                continue;
+            }
+            let remaining = wall.saturating_sub(elapsed);
+            let slice = if seen_done >= 2 {
+                let backoff = match post_eof_polls {
+                    0..=4 => Duration::from_micros(100),
+                    5..=14 => Duration::from_micros(500),
+                    _ => Duration::from_millis(10),
+                };
+                post_eof_polls = post_eof_polls.saturating_add(1);
+                backoff
+            } else {
+                Duration::from_millis(10)
+            };
+            let _ = self.notifier.cv.wait_timeout(guard, slice.min(remaining));
         };
         self.armed = false;
         let deadline = Instant::now() + DRAIN_GRACE;
@@ -201,13 +286,23 @@ pub fn spawn_bounded(cmd: &mut Command) -> BoundedChild {
         .expect("spawn bounded command");
     let group = rustix::process::Pid::from_raw(child.id() as i32)
         .expect("a spawned command has a positive pid");
-    let stdout = Drain::start(child.stdout.take().expect("piped stdout"));
-    let stderr = Drain::start(child.stderr.take().expect("piped stderr"));
+    let notifier = Arc::new(DrainNotifier::default());
+    let stdout = Drain::start(
+        child.stdout.take().expect("piped stdout"),
+        Arc::clone(&notifier),
+        STDOUT_DONE_BIT,
+    );
+    let stderr = Drain::start(
+        child.stderr.take().expect("piped stderr"),
+        Arc::clone(&notifier),
+        STDERR_DONE_BIT,
+    );
     BoundedChild {
         child,
         start,
         stdout: Some(stdout),
         stderr: Some(stderr),
+        notifier,
         group,
         armed: true,
     }
@@ -295,5 +390,24 @@ mod tests {
             ("out\n", "err\n")
         );
         assert_eq!(run.code(), 0);
+    }
+
+    #[test]
+    fn fast_children_wake_without_polling_floor() {
+        // Warm up binary lookup once before timing the batch.
+        let warm = run_bounded(Command::new("true"), Duration::from_secs(5));
+        assert_eq!(warm.code(), 0);
+
+        let started = Instant::now();
+        for _ in 0..10 {
+            let run = run_bounded(Command::new("true"), Duration::from_secs(5));
+            assert!(!run.timed_out);
+            assert_eq!(run.code(), 0);
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "10 sequential `true` runs took {elapsed:?}, expected < 50 ms without 10 ms polling floor"
+        );
     }
 }
