@@ -220,10 +220,11 @@ pub fn run_turn_with_kernel(
         }
     }
 
+    if *env.gc_reductions != 0 {
+        bill_collections(env.gc_reductions, &mut reds, env.cold_suspended);
+    }
+
     loop {
-        if *env.gc_reductions != 0 {
-            bill_collections(env.gc_reductions, &mut reds, env.cold_suspended);
-        }
         if reds == 0 {
             *env.pc = pc as u32;
             *env.reductions_left = 0;
@@ -375,7 +376,7 @@ pub fn run_turn_with_kernel(
                 let cell = match env.heap.try_alloc_cons(h, t) {
                     Some(w) => w,
                     None => {
-                        gc_turn_roots(env, None, 2);
+                        gc_turn_roots_billed(env, None, 2, &mut reds);
                         let h2 = env.regs[insn.b()];
                         let t2 = env.regs[insn.c()];
                         alloc_cons_post_gc(env.heap, h2, t2)
@@ -390,7 +391,7 @@ pub fn run_turn_with_kernel(
                 let tup = match env.heap.try_alloc_tuple2(a, b) {
                     Some(w) => w,
                     None => {
-                        gc_turn_roots(env, None, 3);
+                        gc_turn_roots_billed(env, None, 3, &mut reds);
                         let a2 = env.regs[insn.b()];
                         let b2 = env.regs[insn.c()];
                         alloc_tuple2_post_gc(env.heap, a2, b2)
@@ -466,7 +467,7 @@ pub fn run_turn_with_kernel(
                     Ok(updated_raw) => {
                         env.regs[dst] = updated_raw;
                         if let Some(ov) = overflow {
-                            gc_turn_roots(env, Some(&ov), 0);
+                            gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
                         }
                         pc += 1;
                     }
@@ -498,7 +499,7 @@ pub fn run_turn_with_kernel(
                     Ok(val_raw) => {
                         env.regs[dst] = val_raw;
                         if let Some(ov) = overflow {
-                            gc_turn_roots(env, Some(&ov), 0);
+                            gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
                         }
                         pc += 1;
                     }
@@ -532,7 +533,7 @@ pub fn run_turn_with_kernel(
                     Ok(val_raw) => {
                         env.regs[dst] = val_raw;
                         if let Some(ov) = overflow {
-                            gc_turn_roots(env, Some(&ov), 0);
+                            gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
                         }
                         pc += 1;
                     }
@@ -568,7 +569,7 @@ pub fn run_turn_with_kernel(
                     Ok(val_raw) => {
                         env.regs[dst] = val_raw;
                         if let Some(ov) = overflow {
-                            gc_turn_roots(env, Some(&ov), 0);
+                            gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
                         }
                         pc += 1;
                     }
@@ -655,7 +656,7 @@ pub fn run_turn_with_kernel(
                     Ok(mctx_raw) => {
                         env.regs[dst] = mctx_raw;
                         if let Some(ov) = overflow {
-                            gc_turn_roots(env, Some(&ov), 0);
+                            gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
                         }
                         pc += 1;
                     }
@@ -676,7 +677,7 @@ pub fn run_turn_with_kernel(
                     Ok(val) => {
                         env.regs[dst] = val;
                         if let Some(ov) = overflow {
-                            gc_turn_roots(env, Some(&ov), 0);
+                            gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
                         }
                         pc += 1;
                     }
@@ -697,7 +698,7 @@ pub fn run_turn_with_kernel(
                     Ok(val) => {
                         env.regs[dst] = val;
                         if let Some(ov) = overflow {
-                            gc_turn_roots(env, Some(&ov), 0);
+                            gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
                         }
                         pc += 1;
                     }
@@ -718,7 +719,7 @@ pub fn run_turn_with_kernel(
                     Ok(val) => {
                         env.regs[dst] = val;
                         if let Some(ov) = overflow {
-                            gc_turn_roots(env, Some(&ov), 0);
+                            gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
                         }
                         pc += 1;
                     }
@@ -746,7 +747,7 @@ pub fn run_turn_with_kernel(
                     Ok(sub_raw) => {
                         env.regs[dst] = sub_raw;
                         if let Some(ov) = overflow {
-                            gc_turn_roots(env, Some(&ov), 0);
+                            gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
                         }
                         pc += 1;
                     }
@@ -790,7 +791,7 @@ pub fn run_turn_with_kernel(
                     });
                 if env.heap_lacks(heap_need) || stack_exceeds_max {
                     env.clear_x_regs_from(live);
-                    gc_turn_roots(env, None, heap_need);
+                    gc_turn_roots_billed(env, None, heap_need, &mut reds);
                 }
                 if stack_need > 0 {
                     let new_len = env.saved_words.len() + stack_need;
@@ -815,7 +816,7 @@ pub fn run_turn_with_kernel(
                 let live = insn.a16() as usize;
                 if env.heap_lacks(heap_need) {
                     env.clear_x_regs_from(live);
-                    gc_turn_roots(env, None, heap_need);
+                    gc_turn_roots_billed(env, None, heap_need, &mut reds);
                 }
                 if exceeds_max_heap_kill(env) {
                     *env.pc = pc as u32;
@@ -1036,19 +1037,8 @@ pub fn run_turn_with_kernel(
                     reds = reds.saturating_sub(1);
                     pc = entry_pc as usize;
                 } else {
-                    // OTP's `call_light_bif` charges the BIF's reduction before its
-                    // body and schedules out at the call when that ends the slice
-                    // (`dec FCALLS; jle yield`); the call re-runs when it resumes.
-                    if reds <= 1
-                        && is_native_bif
-                        && crate::beam_ops::stops_before_bif_body(env, &ext)
-                    {
-                        *env.pc = pc as u32;
-                        *env.reductions_left = 0;
-                        return TurnOutcome::YIELD;
-                    }
                     let bif_ic = env.module.bif_ics.get(ext.bif_ic_idx as usize);
-                    match dispatch_mfa_with_ic_kernel(
+                    let r = dispatch_mfa_with_ic_kernel(
                         env,
                         pc,
                         &mut reds,
@@ -1058,7 +1048,11 @@ pub fn run_turn_with_kernel(
                         is_tail,
                         bif_ic,
                         kctx.as_deref_mut(),
-                    ) {
+                    );
+                    if *env.gc_reductions != 0 {
+                        bill_collections(env.gc_reductions, &mut reds, env.cold_suspended);
+                    }
+                    match r {
                         Ok(Some(next_pc)) => pc = next_pc,
                         Ok(None) => pc += 1,
                         Err(out) => return out,
@@ -1066,8 +1060,6 @@ pub fn run_turn_with_kernel(
                 }
             }
             x if x == Opcode::BReturn as u8 => {
-                // OTP's `return` charges one reduction (`dec FCALLS` in `emit_return_do`).
-                reds = reds.saturating_sub(1);
                 let mut ret_val = env.regs[0];
                 let cur_depth = env.call_frames.len() as u32;
                 if let Some(kc) = kctx.as_deref_mut()
@@ -1207,7 +1199,7 @@ pub fn run_turn_with_kernel(
                 let cell = match env.heap.try_alloc_cons(h, t) {
                     Some(w) => w,
                     None => {
-                        gc_turn_roots(env, None, 2);
+                        gc_turn_roots_billed(env, None, 2, &mut reds);
                         let h2 = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
                         let t2 = read_op16(env.regs, env.saved_words, env.module, insn.op_c16());
                         alloc_cons_post_gc(env.heap, h2, t2)
@@ -1274,7 +1266,7 @@ pub fn run_turn_with_kernel(
                 let tup = match env.heap.try_alloc_tuple2(a, b) {
                     Some(w) => w,
                     None => {
-                        gc_turn_roots(env, None, 3);
+                        gc_turn_roots_billed(env, None, 3, &mut reds);
                         let a2 = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
                         let b2 = read_op16(env.regs, env.saved_words, env.module, insn.op_c16());
                         alloc_tuple2_post_gc(env.heap, a2, b2)
@@ -1716,24 +1708,14 @@ pub fn run_turn_with_kernel(
                 pc += 1;
             }
             x if x == Opcode::BBeamSend as u8 => {
-                // `send` is a `call_light_bif` of `erlang:send/2` in OTP's JIT.
-                if reds <= 1 && !crate::beam_ops::records_calls(env) {
-                    *env.pc = pc as u32;
-                    *env.reductions_left = 0;
-                    return TurnOutcome::YIELD;
-                }
                 let dst_pid = env.regs[0];
                 let msg = env.regs[1];
                 match emit_beam_send(env, kctx.as_deref_mut(), dst_pid, msg) {
                     Ok(copy_reductions) => {
                         env.regs[0] = msg;
-                        reds = reds.saturating_sub(copy_reductions);
-                        // A process recording its calls (`save_calls`) enters `send`
-                        // like any saved call, with no entry reduction (as OTP does).
+                        reds = reds.saturating_sub(copy_reductions).saturating_sub(1);
                         if crate::beam_ops::records_calls(env) {
                             crate::beam_ops::save_call(env, dreamvm_core_actor::SavedCall::Send);
-                        } else {
-                            reds = reds.saturating_sub(1);
                         }
                         pc += 1;
                     }
@@ -2046,6 +2028,19 @@ pub enum GcCaller {
     /// Another process's request or a literal-area release, which a process
     /// handles while it is not running (`erts_proc_sys_task`, erl_process.c).
     Signal,
+}
+
+#[inline]
+fn gc_turn_roots_billed(
+    env: &mut InterpTurnEnv<'_, '_>,
+    overflow: Option<&OverflowScratch>,
+    min_free_after: usize,
+    reds: &mut u32,
+) {
+    gc_turn_roots(env, overflow, min_free_after);
+    if *env.gc_reductions != 0 {
+        bill_collections(env.gc_reductions, reds, env.cold_suspended);
+    }
 }
 
 /// A collection the running code needs to allocate `min_free_after` words.

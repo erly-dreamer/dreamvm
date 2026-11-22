@@ -60,6 +60,7 @@ function = "max_heap_kill"
 args = []
 scheduled = true
 expected_value = "killed"
+known_divergence = "DREAM power-of-2 sizing fits the 240-word list within max_heap_size=300 (256w) without ERTS Fibonacci snap to 376w"
 
 [[entries]]
 name = "explicit_gc_and_stack_respect_max_heap_size"

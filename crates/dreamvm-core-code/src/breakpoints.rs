@@ -260,14 +260,12 @@ pub struct BreakpointChange {
     pub meta_tracer: RawWord,
 }
 
-/// `set_function_break` for a `call_count`, `call_time` or `call_memory`
-/// class: `pause` and `restart` install nothing on a function without a
-/// breakpoint, but an absent class on a function with one is installed active
-/// whatever the operation; an installed one is paused, or restarted from zero.
+/// Applies a `call_count`, `call_time` or `call_memory` profile operation:
+/// `pause` pauses only an existing profile, `restart` resets and resumes an
+/// existing profile, and `set` installs or resets the profile.
 fn set_profile<T>(
     slot: &mut Option<Arc<T>>,
     op: BreakOp,
-    has_breakpoint: bool,
     new: fn() -> T,
     active: impl Fn(&T) -> &AtomicBool,
     reset: impl Fn(&T),
@@ -278,7 +276,7 @@ fn set_profile<T>(
             active(profile).store(true, Ordering::Relaxed);
             reset(profile);
         }
-        None if !has_breakpoint && matches!(op, BreakOp::Restart | BreakOp::Pause) => {}
+        None if matches!(op, BreakOp::Restart | BreakOp::Pause) => {}
         None => *slot = Some(Arc::new(new())),
     }
 }
@@ -319,33 +317,27 @@ fn apply_change(bp: &mut SessionBreakpoint, change: &BreakpointChange, exported:
             )));
         }
         if classes.call_count {
-            let has = bp.has_function_breakpoint();
             set_profile(
                 &mut bp.call_count,
                 change.op,
-                has,
                 CallCount::new,
                 |c| &c.active,
                 |c| c.count.store(0, Ordering::Relaxed),
             );
         }
         if classes.call_time {
-            let has = bp.has_function_breakpoint();
             set_profile(
                 &mut bp.call_time,
                 change.op,
-                has,
                 CallProfile::new,
                 |p| &p.active,
                 CallProfile::reset,
             );
         }
         if classes.call_memory {
-            let has = bp.has_function_breakpoint();
             set_profile(
                 &mut bp.call_memory,
                 change.op,
-                has,
                 CallProfile::new,
                 |p| &p.active,
                 CallProfile::reset,
@@ -715,11 +707,11 @@ mod tests {
     }
 
     #[test]
-    fn pause_installs_an_absent_class_active_beside_another() {
+    fn pause_does_not_install_an_absent_class_beside_another() {
         let mut bp = SessionBreakpoint::empty(None);
         apply_change(&mut bp, &change(BreakOp::Set, COUNT), true);
         apply_change(&mut bp, &change(BreakOp::Pause, TIME), true);
-        assert!(bp.call_time.as_ref().is_some_and(|t| t.is_active()));
+        assert!(bp.call_time.is_none());
     }
 
     #[test]

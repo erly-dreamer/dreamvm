@@ -190,6 +190,38 @@ impl MicroCoreHarness {
         interp_out
     }
 
+    #[allow(dead_code)]
+    pub fn call_dual_pair(
+        &mut self,
+        mod_name: &str,
+        fun_name: &str,
+        args: &[Term],
+        scheduled: bool,
+    ) -> (DualExecOutcome, DualExecOutcome) {
+        let mod_atom = self.atoms.intern(mod_name);
+        let mod_id = self
+            .code_server
+            .active_id_of(mod_atom)
+            .unwrap_or_else(|| panic!("module {mod_name} not loaded in MicroCoreHarness"));
+
+        let interp_out = if scheduled {
+            self.run_scheduled_interp(mod_name, fun_name, args)
+        } else {
+            self.run_direct_interp(mod_id, mod_name, fun_name, args)
+        };
+        let jit_out = if scheduled {
+            self.run_scheduled_jit(mod_id, mod_name, fun_name, args)
+        } else {
+            self.run_direct_jit(mod_id, mod_name, fun_name, args)
+        };
+        assert!(
+            self.jit.compiled_module(mod_id).is_some(),
+            "ADR 0008 violation: {mod_name}:{fun_name}/{} did not compile/enter Cranelift JIT!",
+            args.len()
+        );
+        (interp_out, jit_out)
+    }
+
     fn try_immediate_args(&self, args: &[Term]) -> Option<Vec<RawWord>> {
         let mut out = Vec::with_capacity(args.len());
         for arg in args {

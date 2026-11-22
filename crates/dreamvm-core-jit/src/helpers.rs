@@ -456,19 +456,21 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
 
         if let ExecutionHome::Beam(beam) = &mut self.rust_env.exec.home {
             let cd = (self.call_depth as usize).min(beam.call_frames.len());
-            beam.call_frames.truncate(cd);
-            beam.call_frames
-                .resize(cd + CALL_FRAME_SLACK, DUMMY_CALL_FRAME);
+            let min_cf = cd + CALL_FRAME_SLACK;
+            if beam.call_frames.len() < min_cf {
+                beam.call_frames.resize(min_cf, DUMMY_CALL_FRAME);
+            }
             self.call_depth = cd as u32;
-            self.call_frames_cap = (cd + CALL_FRAME_SLACK) as u32;
+            self.call_frames_cap = beam.call_frames.len() as u32;
             self.call_frames_ptr = beam.call_frames.as_mut_ptr();
 
             let khd = (self.catch_depth as usize).min(beam.catch_frames.len());
-            beam.catch_frames.truncate(khd);
-            beam.catch_frames
-                .resize(khd + CATCH_FRAME_SLACK, DUMMY_CATCH_FRAME);
+            let min_kf = khd + CATCH_FRAME_SLACK;
+            if beam.catch_frames.len() < min_kf {
+                beam.catch_frames.resize(min_kf, DUMMY_CATCH_FRAME);
+            }
             self.catch_depth = khd as u32;
-            self.catch_frames_cap = (khd + CATCH_FRAME_SLACK) as u32;
+            self.catch_frames_cap = beam.catch_frames.len() as u32;
             self.catch_frames_ptr = beam.catch_frames.as_mut_ptr();
 
             let force_slow = self.rust_env.exec.heap.needs_gc
@@ -497,7 +499,6 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
     fn set_exit(&mut self, kind: u64, payload: u64) -> u64 {
         self.exit_kind = kind;
         self.exit_payload = payload;
-        self.refresh_raw_views();
         SENTINEL_EXIT_TURN
     }
 
@@ -807,37 +808,16 @@ pub extern "C" fn rt_call_ext(
         }
     }
 
-    // OTP's `call_light_bif` charges the BIF's reduction before its body and schedules
-    // out at the call when that ends the slice (`dec FCALLS; jle yield`); the call
-    // re-runs when it resumes, as in the interpreter.
-    if actor.reds <= 1
-        && with_synced_env(actor, ctx, |env, _| {
-            env.module.ext_calls.get(ext_idx).is_some_and(|ext| {
-                dreamvm_core_exec::beam_ops::is_ext_call_native_bif(
-                    env.module,
-                    ext,
-                    env.atoms,
-                    env.code_server,
-                ) && dreamvm_core_exec::beam_ops::stops_before_bif_body(env, ext)
-            })
-        })
-    {
-        actor.pc = pc as u32;
-        actor.reds = 0;
-        return ctx.set_exit_outcome(TurnOutcome::YIELD);
-    }
-
-    // Fast path for non-tail `BCallExt` hitting a cached `CoreBifRegistry` slot (`arity <= 6`,
-    // no trace/max-heap gates): executes directly over `actor.x[..arity]` without syncing
-    // the register file or resizing `call_frames`/`catch_frames`/`saved_words`!
-    if !is_tail
-        && actor.gates == 0
+    // Fast path for `BCallExt` and `BCallExtOnly` hitting a cached `CoreBifRegistry` slot
+    // (`arity <= 6`, no trace/max-heap gates): executes directly over `actor.x[..arity]` without
+    // syncing the register file or resizing `call_frames`/`catch_frames`/`saved_words`!
+    if actor.gates == 0
         && ctx
             .rust_env
             .exec
             .cold_suspended
             .as_ref()
-            .is_none_or(|c| c.max_heap.size == 0 && c.save_calls == 0)
+            .is_none_or(|c| c.max_heap.size == 0)
         && let Some(&ext) = ctx.rust_env.module.ext_calls.get(ext_idx)
         && ext.arity <= 6
         && let Some(bic) = ctx.rust_env.module.bif_ics.get(ext.bif_ic_idx as usize)
@@ -873,13 +853,37 @@ pub extern "C" fn rt_call_ext(
                     };
                     let young_ptr = ctx.rust_env.exec.heap.young.as_mut_ptr().cast_const();
                     let old_ptr = ctx.rust_env.exec.heap.old.as_ptr();
-                    let lit_ptr = ctx.rust_env.exec.heap.lit.as_ptr();
-                    ctx.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
-                    ctx.cached_refc_bin_id = u64::MAX;
+                    if young_ptr != ctx.space_ptrs[0] || old_ptr != ctx.space_ptrs[1] {
+                        let lit_ptr = ctx.rust_env.exec.heap.lit.as_ptr();
+                        ctx.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
+                        ctx.cached_refc_bin_id = u64::MAX;
+                    }
+                    if let Some(cold) = ctx.rust_env.exec.cold_suspended.as_mut()
+                        && cold.save_calls > 0
+                    {
+                        if cold.last_calls.len() >= usize::from(cold.save_calls) {
+                            cold.last_calls.pop_front();
+                        }
+                        cold.last_calls
+                            .push_back(dreamvm_core_actor::SavedCall::Export {
+                                module: ext.mod_atom,
+                                function: ext.fun_atom,
+                                arity: ext.arity,
+                            });
+                    }
                     dreamvm_core_exec::beam_ops::charge_bif_call(
                         &mut actor.reds,
                         &mut ctx.rust_env.exec.cold_suspended,
                     );
+                    if is_tail {
+                        return finish_fast_tail_bif_return(
+                            actor,
+                            ctx,
+                            entry_mod_id,
+                            val,
+                            current_pc,
+                        );
+                    }
                     if actor.reds == 0 {
                         actor.pc = (pc + 1) as u32;
                         return ctx.set_exit_outcome(TurnOutcome::YIELD);
@@ -893,6 +897,14 @@ pub extern "C" fn rt_call_ext(
                         env.saved_words.push(w);
                         dreamvm_core_exec::interp::gc_turn_roots(env, None, 0);
                         w = env.saved_words.pop().unwrap_or(w);
+                        dreamvm_core_exec::beam_ops::save_call(
+                            env,
+                            dreamvm_core_actor::SavedCall::Export {
+                                module: ext.mod_atom,
+                                function: ext.fun_atom,
+                                arity: ext.arity,
+                            },
+                        );
                         dreamvm_core_exec::beam_ops::charge_bif_call(
                             env.reductions_left,
                             env.cold_suspended,
@@ -900,6 +912,15 @@ pub extern "C" fn rt_call_ext(
                         w
                     });
                     actor.x[0] = relocated;
+                    if is_tail {
+                        return finish_fast_tail_bif_return(
+                            actor,
+                            ctx,
+                            entry_mod_id,
+                            relocated,
+                            current_pc,
+                        );
+                    }
                     if actor.reds == 0 {
                         actor.pc = (pc + 1) as u32;
                         return ctx.set_exit_outcome(TurnOutcome::YIELD);
@@ -1059,6 +1080,98 @@ pub extern "C" fn rt_call_ext(
     }
 }
 
+#[inline]
+fn finish_fast_tail_bif_return(
+    actor: &mut ActorHot,
+    ctx: &mut JitTurnCtx<'_, '_>,
+    entry_mod_id: u32,
+    val: RawWord,
+    current_pc: u64,
+) -> u64 {
+    if ctx.call_depth == ctx.native_floor_depth {
+        return ctx.set_exit(RAW_KIND_COMPLETED, val.0);
+    }
+    if ctx.call_depth > ctx.native_floor_depth {
+        let frame_opt = if let ExecutionHome::Beam(beam) = &mut ctx.rust_env.exec.home {
+            let idx = (ctx.call_depth as usize).saturating_sub(1);
+            beam.call_frames.get(idx).copied()
+        } else {
+            None
+        };
+        if let Some(frame) = frame_opt
+            && frame.ret_dst == CALL_FRAME_BEAM_MARKER
+        {
+            ctx.call_depth -= 1;
+            if let ExecutionHome::Beam(beam) = &mut ctx.rust_env.exec.home {
+                let frame_base = if ctx.call_depth > 0 {
+                    beam.call_frames[(ctx.call_depth as usize) - 1].saved_base
+                } else {
+                    0
+                }
+                .min(actor.y_top);
+                ctx.y_stack_watermark = ctx.y_stack_watermark.min(frame_base);
+                beam.young_stack_watermark = ctx.y_stack_watermark as usize;
+                if frame.caller_mod_id != entry_mod_id {
+                    beam.active_mod_id = frame.caller_mod_id;
+                }
+            }
+            if frame.caller_mod_id == entry_mod_id {
+                if actor.reds == 0 {
+                    actor.pc = frame.ret_pc;
+                    return ctx.set_exit_outcome(TurnOutcome::YIELD);
+                }
+                return sentinel_jump_local(frame.ret_pc);
+            }
+            if let Some(cs) = ctx.rust_env.code_server
+                && let Some(caller_mod) = cs.get_by_id(frame.caller_mod_id)
+            {
+                ctx.rust_env.module = caller_mod;
+            }
+            ctx.rust_env.active_mod_id = frame.caller_mod_id;
+            ctx.active_mod_id = frame.caller_mod_id;
+            actor.pc = frame.ret_pc;
+            return ctx.set_exit(RAW_KIND_MODULE_SWITCH, frame.ret_pc as u64);
+        }
+    }
+    rt_pop_beam_frame(actor, ctx, val.0, current_pc)
+}
+
+#[inline]
+fn read_op16_from_jit(
+    actor: &ActorHot,
+    ctx: &mut JitTurnCtx<'_, '_>,
+    op: dreamvm_core_code::Op16,
+) -> RawWord {
+    match op.kind() {
+        dreamvm_core_code::Op16::KIND_X => {
+            let idx = (op.payload_u16() as usize) & (dreamvm_core_code::MAX_X_REGS - 1);
+            if idx < INLINE_X_REGS {
+                actor.x[idx]
+            } else {
+                ctx.rust_env.xregs.regs()[idx]
+            }
+        }
+        dreamvm_core_code::Op16::KIND_Y => {
+            let y_idx = op.payload_u16() as usize;
+            if let ExecutionHome::Beam(beam) = &ctx.rust_env.exec.home {
+                let top = actor.y_top as usize;
+                if let Some(pos) = top.checked_sub(1 + y_idx) {
+                    return beam.saved_words.get(pos).copied().unwrap_or(RawWord::nil());
+                }
+            }
+            RawWord::nil()
+        }
+        dreamvm_core_code::Op16::KIND_SMALL14 => RawWord::small(op.as_signed_i14()),
+        _ => ctx
+            .rust_env
+            .module
+            .root_literals
+            .get(op.payload_u16() as usize)
+            .copied()
+            .unwrap_or(RawWord::nil()),
+    }
+}
+
 #[allow(improper_ctypes_definitions)]
 pub extern "C" fn rt_call_bif_site(
     actor: &mut ActorHot,
@@ -1068,6 +1181,89 @@ pub extern "C" fn rt_call_bif_site(
 ) -> u64 {
     let pc = current_pc as usize;
     let entry_mod_id = ctx.active_mod_id;
+
+    if entry_mod_id != ctx.rust_env.active_mod_id {
+        ctx.rust_env.active_mod_id = entry_mod_id;
+        if let Some(cs) = ctx.rust_env.code_server
+            && let Some(m) = cs.get_by_id(entry_mod_id)
+        {
+            ctx.rust_env.module = m;
+        }
+    }
+
+    // Fast path for `BBifCall` hitting a cached `CoreBifRegistry` slot without `with_synced_env`.
+    if ctx
+        .rust_env
+        .exec
+        .cold_suspended
+        .as_ref()
+        .is_none_or(|c| c.max_heap.size == 0)
+        && let Some(&site) = ctx.rust_env.module.bif_sites.get(site_idx as usize)
+        && let Some(bic) = ctx.rust_env.module.bif_ics.get(site.bif_ic_idx as usize)
+    {
+        let raw_ic = bic.raw_state();
+        if raw_ic < dreamvm_core_exec::beam_ops::BIF_SLOT_ERL_SPECIAL_MIN
+            && let Some(atoms) = ctx.rust_env.atoms
+        {
+            let arity_u = (site.arity as usize).min(3);
+            let mut args_buf = [RawWord::nil(); 3];
+            for (i, slot) in args_buf.iter_mut().enumerate().take(arity_u) {
+                *slot = read_op16_from_jit(actor, ctx, site.args[i]);
+            }
+            ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
+            let outcome = dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_fast(
+                &mut ctx.rust_env.exec.heap,
+                actor.pid,
+                atoms,
+                ctx.rust_env.code_server,
+                raw_ic as usize,
+                &args_buf[..arity_u],
+            );
+            dreamvm_core_exec::beam_ops::take_turn_signals(
+                ctx.rust_env
+                    .kernel
+                    .as_mut()
+                    .map(|kernel| &mut *kernel.events),
+            );
+            match outcome {
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Ok(val) => {
+                    actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
+                    actor.young_limit = if ctx.rust_env.exec.heap.needs_gc {
+                        0
+                    } else {
+                        ctx.rust_env.exec.heap.young_alloc_limit() as u32
+                    };
+                    let young_ptr = ctx.rust_env.exec.heap.young.as_mut_ptr().cast_const();
+                    let old_ptr = ctx.rust_env.exec.heap.old.as_ptr();
+                    if young_ptr != ctx.space_ptrs[0] || old_ptr != ctx.space_ptrs[1] {
+                        let lit_ptr = ctx.rust_env.exec.heap.lit.as_ptr();
+                        ctx.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
+                        ctx.cached_refc_bin_id = u64::MAX;
+                    }
+                    return val.0;
+                }
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Collect(val) => {
+                    actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
+                    let relocated = with_synced_env(actor, ctx, |env, _| {
+                        let mut w = val;
+                        env.saved_words.push(w);
+                        dreamvm_core_exec::interp::gc_turn_roots(env, None, 0);
+                        w = env.saved_words.pop().unwrap_or(w);
+                        w
+                    });
+                    return relocated.0;
+                }
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(_, _) => {
+                    if site.fail_pc != NO_FAIL_PC {
+                        actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
+                        return SENTINEL_GUARD_FAIL;
+                    }
+                }
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Skip => {}
+            }
+        }
+    }
+
     let outcome = with_synced_env(actor, ctx, |env, kctx| {
         let Some(&site) = env.module.bif_sites.get(site_idx as usize) else {
             return Err(Err(TurnOutcome::fault(FAULT_BAD_INSN)));
@@ -1607,19 +1803,10 @@ pub extern "C" fn rt_exec_complex(
                 Ok(insn.imm_u32() as usize)
             }
             x if x == Opcode::BBeamSend as u8 => {
-                // `send` is a `call_light_bif` of `erlang:send/2` in OTP's JIT, so it
-                // schedules out before sending when its reduction ends the slice. A
-                // process recording its calls enters it with no entry reduction, as
-                // in the interpreter.
                 let recording = env
                     .cold_suspended
                     .as_ref()
                     .is_some_and(|cold| cold.save_calls > 0);
-                if reds <= 1 && !recording {
-                    *env.pc = pc as u32;
-                    *env.reductions_left = 0;
-                    return Err(TurnOutcome::YIELD);
-                }
                 let dst_pid = env.regs[0];
                 let msg = env.regs[1];
                 match emit_beam_send(env, kctx, dst_pid, msg) {
@@ -1631,9 +1818,8 @@ pub extern "C" fn rt_exec_complex(
                                 dreamvm_core_actor::SavedCall::Send,
                             );
                         }
-                        let entry = u32::from(!recording);
                         *env.reductions_left =
-                            reds.saturating_sub(copy_reductions).saturating_sub(entry);
+                            reds.saturating_sub(copy_reductions).saturating_sub(1);
                         Ok(pc + 1)
                     }
                     Err(ERR_PORT_BUSY_PARK) => Err(park_on_busy_port(env, pc, reds)),
