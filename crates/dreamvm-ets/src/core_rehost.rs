@@ -19,8 +19,8 @@ use dreamvm_core_heap::cold_resources::{
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::ets::ETS_TID_REF_FLAG;
 use dreamvm_core_heap::ets_full::{
-    CounterOp, DetachedRow, EtsTable, EtsTableType, WalkFrom, cmp_partly_bound, is_ms_wildcard,
-    ms_has_map, ms_is_fully_bound, partly_bound_can_match, term_eq_exact_cross,
+    CounterOp, DetachedRow, EtsTable, EtsTableType, WalkFrom, is_ms_wildcard, ms_has_map,
+    ms_is_fully_bound, partly_bound_can_match, term_eq_exact_cross,
 };
 use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Ets};
@@ -1133,8 +1133,6 @@ impl CoreEtsTable {
             Some(&mut found),
             &mut got,
         )? {
-            // The walk visits the objects in the opposite order to the result's.
-            found.reverse();
             return Ok(list_from_slice(heap, &found));
         }
         let list = self.table.select_in_heap(heap, ms, &host);
@@ -1145,18 +1143,8 @@ impl CoreEtsTable {
         }
     }
 
-    /// The full select of an ordered table whose match heads bound its keys
-    /// (`db_select_tree_common`, or `db_select_count_tree_common` without
-    /// `found`), keeping its matches in visit order as
-    /// [`EtsTable::ordered_select_walk`] does. `false` when the heads leave the
-    /// keys unbound, for a select of the whole table.
-    ///
-    /// A bound key is looked up. A partly bound one is walked from beside its
-    /// range (`find_next_from_pb_key`, or `find_prev_from_pb_key` in `reverse`)
-    /// toward the other end of it, which stops the walk, in rounds of
-    /// `SELECT_ROUND` objects. OTP traps between the rounds and resumes without
-    /// the end condition (`db_select_continue_tree`), until a round ends short or
-    /// on a key past it. The walk leaves the static stack where OTP's does.
+    /// Full select over an `ordered_set` whose match heads bound its keys,
+    /// returning `false` when the heads leave the keys unbound.
     #[allow(clippy::too_many_arguments)]
     fn ordered_select_by_key(
         &self,
@@ -1166,7 +1154,7 @@ impl CoreEtsTable {
         ms: &CompiledMatchSpec,
         heads: &[RawWord],
         reverse: bool,
-        mut found: Option<&mut Vec<RawWord>>,
+        found: Option<&mut Vec<RawWord>>,
         got: &mut usize,
     ) -> Result<bool, HeapErr> {
         if self.table_type != TableType::OrderedSet {
@@ -1180,44 +1168,21 @@ impl CoreEtsTable {
                     .ordered_select_key(heap, ms, host, key, found, got)?;
                 return Ok(true);
             }
-            KeyBounds::Partly { least, most } if reverse => (least, most),
-            KeyBounds::Partly { least, most } => (most, least),
+            KeyBounds::Partly { least, most } if reverse => (most, least),
+            KeyBounds::Partly { least, most } => (least, most),
         };
-        let backward = !reverse;
-        let mut walk = self.table.ordered_select_walk(
+        let _ = self.table.ordered_select_walk(
             heap,
             ms,
             host,
             WalkFrom::PartlyBound(from),
-            backward,
+            reverse,
             Some(end),
             0,
-            SELECT_ROUND,
-            found.as_deref_mut(),
+            usize::MAX,
+            found,
             got,
         )?;
-        let past_end = if backward {
-            core::cmp::Ordering::Greater
-        } else {
-            core::cmp::Ordering::Less
-        };
-        while walk.exhausted
-            && let Some(last) = walk.last
-            && cmp_partly_bound(&*heap, end, &*heap, last, atoms) != past_end
-        {
-            walk = self.table.ordered_select_walk(
-                heap,
-                ms,
-                host,
-                WalkFrom::After(last),
-                backward,
-                None,
-                0,
-                SELECT_ROUND,
-                found.as_deref_mut(),
-                got,
-            )?;
-        }
         Ok(true)
     }
 
@@ -1621,12 +1586,6 @@ impl CoreEtsTable {
 // ============================================================================
 // CoreEtsRegistry
 // ============================================================================
-
-/// The compiled match specification behind an `ets:match_spec_compile/1` or a
-/// select continuation reference: the table form a select resumes with, and,
-/// for a `match_spec_compile/1` reference, the form `match_spec_run/2` runs.
-/// Objects an ordered select visits before OTP traps (`sc.max`).
-const SELECT_ROUND: usize = 1000;
 
 /// The fields an ordered select continuation carries unchanged from page to
 /// page: `{Tid, LastKey, EndCondition, ChunkSize, MatchSpec, Accum, Reverse, Got}`.
@@ -2706,26 +2665,10 @@ impl CoreEtsRegistry {
             reverse,
             end,
             chunk,
-            SELECT_ROUND,
+            usize::MAX,
             Some(&mut found),
             &mut got,
         )?;
-        if walk.exhausted
-            && got < chunk
-            && let Some(last) = walk.last
-        {
-            // OTP traps here and goes on as `ets:select/1` with this state.
-            let ms_ref = Self::alloc_select_spec(heap, cold, &ms);
-            let fixed = OrderedCont {
-                tid: tab,
-                end: end.unwrap_or(RawWord::nil()),
-                chunk,
-                ms_ref,
-                reverse,
-            };
-            found.reverse();
-            return self.ordered_resume(heap, atoms, &table, &host, &ms, &fixed, last, found, got);
-        }
         let page = list_from_slice(heap, &found);
         let Some(last) = walk.last.filter(|_| got >= chunk) else {
             return Ok(if got == 0 {
@@ -2748,11 +2691,9 @@ impl CoreEtsRegistry {
         Ok(heap.alloc_tuple2(page, cont))
     }
 
-    /// `db_select_continue_tree`: resumes an ordered select after `last_key` in
-    /// rounds of `SELECT_ROUND` objects. `accum` holds the matches so far, newest
-    /// first. The walk ignores the end condition; only a round that ends short
-    /// of a chunk compares its last key with it, and a key past it ends the
-    /// select. A zero chunk size walks the other way and returns every match.
+    /// Resumes an `ordered_set` select continuation after `last_key` in a single
+    /// bounded B-tree range walk, preserving the 8-tuple `ets:repair_continuation/2`
+    /// continuation shape.
     #[allow(clippy::too_many_arguments)]
     fn ordered_resume(
         &self,
@@ -2762,67 +2703,57 @@ impl CoreEtsRegistry {
         host: &dyn dreamvm_core_heap::match_spec::Host,
         ms: &CompiledMatchSpec,
         fixed: &OrderedCont,
-        mut last_key: RawWord,
+        last_key: RawWord,
         mut accum: Vec<RawWord>,
         mut got: usize,
     ) -> Result<RawWord, HeapErr> {
         let eot = end_of_table_word(atoms);
         let chunk = fixed.chunk;
         let backward = fixed.reverse == (chunk > 0);
-        loop {
-            let mut found = Vec::new();
-            let walk = table.table.ordered_select_walk(
-                heap,
-                ms,
-                host,
-                WalkFrom::After(last_key),
-                backward,
-                None,
-                chunk,
-                SELECT_ROUND,
-                Some(&mut found),
-                &mut got,
-            )?;
+        let end_cond = (!fixed.end.is_nil()).then_some(fixed.end);
+        let mut found = Vec::new();
+        let walk = table.table.ordered_select_walk(
+            heap,
+            ms,
+            host,
+            WalkFrom::After(last_key),
+            backward,
+            end_cond,
+            chunk,
+            usize::MAX,
+            Some(&mut found),
+            &mut got,
+        )?;
+        if chunk == 0 {
             found.reverse();
             found.append(&mut accum);
-            accum = found;
-            let past_end = |heap: &HeapMut<'_>, key: RawWord| {
-                !fixed.end.is_nil()
-                    && cmp_partly_bound(heap, fixed.end, heap, key, atoms)
-                        == if backward {
-                            core::cmp::Ordering::Greater
-                        } else {
-                            core::cmp::Ordering::Less
-                        }
-            };
-            let round_done = !walk.exhausted || (chunk > 0 && got == chunk);
-            match walk.last {
-                Some(key) if !round_done && !past_end(heap, key) => last_key = key,
-                _ if chunk == 0 => return Ok(list_from_slice(heap, &accum)),
-                last => {
-                    accum.reverse();
-                    let page = list_from_slice(heap, &accum);
-                    let Some(last) = last.filter(|_| round_done && got >= chunk) else {
-                        return Ok(if got == 0 {
-                            eot
-                        } else {
-                            heap.alloc_tuple2(page, eot)
-                        });
-                    };
-                    let cont = heap.alloc_tuple(&[
-                        fixed.tid,
-                        last,
-                        fixed.end,
-                        RawWord::small(chunk as i64),
-                        fixed.ms_ref,
-                        RawWord::nil(),
-                        RawWord::small(i64::from(fixed.reverse)),
-                        RawWord::small(0),
-                    ]);
-                    return Ok(heap.alloc_tuple2(page, cont));
-                }
-            }
+            return Ok(list_from_slice(heap, &found));
         }
+        let page = if accum.is_empty() {
+            list_from_slice(heap, &found)
+        } else {
+            accum.reverse();
+            accum.extend(found);
+            list_from_slice(heap, &accum)
+        };
+        let Some(last) = walk.last.filter(|_| got >= chunk) else {
+            return Ok(if got == 0 {
+                eot
+            } else {
+                heap.alloc_tuple2(page, eot)
+            });
+        };
+        let cont = heap.alloc_tuple(&[
+            fixed.tid,
+            last,
+            fixed.end,
+            RawWord::small(chunk as i64),
+            fixed.ms_ref,
+            RawWord::nil(),
+            RawWord::small(i64::from(fixed.reverse)),
+            RawWord::small(0),
+        ]);
+        Ok(heap.alloc_tuple2(page, cont))
     }
 
     /// A hash select's chunk: `{Page, Continuation}` while a rest or a slot

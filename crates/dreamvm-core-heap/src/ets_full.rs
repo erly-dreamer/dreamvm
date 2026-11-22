@@ -8,15 +8,13 @@ use crate::match_spec::{CompiledMatchSpec, Host, RowMatch, ScanState};
 use core::cmp::Ordering;
 use core::hint::cold_path;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
-
-use crate::ets_tree::{AvlShape, StackEntry};
+use std::sync::{Arc, RwLock};
 
 use dreamvm_core_word::{
-    AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID,
-    HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_LITERAL,
-    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_LITERAL, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::bigint::OwnedBigInt;
@@ -45,13 +43,13 @@ pub enum EtsTableType {
     DuplicateBag,
 }
 
-/// Appends `{Id, Size, Refc}` for each reference `row` makes to a
-/// reference-counted binary, counted as OTP stores an object: unshared, so a
-/// binary the term names twice counts twice, and a sub-binary of more than
-/// `ERL_ONHEAP_BIN_LIMIT` (64) bytes over one counts as its own reference while a
-/// smaller one was copied out and counts none.
+/// Appends `{Id, Size, Refc}` for each off-heap reference-counted binary reference
+/// held by `row` (both direct `HDR_REFC_BIN` words and `HDR_SUB_BIN` slices backed
+/// by an off-heap `HDR_REFC_BIN`).
 fn row_binary_refs(row: &DetachedRow, out: &mut Vec<(u64, usize, usize)>) {
-    const ONHEAP_BIN_LIMIT: u64 = 64;
+    if row.shared_bins.is_empty() {
+        return;
+    }
     // Bounds the walk of a term whose sharing makes its unshared form large.
     const MAX_VISITS: usize = 1 << 20;
     let words = &row.words[..];
@@ -93,8 +91,7 @@ fn row_binary_refs(row: &DetachedRow, out: &mut Vec<(u64, usize, usize)>) {
             HDR_REFC_BIN => out.extend(refc_entry(at)),
             // `[Header, Original, ByteOffset, ByteSize]`.
             HDR_SUB_BIN => {
-                if let (Some(&orig), Some(len)) = (words.get(at + 1), words.get(at + 3))
-                    && len.0 > ONHEAP_BIN_LIMIT
+                if let Some(&orig) = words.get(at + 1)
                     && detached(orig)
                 {
                     out.extend(refc_entry(orig.ptr_index()));
@@ -1559,40 +1556,535 @@ struct OrderedEntry {
     row: DetachedRow,
 }
 
-/// An `ordered_set`'s objects in key order, arranged in OTP's AVL tree shape
-/// with its static stack (`DbTableTree` in `erl_db_tree.c`).
-struct OrderedSetStore {
-    /// Objects in key order; index `i` is the tree node of in-order rank `i`.
+const BTREE_B: usize = 16;
+const BTREE_MIN_KEYS: usize = BTREE_B - 1;
+const BTREE_MAX_KEYS: usize = 2 * BTREE_B - 1;
+const BTREE_MAX_DEPTH: usize = 16;
+
+struct BTreeNode {
     entries: Vec<OrderedEntry, OriginAlloc<Ets>>,
-    shape: AvlShape,
-    /// `static_stack`: the path the last `first`, `last`, `next`, `prev` or
-    /// select pass left behind, cleared by every change to the tree. A reader
-    /// that finds it busy uses a stack of its own (`get_any_stack`).
-    static_stack: Mutex<Vec<StackEntry>>,
+    children: Vec<BTreeNode, OriginAlloc<Ets>>,
+    subtree_len: usize,
+}
+
+enum InsertOutcome {
+    Existed,
+    Inserted,
+    Split(OrderedEntry, BTreeNode),
+}
+
+impl BTreeNode {
+    fn new_leaf() -> Self {
+        Self {
+            entries: Vec::new_in(OriginAlloc::new()),
+            children: Vec::new_in(OriginAlloc::new()),
+            subtree_len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn is_leaf(&self) -> bool {
+        self.children.is_empty()
+    }
+
+    #[inline]
+    fn search_entries(
+        &self,
+        cmp: &mut (impl FnMut(&OrderedEntry) -> Ordering + ?Sized),
+    ) -> Result<usize, usize> {
+        let mut lo = 0usize;
+        let mut hi = self.entries.len();
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            match cmp(&self.entries[mid]) {
+                Ordering::Less => hi = mid,
+                Ordering::Greater => lo = mid + 1,
+                Ordering::Equal => return Ok(mid),
+            }
+        }
+        Err(lo)
+    }
+
+    #[inline]
+    fn first_entry(&self) -> &OrderedEntry {
+        let mut cur = self;
+        while !cur.is_leaf() {
+            cur = &cur.children[0];
+        }
+        &cur.entries[0]
+    }
+
+    #[inline]
+    fn last_entry(&self) -> &OrderedEntry {
+        let mut cur = self;
+        while !cur.is_leaf() {
+            cur = &cur.children[cur.children.len() - 1];
+        }
+        &cur.entries[cur.entries.len() - 1]
+    }
+
+    fn recompute_len(&mut self) {
+        let child_sum: usize = self.children.iter().map(|c| c.subtree_len).sum();
+        self.subtree_len = self.entries.len() + child_sum;
+    }
+
+    fn split(&mut self) -> (OrderedEntry, Self) {
+        let mid = self.entries.len() / 2;
+        let right_entries = self.entries.split_off(mid);
+        let median = self.entries.pop().expect("split node has median");
+        let right_children = if self.is_leaf() {
+            Vec::new_in(OriginAlloc::new())
+        } else {
+            self.children.split_off(mid)
+        };
+        let mut right = Self {
+            entries: right_entries,
+            children: right_children,
+            subtree_len: 0,
+        };
+        self.recompute_len();
+        right.recompute_len();
+        (median, right)
+    }
+
+    fn insert_rec(
+        &mut self,
+        entry: OrderedEntry,
+        replace: bool,
+        cmp: &dyn Fn(&OrderedEntry, &OrderedEntry) -> Ordering,
+    ) -> InsertOutcome {
+        match self.search_entries(&mut |existing| cmp(&entry, existing)) {
+            Ok(i) => {
+                if replace {
+                    self.entries[i] = entry;
+                }
+                InsertOutcome::Existed
+            }
+            Err(i) => {
+                if self.is_leaf() {
+                    self.entries.insert(i, entry);
+                    self.subtree_len += 1;
+                    if self.entries.len() <= BTREE_MAX_KEYS {
+                        InsertOutcome::Inserted
+                    } else {
+                        let (median, right) = self.split();
+                        InsertOutcome::Split(median, right)
+                    }
+                } else {
+                    match self.children[i].insert_rec(entry, replace, cmp) {
+                        InsertOutcome::Existed => InsertOutcome::Existed,
+                        InsertOutcome::Inserted => {
+                            self.subtree_len += 1;
+                            InsertOutcome::Inserted
+                        }
+                        InsertOutcome::Split(median, right) => {
+                            self.entries.insert(i, median);
+                            self.children.insert(i + 1, right);
+                            self.subtree_len += 1;
+                            if self.entries.len() <= BTREE_MAX_KEYS {
+                                InsertOutcome::Inserted
+                            } else {
+                                let (up_med, up_right) = self.split();
+                                InsertOutcome::Split(up_med, up_right)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove_max(&mut self) -> OrderedEntry {
+        if self.is_leaf() {
+            self.subtree_len -= 1;
+            self.entries.pop().expect("non-empty leaf")
+        } else {
+            let last = self.children.len() - 1;
+            let res = self.children[last].remove_max();
+            self.subtree_len -= 1;
+            self.rebalance_child(last);
+            res
+        }
+    }
+
+    fn rebalance_child(&mut self, idx: usize) {
+        if self.children[idx].entries.len() >= BTREE_MIN_KEYS {
+            return;
+        }
+        // Borrow from left sibling if it has spare keys.
+        if idx > 0 && self.children[idx - 1].entries.len() > BTREE_MIN_KEYS {
+            let borrowed_entry = self.children[idx - 1]
+                .entries
+                .pop()
+                .expect("left sibling has spare entry");
+            let borrowed_child = if self.children[idx - 1].is_leaf() {
+                None
+            } else {
+                Some(
+                    self.children[idx - 1]
+                        .children
+                        .pop()
+                        .expect("internal left sibling has child"),
+                )
+            };
+            let moved_child_len = borrowed_child.as_ref().map_or(0, |c| c.subtree_len);
+            self.children[idx - 1].subtree_len -= 1 + moved_child_len;
+            let sep = core::mem::replace(&mut self.entries[idx - 1], borrowed_entry);
+            self.children[idx].entries.insert(0, sep);
+            if let Some(c) = borrowed_child {
+                self.children[idx].children.insert(0, c);
+            }
+            self.children[idx].subtree_len += 1 + moved_child_len;
+            return;
+        }
+        // Borrow from right sibling if it has spare keys.
+        if idx + 1 < self.children.len() && self.children[idx + 1].entries.len() > BTREE_MIN_KEYS {
+            let borrowed_entry = self.children[idx + 1].entries.remove(0);
+            let borrowed_child = if self.children[idx + 1].is_leaf() {
+                None
+            } else {
+                Some(self.children[idx + 1].children.remove(0))
+            };
+            let moved_child_len = borrowed_child.as_ref().map_or(0, |c| c.subtree_len);
+            self.children[idx + 1].subtree_len -= 1 + moved_child_len;
+            let sep = core::mem::replace(&mut self.entries[idx], borrowed_entry);
+            self.children[idx].entries.push(sep);
+            if let Some(c) = borrowed_child {
+                self.children[idx].children.push(c);
+            }
+            self.children[idx].subtree_len += 1 + moved_child_len;
+            return;
+        }
+        // Merge with an adjacent sibling.
+        let left_idx = if idx > 0 { idx - 1 } else { 0 };
+        let sep = self.entries.remove(left_idx);
+        let right = self.children.remove(left_idx + 1);
+        let left = &mut self.children[left_idx];
+        left.entries.push(sep);
+        left.entries.extend(right.entries);
+        left.children.extend(right.children);
+        left.subtree_len += 1 + right.subtree_len;
+    }
+
+    fn remove_rec(
+        &mut self,
+        cmp: &mut (impl FnMut(&OrderedEntry) -> Ordering + ?Sized),
+        pred: &mut impl FnMut(&OrderedEntry) -> bool,
+    ) -> Option<OrderedEntry> {
+        match self.search_entries(cmp) {
+            Ok(i) => {
+                if !pred(&self.entries[i]) {
+                    return None;
+                }
+                if self.is_leaf() {
+                    self.subtree_len -= 1;
+                    Some(self.entries.remove(i))
+                } else {
+                    let pred_entry = self.children[i].remove_max();
+                    let removed = core::mem::replace(&mut self.entries[i], pred_entry);
+                    self.subtree_len -= 1;
+                    self.rebalance_child(i);
+                    Some(removed)
+                }
+            }
+            Err(i) => {
+                if self.is_leaf() {
+                    return None;
+                }
+                let removed = self.children[i].remove_rec(cmp, pred)?;
+                self.subtree_len -= 1;
+                self.rebalance_child(i);
+                Some(removed)
+            }
+        }
+    }
+
+    fn remove_by_rank_rec(&mut self, mut rank: usize) -> OrderedEntry {
+        if self.is_leaf() {
+            self.subtree_len -= 1;
+            return self.entries.remove(rank);
+        }
+        for i in 0..self.entries.len() {
+            let left_len = self.children[i].subtree_len;
+            if rank < left_len {
+                let removed = self.children[i].remove_by_rank_rec(rank);
+                self.subtree_len -= 1;
+                self.rebalance_child(i);
+                return removed;
+            }
+            if rank == left_len {
+                let pred_entry = self.children[i].remove_max();
+                let removed = core::mem::replace(&mut self.entries[i], pred_entry);
+                self.subtree_len -= 1;
+                self.rebalance_child(i);
+                return removed;
+            }
+            rank -= left_len + 1;
+        }
+        let last = self.children.len() - 1;
+        let removed = self.children[last].remove_by_rank_rec(rank);
+        self.subtree_len -= 1;
+        self.rebalance_child(last);
+        removed
+    }
+}
+
+struct BTreeCursor<'a> {
+    frames: [Option<(&'a BTreeNode, usize)>; BTREE_MAX_DEPTH],
+    depth: usize,
+}
+
+impl<'a> BTreeCursor<'a> {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            frames: [None; BTREE_MAX_DEPTH],
+            depth: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, node: &'a BTreeNode, idx: usize) {
+        self.frames[self.depth] = Some((node, idx));
+        self.depth += 1;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<(&'a BTreeNode, usize)> {
+        if self.depth == 0 {
+            return None;
+        }
+        self.depth -= 1;
+        self.frames[self.depth].take()
+    }
+
+    fn push_left_spine(&mut self, mut cur: &'a BTreeNode) {
+        loop {
+            self.push(cur, 0);
+            if cur.is_leaf() {
+                break;
+            }
+            cur = &cur.children[0];
+        }
+    }
+
+    fn push_right_spine(&mut self, mut cur: &'a BTreeNode) {
+        loop {
+            self.push(cur, cur.entries.len() - 1);
+            if cur.is_leaf() {
+                break;
+            }
+            cur = &cur.children[cur.children.len() - 1];
+        }
+    }
+
+    fn seek_first(root: Option<&'a BTreeNode>) -> Self {
+        let mut cursor = Self::empty();
+        if let Some(node) = root {
+            cursor.push_left_spine(node);
+        }
+        cursor
+    }
+
+    fn seek_last(root: Option<&'a BTreeNode>) -> Self {
+        let mut cursor = Self::empty();
+        if let Some(node) = root {
+            cursor.push_right_spine(node);
+        }
+        cursor
+    }
+
+    fn seek_after(
+        root: Option<&'a BTreeNode>,
+        cmp: &mut (impl FnMut(&OrderedEntry) -> Ordering + ?Sized),
+    ) -> Self {
+        let mut cursor = Self::empty();
+        let Some(mut cur) = root else {
+            return cursor;
+        };
+        loop {
+            match cur.search_entries(cmp) {
+                Ok(i) => {
+                    if i + 1 < cur.entries.len() {
+                        cursor.push(cur, i + 1);
+                    }
+                    if !cur.is_leaf() {
+                        cursor.push_left_spine(&cur.children[i + 1]);
+                    }
+                    break;
+                }
+                Err(i) => {
+                    if i < cur.entries.len() {
+                        cursor.push(cur, i);
+                    }
+                    if cur.is_leaf() {
+                        break;
+                    }
+                    cur = &cur.children[i];
+                }
+            }
+        }
+        cursor
+    }
+
+    fn seek_before(
+        root: Option<&'a BTreeNode>,
+        cmp: &mut (impl FnMut(&OrderedEntry) -> Ordering + ?Sized),
+    ) -> Self {
+        let mut cursor = Self::empty();
+        let Some(mut cur) = root else {
+            return cursor;
+        };
+        loop {
+            match cur.search_entries(cmp) {
+                Ok(i) => {
+                    if i > 0 {
+                        cursor.push(cur, i - 1);
+                    }
+                    if !cur.is_leaf() {
+                        cursor.push_right_spine(&cur.children[i]);
+                    }
+                    break;
+                }
+                Err(i) => {
+                    if i > 0 {
+                        cursor.push(cur, i - 1);
+                    }
+                    if cur.is_leaf() {
+                        break;
+                    }
+                    cur = &cur.children[i];
+                }
+            }
+        }
+        cursor
+    }
+
+    fn seek_partly_bound_forward(
+        root: Option<&'a BTreeNode>,
+        cmp: &mut impl FnMut(&OrderedEntry) -> Ordering,
+    ) -> Self {
+        let mut cursor = Self::empty();
+        let Some(mut cur) = root else {
+            return cursor;
+        };
+        loop {
+            let mut lo = 0usize;
+            let mut hi = cur.entries.len();
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1);
+                if cmp(&cur.entries[mid]) == Ordering::Greater {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo < cur.entries.len() {
+                cursor.push(cur, lo);
+            }
+            if cur.is_leaf() {
+                break;
+            }
+            cur = &cur.children[lo];
+        }
+        cursor
+    }
+
+    fn seek_partly_bound_backward(
+        root: Option<&'a BTreeNode>,
+        cmp: &mut impl FnMut(&OrderedEntry) -> Ordering,
+    ) -> Self {
+        let mut cursor = Self::empty();
+        let Some(mut cur) = root else {
+            return cursor;
+        };
+        loop {
+            let mut lo = 0usize;
+            let mut hi = cur.entries.len();
+            while lo < hi {
+                let mid = lo + ((hi - lo) >> 1);
+                if cmp(&cur.entries[mid]) != Ordering::Less {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo > 0 {
+                cursor.push(cur, lo - 1);
+            }
+            if cur.is_leaf() {
+                break;
+            }
+            cur = &cur.children[lo];
+        }
+        cursor
+    }
+
+    #[inline]
+    fn next_forward(&mut self) -> Option<&'a OrderedEntry> {
+        let (node, idx) = self.pop()?;
+        let entry = &node.entries[idx];
+        if idx + 1 < node.entries.len() {
+            self.push(node, idx + 1);
+        }
+        if !node.is_leaf() {
+            self.push_left_spine(&node.children[idx + 1]);
+        }
+        Some(entry)
+    }
+
+    #[inline]
+    fn next_backward(&mut self) -> Option<&'a OrderedEntry> {
+        let (node, idx) = self.pop()?;
+        let entry = &node.entries[idx];
+        if idx > 0 {
+            self.push(node, idx - 1);
+        }
+        if !node.is_leaf() {
+            self.push_right_spine(&node.children[idx]);
+        }
+        Some(entry)
+    }
+
+    #[inline]
+    fn next(&mut self, forward: bool) -> Option<&'a OrderedEntry> {
+        if forward {
+            self.next_forward()
+        } else {
+            self.next_backward()
+        }
+    }
+}
+
+/// Safe-Rust order-statistic B-tree backing `ordered_set` tables under `OriginAlloc<Ets>`.
+///
+/// Keys follow canonical BEAM arithmetic term order (`beam_cmp_cross(..., exact = false)`).
+/// All read paths (`get`, `first`, `last`, `next`, `prev`, `get_by_rank`, range cursors)
+/// run in `O(log N)` with zero internal mutexes and zero heap allocations.
+struct OrderedSetStore {
+    root: Option<BTreeNode>,
 }
 
 impl OrderedSetStore {
     fn new() -> Self {
-        Self {
-            entries: Vec::new_in(OriginAlloc::new()),
-            shape: AvlShape::default(),
-            static_stack: Mutex::new(Vec::new()),
-        }
+        Self { root: None }
     }
 
-    /// Orders `key` against each object the tree descent visits (`cmp_key`).
+    #[inline]
+    fn len(&self) -> usize {
+        self.root.as_ref().map_or(0, |r| r.subtree_len)
+    }
+
     fn with_key_cmp<'a, S: TermSource<'a>, R>(
-        &self,
         src: S,
         key: RawWord,
         atoms: Option<&AtomTable>,
-        f: impl FnOnce(&dyn Fn(usize) -> Ordering) -> R,
+        f: impl FnOnce(&mut dyn FnMut(&OrderedEntry) -> Ordering) -> R,
     ) -> R {
         match atoms {
             Some(tbl) => tbl.with_read_slice(|slice| {
                 let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-                f(&|rank: usize| {
-                    let entry = &self.entries[rank];
+                let mut cmp = |entry: &OrderedEntry| {
                     term_cmp_cross(
                         src,
                         key,
@@ -1602,115 +2094,307 @@ impl OrderedSetStore {
                         Some(&resolver),
                         Some(tbl),
                     )
-                })
+                };
+                f(&mut cmp)
             }),
-            None => f(&|rank: usize| {
-                let entry = &self.entries[rank];
-                term_cmp_cross(src, key, &entry.row, entry.key_word, false, None, None)
-            }),
+            None => {
+                let mut cmp = |entry: &OrderedEntry| {
+                    term_cmp_cross(src, key, &entry.row, entry.key_word, false, None, None)
+                };
+                f(&mut cmp)
+            }
         }
     }
 
-    /// The object OTP's tree descent finds for `key`, or the position it would
-    /// insert `key` at.
-    fn search_key<'a, S: TermSource<'a>>(
+    fn with_entry_cmp<R>(
+        atoms: Option<&AtomTable>,
+        f: impl FnOnce(&dyn Fn(&OrderedEntry, &OrderedEntry) -> Ordering) -> R,
+    ) -> R {
+        match atoms {
+            Some(tbl) => tbl.with_read_slice(|slice| {
+                let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
+                let cmp = |a: &OrderedEntry, b: &OrderedEntry| {
+                    term_cmp_cross(
+                        &a.row,
+                        a.key_word,
+                        &b.row,
+                        b.key_word,
+                        false,
+                        Some(&resolver),
+                        Some(tbl),
+                    )
+                };
+                f(&cmp)
+            }),
+            None => {
+                let cmp = |a: &OrderedEntry, b: &OrderedEntry| {
+                    term_cmp_cross(&a.row, a.key_word, &b.row, b.key_word, false, None, None)
+                };
+                f(&cmp)
+            }
+        }
+    }
+
+    fn get<'a, S: TermSource<'a>>(
         &self,
         src: S,
         key: RawWord,
         atoms: Option<&AtomTable>,
-    ) -> Result<usize, usize> {
-        self.with_key_cmp(src, key, atoms, |cmp| self.shape.search(cmp))
+    ) -> Option<&OrderedEntry> {
+        let mut cur = self.root.as_ref()?;
+        Self::with_key_cmp(src, key, atoms, |cmp| {
+            loop {
+                match cur.search_entries(cmp) {
+                    Ok(i) => return Some(&cur.entries[i]),
+                    Err(i) => {
+                        if cur.is_leaf() {
+                            return None;
+                        }
+                        cur = &cur.children[i];
+                    }
+                }
+            }
+        })
     }
 
-    /// `find_next` or `find_prev` from the static stack.
-    fn neighbour<'a, S: TermSource<'a>>(
+    fn get_mut<'a, S: TermSource<'a>>(
+        &mut self,
+        src: S,
+        key: RawWord,
+        atoms: Option<&AtomTable>,
+    ) -> Option<&mut OrderedEntry> {
+        let mut cur = self.root.as_mut()?;
+        Self::with_key_cmp(src, key, atoms, move |cmp| {
+            loop {
+                match cur.search_entries(cmp) {
+                    Ok(i) => return Some(&mut cur.entries[i]),
+                    Err(i) => {
+                        if cur.is_leaf() {
+                            return None;
+                        }
+                        cur = &mut cur.children[i];
+                    }
+                }
+            }
+        })
+    }
+
+    /// Inserts `entry`; when `replace` is `true`, an existing equivalent key is replaced.
+    /// Returns `true` if a new key was inserted, `false` if an equivalent key already existed.
+    fn insert(&mut self, entry: OrderedEntry, replace: bool, atoms: Option<&AtomTable>) -> bool {
+        let Some(root) = self.root.as_mut() else {
+            let mut leaf = BTreeNode::new_leaf();
+            leaf.entries.push(entry);
+            leaf.subtree_len = 1;
+            self.root = Some(leaf);
+            return true;
+        };
+        let outcome = Self::with_entry_cmp(atoms, |cmp| root.insert_rec(entry, replace, cmp));
+        match outcome {
+            InsertOutcome::Existed => false,
+            InsertOutcome::Inserted => true,
+            InsertOutcome::Split(median, right) => {
+                let old_root = self.root.take().expect("root existed");
+                let mut new_root = BTreeNode::new_leaf();
+                new_root.subtree_len = old_root.subtree_len + right.subtree_len + 1;
+                new_root.entries.push(median);
+                new_root.children.push(old_root);
+                new_root.children.push(right);
+                self.root = Some(new_root);
+                true
+            }
+        }
+    }
+
+    fn remove_if<'a, S: TermSource<'a>>(
+        &mut self,
+        src: S,
+        key: RawWord,
+        atoms: Option<&AtomTable>,
+        mut pred: impl FnMut(&OrderedEntry) -> bool,
+    ) -> Option<OrderedEntry> {
+        let root = self.root.as_mut()?;
+        let removed = Self::with_key_cmp(src, key, atoms, |cmp| root.remove_rec(cmp, &mut pred))?;
+        self.collapse_empty_root();
+        Some(removed)
+    }
+
+    fn remove<'a, S: TermSource<'a>>(
+        &mut self,
+        src: S,
+        key: RawWord,
+        atoms: Option<&AtomTable>,
+    ) -> Option<OrderedEntry> {
+        self.remove_if(src, key, atoms, |_| true)
+    }
+
+    fn remove_by_rank(&mut self, rank: usize) -> Option<OrderedEntry> {
+        let root = self.root.as_mut()?;
+        if rank >= root.subtree_len {
+            return None;
+        }
+        let removed = root.remove_by_rank_rec(rank);
+        self.collapse_empty_root();
+        Some(removed)
+    }
+
+    fn collapse_empty_root(&mut self) {
+        if let Some(root) = self.root.as_mut()
+            && root.entries.is_empty()
+        {
+            self.root = if root.children.is_empty() {
+                None
+            } else {
+                Some(root.children.pop().expect("sole child"))
+            };
+        }
+    }
+
+    fn clear(&mut self) {
+        self.root = None;
+    }
+
+    fn first(&self) -> Option<&OrderedEntry> {
+        Some(self.root.as_ref()?.first_entry())
+    }
+
+    fn last(&self) -> Option<&OrderedEntry> {
+        Some(self.root.as_ref()?.last_entry())
+    }
+
+    fn next_entry<'a, S: TermSource<'a>>(
+        &self,
+        src: S,
+        key: RawWord,
+        atoms: Option<&AtomTable>,
+    ) -> Option<&OrderedEntry> {
+        let mut cur = self.root.as_ref()?;
+        Self::with_key_cmp(src, key, atoms, |cmp| {
+            let mut best: Option<&OrderedEntry> = None;
+            loop {
+                match cur.search_entries(cmp) {
+                    Ok(i) => {
+                        if !cur.is_leaf() {
+                            return Some(cur.children[i + 1].first_entry());
+                        }
+                        return cur.entries.get(i + 1).or(best);
+                    }
+                    Err(i) => {
+                        if let Some(e) = cur.entries.get(i) {
+                            best = Some(e);
+                        }
+                        if cur.is_leaf() {
+                            return best;
+                        }
+                        cur = &cur.children[i];
+                    }
+                }
+            }
+        })
+    }
+
+    fn prev_entry<'a, S: TermSource<'a>>(
+        &self,
+        src: S,
+        key: RawWord,
+        atoms: Option<&AtomTable>,
+    ) -> Option<&OrderedEntry> {
+        let mut cur = self.root.as_ref()?;
+        Self::with_key_cmp(src, key, atoms, |cmp| {
+            let mut best: Option<&OrderedEntry> = None;
+            loop {
+                match cur.search_entries(cmp) {
+                    Ok(i) => {
+                        if !cur.is_leaf() {
+                            return Some(cur.children[i].last_entry());
+                        }
+                        return i.checked_sub(1).map(|p| &cur.entries[p]).or(best);
+                    }
+                    Err(i) => {
+                        if i > 0 {
+                            best = Some(&cur.entries[i - 1]);
+                        }
+                        if cur.is_leaf() {
+                            return best;
+                        }
+                        cur = &cur.children[i];
+                    }
+                }
+            }
+        })
+    }
+
+    fn get_by_rank(&self, mut rank: usize) -> Option<&OrderedEntry> {
+        let mut cur = self.root.as_ref()?;
+        if rank >= cur.subtree_len {
+            return None;
+        }
+        loop {
+            if cur.is_leaf() {
+                return cur.entries.get(rank);
+            }
+            for i in 0..cur.entries.len() {
+                let left_len = cur.children[i].subtree_len;
+                if rank < left_len {
+                    cur = &cur.children[i];
+                    break;
+                }
+                if rank == left_len {
+                    return Some(&cur.entries[i]);
+                }
+                rank -= left_len + 1;
+                if i + 1 == cur.entries.len() {
+                    cur = &cur.children[i + 1];
+                }
+            }
+        }
+    }
+
+    fn cursor_first(&self) -> BTreeCursor<'_> {
+        BTreeCursor::seek_first(self.root.as_ref())
+    }
+
+    fn cursor_last(&self) -> BTreeCursor<'_> {
+        BTreeCursor::seek_last(self.root.as_ref())
+    }
+
+    fn cursor_after<'a, S: TermSource<'a>>(
         &self,
         src: S,
         key: RawWord,
         atoms: Option<&AtomTable>,
         forward: bool,
-    ) -> Option<usize> {
-        self.with_key_cmp(src, key, atoms, |cmp| match self.static_stack.try_lock() {
-            Ok(mut stack) => self.shape.neighbour(&mut stack, forward, cmp),
-            Err(_) => self.shape.neighbour(&mut Vec::new(), forward, cmp),
+    ) -> BTreeCursor<'_> {
+        Self::with_key_cmp(src, key, atoms, |cmp| {
+            if forward {
+                BTreeCursor::seek_after(self.root.as_ref(), cmp)
+            } else {
+                BTreeCursor::seek_before(self.root.as_ref(), cmp)
+            }
         })
     }
 
-    /// `db_first_tree` / `db_last_tree`: the static stack holds the path to the end.
-    fn walk_to_end(&self, leftmost: bool) {
-        if let Ok(mut stack) = self.static_stack.try_lock() {
-            self.shape.spine(leftmost, &mut stack);
-        }
-    }
-
-    /// A finished traversal (`traverse_forward`) pops the static stack empty.
-    fn finish_traversal(&self) {
-        if let Ok(mut stack) = self.static_stack.try_lock() {
-            stack.clear();
-        }
-    }
-
-    fn reset_static_stack(&mut self) {
-        self.static_stack
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-    }
-
-    fn insert_at(&mut self, rank: usize, entry: OrderedEntry) {
-        self.reset_static_stack();
-        self.entries.insert(rank, entry);
-        self.shape.insert(rank);
-    }
-
-    /// `db_put_tree_common` on an existing key: the object is replaced in its node.
-    fn replace_at(&mut self, rank: usize, entry: OrderedEntry) {
-        self.reset_static_stack();
-        self.entries[rank] = entry;
-    }
-
-    fn remove_at(&mut self, rank: usize) -> OrderedEntry {
-        self.reset_static_stack();
-        self.shape.remove(rank);
-        self.entries.remove(rank)
-    }
-
-    fn clear(&mut self) {
-        self.reset_static_stack();
-        self.entries.clear();
-        self.shape.clear();
-    }
-}
-
-/// How `db_do_update_element` can overwrite one tuple element in place: an
-/// immediate over an immediate, or a self-contained box (bignum, float, heap
-/// binary) over one of the same OTP word size. Anything else resizes the object.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ElementFit {
-    Immediate,
-    SelfContained(usize),
-    Resizes,
-}
-
-impl ElementFit {
-    fn of<'a, S: TermSource<'a>>(src: S, word: RawWord) -> Self {
-        if !word.is_direct_ptr() && (word.0 & TAG_MASK) != TAG_OVERFLOW {
-            return Self::Immediate;
-        }
-        let Some(hdr) = src.object_tail(word, TAG_BOXED).and_then(|t| t.first()) else {
-            return Self::Resizes;
+    fn cursor_partly_bound<'a, S: TermSource<'a>>(
+        &self,
+        src: S,
+        pb: RawWord,
+        atoms: Option<&AtomTable>,
+        forward: bool,
+    ) -> BTreeCursor<'_> {
+        let Some(atoms) = atoms else {
+            return if forward {
+                self.cursor_first()
+            } else {
+                self.cursor_last()
+            };
         };
-        let payload = RawWord::header_payload(hdr.0);
-        match hdr.0 & HDR_SUBTAG_MASK {
-            HDR_FLOAT => Self::SelfContained(2),
-            HDR_BIG_INT => Self::SelfContained(1 + payload),
-            HDR_HEAP_BIN => Self::SelfContained(2 + payload.div_ceil(8)),
-            _ => Self::Resizes,
+        let mut cmp =
+            |entry: &OrderedEntry| cmp_partly_bound(src, pb, &entry.row, entry.key_word, atoms);
+        if forward {
+            BTreeCursor::seek_partly_bound_forward(self.root.as_ref(), &mut cmp)
+        } else {
+            BTreeCursor::seek_partly_bound_backward(self.root.as_ref(), &mut cmp)
         }
-    }
-
-    fn in_place(old: Self, new: Self) -> bool {
-        old == new && old != Self::Resizes
     }
 }
 
@@ -1870,7 +2554,8 @@ impl EtsTable {
         match &self.storage {
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                for e in &guard.entries {
+                let mut cursor = guard.cursor_first();
+                while let Some(e) = cursor.next_forward() {
                     record_row(&e.row);
                 }
             }
@@ -1920,8 +2605,8 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                if let Ok(idx) = guard.search_key(heap, key, self.atoms.as_deref()) {
-                    row_binary_refs(&guard.entries[idx].row, &mut out);
+                if let Some(entry) = guard.get(heap, key, self.atoms.as_deref()) {
+                    row_binary_refs(&entry.row, &mut out);
                 }
             }
             EtsStorage::Bag { shards, .. } => {
@@ -1952,7 +2637,7 @@ impl EtsTable {
     pub fn len(&self) -> usize {
         match &self.storage {
             EtsStorage::Set(shards) => shards.iter().map(|s| s.read().unwrap().len).sum(),
-            EtsStorage::OrderedSet(store) => store.read().unwrap().entries.len(),
+            EtsStorage::OrderedSet(store) => store.read().unwrap().len(),
             EtsStorage::Bag { shards, .. } => {
                 shards.iter().map(|s| s.read().unwrap().row_count).sum()
             }
@@ -2048,10 +2733,7 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                match guard.search_key(&row, key_word, self.atoms.as_deref()) {
-                    Ok(idx) => guard.replace_at(idx, OrderedEntry { key_word, row }),
-                    Err(ins_idx) => guard.insert_at(ins_idx, OrderedEntry { key_word, row }),
-                }
+                guard.insert(OrderedEntry { key_word, row }, true, self.atoms.as_deref());
             }
             EtsStorage::Bag { shards, dedup_rows } => {
                 let hash = hash_term_exact(&row, key_word);
@@ -2087,13 +2769,7 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                match guard.search_key(&row, key_word, self.atoms.as_deref()) {
-                    Ok(_) => Ok(false),
-                    Err(ins_idx) => {
-                        guard.insert_at(ins_idx, OrderedEntry { key_word, row });
-                        Ok(true)
-                    }
-                }
+                Ok(guard.insert(OrderedEntry { key_word, row }, false, self.atoms.as_deref()))
             }
             EtsStorage::Bag { shards, dedup_rows } => {
                 let hash = hash_term_exact(&row, key_word);
@@ -2117,7 +2793,7 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                guard.search_key(heap, key, self.atoms.as_deref()).is_ok()
+                guard.get(heap, key, self.atoms.as_deref()).is_some()
             }
             EtsStorage::Bag { shards, .. } => {
                 let hash = hash_term_exact(heap, key);
@@ -2144,11 +2820,10 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                let Ok(idx) = guard.search_key(&*heap, key, self.atoms.as_deref()) else {
+                let Some(entry) = guard.get(&*heap, key, self.atoms.as_deref()) else {
                     return RawWord::nil();
                 };
-                let row = &guard.entries[idx].row;
-                let copied = row.copy_to_heap(heap, row.root);
+                let copied = entry.row.copy_to_heap(heap, entry.row.root);
                 heap.alloc_cons(copied, RawWord::nil())
             }
             EtsStorage::Bag { shards, .. } => {
@@ -2203,10 +2878,10 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                let idx = guard
-                    .search_key(&*heap, key, self.atoms.as_deref())
-                    .map_err(|_| HeapErr::BadArg)?;
-                let row = &guard.entries[idx].row;
+                let entry = guard
+                    .get(&*heap, key, self.atoms.as_deref())
+                    .ok_or(HeapErr::BadArg)?;
+                let row = &entry.row;
                 let elem = row
                     .root_tuple_element_1based(pos_1based)
                     .ok_or(HeapErr::BadArg)?;
@@ -2264,10 +2939,9 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                let Ok(idx) = guard.search_key(&*heap, key, self.atoms.as_deref()) else {
+                let Some(entry) = guard.remove(&*heap, key, self.atoms.as_deref()) else {
                     return RawWord::nil();
                 };
-                let entry = guard.remove_at(idx);
                 drop(guard);
                 let copied = entry.row.copy_to_heap(heap, entry.row.root);
                 heap.alloc_cons(copied, RawWord::nil())
@@ -2306,12 +2980,7 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                if let Ok(idx) = guard.search_key(heap, key, self.atoms.as_deref()) {
-                    guard.remove_at(idx);
-                    true
-                } else {
-                    false
-                }
+                guard.remove(heap, key, self.atoms.as_deref()).is_some()
             }
             EtsStorage::Bag { shards, .. } => {
                 let hash = hash_term_exact(heap, key);
@@ -2351,15 +3020,12 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                if let Ok(idx) = guard.search_key(heap, key, self.atoms.as_deref())
-                    && term_eq_exact_cross(
-                        &guard.entries[idx].row,
-                        guard.entries[idx].row.root,
-                        heap,
-                        tuple_root,
-                    )
+                if guard
+                    .remove_if(heap, key, self.atoms.as_deref(), |entry| {
+                        term_eq_exact_cross(&entry.row, entry.row.root, heap, tuple_root)
+                    })
+                    .is_some()
                 {
-                    guard.remove_at(idx);
                     return Ok(1);
                 }
                 Ok(0)
@@ -2458,13 +3124,10 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                let Ok(idx) = guard.search_key(&*heap, key, self.atoms.as_deref()) else {
+                let Some(entry) = guard.get_mut(&*heap, key, self.atoms.as_deref()) else {
                     return Ok(false);
                 };
-                let arity = guard.entries[idx]
-                    .row
-                    .root_tuple_arity()
-                    .ok_or(HeapErr::BadArg)?;
+                let arity = entry.row.root_tuple_arity().ok_or(HeapErr::BadArg)?;
                 for &(pos, _) in updates {
                     if pos > arity {
                         return Err(HeapErr::BadArg);
@@ -2473,31 +3136,12 @@ impl EtsTable {
                 if updates.is_empty() {
                     return Ok(true);
                 }
-                let row = &guard.entries[idx].row;
-                let mut latest: Vec<(usize, RawWord)> = Vec::new();
-                let mut in_place = true;
-                for &(pos, new) in updates {
-                    let old = match latest.iter().rev().find(|&&(p, _)| p == pos) {
-                        Some(&(_, intermediate)) => ElementFit::of(&*heap, intermediate),
-                        None => row
-                            .root_tuple_element_1based(pos)
-                            .map_or(ElementFit::Resizes, |w| ElementFit::of(row, w)),
-                    };
-                    in_place &= ElementFit::in_place(old, ElementFit::of(&*heap, new));
-                    latest.push((pos, new));
-                }
-                let updated = rebuild_row_with_updates(row, heap, updates)?;
+                let updated = rebuild_row_with_updates(&entry.row, heap, updates)?;
                 let new_key = updated
                     .root_tuple_element_1based(self.keypos_1based)
                     .ok_or(HeapErr::BadArg)?;
-                if !in_place {
-                    // `db_finalize_dbterm_tree` after `DB_MUST_RESIZE`.
-                    guard.reset_static_stack();
-                }
-                guard.entries[idx] = OrderedEntry {
-                    key_word: new_key,
-                    row: updated,
-                };
+                entry.row = updated;
+                entry.key_word = new_key;
                 Ok(true)
             }
             EtsStorage::Bag { .. } => Err(HeapErr::BadArg),
@@ -2568,33 +3212,16 @@ impl EtsTable {
             }
             EtsStorage::OrderedSet(store) => {
                 let mut guard = store.write().unwrap();
-                let idx = guard
-                    .search_key(&*heap, key, self.atoms.as_deref())
-                    .map_err(|_| HeapErr::BadArg)?;
-                let entry = &mut guard.entries[idx];
-                let fit = |row: &DetachedRow, pos: usize| {
-                    row.root_tuple_element_1based(pos)
-                        .map_or(ElementFit::Resizes, |w| ElementFit::of(row, w))
-                };
-                let before: Vec<ElementFit> = ops
-                    .iter()
-                    .map(|op| fit(&entry.row, op.pos_1based))
-                    .collect();
-                let results = apply_counter_ops_on_row(
+                let entry = guard
+                    .get_mut(&*heap, key, self.atoms.as_deref())
+                    .ok_or(HeapErr::BadArg)?;
+                apply_counter_ops_on_row(
                     &mut entry.row,
                     &mut entry.key_word,
                     self.keypos_1based,
                     heap,
                     ops,
-                )?;
-                let in_place = ops
-                    .iter()
-                    .zip(before)
-                    .all(|(op, old)| ElementFit::in_place(old, fit(&entry.row, op.pos_1based)));
-                if !in_place {
-                    guard.reset_static_stack();
-                }
-                Ok(results)
+                )
             }
             EtsStorage::Bag { .. } => Err(HeapErr::BadArg),
         }
@@ -2606,8 +3233,7 @@ impl EtsTable {
         match &self.storage {
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                guard.walk_to_end(true);
-                let first = guard.entries.first()?;
+                let first = guard.first()?;
                 Some(first.row.copy_to_heap(heap, first.key_word))
             }
             EtsStorage::Set(shards) => {
@@ -2644,8 +3270,7 @@ impl EtsTable {
             return self.first_in_heap(heap);
         };
         let guard = store.read().unwrap();
-        guard.walk_to_end(false);
-        let last = guard.entries.last()?;
+        let last = guard.last()?;
         Some(last.row.copy_to_heap(heap, last.key_word))
     }
 
@@ -2658,8 +3283,7 @@ impl EtsTable {
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
                 Ok(guard
-                    .neighbour(&*heap, key, self.atoms.as_deref(), true)
-                    .map(|i| &guard.entries[i])
+                    .next_entry(&*heap, key, self.atoms.as_deref())
                     .map(|e| e.row.copy_to_heap(heap, e.key_word)))
             }
             EtsStorage::Set(shards) => {
@@ -2731,8 +3355,7 @@ impl EtsTable {
         };
         let guard = store.read().unwrap();
         Ok(guard
-            .neighbour(&*heap, key, self.atoms.as_deref(), false)
-            .map(|i| &guard.entries[i])
+            .prev_entry(&*heap, key, self.atoms.as_deref())
             .map(|e| e.row.copy_to_heap(heap, e.key_word)))
     }
 
@@ -2740,7 +3363,7 @@ impl EtsTable {
     /// table's buckets.
     pub fn slot_count(&self) -> usize {
         match &self.storage {
-            EtsStorage::OrderedSet(store) => store.read().unwrap().entries.len(),
+            EtsStorage::OrderedSet(store) => store.read().unwrap().len(),
             EtsStorage::Set(shards) => shards.iter().map(|s| s.read().unwrap().slots.len()).sum(),
             EtsStorage::Bag { shards, .. } => {
                 shards.iter().map(|s| s.read().unwrap().slots.len()).sum()
@@ -2752,7 +3375,7 @@ impl EtsTable {
         match &self.storage {
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                let e = guard.entries.get(pos_0based)?;
+                let e = guard.get_by_rank(pos_0based)?;
                 let copied = e.row.copy_to_heap(heap, e.row.root);
                 Some(heap.alloc_cons(copied, RawWord::nil()))
             }
@@ -2800,9 +3423,9 @@ impl EtsTable {
         match &self.storage {
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                guard.finish_traversal();
-                rows.reserve(guard.entries.len());
-                for e in &guard.entries {
+                rows.reserve(guard.len());
+                let mut cursor = guard.cursor_first();
+                while let Some(e) = cursor.next_forward() {
                     rows.push(e.row.copy_to_heap(heap, e.row.root));
                 }
             }
@@ -2898,18 +3521,27 @@ impl EtsTable {
                 }
             }
             EtsStorage::OrderedSet(store) => {
-                // The traversal unlinks each match as it passes it, in key order.
                 let mut guard = store.write().unwrap();
-                let mut rank = 0;
-                while rank < guard.entries.len() {
-                    let matched = ms
-                        .run_row(&guard.entries[rank].row, &mut scan, atoms, host)
-                        .is_some_and(|m| CompiledMatchSpec::is_true(&m));
-                    if matched {
-                        guard.remove_at(rank);
-                        deleted += 1;
-                    } else {
+                let mut to_delete: Vec<usize> = Vec::new();
+                {
+                    let mut cursor = guard.cursor_first();
+                    let mut rank = 0usize;
+                    while let Some(entry) = cursor.next_forward() {
+                        if ms
+                            .run_row(&entry.row, &mut scan, atoms, host)
+                            .is_some_and(|m| CompiledMatchSpec::is_true(&m))
+                        {
+                            to_delete.push(rank);
+                        }
                         rank += 1;
+                    }
+                }
+                deleted += to_delete.len();
+                if to_delete.len() == guard.len() {
+                    guard.clear();
+                } else {
+                    for rank in to_delete.into_iter().rev() {
+                        let _ = guard.remove_by_rank(rank);
                     }
                 }
             }
@@ -2958,17 +3590,11 @@ impl EtsTable {
         Ok(self.select_in_heap(heap, &ms, &host))
     }
 
-    /// One pass of `erl_db_tree.c`'s select over an ordered table (`traverse_forward`
-    /// or, `backward`, `traverse_backwards`) from `from`, appending each match's
-    /// value to `found` in visit order and counting it in `got`. Without `found`
-    /// the pass counts only the matches whose value is `true`, as
-    /// `doit_select_count` does. A visited key beyond `end_condition` (a partly
-    /// bound key) stops the pass, as `doit_select` does, and with a `chunk` so
-    /// does `got` reaching it (`doit_select_chunk`). The pass visits at most
-    /// `budget` objects, OTP's `max` before a select traps. It walks on the
-    /// table's static stack when that is free, which it leaves on the path to the
-    /// object after the last one visited, or empty past the end, as OTP's
-    /// traversal does.
+    /// Bounded range select over an `ordered_set` B-tree from `from` (forward or
+    /// `backward`), appending each match's value to `found` in visit order and
+    /// counting it in `got`. Without `found`, counts only matches whose value is
+    /// `true`. Stops at `end_condition` (a partly bound key), at `chunk` matches
+    /// when `chunk > 0`, or at `budget` visited objects.
     #[allow(clippy::too_many_arguments)]
     pub fn ordered_select_walk(
         &self,
@@ -2988,51 +3614,34 @@ impl EtsTable {
         };
         let atoms = self.atoms.as_deref();
         let guard = store.read().unwrap();
-        let mut own_stack = Vec::new();
-        let mut static_stack = guard.static_stack.try_lock();
-        let stack = match &mut static_stack {
-            Ok(stack) => &mut **stack,
-            Err(_) => &mut own_stack,
-        };
         let forward = !backward;
-        let mut next = match from {
-            WalkFrom::End => guard.shape.spine(forward, stack),
-            WalkFrom::After(key) => guard.with_key_cmp(&*heap, key, atoms, |cmp| {
-                guard.shape.neighbour(stack, forward, cmp)
-            }),
-            WalkFrom::PartlyBound(pb) => {
-                // `find_prev_from_pb_key` (forward) or `find_next_from_pb_key`
-                // leaves the stack on the object the pass starts after.
-                let before = atoms.and_then(|atoms| {
-                    guard.shape.partly_bound_neighbour(stack, forward, |rank| {
-                        let entry = &guard.entries[rank];
-                        cmp_partly_bound(&*heap, pb, &entry.row, entry.key_word, atoms)
-                    })
-                });
-                match before {
-                    Some(_) => guard.shape.step(stack, forward),
-                    None => guard.shape.spine(forward, stack),
+        let mut cursor = match from {
+            WalkFrom::End => {
+                if forward {
+                    guard.cursor_first()
+                } else {
+                    guard.cursor_last()
                 }
             }
+            WalkFrom::After(key) => guard.cursor_after(&*heap, key, atoms, forward),
+            WalkFrom::PartlyBound(pb) => guard.cursor_partly_bound(&*heap, pb, atoms, forward),
         };
         let mut scan = ScanState::new();
-        let mut last = None;
-        let mut visits = 0;
+        let mut last: Option<&OrderedEntry> = None;
+        let mut visits = 0usize;
         let mut exhausted = false;
-        while let Some(rank) = next {
-            let entry = &guard.entries[rank];
-            last = Some(rank);
-            next = guard.shape.step(stack, forward);
-            if let (Some(end), Some(atoms)) = (end_condition, atoms) {
-                let c = cmp_partly_bound(&*heap, end, &entry.row, entry.key_word, atoms);
-                if c == if backward {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                } {
-                    break;
-                }
+        let past_end = if backward {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+        while let Some(entry) = cursor.next(forward) {
+            if let (Some(end), Some(atoms)) = (end_condition, atoms)
+                && cmp_partly_bound(&*heap, end, &entry.row, entry.key_word, atoms) == past_end
+            {
+                break;
             }
+            last = Some(entry);
             if let Some(m) = ms.run_row(&entry.row, &mut scan, atoms, host) {
                 take_match(ms, &entry.row, &scan, &m, heap, found.as_deref_mut(), got);
             }
@@ -3045,16 +3654,13 @@ impl EtsTable {
                 break;
             }
         }
-        let last = last.map(|i| {
-            let entry = &guard.entries[i];
-            entry.row.copy_to_heap(heap, entry.key_word)
-        });
+        let last = last.map(|entry| entry.row.copy_to_heap(heap, entry.key_word));
         Ok(OrderedWalk { last, exhausted })
     }
 
-    /// Matches the object of an ordered table whose key is `key`, if any, as
-    /// `find_node` finds it without the static stack. A match's value goes to
-    /// `found`; without it, a match whose value is `true` is counted in `got`.
+    /// Matches the object of an ordered table whose key is `key`, if any. A
+    /// match's value goes to `found`; without it, a match whose value is `true`
+    /// is counted in `got`.
     pub fn ordered_select_key(
         &self,
         heap: &mut HeapMut<'_>,
@@ -3069,11 +3675,10 @@ impl EtsTable {
         };
         let atoms = self.atoms.as_deref();
         let guard = store.read().unwrap();
-        if let Ok(i) = guard.search_key(&*heap, key, atoms) {
-            let row = &guard.entries[i].row;
+        if let Some(entry) = guard.get(&*heap, key, atoms) {
             let mut scan = ScanState::new();
-            if let Some(m) = ms.run_row(row, &mut scan, atoms, host) {
-                take_match(ms, row, &scan, &m, heap, found, got);
+            if let Some(m) = ms.run_row(&entry.row, &mut scan, atoms, host) {
+                take_match(ms, &entry.row, &scan, &m, heap, found, got);
             }
         }
         Ok(())
@@ -3239,8 +3844,8 @@ impl EtsTable {
                 }
                 EtsStorage::OrderedSet(store) => {
                     let guard = store.read().unwrap();
-                    if let Ok(idx) = guard.search_key(consts, key_word, self.atoms.as_deref()) {
-                        f(&guard.entries[idx].row);
+                    if let Some(entry) = guard.get(consts, key_word, self.atoms.as_deref()) {
+                        f(&entry.row);
                     }
                     return;
                 }
@@ -3262,8 +3867,8 @@ impl EtsTable {
         match &self.storage {
             EtsStorage::OrderedSet(store) => {
                 let guard = store.read().unwrap();
-                guard.finish_traversal();
-                for e in &guard.entries {
+                let mut cursor = guard.cursor_first();
+                while let Some(e) = cursor.next_forward() {
                     f(&e.row);
                 }
             }
@@ -3452,31 +4057,7 @@ pub fn cmp_partly_bound<'a, 'b, SA: TermSource<'a>, SB: TermSource<'b>>(
     }
 }
 
-/// OTP's `tag_val_def` class of a term, as far as `do_partly_bound_can_match_*`
-/// tells types apart.
-fn term_def<'a, S: TermSource<'a>>(src: S, w: RawWord) -> u64 {
-    if w.0 == EMPTY_TUPLE_RAW {
-        return 2;
-    }
-    match src.ptr_tag(w) {
-        Some(TAG_CONS) => 1,
-        Some(TAG_TUPLE) => 2,
-        Some(TAG_BOXED) => {
-            0x100
-                | src
-                    .object_tail(w, TAG_BOXED)
-                    .map_or(0, |t| t[0].0 & HDR_SUBTAG_MASK)
-        }
-        _ if w.as_small().is_some() => 3,
-        _ if w.is_atom() => 4,
-        _ if w.is_nil() => 5,
-        _ => 0x200 | (w.0 & 0xFF),
-    }
-}
-
-/// `partly_bound_can_match_lesser` (`toward == Less`) and
-/// `partly_bound_can_match_greater` (`toward == Greater`): whether pattern `a`
-/// can match a key beyond any pattern `b` can, in that direction.
+/// Whether pattern `a` can match a key beyond any pattern `b` can, in direction `toward`.
 pub fn partly_bound_can_match<'a, S: TermSource<'a>>(
     src: S,
     a: RawWord,
@@ -3487,8 +4068,9 @@ pub fn partly_bound_can_match<'a, S: TermSource<'a>>(
     can_match_step(src, a, b, toward, atoms).0
 }
 
-/// `do_partly_bound_can_match_*`: the answer and whether a ground difference
-/// decided it (`*done`).
+/// Returns `(can_match_beyond, decided)` using canonical BEAM arithmetic term order
+/// (treating numerically equal values such as `1` and `1.0` as equal so trailing
+/// tuple/list elements continue to compare).
 fn can_match_step<'a, S: TermSource<'a>>(
     src: S,
     a: RawWord,
@@ -3506,11 +4088,8 @@ fn can_match_step<'a, S: TermSource<'a>>(
     if a == b {
         return (false, false);
     }
-    if term_def(src, a) != term_def(src, b) {
-        return (term_cmp_named(src, a, src, b, atoms) == toward, true);
-    }
-    match src.ptr_tag(a) {
-        Some(TAG_TUPLE) => {
+    match (src.ptr_tag(a), src.ptr_tag(b)) {
+        (Some(TAG_TUPLE), Some(TAG_TUPLE)) => {
             let (Some(ta), Some(tb)) =
                 (src.object_tail(a, TAG_TUPLE), src.object_tail(b, TAG_TUPLE))
             else {
@@ -3521,7 +4100,7 @@ fn can_match_step<'a, S: TermSource<'a>>(
                 RawWord::header_payload(tb[0].0),
             );
             if na != nb {
-                return (na.cmp(&nb) == toward, false);
+                return (na.cmp(&nb) == toward, true);
             }
             for i in 1..=na {
                 let step = can_match_step(src, ta[i], tb[i], toward, atoms);
@@ -3531,7 +4110,7 @@ fn can_match_step<'a, S: TermSource<'a>>(
             }
             (false, false)
         }
-        Some(TAG_CONS) => {
+        (Some(TAG_CONS), Some(TAG_CONS)) => {
             let (mut x, mut y) = (a, b);
             loop {
                 let (Some(cx), Some(cy)) =
@@ -3585,12 +4164,10 @@ fn take_match(
 pub enum WalkFrom {
     /// The table's first object, or its last walking backward.
     End,
-    /// The object after this key (`find_next` or `find_prev`), continuing from
-    /// the static stack while its top holds the key.
+    /// The object strictly after this key (or strictly before when walking backward).
     After(RawWord),
-    /// The object after the last key ordered before this partly bound key, or
-    /// walking backward the one before the first key ordered after it, from the
-    /// table's first or last object when there is no such key.
+    /// The first key matching or after this partly bound key (or last matching
+    /// or before when walking backward).
     PartlyBound(RawWord),
 }
 
@@ -3852,4 +4429,199 @@ fn apply_counter_ops_on_row(
         .into_iter()
         .map(|v| v.alloc_in_heap(heap))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::origin_alloc::AllocCategory;
+
+    fn assert_btree_invariants(node: &BTreeNode, is_root: bool) -> (usize, usize) {
+        if !is_root {
+            assert!(
+                node.entries.len() >= BTREE_MIN_KEYS && node.entries.len() <= BTREE_MAX_KEYS,
+                "non-root node has {} keys (expected {}..={})",
+                node.entries.len(),
+                BTREE_MIN_KEYS,
+                BTREE_MAX_KEYS
+            );
+        } else {
+            assert!(
+                !node.entries.is_empty() && node.entries.len() <= BTREE_MAX_KEYS,
+                "root node has {} keys",
+                node.entries.len()
+            );
+        }
+        if node.is_leaf() {
+            assert_eq!(node.subtree_len, node.entries.len());
+            return (node.entries.len(), 1);
+        }
+        assert_eq!(node.children.len(), node.entries.len() + 1);
+        let mut total = node.entries.len();
+        let mut expected_height = None;
+        for child in &node.children {
+            let (sz, h) = assert_btree_invariants(child, false);
+            total += sz;
+            match expected_height {
+                None => expected_height = Some(h),
+                Some(prev) => assert_eq!(prev, h, "all B-tree leaves must share depth"),
+            }
+        }
+        assert_eq!(node.subtree_len, total);
+        (total, expected_height.unwrap_or(0) + 1)
+    }
+
+    fn make_entry(owner: &mut RegionOwner, key: i64, val: i64) -> OrderedEntry {
+        let mut row = None;
+        let _ = owner.with_heap_mut(|h| {
+            let tup = h.alloc_tuple2(RawWord::small(key), RawWord::small(val));
+            row = Some(DetachedRow::from_heap_mut(h, tup).unwrap());
+        });
+        let row = row.unwrap();
+        let key_word = row.root_tuple_element_1based(1).unwrap();
+        OrderedEntry { key_word, row }
+    }
+
+    #[test]
+    fn ordered_set_btree_random_insert_delete_navigation_and_ranks() {
+        let base_ets = Ets::live_bytes();
+        {
+            let mut owner = RegionOwner::with_capacity(4096, 1024);
+            let mut store = OrderedSetStore::new();
+            let mut model: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+
+            let mut x = 13u32;
+            for step in 0..1200 {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let key = ((x >> 8) % 400) as i64 - 200;
+                if step % 3 == 0 && model.contains_key(&key) {
+                    let (removed, _) = owner
+                        .with_heap_mut(|h| store.remove(&*h, RawWord::small(key), None))
+                        .unwrap();
+                    assert!(removed.is_some());
+                    model.remove(&key);
+                } else {
+                    let val = step as i64;
+                    let entry = make_entry(&mut owner, key, val);
+                    let was_new = store.insert(entry, true, None);
+                    assert_eq!(was_new, model.insert(key, val).is_none());
+                }
+                assert_eq!(store.len(), model.len());
+                if let Some(root) = store.root.as_ref() {
+                    let (sz, _) = assert_btree_invariants(root, true);
+                    assert_eq!(sz, model.len());
+                }
+            }
+
+            let keys: Vec<i64> = model.keys().copied().collect();
+            // Verify O(log N) rank lookup (`slot`), `first`, `last`, and forward/backward cursors.
+            assert_eq!(
+                store.first().and_then(|e| e.key_word.as_small()),
+                keys.first().copied()
+            );
+            assert_eq!(
+                store.last().and_then(|e| e.key_word.as_small()),
+                keys.last().copied()
+            );
+            for (rank, &k) in keys.iter().enumerate() {
+                let got = store.get_by_rank(rank).unwrap();
+                assert_eq!(got.key_word.as_small(), Some(k));
+                assert_eq!(
+                    got.row
+                        .root_tuple_element_1based(2)
+                        .and_then(RawWord::as_small),
+                    Some(model[&k])
+                );
+            }
+            assert!(store.get_by_rank(keys.len()).is_none());
+
+            // Verify `next` and `prev` on both present and absent keys.
+            let _ = owner.with_heap_mut(|h| {
+                for probe in -210..=210i64 {
+                    let exp_next = model
+                        .range((std::ops::Bound::Excluded(probe), std::ops::Bound::Unbounded))
+                        .next()
+                        .map(|(&k, _)| k);
+                    let exp_prev = model
+                        .range((std::ops::Bound::Unbounded, std::ops::Bound::Excluded(probe)))
+                        .next_back()
+                        .map(|(&k, _)| k);
+                    assert_eq!(
+                        store
+                            .next_entry(&*h, RawWord::small(probe), None)
+                            .and_then(|e| e.key_word.as_small()),
+                        exp_next,
+                        "next({probe})"
+                    );
+                    assert_eq!(
+                        store
+                            .prev_entry(&*h, RawWord::small(probe), None)
+                            .and_then(|e| e.key_word.as_small()),
+                        exp_prev,
+                        "prev({probe})"
+                    );
+                }
+
+                // Verify cursor_after forward & backward on absent and present keys.
+                for probe in [-210i64, -50, 0, 50, 210] {
+                    let mut fwd_cur = store.cursor_after(&*h, RawWord::small(probe), None, true);
+                    let mut fwd = Vec::new();
+                    while let Some(e) = fwd_cur.next_forward() {
+                        fwd.push(e.key_word.as_small().unwrap());
+                    }
+                    let exp_fwd: Vec<i64> = keys.iter().copied().filter(|&k| k > probe).collect();
+                    assert_eq!(fwd, exp_fwd);
+
+                    let mut bwd_cur = store.cursor_after(&*h, RawWord::small(probe), None, false);
+                    let mut bwd = Vec::new();
+                    while let Some(e) = bwd_cur.next_backward() {
+                        bwd.push(e.key_word.as_small().unwrap());
+                    }
+                    let exp_bwd: Vec<i64> =
+                        keys.iter().copied().filter(|&k| k < probe).rev().collect();
+                    assert_eq!(bwd, exp_bwd);
+                }
+            });
+
+            // Remove all entries via `remove_by_rank` from alternating ends and verify invariants.
+            while store.len() > 0 {
+                let target = if store.len().is_multiple_of(2) {
+                    store.len() / 2
+                } else {
+                    0
+                };
+                assert!(store.remove_by_rank(target).is_some());
+                if let Some(root) = store.root.as_ref() {
+                    let (sz, _) = assert_btree_invariants(root, true);
+                    assert_eq!(sz, store.len());
+                }
+            }
+            assert_eq!(store.len(), 0);
+        }
+        assert_eq!(Ets::live_bytes(), base_ets);
+    }
+
+    #[test]
+    fn ordered_set_replaces_1_with_1_0_preserving_beam_arithmetic_order() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let tab = EtsTable::with_atoms(EtsTableType::OrderedSet, 1, Arc::clone(&atoms)).unwrap();
+        let mut owner = RegionOwner::with_capacity(2048, 512);
+        let _ = owner.with_heap_mut(|h| {
+            let a = RawWord::atom(atoms.intern("a"));
+            let b = RawWord::atom(atoms.intern("b"));
+            let r1 = h.alloc_tuple2(RawWord::small(1), a);
+            tab.insert_in_heap(h, r1).unwrap();
+            let f1 = h.alloc_float(1.0);
+            let r2 = h.alloc_tuple2(f1, b);
+            tab.insert_in_heap(h, r2).unwrap();
+            assert_eq!(tab.len(), 1);
+            // Lookup by integer 1 returns {1.0, b} (key replaced by 1.0!).
+            let elem1 = tab.lookup_element_in_heap(h, RawWord::small(1), 1).unwrap();
+            let elem2 = tab.lookup_element_in_heap(h, RawWord::small(1), 2).unwrap();
+            assert_eq!(elem2, b);
+            assert!(elem1.is_direct_ptr(), "replaced key must be float 1.0");
+            // insert_new with integer 1 must return false when 1.0 is present.
+            assert!(!tab.insert_new_in_heap(h, r1).unwrap());
+        });
+    }
 }

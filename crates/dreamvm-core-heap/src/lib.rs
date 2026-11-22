@@ -94,8 +94,6 @@ pub mod ets;
 #[forbid(unsafe_code)]
 pub mod ets_full;
 #[forbid(unsafe_code)]
-mod ets_tree;
-#[forbid(unsafe_code)]
 pub mod flatmap;
 #[forbid(unsafe_code)]
 pub mod hamt;
