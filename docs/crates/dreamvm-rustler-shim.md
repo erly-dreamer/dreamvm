@@ -364,9 +364,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `rustler::serde` module and root `SerdeTerm` implement Rustler 0.37.4's
   complete high-level conversion table for normal and dirty calls, including
   borrowed strings/bytes, bulk map and struct construction over stack-inline
-  buffers (up to 32 entries), borrowed `&str` atom deserialization from the
-  atom table without per-field `String` allocations, detailed errors, and exact
-  wrapper panic behavior.
+  buffers (up to 32 entries), stack-inline sequence and tuple construction (up
+  to 16 elements) with zero-copy tuple deserialization, borrowed `&str` atom
+  deserialization from the atom table without per-field `String` allocations,
+  detailed errors, and exact wrapper panic behavior.
   Dirty `SerdeTerm` uses the worker arena and its borrowed exact-VM atom
   capability for atom-bearing shapes. Direct initialization conversion uses
   the load caller's bounded exact-VM atom capability, so atom-bearing shapes
@@ -677,15 +678,19 @@ qualified document view; wire export uses the original Port identity.
 
 `core_rustler` provides a direct zero-staging Rustler execution, resource, and
 `serde` bridge backed by `dreamvm-core-bif` and `ColdResourceTable`: an
-eight-byte `Copy` `CoreEnv`, sixteen-byte `Copy` `CoreTerm`, call-pinned binary
-slices, zero-copy `OwnedBinary::release` handoff for off-heap binaries,
+eight-byte `Copy` `CoreEnv`, sixteen-byte `Copy` `CoreTerm`, lock-free
+thread-local VM/domain and module/resource-type epoch caches that hold only
+`Weak` references when idle (so dropped VMs release all `OriginAlloc` bytes
+immediately), specialized `0..=4` argument frames, call-pinned binary slices,
+zero-copy `OwnedBinary::release` handoff for off-heap binaries,
 `KeepGuard`-backed `CoreResourceArc` destructors and process monitors, staged
 `on_load` resource transactions with allocation-veto rollback, detached
 `DirtyCpu`/`DirtyIo` worker slabs executed on lazy-initialized persistent
 bounded thread pools (`available_parallelism()` clamped to `1..=64` for
 `DirtyCpu`, `16` threads for `DirtyIo`, spawning zero extra threads for
 pure-BEAM workloads) with panic containment and dead-caller discard, and direct
-`Serializer`/`Deserializer` traversal. `#[nif]` and `init!` emit companion
+`Serializer`/`Deserializer` traversal over stack-inline tuple, sequence, map,
+and struct buffers. `#[nif]` and `init!` emit companion
 `CoreBifRegistration` and `CoreRustlerModuleInit` descriptors so unchanged
 Rustler crates register into both runtime dispatch tables without source edits.
 

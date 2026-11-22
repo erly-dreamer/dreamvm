@@ -16,7 +16,7 @@ use serde::{
 
 use super::{
     Atom, Binary, Decoder, Encoder, Env, Error as NifError, ListIterator, MapIterator, NifResult,
-    Term, TermType, types::tuple,
+    Term, TermType,
 };
 
 /// Pre-interned standard atoms used by [`Serializer`] and [`Deserializer`].
@@ -51,8 +51,22 @@ pub mod atoms {
     /// # Errors
     ///
     /// Returns [`Error::InvalidStringable`] if `string` exceeds 255 bytes or cannot be probed.
+    #[inline]
     pub fn str_to_term<'a>(env: &Env<'a>, string: &str) -> Result<Term<'a>, Error> {
-        match Atom::try_from_bytes(*env, string.as_bytes()) {
+        let bytes = string.as_bytes();
+        if bytes.len() > 255 {
+            return Err(Error::InvalidStringable);
+        }
+        if bytes.is_ascii() {
+            return match env.0.bridge.existing_atom(string) {
+                Some(id) => Ok(Term {
+                    env: *env,
+                    raw: dreamvm_core_word::RawWord::atom(id),
+                }),
+                None => Ok(string.encode(*env)),
+            };
+        }
+        match Atom::try_from_bytes(*env, bytes) {
             Ok(Some(atom)) => Ok(atom.encode(*env)),
             Ok(None) => Ok(string.encode(*env)),
             Err(_) => Err(Error::InvalidStringable),
@@ -220,32 +234,92 @@ fn parse_number<'a, T: Decoder<'a>>(term: &Term<'a>) -> Result<T, Error> {
     T::decode(*term).or(Err(Error::ExpectedNumber))
 }
 
-fn validate_tuple(term: Term<'_>, expected_len: Option<usize>) -> Result<Vec<Term<'_>>, Error> {
+#[inline]
+fn validate_tuple_len(term: Term<'_>, expected_len: Option<usize>) -> Result<usize, Error> {
     if !term.is_tuple() {
         return Err(Error::ExpectedTuple);
     }
-    let elems = tuple::get_tuple(term).or(Err(Error::ExpectedTuple))?;
+    let arity = term
+        .env
+        .0
+        .bridge
+        .tuple_arity(term.raw)
+        .or(Err(Error::ExpectedTuple))?;
     if let Some(len) = expected_len
-        && elems.len() != len
+        && arity != len
     {
         return Err(Error::InvalidTuple);
     }
-    Ok(elems)
+    Ok(arity)
 }
 
-fn validate_struct<'a>(term: &Term<'a>, expected_name: Option<&str>) -> Result<Term<'a>, Error> {
+#[inline]
+fn tuple_elem(term: Term<'_>, idx0: usize) -> Result<Term<'_>, Error> {
+    let raw = term
+        .env
+        .0
+        .bridge
+        .tuple_element_raw(term.raw, idx0)
+        .or(Err(Error::InvalidTuple))?;
+    Ok(Term { env: term.env, raw })
+}
+
+#[inline]
+fn term_matches_str_or_bin(
+    term: Term<'_>,
+    expected: &str,
+    allow_over_255_bin: bool,
+) -> Result<bool, Error> {
+    let bytes = expected.as_bytes();
+    if bytes.len() <= 255 && bytes.is_ascii() {
+        if let Some(id) = term.env.0.bridge.existing_atom(expected) {
+            return Ok(term.raw == RawWord::atom(id));
+        }
+        return Ok(parse_binary(term).is_ok_and(|b| b == bytes));
+    }
+    if bytes.len() > 255 {
+        if allow_over_255_bin {
+            return Ok(parse_binary(term).is_ok_and(|b| b == bytes));
+        }
+        return Err(Error::ExpectedStructName);
+    }
+    let expected_term = if allow_over_255_bin {
+        str_to_term_or_bin(&term.get_env(), expected)?
+    } else {
+        atoms::str_to_term(&term.get_env(), expected).or(Err(Error::ExpectedStructName))?
+    };
+    Ok(term == expected_term)
+}
+
+fn validate_struct<'a>(
+    term: &Term<'a>,
+    expected_name: Option<&str>,
+) -> Result<(Term<'a>, RawWord), Error> {
     if !term.is_map() {
         return Err(Error::ExpectedMap);
     }
-    let struct_key = atoms::__struct__().to_term(term.get_env());
-    let struct_name_term = term.map_get(struct_key).or(Err(Error::ExpectedStruct))?;
-    if let Some(name) = expected_name {
-        let name_term = str_to_term_or_bin(&term.get_env(), name)?;
-        if struct_name_term != name_term {
-            return Err(Error::ExpectedStruct);
-        }
+    let env = term.get_env();
+    let struct_key_raw = env
+        .0
+        .bridge
+        .existing_atom("__struct__")
+        .map(RawWord::atom)
+        .ok_or(Error::ExpectedStruct)?;
+    let struct_name_raw = env
+        .0
+        .bridge
+        .map_get_raw(term.raw, struct_key_raw)
+        .or(Err(Error::ExpectedStruct))?;
+    let struct_name_term = Term {
+        env,
+        raw: struct_name_raw,
+    };
+    if let Some(name) = expected_name
+        && !term_matches_str_or_bin(struct_name_term, name, true)?
+    {
+        return Err(Error::ExpectedStruct);
     }
-    Ok(struct_name_term)
+    Ok((struct_name_term, struct_key_raw))
 }
 
 // ============================================================================
@@ -394,7 +468,12 @@ impl<'a> ser::Serializer for Serializer<'a> {
 
     #[inline]
     fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
-        Ok([v as u32].as_slice().encode(self.env))
+        let raw = self
+            .env
+            .0
+            .bridge
+            .encode_list_raw(&[RawWord::small(i64::from(v as u32))]);
+        Ok(Term { env: self.env, raw })
     }
 
     #[inline]
@@ -438,7 +517,8 @@ impl<'a> ser::Serializer for Serializer<'a> {
     ) -> Result<Self::Ok, Self::Error> {
         let tag = atoms::str_to_term(&self.env, name).or(Err(Error::InvalidVariantName))?;
         let val = value.serialize(self)?;
-        Ok(tuple::make_tuple(self.env, &[tag, val]))
+        let raw = self.env.0.bridge.tuple2_raw(tag.raw, val.raw);
+        Ok(Term { env: self.env, raw })
     }
 
     #[inline]
@@ -520,105 +600,24 @@ impl<'a> ser::Serializer for Serializer<'a> {
     }
 }
 
-/// Sequence / Tuple / Record serializer state.
-pub struct CoreSequenceSerializer<'a> {
-    ser: Serializer<'a>,
-    items: Vec<Term<'a>>,
-}
-pub use self::CoreSequenceSerializer as SequenceSerializer;
-
-impl<'a> SequenceSerializer<'a> {
-    fn new(ser: Serializer<'a>, len: Option<usize>, tag: Option<Term<'a>>) -> Self {
-        let mut items = len.map_or_else(Vec::new, Vec::with_capacity);
-        if let Some(t) = tag {
-            items.push(t);
-        }
-        Self { ser, items }
-    }
-}
-
-impl<'a> ser::SerializeSeq for SequenceSerializer<'a> {
-    type Ok = Term<'a>;
-    type Error = Error;
-
-    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
-        self.items.push(value.serialize(self.ser)?);
-        Ok(())
-    }
-
-    fn end(self) -> Result<Term<'a>, Error> {
-        Ok(self.items.encode(self.ser.env))
-    }
-}
-
-impl<'a> ser::SerializeTuple for SequenceSerializer<'a> {
-    type Ok = Term<'a>;
-    type Error = Error;
-
-    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
-        self.items.push(value.serialize(self.ser)?);
-        Ok(())
-    }
-
-    fn end(self) -> Result<Term<'a>, Error> {
-        Ok(tuple::make_tuple(self.ser.env, &self.items))
-    }
-}
-
-impl<'a> ser::SerializeTupleStruct for SequenceSerializer<'a> {
-    type Ok = Term<'a>;
-    type Error = Error;
-
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
-        ser::SerializeTuple::serialize_element(self, value)
-    }
-
-    fn end(self) -> Result<Term<'a>, Error> {
-        ser::SerializeTuple::end(self)
-    }
-}
-
-impl<'a> ser::SerializeTupleVariant for SequenceSerializer<'a> {
-    type Ok = Term<'a>;
-    type Error = Error;
-
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
-        ser::SerializeTuple::serialize_element(self, value)
-    }
-
-    fn end(self) -> Result<Term<'a>, Error> {
-        ser::SerializeTuple::end(self)
-    }
-}
-
-#[inline]
-fn visit_atom_str<'de, V: Visitor<'de>>(term: Term<'_>, visitor: V) -> Result<V::Value, Error> {
-    let id = term.raw.as_atom().ok_or(Error::InvalidAtom)? as usize;
-    term.env.0.atoms.with_read_slice(|slice| {
-        let name = slice.get(id).ok_or(Error::InvalidAtom)?;
-        visitor.visit_str(name.as_str())
-    })
-}
-
+const INLINE_SEQ_CAP: usize = 16;
 const INLINE_MAP_CAP: usize = 32;
 
-// Intentionally stack-inline for maps/structs up to `INLINE_MAP_CAP` (32) entries
-// so common Elixir structs and maps serialize with zero temporary heap `Vec`s.
+// Intentionally stack-inline for sequences/tuples up to `INLINE_SEQ_CAP` (16) elements
+// and maps/structs up to `INLINE_MAP_CAP` (32) entries so common values serialize with
+// zero temporary heap `Vec`s.
 #[allow(clippy::large_enum_variant)]
-enum RawWordBuf {
-    Inline {
-        buf: [RawWord; INLINE_MAP_CAP],
-        len: usize,
-    },
+enum RawWordBuf<const N: usize> {
+    Inline { buf: [RawWord; N], len: usize },
     Heap(Vec<RawWord>),
 }
 
-impl RawWordBuf {
+impl<const N: usize> RawWordBuf<N> {
     #[inline]
     fn with_capacity(cap: usize) -> Self {
-        if cap <= INLINE_MAP_CAP {
+        if cap <= N {
             Self::Inline {
-                buf: [RawWord::NIL; INLINE_MAP_CAP],
+                buf: [RawWord::NIL; N],
                 len: 0,
             }
         } else {
@@ -637,12 +636,12 @@ impl RawWordBuf {
     #[inline]
     fn push(&mut self, word: RawWord) {
         match self {
-            Self::Inline { buf, len } if *len < INLINE_MAP_CAP => {
+            Self::Inline { buf, len } if *len < N => {
                 buf[*len] = word;
                 *len += 1;
             }
             Self::Inline { buf, len } => {
-                let mut v = Vec::with_capacity(INLINE_MAP_CAP * 2);
+                let mut v = Vec::with_capacity(N * 2);
                 v.extend_from_slice(&buf[..*len]);
                 v.push(word);
                 *self = Self::Heap(v);
@@ -660,10 +659,112 @@ impl RawWordBuf {
     }
 }
 
+/// Sequence / Tuple / Record serializer state backed by a stack-inline buffer (`<= 16` items).
+pub struct CoreSequenceSerializer<'a> {
+    ser: Serializer<'a>,
+    items: RawWordBuf<INLINE_SEQ_CAP>,
+}
+pub use self::CoreSequenceSerializer as SequenceSerializer;
+
+impl<'a> SequenceSerializer<'a> {
+    #[inline]
+    fn new(ser: Serializer<'a>, len: Option<usize>, tag: Option<Term<'a>>) -> Self {
+        let mut items = RawWordBuf::with_capacity(len.unwrap_or(0));
+        if let Some(t) = tag {
+            items.push(t.raw);
+        }
+        Self { ser, items }
+    }
+}
+
+impl<'a> ser::SerializeSeq for SequenceSerializer<'a> {
+    type Ok = Term<'a>;
+    type Error = Error;
+
+    #[inline]
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+        self.items.push(value.serialize(self.ser)?.raw);
+        Ok(())
+    }
+
+    #[inline]
+    fn end(self) -> Result<Term<'a>, Error> {
+        let slice = self.items.as_slice();
+        let raw = if slice.is_empty() {
+            RawWord::nil()
+        } else {
+            self.ser.env.0.bridge.encode_list_raw(slice)
+        };
+        Ok(Term {
+            env: self.ser.env,
+            raw,
+        })
+    }
+}
+
+impl<'a> ser::SerializeTuple for SequenceSerializer<'a> {
+    type Ok = Term<'a>;
+    type Error = Error;
+
+    #[inline]
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+        self.items.push(value.serialize(self.ser)?.raw);
+        Ok(())
+    }
+
+    #[inline]
+    fn end(self) -> Result<Term<'a>, Error> {
+        let raw = self.ser.env.0.bridge.make_tuple_raw(self.items.as_slice());
+        Ok(Term {
+            env: self.ser.env,
+            raw,
+        })
+    }
+}
+
+impl<'a> ser::SerializeTupleStruct for SequenceSerializer<'a> {
+    type Ok = Term<'a>;
+    type Error = Error;
+
+    #[inline]
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+        ser::SerializeTuple::serialize_element(self, value)
+    }
+
+    #[inline]
+    fn end(self) -> Result<Term<'a>, Error> {
+        ser::SerializeTuple::end(self)
+    }
+}
+
+impl<'a> ser::SerializeTupleVariant for SequenceSerializer<'a> {
+    type Ok = Term<'a>;
+    type Error = Error;
+
+    #[inline]
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+        ser::SerializeTuple::serialize_element(self, value)
+    }
+
+    #[inline]
+    fn end(self) -> Result<Term<'a>, Error> {
+        ser::SerializeTuple::end(self)
+    }
+}
+
+#[inline]
+fn visit_atom_str<'de, V: Visitor<'de>>(term: Term<'_>, visitor: V) -> Result<V::Value, Error> {
+    let id = term.raw.as_atom().ok_or(Error::InvalidAtom)? as usize;
+    term.env.0.atoms.with_read_slice(|slice| {
+        let name = slice.get(id).ok_or(Error::InvalidAtom)?;
+        visitor.visit_str(name.as_str())
+    })
+}
+
 fn build_map_bulk<'a>(
     env: Env<'a>,
-    keys: &RawWordBuf,
-    vals: &RawWordBuf,
+    keys: &RawWordBuf<INLINE_MAP_CAP>,
+    vals: &RawWordBuf<INLINE_MAP_CAP>,
     err: Error,
 ) -> Result<Term<'a>, Error> {
     let ks = keys.as_slice();
@@ -696,22 +797,30 @@ fn build_map_bulk<'a>(
     Ok(Term { env, raw })
 }
 
-/// Map / Elixir Struct serializer state.
+/// Map / Elixir Struct serializer state backed by stack-inline buffers (`<= 32` entries).
 pub struct CoreMapSerializer<'a> {
     ser: Serializer<'a>,
     is_struct: bool,
-    keys: RawWordBuf,
-    vals: RawWordBuf,
+    keys: RawWordBuf<INLINE_MAP_CAP>,
+    vals: RawWordBuf<INLINE_MAP_CAP>,
 }
 pub use self::CoreMapSerializer as MapSerializer;
 
 impl<'a> MapSerializer<'a> {
+    #[inline]
     fn new(ser: Serializer<'a>, len: Option<usize>, struct_name: Option<Term<'a>>) -> Self {
         let cap = len.unwrap_or(0) + usize::from(struct_name.is_some());
         let mut keys = RawWordBuf::with_capacity(cap);
         let mut vals = RawWordBuf::with_capacity(cap);
         let is_struct = if let Some(name) = struct_name {
-            keys.push(atoms::__struct__().to_term(ser.env).raw);
+            let struct_key_raw = ser
+                .env
+                .0
+                .bridge
+                .intern_atom("__struct__")
+                .map(RawWord::atom)
+                .unwrap_or_else(|_| atoms::__struct__().to_term(ser.env).raw);
+            keys.push(struct_key_raw);
             vals.push(name.raw);
             true
         } else {
@@ -862,14 +971,14 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
             TermType::Map => {
                 let iter = MapIterator::new(self.term).ok_or(Error::ExpectedMap)?;
                 let de = match validate_struct(&self.term, None) {
-                    Ok(struct_name) => MapDeserializer::new(iter, Some(struct_name)),
+                    Ok((_, struct_key_raw)) => MapDeserializer::new(iter, Some(struct_key_raw)),
                     Err(_) => MapDeserializer::new(iter, None),
                 };
                 visitor.visit_map(de)
             }
             TermType::Tuple => {
-                let elems = validate_tuple(self.term, None)?;
-                visitor.visit_seq(SequenceDeserializer::new(elems.into_iter()))
+                let len = validate_tuple_len(self.term, None)?;
+                visitor.visit_seq(TupleSeqDeserializer::new(self.term, 0, len))
             }
             _ => Err(Error::TypeHintsRequired),
         }
@@ -1002,14 +1111,10 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Error> {
-        let elems = validate_tuple(self.term, Some(2))?;
-        let (&tag, &inner) = (
-            elems.first().ok_or(Error::InvalidTuple)?,
-            elems.get(1).ok_or(Error::InvalidTuple)?,
-        );
-        let name_term =
-            atoms::str_to_term(&self.term.get_env(), name).or(Err(Error::ExpectedStructName))?;
-        if tag != name_term {
+        validate_tuple_len(self.term, Some(2))?;
+        let tag = tuple_elem(self.term, 0)?;
+        let inner = tuple_elem(self.term, 1)?;
+        if !term_matches_str_or_bin(tag, name, false)? {
             return Err(Error::InvalidStructName);
         }
         visitor.visit_newtype_struct(Deserializer::from(inner))
@@ -1021,8 +1126,8 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
     }
 
     fn deserialize_tuple<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Error> {
-        let elems = validate_tuple(self.term, Some(len))?;
-        visitor.visit_seq(SequenceDeserializer::new(elems.into_iter()))
+        let arity = validate_tuple_len(self.term, Some(len))?;
+        visitor.visit_seq(TupleSeqDeserializer::new(self.term, 0, arity))
     }
 
     fn deserialize_tuple_struct<V: Visitor<'de>>(
@@ -1031,15 +1136,12 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
         len: usize,
         visitor: V,
     ) -> Result<V::Value, Error> {
-        let mut elems = validate_tuple(self.term, Some(len + 1))?;
-        let &tag = elems.first().ok_or(Error::InvalidTuple)?;
-        let name_term =
-            atoms::str_to_term(&self.term.get_env(), name).or(Err(Error::ExpectedStructName))?;
-        if tag != name_term {
+        let total = validate_tuple_len(self.term, Some(len + 1))?;
+        let tag = tuple_elem(self.term, 0)?;
+        if !term_matches_str_or_bin(tag, name, false)? {
             return Err(Error::InvalidStructName);
         }
-        let rest = elems.split_off(1);
-        visitor.visit_seq(SequenceDeserializer::new(rest.into_iter()))
+        visitor.visit_seq(TupleSeqDeserializer::new(self.term, 1, total))
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
@@ -1053,9 +1155,9 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
-        let struct_name = validate_struct(&self.term, Some(name))?;
+        let (_, struct_key_raw) = validate_struct(&self.term, Some(name))?;
         let iter = MapIterator::new(self.term).ok_or(Error::ExpectedStruct)?;
-        visitor.visit_map(MapDeserializer::new(iter, Some(struct_name)))
+        visitor.visit_map(MapDeserializer::new(iter, Some(struct_key_raw)))
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
@@ -1069,15 +1171,15 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
                 Some((EnumKind::Unit, self.term))
             }
             TermType::Tuple => {
-                let elems = validate_tuple(self.term, None)?;
-                match elems.as_slice() {
-                    [tag, _] => Some((EnumKind::Newtype, *tag)),
-                    [tag, _, ..] => Some((EnumKind::Tuple, *tag)),
+                let len = validate_tuple_len(self.term, None)?;
+                match len {
+                    2 => Some((EnumKind::Newtype, tuple_elem(self.term, 0)?)),
+                    n if n >= 3 => Some((EnumKind::Tuple, tuple_elem(self.term, 0)?)),
                     _ => None,
                 }
             }
             TermType::Map => {
-                let struct_name = validate_struct(&self.term, None)?;
+                let (struct_name, _) = validate_struct(&self.term, None)?;
                 Some((EnumKind::Struct, struct_name))
             }
             _ => None,
@@ -1128,17 +1230,65 @@ impl<'de, 'a: 'de, I: Iterator<Item = Term<'a>>> SeqAccess<'de> for SequenceDese
     }
 }
 
+struct TupleSeqDeserializer<'a> {
+    env: Env<'a>,
+    tuple_raw: RawWord,
+    index: usize,
+    len: usize,
+}
+
+impl<'a> TupleSeqDeserializer<'a> {
+    #[inline(always)]
+    fn new(term: Term<'a>, start: usize, len: usize) -> Self {
+        Self {
+            env: term.env,
+            tuple_raw: term.raw,
+            index: start,
+            len,
+        }
+    }
+}
+
+impl<'de, 'a: 'de> SeqAccess<'de> for TupleSeqDeserializer<'a> {
+    type Error = Error;
+
+    #[inline]
+    fn next_element_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<Option<V::Value>, Error> {
+        if self.index >= self.len {
+            return Ok(None);
+        }
+        let raw = self
+            .env
+            .0
+            .bridge
+            .tuple_element_raw(self.tuple_raw, self.index)
+            .or(Err(Error::InvalidTuple))?;
+        self.index += 1;
+        seed.deserialize(Deserializer::from(Term { env: self.env, raw }))
+            .map(Some)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.len.saturating_sub(self.index))
+    }
+}
+
 struct CoreMapDeserializer<'a, I: Iterator<Item = (Term<'a>, Term<'a>)>> {
-    struct_name_term: Option<Term<'a>>,
+    struct_key_raw: Option<RawWord>,
     iter: iter::Fuse<I>,
     current_val: Option<Term<'a>>,
 }
 use self::CoreMapDeserializer as MapDeserializer;
 
 impl<'a, I: Iterator<Item = (Term<'a>, Term<'a>)>> MapDeserializer<'a, I> {
-    fn new(iter: I, struct_name_term: Option<Term<'a>>) -> Self {
+    #[inline]
+    fn new(iter: I, struct_key_raw: Option<RawWord>) -> Self {
         Self {
-            struct_name_term,
+            struct_key_raw,
             iter: iter.fuse(),
             current_val: None,
         }
@@ -1161,14 +1311,14 @@ impl<'de, 'a: 'de, I: Iterator<Item = (Term<'a>, Term<'a>)>> MapAccess<'de>
             let Some((k, v)) = self.iter.next() else {
                 return Ok(None);
             };
-            if self.struct_name_term.is_some() && atoms::__struct__() == k {
+            if self.struct_key_raw == Some(k.raw) {
                 continue;
             }
             break (k, v);
         };
         let (key, val) = next_pair;
         self.current_val = Some(val);
-        if self.struct_name_term.is_some() {
+        if self.struct_key_raw.is_some() {
             seed.deserialize(VariantNameDeserializer(key)).map(Some)
         } else {
             seed.deserialize(Deserializer::from(key)).map(Some)
@@ -1260,8 +1410,8 @@ impl<'de, 'a: 'de> VariantAccess<'de> for EnumDeserializer<'a> {
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Error> {
         match self.kind {
             EnumKind::Newtype => {
-                let elems = validate_tuple(self.full_term, Some(2))?;
-                let &inner = elems.get(1).ok_or(Error::InvalidTuple)?;
+                validate_tuple_len(self.full_term, Some(2))?;
+                let inner = tuple_elem(self.full_term, 1)?;
                 seed.deserialize(Deserializer::from(inner))
             }
             _ => Err(Error::ExpectedNewtypeVariant),
@@ -1271,9 +1421,8 @@ impl<'de, 'a: 'de> VariantAccess<'de> for EnumDeserializer<'a> {
     fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Error> {
         match self.kind {
             EnumKind::Tuple => {
-                let mut elems = validate_tuple(self.full_term, Some(len + 1))?;
-                let rest = elems.split_off(1);
-                visitor.visit_seq(SequenceDeserializer::new(rest.into_iter()))
+                let total = validate_tuple_len(self.full_term, Some(len + 1))?;
+                visitor.visit_seq(TupleSeqDeserializer::new(self.full_term, 1, total))
             }
             _ => Err(Error::ExpectedTupleVariant),
         }
@@ -1286,9 +1435,10 @@ impl<'de, 'a: 'de> VariantAccess<'de> for EnumDeserializer<'a> {
     ) -> Result<V::Value, Error> {
         match self.kind {
             EnumKind::Struct => {
-                validate_struct(&self.full_term, Some(self.variant_name))?;
+                let (_, struct_key_raw) =
+                    validate_struct(&self.full_term, Some(self.variant_name))?;
                 let iter = MapIterator::new(self.full_term).ok_or(Error::ExpectedStruct)?;
-                visitor.visit_map(MapDeserializer::new(iter, Some(self.variant_term)))
+                visitor.visit_map(MapDeserializer::new(iter, Some(struct_key_raw)))
             }
             _ => Err(Error::ExpectedStructVariant),
         }
@@ -1333,4 +1483,272 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for VariantNameDeserializer<'a> {
 #[inline(never)]
 pub fn core_rustler_serde_u64_probe(term: Term<'_>) -> Option<u64> {
     from_term::<u64>(term).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core_rustler::runtime::{CoreResourceDomain, run_core_nif};
+    use dreamvm_core_bif::RegionOwnerBifExt as _;
+    use dreamvm_core_heap::RegionOwner;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct InlineTupleStruct(i64, String, bool);
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct NewtypeWrap(u64);
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct WideTupleStruct(
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+    );
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct WideNamedStruct {
+        f01: i64,
+        f02: i64,
+        f03: i64,
+        f04: i64,
+        f05: i64,
+        f06: i64,
+        f07: i64,
+        f08: i64,
+        f09: i64,
+        f10: i64,
+        f11: i64,
+        f12: i64,
+        f13: i64,
+        f14: i64,
+        f15: i64,
+        f16: i64,
+        f17: i64,
+        f18: i64,
+        f19: i64,
+        f20: i64,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct VeryWideStruct {
+        a01: i32,
+        a02: i32,
+        a03: i32,
+        a04: i32,
+        a05: i32,
+        a06: i32,
+        a07: i32,
+        a08: i32,
+        a09: i32,
+        a10: i32,
+        a11: i32,
+        a12: i32,
+        a13: i32,
+        a14: i32,
+        a15: i32,
+        a16: i32,
+        a17: i32,
+        a18: i32,
+        a19: i32,
+        a20: i32,
+        a21: i32,
+        a22: i32,
+        a23: i32,
+        a24: i32,
+        a25: i32,
+        a26: i32,
+        a27: i32,
+        a28: i32,
+        a29: i32,
+        a30: i32,
+        a31: i32,
+        a32: i32,
+        a33: i32,
+        a34: i32,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    enum MixedEnum {
+        Unit,
+        Newtype(i64),
+        Tuple(i64, String, bool),
+        WideTuple(
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        ),
+        Struct {
+            x: i64,
+            label: String,
+        },
+    }
+
+    #[test]
+    fn stack_inline_and_spilled_serde_roundtrips() {
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        for atom_name in [
+            "InlineTupleStruct",
+            "NewtypeWrap",
+            "WideTupleStruct",
+            "WideNamedStruct",
+            "VeryWideStruct",
+            "Unit",
+            "Newtype",
+            "Tuple",
+            "WideTuple",
+            "Struct",
+            "x",
+            "label",
+        ] {
+            let _ = domain.atoms.intern(atom_name);
+        }
+
+        let mut owner = RegionOwner::with_capacity(8192, 256);
+        let _ = owner.with_bif_ctx(|ctx| {
+            let ret = run_core_nif(ctx, &domain, None, &[], |env, _| {
+                let ts = InlineTupleStruct(-7, "inline".to_owned(), true);
+                let term = to_term(env, &ts).expect("inline tuple struct");
+                assert_eq!(from_term::<InlineTupleStruct>(term).unwrap(), ts);
+
+                let nt = NewtypeWrap(999_123);
+                let term = to_term(env, &nt).expect("newtype struct");
+                assert_eq!(from_term::<NewtypeWrap>(term).unwrap(), nt);
+
+                // > 16-element tuple struct (spills RawWordBuf<16> -> Heap).
+                let wide_ts = WideTupleStruct(
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+                );
+                let term = to_term(env, &wide_ts).expect("wide tuple struct");
+                assert_eq!(from_term::<WideTupleStruct>(term).unwrap(), wide_ts);
+
+                // > 16-field named struct (within inline 32 map buffer).
+                let wide_named = WideNamedStruct {
+                    f01: 1,
+                    f02: 2,
+                    f03: 3,
+                    f04: 4,
+                    f05: 5,
+                    f06: 6,
+                    f07: 7,
+                    f08: 8,
+                    f09: 9,
+                    f10: 10,
+                    f11: 11,
+                    f12: 12,
+                    f13: 13,
+                    f14: 14,
+                    f15: 15,
+                    f16: 16,
+                    f17: 17,
+                    f18: 18,
+                    f19: 19,
+                    f20: 20,
+                };
+                let term = to_term(env, &wide_named).expect("20-field struct");
+                assert_eq!(from_term::<WideNamedStruct>(term).unwrap(), wide_named);
+
+                // > 32-field struct (spills RawWordBuf<32> -> Heap and HAMT).
+                let very_wide = VeryWideStruct {
+                    a01: 1,
+                    a02: 2,
+                    a03: 3,
+                    a04: 4,
+                    a05: 5,
+                    a06: 6,
+                    a07: 7,
+                    a08: 8,
+                    a09: 9,
+                    a10: 10,
+                    a11: 11,
+                    a12: 12,
+                    a13: 13,
+                    a14: 14,
+                    a15: 15,
+                    a16: 16,
+                    a17: 17,
+                    a18: 18,
+                    a19: 19,
+                    a20: 20,
+                    a21: 21,
+                    a22: 22,
+                    a23: 23,
+                    a24: 24,
+                    a25: 25,
+                    a26: 26,
+                    a27: 27,
+                    a28: 28,
+                    a29: 29,
+                    a30: 30,
+                    a31: 31,
+                    a32: 32,
+                    a33: 33,
+                    a34: 34,
+                };
+                let term = to_term(env, &very_wide).expect("34-field struct");
+                assert_eq!(from_term::<VeryWideStruct>(term).unwrap(), very_wide);
+
+                // All enum variant shapes including > 16-element tuple variant.
+                let variants = [
+                    MixedEnum::Unit,
+                    MixedEnum::Newtype(-42),
+                    MixedEnum::Tuple(5, "abc".to_owned(), false),
+                    MixedEnum::WideTuple(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17),
+                    MixedEnum::Struct {
+                        x: 77,
+                        label: "ok".to_owned(),
+                    },
+                ];
+                for variant in variants {
+                    let term = to_term(env, &variant).expect("enum variant");
+                    assert_eq!(from_term::<MixedEnum>(term).unwrap(), variant);
+                }
+
+                // Plain tuples and sequences both inline (<= 16) and spilled (> 16).
+                let tup = (1_i64, "two".to_owned(), true, 4_u32);
+                let term = to_term(env, &tup).expect("4-tuple");
+                assert_eq!(from_term::<(i64, String, bool, u32)>(term).unwrap(), tup);
+
+                let short_seq: Vec<i64> = (0..8).collect();
+                let term = to_term(env, &short_seq).expect("short seq");
+                assert_eq!(from_term::<Vec<i64>>(term).unwrap(), short_seq);
+
+                let long_seq: Vec<i64> = (0..24).collect();
+                let term = to_term(env, &long_seq).expect("long seq");
+                assert_eq!(from_term::<Vec<i64>>(term).unwrap(), long_seq);
+
+                Ok(0_i64.encode(env))
+            });
+            assert!(!ret.is_err());
+        });
+    }
 }
