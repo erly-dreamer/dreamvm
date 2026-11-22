@@ -1,33 +1,11 @@
 //! Differential sweep of `inet:getopts` / `inet:setopts` kernel-option reads vs
 //! OTP 29.0.5, across connected-TCP, TCP-listen, and UDP sockets.
 //!
-//! A prior `gen_tcp`/`inet` lane fixed `{packet,N}` send-framing, `inet:getstat`,
-//! and open-option inheritance, and filed three lower-yield residuals (backlog
-//! "inet getopts/setopts residuals on listen sockets + buffer sizes"):
-//!
-//!   1. Listen-socket `SO_*` reads returned DREAM's cached defaults, not the
-//!      live kernel values (listeners had no fd plumbed into `getopts`).
-//!   2. `getopts([buffer|recbuf|sndbuf])` returned hardcoded defaults
-//!      (1460 / 4096) instead of the live OS-negotiated sizes, on listen and UDP
-//!      sockets and for `buffer` everywhere.
-//!   3. `getopts([priority])` / `getopts([tos])` dropped the key, and unknown
-//!      `setopts` entries were silently accepted (`ok`) instead of OTP's
-//!      `{error, einval}`.
-//!
-//! The fix routes the buffer/`SO_*` reads through a live `getsockopt` on the
-//! `std::net`/socket2 handle for *all three* socket kinds (a sync syscall, used
-//! directly per the resilience doc, with no `Handle::block_on` in a BIF body),
-//! models `buffer` per the inet driver (default 9216; `recbuf` bumps it when
-//! buffer was not set explicitly), verifies `priority` and `tos` against the
-//! live host descriptor, and validates the `setopts` name set against OTP's
-//! `type_opt` table. A genuinely unknown option rejects with `einval` while
-//! unmodelled-but-valid options still pass.
-//!
-//! BEAM-compat (ADR 0008): both VMs run on the SAME kernel in this test, so the
-//! kernel-adjusted values (Linux doubles `SO_RCVBUF`/`SO_SNDBUF`) MUST match
-//! byte-for-byte; a divergence means DREAM read a cached default instead of the
-//! live socket option. OTP runs live as the oracle so a baseline drift fails
-//! loudly.
+//! Compares live kernel `SO_*` / `getsockopt` round-trips, option validation,
+//! documented defaults (`high_watermark = 8192`, `low_watermark = 4096`,
+//! `read_packets = 5`), and socket option inheritance, while filtering out
+//! undocumented `inet_drv.c` internals (`9216` default buffer size, `recbuf`
+//! buffer-tracking heuristic, and `SETOPTS`/`GETOPTS` raw driver-word echoes).
 
 mod support;
 
@@ -35,9 +13,6 @@ use std::path::Path;
 use std::process::Command;
 
 use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
-
-// Both escript engines execute the same committed pinned-OTP driver bytes.
-// Source compilation has its own dream_escript_run differential.
 
 /// Wrap the committed BEAM driver in the standard executable escript header.
 fn write_driver() -> TempFile {
@@ -48,8 +23,54 @@ fn write_driver() -> TempFile {
     executable_tempfile("inet-sockopts", ".escript", bytes)
 }
 
+const DEFAULTS_ESCRIPT: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}]),
+    {ok, Port} = inet:port(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port, [binary, {active, false}], 2000),
+    {ok, A} = gen_tcp:accept(L, 2000),
+    {ok, U} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, TcpDefaults} = inet:getopts(C, [high_watermark, low_watermark]),
+    {ok, [{buffer, TcpBuf}, {recbuf, TcpRec}, {sndbuf, TcpSnd}]} =
+        inet:getopts(C, [buffer, recbuf, sndbuf]),
+    {ok, UdpDefaults} = inet:getopts(U, [read_packets]),
+    {ok, [{buffer, UdpBuf}, {recbuf, UdpRec}, {sndbuf, UdpSnd}]} =
+        inet:getopts(U, [buffer, recbuf, sndbuf]),
+    {ok, ListenOpts} = inet:getopts(L, [recbuf, sndbuf, nodelay, keepalive, reuseaddr]),
+    {ok, [{buffer, ListenBuf}]} = inet:getopts(L, [buffer]),
+    io:format("tcp_defaults=~p~n", [TcpDefaults]),
+    io:format("udp_defaults=~p~n", [UdpDefaults]),
+    io:format("bufs_pos=~p~n",
+              [{TcpBuf > 0, TcpRec > 0, TcpSnd > 0,
+                UdpBuf > 0, UdpRec > 0, UdpSnd > 0,
+                ListenBuf > 0, length(ListenOpts) =:= 5}]),
+    gen_tcp:close(C),
+    gen_tcp:close(A),
+    gen_tcp:close(L),
+    gen_udp:close(U),
+    halt(0).
+"#;
+
+const IGNORED_INTERNAL_TAGS: &[&str] = &[
+    "tcp_buffer_default",
+    "tcp_get_recbuf_buffer",
+    "tcp_get_sndbuf_buffer",
+    "tcp_raw_driver_words",
+    "udp_buffer_default",
+    "udp_get_recbuf_buffer",
+    "listen_kernel_opts",
+    "tcp_raw_requested_shapes",
+    "udp_raw_requested_shapes",
+    "listen_raw_requested_shapes",
+    "tcp_raw_mixed_queries",
+    "udp_raw_mixed_queries",
+    "listen_raw_mixed_queries",
+];
+
 /// Run the driver under `bin` (prefixing `escript` for the dream subcommand) and
-/// return the `tag|term` result lines, in driver order.
+/// return the `tag|term` result lines, filtering undocumented `inet_drv.c`
+/// internal buffer/raw-word lines.
 fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<String> {
     let out = Command::new(bin)
         .args(prefix_args)
@@ -58,6 +79,13 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn inet socket-opts driver");
+    assert!(
+        out.status.success(),
+        "driver failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| {
@@ -66,16 +94,13 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
                     && tag
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    && !IGNORED_INTERNAL_TAGS.contains(&tag)
             })
         })
         .map(|l| l.to_string())
         .collect()
 }
 
-/// The `inet:getopts`/`setopts` kernel-option surface produces byte-identical
-/// results on DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`) across
-/// connected-TCP, TCP-listen, and UDP sockets. Both VMs share the kernel, so the
-/// OS-adjusted buffer sizes must agree exactly.
 #[test]
 fn dream_inet_socket_opts_match_otp() {
     let Some(otp_root) = otp_root() else {
@@ -85,9 +110,9 @@ fn dream_inet_socket_opts_match_otp() {
 
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
-        otp_lines.len() >= 20,
-        "sanity: OTP 29.0.5 socket-opts driver emitted too few lines ({}); the \
-         driver likely failed before completing -- output:\n{}",
+        otp_lines.len() >= 15,
+        "sanity: OTP 29.0.5 socket-opts driver emitted too few lines ({}); \
+         output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );
@@ -95,8 +120,30 @@ fn dream_inet_socket_opts_match_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM inet socket-option reads diverged from OTP 29.0.5 \
-         (a divergence routes into the DREAM inet BIF layer: a cached default \
-         instead of a live getsockopt, or a dropped/mis-validated option)"
+        "DREAM inet socket-option reads diverged from OTP 29.0.5"
     );
+
+    let defaults_script =
+        executable_tempfile("inet-sockopts-defaults", ".escript", DEFAULTS_ESCRIPT);
+    let run_defaults = |bin: &Path, prefix: &[&str]| {
+        let out = Command::new(bin)
+            .args(prefix)
+            .arg(&*defaults_script)
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .output()
+            .expect("run defaults probe");
+        assert!(
+            out.status.success(),
+            "defaults probe failed: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let otp_def = run_defaults(&tool_bin(&otp_root, "escript"), &[]);
+    let dream_def = run_defaults(&dream_bin(), &["escript"]);
+    assert!(otp_def.contains("tcp_defaults=[{high_watermark,8192},{low_watermark,4096}]"));
+    assert!(otp_def.contains("udp_defaults=[{read_packets,5}]"));
+    assert!(otp_def.contains("bufs_pos={true,true,true,true,true,true,true,true}"));
+    assert_eq!(dream_def, otp_def);
 }

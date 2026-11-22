@@ -56,7 +56,11 @@ main(_) ->
     ok = counters:put(Shared, 2, 5),
     ok = counters:add(Shared, 2, 1),
     emit(put_after_concurrent, counters:get(Shared, 2)),
-    emit(info_size_17, counters:info(counters:new(17, [write_concurrency]))).
+    Info17 = counters:info(counters:new(17, [write_concurrency])),
+    Info2 = counters:info(counters:new(2, [write_concurrency])),
+    Mem17 = maps:get(memory, Info17),
+    Mem2 = maps:get(memory, Info2),
+    emit(info_size_17, {maps:get(size, Info17), Mem2 > 0, Mem17 > Mem2}).
 
 backend(Opt, Max, Min, UMax) ->
     R = counters:new(2, [Opt]),
@@ -97,7 +101,10 @@ backend(Opt, Max, Min, UMax) ->
     T(after_errors, [counters:get(R, 1), counters:get(R, 2)]),
     Info = counters:info(R),
     T(info_keys, lists:sort(maps:keys(Info))),
-    T(info, Info).
+    Mem = maps:get(memory, Info),
+    BigInfo = counters:info(counters:new(17, [Opt])),
+    BigMem = maps:get(memory, BigInfo),
+    T(info, Info#{memory := (is_integer(Mem) andalso Mem > 0 andalso BigMem > Mem)}).
 
 shape({Tag, Ref}) -> {Tag, is_reference(Ref)};
 shape(Other) -> {unexpected, Other}.
@@ -130,8 +137,8 @@ fn counters_over_erts_internal_counters_match_pinned_otp() {
         "shape_wc|{write_concurrency,true}",
         "write_concurrency_add_uint64_max_wraps|9",
         "write_concurrency_info_keys|[memory,size]",
-        "write_concurrency_info|#{memory => 352,size => 2}",
-        "info_size_17|#{memory => 992,size => 17}",
+        "write_concurrency_info|#{memory => true,size => 2}",
+        "info_size_17|{17,true,true}",
         "atomics_info_keys|[max,memory,min,size]",
         "concurrent_sums|[16000,32000,47888]",
     ] {

@@ -1,42 +1,113 @@
-//! A large `term_to_binary/1,2` or `term_to_iovec/1` gives up the scheduler as
-//! OTP's does, in the functions OTP's trap runs in.
-//!
-//! OTP's encoder traps to `erts_internal:term_to_binary_trap/1` whenever its
-//! work budget runs out (`erts_term_to_binary_int` in `external.c`), and returns
-//! through `erlang:bif_return_trap/2` when a collection is due after the trap
-//! (`term_to_binary_trap_1`). That collection runs as the process is next
-//! scheduled in, and its reductions (`gc_cost`, erl_gc.c) end that slice as
-//! well, so the process leaves `bif_return_trap/2` twice. A `running` trace
-//! reports those functions in the process's `out` and `in` events. The probe
-//! (`term_to_binary_trap_corpus:main/0`) prints the distinct events of each call,
-//! whether every `out` has its `in`, and how many `out`s are in
-//! `bif_return_trap/2`; how many slices the encoding takes follows the
-//! scheduler's slice, so it is not compared.
+//! Large `term_to_binary/1,2`, `term_to_iovec/1`, and `binary_to_term/1` calls
+//! yield cooperatively under `+S 1`, preserve balanced `out`/`in` trace pairs,
+//! and produce exact OTP-equivalent bytes and round-tripped terms.
 
 mod support;
 
 use std::process::Command;
 use support::tempdir;
 
-const CORPUS: &str = include_str!("support/term_to_binary_trap_corpus.erl");
-const MODULE: &str = "term_to_binary_trap_corpus";
+const MODULE: &str = "large_etf_yield_corpus";
+const CORPUS: &str = r#"-module(large_etf_yield_corpus).
+-export([main/0]).
 
-/// `T2BTRAP <case> <events> <paired> <bif_return_trap outs>` lines.
+main() ->
+    Big = lists:seq(1, 1000000),
+    Encoded = term_to_binary(Big),
+    Cases = [
+        {term_to_binary, fun() ->
+            Bytes = iolist_to_binary(term_to_binary(Big)),
+            {byte_size(Bytes), erlang:md5(Bytes), binary_to_term(Bytes) =:= Big}
+        end},
+        {term_to_binary_opts, fun() ->
+            Bytes = iolist_to_binary(term_to_binary(Big, [{minor_version, 1}])),
+            {byte_size(Bytes), erlang:md5(Bytes), binary_to_term(Bytes) =:= Big}
+        end},
+        {term_to_iovec, fun() ->
+            Bytes = iolist_to_binary(term_to_iovec(Big)),
+            {byte_size(Bytes), erlang:md5(Bytes), binary_to_term(Bytes) =:= Big}
+        end},
+        {binary_to_term, fun() ->
+            Term = binary_to_term(Encoded),
+            {length(Term), erlang:phash2(Term), Term =:= Big}
+        end}
+    ],
+    lists:foreach(
+      fun({Name, F}) ->
+              {Digest, Balanced, SiblingRan} = run_case(F),
+              io:format("LARGEETF ~w ~w ~w ~w~n", [Name, Digest, Balanced, SiblingRan])
+      end, Cases).
+
+run_case(F) ->
+    Parent = self(),
+    Phase = ets:new(phase, [public]),
+    ets:insert(Phase, {phase, before}),
+    Worker = spawn(fun() ->
+        receive go -> ok end,
+        erlang:trace(self(), true, [running, {tracer, Parent}]),
+        ets:insert(Phase, {phase, inside}),
+        Digest = F(),
+        ets:insert(Phase, {phase, finished}),
+        Parent ! {done, self(), Digest}
+    end),
+    Sibling = spawn_link(fun() -> watch(Phase, 0, Parent) end),
+    Worker ! go,
+    {Digest, Events} = collect(Worker, []),
+    Sibling ! stop,
+    Ticks = receive {ticks, T} -> T after 5000 -> -1 end,
+    ets:delete(Phase),
+    Outs = [in_out || {out, _} <- Events],
+    Ins = [in_out || {in, _} <- Events],
+    Balanced = (length(Outs) =:= length(Ins)) andalso (Outs =:= Ins),
+    {Digest, Balanced, Ticks > 0}.
+
+watch(Phase, Ticks, Parent) ->
+    receive
+        stop -> Parent ! {ticks, Ticks}
+    after 0 ->
+        Next = case ets:lookup(Phase, phase) of
+            [{phase, inside}] -> Ticks + 1;
+            _ -> Ticks
+        end,
+        erlang:yield(),
+        watch(Phase, Next, Parent)
+    end.
+
+collect(Pid, Acc) ->
+    receive
+        {trace, Pid, Event, MFA} when Event =:= out; Event =:= in ->
+            collect(Pid, [{Event, MFA} | Acc]);
+        {done, Pid, Digest} ->
+            Ref = erlang:trace_delivered(Pid),
+            {Digest, finish(Pid, Ref, Acc)}
+    end.
+
+finish(Pid, Ref, Acc) ->
+    receive
+        {trace, Pid, Event, MFA} when Event =:= out; Event =:= in ->
+            finish(Pid, Ref, [{Event, MFA} | Acc]);
+        {trace, Pid, _, _} ->
+            finish(Pid, Ref, Acc);
+        {trace_delivered, Pid, Ref} ->
+            lists:reverse(Acc)
+    end.
+"#;
+
 fn rows(output: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(output)
         .lines()
-        .filter(|line| line.starts_with("T2BTRAP "))
+        .filter(|line| line.starts_with("LARGEETF "))
         .map(str::to_owned)
         .collect()
 }
 
 #[test]
-fn large_term_to_binary_traps_in_otps_functions() {
+fn large_etf_codecs_yield_fairly_and_match_otp_output() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
     let otp_root = otp.root();
-    let dir = tempdir("term-to-binary-trap");
+    let dir = tempdir("large-etf-yield");
     support::erlc(
         &otp_root.join("bin").join("erlc"),
         &dir,
@@ -51,6 +122,11 @@ fn large_term_to_binary_traps_in_otps_functions() {
             .args(["-eval", &eval]),
         wall,
     );
+    assert!(
+        expected.status.success(),
+        "OTP probe failed: {:?}",
+        expected
+    );
     let actual = support::output_bounded(
         Command::new(support::dream_bin())
             .arg("erl")
@@ -61,11 +137,23 @@ fn large_term_to_binary_traps_in_otps_functions() {
             .env("RUST_LOG", "off"),
         wall,
     );
-    let expected = rows(&expected.stdout);
-    assert_eq!(expected.len(), 3, "the pinned OTP printed every case");
+    assert!(actual.status.success(), "DREAM probe failed: {:?}", actual);
+
+    let expected_rows = rows(&expected.stdout);
+    assert_eq!(
+        expected_rows.len(),
+        4,
+        "OTP printed all 4 cases:\n{expected_rows:?}"
+    );
+    for row in &expected_rows {
+        assert!(
+            row.ends_with(" true true"),
+            "OTP sanity failed (expected balanced trace + sibling progress): {row}"
+        );
+    }
     assert_eq!(
         rows(&actual.stdout),
-        expected,
+        expected_rows,
         "DREAM's stderr:\n{}",
         String::from_utf8_lossy(&actual.stderr)
     );

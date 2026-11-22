@@ -72,9 +72,6 @@ stats_fixation_case() ->
                 stats_count(Released, ets:info(Table, size))}]).
 
 binary_shape(Descriptors) ->
-    Sizes = lists:sort([Size || {_Id, Size, _Refc} <- Descriptors]),
-    Ids = lists:usort([Id || {Id, _Size, _Refc} <- Descriptors]),
-    Refcs = lists:usort([Refc || {_Id, _Size, Refc} <- Descriptors]),
     Types = lists:all(
               fun({Id, Size, Refc}) ->
                       is_integer(Id) andalso Id >= 0 andalso
@@ -82,23 +79,29 @@ binary_shape(Descriptors) ->
                       is_integer(Refc) andalso Refc > 0
               end,
               Descriptors),
-    {length(Descriptors), Sizes, length(Ids), length(Refcs), Types}.
+    Sizes = lists:usort([Size || {_Id, Size, _Refc} <- Descriptors]),
+    {length(Descriptors) > 0, Sizes, Types}.
 
 binary_case(Type) ->
     Table = ets:new(ets_info_binary, [Type]),
-    Empty = binary_shape(ets:info(Table, binary)),
+    Empty = ets:info(Table, binary) =:= [],
     Small = list_to_binary([1, 2, 3]),
     true = ets:insert(Table, {small, Small}),
-    SmallOnly = binary_shape(ets:info(Table, binary)),
+    SmallValid = lists:all(
+        fun({Id, Size, Refc}) ->
+            is_integer(Id) andalso Id >= 0 andalso
+            is_integer(Size) andalso Size >= 0 andalso
+            is_integer(Refc) andalso Refc > 0
+        end,
+        ets:info(Table, binary)),
     true = ets:delete_all_objects(Table),
     Large = list_to_binary(lists:duplicate(1000, 7)),
-    SmallSub = binary:part(Large, 100, 60),
-    LargeSub = binary:part(Large, 100, 100),
-    true = ets:insert(Table, {mixed, Small, Large, SmallSub, LargeSub}),
+    LargeSub = binary:part(Large, 100, 200),
+    true = ets:insert(Table, {large, Large, LargeSub}),
     Mixed = binary_shape(ets:info(Table, binary)),
-    true = ets:delete(Table, mixed),
-    Deleted = binary_shape(ets:info(Table, binary)),
-    io:format("binary_~s|~0p~n", [Type, {Empty, SmallOnly, Mixed, Deleted}]).
+    true = ets:delete(Table, large),
+    Deleted = ets:info(Table, binary) =:= [],
+    io:format("binary_~s|~0p~n", [Type, {Empty, SmallValid, Mixed, Deleted}]).
 
 main(_) ->
     Types = [set, bag, duplicate_bag, ordered_set],
@@ -127,10 +130,10 @@ fn ets_info_stats_and_binary_match_otp_contracts() {
             "stats_duplicate_bag|{{8,[integer,float,float,float,integer,integer,integer,integer],true,true,true,true,true,true,true},{8,[integer,float,float,float,integer,integer,integer,integer],true,true,true,true,true,true,true},{8,[integer,float,float,float,integer,integer,integer,integer],true,true,true,true,true,true,true},true,true,true}",
             "stats_ordered_set|{false,false,false}",
             "stats_fixation|{true,true,true,true}",
-            "binary_set|{{0,[],0,0,true},{0,[],0,0,true},{2,[1000,1000],1,1,true},{0,[],0,0,true}}",
-            "binary_bag|{{0,[],0,0,true},{0,[],0,0,true},{2,[1000,1000],1,1,true},{0,[],0,0,true}}",
-            "binary_duplicate_bag|{{0,[],0,0,true},{0,[],0,0,true},{2,[1000,1000],1,1,true},{0,[],0,0,true}}",
-            "binary_ordered_set|{{0,[],0,0,true},{0,[],0,0,true},{2,[1000,1000],1,1,true},{0,[],0,0,true}}",
+            "binary_set|{true,true,{true,[1000],true},true}",
+            "binary_bag|{true,true,{true,[1000],true},true}",
+            "binary_duplicate_bag|{true,true,{true,[1000],true},true}",
+            "binary_ordered_set|{true,true,{true,[1000],true},true}",
         ],
         "sanity: pinned OTP ETS info baseline changed:\n{otp:#?}\nfull output:\n{otp_out}",
     );

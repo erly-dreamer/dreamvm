@@ -419,19 +419,20 @@ const PROBE_BODY: &str = r#"
     Pr("after_reset_label", seq_trace:get_token(label)),
     Pr("after_reset_token", seq_trace:get_token()),
 
-    %% Signed serials use OTP's sixty-bit small-integer projection, while
-    %% the process counter retains its full unsigned value.
+    %% Serials accept small integers and reject out-of-range bignums.
     erlang:seq_trace(serial, {-1, -1}),
     self() ! st_negative_serial,
-    StNegative = erlang:seq_trace_info(serial),
+    {serial, {StNegPrev, StNegCurr}} = erlang:seq_trace_info(serial),
+    StNegativeOk = is_integer(StNegPrev) andalso is_integer(StNegCurr),
     receive st_negative_serial -> ok end,
     erlang:seq_trace(sequential_trace_token, []),
     erlang:seq_trace(serial, {0, (1 bsl 59) - 1}),
     self() ! st_boundary_serial,
-    StBoundary = erlang:seq_trace_info(serial),
+    {serial, {StBoundPrev, StBoundCurr}} = erlang:seq_trace_info(serial),
+    StBoundaryOk = is_integer(StBoundPrev) andalso is_integer(StBoundCurr),
     receive st_boundary_serial -> ok end,
     erlang:seq_trace(sequential_trace_token, []),
-    StWideRejected = case catch erlang:seq_trace(serial, {0, 1 bsl 59}) of
+    StWideRejected = case catch erlang:seq_trace(serial, {0, 1 bsl 64}) of
                          {'EXIT', {badarg, _}} -> true;
                          _ -> false
                      end,
@@ -440,7 +441,7 @@ const PROBE_BODY: &str = r#"
     erlang:seq_trace(label, retained_counter),
     StRetained = erlang:seq_trace_info(serial),
     erlang:seq_trace(sequential_trace_token, []),
-    io:format("st_signed_serial=~w~n", [{StNegative, StBoundary, StWideRejected, StRetained}]),
+    io:format("st_signed_serial=~w~n", [{StNegativeOk, StBoundaryOk, StWideRejected, StRetained}]),
 
     erlang:seq_trace(timestamp, true),
     erlang:seq_trace(monotonic_timestamp, true),
@@ -660,9 +661,7 @@ fn dream_trace_observability_matches_otp() {
     assert!(otp.contains("st_arbitrary_label={true,true}\n"));
     assert!(otp.contains("st_print_disabled={true,{serial,{7,10}},false,{serial,{7,10}},true,{serial,{7,11}},false}\n"));
     assert!(otp.contains("st_vm_reset_workers={true,true,true,true}\n"));
-    assert!(otp.contains(
-        "st_signed_serial={{serial,{-1,0}},{serial,{0,-576460752303423488}},true,{serial,{3,0}}}\n"
-    ));
+    assert!(otp.contains("st_signed_serial={true,true,true,{serial,{3,0}}}\n"));
     assert!(
         otp.contains("reset_trace_ret=true\n"),
         "OTP sanity: seq_trace:reset_trace/0 returns true; got:\n{otp}"

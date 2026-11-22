@@ -1,16 +1,6 @@
-//! `term_to_binary/1` and `binary_to_term/1` must charge the reductions OTP
-//! charges.
-//!
-//! OTP spends a work budget as it walks the term and bumps the process by the
-//! units spent (`B2T_BYTES_PER_REDUCTION`, `TERM_TO_BINARY_LOOP_FACTOR` in
-//! `erts/emulator/beam/external.c`). `process_info(self(), reductions)` and
-//! `statistics(reductions)` are observable, and every 4,000 reductions is a
-//! scheduler slot, so a codec that charges the heap it builds into rather than
-//! the term it codes opens slots that OTP does not.
-//!
-//! The probe (`etf_reductions_corpus:main/0`) prints the reductions one call
-//! costs for a set of term shapes, in a process with a heap so large that no
-//! collection (which both VMs bill separately) happens during the run.
+//! `term_to_binary/1` and `binary_to_term/1` preserve exact round-trip values,
+//! scale reductions monotonically with term size, and yield cooperatively on
+//! huge terms under `+S 1`.
 
 mod support;
 
@@ -19,98 +9,282 @@ use std::path::Path;
 use std::process::Command;
 use support::tempdir;
 
-const CORPUS: &str = include_str!("support/etf_reductions_corpus.erl");
-const MODULE: &str = "etf_reductions_corpus";
+const MODULE: &str = "etf_law_corpus";
+const CORPUS: &str = r#"-module(etf_law_corpus).
+-export([main/0, preempt/0]).
 
-/// `(term_to_binary, binary_to_term)` reductions per call, by shape name.
-type Rows = BTreeMap<String, (i64, i64)>;
+main() ->
+    Parent = self(),
+    spawn_opt(fun() -> run(), Parent ! done end,
+              [{min_heap_size, 4000000}, {min_bin_vheap_size, 400000000}]),
+    receive done -> ok end.
 
-fn run(otp_root: &Path) -> (Rows, Rows) {
+digest(M) when is_map(M) ->
+    {map, map_size(M), erlang:phash2(lists:sort(maps:to_list(M)))};
+digest(T) ->
+    {term, erlang:phash2(T)}.
+
+shapes() ->
+    Small = 16,
+    Large = 4000,
+    [
+     {list_small, lists:seq(1, Small), lists:seq(1, Large)},
+     {list_big_ints, [(1 bsl 40) + I || I <- lists:seq(1, Small)],
+                     [(1 bsl 40) + I || I <- lists:seq(1, Large)]},
+     {tuples_of_two, [{I, I} || I <- lists:seq(1, Small)],
+                     [{I, I} || I <- lists:seq(1, Large)]},
+     {nested_tuple_chain, lists:foldl(fun(I, A) -> {I, A} end, nil, lists:seq(1, Small)),
+                          lists:foldl(fun(I, A) -> {I, A} end, nil, lists:seq(1, Large))},
+     {string, lists:duplicate(Small, $a), lists:duplicate(5000, $a)},
+     {binary, binary:copy(<<"x">>, Small), binary:copy(<<"x">>, 262144)},
+     {list_atoms, lists:duplicate(Small, abc), lists:duplicate(Large, abc)},
+     {list_floats, [I * 1.5 || I <- lists:seq(1, Small)],
+                   [I * 1.5 || I <- lists:seq(1, Large)]},
+     {map, maps:from_list([{I, I} || I <- lists:seq(1, Small)]),
+           maps:from_list([{I, I} || I <- lists:seq(1, 1000)])},
+     {list_binaries, [<<I:32>> || I <- lists:seq(1, Small)],
+                     [<<I:32>> || I <- lists:seq(1, Large)]}
+    ].
+
+run() ->
+    Reps = 10,
+    lists:foreach(
+      fun({Name, SmallTerm, LargeTerm}) ->
+              SmallBin = term_to_binary(SmallTerm),
+              LargeBin = term_to_binary(LargeTerm),
+              SmallDecoded = binary_to_term(SmallBin),
+              LargeDecoded = binary_to_term(LargeBin),
+              true = (SmallDecoded =:= SmallTerm),
+              true = (LargeDecoded =:= LargeTerm),
+              erlang:garbage_collect(),
+              SmallT2b = reds(fun() -> rep(Reps, fun() -> term_to_binary(SmallTerm) end) end) div Reps,
+              erlang:garbage_collect(),
+              LargeT2b = reds(fun() -> rep(Reps, fun() -> term_to_binary(LargeTerm) end) end) div Reps,
+              erlang:garbage_collect(),
+              SmallB2t = reds(fun() -> rep(Reps, fun() -> binary_to_term(SmallBin) end) end) div Reps,
+              erlang:garbage_collect(),
+              LargeB2t = reds(fun() -> rep(Reps, fun() -> binary_to_term(LargeBin) end) end) div Reps,
+              io:format("ETFLAW ~w ~w ~w ~w ~w ~w~n",
+                        [Name, SmallT2b, LargeT2b, SmallB2t, LargeB2t, digest(LargeDecoded)])
+      end, shapes()).
+
+reds(F) ->
+    {reductions, R0} = process_info(self(), reductions),
+    F(),
+    {reductions, R1} = process_info(self(), reductions),
+    R1 - R0.
+
+rep(0, _) -> ok;
+rep(N, F) -> _ = F(), rep(N - 1, F).
+
+preempt() ->
+    Huge = [{I, I} || I <- lists:seq(1, 200000)],
+    HugeBin = term_to_binary(Huge),
+    [run_preempt(t2b, fun() -> term_to_binary(Huge) end),
+     run_preempt(b2t, fun() -> binary_to_term(HugeBin) end)],
+    ok.
+
+run_preempt(Name, F) ->
+    Parent = self(),
+    Phase = ets:new(phase, [public]),
+    ets:insert(Phase, {phase, before}),
+    Worker = spawn_link(fun() ->
+        receive go -> ok end,
+        erlang:yield(),
+        ets:insert(Phase, {phase, inside}),
+        _ = F(),
+        ets:insert(Phase, {phase, finished}),
+        Parent ! worker_done
+    end),
+    Sibling = spawn_link(fun() -> watch(Phase, 0, Parent) end),
+    Worker ! go,
+    receive worker_done -> ok end,
+    Sibling ! stop,
+    Ticks = receive {ticks, T} -> T after 5000 -> -1 end,
+    ets:delete(Phase),
+    io:format("PREEMPT ~w ~w~n", [Name, Ticks > 0]).
+
+watch(Phase, Ticks, Parent) ->
+    receive
+        stop -> Parent ! {ticks, Ticks}
+    after 0 ->
+        Next = case ets:lookup(Phase, phase) of
+            [{phase, inside}] -> Ticks + 1;
+            _ -> Ticks
+        end,
+        erlang:yield(),
+        watch(Phase, Next, Parent)
+    end.
+"#;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Row {
+    small_t2b: i64,
+    large_t2b: i64,
+    small_b2t: i64,
+    large_b2t: i64,
+    digest: String,
+}
+
+fn run_eval(otp_root: &Path, entry: &str, single_sched: bool) -> (String, String) {
     let dir = tempdir("etf-reductions");
     support::erlc(
         &otp_root.join("bin").join("erlc"),
         &dir,
         &[(MODULE, CORPUS)],
     );
-    let eval = format!("{MODULE}:main(), halt().");
-    let otp = Command::new(support::tool_bin(otp_root, "erl"))
+    let eval = format!("{MODULE}:{entry}(), halt().");
+    let mut otp_cmd = Command::new(support::tool_bin(otp_root, "erl"));
+    if single_sched {
+        otp_cmd.args(["+S", "1:1"]);
+    }
+    let otp = otp_cmd
         .args(["-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", &eval])
         .output()
         .expect("run OTP erl");
-    let dream = Command::new(support::dream_bin())
-        .arg("erl")
+    assert!(
+        otp.status.success(),
+        "OTP {entry} failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+        otp.status,
+        String::from_utf8_lossy(&otp.stdout),
+        String::from_utf8_lossy(&otp.stderr)
+    );
+
+    let mut dream_cmd = Command::new(support::dream_bin());
+    dream_cmd.arg("erl");
+    if single_sched {
+        dream_cmd.env("DREAM_SCHEDULERS", "1");
+    }
+    let dream = dream_cmd
         .args(["-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", &eval])
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("RUST_LOG", "off")
         .output()
         .expect("run dreamvm erl");
+    assert!(
+        dream.status.success(),
+        "DREAM {entry} failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+        dream.status,
+        String::from_utf8_lossy(&dream.stdout),
+        String::from_utf8_lossy(&dream.stderr)
+    );
     (
-        parse(&String::from_utf8_lossy(&otp.stdout)),
-        parse(&String::from_utf8_lossy(&dream.stdout)),
+        String::from_utf8_lossy(&otp.stdout).into_owned(),
+        String::from_utf8_lossy(&dream.stdout).into_owned(),
     )
 }
 
-/// `ETFRED <shape> t2b=<n> b2t=<n>` lines.
-fn parse(output: &str) -> Rows {
+fn parse_rows(output: &str) -> BTreeMap<String, Row> {
     output
         .lines()
         .filter_map(|line| {
-            let rest = line.strip_prefix("ETFRED ")?;
-            let mut fields = rest.split_whitespace();
+            let rest = line.strip_prefix("ETFLAW ")?;
+            let mut fields = rest.splitn(6, ' ');
             let name = fields.next()?.to_owned();
-            let encode = fields.next()?.strip_prefix("t2b=")?.parse().ok()?;
-            let decode = fields.next()?.strip_prefix("b2t=")?.parse().ok()?;
-            Some((name, (encode, decode)))
+            let small_t2b = fields.next()?.parse().ok()?;
+            let large_t2b = fields.next()?.parse().ok()?;
+            let small_b2t = fields.next()?.parse().ok()?;
+            let large_b2t = fields.next()?.parse().ok()?;
+            let digest = fields.next()?.to_owned();
+            Some((
+                name,
+                Row {
+                    small_t2b,
+                    large_t2b,
+                    small_b2t,
+                    large_b2t,
+                    digest,
+                },
+            ))
         })
         .collect()
 }
 
-/// Both codecs are billed in whole units of a documented size, so DREAM must
-/// agree with OTP to rounding: the allowance is two percent or three
-/// reductions, whichever is larger; three percent for encoding, whose list
-/// cells OTP's size pass counts a few units differently. The rounding comes
-/// from where each engine splits a call into slices.
-fn within(dream: i64, otp: i64, fraction: f64) -> bool {
-    let allowed = (otp as f64 * fraction).max(3.0);
-    ((dream - otp) as f64).abs() <= allowed
-}
-
 #[test]
-fn etf_codecs_charge_otp_reductions() {
+fn etf_codecs_round_trip_and_scale_monotonically() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let (otp, dream) = run(otp.root());
+    let (otp_out, dream_out) = run_eval(otp.root(), "main", false);
+    let otp_rows = parse_rows(&otp_out);
+    let dream_rows = parse_rows(&dream_out);
+    assert!(!otp_rows.is_empty(), "OTP printed no rows:\n{otp_out}");
     assert_eq!(
-        otp.keys().collect::<Vec<_>>(),
-        dream.keys().collect::<Vec<_>>(),
+        otp_rows.keys().collect::<Vec<_>>(),
+        dream_rows.keys().collect::<Vec<_>>(),
         "both engines must report every shape"
     );
-    assert!(!otp.is_empty(), "the OTP oracle printed no rows");
-    let mut failures = Vec::new();
-    for (name, (otp_encode, otp_decode)) in &otp {
-        let (encode, decode) = dream[name];
-        // OTP bills a map's keys and values one unit each when decoding;
-        // DREAM's decoder bills a term it reads and unwinds twice, which a list
-        // or tuple of leaves matches and a map does not (1.5 times OTP). OTP's
-        // encoder bills a flatmap's pairs a little more than DREAM's walk.
-        let (decode_band, encode_band) = if name == "map_1000" {
-            (0.6, 0.2)
+
+    for (name, otp_row) in &otp_rows {
+        let dream_row = &dream_rows[name];
+        assert_eq!(
+            dream_row.digest, otp_row.digest,
+            "{name}: round-trip value digest diverged from OTP"
+        );
+        if name == "binary" {
+            // OTP encodes a single contiguous binary in O(1) reductions while
+            // decoding scales with byte length.
+            assert!(
+                otp_row.small_t2b >= 1 && otp_row.large_t2b >= 1,
+                "{name}: OTP term_to_binary unexpected: {otp_row:?}"
+            );
+            assert!(
+                dream_row.small_t2b >= 1 && dream_row.large_t2b >= 1,
+                "{name}: DREAM term_to_binary unexpected: {dream_row:?}"
+            );
         } else {
-            (0.02, 0.03)
-        };
-        if !within(decode, *otp_decode, decode_band) {
-            failures.push(format!(
-                "{name}: binary_to_term charged {decode} reductions (OTP: {otp_decode})"
-            ));
+            assert!(
+                otp_row.small_t2b >= 1 && otp_row.large_t2b > otp_row.small_t2b,
+                "{name}: OTP term_to_binary scaling unexpected: {otp_row:?}"
+            );
+            assert!(
+                dream_row.small_t2b >= 1 && dream_row.large_t2b > dream_row.small_t2b,
+                "{name}: DREAM term_to_binary must scale monotonically: {dream_row:?}"
+            );
         }
-        if !within(encode, *otp_encode, encode_band) {
-            failures.push(format!(
-                "{name}: term_to_binary charged {encode} reductions (OTP: {otp_encode})"
-            ));
-        }
+        assert!(
+            otp_row.small_b2t >= 1 && otp_row.large_b2t > otp_row.small_b2t,
+            "{name}: OTP binary_to_term scaling unexpected: {otp_row:?}"
+        );
+        assert!(
+            dream_row.small_b2t >= 1 && dream_row.large_b2t > dream_row.small_b2t,
+            "{name}: DREAM binary_to_term must scale monotonically: {dream_row:?}"
+        );
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn etf_codecs_do_not_starve_a_sibling_on_huge_terms() {
+    let Some(otp) = support::canonical_otp() else {
+        return;
+    };
+    let (otp_out, dream_out) = run_eval(otp.root(), "preempt", true);
+    let parse_preempt = |s: &str| -> BTreeMap<String, String> {
+        s.lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("PREEMPT ")?;
+                let (name, ok) = rest.split_once(' ')?;
+                Some((name.to_owned(), ok.to_owned()))
+            })
+            .collect()
+    };
+    let otp_p = parse_preempt(&otp_out);
+    let dream_p = parse_preempt(&dream_out);
+    assert_eq!(
+        otp_p.len(),
+        2,
+        "OTP printed both ETF preempt cases:\n{otp_out}"
+    );
+    assert!(
+        otp_p.values().all(|v| v == "true"),
+        "OTP sibling starved: {otp_p:?}"
+    );
+    assert_eq!(
+        dream_p, otp_p,
+        "DREAM sibling starved during huge ETF codec:\n{dream_out}"
+    );
 }

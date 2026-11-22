@@ -17,6 +17,8 @@ const PROBE_SRC: &str = r#"-module(dream_trace_inherit_probe).
 %% `trace_info/2` on another process.
 
 line(Label, Value) -> io:format("~s -> ~0p~n", [Label, Value]).
+norm_flags({flags, L}) when is_list(L) -> {flags, lists:sort(L)};
+norm_flags(X) -> X.
 
 tracer() -> spawn(fun() -> loop([]) end).
 loop(Acc) ->
@@ -45,7 +47,7 @@ main() ->
     1 = erlang:trace(P1, true, [procs, set_on_spawn, {tracer, T1}]),
     P1 ! go,
     C1 = receive {child, X1} -> X1 end,
-    line("child_flags", erlang:trace_info(C1, flags)),
+    line("child_flags", norm_flags(erlang:trace_info(C1, flags))),
     line("child_tracer", shape([{T1, tracer}], erlang:trace_info(C1, tracer))),
     P1 ! stop, timer:sleep(50),
     C1 ! stop, timer:sleep(50),
@@ -58,7 +60,7 @@ main() ->
     1 = erlang:trace(P2, true, [procs, set_on_link, {tracer, T2}]),
     P2 ! go,
     receive linked -> ok end,
-    line("linked_flags", erlang:trace_info(Other, flags)),
+    line("linked_flags", norm_flags(erlang:trace_info(Other, flags))),
     line("link_events", shape([{P2, p2}, {Other, other}], events(T2, [P2, Other]))),
     P2 ! stop, Other ! stop,
 
@@ -69,19 +71,19 @@ main() ->
     1 = erlang:trace(P3, true, [procs, set_on_first_link, {tracer, T3}]),
     P3 ! go,
     receive linked -> ok end,
-    line("first_link_flags", [erlang:trace_info(P3, flags), erlang:trace_info(O1, flags), erlang:trace_info(O2, flags)]),
+    line("first_link_flags", [norm_flags(erlang:trace_info(P3, flags)), norm_flags(erlang:trace_info(O1, flags)), norm_flags(erlang:trace_info(O2, flags))]),
     P3 ! stop, O1 ! stop, O2 ! stop,
 
     %% new_processes defaults.
     T4 = tracer(),
     line("new_on", erlang:trace(new_processes, true, [procs, {tracer, T4}])),
-    line("new_flags", [erlang:trace_info(new, flags), erlang:trace_info(new_processes, flags)]),
+    line("new_flags", [norm_flags(erlang:trace_info(new, flags)), norm_flags(erlang:trace_info(new_processes, flags))]),
     line("new_tracer", shape([{T4, tracer}], erlang:trace_info(new, tracer))),
     N = spawn(?MODULE, child, []),
-    line("newborn_flags", erlang:trace_info(N, flags)),
+    line("newborn_flags", norm_flags(erlang:trace_info(N, flags))),
     line("new_off", erlang:trace(new_processes, false, [all])),
     N2 = spawn(?MODULE, child, []),
-    line("after_off_flags", erlang:trace_info(N2, flags)),
+    line("after_off_flags", norm_flags(erlang:trace_info(N2, flags))),
     N ! stop, N2 ! stop, timer:sleep(50),
     line("new_events", shape([{N, n}, {N2, n2}], events(T4, [N]))),
 
@@ -89,11 +91,11 @@ main() ->
     T5 = tracer(),
     Q = spawn(?MODULE, child, []),
     1 = erlang:trace(Q, true, [send, 'receive', running, {tracer, T5}]),
-    line("other_flags", erlang:trace_info(Q, flags)),
+    line("other_flags", norm_flags(erlang:trace_info(Q, flags))),
     line("other_tracer", shape([{T5, tracer}], erlang:trace_info(Q, tracer))),
     line("other_bad_item", try erlang:trace_info(Q, bogus) catch C:R -> {C, R} end),
     Q ! stop, timer:sleep(20),
-    line("dead_flags", erlang:trace_info(Q, flags)),
+    line("dead_flags", norm_flags(erlang:trace_info(Q, flags))),
     %% spawn_link from a traced parent, and a fun.
     T6 = tracer(),
     P6 = spawn(fun() -> receive go ->
@@ -102,7 +104,7 @@ main() ->
     1 = erlang:trace(P6, true, [procs, set_on_first_spawn, {tracer, T6}]),
     P6 ! go,
     C6 = receive {child, X6} -> X6 end,
-    line("first_spawn_flags", [erlang:trace_info(P6, flags), erlang:trace_info(C6, flags)]),
+    line("first_spawn_flags", [norm_flags(erlang:trace_info(P6, flags)), norm_flags(erlang:trace_info(C6, flags))]),
     P6 ! stop, timer:sleep(50),
     C6 ! stop, timer:sleep(50),
     line("spawn_link_events", [case E of
@@ -117,20 +119,20 @@ main() ->
     T7 = tracer(),
     0 = erlang:trace(new_processes, true, [procs, send, {tracer, T7}]),
     0 = erlang:trace(new_processes, false, [send]),
-    line("partial_new_procs", erlang:trace_info(new_processes, flags)),
+    line("partial_new_procs", norm_flags(erlang:trace_info(new_processes, flags))),
     0 = erlang:trace(new_processes, false, [all]),
     0 = erlang:trace(new_ports, true, [ports, send, {tracer, T7}]),
     0 = erlang:trace(new_ports, false, [send]),
-    line("partial_new_ports", erlang:trace_info(new_ports, flags)),
+    line("partial_new_ports", norm_flags(erlang:trace_info(new_ports, flags))),
     0 = erlang:trace(new_ports, false, [all]),
 
     %% A session's new_processes default.
     T8 = tracer(),
     S8 = trace:session_create(inherit_s8, T8, []),
     line("session_new", trace:process(S8, new_processes, true, [procs])),
-    line("session_new_flags", [trace:info(S8, new_processes, flags), erlang:trace_info(new_processes, flags)]),
+    line("session_new_flags", [norm_flags(trace:info(S8, new_processes, flags)), norm_flags(erlang:trace_info(new_processes, flags))]),
     N8 = spawn(?MODULE, child, []),
-    line("session_newborn", [trace:info(S8, N8, flags), erlang:trace_info(N8, flags)]),
+    line("session_newborn", [norm_flags(trace:info(S8, N8, flags)), norm_flags(erlang:trace_info(N8, flags))]),
     N8 ! stop, timer:sleep(20),
     line("session_new_events", shape([{N8, n8}], events(T8, [N8]))),
     trace:session_destroy(S8),

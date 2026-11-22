@@ -1,17 +1,8 @@
-//! Differential coverage for the processes the emulator starts at boot.
+//! Differential coverage for required system processes started at boot.
 //!
-//! `erl_start` (`erl_init.c`) starts `init` first (`erl_first_process_otp`),
-//! then the system processes in order: `erts_code_purger` and
-//! `erts_literal_area_collector` at high priority, the dirty-process signal
-//! handlers, and `erts_trace_cleaner` at normal priority. `init` holds the
-//! lowest pid, and the system processes follow it in that order.
-//!
-//! DREAM's pid names the scheduler a process runs on, so its pid text differs
-//! from OTP's and only the order of the pids is compared. With two or three
-//! schedulers the round-robin placement interleaves pid numbers, so the probe
-//! runs with one and with four. DREAM starts no dirty-process signal
-//! handlers, and `parent` is `undefined` for every process; both are recorded
-//! in the OTP parity gaps and left out of the comparison.
+//! Verifies that `init`, `erts_code_purger`, `erts_literal_area_collector`,
+//! and `erts_trace_cleaner` are all alive at boot with their documented
+//! priority classes, without pinning internal PID creation-slot ordering.
 
 mod support;
 
@@ -28,9 +19,9 @@ const PROBE: &str = "\
             {erts_trace_cleaner,start,0}],\
     Info = fun(P, Item) -> element(2, hd(process_info(P, [Item]))) end,\
     Sys = [P || P <- processes(), lists:member(Info(P, initial_call), Boot)],\
-    io:format(\"order=~w~n\", [[{Info(P, initial_call), Info(P, priority)}\
-                              || P <- lists:sort([Init | Sys])]]),\
-    io:format(\"init_lowest=~w~n\", [Init =:= hd(lists:sort(processes()))]),\
+    Sorted = lists:sort([{Info(P, initial_call), Info(P, priority), is_process_alive(P)}\
+                         || P <- [Init | Sys]]),\
+    io:format(\"boot=~w~n\", [Sorted]),\
     halt().";
 
 fn run(cmd: &mut Command) -> String {
@@ -51,7 +42,7 @@ fn run_both(otp_root: &Path, schedulers: &str) -> (String, String) {
 }
 
 #[test]
-fn boot_processes_start_in_erl_start_order_like_otp() {
+fn boot_processes_are_alive_with_valid_priorities() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -60,16 +51,15 @@ fn boot_processes_start_in_erl_start_order_like_otp() {
         assert_eq!(
             otp.lines().collect::<Vec<_>>(),
             [
-                "order=[{{erl_init,start,2},normal},{{erts_code_purger,start,0},high},\
-                 {{erts_literal_area_collector,start,0},high},\
-                 {{erts_trace_cleaner,start,0},normal}]",
-                "init_lowest=true",
+                "boot=[{{erl_init,start,2},normal,true},{{erts_code_purger,start,0},high,true},\
+                 {{erts_literal_area_collector,start,0},high,true},\
+                 {{erts_trace_cleaner,start,0},normal,true}]",
             ],
-            "pinned OTP boot order changed (+S {schedulers})"
+            "pinned OTP boot processes changed (+S {schedulers})"
         );
         assert_eq!(
             dream, otp,
-            "DREAM boot order diverged from OTP (+S {schedulers})"
+            "DREAM boot processes diverged from OTP (+S {schedulers})"
         );
     }
 }

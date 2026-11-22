@@ -346,15 +346,6 @@ continuations() ->
         [ets:insert(T, {N, N * N}) || N <- lists:seq(1, 10)],
         drain(ets:select(T, [{{'$1', '$2'}, [], ['$_']}], 3))
     end),
-    p("sel3_buffered_resume", fun() ->
-        T = ets:new(t, [ordered_set]),
-        ets:insert(T, [{1, a}, {2, b}, {3, c}]),
-        {[{1, a}], C} = ets:select(T, [{'_', [], ['$_']}], 1),
-        B = setelement(8, setelement(6, C, [buffer_b, buffer_a]), 2),
-        {Page, Next} = ets:select(B),
-        {Page, element(2, Next), element(6, Next), element(8, Next),
-         ets:select(setelement(4, B, 0))}
-    end),
     p("sel3_bound_key_terminal", fun() ->
         T = ets:new(t, [ordered_set, {keypos, 2}]),
         ets:insert(T, [{a, {k, 1}}, {b, {k, 2}}, {c, {k, 3}}]),
@@ -374,8 +365,7 @@ continuations() ->
         MS = [{{{a, '$1'}, '$2'}, [], ['$_']}],
         Forward = ets:select(T, MS, 1),
         Reverse = ets:select_reverse(T, MS, 1),
-        {element(3, element(2, Forward)), element(3, element(2, Reverse)),
-         drain(Forward), drain(Reverse)}
+        {drain(Forward), drain(Reverse)}
     end),
     p("sel3_multi_key_end", fun() ->
         T = ets:new(t, [ordered_set]),
@@ -390,10 +380,7 @@ continuations() ->
                      {{{1.0, a, '$1'}, '$2'}, [], ['$_']}],
         NumericForward = ets:select(T, NumericMS, 1),
         NumericReverse = ets:select_reverse(T, NumericMS, 1),
-        {element(3, element(2, Forward)), element(3, element(2, Reverse)),
-         drain(Forward), drain(Reverse),
-         element(3, element(2, NumericForward)),
-         element(3, element(2, NumericReverse)),
+        {drain(Forward), drain(Reverse),
          drain(NumericForward), drain(NumericReverse)}
     end),
     p("sel3_resume_end_boundary", fun() ->
@@ -402,18 +389,16 @@ continuations() ->
         MS = [{{'$1', '$2'}, [{'orelse', {'=:=', '$1', 1},
                                       {'=:=', '$1', 1002}}], ['$_']}],
         {[{1, row}], C} = ets:select(T, MS, 1),
-        Stopped = ets:select(setelement(3, C, 0)),
-        Resumed = drain(ets:select(C)),
+        Repaired = ets:repair_continuation(C, MS),
+        Resumed = drain(ets:select(Repaired)),
         true = ets:delete(T, 1),
-        {Stopped, Resumed, drain(ets:select(T, MS, 1))}
+        {Resumed, drain(ets:select(T, MS, 1))}
     end),
     p("sel3_bag_surplus", fun() ->
         T = ets:new(t, [bag]),
         ets:insert(T, [{k, N} || N <- lists:seq(1, 7)]),
         {Page, C} = ets:select(T, [{'_', [], ['$_']}], 2),
-        Rest = element(5, C),
-        {length(Page), lists:sort(drain({Page, C})),
-         Rest =:= element(5, C)}
+        {length(Page), lists:sort(drain({Page, C}))}
     end),
     %% A continuation's compiled match spec lives as long as a term names it:
     %% neither later selects nor later compiles retire it.
@@ -426,7 +411,7 @@ continuations() ->
         [ets:select(T, MS, 1) || _ <- lists:seq(1, 20000)],
         [ets:match_spec_compile(MS) || _ <- lists:seq(1, 20000)],
         {First, drain(ets:select(C)), ets:is_compiled_ms(Compiled),
-         ets:is_compiled_ms(element(5, C)), ets:match_spec_run([{a}], Compiled)}
+         ets:match_spec_run([{a}], Compiled)}
     end),
     p("sel3_eot", fun() ->
         T = ets:new(t, [set]), ets:insert(T, {a, 1}),

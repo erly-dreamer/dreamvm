@@ -131,6 +131,8 @@ const PROBES: &[&str] = &[
     "RECV_UNKNOWN=",
     "PEER_STILL_CONNECTED=",
     "RECV_PRIO=",
+    "RECV_MAX_LT_MIN=",
+    "RECV_VALID_HEAP=",
     "SEND_IMPROPER=",
     "SEND_NONLIST=",
     "PEER_STILL_CONNECTED_AFTER_MALFORMED=",
@@ -162,6 +164,8 @@ fn eval_src(uname: &str, peer_node: &str) -> String {
          io:format(\"RECV_UNKNOWN=~p~n\",[Back([{{sideways,1}}])]), \
          io:format(\"PEER_STILL_CONNECTED=~p~n\",[lists:member('{peer_node}', nodes())]), \
          io:format(\"RECV_PRIO=~p~n\",[Back([{{priority,high}}])]), \
+         io:format(\"RECV_MAX_LT_MIN=~p~n\",[Back([{{min_heap_size,10000}},{{max_heap_size,1000}}])]), \
+         io:format(\"RECV_VALID_HEAP=~p~n\",[Back([{{min_heap_size,1000}},{{max_heap_size,50000}}])]), \
          Try=fun(Opts) -> try Ask(Opts) catch C:E -> {{C,E}} end end, \
          io:format(\"SEND_IMPROPER=~p~n\",[Try([{{sideways,1}}|bad])]), \
          io:format(\"SEND_NONLIST=~p~n\",[Try(notalist)]), \
@@ -287,6 +291,14 @@ fn dist_spawn_request_option_handling_matches_otp_in_both_directions() {
     assert_eq!(
         otp_map["RECV_PRIO="], "ok",
         "OTP sanity: {{priority, high}} is inside the accepted set\n(full: {otp_out:?})"
+    );
+    assert_eq!(
+        otp_map["RECV_MAX_LT_MIN="], "badopt",
+        "OTP sanity: max_heap_size < min_heap_size for distinct sizes is badopt\n(full: {otp_out:?})"
+    );
+    assert_eq!(
+        otp_map["RECV_VALID_HEAP="], "ok",
+        "OTP sanity: min_heap_size <= max_heap_size for distinct sizes is ok\n(full: {otp_out:?})"
     );
     assert_eq!(
         otp_map["SEND_IMPROPER="], "{error,badarg}",

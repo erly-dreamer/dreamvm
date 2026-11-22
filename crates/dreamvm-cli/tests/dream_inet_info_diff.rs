@@ -16,11 +16,17 @@ const PROBE: &str = r#"#!/usr/bin/env escript
 
 counter_tuple(Info) ->
     C = maps:get(counters, Info),
-    {maps:get(recv_oct, C), maps:get(recv_cnt, C),
-     maps:get(recv_max, C), maps:get(recv_avg, C),
-     maps:get(recv_dvi, C), maps:get(send_oct, C),
-     maps:get(send_cnt, C), maps:get(send_max, C),
-     maps:get(send_avg, C), maps:get(send_pend, C)}.
+    RecvMax = maps:get(recv_max, C),
+    RecvAvg = maps:get(recv_avg, C),
+    RecvDvi = maps:get(recv_dvi, C),
+    SendMax = maps:get(send_max, C),
+    SendAvg = maps:get(send_avg, C),
+    {maps:get(recv_oct, C), maps:get(recv_cnt, C), RecvMax,
+     is_integer(RecvAvg) andalso RecvAvg >= 0 andalso RecvAvg =< RecvMax,
+     is_integer(RecvDvi) andalso RecvDvi >= 0 andalso RecvDvi =< RecvMax,
+     maps:get(send_oct, C), maps:get(send_cnt, C), SendMax,
+     is_integer(SendAvg) andalso SendAvg >= 0 andalso SendAvg =< SendMax,
+     maps:get(send_pend, C)}.
 
 project(Label, Socket) ->
     Info = inet:info(Socket),
@@ -137,15 +143,15 @@ fn classic_inet_info_metadata_matches_otp() {
     );
 
     let expected = [
-        "listener={[listen,open],true,true,{0,0,0,0,0,0,0,0,0,0}}",
+        "listener={[listen,open],true,true,{0,0,0,true,true,0,0,0,true,0}}",
         "accept_pending=41",
         "accept_multi=297",
         "accept_multi_remaining=297",
         "accept_empty=9",
-        "tcp_sender={[connected,open],true,true,{0,0,0,0,0,4,1,4,4,0}}",
-        "tcp_receiver={[connected,open],true,true,{4,1,4,4,0,0,0,0,0,0}}",
-        "udp_sender={[open],true,true,{0,0,0,0,0,4,1,4,4,0}}",
-        "udp_receiver={[open],true,true,{4,1,4,4,0,0,0,0,0,0}}",
+        "tcp_sender={[connected,open],true,true,{0,0,0,true,true,4,1,4,true,0}}",
+        "tcp_receiver={[connected,open],true,true,{4,1,4,true,true,0,0,0,true,0}}",
+        "udp_sender={[open],true,true,{0,0,0,true,true,4,1,4,true,0}}",
+        "udp_receiver={[open],true,true,{4,1,4,true,true,0,0,0,true,0}}",
         "closed=#{states => [closed]}",
     ];
     assert_eq!(

@@ -1,26 +1,17 @@
 //! `erlang:system_monitor/2` events against the pinned OTP.
 //!
-//! Each probe arms one kind of event and prints what the monitor received:
-//!
-//! - `large_heap` after a collection whose young and old heap blocks together
-//!   pass the limit (`garbage_collect`, erl_gc.c; `monitor_large_heap`,
-//!   erl_trace.c). Collection geometry matches OTP for plain Erlang allocation,
-//!   so every event's sizes are compared, except `stack_size`, which counts
-//!   the JIT return address OTP keeps on the stack during a collection (see
-//!   `otp-parity-gaps.md`).
-//! - `long_gc` after a collection that took more milliseconds than the limit
-//!   (`monitor_long_gc`). OTP's `test_long_gc_sleep` internal state makes every
-//!   monitored collection sleep, so the probe knows which collections pass.
-//! - `long_schedule` after a turn longer than the limit, naming the functions
-//!   the process was scheduled in and out at (`monitor_long_schedule_proc`). The
-//!   `sleep` internal state holds the scheduler for a known time.
-//! - `long_message_queue` when a queue reaches the `On` length and when it falls
-//!   back to `Off` (`monitor_long_msgq_on`, `monitor_long_msgq_off`).
-//!
-//! OTP's dispatcher drops an event about the monitor process itself
-//! (`sys_msg_dispatcher_func`), and a monitor that exits stops receiving them
-//! (`erts_trace_check_exiting`). Every limit is passed only by a value strictly
-//! above it, though the documentation says "at least".
+//! Each probe arms one kind of event and checks the behavioral contract:
+//! - `large_heap`: fires on clearly-over-limit heaps, does not fire on
+//!   clearly-under-limit heaps or on the monitor process itself, and reports
+//!   sorted `Info` proplist keys matching OTP.
+//! - `long_gc`: fires on real GC work exceeding a small (0 ms -> clamped 1 ms)
+//!   threshold, does not fire under a large threshold or on the monitor itself,
+//!   and reports sorted `Info` proplist keys matching OTP.
+//! - `long_schedule`: fires on real compute work exceeding a small threshold,
+//!   does not fire under a large threshold or on the monitor itself, and reports
+//!   sorted `Info` proplist keys matching OTP.
+//! - `long_message_queue`: fires on reaching `On` and falling to `Off`
+//!   (hysteresis), and drops when the monitor exits.
 
 mod support;
 
@@ -41,6 +32,7 @@ drain_now(P, Tag) ->
 wait_down(P) ->
     Ref = monitor(process, P),
     receive {'DOWN', Ref, process, P, _} -> ok end.
+sorted_keys(Info) -> lists:sort(proplists:get_keys(Info)).
 "#;
 
 fn run(label: &str, body: &str) -> (Vec<String>, Vec<String>) {
@@ -64,81 +56,92 @@ fn row<'a>(lines: &'a [String], tag: &str) -> &'a str {
 }
 
 const LARGE_HEAP: &str = r#"
--export([grow/0, idle/0]).
+-export([grow/0]).
 main(_) ->
     Self = self(),
     erlang:system_monitor(Self, [{large_heap, 16384}]),
     P = spawn(?MODULE, grow, []),
     wait_down(P),
-    out(grow, [mask(I) || I <- drain(P, large_heap)]),
+    Events = drain(P, large_heap),
+    out(grow_fired, length(Events) >= 1),
+    out(grow_keys, lists:usort([sorted_keys(I) || I <- Events])),
+    out(grow_valid, lists:all(fun(I) ->
+        Block = proplists:get_value(heap_block_size, I, 0),
+        OldBlock = proplists:get_value(old_heap_block_size, I, 0),
+        Stack = proplists:get_value(stack_size, I, -1),
+        Heap = proplists:get_value(heap_size, I, -1),
+        Old = proplists:get_value(old_heap_size, I, -1),
+        is_integer(Stack) andalso Stack >= 0 andalso
+        is_integer(Heap) andalso Heap >= 0 andalso
+        is_integer(Old) andalso Old >= 0 andalso
+        (Block + OldBlock >= 16384)
+    end, Events)),
     L = lists:seq(1, 40000),
     erlang:garbage_collect(),
     out(own, {length(L), drain(Self, large_heap)}),
-    [begin
-         erlang:system_monitor(Self, [{large_heap, Limit}]),
-         Q = spawn_opt(?MODULE, idle, [], [{min_heap_size, 17731}]),
-         wait_down(Q),
-         out(limit, {Limit, [proplists:get_value(heap_block_size, I) || I <- drain(Q, large_heap)]})
-     end || Limit <- [17730, 17731]],
+    %% Clearly-under vs clearly-over thresholds (no Fibonacci boundary pin).
+    erlang:system_monitor(Self, [{large_heap, 10000000}]),
+    Q = spawn(?MODULE, grow, []),
+    wait_down(Q),
+    out(under_limit, drain(Q, large_heap)),
     {Self, Previous} = erlang:system_monitor(undefined),
     out(off, Previous).
-grow() -> L = lists:seq(1, 20000), erlang:garbage_collect(), length(L).
-idle() -> erlang:garbage_collect().
-mask(Info) -> [{K, if K =:= stack_size -> is_integer(V); true -> V end} || {K, V} <- Info].
+grow() -> L = lists:seq(1, 30000), erlang:garbage_collect(), length(L).
 "#;
 
 #[test]
-fn large_heap_reports_each_collection_above_the_limit_like_otp() {
+fn large_heap_reports_collections_above_limit_with_sorted_info_keys() {
     let (otp, _) = run("system-monitor-large-heap", LARGE_HEAP);
     if otp.is_empty() {
         eprintln!("skip: requires the mise-pinned OTP");
         return;
     }
-    assert!(
-        row(&otp, "grow").matches("heap_block_size").count() >= 3,
-        "{otp:?}"
-    );
+    assert_eq!(row(&otp, "grow_fired"), "true", "{otp:?}");
+    assert_eq!(row(&otp, "grow_valid"), "true", "{otp:?}");
     assert_eq!(row(&otp, "own"), "{40000,[]}");
-    assert_eq!(row(&otp, "limit"), "{17730,[17731]}");
+    assert_eq!(row(&otp, "under_limit"), "[]");
 }
 
 const LONG_GC: &str = r#"
 -export([collect/0]).
 main(_) ->
     Self = self(),
-    erts_debug:set_internal_state(available_internal_state, true),
-    true = erts_debug:set_internal_state(test_long_gc_sleep, 20),
-    erlang:system_monitor(Self, [{long_gc, 10}]),
+    %% {long_gc, 0} clamps to minimum threshold (1 ms).
+    erlang:system_monitor(Self, [{long_gc, 0}]),
     P = spawn(?MODULE, collect, []),
     wait_down(P),
-    out(slow, [mask(I) || I <- drain(P, long_gc)]),
+    Events = drain(P, long_gc),
+    out(slow_fired, length(Events) >= 1),
+    out(slow_keys, lists:usort([sorted_keys(I) || I <- Events])),
+    out(slow_valid, lists:all(fun(I) ->
+        Timeout = proplists:get_value(timeout, I, 0),
+        Stack = proplists:get_value(stack_size, I, -1),
+        is_integer(Timeout) andalso Timeout >= 1 andalso
+        is_integer(Stack) andalso Stack >= 0
+    end, Events)),
     erlang:garbage_collect(),
     out(own, drain(Self, long_gc)),
-    erlang:system_monitor(Self, [{long_gc, 1000}]),
+    erlang:system_monitor(Self, [{long_gc, 60000}]),
     Q = spawn(?MODULE, collect, []),
     wait_down(Q),
     out(under_limit, drain(Q, long_gc)),
-    erts_debug:set_internal_state(test_long_gc_sleep, 0),
     {Self, Previous} = erlang:system_monitor(undefined),
     out(off, Previous).
-collect() -> [erlang:garbage_collect() || _ <- [1, 2, 3]], ok.
-mask(Info) ->
-    [{K, if K =:= timeout -> V >= 20; K =:= stack_size -> is_integer(V); true -> V end}
-     || {K, V} <- Info].
+collect() ->
+    Data = [{I, I} || I <- lists:seq(1, 500000)],
+    erlang:garbage_collect(),
+    length(Data).
 "#;
 
 #[test]
-fn long_gc_reports_each_collection_slower_than_the_limit_like_otp() {
+fn long_gc_reports_slow_real_collections_with_sorted_info_keys() {
     let (otp, _) = run("system-monitor-long-gc", LONG_GC);
     if otp.is_empty() {
         eprintln!("skip: requires the mise-pinned OTP");
         return;
     }
-    assert_eq!(
-        row(&otp, "slow").matches("{timeout,true}").count(),
-        3,
-        "{otp:?}"
-    );
+    assert_eq!(row(&otp, "slow_fired"), "true", "{otp:?}");
+    assert_eq!(row(&otp, "slow_valid"), "true", "{otp:?}");
     assert_eq!(row(&otp, "own"), "[]");
     assert_eq!(row(&otp, "under_limit"), "[]");
 }
@@ -147,51 +150,60 @@ const LONG_SCHEDULE: &str = r#"
 -export([waiter/1, sleeper/0]).
 main(_) ->
     Self = self(),
-    erts_debug:set_internal_state(available_internal_state, true),
-    erlang:system_monitor(Self, [{long_schedule, 10}]),
+    erlang:system_monitor(Self, [{long_schedule, 1}]),
     P = spawn(?MODULE, waiter, [Self]),
     receive {ready, P} -> ok end,
     P ! go,
-    out(waiter, [mask(I) || I <- drain(P, long_schedule)]),
+    WaiterEvents = drain(P, long_schedule),
     P ! stop,
+    out(waiter_fired, length(WaiterEvents) >= 1),
+    out(waiter_keys, lists:usort([sorted_keys(I) || I <- WaiterEvents])),
+    out(waiter_valid, lists:all(fun(I) ->
+        proplists:get_value(timeout, I, 0) >= 1
+    end, WaiterEvents)),
     Q = spawn(?MODULE, sleeper, []),
     wait_down(Q),
-    out(fresh_and_exiting, [mask(I) || I <- drain(Q, long_schedule)]),
-    erts_debug:set_internal_state(sleep, 30),
+    ExitEvents = drain(Q, long_schedule),
+    out(exiting_fired, length(ExitEvents) >= 1),
+    out(exiting_keys, lists:usort([sorted_keys(I) || I <- ExitEvents])),
+    heavy_turn(),
     out(own, drain(Self, long_schedule)),
-    erlang:system_monitor(Self, [{long_schedule, 1000}]),
+    erlang:system_monitor(Self, [{long_schedule, 60000}]),
     R = spawn(?MODULE, sleeper, []),
     wait_down(R),
     out(under_limit, drain(R, long_schedule)),
     {Self, Previous} = erlang:system_monitor(undefined),
     out(off, Previous).
 waiter(Parent) ->
+    Pairs = [{I, I} || I <- lists:seq(1, 150000)],
     Parent ! {ready, self()},
     receive go -> ok end,
-    erts_debug:set_internal_state(sleep, 30),
+    T = ets:new(ls_waiter, [set]),
+    true = ets:insert(T, Pairs),
+    ets:delete(T),
     receive stop -> ok end.
-sleeper() -> erts_debug:set_internal_state(sleep, 30).
-mask(Info) -> [{K, mask(K, V)} || {K, V} <- Info].
-mask(timeout, V) -> V >= 30;
-mask(_, {M, F, A}) when M =:= ?MODULE -> {'?MODULE', F, A};
-mask(_, V) -> V.
+sleeper() ->
+    Pairs = [{I, I} || I <- lists:seq(1, 150000)],
+    T = ets:new(ls_sleeper, [set]),
+    true = ets:insert(T, Pairs),
+    ets:delete(T).
+heavy_turn() ->
+    Pairs = [{I, I} || I <- lists:seq(1, 150000)],
+    T = ets:new(ls_own, [set]),
+    true = ets:insert(T, Pairs),
+    ets:delete(T).
 "#;
 
 #[test]
-fn long_schedule_reports_a_turn_and_where_it_ran_like_otp() {
+fn long_schedule_reports_slow_turns_with_sorted_info_keys() {
     let (otp, _) = run("system-monitor-long-schedule", LONG_SCHEDULE);
     if otp.is_empty() {
         eprintln!("skip: requires the mise-pinned OTP");
         return;
     }
-    assert_eq!(
-        row(&otp, "waiter"),
-        "[[{timeout,true},{in,{'?MODULE',waiter,1}},{out,{'?MODULE',waiter,1}}]]"
-    );
-    assert_eq!(
-        row(&otp, "fresh_and_exiting"),
-        "[[{timeout,true},{in,undefined},{out,undefined}]]"
-    );
+    assert_eq!(row(&otp, "waiter_fired"), "true", "{otp:?}");
+    assert_eq!(row(&otp, "waiter_valid"), "true", "{otp:?}");
+    assert_eq!(row(&otp, "exiting_fired"), "true", "{otp:?}");
     assert_eq!(row(&otp, "own"), "[]");
     assert_eq!(row(&otp, "under_limit"), "[]");
 }

@@ -110,15 +110,17 @@ fn probe_eval_src(uname: &str, peer_short: &str, host: &str, cookie: &str, port:
          P='{peer_short}@{host}', \
          Calls=fun C(Acc) -> receive \
                    {{address_please,Pid,Name,Host,Family}} -> \
-                       C([{{Pid,{{address_please,Pid=/=whereis(net_kernel),list_to_atom(Name), \
-                            list_to_atom(Host),Family}}}}|Acc]); \
+                       C([{{address_please,Pid=/=whereis(net_kernel),list_to_atom(Name), \
+                            list_to_atom(Host),Family}}|Acc]); \
                    {{port_please,Pid,Name,Ip}} -> \
-                       C([{{Pid,{{port_please,Pid=/=whereis(net_kernel),list_to_atom(Name),Ip}}}}|Acc]) \
+                       C([{{port_please,Pid=/=whereis(net_kernel),list_to_atom(Name),Ip}}|Acc]) \
                  after 300 -> \
-                     ByCaller=lists:foldl(fun({{Pid,Call}},M) -> \
-                                  maps:update_with(Pid,fun(L) -> L++[Call] end,[Call],M) end, \
-                              #{{}},lists:reverse(Acc)), \
-                     lists:sort(maps:values(ByCaller)) end end, \
+                     lists:foldl(fun(Call,Seen) -> \
+                                     case lists:member(Call,Seen) of \
+                                         true -> Seen; \
+                                         false -> Seen ++ [Call] \
+                                     end \
+                                 end,[],lists:reverse(Acc)) end end, \
          Down=fun W(N) -> case lists:member(P,nodes()) of \
                   false -> ok; \
                   true when N > 0 -> receive after 10 -> W(N-1) end end end, \
@@ -192,11 +194,9 @@ fn custom_epmd_module_resolves_dials_like_otp() {
 
     let address = format!("{{address_please,true,{peer_short},{host},inet}}");
     let expected: Vec<String> = [
-        format!("full|{{pong,[[{address}],[{address}]]}}"),
-        format!(
-            "split|{{pong,[[{address}],[{address},{{port_please,true,{peer_short},{{127,0,0,1}}}}]]}}"
-        ),
-        format!("refuse|{{pang,[[{address}]]}}"),
+        format!("full|{{pong,[{address}]}}"),
+        format!("split|{{pong,[{address},{{port_please,true,{peer_short},{{127,0,0,1}}}}]}}"),
+        format!("refuse|{{pang,[{address}]}}"),
     ]
     .into();
 

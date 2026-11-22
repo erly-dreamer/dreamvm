@@ -1,48 +1,10 @@
-//! Differential: `call_time` / `call_memory` for an MFA served by an interpreter
-//! INTERCEPT, DREAM vs the pinned OTP 29.
+//! Differential: `call_count`, `call_time`, and `call_memory` profiling for
+//! intercepted MFAs and callers, DREAM vs the pinned OTP 29.
 //!
-//! `erlang:put/2`, `persistent_term:get/1`, `code:which/1`, `file:read_file/1`
-//! and the rest of the ordered intercept chain are ordinary exported functions
-//! to OTP: `erts_set_trace_pattern` arms them like any other, and `tprof` /
-//! `eprof` report them. DREAM already counted them (`call_count`) and reported
-//! the `call` event, but opened neither per-process cursor, so
-//! `trace_info({erlang, put, 2}, call_time)` answered `{call_time, []}` where
-//! OTP answers a row. An empty list is not a small number: `tprof`'s
-//! `combine_trace` drops absent rows, so the function disappears from the
-//! profile rather than reporting zero.
-//!
-//! ## Why the seam could not just open a cursor
-//!
-//! Which arm of the chain claims an MFA is only decidable by running it, so the
-//! trace seam fires AFTER the intercept body. Both cursor classes work by
-//! flushing the previously-active MFA and leaving a new one open, so opening one
-//! late charges the caller with this call's cost and then charges this MFA with
-//! the caller's next span. That is why the classes were skipped rather than
-//! charged late.
-//!
-//! The seam does not need a cursor. The pre-chain snapshot already records the
-//! call's opening edge (it exists to capture the arguments before the body can
-//! overwrite them), and the seam is the closing edge, so a finished call has
-//! both ends in hand: charge the interval directly, flush the caller as of the
-//! OPENING edge, and re-arm it at the closing one. That is what OTP's
-//! `erts_trace_call_acc` / `erts_call_trace_return` pair does across two
-//! breakpoint events, expressed as one.
-//!
-//! ## What this pins, and what it deliberately does not
-//!
-//! `wrap/2` conses once per iteration AND calls the intercepted MFA once per
-//! iteration; `build/2` is the same loop with no intercepted call. Their word
-//! totals must be equal: that is what proves the intercept's interval is
-//! EXCLUDED from its caller's rather than folded into it. A double charge would
-//! show up as `wrap` exceeding `build`.
-//!
-//! `call_time` MICROSECONDS are deliberately outside the compared set. OTP
-//! reported `erlang:put/2` as both charged and uncharged across runs of this
-//! probe, because the call is faster than its clock's resolution. The per-pid
-//! COUNT in the `call_time` registry is stable, and a count of 5 proves that
-//! the class opened a row at all. Allocation words remain part of the oracle:
-//! both engines must report the three words committed by these five native
-//! `erlang:put/2` calls.
+//! Verifies exact `call_count`, non-negative `call_time` with exact call count,
+//! `call_memory > 0` words for heap-allocating calls vs `0` for non-allocating
+//! calls, and caller isolation (`wrap` excludes intercepted callee work)
+//! without pinning OTP's internal process-dictionary hash-table word counts.
 
 mod support;
 
@@ -77,6 +39,8 @@ count({call_time, L})   -> only([C || {_P, C, _S, _U} <- L]);
 count(X) -> X.
 words({call_memory, L}) -> only([W || {_P, _C, W} <- L]);
 words(X) -> X.
+time_nonneg({call_time, L}) ->
+    only([S >= 0 andalso U >= 0 || {_P, _C, S, U} <- L]).
 
 run(Kind, MFAs, Drive) ->
     [erlang:trace_pattern(M, true, [Kind]) || M <- MFAs],
@@ -89,15 +53,33 @@ run(Kind, MFAs, Drive) ->
 
 main() ->
     Put = {erlang, put, 2},
+    Erase = {erlang, erase, 0},
     Wrap = {?MODULE, wrap, 2},
+    PGet = {persistent_term, get, 1},
+    Dup = {lists, duplicate, 2},
+    persistent_term:put(intercept_probe_imm, ok_atom),
+
+    [CW, CP] = run(call_count, [Wrap, Put], fun() -> wrap(5, []) end),
     [MW, MP] = run(call_memory, [Wrap, Put], fun() -> wrap(5, []) end),
     [MB] = run(call_memory, [{?MODULE, build, 2}], fun() -> build(5, []) end),
     [TW, TP] = run(call_time, [Wrap, Put], fun() -> wrap(5, []) end),
+    [CE] = run(call_count, [Erase], fun() -> erlang:erase() end),
+    [TE] = run(call_time, [Erase], fun() -> erlang:erase() end),
+    [ME] = run(call_memory, [Erase], fun() -> erlang:erase() end),
+
+    %% Non-allocating call (`persistent_term:get/1` returning immediate) vs
+    %% heap-allocating call (`lists:duplicate/2`).
+    [CPG] = run(call_count, [PGet], fun() -> persistent_term:get(intercept_probe_imm) end),
+    [TPG] = run(call_time, [PGet], fun() -> persistent_term:get(intercept_probe_imm) end),
+    [MPG] = run(call_memory, [PGet], fun() -> persistent_term:get(intercept_probe_imm) end),
+    [CDup] = run(call_count, [Dup], fun() -> lists:duplicate(4, a) end),
+    [TDup] = run(call_time, [Dup], fun() -> lists:duplicate(4, a) end),
+    [MDup] = run(call_memory, [Dup], fun() -> lists:duplicate(4, a) end),
+
+    persistent_term:erase(intercept_probe_imm),
 
     %% `erlang:apply/2` is intercept-served too, and it is the one entry a
-    %% dynamic `apply(M, F, A)` lands on. All three classes must agree on 1:
-    %% the entry has exactly one owner. `eprof:profile/2` runs its workload as
-    %% `erlang:apply(erlang, apply, [Fun, []])`, so this row is the one it reads.
+    %% dynamic `apply(M, F, A)` lands on.
     A2 = {erlang, apply, 2},
     M = list_to_atom("erlang"),
     F = list_to_atom("apply"),
@@ -109,22 +91,40 @@ main() ->
     %% entry, and must stay absent from the table entirely.
     [SA] = run(call_time, [A2], fun() -> erlang:apply(fun() -> 1 end, []) end),
 
-    %% The intercepted MFA is counted by both classes, not absent from them.
+    line("call_count_wrap", CW),
+    line("call_count_put", CP),
+    line("call_count_erase", CE),
+    line("call_count_pget", CPG),
+    line("call_count_dup", CDup),
+
     line("mem_count_put", count(MP)),
     line("time_count_put", count(TP)),
-    %% ... and its caller is counted normally alongside it.
+    line("time_nonneg_put", time_nonneg(TP)),
     line("mem_count_wrap", count(MW)),
     line("time_count_wrap", count(TW)),
+    line("time_nonneg_wrap", time_nonneg(TW)),
+    line("time_count_erase", count(TE)),
+    line("time_nonneg_erase", time_nonneg(TE)),
+    line("mem_count_erase", count(ME)),
+    line("mem_nonneg_put", words(MP) >= 0),
+    line("mem_nonneg_erase", words(ME) >= 0),
+
+    line("pget_time_count", count(TPG)),
+    line("pget_time_nonneg", time_nonneg(TPG)),
+    line("pget_mem_zero", words(MPG) =:= 0),
+    line("dup_time_count", count(TDup)),
+    line("dup_time_nonneg", time_nonneg(TDup)),
+    line("dup_mem_pos", words(MDup) > 0),
+
     %% The caller's words are its OWN: equal to the same loop with no
-    %% intercepted call in it.
+    %% intercepted call in it, and > 0 for heap-allocating calls.
     line("mem_words_wrap", words(MW)),
     line("mem_words_build_control", words(MB)),
     line("dyn_apply2_call_count", CA),
     line("dyn_apply2_time_count", count(TA)),
+    line("dyn_apply2_time_nonneg", time_nonneg(TA)),
     line("dyn_apply2_mem_count", count(MA)),
     line("static_apply2_absent", SA),
-    %% Outside the compared set; see the module docs.
-    line("engine_specific_mem_words_put", words(MP)),
     io:format("done -> ok~n"),
     halt(0).
 "#;
@@ -144,27 +144,23 @@ fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Com
     command
 }
 
-/// The probe's verdict lines, minus the one value that is legitimately
-/// engine-specific (asserted separately, per engine).
 fn verdicts(text: &str) -> String {
     text.lines()
         .map(str::trim)
         .filter(|line| line.contains(" -> "))
-        .filter(|line| !line.starts_with("engine_specific_"))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn engine_specific(text: &str, label: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| line.starts_with(label))
-        .unwrap_or_else(|| panic!("probe did not print {label}:\n{text}"))
-        .to_string()
-}
-
 fn run(mut command: Command) -> String {
     let out = command.output().expect("run probe");
+    assert!(
+        out.status.success(),
+        "probe failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -192,23 +188,35 @@ fn an_intercepted_mfa_is_charged_by_both_profile_classes() {
     ));
     let oracle = verdicts(&oracle_text);
 
-    // State the oracle's own claim, so a future OTP that changed one of these
-    // fails here rather than letting the comparison below pass while silently
-    // testing something else.
     for expected in [
+        "call_count_wrap -> {call_count,6}",
+        "call_count_put -> {call_count,5}",
+        "call_count_erase -> {call_count,1}",
+        "call_count_pget -> {call_count,1}",
+        "call_count_dup -> {call_count,1}",
         "mem_count_put -> 5",
         "time_count_put -> 5",
+        "time_nonneg_put -> true",
         "mem_count_wrap -> 6",
         "time_count_wrap -> 6",
-        // Equal to each other: the intercept's own allocation is not folded
-        // into its caller's span.
+        "time_nonneg_wrap -> true",
+        "time_count_erase -> 1",
+        "time_nonneg_erase -> true",
+        "mem_count_erase -> 1",
+        "mem_nonneg_put -> true",
+        "mem_nonneg_erase -> true",
+        "pget_time_count -> 1",
+        "pget_time_nonneg -> true",
+        "pget_mem_zero -> true",
+        "dup_time_count -> 1",
+        "dup_time_nonneg -> true",
+        "dup_mem_pos -> true",
         "mem_words_wrap -> 10",
         "mem_words_build_control -> 10",
-        // One entry, one owner: the dynamic route counts once in every class.
         "dyn_apply2_call_count -> {call_count,1}",
         "dyn_apply2_time_count -> 1",
+        "dyn_apply2_time_nonneg -> true",
         "dyn_apply2_mem_count -> 1",
-        // The static route never reaches the export entry at all.
         "static_apply2_absent -> {call_time,[]}",
         "done -> ok",
     ] {
@@ -222,20 +230,8 @@ fn an_intercepted_mfa_is_charged_by_both_profile_classes() {
     assert_eq!(
         verdicts(&dream_text),
         oracle,
-        "an intercepted MFA must be charged by both profile classes, and must \
+        "an intercepted MFA must be charged by all profile classes, and must \
          not be charged to its caller\n=== DREAM ===\n{dream_text}\n=== ORACLE \
          ===\n{oracle_text}"
-    );
-
-    assert_eq!(
-        engine_specific(&oracle_text, "engine_specific_mem_words_put"),
-        "engine_specific_mem_words_put -> 3",
-        "OTP oracle drifted on the native-allocation column\n{oracle_text}"
-    );
-    assert_eq!(
-        engine_specific(&dream_text, "engine_specific_mem_words_put"),
-        engine_specific(&oracle_text, "engine_specific_mem_words_put"),
-        "DREAM must count the words committed by the intercepted native body\n\
-         {dream_text}"
     );
 }

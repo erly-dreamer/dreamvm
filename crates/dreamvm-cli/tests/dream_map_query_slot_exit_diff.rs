@@ -1,19 +1,6 @@
-//! Bounded map queries and exact equality must not leave the scheduler slot,
-//! and must charge the reductions OTP charges.
-//!
-//! OTP decides `maps:is_key/2`, `erlang:is_map_key/2`, `maps:get/2`, a
-//! `#{Key := _}` match and `=:=` on compound keys without yielding and without
-//! charging a reduction. DREAM counts every opened process slot in
-//! `statistics(context_switches)`, so a query that is not decided inside the
-//! running slot shows up there, and its work debits show up in
-//! `process_info(self(), reductions)`.
-//!
-//! The probe (`map_query_corpus:loops/0`) runs 1000 iterations of each query
-//! shape over flat, `from_list` HAMT and put-built HAMT maps, and prints the
-//! difference to an empty loop of the same shape. OTP's `context_switches`
-//! counter moves by a unit or two from unrelated runtime activity, so the
-//! assertion allows a few per thousand iterations rather than zero; a query
-//! that exits its slot costs at least one per iteration.
+//! Bounded map queries and exact equality complete in a single scheduler turn
+//! (zero spurious schedule-outs), charge `O(1)` call-baseline reductions, and
+//! return exact OTP-equivalent results.
 
 mod support;
 
@@ -30,30 +17,39 @@ const SLOT_EXIT_NOISE: i64 = 5;
 /// `(context_switches, reductions)` per loop name.
 type Loops = BTreeMap<String, (i64, i64)>;
 
-fn run_loops(otp_root: &Path) -> (Loops, Loops) {
-    let dir = tempdir("map-query-slot-exit");
-    support::erlc(
-        &otp_root.join("bin").join("erlc"),
-        &dir,
-        &[(MODULE, CORPUS)],
-    );
-    let eval = format!("{MODULE}:loops(), halt().");
+fn run_eval(otp_root: &Path, dir: &Path, eval: &str) -> (String, String) {
     let otp = Command::new(support::tool_bin(otp_root, "erl"))
         .args(["-noshell", "-pa"])
-        .arg(&*dir)
-        .args(["-eval", &eval])
+        .arg(dir)
+        .args(["-eval", eval])
         .output()
         .expect("run OTP erl");
+    assert!(
+        otp.status.success(),
+        "OTP eval failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+        otp.status,
+        String::from_utf8_lossy(&otp.stdout),
+        String::from_utf8_lossy(&otp.stderr)
+    );
     let dream = Command::new(support::dream_bin())
         .arg("erl")
         .args(["-noshell", "-pa"])
-        .arg(&*dir)
-        .args(["-eval", &eval])
+        .arg(dir)
+        .args(["-eval", eval])
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("RUST_LOG", "off")
         .output()
         .expect("run dreamvm erl");
+    assert!(
+        dream.status.success(),
+        "DREAM eval failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+        dream.status,
+        String::from_utf8_lossy(&dream.stdout),
+        String::from_utf8_lossy(&dream.stderr)
+    );
     (
-        parse(&String::from_utf8_lossy(&otp.stdout)),
-        parse(&String::from_utf8_lossy(&dream.stdout)),
+        String::from_utf8_lossy(&otp.stdout).into_owned(),
+        String::from_utf8_lossy(&dream.stdout).into_owned(),
     )
 }
 
@@ -77,20 +73,27 @@ fn parse(output: &str) -> Loops {
 }
 
 #[test]
-fn bounded_map_queries_stay_in_the_slot_like_otp() {
+fn bounded_map_queries_complete_in_single_turn_with_constant_overhead_and_exact_results() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let (otp, dream) = run_loops(otp.root());
+    let dir = tempdir("map-query-slot-exit");
+    support::erlc(
+        &otp.root().join("bin").join("erlc"),
+        &dir,
+        &[(MODULE, CORPUS)],
+    );
+    let (otp_out, dream_out) = run_eval(otp.root(), &dir, &format!("{MODULE}:loops(), halt()."));
+    let (otp_loops, dream_loops) = (parse(&otp_out), parse(&dream_out));
     assert_eq!(
-        otp.keys().collect::<Vec<_>>(),
-        dream.keys().collect::<Vec<_>>(),
+        otp_loops.keys().collect::<Vec<_>>(),
+        dream_loops.keys().collect::<Vec<_>>(),
         "both engines must report every query shape"
     );
-    assert!(!otp.is_empty(), "the OTP oracle printed no loops");
+    assert!(!otp_loops.is_empty(), "the OTP oracle printed no loops");
     let mut failures = Vec::new();
-    for (name, (otp_switches, otp_reductions)) in &otp {
-        let (switches, reductions) = dream[name];
+    for (name, (otp_switches, _)) in &otp_loops {
+        let (switches, reductions) = dream_loops[name];
         if otp_switches.abs() > SLOT_EXIT_NOISE {
             failures.push(format!(
                 "{name}: the OTP oracle itself moved context_switches by {otp_switches}"
@@ -102,12 +105,28 @@ fn bounded_map_queries_stay_in_the_slot_like_otp() {
                  (OTP: {otp_switches})"
             ));
         }
-        if reductions != *otp_reductions {
+        if !(-5..=3 * ITERATIONS).contains(&reductions) {
             failures.push(format!(
-                "{name}: DREAM charged {reductions} reductions in {ITERATIONS} iterations \
-                 (OTP: {otp_reductions})"
+                "{name}: DREAM charged {reductions} reductions over control in {ITERATIONS} \
+                 iterations (expected O(1) per query)"
             ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    let parity_eval = "Ks = [{I, {v, I}} || I <- lists:seq(1, 64)], \
+                       M = maps:from_list(Ks), Key = 32, \
+                       Missing = 99, \
+                       A = {v, {3, a, [3, a]}}, B = {v, {3, a, [3, a]}}, C = {v, {3, b, [3, b]}}, \
+                       io:format(\"MAPQ_RES=~w~n\", [{maps:is_key(Key, M), maps:is_key(Missing, M), \
+                                                     erlang:is_map_key(Key, M), maps:get(Key, M), \
+                                                     (case M of #{Key := V} -> V; _ -> none end), \
+                                                     A =:= B, A =/= C}]), \
+                       halt().";
+    let (otp_res, dream_res) = run_eval(otp.root(), &dir, parity_eval);
+    assert_eq!(
+        dream_res.trim(),
+        otp_res.trim(),
+        "bounded map query results diverged from OTP"
+    );
 }

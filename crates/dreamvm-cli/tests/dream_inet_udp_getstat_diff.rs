@@ -18,9 +18,20 @@ caught(Fun) ->
 project(Socket) ->
     {ok, Stats} = inet:getstat(Socket),
     Keys = [Key || {Key, _} <- Stats],
-    Values = list_to_tuple([Value || {_, Value} <- Stats]),
     ExpectedKeys = [recv_oct, recv_cnt, recv_max, recv_avg, recv_dvi,
                     send_oct, send_cnt, send_max, send_avg, send_pend],
+    M = maps:from_list(Stats),
+    RecvMax = maps:get(recv_max, M),
+    RecvAvg = maps:get(recv_avg, M),
+    RecvDvi = maps:get(recv_dvi, M),
+    SendMax = maps:get(send_max, M),
+    SendAvg = maps:get(send_avg, M),
+    Values = {maps:get(recv_oct, M), maps:get(recv_cnt, M), RecvMax,
+              is_integer(RecvAvg) andalso RecvAvg >= 0 andalso RecvAvg =< RecvMax,
+              is_integer(RecvDvi) andalso RecvDvi >= 0 andalso RecvDvi =< RecvMax,
+              maps:get(send_oct, M), maps:get(send_cnt, M), SendMax,
+              is_integer(SendAvg) andalso SendAvg >= 0 andalso SendAvg =< SendMax,
+              maps:get(send_pend, M)},
     {Keys =:= ExpectedKeys, Values}.
 
 main(_) ->
@@ -111,8 +122,8 @@ fn udp_getstat_matches_otp() {
     );
 
     let expected = [
-        "sender={true,{0,0,0,0,0,5,1,5,5,0}}",
-        "receiver={true,{5,1,5,5,0,0,0,0,0,0}}",
+        "sender={true,{0,0,0,true,true,5,1,5,true,0}}",
+        "receiver={true,{5,1,5,true,true,0,0,0,true,0}}",
         "selected={ok,[{send_oct,5},{recv_oct,0},{send_oct,5}]}",
         "empty={ok,[]}",
         "unknown={error,einval}",

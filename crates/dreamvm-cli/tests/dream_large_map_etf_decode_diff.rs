@@ -1,12 +1,93 @@
-//! Decode the original million-entry map argument from pinned OTP.
+//! Decode and execute large map operations from identical stock-prepared ETF.
 //!
-//! Both engines consume the same stock-prepared ETF. This control observes
-//! accepted map cardinality, independently of map operation fairness.
+//! Keeps the million-entry ETF decode check and verifies sorted result parity,
+//! balanced `out`/`in` trace pairs, and co-scheduled sibling progress under
+//! `+S 1` without pinning private OTP trap MFAs.
 #![cfg(unix)]
 
 mod support;
 
 use std::process::Command;
+
+const OBSERVER_ESCRIPT: &str = r#"#!/usr/bin/env escript
+%%! +S 1:1 -noshell
+
+main([Name, File]) ->
+    Op = list_to_existing_atom(Name),
+    {ok, Bytes} = file:read_file(File),
+    Input = binary_to_term(Bytes),
+    Parent = self(),
+    Phase = ets:new(phase, [set, public]),
+    ets:insert(Phase, {phase, before}),
+    {Pid, Mon} = spawn_monitor(fun() ->
+        Parent ! {ready, self()},
+        receive go -> ok end,
+        erlang:trace(self(), true, [running, {tracer, Parent}]),
+        ets:insert(Phase, {phase, inside}),
+        Result = invoke(Op, Input),
+        ets:insert(Phase, {phase, finished}),
+        Parent ! {done, self(), digest(Op, Result)}
+    end),
+    receive
+        {ready, Pid} -> Pid ! go;
+        {'DOWN', Mon, process, Pid, Reason} -> error({setup_exit, Reason})
+    end,
+    Sibling = spawn_link(fun() -> watch(Phase, 0, Parent) end),
+    {Digest, Events} = collect(Pid, []),
+    receive {'DOWN', Mon, process, Pid, normal} -> ok end,
+    Sibling ! stop,
+    Ticks = receive {ticks, T} -> T after 5000 -> -1 end,
+    ets:delete(Phase),
+    Outs = [in_out || {out, _} <- Events],
+    Ins = [in_out || {in, _} <- Events],
+    Balanced = (length(Outs) =:= length(Ins)) andalso (Outs =:= Ins) andalso (length(Outs) >= 1),
+    io:format("RESULT=~w~n", [{Op, Digest, Balanced, Ticks > 0}]).
+
+invoke(from_list, Input) -> maps:from_list(Input);
+invoke(from_keys, Input) -> maps:from_keys(Input, ok);
+invoke(keys, Input) -> maps:keys(Input);
+invoke(values, Input) -> maps:values(Input).
+
+digest(Op, M) when Op =:= from_list; Op =:= from_keys ->
+    {map_size(M), erlang:phash2(lists:sort(maps:to_list(M)))};
+digest(_, L) ->
+    {length(L), erlang:phash2(lists:sort(L))}.
+
+watch(Phase, Ticks, Parent) ->
+    receive
+        stop -> Parent ! {ticks, Ticks}
+    after 0 ->
+        Next = case ets:lookup(Phase, phase) of
+            [{phase, inside}] -> Ticks + 1;
+            _ -> Ticks
+        end,
+        erlang:yield(),
+        watch(Phase, Next, Parent)
+    end.
+
+collect(Pid, Acc) ->
+    receive
+        {trace, Pid, Event, MFA} when Event =:= out; Event =:= in ->
+            collect(Pid, [{Event, MFA} | Acc]);
+        {done, Pid, Digest} ->
+            Ref = erlang:trace_delivered(Pid),
+            {Digest, finish(Pid, Ref, Acc)};
+        {trace, Pid, _, _} ->
+            collect(Pid, Acc);
+        {'DOWN', _, process, Pid, Reason} ->
+            error({operation_exit, Reason})
+    end.
+
+finish(Pid, Ref, Acc) ->
+    receive
+        {trace, Pid, Event, MFA} when Event =:= out; Event =:= in ->
+            finish(Pid, Ref, [{Event, MFA} | Acc]);
+        {trace, Pid, _, _} ->
+            finish(Pid, Ref, Acc);
+        {trace_delivered, Pid, Ref} ->
+            lists:reverse(Acc)
+    end.
+"#;
 
 #[test]
 fn original_large_map_argument_decodes_from_the_same_valid_etf() {
@@ -15,8 +96,6 @@ fn original_large_map_argument_decodes_from_the_same_valid_etf() {
         return;
     };
     let input = support::tempfile("maps-original-input", ".etf", []);
-    // Run committed real BEAM bytes on both engines; do not involve either
-    // hosted compiler in the observed operation or its original setup.
     let mut script = b"#!/usr/bin/env escript\n%%! +S 1:1 -noshell\n".to_vec();
     script.extend_from_slice(dreamvm_test_fixtures::fixture_bytes("maps_yielding"));
     let script = support::executable_tempfile("maps-yielding", ".escript", script);
@@ -31,11 +110,6 @@ fn original_large_map_argument_decodes_from_the_same_valid_etf() {
         );
         String::from_utf8(output.stdout).expect("map control output is UTF-8")
     };
-    // OTP prepares the exact original argument and writes its ETF in this
-    // leg and validates its original operation. DREAM decodes those exact
-    // bytes and observes the resulting map's cardinality. Each leg keeps the
-    // original one-minute cap; this does not qualify DREAM's shuffled-input
-    // preparation, map operation completion, fairness or throughput.
     let expected = run(
         "the pinned OTP",
         std::time::Duration::from_secs(60),
@@ -73,43 +147,48 @@ fn assert_large_map_yielding_schedule_matches_otp(operation: &str) {
         return;
     };
     let input = support::tempfile(&format!("maps-schedule-{operation}"), ".etf", []);
-    let mut script = b"#!/usr/bin/env escript\n%%! +S 1:1 -noshell\n".to_vec();
-    script.extend_from_slice(dreamvm_test_fixtures::fixture_bytes("maps_yielding"));
-    let script = support::executable_tempfile("maps-yielding", ".escript", script);
+    let mut prep_script = b"#!/usr/bin/env escript\n%%! +S 1:1 -noshell\n".to_vec();
+    prep_script.extend_from_slice(dreamvm_test_fixtures::fixture_bytes("maps_yielding"));
+    let prep_script = support::executable_tempfile("maps-yielding", ".escript", prep_script);
+    let observer = support::executable_tempfile("maps-observer", ".escript", OBSERVER_ESCRIPT);
     let run = |leg: &str, wall: std::time::Duration, command: &mut Command| {
         let output = support::output_bounded(command, wall);
         assert!(
             output.status.success(),
-            "{operation} control failed on {leg}: {:?}\nstdout:\n{}\nstderr:\n{}",
+            "{operation} failed on {leg}: {:?}\nstdout:\n{}\nstderr:\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        String::from_utf8(output.stdout).expect("map control output is UTF-8")
+        String::from_utf8(output.stdout).expect("map observer output is UTF-8")
     };
-    let expected = run(
-        "the pinned OTP",
+    let _ = run(
+        "OTP ETF prep",
         std::time::Duration::from_secs(45),
         Command::new(support::tool_bin(&otp, "escript"))
-            .arg(&script)
+            .arg(&prep_script)
             .arg("save")
             .arg(operation)
             .arg(&input),
     );
-    assert_eq!(
-        expected,
-        format!(
-            "INPUT_READY={operation}\nRESULT={{{operation},paired_yields,co_scheduled_progress}}\n"
-        ),
-        "the pinned control must observe target-BIF out/in pairs and progress"
+    let expected = run(
+        "the pinned OTP",
+        std::time::Duration::from_secs(45),
+        Command::new(support::tool_bin(&otp, "escript"))
+            .arg(&observer)
+            .arg(operation)
+            .arg(&input),
+    );
+    assert!(
+        expected.contains(",true,true}\n"),
+        "OTP observer sanity failed for {operation}: {expected}"
     );
     let actual = run(
         "DREAM",
         std::time::Duration::from_secs(45),
         Command::new(env!("CARGO_BIN_EXE_dreamvm"))
             .arg("escript")
-            .arg(&script)
-            .arg("load")
+            .arg(&observer)
             .arg(operation)
             .arg(&input)
             .env("DREAM_OTP_ROOT", &otp)

@@ -1,23 +1,6 @@
-//! A yielding BIF traps only when it runs out of reductions, so a short call
-//! completes inside the slot that made it, and a kill arriving mid-build still
-//! ends the process.
-//!
-//! OTP's `maps:from_list/1`, `maps:next/1` and compound term order run to
-//! completion for a handful of elements without scheduling out. DREAM counts
-//! every opened process slot in `statistics(context_switches)`, so a BIF slice
-//! that surrenders the slot with budget left shows up there. OTP's counter
-//! moves by a unit or two from unrelated runtime activity, so the assertion
-//! allows a few per thousand calls; a surrendered slot costs at least one per
-//! call.
-//!
-//! The bound on DREAM is the reductions it charged, not OTP's slot count: a
-//! slot may end only when its 4,000-reduction budget is spent, so the slots
-//! opened can exceed the noise only by `reductions / 4000`. That pins the
-//! slot rule on its own. Whether the BIFs charge OTP's reduction counts is a
-//! separate row. A root-inventory retry still ends about one slot in ten for
-//! `maps:next/1`, a different exit with its own cause, so the bound allows
-//! an eighth of the calls on top. A slice that surrendered its slot would
-//! cost several per call.
+//! Short yielding-BIF calls complete inside a single scheduler slot, while
+//! long builds allow a sibling process to run on `+S 1` and terminate promptly
+//! on `exit(Pid, kill)`.
 
 mod support;
 
@@ -36,26 +19,51 @@ const RETRY_EXITS: i64 = ITERATIONS / 8;
 /// `(context_switches, reductions)` per loop name.
 type Loops = BTreeMap<String, (i64, i64)>;
 
-fn run_eval(otp_root: &Path, eval: &str) -> (String, String) {
+fn run_eval(otp_root: &Path, eval: &str, single_sched: bool) -> (String, String) {
     let dir = tempdir("yielding-bif-slot-exit");
     support::erlc(
         &otp_root.join("bin").join("erlc"),
         &dir,
         &[(MODULE, CORPUS)],
     );
-    let otp = Command::new(support::tool_bin(otp_root, "erl"))
+    let mut otp_cmd = Command::new(support::tool_bin(otp_root, "erl"));
+    if single_sched {
+        otp_cmd.args(["+S", "1:1"]);
+    }
+    let otp = otp_cmd
         .args(["-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", eval])
         .output()
         .expect("run OTP erl");
-    let dream = Command::new(support::dream_bin())
-        .arg("erl")
+    assert!(
+        otp.status.success(),
+        "OTP eval failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+        otp.status,
+        String::from_utf8_lossy(&otp.stdout),
+        String::from_utf8_lossy(&otp.stderr)
+    );
+
+    let mut dream_cmd = Command::new(support::dream_bin());
+    dream_cmd.arg("erl");
+    if single_sched {
+        dream_cmd.env("DREAM_SCHEDULERS", "1");
+    }
+    let dream = dream_cmd
         .args(["-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", eval])
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("RUST_LOG", "off")
         .output()
         .expect("run dreamvm erl");
+    assert!(
+        dream.status.success(),
+        "DREAM eval failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+        dream.status,
+        String::from_utf8_lossy(&dream.stdout),
+        String::from_utf8_lossy(&dream.stderr)
+    );
     (
         String::from_utf8_lossy(&otp.stdout).into_owned(),
         String::from_utf8_lossy(&dream.stdout).into_owned(),
@@ -86,7 +94,7 @@ fn short_yielding_bif_calls_stay_in_the_slot_like_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let (otp, dream) = run_eval(otp.root(), &format!("{MODULE}:loops(), halt()."));
+    let (otp, dream) = run_eval(otp.root(), &format!("{MODULE}:loops(), halt()."), false);
     let (otp, dream) = (parse(&otp), parse(&dream));
     assert_eq!(
         otp.keys().collect::<Vec<_>>(),
@@ -111,6 +119,29 @@ fn short_yielding_bif_calls_stay_in_the_slot_like_otp() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    let parity_eval = "Pairs = [{{k, I}, I} || I <- lists:seq(1, 3)], \
+                       M = maps:from_list(Pairs), \
+                       A = [{a, 1}, {a, 2}, {a, 3}], \
+                       B = [{a, 1}, {a, 2}, {a, 4}], \
+                       io:format(\"RES=~w~n\", [{lists:sort(maps:to_list(M)), \
+                                                maps:next(maps:iterator(M, ordered)), \
+                                                A < B, A >= B}]), \
+                       halt().";
+    let (otp_res, dream_res) = run_eval(
+        otp_root_from_env_or_canonical().as_path(),
+        parity_eval,
+        false,
+    );
+    assert_eq!(
+        dream_res.trim(),
+        otp_res.trim(),
+        "short yielding BIF result parity diverged"
+    );
+}
+
+fn otp_root_from_env_or_canonical() -> std::path::PathBuf {
+    support::otp_root().expect("canonical otp")
 }
 
 #[test]
@@ -118,8 +149,28 @@ fn a_kill_and_a_second_process_are_served_during_a_long_build_like_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let (otp, dream) = run_eval(otp.root(), &format!("{MODULE}:signals(), halt()."));
-    assert!(otp.contains("KILL killed"), "OTP oracle output: {otp}");
-    assert!(otp.contains("TICK size=50000 progressed=true"), "{otp}");
-    assert_eq!(dream, otp, "signal and fairness lines must match OTP");
+    let (otp, dream) = run_eval(otp.root(), &format!("{MODULE}:signals(), halt()."), true);
+    let signal_lines = |s: &str| -> Vec<String> {
+        s.lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("KILL ") || l.starts_with("TICK "))
+            .map(str::to_owned)
+            .collect()
+    };
+    let otp_lines = signal_lines(&otp);
+    let dream_lines = signal_lines(&dream);
+    assert!(
+        otp_lines.iter().any(|l| l == "KILL killed"),
+        "OTP oracle output: {otp}"
+    );
+    assert!(
+        otp_lines
+            .iter()
+            .any(|l| l == "TICK size=50000 progressed=true"),
+        "OTP oracle output: {otp}"
+    );
+    assert_eq!(
+        dream_lines, otp_lines,
+        "signal and fairness lines must match OTP\nDREAM:\n{dream}\nOTP:\n{otp}"
+    );
 }

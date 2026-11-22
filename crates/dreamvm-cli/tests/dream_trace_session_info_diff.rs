@@ -19,7 +19,7 @@ const PROBE_SRC: &str = r#"-module(dream_trace_session_info_probe).
 f() -> ok.
 g() -> ok.
 line(L, V) -> io:format("~s -> ~0p~n", [L, V]).
-names(L) when is_list(L) -> [N || {N, _} <- L];
+names(L) when is_list(L) -> lists:sort([N || {N, _} <- L]);
 names(X) -> X.
 t(F) -> try names(F()) catch C:R:S -> [{M, Fn, A, Info} | _] = S, {C, R, {M, Fn, if is_list(A) -> length(A); true -> A end}, proplists:get_value(error_info, Info)} end.
 main() ->
