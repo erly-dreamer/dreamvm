@@ -25,8 +25,9 @@ arbitration, reconnect policy, and multi-peer coordination live in
 - **Atom caches and fragmentation**: maintains `OutAtomCache` and `InAtomCache`
   (`DIST_HEADER`, tag `68`) and `FragmentFramer` / `FragmentReassembler`
   (`DIST_FRAG_HEADER` tag `69` and `DIST_FRAG_CONT` tag `70` at OTP's 64 KiB
-  `DIST_FRAGMENT_SIZE` boundary), enforcing per-peer in-flight fragment byte
-  ceilings (`DEFAULT_MAX_PEER_FRAG_BYTES`).
+  `DIST_FRAGMENT_SIZE` boundary), pre-sizing reassembly buffers from clamped
+  fragment counts while enforcing per-peer in-flight fragment byte ceilings
+  (`DEFAULT_MAX_PEER_FRAG_BYTES`).
 - **Control opcodes**: encodes and decodes OTP 28/29 distribution control
   messages (`DOP_LINK`, `DOP_SEND`, `DOP_EXIT`, `DOP_REG_SEND`,
   `DOP_GROUP_LEADER`, `DOP_EXIT2`, `DOP_MONITOR_P`, `DOP_DEMONITOR_P`,

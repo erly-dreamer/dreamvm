@@ -639,19 +639,30 @@ impl CoreSocketResource {
     ) -> (R, bool) {
         let mut requests = self.requests();
         let (result, activated) = change(&mut requests);
-        let armed = activated.is_some();
-        if let Some(next) = activated {
-            self.push_select(next);
-        }
+        let armed = activated.is_some_and(|next| self.push_select(next));
         (result, armed)
     }
 
-    fn register_select(&self, waiter: CorePendingSelect) {
-        self.requests().mark_armed(waiter.select_ref);
-        self.push_select(waiter);
+    /// Marks the active request armed and pushes its select waiter under the
+    /// canonical `requests -> selects -> armed` lock order. Returns `false` if
+    /// the socket closed concurrently so callers do not arm a dead descriptor.
+    fn register_select(&self, waiter: CorePendingSelect) -> bool {
+        let mut requests = self.requests();
+        if self.is_closed() {
+            return false;
+        }
+        requests.mark_armed(waiter.select_ref);
+        self.push_select(waiter)
     }
 
-    fn push_select(&self, waiter: CorePendingSelect) {
+    fn push_select(&self, waiter: CorePendingSelect) -> bool {
+        let mut guard = self
+            .selects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_closed() {
+            return false;
+        }
         // OTP keeps SELECTED in the descriptor state once a select was issued.
         match waiter.interest {
             CoreIoInterest::Read => self.set_read_state(ESOCK_STATE_SELECTED),
@@ -661,13 +672,10 @@ impl CoreSocketResource {
                 self.set_write_state(ESOCK_STATE_SELECTED);
             }
         }
-        let mut guard = self
-            .selects
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.retain(|w| w.select_ref != waiter.select_ref);
         guard.push(waiter);
         self.sync_armed(&guard);
+        true
     }
 
     /// Records whether this socket has a pending select, for the reactor.
@@ -698,7 +706,10 @@ impl CoreSocketResource {
     }
 
     fn close_and_take_waiters(&self) -> (bool, Vec<CorePendingSelect>, Vec<(RawWord, u64)>) {
-        self.interest_bits.store(0, Ordering::Release);
+        // Mark closed before taking `requests` and `selects` so any concurrent
+        // `register_select` / `push_select` either lands before our drain (and
+        // gets aborted below) or observes `is_closed()` and refuses to arm.
+        self.decrement_open_once();
         #[cfg(unix)]
         let taken_poll_fd = {
             let mut p_guard = self
@@ -715,25 +726,29 @@ impl CoreSocketResource {
             guard.take()
         };
         let mut pending_selects = {
-            let mut s_guard = self
-                .selects
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let taken = core::mem::take(&mut *s_guard);
-            self.sync_armed(&s_guard);
-            taken
-        };
-        // Requestors whose select already fired, or that wait their turn, are
-        // aborted too.
-        let requestors = self.requests().take_waiting();
-        for requestor in requestors {
-            if !pending_selects
-                .iter()
-                .any(|s| s.select_ref == requestor.select_ref)
-            {
-                pending_selects.push(requestor);
+            let mut req_guard = self.requests();
+            let mut taken_selects = {
+                let mut s_guard = self
+                    .selects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let taken = core::mem::take(&mut *s_guard);
+                self.sync_armed(&s_guard);
+                taken
+            };
+            // Requestors whose select already fired, or that wait their turn, are
+            // aborted too.
+            for requestor in req_guard.take_waiting() {
+                if !taken_selects
+                    .iter()
+                    .any(|s| s.select_ref == requestor.select_ref)
+                {
+                    taken_selects.push(requestor);
+                }
             }
-        }
+            taken_selects
+        };
+        let _ = &mut pending_selects;
         let pending_monitors = {
             let mut m_guard = self
                 .monitors
@@ -742,7 +757,6 @@ impl CoreSocketResource {
             core::mem::take(&mut *m_guard)
         };
         let was_open = taken.is_some();
-        self.decrement_open_once();
         #[cfg(unix)]
         drop(taken_poll_fd);
         self.release_descriptor(taken);
@@ -842,6 +856,9 @@ pub struct CoreSocketRegistry {
     file_descriptors: RwLock<Option<CoreFileDescriptorSource>>,
     reactor_started: AtomicBool,
     reactor_stop: Arc<AtomicBool>,
+    /// Dekker-ordered wakeup coalescing flag: avoids global pipe-write mutex storms under burst fanout.
+    #[cfg(unix)]
+    reactor_wake_pending: Arc<AtomicBool>,
     #[cfg(unix)]
     reactor_wake_tx: Mutex<Option<std::os::fd::OwnedFd>>,
 }
@@ -863,6 +880,8 @@ impl CoreSocketRegistry {
             file_descriptors: RwLock::new(None),
             reactor_started: AtomicBool::new(false),
             reactor_stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(unix)]
+            reactor_wake_pending: Arc::new(AtomicBool::new(false)),
             #[cfg(unix)]
             reactor_wake_tx: Mutex::new(None),
         }
@@ -896,9 +915,10 @@ impl CoreSocketRegistry {
 
             let weak_reg = Arc::downgrade(self);
             let stop = Arc::clone(&self.reactor_stop);
+            let wake_pending = Arc::clone(&self.reactor_wake_pending);
             let _ = std::thread::Builder::new()
                 .name("dreamvm-core-sock-poll".to_owned())
-                .spawn(move || run_core_socket_reactor(weak_reg, rx_fd, stop));
+                .spawn(move || run_core_socket_reactor(weak_reg, rx_fd, stop, wake_pending));
         }
     }
 
@@ -906,6 +926,9 @@ impl CoreSocketRegistry {
         #[cfg(unix)]
         {
             if !self.reactor_started.load(Ordering::Acquire) {
+                return;
+            }
+            if self.reactor_wake_pending.swap(true, Ordering::SeqCst) {
                 return;
             }
             let guard = self
@@ -1223,16 +1246,36 @@ impl CoreSocketRegistry {
         let Some(arc) = self.get_socket(id) else {
             return false;
         };
-        let mut s_guard = arc
-            .selects
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = s_guard.len();
-        s_guard.retain(|w| w.select_ref != select_ref);
-        arc.sync_armed(&s_guard);
-        let changed = s_guard.len() != before;
-        drop(s_guard);
-        let (outcome, _) = arc.update_requests(|requests| requests.cancel(scope, select_ref));
+        // Acquire `requests` before `selects` (canonical `requests -> selects -> armed` order)
+        // so no concurrent `register_select` can interleave between removing `select_ref` and
+        // cancelling or promoting the next queued requestor.
+        let (outcome, changed) = {
+            let mut req_guard = arc.requests();
+            let (outcome, activated) = req_guard.cancel(scope, select_ref);
+            let mut s_guard = arc
+                .selects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = s_guard.len();
+            s_guard.retain(|w| w.select_ref != select_ref);
+            let changed = s_guard.len() != before;
+            if let Some(next) = activated
+                && !arc.is_closed()
+            {
+                match next.interest {
+                    CoreIoInterest::Read => arc.set_read_state(ESOCK_STATE_SELECTED),
+                    CoreIoInterest::Write => arc.set_write_state(ESOCK_STATE_SELECTED),
+                    CoreIoInterest::ReadWrite => {
+                        arc.set_read_state(ESOCK_STATE_SELECTED);
+                        arc.set_write_state(ESOCK_STATE_SELECTED);
+                    }
+                }
+                s_guard.retain(|w| w.select_ref != next.select_ref);
+                s_guard.push(next);
+            }
+            arc.sync_armed(&s_guard);
+            (outcome, changed)
+        };
         let cancelled = match outcome {
             CoreRequestCancel::NotFound | CoreRequestCancel::Current => changed,
             CoreRequestCancel::Unqueued => true,
@@ -1270,16 +1313,28 @@ impl CoreSocketRegistry {
         for id in other_ids {
             if let Some(arc) = self.get_socket(id) {
                 {
+                    let mut requests = arc.requests();
+                    let activated = requests.drop_pid(dead_pid);
                     let mut s_guard = arc
                         .selects
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     s_guard.retain(|w| w.caller_pid != dead_pid);
+                    if !arc.is_closed() {
+                        for next in activated {
+                            match next.interest {
+                                CoreIoInterest::Read => arc.set_read_state(ESOCK_STATE_SELECTED),
+                                CoreIoInterest::Write => arc.set_write_state(ESOCK_STATE_SELECTED),
+                                CoreIoInterest::ReadWrite => {
+                                    arc.set_read_state(ESOCK_STATE_SELECTED);
+                                    arc.set_write_state(ESOCK_STATE_SELECTED);
+                                }
+                            }
+                            s_guard.retain(|w| w.select_ref != next.select_ref);
+                            s_guard.push(next);
+                        }
+                    }
                     arc.sync_armed(&s_guard);
-                }
-                let mut requests = arc.requests();
-                for next in requests.drop_pid(dead_pid) {
-                    arc.push_select(next);
                 }
                 {
                     let mut m_guard = arc
@@ -1366,6 +1421,7 @@ fn run_core_socket_reactor(
     weak_reg: Weak<CoreSocketRegistry>,
     rx_fd: std::os::fd::OwnedFd,
     stop: Arc<AtomicBool>,
+    wake_pending: Arc<AtomicBool>,
 ) {
     use rustix::event::{PollFd, PollFlags, poll};
 
@@ -1377,6 +1433,10 @@ fn run_core_socket_reactor(
             break;
         }
         while matches!(rustix::io::read(&rx_fd, &mut drain_buf), Ok(n) if n > 0) {}
+        // Dekker ordering: clear `wake_pending` with `SeqCst` AFTER draining `rx_fd` and
+        // BEFORE snapshotting `reg.armed.ids()`, paired with `swap(true, SeqCst)` in
+        // `wake_reactor` AFTER `armed.insert(id)`, so no newly-armed socket can be missed.
+        wake_pending.store(false, Ordering::SeqCst);
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -2503,11 +2563,13 @@ fn handle_socket_would_block<'call>(
     // `{'$socket', {'$socket', Sock}, select, SelectRef}` on readiness.
     // Direct `nowait` micro-core callers continue receiving `0x67D` (`CompatOutcome::cold_bif_ret()`).
     if let Some(ref_id) = select_ref {
-        res.register_select(CorePendingSelect {
+        if !res.register_select(CorePendingSelect {
             caller_pid: env.self_pid,
             interest,
             select_ref: ref_id,
-        });
+        }) {
+            return alloc_error_atom(env.ctx, env.atoms, "closed");
+        }
         let reg = current_core_socket_registry();
         reg.ensure_reactor();
         reg.wake_reactor();
@@ -2534,11 +2596,13 @@ fn alloc_received<'call>(
     let Some(ref_id) = select_ref.filter(|_| select_read) else {
         return alloc_ok_tuple(env.ctx, value);
     };
-    res.register_select(CorePendingSelect {
+    if !res.register_select(CorePendingSelect {
         caller_pid: env.self_pid,
         interest: CoreIoInterest::Read,
         select_ref: ref_id,
-    });
+    }) {
+        return alloc_ok_tuple(env.ctx, value);
+    }
     let reg = current_core_socket_registry();
     reg.ensure_reactor();
     reg.wake_reactor();
@@ -2775,24 +2839,58 @@ fn cbif_socket_send_common_now<'ctx, 'call, 'vm>(
         Ok(flags) => flags,
         Err(ret) => return ret,
     };
-    let data = match read_iodata(env.ctx, data_v.raw(), MAX_INET_IO_BYTES) {
-        Ok(d) => d,
-        Err(e) => return BifRet::err(e),
-    };
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
     res.counters.write_tries.fetch_add(1, Ordering::Relaxed);
-    let send_res = {
-        let guard = res
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(sock) = guard.as_ref() else {
-            return alloc_error_atom(env.ctx, env.atoms, "closed");
-        };
-        sock.send_with_flags(&data, flags)
+    let (send_res, data_len, partial_rest) = {
+        let read = turn_read_for(&env.ctx.heap);
+        if let Some(view) = read_binary(&read, read.brand(data_v.raw())) {
+            let slice = bin_view_slice(&view);
+            if slice.len() > MAX_INET_IO_BYTES {
+                return BifRet::err(BifErr::SystemLimit);
+            }
+            let r = {
+                let guard = res
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(sock) = guard.as_ref() else {
+                    return alloc_error_atom(env.ctx, env.atoms, "closed");
+                };
+                sock.send_with_flags(slice, flags)
+            };
+            let rest = match &r {
+                Ok(n) if *n < slice.len() && public_wrapper => {
+                    Some(slice.get(*n..).unwrap_or(&[]).to_vec())
+                }
+                _ => None,
+            };
+            (r, slice.len(), rest)
+        } else {
+            let data = match read_iodata(env.ctx, data_v.raw(), MAX_INET_IO_BYTES) {
+                Ok(d) => d,
+                Err(e) => return BifRet::err(e),
+            };
+            let r = {
+                let guard = res
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(sock) = guard.as_ref() else {
+                    return alloc_error_atom(env.ctx, env.atoms, "closed");
+                };
+                sock.send_with_flags(&data, flags)
+            };
+            let rest = match &r {
+                Ok(n) if *n < data.len() && public_wrapper => {
+                    Some(data.get(*n..).unwrap_or(&[]).to_vec())
+                }
+                _ => None,
+            };
+            (r, data.len(), rest)
+        }
     };
     match send_res {
-        Ok(n) if n >= data.len() => {
+        Ok(n) if n >= data_len => {
             res.counters
                 .write_bytes
                 .fetch_add(n as u64, Ordering::Relaxed);
@@ -2803,17 +2901,18 @@ fn cbif_socket_send_common_now<'ctx, 'call, 'vm>(
             res.counters
                 .write_bytes
                 .fetch_add(n as u64, Ordering::Relaxed);
-            if let Some(ref_id) = select_ref {
-                res.register_select(CorePendingSelect {
+            if let Some(ref_id) = select_ref
+                && res.register_select(CorePendingSelect {
                     caller_pid: env.self_pid,
                     interest: CoreIoInterest::Write,
                     select_ref: ref_id,
-                });
+                })
+            {
                 let reg = current_core_socket_registry();
                 reg.ensure_reactor();
                 reg.wake_reactor();
                 if public_wrapper {
-                    let rest = data.get(n..).unwrap_or(&[]);
+                    let rest = partial_rest.as_deref().unwrap_or(&[]);
                     let rest_bin = alloc_binary_raw(&mut env.ctx.heap, rest);
                     let eflags = if read_int_i64(&env.ctx.heap, flags_v.raw()).is_some() {
                         flags_v.raw()
@@ -2837,7 +2936,7 @@ fn cbif_socket_send_common_now<'ctx, 'call, 'vm>(
                 }
             } else if public_wrapper {
                 res.counters.write_packets.fetch_add(1, Ordering::Relaxed);
-                let rest = data.get(n..).unwrap_or(&[]);
+                let rest = partial_rest.as_deref().unwrap_or(&[]);
                 let rest_bin = alloc_binary_raw(&mut env.ctx.heap, rest);
                 alloc_ok_tuple(env.ctx, rest_bin)
             } else {
@@ -2853,10 +2952,15 @@ fn cbif_socket_send_common_now<'ctx, 'call, 'vm>(
                 id,
                 CoreIoOp::Send,
                 CoreIoInterest::Write,
-                data.len(),
+                data_len,
                 select_ref,
             );
-            if public_wrapper && select_ref.is_some() {
+            if public_wrapper
+                && select_ref.is_some()
+                && ret
+                    .into_result()
+                    .is_ok_and(|v| atom_eq(env.atoms, v.raw(), "select"))
+            {
                 let eflags = if read_int_i64(&env.ctx.heap, flags_v.raw()).is_some() {
                     flags_v.raw()
                 } else {
@@ -2977,12 +3081,13 @@ fn cbif_prim_socket_nif_sendv_3_now<'ctx, 'call, 'vm>(
             res.counters
                 .write_bytes
                 .fetch_add(n as u64, Ordering::Relaxed);
-            if let Some(ref_id) = select_ref {
-                res.register_select(CorePendingSelect {
+            if let Some(ref_id) = select_ref
+                && res.register_select(CorePendingSelect {
                     caller_pid: env.self_pid,
                     interest: CoreIoInterest::Write,
                     select_ref: ref_id,
-                });
+                })
+            {
                 let reg = current_core_socket_registry();
                 reg.ensure_reactor();
                 reg.wake_reactor();
@@ -7769,5 +7874,54 @@ mod tests {
             let _ = call_sock(&mut owner, "prim_socket", "nif_close", 1, &|_| vec![l_sock]);
             assert_eq!(reg.open_socket_count(), 0);
         });
+    }
+
+    #[test]
+    fn concurrent_register_select_notify_and_close_never_leave_orphaned_armed_entry() {
+        let reg = Arc::new(CoreSocketRegistry::new());
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        let cold = reg.insert_socket(sock, libc::AF_INET, libc::SOCK_STREAM, 0, RawWord::NIL);
+        let id = cold.id();
+        let res = reg.get_socket(id).unwrap();
+
+        // Interleave register_select and notify_select_ready across threads; armed and
+        // selects/interest_bits must stay strictly coherent.
+        let reg_r = Arc::clone(&reg);
+        let res_w = Arc::clone(&res);
+        let t_reg = std::thread::spawn(move || {
+            for i in 1..=200u64 {
+                let _ = res_w.register_select(CorePendingSelect {
+                    caller_pid: RawWord::small(1),
+                    interest: if i % 2 == 0 {
+                        CoreIoInterest::Write
+                    } else {
+                        CoreIoInterest::Read
+                    },
+                    select_ref: i,
+                });
+            }
+        });
+        let t_notify = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let _ = reg_r.notify_select_ready(id, CoreIoInterest::ReadWrite);
+            }
+        });
+        t_reg.join().unwrap();
+        t_notify.join().unwrap();
+
+        // Drain any remaining selects and verify armed set & interest_bits agree.
+        let _ = reg.notify_select_ready(id, CoreIoInterest::ReadWrite);
+        assert_eq!(res.interest_bits.load(Ordering::Acquire), 0);
+        assert!(!reg.armed.ids().contains(&id));
+
+        // Closing refuses subsequent register_select so no dead handle re-enters `armed`.
+        let _ = res.close_and_take_waiters();
+        assert!(!res.register_select(CorePendingSelect {
+            caller_pid: RawWord::small(2),
+            interest: CoreIoInterest::Write,
+            select_ref: 999,
+        }));
+        assert_eq!(res.interest_bits.load(Ordering::Acquire), 0);
+        assert!(!reg.armed.ids().contains(&id));
     }
 }

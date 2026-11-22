@@ -1956,6 +1956,7 @@ impl CoreDistPeer {
                             if cur_total.saturating_add(added) > self.max_peer_frag_bytes {
                                 return Err(CoreDistErr::Decode(EtfDecodeErr::SystemLimit));
                             }
+                            self.reassembler.max_message_bytes = self.max_peer_frag_bytes;
                             let res =
                                 self.reassembler
                                     .push_frame(frame_body, atoms, self.safe_mode)?;

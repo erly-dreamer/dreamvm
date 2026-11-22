@@ -76,11 +76,12 @@ Format (`etf_wire`) wire encoding and decoding.
   for `HDR_HEAP_BIN` matching `HDR_REFC_BIN` and byte-aligned `HDR_SUB_BIN`
   with zero `Vec<u8>` allocations, distinct `-0.0` vs `+0.0` float hashes, and
   order-independent nested map hashing in `O(1)` Rust call stack).
-  `hamt_insert_raw` and `hamt_remove_raw` path-copy through fixed
-  `[RawWord; 33]` stack buffers with zero heap `Vec` allocations. `HamtWalk`,
-  `HamtBulk`, and `HamtMerge` provide sliced iteration (`erts_internal:map_next/3`
-  with compact 5-bit-per-level paths), 32-way bulk building, and 32-way
-  structural merging.
+  `hamt_insert_raw`, `hamt_update_existing_raw`, `hamt_remove_raw`, and
+  `hamt_take_raw` path-copy through fixed `[RawWord; 33]` stack buffers with
+  zero heap `Vec` allocations (including identical-value map sharing and
+  `33 -> 32` stack-buffered `FlatMap` demotion). `HamtWalk`, `HamtBulk`, and
+  `HamtMerge` provide sliced iteration (`erts_internal:map_next/3` with compact
+  5-bit-per-level paths), 32-way bulk building, and 32-way structural merging.
 - **Binaries, `BsCreateBin`, and bit-syntax matching (`binary`, `bs_create`, `bs_match`).**
   Inline `HeapBin` (`<= 64` bytes), shared `RefcBin` (`Arc<TrackedBinBox>` under
   `OriginAlloc<Binary>`), growable `WritableBin` (`bs_append`), zero-copy
@@ -125,8 +126,10 @@ Format (`etf_wire`) wire encoding and decoding.
   over `TurnRead<'_, '_>`, `&HeapMut<'_>`, and `SPACE_DETACHED`
   `DetachedEtfSlab`s (`OriginAlloc<Processes>`), including 2048-slot
   `DIST_HEADER` `OutAtomCache` compression, 64 KiB `DFLAG_FRAGMENTS` streaming
-  reassembly, and sliced `EtfDecodeCursor` decoding without intermediate
-  `erly_etf::Term` AST allocation.
+  reassembly (pre-reserving clamped fragment capacity on `DIST_FRAG_HEADER` so
+  multi-fragment messages avoid repeated growth copies), and sliced
+  `EtfDecodeCursor` decoding without intermediate `erly_etf::Term` AST
+  allocation.
 
 ## Out of scope
 

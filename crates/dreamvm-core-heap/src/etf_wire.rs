@@ -5235,12 +5235,19 @@ impl FragmentReassembler {
                 if self.in_flight.len() >= self.max_inflight_streams {
                     return Err(EtfDecodeErr::SystemLimit);
                 }
+                let est_frags = usize::try_from(frag_id).unwrap_or(usize::MAX).min(256);
+                let est_cap = est_frags
+                    .saturating_mul(DIST_FRAGMENT_SIZE)
+                    .min(self.max_message_bytes)
+                    .max(chunk.len());
+                let mut body = Vec::with_capacity(est_cap);
+                body.extend_from_slice(chunk);
                 self.in_flight.insert(
                     seq_id,
                     InFlightFrag {
                         expected_frag_id: frag_id - 1,
                         attab,
-                        body: chunk.to_vec(),
+                        body,
                     },
                 );
                 Ok(None)
@@ -5477,5 +5484,39 @@ mod wire_decode_tests {
             slices > 1,
             "one-unit slices must yield across terms: {slices}"
         );
+    }
+
+    #[test]
+    fn fragment_reassembler_presizes_and_clamps_untrusted_frag_ids() {
+        let atoms = AtomTable::with_bootstrap();
+        let mut reasm = FragmentReassembler::new();
+
+        // 1. 4-fragment (~256 KiB) message pre-reserves on the header frame so reassembly
+        //    completes with a single buffer allocation (`capacity >= 4 * DIST_FRAGMENT_SIZE`).
+        let mut hdr4 = vec![ETF_VERSION_MAGIC, DIST_FRAG_HEADER_TAG];
+        hdr4.extend_from_slice(&1u64.to_be_bytes());
+        hdr4.extend_from_slice(&4u64.to_be_bytes());
+        hdr4.push(0); // 0 atom cache entries
+        hdr4.extend_from_slice(&[0xAAu8; 64]);
+        assert!(reasm.push_frame(&hdr4, &atoms, false).unwrap().is_none());
+        let cap4 = reasm.in_flight.get(&1).unwrap().body.capacity();
+        assert!(cap4 >= 4 * DIST_FRAGMENT_SIZE);
+
+        // 2. Untrusted huge `frag_id` is clamped to `256 * DIST_FRAGMENT_SIZE` (and `max_message_bytes`).
+        reasm.max_message_bytes = 512 * 1024;
+        let mut hdr_huge = vec![ETF_VERSION_MAGIC, DIST_FRAG_HEADER_TAG];
+        hdr_huge.extend_from_slice(&2u64.to_be_bytes());
+        hdr_huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        hdr_huge.push(0);
+        hdr_huge.extend_from_slice(&[0xBBu8; 16]);
+        assert!(
+            reasm
+                .push_frame(&hdr_huge, &atoms, false)
+                .unwrap()
+                .is_none()
+        );
+        let cap_huge = reasm.in_flight.get(&2).unwrap().body.capacity();
+        assert!(cap_huge <= 512 * 1024 * 2);
+        assert!(cap_huge >= 512 * 1024);
     }
 }
