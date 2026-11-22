@@ -15,7 +15,7 @@ use dreamvm_core_actor::{ALIAS_REF_FLAG, DetachedTerm, SentTo, ServiceHomeObj, S
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam")]
 use dreamvm_core_code::{
-    ApplicationBundle, CodePath, RuntimeBundle, beam_loader::load_beam_module,
+    ApplicationBundle, CodePath, EmbeddedArchive, RuntimeBundle, beam_loader::load_beam_module,
 };
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, Code, Ets, Processes};
 use dreamvm_core_heap::region::RegionOwner;
@@ -6677,6 +6677,8 @@ pub struct VmConfig {
     runtime_bundle: Option<RuntimeBundle>,
     #[cfg(feature = "beam")]
     app_bundle: Option<ApplicationBundle>,
+    #[cfg(feature = "beam")]
+    embedded_archives: Vec<EmbeddedArchive>,
 }
 
 impl Default for VmConfig {
@@ -6705,6 +6707,8 @@ impl VmConfig {
             runtime_bundle: None,
             #[cfg(feature = "beam")]
             app_bundle: None,
+            #[cfg(feature = "beam")]
+            embedded_archives: Vec::new(),
         }
     }
 
@@ -6915,6 +6919,22 @@ impl VmConfig {
     #[must_use]
     pub fn application_bundle(mut self, bundle: ApplicationBundle) -> Self {
         self.app_bundle = Some(bundle);
+        self
+    }
+
+    /// Adds an [`EmbeddedArchive`] to the code path without starting profile
+    /// applications (`feature = "beam"`).
+    ///
+    /// Unlike [`Self::runtime_bundle`], which automatically starts the
+    /// bundle's profile applications (`kernel`, `stdlib`, and for Elixir
+    /// profiles `elixir`), this appends each `lib/*/ebin` directory from
+    /// `archive` to the code search path and registers the archive without
+    /// booting any OTP applications unless requested via
+    /// [`Self::start_application`].
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn embedded_archive(mut self, archive: EmbeddedArchive) -> Self {
+        self.embedded_archives.push(archive);
         self
     }
 }
@@ -7276,6 +7296,12 @@ impl Vm {
             }
             if let Some(ab) = config.app_bundle.take() {
                 ab.install(&mut cp);
+            }
+            for archive in config.embedded_archives.drain(..) {
+                for ebin in archive.lib_ebin_dirs() {
+                    cp.add_pathz(ebin);
+                }
+                cp.add_embedded_archive(archive);
             }
             for lib_dir in &config.library_dirs {
                 if lib_dir.join("erlang.beam").is_file()
@@ -7657,4 +7683,46 @@ fn extract_ref_or_alias<'turn>(
         }
     }
     None
+}
+
+#[cfg(all(test, feature = "beam"))]
+mod embedded_archive_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn embedded_archive_resolves_beam_modules_without_booting_profile_applications() {
+        let beam = dreamvm_test_fixtures::fixture_bytes("arith");
+        let mut zip_bytes = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            zip.start_file(
+                "lib/demo-1.0/ebin/arith.beam",
+                zip::write::FileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .expect("start zip entry");
+            zip.write_all(beam).expect("write beam bytes");
+            zip.finish().expect("finish zip");
+        }
+        let archive =
+            EmbeddedArchive::from_zip_bytes(zip_bytes, dreamvm_core_code::EMBEDDED_OTP_ROOT);
+
+        let vm = Vm::start_blocking(VmConfig::new().schedulers(1).embedded_archive(archive))
+            .expect("start VM with code-path-only embedded archive");
+
+        assert!(
+            !vm.booted_applications,
+            "embedded_archive must not auto-start kernel/stdlib profile applications"
+        );
+        assert!(
+            vm.node().whereis("application_controller").is_none(),
+            "application_controller must not be running without start_application"
+        );
+        let sum: i64 = vm
+            .node()
+            .eval_blocking("arith", "add", &[19_i64, 23_i64], Duration::from_secs(5))
+            .expect("arith:add/2 must resolve from EmbeddedArchive code path");
+        assert_eq!(sum, 42);
+    }
 }
