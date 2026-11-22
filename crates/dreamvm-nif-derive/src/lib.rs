@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Derive macros and attributes for the typed Rust and BEAM boundary.
 //!
 //! Generates direct `Encode` (`BeamEncode`) and `Decode` (`BeamDecode`)

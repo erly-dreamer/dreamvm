@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Zero-AST `#[derive(BeamEncode, BeamDecode)]` expansion targeting
 //! `dreamvm_nif::core_codec` (`TermSink`, `TurnDecoder`, `CachedAtomKey`, and
 //! `FlatMapFieldCache`).
@@ -185,17 +187,22 @@ fn beam_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
             }
             Fields::Named(named) => {
                 validate_unique_map_fields(&named.named)?;
-                let bindings: Vec<Ident> = named
-                    .named
-                    .iter()
-                    .map(|f| f.ident.clone().expect("named field"))
-                    .collect();
+                // Bind fields by declaration index rather than raw source field names
+                // so user field names never shadow generated locals (__sink, __tag, etc.).
+                let mut pats = Vec::with_capacity(named.named.len());
+                let mut vars = Vec::with_capacity(named.named.len());
+                for (i, field) in named.named.iter().enumerate() {
+                    let f_id = field.ident.as_ref().expect("named field");
+                    let var = format_ident!("__field_{i}");
+                    pats.push(quote!(#f_id: #var));
+                    vars.push(var);
+                }
                 if attrs.tuple {
-                    let vals = bindings.iter().map(
+                    let vals = vars.iter().map(
                         |b| quote!(dreamvm_nif::__private::BeamEncode::encode_beam(#b, __sink)?),
                     );
                     arms.push(quote! {
-                        Self::#v_ident { #(#bindings),* } => {
+                        Self::#v_ident { #(#pats),* } => {
                             static __TAG: dreamvm_nif::__private::CachedAtomKey =
                                 dreamvm_nif::__private::CachedAtomKey::new(#tag);
                             let __tag = __sink.intern_cached_atom(&__TAG)?;
@@ -205,14 +212,14 @@ fn beam_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
                     });
                 } else {
                     let mut entries = Vec::with_capacity(named.named.len());
-                    for field in &named.named {
+                    for (field, var) in named.named.iter().zip(&vars) {
                         let f_id = field.ident.as_ref().expect("named field");
                         let f_attrs = parse_term_attrs(&field.attrs)?;
                         let key = match f_attrs.rename {
                             Some(k) => k,
                             None => checked_wire_name(f_id)?,
                         };
-                        entries.push((key, field, quote!(#f_id)));
+                        entries.push((key, field, quote!(#var)));
                     }
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
                     let cap = entries.len();
@@ -220,7 +227,7 @@ fn beam_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
                         .into_iter()
                         .map(|(key, field, expr)| beam_encode_map_push(field, &key, expr));
                     arms.push(quote! {
-                        Self::#v_ident { #(#bindings),* } => {
+                        Self::#v_ident { #(#pats),* } => {
                             static __TAG: dreamvm_nif::__private::CachedAtomKey =
                                 dreamvm_nif::__private::CachedAtomKey::new(#tag);
                             let __tag = __sink.intern_cached_atom(&__TAG)?;
@@ -488,6 +495,9 @@ fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Resul
             Some(r) => r,
             None => checked_wire_name(v_ident)?,
         };
+        // Generated variant identifiers use declaration indices (never raw user
+        // variant names that could collide with control names like Start, Done,
+        // Init, TupleTag, Terminal, or Variant0).
         let tag_static = format_ident!("__VARIANT_TAG_{v_idx}");
         match &variant.fields {
             Fields::Unit => {

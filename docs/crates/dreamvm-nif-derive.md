@@ -10,27 +10,31 @@ resource types and BEAM module imports that
 Nothing here executes in the VM. The crate produces tokens; the generated code
 runs in the consumer.
 
-Encode and Decode emit the canonical destination-neutral codec directly.
-Generated code has no owning-term branch or runtime selector. Borrowed
-DecodeRef, raw Inspect rendering, inline imports, and application-environment
-accessors are absent because their runtime APIs are absent. Service state
-inspection uses the current owned-value hook on the service itself.
+Encode and Decode emit the canonical destination-neutral codec directly over
+`TermSink` and `TurnDecoder`. Generated code has no owning-term branch,
+intermediate recipe staging, or runtime selector. Borrowed `DecodeRef`, raw
+`Inspect` rendering, inline imports, and application-environment accessors are
+absent because their runtime APIs are absent. Service state inspection uses the
+current owned-value hook on the service itself.
 
-Bounded decoder state has the derived type's visibility so public protocol
-types expose a valid associated state through `Decode`. The generated state
-stays hidden from the named application surface.
+Derived map structs and default `{tag, map}` named enum variants resolve known
+atom keys through `CachedAtomKey` without interning untrusted atoms and cache
+flat-map key offsets through `FlatMapFieldCache` with automatic `HAMT` fallback.
+Field renames, missing optional fields, `#[term(default)]` fallbacks, and
+ignored unknown keys share one generated field reader. Tuple tag and arity
+validation runs directly against `TurnRead` before decoding positional payloads.
 
-Named enum variants decode their default `{tag, map}` shape through the same
-bounded field state as map structs. Field renames, missing optional fields,
-defaults, and ignored unknown atom keys retain those map semantics. Tuple tag
-and arity validation stays in the bounded tuple decoder.
+## Enum codec identifier hygiene
 
-Derived map structs read atom keys once in input order. A matched field starts
-its decoder at the current source position; an unknown value is skipped as one
-subtree, and a required field is checked when the map ends. Nested
-`Resource<T>` and `OwnedTerm` fields therefore request their retained owner
-before the cursor visits descendants. This path uses the existing checked
-cursor and returns the exact source on typed failure.
+Generated enum `Encode` and `Decode` implementations keep every internal
+identifier disjoint from user variant and field names by construction. Variant
+atom caches and payload bindings are indexed by declaration position (such as
+`__VARIANT_TAG_0`, `__field_0`, `__v_field_0`, and `__map_field_0`) rather than
+interpolating raw source variant or field identifiers into generated local or
+type names. Source identifiers select only the application's own constructors
+and checked wire names, so protocol variants named `Start`, `Init`, `Done`,
+`TupleTag`, `Terminal`, or `Variant0` compile and round-trip without colliding
+with generated codec machinery.
 
 ## Scope
 
