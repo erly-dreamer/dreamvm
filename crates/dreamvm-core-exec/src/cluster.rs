@@ -898,12 +898,35 @@ pub fn emit_beam_send_with_opts(
 /// A self-targeted exit signal that terminates the process returns its exit reason. With
 /// `allow_terminate == false` (introspection, which must not kill its caller) folding stops at
 /// such a signal and it stays queued, with every later event, in its original order.
+/// Returns `true` if `events` contains any self-targeted turn signal that
+/// [`flush_self_turn_signals`] would fold into `self_pid`'s mailbox or exit state.
+#[inline]
+pub fn has_self_turn_events(self_pid: RawWord, events: &[KernelTurnEvent]) -> bool {
+    if events.is_empty() {
+        return false;
+    }
+    let self_slot = self_pid.as_pid().map(|(sc, _, sl)| (sc, sl));
+    events.iter().any(|ev| match ev {
+        KernelTurnEvent::HeldSelfSend { .. } => true,
+        KernelTurnEvent::Exit { target, .. }
+        | KernelTurnEvent::Send { target, .. }
+        | KernelTurnEvent::TracedSend { target, .. } => *target == self_pid,
+        KernelTurnEvent::AliasExit { alias_ref, .. }
+        | KernelTurnEvent::AliasSend { alias_ref, .. }
+        | KernelTurnEvent::TracedAliasSend { alias_ref, .. } => {
+            dreamvm_core_actor::unpack_alias_ref_id(*alias_ref)
+                .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot)
+        }
+        _ => false,
+    })
+}
+
 pub fn flush_self_turn_signals(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
     allow_terminate: bool,
 ) -> Option<DetachedTerm> {
-    if kctx.events.is_empty() {
+    if !has_self_turn_events(env.self_pid, kctx.events) {
         return None;
     }
     let self_pid = env.self_pid;
@@ -1819,24 +1842,70 @@ pub fn try_eval_kernel_bif<'code>(
             // `{tag, Tag}`: the term that replaces `'DOWN'` in the down message.
             let mut tag_word: Option<RawWord> = None;
             if arity == 3 {
-                let Some(opts) = unpack_proper_list(env.heap, env.regs[2]) else {
-                    return Some(Err(crate::beam_ops::raise_bif_cause(
-                        env,
-                        pc,
-                        *reds,
-                        RawWord::atom(ATOM_BADARG),
-                        Some("badopt"),
-                    )));
-                };
-                for opt in opts {
-                    if let Some(a_name) = env
-                        .atoms
-                        .and_then(|a| opt.as_atom().and_then(|id| a.resolve(id)))
-                    {
-                        if a_name.as_str() == "priority" {
-                            alias_prio = true;
-                            continue;
-                        }
+                let opts_w = env.regs[2];
+                if !opts_w.is_nil() {
+                    let max_steps =
+                        (env.heap.young_top + env.heap.old_top + env.heap.lit.len()) / 2 + 1;
+                    let parsed = env
+                        .heap
+                        .with_turn_read(opts_w, |read, _| {
+                            let mut parse_with = |slice: Option<&[String]>| -> Option<()> {
+                                let mut cur = opts_w;
+                                let mut steps = 0usize;
+                                while cur.tag() == TAG_CONS {
+                                    if steps >= max_steps {
+                                        return None;
+                                    }
+                                    steps += 1;
+                                    let (h, t) =
+                                        read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
+                                    let opt = h.raw();
+                                    if let Some(id) = opt.as_atom() {
+                                        let name = slice.and_then(|s| s.get(id as usize));
+                                        if name.map(String::as_str) == Some("priority") {
+                                            alias_prio = true;
+                                            cur = t.raw();
+                                            continue;
+                                        }
+                                        return None;
+                                    }
+                                    if read.tuple_arity(h)? != 2 {
+                                        return None;
+                                    }
+                                    let k_atom = read.tuple_element_1based(h, 1)?.as_atom()?;
+                                    let v_word = read.tuple_element_1based(h, 2)?.raw();
+                                    let k_str = slice
+                                        .and_then(|s| s.get(k_atom as usize))
+                                        .map(String::as_str);
+                                    match k_str {
+                                        Some("alias") => {
+                                            let v_str = v_word.as_atom().and_then(|id| {
+                                                slice
+                                                    .and_then(|s| s.get(id as usize))
+                                                    .map(String::as_str)
+                                            });
+                                            alias_mode = match v_str {
+                                                Some("explicit_unalias") => 1,
+                                                Some("demonitor") => 2,
+                                                Some("reply_demonitor") => 3,
+                                                _ => return None,
+                                            };
+                                        }
+                                        Some("tag") => tag_word = Some(v_word),
+                                        _ => return None,
+                                    }
+                                    cur = t.raw();
+                                }
+                                cur.is_nil().then_some(())
+                            };
+                            if let Some(atoms) = env.atoms {
+                                atoms.with_read_slice(|s| parse_with(Some(s)))
+                            } else {
+                                parse_with(None)
+                            }
+                        })
+                        .flatten();
+                    if parsed.is_none() {
                         return Some(Err(crate::beam_ops::raise_bif_cause(
                             env,
                             pc,
@@ -1845,183 +1914,146 @@ pub fn try_eval_kernel_bif<'code>(
                             Some("badopt"),
                         )));
                     }
-                    let kv = env
+                }
+            }
+            if kind != RawWord::atom(ATOM_PROCESS) {
+                if kind == RawWord::atom(ATOM_PORT) {
+                    // `monitor(port, Port | Name | {Name, LocalNode})` (`monitor_2` in bif.c).
+                    // A name resolves now; one that names no port gets an immediate
+                    // `noproc` DOWN whose object is `{Name, Node}`.
+                    let name = if raw_target.as_port().is_some() {
+                        0
+                    } else if let Some(name) = raw_target.as_atom() {
+                        name
+                    } else if let Some(name) = env
                         .heap
-                        .with_turn_read(opt, |read, bw| {
+                        .with_turn_read(raw_target, |read, bw| {
                             if read.tuple_arity(bw)? != 2 {
                                 return None;
                             }
-                            let k = read.tuple_element_1based(bw, 1)?.as_atom()?;
-                            let v = read.tuple_element_1based(bw, 2)?.raw();
-                            Some((k, v))
+                            let name = read.tuple_element_1based(bw, 1)?.as_atom()?;
+                            let node = read.tuple_element_1based(bw, 2)?.as_atom()?;
+                            (node == kctx.dir.local_node_atom()).then_some(name)
                         })
-                        .flatten();
-                    let Some((k_atom, v_word)) = kv else {
-                        return Some(Err(crate::beam_ops::raise_bif_cause(
-                            env,
-                            pc,
-                            *reds,
-                            RawWord::atom(ATOM_BADARG),
-                            Some("badopt"),
-                        )));
-                    };
-                    let k_str = env.atoms.and_then(|a| a.resolve(k_atom));
-                    match k_str.as_deref() {
-                        Some("alias") => {
-                            let v_str = env
-                                .atoms
-                                .and_then(|a| v_word.as_atom().and_then(|id| a.resolve(id)));
-                            alias_mode = match v_str.as_deref() {
-                                Some("explicit_unalias") => 1,
-                                Some("demonitor") => 2,
-                                Some("reply_demonitor") => 3,
-                                _ => {
-                                    return Some(Err(crate::beam_ops::raise_bif_cause(
-                                        env,
-                                        pc,
-                                        *reds,
-                                        RawWord::atom(ATOM_BADARG),
-                                        Some("badopt"),
-                                    )));
-                                }
-                            };
-                        }
-                        Some("tag") => tag_word = Some(v_word),
-                        _ => {
-                            return Some(Err(crate::beam_ops::raise_bif_cause(
-                                env,
-                                pc,
-                                *reds,
-                                RawWord::atom(ATOM_BADARG),
-                                Some("badopt"),
-                            )));
-                        }
-                    }
-                }
-            }
-            let kind_str = env
-                .atoms
-                .and_then(|a| kind.as_atom().and_then(|id| a.resolve(id)));
-            if kind_str.as_deref() == Some("port") {
-                // `monitor(port, Port | Name | {Name, LocalNode})` (`monitor_2` in bif.c).
-                // A name resolves now; one that names no port gets an immediate
-                // `noproc` DOWN whose object is `{Name, Node}`.
-                let name = if raw_target.as_port().is_some() {
-                    0
-                } else if let Some(name) = raw_target.as_atom() {
-                    name
-                } else if let Some(name) = env
-                    .heap
-                    .with_turn_read(raw_target, |read, bw| {
-                        if read.tuple_arity(bw)? != 2 {
-                            return None;
-                        }
-                        let name = read.tuple_element_1based(bw, 1)?.as_atom()?;
-                        let node = read.tuple_element_1based(bw, 2)?.as_atom()?;
-                        (node == kctx.dir.local_node_atom()).then_some(name)
-                    })
-                    .flatten()
-                {
-                    name
-                } else {
-                    return Some(Err(raise_beam_error(
-                        env,
-                        pc,
-                        *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    )));
-                };
-                let port = if name == 0 {
-                    Some(raw_target)
-                } else {
-                    kctx.dir
-                        .whereis_name(name)
-                        .filter(|w| w.as_port().is_some())
-                };
-                let mon_ref_id = alloc_kernel_ref_id();
-                let Some(port) = port else {
-                    return Some(Ok(enqueue_named_noproc_down(
-                        env,
-                        kctx,
-                        mon_ref_id,
-                        RawWord::atom(dreamvm_core_word::ATOM_DOWN),
-                        ATOM_PORT,
-                        name,
-                        false,
-                    )));
-                };
-                let profile = crate::trace_ops::before_port_signal(env, kctx, port);
-                if let Some(subs) = kctx.dir.subsystems()
-                    && subs.monitor_port(port, env.self_pid, mon_ref_id, name)
-                {
-                    if let Some(profile) = profile {
-                        profile.report(env, kctx, Some(pc));
-                    }
-                    ensure_cold_state(env.cold_suspended)
-                        .outbound_monitors
-                        .push(OriginMonitor {
-                            monitor_ref: mon_ref_id,
-                            target: port,
-                            name,
-                        });
-                }
-                let ref_w = alloc_local_ref_gc(env, mon_ref_id);
-                return Some(Ok(ref_w));
-            }
-            if kind_str.as_deref() == Some("socket") {
-                let mon_ref_id = alloc_kernel_ref_id();
-                let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) else {
-                    return Some(Err(raise_beam_error(
-                        env,
-                        pc,
-                        *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    )));
-                };
-                match subs.monitor_socket(raw_target, env.self_pid, mon_ref_id, env.heap, atoms) {
-                    Ok((slot_idx, generation)) => {
-                        ensure_cold_state(env.cold_suspended)
-                            .outbound_monitors
-                            .push(OriginMonitor::by_id(
-                                mon_ref_id,
-                                pack_socket_mon_sentinel(slot_idx, generation),
-                            ));
-                        let ref_w = alloc_local_ref_gc(env, mon_ref_id);
-                        return Some(Ok(ref_w));
-                    }
-                    Err(err_a) => {
+                        .flatten()
+                    {
+                        name
+                    } else {
                         return Some(Err(raise_beam_error(
                             env,
                             pc,
                             *reds,
                             ATOM_ERROR,
-                            RawWord::atom(err_a),
+                            RawWord::atom(ATOM_BADARG),
                         )));
+                    };
+                    let port = if name == 0 {
+                        Some(raw_target)
+                    } else {
+                        kctx.dir
+                            .whereis_name(name)
+                            .filter(|w| w.as_port().is_some())
+                    };
+                    let mon_ref_id = alloc_kernel_ref_id();
+                    let Some(port) = port else {
+                        return Some(Ok(enqueue_named_noproc_down(
+                            env,
+                            kctx,
+                            mon_ref_id,
+                            RawWord::atom(dreamvm_core_word::ATOM_DOWN),
+                            ATOM_PORT,
+                            name,
+                            false,
+                        )));
+                    };
+                    let profile = crate::trace_ops::before_port_signal(env, kctx, port);
+                    if let Some(subs) = kctx.dir.subsystems()
+                        && subs.monitor_port(port, env.self_pid, mon_ref_id, name)
+                    {
+                        if let Some(profile) = profile {
+                            profile.report(env, kctx, Some(pc));
+                        }
+                        ensure_cold_state(env.cold_suspended)
+                            .outbound_monitors
+                            .push(OriginMonitor {
+                                monitor_ref: mon_ref_id,
+                                target: port,
+                                name,
+                            });
+                    }
+                    let ref_w = alloc_local_ref_gc(env, mon_ref_id);
+                    return Some(Ok(ref_w));
+                }
+                let kind_tag: u8 = kind
+                    .as_atom()
+                    .and_then(|id| {
+                        env.atoms.map(|a| {
+                            a.with_read_slice(|s| match s.get(id as usize).map(String::as_str) {
+                                Some("socket") => 1u8,
+                                Some("time_offset") => 2u8,
+                                _ => 0u8,
+                            })
+                        })
+                    })
+                    .unwrap_or(0);
+                if kind_tag == 1 {
+                    let mon_ref_id = alloc_kernel_ref_id();
+                    let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) else {
+                        return Some(Err(raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        )));
+                    };
+                    match subs.monitor_socket(raw_target, env.self_pid, mon_ref_id, env.heap, atoms)
+                    {
+                        Ok((slot_idx, generation)) => {
+                            ensure_cold_state(env.cold_suspended)
+                                .outbound_monitors
+                                .push(OriginMonitor::by_id(
+                                    mon_ref_id,
+                                    pack_socket_mon_sentinel(slot_idx, generation),
+                                ));
+                            let ref_w = alloc_local_ref_gc(env, mon_ref_id);
+                            return Some(Ok(ref_w));
+                        }
+                        Err(err_a) => {
+                            return Some(Err(raise_beam_error(
+                                env,
+                                pc,
+                                *reds,
+                                ATOM_ERROR,
+                                RawWord::atom(err_a),
+                            )));
+                        }
                     }
                 }
-            }
-            if kind_str.as_deref() == Some("time_offset") {
-                // The monitor reports a change of the time offset, which only
-                // `multi_time_warp` makes; DREAM's offset never changes.
-                if raw_target
-                    .as_atom()
-                    .and_then(|id| env.atoms?.resolve(id))
-                    .as_deref()
-                    != Some("clock_service")
-                {
-                    return Some(Err(raise_beam_error(
-                        env,
-                        pc,
-                        *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    )));
+                if kind_tag == 2 {
+                    // The monitor reports a change of the time offset, which only
+                    // `multi_time_warp` makes; DREAM's offset never changes.
+                    let is_clock_service = raw_target
+                        .as_atom()
+                        .and_then(|id| {
+                            env.atoms.map(|a| {
+                                a.with_read_slice(|s| {
+                                    s.get(id as usize).map(String::as_str) == Some("clock_service")
+                                })
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !is_clock_service {
+                        return Some(Err(raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        )));
+                    }
+                    return Some(Ok(alloc_local_ref_gc(env, alloc_kernel_ref_id())));
                 }
-                return Some(Ok(alloc_local_ref_gc(env, alloc_kernel_ref_id())));
-            }
-            if kind != RawWord::atom(ATOM_PROCESS) {
                 return Some(Err(crate::beam_ops::raise_bif_cause(
                     env,
                     pc,
@@ -2288,31 +2320,50 @@ pub fn try_eval_kernel_bif<'code>(
             let mut opt_flush = false;
             let mut opt_info = false;
             if arity == 2 {
-                let Some(opts) = unpack_proper_list(env.heap, env.regs[1]) else {
-                    return Some(Err(raise_beam_error(
-                        env,
-                        pc,
-                        *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    )));
-                };
-                for opt in opts {
-                    let opt_name = env
-                        .atoms
-                        .and_then(|a| opt.as_atom().and_then(|id| a.resolve(id)));
-                    match opt_name.as_deref() {
-                        Some("flush") => opt_flush = true,
-                        Some("info") => opt_info = true,
-                        _ => {
-                            return Some(Err(raise_beam_error(
-                                env,
-                                pc,
-                                *reds,
-                                ATOM_ERROR,
-                                RawWord::atom(ATOM_BADARG),
-                            )));
-                        }
+                let opts_w = env.regs[1];
+                if !opts_w.is_nil() {
+                    let max_steps =
+                        (env.heap.young_top + env.heap.old_top + env.heap.lit.len()) / 2 + 1;
+                    let parsed = env
+                        .heap
+                        .with_turn_read(opts_w, |read, _| {
+                            let mut parse_with = |slice: Option<&[String]>| -> Option<()> {
+                                let mut cur = opts_w;
+                                let mut steps = 0usize;
+                                while cur.tag() == TAG_CONS {
+                                    if steps >= max_steps {
+                                        return None;
+                                    }
+                                    steps += 1;
+                                    let (h, t) =
+                                        read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
+                                    let opt_name = h.raw().as_atom().and_then(|id| {
+                                        slice.and_then(|s| s.get(id as usize)).map(String::as_str)
+                                    });
+                                    match opt_name {
+                                        Some("flush") => opt_flush = true,
+                                        Some("info") => opt_info = true,
+                                        _ => return None,
+                                    }
+                                    cur = t.raw();
+                                }
+                                cur.is_nil().then_some(())
+                            };
+                            if let Some(atoms) = env.atoms {
+                                atoms.with_read_slice(|s| parse_with(Some(s)))
+                            } else {
+                                parse_with(None)
+                            }
+                        })
+                        .flatten();
+                    if parsed.is_none() {
+                        return Some(Err(raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        )));
                     }
                 }
             }
@@ -2358,10 +2409,12 @@ pub fn try_eval_kernel_bif<'code>(
             // table (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c), so one
             // still in flight is dropped when it folds.
             // The flush also sees what this turn sent itself (`erts_proc_sig_fetch`).
-            if opt_flush {
+            if opt_flush && has_self_turn_events(env.self_pid, kctx.events) {
                 flush_self_turn_signals(env, kctx, false);
             }
-            let flushed_down = opt_flush && flush_down_in_turn_env(env, env.regs[0]);
+            let flushed_down = opt_flush
+                && env.mailbox.unread_len(*env.msg_head) > 0
+                && flush_down_in_turn_env(env, env.regs[0]);
             if !flushed_down
                 && removed_target.is_some()
                 && let Some(mon_ref_id) = mon_ref_id
@@ -2379,33 +2432,52 @@ pub fn try_eval_kernel_bif<'code>(
             let mut reply_only = false;
             let mut priority = false;
             if arity == 1 {
-                let Some(opts) = unpack_proper_list(env.heap, env.regs[0]) else {
-                    return Some(Err(raise_beam_error(
-                        env,
-                        pc,
-                        *reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    )));
-                };
-                for opt in opts {
-                    let opt_name = env
-                        .atoms
-                        .and_then(|a| opt.as_atom().and_then(|id| a.resolve(id)));
-                    // The last of `reply` and `explicit_unalias` wins (`alias_1` in bif.c).
-                    match opt_name.as_deref() {
-                        Some("reply") => reply_only = true,
-                        Some("priority") => priority = true,
-                        Some("explicit_unalias") => reply_only = false,
-                        _ => {
-                            return Some(Err(raise_beam_error(
-                                env,
-                                pc,
-                                *reds,
-                                ATOM_ERROR,
-                                RawWord::atom(ATOM_BADARG),
-                            )));
-                        }
+                let opts_w = env.regs[0];
+                if !opts_w.is_nil() {
+                    let max_steps =
+                        (env.heap.young_top + env.heap.old_top + env.heap.lit.len()) / 2 + 1;
+                    let parsed = env
+                        .heap
+                        .with_turn_read(opts_w, |read, _| {
+                            let mut parse_with = |slice: Option<&[String]>| -> Option<()> {
+                                let mut cur = opts_w;
+                                let mut steps = 0usize;
+                                while cur.tag() == TAG_CONS {
+                                    if steps >= max_steps {
+                                        return None;
+                                    }
+                                    steps += 1;
+                                    let (h, t) =
+                                        read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
+                                    let opt_name = h.raw().as_atom().and_then(|id| {
+                                        slice.and_then(|s| s.get(id as usize)).map(String::as_str)
+                                    });
+                                    // The last of `reply` and `explicit_unalias` wins (`alias_1` in bif.c).
+                                    match opt_name {
+                                        Some("reply") => reply_only = true,
+                                        Some("priority") => priority = true,
+                                        Some("explicit_unalias") => reply_only = false,
+                                        _ => return None,
+                                    }
+                                    cur = t.raw();
+                                }
+                                cur.is_nil().then_some(())
+                            };
+                            if let Some(atoms) = env.atoms {
+                                atoms.with_read_slice(|s| parse_with(Some(s)))
+                            } else {
+                                parse_with(None)
+                            }
+                        })
+                        .flatten();
+                    if parsed.is_none() {
+                        return Some(Err(raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        )));
                     }
                 }
             }
@@ -9076,19 +9148,17 @@ impl SchedulerShard {
                 heap.refresh_literals(self.code_server.literal_pool());
             }
 
-            let active_beam_oversized = match &actor.exec.home {
-                ExecutionHome::Beam(beam) => match self.code_server.get_by_id(beam.active_mod_id) {
-                    Some(m) => m.insns.len() > 8_192,
-                    None => true,
-                },
+            let active_beam_loaded = match &actor.exec.home {
+                ExecutionHome::Beam(beam) => {
+                    self.code_server.get_by_id(beam.active_mod_id).is_some()
+                }
                 _ => false,
             };
-            let outcome = if matches!(actor.exec.home, ExecutionHome::Beam(_))
+            let outcome = if active_beam_loaded
                 && (actor.hot.gates & gate_bits::JIT_EXCLUDE) == 0
                 // Every process's calls hit `meta` and `call_count` breakpoints at
                 // interpreter call seams only.
                 && !self.code_server.has_every_process_breakpoints()
-                && !active_beam_oversized
                 && let Some(runner) = custom_beam
             {
                 runner(

@@ -6018,6 +6018,7 @@ pub fn exec_put_map(
         return Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_INSN));
     };
     let fail_pc = desc.fail_pc;
+    let lit_key_tuple = desc.literal_key_tuple;
     let src_map = read_op16(env.regs, env.saved_words, env.module, desc.src);
     let mut updates: Vec<(RawWord, RawWord)> = Vec::with_capacity(desc.entries.len());
     for &(k_op, v_u16, _) in &*desc.entries {
@@ -6263,7 +6264,19 @@ pub fn exec_put_map(
                     vals[i] = slice[i].1;
                 }
                 let flags = compute_flatmap_flags(&keys[..len]);
-                let kt_word = alloc_flatmap_keys(h, &keys[..len]);
+                let kt_word = match (arity == 0).then_some(lit_key_tuple).flatten() {
+                    Some(lkt)
+                        if h.object_tail(lkt, TAG_TUPLE).is_some_and(|t| {
+                            t.first().is_some_and(|hdr| {
+                                (hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
+                                    && RawWord::header_payload(hdr.0) == len
+                            }) && t.get(1..1 + len) == Some(&keys[..len])
+                        }) =>
+                    {
+                        lkt
+                    }
+                    _ => alloc_flatmap_keys(h, &keys[..len]),
+                };
                 return match alloc_flatmap_with_descriptor_raw(h, flags, kt_word, &vals[..len]) {
                     Ok(m) => FlatUpdateRes::Updated(m),
                     Err(_) => FlatUpdateRes::BadMap,
@@ -6311,7 +6324,49 @@ pub fn exec_get_map_elements(
     // OTP reads the source map and keys once at opcode entry, so a destination that aliases
     // the source does not change later lookups.
     let map_word = read_op16(env.regs, env.saved_words, env.module, src_op);
-    let mut keys: Vec<(RawWord, Reg16, u32)> = Vec::with_capacity(desc.entries.len());
+    let n = desc.entries.len();
+    if n <= 8 {
+        let mut keys = [(RawWord::nil(), Reg16(0), 0u32); 8];
+        for (slot, &(k_op, dst_u16, ic_idx)) in keys.iter_mut().zip(desc.entries.iter()) {
+            *slot = (
+                read_op16(env.regs, env.saved_words, env.module, k_op),
+                Reg16(dst_u16),
+                ic_idx,
+            );
+        }
+        let ic_slice = &mut *env.ic_table;
+        let (found, found_len, all_found) = env
+            .heap
+            .with_turn_read(map_word, |read, _| {
+                let mut found = [(Reg16(0), RawWord::nil()); 8];
+                let mut count = 0usize;
+                for &(kw, dst_reg, ic_idx) in &keys[..n] {
+                    let ic_opt = ic_slice.get_mut(ic_idx as usize);
+                    match map_get_general(read, map_word, kw, ic_opt) {
+                        Ok(Some(val)) => {
+                            found[count] = (dst_reg, val);
+                            count += 1;
+                        }
+                        _ => return (found, count, false),
+                    }
+                }
+                (found, count, true)
+            })
+            .unwrap_or(([(Reg16(0), RawWord::nil()); 8], 0, false));
+        // Like OTP (`beam_jit_get_map_elements`, `i_get_map_elements` in `map_instrs.tab`), each
+        // key found before the first missing one has already written its destination when the
+        // instruction branches to the fail label.
+        for &(dst_reg, val) in &found[..found_len] {
+            write_reg16(env.regs, env.saved_words, dst_reg, val);
+        }
+        return if all_found {
+            Some(usize::MAX) // sentinel for `pc + 1`
+        } else {
+            Some(desc.fail_pc as usize)
+        };
+    }
+
+    let mut keys: Vec<(RawWord, Reg16, u32)> = Vec::with_capacity(n);
     for &(k_op, dst_u16, ic_idx) in &*desc.entries {
         let kw = read_op16(env.regs, env.saved_words, env.module, k_op);
         keys.push((kw, Reg16(dst_u16), ic_idx));
@@ -6350,7 +6405,31 @@ pub fn exec_has_map_fields(
     desc: &MapOpDesc,
 ) -> bool {
     let map_word = read_op16(env.regs, env.saved_words, env.module, src_op);
-    let mut keys: Vec<(RawWord, u32)> = Vec::with_capacity(desc.entries.len());
+    let n = desc.entries.len();
+    if n <= 8 {
+        let mut keys = [(RawWord::nil(), 0u32); 8];
+        for (slot, &(k_op, _, ic_idx)) in keys.iter_mut().zip(desc.entries.iter()) {
+            *slot = (
+                read_op16(env.regs, env.saved_words, env.module, k_op),
+                ic_idx,
+            );
+        }
+        let ic_slice = &mut *env.ic_table;
+        return env
+            .heap
+            .with_turn_read(map_word, |read, _| {
+                for &(kw, ic_idx) in &keys[..n] {
+                    let ic_opt = ic_slice.get_mut(ic_idx as usize);
+                    if !matches!(map_get_general(read, map_word, kw, ic_opt), Ok(Some(_))) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .unwrap_or(false);
+    }
+
+    let mut keys: Vec<(RawWord, u32)> = Vec::with_capacity(n);
     for &(k_op, _, ic_idx) in &*desc.entries {
         keys.push((
             read_op16(env.regs, env.saved_words, env.module, k_op),

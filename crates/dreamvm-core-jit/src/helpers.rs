@@ -23,12 +23,12 @@ use dreamvm_core_exec::beam_ops::{
     exec_beam_bs_test_tail, exec_call_fun_tail_aware, exec_catch_end, exec_get_map_elements,
     exec_has_map_fields, exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker,
     extract_trace_class, raise_arith_op_error, raise_beam_error, raise_bif_site_error,
-    raise_func_info_clause, raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16,
-    tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
+    raise_func_info_clause, raise_or_unwind, read_exact_f64, read_local_ref_id, read_num_as_f64,
+    read_op16, tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
 };
 use dreamvm_core_exec::cluster::{
     ERR_PORT_BUSY_PARK, KernelTurnCtx, KernelTurnEvent, emit_beam_send, flush_self_turn_signals,
-    park_on_busy_port,
+    has_self_turn_events, park_on_busy_port,
 };
 use dreamvm_core_exec::interp::{InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots};
 use dreamvm_core_heap::bs_match::{
@@ -120,6 +120,9 @@ pub struct JitHelperTable {
     pub cache_refc_bin: JitHelperFn,
     pub put_map_exact_1: JitHelperFn,
     pub map_get: JitHelperFn,
+    pub recv_marker: JitHelperFn,
+    pub loop_rec: JitHelperFn,
+    pub remove_message: JitHelperFn,
 }
 
 pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
@@ -138,6 +141,9 @@ pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
     cache_refc_bin: rt_cache_refc_bin,
     put_map_exact_1: rt_put_map_exact_1,
     map_get: rt_map_get,
+    recv_marker: rt_recv_marker,
+    loop_rec: rt_loop_rec,
+    remove_message: rt_remove_message,
 };
 
 /// Per-module view enabling zero-callout `JitTurnCtx` switching across direct
@@ -272,6 +278,10 @@ std::thread_local! {
 impl Drop for JitTurnCtx<'_, '_> {
     #[inline]
     fn drop(&mut self) {
+        if let ExecutionHome::Beam(beam) = &mut self.rust_env.exec.home {
+            beam.call_frames.truncate(self.call_depth as usize);
+            beam.catch_frames.truncate(self.catch_depth as usize);
+        }
         // Saves `X6..` and leaves the scheduler's file `nil` above `X5` for the next process.
         self.rust_env
             .xregs
@@ -525,6 +535,61 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             }
             self.ic_table_ptr = beam.ic_table.as_mut_ptr();
         }
+    }
+
+    /// Switches an already-live `JitTurnCtx` to `(mod_id, module)` in place across an
+    /// intra-turn `RAW_KIND_MODULE_SWITCH` transition without dropping/rebuilding
+    /// `JitTurnCtx`, reloading `xregs`, or touching `THREAD_JIT_VIEW_CACHE`.
+    #[inline]
+    pub fn switch_to_module_in_place(&mut self, mod_id: u32, module: &'code CodeModule) {
+        self.active_mod_id = mod_id;
+        self.native_floor_depth = 0;
+        self.native_call_depth = 0;
+        self.rust_env.active_mod_id = mod_id;
+        self.rust_env.module = module;
+        self.root_lits_ptr = module.root_literals.as_ptr();
+        self.export_ics_ptr = module.export_ics.as_ptr();
+        self.func_jit_slots_ptr = module.func_jit_slots.as_ptr();
+        self.reserve_module_x_regs();
+        if let ExecutionHome::Beam(beam) = &mut self.rust_env.exec.home {
+            beam.active_mod_id = mod_id;
+            let needed_ics = module.ic_count.max(1);
+            if beam.ic_table.len() < needed_ics {
+                beam.ic_table.resize(needed_ics, 0);
+            }
+            self.ic_table_ptr = beam.ic_table.as_mut_ptr();
+            let cd = self.call_depth as usize;
+            if cd >= self.call_frames_cap as usize
+                || beam.call_frames.len() < self.call_frames_cap as usize
+            {
+                let min_cf = cd + CALL_FRAME_SLACK;
+                if beam.call_frames.len() < min_cf {
+                    beam.call_frames.resize(min_cf, DUMMY_CALL_FRAME);
+                }
+                self.call_frames_cap = beam.call_frames.len() as u32;
+                self.call_frames_ptr = beam.call_frames.as_mut_ptr();
+            }
+            let khd = self.catch_depth as usize;
+            if khd >= self.catch_frames_cap as usize
+                || beam.catch_frames.len() < self.catch_frames_cap as usize
+            {
+                let min_kf = khd + CATCH_FRAME_SLACK;
+                if beam.catch_frames.len() < min_kf {
+                    beam.catch_frames.resize(min_kf, DUMMY_CATCH_FRAME);
+                }
+                self.catch_frames_cap = beam.catch_frames.len() as u32;
+                self.catch_frames_ptr = beam.catch_frames.as_mut_ptr();
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn has_parked_bif(&self) -> bool {
+        self.rust_env
+            .exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.parked_bif.is_some())
     }
 
     #[inline(always)]
@@ -814,6 +879,7 @@ pub extern "C" fn rt_pop_beam_frame(
         if let ExecutionHome::Beam(beam) = &mut ctx.rust_env.exec.home {
             beam.active_mod_id = frame.caller_mod_id;
         }
+        ctx.refresh_raw_views();
         actor.pc = frame.ret_pc;
         ctx.set_exit(RAW_KIND_MODULE_SWITCH, frame.ret_pc as u64)
     }
@@ -1156,6 +1222,7 @@ fn finish_fast_tail_bif_return(
             }
             ctx.rust_env.active_mod_id = frame.caller_mod_id;
             ctx.active_mod_id = frame.caller_mod_id;
+            ctx.refresh_raw_views();
             actor.pc = frame.ret_pc;
             return ctx.set_exit(RAW_KIND_MODULE_SWITCH, frame.ret_pc as u64);
         }
@@ -2290,4 +2357,191 @@ pub extern "C" fn rt_map_get(
         Some(Ok(Some(val))) => val.0,
         _ => RawWord::NON_VALUE.0,
     }
+}
+
+/// Lightweight `BRecvMarker` helper (`reserve` / `bind` / `use` / `clear`) executing directly
+/// on `(actor, ctx)` without `with_synced_env`, `sync_native_depths_into_exec`, or heap GC.
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn rt_recv_marker(
+    actor: &mut ActorHot,
+    ctx: &mut JitTurnCtx<'_, '_>,
+    kind_and_slot: u64,
+    ref_word: u64,
+) -> u64 {
+    match kind_and_slot & 0xFF {
+        0 => {
+            let slot = ctx.rust_env.exec.mailbox.reserve_marker();
+            RawWord::small(slot as i64).0
+        }
+        1 => {
+            ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
+            if let Some(ref_id) = read_local_ref_id(&ctx.rust_env.exec.heap, RawWord(ref_word)) {
+                ctx.rust_env
+                    .exec
+                    .mailbox
+                    .bind_marker(((kind_and_slot >> 8) & 3) as usize, ref_id);
+            }
+            0
+        }
+        2 => {
+            ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
+            if let Some(ref_id) = read_local_ref_id(&ctx.rust_env.exec.heap, RawWord(ref_word)) {
+                ctx.rust_env.exec.mailbox.use_marker_by_ref(
+                    ref_id,
+                    actor.msg_head,
+                    actor.prio_save_cursor,
+                    &mut actor.save_cursor,
+                );
+            }
+            0
+        }
+        _ => {
+            ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
+            if let Some(ref_id) = read_local_ref_id(&ctx.rust_env.exec.heap, RawWord(ref_word)) {
+                ctx.rust_env
+                    .exec
+                    .mailbox
+                    .clear_marker_by_ref(ref_id, &mut actor.msg_head);
+            }
+            0
+        }
+    }
+}
+
+/// Lightweight `BLoopRec` helper: peeks directly at `(msg_head, save_cursor)` without
+/// `with_synced_env` on cursor hits and empty-mailbox misses without self-turn signals;
+/// returns the peeked `RawWord`, `SENTINEL_GUARD_FAIL` to branch to `fail_pc`, or
+/// `SENTINEL_EXIT_TURN` on yield / self-exit termination.
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn rt_loop_rec(
+    actor: &mut ActorHot,
+    ctx: &mut JitTurnCtx<'_, '_>,
+    current_pc: u64,
+    _unused: u64,
+) -> u64 {
+    if let Some(msg) = ctx
+        .rust_env
+        .exec
+        .mailbox
+        .peek_at_cursor(actor.msg_head, &mut actor.save_cursor)
+    {
+        return msg.0;
+    }
+
+    let has_self = ctx
+        .rust_env
+        .kernel
+        .as_ref()
+        .is_some_and(|k| has_self_turn_events(actor.pid, k.events));
+    if !has_self {
+        let has_pending = ctx
+            .rust_env
+            .kernel
+            .as_ref()
+            .and_then(|k| k.dir.slot_for_pid(actor.pid))
+            .is_some_and(|slot| slot.has_pending_signals());
+        if has_pending {
+            actor.pc = current_pc as u32;
+            return ctx.set_exit_outcome(TurnOutcome::YIELD);
+        }
+        return SENTINEL_GUARD_FAIL;
+    }
+
+    let pc = current_pc as usize;
+    let step = with_synced_env(
+        actor,
+        ctx,
+        |env, mut kctx| -> Result<Option<RawWord>, TurnOutcome> {
+            let reds = *env.reductions_left;
+            let mut peeked = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor);
+            let unreceived = peeked.is_none()
+                && dreamvm_core_exec::beam_ops::has_unreceived_signals(
+                    kctx.as_deref(),
+                    env.self_pid,
+                );
+            if peeked.is_none()
+                && let Some(kc) = kctx.as_deref_mut()
+            {
+                if let Some(reason) = flush_self_turn_signals(env, kc, true) {
+                    kc.terminate_self = Some(reason);
+                    *env.pc = pc as u32;
+                    *env.reductions_left = reds;
+                    return Err(TurnOutcome::fault(
+                        dreamvm_core_code::FAULT_UNCAUGHT_EXCEPTION,
+                    ));
+                }
+                peeked = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor);
+            }
+            if peeked.is_none()
+                && (unreceived
+                    || dreamvm_core_exec::beam_ops::has_unreceived_signals(
+                        kctx.as_deref(),
+                        env.self_pid,
+                    ))
+            {
+                *env.pc = pc as u32;
+                *env.reductions_left = reds;
+                return Err(TurnOutcome::YIELD);
+            }
+            Ok(peeked)
+        },
+    );
+    match step {
+        Ok(Some(msg)) => msg.0,
+        Ok(None) => SENTINEL_GUARD_FAIL,
+        Err(out) => ctx.set_exit_outcome(out),
+    }
+}
+
+/// Lightweight `BRemoveMessage` helper: unlinks the matched message at
+/// `(msg_head, save_cursor)` and records `save_calls` without `with_synced_env`
+/// whenever `seq_trace` is inactive.
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn rt_remove_message(
+    actor: &mut ActorHot,
+    ctx: &mut JitTurnCtx<'_, '_>,
+    _a: u64,
+    _b: u64,
+) -> u64 {
+    let seq_active = ctx
+        .rust_env
+        .kernel
+        .as_ref()
+        .is_some_and(|k| k.dir.seq_tokens_used())
+        || (actor.gates & dreamvm_core_actor::gate_bits::SEQ_CAUSAL) != 0
+        || ctx.rust_env.exec.mailbox.has_seq_tokens()
+        || ctx
+            .rust_env
+            .exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.seq_token.is_some());
+    if !seq_active {
+        let _ = ctx
+            .rust_env
+            .exec
+            .mailbox
+            .remove_at_cursor_with_prio_and_seq(
+                &mut actor.msg_head,
+                &mut actor.save_cursor,
+                &mut actor.prio_save_cursor,
+            );
+        if let Some(cold) = ctx.rust_env.exec.cold_suspended.as_mut()
+            && cold.save_calls > 0
+        {
+            if cold.last_calls.len() >= usize::from(cold.save_calls) {
+                cold.last_calls.pop_front();
+            }
+            cold.last_calls
+                .push_back(dreamvm_core_actor::SavedCall::Receive);
+        }
+        return 0;
+    }
+
+    with_synced_env(actor, ctx, |env, kctx| {
+        let mut reds = *env.reductions_left;
+        dreamvm_core_exec::trace_ops::exec_remove_message_traced(env, kctx, &mut reds);
+        *env.reductions_left = reds;
+    });
+    0
 }

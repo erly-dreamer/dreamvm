@@ -2088,6 +2088,17 @@ impl CodeModule {
         };
         let cur = slot.state.load(Ordering::Relaxed);
         if cur >= JIT_WARMUP_THRESHOLD {
+            if cur == JIT_WARMUP_THRESHOLD
+                && !self.uses_whole_module_jit()
+                && self.pending_func_tierup.load(Ordering::Relaxed) == u32::MAX
+            {
+                let _ = self.pending_func_tierup.compare_exchange(
+                    u32::MAX,
+                    idx as u32,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
             return cur;
         }
         if self.uses_whole_module_jit() {

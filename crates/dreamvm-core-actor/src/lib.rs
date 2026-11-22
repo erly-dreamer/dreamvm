@@ -572,6 +572,16 @@ impl MailboxQueue {
         self.side.as_mut().map(|side| &mut side.seq_tokens)
     }
 
+    /// Whether any unread message in this queue carries an inbound `seq_trace` token
+    /// (for example a remote `DOP_*_TT` distribution message arriving before any local
+    /// process has activated `seq_trace`).
+    #[inline]
+    pub fn has_seq_tokens(&self) -> bool {
+        self.side
+            .as_ref()
+            .is_some_and(|side| !side.seq_tokens.is_empty())
+    }
+
     /// Holds a message the process sent itself until its send is handled.
     pub fn hold_self_send(&mut self, msg: RawWord) {
         self.side_mut().self_sends.push_back(msg);
@@ -2766,6 +2776,19 @@ impl Actor {
         self.with_all_roots(|heap, roots| heap.collect_minor(roots, overflow))
     }
 
+    fn clear_all_ic_tables(&mut self) {
+        if let ExecutionHome::Beam(beam) = &mut self.exec.home {
+            beam.ic_table.fill(0);
+        }
+        if let Some(cold) = self.exec.cold_suspended.as_mut() {
+            for sc in &mut cold.suspended_continuations {
+                if let ExecutionHome::Beam(beam) = &mut sc.parked_home {
+                    beam.ic_table.fill(0);
+                }
+            }
+        }
+    }
+
     /// Runs a full / major collection across `Young` + `Old`, optionally shrinking slab capacities
     /// (`erlang:garbage_collect/0` and `erlang:hibernate/3`).
     pub fn collect_full_all(
@@ -2773,6 +2796,7 @@ impl Actor {
         overflow: Option<&OverflowScratch>,
         shrink_to_live: bool,
     ) -> MinorGcStats {
+        self.clear_all_ic_tables();
         self.with_all_roots(|heap, roots| heap.collect_full(roots, overflow, shrink_to_live))
     }
 
@@ -2788,6 +2812,7 @@ impl Actor {
             MinorGcStats::default()
         });
         if referenced {
+            self.clear_all_ic_tables();
             let mut reds = 0;
             self.with_all_roots(|heap, roots| {
                 let stats = heap.collect_full(roots, None, false);

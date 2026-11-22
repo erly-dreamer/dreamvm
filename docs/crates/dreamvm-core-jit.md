@@ -28,9 +28,13 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   inline `i61` overflow arithmetic (`BAdd`/`BSub`/`BMul`/`BDiv`/`BRem` plus
   `BBsl`/`BBsr` for shifts `0..58`), inline guard and scalar BIFs (`self/0`,
   `node/0`, `hd/1`, `tl/1`, `tuple_size/1`, `map_size/1`, `byte_size/1`,
-  `bit_size/1`, `element/2`), multi-key (`1..=8`) `BGetMapElements` (`MapKeyIC`
-  fast path and direct `rt_map_get` loop) and single-key `BPutMapExact`
-  (`rt_put_map_exact_1`), inline `BsMatch` (`BsStartMatch4` over
+  `bit_size/1`, `element/2`), multi-key (`1..=8`) `BGetMapElements` and
+  `BHasMapFields` (`MapKeyIC` fast path and direct `rt_map_get` loop with exact
+  OTP 29 partial-write order), single-key `BPutMapExact` (`rt_put_map_exact_1`),
+  selective-receive fast paths (`BRecvMarker` via `rt_recv_marker`, `BLoopRec`
+  via `rt_loop_rec`, inline `BLoopRecEnd` cursor step + reduction yield, and
+  `BRemoveMessage` via `rt_remove_message` when `seq_trace` is inactive),
+  inline `BsMatch` (`BsStartMatch4` over
   `HDR_HEAP_BIN`/`HDR_REFC_BIN`/`HDR_SUB_BIN` plus in-place `HDR_MATCH_CTX`
   reuse, `BsGetInteger2` with native `bswap`, `BsGetBinary2` for `unit` 1 or 8
   including `preserve_pos` tail extraction, and `BBsGetPos`/`BBsSetPos`/
@@ -61,15 +65,18 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   fail-closed rejected.
 - **Cross-module `ExportIC` native calls, per-function compilation, and OSR (`JitEngine`, `SharedJitEngine`).**
   Compiles and caches `SealedNativeArtifact` instances per `mod_id` for small
-  modules up to `JIT_WHOLE_MODULE_LIMIT` (`512` instructions, preserving
+  modules up to `JIT_WHOLE_MODULE_INSN_LIMIT` (`512` instructions, preserving
   zero-frame SSA jumps across intra-module mutual recursion) and per
   `(mod_id, func_idx)` for larger modules of any total size (`lists`, `string`,
   `erl_eval`, `json`, `Elixir.Enum`, `Elixir.Jason.*`, and `unicode_util`),
   dispatches cross-module `24`-byte `ExportIC` native calls with `ModuleEpoch`
   hot-reload invalidation and intra-module cross-function calls through
-  `CodeModule::func_jit_slots`, and promotes hot units from interpreter
-  execution via lock-free `FuncJitSlot` warmup (`hotness >= 32` across function
-  entries and loop backedges) with mid-turn OSR re-entry on backward jumps.
+  `CodeModule::func_jit_slots`, reuses one `JitTurnCtx` in place across
+  intra-turn `RAW_KIND_MODULE_SWITCH` transitions without rebuilding module
+  views or saving/reloading extended X registers, and promotes hot units from
+  interpreter execution via lock-free `FuncJitSlot` warmup (`hotness >= 32`
+  across function entries and loop backedges) with mid-turn OSR re-entry on
+  backward jumps.
   A single function over `JIT_UNIT_INSN_LIMIT` (`8,192` loaded instructions)
   stays interpreted (`admits_function` returns `false` and `compile_function`
   returns `JitCompileError::NotAdmitted`).

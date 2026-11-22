@@ -63,6 +63,7 @@ const OFF_ACTOR_PC: i32 = offset_of!(ActorHot, pc) as i32;
 const OFF_ACTOR_REDS: i32 = offset_of!(ActorHot, reds) as i32;
 const OFF_ACTOR_YOUNG_TOP: i32 = offset_of!(ActorHot, young_top) as i32;
 const OFF_ACTOR_YOUNG_LIMIT: i32 = offset_of!(ActorHot, young_limit) as i32;
+const OFF_ACTOR_SAVE_CURSOR: i32 = offset_of!(ActorHot, save_cursor) as i32;
 const OFF_ACTOR_X0: i32 = offset_of!(ActorHot, x) as i32;
 const OFF_ACTOR_Y_TOP: i32 = offset_of!(ActorHot, y_top) as i32;
 
@@ -126,6 +127,9 @@ const OFF_H_EXEC_COMPLEX: i32 = offset_of!(JitHelperTable, exec_complex) as i32;
 const OFF_H_CACHE_REFC_BIN: i32 = offset_of!(JitHelperTable, cache_refc_bin) as i32;
 const OFF_H_PUT_MAP_EXACT_1: i32 = offset_of!(JitHelperTable, put_map_exact_1) as i32;
 const OFF_H_MAP_GET: i32 = offset_of!(JitHelperTable, map_get) as i32;
+const OFF_H_RECV_MARKER: i32 = offset_of!(JitHelperTable, recv_marker) as i32;
+const OFF_H_LOOP_REC: i32 = offset_of!(JitHelperTable, loop_rec) as i32;
+const OFF_H_REMOVE_MESSAGE: i32 = offset_of!(JitHelperTable, remove_message) as i32;
 
 const OFF_EIC_EPOCH: i32 = offset_of!(ExportIC, cached_epoch) as i32;
 const OFF_EIC_RX_PTR: i32 = offset_of!(ExportIC, target_rx_ptr) as i32;
@@ -1443,6 +1447,9 @@ impl<'m> LowerState<'m> {
                 | OFF_H_CACHE_REFC_BIN
                 | OFF_H_PUT_MAP_EXACT_1
                 | OFF_H_MAP_GET
+                | OFF_H_RECV_MARKER
+                | OFF_H_LOOP_REC
+                | OFF_H_REMOVE_MESSAGE
         );
         if !preserves_x_small {
             self.known_small_mask = 0;
@@ -5107,16 +5114,22 @@ impl<'m> LowerState<'m> {
                 let ic32 = bx.ins().uextend(types::I64, ic32_raw);
                 let ic_shr = bx.ins().ushr_imm(ic32, 2);
                 let ic_masked = bx.ins().band_imm(ic_shr, !7i64);
-                let expected_kt = bx.ins().bxor_imm(ic_masked, 0x1C);
+                let expected_kt = bx.ins().bxor_imm(
+                    ic_masked,
+                    ((SPACE_DETACHED as i64) << 3) | (TAG_TUPLE as i64),
+                );
                 let actual_kt = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 8);
+                let map_arity = bx.ins().ushr_imm(hdr, 15);
+                let val_idx = bx.ins().band_imm(ic32, 0x1F);
+                let idx_ok = bx.ins().icmp(IntCC::UnsignedLessThan, val_idx, map_arity);
                 let nz_ic = bx.ins().icmp_imm(IntCC::NotEqual, ic32, 0);
                 let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
-                let hit = bx.ins().band(nz_ic, kt_eq);
+                let hit_kt = bx.ins().band(nz_ic, kt_eq);
+                let hit = bx.ins().band(hit_kt, idx_ok);
                 let hit_blk = bx.create_block();
                 bx.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
 
                 bx.switch_to_block(hit_blk);
-                let val_idx = bx.ins().band_imm(ic32, 0x1F);
                 let val_off = bx.ins().ishl_imm(val_idx, 3);
                 let kt_ptr = self.resolve_direct_ptr(bx, actual_kt);
                 let key_ptr = bx.ins().iadd(kt_ptr, val_off);
@@ -5193,6 +5206,7 @@ impl<'m> LowerState<'m> {
                         self.val_ctx,
                         OFF_CTX_IC_TABLE_PTR,
                     );
+                    let map_arity = bx.ins().ushr_imm(hdr, 15);
                     let actual_kt = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 8);
                     let kt_ptr = self.resolve_direct_ptr(bx, actual_kt);
                     let mut fetched = Vec::with_capacity(entries.len());
@@ -5203,15 +5217,20 @@ impl<'m> LowerState<'m> {
                                 .uload32(MemFlags::trusted(), ic_base, (ic_idx * 4) as i32);
                         let ic_shr = bx.ins().ushr_imm(ic32, 2);
                         let ic_masked = bx.ins().band_imm(ic_shr, !7i64);
-                        let expected_kt = bx.ins().bxor_imm(ic_masked, 0x1C);
+                        let expected_kt = bx.ins().bxor_imm(
+                            ic_masked,
+                            ((SPACE_DETACHED as i64) << 3) | (TAG_TUPLE as i64),
+                        );
+                        let val_idx = bx.ins().band_imm(ic32, 0x1F);
+                        let idx_ok = bx.ins().icmp(IntCC::UnsignedLessThan, val_idx, map_arity);
                         let nz_ic = bx.ins().icmp_imm(IntCC::NotEqual, ic32, 0);
                         let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
-                        let hit = bx.ins().band(nz_ic, kt_eq);
+                        let hit_kt = bx.ins().band(nz_ic, kt_eq);
+                        let hit = bx.ins().band(hit_kt, idx_ok);
                         let hit_blk = bx.create_block();
                         bx.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
 
                         bx.switch_to_block(hit_blk);
-                        let val_idx = bx.ins().band_imm(ic32, 0x1F);
                         let val_off = bx.ins().ishl_imm(val_idx, 3);
                         let key_ptr = bx.ins().iadd(kt_ptr, val_off);
                         let actual_key = bx.ins().load(types::I64, MemFlags::trusted(), key_ptr, 8);
@@ -5260,7 +5279,8 @@ impl<'m> LowerState<'m> {
                         .into_iter()
                         .map(|(k_op, dst_reg)| (self.read_op16(bx, k_op), dst_reg))
                         .collect();
-                    let mut fetched = Vec::with_capacity(key_vals.len());
+                    // Write each matched destination in entry order before checking the next key,
+                    // matching `exec_get_map_elements` and OTP 29 partial-write semantics on miss.
                     for (key_w, dst_reg) in key_vals {
                         let val = self.emit_callout(bx, OFF_H_MAP_GET, map_w, key_w);
                         let found = bx
@@ -5269,9 +5289,6 @@ impl<'m> LowerState<'m> {
                         let next_blk = bx.create_block();
                         self.emit_branch_with_backedge_check(bx, found, pc, next_blk, fail_pc);
                         bx.switch_to_block(next_blk);
-                        fetched.push((dst_reg, val));
-                    }
-                    for (dst_reg, val) in fetched {
                         self.write_reg16(bx, dst_reg, val);
                     }
                     false
@@ -5329,14 +5346,144 @@ impl<'m> LowerState<'m> {
                     bx.ins().jump(self.fault_bad_pc_blk, &[]);
                     return true;
                 };
+                let fail_pc = desc.fail_pc;
                 let pass_blk = self.target_block((pc + 1) as u32);
-                let fail_blk = self.target_block(desc.fail_pc);
-                let a = bx.ins().iconst(types::I64, x as i64);
-                let b = bx.ins().iconst(types::I64, insn.0 as i64);
-                let res = self.emit_callout(bx, OFF_H_CMP_OR_TEST, a, b);
-                let ok = bx.ins().icmp_imm(IntCC::NotEqual, res, 0);
-                bx.ins().brif(ok, pass_blk, &[], fail_blk, &[]);
-                true
+                let atom_ic_entries: Option<Vec<(usize, RawWord)>> =
+                    if fail_pc != NO_FAIL_PC && !desc.entries.is_empty() && desc.entries.len() <= 8
+                    {
+                        let mut out = Vec::with_capacity(desc.entries.len());
+                        let mut all_atom = true;
+                        for &(k_op, _, ic_idx) in &*desc.entries {
+                            if k_op.kind() == Op16::KIND_LIT14
+                                && let Some(&kw) =
+                                    self.module.root_literals.get(k_op.payload_u16() as usize)
+                                && kw.is_atom()
+                            {
+                                out.push((ic_idx as usize, kw));
+                            } else {
+                                all_atom = false;
+                                break;
+                            }
+                        }
+                        all_atom.then_some(out)
+                    } else {
+                        None
+                    };
+
+                if let Some(entries) = atom_ic_entries {
+                    self.inline_fast_ops += 1;
+                    let map_w = self.read_op16(bx, insn.op_a16());
+                    let tag = bx.ins().band_imm(map_w, TAG_MASK as i64);
+                    let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+                    let hdr_blk = bx.create_block();
+                    let ic_blk = bx.create_block();
+                    let hamt_blk = bx.create_block();
+                    let slow_blk = bx.create_block();
+                    self.emit_branch_with_backedge_check(bx, is_box, pc, hdr_blk, fail_pc);
+
+                    bx.switch_to_block(hdr_blk);
+                    let obj_ptr = self.resolve_direct_ptr(bx, map_w);
+                    let hdr = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 0);
+                    let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                    let is_flat = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLATMAP as i64);
+                    bx.ins().brif(is_flat, ic_blk, &[], hamt_blk, &[]);
+
+                    bx.switch_to_block(ic_blk);
+                    let ic_base = bx.ins().load(
+                        types::I64,
+                        MemFlags::trusted(),
+                        self.val_ctx,
+                        OFF_CTX_IC_TABLE_PTR,
+                    );
+                    let map_arity = bx.ins().ushr_imm(hdr, 15);
+                    let actual_kt = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 8);
+                    let kt_ptr = self.resolve_direct_ptr(bx, actual_kt);
+                    for &(ic_idx, expected_kw) in &entries {
+                        let ic32 =
+                            bx.ins()
+                                .uload32(MemFlags::trusted(), ic_base, (ic_idx * 4) as i32);
+                        let ic_shr = bx.ins().ushr_imm(ic32, 2);
+                        let ic_masked = bx.ins().band_imm(ic_shr, !7i64);
+                        let expected_kt = bx.ins().bxor_imm(
+                            ic_masked,
+                            ((SPACE_DETACHED as i64) << 3) | (TAG_TUPLE as i64),
+                        );
+                        let val_idx = bx.ins().band_imm(ic32, 0x1F);
+                        let idx_ok = bx.ins().icmp(IntCC::UnsignedLessThan, val_idx, map_arity);
+                        let nz_ic = bx.ins().icmp_imm(IntCC::NotEqual, ic32, 0);
+                        let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
+                        let hit_kt = bx.ins().band(nz_ic, kt_eq);
+                        let hit = bx.ins().band(hit_kt, idx_ok);
+                        let hit_blk = bx.create_block();
+                        bx.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
+
+                        bx.switch_to_block(hit_blk);
+                        let val_off = bx.ins().ishl_imm(val_idx, 3);
+                        let key_ptr = bx.ins().iadd(kt_ptr, val_off);
+                        let actual_key = bx.ins().load(types::I64, MemFlags::trusted(), key_ptr, 8);
+                        let key_ok =
+                            bx.ins()
+                                .icmp_imm(IntCC::Equal, actual_key, expected_kw.0 as i64);
+                        let next_blk = bx.create_block();
+                        bx.ins().brif(key_ok, next_blk, &[], slow_blk, &[]);
+                        bx.switch_to_block(next_blk);
+                    }
+                    bx.ins().jump(pass_blk, &[]);
+
+                    // Non-FlatMap (HAMT or non-map boxed): direct `rt_map_get` loop with zero `with_synced_env`.
+                    bx.switch_to_block(hamt_blk);
+                    for &(_, expected_kw) in &entries {
+                        let key_w = bx.ins().iconst(types::I64, expected_kw.0 as i64);
+                        let val = self.emit_callout(bx, OFF_H_MAP_GET, map_w, key_w);
+                        let found = bx
+                            .ins()
+                            .icmp_imm(IntCC::NotEqual, val, NON_VALUE_RAW as i64);
+                        let next_blk = bx.create_block();
+                        self.emit_branch_with_backedge_check(bx, found, pc, next_blk, fail_pc);
+                        bx.switch_to_block(next_blk);
+                    }
+                    bx.ins().jump(pass_blk, &[]);
+
+                    // FlatMap IC miss: populate `ic_table` via `exec_has_map_fields`.
+                    bx.switch_to_block(slow_blk);
+                    let a = bx.ins().iconst(types::I64, x as i64);
+                    let b = bx.ins().iconst(types::I64, insn.0 as i64);
+                    let res = self.emit_callout(bx, OFF_H_CMP_OR_TEST, a, b);
+                    let ok = bx.ins().icmp_imm(IntCC::NotEqual, res, 0);
+                    self.emit_branch_with_backedge_check(bx, ok, pc, pass_blk, fail_pc);
+                    true
+                } else if fail_pc != NO_FAIL_PC
+                    && !desc.entries.is_empty()
+                    && desc.entries.len() <= 8
+                {
+                    // Multi-key / non-atom `BHasMapFields` via direct `rt_map_get` loop.
+                    self.inline_fast_ops += 1;
+                    let key_ops: Vec<Op16> =
+                        desc.entries.iter().map(|&(k_op, _, _)| k_op).collect();
+                    let map_w = self.read_op16(bx, insn.op_a16());
+                    let key_vals: Vec<Value> = key_ops
+                        .into_iter()
+                        .map(|k_op| self.read_op16(bx, k_op))
+                        .collect();
+                    for key_w in key_vals {
+                        let val = self.emit_callout(bx, OFF_H_MAP_GET, map_w, key_w);
+                        let found = bx
+                            .ins()
+                            .icmp_imm(IntCC::NotEqual, val, NON_VALUE_RAW as i64);
+                        let next_blk = bx.create_block();
+                        self.emit_branch_with_backedge_check(bx, found, pc, next_blk, fail_pc);
+                        bx.switch_to_block(next_blk);
+                    }
+                    bx.ins().jump(pass_blk, &[]);
+                    true
+                } else {
+                    let a = bx.ins().iconst(types::I64, x as i64);
+                    let b = bx.ins().iconst(types::I64, insn.0 as i64);
+                    let res = self.emit_callout(bx, OFF_H_CMP_OR_TEST, a, b);
+                    let ok = bx.ins().icmp_imm(IntCC::NotEqual, res, 0);
+                    self.emit_branch_with_backedge_check(bx, ok, pc, pass_blk, fail_pc);
+                    true
+                }
             }
             // ================================================================
             // 100% Inline Hardware XMM Floating-Point (`BFconv`..`BFnegate`)
@@ -6215,6 +6362,89 @@ impl<'m> LowerState<'m> {
                     false
                 }
             }
+            // ================================================================
+            // Selective-Receive & Marker Fast Path (`BRecvMarker` / `BLoopRec` / `BLoopRecEnd` / `BRemoveMessage`)
+            // ================================================================
+            x if x == Opcode::BRecvMarker as u8 => {
+                self.inline_fast_ops += 1;
+                match insn.flags_u8() {
+                    0 => {
+                        let a = bx.ins().iconst(types::I64, 0);
+                        let b = bx.ins().iconst(types::I64, 0);
+                        let slot_w = self.emit_callout(bx, OFF_H_RECV_MARKER, a, b);
+                        self.write_reg16(bx, insn.reg_a16(), slot_w);
+                        self.set_reg16_small(insn.reg_a16(), true);
+                        false
+                    }
+                    1 => {
+                        let m_w = self.read_op16(bx, insn.op_a16());
+                        let r_w = self.read_op16(bx, insn.op_b16());
+                        let m_tag = bx.ins().band_imm(m_w, TAG_MASK as i64);
+                        let is_sm = bx.ins().icmp_imm(IntCC::Equal, m_tag, TAG_SMALL as i64);
+                        let non_neg = bx.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, m_w, 0);
+                        let ok = bx.ins().band(is_sm, non_neg);
+                        let call_blk = bx.create_block();
+                        let cont_blk = bx.create_block();
+                        bx.ins().brif(ok, call_blk, &[], cont_blk, &[]);
+
+                        bx.switch_to_block(call_blk);
+                        let slot_raw = bx.ins().ushr_imm(m_w, 3);
+                        let slot2 = bx.ins().band_imm(slot_raw, 3);
+                        let slot_sh = bx.ins().ishl_imm(slot2, 8);
+                        let a = bx.ins().bor_imm(slot_sh, 1);
+                        let _ = self.emit_callout(bx, OFF_H_RECV_MARKER, a, r_w);
+                        bx.ins().jump(cont_blk, &[]);
+
+                        bx.switch_to_block(cont_blk);
+                        false
+                    }
+                    kind => {
+                        let r_w = self.read_op16(bx, insn.op_a16());
+                        let a = bx.ins().iconst(types::I64, if kind == 2 { 2 } else { 3 });
+                        let _ = self.emit_callout(bx, OFF_H_RECV_MARKER, a, r_w);
+                        false
+                    }
+                }
+            }
+            x if x == Opcode::BLoopRec as u8 => {
+                self.inline_fast_ops += 1;
+                let fail_pc = insn.imm_u32();
+                let a = bx.ins().iconst(types::I64, pc as i64);
+                let b = bx.ins().iconst(types::I64, 0);
+                let r = self.emit_callout(bx, OFF_H_LOOP_REC, a, b);
+                self.emit_check_sentinel(bx, r, Some(fail_pc));
+                self.write_reg16(bx, insn.reg_a16(), r);
+                false
+            }
+            x if x == Opcode::BLoopRecEnd as u8 => {
+                self.inline_fast_ops += 1;
+                self.block_verified_slack = 0;
+                let cur = bx.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    self.val_actor,
+                    OFF_ACTOR_SAVE_CURSOR,
+                );
+                let next = bx.ins().iadd_imm(cur, 1);
+                let is_max = bx.ins().icmp_imm(IntCC::Equal, cur, -1);
+                let sat = bx.ins().select(is_max, cur, next);
+                bx.ins().store(
+                    MemFlags::trusted(),
+                    sat,
+                    self.val_actor,
+                    OFF_ACTOR_SAVE_CURSOR,
+                );
+                let target_pc = insn.imm_u32();
+                let tblk = self.target_block(target_pc);
+                self.emit_reds_step_and_jump(bx, target_pc, tblk);
+                true
+            }
+            x if x == Opcode::BRemoveMessage as u8 => {
+                self.inline_fast_ops += 1;
+                let z = bx.ins().iconst(types::I64, 0);
+                let _ = self.emit_callout(bx, OFF_H_REMOVE_MESSAGE, z, z);
+                false
+            }
             x if x == Opcode::BNop as u8 && insn.flags_u8() == 0 => {
                 self.inline_fast_ops += 1;
                 false
@@ -6666,8 +6896,6 @@ impl JitEngine {
                     break out;
                 }
 
-                let compiled =
-                    self.get_or_compile_for_pc(code_server, active_mod_id, actor.hot.pc)?;
                 stats.native_turns += 1;
                 actor.hot.young_top = actor.exec.heap.young_top as u32;
                 actor.hot.young_limit = if actor.exec.heap.needs_gc
@@ -6700,18 +6928,75 @@ impl JitEngine {
                         kernel: None,
                         callout_count: 0,
                     });
-                    let pair = compiled
-                        .artifact
-                        .enter_jit_module(0, &mut actor.hot, &mut ctx)
-                        .map_err(JitCompileError::LoaderError)?;
+                    let mut cur_mod_id = active_mod_id;
+                    let pair = loop {
+                        let compiled =
+                            self.get_or_compile_for_pc(code_server, cur_mod_id, actor.hot.pc)?;
+                        let p = compiled
+                            .artifact
+                            .enter_jit_module(0, &mut actor.hot, &mut ctx)
+                            .map_err(JitCompileError::LoaderError)?;
+                        if p.kind != RAW_KIND_MODULE_SWITCH
+                            || actor.hot.reds == 0
+                            || ctx.has_parked_bif()
+                            || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+                        {
+                            break p;
+                        }
+                        let next_mod_id = ctx.active_mod_id;
+                        let Some(next_mod) = code_server.get_by_id(next_mod_id) else {
+                            break p;
+                        };
+                        if tiered_warmup && next_mod.rx_entry_for_pc(actor.hot.pc) == 0 {
+                            next_mod.note_warmup_call(actor.hot.pc);
+                            if let Some(claim) = next_mod.try_claim_tierup(actor.hot.pc) {
+                                let res = match claim {
+                                    JitTierClaim::WholeModule => {
+                                        self.get_or_compile(code_server, next_mod_id)
+                                    }
+                                    JitTierClaim::Function(fi) => {
+                                        self.get_or_compile_function(code_server, next_mod_id, fi)
+                                    }
+                                };
+                                if res.is_ok() {
+                                    stats.tiered_compilations += 1;
+                                }
+                            }
+                            if next_mod.rx_entry_for_pc(actor.hot.pc) == 0 {
+                                break p;
+                            }
+                        } else if !tiered_warmup {
+                            let can_next = if next_mod.uses_whole_module_jit() {
+                                admits(next_mod)
+                            } else {
+                                next_mod
+                                    .func_slot_index_containing_pc(actor.hot.pc)
+                                    .is_some_and(|fi| admits_function(next_mod, fi))
+                            };
+                            if !can_next {
+                                break p;
+                            }
+                        }
+                        ctx.switch_to_module_in_place(next_mod_id, next_mod);
+                        cur_mod_id = next_mod_id;
+                    };
                     ctx.sync_native_depths_into_exec(&actor.hot);
                     stats.native_ext_calls += ctx.native_ext_calls;
                     stats.helper_callouts += ctx.rust_env.callout_count;
                     pair
                 };
 
+                if let ExecutionHome::Beam(beam) = &mut actor.exec.home
+                    && let Some(cur_arc) = code_server.get_arc_by_id(beam.active_mod_id)
+                    && !Arc::ptr_eq(&beam.module, cur_arc)
+                {
+                    beam.module = Arc::clone(cur_arc);
+                }
+
                 if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
-                    if actor.hot.reds == 0 {
+                    if actor.hot.reds == 0
+                        || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+                    {
                         break TurnOutcome::YIELD;
                     }
                     continue;
@@ -6946,14 +7231,6 @@ impl JitEngine {
                         return out;
                     }
 
-                    let compiled = match self.get_or_compile_for_pc(cs, active_mod_id, actor.hot.pc)
-                    {
-                        Ok(c) => c,
-                        Err(e) => {
-                            compile_err = Some(e);
-                            return TurnOutcome::fault(FAULT_BAD_PC);
-                        }
-                    };
                     actor.hot.young_top = actor.exec.heap.young_top as u32;
                     actor.hot.young_limit = if actor.exec.heap.needs_gc
                         || actor
@@ -6992,17 +7269,83 @@ impl JitEngine {
                             }),
                             callout_count: 0,
                         });
-                        let pair =
-                            match compiled
-                                .artifact
-                                .enter_jit_module(0, &mut actor.hot, &mut ctx)
-                            {
+                        let mut cur_mod_id = active_mod_id;
+                        let pair = loop {
+                            let compiled =
+                                match self.get_or_compile_for_pc(cs, cur_mod_id, actor.hot.pc) {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        ctx.sync_native_depths_into_exec(&actor.hot);
+                                        compile_err = Some(e);
+                                        return TurnOutcome::fault(FAULT_BAD_PC);
+                                    }
+                                };
+                            let p = match compiled.artifact.enter_jit_module(
+                                0,
+                                &mut actor.hot,
+                                &mut ctx,
+                            ) {
                                 Ok(p) => p,
                                 Err(e) => {
+                                    ctx.sync_native_depths_into_exec(&actor.hot);
                                     compile_err = Some(JitCompileError::LoaderError(e));
                                     return TurnOutcome::fault(FAULT_BAD_PC);
                                 }
                             };
+                            if p.kind != RAW_KIND_MODULE_SWITCH
+                                || actor.hot.reds == 0
+                                || ctx.has_parked_bif()
+                                || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
+                                    != 0
+                                || ctx
+                                    .rust_env
+                                    .kernel
+                                    .as_ref()
+                                    .is_some_and(|k| k.terminate_self.is_some())
+                            {
+                                break p;
+                            }
+                            let next_mod_id = ctx.active_mod_id;
+                            let Some(next_mod) = cs.get_by_id(next_mod_id) else {
+                                break p;
+                            };
+                            if tiered_warmup && next_mod.rx_entry_for_pc(actor.hot.pc) == 0 {
+                                next_mod.note_warmup_call(actor.hot.pc);
+                                if let Some(claim) = next_mod.try_claim_tierup(actor.hot.pc) {
+                                    let res = match claim {
+                                        JitTierClaim::WholeModule => {
+                                            self.get_or_compile(cs, next_mod_id)
+                                        }
+                                        JitTierClaim::Function(fi) => {
+                                            self.get_or_compile_function(cs, next_mod_id, fi)
+                                        }
+                                    };
+                                    if let Err(e) = res
+                                        && !matches!(e, JitCompileError::NotAdmitted { .. })
+                                    {
+                                        ctx.sync_native_depths_into_exec(&actor.hot);
+                                        compile_err = Some(e);
+                                        return TurnOutcome::fault(FAULT_BAD_PC);
+                                    }
+                                }
+                                if next_mod.rx_entry_for_pc(actor.hot.pc) == 0 {
+                                    break p;
+                                }
+                            } else if !tiered_warmup {
+                                let can_next = if next_mod.uses_whole_module_jit() {
+                                    admits(next_mod)
+                                } else {
+                                    next_mod
+                                        .func_slot_index_containing_pc(actor.hot.pc)
+                                        .is_some_and(|fi| admits_function(next_mod, fi))
+                                };
+                                if !can_next {
+                                    break p;
+                                }
+                            }
+                            ctx.switch_to_module_in_place(next_mod_id, next_mod);
+                            cur_mod_id = next_mod_id;
+                        };
                         ctx.sync_native_depths_into_exec(&actor.hot);
                         pair
                     };
@@ -7015,7 +7358,10 @@ impl JitEngine {
                     }
 
                     if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
-                        if terminate_self.is_some() || actor.hot.reds == 0 {
+                        if terminate_self.is_some()
+                            || actor.hot.reds == 0
+                            || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+                        {
                             return TurnOutcome::YIELD;
                         }
                         continue;
@@ -7346,13 +7692,51 @@ impl SharedJitEngine {
                                 }),
                                 callout_count: 0,
                             });
-                            let pair = match compiled.artifact.enter_jit_module(
-                                0,
-                                &mut actor.hot,
-                                &mut ctx,
-                            ) {
-                                Ok(p) => p,
-                                Err(_) => return TurnOutcome::fault(FAULT_BAD_PC),
+                            let mut cur_compiled = compiled;
+                            let pair = loop {
+                                let p = match cur_compiled.artifact.enter_jit_module(
+                                    0,
+                                    &mut actor.hot,
+                                    &mut ctx,
+                                ) {
+                                    Ok(p) => p,
+                                    Err(_) => {
+                                        ctx.sync_native_depths_into_exec(&actor.hot);
+                                        return TurnOutcome::fault(FAULT_BAD_PC);
+                                    }
+                                };
+                                if p.kind != RAW_KIND_MODULE_SWITCH
+                                    || actor.hot.reds == 0
+                                    || ctx.has_parked_bif()
+                                    || (actor.hot.gates
+                                        & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
+                                        != 0
+                                    || ctx
+                                        .rust_env
+                                        .kernel
+                                        .as_ref()
+                                        .is_some_and(|k| k.terminate_self.is_some())
+                                {
+                                    break p;
+                                }
+                                let next_mod_id = ctx.active_mod_id;
+                                let Some(next_mod) = cs.get_by_id(next_mod_id) else {
+                                    break p;
+                                };
+                                let next_compiled = next_mod
+                                    .jit_keepalive_for_pc(actor.hot.pc)
+                                    .and_then(|any| any.downcast_ref::<CompiledModule>());
+                                let Some(next_c) = next_compiled else {
+                                    // Warm up straight-line or cold callees entered from native
+                                    // code so they tier up and become direct native calls.
+                                    next_mod.note_warmup_call(actor.hot.pc);
+                                    if let Some(claim) = next_mod.try_claim_tierup(actor.hot.pc) {
+                                        shared_c.compile_in_background(cs, next_mod_id, claim);
+                                    }
+                                    break p;
+                                };
+                                ctx.switch_to_module_in_place(next_mod_id, next_mod);
+                                cur_compiled = next_c;
                             };
                             ctx.sync_native_depths_into_exec(&actor.hot);
                             pair
@@ -7366,7 +7750,11 @@ impl SharedJitEngine {
                         }
 
                         if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
-                            if terminate_self.is_some() || actor.hot.reds == 0 {
+                            if terminate_self.is_some()
+                                || actor.hot.reds == 0
+                                || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
+                                    != 0
+                            {
                                 return TurnOutcome::YIELD;
                             }
                             continue;
