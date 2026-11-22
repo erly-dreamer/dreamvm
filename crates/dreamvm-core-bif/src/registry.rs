@@ -1198,20 +1198,20 @@ fn eval_phash2<'call>(
     match res {
         Ok(outcome) => {
             let h = (outcome.hash as u64) % (range as u64);
-            crate::yielding_paid::pay_for(
-                RawWord::small(h as i64),
-                outcome.nodes as u64,
-                PHASH2_ITERATIONS_PER_RED,
-                64,
-                None,
-            )
+            let bin_bytes = if outcome.nodes <= 1 && term.tag() == TAG_BOXED {
+                read_binary(&read, read.brand(term)).map_or(0, |v| v.as_slice().len() as u32)
+            } else {
+                0
+            };
+            let extra = (outcome.nodes >> 6).saturating_add(bin_bytes >> 10);
+            if extra > 0 {
+                charge_reductions(1u32.saturating_add(extra));
+            }
+            BifRet::ok(BifVal::small(h as i64))
         }
         Err(_) => BifRet::err(BifErr::BadArg),
     }
 }
-
-/// OTP's `make_hash2` trap iterations per reduction (`ITERATIONS_PER_RED`).
-const PHASH2_ITERATIONS_PER_RED: u64 = 64;
 
 fn cbif_erlang_iolist_to_binary<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
@@ -1762,12 +1762,7 @@ fn cbif_binary_copy_1<'call>(
     billed_binary_copy(env, args[0].raw(), 1)
 }
 
-/// Bits `binary:copy` copies per reduction (`BITSTRING_COPY_LOOP_FACTOR`).
-const BINARY_COPY_BITS_PER_RED: u64 = 64 * 8;
-
-/// `binary:copy` billed as OTP's `do_binary_copy`: a slice's worth of bits
-/// a reduction, and if the copy is larger, the trap copies the rest at
-/// once on the next turn.
+/// `binary:copy`: completes inline and charges `out_bytes >> 10` reductions.
 fn billed_binary_copy<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     subject: RawWord,
@@ -1775,18 +1770,15 @@ fn billed_binary_copy<'call>(
 ) -> BifRet<'call> {
     match binary_copy_impl(env, subject, count).into_result() {
         Ok(result) => {
-            let bits = {
+            let out_bytes = {
                 let read = env.turn_read();
-                read_binary(&read, read.brand(result.raw()))
-                    .map_or(0, |v| v.as_slice().len() as u64 * 8)
+                read_binary(&read, read.brand(result.raw())).map_or(0, |v| v.as_slice().len())
             };
-            crate::yielding_paid::pay_for_settling_after_first(
-                result.raw(),
-                bits,
-                BINARY_COPY_BITS_PER_RED,
-                64,
-                Some(("erlang", "binary_copy_trap", 3)),
-            )
+            let extra = u32::try_from(out_bytes >> 10).unwrap_or(u32::MAX);
+            if extra > 0 {
+                charge_reductions(1u32.saturating_add(extra));
+            }
+            BifRet::ok(result)
         }
         Err(err) => BifRet::err(err),
     }

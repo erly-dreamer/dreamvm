@@ -1566,26 +1566,9 @@ pub fn try_eval_core_bif_ic(
     match slot {
         BIF_SLOT_ERL_T2B | BIF_SLOT_ERL_T2IOV => {
             let iovec = slot == BIF_SLOT_ERL_T2IOV;
-            // Counted before the result is built: building it can collect.
-            let term = args_raw.first().copied().unwrap_or(RawWord::nil());
-            let units = env
-                .heap
-                .with_turn_read(term, |read, _| {
-                    dreamvm_etf::core_wire::term_to_binary_units(read, term)
-                })
-                .unwrap_or(0);
-            let encoded = if iovec {
-                eval_term_to_iovec(env, atoms, arity, args_raw).map(|list| (list, false))
-            } else {
-                eval_term_to_binary_with_funs(env, atoms, arity, args_raw)
-            };
-            Some(match encoded {
-                Ok((result, simple)) => {
-                    let gc_due = env.heap.needs_gc;
-                    bill_term_to_binary(args_raw, result, units, simple, gc_due)
-                }
-                Err((e, c)) => Err(CoreBifFailure::Fast(e, c)),
-            })
+            Some(eval_term_to_binary_or_iovec(
+                env, atoms, arity, args_raw, iovec,
+            ))
         }
         BIF_SLOT_ERL_EXTSIZE => Some(
             eval_external_size(env, atoms, arity, args_raw)
@@ -3024,7 +3007,6 @@ fn pdict_put(env: &mut InterpTurnEnv<'_, '_>, key: RawWord, val: RawWord) -> Raw
             .iter()
             .position(|&(k, _)| eq_exact(env.heap, k, key))
     });
-    crate::pdict_words::charge_put(env, key, val, found.is_some());
     let dict = &mut ensure_cold_state(env.cold_suspended).process_dict;
     match found {
         Some(idx) => core::mem::replace(&mut dict[idx], (key, val)).1,
@@ -3041,7 +3023,6 @@ fn pdict_erase_one(env: &mut InterpTurnEnv<'_, '_>, key: RawWord) -> RawWord {
             .iter()
             .position(|&(k, _)| eq_exact(env.heap, k, key))
     });
-    crate::pdict_words::charge_erase(env, key, found.is_some());
     if let Some(idx) = found {
         let (_, old_v) = env
             .cold_suspended
@@ -3064,8 +3045,6 @@ fn pdict_erase_all(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
         }
         None => Vec::new(),
     };
-    // The list and a `{Key, Value}` tuple for each entry.
-    crate::pdict_words::charge_erase_all(env, pairs.len(), 5 * pairs.len() as u64);
     build_kv_tuple_list(env, &pairs)
 }
 
@@ -3125,14 +3104,7 @@ fn build_raw_trace_tuple(env: &mut InterpTurnEnv<'_, '_>, pc: usize, class_atom:
         let list = alloc_symbolic_frames(env, symbolic);
         return alloc_tuple_gc(env, &[RawWord::CATCH_VAL, RawWord::atom(class_atom), list]);
     }
-    // The fragments earlier traces left are collected first, as OTP collects
-    // after the exception BIF when they outgrow the free heap
-    // (`ERTS_IS_GC_AFTER_BIF_DESIRED` in `call_light_bif`, before
-    // `handle_error` saves the trace).
-    if env.gc_desired() {
-        gc_turn_roots(env, None, 0);
-    }
-    let raw = halloc_tuple(env, &raw_trace_elements(&frames, depth));
+    let raw = halloc_tuple(env, &raw_trace_elements(&frames));
     halloc_tuple(env, &[RawWord::CATCH_VAL, RawWord::atom(class_atom), raw])
 }
 
@@ -3210,23 +3182,14 @@ fn gather_trace_frames(
 /// instruction share one small integer.
 const RAW_TRACE_MOD_LIMIT: u32 = 1 << 26;
 
-/// The words of a raw trace kept for `backtrace_depth` frames: OTP's
-/// `StackTrace` bignum, its header, `freason`, `pc`, `current`, the depth
-/// counts and a code pointer for each frame below the current one
-/// (`save_stacktrace`).
-fn raw_trace_words(backtrace_depth: usize) -> usize {
-    5 + backtrace_depth.saturating_sub(1)
-}
-
-/// The elements of a raw trace tuple of OTP's raw trace size: the frame count,
-/// then each frame's module version and instruction as one small integer.
-fn raw_trace_elements(frames: &[TraceFrame], backtrace_depth: usize) -> Vec<RawWord> {
-    let arity = raw_trace_words(backtrace_depth) - 1;
-    let mut elems = vec![RawWord::small(0); arity.max(frames.len() + 1)];
-    elems[0] = RawWord::small(frames.len() as i64);
-    for (slot, &(mod_id, pc)) in elems[1..].iter_mut().zip(frames) {
+/// The elements of a raw trace tuple: the frame count followed by each frame's
+/// packed `(mod_id << 32 | pc)` small integer, with no ERTS bignum padding.
+fn raw_trace_elements(frames: &[TraceFrame]) -> Vec<RawWord> {
+    let mut elems = Vec::with_capacity(frames.len() + 1);
+    elems.push(RawWord::small(frames.len() as i64));
+    for &(mod_id, pc) in frames {
         let mod_id = mod_id.expect("a raw trace holds registered code only");
-        *slot = RawWord::small((i64::from(mod_id) << 32) | i64::from(pc));
+        elems.push(RawWord::small((i64::from(mod_id) << 32) | i64::from(pc)));
     }
     elems
 }
@@ -4054,16 +4017,34 @@ fn run_yielding_slices(
         return YieldedSlices::Done(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
     };
     let code_server = env.code_server;
+    let cur_mod = env.module;
     // Consulted afresh each slice, against the code loaded now.
     let active = |m: u32, f: u32, arity: u32| active_export(code_server, atoms, m, f, arity);
     let make_stub = |m: u32, f: u32, arity: u32| make_export_stub(code_server, atoms, m, f, arity);
     let local_funs = code_server.map(CodeServerFuns);
+    let lambda = |flags: u8, packed: u64| -> Option<LocalFunWireMeta> {
+        let code = local_fun_code(code_server, cur_mod, flags, packed)?;
+        let lam = code.lambdas().get((packed >> 32) as usize).copied()?;
+        Some(LocalFunWireMeta {
+            mod_atom: code.module(),
+            arity: lam.arity,
+            uniq: code.md5(),
+            index: lam.index,
+            old_index: lam.old_index as i32,
+            old_uniq: lam.old_uniq as i32,
+        })
+    };
+    let fun_encoder = TurnLocalFuns {
+        lambda,
+        creator: fun_info_init_pid(env),
+    };
     let live = dreamvm_core_bif::compat_v1_shim::LiveExports {
         active: &active,
         make_stub: &make_stub,
         local_funs: local_funs
             .as_ref()
             .map(|funs| funs as &dyn dreamvm_core_heap::etf_wire::LocalFunDecoder),
+        local_fun_encoder: Some(&fun_encoder),
     };
     loop {
         if *reds == 0 {
@@ -4228,42 +4209,22 @@ pub(crate) fn resume_parked_bif(
         trap_mfa: _,
         call_pc,
         is_tail,
-        charges_return,
+        charges_return: _,
         collect_first: _,
     } = env.cold_suspended.as_mut()?.parked_bif.take()?;
     let work = *work
         .downcast::<Box<dyn dreamvm_core_bif::compat_v1_shim::CoreYieldingBif>>()
         .expect("only core-exec parks a BIF call");
     let bif = Box::new(YieldingBif { work, args, roots });
-    let res = park_or_finish_yielding_bif(env, call_pc as usize, reds, mfa, is_tail, bif, kctx);
-    if !charges_return {
-        no_tail_return_charge(env, reds, call_pc as usize);
-    }
-    Some(res)
-}
-
-thread_local! {
-    /// Set when a BIF reached by a tail call returns to its caller's caller,
-    /// charging the calling function's `return`.
-    static TAIL_BIF_RETURNED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-}
-
-/// For a BIF reached through `apply`, a fun or an export: OTP enters it by
-/// `i_apply_only`, `i_call_fun_last` or the export, with no `return` of the
-/// caller's after it, so the return a tail call charged is refunded, and a
-/// call that parked again keeps that.
-fn no_tail_return_charge(env: &mut InterpTurnEnv<'_, '_>, reds: &mut u32, pc: usize) {
-    if TAIL_BIF_RETURNED.replace(false) {
-        *reds = reds.saturating_add(1);
-    }
-    if let Some(parked) = env
-        .cold_suspended
-        .as_mut()
-        .and_then(|c| c.parked_bif.as_mut())
-        .filter(|p| p.call_pc as usize == pc)
-    {
-        parked.charges_return = false;
-    }
+    Some(park_or_finish_yielding_bif(
+        env,
+        call_pc as usize,
+        reds,
+        mfa,
+        is_tail,
+        bif,
+        kctx,
+    ))
 }
 
 #[inline]
@@ -4276,10 +4237,6 @@ fn finish_bif_call_return(
     kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     if is_tail {
-        // OTP's loader expands a tail call to a BIF into the call, then the
-        // calling function's `return` (`ops.tab`), which charges a reduction.
-        *reds = reds.saturating_sub(1);
-        TAIL_BIF_RETURNED.set(true);
         let cur_depth = env.call_frames.len() as u32;
         if let Some(kc) = kctx
             && crate::trace_ops::has_pending_return_trace(env, cur_depth)
@@ -4426,20 +4383,9 @@ pub fn dispatch_mfa_dynamic_with_kernel<'code>(
     is_tail: bool,
     kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
-    // A BIF reached through a fun, `apply` or an export pays no entry reduction in OTP;
-    // only a direct `call_ext` to an ordinary BIF does. The BIF dispatch charges that
-    // entry, so refund it here.
-    if !records_calls(env) && pays_no_indirect_entry(env.atoms, mod_atom, fun_atom, arity) {
-        *reds = reds.saturating_add(1);
-    }
-    TAIL_BIF_RETURNED.set(false);
-    let res = dispatch_mfa_with_ic_kernel(
+    dispatch_mfa_with_ic_kernel(
         env, pc, reds, mod_atom, fun_atom, arity, is_tail, None, kctx,
-    );
-    if is_tail {
-        no_tail_return_charge(env, reds, pc);
-    }
-    res
+    )
 }
 
 /// Whether the process records its calls (`process_flag(save_calls, N)` with `N > 0`).
@@ -4463,62 +4409,17 @@ pub fn save_call(env: &mut InterpTurnEnv<'_, '_>, call: dreamvm_core_actor::Save
     }
 }
 
-/// Whether a call reaching `M:F/A` indirectly owes a refund of the entry reduction the
-/// BIF dispatch charges: true for an ordinary OTP BIF (`bif.tab`). Heavy BIFs (`hbif`)
-/// charge no entry anywhere, and `apply/2,3` is OTP's dispatch, not a BIF body.
-fn pays_no_indirect_entry(
-    atoms: Option<&AtomTable>,
-    mod_atom: u32,
-    fun_atom: u32,
-    arity: u8,
-) -> bool {
-    const NOT_ORDINARY: [(&str, &str, u8); 9] = [
-        ("erlang", "erase", 1),
-        ("erlang", "put", 2),
-        ("erlang", "process_info", 1),
-        ("erlang", "process_info", 2),
-        ("erlang", "hibernate", 3),
-        ("erts_internal", "garbage_collect", 1),
-        ("erts_internal", "check_process_code", 1),
-        ("erlang", "apply", 2),
-        ("erlang", "apply", 3),
-    ];
-    let Some(atoms) = atoms else {
-        return false;
-    };
-    atoms
-        .with_pair_str(mod_atom, fun_atom, |m, f| {
-            dreamvm_core_bif::canonical_bifs::is_canonical_bif(m, f, u32::from(arity))
-                && !NOT_ORDINARY.contains(&(m, f, arity))
-        })
-        .unwrap_or(false)
-}
-
-/// Whether a `call_ext` of `ext` enters its BIF as OTP's `call_light_bif` does,
-/// charging the BIF's reduction and scheduling out before its body when that ends
-/// the slice. OTP's loader gives `yield/0` and `hibernate/0` their own instructions,
-/// and a process recording its calls enters every BIF through its export.
+/// Temporary compatibility stub while `interp.rs` and `dreamvm-core-jit` remove
+/// their pre-body yield hooks in parallel.
+#[inline]
 pub fn stops_before_bif_body(
-    env: &InterpTurnEnv<'_, '_>,
-    ext: &dreamvm_core_code::ExtCallDesc,
+    _env: &InterpTurnEnv<'_, '_>,
+    _ext: &dreamvm_core_code::ExtCallDesc,
 ) -> bool {
-    !records_calls(env) && is_light_bif(env.atoms, ext.mod_atom, ext.fun_atom, ext.arity)
+    false
 }
 
-fn is_light_bif(atoms: Option<&AtomTable>, mod_atom: u32, fun_atom: u32, arity: u8) -> bool {
-    pays_no_indirect_entry(atoms, mod_atom, fun_atom, arity)
-        && atoms
-            .and_then(|a| {
-                a.with_pair_str(mod_atom, fun_atom, |m, f| {
-                    !matches!((m, f, arity), ("erlang", "yield" | "hibernate", 0))
-                })
-            })
-            .unwrap_or(false)
-}
-
-/// The BIF a process stopped at `pc` is about to enter: a light BIF call or
-/// `send` that scheduled out before the body, or whose call is re-run after a
-/// trap. OTP reports that BIF as the process's current function (`rp->current`).
+/// The BIF a process stopped at `pc` is about to enter.
 pub(crate) fn bif_call_at(
     module: &CodeModule,
     pc: u32,
@@ -4534,9 +4435,11 @@ pub(crate) fn bif_call_at(
         return None;
     }
     let ext = module.ext_calls.get(insn.imm_u32() as usize)?;
-    (is_ext_call_native_bif(module, ext, atoms, code_server)
-        && is_light_bif(atoms, ext.mod_atom, ext.fun_atom, ext.arity))
-    .then_some((ext.mod_atom, ext.fun_atom, ext.arity))
+    is_ext_call_native_bif(module, ext, atoms, code_server).then_some((
+        ext.mod_atom,
+        ext.fun_atom,
+        ext.arity,
+    ))
 }
 
 /// Dispatches an external `M:F/A` call with optional `16 B` `BifIC` inline cache.
@@ -4753,13 +4656,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     let arity_u = arity as usize;
-    // A process recording its calls (`process_flag(save_calls, N)`) enters every
-    // ordinary BIF through its export, which charges no entry reduction, even from a
-    // direct `call_ext`.
     if records_calls(env) {
-        if pays_no_indirect_entry(env.atoms, mod_atom, fun_atom, arity) {
-            *reds = reds.saturating_add(1);
-        }
         // Every call through an export is recorded, except `apply/2,3`, which the
         // loader turns into `apply` instructions that record only their target.
         let is_apply = (arity == 2 || arity == 3)
@@ -5134,7 +5031,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return raise_beam_error(env, pc, *reds, ATOM_EXIT, reason).map(Some);
             }
             ("put", 2) => {
-                // A heavy BIF (`hbif`): no entry reduction.
+                *reds = reds.saturating_sub(1);
                 let old = pdict_put(env, env.regs[0], env.regs[1]);
                 return finish_bif_call_return(env, pc, reds, old, is_tail, kctx);
             }
@@ -5164,7 +5061,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return finish_bif_call_return(env, pc, reds, all, is_tail, kctx);
             }
             ("erase", 1) => {
-                // A heavy BIF (`hbif`): no entry reduction.
+                *reds = reds.saturating_sub(1);
                 let v = pdict_erase_one(env, env.regs[0]);
                 return finish_bif_call_return(env, pc, reds, v, is_tail, kctx);
             }
@@ -8491,29 +8388,21 @@ fn eval_external_size(
         .ok_or((BifErr::SystemLimit, RawWord::nil()))
 }
 
-/// `erlang:term_to_iovec/1,2`: the encoding as a list of binaries
-/// (`external.c`, `term_to_iovec_2`).
-///
-/// A byte-aligned off-heap binary of more than 64 bytes is an element of its
-/// own: the source term itself, so the iovec shares its backing. Everything
-/// else is copied into one buffer that the remaining elements are windows of.
-/// A `local` encoding keeps its 6-byte prefix (`131, 121, Hash`) as the first
-/// element. A compressed encoding is a single element.
-fn eval_term_to_iovec(
-    env: &mut InterpTurnEnv<'_, '_>,
-    atoms: &AtomTable,
-    arity: u8,
-    args_raw: &[RawWord],
-) -> Result<RawWord, (BifErr, RawWord)> {
+/// Inline byte threshold for single-pass `term_to_binary` / `term_to_iovec` (`128 KiB`).
+const T2B_INLINE_BYTES: usize = 131_072;
+/// Inline node threshold for single-pass `term_to_binary` / `term_to_iovec`.
+const T2B_INLINE_NODES: usize = 32_768;
+
+/// Materializes a finished [`CoreIovecEncoding`] as an iolist of binaries on `heap`.
+fn materialize_iovec_in_heap(
+    heap: &mut dreamvm_core_heap::region::HeapMut<'_>,
+    encoding: &dreamvm_etf::core_wire::CoreIovecEncoding,
+) -> RawWord {
     use dreamvm_core_heap::binary::{
         alloc_binary_raw, alloc_shared_refc_bin_raw, alloc_sub_bin_raw,
     };
 
-    let encoding = encode_term_bytes(env, atoms, arity, args_raw, false, true)?;
     let bytes = &encoding.bytes;
-
-    // `(start, end)` of the copied stretches, with the referenced sources
-    // between them, in order.
     enum Piece {
         Copy(usize, usize),
         Reference(RawWord),
@@ -8545,129 +8434,303 @@ fn eval_term_to_iovec(
         .copied()
         .collect();
 
-    let built = env.heap.with_heap_mut(|heap| {
-        // One off-heap buffer, of any size, backs every copied element, as in OTP.
-        let backing = (!copied.is_empty()).then(|| {
-            alloc_shared_refc_bin_raw(
-                heap,
-                std::sync::Arc::new(dreamvm_core_heap::region::alloc_tracked_bin_box(&copied)),
-            )
-        });
-        let mut elements = Vec::with_capacity(pieces.len());
-        let mut offset = 0;
-        for piece in &pieces {
-            elements.push(match piece {
-                Piece::Reference(source) => *source,
-                Piece::Copy(start, end) => {
-                    let len = end - start;
-                    let word = match backing {
-                        Some(backing) => {
-                            alloc_sub_bin_raw(heap, 0, 0, backing, offset, len).unwrap_or(backing)
-                        }
-                        None => alloc_binary_raw(heap, &bytes[*start..*end]),
-                    };
-                    offset += len;
-                    word
-                }
-            });
-        }
-        let mut list = RawWord::nil();
-        for element in elements.into_iter().rev() {
-            list = heap.alloc_cons(element, list);
-        }
-        list
+    let backing = (!copied.is_empty()).then(|| {
+        alloc_shared_refc_bin_raw(
+            heap,
+            std::sync::Arc::new(dreamvm_core_heap::region::alloc_tracked_bin_box(&copied)),
+        )
     });
-    let Some((mut list, overflow)) = built else {
-        return Err((BifErr::BadArg, RawWord::nil()));
-    };
-    if let Some(overflow) = overflow {
-        env.saved_words.push(list);
-        gc_turn_roots(env, Some(&overflow), 0);
-        list = env.saved_words.pop().unwrap_or(list);
+    let mut elements = Vec::with_capacity(pieces.len());
+    let mut offset = 0;
+    for piece in &pieces {
+        elements.push(match piece {
+            Piece::Reference(source) => *source,
+            Piece::Copy(start, end) => {
+                let len = end - start;
+                let word = match backing {
+                    Some(backing) => {
+                        alloc_sub_bin_raw(heap, 0, 0, backing, offset, len).unwrap_or(backing)
+                    }
+                    None => alloc_binary_raw(heap, &bytes[*start..*end]),
+                };
+                offset += len;
+                word
+            }
+        });
     }
-    Ok(list)
+    let mut list = RawWord::nil();
+    for element in elements.into_iter().rev() {
+        list = heap.alloc_cons(element, list);
+    }
+    list
 }
 
-/// `term_to_binary/1,2`'s binary, and whether OTP builds it in one go: an
-/// encoding of at most `ERL_ONHEAP_BINARY_LIMIT` (64) bytes before compression
-/// (`erts_term_to_binary_simple`).
-fn eval_term_to_binary_with_funs(
+/// Genuine mid-stream resumable continuation for large (`> 128 KiB` / `> 32K` nodes)
+/// `erlang:term_to_binary/1,2` and `erlang:term_to_iovec/1,2` calls.
+struct YieldingTermToBinary {
+    encoder: Option<dreamvm_etf::core_wire::CoreTermEncoder>,
+    iovec: bool,
+    nodes: std::sync::Arc<dreamvm_core_word::NodeIdentityTable>,
+    local_id: dreamvm_core_heap::etf_wire::VmIdentity,
+}
+
+impl dreamvm_core_bif::compat_v1_shim::CoreYieldingBif for YieldingTermToBinary {
+    fn step(
+        &mut self,
+        ctx: &mut dreamvm_core_bif::BifCtx<'_>,
+        atoms: &AtomTable,
+        resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
+        roots: &mut dreamvm_core_heap::ProcWordVec,
+        reductions_budget: u32,
+    ) -> dreamvm_core_bif::compat_v1_shim::CoreYieldStep {
+        let _ = (ctx, atoms, resources, roots, reductions_budget);
+        dreamvm_core_bif::compat_v1_shim::CoreYieldStep::Failed {
+            err: BifErr::BadArg,
+            culprit: RawWord::nil(),
+            reductions: 1,
+        }
+    }
+
+    fn step_with_exports(
+        &mut self,
+        ctx: &mut dreamvm_core_bif::BifCtx<'_>,
+        atoms: &AtomTable,
+        _resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
+        roots: &mut dreamvm_core_heap::ProcWordVec,
+        reductions_budget: u32,
+        exports: dreamvm_core_bif::compat_v1_shim::LiveExports<'_>,
+    ) -> dreamvm_core_bif::compat_v1_shim::CoreYieldStep {
+        use dreamvm_core_bif::compat_v1_shim::CoreYieldStep;
+        use dreamvm_etf::core_wire::{CoreEncodeStep, CoreEtfErr};
+
+        let Some(enc) = self.encoder.as_mut() else {
+            return CoreYieldStep::Failed {
+                err: BifErr::BadArg,
+                culprit: RawWord::nil(),
+                reductions: 1,
+            };
+        };
+        enc.sync_roots_from(roots);
+        let max_bytes = (reductions_budget.max(1) as usize).saturating_mul(256);
+        let max_nodes = (reductions_budget.max(1) as usize).saturating_mul(64);
+        let step_res = {
+            let read = dreamvm_core_heap::region::TurnRead::new(
+                [
+                    &ctx.heap.young[..ctx.heap.young_top],
+                    &*ctx.heap.old,
+                    ctx.heap.lit,
+                    &[],
+                ],
+                ctx.heap.bins,
+            );
+            let etf_ctx = dreamvm_core_heap::etf_wire::EtfContext {
+                atoms,
+                nodes: &self.nodes,
+                local_id: &self.local_id,
+                cold_table: None,
+            };
+            enc.step_chunk(
+                &read,
+                etf_ctx,
+                exports.local_fun_encoder,
+                max_bytes,
+                max_nodes,
+            )
+        };
+        match step_res {
+            Ok((CoreEncodeStep::Paused, _, _)) => {
+                enc.sync_roots_to(roots);
+                CoreYieldStep::BudgetExhausted {
+                    reductions: reductions_budget,
+                }
+            }
+            Ok((CoreEncodeStep::Done, bytes_delta, nodes_delta)) => {
+                let reds =
+                    u32::try_from((bytes_delta >> 8).max(nodes_delta >> 6)).unwrap_or(u32::MAX);
+                let Some(enc) = self.encoder.take() else {
+                    return CoreYieldStep::Failed {
+                        err: BifErr::BadArg,
+                        culprit: RawWord::nil(),
+                        reductions: 1,
+                    };
+                };
+                match enc.finish() {
+                    Ok(encoding) => {
+                        let result = if self.iovec {
+                            materialize_iovec_in_heap(&mut ctx.heap, &encoding)
+                        } else {
+                            dreamvm_core_heap::binary::alloc_binary_raw(
+                                &mut ctx.heap,
+                                &encoding.bytes,
+                            )
+                        };
+                        CoreYieldStep::Complete {
+                            result,
+                            reductions: reds,
+                        }
+                    }
+                    Err(CoreEtfErr::SystemLimit) => CoreYieldStep::Failed {
+                        err: BifErr::SystemLimit,
+                        culprit: RawWord::nil(),
+                        reductions: reds.max(1),
+                    },
+                    Err(_) => CoreYieldStep::Failed {
+                        err: BifErr::BadArg,
+                        culprit: RawWord::nil(),
+                        reductions: reds.max(1),
+                    },
+                }
+            }
+            Err(CoreEtfErr::SystemLimit) => CoreYieldStep::Failed {
+                err: BifErr::SystemLimit,
+                culprit: RawWord::nil(),
+                reductions: 1,
+            },
+            Err(_) => CoreYieldStep::Failed {
+                err: BifErr::BadArg,
+                culprit: RawWord::nil(),
+                reductions: 1,
+            },
+        }
+    }
+}
+
+/// Single-pass `erlang:term_to_binary/1,2` and `erlang:term_to_iovec/1,2`.
+///
+/// Terms finishing within `128 KiB` / `32,768` nodes complete inline in Slice 0
+/// with zero continuation allocation and charge `encoded_bytes >> 8` reductions.
+/// Larger terms suspend the live [`dreamvm_etf::core_wire::CoreTermEncoder`]
+/// workstack across turns, reporting the real public MFA.
+fn eval_term_to_binary_or_iovec(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     arity: u8,
     args_raw: &[RawWord],
-) -> Result<(RawWord, bool), (BifErr, RawWord)> {
-    let bytes = encode_term_bytes(env, atoms, arity, args_raw, false, false)?.bytes;
-    let uncompressed = match bytes.get(1..6) {
-        Some([dreamvm_etf::core_wire::TAG_COMPRESSED, len @ ..]) => {
-            1 + u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize
-        }
-        _ => bytes.len(),
-    };
-    let simple = uncompressed <= 64;
-    let (mut val, overflow) = env
-        .heap
-        .with_heap_mut(|h| dreamvm_core_heap::binary::alloc_binary_raw(h, &bytes))
-        .ok_or((BifErr::BadArg, RawWord::nil()))?;
-    if let Some(ov) = overflow {
-        env.saved_words.push(val);
-        gc_turn_roots(env, Some(&ov), 0);
-        val = env.saved_words.pop().unwrap_or(val);
-    }
-    Ok((val, simple))
-}
-
-/// OTP's `term_to_binary` work units per reduction (`TERM_TO_BINARY_LOOP_FACTOR`).
-const T2B_UNITS_PER_REDUCTION: u64 = 32;
-
-/// The most reductions an encoding bills in the call before it continues as
-/// a parked call that pays them across the caller's turns.
-const T2B_INLINE_REDUCTIONS: u64 = 64;
-
-/// Bills an encoding that produced `result` from `units` of work
-/// ([`dreamvm_etf::core_wire::term_to_binary_units`]) as OTP's
-/// `erts_term_to_binary_int` does: two reductions for a `simple` one, and
-/// otherwise one plus the units at 32 a reduction, paid in slices parked in
-/// `erts_internal:term_to_binary_trap/1` when that is large. A call that
-/// trapped returns through `erlang:bif_return_trap/2` when a collection is
-/// due (`gc_due`), as `term_to_binary_trap_1` does when the result overruns
-/// the binary virtual heap.
-fn bill_term_to_binary(
-    args_raw: &[RawWord],
-    result: RawWord,
-    units: u64,
-    simple: bool,
-    gc_due: bool,
+    iovec: bool,
 ) -> Result<RawWord, CoreBifFailure> {
-    if simple {
-        dreamvm_core_bif::registry::charge_reductions(2);
-        return Ok(result);
-    }
-    if units <= T2B_INLINE_REDUCTIONS * T2B_UNITS_PER_REDUCTION {
-        let reductions = u32::try_from(units / T2B_UNITS_PER_REDUCTION).unwrap_or(u32::MAX);
-        dreamvm_core_bif::registry::charge_reductions(1 + reductions);
-        return Ok(result);
-    }
-    let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
-        args_raw.len(),
-        dreamvm_core_heap::OriginAlloc::new(),
-    );
-    args.extend_from_slice(args_raw);
-    let mut roots =
-        dreamvm_core_heap::ProcWordVec::with_capacity_in(1, dreamvm_core_heap::OriginAlloc::new());
-    roots.push(result);
-    Err(CoreBifFailure::Yield(Box::new(YieldingBif {
-        work: Box::new(
-            dreamvm_core_bif::yielding_paid::PaidWork::owing(
-                units,
-                T2B_UNITS_PER_REDUCTION,
-                Some(("erts_internal", "term_to_binary_trap", 1)),
-            )
-            .yielding_return(gc_due),
+    use dreamvm_etf::core_wire::{CoreEncodeStep, CoreEtfErr, CoreTermEncoder};
+
+    let map_err = |err: CoreEtfErr| match err {
+        CoreEtfErr::SystemLimit => CoreBifFailure::Fast(BifErr::SystemLimit, RawWord::nil()),
+        _ => CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil()),
+    };
+
+    let cur_mod = env.module;
+    let cs_opt = env.code_server;
+    let (nodes, mut local_vm_id) = match cs_opt {
+        Some(cs) => (std::sync::Arc::clone(&cs.nodes), cs.local_vm_identity()),
+        None => (
+            std::sync::Arc::new(dreamvm_core_word::NodeIdentityTable::new()),
+            dreamvm_core_heap::etf_wire::VmIdentity::new(atoms, "nonode@nohost", 0),
         ),
-        args,
-        roots,
-    })))
+    };
+    if local_vm_id.node_atom_id == 0 {
+        local_vm_id.node_atom_id = atoms.intern(&local_vm_id.node_name);
+    }
+    let local_seed = dreamvm_etf::core_wire::local_hash_seed(local_vm_id.creation);
+    let term = args_raw.first().copied().unwrap_or(RawWord::nil());
+    let opts = if arity == 2 {
+        let opts_w = args_raw.get(1).copied().unwrap_or(RawWord::nil());
+        let Some(parsed) = parse_core_term_to_binary_opts(env.heap, atoms, opts_w, local_seed)
+        else {
+            return Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil()));
+        };
+        parsed
+    } else {
+        dreamvm_etf::core_wire::CoreTermToBinaryOpts {
+            local_hash_seed: local_seed,
+            ..dreamvm_etf::core_wire::CoreTermToBinaryOpts::default()
+        }
+    };
+
+    let mut encoder = CoreTermEncoder::new(term, opts, iovec).map_err(map_err)?;
+    let lambda = |flags: u8, packed: u64| -> Option<LocalFunWireMeta> {
+        let code = local_fun_code(cs_opt, cur_mod, flags, packed)?;
+        let lam = code.lambdas().get((packed >> 32) as usize).copied()?;
+        Some(LocalFunWireMeta {
+            mod_atom: code.module(),
+            arity: lam.arity,
+            uniq: code.md5(),
+            index: lam.index,
+            old_index: lam.old_index as i32,
+            old_uniq: lam.old_uniq as i32,
+        })
+    };
+    let resolver = TurnLocalFuns {
+        lambda,
+        creator: fun_info_init_pid(env),
+    };
+
+    let step_res = env.heap.with_turn_read(term, |read, _| {
+        let etf_ctx = dreamvm_core_heap::etf_wire::EtfContext {
+            atoms,
+            nodes: &nodes,
+            local_id: &local_vm_id,
+            cold_table: None,
+        };
+        encoder.step_chunk(
+            read,
+            etf_ctx,
+            Some(&resolver),
+            T2B_INLINE_BYTES,
+            T2B_INLINE_NODES,
+        )
+    });
+    let (step, bytes_delta, nodes_delta) = match step_res {
+        Some(Ok(tuple)) => tuple,
+        Some(Err(err)) => return Err(map_err(err)),
+        None => return Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())),
+    };
+
+    match step {
+        CoreEncodeStep::Done => {
+            let encoding = encoder.finish().map_err(map_err)?;
+            let extra = u32::try_from(encoding.bytes.len() >> 8).unwrap_or(u32::MAX);
+            if extra > 0 {
+                dreamvm_core_bif::registry::charge_reductions(1u32.saturating_add(extra));
+            }
+            let built = env.heap.with_heap_mut(|h| {
+                if iovec {
+                    materialize_iovec_in_heap(h, &encoding)
+                } else {
+                    dreamvm_core_heap::binary::alloc_binary_raw(h, &encoding.bytes)
+                }
+            });
+            let Some((mut val, overflow)) = built else {
+                return Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil()));
+            };
+            if let Some(ov) = overflow {
+                env.saved_words.push(val);
+                gc_turn_roots(env, Some(&ov), 0);
+                val = env.saved_words.pop().unwrap_or(val);
+            }
+            Ok(val)
+        }
+        CoreEncodeStep::Paused => {
+            let extra = u32::try_from((bytes_delta >> 8).max(nodes_delta >> 6)).unwrap_or(u32::MAX);
+            if extra > 0 {
+                dreamvm_core_bif::registry::charge_reductions(1u32.saturating_add(extra));
+            }
+            let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
+                args_raw.len(),
+                dreamvm_core_heap::OriginAlloc::new(),
+            );
+            args.extend_from_slice(args_raw);
+            let mut roots =
+                dreamvm_core_heap::ProcWordVec::new_in(dreamvm_core_heap::OriginAlloc::new());
+            encoder.sync_roots_to(&mut roots);
+            Err(CoreBifFailure::Yield(Box::new(YieldingBif {
+                work: Box::new(YieldingTermToBinary {
+                    encoder: Some(encoder),
+                    iovec,
+                    nodes,
+                    local_id: local_vm_id,
+                }),
+                args,
+                roots,
+            })))
+        }
+    }
 }
 
 /// Decodes a fun of a known module generation as that generation's local fun, so
@@ -8772,9 +8835,7 @@ fn eval_binary_to_term_core(
     };
     let prepared = dreamvm_etf::core_wire::prepare_binary_to_term(&bytes, atoms, opts)
         .map_err(|e| fail(&e))?;
-    if prepared.units + yielding_b2t::decode_units_bound(prepared.v131.len())
-        > yielding_b2t::INLINE_DECODE_UNITS
-    {
+    if prepared.v131.len() > yielding_b2t::INLINE_DECODE_BYTES {
         let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
             args_raw.len(),
             dreamvm_core_heap::OriginAlloc::new(),
@@ -8824,8 +8885,11 @@ fn eval_binary_to_term_core(
             )
         })
         .ok_or_else(bad_arg)?;
-    if let Ok((_, units)) = &decoded_res {
-        dreamvm_core_bif::registry::charge_reductions(1 + yielding_b2t::decode_reductions(*units));
+    if decoded_res.is_ok() {
+        let extra = u32::try_from(prepared.v131.len() >> 8).unwrap_or(u32::MAX);
+        if extra > 0 {
+            dreamvm_core_bif::registry::charge_reductions(1u32.saturating_add(extra));
+        }
     }
     match decoded_res {
         Ok((dec, _)) => {

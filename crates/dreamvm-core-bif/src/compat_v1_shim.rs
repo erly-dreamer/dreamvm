@@ -415,11 +415,7 @@ pub enum CoreYieldStep {
     BudgetExhausted {
         reductions: u32,
     },
-    /// The call gives up the rest of the turn without billing it, and its
-    /// next slice goes on in the trap export the BIF names: OTP's
-    /// `ERTS_VBUMP_ALL_REDS` in `ERTS_BIF_YIELD*`, and in
-    /// `ERTS_BIF_YIELD_RETURN` before `erlang:bif_return_trap/2` returns the
-    /// result.
+    /// The call gives up the rest of the turn without billing it.
     GiveUp {
         reductions: u32,
     },
@@ -457,6 +453,8 @@ pub struct LiveExports<'a> {
     pub make_stub: &'a dyn Fn(u32, u32, u32),
     /// Resolves a decoded fun of a loaded module generation to that local fun.
     pub local_funs: Option<&'a dyn dreamvm_core_heap::etf_wire::LocalFunDecoder>,
+    /// Resolves a local BEAM closure to its wire metadata when encoding ETF.
+    pub local_fun_encoder: Option<&'a dyn dreamvm_core_heap::etf_wire::LocalFunEncoder>,
 }
 
 pub trait CoreYieldingBif: Send + 'static {

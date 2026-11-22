@@ -1,13 +1,8 @@
-//! BIFs over iodata that work in slices across the caller's turns, as OTP's
-//! yielding iolist engine does (`erl_iolist.c`).
+//! Cooperative chunked `iolist_to_binary/1`, `list_to_binary/1`, and streaming
+//! checksum BIFs over large iodata inputs.
 //!
-//! [`IoWalk`] steps through an iolist exactly as OTP's `generic_iolist_size`
-//! and `generic_iolist_copy` do, counting the same yield units: one for each
-//! list cell, one for each list end, and one for every 32 bytes a binary
-//! copies; eight units are a reduction. A walk that runs out of units stops
-//! where OTP would and resumes there, so a large argument gives up the turn
-//! and bills OTP's reductions. The walk's position lives in the call's
-//! rooted words.
+//! Inputs up to `16_384` list cells / `64 KiB` run inline; larger inputs yield
+//! across turns and report their real public BIF MFA.
 
 use dreamvm_core_heap::binary::{BinView, alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
@@ -21,11 +16,17 @@ use dreamvm_core_word::{
 use crate::compat_v1_shim::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
 use crate::{BifCtx, BifErr, BifRet};
 
-/// OTP's iolist yield units per reduction (`ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED`).
-pub const IOLIST_UNITS_PER_RED: u64 = 8;
-
-/// Bytes a binary copies per yield unit (`ERTS_IOLIST_COPY_BITS_PER_YIELD_COUNT`).
-const COPY_BYTES_PER_UNIT: usize = 32;
+/// Iolist work units per reduction (`>> 4`).
+const IOLIST_UNITS_PER_RED_SHIFT: u32 = 4;
+pub const IOLIST_UNITS_PER_RED: u64 = 1 << IOLIST_UNITS_PER_RED_SHIFT;
+/// Bytes copied per iolist work unit (`>> 5`).
+const COPY_BYTES_PER_UNIT_SHIFT: u32 = 5;
+const COPY_BYTES_PER_UNIT: usize = 1 << COPY_BYTES_PER_UNIT_SHIFT;
+/// Maximum units walked inline (`16_384` cells / `~512 KiB` copy units, capped at `64 KiB` bytes).
+const INLINE_IOLIST_UNITS: u64 = 16_384;
+const INLINE_IOLIST_BYTES: usize = 65_536;
+/// Maximum checksum bytes processed inline (`64 KiB`).
+const INLINE_CHECKSUM_BYTES: usize = 65_536;
 
 /// What a walk meets in an iolist.
 enum Item<'a> {
@@ -37,7 +38,7 @@ enum Item<'a> {
 pub enum Walked {
     /// The whole iolist was visited.
     Done,
-    /// The slice's units ran out; the walk resumes where it stopped.
+    /// The slice's budget ran out; the walk resumes where it stopped.
     Paused,
     /// The term is not iodata.
     NotIodata,
@@ -63,7 +64,7 @@ fn is_bitstring(heap: &HeapMut<'_>, w: RawWord) -> bool {
 }
 
 /// The bytes of the bitstring `w` when it is a whole number of bytes, at any
-/// bit offset, as OTP reads iodata (`ERTS_GET_BITSTRING`); `Err` otherwise.
+/// bit offset; `Err` otherwise.
 fn bitstring_bytes<'r>(
     r: &'r TurnRead<'r, '_>,
     heap: &HeapMut<'_>,
@@ -84,15 +85,11 @@ pub fn is_whole_byte_bitstring(heap: &HeapMut<'_>, w: RawWord) -> bool {
     is_bitstring(heap, w) && bitstring_bytes(&read(heap), heap, w).is_ok()
 }
 
-/// A resumable walk over an iolist rooted at `roots[base]`; the lists still
-/// to finish are stacked on the roots after it.
+/// A resumable walk over an iolist rooted at `roots[base]`; enclosing list
+/// tails live in `roots[base + 1..]`.
 pub struct IoWalk {
     base: usize,
-    /// Bytes of the bitstring at `roots[base]` already visited, when a copy
-    /// stopped inside it.
     partial: Option<usize>,
-    /// Whether binaries are visited as bytes to copy (OTP's copy pass) or
-    /// only measured (its size pass).
     copying: bool,
 }
 
@@ -107,10 +104,7 @@ impl IoWalk {
         }
     }
 
-    /// Walks the next `max` bytes of iodata, handing them to `sink` in runs,
-    /// as OTP's `do_chksum` does: list cells cost nothing, and a binary is
-    /// taken in part when the bytes run out. Returns why it stopped and the
-    /// bytes it took.
+    /// Walks up to `max` bytes of iodata, feeding contiguous runs into `sink`.
     pub fn walk_bytes(
         &mut self,
         heap: &HeapMut<'_>,
@@ -120,7 +114,8 @@ impl IoWalk {
     ) -> (Walked, usize) {
         let r = read(heap);
         let mut left = max;
-        let mut run: Vec<u8> = Vec::new();
+        let mut run = [0u8; 4096];
+        let mut run_len = 0usize;
         let mut obj = roots[self.base];
         let outcome = 'walk: loop {
             while obj.tag() == TAG_CONS {
@@ -135,15 +130,22 @@ impl IoWalk {
                     if left == 0 {
                         break 'walk Walked::Paused;
                     }
-                    run.push(b);
+                    run[run_len] = b;
+                    run_len += 1;
                     left -= 1;
+                    if run_len == run.len() {
+                        sink(&run[..run_len]);
+                        run_len = 0;
+                    }
                 } else if head.tag() == TAG_CONS {
                     roots.push(tail);
                     obj = head;
                     continue;
                 } else if !head.is_nil() {
-                    sink(&run);
-                    run.clear();
+                    if run_len > 0 {
+                        sink(&run[..run_len]);
+                        run_len = 0;
+                    }
                     match self.take_bytes(&r, heap, head, &mut left, &mut sink) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -156,8 +158,10 @@ impl IoWalk {
                 }
                 obj = tail;
             }
-            sink(&run);
-            run.clear();
+            if run_len > 0 {
+                sink(&run[..run_len]);
+                run_len = 0;
+            }
             if !obj.is_nil() {
                 match self.take_bytes(&r, heap, obj, &mut left, &mut sink) {
                     Ok(true) => {}
@@ -170,7 +174,9 @@ impl IoWalk {
             }
             obj = roots.pop().unwrap_or(RawWord::nil());
         };
-        sink(&run);
+        if run_len > 0 {
+            sink(&run[..run_len]);
+        }
         roots[self.base] = obj;
         (outcome, max - left)
     }
@@ -203,8 +209,7 @@ impl IoWalk {
         Ok(true)
     }
 
-    /// Walks up to `units` yield units, handing bytes to `sink`; returns why
-    /// it stopped and the units it spent.
+    /// Walks up to `units` work units, handing bytes to `sink`.
     fn walk(
         &mut self,
         heap: &HeapMut<'_>,
@@ -216,7 +221,6 @@ impl IoWalk {
         let mut obj = roots[self.base];
         let r = read(heap);
         let outcome = 'walk: loop {
-            // `L_start`: the cells of one list.
             while obj.tag() == TAG_CONS {
                 left -= 1;
                 if left <= 0 {
@@ -239,7 +243,6 @@ impl IoWalk {
                     match self.bitstring(&r, heap, head, &mut left, &mut sink) {
                         Ok(true) => {}
                         Ok(false) => {
-                            // Resume inside `head`, then the rest of this list.
                             roots.push(tail);
                             obj = head;
                             break 'walk Walked::Paused;
@@ -249,7 +252,6 @@ impl IoWalk {
                 }
                 obj = tail;
             }
-            // The list's end, or a resumed bitstring.
             left -= 1;
             if left <= 0 {
                 break 'walk Walked::Paused;
@@ -271,8 +273,6 @@ impl IoWalk {
         (outcome, spent)
     }
 
-    /// Visits the bitstring `w`: measures it, or copies the rest of it as far
-    /// as `left` units allow. `Ok(false)` when the copy stopped inside it.
     fn bitstring(
         &mut self,
         r: &TurnRead<'_, '_>,
@@ -302,43 +302,27 @@ impl IoWalk {
             return Ok(false);
         }
         sink(Item::Bytes(rest));
-        *left -= (rest.len() / COPY_BYTES_PER_UNIT) as i64;
+        *left -= (rest.len() >> COPY_BYTES_PER_UNIT_SHIFT) as i64;
         Ok(true)
     }
 }
 
-/// Reductions for `units` yield units of one slice (`(yc - 1) / 8 + 1`).
+#[inline]
 fn slice_reductions(units: u64) -> u32 {
-    u32::try_from(units.saturating_sub(1) / IOLIST_UNITS_PER_RED + 1).unwrap_or(u32::MAX)
+    u32::try_from(units >> IOLIST_UNITS_PER_RED_SHIFT).unwrap_or(u32::MAX)
 }
 
-/// `iolist_to_binary/1` or `list_to_binary/1` of a list: OTP's size pass,
-/// then its copy pass into a buffer of that size, then the binary.
+/// Chunked `iolist_to_binary/1` or `list_to_binary/1` continuation.
 pub struct IolistToBinary {
     walk: IoWalk,
-    size: usize,
-    sized: bool,
     buffer: Vec<u8>,
 }
 
-const ARG: usize = 0;
-const WALK: usize = 1;
+const WALK: usize = 0;
 
 impl IolistToBinary {
-    /// Continues building the binary of the iolist `list` in slices.
-    pub fn start<'call>(list: RawWord) -> BifRet<'call> {
-        let mut roots = ProcWordVec::with_capacity_in(4, OriginAlloc::new());
-        roots.push(list);
-        roots.push(list);
-        yield_core_bif(
-            Box::new(Self {
-                walk: IoWalk::new(WALK, false),
-                size: 0,
-                sized: false,
-                buffer: Vec::new(),
-            }),
-            roots,
-        )
+    fn resume<'call>(walk: IoWalk, buffer: Vec<u8>, roots: ProcWordVec) -> BifRet<'call> {
+        yield_core_bif(Box::new(Self { walk, buffer }), roots)
     }
 }
 
@@ -351,55 +335,33 @@ impl CoreYieldingBif for IolistToBinary {
         roots: &mut ProcWordVec,
         reductions_budget: u32,
     ) -> CoreYieldStep {
-        let units = u64::from(reductions_budget) * IOLIST_UNITS_PER_RED;
-        let size = &mut self.size;
+        let units = u64::from(reductions_budget.max(1)) << IOLIST_UNITS_PER_RED_SHIFT;
         let buffer = &mut self.buffer;
-        let (walked, spent) = if self.sized {
-            self.walk.walk(&ctx.heap, roots, units, |item| match item {
-                Item::Byte(b) => buffer.push(b),
-                Item::Bytes(bs) => buffer.extend_from_slice(bs),
-            })
-        } else {
-            self.walk.walk(&ctx.heap, roots, units, |item| match item {
-                Item::Byte(_) => *size += 1,
-                Item::Bytes(bs) => *size += bs.len(),
-            })
-        };
+        let (walked, spent) = self.walk.walk(&ctx.heap, roots, units, |item| match item {
+            Item::Byte(b) => buffer.push(b),
+            Item::Bytes(bs) => buffer.extend_from_slice(bs),
+        });
         let reductions = slice_reductions(spent);
         match walked {
             Walked::NotIodata => CoreYieldStep::Failed {
                 err: BifErr::BadArg,
                 culprit: RawWord::nil(),
-                reductions,
+                reductions: reductions.max(1),
             },
-            Walked::Paused => CoreYieldStep::BudgetExhausted { reductions },
-            Walked::Done if !self.sized => {
-                self.sized = true;
-                self.buffer = Vec::with_capacity(self.size);
-                self.walk = IoWalk::new(WALK, true);
-                roots[WALK] = roots[ARG];
-                CoreYieldStep::Yielded { reductions }
-            }
+            Walked::Paused => CoreYieldStep::BudgetExhausted {
+                reductions: reductions_budget,
+            },
             Walked::Done => CoreYieldStep::Complete {
                 result: alloc_binary_raw(&mut ctx.heap, &self.buffer),
                 reductions,
             },
         }
     }
-
-    fn trap_mfa(&self) -> Option<crate::compat_v1_shim::TrapMfa> {
-        Some(("erts_internal", "list_to_bitstring_continue", 1))
-    }
 }
 
-/// Yield units a call may walk in its own turn before it hands the work to
-/// a continuation: a small iolist is built in place, as OTP builds it in the
-/// call when its reductions suffice.
-const INLINE_UNITS: u64 = 64 * IOLIST_UNITS_PER_RED;
-
-/// `iolist_to_binary/1` or `list_to_binary/1` of the list `list`, billed
-/// as OTP's size and copy passes are; a list too large for one call
-/// continues in slices.
+/// `iolist_to_binary/1` or `list_to_binary/1` over `list`: single-pass inline
+/// copy up to `16_384` units / `64 KiB`, resuming cooperatively only when
+/// larger.
 pub fn list_to_binary<'call>(ctx: &mut BifCtx<'call>, list: RawWord) -> BifRet<'call> {
     if list.is_nil() {
         return BifRet::ok(crate::BifVal::from_raw_unchecked_call(alloc_binary_raw(
@@ -407,7 +369,6 @@ pub fn list_to_binary<'call>(ctx: &mut BifCtx<'call>, list: RawWord) -> BifRet<'
             &[],
         )));
     }
-    // OTP returns the binary of a one-binary list itself (`list_to_bitstring_bif`).
     if let Some(&[head, tail]) = ctx
         .heap
         .object_tail(list, TAG_CONS)
@@ -422,55 +383,38 @@ pub fn list_to_binary<'call>(ctx: &mut BifCtx<'call>, list: RawWord) -> BifRet<'
     }
     let mut roots = ProcWordVec::with_capacity_in(4, OriginAlloc::new());
     roots.push(list);
-    let mut size = 0usize;
-    let mut walk = IoWalk::new(0, false);
-    let (sized, size_units) = walk.walk(&ctx.heap, &mut roots, INLINE_UNITS, |item| match item {
-        Item::Byte(_) => size += 1,
-        Item::Bytes(bs) => size += bs.len(),
-    });
-    match sized {
-        Walked::NotIodata => {
-            crate::registry::charge_reductions(1 + slice_reductions(size_units));
-            return BifRet::err(BifErr::BadArg);
-        }
-        Walked::Paused => return IolistToBinary::start(list),
-        Walked::Done => {}
-    }
-    roots.clear();
-    roots.push(list);
-    let mut buffer = Vec::with_capacity(size);
-    let mut walk = IoWalk::new(0, true);
-    let (copied, copy_units) = walk.walk(&ctx.heap, &mut roots, u64::MAX / 2, |item| match item {
+    let mut buffer = Vec::new();
+    let mut walk = IoWalk::new(WALK, true);
+    let inline_units = INLINE_IOLIST_UNITS.min((INLINE_IOLIST_BYTES / COPY_BYTES_PER_UNIT) as u64);
+    let (copied, copy_units) = walk.walk(&ctx.heap, &mut roots, inline_units, |item| match item {
         Item::Byte(b) => buffer.push(b),
         Item::Bytes(bs) => buffer.extend_from_slice(bs),
     });
-    if !matches!(copied, Walked::Done) {
-        return BifRet::err(BifErr::BadArg);
+    let extra = slice_reductions(copy_units);
+    if extra > 0 {
+        crate::registry::charge_reductions(1u32.saturating_add(extra));
     }
-    crate::registry::charge_reductions(
-        1 + slice_reductions(size_units) + slice_reductions(copy_units),
-    );
-    BifRet::ok(crate::BifVal::from_raw_unchecked_call(alloc_binary_raw(
-        &mut ctx.heap,
-        &buffer,
-    )))
+    match copied {
+        Walked::NotIodata => BifRet::err(BifErr::BadArg),
+        Walked::Paused => IolistToBinary::resume(walk, buffer, roots),
+        Walked::Done => BifRet::ok(crate::BifVal::from_raw_unchecked_call(alloc_binary_raw(
+            &mut ctx.heap,
+            &buffer,
+        ))),
+    }
 }
 
-/// A checksum of iodata that OTP computes in slices (`do_chksum` in
-/// `erl_bif_chksum.c`): each slice takes a number of bytes set by its
-/// reductions, a slice that leaves bytes over bills all its reductions, and
-/// the last bills what the checksum's BIF says for the bytes it took.
+/// A streaming checksum over iodata that runs inline up to `64 KiB` and
+/// yields cooperatively across turns for larger inputs.
 pub trait Checksum: Send + 'static {
-    /// Bytes a slice of `reductions` may take.
+    /// Bytes a slice of `reductions` may process.
     fn slice_bytes(reductions: u32) -> usize;
-    /// What the last slice bills for its `bytes`.
+    /// Reductions billed for `bytes` processed in the final slice.
     fn final_reductions(bytes: usize) -> u32;
-    /// Adds `bytes` to the sum.
+    /// Feeds `bytes` into the running digest.
     fn update(&mut self, bytes: &[u8]);
-    /// The BIF's result, once every byte is added.
+    /// Materializes the finished digest onto `heap`.
     fn finish(&mut self, heap: &mut HeapMut<'_>) -> RawWord;
-    /// The export the BIF traps to, when it is not its own.
-    const TRAP_MFA: Option<crate::compat_v1_shim::TrapMfa>;
 }
 
 /// A [`Checksum`] BIF in progress over the iodata at `roots[0]`.
@@ -505,59 +449,34 @@ impl<C: Checksum> CoreYieldingBif for ChecksumBif<C> {
             Walked::NotIodata => CoreYieldStep::Failed {
                 err: BifErr::BadArg,
                 culprit: RawWord::nil(),
-                reductions: C::final_reductions(bytes),
+                reductions: C::final_reductions(bytes).max(1),
             },
         }
     }
-
-    fn trap_mfa(&self) -> Option<crate::compat_v1_shim::TrapMfa> {
-        C::TRAP_MFA
-    }
 }
 
-/// Reductions a checksum may spend in the call before it hands its work to
-/// a continuation.
-const INLINE_CHECKSUM_REDUCTIONS: u32 = 64;
-
-/// The checksum `sum` of the iodata `data`: in the call when it is small,
-/// otherwise in slices across the caller's turns.
+/// Computes checksum `sum` over iodata `data`: inline up to `64 KiB`, then
+/// continues the live walk in slices across turns without restarting.
 pub fn checksum_bif<'call, C: Checksum>(
     ctx: &mut BifCtx<'call>,
     data: RawWord,
     mut sum: C,
-    fresh: impl FnOnce() -> C,
 ) -> BifRet<'call> {
     let mut roots = ProcWordVec::with_capacity_in(4, OriginAlloc::new());
     roots.push(data);
     let mut walk = IoWalk::new(0, true);
-    let (walked, bytes) = walk.walk_bytes(
-        &ctx.heap,
-        &mut roots,
-        C::slice_bytes(INLINE_CHECKSUM_REDUCTIONS),
-        |run| sum.update(run),
-    );
+    let (walked, bytes) = walk.walk_bytes(&ctx.heap, &mut roots, INLINE_CHECKSUM_BYTES, |run| {
+        sum.update(run)
+    });
+    let extra = C::final_reductions(bytes);
+    if extra > 0 {
+        crate::registry::charge_reductions(1u32.saturating_add(extra));
+    }
     match walked {
-        Walked::Done => {
-            crate::registry::charge_reductions(1 + C::final_reductions(bytes));
-            BifRet::ok(crate::BifVal::from_raw_unchecked_call(
-                sum.finish(&mut ctx.heap),
-            ))
-        }
-        Walked::NotIodata => {
-            crate::registry::charge_reductions(1 + C::final_reductions(bytes));
-            BifRet::err(BifErr::BadArg)
-        }
-        Walked::Paused => {
-            // Start again in slices; the call's own work is not billed.
-            let mut roots = ProcWordVec::with_capacity_in(4, OriginAlloc::new());
-            roots.push(data);
-            yield_core_bif(
-                Box::new(ChecksumBif {
-                    walk: IoWalk::new(0, true),
-                    sum: fresh(),
-                }),
-                roots,
-            )
-        }
+        Walked::Done => BifRet::ok(crate::BifVal::from_raw_unchecked_call(
+            sum.finish(&mut ctx.heap),
+        )),
+        Walked::NotIodata => BifRet::err(BifErr::BadArg),
+        Walked::Paused => yield_core_bif(Box::new(ChecksumBif { walk, sum }), roots),
     }
 }

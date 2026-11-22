@@ -1705,52 +1705,18 @@ fn cbif_binary_longest_common_prefix_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    billed_longest_common(env, args[0].raw(), false)
+    longest_common_impl(env, args[0].raw(), false)
 }
 
 fn cbif_binary_longest_common_suffix_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    billed_longest_common(env, args[0].raw(), true)
-}
-
-/// Bits `binary:longest_common_prefix/suffix` compares per reduction
-/// (`COMMON_LOOP_FACTOR`).
-const LONGEST_COMMON_BITS_PER_RED: u64 = 10;
-
-/// `binary:longest_common_prefix/suffix` billed as OTP's
-/// `continue_longest_common`: every binary after the first is compared
-/// against the first over the common part, a unit a bit, 10 a reduction,
-/// across the caller's turns when that is large.
-fn billed_longest_common<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    list: RawWord,
-    suffix: bool,
-) -> BifRet<'call> {
-    let others =
-        read_proper_list_words(&env.ctx.heap, list).map_or(0, |l| l.len().saturating_sub(1));
-    match longest_common_impl(env, list, suffix).into_result() {
-        Ok(len) => {
-            let bits = len.as_small().map_or(0, |n| n.max(0) as u64) * 8;
-            crate::yielding_paid::pay_for(
-                len.raw(),
-                bits * others as u64,
-                LONGEST_COMMON_BITS_PER_RED,
-                64,
-                Some(if suffix {
-                    ("erlang", "binary_longest_suffix_trap", 4)
-                } else {
-                    ("erlang", "binary_longest_prefix_trap", 4)
-                }),
-            )
-        }
-        Err(err) => BifRet::err(err),
-    }
+    longest_common_impl(env, args[0].raw(), true)
 }
 
 /// The byte length shared at the start (or, for `suffix`, the end) of every binary
-/// in a non-empty proper list (`start_longest_common` in erl_bif_binary.c).
+/// in a non-empty proper list, charging `scanned >> 10` inline reductions.
 fn longest_common_impl<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     list: RawWord,
@@ -1769,6 +1735,7 @@ fn longest_common_impl<'call>(
     let Some((first, rest)) = bins.split_first() else {
         return BifRet::err(BifErr::BadArg);
     };
+    let mut scanned = 0usize;
     let common = rest.iter().fold(first.len(), |len, other| {
         let shared = if suffix {
             first
@@ -1780,8 +1747,13 @@ fn longest_common_impl<'call>(
         } else {
             first.iter().zip(other).take_while(|(a, b)| a == b).count()
         };
+        scanned = scanned.saturating_add(shared);
         len.min(shared)
     });
+    let extra = u32::try_from(scanned >> 10).unwrap_or(u32::MAX);
+    if extra > 0 {
+        crate::registry::charge_reductions(1u32.saturating_add(extra));
+    }
     BifRet::ok(BifVal::small(common as i64))
 }
 
@@ -3064,11 +3036,250 @@ fn characters_to_binary_impl<'call>(
     }
 }
 
+/// Maximum chardata elements encoded to UTF-8 inline before yielding.
+const INLINE_UNICODE_ELEMENTS: usize = 32_768;
+/// Elements encoded per reduction in chunked `unicode:characters_to_binary` (`>> 5`).
+const UNICODE_ELEMENTS_PER_RED_SHIFT: u32 = 5;
+
+enum Utf8ChunkStep {
+    Done,
+    Paused,
+    BadArg,
+    Error(UniRest),
+    Incomplete(UniRest),
+}
+
+/// Decodes a binary segment in `in_enc` and appends UTF-8 directly to `out`.
+fn decode_binary_segment_to_utf8(
+    bytes: &[u8],
+    enc: UniEnc,
+    out: &mut Vec<u8>,
+) -> Result<(), (bool, Vec<u8>)> {
+    match enc {
+        UniEnc::Latin1 => {
+            if bytes.is_ascii() {
+                out.extend_from_slice(bytes);
+            } else {
+                out.reserve(bytes.len());
+                let mut tmp = [0u8; 4];
+                for &b in bytes {
+                    out.extend_from_slice((b as char).encode_utf8(&mut tmp).as_bytes());
+                }
+            }
+            Ok(())
+        }
+        UniEnc::Utf8 => {
+            if !bytes.is_empty() {
+                match core::str::from_utf8(bytes) {
+                    Ok(_) => {
+                        out.extend_from_slice(bytes);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let valid_up_to = e.valid_up_to();
+                        if valid_up_to > 0 {
+                            out.extend_from_slice(&bytes[..valid_up_to]);
+                        }
+                        let tail = &bytes[valid_up_to..];
+                        return match e.error_len() {
+                            None => Err((true, tail.to_vec())),
+                            Some(_) => Err((false, tail.to_vec())),
+                        };
+                    }
+                }
+            }
+            Ok(())
+        }
+        UniEnc::Utf16Be | UniEnc::Utf16Le | UniEnc::Utf32Be | UniEnc::Utf32Le => {
+            let mut chars = Vec::new();
+            let res = decode_binary_segment(bytes, enc, &mut chars);
+            let mut tmp = [0u8; 4];
+            for ch in chars {
+                out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            }
+            res
+        }
+    }
+}
+
+/// Encodes up to `max_elements` of chardata rooted at `roots[0]` (with
+/// enclosing tails in `roots[1..]`) directly to UTF-8 in `out_buf`.
+fn step_chardata_to_utf8(
+    heap: &HeapMut<'_>,
+    roots: &mut dreamvm_core_heap::ProcWordVec,
+    out_buf: &mut Vec<u8>,
+    in_enc: UniEnc,
+    max_elements: usize,
+) -> (Utf8ChunkStep, usize) {
+    let max_cp = if in_enc == UniEnc::Latin1 {
+        255
+    } else {
+        0x10FFFF
+    };
+    let mut cur = roots[0];
+    let mut processed = 0usize;
+    let mut tmp = [0u8; 4];
+
+    let step = loop {
+        if processed >= max_elements {
+            break Utf8ChunkStep::Paused;
+        }
+        if is_cons_word(cur) {
+            let Some(pair) = heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
+                break Utf8ChunkStep::BadArg;
+            };
+            let (h, t) = (pair[0], pair[1]);
+            processed += 1;
+            if let Some(cp) = h.as_small() {
+                match u32::try_from(cp)
+                    .ok()
+                    .filter(|cp| i64::from(*cp) <= max_cp)
+                    .and_then(char::from_u32)
+                {
+                    Some(ch) => {
+                        out_buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                        cur = t;
+                    }
+                    None => {
+                        let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
+                        break Utf8ChunkStep::Error(UniRest {
+                            head: UniRestHead::Cell(cur),
+                            enclosing,
+                        });
+                    }
+                }
+            } else if is_bignum_word(heap, h) {
+                let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
+                break Utf8ChunkStep::Error(UniRest {
+                    head: UniRestHead::Cell(cur),
+                    enclosing,
+                });
+            } else if h.is_nil() {
+                cur = t;
+            } else if is_cons_word(h) {
+                roots.push(t);
+                cur = h;
+            } else if let Some(bytes) = read_whole_binary_bytes(heap, h) {
+                processed = processed.saturating_add(bytes.len() >> 2);
+                if let Err((incomplete, rest_bytes)) =
+                    decode_binary_segment_to_utf8(&bytes, in_enc, out_buf)
+                {
+                    let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
+                    let rest = UniRest {
+                        head: UniRestHead::Bytes(rest_bytes, Some(t)),
+                        enclosing,
+                    };
+                    break if incomplete {
+                        Utf8ChunkStep::Incomplete(rest)
+                    } else {
+                        Utf8ChunkStep::Error(rest)
+                    };
+                }
+                cur = t;
+            } else {
+                break Utf8ChunkStep::BadArg;
+            }
+        } else if cur.is_nil() {
+            if roots.len() <= 1 {
+                break Utf8ChunkStep::Done;
+            }
+            cur = roots.pop().unwrap_or(RawWord::nil());
+        } else if let Some(bytes) = read_whole_binary_bytes(heap, cur) {
+            processed = processed.saturating_add(1 + (bytes.len() >> 2));
+            if let Err((incomplete, rest_bytes)) =
+                decode_binary_segment_to_utf8(&bytes, in_enc, out_buf)
+            {
+                let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
+                let rest = UniRest {
+                    head: UniRestHead::Bytes(rest_bytes, None),
+                    enclosing,
+                };
+                break if incomplete {
+                    Utf8ChunkStep::Incomplete(rest)
+                } else {
+                    Utf8ChunkStep::Error(rest)
+                };
+            }
+            if roots.len() <= 1 {
+                break Utf8ChunkStep::Done;
+            }
+            cur = roots.pop().unwrap_or(RawWord::nil());
+        } else {
+            break Utf8ChunkStep::BadArg;
+        }
+    };
+    roots[0] = cur;
+    (step, processed)
+}
+
+/// Cooperative chunked continuation for large `unicode:characters_to_binary`
+/// inputs targeting UTF-8.
+struct CharactersToUtf8 {
+    in_enc: UniEnc,
+    out_buf: Vec<u8>,
+}
+
+impl crate::compat_v1_shim::CoreYieldingBif for CharactersToUtf8 {
+    fn step(
+        &mut self,
+        ctx: &mut crate::BifCtx<'_>,
+        atoms: &AtomTable,
+        _resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
+        roots: &mut dreamvm_core_heap::ProcWordVec,
+        reductions_budget: u32,
+    ) -> crate::compat_v1_shim::CoreYieldStep {
+        use crate::compat_v1_shim::CoreYieldStep;
+
+        let max_elems = (reductions_budget.max(1) as usize) << UNICODE_ELEMENTS_PER_RED_SHIFT;
+        let (step, processed) =
+            step_chardata_to_utf8(&ctx.heap, roots, &mut self.out_buf, self.in_enc, max_elems);
+        let reds = u32::try_from(processed >> UNICODE_ELEMENTS_PER_RED_SHIFT).unwrap_or(u32::MAX);
+        match step {
+            Utf8ChunkStep::Paused => CoreYieldStep::BudgetExhausted {
+                reductions: reductions_budget,
+            },
+            Utf8ChunkStep::Done => {
+                let bin = alloc_binary_raw(&mut ctx.heap, &self.out_buf);
+                CoreYieldStep::Complete {
+                    result: bin,
+                    reductions: reds,
+                }
+            }
+            Utf8ChunkStep::BadArg => CoreYieldStep::Failed {
+                err: BifErr::BadArg,
+                culprit: RawWord::nil(),
+                reductions: reds.max(1),
+            },
+            Utf8ChunkStep::Error(rest) => {
+                let prefix_bin = alloc_binary_raw(&mut ctx.heap, &self.out_buf);
+                let rest_w = rest.alloc(&mut ctx.heap);
+                let tup = ctx
+                    .heap
+                    .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_bin, rest_w]);
+                CoreYieldStep::Complete {
+                    result: tup,
+                    reductions: reds,
+                }
+            }
+            Utf8ChunkStep::Incomplete(rest) => {
+                let prefix_bin = alloc_binary_raw(&mut ctx.heap, &self.out_buf);
+                let rest_w = rest.alloc(&mut ctx.heap);
+                let inc_atom = RawWord::atom(atoms.intern("incomplete"));
+                let tup = ctx.heap.alloc_tuple(&[inc_atom, prefix_bin, rest_w]);
+                CoreYieldStep::Complete {
+                    result: tup,
+                    reductions: reds,
+                }
+            }
+        }
+    }
+}
+
 fn cbif_unicode_characters_to_binary_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    billed_characters_to_binary(env, args[0].raw(), UniEnc::Utf8)
+    characters_to_utf8_streamed(env, args[0].raw(), UniEnc::Utf8)
 }
 
 fn cbif_unicode_characters_to_binary_2<'call>(
@@ -3078,79 +3289,77 @@ fn cbif_unicode_characters_to_binary_2<'call>(
     let Some(in_enc) = parse_uni_enc(&env.ctx.heap, env.atoms, args[1].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    billed_characters_to_binary(env, args[0].raw(), in_enc)
+    characters_to_utf8_streamed(env, args[0].raw(), in_enc)
 }
 
-/// OTP's `unicode_characters_to_binary_2` work units per reduction (`LOOP_FACTOR`).
-const UNICODE_UNITS_PER_RED: u64 = 10;
-
-/// `characters_to_binary` to UTF-8, billed as OTP's BIF is: its size pass
-/// (`utf8_need`, a fifth of a unit for each character cell, and for each
-/// binary one, or each byte of a latin1 one) and its build (`do_build_utf8`,
-/// a unit for each character or byte), across the caller's turns when the
-/// work is large. A valid UTF-8 binary returned as it is costs only the
-/// size pass.
-fn billed_characters_to_binary<'call>(
+/// Single-pass `unicode:characters_to_binary` targeting UTF-8: completes
+/// inline up to `32_768` list elements (zero second walk, zero continuation),
+/// and yields cooperatively in chunks only for larger chardata inputs.
+fn characters_to_utf8_streamed<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     data_w: RawWord,
     in_enc: UniEnc,
 ) -> BifRet<'call> {
-    let (need, build) = chardata_units(&env.ctx.heap, data_w, matches!(in_enc, UniEnc::Latin1));
-    match characters_to_binary_impl(env, data_w, in_enc, UniEnc::Utf8).into_result() {
-        Ok(result) => {
-            let units =
-                if sole_binary(&env.ctx.heap, data_w).is_some_and(|(b, _)| b == result.raw()) {
-                    need / 5
-                } else {
-                    need / 5 + build
-                };
-            crate::yielding_paid::pay_for(
-                result.raw(),
-                units,
-                UNICODE_UNITS_PER_RED,
-                64,
-                Some(("erlang", "characters_to_utf8_trap", 4)),
+    if matches!(in_enc, UniEnc::Utf8)
+        && let Some((bin, bytes)) = sole_binary(&env.ctx.heap, data_w)
+        && core::str::from_utf8(&bytes).is_ok()
+    {
+        let extra = u32::try_from(bytes.len() >> 10).unwrap_or(u32::MAX);
+        if extra > 0 {
+            crate::registry::charge_reductions(1u32.saturating_add(extra));
+        }
+        return BifRet::ok(BifVal::from_raw_unchecked_call(bin));
+    }
+
+    let mut roots =
+        dreamvm_core_heap::ProcWordVec::with_capacity_in(4, dreamvm_core_heap::OriginAlloc::new());
+    roots.push(data_w);
+    let mut out_buf = Vec::new();
+    let (step, processed) = step_chardata_to_utf8(
+        &env.ctx.heap,
+        &mut roots,
+        &mut out_buf,
+        in_enc,
+        INLINE_UNICODE_ELEMENTS,
+    );
+    match step {
+        Utf8ChunkStep::Done => {
+            let extra = u32::try_from(out_buf.len() >> 8).unwrap_or(u32::MAX);
+            if extra > 0 {
+                crate::registry::charge_reductions(1u32.saturating_add(extra));
+            }
+            let bin = alloc_binary_raw(&mut env.ctx.heap, &out_buf);
+            BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+        }
+        Utf8ChunkStep::Paused => {
+            let extra =
+                u32::try_from(processed >> UNICODE_ELEMENTS_PER_RED_SHIFT).unwrap_or(u32::MAX);
+            if extra > 0 {
+                crate::registry::charge_reductions(1u32.saturating_add(extra));
+            }
+            crate::compat_v1_shim::yield_core_bif(
+                Box::new(CharactersToUtf8 { in_enc, out_buf }),
+                roots,
             )
         }
-        Err(err) => {
-            crate::registry::charge_reductions(
-                1 + u32::try_from((need / 5) / UNICODE_UNITS_PER_RED).unwrap_or(u32::MAX),
-            );
-            BifRet::err(err)
+        Utf8ChunkStep::BadArg => BifRet::err(BifErr::BadArg),
+        Utf8ChunkStep::Error(rest) => {
+            let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &out_buf);
+            let rest_w = rest.alloc(&mut env.ctx.heap);
+            let tup = env
+                .ctx
+                .heap
+                .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_bin, rest_w]);
+            BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+        }
+        Utf8ChunkStep::Incomplete(rest) => {
+            let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &out_buf);
+            let rest_w = rest.alloc(&mut env.ctx.heap);
+            let inc_atom = RawWord::atom(env.atoms.intern("incomplete"));
+            let tup = env.ctx.heap.alloc_tuple(&[inc_atom, prefix_bin, rest_w]);
+            BifRet::ok(BifVal::from_raw_unchecked_call(tup))
         }
     }
-}
-
-/// OTP's size-pass and build units for the chardata `w`.
-fn chardata_units(heap: &HeapMut<'_>, w: RawWord, latin1: bool) -> (u64, u64) {
-    let (mut need, mut build) = (0u64, 0u64);
-    let binary = |bytes: u64, need: &mut u64, build: &mut u64| {
-        *need += if latin1 { bytes } else { 1 };
-        *build += bytes;
-    };
-    let mut stack = vec![w];
-    while let Some(mut cur) = stack.pop() {
-        while is_cons_word(cur) {
-            let Some(&[h, t]) = heap.object_tail(cur, TAG_CONS).and_then(|c| c.get(..2)) else {
-                break;
-            };
-            if h.as_small().is_some() {
-                need += 1;
-                build += 1;
-            } else if is_cons_word(h) {
-                stack.push(t);
-                cur = h;
-                continue;
-            } else if let Some(bytes) = read_whole_binary_bytes(heap, h) {
-                binary(bytes.len() as u64, &mut need, &mut build);
-            }
-            cur = t;
-        }
-        if let Some(bytes) = read_whole_binary_bytes(heap, cur) {
-            binary(bytes.len() as u64, &mut need, &mut build);
-        }
-    }
-    (need, build)
 }
 
 fn cbif_unicode_characters_to_binary_3<'call>(

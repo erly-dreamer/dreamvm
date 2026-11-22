@@ -11,29 +11,29 @@
 use std::borrow::Cow;
 use std::io::Read;
 
+use dreamvm_core_heap::ProcWordVec;
 use dreamvm_core_heap::etf_wire::{
     DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
-    EXT_REF_NODE_SLOT_MASK, EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts,
-    ExportEntries, IovecMark, LocalFunDecoder, LocalFunEncoder, LocalFunWireMeta,
-    MAX_ATOM_CHARACTERS, MAX_BIGINT_BYTES, MAX_ETF_BYTES, MAX_ETF_CONTAINERS, MAX_REF_IDS,
-    RawWordSource, ResolveLocalFunFn, ScalarPair, TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT,
+    EXT_REF_NODE_SLOT_MASK, EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, ExportEntries,
+    IovecMark, LocalFunDecoder, LocalFunEncoder, LocalFunWireMeta, MAX_ATOM_CHARACTERS,
+    MAX_BIGINT_BYTES, MAX_ETF_BYTES, MAX_ETF_CONTAINERS, MAX_REF_IDS, RawWordSource,
+    ResolveLocalFunFn, ScalarPair, TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT,
     TAG_BIT_BINARY_EXT, TAG_EXPORT_EXT, TAG_FLOAT_EXT, TAG_INTEGER_EXT, TAG_LARGE_BIG_EXT,
     TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT, TAG_MAP_EXT, TAG_NEW_FLOAT_EXT, TAG_NEW_FUN_EXT,
     TAG_NEW_PID_EXT, TAG_NEW_PORT_EXT, TAG_NEW_REFERENCE_EXT, TAG_NEWER_REFERENCE_EXT, TAG_NIL_EXT,
     TAG_PID_EXT, TAG_PORT_EXT, TAG_RECORD_EXT, TAG_REFERENCE_EXT, TAG_SMALL_ATOM_EXT,
     TAG_SMALL_ATOM_UTF8_EXT, TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT,
-    TAG_STRING_EXT, TAG_V4_PORT_EXT, collect_iovec_marks, collect_map_pairs_iter,
-    decode_etf_fast_probe, decode_etf_v131_to_detached_checked, decode_etf_v131_to_heap_checked,
-    encode_etf_fast_probe, encode_etf_v131_with_funs, etf_map_key_cmp, iovec_marks,
-    note_iovec_payload, shift_iovec_marks,
+    TAG_STRING_EXT, TAG_V4_PORT_EXT, collect_map_pairs_iter, decode_etf_fast_probe,
+    decode_etf_v131_to_detached_checked, decode_etf_v131_to_heap_checked, encode_etf_fast_probe,
+    etf_map_key_cmp, local_ref_wire_numbers,
 };
 use dreamvm_core_heap::region::{HeapMut, pack_bytes_le_into_proc_vec};
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT,
-    HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
-    HeaderWord, NIL_RAW, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, TAG_BOXED,
-    TAG_CONS, TAG_TUPLE,
+    HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
+    HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_TUPLE, HeaderWord, NIL_RAW, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED,
+    TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
@@ -299,14 +299,9 @@ pub fn term_to_iovec_with_funs(
     opts: CoreTermToBinaryOpts,
     resolve_fun: Option<ResolveLocalFunFn<'_>>,
 ) -> Result<CoreIovecEncoding, CoreEtfErr> {
-    let (bytes, referenced) =
-        collect_iovec_marks(|| term_to_binary_with_funs(src, root, ctx, opts, resolve_fun));
-    let compressed = matches!(opts.compressed, Some(level) if level > 0);
-    Ok(CoreIovecEncoding {
-        bytes: bytes?,
-        referenced: if compressed { Vec::new() } else { referenced },
-        prefix_len: if opts.local && !compressed { 6 } else { 0 },
-    })
+    let mut enc = CoreTermEncoder::new(root, opts, true)?;
+    let _ = enc.step_chunk(src, ctx, resolve_fun, usize::MAX, usize::MAX)?;
+    enc.finish()
 }
 
 /// Encodes `root` from `src` (`TurnRead` or `&HeapMut`) with OTP `term_to_binary/2` options
@@ -321,126 +316,657 @@ pub fn term_to_binary_with_funs(
     opts: CoreTermToBinaryOpts,
     resolve_fun: Option<ResolveLocalFunFn<'_>>,
 ) -> Result<Vec<u8>, CoreEtfErr> {
-    if let Some(level) = opts.compressed
-        && level > 9
-    {
-        return Err(CoreEtfErr::BadOption);
-    }
-    if opts.deterministic && opts.local {
-        return Err(CoreEtfErr::BadOption);
+    let mut enc = CoreTermEncoder::new(root, opts, false)?;
+    let _ = enc.step_chunk(src, ctx, resolve_fun, usize::MAX, usize::MAX)?;
+    Ok(enc.finish()?.bytes)
+}
+
+/// Step outcome from [`CoreTermEncoder::step_chunk`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreEncodeStep {
+    /// More frames remain; caller may suspend and resume on a later turn.
+    Paused,
+    /// The entire term body has been encoded; call [`CoreTermEncoder::finish`].
+    Done,
+}
+
+/// Explicit GC-safe workstack encoder for `term_to_binary/1,2` and
+/// `term_to_iovec/1,2`.
+///
+/// All heap [`RawWord`]s live in `work_words` and `referenced[*].source`, so
+/// callers can sync them through a process root vector across GC pauses.
+pub struct CoreTermEncoder {
+    opts: CoreTermToBinaryOpts,
+    iovec: bool,
+    body_start: usize,
+    frames: Vec<EncodeFrame>,
+    work_words: Vec<RawWord>,
+    out: Vec<u8>,
+    referenced: Vec<IovecMark>,
+}
+
+enum EncodeFrame {
+    /// Pop one term from `work_words` and encode it.
+    Term,
+    /// Pop one list spine cursor from `work_words`.
+    ListSpine,
+    /// Peek top of `work_words` as tuple word, encode `next`, pop when finished.
+    TupleElems { next: usize, arity: usize },
+    /// Patch the 4-byte `NEW_FUN_EXT` size at `size_offset`.
+    PatchNewFunSize { size_offset: usize },
+}
+
+/// Minimum byte length of an off-heap aligned binary to reference in an iovec.
+const IOVEC_REF_MIN_BYTES: usize = 64;
+
+impl CoreTermEncoder {
+    /// Initializes a single-pass ETF encoder for `root`.
+    ///
+    /// # Errors
+    /// Returns [`CoreEtfErr::BadOption`] for invalid compression level or
+    /// incompatible option combinations (`deterministic` + `local`).
+    pub fn new(root: RawWord, opts: CoreTermToBinaryOpts, iovec: bool) -> Result<Self, CoreEtfErr> {
+        if let Some(level) = opts.compressed
+            && level > 9
+        {
+            return Err(CoreEtfErr::BadOption);
+        }
+        if opts.deterministic && opts.local {
+            return Err(CoreEtfErr::BadOption);
+        }
+        let mut out = Vec::with_capacity(64);
+        let body_start = if opts.local {
+            out.extend_from_slice(&[ETF_VERSION_MAGIC, TAG_LOCAL_EXT, 0, 0, 0, 0]);
+            6usize
+        } else {
+            out.push(ETF_VERSION_MAGIC);
+            1usize
+        };
+        Ok(Self {
+            opts,
+            iovec,
+            body_start,
+            frames: vec![EncodeFrame::Term],
+            work_words: vec![root],
+            out,
+            referenced: Vec::new(),
+        })
     }
 
-    // Reserve prefix `[ETF_VERSION_MAGIC]` or `[ETF_VERSION_MAGIC, TAG_LOCAL_EXT, 0, 0, 0, 0]`.
-    let mut out = Vec::with_capacity(64);
-    let body_start = if opts.local {
-        out.extend_from_slice(&[ETF_VERSION_MAGIC, TAG_LOCAL_EXT, 0, 0, 0, 0]);
-        6usize
-    } else {
-        out.push(ETF_VERSION_MAGIC);
-        1usize
-    };
+    /// Copies every heap [`RawWord`] owned by this encoder into `roots` so GC
+    /// traces and relocates them across suspended turns.
+    pub fn sync_roots_to(&self, roots: &mut ProcWordVec) {
+        roots.clear();
+        for mark in &self.referenced {
+            roots.push(mark.source);
+        }
+        roots.extend_from_slice(&self.work_words);
+    }
 
-    match opts.minor_version {
-        CoreMinorVersion::V2 => {
-            if has_wide_bridge_ref(src, root) {
-                encode_term_body_core(
-                    src,
-                    root,
-                    ctx,
-                    EtfEncodeOpts {
-                        deterministic: opts.deterministic,
-                        local: opts.local,
-                    },
-                    CoreMinorVersion::V2,
-                    resolve_fun,
-                    &mut out,
-                )?;
+    /// Restores potentially GC-relocated [`RawWord`]s from `roots` before
+    /// resuming [`Self::step_chunk`].
+    pub fn sync_roots_from(&mut self, roots: &[RawWord]) {
+        let n_refs = self.referenced.len();
+        for (mark, &w) in self.referenced.iter_mut().zip(roots.iter().take(n_refs)) {
+            mark.source = w;
+        }
+        self.work_words.clear();
+        if let Some(rest) = roots.get(n_refs..) {
+            self.work_words.extend_from_slice(rest);
+        }
+    }
+
+    /// Encodes up to `max_bytes` of output or `max_nodes` term nodes, returning
+    /// `(step, bytes_produced, nodes_visited)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreEtfErr`] on invalid terms, unknown atoms/nodes, or limits.
+    pub fn step_chunk(
+        &mut self,
+        src: &impl RawWordSource,
+        ctx: EtfContext<'_>,
+        resolve_fun: Option<ResolveLocalFunFn<'_>>,
+        max_bytes: usize,
+        max_nodes: usize,
+    ) -> Result<(CoreEncodeStep, usize, usize), CoreEtfErr> {
+        let start_out = self.out.len();
+        let mut nodes = 0usize;
+        let minor_version = self.opts.minor_version;
+        let local = self.opts.local;
+        let deterministic = self.opts.deterministic;
+
+        while let Some(frame) = self.frames.pop() {
+            match frame {
+                EncodeFrame::ListSpine => {
+                    let cur = self.work_words.pop().ok_or(CoreEtfErr::BadArg)?;
+                    if is_cons_like(cur) {
+                        let pair = src
+                            .read_tail(cur, TAG_CONS)
+                            .and_then(|s| s.get(..2))
+                            .ok_or(CoreEtfErr::BadArg)?;
+                        self.frames.push(EncodeFrame::ListSpine);
+                        self.work_words.push(pair[1]);
+                        self.frames.push(EncodeFrame::Term);
+                        self.work_words.push(pair[0]);
+                    } else if cur.0 == NIL_RAW {
+                        self.out.push(TAG_NIL_EXT);
+                    } else {
+                        self.frames.push(EncodeFrame::Term);
+                        self.work_words.push(cur);
+                    }
+                }
+                EncodeFrame::TupleElems { next, arity } => {
+                    let tuple_word = *self.work_words.last().ok_or(CoreEtfErr::BadArg)?;
+                    let tail = src
+                        .read_tail(tuple_word, TAG_TUPLE)
+                        .ok_or(CoreEtfErr::BadArg)?;
+                    let elems = tail.get(1..1 + arity).ok_or(CoreEtfErr::BadArg)?;
+                    let elem = *elems.get(next).ok_or(CoreEtfErr::BadArg)?;
+                    if next + 1 < arity {
+                        self.frames.push(EncodeFrame::TupleElems {
+                            next: next + 1,
+                            arity,
+                        });
+                    } else {
+                        let _ = self.work_words.pop();
+                    }
+                    self.frames.push(EncodeFrame::Term);
+                    self.work_words.push(elem);
+                }
+                EncodeFrame::PatchNewFunSize { size_offset } => {
+                    let byte_len = self
+                        .out
+                        .len()
+                        .checked_sub(size_offset)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or(CoreEtfErr::SystemLimit)?;
+                    let dst = self
+                        .out
+                        .get_mut(size_offset..size_offset + 4)
+                        .ok_or(CoreEtfErr::BadArg)?;
+                    dst.copy_from_slice(&byte_len.to_be_bytes());
+                }
+                EncodeFrame::Term => {
+                    let w = self.work_words.pop().ok_or(CoreEtfErr::BadArg)?;
+                    nodes += 1;
+                    self.encode_one_term(
+                        src,
+                        w,
+                        ctx,
+                        minor_version,
+                        local,
+                        deterministic,
+                        resolve_fun,
+                    )?;
+                    if !self.frames.is_empty()
+                        && (nodes >= max_nodes || self.out.len() - start_out >= max_bytes)
+                    {
+                        return Ok((CoreEncodeStep::Paused, self.out.len() - start_out, nodes));
+                    }
+                }
+            }
+        }
+        Ok((CoreEncodeStep::Done, self.out.len() - start_out, nodes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_one_term(
+        &mut self,
+        src: &impl RawWordSource,
+        w: RawWord,
+        ctx: EtfContext<'_>,
+        minor_version: CoreMinorVersion,
+        local: bool,
+        deterministic: bool,
+        resolve_fun: Option<ResolveLocalFunFn<'_>>,
+    ) -> Result<(), CoreEtfErr> {
+        let out = &mut self.out;
+        if let Some(v) = w.as_small() {
+            encode_small_i64_v1(v, out);
+            return Ok(());
+        }
+        if w.0 == NIL_RAW {
+            out.push(TAG_NIL_EXT);
+            return Ok(());
+        }
+        if w.0 == EMPTY_TUPLE_RAW {
+            out.push(TAG_SMALL_TUPLE_EXT);
+            out.push(0);
+            return Ok(());
+        }
+        if let Some(atom_id) = w.as_atom() {
+            return encode_atom_core_id(atom_id, ctx.atoms, minor_version, out);
+        }
+        if let Some((local_pid_id, serial)) = w.local_pid_numbers() {
+            out.push(TAG_NEW_PID_EXT);
+            let creation = encode_local_node_core(ctx, local, minor_version, out)?;
+            out.extend_from_slice(&local_pid_id.to_be_bytes());
+            out.extend_from_slice(&serial.to_be_bytes());
+            out.extend_from_slice(&creation.to_be_bytes());
+            return Ok(());
+        }
+        if let Some(number) = w.as_port_number() {
+            out.push(TAG_V4_PORT_EXT);
+            let creation = encode_local_node_core(ctx, local, minor_version, out)?;
+            out.extend_from_slice(&number.to_be_bytes());
+            out.extend_from_slice(&creation.to_be_bytes());
+            return Ok(());
+        }
+        if is_cons_like(w) {
+            if write_string_ext_if_byte_list(src, w, out) {
+                return Ok(());
+            }
+            let len = count_cons_len_v1(src, w)?;
+            out.push(TAG_LIST_EXT);
+            out.extend_from_slice(&len.to_be_bytes());
+            self.frames.push(EncodeFrame::ListSpine);
+            self.work_words.push(w);
+            return Ok(());
+        }
+        if is_tuple_like(w) {
+            let tail = src.read_tail(w, TAG_TUPLE).ok_or(CoreEtfErr::BadArg)?;
+            let hdr = tail.first().ok_or(CoreEtfErr::BadArg)?.0;
+            if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+                return Err(CoreEtfErr::BadArg);
+            }
+            let arity = RawWord::header_payload(hdr);
+            if arity == 0 {
+                out.push(TAG_SMALL_TUPLE_EXT);
+                out.push(0);
             } else {
-                let encoded = encode_etf_v131_with_funs(
-                    src,
-                    root,
-                    ctx.atoms,
-                    ctx.nodes,
-                    ctx.local_id,
-                    EtfEncodeOpts {
-                        deterministic: opts.deterministic,
-                        local: opts.local,
-                    },
-                    resolve_fun,
-                )?;
-                if opts.local {
-                    let encoded_body = encoded.get(1..).ok_or(CoreEtfErr::BadArg)?;
-                    // The version byte is dropped and the 6-byte `LOCAL_EXT` prefix
-                    // added: payload offsets move by `6 - 1`.
-                    shift_iovec_marks(body_start - 1);
-                    out.extend_from_slice(encoded_body);
+                if let Ok(a8) = u8::try_from(arity) {
+                    out.push(TAG_SMALL_TUPLE_EXT);
+                    out.push(a8);
+                } else if let Ok(a32) = u32::try_from(arity) {
+                    out.push(TAG_LARGE_TUPLE_EXT);
+                    out.extend_from_slice(&a32.to_be_bytes());
                 } else {
-                    out = encoded;
+                    return Err(CoreEtfErr::SystemLimit);
                 }
+                if tail.get(1..1 + arity).is_none() {
+                    return Err(CoreEtfErr::BadArg);
+                }
+                self.frames.push(EncodeFrame::TupleElems { next: 0, arity });
+                self.work_words.push(w);
             }
+            return Ok(());
         }
-        minor_version @ (CoreMinorVersion::V0 | CoreMinorVersion::V1) => {
-            encode_term_body_core(
-                src,
-                root,
-                ctx,
-                EtfEncodeOpts {
-                    deterministic: opts.deterministic,
-                    local: opts.local,
-                },
-                minor_version,
-                resolve_fun,
-                &mut out,
-            )?;
+        if is_boxed_like(w) {
+            let tail = src.read_tail(w, TAG_BOXED).ok_or(CoreEtfErr::BadArg)?;
+            let hdr = tail.first().ok_or(CoreEtfErr::BadArg)?.0;
+            match hdr & HDR_SUBTAG_MASK {
+                HDR_FLOAT => {
+                    let bits = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
+                    if !f64::from_bits(bits).is_finite() {
+                        return Err(CoreEtfErr::BadArg);
+                    }
+                    if minor_version == CoreMinorVersion::V0 {
+                        out.push(TAG_FLOAT_EXT);
+                        out.extend_from_slice(&float_ext_text(f64::from_bits(bits)));
+                    } else {
+                        out.push(TAG_NEW_FLOAT_EXT);
+                        out.extend_from_slice(&bits.to_be_bytes());
+                    }
+                }
+                HDR_BIG_INT => {
+                    let limb_count = RawWord::header_payload(hdr);
+                    let is_neg = ((hdr >> 7) & 1) != 0;
+                    let limbs = tail.get(1..1 + limb_count).ok_or(CoreEtfErr::BadArg)?;
+                    encode_bigint_v1(is_neg, limbs, out)?;
+                }
+                HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => {
+                    let written = out.len();
+                    encode_bitstring_v1(src, w, out)?;
+                    if self.iovec && out.get(written) == Some(&TAG_BINARY_EXT) {
+                        let payload_len = out.len() - written - 5;
+                        if payload_len > IOVEC_REF_MIN_BYTES {
+                            let aligned = match hdr & HDR_SUBTAG_MASK {
+                                HDR_REFC_BIN => true,
+                                HDR_SUB_BIN => RawWord::sub_bin_rem_bits(hdr).1 == 0,
+                                _ => false,
+                            };
+                            if aligned {
+                                self.referenced.push(IovecMark {
+                                    start: written + 5,
+                                    len: payload_len,
+                                    source: w,
+                                });
+                            }
+                        }
+                    }
+                }
+                HDR_FLATMAP | HDR_HAMT_NODE => {
+                    let mut pairs = collect_map_pairs_iter(src, w).ok_or(CoreEtfErr::BadArg)?;
+                    let len32 = u32::try_from(pairs.len()).map_err(|_| CoreEtfErr::SystemLimit)?;
+                    if deterministic && pairs.len() > 1 {
+                        pairs.sort_by(|(ka, _), (kb, _)| {
+                            etf_map_key_cmp(src, Some(ctx.atoms), *ka, *kb)
+                        });
+                    }
+                    out.push(TAG_MAP_EXT);
+                    out.extend_from_slice(&len32.to_be_bytes());
+                    for &(k, v) in pairs.iter().rev() {
+                        self.frames.push(EncodeFrame::Term);
+                        self.work_words.push(v);
+                        self.frames.push(EncodeFrame::Term);
+                        self.work_words.push(k);
+                    }
+                }
+                HDR_COLD_HANDLE => {
+                    let word1 = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
+                    let numbers = local_ref_wire_numbers(hdr, word1);
+                    out.push(TAG_NEWER_REFERENCE_EXT);
+                    out.extend_from_slice(&3u16.to_be_bytes());
+                    let creation = encode_local_node_core(ctx, local, minor_version, out)?;
+                    out.extend_from_slice(&creation.to_be_bytes());
+                    for number in numbers {
+                        out.extend_from_slice(&number.to_be_bytes());
+                    }
+                }
+                HDR_LOCAL_REF => {
+                    let flags = HeaderWord(hdr).flags();
+                    let word1 = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
+                    let [id0, id1, id2] = dreamvm_core_word::local_ref_numbers(
+                        RawWord::header_payload(hdr) as u64,
+                        word1,
+                    );
+                    let id_len = if flags == 0 {
+                        3usize
+                    } else {
+                        usize::from(flags)
+                    };
+                    if id_len == 0 || id_len > MAX_REF_IDS {
+                        return Err(CoreEtfErr::BadArg);
+                    }
+                    let mut ids = [id0, id1, id2, 0, 0];
+                    if id_len > 3 {
+                        let word2 = tail.get(2).ok_or(CoreEtfErr::BadArg)?.0;
+                        ids[3] = word2 as u32;
+                        ids[4] = (word2 >> 32) as u32;
+                    }
+                    out.push(TAG_NEWER_REFERENCE_EXT);
+                    out.extend_from_slice(&(id_len as u16).to_be_bytes());
+                    let creation = encode_local_node_core(ctx, local, minor_version, out)?;
+                    out.extend_from_slice(&creation.to_be_bytes());
+                    for &id_word in ids.iter().take(id_len) {
+                        out.extend_from_slice(&id_word.to_be_bytes());
+                    }
+                }
+                HDR_EXTERNAL_ID => {
+                    let flags = HeaderWord(hdr).flags();
+                    let kind = flags & 0b11;
+                    let word1 = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
+                    let payload = RawWord::header_payload(hdr) as u64;
+                    match kind {
+                        EXT_KIND_PID => {
+                            let slot = NodeSlot(payload as u32);
+                            let (node_name, creation) = ctx
+                                .nodes
+                                .resolve(slot)
+                                .ok_or(CoreEtfErr::UnknownNode(slot.0))?;
+                            out.push(TAG_NEW_PID_EXT);
+                            encode_atom_core_str(&node_name, minor_version, out)?;
+                            out.extend_from_slice(&(word1 as u32).to_be_bytes());
+                            out.extend_from_slice(&((word1 >> 32) as u32).to_be_bytes());
+                            out.extend_from_slice(&creation.to_be_bytes());
+                        }
+                        EXT_KIND_PORT => {
+                            let slot = NodeSlot(payload as u32);
+                            let (node_name, creation) = ctx
+                                .nodes
+                                .resolve(slot)
+                                .ok_or(CoreEtfErr::UnknownNode(slot.0))?;
+                            out.push(TAG_V4_PORT_EXT);
+                            encode_atom_core_str(&node_name, minor_version, out)?;
+                            out.extend_from_slice(&word1.to_be_bytes());
+                            out.extend_from_slice(&creation.to_be_bytes());
+                        }
+                        EXT_KIND_REF => {
+                            if (flags & EXT_REF_FLAG_WIDE_CORE) != 0 {
+                                let id_len = usize::from(
+                                    (flags >> EXT_REF_LEN_SHIFT_CORE) & EXT_REF_LEN_MASK_CORE,
+                                );
+                                if id_len == 0 || id_len > MAX_REF_IDS {
+                                    return Err(CoreEtfErr::BadArg);
+                                }
+                                let slot = NodeSlot(payload as u32);
+                                let (node_name, creation) = ctx
+                                    .nodes
+                                    .resolve(slot)
+                                    .ok_or(CoreEtfErr::UnknownNode(slot.0))?;
+                                let mut ids = [word1 as u32, (word1 >> 32) as u32, 0, 0, 0];
+                                if id_len > 2 {
+                                    let word2 = tail.get(2).ok_or(CoreEtfErr::BadArg)?.0;
+                                    ids[2] = word2 as u32;
+                                    ids[3] = (word2 >> 32) as u32;
+                                }
+                                if id_len > 4 {
+                                    let word3 = tail.get(3).ok_or(CoreEtfErr::BadArg)?.0;
+                                    ids[4] = word3 as u32;
+                                }
+                                out.push(TAG_NEWER_REFERENCE_EXT);
+                                out.extend_from_slice(&(id_len as u16).to_be_bytes());
+                                encode_atom_core_str(&node_name, minor_version, out)?;
+                                out.extend_from_slice(&creation.to_be_bytes());
+                                for &id_word in ids.iter().take(id_len) {
+                                    out.extend_from_slice(&id_word.to_be_bytes());
+                                }
+                            } else {
+                                let slot = NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32);
+                                let (node_name, creation) = ctx
+                                    .nodes
+                                    .resolve(slot)
+                                    .ok_or(CoreEtfErr::UnknownNode(slot.0))?;
+                                let len_bits = usize::from(
+                                    (flags >> EXT_REF_LEN_SHIFT_CORE) & EXT_REF_LEN_MASK_CORE,
+                                );
+                                let id_len = if len_bits == 0 { 3 } else { len_bits };
+                                if id_len > 3 {
+                                    return Err(CoreEtfErr::BadArg);
+                                }
+                                let ids =
+                                    [word1 as u32, (word1 >> 32) as u32, (payload >> 17) as u32];
+                                out.push(TAG_NEWER_REFERENCE_EXT);
+                                out.extend_from_slice(&(id_len as u16).to_be_bytes());
+                                encode_atom_core_str(&node_name, minor_version, out)?;
+                                out.extend_from_slice(&creation.to_be_bytes());
+                                for &id_word in ids.iter().take(id_len) {
+                                    out.extend_from_slice(&id_word.to_be_bytes());
+                                }
+                            }
+                        }
+                        _ => return Err(CoreEtfErr::BadArg),
+                    }
+                }
+                HDR_CLOSURE => {
+                    let flags = ((hdr >> 7) & 0xFF) as u8;
+                    let payload = RawWord::header_payload(hdr);
+                    let packed = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
+                    if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+                        let arity_w = tail.get(2).ok_or(CoreEtfErr::BadArg)?;
+                        let arity = arity_w
+                            .as_small()
+                            .and_then(|v| u8::try_from(v).ok())
+                            .ok_or(CoreEtfErr::BadArg)?;
+                        out.push(TAG_EXPORT_EXT);
+                        encode_atom_core_id((packed >> 32) as u32, ctx.atoms, minor_version, out)?;
+                        encode_atom_core_id(packed as u32, ctx.atoms, minor_version, out)?;
+                        out.push(TAG_SMALL_INTEGER_EXT);
+                        out.push(arity);
+                    } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
+                        if payload < 4 {
+                            return Err(CoreEtfErr::BadArg);
+                        }
+                        let env_len = payload - 4;
+                        let index = (packed >> 32) as u32;
+                        let m_atom = packed as u32;
+                        let meta0 = tail
+                            .get(2)
+                            .and_then(|w| w.as_small())
+                            .ok_or(CoreEtfErr::BadArg)?;
+                        let arity = ((meta0 >> 32) & 0xFF) as u8;
+                        let old_index = (meta0 as u32) as i32;
+                        let old_uniq =
+                            tail.get(3)
+                                .and_then(|w| w.as_small())
+                                .ok_or(CoreEtfErr::BadArg)? as i32;
+                        let uniq_w = *tail.get(4).ok_or(CoreEtfErr::BadArg)?;
+                        let uniq = read_exact_16_bytes(src, uniq_w)?;
+                        let creator_w = resolve_fun
+                            .and_then(LocalFunEncoder::creator)
+                            .unwrap_or(*tail.get(5).ok_or(CoreEtfErr::BadArg)?);
+                        let free_vars: Vec<RawWord> =
+                            tail.get(6..6 + env_len).ok_or(CoreEtfErr::BadArg)?.to_vec();
+                        out.push(TAG_NEW_FUN_EXT);
+                        let size_offset = out.len();
+                        out.extend_from_slice(&[0u8; 4]);
+                        out.push(arity);
+                        out.extend_from_slice(&uniq);
+                        out.extend_from_slice(&index.to_be_bytes());
+                        out.extend_from_slice(&(env_len as u32).to_be_bytes());
+                        encode_atom_core_id(m_atom, ctx.atoms, minor_version, out)?;
+                        encode_small_i64_v1(i64::from(old_index), out);
+                        encode_small_i64_v1(i64::from(old_uniq), out);
+                        self.frames
+                            .push(EncodeFrame::PatchNewFunSize { size_offset });
+                        for &fv in free_vars.iter().rev() {
+                            self.frames.push(EncodeFrame::Term);
+                            self.work_words.push(fv);
+                        }
+                        self.frames.push(EncodeFrame::Term);
+                        self.work_words.push(creator_w);
+                    } else {
+                        let (meta, creator): (LocalFunWireMeta, RawWord) = resolve_fun
+                            .and_then(|r| Some((r.lambda(flags, packed)?, r.creator()?)))
+                            .ok_or(CoreEtfErr::UnsupportedTerm)?;
+                        let free_vars: Vec<RawWord> =
+                            tail.get(2..2 + payload).ok_or(CoreEtfErr::BadArg)?.to_vec();
+                        out.push(TAG_NEW_FUN_EXT);
+                        let size_offset = out.len();
+                        out.extend_from_slice(&[0u8; 4]);
+                        out.push(meta.arity);
+                        out.extend_from_slice(&meta.uniq);
+                        out.extend_from_slice(&meta.index.to_be_bytes());
+                        out.extend_from_slice(&(free_vars.len() as u32).to_be_bytes());
+                        encode_atom_core_id(meta.mod_atom, ctx.atoms, minor_version, out)?;
+                        encode_small_i64_v1(i64::from(meta.old_index), out);
+                        encode_small_i64_v1(i64::from(meta.old_uniq), out);
+                        self.frames
+                            .push(EncodeFrame::PatchNewFunSize { size_offset });
+                        for &fv in free_vars.iter().rev() {
+                            self.frames.push(EncodeFrame::Term);
+                            self.work_words.push(fv);
+                        }
+                        self.frames.push(EncodeFrame::Term);
+                        self.work_words.push(creator);
+                    }
+                }
+                HDR_NATIVE_REC => {
+                    let len = RawWord::header_payload(hdr);
+                    let field_count_u32 =
+                        u32::try_from(len).map_err(|_| CoreEtfErr::SystemLimit)?;
+                    let is_exp = RawWord::native_rec_is_exported(hdr);
+                    let packed = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
+                    let m_atom = (packed >> 32) as u32;
+                    let n_atom = packed as u32;
+                    let kt_w = *tail.get(2).ok_or(CoreEtfErr::BadArg)?;
+                    let vals: Vec<RawWord> =
+                        tail.get(3..3 + len).ok_or(CoreEtfErr::BadArg)?.to_vec();
+                    let field_atoms: Vec<u32> = if len == 0 {
+                        Vec::new()
+                    } else {
+                        let kt_tail = src.read_tail(kt_w, TAG_TUPLE).ok_or(CoreEtfErr::BadArg)?;
+                        let raw_keys = kt_tail.get(1..1 + len).ok_or(CoreEtfErr::BadArg)?;
+                        let mut atoms_out = Vec::with_capacity(len);
+                        for kw in raw_keys {
+                            atoms_out.push(kw.as_atom().ok_or(CoreEtfErr::BadArg)?);
+                        }
+                        atoms_out
+                    };
+                    out.push(TAG_RECORD_EXT);
+                    out.extend_from_slice(&field_count_u32.to_be_bytes());
+                    out.push(u8::from(is_exp));
+                    encode_atom_core_id(m_atom, ctx.atoms, minor_version, out)?;
+                    encode_atom_core_id(n_atom, ctx.atoms, minor_version, out)?;
+                    for fa in field_atoms {
+                        encode_atom_core_id(fa, ctx.atoms, minor_version, out)?;
+                    }
+                    for &v in vals.iter().rev() {
+                        self.frames.push(EncodeFrame::Term);
+                        self.work_words.push(v);
+                    }
+                }
+                _ => return Err(CoreEtfErr::UnsupportedTerm),
+            }
+            return Ok(());
         }
+        Err(CoreEtfErr::BadArg)
     }
 
-    if opts.local {
-        let inner_body = out.get(body_start..).ok_or(CoreEtfErr::BadArg)?;
-        let mut hasher = SelectedBlockHash::new(opts.local_hash_seed, inner_body.len());
-        hasher.push(inner_body);
-        // OTP hashes an iovec's pieces with `erts_iov_block_hash`, which differs
-        // from the flat hash when the last partial 12-byte block spans pieces.
-        let digest = hasher
-            .finish_with_last_iov_segment_len(last_iovec_fragment(
-                inner_body.len(),
-                body_start,
-                &iovec_marks(),
-            ))
-            .ok_or(CoreEtfErr::BadArg)?;
-        if let Some(hash_slot) = out.get_mut(2..6) {
-            hash_slot.copy_from_slice(&digest.to_be_bytes());
-        }
-    }
-
-    match opts.compressed {
-        None | Some(0) => Ok(out),
-        Some(level) => {
-            let full_body = out.get(1..).ok_or(CoreEtfErr::BadArg)?;
-            let body_len = full_body.len();
-            if body_len < 5 {
-                return Ok(out);
+    /// Finalizes `local` block hashing and optional zlib compression, returning
+    /// the finished [`CoreIovecEncoding`].
+    ///
+    /// # Errors
+    /// Returns [`CoreEtfErr`] if framing or compression limits are exceeded.
+    pub fn finish(mut self) -> Result<CoreIovecEncoding, CoreEtfErr> {
+        if self.opts.local {
+            let inner_body = self.out.get(self.body_start..).ok_or(CoreEtfErr::BadArg)?;
+            let mut hasher = SelectedBlockHash::new(self.opts.local_hash_seed, inner_body.len());
+            hasher.push(inner_body);
+            let digest = hasher
+                .finish_with_last_iov_segment_len(last_iovec_fragment(
+                    inner_body.len(),
+                    self.body_start,
+                    &self.referenced,
+                ))
+                .ok_or(CoreEtfErr::BadArg)?;
+            if let Some(hash_slot) = self.out.get_mut(2..6) {
+                hash_slot.copy_from_slice(&digest.to_be_bytes());
             }
-            let declared_len = u32::try_from(body_len).map_err(|_| CoreEtfErr::SystemLimit)?;
-            let max_compressed = body_len.saturating_sub(5);
-            let mut compressed_buf = vec![0u8; max_compressed];
-            let mut compressor = Compress::new(Compression::new(u32::from(level)), true);
-            let status = compressor.compress(full_body, &mut compressed_buf, FlushCompress::Finish);
-            let total_out = usize::try_from(compressor.total_out()).unwrap_or(usize::MAX);
-            if matches!(status, Ok(Status::StreamEnd)) && total_out <= max_compressed {
-                let mut framed = Vec::with_capacity(6 + total_out);
-                framed.push(ETF_VERSION_MAGIC);
-                framed.push(TAG_COMPRESSED);
-                framed.extend_from_slice(&declared_len.to_be_bytes());
-                if let Some(comp_slice) = compressed_buf.get(..total_out) {
-                    framed.extend_from_slice(comp_slice);
+        }
+
+        let compressed = matches!(self.opts.compressed, Some(level) if level > 0);
+        let bytes = match self.opts.compressed {
+            None | Some(0) => self.out,
+            Some(level) => {
+                let full_body = self.out.get(1..).ok_or(CoreEtfErr::BadArg)?;
+                let body_len = full_body.len();
+                if body_len < 5 {
+                    self.out
+                } else {
+                    let declared_len =
+                        u32::try_from(body_len).map_err(|_| CoreEtfErr::SystemLimit)?;
+                    let max_compressed = body_len.saturating_sub(5);
+                    let mut compressed_buf = vec![0u8; max_compressed];
+                    let mut compressor = Compress::new(Compression::new(u32::from(level)), true);
+                    let status =
+                        compressor.compress(full_body, &mut compressed_buf, FlushCompress::Finish);
+                    let total_out = usize::try_from(compressor.total_out()).unwrap_or(usize::MAX);
+                    if matches!(status, Ok(Status::StreamEnd)) && total_out <= max_compressed {
+                        let mut framed = Vec::with_capacity(6 + total_out);
+                        framed.push(ETF_VERSION_MAGIC);
+                        framed.push(TAG_COMPRESSED);
+                        framed.extend_from_slice(&declared_len.to_be_bytes());
+                        if let Some(comp_slice) = compressed_buf.get(..total_out) {
+                            framed.extend_from_slice(comp_slice);
+                        }
+                        framed
+                    } else {
+                        self.out
+                    }
                 }
-                Ok(framed)
+            }
+        };
+
+        Ok(CoreIovecEncoding {
+            bytes,
+            referenced: if compressed {
+                Vec::new()
             } else {
-                // Keep uncompressed form if zlib fails to shrink below `body_len - 5`.
-                Ok(out)
-            }
-        }
+                self.referenced
+            },
+            prefix_len: if self.opts.local && !compressed { 6 } else { 0 },
+        })
     }
 }
 
@@ -1271,29 +1797,12 @@ fn validate_safe_etf_v131_prefix(
 }
 
 // ============================================================================
-// Iterative Zero-AST Core ETF Body Encoder (`minor_version: 1` + Wide Refs)
+// Iterative Zero-AST Core ETF Helpers (`minor_version: 0 | 1 | 2` + Wide Refs)
 // ============================================================================
 
 const EXT_REF_LEN_SHIFT_CORE: u8 = 2;
 const EXT_REF_LEN_MASK_CORE: u8 = 0b111;
 const EXT_REF_FLAG_WIDE_CORE: u8 = 1 << 5;
-
-enum CoreEncodeWork {
-    Term(RawWord),
-    ListSpine(RawWord),
-    TupleElems {
-        tuple_word: RawWord,
-        next: usize,
-        arity: usize,
-    },
-    MapPairs {
-        pairs: Vec<(RawWord, RawWord)>,
-        next: usize,
-    },
-    PatchNewFunSize {
-        size_offset: usize,
-    },
-}
 
 #[inline]
 fn is_cons_like(w: RawWord) -> bool {
@@ -1308,656 +1817,6 @@ fn is_tuple_like(w: RawWord) -> bool {
 #[inline]
 fn is_boxed_like(w: RawWord) -> bool {
     w.tag() == TAG_BOXED || matches!(w.as_overflow_ref(), Some((TAG_BOXED, _)))
-}
-
-/// OTP's `term_to_binary` work units for `root` (`erts_term_to_binary_int` in
-/// `external.c`), which it bills at `TERM_TO_BINARY_LOOP_FACTOR` (32) a
-/// reduction.
-///
-/// Its size pass spends a unit for each term it visits and half the run of
-/// leading byte elements of each list; its encoding pass spends a unit for
-/// each term but the last, the whole run of a string (`STRING_EXT`) and half
-/// the run of any other list. A list's tail is a term of its own.
-pub fn term_to_binary_units(src: &impl RawWordSource, root: RawWord) -> u64 {
-    // `MAX_STRING_LEN`: a longer run of bytes is a list, not a string.
-    const MAX_STRING_LEN: u64 = 0xffff;
-    let mut visits = 0u64;
-    let mut list_units = 0u64;
-    let mut stack = vec![root];
-    while let Some(w) = stack.pop() {
-        visits += 1;
-        if is_cons_like(w) {
-            let mut heads = Vec::new();
-            let mut cur = w;
-            while is_cons_like(cur) {
-                let Some(pair) = src.read_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
-                    break;
-                };
-                heads.push(pair[0]);
-                cur = pair[1];
-            }
-            // `is_external_string`: the run of leading bytes, counted to one
-            // past the longest string.
-            let is_byte = |h: &RawWord| h.as_small().is_some_and(|c| (0..=255).contains(&c));
-            let run = heads.iter().take_while(|h| is_byte(h)).count() as u64;
-            let run = run.min(MAX_STRING_LEN + 1);
-            if run == heads.len() as u64 && run <= MAX_STRING_LEN && cur.0 == NIL_RAW {
-                list_units += run / 2 + run;
-                continue;
-            }
-            list_units += 2 * (run / 2);
-            stack.push(cur);
-            stack.extend(heads);
-            continue;
-        }
-        if is_tuple_like(w) {
-            if let Some(tail) = src.read_tail(w, TAG_TUPLE)
-                && let Some(&hdr_w) = tail.first()
-                && (hdr_w.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
-                && let Some(elems) = tail.get(1..1 + RawWord::header_payload(hdr_w.0))
-            {
-                stack.extend_from_slice(elems);
-            }
-            continue;
-        }
-        if is_boxed_like(w)
-            && let Some(tail) = src.read_tail(w, TAG_BOXED)
-            && let Some(&hdr_w) = tail.first()
-        {
-            let hdr = hdr_w.0;
-            match hdr & HDR_SUBTAG_MASK {
-                HDR_FLATMAP => {
-                    if let Some(pairs) = collect_map_pairs_iter(src, w) {
-                        for (k, v) in pairs {
-                            stack.push(k);
-                            stack.push(v);
-                        }
-                    }
-                }
-                // A hash trie's inner nodes are terms of their own; each leaf
-                // `[K|V]` cell gives its key and value.
-                HDR_HAMT_NODE => {
-                    let mut nodes = vec![w];
-                    while let Some(node) = nodes.pop() {
-                        let Some(ntail) = src.read_tail(node, TAG_BOXED) else {
-                            continue;
-                        };
-                        let Some(&nhdr) = ntail.first() else {
-                            continue;
-                        };
-                        let children = ntail
-                            .get(
-                                RawWord::hamt_children_offset(nhdr.0)
-                                    ..RawWord::hamt_node_words(nhdr.0),
-                            )
-                            .unwrap_or_default();
-                        for &child in children {
-                            if is_cons_like(child) {
-                                if let Some(kv) =
-                                    src.read_tail(child, TAG_CONS).and_then(|c| c.get(..2))
-                                {
-                                    stack.push(kv[0]);
-                                    stack.push(kv[1]);
-                                }
-                            } else {
-                                visits += 1;
-                                nodes.push(child);
-                            }
-                        }
-                    }
-                }
-                HDR_CLOSURE => {
-                    let flags = ((hdr >> 7) & 0xFF) as u8;
-                    let payload = RawWord::header_payload(hdr);
-                    if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 && payload >= 4 {
-                        if let Some(fvs) = tail.get(6..6 + (payload - 4)) {
-                            stack.extend_from_slice(fvs);
-                        }
-                    } else if (flags & CLOSURE_FLAG_EXT_FUN) == 0
-                        && let Some(fvs) = tail.get(2..2 + payload)
-                    {
-                        stack.extend_from_slice(fvs);
-                    }
-                }
-                HDR_NATIVE_REC => {
-                    let len = RawWord::header_payload(hdr);
-                    if let Some(vals) = tail.get(3..3 + len) {
-                        stack.extend_from_slice(vals);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    (2 * visits - 1) + list_units
-}
-
-/// Iterative scan checking if `root` contains any 3/4-word wide `erly_bridge` reference
-/// (`EXT_REF_FLAG_WIDE` on `HDR_EXTERNAL_ID` or `4..=5`-word `HDR_LOCAL_REF`).
-fn has_wide_bridge_ref(src: &impl RawWordSource, root: RawWord) -> bool {
-    let mut stack = vec![root];
-    while let Some(w) = stack.pop() {
-        if is_cons_like(w) {
-            if let Some(pair) = src.read_tail(w, TAG_CONS).and_then(|s| s.get(..2)) {
-                stack.push(pair[1]);
-                stack.push(pair[0]);
-            }
-            continue;
-        }
-        if is_tuple_like(w) {
-            if let Some(tail) = src.read_tail(w, TAG_TUPLE)
-                && let Some(&hdr_w) = tail.first()
-                && (hdr_w.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
-            {
-                let arity = RawWord::header_payload(hdr_w.0);
-                if let Some(elems) = tail.get(1..1 + arity) {
-                    stack.extend_from_slice(elems);
-                }
-            }
-            continue;
-        }
-        if is_boxed_like(w)
-            && let Some(tail) = src.read_tail(w, TAG_BOXED)
-            && let Some(&hdr_w) = tail.first()
-        {
-            let hdr = hdr_w.0;
-            match hdr & HDR_SUBTAG_MASK {
-                HDR_EXTERNAL_ID => {
-                    let flags = HeaderWord(hdr).flags();
-                    if (flags & 0b11) == EXT_KIND_REF && (flags & EXT_REF_FLAG_WIDE_CORE) != 0 {
-                        return true;
-                    }
-                }
-                HDR_LOCAL_REF => {
-                    let flags = HeaderWord(hdr).flags();
-                    if flags != 0 && flags != 3 {
-                        return true;
-                    }
-                }
-                HDR_FLATMAP | HDR_HAMT_NODE => {
-                    if let Some(pairs) = collect_map_pairs_iter(src, w) {
-                        for (k, v) in pairs {
-                            stack.push(k);
-                            stack.push(v);
-                        }
-                    }
-                }
-                HDR_CLOSURE => {
-                    let flags = ((hdr >> 7) & 0xFF) as u8;
-                    let payload = RawWord::header_payload(hdr);
-                    if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 && payload >= 4 {
-                        let env_len = payload - 4;
-                        if let Some(&creator_w) = tail.get(5) {
-                            stack.push(creator_w);
-                        }
-                        if let Some(fvs) = tail.get(6..6 + env_len) {
-                            stack.extend_from_slice(fvs);
-                        }
-                    } else if (flags & CLOSURE_FLAG_EXT_FUN) == 0
-                        && let Some(fvs) = tail.get(2..2 + payload)
-                    {
-                        stack.extend_from_slice(fvs);
-                    }
-                }
-                HDR_NATIVE_REC => {
-                    let len = RawWord::header_payload(hdr);
-                    if let Some(vals) = tail.get(3..3 + len) {
-                        stack.extend_from_slice(vals);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
-fn encode_term_body_core(
-    src: &impl RawWordSource,
-    root: RawWord,
-    ctx: EtfContext<'_>,
-    opts: EtfEncodeOpts,
-    minor_version: CoreMinorVersion,
-    resolve_fun: Option<ResolveLocalFunFn<'_>>,
-    out: &mut Vec<u8>,
-) -> Result<(), CoreEtfErr> {
-    let mut stack = vec![CoreEncodeWork::Term(root)];
-
-    while let Some(work) = stack.pop() {
-        match work {
-            CoreEncodeWork::ListSpine(cur) => {
-                if is_cons_like(cur) {
-                    let pair = src
-                        .read_tail(cur, TAG_CONS)
-                        .and_then(|s| s.get(..2))
-                        .ok_or(CoreEtfErr::BadArg)?;
-                    stack.push(CoreEncodeWork::ListSpine(pair[1]));
-                    stack.push(CoreEncodeWork::Term(pair[0]));
-                } else if cur.0 == NIL_RAW {
-                    out.push(TAG_NIL_EXT);
-                } else {
-                    stack.push(CoreEncodeWork::Term(cur));
-                }
-            }
-            CoreEncodeWork::TupleElems {
-                tuple_word,
-                next,
-                arity,
-            } => {
-                let tail = src
-                    .read_tail(tuple_word, TAG_TUPLE)
-                    .ok_or(CoreEtfErr::BadArg)?;
-                let elems = tail.get(1..1 + arity).ok_or(CoreEtfErr::BadArg)?;
-                let elem = *elems.get(next).ok_or(CoreEtfErr::BadArg)?;
-                if next + 1 < arity {
-                    stack.push(CoreEncodeWork::TupleElems {
-                        tuple_word,
-                        next: next + 1,
-                        arity,
-                    });
-                }
-                stack.push(CoreEncodeWork::Term(elem));
-            }
-            CoreEncodeWork::MapPairs { pairs, next } => {
-                let &(k, v) = pairs.get(next).ok_or(CoreEtfErr::BadArg)?;
-                if next + 1 < pairs.len() {
-                    stack.push(CoreEncodeWork::MapPairs {
-                        pairs,
-                        next: next + 1,
-                    });
-                }
-                stack.push(CoreEncodeWork::Term(v));
-                stack.push(CoreEncodeWork::Term(k));
-            }
-            CoreEncodeWork::PatchNewFunSize { size_offset } => {
-                let byte_len = out
-                    .len()
-                    .checked_sub(size_offset)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or(CoreEtfErr::SystemLimit)?;
-                let dst = out
-                    .get_mut(size_offset..size_offset + 4)
-                    .ok_or(CoreEtfErr::BadArg)?;
-                dst.copy_from_slice(&byte_len.to_be_bytes());
-            }
-            CoreEncodeWork::Term(w) => {
-                if let Some(v) = w.as_small() {
-                    encode_small_i64_v1(v, out);
-                    continue;
-                }
-                if w.0 == NIL_RAW {
-                    out.push(TAG_NIL_EXT);
-                    continue;
-                }
-                if w.0 == EMPTY_TUPLE_RAW {
-                    out.push(TAG_SMALL_TUPLE_EXT);
-                    out.push(0);
-                    continue;
-                }
-                if let Some(atom_id) = w.as_atom() {
-                    encode_atom_core_id(atom_id, ctx.atoms, minor_version, out)?;
-                    continue;
-                }
-                if let Some((local_pid_id, serial)) = w.local_pid_numbers() {
-                    out.push(TAG_NEW_PID_EXT);
-                    let creation = encode_local_node_core(ctx, opts.local, minor_version, out)?;
-                    out.extend_from_slice(&local_pid_id.to_be_bytes());
-                    out.extend_from_slice(&serial.to_be_bytes());
-                    out.extend_from_slice(&creation.to_be_bytes());
-                    continue;
-                }
-                if let Some(number) = w.as_port_number() {
-                    out.push(TAG_V4_PORT_EXT);
-                    let creation = encode_local_node_core(ctx, opts.local, minor_version, out)?;
-                    out.extend_from_slice(&number.to_be_bytes());
-                    out.extend_from_slice(&creation.to_be_bytes());
-                    continue;
-                }
-                if is_cons_like(w) {
-                    if let Some(str_bytes) = try_collect_string_bytes_v1(src, w) {
-                        out.push(TAG_STRING_EXT);
-                        out.extend_from_slice(&(str_bytes.len() as u16).to_be_bytes());
-                        out.extend_from_slice(&str_bytes);
-                        continue;
-                    }
-                    let len = count_cons_len_v1(src, w)?;
-                    out.push(TAG_LIST_EXT);
-                    out.extend_from_slice(&len.to_be_bytes());
-                    stack.push(CoreEncodeWork::ListSpine(w));
-                    continue;
-                }
-                if is_tuple_like(w) {
-                    let tail = src.read_tail(w, TAG_TUPLE).ok_or(CoreEtfErr::BadArg)?;
-                    let hdr = tail.first().ok_or(CoreEtfErr::BadArg)?.0;
-                    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
-                        return Err(CoreEtfErr::BadArg);
-                    }
-                    let arity = RawWord::header_payload(hdr);
-                    if arity == 0 {
-                        out.push(TAG_SMALL_TUPLE_EXT);
-                        out.push(0);
-                    } else {
-                        if let Ok(a8) = u8::try_from(arity) {
-                            out.push(TAG_SMALL_TUPLE_EXT);
-                            out.push(a8);
-                        } else if let Ok(a32) = u32::try_from(arity) {
-                            out.push(TAG_LARGE_TUPLE_EXT);
-                            out.extend_from_slice(&a32.to_be_bytes());
-                        } else {
-                            return Err(CoreEtfErr::SystemLimit);
-                        }
-                        if tail.get(1..1 + arity).is_none() {
-                            return Err(CoreEtfErr::BadArg);
-                        }
-                        stack.push(CoreEncodeWork::TupleElems {
-                            tuple_word: w,
-                            next: 0,
-                            arity,
-                        });
-                    }
-                    continue;
-                }
-                if is_boxed_like(w) {
-                    let tail = src.read_tail(w, TAG_BOXED).ok_or(CoreEtfErr::BadArg)?;
-                    let hdr = tail.first().ok_or(CoreEtfErr::BadArg)?.0;
-                    match hdr & HDR_SUBTAG_MASK {
-                        HDR_FLOAT => {
-                            let bits = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
-                            if !f64::from_bits(bits).is_finite() {
-                                return Err(CoreEtfErr::BadArg);
-                            }
-                            if minor_version == CoreMinorVersion::V0 {
-                                out.push(TAG_FLOAT_EXT);
-                                out.extend_from_slice(&float_ext_text(f64::from_bits(bits)));
-                            } else {
-                                out.push(TAG_NEW_FLOAT_EXT);
-                                out.extend_from_slice(&bits.to_be_bytes());
-                            }
-                        }
-                        HDR_BIG_INT => {
-                            let limb_count = RawWord::header_payload(hdr);
-                            let is_neg = ((hdr >> 7) & 1) != 0;
-                            let limbs = tail.get(1..1 + limb_count).ok_or(CoreEtfErr::BadArg)?;
-                            encode_bigint_v1(is_neg, limbs, out)?;
-                        }
-                        HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => {
-                            let written = out.len();
-                            encode_bitstring_v1(src, w, out)?;
-                            if out.get(written) == Some(&TAG_BINARY_EXT) {
-                                // `BINARY_EXT`, a 4-byte length, then the payload.
-                                note_iovec_payload(src, w, written + 5, out.len() - written - 5);
-                            }
-                        }
-                        HDR_FLATMAP | HDR_HAMT_NODE => {
-                            let mut pairs =
-                                collect_map_pairs_iter(src, w).ok_or(CoreEtfErr::BadArg)?;
-                            let len32 =
-                                u32::try_from(pairs.len()).map_err(|_| CoreEtfErr::SystemLimit)?;
-                            if opts.deterministic && pairs.len() > 1 {
-                                pairs.sort_by(|(ka, _), (kb, _)| {
-                                    etf_map_key_cmp(src, Some(ctx.atoms), *ka, *kb)
-                                });
-                            } else if (hdr & HDR_SUBTAG_MASK) == HDR_HAMT_NODE {
-                                // OTP's encoder stacks each node's children in slot order
-                                // and pops them, writing a large map in reverse iteration
-                                // order (`enc_term_int`, `external.c`).
-                                pairs.reverse();
-                            }
-                            out.push(TAG_MAP_EXT);
-                            out.extend_from_slice(&len32.to_be_bytes());
-                            if !pairs.is_empty() {
-                                stack.push(CoreEncodeWork::MapPairs { pairs, next: 0 });
-                            }
-                        }
-                        HDR_LOCAL_REF => {
-                            let flags = HeaderWord(hdr).flags();
-                            let word1 = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
-                            let [id0, id1, id2] = dreamvm_core_word::local_ref_numbers(
-                                RawWord::header_payload(hdr) as u64,
-                                word1,
-                            );
-                            let id_len = if flags == 0 {
-                                3usize
-                            } else {
-                                usize::from(flags)
-                            };
-                            if id_len == 0 || id_len > MAX_REF_IDS {
-                                return Err(CoreEtfErr::BadArg);
-                            }
-                            let mut ids = [id0, id1, id2, 0, 0];
-                            if id_len > 3 {
-                                let word2 = tail.get(2).ok_or(CoreEtfErr::BadArg)?.0;
-                                ids[3] = word2 as u32;
-                                ids[4] = (word2 >> 32) as u32;
-                            }
-                            out.push(TAG_NEWER_REFERENCE_EXT);
-                            out.extend_from_slice(&(id_len as u16).to_be_bytes());
-                            let creation =
-                                encode_local_node_core(ctx, opts.local, minor_version, out)?;
-                            out.extend_from_slice(&creation.to_be_bytes());
-                            for &id_word in ids.iter().take(id_len) {
-                                out.extend_from_slice(&id_word.to_be_bytes());
-                            }
-                        }
-                        HDR_EXTERNAL_ID => {
-                            let flags = HeaderWord(hdr).flags();
-                            let kind = flags & 0b11;
-                            let word1 = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
-                            let payload = RawWord::header_payload(hdr) as u64;
-                            match kind {
-                                EXT_KIND_PID => {
-                                    let slot = NodeSlot(payload as u32);
-                                    let (node_name, creation) = ctx
-                                        .nodes
-                                        .resolve(slot)
-                                        .ok_or(CoreEtfErr::UnknownNode(slot.0))?;
-                                    out.push(TAG_NEW_PID_EXT);
-                                    encode_atom_core_str(&node_name, minor_version, out)?;
-                                    out.extend_from_slice(&(word1 as u32).to_be_bytes());
-                                    out.extend_from_slice(&((word1 >> 32) as u32).to_be_bytes());
-                                    out.extend_from_slice(&creation.to_be_bytes());
-                                }
-                                EXT_KIND_PORT => {
-                                    let slot = NodeSlot(payload as u32);
-                                    let (node_name, creation) = ctx
-                                        .nodes
-                                        .resolve(slot)
-                                        .ok_or(CoreEtfErr::UnknownNode(slot.0))?;
-                                    out.push(TAG_V4_PORT_EXT);
-                                    encode_atom_core_str(&node_name, minor_version, out)?;
-                                    out.extend_from_slice(&word1.to_be_bytes());
-                                    out.extend_from_slice(&creation.to_be_bytes());
-                                }
-                                EXT_KIND_REF => {
-                                    if (flags & EXT_REF_FLAG_WIDE_CORE) != 0 {
-                                        let id_len = usize::from(
-                                            (flags >> EXT_REF_LEN_SHIFT_CORE)
-                                                & EXT_REF_LEN_MASK_CORE,
-                                        );
-                                        if id_len == 0 || id_len > MAX_REF_IDS {
-                                            return Err(CoreEtfErr::BadArg);
-                                        }
-                                        let slot = NodeSlot(payload as u32);
-                                        let (node_name, creation) = ctx
-                                            .nodes
-                                            .resolve(slot)
-                                            .ok_or(CoreEtfErr::UnknownNode(slot.0))?;
-                                        let mut ids = [word1 as u32, (word1 >> 32) as u32, 0, 0, 0];
-                                        if id_len > 2 {
-                                            let word2 = tail.get(2).ok_or(CoreEtfErr::BadArg)?.0;
-                                            ids[2] = word2 as u32;
-                                            ids[3] = (word2 >> 32) as u32;
-                                        }
-                                        if id_len > 4 {
-                                            let word3 = tail.get(3).ok_or(CoreEtfErr::BadArg)?.0;
-                                            ids[4] = word3 as u32;
-                                        }
-                                        out.push(TAG_NEWER_REFERENCE_EXT);
-                                        out.extend_from_slice(&(id_len as u16).to_be_bytes());
-                                        encode_atom_core_str(&node_name, minor_version, out)?;
-                                        out.extend_from_slice(&creation.to_be_bytes());
-                                        for &id_word in ids.iter().take(id_len) {
-                                            out.extend_from_slice(&id_word.to_be_bytes());
-                                        }
-                                    } else {
-                                        let slot =
-                                            NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32);
-                                        let (node_name, creation) = ctx
-                                            .nodes
-                                            .resolve(slot)
-                                            .ok_or(CoreEtfErr::UnknownNode(slot.0))?;
-                                        let len_bits = usize::from(
-                                            (flags >> EXT_REF_LEN_SHIFT_CORE)
-                                                & EXT_REF_LEN_MASK_CORE,
-                                        );
-                                        let id_len = if len_bits == 0 { 3 } else { len_bits };
-                                        if id_len > 3 {
-                                            return Err(CoreEtfErr::BadArg);
-                                        }
-                                        let ids = [
-                                            word1 as u32,
-                                            (word1 >> 32) as u32,
-                                            (payload >> 17) as u32,
-                                        ];
-                                        out.push(TAG_NEWER_REFERENCE_EXT);
-                                        out.extend_from_slice(&(id_len as u16).to_be_bytes());
-                                        encode_atom_core_str(&node_name, minor_version, out)?;
-                                        out.extend_from_slice(&creation.to_be_bytes());
-                                        for &id_word in ids.iter().take(id_len) {
-                                            out.extend_from_slice(&id_word.to_be_bytes());
-                                        }
-                                    }
-                                }
-                                _ => return Err(CoreEtfErr::BadArg),
-                            }
-                        }
-                        HDR_CLOSURE => {
-                            let flags = ((hdr >> 7) & 0xFF) as u8;
-                            let payload = RawWord::header_payload(hdr);
-                            let packed = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
-                            if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
-                                let arity_w = tail.get(2).ok_or(CoreEtfErr::BadArg)?;
-                                let arity = arity_w
-                                    .as_small()
-                                    .and_then(|v| u8::try_from(v).ok())
-                                    .ok_or(CoreEtfErr::BadArg)?;
-                                out.push(TAG_EXPORT_EXT);
-                                encode_atom_core_id(
-                                    (packed >> 32) as u32,
-                                    ctx.atoms,
-                                    minor_version,
-                                    out,
-                                )?;
-                                encode_atom_core_id(packed as u32, ctx.atoms, minor_version, out)?;
-                                out.push(TAG_SMALL_INTEGER_EXT);
-                                out.push(arity);
-                            } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
-                                if payload < 4 {
-                                    return Err(CoreEtfErr::BadArg);
-                                }
-                                let env_len = payload - 4;
-                                let index = (packed >> 32) as u32;
-                                let m_atom = packed as u32;
-                                let meta0 = tail
-                                    .get(2)
-                                    .and_then(|w| w.as_small())
-                                    .ok_or(CoreEtfErr::BadArg)?;
-                                let arity = ((meta0 >> 32) & 0xFF) as u8;
-                                let old_index = (meta0 as u32) as i32;
-                                let old_uniq = tail
-                                    .get(3)
-                                    .and_then(|w| w.as_small())
-                                    .ok_or(CoreEtfErr::BadArg)?
-                                    as i32;
-                                let uniq_w = *tail.get(4).ok_or(CoreEtfErr::BadArg)?;
-                                let uniq = read_exact_16_bytes(src, uniq_w)?;
-                                let creator_w = resolve_fun
-                                    .and_then(LocalFunEncoder::creator)
-                                    .unwrap_or(*tail.get(5).ok_or(CoreEtfErr::BadArg)?);
-                                let free_vars: Vec<RawWord> =
-                                    tail.get(6..6 + env_len).ok_or(CoreEtfErr::BadArg)?.to_vec();
-                                out.push(TAG_NEW_FUN_EXT);
-                                let size_offset = out.len();
-                                out.extend_from_slice(&[0u8; 4]);
-                                out.push(arity);
-                                out.extend_from_slice(&uniq);
-                                out.extend_from_slice(&index.to_be_bytes());
-                                out.extend_from_slice(&(env_len as u32).to_be_bytes());
-                                encode_atom_core_id(m_atom, ctx.atoms, minor_version, out)?;
-                                encode_small_i64_v1(i64::from(old_index), out);
-                                encode_small_i64_v1(i64::from(old_uniq), out);
-                                stack.push(CoreEncodeWork::PatchNewFunSize { size_offset });
-                                for &fv in free_vars.iter().rev() {
-                                    stack.push(CoreEncodeWork::Term(fv));
-                                }
-                                stack.push(CoreEncodeWork::Term(creator_w));
-                            } else {
-                                let (meta, creator): (LocalFunWireMeta, RawWord) = resolve_fun
-                                    .and_then(|r| Some((r.lambda(flags, packed)?, r.creator()?)))
-                                    .ok_or(CoreEtfErr::UnsupportedTerm)?;
-                                let free_vars: Vec<RawWord> =
-                                    tail.get(2..2 + payload).ok_or(CoreEtfErr::BadArg)?.to_vec();
-                                out.push(TAG_NEW_FUN_EXT);
-                                let size_offset = out.len();
-                                out.extend_from_slice(&[0u8; 4]);
-                                out.push(meta.arity);
-                                out.extend_from_slice(&meta.uniq);
-                                out.extend_from_slice(&meta.index.to_be_bytes());
-                                out.extend_from_slice(&(free_vars.len() as u32).to_be_bytes());
-                                encode_atom_core_id(meta.mod_atom, ctx.atoms, minor_version, out)?;
-                                encode_small_i64_v1(i64::from(meta.old_index), out);
-                                encode_small_i64_v1(i64::from(meta.old_uniq), out);
-                                stack.push(CoreEncodeWork::PatchNewFunSize { size_offset });
-                                for &fv in free_vars.iter().rev() {
-                                    stack.push(CoreEncodeWork::Term(fv));
-                                }
-                                stack.push(CoreEncodeWork::Term(creator));
-                            }
-                        }
-                        HDR_NATIVE_REC => {
-                            let len = RawWord::header_payload(hdr);
-                            let field_count_u32 =
-                                u32::try_from(len).map_err(|_| CoreEtfErr::SystemLimit)?;
-                            let is_exp = RawWord::native_rec_is_exported(hdr);
-                            let packed = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
-                            let m_atom = (packed >> 32) as u32;
-                            let n_atom = packed as u32;
-                            let kt_w = *tail.get(2).ok_or(CoreEtfErr::BadArg)?;
-                            let vals: Vec<RawWord> =
-                                tail.get(3..3 + len).ok_or(CoreEtfErr::BadArg)?.to_vec();
-                            let field_atoms: Vec<u32> = if len == 0 {
-                                Vec::new()
-                            } else {
-                                let kt_tail =
-                                    src.read_tail(kt_w, TAG_TUPLE).ok_or(CoreEtfErr::BadArg)?;
-                                let raw_keys = kt_tail.get(1..1 + len).ok_or(CoreEtfErr::BadArg)?;
-                                let mut atoms_out = Vec::with_capacity(len);
-                                for kw in raw_keys {
-                                    atoms_out.push(kw.as_atom().ok_or(CoreEtfErr::BadArg)?);
-                                }
-                                atoms_out
-                            };
-                            out.push(TAG_RECORD_EXT);
-                            out.extend_from_slice(&field_count_u32.to_be_bytes());
-                            out.push(u8::from(is_exp));
-                            encode_atom_core_id(m_atom, ctx.atoms, minor_version, out)?;
-                            encode_atom_core_id(n_atom, ctx.atoms, minor_version, out)?;
-                            for fa in field_atoms {
-                                encode_atom_core_id(fa, ctx.atoms, minor_version, out)?;
-                            }
-                            for &v in vals.iter().rev() {
-                                stack.push(CoreEncodeWork::Term(v));
-                            }
-                        }
-                        _ => return Err(CoreEtfErr::UnsupportedTerm),
-                    }
-                    continue;
-                }
-                return Err(CoreEtfErr::BadArg);
-            }
-        }
-    }
-    Ok(())
 }
 
 fn encode_atom_core_id(
@@ -2180,11 +2039,20 @@ fn encode_bitstring_v1(
     match hdr & HDR_SUBTAG_MASK {
         HDR_HEAP_BIN => {
             let byte_len = RawWord::header_payload(hdr);
-            let bytes = unpack_heap_bin_v1(tail, byte_len).ok_or(CoreEtfErr::BadArg)?;
+            let data_words = byte_len.div_ceil(8);
+            let words = tail.get(1..1 + data_words).ok_or(CoreEtfErr::BadArg)?;
             let len32 = u32::try_from(byte_len).map_err(|_| CoreEtfErr::SystemLimit)?;
             out.push(TAG_BINARY_EXT);
             out.extend_from_slice(&len32.to_be_bytes());
-            out.extend_from_slice(&bytes);
+            let mut rem = byte_len;
+            for w in words {
+                let take = rem.min(8);
+                let le = w.0.to_le_bytes();
+                if let Some(s) = le.get(..take) {
+                    out.extend_from_slice(s);
+                }
+                rem -= take;
+            }
             Ok(())
         }
         HDR_REFC_BIN => {
@@ -2275,19 +2143,56 @@ fn encode_bitstring_v1(
     }
 }
 
-fn try_collect_string_bytes_v1(src: &impl RawWordSource, head_cons: RawWord) -> Option<Vec<u8>> {
+fn write_string_ext_if_byte_list(
+    src: &impl RawWordSource,
+    head_cons: RawWord,
+    out: &mut Vec<u8>,
+) -> bool {
     let mut cur = head_cons;
-    let mut bytes = Vec::new();
+    let mut stack_buf = [0u8; 256];
+    let mut stack_len = 0usize;
+    let mut heap_buf: Option<Vec<u8>> = None;
+
     while is_cons_like(cur) {
-        let pair = src.read_tail(cur, TAG_CONS)?.get(..2)?;
-        let ch = pair[0].as_small()?;
-        if !(0..=255).contains(&ch) || bytes.len() >= u16::MAX as usize {
-            return None;
+        let Some(pair) = src.read_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
+            return false;
+        };
+        let Some(ch) = pair[0].as_small() else {
+            return false;
+        };
+        if !(0..=255).contains(&ch) {
+            return false;
         }
-        bytes.push(ch as u8);
+        if let Some(buf) = &mut heap_buf {
+            if buf.len() >= u16::MAX as usize {
+                return false;
+            }
+            buf.push(ch as u8);
+        } else if stack_len < stack_buf.len() {
+            stack_buf[stack_len] = ch as u8;
+            stack_len += 1;
+        } else {
+            let mut v = Vec::with_capacity(512);
+            v.extend_from_slice(&stack_buf);
+            v.push(ch as u8);
+            heap_buf = Some(v);
+        }
         cur = pair[1];
     }
-    (cur.0 == NIL_RAW && !bytes.is_empty()).then_some(bytes)
+    if cur.0 != NIL_RAW {
+        return false;
+    }
+    let slice: &[u8] = match &heap_buf {
+        Some(v) => v.as_slice(),
+        None => &stack_buf[..stack_len],
+    };
+    if slice.is_empty() {
+        return false;
+    }
+    out.push(TAG_STRING_EXT);
+    out.extend_from_slice(&(slice.len() as u16).to_be_bytes());
+    out.extend_from_slice(slice);
+    true
 }
 
 fn count_cons_len_v1(src: &impl RawWordSource, head_cons: RawWord) -> Result<u32, CoreEtfErr> {

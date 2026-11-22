@@ -1887,7 +1887,7 @@ fn cbif_maps_keys_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if crate::yielding_maps::is_hamt(&env.ctx.heap, a0.raw()) {
+    if crate::yielding_maps::map_builds_in_slices(&env.ctx.heap, a0.raw()) {
         return crate::yielding_maps::MapList::start(a0.raw(), false);
     }
     let ret = bif_maps_keys(env.ctx, a0);
@@ -1904,7 +1904,7 @@ fn cbif_maps_values_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if crate::yielding_maps::is_hamt(&env.ctx.heap, a0.raw()) {
+    if crate::yielding_maps::map_builds_in_slices(&env.ctx.heap, a0.raw()) {
         return crate::yielding_maps::MapList::start(a0.raw(), true);
     }
     let ret = bif_maps_values(env.ctx, a0);

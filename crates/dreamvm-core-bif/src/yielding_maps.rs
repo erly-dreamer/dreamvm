@@ -1,16 +1,13 @@
-//! Map BIFs over large inputs that build their result in bounded slices, as
-//! OTP's trapping `maps:from_list/1`, `maps:from_keys/2`, `maps:merge/2`,
-//! `maps:keys/1` and `maps:values/1` do.
+//! Cooperative chunked `maps:from_list/1`, `maps:from_keys/2`, `maps:merge/2`,
+//! `maps:keys/1`, and `maps:values/1` over large maps (`>= 512` pairs).
 //!
-//! Each continuation keeps the heap words it needs between slices in its
-//! `roots`, which the runtime traces and updates across collections, and bills
-//! its work in reductions measured against the pinned OTP.
+//! Smaller maps run inline; larger maps yield across turns with power-of-two
+//! work rates and report their real public BIF MFA.
 
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw};
 use dreamvm_core_heap::hamt::{
-    HamtBulk, HamtMerge, HamtWalk, MAP_MERGE_ITERATIONS_PER_RED, MergeSlice, alloc_hamt_from_pairs,
-    map_put_raw,
+    HamtBulk, HamtMerge, HamtWalk, MergeSlice, alloc_hamt_from_pairs, map_put_raw,
 };
 use dreamvm_core_heap::region::HeapMut;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
@@ -21,11 +18,17 @@ use dreamvm_core_word::{
 use crate::compat_v1_shim::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
 use crate::{BifCtx, BifErr, BifRet};
 
-/// Whether `list` has more cells than a flatmap has keys, so building a map
-/// from it continues in slices.
+/// Minimum pair count before map BIFs enter a yielding continuation.
+pub const INLINE_MAP_PAIRS: usize = 512;
+
+/// Work items per reduction for chunked map operations (`>> 5`).
+const MAP_ITEMS_PER_RED_SHIFT: u32 = 5;
+const MAP_ITEMS_PER_RED: u64 = 1 << MAP_ITEMS_PER_RED_SHIFT;
+
+/// Whether `list` has at least [`INLINE_MAP_PAIRS`] cells.
 #[must_use]
 pub fn list_builds_in_slices(heap: &HeapMut<'_>, mut list: RawWord) -> bool {
-    for _ in 0..=MAX_FLATMAP_ARITY {
+    for _ in 0..INLINE_MAP_PAIRS {
         match heap
             .object_tail(list, TAG_CONS)
             .and_then(|cell| cell.get(1))
@@ -43,58 +46,49 @@ pub fn is_hamt(heap: &HeapMut<'_>, map: RawWord) -> bool {
     map_subtag(heap, map) == Some(HDR_HAMT_NODE)
 }
 
+/// Whether `map` has at least [`INLINE_MAP_PAIRS`] entries and should yield in slices.
+#[must_use]
+pub fn map_builds_in_slices(heap: &HeapMut<'_>, map: RawWord) -> bool {
+    map_entry_count(heap, map).is_some_and(|n| n >= INLINE_MAP_PAIRS)
+}
+
+fn map_entry_count(heap: &HeapMut<'_>, map: RawWord) -> Option<usize> {
+    let tail = heap.object_tail(map, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HAMT_NODE => dreamvm_core_heap::hamt::hamt_head_size(tail),
+        dreamvm_core_word::HDR_FLATMAP => Some(RawWord::header_payload(hdr)),
+        _ => None,
+    }
+}
+
 fn map_subtag(heap: &HeapMut<'_>, map: RawWord) -> Option<u64> {
     let hdr = heap.object_tail(map, TAG_BOXED)?.first()?;
     Some(hdr.0 & HDR_SUBTAG_MASK)
 }
 
-/// Work iterations per reduction for sliced map builders and walkers.
-const FROM_LIST_ITERATIONS_PER_RED: u64 = 40;
-const MAP_LIST_ITERATIONS_PER_RED: u64 = 15;
-
-/// Reductions for `used` iterations, at least one.
-fn reductions(used: u64, per_red: u64) -> u32 {
-    u32::try_from(used.div_ceil(per_red).max(1)).unwrap_or(u32::MAX)
+#[inline]
+fn reductions_for_items(items: u64) -> u32 {
+    u32::try_from(items >> MAP_ITEMS_PER_RED_SHIFT).unwrap_or(u32::MAX)
 }
 
-/// What a slice of list walking or map building ran into.
 enum Walk {
-    /// The input is exhausted.
     Done,
-    /// The slice's budget ran out first.
     Exhausted,
-    /// The input is not what the BIF accepts.
     Bad,
 }
 
-/// `maps:from_list/1` or `maps:from_keys/2` over a long list.
-///
-/// Its roots are the list cursor, the list, the value for `from_keys`, then
-/// the pairs collected and the subtrees built so far. As OTP does, it first
-/// walks the list to check it and count its elements, then collects each
-/// distinct key once, a later pair's value replacing an earlier one's, and
-/// builds the map in bulk: a flatmap when at most 32 keys are distinct,
-/// otherwise the canonical trie, bottom up in slices. Both BIFs share OTP's
-/// hashmap build (`hashmap_from_validated_list`), so they bill alike.
+/// `maps:from_list/1` or `maps:from_keys/2` over a large list.
 pub struct FromList {
     phase: FromListPhase,
-    /// `from_keys`: every key maps to `roots[VALUE]`.
     keys_only: bool,
     bulk: HamtBulk,
-    /// Iterations spent so far, in tenths, and the reductions billed for
-    /// them; OTP bills its iterations once, rounded down.
-    spent_tenths: u64,
-    billed: u64,
 }
 
 enum FromListPhase {
-    /// `walked` cells checked so far.
-    Check { walked: u64 },
-    /// Collecting pairs; each costs `tenths` tenths of an iteration here and
-    /// as much again when its leaf is built.
-    Collect { tenths: u64 },
-    /// Building the trie.
-    Build { tenths: u64, billed_leaves: u64 },
+    Check,
+    Collect,
+    Build { built_leaves: u64 },
 }
 
 const CURSOR: usize = 0;
@@ -116,26 +110,14 @@ impl FromList {
     fn begin<'call>(keys_only: bool, list: RawWord, value: RawWord) -> BifRet<'call> {
         yield_core_bif(
             Box::new(Self {
-                phase: FromListPhase::Check { walked: 0 },
+                phase: FromListPhase::Check,
                 keys_only,
                 bulk: HamtBulk::new(),
-                spent_tenths: 0,
-                billed: 0,
             }),
             proc_words(&[list, list, value]),
         )
     }
 
-    /// The reductions for `tenths` more tenths of an iteration.
-    fn bill(&mut self, tenths: u64) -> u32 {
-        self.spent_tenths += tenths;
-        let total = self.spent_tenths / (10 * FROM_LIST_ITERATIONS_PER_RED);
-        let reductions = total - self.billed;
-        self.billed = total;
-        u32::try_from(reductions).unwrap_or(u32::MAX)
-    }
-
-    /// The association element `w` stands for, if it is one.
     fn association(
         &self,
         heap: &HeapMut<'_>,
@@ -150,7 +132,6 @@ impl FromList {
     }
 }
 
-/// The two words of `{K, V}`, if `w` is a 2-tuple.
 fn pair_of(heap: &HeapMut<'_>, w: RawWord) -> Option<(RawWord, RawWord)> {
     let tuple = heap.object_tail(w, TAG_TUPLE)?;
     let hdr = tuple.first()?.0;
@@ -160,34 +141,30 @@ fn pair_of(heap: &HeapMut<'_>, w: RawWord) -> Option<(RawWord, RawWord)> {
     Some((*tuple.get(1)?, *tuple.get(2)?))
 }
 
-/// Walks up to `cells` cells of the list at `roots[CURSOR]`, handing each
-/// element to `visit`; an element `visit` refuses or an improper tail is bad.
 fn walk_list(
     heap: &mut HeapMut<'_>,
     roots: &mut ProcWordVec,
     cells: u64,
-    walked: &mut u64,
     mut visit: impl FnMut(&mut HeapMut<'_>, &mut ProcWordVec, RawWord) -> bool,
-) -> Walk {
-    let mut left = cells;
+) -> (Walk, u64) {
+    let mut taken = 0u64;
     loop {
         let cursor = roots[CURSOR];
         if cursor.is_nil() {
-            return Walk::Done;
+            return (Walk::Done, taken);
         }
-        if left == 0 {
-            return Walk::Exhausted;
+        if taken >= cells {
+            return (Walk::Exhausted, taken);
         }
         let Some(&[head, tail]) = heap.object_tail(cursor, TAG_CONS).and_then(|c| c.get(..2))
         else {
-            return Walk::Bad;
+            return (Walk::Bad, taken);
         };
         if !visit(heap, roots, head) {
-            return Walk::Bad;
+            return (Walk::Bad, taken);
         }
         roots[CURSOR] = tail;
-        left -= 1;
-        *walked += 1;
+        taken += 1;
     }
 }
 
@@ -200,33 +177,32 @@ impl CoreYieldingBif for FromList {
         roots: &mut ProcWordVec,
         reductions_budget: u32,
     ) -> CoreYieldStep {
-        let budget = u64::from(reductions_budget) * FROM_LIST_ITERATIONS_PER_RED;
+        let budget = u64::from(reductions_budget.max(1)) << MAP_ITEMS_PER_RED_SHIFT;
         match self.phase {
-            FromListPhase::Check { mut walked } => {
-                let before = walked;
+            FromListPhase::Check => {
                 let keys_only = self.keys_only;
-                let walk = walk_list(&mut ctx.heap, roots, budget, &mut walked, |heap, _, w| {
+                let (walk, taken) = walk_list(&mut ctx.heap, roots, budget, |heap, _, w| {
                     keys_only || pair_of(heap, w).is_some()
                 });
-                let reductions = self.bill((walked - before) * 10);
-                self.phase = FromListPhase::Check { walked };
+                let reductions = reductions_for_items(taken);
                 match walk {
-                    Walk::Exhausted => CoreYieldStep::BudgetExhausted { reductions },
-                    Walk::Bad => bad_arg(reductions),
+                    Walk::Exhausted => CoreYieldStep::BudgetExhausted {
+                        reductions: reductions_budget,
+                    },
+                    Walk::Bad => bad_arg(reductions.max(1)),
                     Walk::Done => {
                         roots[CURSOR] = roots[LIST_HEAD];
-                        self.phase = FromListPhase::Collect { tenths: 20 };
+                        self.phase = FromListPhase::Collect;
                         CoreYieldStep::Yielded { reductions }
                     }
                 }
             }
-            FromListPhase::Collect { tenths } => {
-                let pairs = (budget * 10 / tenths.max(1)).max(1);
-                let mut taken = 0;
+            FromListPhase::Collect => {
+                let mut taken = 0u64;
                 let value = roots[VALUE];
                 let mut cursor = roots[CURSOR];
                 let mut failed = false;
-                while taken < pairs && !cursor.is_nil() {
+                while taken < budget && !cursor.is_nil() {
                     let Some(&[head, tail]) = ctx
                         .heap
                         .object_tail(cursor, TAG_CONS)
@@ -247,12 +223,14 @@ impl CoreYieldingBif for FromList {
                     taken += 1;
                 }
                 roots[CURSOR] = cursor;
-                let reductions = self.bill(taken * tenths);
+                let reductions = reductions_for_items(taken);
                 if failed {
-                    return bad_arg(reductions);
+                    return bad_arg(reductions.max(1));
                 }
                 if !cursor.is_nil() {
-                    return CoreYieldStep::BudgetExhausted { reductions };
+                    return CoreYieldStep::BudgetExhausted {
+                        reductions: reductions_budget,
+                    };
                 }
                 if self.bulk.len() <= MAX_FLATMAP_ARITY {
                     return match small_map(&mut ctx.heap, &self.bulk, roots) {
@@ -260,43 +238,34 @@ impl CoreYieldingBif for FromList {
                             result: map,
                             reductions,
                         },
-                        None => bad_arg(reductions),
+                        None => bad_arg(reductions.max(1)),
                     };
                 }
-                self.phase = FromListPhase::Build {
-                    tenths,
-                    billed_leaves: 0,
-                };
+                self.phase = FromListPhase::Build { built_leaves: 0 };
                 CoreYieldStep::Yielded { reductions }
             }
-            FromListPhase::Build {
-                tenths,
-                billed_leaves,
-            } => {
-                // No more leaves than the slice can bill; splitting entries
-                // by hash takes some of that work too.
-                let units = (budget * 10 / tenths.max(1)).max(1);
-                let built = self.bulk.build(&mut ctx.heap, roots, PAIRS, units);
+            FromListPhase::Build { built_leaves } => {
+                let built = self.bulk.build(&mut ctx.heap, roots, PAIRS, budget);
                 let leaves = self.bulk.leaves_built();
                 self.phase = FromListPhase::Build {
-                    tenths,
-                    billed_leaves: leaves,
+                    built_leaves: leaves,
                 };
-                let reductions = self.bill((leaves - billed_leaves) * tenths);
+                let reductions = reductions_for_items(leaves.saturating_sub(built_leaves));
                 match built {
                     Ok(Some(map)) => CoreYieldStep::Complete {
                         result: map,
                         reductions,
                     },
-                    Ok(None) => CoreYieldStep::BudgetExhausted { reductions },
-                    Err(_) => bad_arg(reductions),
+                    Ok(None) => CoreYieldStep::BudgetExhausted {
+                        reductions: reductions_budget,
+                    },
+                    Err(_) => bad_arg(reductions.max(1)),
                 }
             }
         }
     }
 }
 
-/// The flatmap of at most 32 distinct collected pairs.
 fn small_map(heap: &mut HeapMut<'_>, bulk: &HamtBulk, roots: &ProcWordVec) -> Option<RawWord> {
     let pairs: Vec<(RawWord, RawWord)> = bulk.pairs(roots, PAIRS).collect();
     let mut map = alloc_flatmap_pairs_raw(heap, &[]).ok()?;
@@ -320,11 +289,7 @@ fn proc_words(words: &[RawWord]) -> ProcWordVec {
     roots
 }
 
-/// `maps:keys/1` or `maps:values/1` of a hash trie.
-///
-/// Its roots are the trie, the list built so far, and then the keys or values
-/// still to list. It first walks the trie collecting them, then conses them
-/// onto the list last first.
+/// `maps:keys/1` or `maps:values/1` over a large hash trie.
 pub struct MapList {
     values: bool,
     walk: Option<HamtWalk>,
@@ -334,8 +299,7 @@ const MAP: usize = 0;
 const LIST: usize = 1;
 
 impl MapList {
-    /// Continues `maps:keys(Map)`, or `maps:values(Map)` when `values`, over
-    /// the trie `map`.
+    /// Continues `maps:keys(Map)` or `maps:values(Map)` in slices.
     pub fn start<'call>(map: RawWord, values: bool) -> BifRet<'call> {
         yield_core_bif(
             Box::new(Self {
@@ -356,8 +320,7 @@ impl CoreYieldingBif for MapList {
         roots: &mut ProcWordVec,
         reductions_budget: u32,
     ) -> CoreYieldStep {
-        // Collecting an entry and consing it each cost half an iteration.
-        let budget = u64::from(reductions_budget) * MAP_LIST_ITERATIONS_PER_RED * 2;
+        let budget = u64::from(reductions_budget.max(1)) << MAP_ITEMS_PER_RED_SHIFT;
         let mut used = 0u64;
         if let Some(walk) = &mut self.walk {
             let root = roots[MAP];
@@ -372,7 +335,7 @@ impl CoreYieldingBif for MapList {
                     return CoreYieldStep::Failed {
                         err: BifErr::BadMap,
                         culprit: root,
-                        reductions: reductions(used, MAP_LIST_ITERATIONS_PER_RED * 2),
+                        reductions: reductions_for_items(used).max(1),
                     };
                 }
             }
@@ -389,33 +352,33 @@ impl CoreYieldingBif for MapList {
             }
             roots[LIST] = acc;
         }
-        let reductions = reductions(used, MAP_LIST_ITERATIONS_PER_RED * 2);
+        let reductions = reductions_for_items(used);
         if self.walk.is_none() && roots.len() == LIST + 1 {
             CoreYieldStep::Complete {
                 result: roots[LIST],
                 reductions,
             }
         } else {
-            CoreYieldStep::BudgetExhausted { reductions }
+            CoreYieldStep::BudgetExhausted {
+                reductions: reductions_budget,
+            }
         }
     }
 }
 
-/// `maps:merge(Map1, Map2)` where either map is a hash trie, merged as OTP
-/// merges tries (`hashmap_merge`), a flatmap first made a trie as OTP's
-/// `map_merge_mixed` does. Its roots are the two tries, then the words the
-/// merge in progress holds.
+/// `maps:merge(Map1, Map2)` over large maps (`size(m1) + size(m2) >= 512`).
 pub struct Merge {
     merge: HamtMerge,
 }
 
-/// Whether a `maps:merge/2` of the maps `m1` and `m2` continues in slices.
+/// Whether `maps:merge/2` over `m1` and `m2` continues in slices.
 #[must_use]
 pub fn merge_builds_in_slices(heap: &HeapMut<'_>, m1: RawWord, m2: RawWord) -> bool {
-    is_hamt(heap, m1) || is_hamt(heap, m2)
+    let n1 = map_entry_count(heap, m1).unwrap_or(0);
+    let n2 = map_entry_count(heap, m2).unwrap_or(0);
+    n1.saturating_add(n2) >= INLINE_MAP_PAIRS
 }
 
-/// `map` as a trie, and its size.
 fn as_trie(heap: &mut HeapMut<'_>, map: RawWord) -> Result<(RawWord, usize), BifErr> {
     if is_hamt(heap, map) {
         let tail = heap.object_tail(map, TAG_BOXED).ok_or(BifErr::BadMap)?;
@@ -427,8 +390,7 @@ fn as_trie(heap: &mut HeapMut<'_>, map: RawWord) -> Result<(RawWord, usize), Bif
 }
 
 impl Merge {
-    /// Continues `maps:merge(m1, m2)` in slices; both are maps, and neither
-    /// is empty.
+    /// Continues `maps:merge(m1, m2)` in slices; both are non-empty maps.
     pub fn start<'call>(ctx: &mut BifCtx<'call>, m1: RawWord, m2: RawWord) -> BifRet<'call> {
         let (a, size_a) = match as_trie(&mut ctx.heap, m1) {
             Ok(t) => t,
@@ -454,9 +416,8 @@ impl CoreYieldingBif for Merge {
         roots: &mut ProcWordVec,
         reductions_budget: u32,
     ) -> CoreYieldStep {
-        // A collection between slices moved the words the merge holds.
         self.merge.set_words(&roots[MERGE_WORDS..]);
-        let iterations = u64::from(reductions_budget) * MAP_MERGE_ITERATIONS_PER_RED;
+        let iterations = u64::from(reductions_budget.max(1)) << MAP_ITEMS_PER_RED_SHIFT;
         let (slice, used) = match self.merge.run(&mut ctx.heap, iterations) {
             Ok(done) => done,
             Err(_) => {
@@ -467,21 +428,20 @@ impl CoreYieldingBif for Merge {
                 };
             }
         };
-        let reductions = u32::try_from(used / MAP_MERGE_ITERATIONS_PER_RED).unwrap_or(u32::MAX);
+        let reductions = reductions_for_items(used);
         match slice {
             MergeSlice::Done(result) => CoreYieldStep::Complete { result, reductions },
             MergeSlice::Paused => {
                 roots.truncate(MERGE_WORDS);
                 roots.extend(self.merge.words());
-                CoreYieldStep::BudgetExhausted { reductions }
+                CoreYieldStep::BudgetExhausted {
+                    reductions: reductions_budget,
+                }
             }
         }
     }
-
-    fn trap_mfa(&self) -> Option<crate::compat_v1_shim::TrapMfa> {
-        Some(("maps", "merge_trap", 1))
-    }
 }
 
-/// Where a merge's own words start in its roots, after the two tries.
 const MERGE_WORDS: usize = 2;
+
+const _: () = assert!(MAP_ITEMS_PER_RED == 32);

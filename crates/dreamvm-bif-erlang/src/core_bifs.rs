@@ -4140,18 +4140,13 @@ register_erl_cbif!(
 );
 
 // Checksums, IO, Memory, System Flag, `code`
-/// `erlang:md5/1`: OTP sums the iodata in slices (`md5_1` in
-/// `erl_bif_chksum.c`), four bytes a reduction in whole 64-byte blocks.
+/// `erlang:md5/1`: runs inline up to `64 KiB` and yields cooperatively in
+/// power-of-two slices for larger iodata inputs.
 fn cbif_md5_1<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
     let Some(&data) = args.first() else {
         return BifRet::err(dreamvm_core_bif::BifErr::BadArg);
     };
-    dreamvm_core_bif::yielding_iodata::checksum_bif(
-        env.ctx,
-        data.raw(),
-        Md5Sum(Md5Context::new()),
-        || Md5Sum(Md5Context::new()),
-    )
+    dreamvm_core_bif::yielding_iodata::checksum_bif(env.ctx, data.raw(), Md5Sum(Md5Context::new()))
 }
 
 inventory::submit! {
@@ -4159,7 +4154,6 @@ inventory::submit! {
         module: "erlang",
         function: "md5",
         arity: 1,
-        // `md5_1` bills its own work.
         base_cost: 1,
         capability: None,
         is_public: true,
@@ -4170,19 +4164,15 @@ inventory::submit! {
     }
 }
 
-/// MD5 as OTP's `md5_1` slices it.
+/// Chunked MD5 checksum (`256` bytes per reduction).
 struct Md5Sum(Md5Context);
 
 impl dreamvm_core_bif::yielding_iodata::Checksum for Md5Sum {
-    const TRAP_MFA: Option<dreamvm_core_bif::compat_v1_shim::TrapMfa> =
-        Some(("erlang", "md5_trap", 2));
     fn slice_bytes(reductions: u32) -> usize {
-        // One MD5 round (4 bytes) a reduction, rounded down to whole blocks.
-        (4 * reductions as usize) & !0x3f
+        (reductions.max(1) as usize) << 8
     }
     fn final_reductions(bytes: usize) -> u32 {
-        // The last slice bills the bytes it summed (`BUMP_REDS(BIF_P, res)`).
-        u32::try_from(bytes).unwrap_or(u32::MAX)
+        u32::try_from(bytes >> 8).unwrap_or(u32::MAX)
     }
     fn update(&mut self, bytes: &[u8]) {
         self.0.feed(bytes);

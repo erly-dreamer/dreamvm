@@ -1,14 +1,8 @@
-//! `binary:split/2,3` and `binary:matches/2,3` over a large subject, searched
-//! and built across the caller's turns as OTP's trapping binary searches are
-//! (`erl_bif_binary.c`).
+//! Cooperative chunked `binary:split/2,3` and `binary:matches/2,3` over large
+//! subjects using SIMD `memchr::memmem` search.
 //!
-//! The subject stays rooted and is read again each slice; the search keeps
-//! only offsets. OTP's single-pattern search finds the needle's last byte
-//! with `memchr`, billing a unit for each whole eight bytes it passes and one
-//! to verify the alignment, ten units a reduction (`bm_find_all_non_overlapping`,
-//! `MC_LOOP_FACTOR`, `BM_LOOP_FACTOR`); its Aho-Corasick search bills a
-//! reduction for about fifty bytes. Building the result bills a reduction for
-//! each 64 parts.
+//! Subjects up to `64 KiB` run inline; larger subjects yield across turns and
+//! report their real public BIF MFA.
 
 use dreamvm_core_heap::binary::{extract_otp_bitstring_raw, read_binary};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
@@ -19,12 +13,14 @@ use dreamvm_core_word::{AtomTable, RawWord};
 use crate::compat_v1_shim::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
 use crate::{BifCtx, BifErr, BifRet};
 
-/// Search cost per reduction, in eighths of a unit: ten units a reduction.
-const EIGHTHS_PER_RED: u64 = 80;
-/// Result parts built per reduction.
-const PARTS_PER_RED: u64 = 64;
-/// The largest search scope searched in the call itself.
-const INLINE_BYTES: usize = 4096;
+/// Search bytes scanned per reduction (`>> 8`).
+const BYTES_PER_RED_SHIFT: u32 = 8;
+const BYTES_PER_RED: usize = 1 << BYTES_PER_RED_SHIFT;
+/// Result parts built per reduction (`>> 6`).
+const PARTS_PER_RED_SHIFT: u32 = 6;
+const PARTS_PER_RED: usize = 1 << PARTS_PER_RED_SHIFT;
+/// Maximum search scope completed inline (`64 KiB`).
+const INLINE_BYTES: usize = 65_536;
 
 /// What the search produces.
 #[derive(Clone, Copy)]
@@ -46,8 +42,6 @@ pub struct BinarySearch {
     cursor: usize,
     end: usize,
     found: Vec<(usize, usize)>,
-    /// Search cost not yet billed, in eighths.
-    carry: u64,
     searching: bool,
     /// For a build: the parts or matches still to cons, last first.
     pending: Vec<(usize, usize)>,
@@ -72,17 +66,20 @@ fn find(
     end: usize,
     pats: &[Vec<u8>],
 ) -> Option<(usize, usize)> {
-    if let [p] = pats {
-        let first = p[0];
-        let mut pos = from;
-        while pos < start_limit {
-            let at = pos + subj[pos..start_limit].iter().position(|&b| b == first)?;
-            if at + p.len() <= end && subj[at..at + p.len()] == p[..] {
-                return Some((at, p.len()));
-            }
-            pos = at + 1;
-        }
+    if from >= start_limit {
         return None;
+    }
+    if let [p] = pats {
+        if p.len() > end.saturating_sub(from) {
+            return None;
+        }
+        let haystack_end = start_limit
+            .saturating_sub(1)
+            .saturating_add(p.len())
+            .min(end);
+        let haystack = subj.get(from..haystack_end)?;
+        let rel = memchr::memmem::Finder::new(p).find(haystack)?;
+        return Some((from + rel, p.len()));
     }
     (from..start_limit).find_map(|pos| {
         pats.iter()
@@ -94,8 +91,8 @@ fn find(
 }
 
 impl BinarySearch {
-    /// Searches `subject` for `pats` within `start..end`: in the call when
-    /// the subject is small, otherwise in slices across the caller's turns.
+    /// Searches `subject` for `pats` within `start..end`: inline when
+    /// `end - start <= 64 KiB`, otherwise in slices across the caller's turns.
     pub fn start<'call>(
         ctx: &mut BifCtx<'call>,
         subject: RawWord,
@@ -110,7 +107,6 @@ impl BinarySearch {
             cursor: start,
             end,
             found: Vec::new(),
-            carry: 0,
             searching: true,
             pending: Vec::new(),
         };
@@ -120,16 +116,21 @@ impl BinarySearch {
         if end - start <= INLINE_BYTES {
             let mut reductions = 0u32;
             loop {
-                match search.run(ctx, &mut roots, u32::MAX / 128) {
+                match search.run(ctx, &mut roots, u32::MAX / 512) {
                     CoreYieldStep::Complete {
                         result,
                         reductions: r,
                     } => {
-                        crate::registry::charge_reductions(1 + reductions + r);
+                        let extra = reductions.saturating_add(r);
+                        if extra > 0 {
+                            crate::registry::charge_reductions(1u32.saturating_add(extra));
+                        }
                         return BifRet::ok(crate::BifVal::from_raw_unchecked_call(result));
                     }
                     CoreYieldStep::Yielded { reductions: r }
-                    | CoreYieldStep::BudgetExhausted { reductions: r } => reductions += r,
+                    | CoreYieldStep::BudgetExhausted { reductions: r } => {
+                        reductions = reductions.saturating_add(r);
+                    }
                     _ => return BifRet::err(BifErr::BadArg),
                 }
             }
@@ -137,65 +138,76 @@ impl BinarySearch {
         yield_core_bif(Box::new(search), roots)
     }
 
-    /// Bills `eighths` more search cost, carrying the remainder.
-    fn bill(&mut self, eighths: u64) -> u32 {
-        let total = self.carry + eighths;
-        self.carry = total % EIGHTHS_PER_RED;
-        u32::try_from(total / EIGHTHS_PER_RED).unwrap_or(u32::MAX)
-    }
-
-    /// Searches a slice's worth of the subject; `true` when the search is done.
+    /// Searches a slice's worth of the subject; `(done, reductions)`.
     fn search(&mut self, subj: &[u8], budget: u32) -> (bool, u32) {
-        let single = self.pats.len() == 1;
         let longest = self.pats.iter().map(Vec::len).max().unwrap_or(1);
-        let mut eighths_left = u64::from(budget) * EIGHTHS_PER_RED;
-        let mut spent = 0u64;
+        let max_bytes = (budget.max(1) as usize).saturating_mul(BYTES_PER_RED);
+        let start_cursor = self.cursor;
+        let limit = self.cursor.saturating_add(max_bytes).min(self.end);
+        let window_end = limit.saturating_add(longest - 1).min(self.end);
         let once = matches!(self.kind, SearchKind::Split { global: false, .. });
-        loop {
-            // The bytes this slice may still pass.
-            let bytes = if single {
-                eighths_left
-            } else {
-                eighths_left * 5 / 8
-            } as usize;
-            let limit = self.cursor.saturating_add(bytes.max(1)).min(self.end);
-            let window_end = limit.saturating_add(longest - 1).min(self.end);
+
+        if let [p] = self.pats.as_slice() {
+            let finder = memchr::memmem::Finder::new(p);
+            while self.cursor < limit {
+                if p.len() > window_end.saturating_sub(self.cursor) {
+                    self.cursor = limit;
+                    break;
+                }
+                let haystack_end = limit
+                    .saturating_sub(1)
+                    .saturating_add(p.len())
+                    .min(window_end);
+                let Some(haystack) = subj.get(self.cursor..haystack_end) else {
+                    self.cursor = limit;
+                    break;
+                };
+                match finder.find(haystack) {
+                    Some(rel) => {
+                        let pos = self.cursor + rel;
+                        self.found.push((pos, p.len()));
+                        self.cursor = pos + p.len();
+                        if once || self.cursor >= self.end {
+                            let scanned = self.cursor.saturating_sub(start_cursor);
+                            return (
+                                true,
+                                u32::try_from(scanned >> BYTES_PER_RED_SHIFT).unwrap_or(u32::MAX),
+                            );
+                        }
+                    }
+                    None => {
+                        self.cursor = limit;
+                        break;
+                    }
+                }
+            }
+            let scanned = self.cursor.saturating_sub(start_cursor);
+            let reds = u32::try_from(scanned >> BYTES_PER_RED_SHIFT).unwrap_or(u32::MAX);
+            return (self.cursor >= self.end, reds);
+        }
+
+        while self.cursor < limit {
             match find(subj, self.cursor, limit, window_end, &self.pats) {
                 Some((pos, len)) => {
-                    // OTP's memchr finds the needle's last byte, billing a
-                    // unit for each whole 8 bytes before it, then one unit
-                    // to verify the alignment.
-                    let cost = if single {
-                        8 * ((pos + len - 1 - self.cursor) as u64 / 8) + 8
-                    } else {
-                        (pos + len - self.cursor) as u64 * 8 / 5
-                    };
-                    spent += cost;
-                    eighths_left = eighths_left.saturating_sub(cost);
                     self.found.push((pos, len));
                     self.cursor = pos + len;
                     if once || self.cursor >= self.end {
-                        return (true, self.bill(spent));
+                        let scanned = self.cursor.saturating_sub(start_cursor);
+                        return (
+                            true,
+                            u32::try_from(scanned >> BYTES_PER_RED_SHIFT).unwrap_or(u32::MAX),
+                        );
                     }
                 }
                 None => {
-                    let passed = (limit - self.cursor) as u64;
-                    spent += if single {
-                        8 * (passed / 8)
-                    } else {
-                        passed * 8 / 5
-                    };
                     self.cursor = limit;
-                    if limit >= self.end {
-                        return (true, self.bill(spent));
-                    }
-                    return (false, self.bill(spent));
+                    break;
                 }
             }
-            if eighths_left == 0 {
-                return (false, self.bill(spent));
-            }
         }
+        let scanned = self.cursor.saturating_sub(start_cursor);
+        let reds = u32::try_from(scanned >> BYTES_PER_RED_SHIFT).unwrap_or(u32::MAX);
+        (self.cursor >= self.end, reds)
     }
 
     /// The parts or matches to build, in subject order.
@@ -232,10 +244,6 @@ impl CoreYieldingBif for BinarySearch {
     ) -> CoreYieldStep {
         self.run(ctx, roots, reductions_budget)
     }
-
-    fn trap_mfa(&self) -> Option<crate::compat_v1_shim::TrapMfa> {
-        Some(("erlang", "binary_find_trap", 3))
-    }
 }
 
 impl BinarySearch {
@@ -260,14 +268,16 @@ impl BinarySearch {
             let len = subj.len();
             let (done, reductions) = self.search(subj, reductions_budget);
             if !done {
-                return CoreYieldStep::BudgetExhausted { reductions };
+                return CoreYieldStep::BudgetExhausted {
+                    reductions: reductions_budget,
+                };
             }
             self.searching = false;
             self.pending = self.results(len);
             return CoreYieldStep::Yielded { reductions };
         }
         let mut acc = roots[ACC];
-        let parts = (u64::from(reductions_budget) * PARTS_PER_RED) as usize;
+        let parts = (reductions_budget.max(1) as usize).saturating_mul(PARTS_PER_RED);
         let mut built = 0;
         while built < parts {
             let Some((off, len)) = self.pending.pop() else {
@@ -294,14 +304,16 @@ impl BinarySearch {
             built += 1;
         }
         roots[ACC] = acc;
-        let reductions = u32::try_from((built as u64).div_ceil(PARTS_PER_RED)).unwrap_or(1);
+        let reductions = u32::try_from(built >> PARTS_PER_RED_SHIFT).unwrap_or(u32::MAX);
         if self.pending.is_empty() {
             CoreYieldStep::Complete {
                 result: acc,
                 reductions,
             }
         } else {
-            CoreYieldStep::BudgetExhausted { reductions }
+            CoreYieldStep::BudgetExhausted {
+                reductions: reductions_budget,
+            }
         }
     }
 }

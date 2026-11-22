@@ -1,33 +1,41 @@
-//! `lists:reverse/1,2` over a long list, reversed across the caller's turns
-//! as OTP's trapping `lists_reverse_2` does (`erl_bif_lists.c`): sixty cells
-//! a reduction, as its on-heap path counts them, and a slice that leaves
-//! cells over bills all its reductions.
+//! Cooperative chunked `lists:reverse/1,2` and `erlang:binary_to_list/1,3`
+//! over large inputs.
+//!
+//! Short inputs (`<= 16_384` cells or bytes) complete inline with zero
+//! continuation allocation and charge `work >> K` reductions. Larger inputs
+//! yield cooperatively across turns, reporting the real public BIF MFA.
 
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
-use dreamvm_core_word::{AtomTable, RawWord, TAG_CONS};
+use dreamvm_core_word::{AtomTable, RawWord, SPACE_YOUNG, TAG_CONS};
 
 use crate::compat_v1_shim::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
 use crate::{BifCtx, BifErr, BifRet, BifVal};
 
-/// Cells reversed per reduction (`lists_reverse_onheap`).
-const CELLS_PER_RED: u64 = 60;
-/// Reductions a reversal may spend in the call itself.
-const INLINE_REDUCTIONS: u64 = 64;
+/// Cells reversed per reduction (`>> 6`).
+const CELLS_PER_RED_SHIFT: u32 = 6;
+const CELLS_PER_RED: u64 = 1 << CELLS_PER_RED_SHIFT;
+/// Maximum cells reversed inline before yielding to a continuation.
+const INLINE_LIST_CELLS: u64 = 16_384;
 
 const LIST: usize = 0;
 const ACC: usize = 1;
 
-/// A reversal in progress: the cells still to take and the result so far.
+/// A `lists:reverse/1,2` continuation: remaining input at `roots[LIST]` and
+/// accumulated output at `roots[ACC]`.
 pub struct Reverse;
 
-/// Reverses up to `cells` cells of `roots[LIST]` onto `roots[ACC]`; `None`
-/// for an improper list, otherwise the cells taken.
-fn reverse_cells(ctx: &mut BifCtx<'_>, roots: &mut ProcWordVec, cells: u64) -> Option<u64> {
-    let mut list = roots[LIST];
-    let mut acc = roots[ACC];
-    let mut taken = 0;
-    while taken < cells && list.tag() == TAG_CONS {
+/// Reverses up to `max_cells` cells from `list` onto `acc`; `None` for an
+/// improper list, otherwise `(remaining_list, new_acc, cells_taken)`.
+#[inline]
+fn reverse_cells_step(
+    ctx: &mut BifCtx<'_>,
+    mut list: RawWord,
+    mut acc: RawWord,
+    max_cells: u64,
+) -> Option<(RawWord, RawWord, u64)> {
+    let mut taken = 0u64;
+    while taken < max_cells && list.tag() == TAG_CONS {
         let &[head, tail] = ctx.heap.object_tail(list, TAG_CONS)?.get(..2)? else {
             return None;
         };
@@ -38,9 +46,7 @@ fn reverse_cells(ctx: &mut BifCtx<'_>, roots: &mut ProcWordVec, cells: u64) -> O
     if list.tag() != TAG_CONS && !list.is_nil() {
         return None;
     }
-    roots[LIST] = list;
-    roots[ACC] = acc;
-    Some(taken)
+    Some((list, acc, taken))
 }
 
 impl CoreYieldingBif for Reverse {
@@ -52,18 +58,21 @@ impl CoreYieldingBif for Reverse {
         roots: &mut ProcWordVec,
         reductions_budget: u32,
     ) -> CoreYieldStep {
-        let cells = u64::from(reductions_budget) * CELLS_PER_RED;
-        let Some(taken) = reverse_cells(ctx, roots, cells) else {
+        let cells = u64::from(reductions_budget.max(1)) << CELLS_PER_RED_SHIFT;
+        let Some((list, acc, taken)) = reverse_cells_step(ctx, roots[LIST], roots[ACC], cells)
+        else {
             return CoreYieldStep::Failed {
                 err: BifErr::BadArg,
                 culprit: RawWord::nil(),
                 reductions: reductions_budget,
             };
         };
-        if roots[LIST].is_nil() {
+        roots[LIST] = list;
+        roots[ACC] = acc;
+        if list.is_nil() {
             CoreYieldStep::Complete {
-                result: roots[ACC],
-                reductions: u32::try_from(taken / CELLS_PER_RED).unwrap_or(u32::MAX),
+                result: acc,
+                reductions: u32::try_from(taken >> CELLS_PER_RED_SHIFT).unwrap_or(u32::MAX),
             }
         } else {
             CoreYieldStep::BudgetExhausted {
@@ -71,14 +80,10 @@ impl CoreYieldingBif for Reverse {
             }
         }
     }
-
-    fn trap_mfa(&self) -> Option<crate::compat_v1_shim::TrapMfa> {
-        Some(("lists", "reverse", 2))
-    }
 }
 
-/// `lists:reverse(List, Tail)`: in the call for a short list, otherwise in
-/// slices across the caller's turns.
+/// `lists:reverse(List, Tail)`: completes inline with zero continuation
+/// allocation for lists up to `16_384` cells, otherwise yields in slices.
 pub fn reverse<'call>(ctx: &mut BifCtx<'call>, list: RawWord, tail: RawWord) -> BifRet<'call> {
     if list.is_nil() {
         return BifRet::ok(BifVal::from_raw_unchecked_call(tail));
@@ -86,40 +91,35 @@ pub fn reverse<'call>(ctx: &mut BifCtx<'call>, list: RawWord, tail: RawWord) -> 
     if list.tag() != TAG_CONS {
         return BifRet::err(BifErr::BadArg);
     }
-    let mut roots = ProcWordVec::with_capacity_in(2, OriginAlloc::new());
-    roots.push(list);
-    roots.push(tail);
-    let Some(taken) = reverse_cells(ctx, &mut roots, INLINE_REDUCTIONS * CELLS_PER_RED) else {
+    let Some((rem, acc, taken)) = reverse_cells_step(ctx, list, tail, INLINE_LIST_CELLS) else {
         return BifRet::err(BifErr::BadArg);
     };
-    if roots[LIST].is_nil() {
-        crate::registry::charge_reductions(
-            1 + u32::try_from(taken / CELLS_PER_RED).unwrap_or(u32::MAX),
-        );
-        return BifRet::ok(BifVal::from_raw_unchecked_call(roots[ACC]));
+    let extra = u32::try_from(taken >> CELLS_PER_RED_SHIFT).unwrap_or(u32::MAX);
+    if extra > 0 {
+        crate::registry::charge_reductions(1u32.saturating_add(extra));
     }
-    // The rest continues in slices from where the call stopped; the call's
-    // own cells are billed with the first slice's.
-    crate::registry::charge_reductions(
-        1 + u32::try_from(taken / CELLS_PER_RED).unwrap_or(u32::MAX),
-    );
+    if rem.is_nil() {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(acc));
+    }
+    let mut roots = ProcWordVec::with_capacity_in(2, OriginAlloc::new());
+    roots.push(rem);
+    roots.push(acc);
     yield_core_bif(Box::new(Reverse), roots)
 }
 
-/// Bytes `binary_to_list` turns into list cells per reduction
-/// (`ERTS_B2L_BYTES_PER_REDUCTION`).
-const B2L_BYTES_PER_RED: usize = 256;
+/// Bytes `binary_to_list` converts per reduction (`>> 8`).
+const B2L_BYTES_PER_RED_SHIFT: u32 = 8;
+const B2L_BYTES_PER_RED: usize = 1 << B2L_BYTES_PER_RED_SHIFT;
+/// Maximum bytes converted inline before yielding to a continuation.
+pub const INLINE_B2L_BYTES: usize = 16_384;
 
-/// The reductions OTP bills for a chunk of `bytes` (`binary_to_list_chunk`).
+#[inline]
 fn b2l_reductions(bytes: usize) -> u32 {
-    if bytes == 0 {
-        return 0;
-    }
-    u32::try_from((bytes - 1) / B2L_BYTES_PER_RED + 1).unwrap_or(u32::MAX)
+    u32::try_from(bytes >> B2L_BYTES_PER_RED_SHIFT).unwrap_or(u32::MAX)
 }
 
-/// `binary_to_list` of a large binary: OTP's chunks of `(reds + 1) * 256`
-/// bytes, built from the end. Its roots are the binary and the list so far.
+/// `binary_to_list` continuation over a large binary, building from `hi` down
+/// to `lo` in stack-buffered 4 KiB blocks without intermediate heap `Vec`s.
 pub struct BinaryToList {
     lo: usize,
     hi: usize,
@@ -134,56 +134,93 @@ impl CoreYieldingBif for BinaryToList {
         roots: &mut ProcWordVec,
         reductions_budget: u32,
     ) -> CoreYieldStep {
-        let bytes = {
-            let r = dreamvm_core_heap::region::TurnRead::new(
-                [
-                    &ctx.heap.young[..ctx.heap.young_top],
-                    &*ctx.heap.old,
-                    ctx.heap.lit,
-                    &[],
-                ],
-                ctx.heap.bins,
-            );
-            let Some(view) = dreamvm_core_heap::binary::read_binary(&r, r.brand(roots[LIST]))
-            else {
-                return CoreYieldStep::Failed {
-                    err: BifErr::BadArg,
-                    culprit: RawWord::nil(),
-                    reductions: 1,
-                };
-            };
-            let chunk = ((reductions_budget as usize) + 1)
-                .saturating_mul(B2L_BYTES_PER_RED)
-                .min(self.hi - self.lo);
-            view.as_slice()[self.hi - chunk..self.hi].to_vec()
-        };
+        let max_bytes = (reductions_budget.max(1) as usize)
+            .saturating_mul(B2L_BYTES_PER_RED)
+            .min(self.hi - self.lo);
+        let mut remaining = max_bytes;
         let mut acc = roots[ACC];
-        for &b in bytes.iter().rev() {
-            acc = ctx.heap.alloc_cons(RawWord::small(i64::from(b)), acc);
+        let mut buf = [0u8; 4096];
+
+        while remaining > 0 {
+            let block_len = remaining.min(buf.len());
+            let block_start = self.hi - block_len;
+            {
+                let r = dreamvm_core_heap::region::TurnRead::new(
+                    [
+                        &ctx.heap.young[..ctx.heap.young_top],
+                        &*ctx.heap.old,
+                        ctx.heap.lit,
+                        &[],
+                    ],
+                    ctx.heap.bins,
+                );
+                let Some(view) = dreamvm_core_heap::binary::read_binary(&r, r.brand(roots[LIST]))
+                else {
+                    return CoreYieldStep::Failed {
+                        err: BifErr::BadArg,
+                        culprit: RawWord::nil(),
+                        reductions: 1,
+                    };
+                };
+                let Some(slice) = view.as_slice().get(block_start..self.hi) else {
+                    return CoreYieldStep::Failed {
+                        err: BifErr::BadArg,
+                        culprit: RawWord::nil(),
+                        reductions: 1,
+                    };
+                };
+                buf[..block_len].copy_from_slice(slice);
+            }
+            let block = &buf[..block_len];
+            let need = block_len * 2;
+            if let Some((_, young_free, top_ref)) = ctx.heap.split_young_for_write()
+                && let Some(dst) = young_free.get_mut(..need)
+            {
+                let top = *top_ref;
+                for (i, (cell, &b)) in dst
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(block.iter())
+                    .enumerate()
+                {
+                    cell[0] = RawWord::small(i64::from(b));
+                    cell[1] = if i + 1 < block_len {
+                        RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
+                    } else {
+                        acc
+                    };
+                }
+                *top_ref = top + need;
+                acc = RawWord::direct(TAG_CONS, SPACE_YOUNG, top);
+            } else {
+                for &b in block.iter().rev() {
+                    acc = ctx.heap.alloc_cons(RawWord::small(i64::from(b)), acc);
+                }
+            }
+            self.hi = block_start;
+            remaining -= block_len;
         }
         roots[ACC] = acc;
-        self.hi -= bytes.len();
-        let reductions = b2l_reductions(bytes.len());
+        let reductions = b2l_reductions(max_bytes).max(1);
         if self.hi == self.lo {
             CoreYieldStep::Complete {
                 result: acc,
                 reductions,
             }
         } else {
-            CoreYieldStep::BudgetExhausted { reductions }
+            CoreYieldStep::BudgetExhausted {
+                reductions: reductions_budget,
+            }
         }
-    }
-
-    fn trap_mfa(&self) -> Option<crate::compat_v1_shim::TrapMfa> {
-        Some(("erts_internal", "binary_to_list_continue", 1))
     }
 }
 
-/// Whether `binary_to_list` of `len` bytes runs in the call (as OTP's
-/// one-chunk path does when the reductions suffice), billing OTP's rate;
-/// `None` when it should continue in slices.
+/// Returns inline extra reductions for `binary_to_list` when `len <= 16_384`,
+/// or `None` when the call should yield in slices.
+#[must_use]
 pub fn binary_to_list_inline_reductions(len: usize) -> Option<u32> {
-    (len <= INLINE_REDUCTIONS as usize * B2L_BYTES_PER_RED).then(|| b2l_reductions(len))
+    (len <= INLINE_B2L_BYTES).then(|| b2l_reductions(len))
 }
 
 /// Continues `binary_to_list` of `bin`'s bytes `lo..hi` in slices.
@@ -193,3 +230,5 @@ pub fn binary_to_list_in_slices<'call>(bin: RawWord, lo: usize, hi: usize) -> Bi
     roots.push(RawWord::nil());
     yield_core_bif(Box::new(BinaryToList { lo, hi }), roots)
 }
+
+const _: () = assert!(CELLS_PER_RED == 64);
