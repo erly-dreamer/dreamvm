@@ -1201,7 +1201,7 @@ fn eval_phash2<'call>(
             let h = (outcome.hash as u64) % (range as u64);
             crate::yielding_paid::pay_for(
                 RawWord::small(h as i64),
-                outcome.iterations,
+                outcome.nodes as u64,
                 PHASH2_ITERATIONS_PER_RED,
                 64,
                 None,
