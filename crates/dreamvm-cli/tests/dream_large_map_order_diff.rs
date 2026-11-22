@@ -107,7 +107,7 @@ walk(none) -> [];
 walk({K, _, I}) -> [K | walk(maps:next(I))].
 
 line(Name, What, Value) ->
-    io:format("~p.~p=~0p~n", [Name, What, Value]).
+    io:format("~p.~p=~0kp~n", [Name, What, Value]).
 "#;
 
 fn result_lines(output: &str) -> Vec<&str> {

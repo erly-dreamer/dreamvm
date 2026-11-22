@@ -1287,7 +1287,7 @@ fn impl_erts_internal_atomics_new_2<'call>(
         signed: (opts & 1) != 0,
         cells: cells.into_boxed_slice(),
     };
-    call.return_built(|b| b.resource(res))
+    call.return_built(|b| b.resource_sized(res, atomics_memory_bytes(len)))
 }
 
 fn read_atomics_val(term: CompatTermRef<'_>, signed: bool) -> Option<u64> {
@@ -1783,14 +1783,17 @@ fn cbif_erts_internal_counters_new_1<'call>(
     else {
         return BifRet::err(BifErr::SystemLimit);
     };
+    let backing_bytes = arc.memory_bytes();
     let dtor: ResourceDtor = Box::new(|any| {
         if let Some(slot) = any.downcast_ref::<CountersSlot>() {
             slot.0.retired.store(true, Ordering::Release);
         }
     });
-    let (cold, _holder) = env
-        .resources
-        .alloc_resource_arc(Arc::new(CountersSlot(arc)), Some(dtor));
+    let (cold, _holder) = env.resources.alloc_resource_arc_sized(
+        Arc::new(CountersSlot(arc)),
+        Some(dtor),
+        backing_bytes,
+    );
     let handle = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
     BifRet::ok(env.ctx.brand_raw(handle))
 }

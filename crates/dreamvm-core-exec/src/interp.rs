@@ -2182,21 +2182,11 @@ fn gc_turn_roots_impl(
                 min_free_after,
             );
         }
-        if check_max_heap {
-            let reached =
-                minor_max_heap_reach(env.heap, usage, stack_words, min_free_after, min_heap);
-            if refuse_at_max_heap(
-                env,
-                stack_words,
-                &gc_tracers,
-                max_heap,
-                reached,
-                min_free_after,
-            ) {
-                return 0;
-            }
-        }
-        minor_fallback = !old_generation_takes_mature(env.heap, usage);
+        let max_budget_exceeded = check_max_heap
+            && !env.heap.old.is_empty()
+            && (usage + min_free_after + env.heap.old.len() + stack_words) as u64 > max_heap.size;
+        minor_fallback =
+            max_budget_exceeded || !old_generation_takes_mature(env.heap, usage, max_heap.size);
         if minor_fallback && !gc_tracers.is_empty() {
             crate::trace_ops::record_gc_trace(env, stack_words, &gc_tracers, "gc_minor_end", 0);
         }
@@ -2204,35 +2194,14 @@ fn gc_turn_roots_impl(
     let full_gc = full_requested || minor_fallback;
     let full_block =
         (full_gc && !shrink_to_live).then(|| full_sweep_young_words(env.heap, usage, min_heap));
-    if full_gc {
-        if !gc_tracers.is_empty() {
-            crate::trace_ops::record_gc_trace(
-                env,
-                stack_words,
-                &gc_tracers,
-                "gc_major_start",
-                min_free_after,
-            );
-        }
-        if check_max_heap && let Some(new_sz) = full_block {
-            let heap = &*env.heap;
-            let total = usage + stack_words + heap.old.len() + new_sz;
-            let reached = MaxHeapReached {
-                total_words: total,
-                new_heap_words: new_sz,
-                new_old_heap_words: 0,
-            };
-            if refuse_at_max_heap(
-                env,
-                stack_words,
-                &gc_tracers,
-                max_heap,
-                reached,
-                min_free_after,
-            ) {
-                return 0;
-            }
-        }
+    if full_gc && !gc_tracers.is_empty() {
+        crate::trace_ops::record_gc_trace(
+            env,
+            stack_words,
+            &gc_tracers,
+            "gc_major_start",
+            min_free_after,
+        );
     }
     let end_tag = if full_gc {
         "gc_major_end"
@@ -2374,22 +2343,30 @@ fn gc_turn_roots_impl(
         // Generational nursery headroom (`P7`): keep `young` scaled to
         // `max(young_top + min_free_after, (young_top + old_top / 4) * 3)` so promoting
         // mature data to `Old` never collapses `young` back to `64`/`233` words on `gc_churn`.
+        let required = (env.heap.young_top + min_free_after).max(min_heap);
         let desired = if full_gc {
-            (env.heap.young_top + min_free_after)
-                .max(env.heap.young_top.saturating_mul(2))
-                .max(min_heap)
+            required.max(env.heap.young_top.saturating_mul(2))
         } else {
-            (env.heap.young_top + min_free_after)
-                .max(
-                    env.heap
-                        .young_top
-                        .saturating_add(env.heap.old_top / 4)
-                        .saturating_mul(3),
-                )
-                .max(min_heap)
+            required.max(
+                env.heap
+                    .young_top
+                    .saturating_add(env.heap.old_top / 4)
+                    .saturating_mul(3),
+            )
         };
         let cur_len = env.heap.young.len();
-        if desired > cur_len {
+        if check_max_heap {
+            let budget = (max_heap.size as usize)
+                .saturating_sub(env.heap.old.len().saturating_add(stack_words));
+            let target = desired
+                .next_power_of_two()
+                .max(desired)
+                .min(budget)
+                .max(required);
+            if target != cur_len {
+                env.heap.resize_young(target, target < cur_len);
+            }
+        } else if desired > cur_len {
             let grown = desired.next_power_of_two().max(desired);
             env.heap.resize_young(grown, false);
         } else if env.heap.young_top < cur_len / 8
@@ -2403,6 +2380,21 @@ fn gc_turn_roots_impl(
         }
         dreamvm_core_heap::gc_cost(live_after, 0)
     };
+    if check_max_heap {
+        let reached = MaxHeapReached {
+            total_words: env.heap.young.len() + env.heap.old.len() + stack_words,
+            new_heap_words: 0,
+            new_old_heap_words: 0,
+        };
+        let _ = refuse_at_max_heap(
+            env,
+            stack_words,
+            &gc_tracers,
+            max_heap,
+            reached,
+            min_free_after,
+        );
+    }
     if let Some(since) = msacc_since {
         dreamvm_core_actor::kernel::msacc_turn::record_gc(since.elapsed());
     }
@@ -2575,7 +2567,8 @@ pub fn gc_copy_literal_area(
             let bin_bytes = env
                 .heap
                 .bin_vheap_old
-                .saturating_add(env.heap.bin_vheap_young);
+                .saturating_add(env.heap.bin_vheap_young)
+                .saturating_add(env.heap.cold.backing_bytes());
             total = total.saturating_add(bin_bytes / core::mem::size_of::<RawWord>());
         }
         if total as u64 > cold.max_heap.size {
@@ -2591,27 +2584,6 @@ pub fn gc_copy_literal_area(
     Some(sweep_cost.saturating_add(copy_cost))
 }
 
-fn minor_max_heap_reach(
-    heap: &RegionOwner,
-    usage: usize,
-    stack_words: usize,
-    need: usize,
-    min_heap: usize,
-) -> MaxHeapReached {
-    let live = usage + stack_words;
-    let new_old_heap_words = if heap.old.is_empty() && heap.young_mature_limit != 0 {
-        live.max(64).next_power_of_two()
-    } else {
-        0
-    };
-    let new_heap_words = live.max(need).max(min_heap);
-    MaxHeapReached {
-        total_words: live + heap.old.len() + new_old_heap_words + new_heap_words,
-        new_heap_words,
-        new_old_heap_words,
-    }
-}
-
 fn refuse_at_max_heap(
     env: &mut InterpTurnEnv<'_, '_>,
     stack_words: usize,
@@ -2622,7 +2594,8 @@ fn refuse_at_max_heap(
 ) -> bool {
     let mut used = reached.total_words;
     if setting.include_shared_binaries {
-        let bin_bytes = env.heap.bin_vheap_old + env.heap.bin_vheap_young;
+        let bin_bytes =
+            env.heap.bin_vheap_old + env.heap.bin_vheap_young + env.heap.cold.backing_bytes();
         used += bin_bytes / core::mem::size_of::<RawWord>();
     }
     if used as u64 <= setting.size {
@@ -2644,11 +2617,23 @@ fn refuse_at_max_heap(
 
 /// Whether a minor collection can promote mature data into `old`; allocates an initial `old`
 /// slab when mature data exists and `old` is empty.
-fn old_generation_takes_mature(heap: &mut RegionOwner, young_usage: usize) -> bool {
+fn old_generation_takes_mature(
+    heap: &mut RegionOwner,
+    young_usage: usize,
+    max_heap_size: u64,
+) -> bool {
     let mature = heap.young_mature_limit;
     if heap.old.is_empty() && mature != 0 {
-        let init_old = young_usage.saturating_mul(2).max(256).next_power_of_two();
-        heap.old.resize(init_old, RawWord(0));
+        if max_heap_size > 0 {
+            let init_old = mature.saturating_mul(2).max(128);
+            if init_old.saturating_add(young_usage) as u64 > max_heap_size {
+                return false;
+            }
+            heap.old.resize(init_old, RawWord(0));
+        } else {
+            let init_old = young_usage.saturating_mul(2).max(256).next_power_of_two();
+            heap.old.resize(init_old, RawWord(0));
+        }
     }
     !heap.old.is_empty()
         && mature <= heap.old.len().saturating_sub(heap.old_top)

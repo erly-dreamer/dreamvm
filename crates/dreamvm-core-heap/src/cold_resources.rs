@@ -158,6 +158,7 @@ pub struct ColdRef(Arc<ColdCustody>);
 
 struct ColdCustody {
     id: ColdHandleId,
+    backing_bytes: usize,
     table: Weak<SharedColdInner>,
 }
 
@@ -174,6 +175,12 @@ impl ColdRef {
     #[inline(always)]
     pub fn id(&self) -> ColdHandleId {
         self.0.id
+    }
+
+    /// Truthful physical off-heap backing byte size carried by this handle (`0` for small handles).
+    #[inline(always)]
+    pub fn backing_bytes(&self) -> usize {
+        self.0.backing_bytes
     }
 
     /// Identity of the owning table ([`SharedColdResourceTable::table_id`]).
@@ -275,6 +282,7 @@ impl FlatU64Index {
 pub struct ColdCustodyTable {
     entries: Vec<CustodyEntry, OriginAlloc<Processes>>,
     index: Option<Box<FlatU64Index, OriginAlloc<Processes>>>,
+    backing_bytes: usize,
 }
 
 impl Default for ColdCustodyTable {
@@ -290,6 +298,7 @@ impl ColdCustodyTable {
         Self {
             entries: Vec::new_in(OriginAlloc::new()),
             index: None,
+            backing_bytes: 0,
         }
     }
 
@@ -301,6 +310,12 @@ impl ColdCustodyTable {
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Total physical off-heap backing bytes retained by handles in this custody table.
+    #[inline(always)]
+    pub fn backing_bytes(&self) -> usize {
+        self.backing_bytes
     }
 
     #[inline]
@@ -325,6 +340,7 @@ impl ColdCustodyTable {
     }
 
     fn push_entry(&mut self, key: u64, carrier: ColdRef) {
+        self.backing_bytes = self.backing_bytes.saturating_add(carrier.backing_bytes());
         let entry_idx = self.entries.len();
         self.entries.push(CustodyEntry {
             key,
@@ -465,8 +481,15 @@ impl ColdCustodyTable {
     /// Drops every young entry the collection did not mark, returning how many it dropped.
     pub(crate) fn sweep_unmarked_young(&mut self) -> usize {
         let before = self.entries.len();
-        self.entries
-            .retain(|e| (e.flags & (CUSTODY_FLAG_IN_OLD | CUSTODY_FLAG_MARKED_YOUNG)) != 0);
+        let mut kept_bytes = 0usize;
+        self.entries.retain(|e| {
+            let keep = (e.flags & (CUSTODY_FLAG_IN_OLD | CUSTODY_FLAG_MARKED_YOUNG)) != 0;
+            if keep {
+                kept_bytes = kept_bytes.saturating_add(e.carrier.backing_bytes());
+            }
+            keep
+        });
+        self.backing_bytes = kept_bytes;
         let dropped = before - self.entries.len();
         if dropped > 0 {
             if self.entries.len() > CUSTODY_INDEX_THRESHOLD {
@@ -1352,7 +1375,11 @@ impl SharedColdResourceTable {
     }
 
     /// Allocates in a round-robin shard and returns the slot's first custody.
-    fn alloc_with(&self, alloc: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId) -> ColdRef {
+    fn alloc_with(
+        &self,
+        backing_bytes: usize,
+        alloc: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
+    ) -> ColdRef {
         let shard_idx = self.pick_alloc_shard();
         let mut shard = self.inner.shards[shard_idx]
             .0
@@ -1363,6 +1390,7 @@ impl SharedColdResourceTable {
         id.slot_idx = Self::encode_slot(shard_idx, local_slot);
         let cold = ColdRef(Arc::new(ColdCustody {
             id,
+            backing_bytes,
             table: Arc::downgrade(&self.inner),
         }));
         if let Some(slot) = shard.slots.get_mut(local_slot as usize) {
@@ -1372,7 +1400,7 @@ impl SharedColdResourceTable {
     }
 
     pub fn alloc_resource<T: Any + Send + Sync + 'static>(&self, value: T) -> ColdRef {
-        self.alloc_with(|shard| shard.alloc_resource(value))
+        self.alloc_with(0, |shard| shard.alloc_resource(value))
     }
 
     pub fn alloc_resource_with_dtor<T: Any + Send + Sync + 'static>(
@@ -1380,7 +1408,7 @@ impl SharedColdResourceTable {
         value: T,
         dtor: impl FnOnce(&dyn Any) + Send + 'static,
     ) -> ColdRef {
-        self.alloc_with(|shard| shard.alloc_resource_with_dtor(value, dtor))
+        self.alloc_with(0, |shard| shard.alloc_resource_with_dtor(value, dtor))
     }
 
     /// Allocates a resource slot and returns its custody with a keep-counted holder that also
@@ -1390,8 +1418,18 @@ impl SharedColdResourceTable {
         arc: Arc<T>,
         dtor: Option<ResourceDtor>,
     ) -> (ColdRef, ResourceArc<T>) {
+        self.alloc_resource_arc_sized(arc, dtor, 0)
+    }
+
+    /// Allocates a resource slot carrying `backing_bytes` of off-heap shared backing memory.
+    pub fn alloc_resource_arc_sized<T: Any + Send + Sync + 'static>(
+        &self,
+        arc: Arc<T>,
+        dtor: Option<ResourceDtor>,
+        backing_bytes: usize,
+    ) -> (ColdRef, ResourceArc<T>) {
         let mut res_arc = None;
-        let cold = self.alloc_with(|shard| {
+        let cold = self.alloc_with(backing_bytes, |shard| {
             let (id, arc) = shard.alloc_resource_arc(arc, dtor);
             res_arc = Some(arc);
             id
@@ -1403,7 +1441,7 @@ impl SharedColdResourceTable {
     }
 
     pub fn alloc_magic_ref(&self, payload: MagicRefPayload) -> ColdRef {
-        self.alloc_with(|shard| shard.alloc_magic_ref(payload))
+        self.alloc_with(0, |shard| shard.alloc_magic_ref(payload))
     }
 
     /// Whether some custody still keeps the handle `id` alive: a term, a detached carrier, or a

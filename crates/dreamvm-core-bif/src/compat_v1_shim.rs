@@ -806,10 +806,11 @@ impl CompatFrameState<'_> {
         &mut self,
         arc: Arc<T>,
         dtor: Option<ResourceDtor>,
+        backing_bytes: usize,
     ) -> Result<(RawWord, ResourceArc<T>), CompatBuildErr> {
         let (id, holder, cold) = match &mut self.resources {
             ResourceTableRef::Shared(tbl) => {
-                let (cold, holder) = tbl.alloc_resource_arc(arc, dtor);
+                let (cold, holder) = tbl.alloc_resource_arc_sized(arc, dtor, backing_bytes);
                 (cold.id(), holder, Some(cold))
             }
             ResourceTableRef::BorrowedMut(tbl) => {
@@ -2667,7 +2668,17 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         value: T,
     ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
-        let (raw, _holder) = st.alloc_resource_handle(Arc::new(value), None)?;
+        let (raw, _holder) = st.alloc_resource_handle(Arc::new(value), None, 0)?;
+        Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
+    }
+
+    pub fn resource_sized<T: Any + Send + Sync + 'static>(
+        &mut self,
+        value: T,
+        backing_bytes: usize,
+    ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
+        let mut st = self.frame.state.borrow_mut();
+        let (raw, _holder) = st.alloc_resource_handle(Arc::new(value), None, backing_bytes)?;
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 
@@ -2677,7 +2688,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         dtor: impl FnOnce(&dyn Any) + Send + 'static,
     ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
-        let (raw, _holder) = st.alloc_resource_handle(Arc::new(value), Some(Box::new(dtor)))?;
+        let (raw, _holder) = st.alloc_resource_handle(Arc::new(value), Some(Box::new(dtor)), 0)?;
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 
@@ -2687,7 +2698,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         dtor: Option<ResourceDtor>,
     ) -> Result<(CompatBuilt<'call>, ResourceArc<T>), CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
-        let (raw, holder) = st.alloc_resource_handle(arc, dtor)?;
+        let (raw, holder) = st.alloc_resource_handle(arc, dtor, 0)?;
         Ok((CompatBuilt(BifVal::from_raw_unchecked_call(raw)), holder))
     }
 
@@ -2719,7 +2730,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
             let raw = alloc_untracked_cold_handle_in_heap(&mut st.heap, id);
             return Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)));
         }
-        let (raw, _holder) = st.alloc_resource_handle(Arc::clone(res.as_arc()), None)?;
+        let (raw, _holder) = st.alloc_resource_handle(Arc::clone(res.as_arc()), None, 0)?;
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 

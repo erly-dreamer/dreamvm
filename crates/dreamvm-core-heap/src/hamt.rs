@@ -398,6 +398,7 @@ fn dream_map_hash64_compound(src: &impl RawWordSource, root: RawWord) -> u64 {
                     TAG_CONS => {
                         state = mix_step(state, HASH_TAG_CONS);
                         let mut cur = term;
+                        let mut continue_with_head = false;
                         while let Some(cell) = src.read_tail(cur, TAG_CONS).and_then(|s| s.get(..2))
                         {
                             let head = cell[0];
@@ -435,18 +436,11 @@ fn dream_map_hash64_compound(src: &impl RawWordSource, root: RawWord) -> u64 {
                                 }
                             }
                             term = head;
-                            // Continue hashing `head` directly without stack traffic.
+                            continue_with_head = true;
                             break;
                         }
-                        if term != cur && (term.0 & 0b110) != 0 {
-                            // `term` was updated to `head` above; continue inner loop.
-                            let t2 = match term.as_overflow_ref() {
-                                Some((t, _)) => t,
-                                None => term.tag(),
-                            };
-                            if t2 != TAG_CONS || src.read_tail(cur, TAG_CONS).is_some() {
-                                continue;
-                            }
+                        if continue_with_head {
+                            continue;
                         }
                         break;
                     }
@@ -2304,5 +2298,29 @@ mod tests {
             .unwrap();
         let mut r = [coll_root];
         owner.collect_minor(&mut r, ov_c.as_ref());
+
+        // Regression test: multi-element lists of immediates (such as charlists / ebin paths)
+        // and nested compound lists hash deterministically in O(len) and round-trip in HAMTs.
+        owner
+            .with_heap_mut(|heap| {
+                let mut h = alloc_empty_hamt_raw(heap);
+                for idx in 0..40i64 {
+                    let s = format!("/usr/lib/erlang/lib/app_{idx}/ebin");
+                    let mut list = RawWord::nil();
+                    for b in s.bytes().rev() {
+                        list = heap.alloc_cons(RawWord::small(i64::from(b)), list);
+                    }
+                    h = hamt_insert_raw(heap, h, list, RawWord::small(idx)).unwrap();
+                }
+                for idx in 0..40i64 {
+                    let s = format!("/usr/lib/erlang/lib/app_{idx}/ebin");
+                    let mut list = RawWord::nil();
+                    for b in s.bytes().rev() {
+                        list = heap.alloc_cons(RawWord::small(i64::from(b)), list);
+                    }
+                    assert_eq!(hamt_get_in_heap(heap, h, list), Ok(RawWord::small(idx)));
+                }
+            })
+            .unwrap();
     }
 }
