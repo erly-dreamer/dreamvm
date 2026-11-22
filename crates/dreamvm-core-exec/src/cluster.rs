@@ -8521,8 +8521,8 @@ impl SchedulerShard {
                 return;
             };
         let cold = actor.exec.cold_suspended.as_deref();
-        let is_hib = cold.is_some_and(|c| c.hibernated)
-            && actor.hot.status == ActorStatus::WaitingRecv;
+        let is_hib =
+            cold.is_some_and(|c| c.hibernated) && actor.hot.status == ActorStatus::WaitingRecv;
         let parked_bif = cold.and_then(|c| c.parked_bif.as_ref());
         // Skip `CodeServer` lookup + `current_mfa` binary search whenever the actor
         // parks at the same `(active_mod_id, pc)` as its previous turn.
@@ -8592,15 +8592,13 @@ impl SchedulerShard {
         } else {
             0
         };
-        let flags = dreamvm_core_actor::pack_proc_flags(
-            actor.hot.trap_exit,
-            waiting,
-            actor.native_state(),
-        ) | suspended_bit
-            | (u32::from(actor.priority_messages())
-                * dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES)
-            | (u32::from(cold.is_some_and(|c| c.system_process))
-                * dreamvm_core_actor::PROC_FLAG_SYSTEM);
+        let flags =
+            dreamvm_core_actor::pack_proc_flags(actor.hot.trap_exit, waiting, actor.native_state())
+                | suspended_bit
+                | (u32::from(actor.priority_messages())
+                    * dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES)
+                | (u32::from(cold.is_some_and(|c| c.system_process))
+                    * dreamvm_core_actor::PROC_FLAG_SYSTEM);
         if ps.proc_flags_bits.load(Ordering::Relaxed) != flags {
             ps.proc_flags_bits.store(flags, Ordering::Release);
         }
@@ -9656,7 +9654,8 @@ impl SchedulerShard {
                 payload,
                 priority,
             } => {
-                if let Some((sched, slot_idx, _)) = dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
+                if let Some((sched, slot_idx, _)) =
+                    dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
                     && sched == self.sched_id
                 {
                     let sig = SignalEnvelope::AliasReply {
@@ -9666,18 +9665,17 @@ impl SchedulerShard {
                         priority_send: priority,
                         seq_token: None,
                     };
-                    if let Err(sig) = self.try_direct_local_fold(slot_idx, None, sig)
-                        && let SignalEnvelope::AliasReply {
-                            from,
-                            alias_ref,
-                            payload,
-                            priority_send,
-                            ..
-                        } = sig
+                    if let Some(SignalEnvelope::AliasReply {
+                        from,
+                        alias_ref,
+                        payload,
+                        priority_send,
+                        ..
+                    }) = self.try_direct_local_fold(slot_idx, None, sig)
                     {
-                        let _ = self
-                            .dir
-                            .send_alias_reply_ext(from, alias_ref, payload, priority_send);
+                        let _ =
+                            self.dir
+                                .send_alias_reply_ext(from, alias_ref, payload, priority_send);
                     }
                 } else {
                     let _ = self
@@ -9691,7 +9689,8 @@ impl SchedulerShard {
                 priority,
                 seq_token,
             } => {
-                if let Some((sched, slot_idx, _)) = dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
+                if let Some((sched, slot_idx, _)) =
+                    dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
                     && sched == self.sched_id
                 {
                     let sig = SignalEnvelope::AliasReply {
@@ -9701,14 +9700,13 @@ impl SchedulerShard {
                         priority_send: priority,
                         seq_token: Some(seq_token),
                     };
-                    if let Err(sig) = self.try_direct_local_fold(slot_idx, None, sig)
-                        && let SignalEnvelope::AliasReply {
-                            from,
-                            alias_ref,
-                            payload,
-                            priority_send,
-                            seq_token,
-                        } = sig
+                    if let Some(SignalEnvelope::AliasReply {
+                        from,
+                        alias_ref,
+                        payload,
+                        priority_send,
+                        seq_token,
+                    }) = self.try_direct_local_fold(slot_idx, None, sig)
                     {
                         let _ = self.dir.send_alias_reply_with_seq(
                             from,
@@ -9963,15 +9961,15 @@ impl SchedulerShard {
 
     /// Fast path for folding a signal directly into a local actor owned by this
     /// scheduler shard (`0` `RwLock`, `0` inbox `Mutex`, `0` `dirty_slots` lock,
-    /// `0` `SchedulerDoorbell`). Falls back (`Err(sig)`) whenever the slot has
-    /// pending cross-shard signals, active tracing/monitoring, or special
-    /// system-task envelopes handled by `drain_signals_for_slot`.
+    /// `0` `SchedulerDoorbell`). Returns `Some(sig)` to fall back whenever the
+    /// slot has pending cross-shard signals, active tracing/monitoring, or
+    /// special system-task envelopes handled by `drain_signals_for_slot`.
     fn try_direct_local_fold(
         &mut self,
         slot_idx: u32,
         expected_pid: Option<RawWord>,
         sig: SignalEnvelope,
-    ) -> Result<(), SignalEnvelope> {
+    ) -> Option<SignalEnvelope> {
         let fast_sig = matches!(
             sig,
             SignalEnvelope::Message { .. }
@@ -9993,7 +9991,7 @@ impl SchedulerShard {
                 & dreamvm_core_actor::trace_registry::MONITOR_TURN_MASK)
                 != 0
         {
-            return Err(sig);
+            return Some(sig);
         }
         let idx = slot_idx as usize;
         let has_pending = self
@@ -10002,18 +10000,18 @@ impl SchedulerShard {
             .and_then(Option::as_ref)
             .is_none_or(|ps| ps.has_pending_signals() || ps.is_killed());
         if has_pending {
-            return Err(sig);
+            return Some(sig);
         }
         let Some(Some(actor)) = self.slots.get_mut(idx) else {
-            return Err(sig);
+            return Some(sig);
         };
         if let Some(pid) = expected_pid
             && actor.hot.pid != pid
         {
-            return Err(sig);
+            return Some(sig);
         }
         if (actor.hot.gates & (gate_bits::TRACE_SEND_RECV | gate_bits::TRACE_PROCS)) != 0 {
-            return Err(sig);
+            return Some(sig);
         }
         let folded = fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel);
         match folded {
@@ -10039,7 +10037,7 @@ impl SchedulerShard {
                 self.terminate_actor(slot_idx, false, None, None, reason);
             }
         }
-        Ok(())
+        None
     }
 
     fn route_signal(&mut self, target_pid: RawWord, sig: SignalEnvelope) -> bool {
@@ -10047,8 +10045,8 @@ impl SchedulerShard {
             && sched == self.sched_id
         {
             match self.try_direct_local_fold(slot_idx, Some(target_pid), sig) {
-                Ok(()) => return true,
-                Err(sig) => return self.dir.send_signal(target_pid, sig),
+                None => return true,
+                Some(sig) => return self.dir.send_signal(target_pid, sig),
             }
         }
         self.dir.send_signal(target_pid, sig)

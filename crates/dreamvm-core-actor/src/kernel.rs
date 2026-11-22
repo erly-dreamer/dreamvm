@@ -3463,8 +3463,7 @@ impl PidSlotDirectory {
                     min = d;
                 }
             }
-            self.next_bif_timer_deadline_ms
-                .store(min, Ordering::SeqCst);
+            self.next_bif_timer_deadline_ms.store(min, Ordering::SeqCst);
             if self.bif_timer_epoch.load(Ordering::SeqCst) == ep {
                 break;
             }
