@@ -1844,7 +1844,7 @@ impl RegionOwner {
 
         let ov_words = overflow.map_or(0, |ov| ov.words.len());
         let mut to_space = if shrink_to_live {
-            let cap = (self.young_top + self.old_top + ov_words).min(64).max(16);
+            let cap = (self.young_top + self.old_top + ov_words).clamp(16, 64);
             let mut v: ProcWordVec = Vec::with_capacity_in(cap, OriginAlloc::new());
             v.resize(cap, RawWord(0));
             v

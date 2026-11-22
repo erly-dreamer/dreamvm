@@ -17,7 +17,7 @@ use dreamvm_core_heap::bs_create::{BSF_ALIGNED, BSF_EXACT, BSF_LITTLE, BSF_NATIV
 use dreamvm_core_heap::hamt::alloc_hamt_from_pairs;
 use dreamvm_core_heap::literal_pool::LiteralSnapshot;
 use dreamvm_core_heap::region::{RegionOwner, compute_flatmap_flags, pack_bytes_le_into_slice};
-use dreamvm_core_heap::term_cmp::flatmap_key_cmp;
+use dreamvm_core_heap::term_cmp::map_key_cmp;
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, RawWord, SMALL_MAX, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG,
     TAG_BOXED, TAG_CONS, TAG_TUPLE,
@@ -1257,13 +1257,17 @@ impl<'a> LowerCtx<'a> {
         if kv.len() < 2 {
             return true;
         }
+        if kv.iter().all(|(k, _)| k.is_atom()) {
+            kv.sort_unstable_by_key(|(k, _)| k.0);
+            return kv.windows(2).all(|w| w[0].0 != w[1].0);
+        }
         let owner = RegionOwner::with_literals(8, 8, LiteralSnapshot::from_words(&self.lit_words));
         let atoms = self.atoms;
         owner
             .with_turn_read(RawWord::nil(), |read, _| {
-                kv.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(read, Some(atoms), *ka, *kb));
+                kv.sort_by(|(ka, _), (kb, _)| map_key_cmp(read, Some(atoms), *ka, *kb));
                 kv.windows(2).all(|w| {
-                    flatmap_key_cmp(read, Some(atoms), w[0].0, w[1].0) != core::cmp::Ordering::Equal
+                    map_key_cmp(read, Some(atoms), w[0].0, w[1].0) != core::cmp::Ordering::Equal
                 })
             })
             .unwrap_or(true)

@@ -620,6 +620,10 @@ pub fn bigint_mul(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawW
     unpack_sentinel_res(bigint_mul_slow(heap, a, b))
 }
 
+/// Threshold (in `u64` limbs of the shorter operand) above which `bigint_mul` switches from
+/// slice schoolbook multiplication to balanced Karatsuba multiplication (`P10`).
+const KARATSUBA_THRESHOLD: usize = 40;
+
 #[cold]
 #[inline(never)]
 fn bigint_mul_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
@@ -634,25 +638,278 @@ fn bigint_mul_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
         if sa.is_zero() || sb.is_zero() {
             return Ok(RawWord::small(0));
         }
+        let neg = sa.is_negative() ^ sb.is_negative();
         let alen = sa.len();
         let blen = sb.len();
         if alen.saturating_add(blen) > MAX_BIGINT_LIMBS {
             return Err(HeapErr::SystemLimit);
         }
-        let mut prod = vec![0u64; alen + blen];
-        for i in 0..alen {
-            let ai = sa.limb(i) as u128;
-            let mut carry = 0u128;
-            for j in 0..blen {
-                let acc = ai * (sb.limb(j) as u128) + (prod[i + j] as u128) + carry;
-                prod[i + j] = acc as u64;
-                carry = acc >> 64;
-            }
-            prod[i + blen] = carry as u64;
+
+        // Dedicated 1-limb scalar fast path (`BigInt * Small` / `BigInt * 1-limb BigInt`):
+        // writes directly into `heap.young` with zero intermediate `Vec<u64>` allocations.
+        if blen == 1 {
+            return mul_bigint_by_u64_in_place(heap, neg, a, alen, sb.limb(0));
         }
-        let neg = sa.is_negative() ^ sb.is_negative();
+        if alen == 1 {
+            return mul_bigint_by_u64_in_place(heap, neg, b, blen, sa.limb(0));
+        }
+
+        let prod = match (sa, sb) {
+            (IntSource::Big { limbs: la, .. }, IntSource::Big { limbs: lb, .. }) => {
+                let (long, short) = if la.len() >= lb.len() {
+                    (la, lb)
+                } else {
+                    (lb, la)
+                };
+                if short.len() < KARATSUBA_THRESHOLD {
+                    mul_schoolbook_raw(long, short)
+                } else {
+                    let av: Vec<u64> = long.iter().map(|w| w.0).collect();
+                    let bv: Vec<u64> = short.iter().map(|w| w.0).collect();
+                    mul_karatsuba(&av, &bv)
+                }
+            }
+            _ => {
+                let av = sa.to_vec();
+                let bv = sb.to_vec();
+                if av.len() >= bv.len() {
+                    mul_mag_u64(&av, &bv)
+                } else {
+                    mul_mag_u64(&bv, &av)
+                }
+            }
+        };
         Ok(from_sign_and_limbs(heap, neg, &prod))
     })())
+}
+
+/// Multiplies a `BigInt` (`a_raw`, `alen` limbs) by a non-zero `u64` scalar, writing limbs
+/// directly into `heap.young` when headroom permits (`0` `Vec<u64>` allocs).
+fn mul_bigint_by_u64_in_place(
+    heap: &mut HeapMut<'_>,
+    neg: bool,
+    a_raw: RawWord,
+    alen: usize,
+    scalar: u64,
+) -> Result<RawWord, HeapErr> {
+    let top = heap.young_top;
+    let max_words = 1 + alen + 1;
+    if a_raw.is_direct_ptr()
+        && let Some(end) = top.checked_add(max_words)
+        && end <= heap.young.len()
+    {
+        let (young_init, young_free) = heap.young.split_at_mut(top);
+        let src_space: &[RawWord] = match a_raw.ptr_space() {
+            dreamvm_core_word::SPACE_YOUNG => young_init,
+            dreamvm_core_word::SPACE_OLD => &*heap.old,
+            dreamvm_core_word::SPACE_LITERAL => heap.lit,
+            _ => &[],
+        };
+        let a_idx = a_raw.ptr_index();
+        if let Some(a_limbs) = src_space.get(a_idx + 1..a_idx + 1 + alen) {
+            let s128 = scalar as u128;
+            let mut carry = 0u128;
+            for (dst_slot, &a_w) in young_free[1..1 + alen].iter_mut().zip(a_limbs.iter()) {
+                let prod = (a_w.0 as u128) * s128 + carry;
+                *dst_slot = RawWord(prod as u64);
+                carry = prod >> 64;
+            }
+            let out_len = if carry != 0 {
+                young_free[1 + alen] = RawWord(carry as u64);
+                alen + 1
+            } else {
+                alen
+            };
+            // Edge case: `+(1 << 60) * -1 == SMALL_MIN` must normalize back to `Small`.
+            if out_len == 1 {
+                let mag = young_free[1].0;
+                if !neg && mag <= SMALL_MAX as u64 {
+                    return Ok(RawWord::small(mag as i64));
+                }
+                if neg && mag <= SMALL_MIN.unsigned_abs() {
+                    return Ok(RawWord::small((mag as i64).wrapping_neg()));
+                }
+            }
+            young_free[0] = RawWord::big_int_header(neg, out_len);
+            heap.young_top = top + 1 + out_len;
+            return Ok(RawWord::direct(TAG_BOXED, SPACE_YOUNG, top));
+        }
+    }
+
+    // Fallback when `young` lacks headroom or `a_raw` sits in `OverflowScratch`.
+    let prod = {
+        let sa = read_int_in_heap(heap, a_raw)?;
+        let mut out = Vec::with_capacity(alen + 1);
+        let s128 = scalar as u128;
+        let mut carry = 0u128;
+        for i in 0..alen {
+            let p = (sa.limb(i) as u128) * s128 + carry;
+            out.push(p as u64);
+            carry = p >> 64;
+        }
+        if carry != 0 {
+            out.push(carry as u64);
+        }
+        out
+    };
+    Ok(from_sign_and_limbs(heap, neg, &prod))
+}
+
+/// Schoolbook multiplication over raw heap limb slices (`long.len() >= short.len()`).
+fn mul_schoolbook_raw(long: &[RawWord], short: &[RawWord]) -> Vec<u64> {
+    let alen = long.len();
+    let blen = short.len();
+    let mut prod = vec![0u64; alen + blen];
+    for (j, &bw) in short.iter().enumerate() {
+        let bj = bw.0 as u128;
+        if bj == 0 {
+            continue;
+        }
+        let mut carry = 0u128;
+        let dst = &mut prod[j..j + alen];
+        for (slot, &aw) in dst.iter_mut().zip(long.iter()) {
+            let acc = (aw.0 as u128) * bj + (*slot as u128) + carry;
+            *slot = acc as u64;
+            carry = acc >> 64;
+        }
+        prod[j + alen] = carry as u64;
+    }
+    prod
+}
+
+fn mul_schoolbook_u64(long: &[u64], short: &[u64]) -> Vec<u64> {
+    let alen = long.len();
+    let blen = short.len();
+    let mut prod = vec![0u64; alen + blen];
+    for (j, &bj_u) in short.iter().enumerate() {
+        let bj = bj_u as u128;
+        if bj == 0 {
+            continue;
+        }
+        let mut carry = 0u128;
+        let dst = &mut prod[j..j + alen];
+        for (slot, &au) in dst.iter_mut().zip(long.iter()) {
+            let acc = (au as u128) * bj + (*slot as u128) + carry;
+            *slot = acc as u64;
+            carry = acc >> 64;
+        }
+        prod[j + alen] = carry as u64;
+    }
+    prod
+}
+
+fn trim_u64(mut s: &[u64]) -> &[u64] {
+    while let Some((&0, rest)) = s.split_last() {
+        s = rest;
+    }
+    s
+}
+
+fn add_slices_u64(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let len = a.len().max(b.len());
+    let mut out = Vec::with_capacity(len + 1);
+    let mut carry = 0u64;
+    for i in 0..len {
+        let la = a.get(i).copied().unwrap_or(0);
+        let lb = b.get(i).copied().unwrap_or(0);
+        let (s1, c1) = la.overflowing_add(lb);
+        let (s2, c2) = s1.overflowing_add(carry);
+        out.push(s2);
+        carry = u64::from(c1) + u64::from(c2);
+    }
+    if carry != 0 {
+        out.push(carry);
+    }
+    out
+}
+
+fn add_at_offset_u64(dst: &mut [u64], src: &[u64], offset: usize) {
+    let mut carry = 0u64;
+    for (i, &val) in src.iter().enumerate() {
+        let (s1, c1) = dst[offset + i].overflowing_add(val);
+        let (s2, c2) = s1.overflowing_add(carry);
+        dst[offset + i] = s2;
+        carry = u64::from(c1) + u64::from(c2);
+    }
+    let mut idx = offset + src.len();
+    while carry != 0 {
+        let (s, c) = dst[idx].overflowing_add(carry);
+        dst[idx] = s;
+        carry = u64::from(c);
+        idx += 1;
+    }
+}
+
+fn sub_in_place_u64(dst: &mut [u64], src: &[u64]) {
+    let mut borrow = 0u64;
+    for (i, &val) in src.iter().enumerate() {
+        let (d1, b1) = dst[i].overflowing_sub(val);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        dst[i] = d2;
+        borrow = u64::from(b1) + u64::from(b2);
+    }
+    let mut idx = src.len();
+    while borrow != 0 {
+        let (d, b) = dst[idx].overflowing_sub(borrow);
+        dst[idx] = d;
+        borrow = u64::from(b);
+        idx += 1;
+    }
+}
+
+fn mul_mag_u64(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let a = trim_u64(a);
+    let b = trim_u64(b);
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if short.len() < KARATSUBA_THRESHOLD {
+        mul_schoolbook_u64(long, short)
+    } else {
+        mul_karatsuba(long, short)
+    }
+}
+
+/// Balanced Karatsuba multiplication for `long.len() >= short.len() >= KARATSUBA_THRESHOLD`.
+fn mul_karatsuba(long: &[u64], short: &[u64]) -> Vec<u64> {
+    let alen = long.len();
+    let blen = short.len();
+    if blen < KARATSUBA_THRESHOLD {
+        return mul_schoolbook_u64(long, short);
+    }
+    // Unbalanced operands: chunk `long` into `blen`-sized pieces so each piece is balanced.
+    if alen >= blen.saturating_mul(2) {
+        let mut out = vec![0u64; alen + blen];
+        let mut off = 0usize;
+        while off < alen {
+            let end = (off + blen).min(alen);
+            let partial = mul_mag_u64(&long[off..end], short);
+            add_at_offset_u64(&mut out, trim_u64(&partial), off);
+            off = end;
+        }
+        return out;
+    }
+    let m = alen.div_ceil(2);
+    let (a_lo, a_hi) = long.split_at(m);
+    let (b_lo, b_hi) = if m < blen {
+        short.split_at(m)
+    } else {
+        (short, &[][..])
+    };
+    let z0 = mul_mag_u64(a_lo, b_lo);
+    let z2 = mul_mag_u64(a_hi, b_hi);
+    let sa = add_slices_u64(a_lo, a_hi);
+    let sb = add_slices_u64(b_lo, b_hi);
+    let mut z1 = mul_mag_u64(&sa, &sb);
+    sub_in_place_u64(&mut z1, trim_u64(&z0));
+    sub_in_place_u64(&mut z1, trim_u64(&z2));
+
+    let mut out = vec![0u64; alen + blen];
+    add_at_offset_u64(&mut out, trim_u64(&z0), 0);
+    add_at_offset_u64(&mut out, trim_u64(&z1), m);
+    add_at_offset_u64(&mut out, trim_u64(&z2), m * 2);
+    out
 }
 
 /// Erlang truncated quotient (`a div b`) with `rax`-packed cold fallback (`0` `sret`).
@@ -1716,5 +1973,52 @@ impl OwnedBigInt {
             words.push_word(RawWord(l));
         }
         RawWord::direct(TAG_BOXED, space, idx)
+    }
+}
+
+#[cfg(test)]
+mod p10_mul_tests {
+    use super::*;
+    use crate::region::RegionOwner;
+
+    #[test]
+    fn scalar_in_place_and_karatsuba_match_schoolbook_across_boundaries() {
+        let mut owner = RegionOwner::with_capacity(65_536, 1024);
+        owner
+            .with_heap_mut(|heap| {
+                // Edge case: `+(1 << 60) * -1 == SMALL_MIN` must normalize back to `Small`.
+                let pos_2p60 = from_u64(heap, 1u64 << 60);
+                assert_eq!(pos_2p60.tag(), TAG_BOXED);
+                let prod_smin = bigint_mul(heap, pos_2p60, RawWord::small(-1)).unwrap();
+                assert_eq!(prod_smin, RawWord::small(SMALL_MIN));
+
+                // Scalar fast path with carry-out word into `heap.young`.
+                let a_limbs: Vec<u64> = (0..12).map(|i| u64::MAX - i * 17).collect();
+                let a = from_sign_and_limbs(heap, false, &a_limbs);
+                let p = bigint_mul(heap, a, RawWord::small(1_000_000_007)).unwrap();
+                let expected = mul_schoolbook_u64(&a_limbs, &[1_000_000_007]);
+                let p_expected = from_sign_and_limbs(heap, false, &expected);
+                assert!(crate::compare::beam_eq_exact_in_heap(heap, p, p_expected));
+
+                // Karatsuba (`>= 40` limbs): balanced (55x55), asymmetric (95x45), unbalanced (130x42).
+                for (na, nb) in [(55usize, 55usize), (95, 45), (130, 42)] {
+                    let la: Vec<u64> = (0..na)
+                        .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+                        .collect();
+                    let lb: Vec<u64> = (0..nb)
+                        .map(|i| (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) | 1)
+                        .collect();
+                    let wa = from_sign_and_limbs(heap, true, &la);
+                    let wb = from_sign_and_limbs(heap, false, &lb);
+                    let got = bigint_mul(heap, wa, wb).unwrap();
+                    let ref_limbs = mul_schoolbook_u64(&la, &lb);
+                    let want = from_sign_and_limbs(heap, true, &ref_limbs);
+                    assert!(
+                        crate::compare::beam_eq_exact_in_heap(heap, got, want),
+                        "Karatsuba mismatch for ({na}, {nb})"
+                    );
+                }
+            })
+            .unwrap();
     }
 }

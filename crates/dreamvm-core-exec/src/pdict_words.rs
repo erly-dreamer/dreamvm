@@ -13,7 +13,7 @@
 //! bucket each key is in, and so the words, is worked out only while the
 //! process has a `call_memory` profile.
 
-use dreamvm_core_heap::etf_wire::{is_otp_immediate_term, otp_pdict_hash};
+use dreamvm_core_heap::hamt::dream_map_hash64;
 use dreamvm_core_word::RawWord;
 
 use crate::interp::InterpTurnEnv;
@@ -60,7 +60,7 @@ fn profiled_hashes(env: &InterpTurnEnv<'_, '_>) -> Option<Vec<u64>> {
 
 fn key_hash(env: &InterpTurnEnv<'_, '_>, key: RawWord) -> u64 {
     env.heap
-        .with_turn_read(key, |read, _| otp_pdict_hash(read, key))
+        .with_turn_read(key, |read, _| dream_map_hash64(read, key))
         .unwrap_or(0)
 }
 
@@ -93,7 +93,7 @@ pub(crate) fn charge_put(
         store_used(env, used);
         return;
     }
-    if existing && is_otp_immediate_term(value) {
+    if existing && (value.0 & 0b110) == 0 {
         store_used(env, used);
         return;
     }

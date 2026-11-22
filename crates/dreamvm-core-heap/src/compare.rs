@@ -10,14 +10,14 @@
 
 use core::cmp::Ordering;
 use core::hint::cold_path;
-use core::ops::Range;
 
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, FunIdentityTable, HDR_BIG_INT, HDR_CLOSURE,
-    HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
-    HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NodeIdentityTable,
-    NodeSlot, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE, local_fun_entry,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, FunIdentityTable,
+    HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
+    HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG,
+    NIL_RAW, NodeIdentityTable, NodeSlot, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
+    TAG_TUPLE, local_fun_entry,
 };
 
 use crate::bigint::{cmp_bigint_f64, cmp_i64_f64_lossless, cmp_int_slices};
@@ -218,20 +218,6 @@ pub fn beam_cmp_in_heap_with_atom_table(
             beam_cmp_heap_slow(heap, a, b, exact, Some(&resolver), Some(tbl))
         }),
         None => beam_cmp_heap_slow(heap, a, b, exact, None, None),
-    }
-}
-
-/// [`crate::term_cmp::flatmap_key_cmp`] inside a BIF (`HeapMut`): OTP's flat-map key order.
-#[inline]
-pub fn flatmap_key_cmp_in_heap(
-    heap: &HeapMut<'_>,
-    atoms: Option<&AtomTable>,
-    a: RawWord,
-    b: RawWord,
-) -> Ordering {
-    match (a.as_atom(), b.as_atom()) {
-        (Some(ia), Some(ib)) => ia.cmp(&ib),
-        _ => beam_cmp_in_heap_with_atom_table(heap, atoms, a, b, true),
     }
 }
 
@@ -525,18 +511,75 @@ fn beam_eq_exact_generic<
                             return false;
                         }
                     }
+                    (HDR_FLATMAP, HDR_FLATMAP) => {
+                        let (Some((all_a, ka, va)), Some((all_b, kb, vb))) = (
+                            flatmap_slices_from_tail(sa, ta),
+                            flatmap_slices_from_tail(sb, tb),
+                        ) else {
+                            return false;
+                        };
+                        if ka.len() != kb.len() || all_a != all_b {
+                            return false;
+                        }
+                        if all_a {
+                            // All-atom flatmaps are canonically sorted by `RawWord::atom(idx).0`.
+                            if ka != kb {
+                                return false;
+                            }
+                            for (&xa, &xb) in va.iter().zip(vb.iter()).rev() {
+                                if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
+                                    stack.push((xa, xb));
+                                }
+                            }
+                        } else if !ka.is_empty() {
+                            if ka == kb {
+                                for (&xa, &xb) in va.iter().zip(vb.iter()).rev() {
+                                    if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
+                                        stack.push((xa, xb));
+                                    }
+                                }
+                            } else {
+                                // Strictly iterative (O(1) Rust stack even on 5000-deep singleton
+                                // map chains) and zero-alloc over borrowed `<= 32` slices.
+                                let n = ka.len();
+                                for i in (0..n).rev() {
+                                    let key_a = ka[i];
+                                    let val_a = va[i];
+                                    if key_a.is_atom() {
+                                        let Some(j) = kb.iter().position(|&k| k == key_a) else {
+                                            return false;
+                                        };
+                                        if !words_trivially_same::<SAME_SRC, SA, SB>(
+                                            sa, val_a, sb, vb[j],
+                                        ) {
+                                            stack.push((val_a, vb[j]));
+                                        }
+                                    } else {
+                                        let key_b = kb[i];
+                                        let val_b = vb[i];
+                                        if !words_trivially_same::<SAME_SRC, SA, SB>(
+                                            sa, val_a, sb, val_b,
+                                        ) {
+                                            stack.push((val_a, val_b));
+                                        }
+                                        if !words_trivially_same::<SAME_SRC, SA, SB>(
+                                            sa, key_a, sb, key_b,
+                                        ) {
+                                            stack.push((key_a, key_b));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     (HDR_FLATMAP | HDR_HAMT_NODE, HDR_FLATMAP | HDR_HAMT_NODE) => {
                         let mut pa = collect_map_pairs(sa, cur_a);
                         let mut pb = collect_map_pairs(sb, cur_b);
                         if pa.len() != pb.len() {
                             return false;
                         }
-                        // Two flat maps compare as their key tuples and values, in the
-                        // order they store them (`eq` in `utils.c`), which differs once
-                        // keys stop ordering as they did when a map was built.
-                        let both_flat = sub_a == HDR_FLATMAP && sub_b == HDR_FLATMAP;
                         if !pa.is_empty() {
-                            if pa.len() > 1 && !both_flat {
+                            if pa.len() > 1 {
                                 pa.sort_by(|(ka, _), (kb, _)| {
                                     beam_cmp_generic::<true, SA, SA>(
                                         sa, *ka, sa, *kb, true, None, None,
@@ -784,75 +827,114 @@ fn beam_cmp_generic<
                 }
             }
             8 => {
-                let mut pa = collect_map_pairs(sa, cur_a);
-                let mut pb = collect_map_pairs(sb, cur_b);
-                if pa.len() != pb.len() {
-                    pa.len().cmp(&pb.len())
-                } else if pa.is_empty() {
-                    Ordering::Equal
+                if let (Some((all_a, ka, va)), Some((all_b, kb, vb))) =
+                    (flatmap_slices(sa, cur_a), flatmap_slices(sb, cur_b))
+                {
+                    if ka.len() != kb.len() {
+                        ka.len().cmp(&kb.len())
+                    } else if ka.is_empty() {
+                        Ordering::Equal
+                    } else if ka.len() == 1 || (all_a && all_b && resolve_atom.is_none()) {
+                        for (&xa, &xb) in va.iter().zip(vb.iter()).rev() {
+                            if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
+                                stack.push((xa, xb, cur_exact));
+                            }
+                        }
+                        for (&xa, &xb) in ka.iter().zip(kb.iter()).rev() {
+                            if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
+                                stack.push((xa, xb, true));
+                            }
+                        }
+                        Ordering::Equal
+                    } else {
+                        // Zero-alloc stack sort (`<= 32` entries) into Erlang exact term order.
+                        let n = ka.len();
+                        let mut pa = [(RawWord::nil(), RawWord::nil()); 32];
+                        let mut pb = [(RawWord::nil(), RawWord::nil()); 32];
+                        for i in 0..n {
+                            pa[i] = (ka[i], va[i]);
+                            pb[i] = (kb[i], vb[i]);
+                        }
+                        let pa_s = &mut pa[..n];
+                        let pb_s = &mut pb[..n];
+                        pa_s.sort_by(|(x, _), (y, _)| {
+                            beam_cmp_generic::<true, SA, SA>(
+                                sa,
+                                *x,
+                                sa,
+                                *y,
+                                true,
+                                resolve_atom,
+                                tables,
+                            )
+                        });
+                        pb_s.sort_by(|(x, _), (y, _)| {
+                            beam_cmp_generic::<true, SB, SB>(
+                                sb,
+                                *x,
+                                sb,
+                                *y,
+                                true,
+                                resolve_atom,
+                                tables,
+                            )
+                        });
+                        for (&(_, xa), &(_, xb)) in pa_s.iter().zip(pb_s.iter()).rev() {
+                            if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
+                                stack.push((xa, xb, cur_exact));
+                            }
+                        }
+                        for (&(xa, _), &(xb, _)) in pa_s.iter().zip(pb_s.iter()).rev() {
+                            if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
+                                stack.push((xa, xb, true));
+                            }
+                        }
+                        Ordering::Equal
+                    }
                 } else {
-                    if is_flatmap(sa, cur_a) && is_flatmap(sb, cur_b) {
-                        // `erts_cmp_compound`: flat maps keep their stored key order
-                        // except the run of atom keys, which compares by name
-                        // (`compare_flatmap_atom_keys`).
-                        let atoms = flatmap_atom_run(&pa, &pb);
-                        pa[atoms.clone()].sort_by(|(ka, _), (kb, _)| {
-                            beam_cmp_generic::<true, SA, SA>(
-                                sa,
-                                *ka,
-                                sa,
-                                *kb,
-                                true,
-                                resolve_atom,
-                                tables,
-                            )
-                        });
-                        pb[atoms].sort_by(|(ka, _), (kb, _)| {
-                            beam_cmp_generic::<true, SB, SB>(
-                                sb,
-                                *ka,
-                                sb,
-                                *kb,
-                                true,
-                                resolve_atom,
-                                tables,
-                            )
-                        });
-                    } else if pa.len() > 1 {
-                        pa.sort_by(|(ka, _), (kb, _)| {
-                            beam_cmp_generic::<true, SA, SA>(
-                                sa,
-                                *ka,
-                                sa,
-                                *kb,
-                                true,
-                                resolve_atom,
-                                tables,
-                            )
-                        });
-                        pb.sort_by(|(ka, _), (kb, _)| {
-                            beam_cmp_generic::<true, SB, SB>(
-                                sb,
-                                *ka,
-                                sb,
-                                *kb,
-                                true,
-                                resolve_atom,
-                                tables,
-                            )
-                        });
-                    }
-                    for (&(_, va), &(_, vb)) in pa.iter().zip(pb.iter()).rev() {
-                        if !words_trivially_same::<SAME_SRC, SA, SB>(sa, va, sb, vb) {
-                            stack.push((va, vb, cur_exact));
+                    let mut pa = collect_map_pairs(sa, cur_a);
+                    let mut pb = collect_map_pairs(sb, cur_b);
+                    if pa.len() != pb.len() {
+                        pa.len().cmp(&pb.len())
+                    } else if pa.is_empty() {
+                        Ordering::Equal
+                    } else {
+                        if pa.len() > 1 {
+                            pa.sort_by(|(ka, _), (kb, _)| {
+                                beam_cmp_generic::<true, SA, SA>(
+                                    sa,
+                                    *ka,
+                                    sa,
+                                    *kb,
+                                    true,
+                                    resolve_atom,
+                                    tables,
+                                )
+                            });
+                            pb.sort_by(|(ka, _), (kb, _)| {
+                                beam_cmp_generic::<true, SB, SB>(
+                                    sb,
+                                    *ka,
+                                    sb,
+                                    *kb,
+                                    true,
+                                    resolve_atom,
+                                    tables,
+                                )
+                            });
                         }
-                    }
-                    for (&(ka, _), &(kb, _)) in pa.iter().zip(pb.iter()).rev() {
-                        if !words_trivially_same::<SAME_SRC, SA, SB>(sa, ka, sb, kb) {
-                            stack.push((ka, kb, true));
+                        for (&(_, va), &(_, vb)) in pa.iter().zip(pb.iter()).rev() {
+                            if !words_trivially_same::<SAME_SRC, SA, SB>(sa, va, sb, vb) {
+                                stack.push((va, vb, cur_exact));
+                            }
                         }
+                        for (&(ka, _), &(kb, _)) in pa.iter().zip(pb.iter()).rev() {
+                            if !words_trivially_same::<SAME_SRC, SA, SB>(sa, ka, sb, kb) {
+                                stack.push((ka, kb, true));
+                            }
+                        }
+                        Ordering::Equal
                     }
-                    Ordering::Equal
                 }
             }
             9 => Ordering::Equal,
@@ -945,23 +1027,41 @@ pub(crate) enum IdentityNode {
     Remote(NodeSlot),
 }
 
-fn is_flatmap<'a, S: CompareSource<'a>>(src: S, map: RawWord) -> bool {
-    src.object_tail(map, TAG_BOXED)
-        .and_then(|tail| tail.first())
-        .is_some_and(|hdr| hdr.0 & HDR_SUBTAG_MASK == HDR_FLATMAP)
+#[inline]
+fn flatmap_slices<'a, S: CompareSource<'a>>(
+    src: S,
+    map: RawWord,
+) -> Option<(bool, &'a [RawWord], &'a [RawWord])> {
+    let tail = src.object_tail(map, TAG_BOXED)?;
+    flatmap_slices_from_tail(src, tail)
 }
 
-/// The positions `erts_cmp_compound` treats as two flat maps' atom keys: from the
-/// first position where both keys are atoms while either one is.
-fn flatmap_atom_run(pa: &[(RawWord, RawWord)], pb: &[(RawWord, RawWord)]) -> Range<usize> {
-    let is_atom = |pairs: &[(RawWord, RawWord)], n: usize| pairs[n].0.as_atom().is_some();
-    let start = (0..pa.len())
-        .find(|&n| is_atom(pa, n) && is_atom(pb, n))
-        .unwrap_or(pa.len());
-    let end = (start..pa.len())
-        .find(|&n| !is_atom(pa, n) && !is_atom(pb, n))
-        .unwrap_or(pa.len());
-    start..end
+#[inline]
+fn flatmap_slices_from_tail<'a, S: CompareSource<'a>>(
+    src: S,
+    tail: &'a [RawWord],
+) -> Option<(bool, &'a [RawWord], &'a [RawWord])> {
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_FLATMAP {
+        return None;
+    }
+    let arity = RawWord::header_payload(hdr);
+    if arity > 32 {
+        return None;
+    }
+    let all_atoms = (HeaderWord(hdr).flags() & FLATMAP_FLAG_ALL_ATOMS) != 0;
+    if arity == 0 {
+        return Some((true, &[], &[]));
+    }
+    let kt_word = *tail.get(1)?;
+    let ks_tail = src.object_tail(kt_word, TAG_TUPLE)?;
+    let kt_hdr = ks_tail.first()?.0;
+    if (kt_hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(kt_hdr) != arity {
+        return None;
+    }
+    let keys = ks_tail.get(1..1 + arity)?;
+    let vals = tail.get(2..2 + arity)?;
+    Some((all_atoms, keys, vals))
 }
 
 /// OTP's `CMP_NODES` (`erts/emulator/beam/utils.c`): equal nodes compare equal, others by

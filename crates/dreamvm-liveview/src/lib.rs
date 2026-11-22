@@ -495,7 +495,7 @@ fn hamt_lookup_atom_ov<'a>(
             }
             return Ok(None);
         }
-        let bit = 1u32 << (hash.unbounded_shr(shift) & 0xF);
+        let bit = 1u32 << (hash.unbounded_shr(shift) & 31);
         let bitmap = RawWord::hamt_bitmap(hdr);
         if (bitmap & bit) == 0 {
             return Ok(None);
@@ -514,9 +514,9 @@ fn hamt_lookup_atom_ov<'a>(
             return Ok((*k_w == target_key).then_some(*v_w));
         }
         node = entry;
-        shift += 4;
-        // A collision node sits one level past the last hash nibble.
-        if shift > 64 {
+        shift += 5;
+        // A collision node sits one level past the 13 five-bit hash levels.
+        if shift > 65 {
             return Ok(None);
         }
     }
@@ -794,7 +794,7 @@ fn hamt_lookup_binary_bounded<'a>(
             }
             return Ok(None);
         }
-        let bit = 1u32 << (hash.unbounded_shr(shift) & 0xF);
+        let bit = 1u32 << (hash.unbounded_shr(shift) & 31);
         let bitmap = RawWord::hamt_bitmap(hdr);
         if (bitmap & bit) == 0 {
             return Ok(None);
@@ -819,9 +819,9 @@ fn hamt_lookup_binary_bounded<'a>(
             };
         }
         node = entry;
-        shift += 4;
-        // A collision node sits one level past the last hash nibble.
-        if shift > 64 {
+        shift += 5;
+        // A collision node sits one level past the 13 five-bit hash levels.
+        if shift > 65 {
             return Ok(None);
         }
     }

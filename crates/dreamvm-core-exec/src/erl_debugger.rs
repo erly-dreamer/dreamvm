@@ -377,7 +377,9 @@ fn alloc_map_gc(env: &mut InterpTurnEnv<'_, '_>, base: usize) -> RawWord {
     env.heap
         .with_heap_mut(|h| {
             pairs.sort_by(|a, b| {
-                dreamvm_core_heap::compare::flatmap_key_cmp_in_heap(h, atoms, a.0, b.0)
+                dreamvm_core_heap::compare::beam_cmp_in_heap_with_atom_table(
+                    h, atoms, a.0, b.0, true,
+                )
             });
             dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, &pairs)
         })

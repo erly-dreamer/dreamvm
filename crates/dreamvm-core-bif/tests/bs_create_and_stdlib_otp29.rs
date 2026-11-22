@@ -1823,8 +1823,9 @@ fn remediation_h2_d3_maps_from_list_overflow_floats_bitstrings_and_atom_order_ot
     assert_eq!(get_a, 11);
     let top_keys = read_proper_list(&owner, top_keys_raw);
     assert_eq!(top_keys.len(), 3);
-    assert_eq!(top_keys[1].as_atom(), Some(zzz));
-    assert_eq!(top_keys[2].as_atom(), Some(aaa));
+    // Mixed (non-all-atom) FlatMaps sort in canonical `map_key_cmp` order (`aaa < zzz`).
+    assert_eq!(top_keys[1].as_atom(), Some(aaa));
+    assert_eq!(top_keys[2].as_atom(), Some(zzz));
 
     let comp_keys = read_proper_list(&owner, compound_keys_raw);
     assert_eq!(comp_keys.len(), 2);

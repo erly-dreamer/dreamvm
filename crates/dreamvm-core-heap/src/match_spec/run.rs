@@ -32,7 +32,7 @@ use super::list_items;
 use super::{Host, SeqToken, TraceAnswer, TraceChange, TraceFlagItem};
 use crate::bigint::OwnedBigInt;
 use crate::cold_resources::ColdRef;
-use crate::compare::{collect_map_pairs, extract_bitstring};
+use crate::compare::extract_bitstring;
 use crate::ets_full::{
     CmpSrc, DetachedRow, EtsBinVec, EtsColdVec, EtsWordVec, TermSource, copy_heap_to_slab_iter,
     copy_term_source_to_heap, map_lookup_exact, term_cmp_cross, term_eq_exact_cross,
@@ -968,12 +968,18 @@ impl State<'_, '_> {
                 .map(|bits| RawWord::small(bits as i64))
                 .ok_or(Bad::Error),
             Bif::MapSize => {
-                if !self.is_map(x) {
+                let Some(tail) = self.src().object_tail(x, TAG_BOXED) else {
                     return Err(Bad::Error);
-                }
-                Ok(RawWord::small(
-                    collect_map_pairs(CmpSrc(self.src()), x).len() as i64,
-                ))
+                };
+                let Some(&hdr) = tail.first() else {
+                    return Err(Bad::Error);
+                };
+                let len = match hdr.0 & HDR_SUBTAG_MASK {
+                    HDR_FLATMAP => RawWord::header_payload(hdr.0),
+                    HDR_HAMT_NODE => crate::hamt::hamt_head_size(tail).ok_or(Bad::Error)?,
+                    _ => return Err(Bad::Error),
+                };
+                Ok(RawWord::small(len as i64))
             }
             Bif::MapGet => {
                 if !self.is_map(y) {

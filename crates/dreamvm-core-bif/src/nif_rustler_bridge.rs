@@ -31,7 +31,6 @@ use dreamvm_core_heap::cold_resources::{
 };
 use dreamvm_core_heap::compare::{
     beam_cmp_in_heap_with_atom_table, beam_eq_arith_in_heap, beam_eq_exact_in_heap,
-    flatmap_key_cmp_in_heap,
 };
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw, alloc_flatmap_sharing_keys,
@@ -1402,18 +1401,12 @@ fn build_map_from_unique_pairs(
             return alloc_flatmap_pairs_raw(&mut st.heap, &pairs).map_err(NifError::from_heap_err);
         }
         // Insertion sort (`<= 32` entries) avoids `slice::sort_by` quicksort bounds-check codegen.
-        for i in 1..pairs.len() {
-            let mut j = i;
-            while j > 0 {
-                let (Some(&(ka, _)), Some(&(kb, _))) = (pairs.get(j - 1), pairs.get(j)) else {
-                    break;
-                };
-                if flatmap_key_cmp_in_heap(&st.heap, Some(st.atoms), ka, kb) != Ordering::Greater {
-                    break;
-                }
-                pairs.swap(j - 1, j);
-                j -= 1;
-            }
+        if pairs.iter().all(|(k, _)| k.is_atom()) {
+            pairs.sort_unstable_by_key(|(k, _)| k.0);
+        } else {
+            pairs.sort_by(|(ka, _), (kb, _)| {
+                beam_cmp_in_heap_with_atom_table(&st.heap, Some(st.atoms), *ka, *kb, true)
+            });
         }
         let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();

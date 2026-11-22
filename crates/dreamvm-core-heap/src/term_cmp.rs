@@ -52,22 +52,6 @@ pub fn map_key_cmp<'a, 'turn>(
     beam_cmp_with_atom_table(*read, atoms, a, b, true)
 }
 
-/// OTP's flat-map key order (`erts_cmp_flatmap_keys` in `erl_utils.h`): two atoms compare
-/// by atom index, any other pair by exact term order. Every flat map stores its keys in
-/// this order, however it was built, so maps iterate, print and compare alike.
-#[inline]
-pub fn flatmap_key_cmp<'a, 'turn>(
-    read: &'a TurnRead<'a, 'turn>,
-    atoms: Option<&AtomTable>,
-    a: RawWord,
-    b: RawWord,
-) -> Ordering {
-    match (a.as_atom(), b.as_atom()) {
-        (Some(ia), Some(ib)) => ia.cmp(&ib),
-        _ => map_key_cmp(read, atoms, a, b),
-    }
-}
-
 /// The number of entries in a map, read from its header (a flatmap) or head node (a trie);
 /// `None` for a non-map.
 pub fn map_size(src: &impl crate::etf_wire::RawWordSource, map: RawWord) -> Option<usize> {

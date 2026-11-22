@@ -33,13 +33,9 @@ use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_sharing_keys,
     alloc_flatmap_with_descriptor_raw,
 };
-use dreamvm_core_heap::hamt::{
-    alloc_empty_hamt_raw, hamt_get_in_heap, hamt_insert_raw, map_put_raw,
-};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_get_in_heap, hamt_insert_raw};
 use dreamvm_core_heap::region::{HeapErr, compute_flatmap_flags};
-use dreamvm_core_heap::term_cmp::{
-    collect_map_pairs, flatmap_key_cmp, map_get_general, term_eq_exact,
-};
+use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general, map_key_cmp, term_eq_exact};
 use dreamvm_core_heap::{MaxHeapSize, OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADARITY, ATOM_BADFUN, ATOM_BADKEY, ATOM_BADMAP,
@@ -6155,7 +6151,7 @@ pub fn exec_put_map(
     if is_exact && updates.len() > 1 {
         let atoms_ref = env.atoms;
         env.heap.with_turn_read(src_map, |read, _| {
-            updates.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(read, atoms_ref, *ka, *kb));
+            updates.sort_by(|(ka, _), (kb, _)| map_key_cmp(read, atoms_ref, *ka, *kb));
         });
     }
 
@@ -6269,100 +6265,155 @@ pub fn exec_put_map(
     }
 
     // Fast path 3: `FlatMap` `BPutMapAssoc` with all-immediate keys -> `map_put_raw`
-    // (automatically promotes `FlatMap(32) -> HAMT(33)`!).
-    let existing_all_imm = !is_hamt
-        && env
-            .heap
-            .with_turn_read(src_map, |read, _| {
-                collect_map_pairs(read, src_map)
-                    .iter()
-                    .all(|(k, _)| !k.is_direct_ptr())
-            })
-            .unwrap_or(false);
-    if !is_hamt && !is_exact && existing_all_imm && updates_all_imm {
-        let Some((Ok(new_map), ov)) = env.heap.with_heap_mut(|h| {
-            let mut acc = src_map;
-            for &(k, v) in &updates {
-                acc = map_put_raw(h, acc, k, v)?;
+    // Fast path for all `FlatMap` (`<= 32` keys) updates/assocs (immediate AND compound keys!)
+    // over fixed stack buffers (`0` `collect_map_pairs` `Vec` allocations when result `<= 32`).
+    let _ = updates_all_imm;
+    if !is_hamt {
+        let atoms_ref = env.atoms;
+        enum FlatUpdateRes {
+            Unchanged,
+            BadKey(RawWord),
+            Updated(RawWord),
+            BadMap,
+        }
+        let Some((res, ov)) = env.heap.with_heap_mut(|h| {
+            let Some(tail) = h.object_tail(src_map, TAG_BOXED) else {
+                return FlatUpdateRes::BadMap;
+            };
+            let Some(&hdr_w) = tail.first() else {
+                return FlatUpdateRes::BadMap;
+            };
+            if (hdr_w.0 & HDR_SUBTAG_MASK) != HDR_FLATMAP {
+                return FlatUpdateRes::BadMap;
             }
-            Ok::<RawWord, HeapErr>(acc)
+            let arity = RawWord::header_payload(hdr_w.0);
+            if arity > MAX_FLATMAP_ARITY {
+                return FlatUpdateRes::BadMap;
+            }
+            let Some(map_words) = tail.get(..2 + arity) else {
+                return FlatUpdateRes::BadMap;
+            };
+            let keys_word = map_words[1];
+            let mut pairs = [(RawWord::nil(), RawWord::nil()); MAX_FLATMAP_ARITY];
+            let mut extra: Vec<(RawWord, RawWord)> = Vec::new();
+            let mut len = arity;
+            if arity > 0 {
+                let Some(kt_tail) = h.object_tail(keys_word, TAG_TUPLE) else {
+                    return FlatUpdateRes::BadMap;
+                };
+                let Some(ks) = kt_tail.get(1..1 + arity) else {
+                    return FlatUpdateRes::BadMap;
+                };
+                let vs = &map_words[2..2 + arity];
+                for i in 0..arity {
+                    pairs[i] = (ks[i], vs[i]);
+                }
+            }
+
+            let mut added_key = false;
+            let mut changed_value = false;
+            for &(uk, uv) in &updates {
+                let pos_inline = pairs[..len].iter().position(|&(k, _)| {
+                    if ((k.0 | uk.0) & 0b110) == 0 {
+                        k == uk
+                    } else {
+                        dreamvm_core_heap::compare::beam_eq_exact_in_heap(h, k, uk)
+                    }
+                });
+                if let Some(pos) = pos_inline {
+                    changed_value |= pairs[pos].1 != uv;
+                    pairs[pos].1 = uv;
+                } else if let Some(pos_ext) = extra.iter().position(|&(k, _)| {
+                    if ((k.0 | uk.0) & 0b110) == 0 {
+                        k == uk
+                    } else {
+                        dreamvm_core_heap::compare::beam_eq_exact_in_heap(h, k, uk)
+                    }
+                }) {
+                    changed_value |= extra[pos_ext].1 != uv;
+                    extra[pos_ext].1 = uv;
+                } else if is_exact {
+                    return FlatUpdateRes::BadKey(uk);
+                } else {
+                    added_key = true;
+                    if len < MAX_FLATMAP_ARITY {
+                        pairs[len] = (uk, uv);
+                        len += 1;
+                    } else {
+                        extra.push((uk, uv));
+                    }
+                }
+            }
+
+            if !added_key && !changed_value {
+                return FlatUpdateRes::Unchanged;
+            }
+            if !added_key {
+                let mut vals = [RawWord::nil(); MAX_FLATMAP_ARITY];
+                for i in 0..len {
+                    vals[i] = pairs[i].1;
+                }
+                return match alloc_flatmap_sharing_keys(h, src_map, &vals[..len]) {
+                    Ok(m) => FlatUpdateRes::Updated(m),
+                    Err(_) => FlatUpdateRes::BadMap,
+                };
+            }
+            if extra.is_empty() {
+                let slice = &mut pairs[..len];
+                if slice.iter().all(|(k, _)| k.is_atom()) {
+                    slice.sort_unstable_by_key(|(k, _)| k.0);
+                } else {
+                    slice.sort_by(|(ka, _), (kb, _)| {
+                        dreamvm_core_heap::compare::beam_cmp_in_heap_with_atom_table(
+                            h, atoms_ref, *ka, *kb, true,
+                        )
+                    });
+                }
+                let mut keys = [RawWord::nil(); MAX_FLATMAP_ARITY];
+                let mut vals = [RawWord::nil(); MAX_FLATMAP_ARITY];
+                for i in 0..len {
+                    keys[i] = slice[i].0;
+                    vals[i] = slice[i].1;
+                }
+                let flags = compute_flatmap_flags(&keys[..len]);
+                let kt_word = alloc_flatmap_keys(h, &keys[..len]);
+                return match alloc_flatmap_with_descriptor_raw(h, flags, kt_word, &vals[..len]) {
+                    Ok(m) => FlatUpdateRes::Updated(m),
+                    Err(_) => FlatUpdateRes::BadMap,
+                };
+            }
+            let mut all = Vec::with_capacity(len + extra.len());
+            all.extend_from_slice(&pairs[..len]);
+            all.extend_from_slice(&extra);
+            FlatUpdateRes::Updated(dreamvm_core_heap::hamt::alloc_hamt_from_pairs(h, &all))
         }) else {
             return Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_MAP_GET));
         };
-        write_reg16(env.regs, env.saved_words, dst, new_map);
-        if let Some(overflow) = ov {
-            gc_turn_roots(env, Some(&overflow), 0);
+        match res {
+            FlatUpdateRes::Unchanged => {
+                write_reg16(env.regs, env.saved_words, dst, src_map);
+                return Ok(pc + 1);
+            }
+            FlatUpdateRes::Updated(new_map) => {
+                write_reg16(env.regs, env.saved_words, dst, new_map);
+                if let Some(overflow) = ov {
+                    gc_turn_roots(env, Some(&overflow), 0);
+                }
+                return Ok(pc + 1);
+            }
+            FlatUpdateRes::BadKey(bad_k) => {
+                if fail_pc != NO_FAIL_PC {
+                    return Ok(fail_pc as usize);
+                }
+                let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADKEY), bad_k]);
+                return raise_beam_error(env, pc, reds, ATOM_ERROR, reason);
+            }
+            FlatUpdateRes::BadMap => {
+                return Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_MAP_GET));
+            }
         }
-        return Ok(pc + 1);
     }
-
-    // General compound-key map update/assoc (`Tuple`, `Float`, `Binary`, `List`, `Map` keys).
-    // As in OTP's `erts_gc_update_map_assoc`, an update that adds no key keeps the source
-    // flatmap's keys tuple, and one that also changes no value returns the source map.
-    let atoms_ref = env.atoms;
-    let merged_res = env.heap.with_turn_read(src_map, |read, _| {
-        let mut pairs = collect_map_pairs(read, src_map);
-        let mut added_key = false;
-        let mut changed_value = false;
-        for &(uk, uv) in &updates {
-            if let Some(pos) = pairs.iter().position(|(k, _)| term_eq_exact(read, *k, uk)) {
-                changed_value |= pairs[pos].1 != uv;
-                pairs[pos].1 = uv;
-            } else if is_exact {
-                return Err(uk);
-            } else {
-                added_key = true;
-                pairs.push((uk, uv));
-            }
-        }
-        if added_key || is_hamt {
-            pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(read, atoms_ref, *ka, *kb));
-        }
-        Ok((pairs, !is_hamt && !added_key, changed_value))
-    });
-    let (pairs, keep_keys) = match merged_res {
-        Some(Ok((_, true, false))) => {
-            write_reg16(env.regs, env.saved_words, dst, src_map);
-            return Ok(pc + 1);
-        }
-        Some(Ok((p, keep_keys, _))) => (p, keep_keys),
-        Some(Err(bad_k)) => {
-            if fail_pc != NO_FAIL_PC {
-                return Ok(fail_pc as usize);
-            }
-            let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADKEY), bad_k]);
-            return raise_beam_error(env, pc, reds, ATOM_ERROR, reason);
-        }
-        None => return Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_MAP_GET)),
-    };
-
-    let Some((new_map_res, ov)) = env.heap.with_heap_mut(|h| -> Result<RawWord, HeapErr> {
-        if pairs.len() <= MAX_FLATMAP_ARITY {
-            let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-            if keep_keys {
-                return alloc_flatmap_sharing_keys(h, src_map, &vals);
-            }
-            let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
-            let kt_word = alloc_flatmap_keys(h, &keys);
-            alloc_flatmap_with_descriptor_raw(h, compute_flatmap_flags(&keys), kt_word, &vals)
-        } else {
-            let mut acc = alloc_empty_hamt_raw(h);
-            for &(k, v) in &pairs {
-                acc = hamt_insert_raw(h, acc, k, v)?;
-            }
-            Ok(acc)
-        }
-    }) else {
-        return Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_MAP_GET));
-    };
-    let Ok(new_map) = new_map_res else {
-        return Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_MAP_GET));
-    };
-    write_reg16(env.regs, env.saved_words, dst, new_map);
-    if let Some(overflow) = ov {
-        gc_turn_roots(env, Some(&overflow), 0);
-    }
-    Ok(pc + 1)
+    Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_MAP_GET))
 }
 
 pub fn exec_get_map_elements(

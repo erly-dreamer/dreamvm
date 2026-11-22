@@ -14,7 +14,7 @@ use dreamvm_core_heap::flatmap::{
 };
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::region::{TurnRead, compute_flatmap_flags};
-use dreamvm_core_heap::term_cmp::{collect_map_pairs, flatmap_key_cmp, term_eq_exact};
+use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_key_cmp, term_eq_exact};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, HDR_BIG_INT, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_SUBTAG_MASK,
     RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE, format_float,
@@ -101,7 +101,11 @@ fn build_map_from_pairs(
 ) -> Option<RawWord> {
     {
         let read = env.turn_read();
-        pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
+        if pairs.iter().all(|(k, _)| k.is_atom()) {
+            pairs.sort_unstable_by_key(|(k, _)| k.0);
+        } else {
+            pairs.sort_by(|(ka, _), (kb, _)| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
+        }
         let mut dedup: Vec<(RawWord, RawWord)> = Vec::with_capacity(pairs.len());
         for (k, v) in pairs {
             if let Some(last) = dedup.last_mut()

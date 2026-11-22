@@ -8,13 +8,12 @@ use core::cmp::Ordering;
 use core::hint::cold_path;
 
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
-use dreamvm_core_heap::compare::{beam_cmp_in_heap, flatmap_key_cmp_in_heap};
+use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_cmp_in_heap_with_atom_table};
 use dreamvm_core_heap::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
-    alloc_flatmap_with_descriptor_raw,
+    MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_pairs_with_atoms_raw,
 };
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
-use dreamvm_core_heap::region::{HeapMut, compute_flatmap_flags, pack_bytes_le_into_slice};
+use dreamvm_core_heap::region::{HeapMut, pack_bytes_le_into_slice};
 use dreamvm_core_word::{
     AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
     HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
@@ -1436,7 +1435,9 @@ pub fn bif_maps_from_list<'call>(
     let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(raw_pairs.len());
     if raw_pairs.len() > MAX_FLATMAP_ARITY {
         // A stable sort brings equal keys together in list order; the last one wins.
-        raw_pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp_in_heap(&ctx.heap, atoms, *ka, *kb));
+        raw_pairs.sort_by(|(ka, _), (kb, _)| {
+            beam_cmp_in_heap_with_atom_table(&ctx.heap, atoms, *ka, *kb, true)
+        });
         for (k, v) in raw_pairs {
             match unique.last_mut() {
                 Some(last) if heap_term_eq_exact(&ctx.heap, last.0, k) => last.1 = v,
@@ -1463,20 +1464,10 @@ pub fn bif_maps_from_list<'call>(
     }
 
     if unique.len() <= MAX_FLATMAP_ARITY {
-        let all_imm = unique.iter().all(|(k, _)| is_immediate_word(*k));
-        if all_imm {
-            return BifRet::from_heap_result(alloc_flatmap_pairs_raw(&mut ctx.heap, &unique));
-        }
-        unique.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp_in_heap(&ctx.heap, atoms, *ka, *kb));
-        let keys: Vec<RawWord> = unique.iter().map(|(k, _)| *k).collect();
-        let vals: Vec<RawWord> = unique.iter().map(|(_, v)| *v).collect();
-        let flags = compute_flatmap_flags(&keys);
-        let kt_word = alloc_flatmap_keys(&mut ctx.heap, &keys);
-        return BifRet::from_heap_result(alloc_flatmap_with_descriptor_raw(
+        return BifRet::from_heap_result(alloc_flatmap_pairs_with_atoms_raw(
             &mut ctx.heap,
-            flags,
-            kt_word,
-            &vals,
+            atoms,
+            &unique,
         ));
     }
 
@@ -1650,7 +1641,7 @@ fn trie_map_next<'call>(
     let Some(path) = otp_map_path(&ctx.heap, pos) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Ok(mut walk) = HamtWalk::at_otp_path(&ctx.heap, map, path, !is_iter_mode) else {
+    let Ok(mut walk) = HamtWalk::at_path(&ctx.heap, map, path, !is_iter_mode) else {
         return BifRet::err(BifErr::BadArg);
     };
     let mut pairs = Vec::with_capacity(MAP_NEXT_CHUNK_SIZE);
@@ -1666,7 +1657,7 @@ fn trie_map_next<'call>(
     let next = if walk.is_done() {
         None
     } else {
-        let Some(path) = walk.otp_path() else {
+        let Some(path) = walk.path() else {
             return BifRet::err(BifErr::SystemLimit);
         };
         Some(dreamvm_core_heap::bigint::from_u128(&mut ctx.heap, path))

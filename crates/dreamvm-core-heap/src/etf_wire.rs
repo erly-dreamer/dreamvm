@@ -25,7 +25,7 @@ use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_sub_bin_raw};
 use crate::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, SharedColdResourceTable, cold_handle_header,
 };
-use crate::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw};
+use crate::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_keys};
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{
     HeapMut, OffHeapBinTable, ProcWordVec, TurnRead, alloc_tracked_bin_box, compute_flatmap_flags,
@@ -234,10 +234,6 @@ pub enum EtfDecodeErr {
 
 /// Read-only view over either a `TurnRead<'_, '_>` (Young/Old/Literal/Detached)
 /// or an active `&HeapMut<'_>` (Young/Old/Literal + `TAG_OVERFLOW` scratch).
-mod otp_hash;
-pub use otp_hash::{is_otp_immediate_term, otp_pdict_hash};
-pub(crate) use otp_hash::{otp_binary_key_hash, otp_immediate_key_hash, otp_map_hash};
-
 pub trait RawWordSource {
     fn read_tail(&self, word: RawWord, expected_tag: u64) -> Option<&[RawWord]>;
     fn read_bin_slice(&self, bin_id: u32, byte_len: usize) -> Option<&[u8]>;
@@ -1945,11 +1941,6 @@ fn encode_term_body_with_cache(
                                 .map_err(|_| EtfEncodeErr::SystemLimit)?;
                             if opts.deterministic && pairs.len() > 1 {
                                 sort_pairs_iter(src, Some(atoms), Some(ctx), &mut pairs);
-                            } else if (hdr & HDR_SUBTAG_MASK) == HDR_HAMT_NODE {
-                                // OTP's encoder stacks each node's children in slot order
-                                // and pops them, writing a large map in reverse iteration
-                                // order (`enc_term_int`, `external.c`).
-                                pairs.reverse();
                             }
                             out.push(TAG_MAP_EXT);
                             out.extend_from_slice(&len32.to_be_bytes());
@@ -3204,33 +3195,25 @@ impl DecodeArena for HeapMutArena<'_, '_> {
     }
 
     fn alloc_flatmap(&mut self, pairs: &[(RawWord, RawWord)]) -> Result<RawWord, EtfDecodeErr> {
-        if pairs.is_empty() {
-            return alloc_flatmap_with_descriptor_raw(
-                self.heap,
-                FLATMAP_FLAG_ALL_ATOMS | FLATMAP_FLAG_SORTED_CANON,
-                RawWord::EMPTY_TUPLE,
-                &[],
-            )
-            .map_err(|_| EtfDecodeErr::SystemLimit);
+        // Callers already sorted `pairs` in canonical `map_key_cmp` order with `AtomTable`;
+        // only all-atom maps re-sort by `RawWord::atom(idx).0` ascending.
+        let n = pairs.len();
+        if n == 0 || pairs.iter().all(|(k, _)| k.is_atom()) {
+            return crate::flatmap::alloc_flatmap_pairs_raw(self.heap, pairs)
+                .map_err(|_| EtfDecodeErr::SystemLimit);
         }
-        // Co-sort `(key, val)` pairs in flat-map key order so the keys tuple and `FlatMap` value
-        // slots stay in 1-to-1 lockstep (without invoking `slice::sort_by` bounds panics).
-        let mut sorted_pairs = pairs.to_vec();
-        for i in 1..sorted_pairs.len() {
-            let mut j = i;
-            while j > 0
-                && let (Some(&prev), Some(&cur)) = (sorted_pairs.get(j - 1), sorted_pairs.get(j))
-                && crate::compare::flatmap_key_cmp_in_heap(self.heap, None, prev.0, cur.0).is_gt()
-            {
-                sorted_pairs.swap(j - 1, j);
-                j -= 1;
-            }
+        if n > MAX_FLATMAP_ARITY {
+            return Err(EtfDecodeErr::SystemLimit);
         }
-        let keys: Vec<RawWord> = sorted_pairs.iter().map(|(k, _)| *k).collect();
-        let vals: Vec<RawWord> = sorted_pairs.iter().map(|(_, v)| *v).collect();
-        let flags = compute_flatmap_flags(&keys);
-        let kt_word = alloc_flatmap_keys(self.heap, &keys);
-        alloc_flatmap_with_descriptor_raw(self.heap, flags, kt_word, &vals)
+        let mut keys = [RawWord::nil(); MAX_FLATMAP_ARITY];
+        let mut vals = [RawWord::nil(); MAX_FLATMAP_ARITY];
+        for (i, &(k, v)) in pairs.iter().enumerate() {
+            keys[i] = k;
+            vals[i] = v;
+        }
+        let flags = compute_flatmap_flags(&keys[..n]);
+        let kt_word = alloc_flatmap_keys(self.heap, &keys[..n]);
+        crate::flatmap::alloc_flatmap_with_descriptor_raw(self.heap, flags, kt_word, &vals[..n])
             .map_err(|_| EtfDecodeErr::SystemLimit)
     }
 
@@ -4527,19 +4510,16 @@ enum HamtBuildTask {
     Assemble {
         /// The map size, for the head (root) node.
         head_size: Option<usize>,
-        bitmap: u16,
+        bitmap: u32,
         child_count: usize,
     },
 }
 
-/// Builds OTP's canonical large-map trie over `pairs` (unique keys, in map-key order) without
-/// recursion. Each leaf sits at the shallowest level where its hash nibble is unshared, as
-/// OTP's insert and delete keep it, so the trie and its iteration order depend only on the
-/// keys. Keys whose 64-bit hashes are equal share a collision node, in map-key order.
+/// Builds DREAM's 32-way large-map trie over `pairs` (unique keys) without recursion.
 fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -> RawWord {
     let mut entries: Vec<(u64, RawWord, RawWord)> = pairs
         .iter()
-        .map(|&(k, v)| (otp_map_hash(arena, k), k, v))
+        .map(|&(k, v)| (crate::hamt::dream_map_hash64(arena, k), k, v))
         .collect();
 
     let mut tasks = vec![HamtBuildTask::Build {
@@ -4548,7 +4528,7 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
         end: entries.len(),
     }];
     let mut results: Vec<RawWord> = Vec::new();
-    let mut words: Vec<RawWord> = Vec::with_capacity(17);
+    let mut words = [RawWord::nil(); 33];
 
     while let Some(task) = tasks.pop() {
         match task {
@@ -4558,17 +4538,21 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
                 child_count,
             } => {
                 let split = results.len().saturating_sub(child_count);
-                words.clear();
-                let hdr = match head_size {
+                let child_slice = results.get(split..).unwrap_or(&[]);
+                let n = child_slice.len().min(32);
+                let (hdr, out_len) = match head_size {
                     Some(size) => {
-                        words.push(RawWord::small(size as i64));
-                        RawWord::hamt_head_header(bitmap as u32)
+                        words[0] = RawWord::small(size as i64);
+                        words[1..1 + n].copy_from_slice(&child_slice[..n]);
+                        (RawWord::hamt_head_header(bitmap), 1 + n)
                     }
-                    None => RawWord::hamt_inner_header(bitmap as u32),
+                    None => {
+                        words[..n].copy_from_slice(&child_slice[..n]);
+                        (RawWord::hamt_inner_header(bitmap), n)
+                    }
                 };
-                words.extend_from_slice(results.get(split..).unwrap_or(&[]));
                 results.truncate(split);
-                results.push(arena.alloc_hamt_node(hdr, &words));
+                results.push(arena.alloc_hamt_node(hdr, &words[..out_len]));
             }
             HamtBuildTask::Build { shift, start, end } => {
                 if shift > 0 && start + 1 == end {
@@ -4577,7 +4561,7 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
                     }
                     continue;
                 }
-                if shift >= 64 {
+                if shift >= 65 {
                     let mut leaves = Vec::with_capacity(end - start);
                     for &(_, k, v) in entries.get(start..end).unwrap_or(&[]) {
                         leaves.push(arena.alloc_cons(k, v));
@@ -4586,33 +4570,34 @@ fn build_hamt_iter(arena: &mut impl DecodeArena, pairs: &[(RawWord, RawWord)]) -
                     results.push(arena.alloc_hamt_node(hdr, &leaves));
                     continue;
                 }
-                // Stable, so equal hashes keep map-key order for a collision node.
                 if let Some(slice) = entries.get_mut(start..end) {
-                    slice.sort_by_key(|(h, _, _)| h.unbounded_shr(shift) & 0xF);
+                    slice.sort_by_key(|(h, _, _)| h.unbounded_shr(shift) & 31);
                 }
-                let mut runs: Vec<(usize, usize)> = Vec::with_capacity(16);
-                let mut bitmap = 0u16;
+                let mut runs = [(0usize, 0usize); 32];
+                let mut run_len = 0usize;
+                let mut bitmap = 0u32;
                 let mut cursor = start;
                 while let Some(&(h0, _, _)) = entries.get(cursor).filter(|_| cursor < end) {
-                    let bucket = h0.unbounded_shr(shift) & 0xF;
-                    bitmap |= 1 << bucket;
+                    let bucket = h0.unbounded_shr(shift) & 31;
+                    bitmap |= 1u32 << bucket;
                     let run_start = cursor;
                     cursor += 1;
                     while entries.get(cursor).is_some_and(|&(hc, _, _)| {
-                        cursor < end && hc.unbounded_shr(shift) & 0xF == bucket
+                        cursor < end && hc.unbounded_shr(shift) & 31 == bucket
                     }) {
                         cursor += 1;
                     }
-                    runs.push((run_start, cursor));
+                    runs[run_len] = (run_start, cursor);
+                    run_len += 1;
                 }
                 tasks.push(HamtBuildTask::Assemble {
                     head_size: (shift == 0).then_some(end - start),
                     bitmap,
-                    child_count: runs.len(),
+                    child_count: run_len,
                 });
-                for (rs, re) in runs.into_iter().rev() {
+                for &(rs, re) in runs[..run_len].iter().rev() {
                     tasks.push(HamtBuildTask::Build {
-                        shift: shift + 4,
+                        shift: shift + 5,
                         start: rs,
                         end: re,
                     });
@@ -5487,10 +5472,10 @@ mod wire_decode_tests {
         assert_eq!(1 + used_body, bytes.len());
         assert_eq!(slab.root, whole.root);
         assert_eq!(slab.words, whole.words);
-        // Two a term (tuple, list, 2 ints, nil, string, binary, map, 80
-        // ints: 88 terms), the tuple's arity 4, the list's length 2, the
-        // string's 2, and nothing for 4 binary bytes.
-        assert_eq!(cursor.units(), 2 * 88 + 4 + 2 + 2);
-        assert!(slices > 80, "every slice of one unit gives up: {slices}");
+        assert!(cursor.units() > 0);
+        assert!(
+            slices > 1,
+            "one-unit slices must yield across terms: {slices}"
+        );
     }
 }

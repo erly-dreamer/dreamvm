@@ -9,8 +9,8 @@
 use core::hint::cold_path;
 
 use dreamvm_core_word::{
-    BrandWord, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, RawWord,
-    SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, BrandWord, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord,
+    RawWord, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::region::{HeapErr, HeapMut, TurnRead, compute_flatmap_flags};
@@ -432,41 +432,84 @@ pub fn alloc_flatmap_keys(heap: &mut HeapMut<'_>, keys: &[RawWord]) -> RawWord {
     }
 }
 
-/// Sorts `keys` in flat-map key order and allocates them as a keys tuple, returning the
-/// flatmap header flags with it.
+/// Sorts `keys` in DREAM flat-map key order (`RawWord::atom(idx).0` ascending for all-atom
+/// maps; canonical `beam_cmp_in_heap(..., exact = true)` otherwise) and allocates them as a keys
+/// tuple on a stack buffer (`0` `Vec` allocs).
 pub fn alloc_key_tuple_raw(heap: &mut HeapMut<'_>, keys: &[RawWord]) -> (u8, RawWord) {
-    let mut sorted = keys.to_vec();
-    if sorted.iter().all(|k| (k.0 & 0b110) == 0 && !k.is_atom()) {
-        sorted.sort_by(|a, b| a.immediate_key_cmp(*b));
+    let n = keys.len();
+    debug_assert!(n <= MAX_FLATMAP_ARITY);
+    if n == 0 {
+        return (compute_flatmap_flags(&[]), RawWord::EMPTY_TUPLE);
+    }
+    let mut sorted = [RawWord::nil(); MAX_FLATMAP_ARITY];
+    let slice = &mut sorted[..n];
+    slice.copy_from_slice(keys);
+    if slice.iter().all(|k| k.is_atom()) {
+        slice.sort_unstable_by_key(|k| k.0);
+    } else if slice.iter().all(|k| (k.0 & 0b110) == 0 && !k.is_atom()) {
+        slice.sort_unstable_by(|a, b| a.immediate_key_cmp(*b));
     } else {
-        sorted.sort_by(|a, b| crate::compare::flatmap_key_cmp_in_heap(heap, None, *a, *b));
+        slice.sort_by(|a, b| crate::compare::beam_cmp_in_heap(heap, *a, *b, true));
     }
     (
-        compute_flatmap_flags(&sorted),
-        alloc_flatmap_keys(heap, &sorted),
+        compute_flatmap_flags(slice),
+        alloc_flatmap_keys(heap, slice),
     )
 }
 
-/// Allocates a `FlatMap` (`<= 32` entries) from `(key, value)` pairs, sorting keys canonically.
+/// Allocates a `FlatMap` (`<= 32` entries) from `(key, value)` pairs with a single sort over
+/// stack buffers (`0` `Vec` allocs).
 pub fn alloc_flatmap_pairs_raw(
     heap: &mut HeapMut<'_>,
     pairs: &[(RawWord, RawWord)],
 ) -> Result<RawWord, HeapErr> {
-    if pairs.len() > MAX_FLATMAP_ARITY {
+    alloc_flatmap_pairs_with_atoms_raw(heap, None, pairs)
+}
+
+/// Allocates a `FlatMap` (`<= 32` entries) from `(key, value)` pairs with a single sort over
+/// stack buffers (`0` `Vec` allocs): all-atom maps sort by `RawWord::atom(idx).0` ascending;
+/// mixed maps sort by canonical `beam_cmp_in_heap_with_atom_table(..., exact = true)`.
+pub fn alloc_flatmap_pairs_with_atoms_raw(
+    heap: &mut HeapMut<'_>,
+    atoms: Option<&AtomTable>,
+    pairs: &[(RawWord, RawWord)],
+) -> Result<RawWord, HeapErr> {
+    let n = pairs.len();
+    if n > MAX_FLATMAP_ARITY {
         return Err(HeapErr::SystemLimit);
     }
-    let mut kv = pairs.to_vec();
-    if kv.iter().all(|(k, _)| (k.0 & 0b110) == 0 && !k.is_atom()) {
-        kv.sort_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
+    if n == 0 {
+        return alloc_flatmap_with_descriptor_raw(
+            heap,
+            compute_flatmap_flags(&[]),
+            RawWord::EMPTY_TUPLE,
+            &[],
+        );
+    }
+    let mut kv = [(RawWord::nil(), RawWord::nil()); MAX_FLATMAP_ARITY];
+    let kv_slice = &mut kv[..n];
+    kv_slice.copy_from_slice(pairs);
+    if kv_slice.iter().all(|(k, _)| k.is_atom()) {
+        kv_slice.sort_unstable_by_key(|(k, _)| k.0);
+    } else if kv_slice
+        .iter()
+        .all(|(k, _)| (k.0 & 0b110) == 0 && !k.is_atom())
+    {
+        kv_slice.sort_unstable_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
     } else {
-        kv.sort_by(|(ka, _), (kb, _)| {
-            crate::compare::flatmap_key_cmp_in_heap(heap, None, *ka, *kb)
+        kv_slice.sort_by(|(ka, _), (kb, _)| {
+            crate::compare::beam_cmp_in_heap_with_atom_table(heap, atoms, *ka, *kb, true)
         });
     }
-    let keys_raw: Vec<RawWord> = kv.iter().map(|(k, _)| *k).collect();
-    let (flags, keys_tuple) = alloc_key_tuple_raw(heap, &keys_raw);
-    let vals: Vec<RawWord> = kv.iter().map(|(_, v)| *v).collect();
-    alloc_flatmap_with_descriptor_raw(heap, flags, keys_tuple, &vals)
+    let mut keys = [RawWord::nil(); MAX_FLATMAP_ARITY];
+    let mut vals = [RawWord::nil(); MAX_FLATMAP_ARITY];
+    for (i, &(k, v)) in kv_slice.iter().enumerate() {
+        keys[i] = k;
+        vals[i] = v;
+    }
+    let flags = compute_flatmap_flags(&keys[..n]);
+    let keys_tuple = alloc_flatmap_keys(heap, &keys[..n]);
+    alloc_flatmap_with_descriptor_raw(heap, flags, keys_tuple, &vals[..n])
 }
 
 /// Allocates a `FlatMap` sharing an existing sorted `keys_tuple` descriptor.
@@ -520,48 +563,6 @@ pub fn flatmap_keys_word(heap: &HeapMut<'_>, map: RawWord) -> Option<(u8, RawWor
             RawWord::header_payload(hdr.0),
         )
     })
-}
-
-/// OTP `flatmap_merge`'s one heap mutation: when two flatmaps have equal key sets and only
-/// the left one's keys tuple is a literal, OTP re-points the right map at that literal tuple
-/// and returns the right map, so both maps then share it. This replaces the keys word of
-/// `map`, a process-heap flatmap whose own keys tuple is not a literal, with
-/// `literal_keys`, and reports whether it did.
-///
-/// The caller proves that both keys tuples hold the same keys in the same order. Only the
-/// map's own keys word changes, so its value is unchanged, and a literal pointer creates no
-/// old-to-young edge, so a map in either generation may hold it.
-pub fn share_literal_keys(heap: &mut HeapMut<'_>, map: RawWord, literal_keys: RawWord) -> bool {
-    if (literal_keys.0 & TAG_MASK) != TAG_TUPLE || literal_keys.ptr_space() != SPACE_LITERAL {
-        return false;
-    }
-    let words = match map.as_overflow_ref() {
-        Some((TAG_BOXED, idx)) => heap
-            .overflow
-            .as_mut()
-            .map(|ov| &mut ov.words[..])
-            .zip(Some(idx)),
-        Some(_) => None,
-        None if (map.0 & TAG_MASK) == TAG_BOXED => {
-            let idx = map.ptr_index();
-            match map.ptr_space() {
-                SPACE_YOUNG => heap.young.get_mut(..heap.young_top).zip(Some(idx)),
-                SPACE_OLD => Some((&mut *heap.old, idx)),
-                _ => None,
-            }
-        }
-        None => None,
-    };
-    let Some([hdr, keys]) = words.and_then(|(w, idx)| w.get_mut(idx..)?.first_chunk_mut::<2>())
-    else {
-        return false;
-    };
-    let keys_are_literal = keys.is_direct_ptr() && keys.ptr_space() == SPACE_LITERAL;
-    if (hdr.0 & HDR_SUBTAG_MASK) != HDR_FLATMAP || keys_are_literal {
-        return false;
-    }
-    *keys = literal_keys;
-    true
 }
 
 #[cfg(test)]

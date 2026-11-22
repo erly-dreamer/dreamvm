@@ -22,14 +22,13 @@ use dreamvm_core_heap::ets::{ETS_TID_REF_FLAG, EtsRegistry};
 use dreamvm_core_heap::ets_full::{CounterOp, EtsTableType};
 use dreamvm_core_heap::flatmap::{
     alloc_flatmap_keys, alloc_flatmap_sharing_keys, alloc_flatmap_with_descriptor_raw,
-    flatmap_keys_word, share_literal_keys,
 };
 use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs, hamt_head_size, map_put_raw};
 use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
 use dreamvm_core_heap::region::{HeapErr, TurnRead, compute_flatmap_flags};
 use dreamvm_core_heap::term_cmp::{
-    collect_map_pairs, flatmap_key_cmp, map_get_general, term_eq_arith, term_eq_exact,
+    collect_map_pairs, map_get_general, map_key_cmp, term_eq_arith, term_eq_exact,
 };
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, CLOSURE_FLAG_EXT_FUN,
@@ -1549,7 +1548,11 @@ fn cbif_maps_put<'call>(
             (pairs, true)
         } else {
             pairs.push((key, val));
-            pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
+            if pairs.iter().all(|(k, _)| k.is_atom()) {
+                pairs.sort_unstable_by_key(|(k, _)| k.0);
+            } else {
+                pairs.sort_by(|(ka, _), (kb, _)| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
+            }
             (pairs, false)
         }
     };
@@ -1598,7 +1601,11 @@ fn cbif_maps_remove<'call>(
         if pairs.len() == orig_len {
             None
         } else {
-            pairs.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
+            if pairs.iter().all(|(k, _)| k.is_atom()) {
+                pairs.sort_unstable_by_key(|(k, _)| k.0);
+            } else {
+                pairs.sort_by(|(ka, _), (kb, _)| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
+            }
             Some(pairs)
         }
     };
@@ -1658,19 +1665,15 @@ fn cbif_maps_merge<'call>(
         }
         // Without an added key, a left flatmap's pairs stay in its own key order.
         if !both_flat || p1.len() > n1 {
-            p1.sort_by(|(ka, _), (kb, _)| flatmap_key_cmp(&read, Some(env.atoms), *ka, *kb));
+            if p1.iter().all(|(k, _)| k.is_atom()) {
+                p1.sort_unstable_by_key(|(k, _)| k.0);
+            } else {
+                p1.sort_by(|(ka, _), (kb, _)| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
+            }
         }
         p1
     };
     if both_flat && merged.len() == n2 {
-        // Every left key is in the right map, which is the result. With equal key sets, OTP
-        // also points the right map at the left map's keys tuple when only that one is a
-        // literal (`flatmap_merge`).
-        if n1 == n2
-            && let Some((_, left_keys, _)) = flatmap_keys_word(&env.ctx.heap, m1)
-        {
-            share_literal_keys(&mut env.ctx.heap, m2, left_keys);
-        }
         return BifRet::ok(args[1]);
     }
     if both_flat && merged.len() == n1 {

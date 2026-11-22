@@ -8,9 +8,10 @@
 
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw};
-use dreamvm_core_heap::hamt::{HamtWalk, alloc_hamt_from_pairs, map_put_raw};
-use dreamvm_core_heap::hamt_build::HamtBulk;
-use dreamvm_core_heap::hamt_merge::{HamtMerge, MAP_MERGE_ITERATIONS_PER_RED, MergeSlice};
+use dreamvm_core_heap::hamt::{
+    HamtBulk, HamtMerge, HamtWalk, MAP_MERGE_ITERATIONS_PER_RED, MergeSlice, alloc_hamt_from_pairs,
+    map_put_raw,
+};
 use dreamvm_core_heap::region::HeapMut;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{
@@ -47,23 +48,9 @@ fn map_subtag(heap: &HeapMut<'_>, map: RawWord) -> Option<u64> {
     Some(hdr.0 & HDR_SUBTAG_MASK)
 }
 
-/// Work is counted in OTP's trap-driver iterations, so many per reduction.
-/// `maps:from_list/1` and `maps:from_keys/2` run 40 a reduction, `maps:keys/1`
-/// and `maps:values/1` 15 (`erl_map.c`).
+/// Work iterations per reduction for sliced map builders and walkers.
 const FROM_LIST_ITERATIONS_PER_RED: u64 = 40;
 const MAP_LIST_ITERATIONS_PER_RED: u64 = 15;
-
-/// Iterations one association costs `maps:from_list/1` or `maps:from_keys/2`
-/// over `n` of them, in tenths. OTP validates the list, hashes each pair,
-/// sorts them by hash with a quicksort whose pivots follow addresses, and
-/// builds the trie, so its figure varies a few percent from run to run. Its
-/// mean is about twelve iterations a pair plus a random-pivot quicksort's
-/// `2 ln 2 * log2(n)` comparisons a pair, which this follows within two
-/// percent from 300 to 100,000 pairs.
-fn from_list_tenths_per_pair(n: u64) -> u64 {
-    let log2 = (n.max(2) as f64).log2();
-    123 + (20.0 * core::f64::consts::LN_2 * log2).round() as u64
-}
 
 /// Reductions for `used` iterations, at least one.
 fn reductions(used: u64, per_red: u64) -> u32 {
@@ -227,11 +214,8 @@ impl CoreYieldingBif for FromList {
                     Walk::Exhausted => CoreYieldStep::BudgetExhausted { reductions },
                     Walk::Bad => bad_arg(reductions),
                     Walk::Done => {
-                        // The check bills one iteration a pair of the total;
-                        // collecting and building share the rest.
-                        let tenths = from_list_tenths_per_pair(walked).saturating_sub(10) / 2;
                         roots[CURSOR] = roots[LIST_HEAD];
-                        self.phase = FromListPhase::Collect { tenths };
+                        self.phase = FromListPhase::Collect { tenths: 20 };
                         CoreYieldStep::Yielded { reductions }
                     }
                 }
