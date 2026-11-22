@@ -1347,16 +1347,34 @@ pub const JIT_STATE_COMPILING: u8 = 9;
 pub const JIT_STATE_READY: u8 = 10;
 pub const JIT_STATE_REFUSED: u8 = 0xFF;
 
+/// Whole-module Cranelift lowering threshold: modules up to this instruction count lower as
+/// one multi-entry Cranelift unit so intra-module mutual recursion keeps zero-overhead direct
+/// SSA jumps. Larger modules compile per BEAM function on demand with no upper module size cap.
+pub const JIT_WHOLE_MODULE_INSN_LIMIT: usize = 512;
+
+/// Single-function safety cap for per-function Cranelift lowering.
+pub const JIT_FUNC_INSN_LIMIT: usize = 8_192;
+
+/// Per-function hotness threshold (entries + loop backedges) for functions in large modules.
+pub const JIT_FUNC_WARMUP_HOTNESS: u32 = 32;
+
+/// Compilation unit claimed by [`CodeModule::try_claim_tierup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JitTierClaim {
+    WholeModule,
+    Function(usize),
+}
+
 /// Lock-free per-function JIT warmup & tier-up slot (`08-cranelift-full-coverage-jit-spec.md` §4.1).
 #[repr(C)]
 pub struct FuncJitSlot {
-    /// `0..=7`: interpreter call count; `8`: warmup threshold reached; `9`: compiling; `10`: RX ready.
+    /// `0..=7`: small-module warmup count; `8`: ready to claim; `9`: compiling; `10`: RX ready; `0xFF`: refused.
     pub state: AtomicU8,
     /// Cached `functions` sort order on slot 0 (`0`: unchecked, `1`: sorted, `2`: unsorted).
     pub sorted_cache: AtomicU8,
     pub _pad: [u8; 2],
-    /// Module-level call counter stored on slot 0 for size-proportional cluster tier-up.
-    pub calls: AtomicU32,
+    /// Per-function hotness counter (entries + loop backedges) for per-function tier-up.
+    pub hotness: AtomicU32,
     /// Non-zero native RX entry address once `state == JIT_STATE_READY` (`10`).
     pub rx_entry_ptr: AtomicU64,
 }
@@ -1375,7 +1393,7 @@ impl FuncJitSlot {
             state: AtomicU8::new(0),
             sorted_cache: AtomicU8::new(0),
             _pad: [0; 2],
-            calls: AtomicU32::new(0),
+            hotness: AtomicU32::new(0),
             rx_entry_ptr: AtomicU64::new(0),
         }
     }
@@ -1772,6 +1790,9 @@ pub struct CodeModule {
     pub line_files: Box<[CodeBytes], OriginAlloc<Code>>,
     pub line_spans: Box<[LineSpanEntry], OriginAlloc<Code>>,
     pub func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
+    pub func_jit_keepalives:
+        Box<[std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>], OriginAlloc<Code>>,
+    pub pending_func_tierup: AtomicU32,
     pub module_rx_entry_ptr: AtomicU64,
     pub jit_keepalive: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
     pub ic_count: usize,
@@ -1860,6 +1881,8 @@ impl CodeModule {
             line_files: alloc_code_vec_with(0, |_| unreachable!()),
             line_spans: alloc_code_slice(&[]),
             func_jit_slots: alloc_code_vec_with(1, |_| FuncJitSlot::new()),
+            func_jit_keepalives: alloc_code_vec_with(1, |_| std::sync::OnceLock::new()),
+            pending_func_tierup: AtomicU32::new(u32::MAX),
             module_rx_entry_ptr: AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
             ic_count,
@@ -1896,6 +1919,13 @@ impl CodeModule {
         m
     }
 
+    /// Whether this module lowers as a single multi-entry Cranelift unit (`<= 512` insns or
+    /// synthetic modules without `functions` metadata). Larger modules compile per function.
+    #[inline(always)]
+    pub fn uses_whole_module_jit(&self) -> bool {
+        self.functions.is_empty() || self.insns.len() <= JIT_WHOLE_MODULE_INSN_LIMIT
+    }
+
     #[inline]
     pub fn func_slot_index_for_pc(&self, entry_pc: u32) -> Option<usize> {
         if self.functions.is_empty() {
@@ -1910,22 +1940,126 @@ impl CodeModule {
         self.functions.iter().position(|f| f.entry_pc == entry_pc)
     }
 
-    /// Lock-free `AtomicU8` warmup counter (`0..7 -> 8`): increments on interpreter function entry
-    /// and returns the updated state (`JIT_WARMUP_THRESHOLD == 8` when ready to claim compilation!).
+    /// Returns the `functions` / `func_jit_slots` index containing `pc`.
+    #[inline]
+    pub fn func_slot_index_containing_pc(&self, pc: u32) -> Option<usize> {
+        if self.functions.is_empty() {
+            return (!self.func_jit_slots.is_empty()).then_some(0);
+        }
+        if self.functions_are_sorted() {
+            let idx = self.functions.partition_point(|f| f.func_info_pc <= pc);
+            return (idx > 0).then(|| idx - 1);
+        }
+        let mut best: Option<(usize, u32)> = None;
+        for (i, f) in self.functions.iter().enumerate() {
+            if f.func_info_pc <= pc && best.is_none_or(|(_, bpc)| f.func_info_pc >= bpc) {
+                best = Some((i, f.func_info_pc));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// Returns the half-open bytecode PC range `[start_pc, end_pc)` owned by function `func_idx`.
+    #[inline]
+    pub fn function_pc_range(&self, func_idx: usize) -> Option<(usize, usize)> {
+        if self.insns.is_empty() {
+            return None;
+        }
+        if self.functions.is_empty() {
+            return (func_idx == 0).then_some((0, self.insns.len()));
+        }
+        let f = self.functions.get(func_idx)?;
+        let start = (f.func_info_pc as usize).min(self.insns.len());
+        let end = if self.functions_are_sorted() {
+            self.functions
+                .get(func_idx + 1)
+                .map_or(self.insns.len(), |next| {
+                    (next.func_info_pc as usize).min(self.insns.len())
+                })
+        } else {
+            self.functions
+                .iter()
+                .filter_map(|other| {
+                    let sp = other.func_info_pc as usize;
+                    (sp > start).then_some(sp)
+                })
+                .min()
+                .unwrap_or(self.insns.len())
+                .min(self.insns.len())
+        };
+        (start < end).then_some((start, end))
+    }
+
+    /// Returns the published native RX entry pointer for `pc` (whole-module or per-function),
+    /// or `0` if not yet compiled.
+    #[inline]
+    pub fn rx_entry_for_pc(&self, pc: u32) -> u64 {
+        let mrx = self.module_rx_entry_ptr.load(Ordering::Acquire);
+        if mrx != 0 {
+            return mrx;
+        }
+        let Some(idx) = self.func_slot_index_containing_pc(pc) else {
+            return 0;
+        };
+        self.func_jit_slots
+            .get(idx)
+            .map_or(0, |slot| slot.rx_entry_ptr.load(Ordering::Acquire))
+    }
+
+    /// Lock-free borrowed access to the published native JIT artifact covering `pc`.
+    #[inline]
+    pub fn jit_keepalive_for_pc(&self, pc: u32) -> Option<&Arc<dyn core::any::Any + Send + Sync>> {
+        if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0 {
+            return self.jit_keepalive.get();
+        }
+        let idx = self.func_slot_index_containing_pc(pc)?;
+        let slot = self.func_jit_slots.get(idx)?;
+        if slot.rx_entry_ptr.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.func_jit_keepalives.get(idx)?.get()
+    }
+
+    /// Lock-free warmup counter incremented on interpreter function entry:
+    /// - Small modules (`<= 512` insns): increments `slot.state` (`0..7 -> 8`) for whole-module tier-up.
+    /// - Larger modules (`> 512` insns): increments per-function `slot.hotness` (`>= 32 -> state 8`)
+    ///   for per-function Cranelift compilation.
     #[inline]
     pub fn note_warmup_call(&self, entry_pc: u32) -> u8 {
         if self.module_rx_entry_ptr.load(Ordering::Relaxed) != 0 {
             return JIT_STATE_READY;
         }
-        if let Some(first) = self.func_jit_slots.first() {
-            let c = first.calls.load(Ordering::Relaxed);
-            if c < 32_768 {
-                first.calls.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let Some(idx) = self.func_slot_index_for_pc(entry_pc) else {
+        let Some(idx) = self
+            .func_slot_index_for_pc(entry_pc)
+            .or_else(|| self.func_slot_index_containing_pc(entry_pc))
+        else {
             return 0;
         };
+        self.bump_slot_hotness(idx, 1)
+    }
+
+    /// Increments hotness on a loop backedge (`target_pc <= pc`) and returns `true` when
+    /// native RX code covering `target_pc` is already published (mid-turn OSR ready).
+    #[inline]
+    pub fn note_backedge(&self, target_pc: u32) -> bool {
+        if self.module_rx_entry_ptr.load(Ordering::Relaxed) != 0 {
+            return true;
+        }
+        let Some(idx) = self.func_slot_index_containing_pc(target_pc) else {
+            return false;
+        };
+        let state = self.bump_slot_hotness(idx, 1);
+        if state == JIT_STATE_READY {
+            return self
+                .func_jit_slots
+                .get(idx)
+                .is_some_and(|s| s.rx_entry_ptr.load(Ordering::Acquire) != 0);
+        }
+        false
+    }
+
+    #[inline]
+    fn bump_slot_hotness(&self, idx: usize, delta: u32) -> u8 {
         let Some(slot) = self
             .func_jit_slots
             .get(idx)
@@ -1933,19 +2067,48 @@ impl CodeModule {
         else {
             return 0;
         };
-        let mut cur = slot.state.load(Ordering::Relaxed);
-        while cur < JIT_WARMUP_THRESHOLD {
-            match slot.state.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return cur + 1,
-                Err(actual) => cur = actual,
-            }
+        let cur = slot.state.load(Ordering::Relaxed);
+        if cur >= JIT_WARMUP_THRESHOLD {
+            return cur;
         }
-        cur
+        if self.uses_whole_module_jit() {
+            let mut st = cur;
+            while st < JIT_WARMUP_THRESHOLD {
+                match slot.state.compare_exchange_weak(
+                    st,
+                    st + 1,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return st + 1,
+                    Err(actual) => st = actual,
+                }
+            }
+            st
+        } else {
+            let h = slot
+                .hotness
+                .fetch_add(delta, Ordering::Relaxed)
+                .saturating_add(delta);
+            if h >= JIT_FUNC_WARMUP_HOTNESS {
+                if slot
+                    .state
+                    .compare_exchange(
+                        cur,
+                        JIT_WARMUP_THRESHOLD,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    self.pending_func_tierup
+                        .store(idx as u32, Ordering::Release);
+                    return JIT_WARMUP_THRESHOLD;
+                }
+                return slot.state.load(Ordering::Relaxed);
+            }
+            cur
+        }
     }
 
     /// Atomically claims compilation (`CAS(8 -> 9)`) for any function slot at `JIT_WARMUP_THRESHOLD`.
@@ -1976,25 +2139,75 @@ impl CodeModule {
         false
     }
 
-    /// Module-size-proportional cluster tier-up: avoids compiling multi-thousand-instruction
-    /// cold boot/stdlib modules after only 8 calls while keeping <= 192-insn modules at 8 calls.
+    /// Atomically claims a single function slot `func_idx` (`CAS(8 -> 9)`) for per-function JIT.
+    #[inline]
+    pub fn try_claim_func_compile(&self, func_idx: usize) -> bool {
+        if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0
+            || !self.debug_line_sites.is_empty()
+        {
+            return false;
+        }
+        let Some(slot) = self.func_jit_slots.get(func_idx) else {
+            return false;
+        };
+        if slot.state.load(Ordering::Acquire) != JIT_WARMUP_THRESHOLD {
+            return false;
+        }
+        let Some((start, end)) = self.function_pc_range(func_idx) else {
+            slot.state.store(JIT_STATE_REFUSED, Ordering::Release);
+            return false;
+        };
+        if end - start > JIT_FUNC_INSN_LIMIT {
+            slot.state.store(JIT_STATE_REFUSED, Ordering::Release);
+            return false;
+        }
+        slot.state
+            .compare_exchange(
+                JIT_WARMUP_THRESHOLD,
+                JIT_STATE_COMPILING,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    /// Claims the next ready compilation unit for `pc`:
+    /// - Small modules (`<= 512` insns): claims whole-module compilation once any slot warms up.
+    /// - Larger modules (`> 512` insns, no upper module size cap): claims the hot function at `pc`
+    ///   (or the most recently warmed function hint) for single-function compilation (`<= 8,192` insns).
+    #[inline]
+    pub fn try_claim_tierup(&self, pc: u32) -> Option<JitTierClaim> {
+        if self.insns.is_empty()
+            || !self.debug_line_sites.is_empty()
+            || self.module_rx_entry_ptr.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        if self.uses_whole_module_jit() {
+            return self
+                .try_claim_warmup_compile()
+                .then_some(JitTierClaim::WholeModule);
+        }
+        if let Some(idx) = self.func_slot_index_containing_pc(pc)
+            && self.try_claim_func_compile(idx)
+        {
+            return Some(JitTierClaim::Function(idx));
+        }
+        let hinted = self.pending_func_tierup.swap(u32::MAX, Ordering::AcqRel);
+        if hinted != u32::MAX {
+            let idx = hinted as usize;
+            if self.try_claim_func_compile(idx) {
+                return Some(JitTierClaim::Function(idx));
+            }
+        }
+        None
+    }
+
+    /// Whole-module cluster tier-up helper (for small modules `<= 512` insns).
     #[inline]
     pub fn try_claim_cluster_tierup(&self) -> bool {
-        if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0 {
+        if !self.uses_whole_module_jit() {
             return false;
-        }
-        let n = self.insns.len();
-        if n == 0 || n > 2_048 {
-            return false;
-        }
-        if n > 192 {
-            let Some(first) = self.func_jit_slots.first() else {
-                return false;
-            };
-            let min_calls = (n as u32).saturating_mul(4);
-            if first.calls.load(Ordering::Relaxed) < min_calls {
-                return false;
-            }
         }
         self.try_claim_warmup_compile()
     }
@@ -2007,6 +2220,29 @@ impl CodeModule {
         for slot in &*self.func_jit_slots {
             slot.rx_entry_ptr.store(rx_ptr, Ordering::Release);
             slot.state.store(JIT_STATE_READY, Ordering::Release);
+        }
+    }
+
+    /// Publishes a per-function sealed native RX entry pointer (`rx_ptr`) for `func_idx`.
+    pub fn publish_func_jit_rx(
+        &self,
+        func_idx: usize,
+        rx_ptr: u64,
+        keepalive: Arc<dyn core::any::Any + Send + Sync>,
+    ) {
+        if let Some(ka) = self.func_jit_keepalives.get(func_idx) {
+            let _ = ka.set(keepalive);
+        }
+        if let Some(slot) = self.func_jit_slots.get(func_idx) {
+            slot.rx_entry_ptr.store(rx_ptr, Ordering::Release);
+            slot.state.store(JIT_STATE_READY, Ordering::Release);
+        }
+    }
+
+    /// Marks `func_idx` as refused so it is never re-queued.
+    pub fn mark_func_jit_refused(&self, func_idx: usize) {
+        if let Some(slot) = self.func_jit_slots.get(func_idx) {
+            slot.state.store(JIT_STATE_REFUSED, Ordering::Release);
         }
     }
 

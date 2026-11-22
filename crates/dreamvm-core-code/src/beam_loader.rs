@@ -783,6 +783,7 @@ impl<'a> LowerCtx<'a> {
             alloc_code_vec_with(ic_count, |i| MapKeyIC::new(self.map_key_ic_atoms[i]));
         let slot_len = functions.len().max(1);
         let func_jit_slots = alloc_code_vec_with(slot_len, |_| FuncJitSlot::new());
+        let func_jit_keepalives = alloc_code_vec_with(slot_len, |_| std::sync::OnceLock::new());
         let x_regs_needed = functions
             .iter()
             .map(|fd| u32::from(fd.arity))
@@ -837,6 +838,8 @@ impl<'a> LowerCtx<'a> {
             }),
             line_spans: alloc_code_slice(&meta.line_spans),
             func_jit_slots,
+            func_jit_keepalives,
+            pending_func_tierup: core::sync::atomic::AtomicU32::new(u32::MAX),
             module_rx_entry_ptr: core::sync::atomic::AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
             ic_count,

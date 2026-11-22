@@ -137,7 +137,7 @@ pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
 };
 
 /// Per-module view enabling zero-callout `JitTurnCtx` switching across direct
-/// native-to-native `ExportIC` calls (`mod_views_ptr + target_mod_id * 24`).
+/// native-to-native `ExportIC` calls (`mod_views_ptr + target_mod_id * 40`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct JitModView {
@@ -148,10 +148,12 @@ pub struct JitModView {
     /// The generation a call of a fun of this fun entry runs
     /// (`CodeServer::fun_generation`), or `u64::MAX` when none is loaded.
     pub fun_generation: u64,
+    /// Per-function JIT slot array (`CodeModule::func_jit_slots`) for intra-module native calls.
+    pub func_jit_slots_ptr: *const dreamvm_core_code::FuncJitSlot,
 }
 
 pub const SIZE_JIT_MOD_VIEW: usize = core::mem::size_of::<JitModView>();
-const _: () = assert!(SIZE_JIT_MOD_VIEW == 32);
+const _: () = assert!(SIZE_JIT_MOD_VIEW == 40);
 
 const CALL_FRAME_SLACK: usize = 32;
 const CATCH_FRAME_SLACK: usize = 16;
@@ -215,6 +217,7 @@ pub struct JitTurnCtx<'turn, 'code> {
     pub ic_table_ptr: *mut u32,
     pub root_lits_ptr: *const RawWord,
     pub export_ics_ptr: *const ExportIC,
+    pub func_jit_slots_ptr: *const dreamvm_core_code::FuncJitSlot,
     pub mod_epochs_ptr: *const core::sync::atomic::AtomicU64,
     pub mod_epochs_len: usize,
     pub mod_views_ptr: *const JitModView,
@@ -309,6 +312,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                             export_ics_ptr: m.export_ics.as_ptr(),
                             x_regs_needed: u64::from(m.x_regs_needed),
                             fun_generation,
+                            func_jit_slots_ptr: m.func_jit_slots.as_ptr(),
                         });
                     } else {
                         mod_views_storage.push(JitModView {
@@ -316,6 +320,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                             export_ics_ptr: core::ptr::null(),
                             x_regs_needed: 0,
                             fun_generation,
+                            func_jit_slots_ptr: core::ptr::null(),
                         });
                     }
                 }
@@ -338,6 +343,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             ic_table_ptr: core::ptr::null_mut(),
             root_lits_ptr: core::ptr::null(),
             export_ics_ptr: core::ptr::null(),
+            func_jit_slots_ptr: core::ptr::null(),
             mod_epochs_ptr: core::ptr::null(),
             mod_epochs_len: 0,
             mod_views_ptr: core::ptr::null(),
@@ -436,6 +442,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         self.fregs_ptr = self.rust_env.fregs.as_mut_ptr();
         self.root_lits_ptr = self.rust_env.module.root_literals.as_ptr();
         self.export_ics_ptr = self.rust_env.module.export_ics.as_ptr();
+        self.func_jit_slots_ptr = self.rust_env.module.func_jit_slots.as_ptr();
 
         // Refresh cached `RefcBin` slice pointer in case `bins` compacted during Minor GC!
         if self.cached_refc_bin_id != u64::MAX {
@@ -968,9 +975,7 @@ pub extern "C" fn rt_call_ext(
                 let ic = &env.module.export_ics[ext.export_ic_idx as usize];
                 if let Some(hit) = ic.probe(mod_ep) {
                     if let Some(m) = cs.get_by_id(hit.0) {
-                        let rx = m
-                            .module_rx_entry_ptr
-                            .load(core::sync::atomic::Ordering::Acquire);
+                        let rx = m.rx_entry_for_pc(hit.1);
                         if rx != 0
                             && ic.target_rx_ptr.load(core::sync::atomic::Ordering::Relaxed) == 0
                         {
@@ -1001,10 +1006,7 @@ pub extern "C" fn rt_call_ext(
                 {
                     let rx_ptr = cs
                         .get_by_id(target_id)
-                        .map(|m| {
-                            m.module_rx_entry_ptr
-                                .load(core::sync::atomic::Ordering::Acquire)
-                        })
+                        .map(|m| m.rx_entry_for_pc(entry_pc))
                         .unwrap_or(0);
                     ic.populate_with_rx(mod_ep, target_id, entry_pc, rx_ptr);
                     Some((target_id, entry_pc))

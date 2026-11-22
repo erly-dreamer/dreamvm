@@ -205,7 +205,18 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
 
 pub fn run_turn_with_kernel(
     env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> TurnOutcome {
+    run_turn_with_kernel_osr(env, kctx, false)
+}
+
+/// Like [`run_turn_with_kernel`], but when `allow_osr` is `true`, a loop backedge whose
+/// enclosing function already has a published native RX entry returns `TurnOutcome::YIELD`
+/// with remaining `reds > 0` so the JIT driver can switch into native code mid-turn.
+pub fn run_turn_with_kernel_osr(
+    env: &mut InterpTurnEnv<'_, '_>,
     mut kctx: Option<&mut KernelTurnCtx<'_>>,
+    allow_osr: bool,
 ) -> TurnOutcome {
     let mut pc = *env.pc as usize;
     let mut reds = *env.reductions_left;
@@ -292,6 +303,12 @@ pub fn run_turn_with_kernel(
                 let target = insn.imm_u32() as usize;
                 if target <= pc {
                     reds = reds.saturating_sub(1);
+                    if backedge_ready_for_osr(env, kctx.as_deref(), target as u32, reds, allow_osr)
+                    {
+                        *env.pc = target as u32;
+                        *env.reductions_left = reds;
+                        return TurnOutcome::YIELD;
+                    }
                 }
                 pc = target;
             }
@@ -306,6 +323,17 @@ pub fn run_turn_with_kernel(
                     let target = insn.imm_u32() as usize;
                     if target <= pc {
                         reds = reds.saturating_sub(1);
+                        if backedge_ready_for_osr(
+                            env,
+                            kctx.as_deref(),
+                            target as u32,
+                            reds,
+                            allow_osr,
+                        ) {
+                            *env.pc = target as u32;
+                            *env.reductions_left = reds;
+                            return TurnOutcome::YIELD;
+                        }
                     }
                     pc = target;
                 } else {
@@ -317,6 +345,17 @@ pub fn run_turn_with_kernel(
                     let target = insn.imm_u32() as usize;
                     if target <= pc {
                         reds = reds.saturating_sub(1);
+                        if backedge_ready_for_osr(
+                            env,
+                            kctx.as_deref(),
+                            target as u32,
+                            reds,
+                            allow_osr,
+                        ) {
+                            *env.pc = target as u32;
+                            *env.reductions_left = reds;
+                            return TurnOutcome::YIELD;
+                        }
                     }
                     pc = target;
                 } else {
@@ -888,7 +927,16 @@ pub fn run_turn_with_kernel(
                     }
                 }
                 reds = reds.saturating_sub(1);
-                let _ = env.module.note_warmup_call(target_pc);
+                if (target_pc as usize) <= pc
+                    && backedge_ready_for_osr(env, kctx.as_deref(), target_pc, reds, allow_osr)
+                {
+                    *env.pc = target_pc;
+                    *env.reductions_left = reds;
+                    return TurnOutcome::YIELD;
+                }
+                if (target_pc as usize) > pc {
+                    let _ = env.module.note_warmup_call(target_pc);
+                }
                 pc = target_pc as usize;
             }
             x if x == Opcode::BCallOnly as u8 => {
@@ -923,7 +971,16 @@ pub fn run_turn_with_kernel(
                     }
                 }
                 reds = reds.saturating_sub(1);
-                let _ = env.module.note_warmup_call(target_pc);
+                if (target_pc as usize) <= pc
+                    && backedge_ready_for_osr(env, kctx.as_deref(), target_pc, reds, allow_osr)
+                {
+                    *env.pc = target_pc;
+                    *env.reductions_left = reds;
+                    return TurnOutcome::YIELD;
+                }
+                if (target_pc as usize) > pc {
+                    let _ = env.module.note_warmup_call(target_pc);
+                }
                 pc = target_pc as usize;
             }
             x if x == Opcode::BCallExt as u8 || x == Opcode::BCallExtOnly as u8 => {
@@ -971,10 +1028,7 @@ pub fn run_turn_with_kernel(
                     {
                         let rx_ptr = cs
                             .get_by_id(target_id)
-                            .map(|m| {
-                                m.module_rx_entry_ptr
-                                    .load(core::sync::atomic::Ordering::Acquire)
-                            })
+                            .map(|m| m.rx_entry_for_pc(entry_pc))
                             .unwrap_or(0);
                         ic.populate_with_rx(mod_ep, target_id, entry_pc, rx_ptr);
                         Some((target_id, entry_pc))
@@ -1143,6 +1197,17 @@ pub fn run_turn_with_kernel(
                     let target = insn.target_pc24() as usize;
                     if target <= pc {
                         reds = reds.saturating_sub(1);
+                        if backedge_ready_for_osr(
+                            env,
+                            kctx.as_deref(),
+                            target as u32,
+                            reds,
+                            allow_osr,
+                        ) {
+                            *env.pc = target as u32;
+                            *env.reductions_left = reds;
+                            return TurnOutcome::YIELD;
+                        }
                     }
                     pc = target;
                 }
@@ -1771,7 +1836,13 @@ pub fn run_turn_with_kernel(
             x if x == Opcode::BLoopRecEnd as u8 => {
                 *env.save_cursor = env.save_cursor.saturating_add(1);
                 reds = reds.saturating_sub(1);
-                pc = insn.imm_u32() as usize;
+                let target = insn.imm_u32();
+                if backedge_ready_for_osr(env, kctx.as_deref(), target, reds, allow_osr) {
+                    *env.pc = target;
+                    *env.reductions_left = reds;
+                    return TurnOutcome::YIELD;
+                }
+                pc = target as usize;
             }
             x if x == Opcode::BRemoveMessage as u8 => {
                 crate::trace_ops::exec_remove_message_traced(env, kctx.as_deref_mut(), &mut reds);
@@ -2028,6 +2099,23 @@ pub enum GcCaller {
     /// Another process's request or a literal-area release, which a process
     /// handles while it is not running (`erts_proc_sys_task`, erl_process.c).
     Signal,
+}
+
+#[inline]
+fn backedge_ready_for_osr(
+    env: &InterpTurnEnv<'_, '_>,
+    kctx: Option<&KernelTurnCtx<'_>>,
+    target_pc: u32,
+    reds: u32,
+    allow_osr: bool,
+) -> bool {
+    let rx_ready = env.module.note_backedge(target_pc);
+    allow_osr
+        && rx_ready
+        && reds > 0
+        && env.module.debug_line_sites.is_empty()
+        && !crate::trace_ops::breakpoints_armed(env, kctx)
+        && kctx.is_none_or(|kc| (*kc.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0)
 }
 
 #[inline]

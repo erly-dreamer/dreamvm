@@ -13,7 +13,7 @@ pub mod helpers;
 pub mod safe_loader;
 
 pub use compiler::{
-    CompiledModule, JIT_MODULE_INSN_LIMIT, JitCompileError, JitCompiler, JitEngine,
-    SharedJitEngine, TieredExecStats, admits,
+    CompiledModule, JIT_UNIT_INSN_LIMIT, JIT_WHOLE_MODULE_LIMIT, JitCompileError, JitCompiler,
+    JitEngine, SharedJitEngine, TieredExecStats, admits, admits_function,
 };
 pub use safe_loader::{MAX_ARTIFACT_BYTES, SafeLoaderError, SealedNativeArtifact};

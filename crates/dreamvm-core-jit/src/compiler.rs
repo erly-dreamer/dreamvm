@@ -33,12 +33,12 @@ use dreamvm_core_actor::{
 use dreamvm_core_code::{
     BS_START_PC24_RESUME, CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CatchFrame,
     CatchKind, CodeModule, CodeServer, ExportIC, FAULT_BAD_INSN, FAULT_BAD_LITERAL, FAULT_BAD_PC,
-    FAULT_UNCAUGHT_EXCEPTION, Insn, JumpTableDesc, MAX_X_REGS, NO_FAIL_PC, NUM_F_REGS, Op16,
-    Opcode, Reg16, TypeTestKind,
+    FAULT_UNCAUGHT_EXCEPTION, FuncJitSlot, Insn, JIT_FUNC_INSN_LIMIT, JitTierClaim, JumpTableDesc,
+    MAX_X_REGS, NO_FAIL_PC, NUM_F_REGS, Op16, Opcode, Reg16, TypeTestKind,
 };
 use dreamvm_core_exec::beam_ops::BeamExecResult;
 use dreamvm_core_exec::cluster::SimCluster;
-use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn};
+use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn_with_kernel_osr};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, CATCH_VAL_RAW, EMPTY_TUPLE_RAW, ERR_SENTINEL_TAG,
     HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
@@ -72,6 +72,8 @@ const OFF_CTX_FREGS_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, fregs_pt
 const OFF_CTX_IC_TABLE_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, ic_table_ptr) as i32;
 const OFF_CTX_ROOT_LITS_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, root_lits_ptr) as i32;
 const OFF_CTX_EXPORT_ICS_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, export_ics_ptr) as i32;
+const OFF_CTX_FUNC_JIT_SLOTS_PTR: i32 =
+    offset_of!(JitTurnCtx<'static, 'static>, func_jit_slots_ptr) as i32;
 const OFF_CTX_MOD_EPOCHS_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, mod_epochs_ptr) as i32;
 const OFF_CTX_MOD_EPOCHS_LEN: i32 = offset_of!(JitTurnCtx<'static, 'static>, mod_epochs_len) as i32;
 const OFF_CTX_MOD_VIEWS_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, mod_views_ptr) as i32;
@@ -126,6 +128,10 @@ const OFF_MV_ROOT_LITS: i32 = offset_of!(JitModView, root_lits_ptr) as i32;
 const OFF_MV_EXPORT_ICS: i32 = offset_of!(JitModView, export_ics_ptr) as i32;
 const OFF_MV_X_REGS_NEEDED: i32 = offset_of!(JitModView, x_regs_needed) as i32;
 const OFF_MV_FUN_GENERATION: i32 = offset_of!(JitModView, fun_generation) as i32;
+const OFF_MV_FUNC_JIT_SLOTS: i32 = offset_of!(JitModView, func_jit_slots_ptr) as i32;
+
+const SIZE_FUNC_JIT_SLOT: i64 = core::mem::size_of::<FuncJitSlot>() as i64;
+const OFF_FJS_RX_PTR: i32 = offset_of!(FuncJitSlot, rx_entry_ptr) as i32;
 
 const SIZE_CALL_FRAME: i64 = core::mem::size_of::<CallFrame>() as i64;
 const OFF_CF_CALLER_MOD_ID: i32 = offset_of!(CallFrame, caller_mod_id) as i32;
@@ -149,7 +155,7 @@ pub enum JitCompileError {
     HostIsaUnavailable(&'static str),
     CodegenError(String),
     LoaderError(SafeLoaderError),
-    /// The module is larger than [`JIT_MODULE_INSN_LIMIT`]; it stays interpreted.
+    /// The compilation unit is larger than [`JIT_FUNC_INSN_LIMIT`]; it stays interpreted.
     NotAdmitted {
         insns: usize,
     },
@@ -163,7 +169,7 @@ impl core::fmt::Display for JitCompileError {
             Self::LoaderError(e) => write!(f, "safe loader error: {e}"),
             Self::NotAdmitted { insns } => write!(
                 f,
-                "module of {insns} instructions exceeds the JIT's {JIT_MODULE_INSN_LIMIT}"
+                "unit of {insns} instructions exceeds the JIT's per-function limit {JIT_FUNC_INSN_LIMIT}"
             ),
         }
     }
@@ -171,23 +177,36 @@ impl core::fmt::Display for JitCompileError {
 
 impl std::error::Error for JitCompileError {}
 
-/// The largest module the JIT compiles, in loaded instructions; larger ones
-/// stay interpreted.
-///
-/// A module lowers to one Cranelift function, and its compile cost per
-/// instruction is near flat up to about 8,000 instructions, then climbs:
-/// about 3 M instructions per module instruction at 13,600 to 17,400, and
-/// 10.7 M for `unicode_util` at 21,668. Every ordinary runtime module
-/// (`Elixir.Enum` at 9,318 the largest) fits under the bound; the modules over
-/// it are compiler passes, generated parsers and tables (`unicode_util`,
-/// `elixir_parser`, `erl_parse`, the xmerl SAX parsers).
-/// `docs/perf/inside-out-optimization-map.md` records the measured curve.
-pub const JIT_MODULE_INSN_LIMIT: usize = 12_000;
+/// Single-function safety cap in loaded instructions. Modules of any total size
+/// are admitted via per-function compilation; modules up to
+/// [`JIT_WHOLE_MODULE_INSN_LIMIT`] lower as one multi-entry Cranelift unit.
+pub use dreamvm_core_code::{
+    JIT_FUNC_INSN_LIMIT as JIT_UNIT_INSN_LIMIT,
+    JIT_WHOLE_MODULE_INSN_LIMIT as JIT_WHOLE_MODULE_LIMIT,
+};
 
-/// Whether the JIT compiles `module` ([`JIT_MODULE_INSN_LIMIT`]).
+/// Whether the JIT admits `module` (whole-module for `<= 512` insns, or per-function for any
+/// larger module with at least one function `<= 8,192` insns and no line-breakpoint sites).
 #[must_use]
 pub fn admits(module: &CodeModule) -> bool {
-    module.insns.len() <= JIT_MODULE_INSN_LIMIT
+    if module.insns.is_empty() || !module.debug_line_sites.is_empty() {
+        return false;
+    }
+    if module.uses_whole_module_jit() {
+        return module.insns.len() <= JIT_FUNC_INSN_LIMIT;
+    }
+    (0..module.functions.len()).any(|idx| admits_function(module, idx))
+}
+
+/// Whether the JIT admits function `func_idx` of `module` as a single compilation unit.
+#[must_use]
+pub fn admits_function(module: &CodeModule, func_idx: usize) -> bool {
+    if !module.debug_line_sites.is_empty() {
+        return false;
+    }
+    module
+        .function_pc_range(func_idx)
+        .is_some_and(|(s, e)| e > s && (e - s) <= JIT_FUNC_INSN_LIMIT)
 }
 
 /// Compiled native module pairing a W^X-sealed RX artifact with optional Cranelift disassembly.
@@ -220,6 +239,32 @@ impl JitCompiler {
     }
 
     pub fn compile_module(&self, module: &CodeModule) -> Result<CompiledModule, JitCompileError> {
+        self.compile_pc_range(module, 0, module.insns.len(), 0)
+    }
+
+    /// Compiles a single BEAM function (`func_idx`) of `module` covering `[start_pc, end_pc)`.
+    pub fn compile_function(
+        &self,
+        module: &CodeModule,
+        func_idx: usize,
+    ) -> Result<CompiledModule, JitCompileError> {
+        let Some((start_pc, end_pc)) = module.function_pc_range(func_idx) else {
+            return Err(JitCompileError::NotAdmitted { insns: 0 });
+        };
+        let len = end_pc - start_pc;
+        if len > JIT_FUNC_INSN_LIMIT {
+            return Err(JitCompileError::NotAdmitted { insns: len });
+        }
+        self.compile_pc_range(module, start_pc, end_pc, (func_idx + 1) as u32)
+    }
+
+    fn compile_pc_range(
+        &self,
+        module: &CodeModule,
+        range_start: usize,
+        range_end: usize,
+        unit_ns: u32,
+    ) -> Result<CompiledModule, JitCompileError> {
         let mut sig_entry = Signature::new(CallConv::SystemV);
         sig_entry.params.push(AbiParam::new(types::I64)); // rdi: *mut ActorHot
         sig_entry.params.push(AbiParam::new(types::I64)); // rsi: *mut JitTurnCtx
@@ -227,13 +272,13 @@ impl JitCompiler {
         sig_entry.returns.push(AbiParam::new(types::I64)); // rdx: RawOutcomePair.payload
 
         let mut func = Function::with_name_signature(
-            cranelift_codegen::ir::UserFuncName::user(0, module.name_atom),
+            cranelift_codegen::ir::UserFuncName::user(unit_ns, module.name_atom),
             sig_entry,
         );
         let mut fb_ctx = FunctionBuilderContext::new();
         let (inline_fast_ops, helper_callouts_emitted) = {
             let mut bx = FunctionBuilder::new(&mut func, &mut fb_ctx);
-            let counts = lower_module_body(&mut bx, module);
+            let counts = lower_pc_range(&mut bx, module, range_start, range_end);
             bx.finalize();
             counts
         };
@@ -266,6 +311,8 @@ impl JitCompiler {
 
 struct LowerState<'m> {
     module: &'m CodeModule,
+    range_start: usize,
+    range_end: usize,
     val_actor: Value,
     val_ctx: Value,
     sig_helper: cranelift_codegen::ir::SigRef,
@@ -277,38 +324,78 @@ struct LowerState<'m> {
     var_fr: [Variable; NUM_F_REGS],
     block_at: Vec<Option<Block>>,
     dispatch_blk: Block,
+    out_of_range_switch_blk: Block,
+    ext_target_blks: HashMap<u32, Block>,
     fault_bad_pc_blk: Block,
     inline_fast_ops: usize,
     helper_callouts_emitted: usize,
 }
 
-fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
-    let n = module.insns.len();
-    let mut is_leader = vec![false; n];
-    let mut is_dispatch = vec![false; n];
-    if n == 0 {
-        return (is_leader, is_dispatch);
+fn discover_cfg_range(
+    module: &CodeModule,
+    range_start: usize,
+    range_end: usize,
+) -> (Vec<bool>, Vec<bool>, Vec<u32>) {
+    let n_total = module.insns.len();
+    let len = range_end.saturating_sub(range_start);
+    let mut is_leader = vec![false; len];
+    let mut is_dispatch = vec![false; len];
+    let mut ext_targets = std::collections::BTreeSet::new();
+    if len == 0 {
+        return (is_leader, is_dispatch, Vec::new());
     }
 
-    let mark_leader = |pc: usize, ld: &mut [bool]| {
-        if pc < n {
-            ld[pc] = true;
+    let mark_leader = |pc: usize, ld: &mut [bool], ext: &mut std::collections::BTreeSet<u32>| {
+        if pc >= range_start && pc < range_end {
+            ld[pc - range_start] = true;
+        } else if pc < n_total {
+            ext.insert(pc as u32);
         }
     };
-    let mark_disp = |pc: usize, ld: &mut [bool], dp: &mut [bool]| {
-        if pc < n {
-            ld[pc] = true;
-            dp[pc] = true;
-        }
-    };
+    let mark_disp =
+        |pc: usize, ld: &mut [bool], dp: &mut [bool], ext: &mut std::collections::BTreeSet<u32>| {
+            if pc >= range_start && pc < range_end {
+                ld[pc - range_start] = true;
+                dp[pc - range_start] = true;
+            } else if pc < n_total {
+                ext.insert(pc as u32);
+            }
+        };
 
-    mark_disp(0, &mut is_leader, &mut is_dispatch);
+    mark_disp(
+        range_start,
+        &mut is_leader,
+        &mut is_dispatch,
+        &mut ext_targets,
+    );
+    mark_leader(range_end, &mut is_leader, &mut ext_targets);
     for f in &*module.functions {
-        mark_disp(f.func_info_pc as usize, &mut is_leader, &mut is_dispatch);
-        mark_disp(f.entry_pc as usize, &mut is_leader, &mut is_dispatch);
+        if (f.func_info_pc as usize) >= range_start && (f.func_info_pc as usize) < range_end {
+            mark_disp(
+                f.func_info_pc as usize,
+                &mut is_leader,
+                &mut is_dispatch,
+                &mut ext_targets,
+            );
+        }
+        if (f.entry_pc as usize) >= range_start && (f.entry_pc as usize) < range_end {
+            mark_disp(
+                f.entry_pc as usize,
+                &mut is_leader,
+                &mut is_dispatch,
+                &mut ext_targets,
+            );
+        }
     }
     for l in &*module.lambdas {
-        mark_disp(l.entry_pc as usize, &mut is_leader, &mut is_dispatch);
+        if (l.entry_pc as usize) >= range_start && (l.entry_pc as usize) < range_end {
+            mark_disp(
+                l.entry_pc as usize,
+                &mut is_leader,
+                &mut is_dispatch,
+                &mut ext_targets,
+            );
+        }
     }
     for jt in &module.jump_tables {
         match jt {
@@ -324,15 +411,30 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
             | JumpTableDesc::LinearLiteral {
                 targets, fail_pc, ..
             } => {
-                mark_disp(*fail_pc as usize, &mut is_leader, &mut is_dispatch);
+                if (*fail_pc as usize) >= range_start && (*fail_pc as usize) < range_end {
+                    mark_disp(
+                        *fail_pc as usize,
+                        &mut is_leader,
+                        &mut is_dispatch,
+                        &mut ext_targets,
+                    );
+                }
                 for &t in &**targets {
-                    mark_disp(t as usize, &mut is_leader, &mut is_dispatch);
+                    if (t as usize) >= range_start && (t as usize) < range_end {
+                        mark_disp(
+                            t as usize,
+                            &mut is_leader,
+                            &mut is_dispatch,
+                            &mut ext_targets,
+                        );
+                    }
                 }
             }
         }
     }
 
-    for (pc, &insn) in module.insns.iter().enumerate() {
+    for pc in range_start..range_end {
+        let insn = module.insns[pc];
         let op = insn.op_byte();
         match op {
             x if x == Opcode::Jump as u8
@@ -342,40 +444,81 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
                 || x == Opcode::RecvNextCursor as u8 =>
             {
                 let t = insn.imm_u32() as usize;
-                mark_disp(t, &mut is_leader, &mut is_dispatch);
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(t, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::SelectValJump as u8
                 || x == Opcode::BSelectVal as u8
                 || x == Opcode::BSelectTupleArity as u8 =>
             {
-                mark_leader(pc + 1, &mut is_leader);
+                if let Some(jt) = module.jump_tables.get(insn.imm_u32() as usize) {
+                    match jt {
+                        JumpTableDesc::DenseInt {
+                            targets, fail_pc, ..
+                        }
+                        | JumpTableDesc::SortedWord {
+                            targets, fail_pc, ..
+                        }
+                        | JumpTableDesc::TupleArity {
+                            targets, fail_pc, ..
+                        }
+                        | JumpTableDesc::LinearLiteral {
+                            targets, fail_pc, ..
+                        } => {
+                            mark_disp(
+                                *fail_pc as usize,
+                                &mut is_leader,
+                                &mut is_dispatch,
+                                &mut ext_targets,
+                            );
+                            for &t in &**targets {
+                                mark_disp(
+                                    t as usize,
+                                    &mut is_leader,
+                                    &mut is_dispatch,
+                                    &mut ext_targets,
+                                );
+                            }
+                        }
+                    }
+                }
+                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
             }
             x if x == Opcode::CallLocal as u8 || x == Opcode::BCall as u8 => {
-                mark_disp(insn.imm_u32() as usize, &mut is_leader, &mut is_dispatch);
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(
+                    insn.imm_u32() as usize,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut ext_targets,
+                );
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BCallOnly as u8 => {
-                mark_disp(insn.imm_u32() as usize, &mut is_leader, &mut is_dispatch);
-                mark_leader(pc + 1, &mut is_leader);
+                mark_disp(
+                    insn.imm_u32() as usize,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut ext_targets,
+                );
+                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
             }
             x if x == Opcode::BCallExt as u8
                 || x == Opcode::BCallFun as u8
                 || x == Opcode::BApply as u8 =>
             {
-                mark_disp(pc, &mut is_leader, &mut is_dispatch);
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(pc, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BCallExtOnly as u8 => {
-                mark_disp(pc, &mut is_leader, &mut is_dispatch);
-                mark_leader(pc + 1, &mut is_leader);
+                mark_disp(pc, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
             }
             x if x == Opcode::Return as u8 || x == Opcode::BReturn as u8 => {
-                mark_leader(pc + 1, &mut is_leader);
+                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
             }
             x if x == Opcode::BIsType as u8 => {
-                mark_leader(insn.imm_u32() as usize, &mut is_leader);
-                mark_leader(pc + 1, &mut is_leader);
+                mark_leader(insn.imm_u32() as usize, &mut is_leader, &mut ext_targets);
+                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
             }
             x if x == Opcode::BIsFunction2 as u8
                 || x == Opcode::BIsLt as u8
@@ -388,25 +531,25 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
             {
                 let t = insn.target_pc24() as usize;
                 if t <= pc {
-                    mark_disp(t, &mut is_leader, &mut is_dispatch);
+                    mark_disp(t, &mut is_leader, &mut is_dispatch, &mut ext_targets);
                 } else {
-                    mark_leader(t, &mut is_leader);
+                    mark_leader(t, &mut is_leader, &mut ext_targets);
                 }
-                mark_leader(pc + 1, &mut is_leader);
+                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
             }
             x if x == Opcode::BIsTaggedTuple as u8 => {
                 if let Some(d) = module.tagged_tuples.get(insn.imm_u32() as usize) {
-                    mark_leader(d.fail_pc as usize, &mut is_leader);
+                    mark_leader(d.fail_pc as usize, &mut is_leader, &mut ext_targets);
                 }
-                mark_leader(pc + 1, &mut is_leader);
+                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
             }
             x if x == Opcode::BBifCall as u8 => {
                 if let Some(site) = module.bif_sites.get(insn.imm_u32() as usize)
                     && site.fail_pc != NO_FAIL_PC
                 {
-                    mark_leader(site.fail_pc as usize, &mut is_leader);
+                    mark_leader(site.fail_pc as usize, &mut is_leader, &mut ext_targets);
                 }
-                mark_leader(pc + 1, &mut is_leader);
+                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
             }
             x if x == Opcode::BPutMapAssoc as u8
                 || x == Opcode::BPutMapExact as u8
@@ -416,13 +559,23 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
                 if let Some(desc) = module.map_ops.get(insn.imm_u32() as usize)
                     && desc.fail_pc != NO_FAIL_PC
                 {
-                    mark_disp(desc.fail_pc as usize, &mut is_leader, &mut is_dispatch);
+                    mark_disp(
+                        desc.fail_pc as usize,
+                        &mut is_leader,
+                        &mut is_dispatch,
+                        &mut ext_targets,
+                    );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BCatch as u8 || x == Opcode::BTry as u8 => {
-                mark_disp(insn.imm_u32() as usize, &mut is_leader, &mut is_dispatch);
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(
+                    insn.imm_u32() as usize,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut ext_targets,
+                );
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BMakeFun3 as u8
                 || x == Opcode::BCatchEnd as u8
@@ -436,14 +589,19 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
                 || x == Opcode::BsGetU32Be as u8
                 || x == Opcode::BsGetBinaryReg as u8 =>
             {
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BBsStartMatch4 as u8 => {
                 let pc24 = insn.target_pc24();
                 if pc24 < BS_START_PC24_RESUME {
-                    mark_disp(pc24 as usize, &mut is_leader, &mut is_dispatch);
+                    mark_disp(
+                        pc24 as usize,
+                        &mut is_leader,
+                        &mut is_dispatch,
+                        &mut ext_targets,
+                    );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BBsGetU8 as u8
                 || x == Opcode::BBsGetU16Be as u8
@@ -453,49 +611,75 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
                     insn.target_pc24() as usize,
                     &mut is_leader,
                     &mut is_dispatch,
+                    &mut ext_targets,
                 );
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BBsTestTail as u8 => {
                 if let Some(d) = module.bs_tails.get(insn.imm_u32() as usize) {
-                    mark_disp(d.fail_pc as usize, &mut is_leader, &mut is_dispatch);
+                    mark_disp(
+                        d.fail_pc as usize,
+                        &mut is_leader,
+                        &mut is_dispatch,
+                        &mut ext_targets,
+                    );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BBsGetBinary as u8 => {
                 if let Some(d) = module.bs_binaries.get(insn.imm_u32() as usize)
                     && d.fail_pc != NO_FAIL_PC
                 {
-                    mark_disp(d.fail_pc as usize, &mut is_leader, &mut is_dispatch);
+                    mark_disp(
+                        d.fail_pc as usize,
+                        &mut is_leader,
+                        &mut is_dispatch,
+                        &mut ext_targets,
+                    );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BBsGeneral as u8 => {
                 if let Some(d) = module.bs_generals.get(insn.imm_u32() as usize)
                     && d.fail_pc != NO_FAIL_PC
                 {
-                    mark_disp(d.fail_pc as usize, &mut is_leader, &mut is_dispatch);
+                    mark_disp(
+                        d.fail_pc as usize,
+                        &mut is_leader,
+                        &mut is_dispatch,
+                        &mut ext_targets,
+                    );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BBsCreateBin as u8 => {
                 if let Some(d) = module.bs_creates.get(insn.imm_u32() as usize)
                     && d.fail_pc != NO_FAIL_PC
                 {
-                    mark_disp(d.fail_pc as usize, &mut is_leader, &mut is_dispatch);
+                    mark_disp(
+                        d.fail_pc as usize,
+                        &mut is_leader,
+                        &mut is_dispatch,
+                        &mut ext_targets,
+                    );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BBsInitWritable as u8 || x == Opcode::BRecvMarker as u8 => {
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BNativeRecord as u8 => {
                 if let Some(d) = module.native_record_ops.get(insn.imm_u32() as usize)
                     && d.fail_pc() != NO_FAIL_PC
                 {
-                    mark_disp(d.fail_pc() as usize, &mut is_leader, &mut is_dispatch);
+                    mark_disp(
+                        d.fail_pc() as usize,
+                        &mut is_leader,
+                        &mut is_dispatch,
+                        &mut ext_targets,
+                    );
                 }
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             x if x == Opcode::BFadd as u8
                 || x == Opcode::BFsub as u8
@@ -504,9 +688,9 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
             {
                 let fpc = insn.imm_u32();
                 if fpc != NO_FAIL_PC {
-                    mark_leader(fpc as usize, &mut is_leader);
+                    mark_leader(fpc as usize, &mut is_leader, &mut ext_targets);
                 }
-                mark_leader(pc + 1, &mut is_leader);
+                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
             }
             x if x == Opcode::BFuncInfo as u8
                 || x == Opcode::BBadmatch as u8
@@ -518,7 +702,7 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
                 || x == Opcode::BRawRaise as u8
                 || x == Opcode::BUnimplemented as u8 =>
             {
-                mark_leader(pc + 1, &mut is_leader);
+                mark_leader(pc + 1, &mut is_leader, &mut ext_targets);
             }
             x if x == Opcode::BLoopRec as u8
                 || x == Opcode::BLoopRecEnd as u8
@@ -527,18 +711,28 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
                 || x == Opcode::BBeamSend as u8
                 || x == Opcode::TrapYield as u8 =>
             {
-                mark_disp(insn.imm_u32() as usize, &mut is_leader, &mut is_dispatch);
-                mark_disp(pc, &mut is_leader, &mut is_dispatch);
-                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+                mark_disp(
+                    insn.imm_u32() as usize,
+                    &mut is_leader,
+                    &mut is_dispatch,
+                    &mut ext_targets,
+                );
+                mark_disp(pc, &mut is_leader, &mut is_dispatch, &mut ext_targets);
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch, &mut ext_targets);
             }
             _ => {}
         }
     }
 
-    (is_leader, is_dispatch)
+    (is_leader, is_dispatch, ext_targets.into_iter().collect())
 }
 
-fn lower_module_body(bx: &mut FunctionBuilder<'_>, module: &CodeModule) -> (usize, usize) {
+fn lower_pc_range(
+    bx: &mut FunctionBuilder<'_>,
+    module: &CodeModule,
+    range_start: usize,
+    range_end: usize,
+) -> (usize, usize) {
     let _ = FuncRef::from_u32(0);
     let mut sig_h = Signature::new(CallConv::SystemV);
     sig_h.params.push(AbiParam::new(types::I64));
@@ -597,18 +791,25 @@ fn lower_module_body(bx: &mut FunctionBuilder<'_>, module: &CodeModule) -> (usiz
         bx.def_var(vf, zero_f64);
     }
 
-    let (is_leader, is_dispatch) = discover_cfg(module);
-    let n = module.insns.len();
-    let mut block_at = vec![None; n];
-    for pc in 0..n {
-        if is_leader[pc] {
-            block_at[pc] = Some(bx.create_block());
+    let (is_leader, is_dispatch, ext_targets) = discover_cfg_range(module, range_start, range_end);
+    let range_len = range_end.saturating_sub(range_start);
+    let is_whole_module = range_start == 0 && range_end == module.insns.len();
+    let mut block_at = vec![None; range_len];
+    for rel in 0..range_len {
+        if is_leader[rel] {
+            block_at[rel] = Some(bx.create_block());
         }
     }
 
     let dispatch_blk = bx.create_block();
+    let out_of_range_switch_blk = bx.create_block();
+    bx.append_block_param(out_of_range_switch_blk, types::I32);
     let fault_bad_pc_blk = bx.create_block();
     let entry_yield_blk = bx.create_block();
+    let mut ext_target_blks = HashMap::with_capacity(ext_targets.len());
+    for tpc in ext_targets {
+        ext_target_blks.insert(tpc, bx.create_block());
+    }
 
     let reds_zero = bx.ins().icmp_imm(IntCC::Equal, init_reds, 0);
     bx.ins()
@@ -620,15 +821,15 @@ fn lower_module_body(bx: &mut FunctionBuilder<'_>, module: &CodeModule) -> (usiz
     bx.ins().return_(&[k_yield, z64]);
 
     bx.switch_to_block(dispatch_blk);
-    if n == 0 {
+    if range_len == 0 {
         bx.ins().jump(fault_bad_pc_blk, &[]);
-    } else {
+    } else if is_whole_module {
         let disp_pc_val = bx.use_var(var_disp_pc);
         let default_call = bx.func.dfg.block_call(fault_bad_pc_blk, &[]);
-        let mut table_calls = Vec::with_capacity(n);
-        for pc in 0..n {
-            let b = if is_dispatch[pc] {
-                block_at[pc].unwrap_or(fault_bad_pc_blk)
+        let mut table_calls = Vec::with_capacity(range_len);
+        for rel in 0..range_len {
+            let b = if is_dispatch[rel] {
+                block_at[rel].unwrap_or(fault_bad_pc_blk)
             } else {
                 fault_bad_pc_blk
             };
@@ -637,10 +838,41 @@ fn lower_module_body(bx: &mut FunctionBuilder<'_>, module: &CodeModule) -> (usiz
         let jt_data = JumpTableData::new(default_call, &table_calls);
         let jt = bx.create_jump_table(jt_data);
         bx.ins().br_table(disp_pc_val, jt);
+    } else {
+        let disp_pc_val = bx.use_var(var_disp_pc);
+        let rel_pc = bx.ins().iadd_imm(disp_pc_val, -(range_start as i64));
+        let in_range = bx
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, rel_pc, range_len as i64);
+        let local_tbl_blk = bx.create_block();
+        bx.ins().brif(
+            in_range,
+            local_tbl_blk,
+            &[],
+            out_of_range_switch_blk,
+            &[BlockArg::Value(disp_pc_val)],
+        );
+
+        bx.switch_to_block(local_tbl_blk);
+        let default_call = bx.func.dfg.block_call(fault_bad_pc_blk, &[]);
+        let mut table_calls = Vec::with_capacity(range_len);
+        for rel in 0..range_len {
+            let b = if is_dispatch[rel] {
+                block_at[rel].unwrap_or(fault_bad_pc_blk)
+            } else {
+                fault_bad_pc_blk
+            };
+            table_calls.push(bx.func.dfg.block_call(b, &[]));
+        }
+        let jt_data = JumpTableData::new(default_call, &table_calls);
+        let jt = bx.create_jump_table(jt_data);
+        bx.ins().br_table(rel_pc, jt);
     }
 
     let mut st = LowerState {
         module,
+        range_start,
+        range_end,
         val_actor,
         val_ctx,
         sig_helper,
@@ -652,10 +884,21 @@ fn lower_module_body(bx: &mut FunctionBuilder<'_>, module: &CodeModule) -> (usiz
         var_fr,
         block_at,
         dispatch_blk,
+        out_of_range_switch_blk,
+        ext_target_blks,
         fault_bad_pc_blk,
         inline_fast_ops: 0,
         helper_callouts_emitted: 0,
     };
+
+    bx.switch_to_block(out_of_range_switch_blk);
+    let sw_pc32 = bx.block_params(out_of_range_switch_blk)[0];
+    st.emit_sync_to_actor(bx, None);
+    bx.ins()
+        .store(MemFlags::trusted(), sw_pc32, val_actor, OFF_ACTOR_PC);
+    let k_sw = bx.ins().iconst(types::I64, RAW_KIND_MODULE_SWITCH as i64);
+    let sw_pc64 = bx.ins().uextend(types::I64, sw_pc32);
+    bx.ins().return_(&[k_sw, sw_pc64]);
 
     bx.switch_to_block(fault_bad_pc_blk);
     st.emit_sync_to_actor(bx, None);
@@ -663,9 +906,17 @@ fn lower_module_body(bx: &mut FunctionBuilder<'_>, module: &CodeModule) -> (usiz
     let c_bad_pc = bx.ins().iconst(types::I64, FAULT_BAD_PC as i64);
     bx.ins().return_(&[k_fault, c_bad_pc]);
 
+    for (&tpc, &blk) in &st.ext_target_blks {
+        bx.switch_to_block(blk);
+        let t32 = bx.ins().iconst(types::I32, tpc as i64);
+        bx.ins()
+            .jump(st.out_of_range_switch_blk, &[BlockArg::Value(t32)]);
+    }
+
     let mut block_terminated = true;
-    for pc in 0..n {
-        if let Some(b) = st.block_at[pc] {
+    for pc in range_start..range_end {
+        let rel = pc - range_start;
+        if let Some(b) = st.block_at[rel] {
             if !block_terminated {
                 bx.ins().jump(b, &[]);
             }
@@ -680,7 +931,13 @@ fn lower_module_body(bx: &mut FunctionBuilder<'_>, module: &CodeModule) -> (usiz
     }
 
     if !block_terminated {
-        bx.ins().jump(st.fault_bad_pc_blk, &[]);
+        if range_end < module.insns.len() {
+            let end_pc32 = bx.ins().iconst(types::I32, range_end as i64);
+            bx.ins()
+                .jump(st.out_of_range_switch_blk, &[BlockArg::Value(end_pc32)]);
+        } else {
+            bx.ins().jump(st.fault_bad_pc_blk, &[]);
+        }
     }
 
     bx.seal_all_blocks();
@@ -690,10 +947,20 @@ fn lower_module_body(bx: &mut FunctionBuilder<'_>, module: &CodeModule) -> (usiz
 impl<'m> LowerState<'m> {
     #[inline]
     fn target_block(&self, target_pc: u32) -> Block {
-        self.block_at
-            .get(target_pc as usize)
-            .and_then(|b| *b)
+        let t = target_pc as usize;
+        if t >= self.range_start && t < self.range_end {
+            return self.block_at[t - self.range_start].unwrap_or(self.fault_bad_pc_blk);
+        }
+        self.ext_target_blks
+            .get(&target_pc)
+            .copied()
             .unwrap_or(self.fault_bad_pc_blk)
+    }
+
+    #[inline]
+    fn in_range(&self, target_pc: u32) -> bool {
+        let t = target_pc as usize;
+        t >= self.range_start && t < self.range_end
     }
 
     fn emit_sync_to_actor(&self, bx: &mut FunctionBuilder<'_>, pc_opt: Option<u32>) {
@@ -1263,6 +1530,316 @@ impl<'m> LowerState<'m> {
         self.emit_binary_search_tree(bx, val, &pairs[mid + 1..], cur_pc, fail_pc);
     }
 
+    /// Direct native intra-module call between separately compiled functions in a large module:
+    /// probes `ctx.func_jit_slots_ptr[callee_idx].rx_entry_ptr` and calls natively when compiled,
+    /// falling back cleanly via `out_of_range_switch_blk` while the callee warms up or at `ncd >= 16`.
+    fn emit_inline_local_cross_func_call(
+        &mut self,
+        bx: &mut FunctionBuilder<'_>,
+        pc: usize,
+        target_pc: u32,
+        is_tail: bool,
+    ) -> bool {
+        let Some(callee_idx) = self.module.func_slot_index_for_pc(target_pc) else {
+            if !is_tail {
+                self.emit_push_beam_frame_inline(bx, (pc + 1) as u32);
+            }
+            let tblk = self.target_block(target_pc);
+            self.emit_reds_step_and_jump(bx, target_pc, tblk);
+            return true;
+        };
+        let slow_blk = bx.create_block();
+        let cont_blk = (!is_tail).then(|| bx.create_block());
+
+        let slots_base = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_FUNC_JIT_SLOTS_PTR,
+        );
+        let has_slots = bx.ins().icmp_imm(IntCC::NotEqual, slots_base, 0);
+        let probe_blk = bx.create_block();
+        bx.ins().brif(has_slots, probe_blk, &[], slow_blk, &[]);
+
+        bx.switch_to_block(probe_blk);
+        let slot_off = (callee_idx as i64) * SIZE_FUNC_JIT_SLOT + (OFF_FJS_RX_PTR as i64);
+        let slot_addr = bx.ins().iadd_imm(slots_base, slot_off);
+        let rx_ptr = bx.ins().load(types::I64, MemFlags::trusted(), slot_addr, 0);
+        let rx_nz = bx.ins().icmp_imm(IntCC::NotEqual, rx_ptr, 0);
+        let cur_reds = bx.use_var(self.var_reds);
+        let reds_ok = bx.ins().icmp_imm(IntCC::SignedGreaterThan, cur_reds, 1);
+        let prev_ncd = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_NATIVE_CALL_DEPTH,
+        );
+        let ncd_ok = bx.ins().icmp_imm(IntCC::UnsignedLessThan, prev_ncd, 16);
+        let prev_depth = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_CALL_DEPTH,
+        );
+        let g12 = bx.ins().band(rx_nz, reds_ok);
+        let g123 = bx.ins().band(g12, ncd_ok);
+        let all_ok = if !is_tail {
+            let cf_cap = bx.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                self.val_ctx,
+                OFF_CTX_CALL_FRAMES_CAP,
+            );
+            let cf_ok = bx.ins().icmp(IntCC::UnsignedLessThan, prev_depth, cf_cap);
+            bx.ins().band(g123, cf_ok)
+        } else {
+            g123
+        };
+        let hit_blk = bx.create_block();
+        bx.ins().brif(all_ok, hit_blk, &[], slow_blk, &[]);
+
+        bx.switch_to_block(hit_blk);
+        let prev_mod32 = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_ACTIVE_MOD_ID,
+        );
+        let prev_floor32 = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_NATIVE_FLOOR_DEPTH,
+        );
+        let callee_depth32 = if !is_tail {
+            let cf_base = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                self.val_ctx,
+                OFF_CTX_CALL_FRAMES_PTR,
+            );
+            let d64 = bx.ins().uextend(types::I64, prev_depth);
+            let cf_off = bx.ins().imul_imm(d64, SIZE_CALL_FRAME);
+            let cf_ptr = bx.ins().iadd(cf_base, cf_off);
+            let ret_pc32 = bx.ins().iconst(types::I32, (pc + 1) as i64);
+            let y_top32 = bx.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                self.val_actor,
+                OFF_ACTOR_Y_TOP,
+            );
+            let marker8 = bx.ins().iconst(types::I8, CALL_FRAME_BEAM_MARKER as i64);
+            let zero8 = bx.ins().iconst(types::I8, 0);
+            bx.ins().store(
+                MemFlags::trusted(),
+                prev_mod32,
+                cf_ptr,
+                OFF_CF_CALLER_MOD_ID,
+            );
+            bx.ins()
+                .store(MemFlags::trusted(), ret_pc32, cf_ptr, OFF_CF_RET_PC);
+            bx.ins()
+                .store(MemFlags::trusted(), y_top32, cf_ptr, OFF_CF_SAVED_BASE);
+            bx.ins()
+                .store(MemFlags::trusted(), marker8, cf_ptr, OFF_CF_RET_DST);
+            bx.ins()
+                .store(MemFlags::trusted(), zero8, cf_ptr, OFF_CF_SAVED_COUNT);
+            let nd = bx.ins().iadd_imm(prev_depth, 1);
+            bx.ins()
+                .store(MemFlags::trusted(), nd, self.val_ctx, OFF_CTX_CALL_DEPTH);
+            nd
+        } else {
+            prev_depth
+        };
+
+        bx.ins().store(
+            MemFlags::trusted(),
+            callee_depth32,
+            self.val_ctx,
+            OFF_CTX_NATIVE_FLOOR_DEPTH,
+        );
+        let next_ncd = bx.ins().iadd_imm(prev_ncd, 1);
+        bx.ins().store(
+            MemFlags::trusted(),
+            next_ncd,
+            self.val_ctx,
+            OFF_CTX_NATIVE_CALL_DEPTH,
+        );
+        let next_reds = bx.ins().iadd_imm(cur_reds, -1);
+        bx.def_var(self.var_reds, next_reds);
+        self.emit_sync_to_actor(bx, Some(target_pc));
+
+        let call_inst =
+            bx.ins()
+                .call_indirect(self.sig_entry_ref, rx_ptr, &[self.val_actor, self.val_ctx]);
+        let ret_kind = bx.inst_results(call_inst)[0];
+        let ret_payload = bx.inst_results(call_inst)[1];
+
+        bx.ins().store(
+            MemFlags::trusted(),
+            prev_ncd,
+            self.val_ctx,
+            OFF_CTX_NATIVE_CALL_DEPTH,
+        );
+        bx.ins().store(
+            MemFlags::trusted(),
+            prev_floor32,
+            self.val_ctx,
+            OFF_CTX_NATIVE_FLOOR_DEPTH,
+        );
+
+        let is_done = bx.ins().icmp_imm(IntCC::Equal, ret_kind, 0);
+        let ret_done_blk = bx.create_block();
+        let ret_other_blk = bx.create_block();
+        bx.ins()
+            .brif(is_done, ret_done_blk, &[], ret_other_blk, &[]);
+
+        bx.switch_to_block(ret_done_blk);
+        let nytop = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_actor,
+            OFF_ACTOR_YOUNG_TOP,
+        );
+        bx.def_var(self.var_young_top, nytop);
+        let nreds = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_actor,
+            OFF_ACTOR_REDS,
+        );
+        bx.def_var(self.var_reds, nreds);
+        bx.def_var(self.var_x[0], ret_payload);
+        for i in 1..6 {
+            let nx = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                self.val_actor,
+                OFF_ACTOR_X0 + (i as i32) * 8,
+            );
+            bx.def_var(self.var_x[i], nx);
+        }
+
+        if let Some(cblk) = cont_blk {
+            bx.ins().store(
+                MemFlags::trusted(),
+                prev_depth,
+                self.val_ctx,
+                OFF_CTX_CALL_DEPTH,
+            );
+            self.emit_clamp_y_watermark(bx, prev_depth);
+            let out_of_reds = bx.ins().icmp_imm(IntCC::SignedLessThanOrEqual, nreds, 0);
+            let post_yield_blk = bx.create_block();
+            bx.ins().brif(out_of_reds, post_yield_blk, &[], cblk, &[]);
+
+            bx.switch_to_block(post_yield_blk);
+            self.emit_sync_to_actor(bx, Some((pc + 1) as u32));
+            let ky = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
+            let z0 = bx.ins().iconst(types::I64, 0);
+            bx.ins().return_(&[ky, z0]);
+        } else {
+            let at_floor = bx.ins().icmp(IntCC::Equal, prev_depth, prev_floor32);
+            let tail_ret_blk = bx.create_block();
+            let tail_pop_blk = bx.create_block();
+            bx.ins()
+                .brif(at_floor, tail_ret_blk, &[], tail_pop_blk, &[]);
+
+            bx.switch_to_block(tail_ret_blk);
+            self.emit_sync_to_actor(bx, Some(pc as u32));
+            let kd = bx.ins().iconst(types::I64, 0);
+            bx.ins().return_(&[kd, ret_payload]);
+
+            bx.switch_to_block(tail_pop_blk);
+            let c_pc = bx.ins().iconst(types::I64, pc as i64);
+            let r = self.emit_callout(bx, OFF_H_POP_FRAME, ret_payload, c_pc);
+            self.emit_check_sentinel(bx, r, None);
+            bx.ins().jump(self.fault_bad_pc_blk, &[]);
+        }
+
+        bx.switch_to_block(ret_other_blk);
+        let is_sw = bx
+            .ins()
+            .icmp_imm(IntCC::Equal, ret_kind, RAW_KIND_MODULE_SWITCH as i64);
+        let sw_check_blk = bx.create_block();
+        let bubble_blk = bx.create_block();
+        bx.ins().brif(is_sw, sw_check_blk, &[], bubble_blk, &[]);
+
+        bx.switch_to_block(sw_check_blk);
+        let now_mod = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_ACTIVE_MOD_ID,
+        );
+        let now_depth = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_CALL_DEPTH,
+        );
+        let now_reds = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_actor,
+            OFF_ACTOR_REDS,
+        );
+        let target_pc32 = bx.ins().ireduce(types::I32, ret_payload);
+        let rel_pc = bx.ins().iadd_imm(target_pc32, -(self.range_start as i64));
+        let in_fn = bx.ins().icmp_imm(
+            IntCC::UnsignedLessThan,
+            rel_pc,
+            (self.range_end - self.range_start) as i64,
+        );
+        let same_mod = bx.ins().icmp(IntCC::Equal, now_mod, prev_mod32);
+        let ge_floor = bx
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, now_depth, prev_floor32);
+        let has_r = bx.ins().icmp_imm(IntCC::SignedGreaterThan, now_reds, 0);
+        let c12 = bx.ins().band(same_mod, ge_floor);
+        let c34 = bx.ins().band(has_r, in_fn);
+        let land_here = bx.ins().band(c12, c34);
+        let land_blk = bx.create_block();
+        bx.ins().brif(land_here, land_blk, &[], bubble_blk, &[]);
+
+        bx.switch_to_block(land_blk);
+        let lytop = bx.ins().load(
+            types::I32,
+            MemFlags::trusted(),
+            self.val_actor,
+            OFF_ACTOR_YOUNG_TOP,
+        );
+        bx.def_var(self.var_young_top, lytop);
+        bx.def_var(self.var_reds, now_reds);
+        for i in 0..6 {
+            let lx = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                self.val_actor,
+                OFF_ACTOR_X0 + (i as i32) * 8,
+            );
+            bx.def_var(self.var_x[i], lx);
+        }
+        bx.def_var(self.var_disp_pc, target_pc32);
+        bx.ins().jump(self.dispatch_blk, &[]);
+
+        bx.switch_to_block(bubble_blk);
+        bx.ins().return_(&[ret_kind, ret_payload]);
+
+        bx.switch_to_block(slow_blk);
+        if !is_tail {
+            self.emit_push_beam_frame_inline(bx, (pc + 1) as u32);
+        }
+        let tblk = self.target_block(target_pc);
+        self.emit_reds_step_and_jump(bx, target_pc, tblk);
+
+        if let Some(cblk) = cont_blk {
+            bx.switch_to_block(cblk);
+            false
+        } else {
+            true
+        }
+    }
+
     /// Lowers `BCallExt` and `BCallExtOnly` with inline `24 B` `ExportIC` `ModuleEpoch` check
     /// and direct native-to-native `call_indirect(rx_ptr)` when the callee is compiled!
     fn emit_inline_call_ext(
@@ -1410,6 +1987,12 @@ impl<'m> LowerState<'m> {
             self.val_ctx,
             OFF_CTX_ROOT_LITS_PTR,
         );
+        let prev_func_slots = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            self.val_ctx,
+            OFF_CTX_FUNC_JIT_SLOTS_PTR,
+        );
         let prev_floor32 = bx.ins().load(
             types::I32,
             MemFlags::trusted(),
@@ -1494,6 +2077,12 @@ impl<'m> LowerState<'m> {
         let target_ics =
             bx.ins()
                 .load(types::I64, MemFlags::trusted(), view_ptr, OFF_MV_EXPORT_ICS);
+        let target_func_slots = bx.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            view_ptr,
+            OFF_MV_FUNC_JIT_SLOTS,
+        );
 
         bx.ins().store(
             MemFlags::trusted(),
@@ -1512,6 +2101,12 @@ impl<'m> LowerState<'m> {
             target_ics,
             self.val_ctx,
             OFF_CTX_EXPORT_ICS_PTR,
+        );
+        bx.ins().store(
+            MemFlags::trusted(),
+            target_func_slots,
+            self.val_ctx,
+            OFF_CTX_FUNC_JIT_SLOTS_PTR,
         );
         bx.ins().store(
             MemFlags::trusted(),
@@ -1580,6 +2175,12 @@ impl<'m> LowerState<'m> {
             ics_base,
             self.val_ctx,
             OFF_CTX_EXPORT_ICS_PTR,
+        );
+        bx.ins().store(
+            MemFlags::trusted(),
+            prev_func_slots,
+            self.val_ctx,
+            OFF_CTX_FUNC_JIT_SLOTS_PTR,
         );
         let nytop = bx.ins().load(
             types::I32,
@@ -1691,6 +2292,12 @@ impl<'m> LowerState<'m> {
             ics_base,
             self.val_ctx,
             OFF_CTX_EXPORT_ICS_PTR,
+        );
+        bx.ins().store(
+            MemFlags::trusted(),
+            prev_func_slots,
+            self.val_ctx,
+            OFF_CTX_FUNC_JIT_SLOTS_PTR,
         );
         let lytop = bx.ins().load(
             types::I32,
@@ -2564,18 +3171,26 @@ impl<'m> LowerState<'m> {
             x if x == Opcode::BCall as u8 => {
                 self.inline_fast_ops += 1;
                 let target_pc = insn.imm_u32();
-                self.emit_push_beam_frame_inline(bx, (pc + 1) as u32);
-                let tblk = self.target_block(target_pc);
-                self.emit_reds_step_and_jump(bx, target_pc, tblk);
-                true
+                if self.in_range(target_pc) {
+                    self.emit_push_beam_frame_inline(bx, (pc + 1) as u32);
+                    let tblk = self.target_block(target_pc);
+                    self.emit_reds_step_and_jump(bx, target_pc, tblk);
+                    true
+                } else {
+                    self.emit_inline_local_cross_func_call(bx, pc, target_pc, false)
+                }
             }
             x if x == Opcode::BCallOnly as u8 => {
-                // Zero-frame intra-module SSA tail-call jump!
+                // Zero-frame intra-module SSA tail-call jump (or native cross-function call)!
                 self.inline_fast_ops += 1;
                 let target_pc = insn.imm_u32();
-                let tblk = self.target_block(target_pc);
-                self.emit_reds_step_and_jump(bx, target_pc, tblk);
-                true
+                if self.in_range(target_pc) {
+                    let tblk = self.target_block(target_pc);
+                    self.emit_reds_step_and_jump(bx, target_pc, tblk);
+                    true
+                } else {
+                    self.emit_inline_local_cross_func_call(bx, pc, target_pc, true)
+                }
             }
             x if x == Opcode::BCallExt as u8 || x == Opcode::BCallExtOnly as u8 => {
                 let is_tail = x == Opcode::BCallExtOnly as u8;
@@ -3802,6 +4417,7 @@ impl<'m> LowerState<'m> {
                         (l.arity as usize) == call_arity
                             && (l.num_free as usize) <= 6
                             && call_arity + (l.num_free as usize) <= MAX_X_REGS
+                            && self.in_range(l.entry_pc)
                     })
                     .map(|(idx, l)| (idx, l.num_free, l.entry_pc))
                     .collect();
@@ -4352,10 +4968,12 @@ pub struct TieredExecStats {
 }
 
 /// Multi-module native JIT execution engine caching compiled `SealedNativeArtifact`s by `mod_id`
-/// and publishing RX entry pointers (`CodeModule::publish_jit_rx`) for lock-free tier-up & `ExportIC`s.
+/// (whole-module for `<= 512` insns) and `(mod_id, func_idx)` (per-function for larger modules),
+/// publishing RX entry pointers (`CodeModule::publish_jit_rx` / `publish_func_jit_rx`).
 pub struct JitEngine {
     compiler: JitCompiler,
     compiled_by_id: HashMap<u32, Arc<CompiledModule>>,
+    compiled_funcs: HashMap<(u32, usize), Arc<CompiledModule>>,
 }
 
 impl JitEngine {
@@ -4363,6 +4981,7 @@ impl JitEngine {
         Ok(Self {
             compiler: JitCompiler::new_host(want_disasm)?,
             compiled_by_id: HashMap::new(),
+            compiled_funcs: HashMap::new(),
         })
     }
 
@@ -4377,8 +4996,43 @@ impl JitEngine {
         self.get_or_compile_module(mod_id, module)
     }
 
-    /// Compiles `module` (registered as `mod_id`) unless it already is, and
-    /// publishes its native entry so interpreter turns switch to it.
+    /// Compiles a single BEAM function `func_idx` of `mod_id` and publishes its RX entry pointer
+    /// into `CodeModule::func_jit_slots[func_idx]`.
+    pub fn get_or_compile_function(
+        &mut self,
+        code_server: &CodeServer,
+        mod_id: u32,
+        func_idx: usize,
+    ) -> Result<Arc<CompiledModule>, JitCompileError> {
+        let module = code_server
+            .get_by_id(mod_id)
+            .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
+        self.get_or_compile_func_module(mod_id, module, func_idx)
+    }
+
+    /// Compiles the appropriate unit covering `pc` (whole-module for `<= 512` insns, or the
+    /// enclosing BEAM function for larger modules).
+    pub fn get_or_compile_for_pc(
+        &mut self,
+        code_server: &CodeServer,
+        mod_id: u32,
+        pc: u32,
+    ) -> Result<Arc<CompiledModule>, JitCompileError> {
+        let module = code_server
+            .get_by_id(mod_id)
+            .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
+        if module.uses_whole_module_jit() {
+            self.get_or_compile_module(mod_id, module)
+        } else {
+            let func_idx = module
+                .func_slot_index_containing_pc(pc)
+                .ok_or(JitCompileError::NotAdmitted { insns: 0 })?;
+            self.get_or_compile_func_module(mod_id, module, func_idx)
+        }
+    }
+
+    /// Compiles `module` (registered as `mod_id`) as a whole-module unit unless already compiled,
+    /// and publishes its native entry so interpreter turns switch to it.
     fn get_or_compile_module(
         &mut self,
         mod_id: u32,
@@ -4398,7 +5052,7 @@ impl JitEngine {
             }
             return Ok(Arc::clone(existing));
         }
-        if !admits(module) {
+        if module.insns.len() > JIT_FUNC_INSN_LIMIT || !module.debug_line_sites.is_empty() {
             return Err(JitCompileError::NotAdmitted {
                 insns: module.insns.len(),
             });
@@ -4413,12 +5067,75 @@ impl JitEngine {
         Ok(compiled)
     }
 
+    fn get_or_compile_func_module(
+        &mut self,
+        mod_id: u32,
+        module: &CodeModule,
+        func_idx: usize,
+    ) -> Result<Arc<CompiledModule>, JitCompileError> {
+        if let Some(existing) = self.compiled_funcs.get(&(mod_id, func_idx)) {
+            if module
+                .func_jit_slots
+                .get(func_idx)
+                .is_some_and(|s| s.rx_entry_ptr.load(core::sync::atomic::Ordering::Acquire) == 0)
+            {
+                let rx_addr = existing
+                    .artifact
+                    .entry_rx_addr(0)
+                    .map_err(JitCompileError::LoaderError)?;
+                module.publish_func_jit_rx(func_idx, rx_addr, Arc::clone(existing) as _);
+            }
+            return Ok(Arc::clone(existing));
+        }
+        if !admits_function(module, func_idx) {
+            module.mark_func_jit_refused(func_idx);
+            let insns = module
+                .function_pc_range(func_idx)
+                .map_or(0, |(s, e)| e.saturating_sub(s));
+            return Err(JitCompileError::NotAdmitted { insns });
+        }
+        let compiled = match self.compiler.compile_function(module, func_idx) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                module.mark_func_jit_refused(func_idx);
+                return Err(e);
+            }
+        };
+        let rx_addr = compiled
+            .artifact
+            .entry_rx_addr(0)
+            .map_err(JitCompileError::LoaderError)?;
+        module.publish_func_jit_rx(func_idx, rx_addr, Arc::clone(&compiled) as _);
+        self.compiled_funcs
+            .insert((mod_id, func_idx), Arc::clone(&compiled));
+        Ok(compiled)
+    }
+
     pub fn compiled_module(&self, mod_id: u32) -> Option<&Arc<CompiledModule>> {
-        self.compiled_by_id.get(&mod_id)
+        self.compiled_by_id.get(&mod_id).or_else(|| {
+            self.compiled_funcs
+                .iter()
+                .find(|&(&(m, _), _)| m == mod_id)
+                .map(|(_, c)| c)
+        })
+    }
+
+    pub fn compiled_function(&self, mod_id: u32, func_idx: usize) -> Option<&Arc<CompiledModule>> {
+        self.compiled_funcs
+            .get(&(mod_id, func_idx))
+            .or_else(|| self.compiled_by_id.get(&mod_id))
     }
 
     pub fn compiled_module_count(&self) -> usize {
-        self.compiled_by_id.len()
+        let mut ids: std::collections::HashSet<u32> = self.compiled_by_id.keys().copied().collect();
+        for &(m, _) in self.compiled_funcs.keys() {
+            ids.insert(m);
+        }
+        ids.len()
+    }
+
+    pub fn compiled_function_count(&self) -> usize {
+        self.compiled_funcs.len()
     }
 
     /// Executes `mod_name:fun_name(args...)` 100% through Cranelift-compiled native RX machine code
@@ -4553,25 +5270,31 @@ impl JitEngine {
                     break TurnOutcome::fault(FAULT_BAD_PC);
                 };
 
-                if tiered_warmup
-                    && active_mod
-                        .module_rx_entry_ptr
-                        .load(core::sync::atomic::Ordering::Acquire)
-                        == 0
-                    && admits(active_mod)
-                    && active_mod.try_claim_warmup_compile()
-                {
-                    let _ = self.get_or_compile(code_server, active_mod_id)?;
-                    stats.tiered_compilations += 1;
+                if tiered_warmup && let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc) {
+                    let res = match claim {
+                        JitTierClaim::WholeModule => {
+                            self.get_or_compile(code_server, active_mod_id)
+                        }
+                        JitTierClaim::Function(fi) => {
+                            self.get_or_compile_function(code_server, active_mod_id, fi)
+                        }
+                    };
+                    if res.is_ok() {
+                        stats.tiered_compilations += 1;
+                    }
                 }
 
                 // A BIF call parked in the last turn resumes in the interpreter.
-                let use_native = admits(active_mod)
-                    && (!tiered_warmup
-                        || active_mod
-                            .module_rx_entry_ptr
-                            .load(core::sync::atomic::Ordering::Acquire)
-                            != 0)
+                let can_compile_eager = !tiered_warmup
+                    && if active_mod.uses_whole_module_jit() {
+                        admits(active_mod)
+                    } else {
+                        active_mod
+                            .func_slot_index_containing_pc(actor.hot.pc)
+                            .is_some_and(|fi| admits_function(active_mod, fi))
+                    };
+                let use_native = (can_compile_eager
+                    || (tiered_warmup && active_mod.rx_entry_for_pc(actor.hot.pc) != 0))
                     && actor.parked_bif_mfa().is_none();
 
                 if !use_native {
@@ -4609,7 +5332,7 @@ impl JitEngine {
                             timer_wheel: &mut wheel,
                             outbox: &mut outbox,
                         };
-                        let o = run_turn(&mut env);
+                        let o = run_turn_with_kernel_osr(&mut env, None, tiered_warmup);
                         let x_window = env.x_window;
                         beam.active_mod_id = active_id;
                         xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
@@ -4628,27 +5351,50 @@ impl JitEngine {
                         actor.hot.y_top = beam.saved_words.len() as u32;
                         o
                     };
-                    if let Some(post_mod) = code_server.get_by_id(match &actor.exec.home {
+                    let post_id = match &actor.exec.home {
                         ExecutionHome::Beam(b) => b.active_mod_id,
                         _ => active_mod_id,
-                    }) && admits(post_mod)
-                        && post_mod.try_claim_warmup_compile()
+                    };
+                    if let Some(post_mod) = code_server.get_by_id(post_id)
+                        && let Some(claim) = post_mod.try_claim_tierup(actor.hot.pc)
                     {
-                        let post_id = match &actor.exec.home {
-                            ExecutionHome::Beam(b) => b.active_mod_id,
-                            _ => active_mod_id,
+                        let res = match claim {
+                            JitTierClaim::WholeModule => self.get_or_compile(code_server, post_id),
+                            JitTierClaim::Function(fi) => {
+                                self.get_or_compile_function(code_server, post_id, fi)
+                            }
                         };
-                        let _ = self.get_or_compile(code_server, post_id)?;
-                        stats.tiered_compilations += 1;
+                        if res.is_ok() {
+                            stats.tiered_compilations += 1;
+                        }
                     }
-                    if admits(active_mod) && active_mod.try_claim_warmup_compile() {
-                        let _ = self.get_or_compile(code_server, active_mod_id)?;
-                        stats.tiered_compilations += 1;
+                    if let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc) {
+                        let res = match claim {
+                            JitTierClaim::WholeModule => {
+                                self.get_or_compile(code_server, active_mod_id)
+                            }
+                            JitTierClaim::Function(fi) => {
+                                self.get_or_compile_function(code_server, active_mod_id, fi)
+                            }
+                        };
+                        if res.is_ok() {
+                            stats.tiered_compilations += 1;
+                        }
+                    }
+                    if out == TurnOutcome::YIELD
+                        && actor.hot.reds > 0
+                        && actor.parked_bif_mfa().is_none()
+                        && code_server
+                            .get_by_id(post_id)
+                            .is_some_and(|m| m.rx_entry_for_pc(actor.hot.pc) != 0)
+                    {
+                        continue;
                     }
                     break out;
                 }
 
-                let compiled = self.get_or_compile(code_server, active_mod_id)?;
+                let compiled =
+                    self.get_or_compile_for_pc(code_server, active_mod_id, actor.hot.pc)?;
                 stats.native_turns += 1;
                 actor.hot.young_top = actor.exec.heap.young_top as u32;
                 actor.hot.young_limit = if actor.exec.heap.needs_gc
@@ -4783,22 +5529,33 @@ impl JitEngine {
                     let Some(active_mod) = cs.get_by_id(active_mod_id) else {
                         return TurnOutcome::fault(FAULT_BAD_PC);
                     };
-                    if tiered_warmup
-                        && admits(active_mod)
-                        && active_mod.try_claim_cluster_tierup()
-                        && let Err(e) = self.get_or_compile(cs, active_mod_id)
+                    if tiered_warmup && let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc)
                     {
-                        compile_err = Some(e);
-                        return TurnOutcome::fault(FAULT_BAD_PC);
+                        let res = match claim {
+                            JitTierClaim::WholeModule => self.get_or_compile(cs, active_mod_id),
+                            JitTierClaim::Function(fi) => {
+                                self.get_or_compile_function(cs, active_mod_id, fi)
+                            }
+                        };
+                        if let Err(e) = res
+                            && !matches!(e, JitCompileError::NotAdmitted { .. })
+                        {
+                            compile_err = Some(e);
+                            return TurnOutcome::fault(FAULT_BAD_PC);
+                        }
                     }
 
                     // A BIF call parked in the last turn resumes in the interpreter.
-                    let use_native = admits(active_mod)
-                        && (!tiered_warmup
-                            || active_mod
-                                .module_rx_entry_ptr
-                                .load(core::sync::atomic::Ordering::Acquire)
-                                != 0)
+                    let can_compile_eager = !tiered_warmup
+                        && if active_mod.uses_whole_module_jit() {
+                            admits(active_mod)
+                        } else {
+                            active_mod
+                                .func_slot_index_containing_pc(actor.hot.pc)
+                                .is_some_and(|fi| admits_function(active_mod, fi))
+                        };
+                    let use_native = (can_compile_eager
+                        || (tiered_warmup && active_mod.rx_entry_for_pc(actor.hot.pc) != 0))
                         && actor.parked_bif_mfa().is_none();
 
                     if !use_native {
@@ -4849,10 +5606,8 @@ impl JitEngine {
                                 turn_budget: reduction_budget,
                                 answering_for_rust_home: false,
                             };
-                            let o = dreamvm_core_exec::interp::run_turn_with_kernel(
-                                &mut env,
-                                Some(&mut kctx),
-                            );
+                            let o =
+                                run_turn_with_kernel_osr(&mut env, Some(&mut kctx), tiered_warmup);
                             let x_window = env.x_window;
                             *terminate_self = kctx.terminate_self;
                             beam.active_mod_id = active_id;
@@ -4871,24 +5626,51 @@ impl JitEngine {
                             _ => active_mod_id,
                         };
                         if let Some(post_mod) = cs.get_by_id(post_id)
-                            && admits(post_mod)
-                            && post_mod.try_claim_cluster_tierup()
-                            && let Err(e) = self.get_or_compile(cs, post_id)
+                            && let Some(claim) = post_mod.try_claim_tierup(actor.hot.pc)
                         {
-                            compile_err = Some(e);
-                            return TurnOutcome::fault(FAULT_BAD_PC);
+                            let res = match claim {
+                                JitTierClaim::WholeModule => self.get_or_compile(cs, post_id),
+                                JitTierClaim::Function(fi) => {
+                                    self.get_or_compile_function(cs, post_id, fi)
+                                }
+                            };
+                            if let Err(e) = res
+                                && !matches!(e, JitCompileError::NotAdmitted { .. })
+                            {
+                                compile_err = Some(e);
+                                return TurnOutcome::fault(FAULT_BAD_PC);
+                            }
                         }
-                        if admits(active_mod)
-                            && active_mod.try_claim_cluster_tierup()
-                            && let Err(e) = self.get_or_compile(cs, active_mod_id)
+                        if let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc) {
+                            let res = match claim {
+                                JitTierClaim::WholeModule => self.get_or_compile(cs, active_mod_id),
+                                JitTierClaim::Function(fi) => {
+                                    self.get_or_compile_function(cs, active_mod_id, fi)
+                                }
+                            };
+                            if let Err(e) = res
+                                && !matches!(e, JitCompileError::NotAdmitted { .. })
+                            {
+                                compile_err = Some(e);
+                                return TurnOutcome::fault(FAULT_BAD_PC);
+                            }
+                        }
+                        if out == TurnOutcome::YIELD
+                            && actor.hot.reds > 0
+                            && terminate_self.is_none()
+                            && actor.parked_bif_mfa().is_none()
+                            && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0
+                            && cs
+                                .get_by_id(post_id)
+                                .is_some_and(|m| m.rx_entry_for_pc(actor.hot.pc) != 0)
                         {
-                            compile_err = Some(e);
-                            return TurnOutcome::fault(FAULT_BAD_PC);
+                            continue;
                         }
                         return out;
                     }
 
-                    let compiled = match self.get_or_compile(cs, active_mod_id) {
+                    let compiled = match self.get_or_compile_for_pc(cs, active_mod_id, actor.hot.pc)
+                    {
                         Ok(c) => c,
                         Err(e) => {
                             compile_err = Some(e);
@@ -4988,9 +5770,9 @@ pub struct SharedJitEngine {
     compiles: Arc<BackgroundCompiles>,
 }
 
-/// The `dream-jit` thread's queue, and how many queued modules it has not finished.
+/// The `dream-jit` thread's queue, and how many queued compilation units it has not finished.
 struct BackgroundCompiles {
-    queue: std::sync::mpsc::Sender<(u32, Arc<CodeModule>)>,
+    queue: std::sync::mpsc::Sender<(u32, Arc<CodeModule>, JitTierClaim)>,
     pending: Mutex<usize>,
     settled: std::sync::Condvar,
 }
@@ -5015,7 +5797,7 @@ impl Drop for FinishOnDrop<'_> {
 impl SharedJitEngine {
     pub fn new(want_disasm: bool) -> Result<Self, JitCompileError> {
         let inner = Arc::new(Mutex::new(JitEngine::new(want_disasm)?));
-        let (queue, jobs) = std::sync::mpsc::channel::<(u32, Arc<CodeModule>)>();
+        let (queue, jobs) = std::sync::mpsc::channel::<(u32, Arc<CodeModule>, JitTierClaim)>();
         let compiles = Arc::new(BackgroundCompiles {
             queue,
             pending: Mutex::new(0),
@@ -5028,21 +5810,28 @@ impl SharedJitEngine {
         std::thread::Builder::new()
             .name("dream-jit".to_owned())
             .spawn(move || {
-                for (mod_id, module) in jobs {
+                for (mod_id, module, claim) in jobs {
                     let Some(state) = state.upgrade() else { break };
                     let _finished = FinishOnDrop(&state);
                     let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
-                    // A module the compiler refuses stays interpreted.
-                    let _ = eng.get_or_compile_module(mod_id, &module);
+                    // A unit the compiler refuses stays interpreted.
+                    match claim {
+                        JitTierClaim::WholeModule => {
+                            let _ = eng.get_or_compile_module(mod_id, &module);
+                        }
+                        JitTierClaim::Function(func_idx) => {
+                            let _ = eng.get_or_compile_func_module(mod_id, &module, func_idx);
+                        }
+                    }
                 }
             })
             .map_err(|e| JitCompileError::CodegenError(format!("spawn dream-jit: {e}")))?;
         Ok(Self { inner, compiles })
     }
 
-    /// Queues `mod_id` for the `dream-jit` thread; the caller has already won
-    /// the module's tier-up claim.
-    fn compile_in_background(&self, cs: &CodeServer, mod_id: u32) {
+    /// Queues `(mod_id, claim)` for the `dream-jit` thread; the caller has already won
+    /// the tier-up claim.
+    fn compile_in_background(&self, cs: &CodeServer, mod_id: u32, claim: JitTierClaim) {
         let Some(module) = cs.get_arc_by_id(mod_id) else {
             return;
         };
@@ -5054,7 +5843,7 @@ impl SharedJitEngine {
         if self
             .compiles
             .queue
-            .send((mod_id, Arc::clone(module)))
+            .send((mod_id, Arc::clone(module), claim))
             .is_err()
         {
             self.compiles.finish_one();
@@ -5137,19 +5926,14 @@ impl SharedJitEngine {
                         let Some(active_mod) = cs.get_by_id(active_mod_id) else {
                             return TurnOutcome::fault(FAULT_BAD_PC);
                         };
-                        if admits(active_mod) && active_mod.try_claim_cluster_tierup() {
-                            shared_c.compile_in_background(cs, active_mod_id);
+                        if let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc) {
+                            shared_c.compile_in_background(cs, active_mod_id, claim);
                         }
 
                         // A BIF call parked in the last turn resumes in the interpreter.
-                        let compiled_opt = if active_mod
-                            .module_rx_entry_ptr
-                            .load(core::sync::atomic::Ordering::Acquire)
-                            != 0
-                            && actor.parked_bif_mfa().is_none()
-                        {
+                        let compiled_opt = if actor.parked_bif_mfa().is_none() {
                             active_mod
-                                .jit_keepalive_ref()
+                                .jit_keepalive_for_pc(actor.hot.pc)
                                 .and_then(|any| any.downcast_ref::<CompiledModule>())
                         } else {
                             None
@@ -5203,10 +5987,7 @@ impl SharedJitEngine {
                                     turn_budget: reduction_budget,
                                     answering_for_rust_home: false,
                                 };
-                                let o = dreamvm_core_exec::interp::run_turn_with_kernel(
-                                    &mut env,
-                                    Some(&mut kctx),
-                                );
+                                let o = run_turn_with_kernel_osr(&mut env, Some(&mut kctx), true);
                                 let x_window = env.x_window;
                                 *terminate_self = kctx.terminate_self;
                                 beam.active_mod_id = active_id;
@@ -5225,13 +6006,27 @@ impl SharedJitEngine {
                                 _ => active_mod_id,
                             };
                             if let Some(post_mod) = cs.get_by_id(post_id)
-                                && admits(post_mod)
-                                && post_mod.try_claim_cluster_tierup()
+                                && let Some(claim) = post_mod.try_claim_tierup(actor.hot.pc)
                             {
-                                shared_c.compile_in_background(cs, post_id);
+                                shared_c.compile_in_background(cs, post_id, claim);
                             }
-                            if admits(active_mod) && active_mod.try_claim_cluster_tierup() {
-                                shared_c.compile_in_background(cs, active_mod_id);
+                            if let Some(claim) = active_mod.try_claim_tierup(actor.hot.pc) {
+                                shared_c.compile_in_background(cs, active_mod_id, claim);
+                            }
+                            // Mid-turn OSR: if a loop backedge yielded with remaining reds
+                            // because native RX code for `(post_id, pc)` is now published,
+                            // switch immediately into native execution on this turn.
+                            if out == TurnOutcome::YIELD
+                                && actor.hot.reds > 0
+                                && terminate_self.is_none()
+                                && actor.parked_bif_mfa().is_none()
+                                && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
+                                    == 0
+                                && cs
+                                    .get_by_id(post_id)
+                                    .is_some_and(|m| m.jit_keepalive_for_pc(actor.hot.pc).is_some())
+                            {
+                                continue;
                             }
                             return out;
                         };
