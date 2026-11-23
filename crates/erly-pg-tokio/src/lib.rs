@@ -8,7 +8,7 @@
 //!
 //! ```no_run
 //! use erly_pg_tokio::{
-//!     PgClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole, PgClient, default_scope,
 //! };
 //! use erly_symbols::NodeName;
 //!
@@ -25,7 +25,7 @@
 //!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).await?;
 //!
-//! let scope = erly_pg::default_scope();
+//! let scope = default_scope();
 //! let groups = client.which_groups(scope.clone()).await?;
 //! for g in &groups {
 //!     let members = client.get_local_members(scope.clone(), g.clone()).await?;
@@ -107,12 +107,10 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 // adding `erly-rpc` as a direct dep.
 pub use erly_rpc::SpawnNotNegotiated;
 
-// Re-export the sans-io sibling's typed shapes so tokio-client callers
-// do not need a second dep just to name `PgError` or `LeaveOutcome`. The
-// codec's `encode_*` / `parse_*` functions and the `default_scope()`
-// helper are not forwarded: reaching for them means taking the `erly-pg`
-// dependency deliberately.
-pub use erly_pg::{LeaveOutcome, PgError, TermDescription};
+// Re-export the sans-io sibling's typed shapes and `default_scope()` helper
+// so tokio-client callers do not need a second dep to name `PgError`,
+// `LeaveOutcome`, or the default scope atom.
+pub use erly_pg::{LeaveOutcome, PgError, TermDescription, default_scope};
 
 // Re-export dist / connection types callers compose with, matching the
 // blocking sibling's pattern.

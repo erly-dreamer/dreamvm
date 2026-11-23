@@ -11,8 +11,7 @@ use erly_etf::{Term, decode_term, decode_term_resolving_cache_refs, describe_ter
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::atom_cache::{
-    AtomCache, AtomCacheStats, collect_atoms, decode_dist_header, encode_dist_header_into,
-    encode_term_with_refs_into,
+    AtomCache, AtomCacheStats, decode_dist_header_into, encode_outbound_message_into,
 };
 use crate::message::{
     AltactTarget, MonitorTarget, SpawnOptList, SpawnOption, SpawnReplyFlags, SpawnResult,
@@ -645,7 +644,7 @@ impl Connection {
                                         // leaving the slot vacant.
                                         FragOutcome::Decode {
                                             body: payload,
-                                            attab,
+                                            attab: attab.to_vec(),
                                         }
                                     } else {
                                         // frag_id == N > 1: buffer and await
@@ -654,7 +653,7 @@ impl Connection {
                                             seq_id,
                                             FragmentBuffer {
                                                 body: payload,
-                                                attab,
+                                                attab: attab.to_vec(),
                                                 expected_frag_id: frag_id - 1,
                                             },
                                         );
@@ -814,29 +813,11 @@ impl Connection {
         }
 
         let out = if let Some(ref mut cache) = self.atom_cache {
-            // Atom-cache path: collect atoms from control + payload, build
-            // the distribution header, encode the body with ATOM_CACHE_REF.
-
-            let mut atoms: Vec<Atom> = Vec::new();
-            collect_atoms(&control_tuple, &mut atoms);
-            if let Some(ref p) = payload {
-                collect_atoms(p, &mut atoms);
-            }
-
-            // Reserve the frame-length prefix and append the distribution
-            // header plus both terms into the same output allocation.
-            // encode_dist_header_into may deduplicate and cap at 255 entries.
+            // Atom-cache path: collect unique atoms from control + payload,
+            // emit the distribution header, and encode the body with O(1)
+            // ATOM_CACHE_REF substitution using `cache`'s reusable tables.
             let mut out = vec![0; 4];
-            let attab = encode_dist_header_into(atoms, cache, &mut out);
-
-            // Encode body with ATOM_CACHE_REF substitutions.
-            // Per OTP external.c:500 the wire format is:
-            //   VERSION_MAGIC, DIST_HEADER, ..., CtrlTerm [, MsgTerm]
-            // The CtrlTerm and MsgTerm are NOT preceded by a VERSION_MAGIC byte.
-            encode_term_with_refs_into(&control_tuple, &attab, &mut out);
-            if let Some(ref payload) = payload {
-                encode_term_with_refs_into(payload, &attab, &mut out);
-            }
+            encode_outbound_message_into(&control_tuple, payload.as_ref(), cache, &mut out);
 
             // Fragment if negotiated and body exceeds the threshold.
             //
@@ -1097,10 +1078,10 @@ impl Connection {
 /// `hdr_body` points at the N byte (first byte of the atom-cache header
 /// section, i.e. everything after the `'D'` tag byte in the frame).
 /// Returns `(payload_start, attab)` on success.
-fn parse_dist_header_body<'a>(
+fn parse_dist_header_body<'a, 'c>(
     hdr_body: &'a [u8],
-    cache: Option<&mut AtomCache>,
-) -> Result<(&'a [u8], Vec<erly_symbols::Atom>), DistError> {
+    cache: Option<&'c mut AtomCache>,
+) -> Result<(&'a [u8], &'c [erly_symbols::Atom]), DistError> {
     if hdr_body.is_empty() {
         return Err(DistError::BadFraming {
             reason: "distribution header body is empty (missing N byte)",
@@ -1109,7 +1090,7 @@ fn parse_dist_header_body<'a>(
     let n = hdr_body[0] as usize;
     if n == 0 {
         // Zero-entry: body starts immediately after the N byte.
-        return Ok((&hdr_body[1..], Vec::new()));
+        return Ok((&hdr_body[1..], &[]));
     }
     // Non-zero atoms require the cache.
     let cache = match cache {
@@ -1121,7 +1102,7 @@ fn parse_dist_header_body<'a>(
         }
     };
     let (attab_atoms, consumed) =
-        decode_dist_header(hdr_body, cache).map_err(|e| DistError::AtomCache { source: e })?;
+        decode_dist_header_into(hdr_body, cache).map_err(|e| DistError::AtomCache { source: e })?;
     let rest = &hdr_body[consumed..];
     Ok((rest, attab_atoms))
 }
@@ -1198,11 +1179,11 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
     // follow the distribution header."  This applies to the native OTP 'D'
     // path (`ETF_VERSION + TAG_DIST_HEADER`).  The 'p' pass-through path and
     // the legacy bare-131 path both retain the version byte.
-    let (payload_start, attab, has_version_prefix): (&[u8], Vec<erly_symbols::Atom>, bool) =
+    let (payload_start, attab, has_version_prefix): (&[u8], &[erly_symbols::Atom], bool) =
         match body[0] {
             TAG_PASSTHROUGH => {
                 // 'p' legacy pass-through: skip the tag; body[1] is the 131 prefix.
-                (&body[1..], Vec::new(), true)
+                (&body[1..], &[], true)
             }
             ETF_VERSION if body.len() >= 2 && body[1] == TAG_DIST_HEADER => {
                 // OTP's native atom-cache format: [131, 'D', N, flags, refs, terms...].
@@ -1221,7 +1202,7 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
                 }
                 let n = body[1] as usize;
                 if n == 0 {
-                    (&body[2..], Vec::new(), false)
+                    (&body[2..], &[], false)
                 } else {
                     // Non-zero atoms in legacy D0 style: route through normal path.
                     let (rest, tab) = parse_dist_header_body(&body[1..], cache)?;
@@ -1309,7 +1290,7 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
     let (control_term, remainder) = if attab.is_empty() {
         decode_term(after_version).map_err(|e| DistError::EtfDecode { source: e })?
     } else {
-        decode_term_resolving_cache_refs(after_version, &attab)
+        decode_term_resolving_cache_refs(after_version, attab)
             .map_err(|e| DistError::EtfDecode { source: e })?
     };
 
@@ -1332,7 +1313,7 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
     let op = extract_op_u8(&elements[0])?;
 
     // Dispatch on opcode, passing attab and version-prefix flag for payload resolution.
-    dispatch_op(op, elements, remainder, &attab, has_version_prefix)
+    dispatch_op(op, elements, remainder, attab, has_version_prefix)
 }
 
 /// Extract an opcode byte from a Term that should be a small integer.

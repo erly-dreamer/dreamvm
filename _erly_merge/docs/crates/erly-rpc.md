@@ -140,6 +140,11 @@ pub use erly_symbols::{Atom, NodeName, Pid, Ref};
   the caller feeds it directly to `Rpc::call(env.module, env.function,
   env.args)`. Defined here so the type is identical across crates with
   no conversion overhead (ADR 0011 consolidation-sweep discipline).
+- `pub trait RpcCall { type Output; type Error; fn into_envelope(self) -> RpcEnvelope; fn decode_reply(reply: Term, label: &'static str) -> Result<Self::Output, Self::Error>; }`
+  and `pub trait RpcCast { fn into_envelope(self) -> RpcEnvelope; }`
+  -- typed request/cast traits implemented by BIF-codec request structs so
+  `BlockingClient::call` and `AsyncClient::call` drive encode + round-trip +
+  decode uniformly across sync and async runtimes.
 - `pub fn is_badrpc(term: &Term) -> Option<&Term>`
   -- the canonical `{badrpc, Reason}` detector. Returns `Some(reason)`
   when `term` is a 2-tuple whose first element is the atom `badrpc`;

@@ -133,6 +133,7 @@ pub use error::{ClosedReason, DriveError, TryRpcCastError};
 pub use erly_erldist::AsyncAdapter;
 pub use erly_etf::Term;
 pub use erly_rpc::{
-    ErpcOptions, ErpcReply, PendingId, Rpc, RpcEnvelope, SpawnNotNegotiated, Status,
+    ErpcOptions, ErpcReply, PendingId, Rpc, RpcCall, RpcCast, RpcEnvelope, SpawnNotNegotiated,
+    Status,
 };
 pub use erly_symbols::Atom;

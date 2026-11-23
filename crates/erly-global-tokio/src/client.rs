@@ -5,16 +5,11 @@ use std::time::Duration;
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_global::{
-    LockId, LockRetries, encode_del_lock_call, encode_del_lock_nodes_call, encode_disconnect_call,
-    encode_info_call, encode_re_register_name_call, encode_register_name_call,
-    encode_registered_names_call, encode_set_lock_call, encode_set_lock_nodes_call,
-    encode_set_lock_retries_call, encode_sync_call, encode_sync_nodes_call,
-    encode_unregister_name_call, encode_whereis_name_call, parse_del_lock_reply,
-    parse_disconnect_reply, parse_info_reply, parse_re_register_name_reply,
-    parse_register_name_reply, parse_registered_names_reply, parse_set_lock_reply,
-    parse_sync_reply, parse_unregister_name_reply, parse_whereis_name_reply,
+    DelLock, DelLockNodes, Disconnect, GlobalError, Info, LockId, LockRetries, ReRegisterName,
+    RegisterName, RegisteredNames, SetLock, SetLockNodes, SetLockRetries, Sync, SyncNodes,
+    UnregisterName, WhereisName,
 };
-use erly_rpc::{LocalCaller, Rpc};
+use erly_rpc::{LocalCaller, Rpc, RpcCall};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{NodeName, Pid};
 
@@ -106,6 +101,13 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
         self.0.shutdown().await
     }
 
+    async fn execute<C>(&self, call: C) -> Result<C::Output, GlobalClientError>
+    where
+        C: RpcCall<Error = GlobalError>,
+    {
+        self.0.call(call).await
+    }
+
     // ----- registered_names -----
 
     /// Query `global:registered_names()`.
@@ -118,8 +120,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::registered_names/0` spec,
     /// lines 531-535.
     pub async fn registered_names(&self) -> Result<Vec<Term>, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_registered_names_call()).await?;
-        parse_registered_names_reply(reply, "global:registered_names").map_err(Into::into)
+        self.execute(RegisteredNames).await
     }
 
     // ----- whereis_name -----
@@ -135,8 +136,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::whereis_name/1` spec,
     /// lines 380-383.
     pub async fn whereis_name(&self, name: Term) -> Result<Option<Pid>, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_whereis_name_call(name)).await?;
-        parse_whereis_name_reply(reply, "global:whereis_name").map_err(Into::into)
+        self.execute(WhereisName { name }).await
     }
 
     // ----- register_name -----
@@ -151,8 +151,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::register_name/2` spec,
     /// lines 399-402.
     pub async fn register_name(&self, name: Term, pid: Pid) -> Result<bool, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_register_name_call(name, pid)).await?;
-        parse_register_name_reply(reply, "global:register_name").map_err(Into::into)
+        self.execute(RegisterName { name, pid }).await
     }
 
     // ----- unregister_name -----
@@ -165,8 +164,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::unregister_name/1` spec,
     /// lines 485-486.
     pub async fn unregister_name(&self, name: Term) -> Result<(), GlobalClientError> {
-        let reply = self.0.run_rpc(encode_unregister_name_call(name)).await?;
-        parse_unregister_name_reply(reply, "global:unregister_name").map_err(Into::into)
+        self.execute(UnregisterName { name }).await
     }
 
     // ----- re_register_name -----
@@ -180,11 +178,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::re_register_name/2` spec,
     /// lines 503-506.
     pub async fn re_register_name(&self, name: Term, pid: Pid) -> Result<(), GlobalClientError> {
-        let reply = self
-            .0
-            .run_rpc(encode_re_register_name_call(name, pid))
-            .await?;
-        parse_re_register_name_reply(reply, "global:re_register_name").map_err(Into::into)
+        self.execute(ReRegisterName { name, pid }).await
     }
 
     // ----- set_lock -----
@@ -203,8 +197,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::set_lock/1` spec,
     /// lines 580-582.
     pub async fn set_lock(&self, id: LockId) -> Result<bool, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_set_lock_call(id)).await?;
-        parse_set_lock_reply(reply, "global:set_lock/1").map_err(Into::into)
+        self.execute(SetLock { id }).await
     }
 
     /// Call `global:set_lock(Id, Nodes)` (arity 2: explicit node set).
@@ -219,11 +212,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
         id: LockId,
         nodes: Vec<NodeName>,
     ) -> Result<bool, GlobalClientError> {
-        let reply = self
-            .0
-            .run_rpc(encode_set_lock_nodes_call(id, nodes))
-            .await?;
-        parse_set_lock_reply(reply, "global:set_lock/2").map_err(Into::into)
+        self.execute(SetLockNodes { id, nodes }).await
     }
 
     /// Call `global:set_lock(Id, Nodes, Retries)`.
@@ -241,11 +230,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
         nodes: Vec<NodeName>,
         retries: LockRetries,
     ) -> Result<bool, GlobalClientError> {
-        let reply = self
-            .0
-            .run_rpc(encode_set_lock_retries_call(id, nodes, retries))
-            .await?;
-        parse_set_lock_reply(reply, "global:set_lock/3").map_err(Into::into)
+        self.execute(SetLockRetries { id, nodes, retries }).await
     }
 
     // ----- del_lock -----
@@ -258,8 +243,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::del_lock/1` spec,
     /// lines 652-653.
     pub async fn del_lock(&self, id: LockId) -> Result<(), GlobalClientError> {
-        let reply = self.0.run_rpc(encode_del_lock_call(id)).await?;
-        parse_del_lock_reply(reply, "global:del_lock/1").map_err(Into::into)
+        self.execute(DelLock { id }).await
     }
 
     /// Call `global:del_lock(Id, Nodes)` (arity 2: explicit node set).
@@ -271,11 +255,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
         id: LockId,
         nodes: Vec<NodeName>,
     ) -> Result<(), GlobalClientError> {
-        let reply = self
-            .0
-            .run_rpc(encode_del_lock_nodes_call(id, nodes))
-            .await?;
-        parse_del_lock_reply(reply, "global:del_lock/2").map_err(Into::into)
+        self.execute(DelLockNodes { id, nodes }).await
     }
 
     // ----- sync -----
@@ -286,8 +266,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     /// OTP returns `ok` after synchronization or `{error, Reason}` when
     /// its `global_groups` configuration is invalid.
     pub async fn sync(&self) -> Result<(), GlobalClientError> {
-        let reply = self.0.run_rpc(encode_sync_call()).await?;
-        parse_sync_reply(reply, "global:sync/0").map_err(Into::into)
+        self.execute(Sync).await
     }
 
     /// Synchronize the connected node's global name table with `nodes`
@@ -295,8 +274,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     ///
     /// An empty vector is encoded as the empty Erlang list.
     pub async fn sync_nodes(&self, nodes: Vec<NodeName>) -> Result<(), GlobalClientError> {
-        let reply = self.0.run_rpc(encode_sync_nodes_call(nodes)).await?;
-        parse_sync_reply(reply, "global:sync/1").map_err(Into::into)
+        self.execute(SyncNodes { nodes }).await
     }
 
     /// Disconnect every node currently known to the peer's `global`
@@ -304,8 +282,7 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     ///
     /// Returns the nodes from which OTP attempted to disconnect.
     pub async fn disconnect(&self) -> Result<Vec<NodeName>, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_disconnect_call()).await?;
-        parse_disconnect_reply(reply, "global:disconnect/0").map_err(Into::into)
+        self.execute(Disconnect).await
     }
 
     /// Return the undocumented internal state from `global:info/0`.
@@ -313,7 +290,6 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     /// OTP exposes its private `#state{}` record here. The result remains
     /// an opaque [`Term`] because that record is not a public contract.
     pub async fn info(&self) -> Result<Term, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_info_call()).await?;
-        parse_info_reply(reply, "global:info/0").map_err(Into::into)
+        self.execute(Info).await
     }
 }

@@ -127,7 +127,7 @@ mod helpers;
 mod identity;
 mod state;
 
-pub use envelope::RpcEnvelope;
+pub use envelope::{RpcCall, RpcCast, RpcEnvelope};
 pub use error::SpawnNotNegotiated;
 pub use helpers::{is_badrpc, take_badrpc_reason};
 pub use identity::{LocalCaller, ZeroCreation};

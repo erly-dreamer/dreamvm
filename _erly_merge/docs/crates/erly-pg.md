@@ -132,6 +132,13 @@ pub fn parse_leave_reply(
 // The default-scope atom. `Atom::from_utf8("pg")` is the
 // statically-known scope name; this helper centralises it.
 pub fn default_scope() -> Atom;
+
+// Typed RpcCall request structs (implementing `erly_rpc::RpcCall`).
+pub struct WhichGroups { pub scope: Atom }
+pub struct GetMembers { pub scope: Atom, pub group: Term }
+pub struct GetLocalMembers { pub scope: Atom, pub group: Term }
+pub struct Join<I> { pub scope: Atom, pub group: Term, pub pids: I }
+pub struct Leave<I> { pub scope: Atom, pub group: Term, pub pids: I }
 ```
 
 ### Group representation

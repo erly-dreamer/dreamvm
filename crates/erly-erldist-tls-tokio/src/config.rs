@@ -724,6 +724,194 @@ pub fn tls_server_config_server_auth_from_pem_files(
     })
 }
 
+/// How a node verifies peer certificates on TLS distribution links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerVerifyMode {
+    /// Mutual TLS (`verify_peer` + `fail_if_no_peer_cert` on both sides).
+    MutualAuth,
+    /// One-way TLS: initiator verifies the acceptor's server certificate; the
+    /// acceptor does not require a client certificate.
+    ServerAuth,
+}
+
+/// Unified PEM-file TLS configuration for both initiator ([`TlsConfig`]) and
+/// acceptor ([`TlsServerConfig`]) sides of a clustered node, with default-on
+/// X.509 CN/SAN node-name pinning ([`crate::cn_san_verifier`]).
+#[derive(Debug, Clone)]
+pub struct DistTlsConfig {
+    mode: PeerVerifyMode,
+    cert_pem: std::path::PathBuf,
+    key_pem: std::path::PathBuf,
+    ca_pem: std::path::PathBuf,
+    node_name_pin: bool,
+}
+
+impl DistTlsConfig {
+    /// Mutual-TLS configuration: both initiator and acceptor present
+    /// `cert_pem`/`key_pem` and verify peers against `ca_pem`, with CN/SAN
+    /// node-name pinning enabled by default.
+    #[must_use]
+    pub fn mutual_auth(
+        cert_pem: impl Into<std::path::PathBuf>,
+        key_pem: impl Into<std::path::PathBuf>,
+        ca_pem: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            mode: PeerVerifyMode::MutualAuth,
+            cert_pem: cert_pem.into(),
+            key_pem: key_pem.into(),
+            ca_pem: ca_pem.into(),
+            node_name_pin: true,
+        }
+    }
+
+    /// One-way server-auth TLS configuration: the acceptor presents
+    /// `cert_pem`/`key_pem` and the initiator verifies it against `ca_pem`,
+    /// with CN/SAN node-name pinning enabled by default.
+    #[must_use]
+    pub fn server_auth(
+        cert_pem: impl Into<std::path::PathBuf>,
+        key_pem: impl Into<std::path::PathBuf>,
+        ca_pem: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            mode: PeerVerifyMode::ServerAuth,
+            cert_pem: cert_pem.into(),
+            key_pem: key_pem.into(),
+            ca_pem: ca_pem.into(),
+            node_name_pin: true,
+        }
+    }
+
+    /// Enable or disable post-chain CN/SAN-to-node-name pinning (default: `true`).
+    #[must_use]
+    pub fn with_node_name_pin(mut self, enabled: bool) -> Self {
+        self.node_name_pin = enabled;
+        self
+    }
+
+    /// Configured peer-verification posture.
+    #[must_use]
+    pub fn mode(&self) -> PeerVerifyMode {
+        self.mode
+    }
+
+    /// Whether CN/SAN-to-node-name pinning is enabled.
+    #[must_use]
+    pub fn node_name_pin(&self) -> bool {
+        self.node_name_pin
+    }
+
+    /// Path to this node's certificate chain PEM file.
+    #[must_use]
+    pub fn cert_pem(&self) -> &Path {
+        &self.cert_pem
+    }
+
+    /// Path to this node's private key PEM file.
+    #[must_use]
+    pub fn key_pem(&self) -> &Path {
+        &self.key_pem
+    }
+
+    /// Path to the trust-anchor CA bundle PEM file.
+    #[must_use]
+    pub fn ca_pem(&self) -> &Path {
+        &self.ca_pem
+    }
+
+    fn versions() -> Vec<&'static rustls::SupportedProtocolVersion> {
+        vec![&rustls::version::TLS13, &rustls::version::TLS12]
+    }
+
+    /// Load PEM files and build the initiator [`TlsConfig`] (preferring TLS 1.3
+    /// with TLS 1.2 fallback).
+    pub fn build_client(&self) -> Result<TlsConfig, ConfigError> {
+        ensure_ring_crypto_provider();
+        let additional_verifier: Option<Arc<dyn ServerCertVerifier>> = if self.node_name_pin {
+            Some(Arc::new(crate::cn_san_verifier::ServerSidePinVerifier))
+        } else {
+            None
+        };
+        let root_store = Arc::new(load_ca_store(&self.ca_pem)?);
+        let mode = match self.mode {
+            PeerVerifyMode::ServerAuth => TlsClientMode::ServerAuth {
+                root_store,
+                additional_verifier,
+            },
+            PeerVerifyMode::MutualAuth => TlsClientMode::MutualAuth {
+                root_store,
+                client_cert_chain: load_cert_chain(&self.cert_pem)?,
+                client_private_key: load_private_key(&self.key_pem)?,
+                additional_verifier,
+            },
+        };
+        Ok(TlsConfig {
+            mode,
+            server_name_override: None,
+            allowed_versions: Self::versions(),
+            require_ocsp_staple: false,
+        })
+    }
+
+    /// Load PEM files and build the acceptor [`TlsServerConfig`] (preferring
+    /// TLS 1.3 with TLS 1.2 fallback).
+    pub fn build_server(&self) -> Result<TlsServerConfig, ConfigError> {
+        ensure_ring_crypto_provider();
+        let mode = match self.mode {
+            PeerVerifyMode::ServerAuth => TlsServerMode::ServerAuth,
+            PeerVerifyMode::MutualAuth => TlsServerMode::MutualAuth {
+                client_cert_store: Arc::new(load_ca_store(&self.ca_pem)?),
+                client_cert_verifier: Arc::new(crate::cn_san_verifier::ClientSidePinVerifier::new(
+                    self.node_name_pin,
+                )),
+            },
+        };
+        Ok(TlsServerConfig {
+            mode,
+            server_cert_chain: load_cert_chain(&self.cert_pem)?,
+            server_private_key: load_private_key(&self.key_pem)?,
+            allowed_versions: Self::versions(),
+            ocsp_response: None,
+        })
+    }
+
+    /// Build a ready-to-connect [`rustls::ClientConfig`] bound to `peer_node`
+    /// (including [`crate::cn_san_verifier::ServerSidePinVerifier`] when
+    /// `node_name_pin` is enabled).
+    pub fn build_rustls_client_config(
+        &self,
+        peer_node: NodeName,
+    ) -> Result<Arc<rustls::ClientConfig>, crate::error::TlsDistTokioError> {
+        let tls = self
+            .build_client()
+            .map_err(crate::error::TlsDistTokioError::TlsConfiguration)?;
+        build_client_config(&tls, peer_node).map(Arc::new)
+    }
+
+    /// Build a ready-to-accept [`rustls::ServerConfig`].
+    ///
+    /// Note: when `mode` is [`PeerVerifyMode::MutualAuth`] and `node_name_pin`
+    /// is `true`, callers driving raw `TlsAcceptor` streams outside
+    /// [`crate::TlsDistListener`] must also call
+    /// [`crate::verify_node_name_pin`] on the peer's leaf certificate once the
+    /// distribution handshake reveals `peer_node`.
+    pub fn build_rustls_server_config(
+        &self,
+    ) -> Result<Arc<rustls::ServerConfig>, crate::error::TlsDistTokioError> {
+        let tls = self
+            .build_server()
+            .map_err(crate::error::TlsDistTokioError::TlsConfiguration)?;
+        build_server_config(tls).map(Arc::new)
+    }
+}
+
+fn ensure_ring_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------

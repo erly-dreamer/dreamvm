@@ -4,12 +4,8 @@ use std::time::Duration;
 
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
-use erly_pg::{
-    LeaveOutcome, encode_get_local_members_call, encode_get_members_call, encode_join_call,
-    encode_leave_call, encode_which_groups_call, parse_get_local_members_reply,
-    parse_get_members_reply, parse_join_reply, parse_leave_reply, parse_which_groups_reply,
-};
-use erly_rpc::{LocalCaller, Rpc};
+use erly_pg::{GetLocalMembers, GetMembers, Join, Leave, LeaveOutcome, PgError, WhichGroups};
+use erly_rpc::{LocalCaller, Rpc, RpcCall};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName, Pid};
 
@@ -94,6 +90,13 @@ impl<A: AsyncAdapter + Send + 'static> PgClient<A> {
         self.0.shutdown().await
     }
 
+    async fn execute<C>(&self, call: C) -> Result<C::Output, PgClientError>
+    where
+        C: RpcCall<Error = PgError>,
+    {
+        self.0.call(call).await
+    }
+
     // ----- which_groups -----
 
     /// Query `pg:which_groups(Scope)`.
@@ -116,8 +119,7 @@ impl<A: AsyncAdapter + Send + 'static> PgClient<A> {
     /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec at line 411
     /// and implementation at lines 412-413.
     pub async fn which_groups(&self, scope: Atom) -> Result<Vec<Term>, PgClientError> {
-        let reply = self.0.run_rpc(encode_which_groups_call(scope)).await?;
-        parse_which_groups_reply(reply, "pg:which_groups").map_err(Into::into)
+        self.execute(WhichGroups { scope }).await
     }
 
     // ----- get_members -----
@@ -132,11 +134,7 @@ impl<A: AsyncAdapter + Send + 'static> PgClient<A> {
     ///
     /// Reference: `lib/kernel/src/pg.erl::get_members/2` spec, lines 357-375.
     pub async fn get_members(&self, scope: Atom, group: Term) -> Result<Vec<Pid>, PgClientError> {
-        let reply = self
-            .0
-            .run_rpc(encode_get_members_call(scope, group))
-            .await?;
-        parse_get_members_reply(reply, "pg:get_members").map_err(Into::into)
+        self.execute(GetMembers { scope, group }).await
     }
 
     // ----- get_local_members -----
@@ -155,11 +153,7 @@ impl<A: AsyncAdapter + Send + 'static> PgClient<A> {
         scope: Atom,
         group: Term,
     ) -> Result<Vec<Pid>, PgClientError> {
-        let reply = self
-            .0
-            .run_rpc(encode_get_local_members_call(scope, group))
-            .await?;
-        parse_get_local_members_reply(reply, "pg:get_local_members").map_err(Into::into)
+        self.execute(GetLocalMembers { scope, group }).await
     }
 
     // ----- join -----
@@ -180,8 +174,7 @@ impl<A: AsyncAdapter + Send + 'static> PgClient<A> {
     where
         I: IntoIterator<Item = Pid>,
     {
-        let reply = self.0.run_rpc(encode_join_call(scope, group, pids)).await?;
-        parse_join_reply(reply, "pg:join/3").map_err(Into::into)
+        self.execute(Join { scope, group, pids }).await
     }
 
     // ----- leave -----
@@ -206,10 +199,6 @@ impl<A: AsyncAdapter + Send + 'static> PgClient<A> {
     where
         I: IntoIterator<Item = Pid>,
     {
-        let reply = self
-            .0
-            .run_rpc(encode_leave_call(scope, group, pids))
-            .await?;
-        parse_leave_reply(reply, "pg:leave/3").map_err(Into::into)
+        self.execute(Leave { scope, group, pids }).await
     }
 }

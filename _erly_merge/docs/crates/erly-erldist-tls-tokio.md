@@ -290,7 +290,15 @@ pub async fn bind_without_epmd(
     options: TlsAcceptOptions,
 ) -> Result<TlsDistListenerNoEpmd, TlsDistTokioError>;
 
-/// TLS configuration helpers (PEM-file constructors).
+/// TLS configuration helpers (PEM-file constructors and node-name pinning).
+pub enum PeerVerifyMode { MutualAuth, ServerAuth }
+pub struct DistTlsConfig { /* PEM paths + PeerVerifyMode + node_name_pin */ }
+pub struct ClientSidePinVerifier { pub pin_enabled: bool }
+pub struct ServerSidePinVerifier;
+pub fn verify_node_name_pin(
+    cert: &rustls_pki_types::CertificateDer<'_>,
+    node: &NodeName,
+) -> Result<(), VerifyError>;
 pub fn tls_config_server_auth_from_pem_files(ca_pem: &Path) -> Result<TlsConfig, ConfigError>;
 pub fn tls_config_mutual_auth_from_pem_files(ca_pem: &Path, cert_pem: &Path, key_pem: &Path)
     -> Result<TlsConfig, ConfigError>;
@@ -680,6 +688,7 @@ tokio crate.
 - `rustls` (workspace standard)
 - `tokio-rustls`
 - `rustls-pki-types`
+- `x509-parser`
 - `tokio`
 - `thiserror`
 

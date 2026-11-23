@@ -77,6 +77,24 @@ impl Default for SeenBitset {
     }
 }
 
+/// Unassigned sentinel in [`AtomCache`]'s `2048`-slot `cix -> tix` table
+/// (`MAX_ENTRIES_PER_MSG` is `255`, so valid `tix` indices are `0..255`).
+const UNASSIGNED_TIX: u8 = u8::MAX;
+
+/// Power-of-two open-addressing capacity (`> 2 * MAX_ENTRIES_PER_MSG`) used to
+/// deduplicate per-message atoms on the stack with zero heap allocations.
+const DEDUP_TABLE_CAP: usize = 512;
+
+#[inline]
+fn fnv1a_u64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
 /// Compute the initial cache slot for an atom given its UTF-8 name bytes.
 ///
 /// This mirrors OTP's `atom2cix`:
@@ -96,13 +114,7 @@ impl Default for SeenBitset {
 /// from the bytes it receives -- not from re-hashing.  An OTP peer and our
 /// encoder will place the same atom at different slots, and that is fine.
 pub fn prime_2039_hash(name_bytes: &[u8]) -> usize {
-    // FNV-1a hash, then reduce mod 2039.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in name_bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    (h as usize) % HASH_MOD
+    (fnv1a_u64(name_bytes) as usize) % HASH_MOD
 }
 
 /// Per-connection bidirectional atom cache.
@@ -110,6 +122,8 @@ pub fn prime_2039_hash(name_bytes: &[u8]) -> usize {
 /// Tracks the outbound cache (atoms we have taught the peer) and the inbound
 /// cache (atoms the peer has taught us) independently, matching the
 /// `erts_atom_cache`'s `out_arr` / `in_arr` layout in `external.h:102-107`.
+/// Also owns reusable per-message `tix` and scratch tables so steady-state
+/// header and body packing allocate zero heap collections per message.
 #[derive(Debug)]
 pub struct AtomCache {
     /// Inbound table: index = cache slot, value = atom the peer taught us.
@@ -118,6 +132,17 @@ pub struct AtomCache {
     /// Outbound table: index = cache slot, value = atom we taught the peer.
     /// `None` means we have not populated this slot yet.
     out_arr: Box<[Option<Atom>; CACHE_SIZE]>,
+    /// Reusable `cix -> tix` lookup table (`UNASSIGNED_TIX` when absent),
+    /// reset in `O(dirty_len)` between outbound messages.
+    tix_by_cix: Box<[u8; CACHE_SIZE]>,
+    dirty_cix: [u16; MAX_ENTRIES_PER_MSG],
+    dirty_len: u8,
+    /// Reusable per-message outbound unique-atom scratch (`<= 255` entries).
+    scratch_atoms: Vec<Atom>,
+    /// Reusable per-message outbound `tix -> Atom` table (`<= 255` entries).
+    out_attab: Vec<Atom>,
+    /// Reusable per-message inbound `tix -> Atom` table (`<= 255` entries).
+    in_attab: Vec<Atom>,
 
     // Observability counters.
     pub(crate) inbound_hits: u64,
@@ -128,9 +153,6 @@ pub struct AtomCache {
 
 impl Default for AtomCache {
     fn default() -> Self {
-        // Atom is Clone but not Copy, so we cannot use a const array literal.
-        // vec![None; CACHE_SIZE] uses Clone, into_boxed_slice + try_into
-        // yields the fixed-size boxed array we want.
         let none_array = || -> Box<[Option<Atom>; CACHE_SIZE]> {
             vec![None; CACHE_SIZE]
                 .into_boxed_slice()
@@ -140,6 +162,12 @@ impl Default for AtomCache {
         Self {
             in_arr: none_array(),
             out_arr: none_array(),
+            tix_by_cix: Box::new([UNASSIGNED_TIX; CACHE_SIZE]),
+            dirty_cix: [0; MAX_ENTRIES_PER_MSG],
+            dirty_len: 0,
+            scratch_atoms: Vec::with_capacity(MAX_ENTRIES_PER_MSG),
+            out_attab: Vec::with_capacity(MAX_ENTRIES_PER_MSG),
+            in_attab: Vec::with_capacity(MAX_ENTRIES_PER_MSG),
             inbound_hits: 0,
             inbound_misses: 0,
             outbound_hits: 0,
@@ -398,105 +426,155 @@ impl std::error::Error for AtomCacheError {}
 /// atom's slot in a per-message `cix[]` array using the per-slot `iix` field
 /// as a claimed sentinel; the second atom hitting the same slot finds `iix >= 0`
 /// and is silently skipped.
+#[cfg(test)]
 pub fn encode_dist_header_into(
-    atoms: Vec<Atom>,
+    mut atoms: Vec<Atom>,
     cache: &mut AtomCache,
     out: &mut Vec<u8>,
 ) -> Vec<Atom> {
-    // Deduplicate while preserving the first-seen order.  OTP assigns tix by
-    // insertion order, so we must be deterministic.
-    let mut seen: std::collections::HashSet<Atom> = std::collections::HashSet::new();
-    let mut ordered: Vec<Atom> = Vec::new();
-    for atom in atoms {
-        if seen.insert(atom.clone()) {
-            ordered.push(atom);
-            if ordered.len() == MAX_ENTRIES_PER_MSG {
+    dedup_atoms_in_place(&mut atoms);
+    let mut attab = Vec::with_capacity(atoms.len());
+    encode_ordered_atoms_header(&atoms, cache, &mut attab, out);
+    attab
+}
+
+/// Encode `control_tuple` and optional `payload` (preceded by a `'D'`
+/// distribution header) into `out` using `cache`'s reusable `tix` and scratch
+/// tables with zero per-message heap collection allocations.
+pub(crate) fn encode_outbound_message_into(
+    control_tuple: &erly_etf::Term,
+    payload: Option<&erly_etf::Term>,
+    cache: &mut AtomCache,
+    out: &mut Vec<u8>,
+) {
+    for &cix in &cache.dirty_cix[..usize::from(cache.dirty_len)] {
+        cache.tix_by_cix[usize::from(cix)] = UNASSIGNED_TIX;
+    }
+    cache.dirty_len = 0;
+    cache.scratch_atoms.clear();
+    cache.out_attab.clear();
+
+    let mut dedup_table = [u16::MAX; DEDUP_TABLE_CAP];
+    collect_atoms_capped(control_tuple, &mut cache.scratch_atoms, &mut dedup_table);
+    if let Some(payload_term) = payload {
+        collect_atoms_capped(payload_term, &mut cache.scratch_atoms, &mut dedup_table);
+    }
+
+    // Move `scratch_atoms` and `out_attab` out temporarily so `cache` can be
+    // mutated cleanly while retaining both buffers' heap capacities.
+    let scratch_atoms = std::mem::take(&mut cache.scratch_atoms);
+    let mut out_attab = std::mem::take(&mut cache.out_attab);
+    let cix_meta = encode_ordered_atoms_header(&scratch_atoms, cache, &mut out_attab, out);
+
+    for (tix, &(cix, _)) in cix_meta.iter().enumerate() {
+        cache.tix_by_cix[usize::from(cix)] = tix as u8;
+        cache.dirty_cix[tix] = cix;
+    }
+    cache.dirty_len = cix_meta.len() as u8;
+
+    CacheRefEncoder {
+        out,
+        attab: &out_attab,
+        tix_by_cix: &cache.tix_by_cix,
+        has_attab_collision: false,
+    }
+    .write_term(control_tuple);
+    if let Some(payload_term) = payload {
+        CacheRefEncoder {
+            out,
+            attab: &out_attab,
+            tix_by_cix: &cache.tix_by_cix,
+            has_attab_collision: false,
+        }
+        .write_term(payload_term);
+    }
+
+    cache.scratch_atoms = scratch_atoms;
+    cache.out_attab = out_attab;
+}
+
+#[cfg(test)]
+fn dedup_atoms_in_place(atoms: &mut Vec<Atom>) {
+    let mut table = [u16::MAX; DEDUP_TABLE_CAP];
+    let mut write = 0usize;
+    for read in 0..atoms.len() {
+        let mut slot = (fnv1a_u64(atoms[read].as_bytes()) as usize) & (DEDUP_TABLE_CAP - 1);
+        let mut duplicate = false;
+        while table[slot] != u16::MAX {
+            if atoms[usize::from(table[slot])] == atoms[read] {
+                duplicate = true;
+                break;
+            }
+            slot = (slot + 1) & (DEDUP_TABLE_CAP - 1);
+        }
+        if !duplicate {
+            if write != read {
+                atoms.swap(write, read);
+            }
+            table[slot] = write as u16;
+            write += 1;
+            if write == MAX_ENTRIES_PER_MSG {
                 break;
             }
         }
     }
+    atoms.truncate(write);
+}
 
-    // Classify each deduplicated atom:
-    //   Hit  { cix } -- already cached; emit as cached ref (is_new = false).
-    //   Miss { cix } -- slot empty; emit as new-entry ref (is_new = true) and teach.
-    //   Full         -- slot occupied by a different atom; skip the cache entirely.
-    //                   The atom is not in the header and not in attab; the body
-    //                   encoder falls back to encoding it in full.
-    // Only Hit and Miss atoms enter the header and the attab.
-    //
-    // Intra-batch collision: `teach_outbound` is deferred until after the loop,
-    // so two distinct atoms that hash to the same vacant slot both produce
-    // `Miss { cix }` from `lookup_outbound`.  The second one must NOT be pushed
-    // with is_new=true -- the decoder's `install_inbound` would raise
-    // `DuplicateNewEntry`.  We track which slots this batch has already claimed
-    // and downgrade a second Miss on the same slot to the Full path (skip cache,
-    // emit in full).  OTP's `insert_acache_map` (external.c:289) achieves the
-    // same effect via its `iix >= 0` guard on the per-message `cix[]` array.
-    let mut entries: Vec<(u16, bool, Atom)> = Vec::new();
-    let mut attab: Vec<Atom> = Vec::new();
+fn encode_ordered_atoms_header(
+    ordered: &[Atom],
+    cache: &mut AtomCache,
+    attab: &mut Vec<Atom>,
+    out: &mut Vec<u8>,
+) -> VecOrStackMeta {
+    let mut meta = [(0u16, false); MAX_ENTRIES_PER_MSG];
+    let mut meta_len = 0usize;
     let mut long_atoms = false;
     let mut claimed_cix = SeenBitset::new();
 
-    for atom in &ordered {
+    for atom in ordered {
         match cache.lookup_outbound(atom) {
             OutboundLookup::Hit { cix } => {
-                entries.push((cix, false, atom.clone()));
+                meta[meta_len] = (cix, false);
+                meta_len += 1;
                 attab.push(atom.clone());
             }
             OutboundLookup::Miss { cix } => {
                 if claimed_cix.test_and_set(cix as usize) {
-                    // Intra-batch collision: an earlier atom in this batch already
-                    // claims this slot.  Treat as Full -- skip cache; the body
-                    // encoder emits this atom in full.
                     continue;
                 }
                 if atom.as_bytes().len() > 255 {
                     long_atoms = true;
                 }
-                entries.push((cix, true, atom.clone()));
+                meta[meta_len] = (cix, true);
+                meta_len += 1;
                 attab.push(atom.clone());
             }
-            OutboundLookup::Full => {
-                // Collision: encode in full, do not touch the cache.
-            }
+            OutboundLookup::Full => {}
         }
     }
 
-    let n = entries.len() as u8; // 0..=255; may be less than ordered.len()
+    let entries = &meta[..meta_len];
+    let n = meta_len as u8;
     let flag_bytes = if n == 0 { 0 } else { (n as usize / 2) + 1 };
     let ref_data_len = entries
         .iter()
-        .map(|(_, is_new, atom)| {
+        .zip(attab.iter())
+        .map(|((_, is_new), atom)| {
             1 + usize::from(*is_new) * ((if long_atoms { 2 } else { 1 }) + atom.as_bytes().len())
         })
         .sum::<usize>();
     out.reserve(3 + flag_bytes + ref_data_len);
 
-    // Assemble the full header:
-    //   [0] VERSION_MAGIC (131)
-    //   [1] DIST_HEADER ('D' = 68)
-    //   [2] N (number of refs)
-    //   [3..3+flag_bytes] flag bytes (omitted when N = 0)
-    //   per-ref data (omitted when N = 0)
     out.push(131u8); // VERSION_MAGIC
     out.push(b'D'); // DIST_HEADER
     out.push(n);
 
     if n > 0 {
-        // Flag-byte field size: floor(N/2) + 1 bytes per OTP's macro:
-        //   ERTS_DIST_HDR_ATOM_CACHE_FLAG_BYTES(N) = ((N >> 1) & 0x7fffffff) + 1
-        //
-        // Build the flag bytes on the stack. The entry cap bounds this to
-        // 128 bytes, so the per-message header needs no flags allocation.
-        // Nibble for ref i lives at byte floor(i/2):
-        //   low nibble (i even, bit_shift = 0) or high nibble (i odd, bit_shift = 4).
-        //   nibble = NewCacheEntryFlag (bit 3) | upper_3_bits_of_cix (bits 0-2).
-        // LongAtoms nibble lives at position N (the nibble immediately after the
-        // last atom nibble), bit 0 of that nibble.
         let mut flags = [0u8; (MAX_ENTRIES_PER_MSG / 2) + 1];
-        for (tix, (cix, is_new, _atom)) in entries.iter().enumerate() {
+        for (tix, &(cix, is_new)) in entries.iter().enumerate() {
             let mut nibble: u8 = (cix >> 8) as u8 & 0x07;
-            if *is_new {
+            if is_new {
                 nibble |= 0x08;
             }
             let byte_idx = tix / 2;
@@ -511,13 +589,9 @@ pub fn encode_dist_header_into(
 
         out.extend_from_slice(&flags[..flag_bytes]);
 
-        // Append per-ref entries. For each ref in order:
-        //   InternalSegmentIndex (u8) = low 8 bits of cix
-        //   [if new] AtomLength (u8 or u16 BE)
-        //   [if new] AtomText (UTF-8 bytes)
-        for (cix, is_new, atom) in &entries {
-            out.push((cix & 0xFF) as u8); // InternalSegmentIndex
-            if *is_new {
+        for (&(cix, is_new), atom) in entries.iter().zip(attab.iter()) {
+            out.push((cix & 0xFF) as u8);
+            if is_new {
                 let text = atom.as_bytes();
                 if long_atoms {
                     let len = text.len() as u16;
@@ -529,15 +603,30 @@ pub fn encode_dist_header_into(
             }
         }
 
-        // Commit new entries to the outbound cache.
-        for (cix, is_new, atom) in &entries {
-            if *is_new {
-                cache.teach_outbound(*cix, atom.clone());
+        for (&(cix, is_new), atom) in entries.iter().zip(attab.iter()) {
+            if is_new {
+                cache.teach_outbound(cix, atom.clone());
             }
         }
     }
 
-    attab
+    VecOrStackMeta {
+        meta,
+        len: meta_len,
+    }
+}
+
+struct VecOrStackMeta {
+    meta: [(u16, bool); MAX_ENTRIES_PER_MSG],
+    len: usize,
+}
+
+impl std::ops::Deref for VecOrStackMeta {
+    type Target = [(u16, bool)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.meta[..self.len]
+    }
 }
 
 /// Cursor over the wire bytes of a distribution header.  Every short read
@@ -591,87 +680,83 @@ impl<'a> Cursor<'a> {
 ///
 /// On error, returns `AtomCacheError` and the cache may be partially updated;
 /// the caller must treat the connection as failed.
+#[cfg(test)]
 pub fn decode_dist_header(
     bytes: &[u8],
     cache: &mut AtomCache,
 ) -> Result<(Vec<Atom>, usize), AtomCacheError> {
+    let (attab, consumed) = decode_dist_header_into(bytes, cache)?;
+    Ok((attab.to_vec(), consumed))
+}
+
+/// Parse an inbound distribution header directly into `cache`'s reusable
+/// `in_attab` table without allocating a per-message `Vec<Atom>`.
+pub(crate) fn decode_dist_header_into<'c>(
+    bytes: &[u8],
+    cache: &'c mut AtomCache,
+) -> Result<(&'c [Atom], usize), AtomCacheError> {
     let mut cur = Cursor::new(bytes);
 
     let n = cur.read_u8()? as usize;
 
-    // OTP wire-format invariant: N is a u8, so n > 255 is structurally
-    // unreachable from valid input.  Kept to mirror OTP's defense-in-depth
-    // check at external.c:993-994.
     if n > MAX_ENTRIES_PER_MSG {
         return Err(AtomCacheError::OverflowEntries { count: n as u16 });
     }
 
+    cache.in_attab.clear();
     if n == 0 {
-        // Zero-entry header: no flag bytes needed beyond the N byte itself.
-        // The body immediately follows.
-        return Ok((Vec::new(), cur.pos));
+        return Ok((&cache.in_attab, cur.pos));
     }
 
-    // Flag-byte field: floor(N/2) + 1 bytes. `read_slice` returns a slice
-    // borrowed from the input `bytes` (lifetime `'a`), so this does not lock
-    // the cursor and the loop below can keep advancing it.
     let flag_bytes = n / 2 + 1;
     let flags_slice = cur.read_slice(flag_bytes)?;
 
-    // Read the LongAtoms flag from nibble at position N (the nibble after
-    // the last ref nibble).
     let long_byte_idx = n / 2;
     let long_bit_shift = (n & 1) * 4;
     let long_atoms = (flags_slice[long_byte_idx] >> long_bit_shift) & 0x01 != 0;
 
-    // Track which slots are newly populated in this message (for duplicate
-    // detection).  Stack-allocated bitset (256 bytes); no per-message heap
-    // traffic.  See `SeenBitset`.
     let mut seen_in_msg = SeenBitset::new();
 
-    let mut attab: Vec<Atom> = Vec::with_capacity(n);
+    // Move `in_attab` out temporarily so `cache.install_inbound` / `resolve_inbound`
+    // can mutate `cache` cleanly while preserving `in_attab`'s heap capacity.
+    let mut attab = std::mem::take(&mut cache.in_attab);
+    let step: Result<usize, AtomCacheError> = (|| {
+        for tix in 0..n {
+            let byte_idx = tix / 2;
+            let bit_shift = (tix & 1) * 4;
+            let nibble = (flags_slice[byte_idx] >> bit_shift) & 0x0F;
+            let is_new = (nibble & 0x08) != 0;
+            let upper_cix = (nibble & 0x07) as u16;
 
-    for tix in 0..n {
-        // Read nibble for ref tix.
-        let byte_idx = tix / 2;
-        let bit_shift = (tix & 1) * 4;
-        let nibble = (flags_slice[byte_idx] >> bit_shift) & 0x0F;
-        let is_new = (nibble & 0x08) != 0;
-        let upper_cix = (nibble & 0x07) as u16;
+            let lower_cix = cur.read_u8()? as u16;
+            let cix = (upper_cix << 8) | lower_cix;
+            if cix as usize >= CACHE_SIZE {
+                return Err(AtomCacheError::InvalidCacheIndex { cix });
+            }
 
-        // Assemble the full 11-bit cache index.
-        let lower_cix = cur.read_u8()? as u16;
-        let cix = (upper_cix << 8) | lower_cix;
-        // Mirrors OTP defense-in-depth at external.c:1073/1084; unreachable
-        // from valid wire bytes (upper_cix <= 7, lower_cix <= 255 => max
-        // 2047 < CACHE_SIZE=2048).
-        if cix as usize >= CACHE_SIZE {
-            return Err(AtomCacheError::InvalidCacheIndex { cix });
-        }
-
-        let atom = if is_new {
-            let atom_len = if long_atoms {
-                cur.read_u16_be()? as usize
+            let atom = if is_new {
+                let atom_len = if long_atoms {
+                    cur.read_u16_be()? as usize
+                } else {
+                    cur.read_u8()? as usize
+                };
+                let text = cur.read_slice(atom_len)?;
+                let atom =
+                    Atom::from_utf8(text).map_err(|_| AtomCacheError::InvalidAtomText { cix })?;
+                cache.install_inbound(cix, atom.clone(), &mut seen_in_msg)?;
+                atom
             } else {
-                cur.read_u8()? as usize
+                cache.resolve_inbound(cix)?
             };
-            let text = cur.read_slice(atom_len)?;
 
-            let atom =
-                Atom::from_utf8(text).map_err(|_| AtomCacheError::InvalidAtomText { cix })?;
+            attab.push(atom);
+        }
+        Ok(cur.pos)
+    })();
 
-            // Install in the inbound cache, checking for duplicates.
-            cache.install_inbound(cix, atom.clone(), &mut seen_in_msg)?;
-            atom
-        } else {
-            // Cached reference: resolve from in_arr.
-            cache.resolve_inbound(cix)?
-        };
-
-        attab.push(atom);
-    }
-
-    Ok((attab, cur.pos))
+    cache.in_attab = attab;
+    let consumed = step?;
+    Ok((&cache.in_attab, consumed))
 }
 
 // ---------------------------------------------------------------------------
@@ -684,6 +769,7 @@ pub fn decode_dist_header(
 /// The walk follows every atom-bearing ETF shape that the cache-aware
 /// encoder substitutes, including structured terms such as Pids, Ports,
 /// References, Exports, and NewFuns.
+#[cfg(test)]
 pub fn collect_atoms(term: &erly_etf::Term, out: &mut Vec<Atom>) {
     if collect_atom_leaf(term, out) {
         return;
@@ -810,6 +896,7 @@ fn is_leaf(term: &erly_etf::Term) -> bool {
     )
 }
 
+#[cfg(test)]
 fn collect_atom_leaf(term: &erly_etf::Term, out: &mut Vec<Atom>) -> bool {
     match term {
         erly_etf::Term::Atom(atom) => push_unique_atom(out, atom),
@@ -830,6 +917,7 @@ fn collect_atom_leaf(term: &erly_etf::Term, out: &mut Vec<Atom>) -> bool {
     true
 }
 
+#[cfg(test)]
 fn begin_atom_compound<'a>(
     term: &'a erly_etf::Term,
     out: &mut Vec<Atom>,
@@ -923,9 +1011,183 @@ fn begin_atom_compound<'a>(
     }
 }
 
+#[cfg(test)]
 fn push_unique_atom(out: &mut Vec<Atom>, atom: &Atom) {
     if !out.iter().any(|existing| existing == atom) {
         out.push(atom.clone());
+    }
+}
+
+fn push_unique_atom_capped(out: &mut Vec<Atom>, table: &mut [u16; DEDUP_TABLE_CAP], atom: &Atom) {
+    if out.len() >= MAX_ENTRIES_PER_MSG {
+        return;
+    }
+    let mut slot = (fnv1a_u64(atom.as_bytes()) as usize) & (DEDUP_TABLE_CAP - 1);
+    while table[slot] != u16::MAX {
+        if &out[usize::from(table[slot])] == atom {
+            return;
+        }
+        slot = (slot + 1) & (DEDUP_TABLE_CAP - 1);
+    }
+    table[slot] = out.len() as u16;
+    out.push(atom.clone());
+}
+
+fn collect_atom_leaf_capped(
+    term: &erly_etf::Term,
+    out: &mut Vec<Atom>,
+    table: &mut [u16; DEDUP_TABLE_CAP],
+) -> bool {
+    match term {
+        erly_etf::Term::Atom(atom) => push_unique_atom_capped(out, table, atom),
+        erly_etf::Term::Pid(pid) => push_unique_atom_capped(out, table, pid.node()),
+        erly_etf::Term::Port(port) => push_unique_atom_capped(out, table, port.node()),
+        erly_etf::Term::Reference(reference) => {
+            push_unique_atom_capped(out, table, reference.node());
+        }
+        erly_etf::Term::Export(export) => {
+            push_unique_atom_capped(out, table, &export.module);
+            push_unique_atom_capped(out, table, &export.function);
+        }
+        erly_etf::Term::Tuple(_)
+        | erly_etf::Term::List { .. }
+        | erly_etf::Term::Map(_)
+        | erly_etf::Term::NativeRecord(_)
+        | erly_etf::Term::NewFun(_) => return false,
+        _ => {}
+    }
+    true
+}
+
+fn begin_atom_compound_capped<'a>(
+    term: &'a erly_etf::Term,
+    out: &mut Vec<Atom>,
+    table: &mut [u16; DEDUP_TABLE_CAP],
+) -> Option<AtomCollectFrame<'a>> {
+    match term {
+        erly_etf::Term::Tuple(elements) => {
+            if elements.iter().all(is_leaf) {
+                for element in elements {
+                    let _ = collect_atom_leaf_capped(element, out, table);
+                    if out.len() >= MAX_ENTRIES_PER_MSG {
+                        break;
+                    }
+                }
+                None
+            } else {
+                Some(AtomCollectFrame::Tuple { elements, next: 0 })
+            }
+        }
+        erly_etf::Term::List { elements, tail } => {
+            if elements.iter().all(is_leaf) && is_leaf(tail) {
+                for element in elements {
+                    let _ = collect_atom_leaf_capped(element, out, table);
+                    if out.len() >= MAX_ENTRIES_PER_MSG {
+                        return None;
+                    }
+                }
+                let _ = collect_atom_leaf_capped(tail, out, table);
+                None
+            } else {
+                Some(AtomCollectFrame::List {
+                    elements,
+                    tail,
+                    next: 0,
+                    tail_visited: false,
+                })
+            }
+        }
+        erly_etf::Term::Map(pairs) => {
+            if pairs
+                .iter()
+                .all(|(key, value)| is_leaf(key) && is_leaf(value))
+            {
+                for (key, value) in pairs {
+                    let _ = collect_atom_leaf_capped(key, out, table);
+                    let _ = collect_atom_leaf_capped(value, out, table);
+                    if out.len() >= MAX_ENTRIES_PER_MSG {
+                        break;
+                    }
+                }
+                None
+            } else {
+                Some(AtomCollectFrame::Map {
+                    pairs,
+                    next: 0,
+                    phase: PairPhase::Key,
+                })
+            }
+        }
+        erly_etf::Term::NativeRecord(record) => {
+            for atom in std::iter::once(&record.module)
+                .chain(std::iter::once(&record.name))
+                .chain(record.fields.iter().map(|(field_name, _)| field_name))
+            {
+                push_unique_atom_capped(out, table, atom);
+            }
+            if record.fields.iter().all(|(_, value)| is_leaf(value)) {
+                for (_, value) in &record.fields {
+                    let _ = collect_atom_leaf_capped(value, out, table);
+                    if out.len() >= MAX_ENTRIES_PER_MSG {
+                        break;
+                    }
+                }
+                None
+            } else {
+                Some(AtomCollectFrame::NativeRecord {
+                    fields: &record.fields,
+                    next: 0,
+                })
+            }
+        }
+        erly_etf::Term::NewFun(fun) => {
+            push_unique_atom_capped(out, table, &fun.module);
+            push_unique_atom_capped(out, table, fun.pid.node());
+            if fun.free_vars.iter().all(is_leaf) {
+                for free_var in &fun.free_vars {
+                    let _ = collect_atom_leaf_capped(free_var, out, table);
+                    if out.len() >= MAX_ENTRIES_PER_MSG {
+                        break;
+                    }
+                }
+                None
+            } else {
+                Some(AtomCollectFrame::NewFun {
+                    free_vars: &fun.free_vars,
+                    next: 0,
+                })
+            }
+        }
+        _ => unreachable!("leaf terms are handled before compound traversal"),
+    }
+}
+
+fn collect_atoms_capped(
+    term: &erly_etf::Term,
+    out: &mut Vec<Atom>,
+    table: &mut [u16; DEDUP_TABLE_CAP],
+) {
+    if out.len() >= MAX_ENTRIES_PER_MSG || collect_atom_leaf_capped(term, out, table) {
+        return;
+    }
+    let Some(mut active) = begin_atom_compound_capped(term, out, table) else {
+        return;
+    };
+    let mut parents = Vec::new();
+    while out.len() < MAX_ENTRIES_PER_MSG {
+        if let Some(child) = active.next_child() {
+            if !collect_atom_leaf_capped(child, out, table)
+                && out.len() < MAX_ENTRIES_PER_MSG
+                && let Some(child_frame) = begin_atom_compound_capped(child, out, table)
+            {
+                parents.push(active);
+                active = child_frame;
+            }
+        } else if let Some(parent) = parents.pop() {
+            active = parent;
+        } else {
+            return;
+        }
     }
 }
 
@@ -935,13 +1197,35 @@ fn push_unique_atom(out: &mut Vec<Atom>, atom: &Atom) {
 
 /// Append a term to `out`, substituting atoms present in `attab` with
 /// `ATOM_CACHE_REF` bytes.
+#[cfg(test)]
 pub fn encode_term_with_refs_into(term: &erly_etf::Term, attab: &[Atom], out: &mut Vec<u8>) {
-    CacheRefEncoder { out, attab }.write_term(term);
+    let mut tix_by_cix = [UNASSIGNED_TIX; CACHE_SIZE];
+    let mut has_attab_collision = false;
+    for (tix, atom) in attab.iter().take(MAX_ENTRIES_PER_MSG).enumerate() {
+        let cix = prime_2039_hash(atom.as_bytes());
+        if tix_by_cix[cix] == UNASSIGNED_TIX {
+            tix_by_cix[cix] = tix as u8;
+        } else {
+            has_attab_collision = true;
+        }
+    }
+    if attab.len() > MAX_ENTRIES_PER_MSG {
+        has_attab_collision = true;
+    }
+    CacheRefEncoder {
+        out,
+        attab,
+        tix_by_cix: &tix_by_cix,
+        has_attab_collision,
+    }
+    .write_term(term);
 }
 
 struct CacheRefEncoder<'a> {
     out: &'a mut Vec<u8>,
     attab: &'a [Atom],
+    tix_by_cix: &'a [u8; CACHE_SIZE],
+    has_attab_collision: bool,
 }
 
 enum CacheEncodeFrame<'a> {
@@ -1063,18 +1347,18 @@ impl CacheRefEncoder<'_> {
     fn write_leaf(&mut self, term: &erly_etf::Term) -> bool {
         match term {
             erly_etf::Term::Atom(atom) => {
-                encode_atom_with_refs(atom, self.attab, self.out);
+                self.write_atom_ref(atom);
             }
             erly_etf::Term::Pid(pid) => {
                 self.out.push(88u8); // NEW_PID_EXT
-                encode_atom_with_refs(pid.node(), self.attab, self.out);
+                self.write_atom_ref(pid.node());
                 self.out.extend_from_slice(&pid.id().to_be_bytes());
                 self.out.extend_from_slice(&pid.serial().to_be_bytes());
                 self.out.extend_from_slice(&pid.creation().to_be_bytes());
             }
             erly_etf::Term::Port(port) => {
                 self.out.push(120u8); // V4_PORT_EXT
-                encode_atom_with_refs(port.node(), self.attab, self.out);
+                self.write_atom_ref(port.node());
                 self.out.extend_from_slice(&port.id().to_be_bytes());
                 self.out.extend_from_slice(&port.creation().to_be_bytes());
             }
@@ -1083,7 +1367,7 @@ impl CacheRefEncoder<'_> {
                 self.out.push(90u8); // NEWER_REFERENCE_EXT
                 self.out
                     .extend_from_slice(&(ids.len() as u16).to_be_bytes());
-                encode_atom_with_refs(reference.node(), self.attab, self.out);
+                self.write_atom_ref(reference.node());
                 self.out
                     .extend_from_slice(&reference.creation().to_be_bytes());
                 for id in ids {
@@ -1092,8 +1376,8 @@ impl CacheRefEncoder<'_> {
             }
             erly_etf::Term::Export(export) => {
                 self.out.push(113u8); // EXPORT_EXT
-                encode_atom_with_refs(&export.module, self.attab, self.out);
-                encode_atom_with_refs(&export.function, self.attab, self.out);
+                self.write_atom_ref(&export.module);
+                self.write_atom_ref(&export.function);
                 self.out.push(97u8); // SMALL_INTEGER_EXT
                 self.out.push(export.arity);
             }
@@ -1159,10 +1443,10 @@ impl CacheRefEncoder<'_> {
                 self.out
                     .extend_from_slice(&(record.fields.len() as u32).to_be_bytes());
                 self.out.push(u8::from(record.is_exported));
-                encode_atom_with_refs(&record.module, self.attab, self.out);
-                encode_atom_with_refs(&record.name, self.attab, self.out);
+                self.write_atom_ref(&record.module);
+                self.write_atom_ref(&record.name);
                 for (field_name, _) in &record.fields {
-                    encode_atom_with_refs(field_name, self.attab, self.out);
+                    self.write_atom_ref(field_name);
                 }
                 if record.fields.iter().all(|(_, value)| is_leaf(value)) {
                     for (_, value) in &record.fields {
@@ -1251,16 +1535,43 @@ impl CacheRefEncoder<'_> {
         self.out.extend_from_slice(&fun.uniq);
         self.out.extend_from_slice(&fun.index.to_be_bytes());
         self.out.extend_from_slice(&fun.num_free().to_be_bytes());
-        encode_atom_with_refs(&fun.module, self.attab, self.out);
+        self.write_atom_ref(&fun.module);
         encode_integer_field(fun.old_index, self.out);
         encode_integer_field(fun.old_uniq, self.out);
         self.out.push(88u8); // NEW_PID_EXT
-        encode_atom_with_refs(fun.pid.node(), self.attab, self.out);
+        self.write_atom_ref(fun.pid.node());
         self.out.extend_from_slice(&fun.pid.id().to_be_bytes());
         self.out.extend_from_slice(&fun.pid.serial().to_be_bytes());
         self.out
             .extend_from_slice(&fun.pid.creation().to_be_bytes());
         body_start
+    }
+
+    #[inline]
+    fn write_atom_ref(&mut self, atom: &Atom) {
+        if !self.attab.is_empty() {
+            let cix = prime_2039_hash(atom.as_bytes());
+            let tix = self.tix_by_cix[cix];
+            if tix != UNASSIGNED_TIX {
+                if &self.attab[usize::from(tix)] == atom {
+                    self.out.push(82u8);
+                    self.out.push(tix);
+                    return;
+                }
+                if self.has_attab_collision
+                    && let Some(pos) = self
+                        .attab
+                        .iter()
+                        .take(MAX_ENTRIES_PER_MSG)
+                        .position(|x| x == atom)
+                {
+                    self.out.push(82u8);
+                    self.out.push(pos as u8);
+                    return;
+                }
+            }
+        }
+        erly_etf::encode_term(&erly_etf::Term::Atom(atom.clone()), self.out);
     }
 }
 
@@ -1277,15 +1588,6 @@ fn encode_integer_field(v: i32, out: &mut Vec<u8>) {
     } else {
         out.push(98u8); // INTEGER_EXT
         out.extend_from_slice(&v.to_be_bytes());
-    }
-}
-
-fn encode_atom_with_refs(atom: &Atom, attab: &[Atom], out: &mut Vec<u8>) {
-    if let Some(tix) = attab.iter().position(|x| x == atom) {
-        out.push(82u8);
-        out.push(tix as u8);
-    } else {
-        erly_etf::encode_term(&erly_etf::Term::Atom(atom.clone()), out);
     }
 }
 
@@ -1935,5 +2237,48 @@ mod tests {
         // Slot 2047 must now resolve to the taught atom.
         let resolved = cache.resolve_inbound(2047).expect("slot 2047 populated");
         assert_eq!(resolved.as_str(), "hi");
+    }
+
+    #[test]
+    fn outbound_and_inbound_reusable_tables_retain_capacity_across_messages() {
+        let mut sender = AtomCache::default();
+        let mut receiver = AtomCache::default();
+
+        let ctrl = Term::Tuple(vec![
+            Term::SmallInteger(2),
+            Term::Atom(Atom::from_static("cookie")),
+            Term::Atom(Atom::from_static("rex")),
+        ]);
+        let payload = Term::Tuple(vec![
+            Term::Atom(Atom::from_static("call")),
+            Term::Atom(Atom::from_static("pg")),
+            Term::Atom(Atom::from_static("which_groups")),
+        ]);
+
+        let mut wire1 = Vec::new();
+        encode_outbound_message_into(&ctrl, Some(&payload), &mut sender, &mut wire1);
+        let out_cap = sender.out_attab.capacity();
+        let scratch_cap = sender.scratch_atoms.capacity();
+        let (_, consumed1) = decode_dist_header_into(&wire1[2..], &mut receiver).unwrap();
+        let in_cap = receiver.in_attab.capacity();
+        let (decoded_ctrl, rest1) =
+            erly_etf::decode_term_resolving_cache_refs(&wire1[2 + consumed1..], &receiver.in_attab)
+                .unwrap();
+        let (decoded_payload, rest2) =
+            erly_etf::decode_term_resolving_cache_refs(rest1, &receiver.in_attab).unwrap();
+        assert!(rest2.is_empty());
+        assert_eq!(decoded_ctrl, ctrl);
+        assert_eq!(decoded_payload, payload);
+
+        let mut wire2 = Vec::new();
+        encode_outbound_message_into(&ctrl, Some(&payload), &mut sender, &mut wire2);
+        let (_, consumed2) = decode_dist_header_into(&wire2[2..], &mut receiver).unwrap();
+        assert!(
+            consumed2 < consumed1,
+            "second message uses taught cache refs"
+        );
+        assert_eq!(sender.out_attab.capacity(), out_cap);
+        assert_eq!(sender.scratch_atoms.capacity(), scratch_cap);
+        assert_eq!(receiver.in_attab.capacity(), in_cap);
     }
 }

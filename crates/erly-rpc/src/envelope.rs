@@ -33,3 +33,33 @@ pub struct RpcEnvelope {
     /// `"net_kernel:get_state"`).
     pub label: &'static str,
 }
+
+/// A typed RPC request paired with its reply decoder.
+///
+/// Implemented by request structs in sans-io BIF-codec crates so `-blocking`
+/// and `-tokio` clients drive any typed RPC in one call (`client.call(...)`)
+/// without duplicating `(encode_*_call, parse_*_reply)` wiring across runtimes.
+pub trait RpcCall {
+    /// Decoded value returned when the peer's reply matches the expected shape.
+    type Output;
+    /// Codec-level decode or `{badrpc, Reason}` error type.
+    type Error;
+
+    /// Encode this request into its outbound [`RpcEnvelope`].
+    fn into_envelope(self) -> RpcEnvelope;
+
+    /// Decode the peer's reply [`Term`] for the call identified by `label`.
+    fn decode_reply(reply: Term, label: &'static str) -> Result<Self::Output, Self::Error>;
+}
+
+/// A typed fire-and-forget `rpc:cast` request.
+pub trait RpcCast {
+    /// Encode this cast into its outbound [`RpcEnvelope`].
+    fn into_envelope(self) -> RpcEnvelope;
+}
+
+impl RpcCast for RpcEnvelope {
+    fn into_envelope(self) -> RpcEnvelope {
+        self
+    }
+}

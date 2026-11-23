@@ -113,6 +113,7 @@
 // config helpers" entry).
 #![allow(dead_code, unused_imports)]
 
+pub mod cn_san_verifier;
 mod config;
 mod connection;
 mod error;
@@ -140,10 +141,11 @@ pub use erly_epmd_tokio::EpmdTokioError;
 pub use erly_symbols::NodeName;
 
 // Per-module public surface.
+pub use cn_san_verifier::{ClientSidePinVerifier, ServerSidePinVerifier, verify_node_name_pin};
 pub use config::{
-    AliveResolution, ClientCertVerifier, ConfigError, DynamicNameAdmission,
-    DynamicNameAdmissionError, DynamicNameAssigner, ServerCertVerifier, TlsClientMode, TlsConfig,
-    TlsConnectOptions, TlsServerConfig, TlsServerMode, VerifyError,
+    AliveResolution, ClientCertVerifier, ConfigError, DistTlsConfig, DynamicNameAdmission,
+    DynamicNameAdmissionError, DynamicNameAssigner, PeerVerifyMode, ServerCertVerifier,
+    TlsClientMode, TlsConfig, TlsConnectOptions, TlsServerConfig, TlsServerMode, VerifyError,
     tls_config_mutual_auth_from_pem_files, tls_config_server_auth_from_pem_files,
     tls_server_config_server_auth_from_pem_files,
 };

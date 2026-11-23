@@ -6,7 +6,7 @@ use std::time::Duration;
 use erly_erldist::{HandshakeIdentity, PeerInfo};
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
-use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
+use erly_rpc::{LocalCaller, Rpc, RpcCall, RpcCast, RpcEnvelope};
 use erly_symbols::{NodeName, Pid};
 
 use crate::blocking_error::BlockingError;
@@ -180,6 +180,44 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
     pub fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, E> {
         self.run_rpc_observing_send(env)
             .map_err(RunRpcError::into_error)
+    }
+
+    /// Drive a typed [`RpcCall`] round-trip with the client's configured
+    /// [`BlockingClient::rpc_timeout`] and decode its reply.
+    pub fn call<C>(&mut self, call: C) -> Result<C::Output, E>
+    where
+        C: RpcCall,
+        E: From<C::Error>,
+    {
+        let env = call.into_envelope();
+        let label = env.label;
+        let reply = self.run_rpc(env)?;
+        C::decode_reply(reply, label).map_err(E::from)
+    }
+
+    /// Drive a typed [`RpcCall`] round-trip with an explicit per-call `timeout`
+    /// and decode its reply.
+    pub fn call_with_timeout<C>(&mut self, call: C, timeout: Duration) -> Result<C::Output, E>
+    where
+        C: RpcCall,
+        E: From<C::Error>,
+    {
+        let env = call.into_envelope();
+        let label = env.label;
+        let reply = self.run_rpc_with_timeout(env, timeout)?;
+        C::decode_reply(reply, label).map_err(E::from)
+    }
+
+    /// Send a fire-and-forget legacy `rpc:cast` over the underlying adapter.
+    pub fn cast<C: RpcCast>(&mut self, cast: C) -> Result<(), E> {
+        let env = cast.into_envelope();
+        if self.rpc.close_reason().is_some() {
+            return Err(E::from_node_down(env.label));
+        }
+        let msg = self.rpc.cast(env.module, env.function, env.args);
+        self.adapter
+            .send(msg)
+            .map_err(|e| E::from_adapter(Box::new(e)))
     }
 
     /// Drive one RPC round-trip with an explicit per-call `timeout`,

@@ -7,16 +7,11 @@ use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_global::{
-    LockId, LockRetries, encode_del_lock_call, encode_del_lock_nodes_call, encode_disconnect_call,
-    encode_info_call, encode_re_register_name_call, encode_register_name_call,
-    encode_registered_names_call, encode_set_lock_call, encode_set_lock_nodes_call,
-    encode_set_lock_retries_call, encode_sync_call, encode_sync_nodes_call,
-    encode_unregister_name_call, encode_whereis_name_call, parse_del_lock_reply,
-    parse_disconnect_reply, parse_info_reply, parse_re_register_name_reply,
-    parse_register_name_reply, parse_registered_names_reply, parse_set_lock_reply,
-    parse_sync_reply, parse_unregister_name_reply, parse_whereis_name_reply,
+    DelLock, DelLockNodes, Disconnect, GlobalError, Info, LockId, LockRetries, ReRegisterName,
+    RegisterName, RegisteredNames, SetLock, SetLockNodes, SetLockRetries, Sync, SyncNodes,
+    UnregisterName, WhereisName,
 };
-use erly_rpc::Rpc;
+use erly_rpc::{Rpc, RpcCall};
 use erly_rpc_blocking::BlockingClient;
 use erly_symbols::{NodeName, Pid};
 
@@ -95,6 +90,13 @@ impl<A: Adapter> GlobalClient<A> {
         self.0.close();
     }
 
+    fn execute<C>(&mut self, call: C) -> Result<C::Output, GlobalClientError>
+    where
+        C: RpcCall<Error = GlobalError>,
+    {
+        self.0.call(call)
+    }
+
     // ----- registered_names -----
 
     /// Query `global:registered_names()`.
@@ -109,8 +111,7 @@ impl<A: Adapter> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::registered_names/0` spec,
     /// lines 531-535.
     pub fn registered_names(&mut self) -> Result<Vec<Term>, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_registered_names_call())?;
-        parse_registered_names_reply(reply, "global:registered_names").map_err(Into::into)
+        self.execute(RegisteredNames)
     }
 
     // ----- whereis_name -----
@@ -126,8 +127,7 @@ impl<A: Adapter> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::whereis_name/1` spec,
     /// lines 380-383.
     pub fn whereis_name(&mut self, name: Term) -> Result<Option<Pid>, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_whereis_name_call(name))?;
-        parse_whereis_name_reply(reply, "global:whereis_name").map_err(Into::into)
+        self.execute(WhereisName { name })
     }
 
     // ----- register_name -----
@@ -142,8 +142,7 @@ impl<A: Adapter> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::register_name/2` spec,
     /// lines 399-402.
     pub fn register_name(&mut self, name: Term, pid: Pid) -> Result<bool, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_register_name_call(name, pid))?;
-        parse_register_name_reply(reply, "global:register_name").map_err(Into::into)
+        self.execute(RegisterName { name, pid })
     }
 
     // ----- unregister_name -----
@@ -156,8 +155,7 @@ impl<A: Adapter> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::unregister_name/1` spec,
     /// lines 485-486.
     pub fn unregister_name(&mut self, name: Term) -> Result<(), GlobalClientError> {
-        let reply = self.0.run_rpc(encode_unregister_name_call(name))?;
-        parse_unregister_name_reply(reply, "global:unregister_name").map_err(Into::into)
+        self.execute(UnregisterName { name })
     }
 
     // ----- re_register_name -----
@@ -171,8 +169,7 @@ impl<A: Adapter> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::re_register_name/2` spec,
     /// lines 503-506.
     pub fn re_register_name(&mut self, name: Term, pid: Pid) -> Result<(), GlobalClientError> {
-        let reply = self.0.run_rpc(encode_re_register_name_call(name, pid))?;
-        parse_re_register_name_reply(reply, "global:re_register_name").map_err(Into::into)
+        self.execute(ReRegisterName { name, pid })
     }
 
     // ----- set_lock -----
@@ -191,8 +188,7 @@ impl<A: Adapter> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::set_lock/1` spec,
     /// lines 580-582.
     pub fn set_lock(&mut self, id: LockId) -> Result<bool, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_set_lock_call(id))?;
-        parse_set_lock_reply(reply, "global:set_lock/1").map_err(Into::into)
+        self.execute(SetLock { id })
     }
 
     /// Call `global:set_lock(Id, Nodes)` (arity 2: explicit node set).
@@ -207,8 +203,7 @@ impl<A: Adapter> GlobalClient<A> {
         id: LockId,
         nodes: Vec<NodeName>,
     ) -> Result<bool, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_set_lock_nodes_call(id, nodes))?;
-        parse_set_lock_reply(reply, "global:set_lock/2").map_err(Into::into)
+        self.execute(SetLockNodes { id, nodes })
     }
 
     /// Call `global:set_lock(Id, Nodes, Retries)`.
@@ -226,10 +221,7 @@ impl<A: Adapter> GlobalClient<A> {
         nodes: Vec<NodeName>,
         retries: LockRetries,
     ) -> Result<bool, GlobalClientError> {
-        let reply = self
-            .0
-            .run_rpc(encode_set_lock_retries_call(id, nodes, retries))?;
-        parse_set_lock_reply(reply, "global:set_lock/3").map_err(Into::into)
+        self.execute(SetLockRetries { id, nodes, retries })
     }
 
     // ----- del_lock -----
@@ -242,8 +234,7 @@ impl<A: Adapter> GlobalClient<A> {
     /// Reference: `lib/kernel/src/global.erl::del_lock/1` spec,
     /// lines 652-653.
     pub fn del_lock(&mut self, id: LockId) -> Result<(), GlobalClientError> {
-        let reply = self.0.run_rpc(encode_del_lock_call(id))?;
-        parse_del_lock_reply(reply, "global:del_lock/1").map_err(Into::into)
+        self.execute(DelLock { id })
     }
 
     /// Call `global:del_lock(Id, Nodes)` (arity 2: explicit node set).
@@ -255,8 +246,7 @@ impl<A: Adapter> GlobalClient<A> {
         id: LockId,
         nodes: Vec<NodeName>,
     ) -> Result<(), GlobalClientError> {
-        let reply = self.0.run_rpc(encode_del_lock_nodes_call(id, nodes))?;
-        parse_del_lock_reply(reply, "global:del_lock/2").map_err(Into::into)
+        self.execute(DelLockNodes { id, nodes })
     }
 
     // ----- sync -----
@@ -267,8 +257,7 @@ impl<A: Adapter> GlobalClient<A> {
     /// OTP returns `ok` after synchronization or `{error, Reason}` when
     /// its `global_groups` configuration is invalid.
     pub fn sync(&mut self) -> Result<(), GlobalClientError> {
-        let reply = self.0.run_rpc(encode_sync_call())?;
-        parse_sync_reply(reply, "global:sync/0").map_err(Into::into)
+        self.execute(Sync)
     }
 
     /// Synchronize the connected node's global name table with `nodes`
@@ -276,8 +265,7 @@ impl<A: Adapter> GlobalClient<A> {
     ///
     /// An empty vector is encoded as the empty Erlang list.
     pub fn sync_nodes(&mut self, nodes: Vec<NodeName>) -> Result<(), GlobalClientError> {
-        let reply = self.0.run_rpc(encode_sync_nodes_call(nodes))?;
-        parse_sync_reply(reply, "global:sync/1").map_err(Into::into)
+        self.execute(SyncNodes { nodes })
     }
 
     /// Disconnect every node currently known to the peer's `global`
@@ -285,8 +273,7 @@ impl<A: Adapter> GlobalClient<A> {
     ///
     /// Returns the nodes from which OTP attempted to disconnect.
     pub fn disconnect(&mut self) -> Result<Vec<NodeName>, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_disconnect_call())?;
-        parse_disconnect_reply(reply, "global:disconnect/0").map_err(Into::into)
+        self.execute(Disconnect)
     }
 
     /// Return the undocumented internal state from `global:info/0`.
@@ -294,7 +281,6 @@ impl<A: Adapter> GlobalClient<A> {
     /// OTP exposes its private `#state{}` record here. The result remains
     /// an opaque [`Term`] because that record is not a public contract.
     pub fn info(&mut self) -> Result<Term, GlobalClientError> {
-        let reply = self.0.run_rpc(encode_info_call())?;
-        parse_info_reply(reply, "global:info/0").map_err(Into::into)
+        self.execute(Info)
     }
 }

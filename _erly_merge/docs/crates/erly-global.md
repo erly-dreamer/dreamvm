@@ -170,6 +170,22 @@ pub fn parse_disconnect_reply(
 pub fn parse_info_reply(
     term: Term, call: &'static str,
 ) -> Result<Term, GlobalError>;
+
+// Typed RpcCall request structs (implementing `erly_rpc::RpcCall`).
+pub struct RegisteredNames;
+pub struct WhereisName { pub name: Term }
+pub struct RegisterName { pub name: Term, pub pid: Pid }
+pub struct UnregisterName { pub name: Term }
+pub struct ReRegisterName { pub name: Term, pub pid: Pid }
+pub struct SetLock { pub id: LockId }
+pub struct SetLockNodes { pub id: LockId, pub nodes: Vec<NodeName> }
+pub struct SetLockRetries { pub id: LockId, pub nodes: Vec<NodeName>, pub retries: LockRetries }
+pub struct DelLock { pub id: LockId }
+pub struct DelLockNodes { pub id: LockId, pub nodes: Vec<NodeName> }
+pub struct Sync;
+pub struct SyncNodes { pub nodes: Vec<NodeName> }
+pub struct Disconnect;
+pub struct Info;
 ```
 
 ### Name representation

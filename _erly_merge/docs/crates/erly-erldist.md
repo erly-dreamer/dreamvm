@@ -60,7 +60,9 @@ public surface and the OTP-source-cited subset each item maps to.
   `MissingMandatoryFlag`, `StatusAlive`, `DynamicNameProposed`
   acceptance, `Closed`, `UnsupportedVersion`).
 - Pass-through (`'p'`) and atom-cache (`'D'`) distribution-header
-  paths.
+  paths, with fixed/reusable per-connection `tix` (`2048`-slot `cix -> tix`
+  map and `255`-entry `attab` scratch) so steady-state message packing and
+  decoding allocate zero per-message heap collections.
 - Prepared framing for runtimes that already own bounded ETF output.
   `PreencodedEtfTerm` retains version-free chunks.
   Before any byte is written, the prepared frame can return an obsolete

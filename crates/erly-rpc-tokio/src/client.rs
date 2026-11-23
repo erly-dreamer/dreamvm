@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use erly_erldist::AsyncAdapter;
 use erly_etf::Term;
-use erly_rpc::{ErpcOptions, PendingId, Rpc, RpcEnvelope, Status};
+use erly_rpc::{ErpcOptions, PendingId, Rpc, RpcCall, RpcCast, RpcEnvelope, Status};
 use erly_symbols::Atom;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -110,6 +110,32 @@ where
     /// Returns the raw reply [`Term`]; the wrapper's query method decodes it.
     pub async fn run_rpc(&self, envelope: RpcEnvelope) -> Result<Term, E> {
         self.run_rpc_with_timeout(envelope, self.rpc_timeout).await
+    }
+
+    /// Drive a typed [`RpcCall`] round trip with the client's configured
+    /// [`rpc_timeout`](Self::rpc_timeout) and decode its reply.
+    pub async fn call<C>(&self, call: C) -> Result<C::Output, E>
+    where
+        C: RpcCall,
+        E: From<C::Error>,
+    {
+        let env = call.into_envelope();
+        let label = env.label;
+        let reply = self.run_rpc(env).await?;
+        C::decode_reply(reply, label).map_err(E::from)
+    }
+
+    /// Drive a typed [`RpcCall`] round trip with an explicit per-call `timeout`
+    /// and decode its reply.
+    pub async fn call_with_timeout<C>(&self, call: C, timeout: Duration) -> Result<C::Output, E>
+    where
+        C: RpcCall,
+        E: From<C::Error>,
+    {
+        let env = call.into_envelope();
+        let label = env.label;
+        let reply = self.run_rpc_with_timeout(env, timeout).await?;
+        C::decode_reply(reply, label).map_err(E::from)
     }
 
     /// Run one RPC round trip with an explicit per-call `timeout`.
@@ -216,6 +242,11 @@ where
                 mpsc::error::TrySendError::Full(_) => TryRpcCastError::QueueFull { label },
                 mpsc::error::TrySendError::Closed(_) => TryRpcCastError::DriverGone { label },
             })
+    }
+
+    /// Queue a typed [`RpcCast`] without awaiting driver capacity.
+    pub fn try_cast<C: RpcCast>(&self, cast: C) -> Result<(), TryRpcCastError> {
+        self.try_rpc_cast(cast.into_envelope())
     }
 
     /// Diagnostic label threaded through the erpc-family `DriveError`

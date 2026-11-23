@@ -125,8 +125,7 @@ What this crate adds on top of the codec:
 The blocking methods take their scope and group arguments through
 the codec's wire shape: scopes are atoms, groups are arbitrary
 `Term`. Callers calling against the default scope use
-`erly_pg::default_scope()`, which is a codec function and so reached
-through the `erly-pg` dependency rather than re-exported here.
+`default_scope()`, which is re-exported at the crate root.
 `join` and `leave` consume `impl IntoIterator<Item = Pid>` so
 single or streamed owned pids do not require an intermediate vector.
 
@@ -137,14 +136,16 @@ nameable from the crate root, so nobody needs a second dependency to
 spell something they were given (enforced by
 `cargo xtask check-reexports`).
 
+- `default_scope`, `LeaveOutcome`, `PgError`, `TermDescription`
+  (from `erly-pg`).
 - `ConnectOptions`, `DistBlockingError`, `DistConnection` (from
   `erly-erldist-blocking`) -- `DistBlockingError` is the `Connect` error
   payload; `DistConnection` is what the client's own generic parameter
   defaults to; the rest is the connection vocabulary `connect` takes.
 - `Term` (from `erly-etf`) -- the term type this crate's public signatures
   take and return.
-- `Rpc`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the `with_adapter`
-  argument; `ZeroCreation` is an error-variant payload.
+- `Rpc`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the
+  `with_adapter` argument; `ZeroCreation` is an error-variant payload.
 - `Atom`, `NodeName` (from `erly-symbols`) -- the identity types this
   crate's public signatures take and return.
 

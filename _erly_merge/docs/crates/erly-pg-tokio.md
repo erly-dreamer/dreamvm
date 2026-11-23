@@ -142,6 +142,8 @@ nameable from the crate root, so nobody needs a second dependency to
 spell something they were given (enforced by
 `cargo xtask check-reexports`).
 
+- `default_scope`, `LeaveOutcome`, `PgError`, `TermDescription`
+  (from `erly-pg`).
 - `AsyncAdapter`, `DFlags`, `HandshakeIdentity`, `HandshakeRole`,
   `PeerInfo` (from `erly-erldist`) -- `AsyncAdapter` is the bound on the
   client's own generic parameter, so a caller who cannot spell it cannot
@@ -152,8 +154,8 @@ spell something they were given (enforced by
   `connect` argument.
 - `Term` (from `erly-etf`) -- the term type this crate's public signatures
   take and return.
-- `Rpc`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the `with_adapter`
-  argument; `ZeroCreation` is an error-variant payload.
+- `Rpc`, `ZeroCreation` (from `erly-rpc`) -- `Rpc` is the
+  `with_adapter` argument; `ZeroCreation` is an error-variant payload.
 - `Atom`, `NodeName` (from `erly-symbols`) -- the identity types this
   crate's public signatures take and return.
 

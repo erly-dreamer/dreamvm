@@ -57,7 +57,7 @@ driver tier.
 pub use erly_erldist::{Adapter, HandshakeIdentity, PeerInfo};
 pub use erly_erldist_blocking::{ConnectOptions, DistBlockingError, DistConnection};
 pub use erly_etf::Term;
-pub use erly_rpc::{PendingId, Rpc, RpcEnvelope, ZeroCreation};
+pub use erly_rpc::{PendingId, Rpc, RpcCall, RpcCast, RpcEnvelope, ZeroCreation};
 pub use erly_symbols::{NodeName, Pid};
 ```
 
@@ -108,6 +108,10 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
     pub fn set_rpc_timeout(&mut self, Duration);
     pub fn set_default_gleader(&mut self, Option<Pid>);
     pub fn close(self);
+    pub fn call<C: RpcCall>(&mut self, C) -> Result<C::Output, E> where E: From<C::Error>;
+    pub fn call_with_timeout<C: RpcCall>(&mut self, C, Duration) -> Result<C::Output, E>
+        where E: From<C::Error>;
+    pub fn cast<C: RpcCast>(&mut self, C) -> Result<(), E>;
     pub fn run_rpc(&mut self, RpcEnvelope) -> Result<Term, E>;
     pub fn run_rpc_with_timeout(&mut self, RpcEnvelope, Duration) -> Result<Term, E>;
     pub fn run_rpc_observing_send(

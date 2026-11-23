@@ -138,5 +138,5 @@ pub use drive::{DriveError, drive};
 pub use erly_erldist::{Adapter, HandshakeIdentity, PeerInfo};
 pub use erly_erldist_blocking::{ConnectOptions, DistBlockingError, DistConnection};
 pub use erly_etf::Term;
-pub use erly_rpc::{PendingId, Rpc, RpcEnvelope, ZeroCreation};
+pub use erly_rpc::{PendingId, Rpc, RpcCall, RpcCast, RpcEnvelope, ZeroCreation};
 pub use erly_symbols::{NodeName, Pid};

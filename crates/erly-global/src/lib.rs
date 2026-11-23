@@ -132,11 +132,16 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod calls;
 mod decoding;
 mod encoding;
 mod error;
 mod types;
 
+pub use calls::{
+    DelLock, DelLockNodes, Disconnect, Info, ReRegisterName, RegisterName, RegisteredNames,
+    SetLock, SetLockNodes, SetLockRetries, Sync, SyncNodes, UnregisterName, WhereisName,
+};
 pub use decoding::{
     parse_del_lock_reply, parse_disconnect_reply, parse_info_reply, parse_re_register_name_reply,
     parse_register_name_reply, parse_registered_names_reply, parse_set_lock_reply,
@@ -149,6 +154,7 @@ pub use encoding::{
     encode_set_lock_retries_call, encode_sync_call, encode_sync_nodes_call,
     encode_unregister_name_call, encode_whereis_name_call,
 };
+pub use erly_rpc::RpcCall;
 pub use error::GlobalError;
 pub use types::{LockId, LockRetries};
 

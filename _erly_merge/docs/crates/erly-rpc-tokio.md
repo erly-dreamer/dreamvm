@@ -25,7 +25,10 @@ wrapper.
 ### Public surface
 
 ```rust
-pub use erly_rpc::{ErpcOptions, ErpcReply, PendingId, Rpc, RpcEnvelope, SpawnNotNegotiated, Status};
+pub use erly_rpc::{
+    ErpcOptions, ErpcReply, PendingId, Rpc, RpcCall, RpcCast, RpcEnvelope, SpawnNotNegotiated,
+    Status,
+};
 pub use erly_erldist::AsyncAdapter;
 pub use erly_etf::Term;        // replies and rpc/erpc arguments
 pub use erly_symbols::Atom;    // module / function names on the erpc path
@@ -266,6 +269,16 @@ where E: std::error::Error + Send + Sync + 'static
     /// timeout. The driver allocates the PendingId internally
     /// (via DriverCmd::IssueCall), so the caller passes only the
     /// envelope. `run_rpc_with_timeout` overrides the deadline.
+    pub async fn call<C: RpcCall>(&self, call: C) -> Result<C::Output, E>
+        where E: From<C::Error>;
+
+    pub async fn call_with_timeout<C: RpcCall>(
+        &self,
+        call: C,
+        timeout: Duration,
+    ) -> Result<C::Output, E>
+        where E: From<C::Error>;
+
     pub async fn run_rpc(
         &self,
         envelope: RpcEnvelope,
@@ -284,6 +297,8 @@ where E: std::error::Error + Send + Sync + 'static
         &self,
         envelope: RpcEnvelope,
     ) -> Result<(), TryRpcCastError>;
+
+    pub fn try_cast<C: RpcCast>(&self, cast: C) -> Result<(), TryRpcCastError>;
 
     /// Run one `erpc:call` round trip with the client's
     /// configured timeout. Delegates to `Rpc::erpc_call`

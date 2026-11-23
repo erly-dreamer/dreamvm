@@ -6,12 +6,8 @@ use erly_erldist::HandshakeIdentity;
 use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
-use erly_pg::{
-    LeaveOutcome, encode_get_local_members_call, encode_get_members_call, encode_join_call,
-    encode_leave_call, encode_which_groups_call, parse_get_local_members_reply,
-    parse_get_members_reply, parse_join_reply, parse_leave_reply, parse_which_groups_reply,
-};
-use erly_rpc::Rpc;
+use erly_pg::{GetLocalMembers, GetMembers, Join, Leave, LeaveOutcome, PgError, WhichGroups};
+use erly_rpc::{Rpc, RpcCall};
 use erly_rpc_blocking::BlockingClient;
 use erly_symbols::{Atom, NodeName, Pid};
 
@@ -86,6 +82,13 @@ impl<A: Adapter> PgClient<A> {
         self.0.close();
     }
 
+    fn execute<C>(&mut self, call: C) -> Result<C::Output, PgClientError>
+    where
+        C: RpcCall<Error = PgError>,
+    {
+        self.0.call(call)
+    }
+
     // ----- which_groups -----
 
     /// Query `pg:which_groups(Scope)`.
@@ -110,8 +113,7 @@ impl<A: Adapter> PgClient<A> {
     /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines
     /// 403-413.
     pub fn which_groups(&mut self, scope: Atom) -> Result<Vec<Term>, PgClientError> {
-        let reply = self.0.run_rpc(encode_which_groups_call(scope))?;
-        parse_which_groups_reply(reply, "pg:which_groups").map_err(Into::into)
+        self.execute(WhichGroups { scope })
     }
 
     // ----- get_members -----
@@ -126,8 +128,7 @@ impl<A: Adapter> PgClient<A> {
     ///
     /// Reference: `lib/kernel/src/pg.erl::get_members/2` spec, lines 357-375.
     pub fn get_members(&mut self, scope: Atom, group: Term) -> Result<Vec<Pid>, PgClientError> {
-        let reply = self.0.run_rpc(encode_get_members_call(scope, group))?;
-        parse_get_members_reply(reply, "pg:get_members").map_err(Into::into)
+        self.execute(GetMembers { scope, group })
     }
 
     // ----- get_local_members -----
@@ -146,10 +147,7 @@ impl<A: Adapter> PgClient<A> {
         scope: Atom,
         group: Term,
     ) -> Result<Vec<Pid>, PgClientError> {
-        let reply = self
-            .0
-            .run_rpc(encode_get_local_members_call(scope, group))?;
-        parse_get_local_members_reply(reply, "pg:get_local_members").map_err(Into::into)
+        self.execute(GetLocalMembers { scope, group })
     }
 
     // ----- join -----
@@ -170,8 +168,7 @@ impl<A: Adapter> PgClient<A> {
     where
         I: IntoIterator<Item = Pid>,
     {
-        let reply = self.0.run_rpc(encode_join_call(scope, group, pids))?;
-        parse_join_reply(reply, "pg:join/3").map_err(Into::into)
+        self.execute(Join { scope, group, pids })
     }
 
     // ----- leave -----
@@ -196,7 +193,6 @@ impl<A: Adapter> PgClient<A> {
     where
         I: IntoIterator<Item = Pid>,
     {
-        let reply = self.0.run_rpc(encode_leave_call(scope, group, pids))?;
-        parse_leave_reply(reply, "pg:leave/3").map_err(Into::into)
+        self.execute(Leave { scope, group, pids })
     }
 }

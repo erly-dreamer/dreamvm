@@ -117,11 +117,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod calls;
 mod decoding;
 mod encoding;
 mod error;
 mod types;
 
+pub use calls::{GetLocalMembers, GetMembers, Join, Leave, WhichGroups};
 pub use decoding::{
     parse_get_members_reply, parse_join_reply, parse_leave_reply, parse_which_groups_reply,
 };
@@ -132,6 +134,7 @@ pub use encoding::{
     RpcEnvelope, default_scope, encode_get_local_members_call, encode_get_members_call,
     encode_join_call, encode_leave_call, encode_which_groups_call,
 };
+pub use erly_rpc::RpcCall;
 pub use error::{PgError, TermDescription};
 pub use types::LeaveOutcome;
 
