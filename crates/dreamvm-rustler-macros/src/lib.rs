@@ -201,6 +201,27 @@ pub fn resource_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
             .finish();
         ));
     }
+    if !existing.contains("dev_reborrow_verified") {
+        implementation.items.push(parse_quote!(
+            #[cfg(dreamvm_dev_reload)]
+            #[allow(unexpected_cfgs)]
+            fn dev_reborrow_verified<'__a>(
+                __any: &'__a (dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync),
+                __stored: &::rustler::__private::resources::ResourceLayoutMeta,
+            ) -> ::core::option::Option<&'__a Self> {
+                let __exp = ::rustler::__private::resources::ResourceLayoutMeta::with_shape(
+                    <Self as ::rustler::Resource>::TYPE_NAME,
+                    <Self as ::rustler::Resource>::LAYOUT_HASH,
+                    __stored.dylib_gen.max(1),
+                    ::core::mem::size_of::<Self>(),
+                    ::core::mem::align_of::<Self>(),
+                );
+                ::rustler::__private::dev_reload::borrow_verified_dev_resource::<Self>(
+                    __any, __stored, &__exp,
+                )
+            }
+        ));
+    }
 
     let registration = name.map_or_else(
         || quote!(::rustler::__private::resource_registration::<#type_path>()),

@@ -1472,6 +1472,11 @@ pub struct PidSlot {
     pub frame_mod_bloom: AtomicU64,
     /// Innermost non-current `(caller_mod_id << 32) | ret_pc` on the parked call stack (`u64::MAX` if none).
     pub parked_caller_mod_pc: AtomicU64,
+    /// Exact up-to-8 distinct `mod_id`s on the parked call/catch stack (`u32::MAX` = empty) to
+    /// eliminate bloom false positives on supervisors and worker call chains (`ADR 0066`).
+    pub parked_frame_mods: [AtomicU32; 8],
+    /// `true` iff the parked call/catch stack holds `> 8` distinct `mod_id`s.
+    pub parked_frame_overflow: AtomicBool,
 }
 
 /// Computes the 2-bit 64-bit bloom mask for `mod_id` published in [`PidSlot::frame_mod_bloom`].
@@ -1514,6 +1519,8 @@ impl PidSlot {
             initial_call_arity: AtomicU32::new(0),
             frame_mod_bloom: AtomicU64::new(0),
             parked_caller_mod_pc: AtomicU64::new(u64::MAX),
+            parked_frame_mods: core::array::from_fn(|_| AtomicU32::new(u32::MAX)),
+            parked_frame_overflow: AtomicBool::new(false),
         }
     }
 
@@ -4622,12 +4629,19 @@ impl PidSlotDirectory {
                 }
                 let bloom = slot.frame_mod_bloom.load(Ordering::Acquire);
                 if bloom_req != 0 && (bloom & bloom_req) == bloom_req {
-                    out.push(LingeringCodeProcess {
-                        pid: RawWord::local_pid(shard.sched_id, generation, slot_idx as u32),
-                        pc: 0,
-                        cur_mfa_packed: slot.cur_mfa_packed.load(Ordering::Acquire),
-                        direct_active: false,
-                    });
+                    let exact_match = slot.parked_frame_overflow.load(Ordering::Acquire)
+                        || slot
+                            .parked_frame_mods
+                            .iter()
+                            .any(|m| m.load(Ordering::Acquire) == target_mod_id);
+                    if exact_match {
+                        out.push(LingeringCodeProcess {
+                            pid: RawWord::local_pid(shard.sched_id, generation, slot_idx as u32),
+                            pc: 0,
+                            cur_mfa_packed: slot.cur_mfa_packed.load(Ordering::Acquire),
+                            direct_active: false,
+                        });
+                    }
                 }
             }
         }

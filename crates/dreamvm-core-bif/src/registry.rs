@@ -818,6 +818,13 @@ impl CoreBifRegistry {
         Some(slot)
     }
 
+    /// Fast relaxed/acquire check returning `true` iff at least one `dreamvm dev` BIF/NIF override is active.
+    #[inline(always)]
+    #[must_use]
+    pub fn has_dev_overrides() -> bool {
+        HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire)
+    }
+
     /// Returns summaries of all dev-reloaded native crates registered in this process.
     #[must_use]
     pub fn dev_crate_generations() -> Vec<DevCrateBifSummary> {

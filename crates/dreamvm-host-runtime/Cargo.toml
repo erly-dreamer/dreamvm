@@ -58,6 +58,7 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-fiber = { path = "../dreamvm-fiber" }
+dreamvm-dev-reload = { path = "../dreamvm-dev-reload", default-features = false, features = ["host-handoff"] }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim", optional = true }
 erly-node-substrate = { workspace = true }
 erly-genserver-core = { workspace = true }

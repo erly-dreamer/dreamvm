@@ -8839,14 +8839,37 @@ impl SchedulerShard {
         if let ExecutionHome::Beam(beam) = &actor.exec.home {
             let mut bloom = 0u64;
             let mut top_caller = u64::MAX;
+            let mut exact_mods = [u32::MAX; 8];
+            let mut exact_len = 0usize;
+            let mut overflow = false;
+            let mut push_mod = |mid: u32| {
+                bloom |= dreamvm_core_actor::mod_id_bloom_mask(mid);
+                if exact_mods[..exact_len].contains(&mid) {
+                    return;
+                }
+                if exact_len < 8 {
+                    exact_mods[exact_len] = mid;
+                    exact_len += 1;
+                } else {
+                    overflow = true;
+                }
+            };
             for frame in beam.call_frames.iter().rev() {
-                bloom |= dreamvm_core_actor::mod_id_bloom_mask(frame.caller_mod_id);
+                push_mod(frame.caller_mod_id);
                 if top_caller == u64::MAX && frame.caller_mod_id != beam.active_mod_id {
                     top_caller = (u64::from(frame.caller_mod_id) << 32) | u64::from(frame.ret_pc);
                 }
             }
             for catch in beam.catch_frames.iter() {
-                bloom |= dreamvm_core_actor::mod_id_bloom_mask(catch.mod_id);
+                push_mod(catch.mod_id);
+            }
+            for (i, &m) in exact_mods.iter().enumerate() {
+                if ps.parked_frame_mods[i].load(Ordering::Relaxed) != m {
+                    ps.parked_frame_mods[i].store(m, Ordering::Release);
+                }
+            }
+            if ps.parked_frame_overflow.load(Ordering::Relaxed) != overflow {
+                ps.parked_frame_overflow.store(overflow, Ordering::Release);
             }
             if ps.frame_mod_bloom.load(Ordering::Relaxed) != bloom {
                 ps.frame_mod_bloom.store(bloom, Ordering::Release);
@@ -8855,6 +8878,10 @@ impl SchedulerShard {
                 ps.parked_caller_mod_pc.store(top_caller, Ordering::Release);
             }
         } else if ps.frame_mod_bloom.load(Ordering::Relaxed) != 0 {
+            for cell in &ps.parked_frame_mods {
+                cell.store(u32::MAX, Ordering::Release);
+            }
+            ps.parked_frame_overflow.store(false, Ordering::Release);
             ps.frame_mod_bloom.store(0, Ordering::Release);
             ps.parked_caller_mod_pc.store(u64::MAX, Ordering::Release);
         }

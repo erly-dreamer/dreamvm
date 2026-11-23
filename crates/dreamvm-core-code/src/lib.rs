@@ -843,13 +843,27 @@ impl BifIC {
         self.resolved_slot.store(state, Ordering::Release);
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn populate_slot(&self, slot: Option<usize>) {
         let encoded = match slot {
             Some(idx) => idx as u64,
             None => BIF_IC_NOT_FOUND,
         };
         self.resolved_slot.store(encoded, Ordering::Release);
+    }
+
+    /// Resets cached negative resolution (`BIF_IC_NOT_FOUND` / `BIF_IC_HOST_INTERCEPT` / `BIF_IC_PURE_BEAM`)
+    /// back to `BIF_IC_UNRESOLVED` so newly added dev-reload NIFs resolve on the next call.
+    #[inline]
+    pub fn clear_negative_cache(&self) {
+        let cur = self.resolved_slot.load(Ordering::Acquire);
+        if matches!(
+            cur,
+            BIF_IC_NOT_FOUND | BIF_IC_HOST_INTERCEPT | BIF_IC_PURE_BEAM
+        ) {
+            self.resolved_slot
+                .store(BIF_IC_UNRESOLVED, Ordering::Release);
+        }
     }
 }
 
@@ -3455,8 +3469,8 @@ impl CodeServer {
         )
     }
 
-    /// Bumps the global `dev_epoch` and invalidates cached `ExportIC` / `ModuleEpoch` counters
-    /// for `module_name` so subsequent turns re-resolve updated native entrypoints.
+    /// Bumps the global `dev_epoch` and invalidates cached `ExportIC`, `ModuleEpoch`, and
+    /// negative `BifIC` counters for `module_name` so subsequent turns re-resolve updated native entrypoints.
     pub fn bump_dev_epoch_and_module(
         &self,
         module_name: &str,
@@ -3471,6 +3485,15 @@ impl CodeServer {
                 && let Some(cell) = self.mod_gen_epochs.get(mod_id as usize)
             {
                 cell.store(new_ep, Ordering::Release);
+            }
+        }
+        // Negative `BifIC` entries live on caller modules' `ext_calls` tables as well as the
+        // target module's own `bif_ics`; clear negative entries across all active modules.
+        for slot in self.slots.values() {
+            if let Some((_, ref code_mod)) = slot.curr {
+                for ic in &code_mod.bif_ics {
+                    ic.clear_negative_cache();
+                }
             }
         }
         next

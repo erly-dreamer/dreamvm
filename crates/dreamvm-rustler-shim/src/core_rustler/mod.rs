@@ -5,7 +5,7 @@
 //! directly against young/detached word buffers without intermediate semantic
 //! AST documents.
 
-use core::any::{Any, TypeId};
+use core::any::Any;
 use core::cell::Cell;
 use core::cmp::Ordering;
 use core::fmt;
@@ -1174,17 +1174,14 @@ impl<'a> Term<'a> {
         let cold = self.env.0.bridge.decode_cold_resource(self.raw).ok()?;
         let ctx = &self.env.0.ctx;
         if cold.domain_id != ctx.domain_id
-            || cold.type_id != TypeId::of::<T>()
             || !ctx
                 .domain
                 .is_some_and(|d| d.is_current_type_instance(&cold))
         {
             return None;
         }
-        let pinned = self.env.0.arc_pins.pin_any(Arc::clone(&cold.holder));
-        pinned
-            .downcast_ref::<runtime::CoreResHolder<T>>()
-            .and_then(runtime::CoreResHolder::get)
+        let pinned = self.env.0.arc_pins.pin_any(Arc::clone(&cold.payload));
+        T::dev_reborrow_verified(pinned, &cold.layout)
     }
 
     /// Serialize `self` into an ETF v131 [`OwnedBinary`] with zero `erly_etf::Term` AST staging.
@@ -2558,6 +2555,16 @@ pub trait CoreResource: Sized + Send + Sync + 'static {
     /// Run when a process monitored via [`ResourceArc::monitor`] exits.
     #[allow(unused_variables)]
     fn down<'a>(&'a self, env: Env<'a>, pid: LocalPid, monitor: Monitor) {}
+
+    /// Reborrows `&Self` from a type-erased `Arc` payload after layout verification (`ADR 0066`).
+    #[doc(hidden)]
+    #[inline]
+    fn dev_reborrow_verified<'a>(
+        any: &'a (dyn Any + Send + Sync),
+        _stored: &dreamvm_core_heap::cold_resources::ResourceLayoutMeta,
+    ) -> Option<&'a Self> {
+        any.downcast_ref::<Self>()
+    }
 }
 pub use self::CoreResource as Resource;
 
@@ -2594,8 +2601,7 @@ impl<T: Resource> Deref for ResourceArc<T> {
 
     #[inline(always)]
     fn deref(&self) -> &T {
-        self.holder_ref()
-            .get()
+        T::dev_reborrow_verified(&*self.cold.payload, &self.cold.layout)
             .expect("ResourceArc dereferenced while alive")
     }
 }
@@ -2608,14 +2614,6 @@ impl<T: Resource> From<T> for ResourceArc<T> {
 }
 
 impl<T: Resource> ResourceArc<T> {
-    #[inline(always)]
-    fn holder_ref(&self) -> &runtime::CoreResHolder<T> {
-        self.cold
-            .holder
-            .downcast_ref::<runtime::CoreResHolder<T>>()
-            .expect("ResourceArc holder type invariant violated")
-    }
-
     /// Allocate `data` inside the active [`runtime::CoreResourceDomain`].
     ///
     /// # Panics
@@ -2698,7 +2696,7 @@ impl<T: Resource> ResourceArc<T> {
                 "ResourceArc::monitor requires Some(env) in a process NIF call"
             );
         }
-        let domain = self.holder_ref().domain.upgrade()?;
+        let domain = self.cold.domain.upgrade()?;
         domain.monitor_process::<T>(&self.cold, pid)
     }
 
@@ -2718,7 +2716,7 @@ impl<T: Resource> ResourceArc<T> {
                 "ResourceArc::demonitor requires Some(env) in a process NIF call"
             );
         }
-        let Some(domain) = self.holder_ref().domain.upgrade() else {
+        let Some(domain) = self.cold.domain.upgrade() else {
             return false;
         };
         domain.demonitor_process(&self.cold, monitor)
@@ -2735,7 +2733,7 @@ impl<T: Resource> ResourceArc<T> {
         if !env.is_process_alive(pid.clone()) {
             return None;
         }
-        let domain = self.holder_ref().domain.upgrade()?;
+        let domain = self.cold.domain.upgrade()?;
         domain.monitor_process_checked::<T>(&self.cold, pid)
     }
 
@@ -2747,7 +2745,7 @@ impl<T: Resource> ResourceArc<T> {
         if self.cold.domain_id != env_domain_id {
             return false;
         }
-        let Some(domain) = self.holder_ref().domain.upgrade() else {
+        let Some(domain) = self.cold.domain.upgrade() else {
             return false;
         };
         domain.demonitor_process(&self.cold, monitor)
@@ -3651,17 +3649,16 @@ impl<'a, T: Resource + 'a> Decoder<'a> for ResourceArc<T> {
                 new_gen,
             })));
         }
-        if cold.type_id != TypeId::of::<T>()
-            || !ctx
-                .domain
-                .is_some_and(|d| d.is_current_type_instance(&cold))
+        if !ctx
+            .domain
+            .is_some_and(|d| d.is_current_type_instance(&cold))
         {
             return Err(Error::BadArg);
         }
         if cold.handle().map(|h| h.kind) != Some(ColdKind::Resource) {
             return Err(Error::BadArg);
         }
-        if !cold.holder.is::<runtime::CoreResHolder<T>>() {
+        if T::dev_reborrow_verified(&*cold.payload, &cold.layout).is_none() {
             return Err(Error::BadArg);
         }
         Ok(Self {

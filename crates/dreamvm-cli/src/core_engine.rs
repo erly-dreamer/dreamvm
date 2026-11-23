@@ -287,6 +287,9 @@ pub(crate) fn install_core_vm_subsystems(
     {
         unreachable!("a VM's subsystem hooks are installed once, when it boots");
     }
+    if crate::dev_cmd::is_dev_mode_active() {
+        crate::dev_cmd::attach_live_node_to_dev_session(vm, native_children.node().clone());
+    }
     CoreVmSubsystems {
         node,
         _native_children: native_children,

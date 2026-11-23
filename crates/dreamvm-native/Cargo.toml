@@ -35,6 +35,7 @@ dreamvm-nif-derive = { path = "../dreamvm-nif-derive" }
 # paths through this crate's hidden `__private` module for external consumers.
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-dev-reload = { path = "../dreamvm-dev-reload", default-features = false, features = ["dev-reload"] }
 # The VM owner, process homes, typed services, and supervision.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false }
 # Named-node and local-cluster embedding over Erlang distribution (with `beam`).

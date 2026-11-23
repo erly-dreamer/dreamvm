@@ -44,8 +44,13 @@ pub mod core_code {
 /// Exact resource-declaration metadata emitted by `#[rustler::resource_impl]`.
 #[doc(hidden)]
 pub mod resources {
+    pub use dreamvm_core_heap::cold_resources::ResourceLayoutMeta;
     pub use dreamvm_resources::{LayoutHasher, NativeResourceDeclaration};
 }
+
+/// Dev-reload cross-`cdylib` reborrow helper re-exported for `#[rustler::resource_impl]`.
+#[doc(hidden)]
+pub use dreamvm_dev_reload as dev_reload;
 
 /// Inventory submission macro re-export for generated items.
 #[doc(hidden)]
@@ -165,6 +170,108 @@ pub fn host_dispatch_boxed_core_nif<'ctx, 'call, 'vm>(
     invoke_core_nif_on_env_local(env, args, schedule, module, native_impl, nif_fn)
 }
 
+/// Host proxy resolving the active thread-local `Arc<CoreResourceDomain>` across a leaf `cdylib`.
+#[doc(hidden)]
+pub type HostCurrentDomainFn = fn() -> Option<Arc<CoreResourceDomain>>;
+
+/// Host proxy constructing a `CoreErasedResource` with the host's `TypeId` inside `domain.table`.
+#[doc(hidden)]
+pub type HostAllocErasedFn = fn(
+    &Arc<CoreResourceDomain>,
+    core::any::TypeId,
+    u64,
+    dreamvm_core_heap::cold_resources::ResourceLayoutMeta,
+    Arc<dyn core::any::Any + Send + Sync>,
+    Arc<dyn core::any::Any + Send + Sync>,
+    usize,
+) -> dreamvm_core_heap::cold_resources::ResourceArc<
+    crate::core_rustler::runtime::CoreErasedResource,
+>;
+
+static HAS_HOST_RESOURCE_PROXIES: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static HOST_CURRENT_DOMAIN_PROXY: std::sync::OnceLock<HostCurrentDomainFn> =
+    std::sync::OnceLock::new();
+static HOST_ALLOC_ERASED_PROXY: std::sync::OnceLock<HostAllocErasedFn> = std::sync::OnceLock::new();
+
+/// Installs the host's `CoreResourceDomain` lookup and `CoreErasedResource` allocator inside a leaf `cdylib`.
+#[doc(hidden)]
+pub fn install_host_resource_proxies(
+    current_domain_fn: HostCurrentDomainFn,
+    alloc_erased_fn: HostAllocErasedFn,
+) {
+    let _ = HOST_CURRENT_DOMAIN_PROXY.set(current_domain_fn);
+    let _ = HOST_ALLOC_ERASED_PROXY.set(alloc_erased_fn);
+    HAS_HOST_RESOURCE_PROXIES.store(true, Ordering::Release);
+}
+
+pub(crate) fn try_host_current_domain() -> Option<Arc<CoreResourceDomain>> {
+    if !HAS_HOST_RESOURCE_PROXIES.load(Ordering::Acquire) {
+        return None;
+    }
+    HOST_CURRENT_DOMAIN_PROXY.get().and_then(|f| f())
+}
+
+pub(crate) fn try_host_alloc_erased(
+    domain: &Arc<CoreResourceDomain>,
+    type_id: core::any::TypeId,
+    type_instance: u64,
+    layout: dreamvm_core_heap::cold_resources::ResourceLayoutMeta,
+    payload: Arc<dyn core::any::Any + Send + Sync>,
+    holder: Arc<dyn core::any::Any + Send + Sync>,
+    backing_bytes: usize,
+) -> Option<
+    dreamvm_core_heap::cold_resources::ResourceArc<
+        crate::core_rustler::runtime::CoreErasedResource,
+    >,
+> {
+    if !HAS_HOST_RESOURCE_PROXIES.load(Ordering::Acquire) {
+        return None;
+    }
+    HOST_ALLOC_ERASED_PROXY.get().map(|f| {
+        f(
+            domain,
+            type_id,
+            type_instance,
+            layout,
+            payload,
+            holder,
+            backing_bytes,
+        )
+    })
+}
+
+/// Host-side entrypoint passed in `DreamDevHostVtable::host_rustler_current_domain_fn`.
+#[doc(hidden)]
+#[must_use]
+pub fn host_current_core_resource_domain() -> Option<Arc<CoreResourceDomain>> {
+    crate::core_rustler::runtime::current_core_resource_domain_local()
+}
+
+/// Host-side entrypoint passed in `DreamDevHostVtable::host_rustler_alloc_erased_fn`.
+#[doc(hidden)]
+#[must_use]
+pub fn host_alloc_erased_resource(
+    domain: &Arc<CoreResourceDomain>,
+    type_id: core::any::TypeId,
+    type_instance: u64,
+    layout: dreamvm_core_heap::cold_resources::ResourceLayoutMeta,
+    payload: Arc<dyn core::any::Any + Send + Sync>,
+    holder: Arc<dyn core::any::Any + Send + Sync>,
+    backing_bytes: usize,
+) -> dreamvm_core_heap::cold_resources::ResourceArc<crate::core_rustler::runtime::CoreErasedResource>
+{
+    crate::core_rustler::runtime::alloc_erased_resource_local(
+        domain,
+        type_id,
+        type_instance,
+        layout,
+        payload,
+        holder,
+        backing_bytes,
+    )
+}
+
 /// Registers or updates a `rustler::init!` module entry from a `dreamvm dev` `cdylib` generation.
 #[doc(hidden)]
 pub fn register_dev_rustler_module_init(
@@ -216,6 +323,27 @@ pub fn register_dev_rustler_resource_init(
         dylib_gen,
     });
     HAS_DEV_RUSTLER_INITS.store(true, Ordering::Release);
+}
+
+/// Returns all BEAM module names registered via `rustler::init!` by `crate_name` in `dreamvm dev`.
+#[doc(hidden)]
+#[must_use]
+pub fn dev_rustler_modules_for_crate(crate_name: &str) -> Vec<&'static str> {
+    if !HAS_DEV_RUSTLER_INITS.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let norm = crate_name.replace('-', "_");
+    let reg = DEV_RUSTLER_REGISTRY
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for entry in reg.modules.values() {
+        if entry.native_impl == crate_name || entry.native_impl.replace('-', "_") == norm {
+            out.push(entry.module);
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 // ============================================================================

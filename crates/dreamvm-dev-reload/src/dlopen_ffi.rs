@@ -1,32 +1,42 @@
 #![allow(unsafe_code)]
-
-//! Sole audited FFI module in `dreamvm-dev-reload` (`< 150` LOC, `ADR 0066`):
-//! `dlopen(RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE)` + `64 B` ABI stamp check + `GlobalAlloc` proxy.
+//! Audited FFI module (`< 150` LOC, `ADR 0066`): `RTLD_NODELETE` `dlopen`, ABI stamp, `Any` reborrow, `GlobalAlloc`.
 
 use core::alloc::{GlobalAlloc, Layout};
+use core::any::Any;
 use core::ffi::{CStr, c_char, c_void};
-use core::sync::atomic::Ordering;
+use std::alloc::{System, alloc, alloc_zeroed, dealloc, realloc};
 use std::ffi::CString;
 use std::path::Path;
 
-use dreamvm_core_bif::CoreBifRegistration;
-
 use crate::abi::{
     ABI_STAMP_SYMBOL, AbiStamp, DEV_REGISTER_SYMBOL, DevHostProxyAlloc, DevRegisterEntryFn,
-    DevStaticStr, DreamDevHostVtable, PinnedDlopenError,
+    DevStaticStr, DreamDevHostVtable, HostAllocFns, PinnedDlopenError,
 };
+use dreamvm_core_bif::CoreBifRegistration;
 
 fn last_dlerror() -> String {
-    unsafe {
-        let ptr = libc::dlerror();
-        if ptr.is_null() {
-            "unknown dlopen/dlsym error".to_owned()
-        } else {
-            CStr::from_ptr(ptr as *const c_char)
-                .to_string_lossy()
-                .into_owned()
-        }
+    let p = unsafe { libc::dlerror() };
+    if p.is_null() {
+        "unknown dlopen/dlsym error".to_owned()
+    } else {
+        unsafe { CStr::from_ptr(p as *const c_char) }
+            .to_string_lossy()
+            .into_owned()
     }
+}
+
+unsafe fn req_sym(
+    h: *mut c_void,
+    csym: &'static CStr,
+    symbol: &'static str,
+) -> Result<*mut c_void, PinnedDlopenError> {
+    let p = unsafe { libc::dlsym(h, csym.as_ptr()) };
+    (!p.is_null())
+        .then_some(p)
+        .ok_or_else(|| PinnedDlopenError::MissingSymbol {
+            symbol,
+            detail: last_dlerror(),
+        })
 }
 
 pub(crate) fn load_and_register_pinned_cdylib(
@@ -36,107 +46,103 @@ pub(crate) fn load_and_register_pinned_cdylib(
 ) -> Result<usize, PinnedDlopenError> {
     let c_path = CString::new(cdylib_path.as_os_str().as_encoded_bytes())
         .map_err(|_| PinnedDlopenError::InvalidPath)?;
-    let stamp_sym = CString::new(ABI_STAMP_SYMBOL).expect("static C symbol");
-    let reg_sym = CString::new(DEV_REGISTER_SYMBOL).expect("static C symbol");
+    let flags = libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
     let handle = unsafe {
         let _ = libc::dlerror();
-        libc::dlopen(
-            c_path.as_ptr(),
-            libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
-        )
+        libc::dlopen(c_path.as_ptr(), flags)
     };
     if handle.is_null() {
         return Err(PinnedDlopenError::DlopenFailed(last_dlerror()));
     }
-    let candidate_bytes = unsafe {
-        let _ = libc::dlerror();
-        let sym = libc::dlsym(handle, stamp_sym.as_ptr());
-        if sym.is_null() {
-            return Err(PinnedDlopenError::MissingSymbol {
-                symbol: ABI_STAMP_SYMBOL,
-                detail: last_dlerror(),
-            });
-        }
-        core::ptr::read_unaligned(sym as *const [u8; 64])
-    };
+    let stamp_ptr = unsafe { req_sym(handle, c"__DREAMVM_ABI_STAMP", ABI_STAMP_SYMBOL)? };
+    let candidate =
+        AbiStamp::from_bytes(unsafe { core::ptr::read_unaligned(stamp_ptr.cast::<[u8; 64]>()) });
     expected_stamp
-        .verify(&AbiStamp::from_bytes(candidate_bytes))
+        .verify(&candidate)
         .map_err(PinnedDlopenError::AbiMismatch)?;
-    let status = unsafe {
-        let _ = libc::dlerror();
-        let sym = libc::dlsym(handle, reg_sym.as_ptr());
-        if sym.is_null() {
-            return Err(PinnedDlopenError::MissingSymbol {
-                symbol: DEV_REGISTER_SYMBOL,
-                detail: last_dlerror(),
-            });
-        }
-        let entry: DevRegisterEntryFn =
-            core::mem::transmute::<*mut c_void, DevRegisterEntryFn>(sym);
-        entry(core::ptr::from_ref(vtable))
-    };
+    let reg_ptr = unsafe { req_sym(handle, c"__dreamvm_dev_register", DEV_REGISTER_SYMBOL)? };
+    let entry: DevRegisterEntryFn = unsafe { core::mem::transmute::<*mut c_void, _>(reg_ptr) };
+    let status = entry(core::ptr::from_ref(vtable));
     (status == 0)
         .then_some(handle as usize)
         .ok_or(PinnedDlopenError::RegisterFailed(status))
 }
 
 pub(crate) fn pinned_static_str(s: DevStaticStr) -> Option<&'static str> {
-    if s.ptr.is_null() {
-        return Some("");
-    }
-    core::str::from_utf8(unsafe { core::slice::from_raw_parts(s.ptr, s.len) }).ok()
+    s.ptr
+        .is_null()
+        .then_some("")
+        .or_else(|| core::str::from_utf8(unsafe { core::slice::from_raw_parts(s.ptr, s.len) }).ok())
 }
-
 pub(crate) fn pinned_bif_registration(
     ptr: *const CoreBifRegistration,
 ) -> Option<&'static CoreBifRegistration> {
     unsafe { ptr.as_ref() }
 }
-
-pub(crate) extern "C" fn host_alloc_cb(size: usize, align: usize) -> *mut u8 {
-    Layout::from_size_align(size, align)
-        .map_or(core::ptr::null_mut(), |l| unsafe { std::alloc::alloc(l) })
+pub(crate) fn reborrow_checked_any<T: Any + Send + Sync + 'static>(
+    any: &(dyn Any + Send + Sync),
+) -> &T {
+    unsafe { &*(any as *const (dyn Any + Send + Sync)).cast::<T>() }
 }
-pub(crate) extern "C" fn host_dealloc_cb(ptr: *mut u8, size: usize, align: usize) {
-    if let Ok(l) = Layout::from_size_align(size, align)
-        && !ptr.is_null()
+
+pub(crate) extern "C" fn host_alloc_cb(s: usize, a: usize) -> *mut u8 {
+    Layout::from_size_align(s, a).map_or(core::ptr::null_mut(), |l| unsafe { alloc(l) })
+}
+pub(crate) extern "C" fn host_dealloc_cb(p: *mut u8, s: usize, a: usize) {
+    if let Ok(l) = Layout::from_size_align(s, a)
+        && !p.is_null()
     {
-        unsafe { std::alloc::dealloc(ptr, l) };
+        unsafe { dealloc(p, l) };
     }
 }
-pub(crate) extern "C" fn host_alloc_zeroed_cb(size: usize, align: usize) -> *mut u8 {
-    Layout::from_size_align(size, align).map_or(core::ptr::null_mut(), |l| unsafe {
-        std::alloc::alloc_zeroed(l)
-    })
+pub(crate) extern "C" fn host_alloc_zeroed_cb(s: usize, a: usize) -> *mut u8 {
+    Layout::from_size_align(s, a).map_or(core::ptr::null_mut(), |l| unsafe { alloc_zeroed(l) })
 }
-pub(crate) extern "C" fn host_realloc_cb(
-    ptr: *mut u8,
-    old: usize,
-    align: usize,
-    new: usize,
-) -> *mut u8 {
-    Layout::from_size_align(old, align).map_or(core::ptr::null_mut(), |l| unsafe {
-        std::alloc::realloc(ptr, l, new)
-    })
+pub(crate) extern "C" fn host_realloc_cb(p: *mut u8, o: usize, a: usize, n: usize) -> *mut u8 {
+    Layout::from_size_align(o, a).map_or(core::ptr::null_mut(), |l| unsafe { realloc(p, l, n) })
+}
+
+#[cfg(not(feature = "leaf-cdylib"))]
+#[unsafe(no_mangle)]
+pub static __DREAMVM_DEV_HOST_ALLOC: HostAllocFns = HostAllocFns {
+    alloc: host_alloc_cb,
+    dealloc: host_dealloc_cb,
+    alloc_zeroed: host_alloc_zeroed_cb,
+    realloc: host_realloc_cb,
+};
+
+pub(crate) fn probe_rtld_default_host_alloc() -> Option<HostAllocFns> {
+    unsafe {
+        libc::dlsym(libc::RTLD_DEFAULT, c"__DREAMVM_DEV_HOST_ALLOC".as_ptr())
+            .cast::<HostAllocFns>()
+            .as_ref()
+            .copied()
+    }
 }
 
 unsafe impl GlobalAlloc for DevHostProxyAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let f = self.alloc_fn.load(Ordering::Acquire);
-        if f != 0 {
-            let cb: extern "C" fn(usize, usize) -> *mut u8 = unsafe { core::mem::transmute(f) };
-            cb(layout.size(), layout.align())
-        } else {
-            unsafe { std::alloc::System.alloc(layout) }
-        }
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        self.host_fns().map_or_else(
+            || unsafe { System.alloc(l) },
+            |t| (t.alloc)(l.size(), l.align()),
+        )
     }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let f = self.dealloc_fn.load(Ordering::Acquire);
-        if f != 0 {
-            let cb: extern "C" fn(*mut u8, usize, usize) = unsafe { core::mem::transmute(f) };
-            cb(ptr, layout.size(), layout.align());
-        } else {
-            unsafe { std::alloc::System.dealloc(ptr, layout) };
-        }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        self.host_fns().map_or_else(
+            || unsafe { System.dealloc(p, l) },
+            |t| (t.dealloc)(p, l.size(), l.align()),
+        );
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        self.host_fns().map_or_else(
+            || unsafe { System.alloc_zeroed(l) },
+            |t| (t.alloc_zeroed)(l.size(), l.align()),
+        )
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        self.host_fns().map_or_else(
+            || unsafe { System.realloc(p, l, n) },
+            |t| (t.realloc)(p, l.size(), l.align(), n),
+        )
     }
 }

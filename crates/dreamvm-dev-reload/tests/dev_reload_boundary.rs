@@ -12,17 +12,21 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::Arc;
 
 use dreamvm_core_bif::RegionOwnerBifExt;
+use dreamvm_core_bif::nif_rustler_bridge::{CoreVmRustlerCallbacks, attach_core_rustler_vm};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistry};
+use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::region::RegionOwner;
-use dreamvm_core_word::{AtomTable, RawWord};
+use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_dev_reload::{
     AbiStamp, AbiStampMismatch, DevReloadRegistry, ForeignNifClassification,
     PrecompiledNifDiagnostic, ResourceReloadAction, ServiceReloadAction, build_dev_leaf_cdylib,
-    classify_nif_artifact, discover_leaf_rust_crates,
+    classify_nif_artifact, discover_leaf_rust_crates, scan_crate_type_layout_hashes,
 };
+use dreamvm_rustler_shim as rustler;
 
 #[test]
 fn dlopen_module_stays_under_150_lines_and_forbids_dlclose() {
@@ -142,7 +146,10 @@ fn live_leaf_cdylib_reloads_across_three_generations_with_safe_allocator_and_lay
         .prefix("dreamvm-dev-leaf-test-")
         .tempdir()
         .expect("tempdir");
-    let project_root = tmp.path().join("sample_project");
+    let cache_root = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| tmp.path().join("target"));
+    let project_root = cache_root.join("dev-probe-leaf-workspace/sample_project");
     let leaf_dir = project_root.join("native/dev_probe_leaf");
     std::fs::create_dir_all(leaf_dir.join("src")).expect("create leaf src");
 
@@ -158,47 +165,124 @@ edition = "2024"
 
 [dependencies]
 dreamvm-native = {{ path = {:?} }}
+rustler = {{ path = {:?} }}
 "#,
-        dream_crates_dir.join("dreamvm-native")
+        dream_crates_dir.join("dreamvm-native"),
+        dream_crates_dir.join("dreamvm-rustler-shim"),
     );
     std::fs::write(leaf_dir.join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
 
-    let write_leaf_src = |ret_val: i64, extra_field: bool| {
-        let extra = if extra_field {
-            "    pub currency_code: u32,\n"
+    let write_leaf_src = |ret_val: i64, delta: i64, extra_field: bool| {
+        let (extra_decl, extra_init) = if extra_field {
+            (
+                "    pub currency_code: u32,\n",
+                "        currency_code: 978,\n",
+            )
         } else {
-            ""
+            ("", "")
         };
         let src = format!(
             r#"#![forbid(unsafe_code)]
 
-use dreamvm_native::bif::{{BifRet, BifVal, CoreBifEnv, bif}};
-use dreamvm_native::codec::{{Decode, Encode, encode_to_bif_ctx}};
+use std::sync::atomic::{{AtomicI64, Ordering}};
+
+use dreamvm_native::bif::{{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif}};
+use dreamvm_native::codec::{{
+    BifCtxSink, Decode, DecodeError, Encode, TermSink, encode_to_bif_ctx,
+}};
 use dreamvm_native::process::Service;
-use dreamvm_native::resources::resource;
+use dreamvm_native::resources::{{Resource, ResourceError, resource}};
 
 #[resource(name = "dev_probe_counter")]
 pub struct DevProbeCounter {{
-    pub count: u64,
-{extra}}}
+    pub count: AtomicI64,
+{extra_decl}}}
 
 #[derive(Encode, Decode, Service)]
 #[service(name = "dev_probe_svc", migrate = true)]
 pub struct DevProbeSvc {{
     pub base: i64,
-{extra}}}
+{extra_decl}}}
+
+pub struct RustlerProbeCounter {{
+    pub count: AtomicI64,
+{extra_decl}}}
+
+#[rustler::resource_impl(name = "rustler_probe_counter")]
+impl rustler::Resource for RustlerProbeCounter {{}}
+
+#[rustler::nif]
+fn rl_make_counter(init: i64) -> rustler::ResourceArc<RustlerProbeCounter> {{
+    rustler::ResourceArc::new(RustlerProbeCounter {{
+        count: AtomicI64::new(init),
+{extra_init}    }})
+}}
+
+#[rustler::nif]
+fn rl_bump_counter(res: rustler::ResourceArc<RustlerProbeCounter>) -> i64 {{
+    res.count.fetch_add({delta}, Ordering::SeqCst) + {delta}
+}}
+
+rustler::init!("Elixir.DevProbeRustlerNif");
+
+#[bif(module = "dev_probe_mod", name = "make_counter", arity = 1)]
+fn make_counter<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {{
+    let Ok(init) = env.decode::<i64>(args[0]) else {{
+        return BifRet::err(BifErr::BadArg);
+    }};
+    let res = Resource::new(DevProbeCounter {{
+        count: AtomicI64::new(init),
+{extra_init}    }});
+    let mut sink = BifCtxSink::new(env.ctx, env.atoms).with_shared_cold_table(env.resources);
+    let Ok(raw) = res.encode_beam(&mut sink) else {{
+        return BifRet::err(BifErr::SystemLimit);
+    }};
+    BifRet::ok(env.ctx.brand_raw(raw))
+}}
+
+#[bif(module = "dev_probe_mod", name = "bump_counter", arity = 1)]
+fn bump_counter<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {{
+    match env.decode::<Resource<DevProbeCounter>>(args[0]) {{
+        Ok(res) => {{
+            let updated = res
+                .with_value(|c| c.count.fetch_add({delta}, Ordering::SeqCst) + {delta})
+                .unwrap_or(-999);
+            let val = encode_to_bif_ctx(&updated, env.ctx, env.atoms).expect("encode int");
+            BifRet::ok(val)
+        }}
+        Err(DecodeError::Resource(ResourceError::StaleDevResource {{
+            old_gen,
+            new_gen,
+            ..
+        }})) => {{
+            // Encode negative sentinel -(old_gen * 100 + new_gen) proving StaleDevResource fired cleanly!
+            let code = -(i64::from(old_gen) * 100 + i64::from(new_gen));
+            let val = encode_to_bif_ctx(&code, env.ctx, env.atoms).expect("encode stale code");
+            BifRet::ok(val)
+        }}
+        Err(_) => BifRet::err(BifErr::BadArg),
+    }}
+}}
 
 #[bif(module = "dev_probe_mod", name = "compute", arity = 0)]
 fn compute<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {{
-    // Allocate and drop a heap String + Vec inside the cdylib to prove DevHostProxyAlloc safety!
-    let mut heap_vec = Vec::with_capacity(64);
-    for i in 0..32_i64 {{
+    // Exercise alloc, alloc_zeroed, realloc, and dealloc through DevHostProxyAlloc!
+    let zeroed = vec![0_u8; 512];
+    assert!(zeroed.iter().all(|&b| b == 0));
+    let mut heap_vec = Vec::with_capacity(4);
+    for i in 0..64_i64 {{
         heap_vec.push(format!("gen-item-{{i}}"));
     }}
-    let bonus = if heap_vec.len() == 32 {{ 0_i64 }} else {{ -1_i64 }};
+    let bonus = if heap_vec.len() == 64 {{ 0_i64 }} else {{ -1_i64 }};
     let answer: i64 = {ret_val} + bonus;
     let val = encode_to_bif_ctx(&answer, env.ctx, env.atoms).expect("encode small int");
     BifRet::ok(val)
@@ -208,20 +292,38 @@ fn compute<'ctx, 'call, 'vm>(
         std::fs::write(leaf_dir.join("src/lib.rs"), src).expect("write lib.rs");
     };
 
-    let work_dir = tmp.path().join("work");
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| tmp.path().join("target"))
-        .join("dev-probe-leaf-cache");
+    let work_dir = cache_root.join("dev-probe-leaf-workspace/work");
+    let target_dir = cache_root.join("dev-probe-leaf-cache");
     let registry = DevReloadRegistry::new(tmp.path().join("generations"));
+    registry.set_rustler_host_hooks(
+        rustler::__private::host_dispatch_boxed_core_nif as *const () as usize,
+        rustler::__private::register_dev_rustler_module_init as *const () as usize,
+        rustler::__private::register_dev_rustler_resource_init as *const () as usize,
+        rustler::__private::host_current_core_resource_domain as *const () as usize,
+        rustler::__private::host_alloc_erased_resource as *const () as usize,
+    );
 
-    let call_compute = |slot: usize| -> i64 {
-        let atoms = AtomTable::new();
-        let ets = EtsRegistry::new();
-        let mut owner = RegionOwner::with_capacity(256, 64);
+    // Pre-`dlopen` check: a corrupted or non-stamped `.so` on disk is rejected BEFORE `dlopen`!
+    let corrupt_so = tmp.path().join("corrupt_unstamped.so");
+    std::fs::write(&corrupt_so, b"\x7fELF\x02\x01\x01\0corrupt-no-abi-stamp").unwrap();
+    let pre_err = registry
+        .load_crate_generation("corrupt_pkg", &corrupt_so)
+        .expect_err("unstamped disk file must be rejected before dlopen");
+    assert!(
+        pre_err.to_string().contains("ABI"),
+        "expected pre-dlopen ABI stamp rejection, got: {pre_err}"
+    );
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = EtsRegistry::new();
+    let shared_cold = SharedColdResourceTable::new();
+    let mut persistent_owner = RegionOwner::with_capacity(512, 64);
+
+    let call_compute = |slot: usize, owner: &mut RegionOwner| -> i64 {
         let (val, _) = owner
             .with_bif_ctx(|ctx| {
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                env.resources = &shared_cold;
                 let ret = CoreBifRegistry::call(slot, &mut env, &[]);
                 ret.into_result()
                     .expect("BIF returned ok")
@@ -233,8 +335,8 @@ fn compute<'ctx, 'call, 'vm>(
         val
     };
 
-    // Generation 1: returns 101.
-    write_leaf_src(101, false);
+    // Generation 1: returns 101, allocates live DevProbeCounter(41) AND RustlerProbeCounter(41)!
+    write_leaf_src(101, 0, false);
     let leaves = discover_leaf_rust_crates(&project_root);
     assert_eq!(leaves.len(), 1);
     let cdylib_g1 = build_dev_leaf_cdylib(&leaves[0], dream_crates_dir, &work_dir, &target_dir)
@@ -245,7 +347,92 @@ fn compute<'ctx, 'call, 'vm>(
     assert_eq!(rep1.dylib_gen, 1);
     let slot = CoreBifRegistry::resolve_by_names("dev_probe_mod", "compute", 0)
         .expect("dev_probe_mod:compute/0 registered");
-    assert_eq!(call_compute(slot), 101);
+    let make_slot = CoreBifRegistry::resolve_by_names("dev_probe_mod", "make_counter", 1)
+        .expect("make_counter/1 registered");
+    let bump_slot = CoreBifRegistry::resolve_by_names("dev_probe_mod", "bump_counter", 1)
+        .expect("bump_counter/1 registered");
+    assert_eq!(call_compute(slot, &mut persistent_owner), 101);
+
+    // Mint a live `CoreResource<DevProbeCounter>` handle on `persistent_owner` + `shared_cold` in Gen 1!
+    let (live_sdk_handle_raw, _) = persistent_owner
+        .with_bif_ctx(|ctx| {
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            env.resources = &shared_cold;
+            let init_arg = [env.ctx.brand_raw(RawWord::small(41))];
+            CoreBifRegistry::call(make_slot, &mut env, &init_arg)
+                .into_result()
+                .expect("make_counter(41) ok")
+                .raw()
+        })
+        .expect("with_bif_ctx");
+    let read_g1 = persistent_owner
+        .with_bif_ctx(|ctx| {
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            env.resources = &shared_cold;
+            let arg = [env.ctx.brand_raw(live_sdk_handle_raw)];
+            CoreBifRegistry::call(bump_slot, &mut env, &arg)
+                .into_result()
+                .expect("bump_counter in gen 1")
+                .raw()
+                .as_small()
+                .unwrap()
+        })
+        .unwrap()
+        .0;
+    assert_eq!(read_g1, 41);
+
+    // Also attach a real `CoreVmRustlerAdapter` on the SAME `atoms` + `shared_cold` and mint a live
+    // `rustler::ResourceArc<RustlerProbeCounter>`(41) in Gen 1!
+    let rustler_lease = attach_core_rustler_vm(
+        shared_cold.table_id(),
+        CoreVmRustlerCallbacks {
+            atoms: Arc::clone(&atoms),
+            resources: shared_cold.clone(),
+            is_alive: Arc::new(|_| true),
+            whereis: Arc::new(|_| None),
+            send_slab: Arc::new(|_, _| true),
+            dirty_done: Arc::new(|_| true),
+            active_export: Arc::new(|_, _, _| false),
+            make_export_stub: Arc::new(|_, _, _| ()),
+            local_node: Arc::new(|| "nonode@nohost".to_owned()),
+            nodes: Arc::new(NodeIdentityTable::new()),
+            dev_reload_enabled: Arc::new(|| true),
+        },
+    )
+    .expect("rustler runtime adapter linked");
+    assert_eq!(
+        rustler_lease.on_module_load(
+            "Elixir.DevProbeRustlerNif",
+            RawWord::pid(1, 0),
+            &mut persistent_owner,
+            RawWord::small(0),
+            false,
+        ),
+        Some(Ok(()))
+    );
+    let rl_make_slot = CoreBifRegistry::resolve_nif_stub_by_names(
+        "Elixir.DevProbeRustlerNif",
+        "rl_make_counter",
+        1,
+    )
+    .expect("rl_make_counter/1 registered");
+    let rl_bump_slot = CoreBifRegistry::resolve_nif_stub_by_names(
+        "Elixir.DevProbeRustlerNif",
+        "rl_bump_counter",
+        1,
+    )
+    .expect("rl_bump_counter/1 registered");
+    let (live_rl_handle_raw, _) = persistent_owner
+        .with_bif_ctx(|ctx| {
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            env.resources = &shared_cold;
+            let init_arg = [env.ctx.brand_raw(RawWord::small(41))];
+            CoreBifRegistry::call(rl_make_slot, &mut env, &init_arg)
+                .into_result()
+                .expect("rl_make_counter(41) ok")
+                .raw()
+        })
+        .unwrap();
 
     // Also verify a mismatched expected AbiStamp refuses to load BEFORE executing!
     let mut wrong_stamp = AbiStamp::HOST;
@@ -260,8 +447,9 @@ fn compute<'ctx, 'call, 'vm>(
         "unexpected error: {refused}"
     );
 
-    // Generation 2: logic changed (101 -> 202), struct layouts UNCHANGED!
-    write_leaf_src(202, false);
+    // Generation 2: logic changed (101 -> 202, bump delta = +1), struct layouts UNCHANGED!
+    // Recompiling produces a brand-new cdylib with brand-new TypeIds (`TypeId_gen2 != TypeId_gen1`)!
+    write_leaf_src(202, 1, false);
     let cdylib_g2 = build_dev_leaf_cdylib(&leaves[0], dream_crates_dir, &work_dir, &target_dir)
         .expect("build gen 2 cdylib");
     let rep2 = registry
@@ -276,10 +464,63 @@ fn compute<'ctx, 'call, 'vm>(
         rep2.service_actions.as_slice(),
         [ServiceReloadAction::KeepInPlace { service_name, new_gen: 2, .. }] if service_name == "dev_probe_svc"
     ));
-    assert_eq!(call_compute(slot), 202);
+    assert_eq!(call_compute(slot, &mut persistent_owner), 202);
+
+    // Re-bind Rustler module for Gen 2 (`predecessor_has_nif = true` succeeds under dev_reload!).
+    assert_eq!(
+        rustler_lease.on_module_load(
+            "Elixir.DevProbeRustlerNif",
+            RawWord::pid(1, 0),
+            &mut persistent_owner,
+            RawWord::small(0),
+            true,
+        ),
+        Some(Ok(()))
+    );
+
+    // CRITICAL P0-1 PROOF: Pass the EXACT Gen 1 handles into Gen 2's BIF & Rustler NIF -> 41 mutates to 42 IN PLACE!
+    let read_sdk_g2 = persistent_owner
+        .with_bif_ctx(|ctx| {
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            env.resources = &shared_cold;
+            let arg = [env.ctx.brand_raw(live_sdk_handle_raw)];
+            CoreBifRegistry::call(bump_slot, &mut env, &arg)
+                .into_result()
+                .expect("Gen 2 bump_counter on Gen 1 handle must survive across TypeId change")
+                .raw()
+                .as_small()
+                .unwrap()
+        })
+        .unwrap()
+        .0;
+    assert_eq!(
+        read_sdk_g2, 42,
+        "Gen 1 SDK Resource<DevProbeCounter>(41) must survive into Gen 2 and mutate to 42"
+    );
+
+    let read_rl_g2 = persistent_owner
+        .with_bif_ctx(|ctx| {
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            env.resources = &shared_cold;
+            let arg = [env.ctx.brand_raw(live_rl_handle_raw)];
+            CoreBifRegistry::call(rl_bump_slot, &mut env, &arg)
+                .into_result()
+                .expect(
+                    "Gen 2 rl_bump_counter on Gen 1 ResourceArc must survive across TypeId change",
+                )
+                .raw()
+                .as_small()
+                .unwrap()
+        })
+        .unwrap()
+        .0;
+    assert_eq!(
+        read_rl_g2, 42,
+        "Gen 1 Rustler ResourceArc<RustlerProbeCounter>(41) must survive into Gen 2 and mutate to 42"
+    );
 
     // Generation 3: struct layout CHANGED (+ currency_code: u32)!
-    write_leaf_src(303, true);
+    write_leaf_src(303, 10, true);
     let cdylib_g3 = build_dev_leaf_cdylib(&leaves[0], dream_crates_dir, &work_dir, &target_dir)
         .expect("build gen 3 cdylib");
     let rep3 = registry
@@ -296,13 +537,103 @@ fn compute<'ctx, 'call, 'vm>(
         [ServiceReloadAction::MigrateAtTurnBoundary { service_name, old_gen: 2, new_gen: 3, .. }]
             if service_name == "dev_probe_svc"
     ));
-    assert_eq!(call_compute(slot), 303);
+    assert_eq!(call_compute(slot, &mut persistent_owner), 303);
+    assert_eq!(
+        rustler_lease.on_module_load(
+            "Elixir.DevProbeRustlerNif",
+            RawWord::pid(1, 0),
+            &mut persistent_owner,
+            RawWord::small(0),
+            true,
+        ),
+        Some(Ok(()))
+    );
+
+    // CRITICAL P0-1 STALE REFUSAL PROOF: Gen 3 refuses the Gen 1 handles WITHOUT dereferencing!
+    let stale_sdk_g3 = persistent_owner
+        .with_bif_ctx(|ctx| {
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            env.resources = &shared_cold;
+            let arg = [env.ctx.brand_raw(live_sdk_handle_raw)];
+            CoreBifRegistry::call(bump_slot, &mut env, &arg)
+                .into_result()
+                .expect("bump_counter returns sentinel for StaleDevResource")
+                .raw()
+                .as_small()
+                .unwrap()
+        })
+        .unwrap()
+        .0;
+    assert_eq!(
+        stale_sdk_g3, -103,
+        "Gen 3 must report StaleDevResource {{ old_gen: 1, new_gen: 3 }} (-103)"
+    );
+
+    let rl_stale_err = persistent_owner
+        .with_bif_ctx(|ctx| {
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            env.resources = &shared_cold;
+            let arg = [env.ctx.brand_raw(live_rl_handle_raw)];
+            CoreBifRegistry::call(rl_bump_slot, &mut env, &arg).is_err()
+        })
+        .unwrap()
+        .0;
+    assert!(
+        rl_stale_err,
+        "Gen 3 Rustler NIF must reject stale Gen 1 ResourceArc with {{stale_dev_resource, ...}} exception"
+    );
 
     let info = registry.loaded_crates();
     assert_eq!(info.len(), 1);
     assert_eq!(info[0].current_gen, 3);
     assert_eq!(info[0].retained_generations, 3);
     assert!(info[0].total_pinned_bytes > 0);
+}
+
+#[test]
+fn transitive_struct_and_enum_layout_hashes_propagate_nested_field_changes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(src.join("nested")).unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "mod nested;\npub struct Outer {\n    pub inner: nested::Inner,\n    pub mode: Mode,\n}\npub enum Mode {\n    Fast(Leaf),\n    Slow,\n}\npub struct Leaf(u32);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("nested/mod.rs"),
+        "pub struct Inner {\n    pub x: u32,\n}\n",
+    )
+    .unwrap();
+
+    let h1 = scan_crate_type_layout_hashes(&src);
+    let outer_before = *h1.get("Outer").expect("Outer hash");
+
+    // Change nested::Inner { x: u32 } -> { x: f32 } (same size/align on 32-bit, identical Outer tokens!):
+    std::fs::write(
+        src.join("nested/mod.rs"),
+        "pub struct Inner {\n    pub x: f32,\n}\n",
+    )
+    .unwrap();
+    let h2 = scan_crate_type_layout_hashes(&src);
+    let outer_after_inner = *h2.get("Outer").expect("Outer hash after Inner edit");
+    assert_ne!(
+        outer_before, outer_after_inner,
+        "changing nested::Inner field type must transitively change Outer's DREAMVM_LAYOUT_Outer hash"
+    );
+
+    // Change Leaf(u32) -> Leaf(i32) referenced through enum Mode -> Outer:
+    std::fs::write(
+        src.join("lib.rs"),
+        "mod nested;\npub struct Outer {\n    pub inner: nested::Inner,\n    pub mode: Mode,\n}\npub enum Mode {\n    Fast(Leaf),\n    Slow,\n}\npub struct Leaf(i32);\n",
+    )
+    .unwrap();
+    let h3 = scan_crate_type_layout_hashes(&src);
+    let outer_after_leaf = *h3.get("Outer").expect("Outer hash after Leaf edit");
+    assert_ne!(
+        outer_after_inner, outer_after_leaf,
+        "changing 2-hop transitive Leaf inside Mode must change Outer's DREAMVM_LAYOUT_Outer hash"
+    );
 }
 
 #[cfg(unix)]
@@ -326,6 +657,11 @@ fn scm_rights_listener_handoff_preserves_waiting_and_new_connections() {
     let (label, inherited_listener) =
         dreamvm_dev_reload::recv_listener_scm_rights(&rx).expect("recv SCM_RIGHTS");
     assert_eq!(label, bound_addr.to_string());
+    let fd_flags = rustix::io::fcntl_getfd(&inherited_listener).expect("fcntl_getfd");
+    assert!(
+        fd_flags.contains(rustix::io::FdFlags::CLOEXEC),
+        "SCM_RIGHTS received listener must have FD_CLOEXEC set"
+    );
 
     let mut client2 =
         TcpStream::connect(bound_addr).expect("client2 connects without ECONNREFUSED");

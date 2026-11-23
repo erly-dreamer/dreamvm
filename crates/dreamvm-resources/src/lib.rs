@@ -83,10 +83,12 @@ pub use native_registration::{
 };
 #[doc(hidden)]
 pub use nif_resource::{
-    DevResourceLayoutInfo, DevServiceLayoutInfo, LoadedDevCrateInfo,
+    DevInnerReborrowFn, DevResourceLayoutInfo, DevServiceLayoutInfo, LoadedDevCrateInfo,
     dev_dynamic_beam_imports_snapshot, dev_loaded_crates_snapshot,
     dev_resource_layout_for_rust_type, dev_resource_layouts_snapshot, load_count,
-    record_dev_crate_info, record_dynamic_beam_import, register_dev_resource_layout,
+    lookup_dev_inner_reborrower, record_dev_crate_info, record_dynamic_beam_import,
+    register_dev_inner_reborrower, register_dev_resource_layout,
+    register_dev_resource_layout_shaped,
 };
 pub use nif_resource::{
     NifResource, ResourceReloadAction, ResourceTypeInfo, ServiceReloadAction, resource_info_all,

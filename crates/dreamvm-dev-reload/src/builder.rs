@@ -116,15 +116,23 @@ pub fn parse_leaf_manifest(manifest_path: &Path) -> Option<DiscoveredLeafCrate> 
     })
 }
 
+#[derive(Clone)]
+struct ScannedTypeDecl {
+    ident: String,
+    base_hash: u64,
+    referenced_idents: Vec<String>,
+}
+
 /// Scans `.rs` files under `src_dir` with `syn` and computes deterministic 64-bit AST layout
-/// hashes for every `struct` and `enum` item (`DREAMVM_LAYOUT_<IDENT>`).
+/// hashes for every `struct` and `enum` item (`DREAMVM_LAYOUT_<IDENT>`), running a multi-pass
+/// transitive fixpoint so nested local struct/enum edits propagate into enclosing resources!
 #[must_use]
 pub fn scan_crate_type_layout_hashes(src_dir: &Path) -> BTreeMap<String, u64> {
     let mut files = Vec::new();
     collect_rs_files(src_dir, &mut files);
     files.sort();
 
-    let mut hashes = BTreeMap::new();
+    let mut decls = Vec::new();
     for file in files {
         let Ok(src) = std::fs::read_to_string(&file) else {
             continue;
@@ -137,40 +145,149 @@ pub fn scan_crate_type_layout_hashes(src_dir: &Path) -> BTreeMap<String, u64> {
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
-        for item in &ast.items {
-            match item {
-                syn::Item::Struct(s) => {
-                    let mut h = LayoutHasher::new(&format!("{rel}::{}", s.ident));
-                    for (idx, field) in s.fields.iter().enumerate() {
+        collect_items_type_decls(&rel, &ast.items, &mut decls);
+    }
+
+    let mut current = BTreeMap::new();
+    for d in &decls {
+        let entry = current.entry(d.ident.clone()).or_insert(0u64);
+        *entry = LayoutHasher::new(&d.ident)
+            .u64(*entry)
+            .u64(d.base_hash)
+            .finish();
+    }
+
+    // Multi-pass transitive fixpoint over referenced local type identifiers (handles arbitrary
+    // nesting depth and cycles deterministically).
+    for _pass in 0..8 {
+        let mut next = BTreeMap::new();
+        for d in &decls {
+            let mut h = LayoutHasher::new(&d.ident).u64(d.base_hash);
+            for dep in &d.referenced_idents {
+                if let Some(&dep_hash) = current.get(dep) {
+                    h = h.str(dep).u64(dep_hash);
+                }
+            }
+            let combined = h.finish();
+            let entry = next.entry(d.ident.clone()).or_insert(0u64);
+            *entry = LayoutHasher::new(&d.ident)
+                .u64(*entry)
+                .u64(combined)
+                .finish();
+        }
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+
+    current
+}
+
+fn collect_items_type_decls(prefix: &str, items: &[syn::Item], out: &mut Vec<ScannedTypeDecl>) {
+    for item in items {
+        match item {
+            syn::Item::Struct(s) => {
+                let mut h = LayoutHasher::new(&format!("{prefix}::{}", s.ident));
+                let mut refs = Vec::new();
+                for attr in &s.attrs {
+                    if attr.path().is_ident("repr") {
+                        h = h.str(&attr.to_token_stream().to_string());
+                    }
+                }
+                for (idx, field) in s.fields.iter().enumerate() {
+                    let fname = field
+                        .ident
+                        .as_ref()
+                        .map_or_else(|| idx.to_string(), ToString::to_string);
+                    let fty = canonical_type_tokens(&field.ty);
+                    h = h.field(&fname, &fty, idx as u64);
+                    collect_referenced_type_idents(&field.ty, &mut refs);
+                }
+                refs.sort();
+                refs.dedup();
+                out.push(ScannedTypeDecl {
+                    ident: s.ident.to_string(),
+                    base_hash: h.finish(),
+                    referenced_idents: refs,
+                });
+            }
+            syn::Item::Enum(e) => {
+                let mut h = LayoutHasher::new(&format!("{prefix}::{}", e.ident));
+                let mut refs = Vec::new();
+                for attr in &e.attrs {
+                    if attr.path().is_ident("repr") {
+                        h = h.str(&attr.to_token_stream().to_string());
+                    }
+                }
+                for (v_idx, v) in e.variants.iter().enumerate() {
+                    h = h.str(&v.ident.to_string()).u64(v_idx as u64);
+                    if let Some((_, disc)) = &v.discriminant {
+                        h = h.str(&disc.to_token_stream().to_string());
+                    }
+                    for (f_idx, field) in v.fields.iter().enumerate() {
                         let fname = field
                             .ident
                             .as_ref()
-                            .map_or_else(|| idx.to_string(), ToString::to_string);
+                            .map_or_else(|| f_idx.to_string(), ToString::to_string);
                         let fty = canonical_type_tokens(&field.ty);
-                        h = h.field(&fname, &fty, idx as u64);
+                        h = h.field(&fname, &fty, f_idx as u64);
+                        collect_referenced_type_idents(&field.ty, &mut refs);
                     }
-                    hashes.insert(s.ident.to_string(), h.finish());
                 }
-                syn::Item::Enum(e) => {
-                    let mut h = LayoutHasher::new(&format!("{rel}::{}", e.ident));
-                    for (v_idx, v) in e.variants.iter().enumerate() {
-                        h = h.str(&v.ident.to_string()).u64(v_idx as u64);
-                        for (f_idx, field) in v.fields.iter().enumerate() {
-                            let fname = field
-                                .ident
-                                .as_ref()
-                                .map_or_else(|| f_idx.to_string(), ToString::to_string);
-                            let fty = canonical_type_tokens(&field.ty);
-                            h = h.field(&fname, &fty, f_idx as u64);
-                        }
-                    }
-                    hashes.insert(e.ident.to_string(), h.finish());
-                }
-                _ => {}
+                refs.sort();
+                refs.dedup();
+                out.push(ScannedTypeDecl {
+                    ident: e.ident.to_string(),
+                    base_hash: h.finish(),
+                    referenced_idents: refs,
+                });
             }
+            syn::Item::Mod(m) => {
+                if let Some((_, inner_items)) = &m.content {
+                    let nested = format!("{prefix}::{}", m.ident);
+                    collect_items_type_decls(&nested, inner_items, out);
+                }
+            }
+            _ => {}
         }
     }
-    hashes
+}
+
+fn collect_referenced_type_idents(ty: &syn::Type, out: &mut Vec<String>) {
+    match ty {
+        syn::Type::Path(tp) => {
+            if let Some(qself) = &tp.qself {
+                collect_referenced_type_idents(&qself.ty, out);
+            }
+            if let Some(last) = tp.path.segments.last() {
+                out.push(last.ident.to_string());
+            }
+            for seg in &tp.path.segments {
+                if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+                    for arg in &args.args {
+                        if let syn::GenericArgument::Type(inner) = arg {
+                            collect_referenced_type_idents(inner, out);
+                        } else if let syn::GenericArgument::AssocType(assoc) = arg {
+                            collect_referenced_type_idents(&assoc.ty, out);
+                        }
+                    }
+                }
+            }
+        }
+        syn::Type::Reference(r) => collect_referenced_type_idents(&r.elem, out),
+        syn::Type::Ptr(p) => collect_referenced_type_idents(&p.elem, out),
+        syn::Type::Slice(s) => collect_referenced_type_idents(&s.elem, out),
+        syn::Type::Array(a) => collect_referenced_type_idents(&a.elem, out),
+        syn::Type::Paren(p) => collect_referenced_type_idents(&p.elem, out),
+        syn::Type::Group(g) => collect_referenced_type_idents(&g.elem, out),
+        syn::Type::Tuple(t) => {
+            for elem in &t.elems {
+                collect_referenced_type_idents(elem, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn canonical_type_tokens(ty: &syn::Type) -> String {
@@ -292,6 +409,13 @@ dreamvm-native = {{ path = {:?} }}
             unsafe { core::mem::transmute(vtable.host_rustler_dispatch_fn) };
         rustler::__private::install_host_nif_dispatch_proxy(proxy);
     }
+    if vtable.host_rustler_current_domain_fn != 0 && vtable.host_rustler_alloc_erased_fn != 0 {
+        let cur_dom: rustler::__private::HostCurrentDomainFn =
+            unsafe { core::mem::transmute(vtable.host_rustler_current_domain_fn) };
+        let alloc_erased: rustler::__private::HostAllocErasedFn =
+            unsafe { core::mem::transmute(vtable.host_rustler_alloc_erased_fn) };
+        rustler::__private::install_host_resource_proxies(cur_dom, alloc_erased);
+    }
     if vtable.host_rustler_register_module_fn != 0 {
         let reg_mod: fn(&'static str, &'static str, Option<rustler::__private::CoreModuleLoadFn>, u32) =
             unsafe { core::mem::transmute(vtable.host_rustler_register_module_fn) };
@@ -337,6 +461,18 @@ pub extern "C" fn __dreamvm_dev_register(
         (vtable.submit_bif)(vtable.collector_ctx, crate_str, core::ptr::from_ref(reg));
     }}
     for rlayout in ::dreamvm_resources::inventory::iter::<dreamvm_resources::DevResourceLayoutInfo> {{
+        if let Some(install) = rlayout.install_reborrower {{
+            install();
+        }}
+        dreamvm_resources::register_dev_resource_layout_shaped(
+            (rlayout.rust_type)(),
+            rlayout.label,
+            rlayout.layout_hash,
+            vtable.dylib_gen,
+            rlayout.size,
+            rlayout.align,
+            Some(rlayout.live),
+        );
         let rty = dreamvm_dev_reload::DevStaticStr::from_static((rlayout.rust_type)());
         let lbl = dreamvm_dev_reload::DevStaticStr::from_static(rlayout.label);
         (vtable.submit_resource_layout)(
@@ -344,6 +480,8 @@ pub extern "C" fn __dreamvm_dev_register(
             rty,
             lbl,
             rlayout.layout_hash,
+            rlayout.size,
+            rlayout.align,
             None,
         );
     }}

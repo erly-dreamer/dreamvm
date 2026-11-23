@@ -60,6 +60,16 @@ fn native_facade_path() -> TokenStream2 {
         .unwrap_or_else(|_| quote!(::dreamvm_native))
 }
 
+fn dev_reload_crate_path(target: ExpansionTarget) -> Option<TokenStream2> {
+    if matches!(target, ExpansionTarget::NativeFacade) {
+        let facade = native_facade_path();
+        return Some(quote!(#facade::__private::dev_reload));
+    }
+    crate_name("dreamvm-dev-reload")
+        .ok()
+        .map(|found| found_crate_path(found, "dreamvm_dev_reload"))
+}
+
 fn sdk_component_path(component: SdkComponent, target: ExpansionTarget) -> TokenStream2 {
     if matches!(target, ExpansionTarget::NativeFacade) {
         let facade = native_facade_path();
@@ -807,6 +817,7 @@ fn compute_layout_hash_expr(input: &DeriveInput, resources_ident: &Ident) -> Tok
         }
     }
 
+    let env_key = format!("DREAMVM_LAYOUT_{ident_str}");
     quote! {{
         let mut __h = #resources_ident::LayoutHasher::new(
             ::core::concat!(::core::module_path!(), "::", #ident_str),
@@ -814,6 +825,7 @@ fn compute_layout_hash_expr(input: &DeriveInput, resources_ident: &Ident) -> Tok
         .u64(::core::mem::size_of::<#ident>() as u64)
         .u64(::core::mem::align_of::<#ident>() as u64);
         #(#steps)*
+        __h = __h.opt_str(::core::option_env!(#env_key));
         __h.finish()
     }}
 }
@@ -1001,9 +1013,56 @@ fn expand_resource(
     }
     let name = name.unwrap_or_else(|| inferred_wire_name(ident));
     let resources_path = sdk_component_path(SdkComponent::Resources, target);
+    let dev_reload_path = dev_reload_crate_path(target);
     let res_alias = format_ident!("dreamvm_resources");
     let layout_expr = compute_layout_hash_expr(&input, &res_alias);
     let item_out = if emit_input { quote!(#input) } else { quote!() };
+
+    let dev_reborrow_method = if let Some(ref dr_path) = dev_reload_path {
+        quote! {
+            #[cfg(dreamvm_dev_reload)]
+            fn dev_reborrow_verified<'__a>(
+                __any: &'__a (dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync),
+                __stored: &dreamvm_resources::ResourceLayoutMeta,
+            ) -> ::core::option::Option<&'__a Self> {
+                let __exp = dreamvm_resources::ResourceLayoutMeta::with_shape(
+                    #name,
+                    <Self as dreamvm_resources::NifResource>::LAYOUT_HASH,
+                    __stored.dylib_gen.max(1),
+                    ::core::mem::size_of::<Self>(),
+                    ::core::mem::align_of::<Self>(),
+                );
+                #dr_path::borrow_verified_dev_resource::<Self>(__any, __stored, &__exp)
+            }
+        }
+    } else {
+        quote!()
+    };
+
+    let install_reborrower_expr = if let Some(ref dr_path) = dev_reload_path {
+        quote! {{
+            #[cfg(dreamvm_dev_reload)]
+            let __hook: ::core::option::Option<fn()> = ::core::option::Option::Some(|| {
+                dreamvm_resources::register_dev_inner_reborrower::<#ident>(|__any, __stored| {
+                    let __exp = dreamvm_resources::ResourceLayoutMeta::with_shape(
+                        #name,
+                        <#ident as dreamvm_resources::NifResource>::LAYOUT_HASH,
+                        __stored.dylib_gen.max(1),
+                        ::core::mem::size_of::<dreamvm_resources::CoreResourceInner<#ident>>(),
+                        ::core::mem::align_of::<dreamvm_resources::CoreResourceInner<#ident>>(),
+                    );
+                    #dr_path::borrow_verified_dev_resource::<
+                        dreamvm_resources::CoreResourceInner<#ident>,
+                    >(__any, __stored, &__exp)
+                });
+            });
+            #[cfg(not(dreamvm_dev_reload))]
+            let __hook: ::core::option::Option<fn()> = ::core::option::Option::None;
+            __hook
+        }}
+    } else {
+        quote!(::core::option::Option::None)
+    };
 
     Ok(quote! {
         #item_out
@@ -1021,6 +1080,7 @@ fn expand_resource(
                         ::std::sync::atomic::AtomicUsize::new(0);
                     &COUNT
                 }
+                #dev_reborrow_method
             }
 
             dreamvm_resources::inventory::submit! {
@@ -1037,9 +1097,12 @@ fn expand_resource(
                     rust_type: ::core::any::type_name::<#ident>,
                     label: #name,
                     layout_hash: <#ident as dreamvm_resources::NifResource>::LAYOUT_HASH,
+                    size: ::core::mem::size_of::<dreamvm_resources::CoreResourceInner<#ident>>(),
+                    align: ::core::mem::align_of::<dreamvm_resources::CoreResourceInner<#ident>>(),
                     live: || dreamvm_resources::load_count(
                         <#ident as dreamvm_resources::NifResource>::live_count(),
                     ),
+                    install_reborrower: #install_reborrower_expr,
                 }
             }
 

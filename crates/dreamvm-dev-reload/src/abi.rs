@@ -3,10 +3,12 @@
 //! `64`-byte `.dreamvm_abi_stamp` (`AbiStamp`), pure `const fn` BLAKE3 single-chunk digest,
 //! and versioned `#[repr(C)]` `DreamDevHostVtable` (`ADR 0066`).
 
+use core::any::Any;
 use core::ffi::c_void;
 use core::fmt;
 
 use dreamvm_core_bif::CoreBifRegistration;
+use dreamvm_core_heap::cold_resources::ResourceLayoutMeta;
 use dreamvm_core_word::{HeaderWord, RawWord, TAG_MASK};
 
 /// Exact magic prefix at bytes `0..8` of every `.dreamvm_abi_stamp`.
@@ -16,7 +18,7 @@ pub const ABI_STAMP_MAGIC: [u8; 8] = *b"DRMDEV01";
 pub const ABI_STAMP_FORMAT_VERSION: u32 = 1;
 
 /// Current `DreamDevHostVtable` wire revision.
-pub const DEV_HOST_VTABLE_VERSION: u32 = 1;
+pub const DEV_HOST_VTABLE_VERSION: u32 = 2;
 
 /// Symbol name exported by every `dreamvm_dev_reload` leaf `cdylib` carrying its `64 B` [`AbiStamp`].
 pub const ABI_STAMP_SYMBOL: &str = "__DREAMVM_ABI_STAMP";
@@ -412,6 +414,51 @@ impl AbiStamp {
         debug_assert_eq!(self.to_bytes(), candidate.to_bytes());
         Ok(())
     }
+
+    /// Scans raw `.so` / `.dylib` file bytes on disk for `"DRMDEV01"` `.dreamvm_abi_stamp`
+    /// records and verifies them byte-for-byte **before** `libc::dlopen` maps or initializes
+    /// the library (`ADR 0066`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PinnedDlopenError::MissingSymbol`] if no 64-byte `"DRMDEV01"` stamp is present,
+    /// or [`PinnedDlopenError::AbiMismatch`] if any stamp field mismatches `self`.
+    pub fn verify_cdylib_bytes_before_dlopen(
+        &self,
+        file_bytes: &[u8],
+    ) -> Result<(), PinnedDlopenError> {
+        if file_bytes.len() < 64 {
+            return Err(PinnedDlopenError::MissingSymbol {
+                symbol: ABI_STAMP_SYMBOL,
+                detail: format!(
+                    "shared library is truncated ({} bytes < 64-byte .dreamvm_abi_stamp)",
+                    file_bytes.len()
+                ),
+            });
+        }
+        let mut found_any = false;
+        let mut pos = 0usize;
+        while pos + 64 <= file_bytes.len() {
+            if file_bytes[pos..pos + 8] == ABI_STAMP_MAGIC {
+                let mut raw = [0u8; 64];
+                raw.copy_from_slice(&file_bytes[pos..pos + 64]);
+                self.verify(&Self::from_bytes(raw))
+                    .map_err(PinnedDlopenError::AbiMismatch)?;
+                found_any = true;
+                pos += 64;
+            } else {
+                pos += 1;
+            }
+        }
+        if !found_any {
+            return Err(PinnedDlopenError::MissingSymbol {
+                symbol: ABI_STAMP_SYMBOL,
+                detail: "no 64-byte DRMDEV01 .dreamvm_abi_stamp found in binary before dlopen"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for AbiStamp {
@@ -473,12 +520,14 @@ pub struct DreamDevHostVtable {
     /// Registers a `CoreBifRegistration` (`#[bif]` or lowered `#[rustler::nif]`) under `crate_name`.
     pub submit_bif:
         extern "C" fn(ctx: *mut c_void, crate_name: DevStaticStr, reg: *const CoreBifRegistration),
-    /// Registers a `#[resource]` or `#[derive(Resource)]` compile-time `layout_hash`.
+    /// Registers a `#[resource]` or `#[derive(Resource)]` compile-time `layout_hash` + shape.
     pub submit_resource_layout: extern "C" fn(
         ctx: *mut c_void,
         rust_type_name: DevStaticStr,
         resource_label: DevStaticStr,
         layout_hash: u64,
+        size: usize,
+        align: usize,
         live_fn: Option<extern "C" fn() -> usize>,
     ),
     /// Registers a stateful `#[derive(Service)]` / `TypedGenServer` compile-time `layout_hash`.
@@ -500,6 +549,10 @@ pub struct DreamDevHostVtable {
     pub host_rustler_register_module_fn: usize,
     /// Optional function pointer (`usize`) to the host's `rustler::__private::register_dev_rustler_resource_init`.
     pub host_rustler_register_resource_fn: usize,
+    /// Optional function pointer (`usize`) to the host's `rustler::__private::host_current_core_resource_domain`.
+    pub host_rustler_current_domain_fn: usize,
+    /// Optional function pointer (`usize`) to the host's `rustler::__private::host_alloc_erased_resource`.
+    pub host_rustler_alloc_erased_fn: usize,
 }
 
 /// Entrypoint signature exported by a `dreamvm_dev_reload` leaf `cdylib`.
@@ -541,32 +594,61 @@ impl fmt::Display for PinnedDlopenError {
     }
 }
 
-/// Proxy `GlobalAlloc` state forwarding post-init leaf `cdylib` allocations to the host vtable.
+/// Host global-allocator function table exported via `__DREAMVM_DEV_HOST_ALLOC` (`ADR 0066`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HostAllocFns {
+    /// Host `std::alloc::alloc(size, align)`.
+    pub alloc: extern "C" fn(usize, usize) -> *mut u8,
+    /// Host `std::alloc::dealloc(ptr, size, align)`.
+    pub dealloc: extern "C" fn(*mut u8, usize, usize),
+    /// Host `std::alloc::alloc_zeroed(size, align)`.
+    pub alloc_zeroed: extern "C" fn(usize, usize) -> *mut u8,
+    /// Host `std::alloc::realloc(ptr, old_size, align, new_size)`.
+    pub realloc: extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8,
+}
+
+/// Proxy `GlobalAlloc` state forwarding leaf `cdylib` allocations to a single immutable backend
+/// (`Host` via `RTLD_DEFAULT` / `DreamDevHostVtable`, or `System` if standalone; never switches mid-process!).
 pub struct DevHostProxyAlloc {
-    pub(crate) alloc_fn: core::sync::atomic::AtomicUsize,
-    pub(crate) dealloc_fn: core::sync::atomic::AtomicUsize,
+    fns: std::sync::OnceLock<Option<HostAllocFns>>,
 }
 
 impl DevHostProxyAlloc {
-    /// Creates an unattached proxy allocator (`System` fallback before `__dreamvm_dev_register`).
+    /// Creates an uninitialized proxy allocator resolved once before its first allocation.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            alloc_fn: core::sync::atomic::AtomicUsize::new(0),
-            dealloc_fn: core::sync::atomic::AtomicUsize::new(0),
+            fns: std::sync::OnceLock::new(),
         }
     }
 
-    /// Binds this proxy allocator to the host's `alloc` and `dealloc` callbacks.
+    /// Commits the host vtable allocator callbacks iff no allocation occurred before `__dreamvm_dev_register`.
     pub fn bind_host(&self, vtable: &DreamDevHostVtable) {
-        self.dealloc_fn.store(
-            vtable.host_dealloc as usize,
-            core::sync::atomic::Ordering::Release,
-        );
-        self.alloc_fn.store(
-            vtable.host_alloc as usize,
-            core::sync::atomic::Ordering::Release,
-        );
+        let _ = self.fns.set(Some(HostAllocFns {
+            alloc: vtable.host_alloc,
+            dealloc: vtable.host_dealloc,
+            alloc_zeroed: vtable.host_alloc_zeroed,
+            realloc: vtable.host_realloc,
+        }));
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "dev-reload",
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    #[inline]
+    pub(crate) fn host_fns(&self) -> Option<&HostAllocFns> {
+        self.fns
+            .get_or_init(crate::dlopen_ffi::probe_rtld_default_host_alloc)
+            .as_ref()
+    }
+
+    /// Returns `true` when this allocator is bound to the host's global allocator callbacks.
+    #[must_use]
+    pub fn is_bound_to_host(&self) -> bool {
+        self.fns.get().is_some_and(Option::is_some)
     }
 }
 
@@ -574,4 +656,58 @@ impl Default for DevHostProxyAlloc {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[cfg_attr(
+    not(all(
+        unix,
+        feature = "dev-reload",
+        any(debug_assertions, feature = "force-dev-reload")
+    )),
+    allow(dead_code)
+)]
+#[inline]
+pub(crate) fn validate_dev_reborrow_meta<T: 'static>(
+    stored: &ResourceLayoutMeta,
+    expected: &ResourceLayoutMeta,
+) -> bool {
+    let sz = core::mem::size_of::<T>();
+    let al = core::mem::align_of::<T>();
+    (stored.dylib_gen > 0 || expected.dylib_gen > 0)
+        && !stored.type_name.is_empty()
+        && stored.type_name == expected.type_name
+        && stored.layout_hash != 0
+        && stored.layout_hash == expected.layout_hash
+        && stored.size == sz
+        && expected.size == sz
+        && stored.align != 0
+        && stored.align == al
+        && expected.align == al
+}
+
+/// Reborrows `&'a T` from a type-erased `Arc` payload across `dreamvm dev` `cdylib` generations
+/// (`ADR 0066`): first attempts safe `Any::downcast_ref::<T>()`, and on cross-`cdylib` `TypeId`
+/// SVH miss verifies `dylib_gen > 0`, `type_name`, `layout_hash`, `size_of::<T>()`, and
+/// `align_of::<T>()` before borrowing the `RTLD_NODELETE`-pinned payload.
+#[must_use]
+pub fn borrow_verified_dev_resource<'a, T: Any + Send + Sync + 'static>(
+    any: &'a (dyn Any + Send + Sync),
+    stored: &ResourceLayoutMeta,
+    expected: &ResourceLayoutMeta,
+) -> Option<&'a T> {
+    if let Some(typed) = any.downcast_ref::<T>() {
+        return Some(typed);
+    }
+    #[cfg(all(
+        unix,
+        feature = "dev-reload",
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    {
+        if validate_dev_reborrow_meta::<T>(stored, expected) {
+            return Some(crate::dlopen_ffi::reborrow_checked_any::<T>(any));
+        }
+    }
+    let _ = (stored, expected);
+    None
 }

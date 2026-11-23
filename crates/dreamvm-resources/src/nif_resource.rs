@@ -1,10 +1,19 @@
 //! NIF resource lifecycle traits and the `dreamvm:resource_info` type registry.
 
+use core::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LazyLock, PoisonError, RwLock};
 
 use dreamvm_core_heap::cold_resources::ResourceLayoutMeta;
+
+/// Verified cross-`cdylib` reborrow callback for `CoreResourceInner<T>` (`ADR 0066`).
+#[doc(hidden)]
+pub type DevInnerReborrowFn<T> =
+    for<'a> fn(
+        &'a (dyn Any + Send + Sync),
+        &ResourceLayoutMeta,
+    ) -> Option<&'a crate::core_resource::CoreResourceInner<T>>;
 
 /// A resource type that participates in `dreamvm:resource_info` live counts.
 ///
@@ -28,6 +37,18 @@ pub trait NifResource: Send + Sync + 'static {
 
     /// The host-process-wide live-instance counter for this Rust type.
     fn live_count() -> &'static AtomicUsize;
+
+    /// Reborrows `&Self` from a type-erased `Arc` payload after layout verification (`ADR 0066`).
+    #[doc(hidden)]
+    fn dev_reborrow_verified<'a>(
+        any: &'a (dyn Any + Send + Sync),
+        _stored: &ResourceLayoutMeta,
+    ) -> Option<&'a Self>
+    where
+        Self: Sized,
+    {
+        any.downcast_ref::<Self>()
+    }
 }
 
 /// A registered NIF resource type, collected via `inventory` so
@@ -54,8 +75,14 @@ pub struct DevResourceLayoutInfo {
     pub label: &'static str,
     /// Compile-time 64-bit `LAYOUT_HASH`.
     pub layout_hash: u64,
+    /// Physical byte size of `CoreResourceInner<T>`.
+    pub size: usize,
+    /// Physical byte alignment of `CoreResourceInner<T>`.
+    pub align: usize,
     /// Live instance count reader.
     pub live: fn() -> usize,
+    /// Optional hook installing `DevInnerReborrowFn<T>` in this `cdylib`'s local table.
+    pub install_reborrower: Option<fn()>,
 }
 
 inventory::collect!(DevResourceLayoutInfo);
@@ -163,6 +190,7 @@ type LiveCountFn = fn() -> usize;
 struct DevResourceLayoutTable {
     by_rust_type: HashMap<&'static str, ResourceLayoutMeta>,
     by_label: HashMap<&'static str, ResourceLayoutMeta>,
+    reborrowers: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     dynamic_counts: Vec<(&'static str, LiveCountFn)>,
     loaded_crates: HashMap<String, LoadedDevCrateInfo>,
     dynamic_imports: Vec<(String, String, u32)>,
@@ -171,6 +199,38 @@ struct DevResourceLayoutTable {
 static HAS_DEV_RESOURCE_LAYOUTS: AtomicBool = AtomicBool::new(false);
 static DEV_RESOURCE_LAYOUTS: LazyLock<RwLock<DevResourceLayoutTable>> =
     LazyLock::new(|| RwLock::new(DevResourceLayoutTable::default()));
+
+/// Registers a verified cross-`cdylib` `CoreResourceInner<T>` reborrower (`ADR 0066`).
+#[doc(hidden)]
+pub fn register_dev_inner_reborrower<T: crate::core_resource::ResourceState>(
+    reborrow: DevInnerReborrowFn<T>,
+) {
+    let mut table = DEV_RESOURCE_LAYOUTS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    table
+        .reborrowers
+        .insert(TypeId::of::<T>(), Box::new(reborrow));
+    HAS_DEV_RESOURCE_LAYOUTS.store(true, Ordering::Release);
+}
+
+/// Looks up a registered verified cross-`cdylib` `CoreResourceInner<T>` reborrower.
+#[doc(hidden)]
+#[must_use]
+pub fn lookup_dev_inner_reborrower<T: crate::core_resource::ResourceState>()
+-> Option<DevInnerReborrowFn<T>> {
+    if !HAS_DEV_RESOURCE_LAYOUTS.load(Ordering::Acquire) {
+        return None;
+    }
+    let table = DEV_RESOURCE_LAYOUTS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    table
+        .reborrowers
+        .get(&TypeId::of::<T>())
+        .and_then(|b| b.downcast_ref::<DevInnerReborrowFn<T>>())
+        .copied()
+}
 
 /// Registers or updates the active `layout_hash` and `dylib_gen` for a
 /// dev-reloaded `#[resource]` / `#[derive(Resource)]` type (`ADR 0066`).
@@ -182,7 +242,30 @@ pub fn register_dev_resource_layout(
     dylib_gen: u32,
     live_fn: Option<fn() -> usize>,
 ) {
-    let meta = ResourceLayoutMeta::new(resource_label, layout_hash, dylib_gen);
+    register_dev_resource_layout_shaped(
+        rust_type_name,
+        resource_label,
+        layout_hash,
+        dylib_gen,
+        0,
+        0,
+        live_fn,
+    );
+}
+
+/// Registers or updates the active `layout_hash`, `dylib_gen`, `size`, and `align` for a
+/// dev-reloaded `#[resource]` / `#[derive(Resource)]` type (`ADR 0066`).
+#[doc(hidden)]
+pub fn register_dev_resource_layout_shaped(
+    rust_type_name: &'static str,
+    resource_label: &'static str,
+    layout_hash: u64,
+    dylib_gen: u32,
+    size: usize,
+    align: usize,
+    live_fn: Option<fn() -> usize>,
+) {
+    let meta = ResourceLayoutMeta::with_shape(resource_label, layout_hash, dylib_gen, size, align);
     let mut table = DEV_RESOURCE_LAYOUTS
         .write()
         .unwrap_or_else(PoisonError::into_inner);

@@ -40,7 +40,7 @@ use dreamvm_core_bif::registry::CoreBifRegistry;
 ))]
 use dreamvm_resources::record_dynamic_beam_import;
 pub use dreamvm_resources::{LoadedDevCrateInfo, ResourceReloadAction, ServiceReloadAction};
-use dreamvm_resources::{record_dev_crate_info, register_dev_resource_layout};
+use dreamvm_resources::{record_dev_crate_info, register_dev_resource_layout_shaped};
 
 use crate::abi::AbiStamp;
 #[cfg(all(
@@ -109,7 +109,7 @@ impl std::error::Error for DevReloadError {}
 #[derive(Default)]
 struct StagedCollector {
     bifs: Vec<(&'static str, &'static CoreBifRegistration)>,
-    resources: Vec<(&'static str, &'static str, u64)>,
+    resources: Vec<(&'static str, &'static str, u64, usize, usize)>,
     services: Vec<(&'static str, &'static str, u64, bool)>,
     imports: Vec<(&'static str, &'static str, u32)>,
     liveviews: Vec<(&'static str, u64)>,
@@ -155,6 +155,8 @@ struct RegistryInner {
     rustler_dispatch_fn: usize,
     rustler_register_module_fn: usize,
     rustler_register_resource_fn: usize,
+    rustler_current_domain_fn: usize,
+    rustler_alloc_erased_fn: usize,
     crates: HashMap<String, CrateHistory>,
     dynamic_imports: Vec<(String, String, u32)>,
 }
@@ -177,6 +179,15 @@ impl DevReloadRegistry {
         generations_dir: impl Into<PathBuf>,
         expected_stamp: AbiStamp,
     ) -> Self {
+        #[cfg(all(
+            unix,
+            feature = "dev-reload",
+            not(feature = "leaf-cdylib"),
+            any(debug_assertions, feature = "force-dev-reload")
+        ))]
+        {
+            let _ = core::hint::black_box(&crate::dlopen_ffi::__DREAMVM_DEV_HOST_ALLOC);
+        }
         Self {
             inner: Mutex::new(RegistryInner {
                 generations_dir: generations_dir.into(),
@@ -184,6 +195,8 @@ impl DevReloadRegistry {
                 rustler_dispatch_fn: 0,
                 rustler_register_module_fn: 0,
                 rustler_register_resource_fn: 0,
+                rustler_current_domain_fn: 0,
+                rustler_alloc_erased_fn: 0,
                 crates: HashMap::new(),
                 dynamic_imports: Vec::new(),
             }),
@@ -196,11 +209,15 @@ impl DevReloadRegistry {
         dispatch_fn_addr: usize,
         register_module_fn_addr: usize,
         register_resource_fn_addr: usize,
+        current_domain_fn_addr: usize,
+        alloc_erased_fn_addr: usize,
     ) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.rustler_dispatch_fn = dispatch_fn_addr;
         guard.rustler_register_module_fn = register_module_fn_addr;
         guard.rustler_register_resource_fn = register_resource_fn_addr;
+        guard.rustler_current_domain_fn = current_domain_fn_addr;
+        guard.rustler_alloc_erased_fn = alloc_erased_fn_addr;
     }
 
     /// Whether in-process `RTLD_NODELETE` `dlopen` is compiled into this build.
@@ -279,6 +296,8 @@ impl DevReloadRegistry {
                 rustler_dispatch_fn,
                 rustler_reg_mod_fn,
                 rustler_reg_res_fn,
+                rustler_cur_dom_fn,
+                rustler_alloc_erased_fn,
             ) = {
                 let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 let prev_gen = guard.crates.get(crate_name).map_or(0, |h| h.current_gen);
@@ -289,8 +308,15 @@ impl DevReloadRegistry {
                     guard.rustler_dispatch_fn,
                     guard.rustler_register_module_fn,
                     guard.rustler_register_resource_fn,
+                    guard.rustler_current_domain_fn,
+                    guard.rustler_alloc_erased_fn,
                 )
             };
+
+            let disk_bytes = std::fs::read(built_cdylib).map_err(DevReloadError::Io)?;
+            expected_stamp
+                .verify_cdylib_bytes_before_dlopen(&disk_bytes)
+                .map_err(|e| DevReloadError::Loader(e.to_string()))?;
 
             std::fs::create_dir_all(&gen_dir).map_err(DevReloadError::Io)?;
             let ext = built_cdylib.extension().and_then(|e| e.to_str()).unwrap_or(
@@ -305,8 +331,8 @@ impl DevReloadRegistry {
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
                 .collect();
             let pinned_path = gen_dir.join(format!("lib{sanitized}_gen{next_gen}.{ext}"));
-            std::fs::copy(built_cdylib, &pinned_path).map_err(DevReloadError::Io)?;
-            let artifact_bytes = std::fs::metadata(&pinned_path).map_or(0, |m| m.len());
+            std::fs::write(&pinned_path, &disk_bytes).map_err(DevReloadError::Io)?;
+            let artifact_bytes = disk_bytes.len() as u64;
 
             let token_anchor = next_gen as usize;
             let collector_key = core::ptr::from_ref(&token_anchor) as usize;
@@ -327,6 +353,8 @@ impl DevReloadRegistry {
                 host_rustler_dispatch_fn: rustler_dispatch_fn,
                 host_rustler_register_module_fn: rustler_reg_mod_fn,
                 host_rustler_register_resource_fn: rustler_reg_res_fn,
+                host_rustler_current_domain_fn: rustler_cur_dom_fn,
+                host_rustler_alloc_erased_fn: rustler_alloc_erased_fn,
             };
 
             COLLECTOR_STAGE.with(|s| *s.borrow_mut() = StagedCollector::default());
@@ -373,8 +401,10 @@ impl DevReloadRegistry {
             }
 
             let mut resource_actions = Vec::new();
-            for &(rust_ty, label, hash) in &staged.resources {
-                register_dev_resource_layout(rust_ty, label, hash, next_gen, None);
+            for &(rust_ty, label, hash, size, align) in &staged.resources {
+                register_dev_resource_layout_shaped(
+                    rust_ty, label, hash, next_gen, size, align, None,
+                );
                 let action = match history
                     .resource_hashes
                     .insert(label.to_owned(), (hash, next_gen))
@@ -499,7 +529,7 @@ impl DevReloadRegistry {
 
         let mut res_actions = Vec::new();
         for &(rust_ty, label, hash) in resources {
-            register_dev_resource_layout(rust_ty, label, hash, next_gen, None);
+            register_dev_resource_layout_shaped(rust_ty, label, hash, next_gen, 0, 0, None);
             let act = match history
                 .resource_hashes
                 .insert(label.to_owned(), (hash, next_gen))
@@ -641,6 +671,8 @@ extern "C" fn submit_resource_layout_cb(
     rust_type_name: DevStaticStr,
     resource_label: DevStaticStr,
     layout_hash: u64,
+    size: usize,
+    align: usize,
     _live_fn: Option<extern "C" fn() -> usize>,
 ) {
     let (Some(rty), Some(lbl)) = (
@@ -649,7 +681,9 @@ extern "C" fn submit_resource_layout_cb(
     ) else {
         return;
     };
-    with_collector(ctx, |c| c.resources.push((rty, lbl, layout_hash)));
+    with_collector(ctx, |c| {
+        c.resources.push((rty, lbl, layout_hash, size, align))
+    });
 }
 
 #[cfg(all(

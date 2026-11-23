@@ -225,3 +225,82 @@ check_module(Mod, ExpectedPid) ->
     let _: OwnedTerm = handle.wait_blocking().expect("process exits");
     assert_eq!(dev_vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn newly_registered_dev_bif_clears_negative_bif_ic_cache_on_running_vm() {
+    use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, CoreBifRegistry};
+    use dreamvm_core_bif::{BifRet, BifVal};
+    use dreamvm_core_word::RawWord;
+
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => return,
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+
+    // Module `neg_ic_probe` starts with a pure-BEAM fallback `calc() -> 10` (populating negative BifIC!).
+    let caller_beam = compile_erl_bytes(
+        &otp,
+        "neg_ic_probe",
+        r#"
+-module(neg_ic_probe).
+-export([entry/0, dyn_added/0]).
+entry() -> ?MODULE:dyn_added().
+dyn_added() -> 10.
+"#,
+    );
+
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(caller_beam),
+    )
+    .expect("start dev VM");
+    let node = vm.node();
+
+    // First call hits pure-BEAM `dyn_added/0` -> 10 (populating BifIC negative state!).
+    let before: i64 = node
+        .eval_blocking(
+            "neg_ic_probe",
+            "entry",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("first call");
+    assert_eq!(before, 10);
+
+    // Dynamically register a new dev BIF `neg_ic_probe:dyn_added/0` returning 777!
+    fn dyn_added_env<'ctx, 'call, 'vm>(
+        env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+        _args: &[BifVal<'call>],
+    ) -> BifRet<'call> {
+        BifRet::ok(env.ctx.brand_raw(RawWord::small(777)))
+    }
+    static DYN_REG: CoreBifRegistration = CoreBifRegistration {
+        module: "neg_ic_probe",
+        function: "dyn_added",
+        arity: 0,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: dyn_added_env,
+        native_impl: "neg_ic_crate",
+        origin: "code_info_and_dev_reload",
+    };
+    let _ = CoreBifRegistry::upsert_dev_bif(&DYN_REG, "neg_ic_crate", 1);
+
+    // Next call on the dev-reload VM re-probes negative BifIC and immediately returns 777!
+    let after: i64 = node
+        .eval_blocking(
+            "neg_ic_probe",
+            "entry",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("second call after dev BIF upsert");
+    assert_eq!(after, 777);
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

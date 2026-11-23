@@ -211,7 +211,7 @@ impl Drop for NativeChildHost {
 /// `vm_children`. Keep the attachment alive for as long as the VM runs BEAM
 /// code; dropping it stops the attached Rust host.
 pub struct NativeChildAttachment {
-    _host: Arc<NativeChildHost>,
+    host: Arc<NativeChildHost>,
     _vm: CoreVm,
 }
 
@@ -230,9 +230,15 @@ impl NativeChildAttachment {
             config.drain_timeout_limit(),
         );
         Ok(Self {
-            _host: NativeChildHost::register(node, Some(vm_children)),
+            host: NativeChildHost::register(node, Some(vm_children)),
             _vm: attached,
         })
+    }
+
+    /// Returns the attached [`Node`] handle capable of `eval_blocking` and `load_beam_bytes`.
+    #[must_use]
+    pub fn node(&self) -> &Node {
+        &self.host.node
     }
 }
 

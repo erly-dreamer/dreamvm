@@ -143,6 +143,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-dev-reload"
+version = "0.1.0-dev"
+dependencies = [
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "dreamvm-resources",
+ "libc",
+ "rustix",
+]
+
+[[package]]
 name = "dreamvm-fiber"
 version = "0.1.0-dev"
 dependencies = [
@@ -166,6 +178,7 @@ dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-dev-reload",
  "dreamvm-fiber",
  "dreamvm-nif",
  "dreamvm-os-signal",
@@ -189,6 +202,7 @@ dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-dev-reload",
  "dreamvm-fiber",
  "dreamvm-host-runtime",
  "dreamvm-nif",

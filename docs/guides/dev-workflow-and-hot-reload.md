@@ -205,6 +205,9 @@ processes cleanly.
 
 ## Terminal shortcuts
 
+When `dreamvm dev` owns standard input (Rust-outer supervisor sessions and
+non-shell `-noshell` runs), type a single shortcut key followed by `Enter`:
+
 | Key | Action |
 | --- | --- |
 | `r` | Recompile and reload changed modules and native crates |
@@ -214,6 +217,12 @@ processes cleanly.
 | `s` | Print `dreamvm:code_info/0` generation and memory summary |
 | `w` | Show the last reload verdict and toggle compiler warnings |
 | `o` | Open the first root error location in `$EDITOR` |
+
+When an interactive `iex` or `erl` shell owns standard input (such as Mix,
+Gleam, or rebar3 interactive sessions), `dreamvm dev` leaves terminal input to
+the shell and watches source, configuration, and dependency files automatically
+in the background; run `recompile()` or `:dreamvm.code_info()` (`dreamvm:code_info()`
+in `erl`) directly at the prompt whenever you want an explicit check.
 
 ## Next steps
 

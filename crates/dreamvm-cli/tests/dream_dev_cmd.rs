@@ -16,11 +16,16 @@ use std::time::Duration;
 
 use dreamvm_cli::dev_cmd::{
     BeamBuildTool, ConfigEnvMetadata, ConfigReloadRung, DevOverlayServer, DevOverlayState,
-    DevTopology, TerminalShortcut, compute_three_rung_config_plan, detect_project_topology,
-    discover_new_dep_ebins, parse_elixir_config_snapshot, parse_terminal_shortcut,
-    render_dev_error_overlay_html,
+    DevTopology, TerminalShortcut, apply_three_rung_config_plan_on_node,
+    compute_three_rung_config_plan, detect_project_topology, discover_live_config_metadata,
+    discover_new_dep_ebins, execute_terminal_shortcut, hot_mount_dep_ebin_on_node,
+    parse_elixir_config_snapshot, parse_terminal_shortcut, render_dev_error_overlay_html,
 };
 use dreamvm_dev_reload::DevCompileDiagnostic;
+use dreamvm_host_runtime::dev::OwnedTerm;
+use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig};
+use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
+use erly_symbols::Atom;
 
 #[test]
 fn detect_project_topology_distinguishes_mix_phoenix_gleam_rebar_and_rust_outer() {
@@ -325,4 +330,238 @@ fn sdk_take_or_bind_listener_transfers_socket_across_outer_generations_with_zero
     let mut buf = [0u8; 17];
     accepted.read_exact(&mut buf).expect("read queued payload");
     assert_eq!(&buf, b"in-flight-request");
+}
+
+#[test]
+fn multiline_and_module_keyed_elixir_configs_parse_and_deep_merge() {
+    let src = r#"
+import Config
+
+# Multi-line module-keyed Phoenix endpoint block with '#' inside a string
+config :my_app, MyAppWeb.Endpoint,
+  url: [host: "localhost", path: "/api#v1"],
+  http: [
+    ip: {127, 0, 0, 1},
+    port: 4000
+  ],
+  render_errors: %{
+    formats: [:html, :json]
+  }
+
+# Repeated module-keyed block deep-merges keyword keys just like Config.Reader!
+config :my_app, MyAppWeb.Endpoint,
+  http: [port: 4002],
+  server: true
+"#;
+    let snap = parse_elixir_config_snapshot(src).expect("parse multiline config");
+    let app = snap.get("my_app").expect("my_app present");
+    let ep = app
+        .get("Elixir.MyAppWeb.Endpoint")
+        .expect("module key normalized to Elixir.MyAppWeb.Endpoint");
+    assert!(ep.contains("http: [port: 4002]"), "got: {ep}");
+    assert!(ep.contains("server: true"), "got: {ep}");
+    assert!(ep.contains("path: \"/api#v1\""), "got: {ep}");
+
+    let status = execute_terminal_shortcut(TerminalShortcut::PrintCodeInfoStatus);
+    assert!(status.contains("dev_epoch="));
+}
+
+#[test]
+fn live_vm_executes_three_rung_config_changes_and_hot_mounts_new_dep_ebins() {
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => {
+            eprintln!("skip: requires mise-pinned OTP ({e})");
+            return;
+        }
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let erlc = otp.executable("erlc").expect("erlc");
+
+    // 1. Build a real OTP application `live_cfg_app` implementing `config_change/3` + `bounced_app`!
+    let live_ebin = tmp.path().join("live_cfg_app/ebin");
+    let bounce_ebin = tmp.path().join("bounced_app/ebin");
+    let dep_ebin = tmp.path().join("_build/dev/lib/hot_dep_probe/ebin");
+    std::fs::create_dir_all(&live_ebin).unwrap();
+    std::fs::create_dir_all(&bounce_ebin).unwrap();
+    std::fs::create_dir_all(&dep_ebin).unwrap();
+
+    let cb_erl = tmp.path().join("live_cfg_cb.erl");
+    std::fs::write(
+        &cb_erl,
+        r#"-module(live_cfg_cb).
+-export([start/2, stop/1, config_change/3]).
+start(_Type, _Args) ->
+    Pid = spawn(fun Loop() -> receive stop -> ok end end),
+    {ok, Pid}.
+stop(_State) -> ok.
+config_change(Changed, New, Removed) ->
+    persistent_term:put(live_cfg_change_log, {Changed, New, Removed}),
+    ok.
+"#,
+    )
+    .unwrap();
+    let mut cmd1 = std::process::Command::new(&erlc);
+    cmd1.arg("-o").arg(&live_ebin).arg(&cb_erl);
+    assert!(
+        output_bounded(&mut cmd1, Duration::from_secs(10))
+            .status
+            .success()
+    );
+    std::fs::write(
+        live_ebin.join("live_cfg_app.app"),
+        "{application, live_cfg_app, [{vsn, \"0.1.0\"}, {modules, [live_cfg_cb]}, {mod, {live_cfg_cb, []}}, {env, [{rate, 10}]}]}.\n",
+    )
+    .unwrap();
+
+    let bounce_erl = tmp.path().join("bounced_cb.erl");
+    std::fs::write(
+        &bounce_erl,
+        r#"-module(bounced_cb).
+-export([start/2, stop/1]).
+start(_Type, _Args) ->
+    {ok, Pool} = application:get_env(bounced_app, pool_size),
+    Count = persistent_term:get(bounced_starts, 0),
+    persistent_term:put(bounced_starts, Count + 1),
+    persistent_term:put(bounced_seen_pool, Pool),
+    Pid = spawn(fun() -> receive stop -> ok end end),
+    {ok, Pid}.
+stop(_State) -> ok.
+"#,
+    )
+    .unwrap();
+    let mut cmd2 = std::process::Command::new(&erlc);
+    cmd2.arg("-o").arg(&bounce_ebin).arg(&bounce_erl);
+    assert!(
+        output_bounded(&mut cmd2, Duration::from_secs(10))
+            .status
+            .success()
+    );
+    std::fs::write(
+        bounce_ebin.join("bounced_app.app"),
+        "{application, bounced_app, [{vsn, \"0.1.0\"}, {modules, [bounced_cb]}, {mod, {bounced_cb, []}}, {env, [{pool_size, 2}]}]}.\n",
+    )
+    .unwrap();
+
+    // Also compile a brand-new dependency `hot_dep_probe` NOT initially on the VM's code path!
+    let dep_erl = tmp.path().join("hot_dep_probe.erl");
+    std::fs::write(
+        &dep_erl,
+        "-module(hot_dep_probe).\n-export([greeting/0]).\ngreeting() -> <<\"hot-mounted-ok\">>.\n",
+    )
+    .unwrap();
+    let mut cmd3 = std::process::Command::new(&erlc);
+    cmd3.arg("-o").arg(&dep_ebin).arg(&dep_erl);
+    assert!(
+        output_bounded(&mut cmd3, Duration::from_secs(10))
+            .status
+            .success()
+    );
+    std::fs::write(
+        dep_ebin.join("hot_dep_probe.app"),
+        "{application, hot_dep_probe, [{vsn, \"0.1.0\"}, {modules, [hot_dep_probe]}, {env, []}]}.\n",
+    )
+    .unwrap();
+
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(tmp.path())
+            .start_application("live_cfg_app")
+            .start_application("bounced_app"),
+    )
+    .expect("start VM");
+    let node = vm.node();
+
+    let meta = discover_live_config_metadata(node);
+    assert!(
+        meta.apps_with_config_change.contains("live_cfg_app"),
+        "discover_live_config_metadata must detect live_cfg_cb:config_change/3"
+    );
+    assert!(!meta.apps_with_config_change.contains("bounced_app"));
+
+    let old_cfg = parse_elixir_config_snapshot(
+        "config :live_cfg_app, rate: 10\nconfig :bounced_app, pool_size: 2\n",
+    )
+    .unwrap();
+    let new_cfg = parse_elixir_config_snapshot(
+        "config :live_cfg_app, rate: 25, burst: 50\nconfig :bounced_app, pool_size: 16\n",
+    )
+    .unwrap();
+    let plan = compute_three_rung_config_plan(&old_cfg, &new_cfg, &meta);
+    let applied = apply_three_rung_config_plan_on_node(node, &new_cfg, &plan);
+    assert_eq!(
+        applied.len(),
+        2,
+        "expected 2 applied rungs, got {applied:?}"
+    );
+
+    // Verify Rung 1 updated `application:get_env(live_cfg_app, rate)` to 25 AND ran `config_change/3`!
+    let (_ok, rate_val): (Atom, i64) = node
+        .eval_blocking(
+            "application",
+            "get_env",
+            &[
+                OwnedTerm::from_atom(Atom::known("live_cfg_app")),
+                OwnedTerm::from_atom(Atom::known("rate")),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("get_env rate");
+    assert_eq!(rate_val, 25);
+
+    type ConfigChangeLog = (Vec<(Atom, i64)>, Vec<(Atom, i64)>, Vec<Atom>);
+    let (changed_list, added_list, _removed): ConfigChangeLog = node
+        .eval_blocking(
+            "persistent_term",
+            "get",
+            &[OwnedTerm::from_atom(Atom::known("live_cfg_change_log"))],
+            Duration::from_secs(2),
+        )
+        .expect("persistent_term live_cfg_change_log");
+    assert_eq!(changed_list, vec![(Atom::known("rate"), 25)]);
+    assert_eq!(added_list, vec![(Atom::known("burst"), 50)]);
+
+    // Verify Rung 2 bounced `bounced_app` (`bounced_starts == 2`) and observed `pool_size == 16`!
+    let starts: i64 = node
+        .eval_blocking(
+            "persistent_term",
+            "get",
+            &[OwnedTerm::from_atom(Atom::known("bounced_starts"))],
+            Duration::from_secs(2),
+        )
+        .expect("bounced_starts");
+    let seen_pool: i64 = node
+        .eval_blocking(
+            "persistent_term",
+            "get",
+            &[OwnedTerm::from_atom(Atom::known("bounced_seen_pool"))],
+            Duration::from_secs(2),
+        )
+        .expect("bounced_seen_pool");
+    assert_eq!(starts, 2);
+    assert_eq!(seen_pool, 16);
+
+    // Verify live `deps` hot-mounting adds `hot_dep_probe/ebin` onto the live VM and calls `hot_dep_probe:greeting/0`!
+    assert!(hot_mount_dep_ebin_on_node(
+        node,
+        None,
+        None,
+        "hot_dep_probe",
+        &dep_ebin
+    ));
+    let greeting: String = node
+        .eval_blocking(
+            "hot_dep_probe",
+            "greeting",
+            &[] as &[i64],
+            Duration::from_secs(2),
+        )
+        .expect("call hot-mounted module");
+    assert_eq!(greeting, "hot-mounted-ok");
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

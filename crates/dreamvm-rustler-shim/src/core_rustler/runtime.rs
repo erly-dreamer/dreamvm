@@ -62,12 +62,16 @@ std::thread_local! {
     static RESOURCE_CALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-pub(crate) fn current_core_resource_domain() -> Option<Arc<CoreResourceDomain>> {
+pub(crate) fn current_core_resource_domain_local() -> Option<Arc<CoreResourceDomain>> {
     let active_id = ACTIVE_DOMAIN_ID.with(Cell::get);
     if active_id == 0 || CACHED_DOMAIN_ID.with(Cell::get) != active_id {
         return None;
     }
     CACHED_DOMAIN_WEAK.with(|slot| slot.borrow().upgrade())
+}
+
+pub(crate) fn current_core_resource_domain() -> Option<Arc<CoreResourceDomain>> {
+    current_core_resource_domain_local().or_else(crate::__private::try_host_current_domain)
 }
 
 pub(crate) fn in_core_resource_callback() -> bool {
@@ -148,27 +152,24 @@ fn with_core_resource_callback<R>(body: impl FnOnce() -> R) -> R {
 // ============================================================================
 
 /// Type-erased cold resource wrapper stored inside `SharedColdResourceTable`.
+///
+/// Field declaration order is significant under RFC 1857: `payload` (`Arc<T>`) drops
+/// before `holder` (`Arc<CoreResHolder<T>>`), ensuring `Arc::try_unwrap` inside
+/// `CoreResHolder<T>::drop` observes `strong_count == 1` in safe Rust on final retirement.
 pub struct CoreErasedResource {
     pub(crate) domain_id: u64,
+    pub(crate) domain: Weak<CoreResourceDomain>,
     pub(crate) type_id: TypeId,
     /// The registration of `type_id` that created this resource.
     pub(crate) type_instance: u64,
-    pub(crate) type_name: &'static str,
-    pub(crate) layout_hash: u64,
-    pub(crate) dylib_gen: u32,
+    pub(crate) layout: ResourceLayoutMeta,
+    pub(crate) payload: Arc<dyn Any + Send + Sync>,
     pub(crate) holder: Arc<dyn Any + Send + Sync>,
 }
 
 pub(crate) struct CoreResHolder<T: Resource> {
-    value: Option<T>,
+    value: Option<Arc<T>>,
     pub(crate) domain: Weak<CoreResourceDomain>,
-}
-
-impl<T: Resource> CoreResHolder<T> {
-    #[inline(always)]
-    pub(crate) fn get(&self) -> Option<&T> {
-        self.value.as_ref()
-    }
 }
 
 impl<T: Resource> Drop for CoreResHolder<T> {
@@ -176,7 +177,10 @@ impl<T: Resource> Drop for CoreResHolder<T> {
         if !T::IMPLEMENTS_DESTRUCTOR {
             return;
         }
-        let Some(val) = self.value.take() else {
+        let Some(arc_val) = self.value.take() else {
+            return;
+        };
+        let Ok(val) = Arc::try_unwrap(arc_val) else {
             return;
         };
         if let Some(domain) = self.domain.upgrade() {
@@ -187,18 +191,47 @@ impl<T: Resource> Drop for CoreResHolder<T> {
     }
 }
 
-type DownRunnerFn =
-    for<'a> fn(holder: &'a (dyn Any + Send + Sync), env: Env<'a>, pid: LocalPid, monitor: Monitor);
+pub(crate) fn alloc_erased_resource_local(
+    domain: &Arc<CoreResourceDomain>,
+    type_id: TypeId,
+    type_instance: u64,
+    layout: ResourceLayoutMeta,
+    payload: Arc<dyn Any + Send + Sync>,
+    holder: Arc<dyn Any + Send + Sync>,
+    backing_bytes: usize,
+) -> ColdResourceArc<CoreErasedResource> {
+    let erased = Arc::new(CoreErasedResource {
+        domain_id: domain.domain_id,
+        domain: Arc::downgrade(domain),
+        type_id,
+        type_instance,
+        layout,
+        payload,
+        holder,
+    });
+    let (_id, cold) =
+        domain
+            .table
+            .alloc_resource_arc_sized_with_layout(erased, None, backing_bytes, layout);
+    cold
+}
+
+type DownRunnerFn = for<'a> fn(
+    payload: &'a (dyn Any + Send + Sync),
+    stored_layout: &ResourceLayoutMeta,
+    env: Env<'a>,
+    pid: LocalPid,
+    monitor: Monitor,
+);
 
 fn run_typed_down<'a, T: Resource>(
-    holder: &'a (dyn Any + Send + Sync),
+    payload: &'a (dyn Any + Send + Sync),
+    stored_layout: &ResourceLayoutMeta,
     env: Env<'a>,
     pid: LocalPid,
     monitor: Monitor,
 ) {
-    if let Some(typed) = holder.downcast_ref::<CoreResHolder<T>>()
-        && let Some(val) = typed.get()
-    {
+    if let Some(val) = T::dev_reborrow_verified(payload, stored_layout) {
         val.down(env, pid, monitor);
     }
 }
@@ -215,6 +248,8 @@ struct RegisteredTypeMeta {
     instance: u64,
     type_name: &'static str,
     layout_hash: u64,
+    size: usize,
+    align: usize,
     dylib_gen: u32,
 }
 
@@ -234,6 +269,8 @@ impl RegisteredTypeMeta {
             instance: NEXT_TYPE_INSTANCE.fetch_add(1, AtomicOrd::Relaxed),
             type_name,
             layout_hash: T::LAYOUT_HASH,
+            size: core::mem::size_of::<T>(),
+            align: core::mem::align_of::<T>(),
             dylib_gen,
         }
     }
@@ -242,6 +279,8 @@ impl RegisteredTypeMeta {
 struct ActiveProcessMonitor {
     monitor: Monitor,
     target_pid: RawWord,
+    stored_layout: ResourceLayoutMeta,
+    weak_payload: Weak<dyn Any + Send + Sync>,
     weak_holder: Weak<dyn Any + Send + Sync>,
     down_runner: DownRunnerFn,
 }
@@ -249,6 +288,8 @@ struct ActiveProcessMonitor {
 enum PendingCoreResourceCallback {
     Down {
         holder: Arc<dyn Any + Send + Sync>,
+        weak_payload: Weak<dyn Any + Send + Sync>,
+        stored_layout: ResourceLayoutMeta,
         down_runner: DownRunnerFn,
         pid: LocalPid,
         monitor: Monitor,
@@ -354,7 +395,8 @@ impl CoreResourceDomain {
     }
 
     /// Directly commit or dev-reload resource type `T` at `dylib_gen`, preserving the
-    /// active `type_instance` iff `T::LAYOUT_HASH != 0` matches the prior registration.
+    /// active `type_instance` iff `T::LAYOUT_HASH != 0`, `size`, and `align` match the
+    /// prior registration (`ADR 0066`).
     pub fn reload_dev_resource_type<T: Resource>(&self, dylib_gen: u32) {
         let mut meta = RegisteredTypeMeta::of_with_gen::<T>(dylib_gen);
         let mut reg = self
@@ -362,23 +404,33 @@ impl CoreResourceDomain {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         let prior = reg.get(&meta.type_id).copied().or_else(|| {
+            if dylib_gen == 0 || meta.type_name.is_empty() {
+                return None;
+            }
             reg.values()
-                .find(|m| !meta.type_name.is_empty() && m.type_name == meta.type_name)
+                .filter(|m| m.type_name == meta.type_name)
+                .max_by_key(|m| m.dylib_gen)
                 .copied()
         });
         if let Some(prev) = prior
             && meta.layout_hash != 0
             && prev.layout_hash == meta.layout_hash
-            && prev.type_id == meta.type_id
+            && prev.size == meta.size
+            && prev.align == meta.align
+            && (prev.type_id == meta.type_id || dylib_gen > 0)
         {
             meta.instance = prev.instance;
+        }
+        if dylib_gen > 0 && !meta.type_name.is_empty() {
+            reg.retain(|_, m| !(m.type_name == meta.type_name && m.dylib_gen > 0));
         }
         reg.insert(meta.type_id, meta);
         self.type_epoch.fetch_add(1, AtomicOrd::AcqRel);
     }
 
     /// Checks whether `resource` is a stale handle from an earlier `dreamvm dev` `dylib_gen`
-    /// whose `layout_hash` changed in `T`. Returns `Some((type_name, old_gen, new_gen))` if stale.
+    /// whose `layout_hash`, `size`, or `align` changed in `T`.
+    /// Returns `Some((type_name, old_gen, new_gen))` if stale.
     #[inline]
     pub(crate) fn check_stale_dev_resource<T: Resource>(
         &self,
@@ -390,31 +442,46 @@ impl CoreResourceDomain {
             T::TYPE_NAME
         };
         let same_logical_type = resource.type_id == TypeId::of::<T>()
-            || (!resource.type_name.is_empty() && resource.type_name == expected_name);
+            || (!resource.layout.type_name.is_empty()
+                && resource.layout.type_name == expected_name);
         if !same_logical_type {
             return None;
         }
-        let reg_entry = self
-            .registered_types
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&TypeId::of::<T>())
-            .copied();
+        let reg_entry = {
+            let reg = self
+                .registered_types
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.get(&TypeId::of::<T>()).copied().or_else(|| {
+                if expected_name.is_empty() {
+                    return None;
+                }
+                reg.values()
+                    .filter(|m| m.type_name == expected_name && m.dylib_gen > 0)
+                    .max_by_key(|m| m.dylib_gen)
+                    .copied()
+            })
+        };
         let expected_hash = match reg_entry {
             Some(m) if m.layout_hash != 0 => m.layout_hash,
             _ => T::LAYOUT_HASH,
         };
-        if resource.layout_hash != 0 && expected_hash != 0 && resource.layout_hash != expected_hash
-        {
-            let cur_gen = reg_entry.map_or(resource.dylib_gen.saturating_add(1), |m| {
-                m.dylib_gen.max(resource.dylib_gen.saturating_add(1))
+        let shape_changed = (resource.layout.size != 0
+            && resource.layout.size != core::mem::size_of::<T>())
+            || (resource.layout.align != 0 && resource.layout.align != core::mem::align_of::<T>());
+        let hash_changed = resource.layout.layout_hash != 0
+            && expected_hash != 0
+            && resource.layout.layout_hash != expected_hash;
+        if hash_changed || (resource.layout.dylib_gen > 0 && shape_changed) {
+            let cur_gen = reg_entry.map_or(resource.layout.dylib_gen.saturating_add(1), |m| {
+                m.dylib_gen.max(resource.layout.dylib_gen.saturating_add(1))
             });
-            let report_name = if !resource.type_name.is_empty() {
-                resource.type_name
+            let report_name = if !resource.layout.type_name.is_empty() {
+                resource.layout.type_name
             } else {
                 expected_name
             };
-            return Some((report_name, resource.dylib_gen, cur_gen));
+            return Some((report_name, resource.layout.dylib_gen, cur_gen));
         }
         None
     }
@@ -446,12 +513,22 @@ impl CoreResourceDomain {
         epoch_before: u64,
         slot_idx: usize,
     ) -> bool {
-        let current = self
+        let reg = self
             .registered_types
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| e.into_inner());
+        let current = reg
             .get(&resource.type_id)
+            .or_else(|| {
+                if resource.layout.dylib_gen == 0 || resource.layout.type_name.is_empty() {
+                    return None;
+                }
+                reg.values()
+                    .filter(|m| m.type_name == resource.layout.type_name)
+                    .max_by_key(|m| m.dylib_gen)
+            })
             .is_some_and(|meta| meta.instance == resource.type_instance);
+        drop(reg);
         if current {
             TYPE_INSTANCE_CACHE.with(|slots| {
                 slots[slot_idx].set(TypeInstanceCacheEntry {
@@ -484,18 +561,41 @@ impl CoreResourceDomain {
         if cached.is_some() {
             return cached;
         }
-        self.lookup_type_instance_slow(tid, epoch)
+        let type_name = if T::TYPE_NAME.is_empty() {
+            core::any::type_name::<T>()
+        } else {
+            T::TYPE_NAME
+        };
+        self.lookup_type_instance_slow(tid, type_name, T::LAYOUT_HASH, epoch)
     }
 
     #[cold]
     #[inline(never)]
-    fn lookup_type_instance_slow(&self, tid: TypeId, epoch_before: u64) -> Option<u64> {
-        let instance = self
+    fn lookup_type_instance_slow(
+        &self,
+        tid: TypeId,
+        type_name: &'static str,
+        layout_hash: u64,
+        epoch_before: u64,
+    ) -> Option<u64> {
+        let reg = self
             .registered_types
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| e.into_inner());
+        let instance = reg
             .get(&tid)
+            .or_else(|| {
+                if layout_hash == 0 || type_name.is_empty() {
+                    return None;
+                }
+                reg.values()
+                    .filter(|m| {
+                        m.dylib_gen > 0 && m.type_name == type_name && m.layout_hash == layout_hash
+                    })
+                    .max_by_key(|m| m.dylib_gen)
+            })
             .map(|meta| meta.instance)?;
+        drop(reg);
         let slot_idx = (instance as usize) & (TYPE_CACHE_SLOTS - 1);
         TYPE_INSTANCE_CACHE.with(|slots| {
             slots[slot_idx].set(TypeInstanceCacheEntry {
@@ -510,10 +610,23 @@ impl CoreResourceDomain {
 
     /// Return `true` when resource type `T` has been committed in this domain.
     pub fn is_resource_type_registered<T: Resource>(&self) -> bool {
-        self.registered_types
+        let reg = self
+            .registered_types
             .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&TypeId::of::<T>())
+            .unwrap_or_else(|e| e.into_inner());
+        if reg.contains_key(&TypeId::of::<T>()) {
+            return true;
+        }
+        let type_name = if T::TYPE_NAME.is_empty() {
+            core::any::type_name::<T>()
+        } else {
+            T::TYPE_NAME
+        };
+        T::LAYOUT_HASH != 0
+            && !type_name.is_empty()
+            && reg.values().any(|m| {
+                m.dylib_gen > 0 && m.type_name == type_name && m.layout_hash == T::LAYOUT_HASH
+            })
     }
 
     /// Return the committed module load generation for `module`, if activated.
@@ -697,6 +810,8 @@ impl CoreResourceDomain {
             if let Some(holder) = entry.weak_holder.upgrade() {
                 queue.push_back(PendingCoreResourceCallback::Down {
                     holder,
+                    weak_payload: entry.weak_payload,
+                    stored_layout: entry.stored_layout,
                     down_runner: entry.down_runner,
                     pid: dead_pid.clone(),
                     monitor: entry.monitor,
@@ -717,43 +832,72 @@ impl CoreResourceDomain {
                 core::any::type_name::<T>()
             )
         });
-        let dylib_gen = if T::LAYOUT_HASH != 0 {
-            self.registered_types
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&TypeId::of::<T>())
-                .map_or(0, |m| m.dylib_gen)
-        } else {
-            0
-        };
         let type_name = if T::TYPE_NAME.is_empty() {
             core::any::type_name::<T>()
         } else {
             T::TYPE_NAME
         };
+        let dylib_gen = if T::LAYOUT_HASH != 0 {
+            let reg = self
+                .registered_types
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.get(&TypeId::of::<T>())
+                .or_else(|| {
+                    if type_name.is_empty() {
+                        return None;
+                    }
+                    reg.values()
+                        .filter(|m| {
+                            m.dylib_gen > 0
+                                && m.type_name == type_name
+                                && m.layout_hash == T::LAYOUT_HASH
+                        })
+                        .max_by_key(|m| m.dylib_gen)
+                })
+                .map_or(0, |m| m.dylib_gen)
+        } else {
+            0
+        };
         let layout_hash = T::LAYOUT_HASH;
-        let dyn_holder: Arc<dyn Any + Send + Sync> = Arc::new(CoreResHolder {
-            value: Some(data),
-            domain: Arc::downgrade(self),
-        });
-        let erased = Arc::new(CoreErasedResource {
-            domain_id: self.domain_id,
-            type_id: TypeId::of::<T>(),
-            type_instance,
+        let layout = ResourceLayoutMeta::with_shape(
             type_name,
             layout_hash,
             dylib_gen,
-            holder: dyn_holder,
+            core::mem::size_of::<T>(),
+            core::mem::align_of::<T>(),
+        );
+        let arc_val = Arc::new(data);
+        let dyn_payload: Arc<dyn Any + Send + Sync> = Arc::clone(&arc_val) as _;
+        let dyn_holder: Arc<dyn Any + Send + Sync> = Arc::new(CoreResHolder {
+            value: Some(arc_val),
+            domain: Arc::downgrade(self),
         });
-        let backing_bytes = 4 * core::mem::size_of::<usize>()
+        let backing_bytes = 6 * core::mem::size_of::<usize>()
+            + core::mem::size_of::<T>()
             + core::mem::size_of::<CoreResHolder<T>>()
             + core::mem::size_of::<CoreErasedResource>();
-        let (_id, cold) = self.table.alloc_resource_arc_sized_with_layout(
-            erased,
-            None,
+        let tid = TypeId::of::<T>();
+        let cold = crate::__private::try_host_alloc_erased(
+            self,
+            tid,
+            type_instance,
+            layout,
+            Arc::clone(&dyn_payload),
+            Arc::clone(&dyn_holder),
             backing_bytes,
-            ResourceLayoutMeta::new(type_name, layout_hash, dylib_gen),
-        );
+        )
+        .unwrap_or_else(|| {
+            alloc_erased_resource_local(
+                self,
+                tid,
+                type_instance,
+                layout,
+                dyn_payload,
+                dyn_holder,
+                backing_bytes,
+            )
+        });
         ResourceArc {
             cold,
             _marker: core::marker::PhantomData,
@@ -774,17 +918,44 @@ impl CoreResourceDomain {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         let tid = TypeId::of::<T>();
-        let next_instance = match reg.get(&tid).copied() {
-            Some(prev) if prev.layout_hash == new_layout_hash => prev.instance,
+        let type_name = if T::TYPE_NAME.is_empty() {
+            core::any::type_name::<T>()
+        } else {
+            T::TYPE_NAME
+        };
+        let size = core::mem::size_of::<T>();
+        let align = core::mem::align_of::<T>();
+        let prior = reg.get(&tid).copied().or_else(|| {
+            if new_dylib_gen == 0 || type_name.is_empty() {
+                return None;
+            }
+            reg.values()
+                .filter(|m| m.type_name == type_name)
+                .max_by_key(|m| m.dylib_gen)
+                .copied()
+        });
+        let next_instance = match prior {
+            Some(prev)
+                if prev.layout_hash == new_layout_hash
+                    && prev.size == size
+                    && prev.align == align =>
+            {
+                prev.instance
+            }
             _ => NEXT_TYPE_INSTANCE.fetch_add(1, AtomicOrd::Relaxed),
         };
+        if new_dylib_gen > 0 && !type_name.is_empty() {
+            reg.retain(|_, m| !(m.type_name == type_name && m.dylib_gen > 0));
+        }
         reg.insert(
             tid,
             RegisteredTypeMeta {
                 type_id: tid,
                 instance: next_instance,
-                type_name: T::TYPE_NAME,
+                type_name,
                 layout_hash: new_layout_hash,
+                size,
+                align,
                 dylib_gen: new_dylib_gen,
             },
         );
@@ -821,7 +992,8 @@ impl CoreResourceDomain {
             return None;
         }
         let monitor = Monitor { id: mon_id, handle };
-        let weak_any = Arc::downgrade(&cold.holder);
+        let weak_payload = Arc::downgrade(&cold.payload);
+        let weak_holder = Arc::downgrade(&cold.holder);
         self.monitors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -830,7 +1002,9 @@ impl CoreResourceDomain {
                 ActiveProcessMonitor {
                     monitor,
                     target_pid: pid.raw,
-                    weak_holder: weak_any,
+                    stored_layout: cold.layout,
+                    weak_payload,
+                    weak_holder,
                     down_runner: run_typed_down::<T>,
                 },
             );
@@ -913,6 +1087,12 @@ impl CoreResourceDomain {
                         );
                         catch_unwind(AssertUnwindSafe(|| {
                             arena.run(|bridge_env| {
+                                let _holder_keep = match &cb {
+                                    PendingCoreResourceCallback::Down { holder, .. } => {
+                                        Some(Arc::clone(holder))
+                                    }
+                                    PendingCoreResourceCallback::Destructor(_) => None,
+                                };
                                 let holder = BridgeHolder { bridge: bridge_env };
                                 let frame = CoreEnvFrame {
                                     bridge: &holder,
@@ -932,12 +1112,17 @@ impl CoreResourceDomain {
                                 match cb {
                                     PendingCoreResourceCallback::Down {
                                         holder,
+                                        weak_payload,
+                                        stored_layout,
                                         down_runner,
                                         pid,
                                         monitor,
                                     } => {
-                                        let pinned = frame.arc_pins.pin_any(holder);
-                                        down_runner(pinned, env, pid, monitor);
+                                        drop(holder);
+                                        if let Some(payload_arc) = weak_payload.upgrade() {
+                                            let pinned = frame.arc_pins.pin_any(payload_arc);
+                                            down_runner(pinned, &stored_layout, env, pid, monitor);
+                                        }
                                         true
                                     }
                                     PendingCoreResourceCallback::Destructor(dtor) => {
@@ -1268,10 +1453,28 @@ impl CoreModuleNifLoader {
                     if self.dylib_gen != 0 && meta.dylib_gen == 0 {
                         meta.dylib_gen = self.dylib_gen;
                     }
-                    if let Some(prev) = reg.get(&tid).copied()
-                        && (meta.layout_hash == 0 || prev.layout_hash == meta.layout_hash)
+                    let prior = reg.get(&tid).copied().or_else(|| {
+                        if meta.type_name.is_empty() {
+                            return None;
+                        }
+                        reg.values()
+                            .filter(|m| m.type_name == meta.type_name)
+                            .max_by_key(|m| m.dylib_gen)
+                            .copied()
+                    });
+                    if let Some(prev) = prior
+                        && meta.size == prev.size
+                        && meta.align == prev.align
+                        && if meta.layout_hash == 0 {
+                            tid == prev.type_id
+                        } else {
+                            prev.layout_hash == meta.layout_hash
+                        }
                     {
                         meta.instance = prev.instance;
+                    }
+                    if meta.dylib_gen > 0 && !meta.type_name.is_empty() {
+                        reg.retain(|_, m| !(m.type_name == meta.type_name && m.dylib_gen > 0));
                     }
                 }
                 reg.insert(tid, meta);

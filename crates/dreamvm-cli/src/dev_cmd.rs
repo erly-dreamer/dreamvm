@@ -22,18 +22,22 @@ use std::time::{Duration, Instant, SystemTime};
 
 use clap::Args;
 use dreamvm::CoreVm;
-use dreamvm_core_code::RuntimeBundle;
+use dreamvm_core_code::{CodePath, RuntimeBundle};
 use dreamvm_core_word::RawWord;
 use dreamvm_dev_reload::{
     DevCompileDiagnostic, DevCrateReloadReport, DevReloadRegistry, ForeignNifClassification,
     PrecompiledNifDiagnostic, ResourceReloadAction, ServiceReloadAction, build_dev_leaf_cdylib,
     classify_nif_artifact, discover_leaf_rust_crates, infer_package_from_nif_path,
 };
+use dreamvm_host_runtime::Node;
+use dreamvm_host_runtime::dev::OwnedTerm;
+use erly_symbols::Atom;
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE, daemon_cmd};
 
 static DEV_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FORCE_BUILD_PRECOMPILED: AtomicBool = AtomicBool::new(false);
+static FORCE_OUTER_REBUILD_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHOW_WARNINGS: AtomicBool = AtomicBool::new(false);
 
 /// Command-line options for `dreamvm dev`.
@@ -204,6 +208,23 @@ fn detect_cargo_bin_target(root: &Path, cargo_toml: &Path) -> Option<(String, St
 // Process-wide Dev Session State & Zero-Config `:erlang.load_nif/2` Hook
 // ============================================================================
 
+/// Live handle to the running in-process VM (`CoreVm` or SDK `Vm`) attached to `dreamvm dev`.
+#[derive(Clone)]
+pub struct LiveVmDevHandle {
+    /// SDK `Node` handle capable of `eval_blocking` and `load_beam_bytes`.
+    pub node: Node,
+    /// Dynamic `CodeServerView` tracking the latest `Arc<CodeServer>`.
+    pub code_view: Option<dreamvm_core_exec::CodeServerView>,
+    /// Shared `CodePath` registry for lazy `.beam` autoloading.
+    pub code_path: Option<Arc<std::sync::RwLock<CodePath>>>,
+    /// Shared `AtomTable`.
+    pub atoms: Arc<dreamvm_core_word::AtomTable>,
+    /// Attached Rustler lease (`on_module_load`), if installed.
+    pub rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
+    /// Shared `PidSlotDirectory` for lock-free lingering-PID scans.
+    pub dir: Arc<dreamvm_core_actor::PidSlotDirectory>,
+}
+
 struct GlobalDevSession {
     project_root: PathBuf,
     dream_crates_dir: PathBuf,
@@ -212,10 +233,42 @@ struct GlobalDevSession {
     registry: Arc<DevReloadRegistry>,
     watched_rust_dirs: Mutex<BTreeSet<PathBuf>>,
     last_verdict: Mutex<String>,
+    last_error_location: Mutex<Option<(String, usize)>>,
+    live_vm: Mutex<Option<LiveVmDevHandle>>,
 }
 
 static GLOBAL_DEV_SESSION: LazyLock<Mutex<Option<Arc<GlobalDevSession>>>> =
     LazyLock::new(|| Mutex::new(None));
+
+impl GlobalDevSession {
+    fn live_vm_handle(&self) -> Option<LiveVmDevHandle> {
+        self.live_vm
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Attaches the booted CLI `CoreVm` + `Node` handle to the active `GlobalDevSession` so the
+/// background watcher and terminal shortcuts act directly on the live VM.
+pub fn attach_live_node_to_dev_session(vm: &CoreVm, node: Node) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let Ok(session) = ensure_global_dev_session(&cwd) else {
+        return;
+    };
+    let handle = LiveVmDevHandle {
+        node,
+        code_view: Some(vm.code_server_view()),
+        code_path: Some(Arc::clone(vm.code_path_handle())),
+        atoms: Arc::clone(vm.atoms()),
+        rustler_lease: vm.rustler_lease(),
+        dir: Arc::clone(vm.dir()),
+    };
+    *session
+        .live_vm
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(handle);
+}
 
 /// Returns `true` when `dreamvm dev`, `DREAMVM_DEV=1`, or Mix `dreamvm iex` dev mode is active.
 #[must_use]
@@ -290,6 +343,8 @@ fn ensure_global_dev_session(project_root: &Path) -> Result<Arc<GlobalDevSession
         dreamvm_rustler_shim::__private::host_dispatch_boxed_core_nif as *const () as usize,
         dreamvm_rustler_shim::__private::register_dev_rustler_module_init as *const () as usize,
         dreamvm_rustler_shim::__private::register_dev_rustler_resource_init as *const () as usize,
+        dreamvm_rustler_shim::__private::host_current_core_resource_domain as *const () as usize,
+        dreamvm_rustler_shim::__private::host_alloc_erased_resource as *const () as usize,
     );
     let session = Arc::new(GlobalDevSession {
         project_root: project_root.to_path_buf(),
@@ -299,6 +354,8 @@ fn ensure_global_dev_session(project_root: &Path) -> Result<Arc<GlobalDevSession
         registry,
         watched_rust_dirs: Mutex::new(BTreeSet::new()),
         last_verdict: Mutex::new("initial boot ready".to_owned()),
+        last_error_location: Mutex::new(None),
+        live_vm: Mutex::new(None),
     });
     *guard = Some(Arc::clone(&session));
     Ok(session)
@@ -706,58 +763,1001 @@ pub fn compute_three_rung_config_plan(
     rungs
 }
 
-/// Parses simple Elixir `config :app, key: val` / `config :app, Mod, key: val` or Erlang `.config`
-/// snapshots for fast throwaway diffing when `Config.Reader` is evaluated.
+/// Parses multi-line Elixir `config :app, key: val` and `config :app, ModOrRootKey, ...`
+/// expressions (as well as Erlang `.config` proplists) into a canonical nested snapshot
+/// (`app -> key -> canonical_term_string`).
+///
+/// Handles comments outside string literals, multi-line `"""..."""` heredocs, nested lists,
+/// tuples, and `%{...}` maps across lines, and deep-merges repeated `config :app, Mod, ...`
+/// keyword blocks in file order just as `Config.Reader` does.
 ///
 /// # Errors
 ///
-/// Returns an error string when config lines are malformed or brackets are unbalanced.
+/// Returns an error string when config statements are malformed or delimiters/quotes are unbalanced.
 pub fn parse_elixir_config_snapshot(
     source: &str,
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    let stripped = strip_elixir_comments_and_check_delims(source)?;
+    let trimmed_all = stripped.trim();
+    if trimmed_all.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    // Support Erlang `.config` files (`[{app, [{k, v}]}].`).
+    if trimmed_all.starts_with('[') && trimmed_all.ends_with('.') {
+        return parse_erlang_dot_config_snapshot(trimmed_all);
+    }
+
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let mut open_delims = 0i32;
-    for (line_idx, raw_line) in source.lines().enumerate() {
-        let trimmed = raw_line.split('#').next().unwrap_or("").trim();
-        if trimmed.is_empty() {
+    for stmt in split_elixir_top_level_statements(&stripped) {
+        let s = stmt.trim();
+        if s.is_empty() || s.starts_with("import ") || s.starts_with("import_config ") {
             continue;
         }
-        for ch in trimmed.chars() {
-            match ch {
-                '[' | '{' | '(' => open_delims += 1,
-                ']' | '}' | ')' => open_delims -= 1,
-                _ => {}
+        let rest = if let Some(r) = s.strip_prefix("config ") {
+            r.trim()
+        } else if let Some(r) = s.strip_prefix("config(") {
+            r.strip_suffix(')').unwrap_or(r).trim()
+        } else {
+            continue;
+        };
+
+        let args = split_top_level_commas(rest);
+        if args.len() < 2 {
+            return Err(format!(
+                "config syntax error in `{}`: expected `,` after application atom",
+                s.lines().next().unwrap_or(s)
+            ));
+        }
+        let app = normalize_elixir_atom_or_alias(args[0].trim());
+        if app.is_empty() {
+            return Err("config syntax error: empty application name".to_owned());
+        }
+        let app_map = out.entry(app).or_default();
+
+        // Distinguish 2-arg `config :app, k1: v1, k2: v2` vs 3-arg `config :app, RootKey, ...`
+        let second = args[1].trim();
+        if is_top_level_kw_pair(second) || (args.len() == 2 && second.starts_with('[')) {
+            let kw_items = if args.len() == 2 && second.starts_with('[') && second.ends_with(']') {
+                split_top_level_commas(&second[1..second.len() - 1])
+            } else {
+                args[1..].to_vec()
+            };
+            for item in kw_items {
+                let item_t = item.trim();
+                if item_t.is_empty() {
+                    continue;
+                }
+                let Some((k, v)) = split_top_level_kw_pair(item_t) else {
+                    return Err(format!(
+                        "config syntax error: expected `key: value` pair, found `{item_t}`"
+                    ));
+                };
+                merge_config_entry(app_map, &k, &canonicalize_ws(&v));
+            }
+        } else {
+            // 3-arg form: `config :app, MyApp.Endpoint, http: [port: 4000], server: true`
+            // or `config :app, :root_key, value`
+            let root_key = normalize_elixir_atom_or_alias(second);
+            if args.len() < 3 {
+                return Err(format!(
+                    "config syntax error: missing value after `{second}`"
+                ));
+            }
+            if args.len() == 3 && !is_top_level_kw_pair(args[2].trim()) {
+                merge_config_entry(app_map, &root_key, &canonicalize_ws(args[2].trim()));
+            } else {
+                let kw_body = args[2..]
+                    .iter()
+                    .map(|p| canonicalize_ws(p.trim()))
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let bracketed = format!("[{kw_body}]");
+                merge_config_entry(app_map, &root_key, &bracketed);
             }
         }
-        if let Some(rest) = trimmed.strip_prefix("config ") {
-            let Some((app_tok, kv_part)) = rest.split_once(',') else {
-                return Err(format!(
-                    "config syntax error on line {}: expected `,` after application atom",
-                    line_idx + 1
-                ));
-            };
-            let app = app_tok.trim().trim_start_matches(':').to_owned();
-            if app.is_empty() {
-                return Err(format!(
-                    "config syntax error on line {}: empty application name",
-                    line_idx + 1
-                ));
+    }
+    Ok(out)
+}
+
+fn merge_config_entry(app_map: &mut BTreeMap<String, String>, key: &str, new_val: &str) {
+    if let Some(prev) = app_map.get(key).cloned()
+        && is_bracketed_kw_list(&prev)
+        && is_bracketed_kw_list(new_val)
+    {
+        let mut merged_pairs: Vec<(String, String)> = Vec::new();
+        for src in [&prev, new_val] {
+            let inner = &src[1..src.len() - 1];
+            for item in split_top_level_commas(inner) {
+                if let Some((k, v)) = split_top_level_kw_pair(item.trim()) {
+                    if let Some(existing) = merged_pairs.iter_mut().find(|(ek, _)| ek == &k) {
+                        existing.1 = v;
+                    } else {
+                        merged_pairs.push((k, v));
+                    }
+                }
             }
-            let app_map = out.entry(app).or_default();
-            let kv_trimmed = kv_part.trim();
-            if let Some((k, v)) = kv_trimmed.split_once(':') {
-                let key = k.trim().to_owned();
-                let val = v.trim().to_owned();
-                if !key.is_empty() && !val.is_empty() {
-                    app_map.insert(key, val);
+        }
+        let formatted = merged_pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        app_map.insert(key.to_owned(), format!("[{formatted}]"));
+        return;
+    }
+    app_map.insert(key.to_owned(), new_val.to_owned());
+}
+
+fn is_bracketed_kw_list(s: &str) -> bool {
+    let t = s.trim();
+    if !(t.starts_with('[') && t.ends_with(']')) {
+        return false;
+    }
+    let inner = t[1..t.len() - 1].trim();
+    inner.is_empty()
+        || split_top_level_commas(inner)
+            .into_iter()
+            .all(|part| part.trim().is_empty() || is_top_level_kw_pair(part.trim()))
+}
+
+fn strip_elixir_comments_and_check_delims(source: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(source.len());
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_heredoc = false;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        if in_heredoc {
+            if bytes[i..].starts_with(b"\"\"\"") {
+                out.push_str("\"\"\"");
+                i += 3;
+                in_heredoc = false;
+            } else {
+                let ch = source[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if let Some(q) = in_quote {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < bytes.len() {
+                let ch1 = source[i..].chars().next().unwrap_or('\\');
+                out.push(ch1);
+                i += ch1.len_utf8();
+                if i < bytes.len() {
+                    let ch2 = source[i..].chars().next().unwrap_or(' ');
+                    out.push(ch2);
+                    i += ch2.len_utf8();
+                }
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            let ch = source[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            in_heredoc = true;
+            out.push_str("\"\"\"");
+            i += 3;
+            continue;
+        }
+        match bytes[i] {
+            b'"' | b'\'' => {
+                in_quote = Some(bytes[i]);
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                stack.push(')');
+                out.push('(');
+                i += 1;
+            }
+            b'[' => {
+                stack.push(']');
+                out.push('[');
+                i += 1;
+            }
+            b'{' => {
+                stack.push('}');
+                out.push('{');
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                let ch = bytes[i] as char;
+                if stack.pop() != Some(ch) {
+                    return Err(format!("unbalanced `{ch}` in config file"));
+                }
+                out.push(ch);
+                i += 1;
+            }
+            _ => {
+                let ch = source[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    if in_heredoc || in_quote.is_some() {
+        return Err("unterminated string literal in config file".to_owned());
+    }
+    if !stack.is_empty() {
+        return Err("unbalanced brackets or parentheses in config file".to_owned());
+    }
+    Ok(out)
+}
+
+fn split_elixir_top_level_statements(src: &str) -> Vec<String> {
+    let mut stmts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let mut in_heredoc = false;
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if in_heredoc {
+            if i + 2 < chars.len() && chars[i] == '"' && chars[i + 1] == '"' && chars[i + 2] == '"'
+            {
+                cur.push_str("\"\"\"");
+                i += 3;
+                in_heredoc = false;
+            } else {
+                cur.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                cur.push(chars[i]);
+                cur.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if chars[i] == q {
+                in_quote = None;
+            }
+            cur.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if i + 2 < chars.len() && chars[i] == '"' && chars[i + 1] == '"' && chars[i + 2] == '"' {
+            in_heredoc = true;
+            cur.push_str("\"\"\"");
+            i += 3;
+            continue;
+        }
+        let ch = chars[i];
+        match ch {
+            '"' | '\'' => {
+                in_quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ';' if depth == 0 => {
+                if !cur.trim().is_empty() {
+                    stmts.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            }
+            '\n' if depth == 0 => {
+                let t = cur.trim_end();
+                let continues = t.ends_with(',')
+                    || t.ends_with("<>")
+                    || t.ends_with("++")
+                    || t.ends_with("|>")
+                    || t.ends_with('=')
+                    || t.ends_with(':')
+                    || t.ends_with('+');
+                if continues {
+                    cur.push(' ');
+                } else if !t.is_empty() {
+                    stmts.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            }
+            _ => cur.push(ch),
+        }
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        stmts.push(cur);
+    }
+    stmts
+}
+
+fn split_top_level_commas(src: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_quote {
+            if ch == '\\' && i + 1 < chars.len() {
+                cur.push(ch);
+                cur.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_quote = None;
+            }
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                in_quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn split_top_level_kw_pair(src: &str) -> Option<(String, String)> {
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let chars: Vec<char> = src.chars().collect();
+    let mut byte_pos = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let ch_bytes = ch.len_utf8();
+        if let Some(q) = in_quote {
+            if ch == '\\' && i + 1 < chars.len() {
+                byte_pos += ch_bytes + chars[i + 1].len_utf8();
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_quote = None;
+            }
+            byte_pos += ch_bytes;
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ':' if depth == 0 => {
+                // Skip `:atom` leading colon and `::` type operator.
+                let prev_non_ws = i > 0 && !chars[i - 1].is_whitespace();
+                let next_is_space_or_end = i + 1 >= chars.len() || chars[i + 1].is_whitespace();
+                if prev_non_ws && next_is_space_or_end {
+                    let raw_k = src[..byte_pos].trim();
+                    let k = raw_k.trim_matches('"').trim_start_matches(':').to_owned();
+                    let v = src[byte_pos + 1..].trim().to_owned();
+                    if !k.is_empty() && !v.is_empty() {
+                        return Some((k, v));
+                    }
+                }
+            }
+            _ => {}
+        }
+        byte_pos += ch_bytes;
+        i += 1;
+    }
+    None
+}
+
+fn is_top_level_kw_pair(src: &str) -> bool {
+    split_top_level_kw_pair(src).is_some()
+}
+
+fn normalize_elixir_atom_or_alias(tok: &str) -> String {
+    let t = tok.trim();
+    if let Some(stripped) = t.strip_prefix(':') {
+        return stripped.trim_matches('"').to_owned();
+    }
+    if t.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && !t.starts_with("Elixir.") {
+        return format!("Elixir.{t}");
+    }
+    t.trim_matches('\'').to_owned()
+}
+
+fn canonicalize_ws(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_quote: Option<char> = None;
+    let mut prev_ws = false;
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_quote {
+            out.push(ch);
+            if ch == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            prev_ws = false;
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            prev_ws = false;
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out.trim().to_owned()
+}
+
+fn parse_erlang_dot_config_snapshot(
+    source: &str,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    let body = source.trim().trim_end_matches('.').trim();
+    if !(body.starts_with('[') && body.ends_with(']')) {
+        return Err("invalid Erlang .config root list".to_owned());
+    }
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for app_entry in split_top_level_commas(&body[1..body.len() - 1]) {
+        let t = app_entry.trim();
+        if !(t.starts_with('{') && t.ends_with('}')) {
+            continue;
+        }
+        let inner = split_top_level_commas(&t[1..t.len() - 1]);
+        if inner.len() != 2 {
+            continue;
+        }
+        let app = inner[0].trim().trim_matches('\'').to_owned();
+        let kvs = inner[1].trim();
+        if !(kvs.starts_with('[') && kvs.ends_with(']')) {
+            continue;
+        }
+        let app_map = out.entry(app).or_default();
+        for kv in split_top_level_commas(&kvs[1..kvs.len() - 1]) {
+            let kt = kv.trim();
+            if kt.starts_with('{') && kt.ends_with('}') {
+                let pair = split_top_level_commas(&kt[1..kt.len() - 1]);
+                if pair.len() == 2 {
+                    app_map.insert(
+                        pair[0].trim().trim_matches('\'').to_owned(),
+                        canonicalize_ws(pair[1].trim()),
+                    );
                 }
             }
         }
     }
-    if open_delims != 0 {
-        return Err("unbalanced brackets or parentheses in config file".to_owned());
-    }
     Ok(out)
+}
+
+/// Converts a parsed Elixir/Erlang config expression into an [`OwnedTerm`] for live
+/// `application:set_env/3` and `Mod:config_change/3` calls on `node`.
+#[must_use]
+pub fn config_expr_to_owned_term(expr: &str, node: Option<&Node>) -> OwnedTerm {
+    let t = expr.trim();
+    if let Some(n) = node
+        && let Ok((evaluated, _bindings)) = n.eval_blocking::<String, (OwnedTerm, OwnedTerm)>(
+            "Elixir.Code",
+            "eval_string",
+            &[t.to_owned()],
+            Duration::from_secs(2),
+        )
+    {
+        return evaluated;
+    }
+    parse_static_elixir_term(t)
+}
+
+fn parse_static_elixir_term(expr: &str) -> OwnedTerm {
+    let t = expr.trim();
+    if t == "true" {
+        return OwnedTerm::from_atom(Atom::known("true"));
+    }
+    if t == "false" {
+        return OwnedTerm::from_atom(Atom::known("false"));
+    }
+    if t == "nil" {
+        return OwnedTerm::from_atom(Atom::known("nil"));
+    }
+    if let Ok(int_val) = t.replace('_', "").parse::<i64>() {
+        return OwnedTerm::from_i64(int_val);
+    }
+    if let Ok(float_val) = t.replace('_', "").parse::<f64>()
+        && let Ok(term) = OwnedTerm::encode(&float_val)
+    {
+        return term;
+    }
+    if let Some(atom_name) = t.strip_prefix(':') {
+        let clean = atom_name.trim_matches('"');
+        if let Ok(a) = Atom::from_utf8(clean.as_bytes()) {
+            return OwnedTerm::from_atom(a);
+        }
+    }
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        let unescaped = unescape_elixir_string(&t[1..t.len() - 1]);
+        if let Ok(term) = OwnedTerm::encode(&unescaped) {
+            return term;
+        }
+    }
+    if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
+        let inner = unescape_elixir_string(&t[1..t.len() - 1]);
+        let chars: Vec<OwnedTerm> = inner
+            .chars()
+            .map(|c| OwnedTerm::from_i64(i64::from(u32::from(c))))
+            .collect();
+        if let Ok(term) = OwnedTerm::encode(&chars) {
+            return term;
+        }
+    }
+    if t.starts_with("%{") && t.ends_with('}') {
+        let inner = t[2..t.len() - 1].trim();
+        #[allow(clippy::mutable_key_type)]
+        let mut pairs: HashMap<OwnedTerm, OwnedTerm> = HashMap::new();
+        for item in split_top_level_commas(inner) {
+            let it = item.trim();
+            if it.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = split_top_level_kw_pair(it) {
+                if let Ok(ka) = Atom::from_utf8(k.as_bytes()) {
+                    pairs.insert(OwnedTerm::from_atom(ka), parse_static_elixir_term(&v));
+                }
+            } else if let Some((k_raw, v_raw)) = it.split_once("=>") {
+                pairs.insert(
+                    parse_static_elixir_term(k_raw.trim()),
+                    parse_static_elixir_term(v_raw.trim()),
+                );
+            }
+        }
+        if let Ok(term) = OwnedTerm::encode(&pairs) {
+            return term;
+        }
+    }
+    if t.starts_with('[') && t.ends_with(']') {
+        let inner = t[1..t.len() - 1].trim();
+        let mut elems: Vec<OwnedTerm> = Vec::new();
+        for item in split_top_level_commas(inner) {
+            let it = item.trim();
+            if it.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = split_top_level_kw_pair(it) {
+                let k_atom = Atom::from_utf8(k.as_bytes()).unwrap_or_else(|_| Atom::known("key"));
+                let v_term = parse_static_elixir_term(&v);
+                if let Ok(tup) = OwnedTerm::encode(&(OwnedTerm::from_atom(k_atom), v_term)) {
+                    elems.push(tup);
+                }
+            } else {
+                elems.push(parse_static_elixir_term(it));
+            }
+        }
+        if let Ok(term) = OwnedTerm::encode(&elems) {
+            return term;
+        }
+    }
+    if t.starts_with('{') && t.ends_with('}') {
+        let inner = t[1..t.len() - 1].trim();
+        let elems: Vec<OwnedTerm> = split_top_level_commas(inner)
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| parse_static_elixir_term(s.trim()))
+            .collect();
+        // Convert Vec<OwnedTerm> to BEAM tuple via `erlang:list_to_tuple/1` shape or small arity!
+        return match elems.as_slice() {
+            [] => OwnedTerm::encode(&()).unwrap_or_else(|_| OwnedTerm::from_i64(0)),
+            [a] => OwnedTerm::encode(&(a.clone(),)).unwrap_or_else(|_| a.clone()),
+            [a, b] => OwnedTerm::encode(&(a.clone(), b.clone())).unwrap_or_else(|_| a.clone()),
+            [a, b, c] => {
+                OwnedTerm::encode(&(a.clone(), b.clone(), c.clone())).unwrap_or_else(|_| a.clone())
+            }
+            [a, b, c, d] => OwnedTerm::encode(&(a.clone(), b.clone(), c.clone(), d.clone()))
+                .unwrap_or_else(|_| a.clone()),
+            _ => OwnedTerm::encode(&elems).unwrap_or_else(|_| OwnedTerm::from_i64(0)),
+        };
+    }
+    let normalized = normalize_elixir_atom_or_alias(t);
+    Atom::from_utf8(normalized.as_bytes())
+        .map(OwnedTerm::from_atom)
+        .unwrap_or_else(|_| OwnedTerm::from_atom(Atom::known("undefined")))
+}
+
+fn unescape_elixir_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\'' => out.push('\''),
+                '\\' => out.push('\\'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+            i += 2;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Queries `node` for loaded OTP applications whose callback module exports `config_change/3`.
+#[must_use]
+pub fn discover_live_config_metadata(node: &Node) -> ConfigEnvMetadata {
+    let mut meta = ConfigEnvMetadata::default();
+    let Ok(loaded) = node.eval_blocking::<OwnedTerm, Vec<(Atom, OwnedTerm, OwnedTerm)>>(
+        "application",
+        "loaded_applications",
+        &[],
+        Duration::from_secs(2),
+    ) else {
+        return meta;
+    };
+    for (app_atom, _, _) in loaded {
+        let app_str = app_atom.as_str().to_owned();
+        let mod_key = Atom::known("mod");
+        if let Ok((ok_tag, (mod_atom, _start_args))) = node
+            .eval_blocking::<OwnedTerm, (Atom, (Atom, OwnedTerm))>(
+                "application",
+                "get_key",
+                &[
+                    OwnedTerm::from_atom(app_atom),
+                    OwnedTerm::from_atom(mod_key),
+                ],
+                Duration::from_secs(1),
+            )
+            && ok_tag.as_str() == "ok"
+            && mod_atom.as_str() != "[]"
+            && let Ok(exported) = node.eval_blocking::<OwnedTerm, bool>(
+                "erlang",
+                "function_exported",
+                &[
+                    OwnedTerm::from_atom(mod_atom),
+                    OwnedTerm::from_atom(Atom::known("config_change")),
+                    OwnedTerm::from_i64(3),
+                ],
+                Duration::from_secs(1),
+            )
+            && exported
+        {
+            meta.apps_with_config_change.insert(app_str);
+        }
+    }
+    meta
+}
+
+/// Executes a computed 3-rung `config/*.exs` reload plan against a live [`Node`], applying
+/// `application:set_env/3`, `application:unset_env/2`, `Mod:config_change/3`, targeted
+/// `application:stop` + `application:ensure_all_started` bounces, and module recompilation.
+pub fn apply_three_rung_config_plan_on_node(
+    node: &Node,
+    new_cfg: &BTreeMap<String, BTreeMap<String, String>>,
+    plan: &[ConfigReloadRung],
+) -> Vec<String> {
+    let mut actions = Vec::new();
+    let timeout = Duration::from_secs(5);
+
+    for step in plan {
+        match step {
+            ConfigReloadRung::Rung1LiveConfigChange {
+                app,
+                changed,
+                added,
+                removed,
+            } => {
+                let Ok(app_atom) = Atom::from_utf8(app.as_bytes()) else {
+                    continue;
+                };
+                let app_term = OwnedTerm::from_atom(app_atom.clone());
+                let mut changed_pairs: Vec<OwnedTerm> = Vec::new();
+                let mut added_pairs: Vec<OwnedTerm> = Vec::new();
+                let mut removed_atoms: Vec<OwnedTerm> = Vec::new();
+
+                for (k, v_expr) in changed {
+                    if let Ok(ka) = Atom::from_utf8(k.as_bytes()) {
+                        let kt = OwnedTerm::from_atom(ka);
+                        let vt = config_expr_to_owned_term(v_expr, Some(node));
+                        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                            "application",
+                            "set_env",
+                            &[app_term.clone(), kt.clone(), vt.clone()],
+                            timeout,
+                        );
+                        if app == "logger" && k == "level" {
+                            let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                                "logger",
+                                "set_primary_config",
+                                &[kt.clone(), vt.clone()],
+                                timeout,
+                            );
+                        }
+                        if let Ok(pair) = OwnedTerm::encode(&(kt, vt)) {
+                            changed_pairs.push(pair);
+                        }
+                    }
+                }
+                for (k, v_expr) in added {
+                    if let Ok(ka) = Atom::from_utf8(k.as_bytes()) {
+                        let kt = OwnedTerm::from_atom(ka);
+                        let vt = config_expr_to_owned_term(v_expr, Some(node));
+                        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                            "application",
+                            "set_env",
+                            &[app_term.clone(), kt.clone(), vt.clone()],
+                            timeout,
+                        );
+                        if let Ok(pair) = OwnedTerm::encode(&(kt, vt)) {
+                            added_pairs.push(pair);
+                        }
+                    }
+                }
+                for k in removed {
+                    if let Ok(ka) = Atom::from_utf8(k.as_bytes()) {
+                        let kt = OwnedTerm::from_atom(ka);
+                        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                            "application",
+                            "unset_env",
+                            &[app_term.clone(), kt.clone()],
+                            timeout,
+                        );
+                        removed_atoms.push(kt);
+                    }
+                }
+
+                // Invoke `Mod:config_change(Changed, New, Removed)` when the app defines a callback module!
+                if let Ok((ok_tag, (mod_atom, _))) = node
+                    .eval_blocking::<OwnedTerm, (Atom, (Atom, OwnedTerm))>(
+                        "application",
+                        "get_key",
+                        &[app_term, OwnedTerm::from_atom(Atom::known("mod"))],
+                        timeout,
+                    )
+                    && ok_tag.as_str() == "ok"
+                    && mod_atom.as_str() != "[]"
+                    && let (Ok(c_list), Ok(a_list), Ok(r_list)) = (
+                        OwnedTerm::encode(&changed_pairs),
+                        OwnedTerm::encode(&added_pairs),
+                        OwnedTerm::encode(&removed_atoms),
+                    )
+                {
+                    let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                        mod_atom.as_str(),
+                        "config_change",
+                        &[c_list, a_list, r_list],
+                        timeout,
+                    );
+                }
+
+                actions.push(format!(
+                    "rung 1 live config_change applied to `{app}` ({} changed, {} added, {} removed)",
+                    changed.len(),
+                    added.len(),
+                    removed.len()
+                ));
+            }
+            ConfigReloadRung::Rung2TargetedAppBounce { app, keys } => {
+                let Ok(app_atom) = Atom::from_utf8(app.as_bytes()) else {
+                    continue;
+                };
+                let app_term = OwnedTerm::from_atom(app_atom);
+                let was_running = node
+                    .eval_blocking::<OwnedTerm, Vec<(Atom, OwnedTerm, OwnedTerm)>>(
+                        "application",
+                        "which_applications",
+                        &[],
+                        timeout,
+                    )
+                    .is_ok_and(|apps| apps.iter().any(|(a, _, _)| a.as_str() == app));
+
+                if was_running {
+                    let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                        "application",
+                        "stop",
+                        std::slice::from_ref(&app_term),
+                        timeout,
+                    );
+                }
+                let app_kv = new_cfg.get(app);
+                for k in keys {
+                    let Ok(ka) = Atom::from_utf8(k.as_bytes()) else {
+                        continue;
+                    };
+                    let kt = OwnedTerm::from_atom(ka);
+                    if let Some(v_expr) = app_kv.and_then(|m| m.get(k)) {
+                        let vt = config_expr_to_owned_term(v_expr, Some(node));
+                        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                            "application",
+                            "set_env",
+                            &[app_term.clone(), kt, vt],
+                            timeout,
+                        );
+                    } else {
+                        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                            "application",
+                            "unset_env",
+                            &[app_term.clone(), kt],
+                            timeout,
+                        );
+                    }
+                }
+                if was_running {
+                    let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                        "application",
+                        "ensure_all_started",
+                        &[app_term],
+                        timeout,
+                    );
+                }
+                actions.push(format!(
+                    "rung 2 targeted bounce applied to `{app}` (keys: {}, restarted: {was_running})",
+                    keys.join(", ")
+                ));
+            }
+            ConfigReloadRung::Rung3CompileEnvRecompile { app, keys, modules } => {
+                if let Ok(app_atom) = Atom::from_utf8(app.as_bytes()) {
+                    let app_term = OwnedTerm::from_atom(app_atom);
+                    let app_kv = new_cfg.get(app);
+                    for k in keys {
+                        if let Ok(ka) = Atom::from_utf8(k.as_bytes()) {
+                            let kt = OwnedTerm::from_atom(ka);
+                            if let Some(v_expr) = app_kv.and_then(|m| m.get(k)) {
+                                let vt = config_expr_to_owned_term(v_expr, Some(node));
+                                let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                                    "application",
+                                    "set_env",
+                                    &[app_term.clone(), kt, vt],
+                                    timeout,
+                                );
+                            }
+                        }
+                    }
+                }
+                let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                    "Elixir.IEx.Helpers",
+                    "recompile",
+                    &[],
+                    timeout,
+                );
+                for m in modules {
+                    if let Ok(ma) = Atom::from_utf8(m.as_bytes()) {
+                        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                            "code",
+                            "load_file",
+                            &[OwnedTerm::from_atom(ma)],
+                            timeout,
+                        );
+                    }
+                }
+                actions.push(format!(
+                    "rung 3a compile_env recompile triggered for `{app}` ({})",
+                    modules.join(", ")
+                ));
+            }
+            ConfigReloadRung::Rung3HeldListenerVmSwap { parameter } => {
+                actions.push(format!(
+                    "rung 3b boot-only parameter `{parameter}` changed; press [R] for zero-drop VM swap"
+                ));
+            }
+        }
+    }
+    actions
+}
+
+/// Mounts a newly compiled dependency `ebin` directory onto a running VM (`CodePath`,
+/// `CodeServer`, OTP `code:add_pathz/1`, and `application:ensure_all_started/1`).
+pub fn hot_mount_dep_ebin_on_node(
+    node: &Node,
+    code_path: Option<&Arc<std::sync::RwLock<CodePath>>>,
+    code_view: Option<&dreamvm_core_exec::CodeServerView>,
+    app_name: &str,
+    ebin: &Path,
+) -> bool {
+    if let Some(cp) = code_path {
+        cp.write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add_pathz(ebin);
+    }
+    let ebin_str = ebin.to_string_lossy().into_owned();
+    if let Some(cv) = code_view {
+        cv.current().add_dynamic_code_path(ebin_str.clone(), false);
+    }
+    let charlist: Vec<OwnedTerm> = ebin_str
+        .chars()
+        .map(|c| OwnedTerm::from_i64(i64::from(u32::from(c))))
+        .collect();
+    if let Ok(path_term) = OwnedTerm::encode(&charlist) {
+        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+            "code",
+            "add_pathz",
+            &[path_term],
+            Duration::from_secs(3),
+        );
+    }
+    if let Ok(entries) = std::fs::read_dir(ebin) {
+        let mut beam_paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "beam"))
+            .collect();
+        beam_paths.sort();
+        for bp in beam_paths {
+            if let Ok(bytes) = std::fs::read(&bp) {
+                let _ = node.load_beam_bytes(&bytes);
+            }
+        }
+    }
+    if let Ok(app_atom) = Atom::from_utf8(app_name.as_bytes()) {
+        let app_term = OwnedTerm::from_atom(app_atom);
+        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+            "application",
+            "load",
+            std::slice::from_ref(&app_term),
+            Duration::from_secs(3),
+        );
+        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+            "application",
+            "ensure_all_started",
+            &[app_term],
+            Duration::from_secs(5),
+        );
+        return true;
+    }
+    false
 }
 
 // ============================================================================
@@ -1068,6 +2068,211 @@ pub const fn shortcut_status_bar() -> &'static str {
     "[dreamvm dev] keys: [r] reload  [k] clear old-code PIDs  [R] zero-drop rebuild  [f] force-build NIFs  [s] code_info  [w] verdict  [o] editor"
 }
 
+/// Executes a [`TerminalShortcut`] against the active `dreamvm dev` session and returns a human-readable status message.
+pub fn execute_terminal_shortcut(shortcut: TerminalShortcut) -> String {
+    let session_opt = GLOBAL_DEV_SESSION
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+
+    match shortcut {
+        TerminalShortcut::ReloadChanged => {
+            if let Some(session) = session_opt {
+                let mut reloaded = 0usize;
+                for leaf in discover_leaf_rust_crates(&session.project_root) {
+                    if let Ok(cdylib_path) = build_dev_leaf_cdylib(
+                        &leaf,
+                        &session.dream_crates_dir,
+                        &session.work_dir,
+                        &session.cargo_target_dir,
+                    ) && let Ok(report) = session
+                        .registry
+                        .load_crate_generation(&leaf.package_name, &cdylib_path)
+                    {
+                        notify_live_vm_after_rust_reload(&session, &leaf.package_name, &report);
+                        reloaded += 1;
+                    }
+                }
+                if let Some(live) = session.live_vm_handle() {
+                    let _ = live.node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                        "Elixir.IEx.Helpers",
+                        "recompile",
+                        &[],
+                        Duration::from_secs(5),
+                    );
+                }
+                format!("[dreamvm dev] [r] reloaded {reloaded} native crate(s)")
+            } else {
+                FORCE_OUTER_REBUILD_REQUESTED.store(true, Ordering::Release);
+                "[dreamvm dev] [r] scheduled reload".to_owned()
+            }
+        }
+        TerminalShortcut::KillStrandedOldPids => {
+            let Some(session) = session_opt else {
+                return "[dreamvm dev] [k] no active VM session".to_owned();
+            };
+            let Some(live) = session.live_vm_handle() else {
+                return "[dreamvm dev] [k] no in-process BEAM VM attached".to_owned();
+            };
+            let Some(cs) = live.code_view.as_ref().map(|v| v.current()) else {
+                return "[dreamvm dev] [k] code server unavailable".to_owned();
+            };
+            let mut killed = 0usize;
+            for (mod_atom_id, old_mod_id) in cs.modules_with_old_code() {
+                for lingering in live.dir.lingering_processes_for_mod_id(old_mod_id) {
+                    if let Some(parts) =
+                        dreamvm_core_word::erly_bridge::raw_word_to_local_pid(lingering.pid)
+                    {
+                        let pid = erly_symbols::Pid::new(
+                            live.node.name().clone().into(),
+                            parts.local_id(),
+                            u32::from(parts.generation()),
+                            0,
+                        );
+                        if let Ok(pid_term) = OwnedTerm::encode(&pid) {
+                            let _ = live.node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                                "erlang",
+                                "exit",
+                                &[pid_term, OwnedTerm::from_atom(Atom::known("kill"))],
+                                Duration::from_secs(2),
+                            );
+                            killed += 1;
+                        }
+                    }
+                }
+                if let Some(mod_name) = live.atoms.resolve(mod_atom_id)
+                    && let Ok(ma) = Atom::from_utf8(mod_name.as_bytes())
+                {
+                    let _ = live.node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                        "code",
+                        "soft_purge",
+                        &[OwnedTerm::from_atom(ma)],
+                        Duration::from_secs(2),
+                    );
+                }
+            }
+            format!("[dreamvm dev] [k] terminated {killed} stranded old-code process(es)")
+        }
+        TerminalShortcut::FullZeroDropRebuild => {
+            FORCE_OUTER_REBUILD_REQUESTED.store(true, Ordering::Release);
+            "[dreamvm dev] [R] requested zero-drop host rebuild".to_owned()
+        }
+        TerminalShortcut::ForceBuildPrecompiled => {
+            FORCE_BUILD_PRECOMPILED.store(true, Ordering::Release);
+            "[dreamvm dev] [f] enabled `:force_build` for `RustlerPrecompiled` NIFs in this session"
+                .to_owned()
+        }
+        TerminalShortcut::PrintCodeInfoStatus => {
+            if let Some(session) = session_opt {
+                let crates = session.registry.loaded_crates();
+                let pinned_total: u64 = crates.iter().map(|c| c.total_pinned_bytes).sum();
+                let epoch = session
+                    .live_vm_handle()
+                    .and_then(|l| l.code_view.map(|cv| cv.current().dev_epoch()))
+                    .unwrap_or(0);
+                format!(
+                    "[dreamvm dev] [s] dev_epoch={epoch}, native_crates={}, pinned_bytes={pinned_total}",
+                    crates.len()
+                )
+            } else {
+                "[dreamvm dev] [s] dev_epoch=0, native_crates=0, pinned_bytes=0".to_owned()
+            }
+        }
+        TerminalShortcut::ExplainLastVerdict => {
+            let warnings_on = toggle_warnings_display();
+            let verdict = session_opt
+                .map(|s| {
+                    s.last_verdict
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                })
+                .unwrap_or_else(|| "no reload recorded yet".to_owned());
+            format!("[dreamvm dev] [w] last verdict: {verdict} (warnings={warnings_on})")
+        }
+        TerminalShortcut::OpenInEditor => {
+            let loc = session_opt.and_then(|s| {
+                s.last_error_location
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            });
+            let editor = std::env::var("VISUAL")
+                .or_else(|_| std::env::var("EDITOR"))
+                .ok();
+            match (editor, loc) {
+                (Some(ed), Some((file, line))) => {
+                    let _ = Command::new(&ed).arg(format!("+{line}")).arg(&file).spawn();
+                    format!("[dreamvm dev] [o] opened {file}:{line} in `{ed}`")
+                }
+                (_, Some((file, line))) => {
+                    format!("[dreamvm dev] [o] latest root error at {file}:{line} ($EDITOR unset)")
+                }
+                _ => "[dreamvm dev] [o] workspace is clean (no active compile errors)".to_owned(),
+            }
+        }
+    }
+}
+
+fn notify_live_vm_after_rust_reload(
+    session: &GlobalDevSession,
+    crate_name: &str,
+    report: &DevCrateReloadReport,
+) {
+    let Some(live) = session.live_vm_handle() else {
+        return;
+    };
+    if let Some(ref cv) = live.code_view {
+        let cs_live = cv.current();
+        session
+            .registry
+            .notify_code_server(&cs_live, &live.atoms, report);
+    }
+    if let Some(ref lease) = live.rustler_lease {
+        let mut touched_mods: BTreeSet<String> = report
+            .updated_bifs
+            .iter()
+            .map(|(m, _, _)| m.clone())
+            .collect();
+        for m in dreamvm_rustler_shim::__private::dev_rustler_modules_for_crate(crate_name) {
+            touched_mods.insert(m.to_owned());
+        }
+        for mod_name in touched_mods {
+            let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 8);
+            let _ = lease.on_module_load(
+                &mod_name,
+                RawWord::nil(),
+                &mut owner,
+                RawWord::small(0),
+                true,
+            );
+        }
+    }
+}
+
+fn spawn_nonblocking_shortcut_reader(stop: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new()
+        .name("dreamvm-dev-keys".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut line = String::new();
+            while !stop.load(Ordering::Acquire) {
+                line.clear();
+                match stdin.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        for ch in line.trim().chars() {
+                            if let Some(sc) = parse_terminal_shortcut(ch) {
+                                let msg = execute_terminal_shortcut(sc);
+                                eprintln!("{msg}");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+}
+
 // ============================================================================
 // Entry Point (`dreamvm dev`)
 // ============================================================================
@@ -1192,7 +2397,24 @@ fn run_beam_outer(
         return ExitCode::from(EXIT_SUCCESS);
     }
 
-    // Start background file watcher for Rust leaf crates, `config/*.exs`, and `deps` manifests.
+    // Precompile Gleam / Rebar3 projects before booting the persistent in-process `CoreVm`!
+    match tool {
+        BeamBuildTool::Gleam => {
+            if let Err(e) = run_external_producer_tool("gleam", root, "build", &[]) {
+                eprintln!("dreamvm dev: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        BeamBuildTool::Rebar3 => {
+            if let Err(e) = run_external_producer_tool("rebar3", root, "compile", &[]) {
+                eprintln!("dreamvm dev: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        BeamBuildTool::Mix { .. } | BeamBuildTool::DreamManifest => {}
+    }
+
+    // Start background file watcher for Rust leaf crates, BEAM sources, `config/*.exs`, and `deps` manifests.
     let stop_watcher = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop_watcher);
     let root_bg = root.to_path_buf();
@@ -1205,6 +2427,14 @@ fn run_beam_outer(
         .spawn(move || {
             beam_outer_watch_loop(&root_bg, tool, &session_bg, overlay_bg.as_deref(), &stop_bg);
         });
+
+    let non_shell = args
+        .runner_args
+        .iter()
+        .any(|a| a == "-noshell" || a == "-noinput");
+    if non_shell {
+        spawn_nonblocking_shortcut_reader(Arc::clone(&stop_watcher));
+    }
 
     let prev_cwd = std::env::current_dir().ok();
     let _ = std::env::set_current_dir(root);
@@ -1222,24 +2452,26 @@ fn run_beam_outer(
             daemon_cmd::run_as_erl_tool_with_bundle("iex", flags, bundle, false)
         }
         BeamBuildTool::Gleam => {
-            match run_external_producer_tool("gleam", root, "run", &args.runner_args) {
-                Ok(true) => ExitCode::from(EXIT_SUCCESS),
-                Ok(false) => ExitCode::FAILURE,
-                Err(e) => {
-                    eprintln!("dreamvm dev: {e}");
-                    ExitCode::FAILURE
-                }
+            let mut flags = collect_pa_flags_for_ebins(root);
+            if !args.runner_args.is_empty() {
+                flags.extend(args.runner_args.clone());
+            } else if let Some(pkg) = parse_gleam_package_name(root) {
+                flags.push("-eval".to_owned());
+                flags.push(format!("_ = application:ensure_all_started('{pkg}')."));
             }
+            daemon_cmd::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
         BeamBuildTool::Rebar3 => {
-            match run_external_producer_tool("rebar3", root, "shell", &args.runner_args) {
-                Ok(true) => ExitCode::from(EXIT_SUCCESS),
-                Ok(false) => ExitCode::FAILURE,
-                Err(e) => {
-                    eprintln!("dreamvm dev: {e}");
-                    ExitCode::FAILURE
+            let mut flags = collect_pa_flags_for_ebins(root);
+            if !args.runner_args.is_empty() {
+                flags.extend(args.runner_args.clone());
+            } else {
+                for app in discover_rebar3_app_names(root) {
+                    flags.push("-eval".to_owned());
+                    flags.push(format!("_ = application:ensure_all_started('{app}')."));
                 }
             }
+            daemon_cmd::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
         BeamBuildTool::DreamManifest => {
             daemon_cmd::run_as_erl_tool_with_bundle("erl", args.runner_args.clone(), bundle, false)
@@ -1253,6 +2485,74 @@ fn run_beam_outer(
     exit
 }
 
+fn collect_pa_flags_for_ebins(root: &Path) -> Vec<String> {
+    let mut flags = Vec::new();
+    for (_app, ebin) in discover_new_dep_ebins(root, &BTreeSet::new()) {
+        flags.push("-pa".to_owned());
+        flags.push(ebin.to_string_lossy().into_owned());
+    }
+    let root_ebin = root.join("ebin");
+    if root_ebin.is_dir() {
+        flags.push("-pa".to_owned());
+        flags.push(root_ebin.to_string_lossy().into_owned());
+    }
+    flags
+}
+
+fn parse_gleam_package_name(root: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(root.join("gleam.toml")).ok()?;
+    let doc: toml::Value = toml::from_str(&raw).ok()?;
+    doc.get("name")?.as_str().map(ToOwned::to_owned)
+}
+
+fn discover_rebar3_app_names(root: &Path) -> Vec<String> {
+    let mut apps = Vec::new();
+    for dir in [root.join("src"), root.join("ebin")] {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if let Some(stem) = name
+                    .strip_suffix(".app.src")
+                    .or_else(|| name.strip_suffix(".app"))
+                    && !apps.iter().any(|a| a == stem)
+                {
+                    apps.push(stem.to_owned());
+                }
+            }
+        }
+    }
+    apps
+}
+
+fn snapshot_beam_outputs(root: &Path) -> BTreeMap<PathBuf, (u64, SystemTime)> {
+    let mut out = BTreeMap::new();
+    for base in [
+        root.join("build/dev/erlang"),
+        root.join("_build/default/lib"),
+        root.join("ebin"),
+    ] {
+        collect_beam_files(&base, &mut out);
+    }
+    out
+}
+
+fn collect_beam_files(dir: &Path, out: &mut BTreeMap<PathBuf, (u64, SystemTime)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_beam_files(&p, out);
+        } else if p.extension().is_some_and(|e| e == "beam")
+            && let Ok(meta) = entry.metadata()
+            && let Ok(mtime) = meta.modified()
+        {
+            out.insert(p, (meta.len(), mtime));
+        }
+    }
+}
+
 fn beam_outer_watch_loop(
     root: &Path,
     tool: BeamBuildTool,
@@ -1261,6 +2561,8 @@ fn beam_outer_watch_loop(
     stop: &AtomicBool,
 ) {
     let mut rust_stamps = snapshot_tree_mtimes(&root.join("native"), &["rs", "toml"]);
+    let mut beam_src_stamps = snapshot_tree_mtimes(&root.join("src"), &["gleam", "erl", "hrl"]);
+    let mut beam_out_stamps = snapshot_beam_outputs(root);
     let mut config_stamps = snapshot_tree_mtimes(&root.join("config"), &["exs", "config"]);
     let mut config_values = read_all_configs(&root.join("config")).unwrap_or_default();
     let mut dep_manifest_stamp = snapshot_files_mtimes(&[
@@ -1293,9 +2595,14 @@ fn beam_outer_watch_loop(
                             .registry
                             .load_crate_generation(&leaf.package_name, &cdylib_path)
                         {
+                            notify_live_vm_after_rust_reload(session, &leaf.package_name, &report);
                             if let Some(ov) = overlay {
                                 ov.clear();
                             }
+                            *session
+                                .last_error_location
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = None;
                             let banner = format_reload_report_banner(&report);
                             eprintln!("{banner}");
                             *session
@@ -1309,6 +2616,11 @@ fn beam_outer_watch_loop(
                             ov.publish_errors("Rust", diags.clone());
                         }
                         if let Some(first) = diags.first() {
+                            *session
+                                .last_error_location
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) =
+                                Some((first.file.clone(), first.line));
                             eprintln!(
                                 "[dreamvm dev] Rust compile error ({}:{}:{}): {} — keeping previous generation active",
                                 first.file, first.line, first.column, first.message
@@ -1319,7 +2631,41 @@ fn beam_outer_watch_loop(
             }
         }
 
-        // 2. Watch `config/*.exs` -> 3-Rung sandbox diff!
+        // 1b. Watch `.gleam` / `.erl` sources in Gleam and Rebar3 projects -> recompile & hot-load `.beam` into `CoreVm`!
+        if matches!(tool, BeamBuildTool::Gleam | BeamBuildTool::Rebar3) {
+            let next_beam_src = snapshot_tree_mtimes(&root.join("src"), &["gleam", "erl", "hrl"]);
+            if next_beam_src != beam_src_stamps {
+                beam_src_stamps = next_beam_src;
+                let ok = match tool {
+                    BeamBuildTool::Gleam => {
+                        run_external_producer_tool("gleam", root, "build", &[]).unwrap_or(false)
+                    }
+                    BeamBuildTool::Rebar3 => {
+                        run_external_producer_tool("rebar3", root, "compile", &[]).unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                if ok {
+                    if let Some(ov) = overlay {
+                        ov.clear();
+                    }
+                    let next_out = snapshot_beam_outputs(root);
+                    if let Some(live) = session.live_vm_handle() {
+                        for (beam_path, stamp) in &next_out {
+                            if beam_out_stamps.get(beam_path) != Some(stamp)
+                                && let Ok(bytes) = std::fs::read(beam_path)
+                                && let Ok(mod_atom) = live.node.load_beam_bytes(&bytes)
+                            {
+                                eprintln!("[dreamvm dev] hot-reloaded BEAM module `{mod_atom}`");
+                            }
+                        }
+                    }
+                    beam_out_stamps = next_out;
+                }
+            }
+        }
+
+        // 2. Watch `config/*.exs` -> 3-Rung sandbox diff + live execution on `Node`!
         let next_cfg_stamps = snapshot_tree_mtimes(&root.join("config"), &["exs", "config"]);
         if next_cfg_stamps != config_stamps {
             config_stamps = next_cfg_stamps;
@@ -1328,15 +2674,23 @@ fn beam_outer_watch_loop(
                     if let Some(ov) = overlay {
                         ov.clear();
                     }
-                    let plan = compute_three_rung_config_plan(
-                        &config_values,
-                        &next_vals,
-                        &ConfigEnvMetadata::default(),
-                    );
-                    config_values = next_vals;
-                    for step in &plan {
-                        eprintln!("[dreamvm dev] config reload: {step:?}");
+                    let live = session.live_vm_handle();
+                    let meta = live
+                        .as_ref()
+                        .map(|l| discover_live_config_metadata(&l.node))
+                        .unwrap_or_default();
+                    let plan = compute_three_rung_config_plan(&config_values, &next_vals, &meta);
+                    if let Some(ref l) = live {
+                        for msg in apply_three_rung_config_plan_on_node(&l.node, &next_vals, &plan)
+                        {
+                            eprintln!("[dreamvm dev] {msg}");
+                        }
+                    } else {
+                        for step in &plan {
+                            eprintln!("[dreamvm dev] config reload: {step:?}");
+                        }
                     }
+                    config_values = next_vals;
                 }
                 Err(err) => {
                     let diag = DevCompileDiagnostic {
@@ -1353,7 +2707,7 @@ fn beam_outer_watch_loop(
             }
         }
 
-        // 3. Watch `mix.exs` / `gleam.toml` / `rebar.config` -> background `deps` build & ebin discovery!
+        // 3. Watch `mix.exs` / `gleam.toml` / `rebar.config` -> background `deps` build & live ebin hot-mounting!
         let next_deps = snapshot_files_mtimes(&[
             root.join("mix.exs"),
             root.join("mix.lock"),
@@ -1379,7 +2733,17 @@ fn beam_outer_watch_loop(
                 BeamBuildTool::DreamManifest => true,
             };
             if ok {
+                let live = session.live_vm_handle();
                 for (app, ebin) in discover_new_dep_ebins(root, &known_ebins) {
+                    if let Some(ref l) = live {
+                        hot_mount_dep_ebin_on_node(
+                            &l.node,
+                            l.code_path.as_ref(),
+                            l.code_view.as_ref(),
+                            &app,
+                            &ebin,
+                        );
+                    }
                     eprintln!(
                         "[dreamvm dev] hot-mounted dependency `{app}` ({})",
                         ebin.display()
@@ -1401,7 +2765,11 @@ fn read_all_configs(
     let mut paths: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "exs"))
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == "exs" || e == "config")
+        })
         .collect();
     paths.sort();
     for path in paths {
@@ -1409,7 +2777,10 @@ fn read_all_configs(
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let parsed = parse_elixir_config_snapshot(&src)?;
         for (app, kv) in parsed {
-            merged.entry(app).or_default().extend(kv);
+            let app_map = merged.entry(app).or_default();
+            for (k, v) in kv {
+                merge_config_entry(app_map, &k, &v);
+            }
         }
     }
     Ok(merged)
@@ -1531,6 +2902,8 @@ fn run_rust_outer_unix_supervisor(
         }
     };
 
+    let stop_keys = Arc::new(AtomicBool::new(false));
+    spawn_nonblocking_shortcut_reader(Arc::clone(&stop_keys));
     let mut src_stamps = snapshot_tree_mtimes(&root.join("src"), &["rs"]);
     loop {
         // Drain newly registered listeners from active child (`ENV_REGISTER_SOCK`).
@@ -1546,6 +2919,7 @@ fn run_rust_outer_unix_supervisor(
         }
 
         if let Ok(Some(status)) = current_child.try_wait() {
+            stop_keys.store(true, Ordering::Release);
             return if status.success() {
                 ExitCode::from(EXIT_SUCCESS)
             } else {
@@ -1554,8 +2928,9 @@ fn run_rust_outer_unix_supervisor(
         }
 
         std::thread::sleep(Duration::from_millis(200));
+        let forced = FORCE_OUTER_REBUILD_REQUESTED.swap(false, Ordering::AcqRel);
         let next_stamps = snapshot_tree_mtimes(&root.join("src"), &["rs"]);
-        if next_stamps == src_stamps {
+        if !forced && next_stamps == src_stamps {
             continue;
         }
         src_stamps = next_stamps;
@@ -1638,6 +3013,7 @@ fn spawn_outer_generation(
     let mut cmd = Command::new(bin_path);
     cmd.args(&args.runner_args)
         .current_dir(root)
+        .stdin(Stdio::null())
         .env("DREAMVM_DEV", "1")
         .env("DREAMVM_DEV_GENERATION", generation.to_string())
         .env(

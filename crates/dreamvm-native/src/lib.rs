@@ -167,6 +167,7 @@ pub mod __private {
     pub use dreamvm_core_bif as core_bif;
     pub use dreamvm_core_heap as core_heap;
     pub use dreamvm_core_word as core_word;
+    pub use dreamvm_dev_reload as dev_reload;
     pub use dreamvm_host_runtime as host_runtime;
     pub use dreamvm_nif as nif;
     pub use dreamvm_resources as resources;

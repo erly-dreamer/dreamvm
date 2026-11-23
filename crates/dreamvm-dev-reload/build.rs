@@ -29,4 +29,21 @@ fn main() {
     println!("cargo:rustc-env=DREAMVM_DEV_RUSTC_VV={rustc_vv}");
     println!("cargo:rustc-env=DREAMVM_DEV_TARGET={target}");
     println!("cargo:rustc-env=DREAMVM_DEV_PROFILE_FLAGS={profile}:opt={opt_level}");
+
+    let is_unix = env::var_os("CARGO_CFG_UNIX").is_some();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let has_dev_reload = env::var_os("CARGO_FEATURE_DEV_RELOAD").is_some();
+    let is_leaf_cdylib = env::var_os("CARGO_FEATURE_LEAF_CDYLIB").is_some();
+    let is_debug_or_forced =
+        profile != "release" || env::var_os("CARGO_FEATURE_FORCE_DEV_RELOAD").is_some();
+
+    if is_unix
+        && has_dev_reload
+        && !is_leaf_cdylib
+        && is_debug_or_forced
+        && target_os != "macos"
+        && target_os != "ios"
+    {
+        println!("cargo:rustc-link-arg=-Wl,--export-dynamic");
+    }
 }

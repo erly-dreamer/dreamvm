@@ -615,14 +615,14 @@ impl Drop for KeepGuard {
 /// One from a [`SharedColdResourceTable`] also carries a [`ColdRef`], so a Rust holder keeps the
 /// slot (and the handle's identity) alive like a term does, as `enif_keep_resource` shares the
 /// resource's single reference count in OTP.
-pub struct ResourceArc<T: Any + Send + Sync + 'static> {
+pub struct ResourceArc<T: ?Sized + Send + Sync + 'static> {
     inner: Arc<T>,
     handle: Option<ColdHandleId>,
     keep_guard: Option<KeepGuard>,
     custody: Option<ColdRef>,
 }
 
-impl<T: Any + Send + Sync + 'static + fmt::Debug> fmt::Debug for ResourceArc<T> {
+impl<T: ?Sized + Send + Sync + 'static + fmt::Debug> fmt::Debug for ResourceArc<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResourceArc")
             .field("inner", &self.inner)
@@ -631,7 +631,7 @@ impl<T: Any + Send + Sync + 'static + fmt::Debug> fmt::Debug for ResourceArc<T> 
     }
 }
 
-impl<T: Any + Send + Sync + 'static> Clone for ResourceArc<T> {
+impl<T: ?Sized + Send + Sync + 'static> Clone for ResourceArc<T> {
     #[inline]
     fn clone(&self) -> Self {
         Self {
@@ -643,7 +643,7 @@ impl<T: Any + Send + Sync + 'static> Clone for ResourceArc<T> {
     }
 }
 
-impl<T: Any + Send + Sync + 'static> Deref for ResourceArc<T> {
+impl<T: ?Sized + Send + Sync + 'static> Deref for ResourceArc<T> {
     type Target = T;
 
     #[inline(always)]
@@ -662,7 +662,9 @@ impl<T: Any + Send + Sync + 'static> ResourceArc<T> {
             custody: None,
         }
     }
+}
 
+impl<T: ?Sized + Send + Sync + 'static> ResourceArc<T> {
     #[inline]
     pub fn from_arc(inner: Arc<T>, handle: Option<ColdHandleId>) -> Self {
         Self {
@@ -818,6 +820,7 @@ impl LayoutHasher {
 
 /// Compile-time layout fingerprint and dev `cdylib` generation recorded on a [`ColdResourceTable`]
 /// resource slot (`ADR 0066`), kept strictly separate from [`ColdHandleId::generation`].
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ResourceLayoutMeta {
     /// Canonical resource type label or Rust path.
@@ -826,6 +829,10 @@ pub struct ResourceLayoutMeta {
     pub layout_hash: u64,
     /// Monotonic dev `cdylib` generation (`0` for statically linked code).
     pub dylib_gen: u32,
+    /// Physical byte size of the stored payload (`0` when unspecified).
+    pub size: usize,
+    /// Physical byte alignment of the stored payload (`0` when unspecified).
+    pub align: usize,
 }
 
 impl ResourceLayoutMeta {
@@ -834,9 +841,11 @@ impl ResourceLayoutMeta {
         type_name: "",
         layout_hash: 0,
         dylib_gen: 0,
+        size: 0,
+        align: 0,
     };
 
-    /// Constructs layout metadata for a typed resource.
+    /// Constructs layout metadata for a typed resource without explicit size/alignment bounds.
     #[inline]
     #[must_use]
     pub const fn new(type_name: &'static str, layout_hash: u64, dylib_gen: u32) -> Self {
@@ -844,6 +853,27 @@ impl ResourceLayoutMeta {
             type_name,
             layout_hash,
             dylib_gen,
+            size: 0,
+            align: 0,
+        }
+    }
+
+    /// Constructs layout metadata with explicit physical `size` and `align` (`ADR 0066`).
+    #[inline]
+    #[must_use]
+    pub const fn with_shape(
+        type_name: &'static str,
+        layout_hash: u64,
+        dylib_gen: u32,
+        size: usize,
+        align: usize,
+    ) -> Self {
+        Self {
+            type_name,
+            layout_hash,
+            dylib_gen,
+            size,
+            align,
         }
     }
 }
@@ -1190,6 +1220,34 @@ impl ColdResourceTable {
         (id, res_arc)
     }
 
+    /// Registers an already type-erased `Arc<dyn Any + Send + Sync + 'static>` resource tagged with [`ResourceLayoutMeta`].
+    pub fn alloc_erased_resource_arc_with_layout(
+        &mut self,
+        erased: Arc<dyn Any + Send + Sync + 'static>,
+        dtor: Option<ResourceDtor>,
+        layout: ResourceLayoutMeta,
+    ) -> (ColdHandleId, ResourceArc<dyn Any + Send + Sync + 'static>) {
+        let lifecycle = self.new_lifecycle(1);
+        let guard = KeepGuard(Arc::clone(&lifecycle));
+        let id = self.alloc_entry(
+            ColdKind::Resource,
+            ColdEntry::Resource(ResourceEntry {
+                arc: Arc::clone(&erased),
+                dtor: dtor.map(Mutex::new),
+                monitors: Vec::new(),
+                lifecycle,
+                layout,
+            }),
+        );
+        let res_arc = ResourceArc {
+            inner: erased,
+            handle: Some(id),
+            keep_guard: Some(guard),
+            custody: None,
+        };
+        (id, res_arc)
+    }
+
     /// Inserts a `MagicRef` payload (`counters`, `atomics`, `persistent_term`, `alias`).
     pub fn alloc_magic_ref(&mut self, payload: MagicRefPayload) -> ColdHandleId {
         self.alloc_entry(ColdKind::MagicRef, ColdEntry::MagicRef(payload))
@@ -1274,15 +1332,22 @@ impl ColdResourceTable {
         })
     }
 
-    /// Layout-checked `ResourceArc<T>` lookup (`ADR 0066`): verifies `layout_hash` before
-    /// `Any::downcast` so a struct layout edit across `dreamvm dev` generations returns
-    /// [`ColdResourceLookupError::StaleDevResource`] instead of casting incompatible memory.
-    pub fn get_resource_arc_checked_layout<T: Any + Send + Sync + 'static>(
+    /// Layout-checked erased `ResourceArc<dyn Any + Send + Sync>` lookup (`ADR 0066`): verifies
+    /// `type_name`, `layout_hash`, `size`, and `align` before returning the keep-counted erased
+    /// allocation so cross-`cdylib` reloads with matching layout survive even when `rustc` assigns
+    /// a fresh `TypeId` per `cdylib` SVH.
+    pub fn get_erased_resource_arc_checked_layout(
         &self,
         slot_idx: u32,
         generation: u32,
         expected: ResourceLayoutMeta,
-    ) -> Result<ResourceArc<T>, ColdResourceLookupError> {
+    ) -> Result<
+        (
+            ResourceArc<dyn Any + Send + Sync + 'static>,
+            ResourceLayoutMeta,
+        ),
+        ColdResourceLookupError,
+    > {
         let slot = self
             .slots
             .get(slot_idx as usize)
@@ -1293,9 +1358,21 @@ impl ColdResourceTable {
         let Some(ColdEntry::Resource(res)) = slot.entry.as_ref() else {
             return Err(ColdResourceLookupError::MissingOrRetired);
         };
+        if !res.layout.type_name.is_empty()
+            && !expected.type_name.is_empty()
+            && res.layout.type_name != expected.type_name
+        {
+            return Err(ColdResourceLookupError::TypeMismatch {
+                expected: expected.type_name,
+                found: res.layout.type_name,
+            });
+        }
         if res.layout.layout_hash != 0 && expected.layout_hash != 0 {
+            let shape_mismatch = res.layout.size != 0
+                && expected.size != 0
+                && (res.layout.size != expected.size || res.layout.align != expected.align);
             if res.layout.type_name == expected.type_name
-                && res.layout.layout_hash != expected.layout_hash
+                && (res.layout.layout_hash != expected.layout_hash || shape_mismatch)
             {
                 let new_gen = expected
                     .dylib_gen
@@ -1306,43 +1383,54 @@ impl ColdResourceTable {
                     new_gen,
                 });
             }
-            if !res.layout.type_name.is_empty()
-                && !expected.type_name.is_empty()
-                && res.layout.type_name != expected.type_name
-            {
-                return Err(ColdResourceLookupError::TypeMismatch {
-                    expected: expected.type_name,
-                    found: res.layout.type_name,
-                });
-            }
         }
-        let Ok(typed) = Arc::clone(&res.arc).downcast::<T>() else {
-            if !res.layout.type_name.is_empty() && res.layout.type_name == expected.type_name {
-                let new_gen = expected
-                    .dylib_gen
-                    .max(res.layout.dylib_gen.saturating_add(1));
+        res.lifecycle.keep_count.fetch_add(1, AtomicOrd::Relaxed);
+        let guard = KeepGuard(Arc::clone(&res.lifecycle));
+        Ok((
+            ResourceArc {
+                inner: Arc::clone(&res.arc),
+                handle: Some(ColdHandleId {
+                    slot_idx,
+                    generation,
+                    kind: ColdKind::Resource,
+                }),
+                keep_guard: Some(guard),
+                custody: None,
+            },
+            res.layout,
+        ))
+    }
+
+    /// Layout-checked `ResourceArc<T>` lookup (`ADR 0066`): verifies `layout_hash` before
+    /// `Any::downcast` so a struct layout edit across `dreamvm dev` generations returns
+    /// [`ColdResourceLookupError::StaleDevResource`] instead of casting incompatible memory.
+    pub fn get_resource_arc_checked_layout<T: Any + Send + Sync + 'static>(
+        &self,
+        slot_idx: u32,
+        generation: u32,
+        expected: ResourceLayoutMeta,
+    ) -> Result<ResourceArc<T>, ColdResourceLookupError> {
+        let (erased, layout) =
+            self.get_erased_resource_arc_checked_layout(slot_idx, generation, expected)?;
+        let Ok(typed) = Arc::clone(&erased.inner).downcast::<T>() else {
+            if !layout.type_name.is_empty() && layout.type_name == expected.type_name {
+                let new_gen = expected.dylib_gen.max(layout.dylib_gen.saturating_add(1));
                 return Err(ColdResourceLookupError::StaleDevResource {
-                    type_name: res.layout.type_name,
-                    old_gen: res.layout.dylib_gen,
+                    type_name: layout.type_name,
+                    old_gen: layout.dylib_gen,
                     new_gen,
                 });
             }
             return Err(ColdResourceLookupError::TypeMismatch {
                 expected: expected.type_name,
-                found: res.layout.type_name,
+                found: layout.type_name,
             });
         };
-        res.lifecycle.keep_count.fetch_add(1, AtomicOrd::Relaxed);
-        let guard = KeepGuard(Arc::clone(&res.lifecycle));
         Ok(ResourceArc {
             inner: typed,
-            handle: Some(ColdHandleId {
-                slot_idx,
-                generation,
-                kind: ColdKind::Resource,
-            }),
-            keep_guard: Some(guard),
-            custody: None,
+            handle: erased.handle,
+            keep_guard: erased.keep_guard.clone(),
+            custody: erased.custody.clone(),
         })
     }
 
@@ -1750,6 +1838,35 @@ impl SharedColdResourceTable {
         (cold, res_arc)
     }
 
+    /// Allocates a sized type-erased resource slot tagged with [`ResourceLayoutMeta`] (`ADR 0066`).
+    pub fn alloc_erased_resource_arc_sized_with_layout(
+        &self,
+        erased: Arc<dyn Any + Send + Sync + 'static>,
+        dtor: Option<ResourceDtor>,
+        backing_bytes: usize,
+        layout: ResourceLayoutMeta,
+    ) -> (ColdRef, ResourceArc<dyn Any + Send + Sync + 'static>) {
+        let total_backing = if backing_bytes == 0 {
+            0
+        } else {
+            const TABLE_OVERHEAD: usize = core::mem::size_of::<ColdSlot>()
+                + 4 * core::mem::size_of::<usize>()
+                + core::mem::size_of::<ResourceLifecycle>()
+                + core::mem::size_of::<ColdCustody>();
+            backing_bytes.saturating_add(TABLE_OVERHEAD)
+        };
+        let mut res_arc = None;
+        let cold = self.alloc_with(total_backing, |shard| {
+            let (id, arc) = shard.alloc_erased_resource_arc_with_layout(erased, dtor, layout);
+            res_arc = Some(arc);
+            id
+        });
+        let mut res_arc = res_arc.expect("alloc_erased_resource_arc returns a holder");
+        res_arc.handle = Some(cold.id());
+        res_arc.custody = Some(cold.clone());
+        (cold, res_arc)
+    }
+
     pub fn alloc_magic_ref(&self, payload: MagicRefPayload) -> ColdRef {
         self.alloc_with(0, |shard| shard.alloc_magic_ref(payload))
     }
@@ -1834,6 +1951,39 @@ impl SharedColdResourceTable {
         });
         res_arc.custody = weak.and_then(|w| w.upgrade()).map(ColdRef);
         Some(res_arc)
+    }
+
+    /// Layout-checked erased `ResourceArc<dyn Any + Send + Sync>` lookup on a shared table (`ADR 0066`).
+    pub fn get_erased_resource_arc_checked_layout(
+        &self,
+        slot_idx: u32,
+        generation: u32,
+        expected: ResourceLayoutMeta,
+    ) -> Result<
+        (
+            ResourceArc<dyn Any + Send + Sync + 'static>,
+            ResourceLayoutMeta,
+        ),
+        ColdResourceLookupError,
+    > {
+        let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
+        let ((mut res_arc, layout), weak) = {
+            let shard = self.inner.shards[shard_idx]
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let pair =
+                shard.get_erased_resource_arc_checked_layout(local_slot, generation, expected)?;
+            let weak = shard.custody_of(local_slot, generation, ColdKind::Resource);
+            (pair, weak)
+        };
+        res_arc.handle = Some(ColdHandleId {
+            slot_idx,
+            generation,
+            kind: ColdKind::Resource,
+        });
+        res_arc.custody = weak.and_then(|w| w.upgrade()).map(ColdRef);
+        Ok((res_arc, layout))
     }
 
     /// Layout-checked `ResourceArc<T>` lookup on a shared table (`ADR 0066`).

@@ -521,6 +521,12 @@ impl CoreVm {
         }
     }
 
+    /// Returns the shared [`CodePath`] lock used for lazy `.beam` autoloading.
+    #[must_use]
+    pub fn code_path_handle(&self) -> &Arc<RwLock<CodePath>> {
+        &self.code_path
+    }
+
     /// Returns the per-VM [`dreamvm_ets::core_rehost::CoreEtsRegistry`].
     #[must_use]
     pub fn ets_registry(&self) -> &Arc<dreamvm_ets::core_rehost::CoreEtsRegistry> {

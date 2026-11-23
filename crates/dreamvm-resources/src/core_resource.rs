@@ -569,7 +569,9 @@ impl CoreResourceOwner {
 // CoreResourceInner<T>, CoreResource<T>, WeakCoreResource<T>, ColdResourceArc<T>
 // ---------------------------------------------------------------------------
 
-struct CoreResourceInner<T: ResourceState> {
+#[repr(C)]
+#[doc(hidden)]
+pub struct CoreResourceInner<T: ResourceState> {
     value: Mutex<Option<T>>,
     type_name: &'static str,
     layout: ResourceLayoutMeta,
@@ -580,8 +582,10 @@ struct CoreResourceInner<T: ResourceState> {
 impl<T: ResourceState> CoreResourceInner<T> {
     fn new_unregistered(value: T) -> Self {
         let rust_type = std::any::type_name::<T>();
-        let layout = crate::nif_resource::dev_resource_layout_for_rust_type(rust_type)
+        let mut layout = crate::nif_resource::dev_resource_layout_for_rust_type(rust_type)
             .unwrap_or(ResourceLayoutMeta::STATIC);
+        layout.size = core::mem::size_of::<Self>();
+        layout.align = core::mem::align_of::<Self>();
         Self {
             value: Mutex::new(Some(value)),
             type_name: rust_type,
@@ -599,8 +603,10 @@ impl<T: ResourceState> CoreResourceInner<T> {
     ) -> Self {
         count.fetch_add(1, Ordering::Relaxed);
         let rust_type = std::any::type_name::<T>();
-        let layout = crate::nif_resource::dev_resource_layout_for_rust_type(rust_type)
+        let mut layout = crate::nif_resource::dev_resource_layout_for_rust_type(rust_type)
             .unwrap_or_else(|| ResourceLayoutMeta::new(default_label, default_layout_hash, 0));
+        layout.size = core::mem::size_of::<Self>();
+        layout.align = core::mem::align_of::<Self>();
         Self {
             value: Mutex::new(Some(value)),
             type_name: rust_type,
@@ -681,17 +687,75 @@ fn drop_caught_with_dispatch<T: Send + 'static>(taken: Option<T>) {
     }
 }
 
+enum CoreResourceBacking<T: ResourceState> {
+    Local(Arc<CoreResourceInner<T>>),
+    Reborrowed {
+        erased: Arc<dyn Any + Send + Sync + 'static>,
+        stored_layout: ResourceLayoutMeta,
+        reborrow: crate::nif_resource::DevInnerReborrowFn<T>,
+    },
+}
+
+impl<T: ResourceState> Clone for CoreResourceBacking<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Local(arc) => Self::Local(Arc::clone(arc)),
+            Self::Reborrowed {
+                erased,
+                stored_layout,
+                reborrow,
+            } => Self::Reborrowed {
+                erased: Arc::clone(erased),
+                stored_layout: *stored_layout,
+                reborrow: *reborrow,
+            },
+        }
+    }
+}
+
+impl<T: ResourceState> CoreResourceBacking<T> {
+    #[inline(always)]
+    fn inner_ref(&self) -> &CoreResourceInner<T> {
+        match self {
+            Self::Local(arc) => arc,
+            Self::Reborrowed {
+                erased,
+                stored_layout,
+                reborrow,
+            } => reborrow(&**erased, stored_layout)
+                .expect("dev reborrow verified at CoreResource handle construction"),
+        }
+    }
+
+    #[inline(always)]
+    fn erased_arc(&self) -> Arc<dyn Any + Send + Sync + 'static> {
+        match self {
+            Self::Local(arc) => Arc::clone(arc) as Arc<dyn Any + Send + Sync + 'static>,
+            Self::Reborrowed { erased, .. } => Arc::clone(erased),
+        }
+    }
+
+    #[inline]
+    fn strong_count(&self) -> usize {
+        match self {
+            Self::Local(arc) => Arc::strong_count(arc),
+            Self::Reborrowed { erased, .. } => Arc::strong_count(erased),
+        }
+    }
+}
+
 /// Typed, reference-counted resource handle backed by `dreamvm-core-heap`'s
 /// [`ColdResourceTable`] (`HDR_COLD_HANDLE`) with zero `dreamvm-term` dependency.
 pub struct CoreResource<T: ResourceState> {
-    inner: Arc<CoreResourceInner<T>>,
+    inner: CoreResourceBacking<T>,
 }
 
 impl<T: ResourceState> Clone for CoreResource<T> {
     #[inline]
     fn clone(&self) -> Self {
         Self {
-            inner: Arc::clone(&self.inner),
+            inner: self.inner.clone(),
         }
     }
 }
@@ -699,23 +763,42 @@ impl<T: ResourceState> Clone for CoreResource<T> {
 impl<T: ResourceState> fmt::Debug for CoreResource<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CoreResource")
-            .field("type", &self.inner.type_name)
+            .field("type", &self.inner.inner_ref().type_name)
             .field("closed", &self.is_closed())
             .field("strong_count", &self.strong_count())
             .finish()
     }
 }
 
+enum WeakCoreResourceBacking<T: ResourceState> {
+    Local(Weak<CoreResourceInner<T>>),
+    Reborrowed {
+        erased: Weak<dyn Any + Send + Sync + 'static>,
+        stored_layout: ResourceLayoutMeta,
+        reborrow: crate::nif_resource::DevInnerReborrowFn<T>,
+    },
+}
+
 /// Non-owning weak locator for a [`CoreResource<T>`] allocation.
 pub struct WeakCoreResource<T: ResourceState> {
-    inner: Weak<CoreResourceInner<T>>,
+    inner: WeakCoreResourceBacking<T>,
 }
 
 impl<T: ResourceState> Clone for WeakCoreResource<T> {
     fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
+        let inner = match &self.inner {
+            WeakCoreResourceBacking::Local(w) => WeakCoreResourceBacking::Local(w.clone()),
+            WeakCoreResourceBacking::Reborrowed {
+                erased,
+                stored_layout,
+                reborrow,
+            } => WeakCoreResourceBacking::Reborrowed {
+                erased: erased.clone(),
+                stored_layout: *stored_layout,
+                reborrow: *reborrow,
+            },
+        };
+        Self { inner }
     }
 }
 
@@ -724,8 +807,32 @@ impl<T: ResourceState> WeakCoreResource<T> {
     /// still alive.
     #[must_use]
     pub fn upgrade(&self) -> Option<CoreResource<T>> {
-        self.inner.upgrade().map(|inner| CoreResource { inner })
+        match &self.inner {
+            WeakCoreResourceBacking::Local(w) => w.upgrade().map(|arc| CoreResource {
+                inner: CoreResourceBacking::Local(arc),
+            }),
+            WeakCoreResourceBacking::Reborrowed {
+                erased,
+                stored_layout,
+                reborrow,
+            } => erased.upgrade().map(|arc| CoreResource {
+                inner: CoreResourceBacking::Reborrowed {
+                    erased: arc,
+                    stored_layout: *stored_layout,
+                    reborrow: *reborrow,
+                },
+            }),
+        }
     }
+}
+
+enum ColdKeepBacking<T: ResourceState> {
+    Local(HeapResourceArc<CoreResourceInner<T>>),
+    Reborrowed {
+        keep: HeapResourceArc<dyn Any + Send + Sync + 'static>,
+        stored_layout: ResourceLayoutMeta,
+        reborrow: crate::nif_resource::DevInnerReborrowFn<T>,
+    },
 }
 
 /// External keep-counted resource handle tied to a [`ColdResourceTable`] slot.
@@ -734,42 +841,79 @@ impl<T: ResourceState> WeakCoreResource<T> {
 /// [`ColdHandleId`] defers finalizer execution and [`ResourceMonitor`] `DOWN`
 /// notifications until the final `ColdResourceArc<T>` drops.
 pub struct ColdResourceArc<T: ResourceState> {
-    keep_arc: HeapResourceArc<CoreResourceInner<T>>,
+    keep_arc: ColdKeepBacking<T>,
 }
 
 impl<T: ResourceState> Clone for ColdResourceArc<T> {
     #[inline]
     fn clone(&self) -> Self {
-        Self {
-            keep_arc: self.keep_arc.clone(),
-        }
+        let keep_arc = match &self.keep_arc {
+            ColdKeepBacking::Local(k) => ColdKeepBacking::Local(k.clone()),
+            ColdKeepBacking::Reborrowed {
+                keep,
+                stored_layout,
+                reborrow,
+            } => ColdKeepBacking::Reborrowed {
+                keep: keep.clone(),
+                stored_layout: *stored_layout,
+                reborrow: *reborrow,
+            },
+        };
+        Self { keep_arc }
     }
 }
 
 impl<T: ResourceState> fmt::Debug for ColdResourceArc<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ColdResourceArc")
-            .field("handle", &self.keep_arc.handle())
-            .field("closed", &self.keep_arc.is_closed())
+            .field("handle", &self.handle())
+            .field("closed", &self.inner_ref().is_closed())
             .finish()
     }
 }
 
 impl<T: ResourceState> ColdResourceArc<T> {
+    #[inline(always)]
+    fn inner_ref(&self) -> &CoreResourceInner<T> {
+        match &self.keep_arc {
+            ColdKeepBacking::Local(k) => k,
+            ColdKeepBacking::Reborrowed {
+                keep,
+                stored_layout,
+                reborrow,
+            } => {
+                reborrow(&**keep, stored_layout).expect("verified at ColdResourceArc construction")
+            }
+        }
+    }
+
     /// Return the generational [`ColdHandleId`] in [`ColdResourceTable`], if bound.
     #[inline(always)]
     #[must_use]
     pub fn handle(&self) -> Option<ColdHandleId> {
-        self.keep_arc.handle()
+        match &self.keep_arc {
+            ColdKeepBacking::Local(k) => k.handle(),
+            ColdKeepBacking::Reborrowed { keep, .. } => keep.handle(),
+        }
     }
 
     /// Borrow a [`CoreResource<T>`] sharing the same underlying allocation.
     #[inline]
     #[must_use]
     pub fn as_core_resource(&self) -> CoreResource<T> {
-        CoreResource {
-            inner: Arc::clone(self.keep_arc.as_arc()),
-        }
+        let inner = match &self.keep_arc {
+            ColdKeepBacking::Local(k) => CoreResourceBacking::Local(Arc::clone(k.as_arc())),
+            ColdKeepBacking::Reborrowed {
+                keep,
+                stored_layout,
+                reborrow,
+            } => CoreResourceBacking::Reborrowed {
+                erased: Arc::clone(keep.as_arc()),
+                stored_layout: *stored_layout,
+                reborrow: *reborrow,
+            },
+        };
+        CoreResource { inner }
     }
 
     /// Borrow `&T` under the resource's lock.
@@ -779,7 +923,7 @@ impl<T: ResourceState> ColdResourceArc<T> {
     /// Returns [`ResourceError::AlreadyClosed`] or [`ResourceError::Poisoned`].
     pub fn with_value<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R, ResourceError> {
         let guard = self
-            .keep_arc
+            .inner_ref()
             .value
             .lock()
             .map_err(|_| ResourceError::Poisoned)?;
@@ -796,12 +940,12 @@ impl<T: NifResource> CoreResource<T> {
     #[must_use]
     pub fn new(value: T) -> Self {
         Self {
-            inner: Arc::new(CoreResourceInner::new_counted(
+            inner: CoreResourceBacking::Local(Arc::new(CoreResourceInner::new_counted(
                 value,
                 T::live_count(),
                 T::RESOURCE_NAME,
                 T::LAYOUT_HASH,
-            )),
+            ))),
         }
     }
 }
@@ -829,13 +973,16 @@ impl<T: CoreOnOwnerDown> CoreResource<T> {
     /// Returns [`ResourceOwnerError::VmStopped`] or
     /// [`ResourceOwnerError::OwnerExited`].
     pub fn track_owner(&self, owner: &CoreResourceOwner) -> Result<(), ResourceOwnerError> {
-        let hook: Weak<dyn ErasedCoreOwnerDownHook> = Arc::downgrade(&self.inner) as _;
-        let mut reg_guard = self
-            .inner
+        let CoreResourceBacking::Local(ref local_arc) = self.inner else {
+            return Ok(());
+        };
+        let hook: Weak<dyn ErasedCoreOwnerDownHook> = Arc::downgrade(local_arc) as _;
+        let inner_ref = self.inner.inner_ref();
+        let mut reg_guard = inner_ref
             .owner_registration
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let is_open = match self.inner.value.lock() {
+        let is_open = match inner_ref.value.lock() {
             Ok(v) => v.is_some(),
             Err(_) => false,
         };
@@ -857,16 +1004,26 @@ impl<T: ResourceState> CoreResource<T> {
     #[must_use]
     pub fn new_unregistered(value: T) -> Self {
         Self {
-            inner: Arc::new(CoreResourceInner::new_unregistered(value)),
+            inner: CoreResourceBacking::Local(Arc::new(CoreResourceInner::new_unregistered(value))),
         }
     }
 
     /// Downgrade to a non-owning [`WeakCoreResource<T>`].
     #[must_use]
     pub fn downgrade(&self) -> WeakCoreResource<T> {
-        WeakCoreResource {
-            inner: Arc::downgrade(&self.inner),
-        }
+        let inner = match &self.inner {
+            CoreResourceBacking::Local(arc) => WeakCoreResourceBacking::Local(Arc::downgrade(arc)),
+            CoreResourceBacking::Reborrowed {
+                erased,
+                stored_layout,
+                reborrow,
+            } => WeakCoreResourceBacking::Reborrowed {
+                erased: Arc::downgrade(erased),
+                stored_layout: *stored_layout,
+                reborrow: *reborrow,
+            },
+        };
+        WeakCoreResource { inner }
     }
 
     /// Return the current strong reference count across [`CoreResource`] clones
@@ -874,34 +1031,34 @@ impl<T: ResourceState> CoreResource<T> {
     #[inline]
     #[must_use]
     pub fn strong_count(&self) -> usize {
-        Arc::strong_count(&self.inner)
+        self.inner.strong_count()
     }
 
     /// Return the concrete Rust type name of `T`.
     #[inline(always)]
     #[must_use]
     pub fn type_name(&self) -> &'static str {
-        self.inner.type_name
+        self.inner.inner_ref().type_name
     }
 
     /// Return `true` if [`Self::close`] was called or the value lock is poisoned.
     #[inline]
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.inner.is_closed()
+        self.inner.inner_ref().is_closed()
     }
 
     /// Idempotently close the resource immediately inside [`CaughtDispatch`] +
     /// `catch_unwind`. Surviving handles observe [`ResourceError::AlreadyClosed`].
     pub fn close(&self) {
-        self.inner.force_close();
+        self.inner.inner_ref().force_close();
     }
 
     /// Extract the inner value once for caller-controlled retirement outside
     /// resource locks.
     #[must_use = "retire the extracted value outside resource locks"]
     pub fn take_for_retirement(&self) -> Option<T> {
-        self.inner.take_for_retirement()
+        self.inner.inner_ref().take_for_retirement()
     }
 
     /// Borrow `&T` under the internal mutex.
@@ -916,6 +1073,7 @@ impl<T: ResourceState> CoreResource<T> {
     {
         let guard = self
             .inner
+            .inner_ref()
             .value
             .lock()
             .map_err(|_| ResourceError::Poisoned)?;
@@ -937,6 +1095,7 @@ impl<T: ResourceState> CoreResource<T> {
     {
         let mut guard = self
             .inner
+            .inner_ref()
             .value
             .lock()
             .map_err(|_| ResourceError::Poisoned)?;
@@ -952,11 +1111,12 @@ impl<T: ResourceState> CoreResource<T> {
     /// Retiring and draining the slot closes/drops this table reference inside
     /// [`CaughtDispatch`].
     pub fn alloc_in_cold_table(&self, table: &mut ColdResourceTable) -> ColdHandleId {
-        let cloned = Arc::clone(&self.inner);
-        let (id, keep) = table.alloc_resource_arc_with_layout(
-            cloned,
+        let erased = self.inner.erased_arc();
+        let layout = self.inner.inner_ref().layout;
+        let (id, keep) = table.alloc_erased_resource_arc_with_layout(
+            erased,
             Some(Box::new(run_inner_dtor::<T>)),
-            self.inner.layout,
+            layout,
         );
         // Release the initial external keep guard so GC retirement immediately
         // enqueues finalization unless a `ColdResourceArc<T>` is explicitly taken.
@@ -969,12 +1129,13 @@ impl<T: ResourceState> CoreResource<T> {
     /// The slot lives while some custody does: a term holding the handle, or a
     /// [`ColdResourceArc<T>`]. Dropping the last one retires the slot and queues its finalizer.
     pub fn alloc_in_shared_cold_table(&self, table: &SharedColdResourceTable) -> ColdRef {
-        let cloned = Arc::clone(&self.inner);
-        let (cold, keep) = table.alloc_resource_arc_sized_with_layout(
-            cloned,
+        let erased = self.inner.erased_arc();
+        let layout = self.inner.inner_ref().layout;
+        let (cold, keep) = table.alloc_erased_resource_arc_sized_with_layout(
+            erased,
             Some(Box::new(run_inner_dtor::<T>)),
             0,
-            self.inner.layout,
+            layout,
         );
         drop(keep);
         cold
@@ -986,13 +1147,42 @@ impl<T: ResourceState> CoreResource<T> {
         &self,
         table: &mut ColdResourceTable,
     ) -> (ColdHandleId, ColdResourceArc<T>) {
-        let cloned = Arc::clone(&self.inner);
-        let (id, keep_arc) = table.alloc_resource_arc_with_layout(
-            cloned,
-            Some(Box::new(run_inner_dtor::<T>)),
-            self.inner.layout,
-        );
-        (id, ColdResourceArc { keep_arc })
+        match &self.inner {
+            CoreResourceBacking::Local(arc) => {
+                let (id, keep_arc) = table.alloc_resource_arc_with_layout(
+                    Arc::clone(arc),
+                    Some(Box::new(run_inner_dtor::<T>)),
+                    arc.layout,
+                );
+                (
+                    id,
+                    ColdResourceArc {
+                        keep_arc: ColdKeepBacking::Local(keep_arc),
+                    },
+                )
+            }
+            CoreResourceBacking::Reborrowed {
+                erased,
+                stored_layout,
+                reborrow,
+            } => {
+                let (id, keep) = table.alloc_erased_resource_arc_with_layout(
+                    Arc::clone(erased),
+                    Some(Box::new(run_inner_dtor::<T>)),
+                    *stored_layout,
+                );
+                (
+                    id,
+                    ColdResourceArc {
+                        keep_arc: ColdKeepBacking::Reborrowed {
+                            keep,
+                            stored_layout: *stored_layout,
+                            reborrow: *reborrow,
+                        },
+                    },
+                )
+            }
+        }
     }
 
     /// Insert into `table` (`SharedColdResourceTable`) AND return an active
@@ -1001,14 +1191,44 @@ impl<T: ResourceState> CoreResource<T> {
         &self,
         table: &SharedColdResourceTable,
     ) -> (ColdHandleId, ColdResourceArc<T>) {
-        let cloned = Arc::clone(&self.inner);
-        let (cold, keep_arc) = table.alloc_resource_arc_sized_with_layout(
-            cloned,
-            Some(Box::new(run_inner_dtor::<T>)),
-            0,
-            self.inner.layout,
-        );
-        (cold.id(), ColdResourceArc { keep_arc })
+        match &self.inner {
+            CoreResourceBacking::Local(arc) => {
+                let (cold, keep_arc) = table.alloc_resource_arc_sized_with_layout(
+                    Arc::clone(arc),
+                    Some(Box::new(run_inner_dtor::<T>)),
+                    0,
+                    arc.layout,
+                );
+                (
+                    cold.id(),
+                    ColdResourceArc {
+                        keep_arc: ColdKeepBacking::Local(keep_arc),
+                    },
+                )
+            }
+            CoreResourceBacking::Reborrowed {
+                erased,
+                stored_layout,
+                reborrow,
+            } => {
+                let (cold, keep) = table.alloc_erased_resource_arc_sized_with_layout(
+                    Arc::clone(erased),
+                    Some(Box::new(run_inner_dtor::<T>)),
+                    0,
+                    *stored_layout,
+                );
+                (
+                    cold.id(),
+                    ColdResourceArc {
+                        keep_arc: ColdKeepBacking::Reborrowed {
+                            keep,
+                            stored_layout: *stored_layout,
+                            reborrow: *reborrow,
+                        },
+                    },
+                )
+            }
+        }
     }
 
     /// Allocate a slot in `table` and write its 2-word `HDR_COLD_HANDLE` boxed
@@ -1024,8 +1244,45 @@ impl<T: ResourceState> CoreResource<T> {
     }
 
     fn expected_dev_layout() -> ResourceLayoutMeta {
-        crate::nif_resource::dev_resource_layout_for_rust_type(std::any::type_name::<T>())
-            .unwrap_or(ResourceLayoutMeta::STATIC)
+        let mut meta =
+            crate::nif_resource::dev_resource_layout_for_rust_type(std::any::type_name::<T>())
+                .unwrap_or(ResourceLayoutMeta::STATIC);
+        meta.size = core::mem::size_of::<CoreResourceInner<T>>();
+        meta.align = core::mem::align_of::<CoreResourceInner<T>>();
+        meta
+    }
+
+    fn resolve_erased_keep(
+        erased_keep: HeapResourceArc<dyn Any + Send + Sync + 'static>,
+        stored_layout: ResourceLayoutMeta,
+        expected: ResourceLayoutMeta,
+    ) -> Result<CoreResourceBacking<T>, ColdResourceLookupError> {
+        if let Ok(typed) = Arc::clone(erased_keep.as_arc()).downcast::<CoreResourceInner<T>>() {
+            return Ok(CoreResourceBacking::Local(typed));
+        }
+        if let Some(reborrow) = crate::nif_resource::lookup_dev_inner_reborrower::<T>()
+            && reborrow(&**erased_keep.as_arc(), &stored_layout).is_some()
+        {
+            return Ok(CoreResourceBacking::Reborrowed {
+                erased: Arc::clone(erased_keep.as_arc()),
+                stored_layout,
+                reborrow,
+            });
+        }
+        if !stored_layout.type_name.is_empty() && stored_layout.type_name == expected.type_name {
+            let new_gen = expected
+                .dylib_gen
+                .max(stored_layout.dylib_gen.saturating_add(1));
+            return Err(ColdResourceLookupError::StaleDevResource {
+                type_name: stored_layout.type_name,
+                old_gen: stored_layout.dylib_gen,
+                new_gen,
+            });
+        }
+        Err(ColdResourceLookupError::TypeMismatch {
+            expected: expected.type_name,
+            found: stored_layout.type_name,
+        })
     }
 
     /// Recover a [`CoreResource<T>`] from `table` by [`ColdHandleId`].
@@ -1045,14 +1302,13 @@ impl<T: ResourceState> CoreResource<T> {
             return Err(ResourceError::AlreadyClosed);
         }
         let expected = Self::expected_dev_layout();
-        match table.get_resource_arc_checked_layout::<CoreResourceInner<T>>(
-            id.slot_idx,
-            id.generation,
-            expected,
-        ) {
-            Ok(keep_arc) => Ok(Self {
-                inner: Arc::clone(keep_arc.as_arc()),
-            }),
+        let res = table
+            .get_erased_resource_arc_checked_layout(id.slot_idx, id.generation, expected)
+            .and_then(|(erased_keep, stored)| {
+                Self::resolve_erased_keep(erased_keep, stored, expected)
+            });
+        match res {
+            Ok(inner) => Ok(Self { inner }),
             Err(ColdResourceLookupError::MissingOrRetired) => Err(ResourceError::AlreadyClosed),
             Err(ColdResourceLookupError::StaleDevResource {
                 type_name,
@@ -1090,12 +1346,45 @@ impl<T: ResourceState> CoreResource<T> {
             return Err(ResourceError::AlreadyClosed);
         }
         let expected = Self::expected_dev_layout();
-        match table.get_resource_arc_checked_layout::<CoreResourceInner<T>>(
-            id.slot_idx,
-            id.generation,
-            expected,
-        ) {
-            Ok(keep_arc) => Ok(ColdResourceArc { keep_arc }),
+        match table.get_erased_resource_arc_checked_layout(id.slot_idx, id.generation, expected) {
+            Ok((erased_keep, stored)) => {
+                if let Ok(typed) = table.get_resource_arc_checked_layout::<CoreResourceInner<T>>(
+                    id.slot_idx,
+                    id.generation,
+                    expected,
+                ) {
+                    drop(erased_keep);
+                    Ok(ColdResourceArc {
+                        keep_arc: ColdKeepBacking::Local(typed),
+                    })
+                } else if let Some(reborrow) =
+                    crate::nif_resource::lookup_dev_inner_reborrower::<T>()
+                    && reborrow(&**erased_keep.as_arc(), &stored).is_some()
+                {
+                    Ok(ColdResourceArc {
+                        keep_arc: ColdKeepBacking::Reborrowed {
+                            keep: erased_keep,
+                            stored_layout: stored,
+                            reborrow,
+                        },
+                    })
+                } else if !stored.type_name.is_empty() && stored.type_name == expected.type_name {
+                    Err(ResourceError::StaleDevResource {
+                        type_name: stored.type_name,
+                        old_gen: stored.dylib_gen,
+                        new_gen: expected.dylib_gen.max(stored.dylib_gen.saturating_add(1)),
+                    })
+                } else {
+                    Err(ResourceError::TypeMismatch {
+                        expected: std::any::type_name::<T>(),
+                        actual: if stored.type_name.is_empty() {
+                            "<mismatched cold resource>"
+                        } else {
+                            stored.type_name
+                        },
+                    })
+                }
+            }
             Err(ColdResourceLookupError::MissingOrRetired) => Err(ResourceError::AlreadyClosed),
             Err(ColdResourceLookupError::StaleDevResource {
                 type_name,
@@ -1134,14 +1423,13 @@ impl<T: ResourceState> CoreResource<T> {
             return Err(ResourceError::AlreadyClosed);
         }
         let expected = Self::expected_dev_layout();
-        match table.get_resource_arc_checked_layout::<CoreResourceInner<T>>(
-            id.slot_idx,
-            id.generation,
-            expected,
-        ) {
-            Ok(keep_arc) => Ok(Self {
-                inner: Arc::clone(keep_arc.as_arc()),
-            }),
+        let res = table
+            .get_erased_resource_arc_checked_layout(id.slot_idx, id.generation, expected)
+            .and_then(|(erased_keep, stored)| {
+                Self::resolve_erased_keep(erased_keep, stored, expected)
+            });
+        match res {
+            Ok(inner) => Ok(Self { inner }),
             Err(ColdResourceLookupError::StaleDevResource {
                 type_name,
                 old_gen,

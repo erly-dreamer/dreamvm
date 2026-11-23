@@ -212,11 +212,30 @@ pub fn is_ext_call_native_bif(
         match bic.raw_state() {
             s if s < BIF_IC_PURE_BEAM => return true,
             BIF_IC_HOST_INTERCEPT => return true,
-            BIF_IC_PURE_BEAM => return false,
+            BIF_IC_PURE_BEAM => {
+                if CoreBifRegistry::has_dev_overrides()
+                    && code_server.is_some_and(|cs| cs.is_dev_reload_enabled())
+                    && let Some(a) = atoms
+                    && let Some(slot) =
+                        resolve_special_bif_slot(a, ext.mod_atom, ext.fun_atom, ext.arity)
+                {
+                    bic.store_raw_state(slot as u64);
+                    return true;
+                }
+                return false;
+            }
             BIF_IC_NOT_FOUND => {
                 let Some(a) = atoms else {
                     return false;
                 };
+                if CoreBifRegistry::has_dev_overrides()
+                    && code_server.is_some_and(|cs| cs.is_dev_reload_enabled())
+                    && let Some(slot) =
+                        resolve_special_bif_slot(a, ext.mod_atom, ext.fun_atom, ext.arity)
+                {
+                    bic.store_raw_state(slot as u64);
+                    return true;
+                }
                 return match classify_host_intercept(a, ext.mod_atom, ext.fun_atom, ext.arity) {
                     Some(true) => {
                         bic.store_raw_state(BIF_IC_HOST_INTERCEPT);
@@ -1580,7 +1599,18 @@ pub fn try_eval_core_bif_ic(
     }
     let slot = if let Some(ic) = bif_ic {
         match ic.probe_slot() {
-            Some(cached) => cached?,
+            Some(Some(s)) => s,
+            Some(None) => {
+                if CoreBifRegistry::has_dev_overrides()
+                    && env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled())
+                    && let Some(s) = resolve_special_bif_slot(atoms, mod_atom, fun_atom, arity)
+                {
+                    ic.populate_slot(Some(s));
+                    s
+                } else {
+                    return None;
+                }
+            }
             None => {
                 let resolved = resolve_special_bif_slot(atoms, mod_atom, fun_atom, arity);
                 ic.populate_slot(resolved);
@@ -4624,7 +4654,19 @@ pub fn eval_nif_start_with_kernel(
     let bif_ic = env.module.bif_ics.get(bif_ic_idx);
     let slot_opt = if let Some(ic) = bif_ic {
         match ic.probe_slot() {
-            Some(resolved) => resolved,
+            Some(Some(slot)) => Some(slot),
+            Some(None) => {
+                if env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled()) {
+                    let resolved =
+                        CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity);
+                    if resolved.is_some() {
+                        ic.populate_slot(resolved);
+                    }
+                    resolved
+                } else {
+                    None
+                }
+            }
             None => {
                 let resolved =
                     CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity);

@@ -16,6 +16,7 @@ pub mod core_host;
 /// Interactive development listener-handoff and reload outcome helpers.
 pub mod dev {
     pub use crate::dev_handoff::*;
+    pub use dreamvm_nif::core_codec::OwnedTerm;
     pub use dreamvm_resources::{ResourceReloadAction, ServiceReloadAction};
 }
 mod dev_handoff;

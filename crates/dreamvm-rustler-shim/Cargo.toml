@@ -20,6 +20,7 @@ dreamvm-core-bif = { workspace = true }
 dreamvm-core-code = { workspace = true }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-dev-reload = { path = "../dreamvm-dev-reload", default-features = false, features = ["dev-reload"] }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 num-traits = { workspace = true }
