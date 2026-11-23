@@ -28,3 +28,5 @@ erly-rpc-tokio = { path = "../erly-rpc-tokio", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 rcgen = "0.13"
 tempfile = { workspace = true }
+
+[lints]

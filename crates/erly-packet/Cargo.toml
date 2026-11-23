@@ -16,3 +16,5 @@ erly-etf = { path = "../erly-etf" }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+
+[lints]
