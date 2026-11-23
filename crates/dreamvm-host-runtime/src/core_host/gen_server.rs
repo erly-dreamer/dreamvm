@@ -42,10 +42,7 @@ pub(crate) fn encode_nif_on_owner<T: NifBeamEncode>(
     resources: Option<&SharedColdResourceTable>,
     node: Option<LocalNode<'_>>,
 ) -> Result<RawWord, CoreEncodeError> {
-    let saved_young_top = owner.young_top;
-    let saved_bin_vheap = owner.bin_vheap_young;
-    let saved_needs_gc = owner.needs_gc;
-
+    let from = owner.young_top;
     let mut err: Option<CoreEncodeError> = None;
     let out = owner.with_heap_mut(|h: &mut HeapMut<'_>| {
         let mut sink = HeapMutSink::new(h, atoms);
@@ -68,44 +65,11 @@ pub(crate) fn encode_nif_on_owner<T: NifBeamEncode>(
     if let Some(e) = err {
         return Err(e);
     }
-    let (word, overflow) = out.ok_or(CoreEncodeError::SystemLimit)?;
+    let (mut word, overflow) = out.ok_or(CoreEncodeError::SystemLimit)?;
     if let Some(ov) = overflow {
-        // Rewind the partial attempt and grow `owner.young` in place instead of running
-        // an unrequested `collect_minor` that could invalidate caller-held `RawWord`s!
-        owner.young_top = saved_young_top;
-        owner.bin_vheap_young = saved_bin_vheap;
-        owner.needs_gc = saved_needs_gc;
-        owner.grow_young(ov.words.len() + 64);
-        let mut retry_err: Option<CoreEncodeError> = None;
-        let retry_out = owner.with_heap_mut(|h: &mut HeapMut<'_>| {
-            let mut sink = HeapMutSink::new(h, atoms);
-            if let Some(res) = resources {
-                sink = sink.with_shared_cold_table(res);
-            }
-            if let Some(node) = node {
-                sink = sink
-                    .with_local_node(node.name.as_str(), node.creation)
-                    .with_node_table(node.nodes);
-            }
-            match val.encode_beam(&mut sink) {
-                Ok(w) => w,
-                Err(e) => {
-                    retry_err = Some(e);
-                    RawWord::nil()
-                }
-            }
-        });
-        if let Some(e) = retry_err {
-            return Err(e);
-        }
-        let (retry_word, retry_ov) = retry_out.ok_or(CoreEncodeError::SystemLimit)?;
-        if retry_ov.is_some() {
-            return Err(CoreEncodeError::SystemLimit);
-        }
-        Ok(retry_word)
-    } else {
-        Ok(word)
+        owner.absorb_overflow(ov, from, core::slice::from_mut(&mut word));
     }
+    Ok(word)
 }
 
 /// Decodes `T` directly from `word` on `owner` via `dreamvm_nif::core_codec::BeamDecode`.
@@ -121,6 +85,26 @@ pub(crate) fn decode_nif_on_owner<T>(
 where
     T: for<'turn> NifBeamDecode<'turn>,
 {
+    decode_nif_on_owner_with_arcs(owner, word, atoms, resources, node, None)
+}
+
+pub(crate) type VmDecodeArcs<'a> = (
+    &'a Arc<AtomTable>,
+    Option<&'a Arc<SharedColdResourceTable>>,
+    Option<&'a Arc<dreamvm_core_word::NodeIdentityTable>>,
+);
+
+pub(crate) fn decode_nif_on_owner_with_arcs<T>(
+    owner: &RegionOwner,
+    word: RawWord,
+    atoms: &AtomTable,
+    resources: Option<&SharedColdResourceTable>,
+    node: Option<LocalNode<'_>>,
+    vm_arcs: Option<VmDecodeArcs<'_>>,
+) -> Result<T, CoreDecodeError>
+where
+    T: for<'turn> NifBeamDecode<'turn>,
+{
     owner
         .with_turn_read(word, |read, bw| {
             let scratch = TurnByteScratch::new();
@@ -132,6 +116,9 @@ where
                 dec = dec
                     .with_local_node(node.name, node.creation)
                     .with_node_table(node.nodes);
+            }
+            if let Some((atoms_arc, res_arc, nodes_arc)) = vm_arcs {
+                dec = dec.with_vm_arcs(atoms_arc, res_arc, nodes_arc);
             }
             T::decode_beam(&dec, bw)
         })
@@ -512,8 +499,11 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
                 let arity = RawWord::header_payload(hdr);
                 let tag_atom = s.get(idx + 1).and_then(|w| w.as_atom());
                 let scratch = TurnByteScratch::new();
-                let dec =
-                    TurnDecoder::new(read, &atoms, &scratch).with_shared_cold_table(&resources);
+                let dec = TurnDecoder::new(read, &atoms, &scratch)
+                    .with_shared_cold_table(&resources)
+                    .with_local_node(&self.inner.node_atom, self.inner.creation())
+                    .with_node_table(&self.inner.nodes)
+                    .with_vm_arcs(&atoms, Some(&resources), Some(&self.inner.nodes));
                 if arity == 3
                     && tag_atom == Some(atom_gen_call)
                     && let Some(from_bw) = read.tuple_element_1based(bw, 2)

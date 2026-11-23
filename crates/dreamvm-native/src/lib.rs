@@ -170,6 +170,9 @@ pub mod __private {
     pub use dreamvm_dev_reload as dev_reload;
     pub use dreamvm_host_runtime as host_runtime;
     pub use dreamvm_nif as nif;
+    pub use dreamvm_nif::core_codec::{
+        BifCtxSink, CachedAtomKey, FlatMapFieldCache, TurnByteScratch,
+    };
     pub use dreamvm_resources as resources;
     pub use erly_symbols as symbols;
     pub use inventory;
@@ -269,9 +272,8 @@ pub mod codec {
     //! ```
     pub use dreamvm_core_word::{BrandWord, RawWord};
     pub use dreamvm_nif::core_codec::{
-        BeamDecode as Decode, BeamEncode as Encode, BifCtxSink, CachedAtomKey,
-        CoreDecodeError as DecodeError, CoreEncodeError as EncodeError, FlatMapFieldCache,
-        TermSink, TurnByteScratch, TurnDecoder, encode_to_bif_ctx,
+        BeamDecode as Decode, BeamEncode as Encode, CoreDecodeError as DecodeError,
+        CoreEncodeError as EncodeError, TermSink, TurnDecoder, encode_to_bif_ctx,
     };
     pub use dreamvm_nif::{
         BeamException, BigInt, ByteList, Bytes, ConvError, ExceptionClass, OwnedTerm,
@@ -323,15 +325,11 @@ pub mod bif {
     //!
     //! A stateless callback receives a [`BifCtx`] and its [`BifVal`]
     //! arguments and returns a [`BifRet`]. A callback that needs VM services
-    //! such as ETS or resources takes a [`CoreBifEnv`] instead. From that
-    //! environment, encode a Rust result onto the calling process's heap with
-    //! [`encode_to_bif_ctx`](crate::codec::encode_to_bif_ctx)`(&value, env.ctx,
-    //! env.atoms)`. With [`BifEnvDecode`] in scope, `env.decode::<T>(args[0])`
-    //! decodes an argument into any owned [`Decode`](crate::codec::Decode) type,
-    //! such as a nested tuple or a derived struct. To borrow `&str` or `&[u8]`
-    //! payloads instead, build a [`TurnDecoder`](crate::codec::TurnDecoder)
-    //! over `env.turn_read()` with `env.atoms` and a
-    //! [`TurnByteScratch`](crate::codec::TurnByteScratch).
+    //! such as ETS or resources takes a [`BifEnv`] (also available under its
+    //! lower-layer name [`CoreBifEnv`]) instead. With [`BifEnvDecode`] in
+    //! scope, `env.decode::<T>(args[0])` decodes an argument into any owned
+    //! [`Decode`](crate::codec::Decode) type and `env.encode(&value)` encodes a
+    //! Rust result onto the calling process's heap.
     //!
     //! ```
     //! use dreamvm_native::bif::{BifCtx, BifRet, BifVal, bif};
@@ -346,7 +344,6 @@ pub mod bif {
     //!
     //! ```
     //! use dreamvm_native::bif::{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif};
-    //! use dreamvm_native::codec::encode_to_bif_ctx;
     //!
     //! /// `native_example:sum_pair({Label, {A, B}})` answers `A + B`.
     //! #[bif(module = "native_example", arity = 1)]
@@ -357,7 +354,7 @@ pub mod bif {
     //!     let Ok((_label, (a, b))) = env.decode::<(String, (i64, i64))>(args[0]) else {
     //!         return BifRet::err(BifErr::BadArg);
     //!     };
-    //!     match encode_to_bif_ctx(&(a + b), env.ctx, env.atoms) {
+    //!     match env.encode(&(a + b)) {
     //!         Ok(sum) => BifRet::ok(sum),
     //!         Err(_) => BifRet::err(BifErr::SystemLimit),
     //!     }
@@ -371,7 +368,7 @@ pub mod bif {
     pub use dreamvm_bif_macro::{bif, bif_module};
     pub use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv};
     pub use dreamvm_core_code::register_nif_interception;
-    pub use dreamvm_nif::core_codec::BifEnvDecode;
+    pub use dreamvm_nif::core_codec::{BifEnv, BifEnvDecode};
 }
 
 pub mod embed {

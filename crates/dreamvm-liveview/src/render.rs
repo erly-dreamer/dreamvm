@@ -52,6 +52,9 @@ impl Dynamic {
     pub fn as_text(&self) -> Option<&str> {
         match &self.0 {
             DynamicValue::Text(text) => Some(text),
+            DynamicValue::InlineAscii { buf, len } => {
+                core::str::from_utf8(&buf[..usize::from(*len)]).ok()
+            }
             _ => None,
         }
     }
@@ -61,6 +64,11 @@ impl Dynamic {
     pub fn into_text(self) -> Option<String> {
         match self.0 {
             DynamicValue::Text(text) => Some(text),
+            DynamicValue::InlineAscii { buf, len } => {
+                core::str::from_utf8(&buf[..usize::from(len)])
+                    .ok()
+                    .map(str::to_owned)
+            }
             _ => None,
         }
     }
@@ -80,6 +88,16 @@ impl Dynamic {
     pub(crate) fn text(value: String) -> Self {
         Self(DynamicValue::Text(value))
     }
+    pub(crate) fn inline_ascii(bytes: &[u8]) -> Self {
+        debug_assert!(bytes.len() <= 23);
+        let mut buf = [0u8; 23];
+        let len = bytes.len().min(23);
+        buf[..len].copy_from_slice(&bytes[..len]);
+        Self(DynamicValue::InlineAscii {
+            buf,
+            len: len as u8,
+        })
+    }
     pub(crate) fn empty() -> Self {
         Self(DynamicValue::Empty)
     }
@@ -94,6 +112,33 @@ impl Dynamic {
     }
 }
 
+#[inline]
+pub(crate) fn format_i64_ascii(n: i64) -> ([u8; 23], usize) {
+    let mut buf = [0u8; 23];
+    if n == 0 {
+        buf[0] = b'0';
+        return (buf, 1);
+    }
+    let neg = n < 0;
+    let mut mag = n.unsigned_abs();
+    let mut tmp = [0u8; 20];
+    let mut idx = 20usize;
+    while mag != 0 {
+        idx -= 1;
+        tmp[idx] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    let digits = &tmp[idx..];
+    let mut len = 0usize;
+    if neg {
+        buf[0] = b'-';
+        len = 1;
+    }
+    buf[len..len + digits.len()].copy_from_slice(digits);
+    len += digits.len();
+    (buf, len)
+}
+
 /// Bounded prepared dynamic; no variant permits unescaped user markup.
 #[derive(Debug)]
 pub(crate) enum DynamicValue {
@@ -101,6 +146,8 @@ pub(crate) enum DynamicValue {
     Unchanged,
     /// Clear a previous optional child.
     Empty,
+    /// Stack-allocated ASCII text (`<= 23` bytes: integers, booleans, boolean attributes).
+    InlineAscii { buf: [u8; 23], len: u8 },
     /// Escaped text or a completely encoded contextual attribute.
     Text(String),
     /// Stateless child, with every dynamic already prepared.
@@ -312,12 +359,27 @@ impl RenderField for String {
 }
 impl RenderField for i64 {
     fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
-        crate::html::escape_bounded(&self.to_string(), b).map(Dynamic::text)
+        let (buf, len) = format_i64_ascii(*self);
+        b.nodes(1)?;
+        if len > b.limits.binary_bytes {
+            return Err(ViewError::LimitExceeded);
+        }
+        b.bytes(len)?;
+        Ok(Dynamic(DynamicValue::InlineAscii {
+            buf,
+            len: len as u8,
+        }))
     }
 }
 impl RenderField for bool {
     fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
-        crate::html::escape_bounded(if *self { "true" } else { "false" }, b).map(Dynamic::text)
+        let s: &[u8] = if *self { b"true" } else { b"false" };
+        b.nodes(1)?;
+        if s.len() > b.limits.binary_bytes {
+            return Err(ViewError::LimitExceeded);
+        }
+        b.bytes(s.len())?;
+        Ok(Dynamic::inline_ascii(s))
     }
 }
 impl<A: ComponentAssigns> RenderField for Component<A> {

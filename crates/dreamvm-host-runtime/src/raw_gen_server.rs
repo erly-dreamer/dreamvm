@@ -33,9 +33,6 @@ use dreamvm_core_actor::{
     alloc_kernel_ref_id,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
-use dreamvm_core_heap::etf_wire::{
-    EtfDecodeOpts, EtfEncodeOpts, VmIdentity, decode_etf_v131_to_heap, encode_etf_v131,
-};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
     ATOM_NORMAL, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_BOXED, TAG_TUPLE,
@@ -43,8 +40,9 @@ use dreamvm_core_word::{
 };
 use dreamvm_fiber::{FiberDest, FiberTimerProvider};
 use dreamvm_nif::imports::{
-    BeamImportRegistration, ImportArgumentEncoder, ImportError, ImportReply,
-    PrepareProcessImportHost, ProcessImport, decode_import_reply, encode_arg_with_vm_tables,
+    BeamImportRegistration, ImportArgBuilder, ImportArgPack, ImportArgumentEncoder, ImportError,
+    ImportReply, PrepareProcessImportHost, ProcessImport, decode_import_reply,
+    encode_arg_with_vm_tables,
 };
 use dreamvm_nif::{BeamException, ExceptionClass};
 use dreamvm_resources::core_resource::CoreResourceOwner;
@@ -319,7 +317,7 @@ impl Call {
 pub struct Apply<S, R> {
     state: S,
     registration: &'static BeamImportRegistration,
-    arguments: Vec<DetachedTermSlab>,
+    arguments: ImportArgPack,
     resume: ImportResume<S, R>,
 }
 
@@ -701,6 +699,18 @@ impl Context<'_> {
 }
 
 impl ImportArgumentEncoder for Context<'_> {
+    fn begin_import_args(&self, arity: usize) -> Result<ImportArgBuilder<'_>, ImportError> {
+        let n = &self.node.core.inner;
+        Ok(ImportArgBuilder::new(
+            arity,
+            &n.atoms,
+            Some(&n.resources),
+            Some(&n.nodes),
+            &n.node_atom,
+            n.creation(),
+        ))
+    }
+
     fn encode_import_arg<T: dreamvm_nif::core_codec::BeamEncode>(
         &self,
         value: &T,
@@ -915,7 +925,7 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     flushed_monitors: Vec<u64>,
     pending_apply: Option<PendingApply<G::State>>,
     /// Arguments of the apply the last step requested.
-    apply_arguments: Vec<DetachedTermSlab>,
+    apply_arguments: ImportArgPack,
     init_continue: Option<EtfTerm>,
     /// Generation of the armed receive timeout; 0 when none is armed.
     timeout_generation: u64,
@@ -954,7 +964,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             monitors: HashMap::new(),
             flushed_monitors: Vec::new(),
             pending_apply: None,
-            apply_arguments: Vec::new(),
+            apply_arguments: ImportArgPack::empty(),
             init_continue,
             timeout_generation: 0,
             timeout_ms: None,
@@ -1397,17 +1407,10 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
                 catch_exceptions,
                 ..
             } => {
-                let mut args = Vec::with_capacity(self.apply_arguments.len());
-                for slab in std::mem::take(&mut self.apply_arguments) {
-                    match crate::sdk::copy_slab_onto_owner(heap, &slab) {
-                        Some(word) => args.push(word),
-                        None => {
-                            return ServiceTurnStep::stop_atom(
-                                self.inner().atoms.intern("system_limit"),
-                            );
-                        }
-                    }
-                }
+                let pack = std::mem::take(&mut self.apply_arguments);
+                let Some(args) = pack.materialize_onto(heap) else {
+                    return ServiceTurnStep::stop_atom(self.inner().atoms.intern("system_limit"));
+                };
                 ServiceTurnStep::ApplyBeam {
                     mod_name,
                     fun_name,
@@ -1579,13 +1582,11 @@ pub(crate) fn import_reply(
                     arity: registration.arity,
                 })
             } else {
-                Err(ImportError::Raised(BeamException {
-                    class: ExceptionClass::from_class_str(&class),
-                    reason: reason_atom
-                        .clone()
-                        .unwrap_or_else(|| "exception".to_owned()),
-                    reason_atom,
-                }))
+                let det = DetachedTerm::from_owner(heap, reason);
+                Err(ImportError::Raised(BeamException::new(
+                    ExceptionClass::from_class_str(&class),
+                    inner.owned_term(&det),
+                )))
             }
         }
     }
@@ -1714,33 +1715,17 @@ fn reply_alias<'turn>(
 }
 
 // ============================================================================
-// Term conversion
+// Term conversion (Zero-Wire Direct Heap Codec)
 // ============================================================================
-
-fn vm_identity(inner: &CoreNodeInner) -> VmIdentity {
-    VmIdentity::new(&inner.atoms, inner.node_atom.as_str(), inner.creation())
-}
 
 pub(crate) fn term_from_heap(
     heap: &RegionOwner,
     inner: &CoreNodeInner,
     word: RawWord,
 ) -> Result<EtfTerm, TermConversionError> {
-    let identity = vm_identity(inner);
-    let bytes = heap
-        .with_turn_read(word, |read, _| {
-            encode_etf_v131(
-                read,
-                word,
-                &inner.atoms,
-                &inner.nodes,
-                &identity,
-                EtfEncodeOpts::default(),
-            )
-        })
-        .ok_or_else(|| TermConversionError("heap unavailable".to_owned()))?
-        .map_err(|e| TermConversionError(format!("{e:?}")))?;
-    erly_etf::decode_with_prefix(&bytes).map_err(|e| TermConversionError(e.to_string()))
+    inner
+        .decode_on(heap, word)
+        .map_err(|e| TermConversionError(e.to_string()))
 }
 
 pub(crate) fn term_into_heap(
@@ -1748,35 +1733,9 @@ pub(crate) fn term_into_heap(
     inner: &CoreNodeInner,
     term: &EtfTerm,
 ) -> Result<RawWord, TermConversionError> {
-    let bytes = erly_etf::encode_with_prefix(term);
-    let identity = vm_identity(inner);
-    loop {
-        let (top, vheap, needs_gc) = (heap.young_top, heap.bin_vheap_young, heap.needs_gc);
-        let decoded = heap
-            .with_heap_mut(|h| {
-                decode_etf_v131_to_heap(
-                    &bytes,
-                    h,
-                    &inner.atoms,
-                    &inner.nodes,
-                    &identity,
-                    Some(&inner.resources),
-                    EtfDecodeOpts::default(),
-                )
-            })
-            .ok_or_else(|| TermConversionError("heap unavailable".to_owned()))?;
-        match decoded {
-            (Ok(decoded), None) => return Ok(decoded.root),
-            (Err(e), _) => return Err(TermConversionError(format!("{e:?}"))),
-            (Ok(_), Some(overflow)) => {
-                // Rewind and grow the young heap, then decode again.
-                heap.young_top = top;
-                heap.bin_vheap_young = vheap;
-                heap.needs_gc = needs_gc;
-                heap.grow_young(overflow.words.len() + 64);
-            }
-        }
-    }
+    inner
+        .encode_on(term, heap)
+        .map_err(|e| TermConversionError(e.to_string()))
 }
 
 fn term_to_detached(

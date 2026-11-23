@@ -32,25 +32,28 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
-use dreamvm_core_bif::nif_rustler_bridge::{
-    DetachedArena, DetachedTermSlab, ResourceTableRef, with_nif_env,
-};
-use dreamvm_core_bif::{BifCtx, BifVal, CoreBifEnv, RegionOwnerBifExt};
+use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
+use dreamvm_core_bif::{BifCtx, BifVal, CoreBifEnv};
 use dreamvm_core_heap::bigint::{
     from_i64, from_i128, from_sign_and_limbs, from_u64, from_u128, read_bigint_view,
 };
-use dreamvm_core_heap::binary::{BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{
+    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_sub_bin_raw, read_binary,
+};
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdRef, ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap,
     alloc_untracked_cold_handle_in_heap, decode_cold_handle,
 };
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
-use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, find_atom_key_fast};
+use dreamvm_core_heap::etf_wire::local_ref_wire_numbers;
+use dreamvm_core_heap::flatmap::{
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw, find_atom_key_fast,
+};
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
-    HeapMut, OffHeapBinTable, RegionOwner, TurnRead, compute_flatmap_flags, decode_header_layout,
-    pack_bytes_le_into_slice,
+    BinBacking, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TurnRead,
+    alloc_tracked_bin_box, compute_flatmap_flags, decode_header_layout, pack_bytes_le_into_slice,
 };
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
 use dreamvm_core_word::erly_bridge::{
@@ -60,9 +63,12 @@ use dreamvm_core_word::erly_bridge::{
 };
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
-    EMPTY_TUPLE_RAW, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, HDR_TUPLE,
-    HeaderSubtag, HeaderWord, NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN,
-    SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
+    CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW,
+    HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_HAMT_NODE, HDR_NATIVE_REC,
+    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord,
+    NATIVE_FUN_WIRE_MAGIC, NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN,
+    SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_MASK, TAG_OVERFLOW,
+    TAG_TUPLE,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResource};
 use dreamvm_resources::{ResourceError, ResourceState};
@@ -228,84 +234,78 @@ impl CachedAtomKey {
         self.name
     }
 
-    /// Intern `self.name` into `atoms`, using a single relaxed atomic load when
-    /// `vm_atom_domain != 0` matches the cached domain.
+    /// Intern `self.name` into `atoms`, caching `(atoms.table_id(), atom_id)` in a
+    /// single tear-free 64-bit atomic word so repeat calls resolve in `O(1)` (`1`
+    /// comparison) without locking or slice materialization.
     ///
     /// # Errors
     ///
     /// Returns [`CoreEncodeError::AtomTooLong`] if the atom exceeds 255 Unicode
     /// scalar values or [`CoreEncodeError::SystemLimit`] if the atom table overflows.
-    pub fn intern(&self, atoms: &AtomTable, vm_atom_domain: u32) -> Result<u32, CoreEncodeError> {
+    #[inline]
+    pub fn intern(&self, atoms: &AtomTable, _vm_atom_domain: u32) -> Result<u32, CoreEncodeError> {
         if let Some(id) = bootstrap_atom_id(self.name) {
             return Ok(id);
         }
-        let cached = self.packed.load(Ordering::Relaxed);
-        let cached_id = cached as u32;
-        if vm_atom_domain != 0 && (cached >> 32) as u32 == vm_atom_domain && cached_id != 0 {
-            return Ok(cached_id);
-        }
-        if cached_id != 0
-            && atoms.with_read_slice(|s| s.get(cached_id as usize).is_some_and(|v| v == self.name))
+        if let Ok(tid32) = u32::try_from(atoms.table_id())
+            && tid32 != 0
         {
-            if vm_atom_domain != 0 {
-                self.packed.store(
-                    (u64::from(vm_atom_domain) << 32) | u64::from(cached_id),
-                    Ordering::Relaxed,
-                );
+            let cached = self.packed.load(Ordering::Relaxed);
+            let cached_id = cached as u32;
+            if (cached >> 32) as u32 == tid32 && cached_id != 0 {
+                return Ok(cached_id);
             }
-            return Ok(cached_id);
+            return self.intern_slow(atoms, tid32);
         }
         let raw = intern_atom_checked(atoms, self.name).map_err(|e| match e {
             BridgeError::AtomTooLong => CoreEncodeError::AtomTooLong,
             _ => CoreEncodeError::SystemLimit,
         })?;
-        let id = raw.as_atom().unwrap_or(0);
-        self.packed.store(
-            (u64::from(vm_atom_domain) << 32) | u64::from(id),
-            Ordering::Relaxed,
-        );
-        Ok(id)
-    }
-
-    /// Look up `self.name` in `atoms` **without interning** new atoms.
-    #[inline]
-    #[must_use]
-    pub fn lookup_existing(&self, atoms: &AtomTable, vm_atom_domain: u32) -> Option<u32> {
-        if let Some(id) = bootstrap_atom_id(self.name) {
-            return Some(id);
-        }
-        let cached = self.packed.load(Ordering::Relaxed);
-        let cached_id = cached as u32;
-        if vm_atom_domain != 0 && (cached >> 32) as u32 == vm_atom_domain && cached_id != 0 {
-            return Some(cached_id);
-        }
-        self.lookup_existing_slow(atoms, vm_atom_domain, cached_id)
+        Ok(raw.as_atom().unwrap_or(0))
     }
 
     #[inline(never)]
     #[cold]
-    fn lookup_existing_slow(
-        &self,
-        atoms: &AtomTable,
-        vm_atom_domain: u32,
-        cached_id: u32,
-    ) -> Option<u32> {
-        let found = atoms.with_read_slice(|slice| {
-            if cached_id != 0
-                && slice
-                    .get(cached_id as usize)
-                    .is_some_and(|s| s == self.name)
-            {
+    fn intern_slow(&self, atoms: &AtomTable, tid32: u32) -> Result<u32, CoreEncodeError> {
+        let raw = intern_atom_checked(atoms, self.name).map_err(|e| match e {
+            BridgeError::AtomTooLong => CoreEncodeError::AtomTooLong,
+            _ => CoreEncodeError::SystemLimit,
+        })?;
+        let id = raw.as_atom().unwrap_or(0);
+        if id != 0 {
+            self.packed
+                .store((u64::from(tid32) << 32) | u64::from(id), Ordering::Relaxed);
+        }
+        Ok(id)
+    }
+
+    /// Look up `self.name` in `atoms` **without interning** new atoms, hitting a
+    /// single 64-bit atomic load once populated for `atoms.table_id()`.
+    #[inline]
+    #[must_use]
+    pub fn lookup_existing(&self, atoms: &AtomTable, _vm_atom_domain: u32) -> Option<u32> {
+        if let Some(id) = bootstrap_atom_id(self.name) {
+            return Some(id);
+        }
+        if let Ok(tid32) = u32::try_from(atoms.table_id())
+            && tid32 != 0
+        {
+            let cached = self.packed.load(Ordering::Relaxed);
+            let cached_id = cached as u32;
+            if (cached >> 32) as u32 == tid32 && cached_id != 0 {
                 return Some(cached_id);
             }
-            slice
-                .iter()
-                .enumerate()
-                .skip(1)
-                .find_map(|(idx, s)| (s == self.name).then_some(idx as u32))
-        })?;
+            return self.lookup_existing_slow(atoms, tid32);
+        }
+        atoms.lookup(self.name)
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn lookup_existing_slow(&self, atoms: &AtomTable, tid32: u32) -> Option<u32> {
+        let found = atoms.lookup(self.name)?;
         self.packed.store(
-            (u64::from(vm_atom_domain) << 32) | u64::from(found),
+            (u64::from(tid32) << 32) | u64::from(found),
             Ordering::Relaxed,
         );
         Some(found)
@@ -1038,6 +1038,174 @@ pub trait TermSink {
         alloc_excl: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
         alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdRef,
     ) -> Result<RawWord, CoreEncodeError>;
+
+    /// Encode a bit-level BEAM bitstring (`bits_in_last_byte` in `1..=8`, or `0` when `bytes` is empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if bit-count invariants fail or sink capacity is exceeded.
+    fn write_bitstring(
+        &mut self,
+        bytes: &[u8],
+        bits_in_last_byte: u8,
+    ) -> Result<RawWord, CoreEncodeError> {
+        if bytes.is_empty() {
+            return if bits_in_last_byte == 0 {
+                self.write_binary(&[])
+            } else {
+                Err(CoreEncodeError::SystemLimit)
+            };
+        }
+        if bits_in_last_byte == 8 {
+            return self.write_binary(bytes);
+        }
+        Err(CoreEncodeError::InlineCapacityExceeded)
+    }
+
+    /// Encode an external `fun M:F/A` reference (`CLOSURE_FLAG_EXT_FUN`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
+    fn write_export_fun(
+        &mut self,
+        _module: u32,
+        _function: u32,
+        _arity: u8,
+    ) -> Result<RawWord, CoreEncodeError> {
+        Err(CoreEncodeError::InlineCapacityExceeded)
+    }
+
+    /// Encode a wire `NEW_FUN_EXT` closure (`CLOSURE_FLAG_WIRE_FUN` / `CLOSURE_FLAG_NATIVE_FUN`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
+    #[allow(clippy::too_many_arguments)]
+    fn write_wire_fun(
+        &mut self,
+        _module: u32,
+        _index: u32,
+        _arity: u8,
+        _old_index: i32,
+        _old_uniq: i32,
+        _uniq: &[u8; 16],
+        _creator_pid: RawWord,
+        _free_vars: &[RawWord],
+    ) -> Result<RawWord, CoreEncodeError> {
+        Err(CoreEncodeError::InlineCapacityExceeded)
+    }
+
+    /// Encode an OTP 29 native record (`HDR_NATIVE_REC`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
+    fn write_native_record(
+        &mut self,
+        _module: u32,
+        _name: u32,
+        _is_exported: bool,
+        _field_atoms: &[u32],
+        _vals: &[RawWord],
+    ) -> Result<RawWord, CoreEncodeError> {
+        Err(CoreEncodeError::InlineCapacityExceeded)
+    }
+}
+
+fn write_bitstring_in_heap(
+    heap: &mut HeapMut<'_>,
+    bytes: &[u8],
+    bits_in_last_byte: u8,
+) -> Result<RawWord, CoreEncodeError> {
+    if bytes.is_empty() {
+        return if bits_in_last_byte == 0 {
+            Ok(alloc_binary_raw(heap, &[]))
+        } else {
+            Err(CoreEncodeError::SystemLimit)
+        };
+    }
+    if bits_in_last_byte == 0 || bits_in_last_byte > 8 {
+        return Err(CoreEncodeError::SystemLimit);
+    }
+    if bits_in_last_byte == 8 {
+        return Ok(alloc_binary_raw(heap, bytes));
+    }
+    let mut masked = bytes.to_vec();
+    if let Some(last) = masked.last_mut() {
+        *last &= 0xFFu8 << (8 - bits_in_last_byte);
+    }
+    let orig = alloc_binary_raw(heap, &masked);
+    alloc_sub_bin_raw(heap, bits_in_last_byte, 0, orig, 0, bytes.len() - 1)
+        .map_err(|_| CoreEncodeError::SystemLimit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_wire_fun_in_heap(
+    heap: &mut HeapMut<'_>,
+    module: u32,
+    index: u32,
+    arity: u8,
+    old_index: i32,
+    old_uniq: i32,
+    uniq: &[u8; 16],
+    creator_pid: RawWord,
+    free_vars: &[RawWord],
+) -> RawWord {
+    if uniq == &NATIVE_FUN_WIRE_MAGIC && free_vars.len() == 1 {
+        let packed = (u64::from(module) << 32) | u64::from(arity);
+        return heap.alloc_closure(CLOSURE_FLAG_NATIVE_FUN, packed, free_vars);
+    }
+    let uniq_bin = alloc_binary_raw(heap, uniq);
+    let packed = (u64::from(index) << 32) | u64::from(module);
+    let meta0 = RawWord::small((i64::from(arity) << 32) | i64::from(old_index as u32));
+    let meta1 = RawWord::small(i64::from(old_uniq));
+    let mut payload = Vec::with_capacity(4 + free_vars.len());
+    payload.push(meta0);
+    payload.push(meta1);
+    payload.push(uniq_bin);
+    payload.push(creator_pid);
+    payload.extend_from_slice(free_vars);
+    heap.alloc_closure(CLOSURE_FLAG_WIRE_FUN, packed, &payload)
+}
+
+fn write_native_record_in_heap(
+    heap: &mut HeapMut<'_>,
+    module: u32,
+    name: u32,
+    is_exported: bool,
+    field_atoms: &[u32],
+    vals: &[RawWord],
+) -> RawWord {
+    let keys: Vec<RawWord> = field_atoms.iter().map(|&a| RawWord::atom(a)).collect();
+    let kt_word = alloc_flatmap_keys(heap, &keys);
+    let packed = (u64::from(module) << 32) | u64::from(name);
+    let any_ov = (kt_word.0 & TAG_MASK) == TAG_OVERFLOW
+        || vals.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
+    let need = 3 + vals.len();
+    let top = heap.young_top;
+    if !any_ov
+        && let Some(end) = top.checked_add(need)
+        && let Some(dst) = heap.young.get_mut(top..end)
+    {
+        dst[0] = RawWord::native_rec_header(vals.len(), is_exported);
+        dst[1] = RawWord(packed);
+        dst[2] = kt_word;
+        if let Some(p) = dst.get_mut(3..) {
+            p.copy_from_slice(vals);
+        }
+        heap.young_top = end;
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+    } else {
+        let ov = heap.overflow_mut();
+        let idx = ov.words.len();
+        ov.words
+            .push(RawWord::native_rec_header(vals.len(), is_exported));
+        ov.words.push(RawWord(packed));
+        ov.words.push(kt_word);
+        ov.words.extend_from_slice(vals);
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
 }
 
 fn write_map_pairs_in_heap(
@@ -1062,6 +1230,11 @@ fn write_map_pairs_in_heap(
 }
 
 fn write_bigint_in_heap(heap: &mut HeapMut<'_>, val: &BigInt) -> RawWord {
+    if let Ok(i) = i64::try_from(val)
+        && (SMALL_MIN..=SMALL_MAX).contains(&i)
+    {
+        return RawWord::small(i);
+    }
     let (sign, limbs) = val.to_u64_digits();
     match sign {
         Sign::NoSign => RawWord::small(0),
@@ -1140,8 +1313,10 @@ impl<'a, 'h> HeapMutSink<'a, 'h> {
 }
 
 fn alloc_boxed_words_in_heap(heap: &mut HeapMut<'_>, words: &[RawWord]) -> RawWord {
+    let any_ov = words.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
     let top = heap.young_top;
-    if let Some(end) = top.checked_add(words.len())
+    if !any_ov
+        && let Some(end) = top.checked_add(words.len())
         && let Some(dst) = heap.young.get_mut(top..end)
     {
         dst.copy_from_slice(words);
@@ -1151,7 +1326,7 @@ fn alloc_boxed_words_in_heap(heap: &mut HeapMut<'_>, words: &[RawWord]) -> RawWo
     let ov = heap.overflow_mut();
     let idx = ov.words.len();
     ov.words.extend_from_slice(words);
-    RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+    RawWord::overflow_ref(TAG_BOXED, idx)
 }
 
 impl TermSink for HeapMutSink<'_, '_> {
@@ -1187,8 +1362,7 @@ impl TermSink for HeapMutSink<'_, '_> {
 
     #[inline]
     fn write_detached_slab(&mut self, slab: &DetachedTermSlab) -> Result<RawWord, CoreEncodeError> {
-        slab.copy_into_heap(self.heap)
-            .map_err(|_| CoreEncodeError::SystemLimit)
+        copy_detached_slab_into_heap(slab, self.heap)
     }
 
     #[inline(always)]
@@ -1273,6 +1447,74 @@ impl TermSink for HeapMutSink<'_, '_> {
             }
             ColdTableMut::None => Err(CoreEncodeError::MissingResourceTable),
         }
+    }
+
+    #[inline]
+    fn write_bitstring(
+        &mut self,
+        bytes: &[u8],
+        bits_in_last_byte: u8,
+    ) -> Result<RawWord, CoreEncodeError> {
+        write_bitstring_in_heap(self.heap, bytes, bits_in_last_byte)
+    }
+
+    #[inline]
+    fn write_export_fun(
+        &mut self,
+        module: u32,
+        function: u32,
+        arity: u8,
+    ) -> Result<RawWord, CoreEncodeError> {
+        let packed = (u64::from(module) << 32) | u64::from(function);
+        Ok(self.heap.alloc_closure(
+            CLOSURE_FLAG_EXT_FUN,
+            packed,
+            &[RawWord::small(i64::from(arity))],
+        ))
+    }
+
+    #[inline]
+    fn write_wire_fun(
+        &mut self,
+        module: u32,
+        index: u32,
+        arity: u8,
+        old_index: i32,
+        old_uniq: i32,
+        uniq: &[u8; 16],
+        creator_pid: RawWord,
+        free_vars: &[RawWord],
+    ) -> Result<RawWord, CoreEncodeError> {
+        Ok(write_wire_fun_in_heap(
+            self.heap,
+            module,
+            index,
+            arity,
+            old_index,
+            old_uniq,
+            uniq,
+            creator_pid,
+            free_vars,
+        ))
+    }
+
+    #[inline]
+    fn write_native_record(
+        &mut self,
+        module: u32,
+        name: u32,
+        is_exported: bool,
+        field_atoms: &[u32],
+        vals: &[RawWord],
+    ) -> Result<RawWord, CoreEncodeError> {
+        Ok(write_native_record_in_heap(
+            self.heap,
+            module,
+            name,
+            is_exported,
+            field_atoms,
+            vals,
+        ))
     }
 }
 
@@ -1384,8 +1626,7 @@ impl TermSink for BifCtxSink<'_, '_> {
 
     #[inline]
     fn write_detached_slab(&mut self, slab: &DetachedTermSlab) -> Result<RawWord, CoreEncodeError> {
-        slab.copy_into_heap(&mut self.ctx.heap)
-            .map_err(|_| CoreEncodeError::SystemLimit)
+        copy_detached_slab_into_heap(slab, &mut self.ctx.heap)
     }
 
     #[inline(always)]
@@ -1471,6 +1712,74 @@ impl TermSink for BifCtxSink<'_, '_> {
             )),
             ColdTableMut::None => Err(CoreEncodeError::MissingResourceTable),
         }
+    }
+
+    #[inline]
+    fn write_bitstring(
+        &mut self,
+        bytes: &[u8],
+        bits_in_last_byte: u8,
+    ) -> Result<RawWord, CoreEncodeError> {
+        write_bitstring_in_heap(&mut self.ctx.heap, bytes, bits_in_last_byte)
+    }
+
+    #[inline]
+    fn write_export_fun(
+        &mut self,
+        module: u32,
+        function: u32,
+        arity: u8,
+    ) -> Result<RawWord, CoreEncodeError> {
+        let packed = (u64::from(module) << 32) | u64::from(function);
+        Ok(self.ctx.heap.alloc_closure(
+            CLOSURE_FLAG_EXT_FUN,
+            packed,
+            &[RawWord::small(i64::from(arity))],
+        ))
+    }
+
+    #[inline]
+    fn write_wire_fun(
+        &mut self,
+        module: u32,
+        index: u32,
+        arity: u8,
+        old_index: i32,
+        old_uniq: i32,
+        uniq: &[u8; 16],
+        creator_pid: RawWord,
+        free_vars: &[RawWord],
+    ) -> Result<RawWord, CoreEncodeError> {
+        Ok(write_wire_fun_in_heap(
+            &mut self.ctx.heap,
+            module,
+            index,
+            arity,
+            old_index,
+            old_uniq,
+            uniq,
+            creator_pid,
+            free_vars,
+        ))
+    }
+
+    #[inline]
+    fn write_native_record(
+        &mut self,
+        module: u32,
+        name: u32,
+        is_exported: bool,
+        field_atoms: &[u32],
+        vals: &[RawWord],
+    ) -> Result<RawWord, CoreEncodeError> {
+        Ok(write_native_record_in_heap(
+            &mut self.ctx.heap,
+            module,
+            name,
+            is_exported,
+            field_atoms,
+            vals,
+        ))
     }
 }
 
@@ -1848,12 +2157,14 @@ impl EncodedPayload {
     pub fn copy_into_heap(&self, dst: &mut HeapMut<'_>) -> Result<RawWord, CoreEncodeError> {
         match self {
             Self::Inline(inline) => Ok(inline.copy_into_heap(dst)),
-            Self::Slab(slab) => slab
-                .copy_into_heap(dst)
-                .map_err(|_| CoreEncodeError::SystemLimit),
+            Self::Slab(slab) => copy_detached_slab_into_heap(slab, dst),
         }
     }
 }
+
+/// Clean author-facing alias for [`CoreBifEnv`]: the VM- and process-aware
+/// execution context passed to stateful `#[bif]` functions.
+pub type BifEnv<'ctx, 'call, 'vm> = CoreBifEnv<'ctx, 'call, 'vm>;
 
 /// Encode `value` directly into a live [`BifCtx<'call>`] young heap.
 ///
@@ -1870,15 +2181,12 @@ pub fn encode_to_bif_ctx<'call, T: BeamEncode>(
     sink.encode_val(value)
 }
 
-/// Typed decoding of a `#[bif]` argument, as [`encode_to_bif_ctx`] is typed encoding
-/// of its result.
+/// Typed decoding and encoding on a `#[bif]` environment (`BifEnv` / `CoreBifEnv`).
 ///
 /// Bring the trait into scope (`dreamvm_native::bif::BifEnvDecode`) and call
-/// `env.decode::<T>(args[0])` on a [`CoreBifEnv`]. `T` is any owned
-/// [`BeamDecode`] type, including derived structs, enums and nested tuples; the
-/// decoder borrows the caller's heap for the call, so `T` cannot hold `&str` or
-/// `&[u8]` into it. Build a [`TurnDecoder`] over `env.turn_read()` to decode
-/// borrowed payloads instead.
+/// `env.decode::<T>(args[0])` to decode an argument or `env.encode(&result)` to
+/// allocate a result onto the calling process's heap with full VM atom,
+/// resource, and node-identity tables attached.
 pub trait BifEnvDecode<'call> {
     /// Decode `val` as `T`.
     ///
@@ -1888,6 +2196,16 @@ pub trait BifEnvDecode<'call> {
     fn decode<T>(&self, val: BifVal<'call>) -> Result<T, CoreDecodeError>
     where
         T: for<'a> BeamDecode<'a>;
+
+    /// Encode `value` onto the caller's heap with this environment's VM atom,
+    /// resource, and node tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if encoding `value` fails.
+    fn encode<T>(&mut self, value: &T) -> Result<BifVal<'call>, CoreEncodeError>
+    where
+        T: BeamEncode;
 }
 
 impl<'call> BifEnvDecode<'call> for CoreBifEnv<'_, 'call, '_> {
@@ -1897,9 +2215,43 @@ impl<'call> BifEnvDecode<'call> for CoreBifEnv<'_, 'call, '_> {
     {
         let read = self.turn_read();
         let scratch = TurnByteScratch::new();
-        let decoder =
+        let local_info = self
+            .atoms
+            .node_table()
+            .and_then(|nodes| nodes.local())
+            .and_then(|(name, creation)| {
+                Atom::from_utf8(name.as_bytes()).ok().map(|a| (a, creation))
+            });
+        let mut decoder =
             TurnDecoder::new(&read, self.atoms, &scratch).with_shared_cold_table(self.resources);
+        if let Some(nodes) = self.atoms.node_table() {
+            decoder = decoder.with_node_table(nodes);
+        }
+        if let Some((ref local_atom, creation)) = local_info {
+            decoder = decoder.with_local_node(local_atom, creation);
+        }
         decoder.decode(read.brand(val.raw()))
+    }
+
+    fn encode<T>(&mut self, value: &T) -> Result<BifVal<'call>, CoreEncodeError>
+    where
+        T: BeamEncode,
+    {
+        let local_info = self
+            .atoms
+            .node_table()
+            .and_then(|nodes| nodes.local())
+            .and_then(|(name, creation)| {
+                Atom::from_utf8(name.as_bytes()).ok().map(|a| (a, creation))
+            });
+        let mut sink = BifCtxSink::new(self.ctx, self.atoms).with_shared_cold_table(self.resources);
+        if let Some(nodes) = self.atoms.node_table() {
+            sink = sink.with_node_table(nodes);
+        }
+        if let Some((ref local_atom, creation)) = local_info {
+            sink = sink.with_local_node(local_atom, creation);
+        }
+        sink.encode_val(value)
     }
 }
 
@@ -1920,6 +2272,192 @@ pub fn encode_to_inline_words<T: BeamEncode>(
     Ok(sink.finish(root))
 }
 
+/// Relocate a fresh single-space `RegionOwner` (`SPACE_YOUNG`) in place into a
+/// self-contained `SPACE_DETACHED` [`DetachedTermSlab`] without re-walking or
+/// copying heap words.
+///
+/// # Errors
+///
+/// Returns [`CoreEncodeError::SystemLimit`] if a heap object header is malformed.
+pub fn owner_into_detached_slab(
+    mut owner: RegionOwner,
+    root: RawWord,
+) -> Result<DetachedTermSlab, CoreEncodeError> {
+    let mut slab = owner
+        .with_heap_mut(|h| DetachedTermSlab::from_heap(h, RawWord::nil()))
+        .and_then(|(res, _)| res.ok())
+        .ok_or(CoreEncodeError::SystemLimit)?;
+    let swizzle = |w: RawWord| -> RawWord {
+        if w.is_direct_ptr() && w.ptr_space() == SPACE_YOUNG {
+            RawWord::direct(w.tag(), SPACE_DETACHED, w.ptr_index())
+        } else {
+            w
+        }
+    };
+    if !root.is_direct_ptr() {
+        slab.root = root;
+        return Ok(slab);
+    }
+    let used = owner.young_top;
+    owner.young.truncate(used);
+    owner.young_top = 0;
+    {
+        let words = &mut owner.young[..];
+        let mut at = 0;
+        while at < words.len() {
+            let first = words[at];
+            if (first.0 & TAG_MASK) != TAG_HEADER {
+                let pair = words
+                    .get_mut(at..at + 2)
+                    .ok_or(CoreEncodeError::SystemLimit)?;
+                pair[0] = swizzle(pair[0]);
+                pair[1] = swizzle(pair[1]);
+                at += 2;
+            } else {
+                let layout = decode_header_layout(first.0).ok_or(CoreEncodeError::SystemLimit)?;
+                let traced = words
+                    .get_mut(at + layout.traced_start..at + layout.traced_end)
+                    .ok_or(CoreEncodeError::SystemLimit)?;
+                for slot in traced {
+                    *slot = swizzle(*slot);
+                }
+                at += layout.total_words;
+            }
+        }
+    }
+    slab.cold_refs = owner.cold.iter_carriers().cloned().collect();
+    slab.bins = std::mem::replace(&mut owner.bins, OffHeapBinTable::new());
+    slab.words = std::mem::replace(&mut owner.young, ProcWordVec::new_in(OriginAlloc::new()));
+    slab.root = swizzle(root);
+    Ok(slab)
+}
+
+/// Copy a `SPACE_DETACHED` [`DetachedTermSlab`] into a target [`HeapMut`] (`SPACE_YOUNG`
+/// or `OverflowScratch`) in a single linear pass, supporting all OTP 29 boxed layouts.
+///
+/// # Errors
+///
+/// Returns [`CoreEncodeError::SystemLimit`] if a slab object header or binary slot is invalid.
+pub fn copy_detached_slab_into_heap(
+    slab: &DetachedTermSlab,
+    dst: &mut HeapMut<'_>,
+) -> Result<RawWord, CoreEncodeError> {
+    for cold in &slab.cold_refs {
+        dst.cold.insert_clone(cold);
+    }
+    if !slab.root.is_direct_ptr() || slab.words.is_empty() {
+        return Ok(slab.root);
+    }
+    let mut refc_patches: Vec<(usize, u32)> = Vec::new();
+    if !slab.bins.slots.is_empty() {
+        let mut at = 0;
+        while at < slab.words.len() {
+            let first = slab.words[at];
+            if (first.0 & TAG_MASK) != TAG_HEADER {
+                at += 2;
+            } else {
+                let layout = decode_header_layout(first.0).ok_or(CoreEncodeError::SystemLimit)?;
+                if (first.0 & HDR_SUBTAG_MASK) == HDR_REFC_BIN {
+                    let byte_len = RawWord::header_payload(first.0);
+                    let src_id = slab
+                        .words
+                        .get(at + 1)
+                        .ok_or(CoreEncodeError::SystemLimit)?
+                        .0 as usize;
+                    let backing = slab
+                        .bins
+                        .slots
+                        .get(src_id)
+                        .and_then(|s| s.backing.as_ref())
+                        .ok_or(CoreEncodeError::SystemLimit)?;
+                    let shared = match backing {
+                        BinBacking::Shared(arc) => {
+                            if byte_len == arc.len() {
+                                Arc::clone(arc)
+                            } else {
+                                Arc::new(arc.prefix(byte_len).ok_or(CoreEncodeError::SystemLimit)?)
+                            }
+                        }
+                        BinBacking::Writable(vec) => Arc::new(alloc_tracked_bin_box(
+                            vec.get(..byte_len).ok_or(CoreEncodeError::SystemLimit)?,
+                        )),
+                    };
+                    let new_id = dst.bins.alloc_shared_arc(shared);
+                    dst.note_refc_bin_young(byte_len);
+                    refc_patches.push((at + 1, new_id));
+                }
+                at += layout.total_words;
+            }
+        }
+    }
+
+    let len = slab.words.len();
+    let top = dst.young_top;
+    if let Some(end) = top.checked_add(len)
+        && let Some(target) = dst.young.get_mut(top..end)
+    {
+        target.copy_from_slice(&slab.words);
+        dst.young_top = end;
+        for (off, new_id) in refc_patches {
+            target[off] = RawWord(u64::from(new_id));
+        }
+        let relocate = |w: RawWord| -> RawWord {
+            if w.is_direct_ptr() && w.ptr_space() == SPACE_DETACHED {
+                RawWord::direct(w.tag(), SPACE_YOUNG, top + w.ptr_index())
+            } else {
+                w
+            }
+        };
+        relocate_slab_slice(target, relocate)?;
+        return Ok(relocate(slab.root));
+    }
+
+    let ov = dst.overflow_mut();
+    let base = ov.words.len();
+    ov.words.extend_from_slice(&slab.words);
+    let target = &mut ov.words[base..base + len];
+    for (off, new_id) in refc_patches {
+        target[off] = RawWord(u64::from(new_id));
+    }
+    let relocate = |w: RawWord| -> RawWord {
+        if w.is_direct_ptr() && w.ptr_space() == SPACE_DETACHED {
+            RawWord::overflow_ref(w.tag(), base + w.ptr_index())
+        } else {
+            w
+        }
+    };
+    relocate_slab_slice(target, relocate)?;
+    Ok(relocate(slab.root))
+}
+
+fn relocate_slab_slice(
+    target: &mut [RawWord],
+    relocate: impl Fn(RawWord) -> RawWord,
+) -> Result<(), CoreEncodeError> {
+    let mut at = 0;
+    while at < target.len() {
+        let first = target[at];
+        if (first.0 & TAG_MASK) != TAG_HEADER {
+            let pair = target
+                .get_mut(at..at + 2)
+                .ok_or(CoreEncodeError::SystemLimit)?;
+            pair[0] = relocate(pair[0]);
+            pair[1] = relocate(pair[1]);
+            at += 2;
+        } else {
+            let layout = decode_header_layout(first.0).ok_or(CoreEncodeError::SystemLimit)?;
+            let traced = target
+                .get_mut(at + layout.traced_start..at + layout.traced_end)
+                .ok_or(CoreEncodeError::SystemLimit)?;
+            for slot in traced {
+                *slot = relocate(*slot);
+            }
+            at += layout.total_words;
+        }
+    }
+    Ok(())
+}
+
 /// Encode `value` directly into a self-contained `SPACE_DETACHED` [`DetachedTermSlab`]
 /// with explicit node identity context.
 ///
@@ -1934,39 +2472,32 @@ pub fn encode_to_detached_slab_with_node<T: BeamEncode>(
     local_node: &Atom,
     creation: u32,
 ) -> Result<DetachedTermSlab, CoreEncodeError> {
-    let mut region = RegionOwner::with_capacity(128, 0);
-    let mut arena = match resources.clone() {
-        Some(res) => DetachedArena::with_atoms_and_resources(Arc::clone(&atoms), res),
-        None => DetachedArena::with_atoms(Arc::clone(&atoms)),
-    };
-    let (saved_res, _) = region
-        .with_bif_ctx(|ctx| -> Result<_, CoreEncodeError> {
-            let raw = {
-                let mut sink =
-                    BifCtxSink::new(ctx, &atoms).with_local_node(local_node.as_str(), creation);
-                if let Some(ref shared) = resources {
-                    sink = sink.with_shared_cold_table(shared.as_ref());
-                }
-                if let Some(n) = nodes {
-                    sink = sink.with_node_table(n);
-                }
-                value.encode_beam(&mut sink)?
-            };
-            let res_ref = match &resources {
-                Some(shared) => ResourceTableRef::Shared(shared.as_ref()),
-                None => ResourceTableRef::None,
-            };
-            with_nif_env(ctx, &atoms, res_ref, None, |env| {
-                arena
-                    .save(env.brand_raw(raw))
-                    .map_err(|_| CoreEncodeError::SystemLimit)
-            })
-        })
-        .ok_or(CoreEncodeError::SystemLimit)?;
-    let saved = saved_res?;
-    arena
-        .extract_detached(&saved)
-        .map_err(|_| CoreEncodeError::SystemLimit)
+    let mut owner = RegionOwner::with_capacity(128, 0);
+    let mut err = None;
+    let out = owner.with_heap_mut(|h| {
+        let mut sink = HeapMutSink::new(h, &atoms).with_local_node(local_node.as_str(), creation);
+        if let Some(ref shared) = resources {
+            sink = sink.with_shared_cold_table(shared.as_ref());
+        }
+        if let Some(n) = nodes {
+            sink = sink.with_node_table(n);
+        }
+        match value.encode_beam(&mut sink) {
+            Ok(w) => w,
+            Err(e) => {
+                err = Some(e);
+                RawWord::nil()
+            }
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let (mut root, ov) = out.ok_or(CoreEncodeError::SystemLimit)?;
+    if let Some(overflow) = ov {
+        owner.absorb_overflow(overflow, 0, core::slice::from_mut(&mut root));
+    }
+    owner_into_detached_slab(owner, root)
 }
 
 /// Encode `value` directly into a self-contained `SPACE_DETACHED` [`DetachedTermSlab`].
@@ -2658,6 +3189,842 @@ impl BeamEncode for DetachedTermSlab {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Direct Zero-Wire `BeamEncode` / `BeamDecode` for `erly_etf::Term`
+// ---------------------------------------------------------------------------
+
+enum EtfTermEncodeFrame<'a> {
+    Term(&'a erly_etf::Term),
+    BuildTuple(usize),
+    BuildList(usize),
+    BuildMap(usize),
+    BuildNativeRecord {
+        module: u32,
+        name: u32,
+        is_exported: bool,
+        field_atoms: Vec<u32>,
+    },
+    BuildNewFun {
+        module: u32,
+        index: u32,
+        arity: u8,
+        old_index: i32,
+        old_uniq: i32,
+        uniq: [u8; 16],
+        creator_pid: RawWord,
+        num_free: usize,
+    },
+}
+
+impl BeamEncode for erly_etf::Term {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let mut work = vec![EtfTermEncodeFrame::Term(self)];
+        let mut vals: Vec<RawWord> = Vec::new();
+
+        while let Some(frame) = work.pop() {
+            match frame {
+                EtfTermEncodeFrame::Term(term) => match term {
+                    erly_etf::Term::SmallInteger(v) => {
+                        vals.push(sink.write_u64(u64::from(*v))?);
+                    }
+                    erly_etf::Term::Integer(v) => {
+                        vals.push(sink.write_i64(i64::from(*v))?);
+                    }
+                    erly_etf::Term::BigInt(b) => {
+                        if b.digits.iter().all(|&d| d == 0) {
+                            vals.push(sink.write_i64(0)?);
+                        } else {
+                            let sign = match b.sign {
+                                erly_etf::Sign::Positive => Sign::Plus,
+                                erly_etf::Sign::Negative => Sign::Minus,
+                            };
+                            let bi = BigInt::from_bytes_le(sign, &b.digits);
+                            vals.push(sink.write_bigint(&bi)?);
+                        }
+                    }
+                    erly_etf::Term::Float(ef) => {
+                        vals.push(sink.write_f64(ef.value())?);
+                    }
+                    erly_etf::Term::Atom(a) => {
+                        vals.push(sink.intern_atom_str(a.as_str())?);
+                    }
+                    erly_etf::Term::Nil => {
+                        vals.push(sink.write_immediate(RawWord::nil())?);
+                    }
+                    erly_etf::Term::Binary(bytes) => {
+                        vals.push(sink.write_binary(bytes)?);
+                    }
+                    erly_etf::Term::BitBinary(bb) => {
+                        vals.push(sink.write_bitstring(bb.bytes(), bb.bits_in_last_byte())?);
+                    }
+                    erly_etf::Term::Pid(pid) => {
+                        vals.push(pid.encode_beam(sink)?);
+                    }
+                    erly_etf::Term::Port(port) => {
+                        vals.push(port.encode_beam(sink)?);
+                    }
+                    erly_etf::Term::Reference(r) => {
+                        vals.push(r.encode_beam(sink)?);
+                    }
+                    erly_etf::Term::Export(exp) => {
+                        let m = sink
+                            .intern_atom_str(exp.module.as_str())?
+                            .as_atom()
+                            .ok_or(CoreEncodeError::SystemLimit)?;
+                        let f = sink
+                            .intern_atom_str(exp.function.as_str())?
+                            .as_atom()
+                            .ok_or(CoreEncodeError::SystemLimit)?;
+                        vals.push(sink.write_export_fun(m, f, exp.arity)?);
+                    }
+                    erly_etf::Term::Tuple(elems) => {
+                        if elems.is_empty() {
+                            vals.push(sink.write_tuple(&[])?);
+                        } else {
+                            work.push(EtfTermEncodeFrame::BuildTuple(elems.len()));
+                            for el in elems.iter().rev() {
+                                work.push(EtfTermEncodeFrame::Term(el));
+                            }
+                        }
+                    }
+                    erly_etf::Term::List { elements, tail } => {
+                        work.push(EtfTermEncodeFrame::BuildList(elements.len()));
+                        work.push(EtfTermEncodeFrame::Term(tail));
+                        for el in elements.iter().rev() {
+                            work.push(EtfTermEncodeFrame::Term(el));
+                        }
+                    }
+                    erly_etf::Term::Map(pairs) => {
+                        if pairs.is_empty() {
+                            vals.push(sink.write_map_pairs(&[])?);
+                        } else {
+                            work.push(EtfTermEncodeFrame::BuildMap(pairs.len()));
+                            for (k, v) in pairs.iter().rev() {
+                                work.push(EtfTermEncodeFrame::Term(v));
+                                work.push(EtfTermEncodeFrame::Term(k));
+                            }
+                        }
+                    }
+                    erly_etf::Term::NativeRecord(rec) => {
+                        let m = sink
+                            .intern_atom_str(rec.module.as_str())?
+                            .as_atom()
+                            .ok_or(CoreEncodeError::SystemLimit)?;
+                        let n = sink
+                            .intern_atom_str(rec.name.as_str())?
+                            .as_atom()
+                            .ok_or(CoreEncodeError::SystemLimit)?;
+                        let mut field_atoms = Vec::with_capacity(rec.fields.len());
+                        for (fname, _) in &rec.fields {
+                            let fa = sink
+                                .intern_atom_str(fname.as_str())?
+                                .as_atom()
+                                .ok_or(CoreEncodeError::SystemLimit)?;
+                            field_atoms.push(fa);
+                        }
+                        work.push(EtfTermEncodeFrame::BuildNativeRecord {
+                            module: m,
+                            name: n,
+                            is_exported: rec.is_exported,
+                            field_atoms,
+                        });
+                        for (_, v) in rec.fields.iter().rev() {
+                            work.push(EtfTermEncodeFrame::Term(v));
+                        }
+                    }
+                    erly_etf::Term::NewFun(fun) => {
+                        let m = sink
+                            .intern_atom_str(fun.module.as_str())?
+                            .as_atom()
+                            .ok_or(CoreEncodeError::SystemLimit)?;
+                        let creator_pid = fun.pid.encode_beam(sink)?;
+                        work.push(EtfTermEncodeFrame::BuildNewFun {
+                            module: m,
+                            index: fun.index,
+                            arity: fun.arity,
+                            old_index: fun.old_index,
+                            old_uniq: fun.old_uniq,
+                            uniq: fun.uniq,
+                            creator_pid,
+                            num_free: fun.free_vars.len(),
+                        });
+                        for fv in fun.free_vars.iter().rev() {
+                            work.push(EtfTermEncodeFrame::Term(fv));
+                        }
+                    }
+                },
+                EtfTermEncodeFrame::BuildTuple(arity) => {
+                    let start = vals
+                        .len()
+                        .checked_sub(arity)
+                        .ok_or(CoreEncodeError::SystemLimit)?;
+                    let tup = sink.write_tuple(&vals[start..])?;
+                    vals.truncate(start);
+                    vals.push(tup);
+                }
+                EtfTermEncodeFrame::BuildList(len) => {
+                    let mut acc = vals.pop().ok_or(CoreEncodeError::SystemLimit)?;
+                    for _ in 0..len {
+                        let head = vals.pop().ok_or(CoreEncodeError::SystemLimit)?;
+                        acc = sink.write_cons(head, acc)?;
+                    }
+                    vals.push(acc);
+                }
+                EtfTermEncodeFrame::BuildMap(pair_count) => {
+                    let word_count = pair_count
+                        .checked_mul(2)
+                        .ok_or(CoreEncodeError::SystemLimit)?;
+                    let start = vals
+                        .len()
+                        .checked_sub(word_count)
+                        .ok_or(CoreEncodeError::SystemLimit)?;
+                    let map_w = if pair_count <= 32 {
+                        let mut stack_pairs = [(RawWord::NIL, RawWord::NIL); 32];
+                        for (i, slot) in stack_pairs.iter_mut().take(pair_count).enumerate() {
+                            *slot = (vals[start + i * 2], vals[start + i * 2 + 1]);
+                        }
+                        sink.write_map_pairs(&stack_pairs[..pair_count])?
+                    } else {
+                        let mut pairs = Vec::with_capacity(pair_count);
+                        for i in 0..pair_count {
+                            pairs.push((vals[start + i * 2], vals[start + i * 2 + 1]));
+                        }
+                        sink.write_map_pairs(&pairs)?
+                    };
+                    vals.truncate(start);
+                    vals.push(map_w);
+                }
+                EtfTermEncodeFrame::BuildNativeRecord {
+                    module,
+                    name,
+                    is_exported,
+                    field_atoms,
+                } => {
+                    let start = vals
+                        .len()
+                        .checked_sub(field_atoms.len())
+                        .ok_or(CoreEncodeError::SystemLimit)?;
+                    let rec_w = sink.write_native_record(
+                        module,
+                        name,
+                        is_exported,
+                        &field_atoms,
+                        &vals[start..],
+                    )?;
+                    vals.truncate(start);
+                    vals.push(rec_w);
+                }
+                EtfTermEncodeFrame::BuildNewFun {
+                    module,
+                    index,
+                    arity,
+                    old_index,
+                    old_uniq,
+                    uniq,
+                    creator_pid,
+                    num_free,
+                } => {
+                    let start = vals
+                        .len()
+                        .checked_sub(num_free)
+                        .ok_or(CoreEncodeError::SystemLimit)?;
+                    let fun_w = sink.write_wire_fun(
+                        module,
+                        index,
+                        arity,
+                        old_index,
+                        old_uniq,
+                        &uniq,
+                        creator_pid,
+                        &vals[start..],
+                    )?;
+                    vals.truncate(start);
+                    vals.push(fun_w);
+                }
+            }
+        }
+
+        vals.pop().ok_or(CoreEncodeError::SystemLimit)
+    }
+}
+
+enum EtfTermDecodeFrame<'turn> {
+    Word(BrandWord<'turn>),
+    BuildTuple(usize),
+    BuildList(usize),
+    BuildMap(usize),
+    BuildNativeRecord {
+        module: Atom,
+        name: Atom,
+        is_exported: bool,
+        field_names: Vec<Atom>,
+    },
+    BuildNewFun {
+        arity: u8,
+        uniq: [u8; 16],
+        index: u32,
+        module: Atom,
+        old_index: i32,
+        old_uniq: i32,
+        pid: ErlyPid,
+        num_free: usize,
+    },
+}
+
+fn i64_to_etf_term(val: i64) -> erly_etf::Term {
+    if let Ok(u) = u8::try_from(val) {
+        erly_etf::Term::SmallInteger(u)
+    } else if let Ok(i) = i32::try_from(val) {
+        erly_etf::Term::Integer(i)
+    } else {
+        let sign = if val < 0 {
+            erly_etf::Sign::Negative
+        } else {
+            erly_etf::Sign::Positive
+        };
+        let le = val.unsigned_abs().to_le_bytes();
+        let used = le.iter().rposition(|&b| b != 0).map_or(1, |idx| idx + 1);
+        erly_etf::Term::BigInt(erly_etf::BigInt {
+            sign,
+            digits: le[..used].to_vec(),
+        })
+    }
+}
+
+fn decode_sub_bin_bitstring<'a, 'turn>(
+    read: &'a TurnRead<'a, 'turn>,
+    sub: &[RawWord],
+) -> Option<erly_etf::Term> {
+    let hdr = sub.first()?.0;
+    let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+    let orig_bin = BrandWord::from_raw_unchecked_brand(*sub.get(1)?);
+    let byte_off = sub.get(2)?.0 as usize;
+    let byte_len = sub.get(3)?.0 as usize;
+    let orig_view = read_binary(read, orig_bin)?;
+    let src = orig_view.as_slice();
+    let total_bits = byte_len
+        .checked_mul(8)?
+        .checked_add(usize::from(bit_len_rem))?;
+    if total_bits == 0 {
+        return Some(erly_etf::Term::Binary(Vec::new()));
+    }
+    let start_bit = byte_off
+        .checked_mul(8)?
+        .checked_add(usize::from(bit_off_rem))?;
+    let end_bit = start_bit.checked_add(total_bits)?;
+    if end_bit > src.len().saturating_mul(8) {
+        return None;
+    }
+    let out_bytes_len = total_bits.div_ceil(8);
+    let mut out = vec![0u8; out_bytes_len];
+    if bit_off_rem == 0 {
+        if byte_len > 0 {
+            out.get_mut(..byte_len)?
+                .copy_from_slice(src.get(byte_off..byte_off + byte_len)?);
+        }
+        if bit_len_rem != 0 {
+            let last = *src.get(byte_off + byte_len)?;
+            *out.get_mut(byte_len)? = last & (0xFFu8 << (8 - bit_len_rem));
+        }
+    } else {
+        for k in 0..total_bits {
+            let sb = *src.get((start_bit + k) >> 3)?;
+            let bit = (sb >> (7 - ((start_bit + k) & 7))) & 1;
+            out[k >> 3] |= bit << (7 - (k & 7));
+        }
+    }
+    if total_bits.is_multiple_of(8) {
+        Some(erly_etf::Term::Binary(out))
+    } else {
+        let bb = erly_etf::BitBinary::new(out, (total_bits % 8) as u8).ok()?;
+        Some(erly_etf::Term::BitBinary(bb))
+    }
+}
+
+impl<'a> BeamDecode<'a> for erly_etf::Term {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let mut work = vec![EtfTermDecodeFrame::Word(word)];
+        let mut vals: Vec<erly_etf::Term> = Vec::new();
+
+        while let Some(frame) = work.pop() {
+            match frame {
+                EtfTermDecodeFrame::Word(bw) => {
+                    let raw = bw.raw();
+                    if let Some(s) = raw.as_small() {
+                        vals.push(i64_to_etf_term(s));
+                        continue;
+                    }
+                    if raw.is_nil() {
+                        vals.push(erly_etf::Term::Nil);
+                        continue;
+                    }
+                    if raw.0 == EMPTY_TUPLE_RAW {
+                        vals.push(erly_etf::Term::Tuple(Vec::new()));
+                        continue;
+                    }
+                    if raw.as_atom().is_some() {
+                        vals.push(erly_etf::Term::Atom(Atom::decode_beam(dec, bw)?));
+                        continue;
+                    }
+                    if raw.as_pid().is_some() {
+                        vals.push(erly_etf::Term::Pid(ErlyPid::decode_beam(dec, bw)?));
+                        continue;
+                    }
+                    if raw.as_port().is_some() {
+                        vals.push(erly_etf::Term::Port(ErlyPort::decode_beam(dec, bw)?));
+                        continue;
+                    }
+                    if (raw.0 & TAG_MASK) == TAG_CONS {
+                        let mut spine = Vec::new();
+                        let mut cur = bw;
+                        while let Some((h, t)) = dec.read.as_cons(cur) {
+                            spine.push(h);
+                            cur = t;
+                        }
+                        work.push(EtfTermDecodeFrame::BuildList(spine.len()));
+                        work.push(EtfTermDecodeFrame::Word(cur));
+                        for el in spine.into_iter().rev() {
+                            work.push(EtfTermDecodeFrame::Word(el));
+                        }
+                        continue;
+                    }
+                    if (raw.0 & TAG_MASK) == TAG_TUPLE {
+                        let arity = dec.read.tuple_arity(bw).ok_or(CoreDecodeError::WrongType {
+                            expected: "tuple",
+                            actual: "corrupt tuple header",
+                        })?;
+                        if arity == 0 {
+                            vals.push(erly_etf::Term::Tuple(Vec::new()));
+                        } else {
+                            work.push(EtfTermDecodeFrame::BuildTuple(arity));
+                            for idx1 in (1..=arity).rev() {
+                                let el = dec.read.tuple_element_1based(bw, idx1).ok_or(
+                                    CoreDecodeError::WrongType {
+                                        expected: "tuple element",
+                                        actual: "truncated tuple",
+                                    },
+                                )?;
+                                work.push(EtfTermDecodeFrame::Word(el));
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(f) = dec.read.as_float(bw) {
+                        let ef = erly_etf::EtfFloat::try_from(f).map_err(|_| {
+                            CoreDecodeError::WrongType {
+                                expected: "finite float",
+                                actual: "non-finite float",
+                            }
+                        })?;
+                        vals.push(erly_etf::Term::Float(ef));
+                        continue;
+                    }
+                    if let Some(view) = read_bigint_view(dec.read, bw) {
+                        let mut le = Vec::with_capacity(view.limb_count() * 8);
+                        for limb in view.limbs() {
+                            le.extend_from_slice(&limb.to_le_bytes());
+                        }
+                        let used = le.iter().rposition(|&b| b != 0).map_or(1, |idx| idx + 1);
+                        le.truncate(used);
+                        let sign = if view.is_negative {
+                            erly_etf::Sign::Negative
+                        } else {
+                            erly_etf::Sign::Positive
+                        };
+                        vals.push(erly_etf::Term::BigInt(erly_etf::BigInt {
+                            sign,
+                            digits: le,
+                        }));
+                        continue;
+                    }
+                    if let Some(bin_view) = read_binary(dec.read, bw) {
+                        vals.push(erly_etf::Term::Binary(bin_view.as_slice().to_vec()));
+                        continue;
+                    }
+                    if (raw.0 & TAG_MASK) == TAG_BOXED {
+                        let slice = dec.read.space_slice(raw.0);
+                        let idx = raw.ptr_index();
+                        let tail = slice.get(idx..).ok_or(CoreDecodeError::WrongType {
+                            expected: "term",
+                            actual: "out-of-bounds boxed pointer",
+                        })?;
+                        let hdr = tail
+                            .first()
+                            .ok_or(CoreDecodeError::WrongType {
+                                expected: "term",
+                                actual: "empty boxed pointer",
+                            })?
+                            .0;
+                        match hdr & HDR_SUBTAG_MASK {
+                            HDR_SUB_BIN => {
+                                let bt = decode_sub_bin_bitstring(dec.read, tail).ok_or(
+                                    CoreDecodeError::WrongType {
+                                        expected: "bitstring",
+                                        actual: "corrupt sub-binary",
+                                    },
+                                )?;
+                                vals.push(bt);
+                                continue;
+                            }
+                            HDR_FLATMAP | HDR_HAMT_NODE => {
+                                let pairs = collect_map_pairs(dec.read, raw);
+                                if pairs.is_empty() {
+                                    vals.push(erly_etf::Term::Map(Vec::new()));
+                                } else {
+                                    work.push(EtfTermDecodeFrame::BuildMap(pairs.len()));
+                                    for &(k, v) in pairs.iter().rev() {
+                                        work.push(EtfTermDecodeFrame::Word(
+                                            BrandWord::from_raw_unchecked_brand(v),
+                                        ));
+                                        work.push(EtfTermDecodeFrame::Word(
+                                            BrandWord::from_raw_unchecked_brand(k),
+                                        ));
+                                    }
+                                }
+                                continue;
+                            }
+                            HDR_COLD_HANDLE => {
+                                let word1 = tail
+                                    .get(1)
+                                    .ok_or(CoreDecodeError::WrongType {
+                                        expected: "reference",
+                                        actual: "truncated cold handle",
+                                    })?
+                                    .0;
+                                let (local_node, creation) = dec.effective_local_node();
+                                let numbers = local_ref_wire_numbers(hdr, word1);
+                                let r = ErlyRef::new(local_node.clone(), creation, &numbers)
+                                    .map_err(|_| CoreDecodeError::WrongType {
+                                        expected: "reference",
+                                        actual: "invalid cold handle ref",
+                                    })?;
+                                vals.push(erly_etf::Term::Reference(r));
+                                continue;
+                            }
+                            HDR_EXTERNAL_ID => {
+                                let kind = HeaderWord(hdr).flags() & 0b11;
+                                match kind {
+                                    0 => vals
+                                        .push(erly_etf::Term::Pid(ErlyPid::decode_beam(dec, bw)?)),
+                                    1 => vals.push(erly_etf::Term::Port(ErlyPort::decode_beam(
+                                        dec, bw,
+                                    )?)),
+                                    2 => vals.push(erly_etf::Term::Reference(
+                                        ErlyRef::decode_beam(dec, bw)?,
+                                    )),
+                                    _ => {
+                                        return Err(CoreDecodeError::WrongType {
+                                            expected: "external identity",
+                                            actual: "unknown external identity subkind",
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+                            HDR_NATIVE_REC => {
+                                let len = RawWord::header_payload(hdr);
+                                let is_exported = RawWord::native_rec_is_exported(hdr);
+                                let packed = tail
+                                    .get(1)
+                                    .ok_or(CoreDecodeError::WrongType {
+                                        expected: "native record",
+                                        actual: "truncated native record",
+                                    })?
+                                    .0;
+                                let m_atom = resolve_erly_atom(
+                                    dec.atoms,
+                                    RawWord::atom((packed >> 32) as u32),
+                                )
+                                .map_err(|_| {
+                                    CoreDecodeError::WrongType {
+                                        expected: "record module atom",
+                                        actual: "unknown atom",
+                                    }
+                                })?;
+                                let n_atom =
+                                    resolve_erly_atom(dec.atoms, RawWord::atom(packed as u32))
+                                        .map_err(|_| CoreDecodeError::WrongType {
+                                            expected: "record name atom",
+                                            actual: "unknown atom",
+                                        })?;
+                                let kt_w = *tail.get(2).ok_or(CoreDecodeError::WrongType {
+                                    expected: "record key tuple",
+                                    actual: "truncated native record",
+                                })?;
+                                let rec_vals =
+                                    tail.get(3..3 + len).ok_or(CoreDecodeError::WrongType {
+                                        expected: "record fields",
+                                        actual: "truncated native record",
+                                    })?;
+                                let mut field_names = Vec::with_capacity(len);
+                                if len > 0 {
+                                    let kt_bw = BrandWord::from_raw_unchecked_brand(kt_w);
+                                    for idx1 in 1..=len {
+                                        let kw = dec.read.tuple_element_1based(kt_bw, idx1).ok_or(
+                                            CoreDecodeError::WrongType {
+                                                expected: "record field atom",
+                                                actual: "truncated key tuple",
+                                            },
+                                        )?;
+                                        field_names.push(Atom::decode_beam(dec, kw)?);
+                                    }
+                                }
+                                work.push(EtfTermDecodeFrame::BuildNativeRecord {
+                                    module: m_atom,
+                                    name: n_atom,
+                                    is_exported,
+                                    field_names,
+                                });
+                                for &rv in rec_vals.iter().rev() {
+                                    work.push(EtfTermDecodeFrame::Word(
+                                        BrandWord::from_raw_unchecked_brand(rv),
+                                    ));
+                                }
+                                continue;
+                            }
+                            HDR_CLOSURE => {
+                                let flags = ((hdr >> 7) & 0xFF) as u8;
+                                let payload = RawWord::header_payload(hdr);
+                                let packed = tail
+                                    .get(1)
+                                    .ok_or(CoreDecodeError::WrongType {
+                                        expected: "fun",
+                                        actual: "truncated closure",
+                                    })?
+                                    .0;
+                                if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+                                    let arity_w =
+                                        tail.get(2).ok_or(CoreDecodeError::WrongType {
+                                            expected: "export arity",
+                                            actual: "truncated export closure",
+                                        })?;
+                                    let arity = arity_w
+                                        .as_small()
+                                        .and_then(|v| u8::try_from(v).ok())
+                                        .ok_or(CoreDecodeError::WrongType {
+                                            expected: "u8 export arity",
+                                            actual: "out-of-range export arity",
+                                        })?;
+                                    let m_atom = resolve_erly_atom(
+                                        dec.atoms,
+                                        RawWord::atom((packed >> 32) as u32),
+                                    )
+                                    .map_err(|_| CoreDecodeError::WrongType {
+                                        expected: "export module atom",
+                                        actual: "unknown atom",
+                                    })?;
+                                    let f_atom =
+                                        resolve_erly_atom(dec.atoms, RawWord::atom(packed as u32))
+                                            .map_err(|_| CoreDecodeError::WrongType {
+                                                expected: "export function atom",
+                                                actual: "unknown atom",
+                                            })?;
+                                    vals.push(erly_etf::Term::Export(erly_etf::Export {
+                                        module: m_atom,
+                                        function: f_atom,
+                                        arity,
+                                    }));
+                                    continue;
+                                } else if (flags & CLOSURE_FLAG_NATIVE_FUN) != 0 && payload == 1 {
+                                    let m_atom = resolve_erly_atom(
+                                        dec.atoms,
+                                        RawWord::atom((packed >> 32) as u32),
+                                    )
+                                    .map_err(|_| CoreDecodeError::WrongType {
+                                        expected: "fun module atom",
+                                        actual: "unknown atom",
+                                    })?;
+                                    let arity = (packed & 0xFF) as u8;
+                                    let fv = *tail.get(2).ok_or(CoreDecodeError::WrongType {
+                                        expected: "native fun handle",
+                                        actual: "truncated native fun",
+                                    })?;
+                                    let (local_node, creation) = dec.effective_local_node();
+                                    let pid = ErlyPid::new(local_node.clone(), 1, 0, creation);
+                                    work.push(EtfTermDecodeFrame::BuildNewFun {
+                                        arity,
+                                        uniq: NATIVE_FUN_WIRE_MAGIC,
+                                        index: 0,
+                                        module: m_atom,
+                                        old_index: i32::from(arity),
+                                        old_uniq: 0,
+                                        pid,
+                                        num_free: 1,
+                                    });
+                                    work.push(EtfTermDecodeFrame::Word(
+                                        BrandWord::from_raw_unchecked_brand(fv),
+                                    ));
+                                    continue;
+                                } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 && payload >= 4 {
+                                    let env_len = payload - 4;
+                                    let index = (packed >> 32) as u32;
+                                    let m_atom =
+                                        resolve_erly_atom(dec.atoms, RawWord::atom(packed as u32))
+                                            .map_err(|_| CoreDecodeError::WrongType {
+                                                expected: "fun module atom",
+                                                actual: "unknown atom",
+                                            })?;
+                                    let meta0 = tail.get(2).and_then(|w| w.as_small()).ok_or(
+                                        CoreDecodeError::WrongType {
+                                            expected: "wire fun metadata",
+                                            actual: "corrupt wire fun",
+                                        },
+                                    )?;
+                                    let arity = ((meta0 >> 32) & 0xFF) as u8;
+                                    let old_index = (meta0 as u32) as i32;
+                                    let old_uniq = tail.get(3).and_then(|w| w.as_small()).ok_or(
+                                        CoreDecodeError::WrongType {
+                                            expected: "wire fun old_uniq",
+                                            actual: "corrupt wire fun",
+                                        },
+                                    )? as i32;
+                                    let uniq_w = BrandWord::from_raw_unchecked_brand(
+                                        *tail.get(4).ok_or(CoreDecodeError::WrongType {
+                                            expected: "wire fun uniq",
+                                            actual: "truncated wire fun",
+                                        })?,
+                                    );
+                                    let uniq_view = read_binary(dec.read, uniq_w).ok_or(
+                                        CoreDecodeError::WrongType {
+                                            expected: "16-byte fun uniq",
+                                            actual: "non-binary fun uniq",
+                                        },
+                                    )?;
+                                    let uniq: [u8; 16] =
+                                        uniq_view.as_slice().try_into().map_err(|_| {
+                                            CoreDecodeError::WrongType {
+                                                expected: "16-byte fun uniq",
+                                                actual: "wrong uniq length",
+                                            }
+                                        })?;
+                                    let creator_bw = BrandWord::from_raw_unchecked_brand(
+                                        *tail.get(5).ok_or(CoreDecodeError::WrongType {
+                                            expected: "fun creator pid",
+                                            actual: "truncated wire fun",
+                                        })?,
+                                    );
+                                    let pid = ErlyPid::decode_beam(dec, creator_bw)?;
+                                    let fvs = tail.get(6..6 + env_len).ok_or(
+                                        CoreDecodeError::WrongType {
+                                            expected: "fun free_vars",
+                                            actual: "truncated wire fun",
+                                        },
+                                    )?;
+                                    work.push(EtfTermDecodeFrame::BuildNewFun {
+                                        arity,
+                                        uniq,
+                                        index,
+                                        module: m_atom,
+                                        old_index,
+                                        old_uniq,
+                                        pid,
+                                        num_free: env_len,
+                                    });
+                                    for &fv in fvs.iter().rev() {
+                                        work.push(EtfTermDecodeFrame::Word(
+                                            BrandWord::from_raw_unchecked_brand(fv),
+                                        ));
+                                    }
+                                    continue;
+                                } else {
+                                    return Err(CoreDecodeError::WrongType {
+                                        expected: "externalizable ETF term",
+                                        actual: "local compiled fun",
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                        if let Ok(r) = ErlyRef::decode_beam(dec, bw) {
+                            vals.push(erly_etf::Term::Reference(r));
+                            continue;
+                        }
+                    }
+                    return Err(CoreDecodeError::WrongType {
+                        expected: "ETF term",
+                        actual: describe_word_kind(dec.read, bw),
+                    });
+                }
+                EtfTermDecodeFrame::BuildTuple(arity) => {
+                    let start = vals.len() - arity;
+                    let elems = vals.drain(start..).collect();
+                    vals.push(erly_etf::Term::Tuple(elems));
+                }
+                EtfTermDecodeFrame::BuildList(len) => {
+                    let tail = vals.pop().ok_or(CoreDecodeError::WrongType {
+                        expected: "list tail",
+                        actual: "empty decode stack",
+                    })?;
+                    let start = vals.len() - len;
+                    let elements = vals.drain(start..).collect();
+                    vals.push(erly_etf::Term::List {
+                        elements,
+                        tail: Box::new(tail),
+                    });
+                }
+                EtfTermDecodeFrame::BuildMap(pair_count) => {
+                    let start = vals.len() - pair_count * 2;
+                    let mut iter = vals.drain(start..);
+                    let mut pairs = Vec::with_capacity(pair_count);
+                    while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+                        pairs.push((k, v));
+                    }
+                    drop(iter);
+                    vals.push(erly_etf::Term::Map(pairs));
+                }
+                EtfTermDecodeFrame::BuildNativeRecord {
+                    module,
+                    name,
+                    is_exported,
+                    field_names,
+                } => {
+                    let start = vals.len() - field_names.len();
+                    let field_vals = vals.drain(start..);
+                    let fields = field_names.into_iter().zip(field_vals).collect();
+                    vals.push(erly_etf::Term::native_record(erly_etf::NativeRecord {
+                        module,
+                        name,
+                        is_exported,
+                        fields,
+                    }));
+                }
+                EtfTermDecodeFrame::BuildNewFun {
+                    arity,
+                    uniq,
+                    index,
+                    module,
+                    old_index,
+                    old_uniq,
+                    pid,
+                    num_free,
+                } => {
+                    let start = vals.len() - num_free;
+                    let free_vars = vals.drain(start..).collect();
+                    vals.push(erly_etf::Term::new_fun(erly_etf::NewFun {
+                        size: 0,
+                        arity,
+                        uniq,
+                        index,
+                        module,
+                        old_index,
+                        old_uniq,
+                        pid,
+                        free_vars,
+                    }));
+                }
+            }
+        }
+
+        vals.pop().ok_or(CoreDecodeError::WrongType {
+            expected: "ETF term",
+            actual: "empty decode stack",
+        })
+    }
+}
+
 /// Process-independent detached BEAM term (`Send + Sync + Clone`), retaining any
 /// off-heap binaries, resources, closures, and VM identity tables needed for
 /// zero-AST re-injection or deferred typed decoding.
@@ -3280,10 +4647,7 @@ fn copy_turn_read_to_slab(
         }
     }
 
-    owner
-        .with_heap_mut(|h| DetachedTermSlab::from_heap(h, dst_root).ok())
-        .and_then(|(opt, _)| opt)
-        .ok_or(CoreEncodeError::SystemLimit)
+    owner_into_detached_slab(owner, dst_root)
 }
 
 /// Copies a decoded term into its own atom table and the codec's node table.
@@ -3351,7 +4715,7 @@ impl BeamEncode for OwnedTerm {
             .inner
             .atoms
             .as_deref()
-            .filter(|_| self.inner.off_vm_atoms);
+            .filter(|own| !core::ptr::eq(*own, sink.atoms()));
         if atoms.is_none() && nodes.is_none() {
             return sink.write_detached_slab(&self.inner.slab);
         }
@@ -3887,6 +5251,7 @@ impl_inspect_via_encode!(
     CorePid,
     RawWord,
     OwnedTerm,
+    erly_etf::Term,
 );
 
 impl<T: Inspect> Inspect for Option<T> {

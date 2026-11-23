@@ -48,11 +48,13 @@ mod render;
 mod view;
 
 pub use budget::{Limits, MapLookupBudget, ProjectionBudget};
+#[doc(hidden)]
 pub use dispatch::{core_liveview_handle_event_probe, lookup_core_liveview_bif};
 pub use dreamvm_liveview_macro::{Assigns, LiveEvent, heex, heex_svg};
+pub use field::{Field, Value};
+#[doc(hidden)]
 pub use field::{
-    Field, Value, enum_field, enum_record, enum_tag, read_atom_field, read_named_field,
-    write_named_field,
+    enum_field, enum_record, enum_tag, read_atom_field, read_named_field, write_named_field,
 };
 pub use html::{
     InternalRoute, SvgNumber, Translate, ViewBox, attribute_boolean, attribute_number,
@@ -60,9 +62,11 @@ pub use html::{
 };
 #[doc(hidden)]
 pub use inventory;
+#[doc(hidden)]
+pub use render::project_slot;
 pub use render::{
     Component, ComponentAssigns, ContentContext, Dynamic, KeyedRows, RenderField, RowKey, Slot,
-    Template, project_slot, render_content, render_text,
+    Template, render_content, render_text,
 };
 pub use view::*;
 
@@ -656,6 +660,7 @@ pub trait LiveEvent: Field {
 ///
 /// # Errors
 /// Returns [`ViewError::InvalidField`] if a recognized unit variant was encoded as a tuple, or a source failure.
+#[doc(hidden)]
 pub fn enum_unit(v: &MapValueRef<'_>, b: &ProjectionBudget) -> Result<(), ViewError> {
     let _ = b;
     if v.as_atom()?.is_some() {

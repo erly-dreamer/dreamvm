@@ -1845,6 +1845,7 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-nif-derive",
  "dreamvm-resources",
+ "erly-etf",
  "erly-symbols",
  "inventory",
  "num-bigint",

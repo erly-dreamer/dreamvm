@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
+use dreamvm_nif::imports::ImportArgPack;
 
 use crate::handle::{FiberApplyError, FiberCallError, FiberDest, FiberSendError, ReplyTo};
 
@@ -100,8 +101,8 @@ pub enum FiberDesire {
         module: String,
         /// Target function name.
         function: String,
-        /// Encoded argument slabs.
-        args: Vec<DetachedTermSlab>,
+        /// Packed argument bundle.
+        args: ImportArgPack,
         /// Whether BEAM exceptions return as `Err(FiberApplyError::Caught)` rather than exiting.
         catch_exceptions: bool,
     },
@@ -111,8 +112,8 @@ pub enum FiberDesire {
         module: String,
         /// Target function name.
         function: String,
-        /// Encoded argument slabs.
-        args: Vec<DetachedTermSlab>,
+        /// Packed argument bundle.
+        args: ImportArgPack,
         /// Bounded execution timeout.
         timeout: Duration,
     },

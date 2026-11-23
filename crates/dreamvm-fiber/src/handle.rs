@@ -18,8 +18,9 @@ use dreamvm_nif::core_codec::{
     TurnDecoder, encode_to_detached_slab_with_node,
 };
 use dreamvm_nif::imports::{
-    BeamImportRegistration, FiberImportHost, FiberProcessImportHost, ImportArgumentEncoder,
-    ImportError, ImportReply, PrepareProcessImportHost, encode_arg_with_vm_tables,
+    BeamImportRegistration, FiberImportHost, FiberProcessImportHost, ImportArgBuilder,
+    ImportArgPack, ImportArgumentEncoder, ImportError, ImportReply, PrepareProcessImportHost,
+    encode_arg_with_vm_tables,
 };
 use dreamvm_nif::{BeamException, ExceptionClass, Request};
 use dreamvm_resources::core_resource::CoreResourceOwner;
@@ -1426,10 +1427,7 @@ impl<'y> Fiber<'y> {
             return Err(FiberApplyError::BeamUnavailable);
         }
         check_function_names(module, function)?;
-        let mut encoded = Vec::with_capacity(args.len());
-        for arg in args {
-            encoded.push(self.encode_slab(arg).map_err(FiberApplyError::Encode)?);
-        }
+        let encoded = self.pack_apply_args(args)?;
         match self.park(FiberDesire::ApplyBeam {
             module: module.to_owned(),
             function: function.to_owned(),
@@ -1442,6 +1440,27 @@ impl<'y> Fiber<'y> {
             FiberResume::ApplyResult(Err(err)) => Err(err),
             _ => unwind_cancelled(),
         }
+    }
+
+    fn pack_apply_args<A: BeamEncode>(&self, args: &[A]) -> Result<ImportArgPack, FiberApplyError> {
+        let mut builder = ImportArgBuilder::new(
+            args.len(),
+            &self.host.atoms,
+            Some(&self.host.resources),
+            Some(&self.host.nodes),
+            &self.host.local_node,
+            self.host.creation(),
+        );
+        for arg in args {
+            builder.push(arg).map_err(|err| match err {
+                ImportError::Encode(e) => FiberApplyError::Encode(e),
+                _ => FiberApplyError::BeamUnavailable,
+            })?;
+        }
+        builder.finish().map_err(|err| match err {
+            ImportError::Encode(e) => FiberApplyError::Encode(e),
+            _ => FiberApplyError::BeamUnavailable,
+        })
     }
 
     /// Calls `M:F(Args)` as this fiber, catching BEAM exceptions.
@@ -1466,10 +1485,7 @@ impl<'y> Fiber<'y> {
             return Err(FiberApplyError::BeamUnavailable);
         }
         check_function_names(module, function)?;
-        let mut encoded = Vec::with_capacity(args.len());
-        for arg in args {
-            encoded.push(self.encode_slab(arg).map_err(FiberApplyError::Encode)?);
-        }
+        let encoded = self.pack_apply_args(args)?;
         match self.park(FiberDesire::ApplyBeam {
             module: module.to_owned(),
             function: function.to_owned(),
@@ -1504,10 +1520,7 @@ impl<'y> Fiber<'y> {
             return Err(FiberApplyError::BeamUnavailable);
         }
         check_function_names(module, function)?;
-        let mut encoded = Vec::with_capacity(args.len());
-        for arg in args {
-            encoded.push(self.encode_slab(arg).map_err(FiberApplyError::Encode)?);
-        }
+        let encoded = self.pack_apply_args(args)?;
         match self.park(FiberDesire::EvalIsolated {
             module: module.to_owned(),
             function: function.to_owned(),
@@ -1685,22 +1698,7 @@ impl<'y> Fiber<'y> {
                 arity: 0,
             },
             FiberApplyError::Caught { class, reason } => {
-                let reason_atom = reason.as_atom().map(|atom| atom.as_str().to_owned());
-                if class == ExceptionClass::Error && reason_atom.as_deref() == Some("undef") {
-                    return ImportError::Raised(BeamException {
-                        class,
-                        reason: "undef".to_owned(),
-                        reason_atom,
-                    });
-                }
-                let reason = reason_atom
-                    .clone()
-                    .unwrap_or_else(|| "exception".to_owned());
-                ImportError::Raised(BeamException {
-                    class,
-                    reason,
-                    reason_atom,
-                })
+                ImportError::Raised(BeamException::new(class, reason))
             }
             FiberApplyError::Encode(e) => ImportError::Encode(e),
             FiberApplyError::Decode(e) => ImportError::Decode(e),
@@ -1720,6 +1718,17 @@ impl<'y> Fiber<'y> {
 }
 
 impl ImportArgumentEncoder for Fiber<'_> {
+    fn begin_import_args(&self, arity: usize) -> Result<ImportArgBuilder<'_>, ImportError> {
+        Ok(ImportArgBuilder::new(
+            arity,
+            &self.host.atoms,
+            Some(&self.host.resources),
+            Some(self.host.nodes.as_ref()),
+            &self.host.local_node,
+            self.host.creation(),
+        ))
+    }
+
     fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
         encode_arg_with_vm_tables(
             value,
@@ -1736,7 +1745,7 @@ impl FiberImportHost for Fiber<'_> {
     fn invoke_import_fiber(
         &mut self,
         registration: &'static BeamImportRegistration,
-        args: Vec<DetachedTermSlab>,
+        args: ImportArgPack,
         timeout: Duration,
     ) -> Result<ImportReply, ImportError> {
         if !self.host.beam_enabled {
@@ -1778,7 +1787,7 @@ impl FiberProcessImportHost for Fiber<'_> {
     fn invoke_process_import(
         &mut self,
         registration: &'static BeamImportRegistration,
-        args: Vec<DetachedTermSlab>,
+        args: ImportArgPack,
     ) -> Result<ImportReply, ImportError> {
         if !self.host.beam_enabled {
             return Err(ImportError::Unavailable);

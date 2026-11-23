@@ -1441,13 +1441,14 @@ fn process_import_wrapper(
             }
         })
         .collect();
+    let arity = arguments.len();
     let declarations: Vec<_> = arguments.iter().map(|arg| quote!(#arg)).collect();
     let patterns: Vec<_> = arguments.iter().map(|arg| &arg.pat).collect();
-    let encode_steps: Vec<_> = patterns
+    let push_steps: Vec<_> = patterns
         .iter()
         .map(|pat| {
             quote! {
-                dreamvm_nif::imports::ImportArgumentEncoder::encode_import_arg(&*host, &#pat)?
+                __pack.push(&#pat)?;
             }
         })
         .collect();
@@ -1458,9 +1459,11 @@ fn process_import_wrapper(
         #visibility fn #prepare_name<__H: dreamvm_nif::imports::PrepareProcessImportHost>(
             host: &mut __H, #(#declarations),*
         ) -> ::core::result::Result<dreamvm_nif::imports::ProcessImport<#result>, dreamvm_nif::ImportError> {
-            let __args = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
+            let __args = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
                 dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
-                ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+                let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity)?;
+                #(#push_steps)*
+                __pack.finish()
             })();
             #drop_steps
             let __args = __args?;
@@ -1472,9 +1475,11 @@ fn process_import_wrapper(
         #visibility fn #name<'__process, __H: dreamvm_nif::imports::AsyncProcessImportHost>(
             host: &'__process mut __H, #(#declarations),*
         ) -> impl ::core::future::Future<Output = ::core::result::Result<#result, dreamvm_nif::ImportError>> + Send + '__process + use<'__process, __H> {
-            let __prepared = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
+            let __prepared = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
                 dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
-                ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+                let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity)?;
+                #(#push_steps)*
+                __pack.finish()
             })();
             #drop_steps
             async move {
@@ -1491,9 +1496,11 @@ fn process_import_wrapper(
         #visibility fn #blocking_name<__H: dreamvm_nif::imports::BlockingProcessImportHost>(
             host: &mut __H, #(#declarations),*
         ) -> ::core::result::Result<#result, dreamvm_nif::ImportError> {
-            let __args = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
+            let __args = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
                 dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
-                ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+                let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity)?;
+                #(#push_steps)*
+                __pack.finish()
             })();
             #drop_steps
             let __args = __args?;
@@ -1509,9 +1516,11 @@ fn process_import_wrapper(
         #visibility fn #fiber_name<__H: dreamvm_nif::imports::FiberProcessImportHost>(
             host: &mut __H, #(#declarations),*
         ) -> ::core::result::Result<#result, dreamvm_nif::ImportError> {
-            let __args = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
+            let __args = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
                 dreamvm_nif::imports::PrepareProcessImportHost::check_process_import_available(&*host)?;
-                ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+                let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity)?;
+                #(#push_steps)*
+                __pack.finish()
             })();
             #drop_steps
             let __args = __args?;
@@ -1619,7 +1628,8 @@ fn expand_beam_module(
         for arg in &args {
             reject_ambiguous_byte_list(&arg.ty, "typed import argument", "encodes")?;
         }
-        let arity = args.len() as u32;
+        let arity_usize = args.len();
+        let arity = arity_usize as u32;
 
         let arg_decls: Vec<_> = args
             .iter()
@@ -1629,12 +1639,12 @@ fn expand_beam_module(
                 quote!( #pat: #ty )
             })
             .collect();
-        let encode_steps: Vec<_> = args
+        let push_steps: Vec<_> = args
             .iter()
             .map(|pt| {
                 let pat = &pt.pat;
                 quote! {
-                    dreamvm_nif::imports::ImportArgumentEncoder::encode_import_arg(&*host, &#pat)?
+                    __pack.push(&#pat)?;
                 }
             })
             .collect();
@@ -1674,8 +1684,10 @@ fn expand_beam_module(
                     #(#arg_decls,)*
                     __timeout: ::core::time::Duration,
                 ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
-                        ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+                    let __args = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
+                        let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity_usize)?;
+                        #(#push_steps)*
+                        __pack.finish()
                     })();
                     #drop_steps
                     let __args = __args?;
@@ -1694,8 +1706,10 @@ fn expand_beam_module(
                     #(#blocking_arg_decls,)*
                     __timeout: ::core::time::Duration,
                 ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
-                        ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+                    let __args = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
+                        let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity_usize)?;
+                        #(#push_steps)*
+                        __pack.finish()
                     })();
                     #drop_steps
                     let __args = __args?;
@@ -1714,8 +1728,10 @@ fn expand_beam_module(
                     #(#fiber_arg_decls,)*
                     __timeout: ::core::time::Duration,
                 ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args = (|| -> ::core::result::Result<::std::vec::Vec<_>, dreamvm_nif::ImportError> {
-                        ::core::result::Result::Ok(::std::vec![ #(#encode_steps),* ])
+                    let __args = (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
+                        let mut __pack = dreamvm_nif::imports::ImportArgumentEncoder::begin_import_args(&*host, #arity_usize)?;
+                        #(#push_steps)*
+                        __pack.finish()
                     })();
                     #drop_steps
                     let __args = __args?;

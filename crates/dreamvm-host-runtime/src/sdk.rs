@@ -38,8 +38,9 @@ use dreamvm_nif::core_codec::{
 };
 use dreamvm_nif::imports::{
     AsyncImportHost, AsyncProcessImportHost, BeamImportRegistration, BlockingImportHost,
-    BlockingProcessImportHost, ImportArgumentEncoder, ImportError, ImportReply,
-    PrepareProcessImportHost, ProcessImport, decode_import_reply, encode_arg_with_vm_tables,
+    BlockingProcessImportHost, ImportArgBuilder, ImportArgPack, ImportArgumentEncoder, ImportError,
+    ImportReply, PrepareProcessImportHost, ProcessImport, decode_import_reply,
+    encode_arg_with_vm_tables,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwner};
 use dreamvm_resources::env_store::EnvStore;
@@ -1904,8 +1905,12 @@ pub enum TypedCallReply<R, S: ?Sized> {
 ///
 /// Built by [`TypedCallReply::import`] and [`TypedAction::import`].
 pub struct TypedImport<S: ?Sized, Next> {
+    inner: Box<TypedImportInner<S, Next>>,
+}
+
+struct TypedImportInner<S: ?Sized, Next> {
     registration: &'static BeamImportRegistration,
-    arguments: Vec<DetachedTermSlab>,
+    arguments: ImportArgPack,
     resume: TypedResume<S, Next>,
 }
 
@@ -1921,10 +1926,12 @@ impl<S: ?Sized + 'static, Next: 'static> TypedImport<S, Next> {
     {
         let (registration, arguments) = import.into_parts();
         Self {
-            registration,
-            arguments,
-            resume: Box::new(move |service, reply, ctx| {
-                resume(service, reply.and_then(|r| decode_import_reply(&r)), ctx)
+            inner: Box::new(TypedImportInner {
+                registration,
+                arguments,
+                resume: Box::new(move |service, reply, ctx| {
+                    resume(service, reply.and_then(|r| decode_import_reply(&r)), ctx)
+                }),
             }),
         }
     }
@@ -1934,13 +1941,19 @@ impl<S: ?Sized + 'static, Next: 'static> TypedImport<S, Next> {
         self,
         map: impl FnOnce(Next, &mut ServiceContext<'_>) -> Mapped + Send + 'static,
     ) -> TypedImport<S, Mapped> {
-        let resume = self.resume;
+        let TypedImportInner {
+            registration,
+            arguments,
+            resume,
+        } = *self.inner;
         TypedImport {
-            registration: self.registration,
-            arguments: self.arguments,
-            resume: Box::new(move |service, reply, ctx| {
-                let next = resume(service, reply, ctx);
-                map(next, ctx)
+            inner: Box::new(TypedImportInner {
+                registration,
+                arguments,
+                resume: Box::new(move |service, reply, ctx| {
+                    let next = resume(service, reply, ctx);
+                    map(next, ctx)
+                }),
             }),
         }
     }
@@ -2062,9 +2075,16 @@ pub trait DispatchTypedCalls<S: TypedGenServer> {
     ) -> Option<CallDispatch<S>>;
 }
 
+enum PreparedCallReply {
+    /// `{Tag, Reply}` written directly onto one `RegionOwner` via `HeapMutSink`.
+    Envelope(DetachedTerm),
+    /// Bare `Reply` when `ServiceContext::take_reply_to` consumed `current_from`.
+    Bare(DetachedTerm),
+}
+
 /// What one dispatched typed call produced.
 pub struct CallDispatch<S: ?Sized> {
-    reply: Option<DetachedTermSlab>,
+    reply: Option<PreparedCallReply>,
     stop: Option<OwnedTerm>,
     hibernate: bool,
     timeout: Option<Duration>,
@@ -2073,21 +2093,25 @@ pub struct CallDispatch<S: ?Sized> {
 }
 
 impl<S: ?Sized + 'static> CallDispatch<S> {
-    /// Encodes `reply`'s reply value; `None` when it does not encode.
+    /// Encodes `reply`'s reply value directly onto a `RegionOwner`; `None` when it does not encode.
     fn from_reply<R: BeamEncode + 'static>(
         reply: TypedCallReply<R, S>,
         n: &crate::homes::CoreNodeInner,
+        to: Option<&ReplyTo>,
     ) -> Option<Self> {
-        let encode = |value: &R| {
-            encode_to_detached_slab_with_node(
-                value,
-                Arc::clone(&n.atoms),
-                Some(Arc::clone(&n.resources)),
-                Some(&n.nodes),
-                &n.node_atom,
-                n.creation(),
-            )
-            .ok()
+        let encode = |value: &R| -> Option<PreparedCallReply> {
+            let mut temp = RegionOwner::with_capacity(32, 8);
+            let reply_w = n.encode_on(value, &mut temp).ok()?;
+            if let Some(to) = to {
+                let tag_w = to.tag.materialize_into(&mut temp);
+                Some(PreparedCallReply::Envelope(reply_message(
+                    &mut temp, tag_w, reply_w,
+                )))
+            } else {
+                Some(PreparedCallReply::Bare(DetachedTerm::from_owner(
+                    &mut temp, reply_w,
+                )))
+            }
         };
         let mut dispatch = Self {
             reply: None,
@@ -2115,7 +2139,7 @@ impl<S: ?Sized + 'static> CallDispatch<S> {
             TypedCallReply::Stop { reason, .. } => dispatch.stop = Some(reason),
             TypedCallReply::Import(import) => {
                 dispatch.import = Some(import.map(|next, ctx: &mut ServiceContext<'_>| {
-                    Self::from_reply(next, &ctx.node.core.inner)
+                    Self::from_reply(next, &ctx.node.core.inner, ctx.current_from.as_ref())
                 }));
             }
         }
@@ -2137,7 +2161,7 @@ where
     ) -> Option<CallDispatch<S>> {
         let req = R::decode_beam(dec, req_bw).ok()?;
         let reply = <S as HandleCall<R>>::handle_call(service, req, ctx);
-        CallDispatch::from_reply(reply, &ctx.node.core.inner)
+        CallDispatch::from_reply(reply, &ctx.node.core.inner, ctx.current_from.as_ref())
     }
 }
 
@@ -2412,7 +2436,7 @@ struct TurnResult<S> {
     /// `(tag ref id, client, {Tag, Reply})` for a call reply.
     reply: Option<(Option<u64>, RawWord, DetachedTerm)>,
     /// An import to run first, with its arguments.
-    import: Option<(PendingTypedImport<S>, Vec<DetachedTermSlab>)>,
+    import: Option<(PendingTypedImport<S>, ImportArgPack)>,
 }
 
 impl<S> TurnResult<S> {
@@ -2434,12 +2458,17 @@ impl<S> TurnResult<S> {
             TypedAction::Timeout { after } => self.timeout = Some(after),
             TypedAction::Stop { reason, .. } => self.stop = Some(reason),
             TypedAction::Import(import) => {
+                let TypedImportInner {
+                    registration,
+                    arguments,
+                    resume,
+                } = *import.inner;
                 self.import = Some((
                     PendingTypedImport {
-                        registration: import.registration,
-                        resume: PendingResume::Action(import.resume),
+                        registration,
+                        resume: PendingResume::Action(resume),
                     },
-                    import.arguments,
+                    arguments,
                 ));
             }
         }
@@ -2450,22 +2479,24 @@ impl<S> TurnResult<S> {
         &mut self,
         dispatched: CallDispatch<S>,
         reply_to: Option<ReplyTo>,
-        reply: impl FnOnce(DetachedTermSlab) -> Option<(Option<u64>, RawWord, DetachedTerm)>,
+        reply: impl FnOnce(PreparedCallReply) -> Option<(Option<u64>, RawWord, DetachedTerm)>,
     ) {
         self.hibernate = dispatched.hibernate;
         self.timeout = dispatched.timeout;
         self.stop = dispatched.stop;
         self.reply = dispatched.reply.and_then(reply);
         if let Some(import) = dispatched.import {
+            let TypedImportInner {
+                registration,
+                arguments,
+                resume,
+            } = *import.inner;
             self.import = Some((
                 PendingTypedImport {
-                    registration: import.registration,
-                    resume: PendingResume::Call {
-                        reply_to,
-                        resume: import.resume,
-                    },
+                    registration,
+                    resume: PendingResume::Call { reply_to, resume },
                 },
-                import.arguments,
+                arguments,
             ));
         }
     }
@@ -2882,12 +2913,9 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         };
 
         let n = &self.node.core.inner;
-        let atom_alias = n.atoms.with_read_slice(|s| {
-            s.iter()
-                .enumerate()
-                .skip(1)
-                .find_map(|(i, v)| (v == "alias").then_some(i as u32))
-        });
+        static ATOM_ALIAS_KEY: dreamvm_nif::core_codec::CachedAtomKey =
+            dreamvm_nif::core_codec::CachedAtomKey::new("alias");
+        let atom_alias = ATOM_ALIAS_KEY.lookup_existing(&n.atoms, 0);
 
         enum TurnEvent<S: ?Sized, C, I> {
             DispatchedCall {
@@ -2927,7 +2955,8 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 let dec = TurnDecoder::new(read, &n.atoms, &scratch)
                     .with_local_node(&n.node_atom, n.creation())
                     .with_shared_cold_table(&n.resources)
-                    .with_node_table(&n.nodes);
+                    .with_node_table(&n.nodes)
+                    .with_vm_arcs(&n.atoms, Some(&n.resources), Some(&n.nodes));
 
                 if msg.tag() == TAG_TUPLE {
                     let s = read.space_slice(msg.0);
@@ -3034,15 +3063,17 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 raw_tag,
                 dispatched,
                 reply_to,
-            } => result.absorb_call(*dispatched, reply_to, |slab| {
+            } => result.absorb_call(*dispatched, reply_to, |prepared| {
                 // The reply echoes the caller's exact tag; OTP's
                 // `gen:call` matches `{[alias | Mref], Reply}`, not `Mref`.
-                let reply_w = copy_slab_onto_owner(heap, &slab)?;
-                Some((
-                    tag_ref_id,
-                    client_raw,
-                    reply_message(heap, raw_tag, reply_w),
-                ))
+                let det = match prepared {
+                    PreparedCallReply::Envelope(det) => det,
+                    PreparedCallReply::Bare(bare) => {
+                        let reply_w = bare.materialize_into(heap);
+                        reply_message(heap, raw_tag, reply_w)
+                    }
+                };
+                Some((tag_ref_id, client_raw, det))
             }),
             TurnEvent::Cast(cmsg) => result.absorb(service.handle_cast(cmsg, &mut ctx)),
             TurnEvent::Info(imsg) => result.absorb(service.handle_info(imsg, &mut ctx)),
@@ -3103,13 +3134,9 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             import,
         } = result;
         if let Some((pending, arguments)) = import {
-            let mut args = Vec::with_capacity(arguments.len());
-            for slab in &arguments {
-                match copy_slab_onto_owner(heap, slab) {
-                    Some(word) => args.push(word),
-                    None => return ServiceTurnStep::stop_atom(n.atoms.intern("system_limit")),
-                }
-            }
+            let Some(args) = arguments.materialize_onto(heap) else {
+                return ServiceTurnStep::stop_atom(n.atoms.intern("system_limit"));
+            };
             let (mod_name, fun_name) = (pending.registration.module, pending.registration.function);
             self.import_handled = Some(handled.detach(heap));
             self.pending_import = Some(pending);
@@ -3295,15 +3322,23 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                 match dispatched {
                     Some(dispatched) => {
                         // The resumed reply echoes the tag the call arrived with.
+                        let is_bare = matches!(dispatched.reply, Some(PreparedCallReply::Bare(_)));
                         let route = reply_to.as_ref().map(|to| {
-                            let tag_w = to.tag.materialize_into(heap);
-                            (to.tag_ref_id, tag_w, reply_client(&inner, to))
+                            let client_raw = reply_client(&inner, to).unwrap_or(RawWord::nil());
+                            let bare_tag = is_bare.then(|| to.tag.materialize_into(heap));
+                            (to.tag_ref_id, client_raw, bare_tag)
                         });
-                        result.absorb_call(dispatched, reply_to, |slab| {
-                            let (tag_ref_id, tag_w, client) = route?;
-                            let reply_w = copy_slab_onto_owner(heap, &slab)?;
-                            let client_raw = client.unwrap_or(RawWord::nil());
-                            Some((tag_ref_id, client_raw, reply_message(heap, tag_w, reply_w)))
+                        result.absorb_call(dispatched, reply_to, |prepared| match prepared {
+                            PreparedCallReply::Envelope(det) => {
+                                let (tag_ref_id, client_raw, _) = route?;
+                                Some((tag_ref_id, client_raw, det))
+                            }
+                            PreparedCallReply::Bare(bare) => {
+                                let (tag_ref_id, client_raw, bare_tag) = route?;
+                                let tag_w = bare_tag?;
+                                let reply_w = bare.materialize_into(heap);
+                                Some((tag_ref_id, client_raw, reply_message(heap, tag_w, reply_w)))
+                            }
                         });
                     }
                     // The resumed reply did not encode, as an unknown call stops.
@@ -4445,25 +4480,25 @@ pub struct SupervisorChildCounts {
 enum SupCommand {
     StartChild {
         child: Child,
-        reply: mpsc::SyncSender<Result<ProcessHandle, SupervisorOperationError>>,
+        reply: tokio::sync::oneshot::Sender<Result<ProcessHandle, SupervisorOperationError>>,
     },
     TerminateChild {
         id: Atom,
-        reply: mpsc::SyncSender<Result<(), SupervisorOperationError>>,
+        reply: tokio::sync::oneshot::Sender<Result<(), SupervisorOperationError>>,
     },
     RestartChild {
         id: Atom,
-        reply: mpsc::SyncSender<Result<ProcessHandle, SupervisorOperationError>>,
+        reply: tokio::sync::oneshot::Sender<Result<ProcessHandle, SupervisorOperationError>>,
     },
     DeleteChild {
         id: Atom,
-        reply: mpsc::SyncSender<Result<(), SupervisorOperationError>>,
+        reply: tokio::sync::oneshot::Sender<Result<(), SupervisorOperationError>>,
     },
     WhichChildren {
-        reply: mpsc::SyncSender<Vec<SupervisorChild>>,
+        reply: tokio::sync::oneshot::Sender<Vec<SupervisorChild>>,
     },
     CountChildren {
-        reply: mpsc::SyncSender<SupervisorChildCounts>,
+        reply: tokio::sync::oneshot::Sender<SupervisorChildCounts>,
     },
     ShutdownTree {
         reply: mpsc::SyncSender<()>,
@@ -4502,19 +4537,36 @@ impl SupervisorHandle {
         &self.process
     }
 
-    fn send_cmd<T>(
+    fn enqueue_cmd<T>(
         &self,
-        make: impl FnOnce(mpsc::SyncSender<T>) -> SupCommand,
-    ) -> Result<T, SupervisorOperationError> {
+        make: impl FnOnce(tokio::sync::oneshot::Sender<T>) -> SupCommand,
+    ) -> Result<tokio::sync::oneshot::Receiver<T>, SupervisorOperationError> {
         if !self.process.is_alive() {
             return Err(SupervisorOperationError::SupervisorStopped);
         }
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = tokio::sync::oneshot::channel();
         self.cmd_tx
             .send(make(tx))
             .map_err(|_| SupervisorOperationError::SupervisorStopped)?;
         let _ = self.process.send_blocking(());
-        rx.recv()
+        Ok(rx)
+    }
+
+    fn send_cmd_blocking<T>(
+        &self,
+        make: impl FnOnce(tokio::sync::oneshot::Sender<T>) -> SupCommand,
+    ) -> Result<T, SupervisorOperationError> {
+        let rx = self.enqueue_cmd(make)?;
+        rx.blocking_recv()
+            .map_err(|_| SupervisorOperationError::SupervisorStopped)
+    }
+
+    async fn send_cmd_async<T>(
+        &self,
+        make: impl FnOnce(tokio::sync::oneshot::Sender<T>) -> SupCommand,
+    ) -> Result<T, SupervisorOperationError> {
+        let rx = self.enqueue_cmd(make)?;
+        rx.await
             .map_err(|_| SupervisorOperationError::SupervisorStopped)
     }
 
@@ -4527,7 +4579,9 @@ impl SupervisorHandle {
         &self,
         child: Child,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
-        crate::blocking::run(|| self.send_cmd(|reply| SupCommand::StartChild { child, reply })?)
+        crate::blocking::run(|| {
+            self.send_cmd_blocking(|reply| SupCommand::StartChild { child, reply })?
+        })
     }
 
     /// Async twin of [`Self::start_child_blocking`].
@@ -4539,10 +4593,8 @@ impl SupervisorHandle {
         &self,
         child: Child,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
-        let sup = self.clone();
-        tokio::task::spawn_blocking(move || sup.start_child_blocking(child))
-            .await
-            .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+        self.send_cmd_async(|reply| SupCommand::StartChild { child, reply })
+            .await?
     }
 
     /// Stops a running child while retaining its specification synchronously.
@@ -4551,7 +4603,9 @@ impl SupervisorHandle {
     ///
     /// Returns [`SupervisorOperationError`] if not found or supervisor stopped.
     pub fn terminate_child_blocking(&self, id: Atom) -> Result<(), SupervisorOperationError> {
-        crate::blocking::run(|| self.send_cmd(|reply| SupCommand::TerminateChild { id, reply })?)
+        crate::blocking::run(|| {
+            self.send_cmd_blocking(|reply| SupCommand::TerminateChild { id, reply })?
+        })
     }
 
     /// Async twin of [`Self::terminate_child_blocking`].
@@ -4560,10 +4614,8 @@ impl SupervisorHandle {
     ///
     /// Returns [`SupervisorOperationError`] if not found or supervisor stopped.
     pub async fn terminate_child(&self, id: Atom) -> Result<(), SupervisorOperationError> {
-        let sup = self.clone();
-        tokio::task::spawn_blocking(move || sup.terminate_child_blocking(id))
-            .await
-            .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+        self.send_cmd_async(|reply| SupCommand::TerminateChild { id, reply })
+            .await?
     }
 
     /// Restarts a stopped child specification synchronously.
@@ -4575,7 +4627,9 @@ impl SupervisorHandle {
         &self,
         id: Atom,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
-        crate::blocking::run(|| self.send_cmd(|reply| SupCommand::RestartChild { id, reply })?)
+        crate::blocking::run(|| {
+            self.send_cmd_blocking(|reply| SupCommand::RestartChild { id, reply })?
+        })
     }
 
     /// Async twin of [`Self::restart_child_blocking`].
@@ -4584,10 +4638,8 @@ impl SupervisorHandle {
     ///
     /// Returns [`SupervisorOperationError`] if not found, already running, or restart fails.
     pub async fn restart_child(&self, id: Atom) -> Result<ProcessHandle, SupervisorOperationError> {
-        let sup = self.clone();
-        tokio::task::spawn_blocking(move || sup.restart_child_blocking(id))
-            .await
-            .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+        self.send_cmd_async(|reply| SupCommand::RestartChild { id, reply })
+            .await?
     }
 
     /// Deletes a stopped child specification synchronously.
@@ -4596,7 +4648,9 @@ impl SupervisorHandle {
     ///
     /// Returns [`SupervisorOperationError`] if not found, still running, or supervisor stopped.
     pub fn delete_child_blocking(&self, id: Atom) -> Result<(), SupervisorOperationError> {
-        crate::blocking::run(|| self.send_cmd(|reply| SupCommand::DeleteChild { id, reply })?)
+        crate::blocking::run(|| {
+            self.send_cmd_blocking(|reply| SupCommand::DeleteChild { id, reply })?
+        })
     }
 
     /// Async twin of [`Self::delete_child_blocking`].
@@ -4605,10 +4659,8 @@ impl SupervisorHandle {
     ///
     /// Returns [`SupervisorOperationError`] if not found, still running, or supervisor stopped.
     pub async fn delete_child(&self, id: Atom) -> Result<(), SupervisorOperationError> {
-        let sup = self.clone();
-        tokio::task::spawn_blocking(move || sup.delete_child_blocking(id))
-            .await
-            .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+        self.send_cmd_async(|reply| SupCommand::DeleteChild { id, reply })
+            .await?
     }
 
     /// Lists all child entries synchronously, the most recently started first,
@@ -4618,7 +4670,7 @@ impl SupervisorHandle {
     ///
     /// Returns [`SupervisorOperationError::SupervisorStopped`] if the supervisor stopped.
     pub fn children_blocking(&self) -> Result<Vec<SupervisorChild>, SupervisorOperationError> {
-        crate::blocking::run(|| self.send_cmd(|reply| SupCommand::WhichChildren { reply }))
+        crate::blocking::run(|| self.send_cmd_blocking(|reply| SupCommand::WhichChildren { reply }))
     }
 
     /// Async twin of [`Self::children_blocking`].
@@ -4627,10 +4679,8 @@ impl SupervisorHandle {
     ///
     /// Returns [`SupervisorOperationError::SupervisorStopped`] if the supervisor stopped.
     pub async fn children(&self) -> Result<Vec<SupervisorChild>, SupervisorOperationError> {
-        let sup = self.clone();
-        tokio::task::spawn_blocking(move || sup.children_blocking())
+        self.send_cmd_async(|reply| SupCommand::WhichChildren { reply })
             .await
-            .map_err(|_| SupervisorOperationError::SupervisorStopped)?
     }
 
     /// Counts retained and active children synchronously.
@@ -4641,7 +4691,7 @@ impl SupervisorHandle {
     pub fn count_children_blocking(
         &self,
     ) -> Result<SupervisorChildCounts, SupervisorOperationError> {
-        crate::blocking::run(|| self.send_cmd(|reply| SupCommand::CountChildren { reply }))
+        crate::blocking::run(|| self.send_cmd_blocking(|reply| SupCommand::CountChildren { reply }))
     }
 
     /// Async twin of [`Self::count_children_blocking`].
@@ -4650,10 +4700,8 @@ impl SupervisorHandle {
     ///
     /// Returns [`SupervisorOperationError::SupervisorStopped`] if the supervisor stopped.
     pub async fn count_children(&self) -> Result<SupervisorChildCounts, SupervisorOperationError> {
-        let sup = self.clone();
-        tokio::task::spawn_blocking(move || sup.count_children_blocking())
+        self.send_cmd_async(|reply| SupCommand::CountChildren { reply })
             .await
-            .map_err(|_| SupervisorOperationError::SupervisorStopped)?
     }
 }
 
@@ -4869,12 +4917,7 @@ fn run_supervisor_fiber(
     // and a rejected spec releases it.
     if let Err(error) = spec.validate() {
         if let Some(ref sup_name) = spec.name
-            && let Some(atom_id) = node.core.inner.atoms.with_read_slice(|s| {
-                s.iter()
-                    .enumerate()
-                    .skip(1)
-                    .find_map(|(idx, v)| (v == sup_name.as_str()).then_some(idx as u32))
-            })
+            && let Some(atom_id) = node.core.inner.atoms.lookup(sup_name.as_str())
         {
             let _ = node.core.inner.dir.unregister_name(atom_id);
         }
@@ -4911,12 +4954,7 @@ fn run_supervisor_fiber(
                     shutdown_sup_entry(fiber, &node, &tracker, entry, &mut stashed_exits);
                 }
                 if let Some(ref sup_name) = spec.name
-                    && let Some(atom_id) = node.core.inner.atoms.with_read_slice(|s| {
-                        s.iter()
-                            .enumerate()
-                            .skip(1)
-                            .find_map(|(idx, v)| (v == sup_name.as_str()).then_some(idx as u32))
-                    })
+                    && let Some(atom_id) = node.core.inner.atoms.lookup(sup_name.as_str())
                 {
                     let _ = node.core.inner.dir.unregister_name(atom_id);
                 }
@@ -5401,13 +5439,26 @@ impl ProcessHandle {
     /// Returns [`CallError`] on timeout, `noproc`, target exit, or codec failure.
     pub async fn call<R>(&self, req: R, timeout: Duration) -> Result<R::Reply, CallError>
     where
-        R: Request + Send + 'static,
-        R::Reply: Send + 'static,
+        R: Request,
     {
-        let h = self.clone();
-        tokio::task::spawn_blocking(move || h.core.call_blocking(&req, timeout))
-            .await
-            .map_err(|_| CallError::VmStopped)?
+        let inner = &self.node.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(CallError::VmStopped);
+        }
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        let req_payload = {
+            let encoded = inner.encode_detached(&req).map_err(CallError::Encode)?;
+            drop(req);
+            encoded
+        };
+        let det = self
+            .node
+            .core
+            .call_raw_async_until(CoreDest::RawPid(self.core.raw_pid()), req_payload, deadline)
+            .await?;
+        inner
+            .decode_detached(&det)
+            .map_err(|e| CallError::decode(inner.owned_term(&det), e))
     }
 
     /// Performs a synchronous host-thread OTP `$gen_call` for a [`Request`] type.
@@ -5848,18 +5899,50 @@ impl Node {
 
     /// Async [`Self::send_blocking`].
     ///
+    /// Local, process-handle, and `{Name, Node}` destinations execute inline
+    /// without `spawn_blocking`, allowing borrowed messages (`&M`).
+    ///
     /// # Errors
     ///
     /// Returns [`SendError`] as [`Self::send_blocking`] does.
-    pub async fn send<M>(&self, to: impl IntoNodeDest, msg: M) -> Result<(), SendError>
-    where
-        M: BeamEncode + Send + 'static,
-    {
-        let node = self.clone();
+    pub async fn send<M: BeamEncode>(
+        &self,
+        to: impl IntoNodeDest,
+        msg: M,
+    ) -> Result<(), SendError> {
         let to = to.into_node_dest();
-        tokio::task::spawn_blocking(move || node.send_blocking(to, msg))
-            .await
-            .map_err(|_| SendError::VmStopped)?
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(SendError::VmStopped);
+        }
+        if let Some((name, node)) = to.as_name_on_node()
+            && node.as_atom() != &inner.node_atom
+        {
+            let route = inner.remote_route(RemoteDest::Name {
+                name: name.clone(),
+                node: node.clone(),
+            })?;
+            return self.core.send_routed(route, &msg);
+        }
+        if let Some(direct) = to.resolve_direct(self) {
+            let route = inner.send_route(&direct?)?;
+            return self.core.send_routed(route, &msg);
+        }
+        // `global` / `via` destination: encode and drop `msg` before `.await` so
+        // the returned future stays `Send` even when `M` is a borrowed reference.
+        let payload = {
+            let res = inner.encode_detached(&msg);
+            drop(msg);
+            res
+        };
+        let dest = to.resolve_async(self, RESOLVE_TIMEOUT).await?;
+        let route = inner.send_route(&dest)?;
+        inner.deliver(
+            RawWord::nil(),
+            route,
+            || payload.map_err(SendError::Encode),
+            |target, det| inner.send_detached(crate::core_host::homes::local_pid(target), det),
+        )
     }
 
     /// `gen_server:cast(To, Msg)`: sends `{'$gen_cast', Msg}`.
@@ -5877,18 +5960,60 @@ impl Node {
 
     /// Async [`Self::cast_blocking`].
     ///
+    /// Local, process-handle, and `{Name, Node}` destinations execute inline
+    /// without `spawn_blocking`, allowing borrowed messages (`&M`).
+    ///
     /// # Errors
     ///
     /// Returns [`SendError`] as [`Self::send_blocking`] does.
-    pub async fn cast<M>(&self, to: impl IntoNodeDest, msg: M) -> Result<(), SendError>
-    where
-        M: BeamEncode + Send + 'static,
-    {
-        let node = self.clone();
+    pub async fn cast<M: BeamEncode>(
+        &self,
+        to: impl IntoNodeDest,
+        msg: M,
+    ) -> Result<(), SendError> {
         let to = to.into_node_dest();
-        tokio::task::spawn_blocking(move || node.cast_blocking(to, msg))
-            .await
-            .map_err(|_| SendError::VmStopped)?
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(SendError::VmStopped);
+        }
+        if let Some((name, node)) = to.as_name_on_node()
+            && node.as_atom() != &inner.node_atom
+        {
+            let route = inner.remote_route(RemoteDest::Name {
+                name: name.clone(),
+                node: node.clone(),
+            })?;
+            return self.core.cast_routed(route, &msg);
+        }
+        if let Some(direct) = to.resolve_direct(self) {
+            let route = inner.send_route(&direct?)?;
+            return self.core.cast_routed(route, &msg);
+        }
+        let payload = {
+            let res = (|| -> Result<DetachedTerm, CoreEncodeError> {
+                let mut temp = RegionOwner::with_capacity(16, 8);
+                let msg_w = inner.encode_on(&msg, &mut temp)?;
+                let cast_atom = inner.atoms.intern("$gen_cast");
+                temp.reserve_young(3);
+                let idx = temp.young_top;
+                temp.young[idx] = RawWord::tuple_header(2);
+                temp.young[idx + 1] = RawWord::atom(cast_atom);
+                temp.young[idx + 2] = msg_w;
+                temp.young_top = idx + 3;
+                let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+                Ok(DetachedTerm::from_owner(&mut temp, tup))
+            })();
+            drop(msg);
+            res
+        };
+        let dest = to.resolve_async(self, RESOLVE_TIMEOUT).await?;
+        let route = inner.send_route(&dest)?;
+        inner.deliver(
+            RawWord::nil(),
+            route,
+            || payload.map_err(SendError::Encode),
+            |target, det| inner.send_detached(crate::core_host::homes::local_pid(target), det),
+        )
     }
 
     /// Replies to a deferred or manual [`ReplyTo`] handle.
@@ -5979,14 +6104,28 @@ impl Node {
         timeout: Duration,
     ) -> Result<R::Reply, CallError>
     where
-        R: Request + Send + 'static,
-        R::Reply: Send + 'static,
+        R: Request,
     {
-        let node = self.clone();
         let to = to.into_node_dest();
-        tokio::task::spawn_blocking(move || node.call_blocking(to, req, timeout))
-            .await
-            .map_err(|_| CallError::VmStopped)?
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(CallError::VmStopped);
+        }
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        let req_res = {
+            let encoded = inner.encode_detached(&req);
+            drop(req);
+            encoded
+        };
+        let dest = to.resolve_async(self, timeout).await?;
+        let req_payload = req_res.map_err(CallError::Encode)?;
+        let det = self
+            .core
+            .call_raw_async_until(dest, req_payload, deadline)
+            .await?;
+        inner
+            .decode_detached(&det)
+            .map_err(|e| CallError::decode(inner.owned_term(&det), e))
     }
 
     /// Calls every destination concurrently under one shared deadline and
@@ -6050,18 +6189,64 @@ impl Node {
         timeout: Duration,
     ) -> Vec<MultiCallOutcome<R::Reply>>
     where
-        R: Request + Send + Sync + 'static,
-        R::Reply: Send + 'static,
+        R: Request,
         D: IntoNodeDest,
     {
-        let node = self.clone();
         let dests: Vec<NodeDest> = dests
             .into_iter()
             .map(IntoNodeDest::into_node_dest)
             .collect();
-        tokio::task::spawn_blocking(move || node.multi_call_blocking(dests, req, timeout))
-            .await
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
+        if dests.is_empty() {
+            return Vec::new();
+        }
+        let inner = &self.core.inner;
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        let req_encoded = {
+            let encoded = inner.encode_detached(&req);
+            drop(req);
+            encoded
+        };
+        let mut receivers = Vec::with_capacity(dests.len());
+        for dest in &dests {
+            let (mut tx, rx) = tokio::sync::oneshot::channel::<Result<DetachedTerm, CallError>>();
+            let node = self.clone();
+            let dest = dest.clone();
+            let req_res = req_encoded.clone();
+            inner.tokio.spawn(async move {
+                let fut = async {
+                    if node.core.inner.stopped.load(Ordering::Acquire) {
+                        return Err(CallError::VmStopped);
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let resolved = dest.resolve_async(&node, rem).await?;
+                    let payload = req_res.map_err(CallError::Encode)?;
+                    node.core
+                        .call_raw_async_until(resolved, payload, deadline)
+                        .await
+                };
+                tokio::select! {
+                    biased;
+                    out = fut => { let _ = tx.send(out); }
+                    () = tx.closed() => {}
+                }
+            });
+            receivers.push(rx);
+        }
+        let mut outcomes = Vec::with_capacity(dests.len());
+        for (destination, rx) in dests.into_iter().zip(receivers) {
+            let result = match rx.await {
+                Ok(Ok(det)) => inner
+                    .decode_detached(&det)
+                    .map_err(|e| CallError::decode(inner.owned_term(&det), e)),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(CallError::VmStopped),
+            };
+            outcomes.push(MultiCallOutcome {
+                destination,
+                result,
+            });
+        }
+        outcomes
     }
 
     /// Runs `body` as a real process on the caller's executor and returns its
@@ -6532,7 +6717,8 @@ impl Node {
                         let dec = TurnDecoder::new(read, &n.atoms, &scratch)
                             .with_local_node(&n.node_atom, n.creation())
                             .with_shared_cold_table(&n.resources)
-                            .with_node_table(&n.nodes);
+                            .with_node_table(&n.nodes)
+                            .with_vm_arcs(&n.atoms, Some(&n.resources), Some(&n.nodes));
                         Resp::decode_beam(&dec, root)
                     })
                     .map_err(|error| EvalError::Decode {
@@ -6638,7 +6824,8 @@ impl Node {
                         let dec = TurnDecoder::new(read, &n.atoms, &scratch)
                             .with_local_node(&n.node_atom, n.creation())
                             .with_shared_cold_table(&n.resources)
-                            .with_node_table(&n.nodes);
+                            .with_node_table(&n.nodes)
+                            .with_vm_arcs(&n.atoms, Some(&n.resources), Some(&n.nodes));
                         Resp::decode_beam(&dec, root)
                     })
                     .map_err(|error| {
@@ -6749,6 +6936,18 @@ impl Node {
 // ============================================================================
 
 impl ImportArgumentEncoder for Node {
+    fn begin_import_args(&self, arity: usize) -> Result<ImportArgBuilder<'_>, ImportError> {
+        let n = &self.core.inner;
+        Ok(ImportArgBuilder::new(
+            arity,
+            &n.atoms,
+            Some(&n.resources),
+            Some(&n.nodes),
+            &n.node_atom,
+            n.creation(),
+        ))
+    }
+
     fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
         let n = &self.core.inner;
         encode_arg_with_vm_tables(
@@ -6766,7 +6965,7 @@ impl BlockingImportHost for Node {
     fn invoke_import_blocking(
         &self,
         registration: &'static BeamImportRegistration,
-        args: Vec<DetachedTermSlab>,
+        args: ImportArgPack,
         timeout: Duration,
     ) -> Result<ImportReply, ImportError> {
         #[cfg(not(feature = "beam"))]
@@ -6780,7 +6979,12 @@ impl BlockingImportHost for Node {
                 let n = &self.core.inner;
                 let slab = self
                     .core
-                    .eval_slab_blocking(registration.module, registration.function, &args, timeout)
+                    .eval_packed_blocking(
+                        registration.module,
+                        registration.function,
+                        &args,
+                        timeout,
+                    )
                     .map_err(|err| map_eval_to_import_error(err, registration))?;
                 Ok(ImportReply {
                     slab,
@@ -6799,7 +7003,7 @@ impl AsyncImportHost for Node {
     fn invoke_import_async(
         &self,
         registration: &'static BeamImportRegistration,
-        args: Vec<DetachedTermSlab>,
+        args: ImportArgPack,
         timeout: Duration,
     ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_ {
         let node = self.clone();
@@ -6814,6 +7018,10 @@ impl AsyncImportHost for Node {
 }
 
 impl ImportArgumentEncoder for ServiceContext<'_> {
+    fn begin_import_args(&self, arity: usize) -> Result<ImportArgBuilder<'_>, ImportError> {
+        self.node.begin_import_args(arity)
+    }
+
     fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
         self.node.encode_import_arg(value)
     }
@@ -6834,6 +7042,10 @@ impl PrepareProcessImportHost for ServiceContext<'_> {
 }
 
 impl ImportArgumentEncoder for AsyncCtx {
+    fn begin_import_args(&self, arity: usize) -> Result<ImportArgBuilder<'_>, ImportError> {
+        self.node.begin_import_args(arity)
+    }
+
     fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
         self.node.encode_import_arg(value)
     }
@@ -6855,7 +7067,7 @@ impl AsyncProcessImportHost for AsyncCtx {
     fn invoke_process_import(
         &mut self,
         registration: &'static BeamImportRegistration,
-        args: Vec<DetachedTermSlab>,
+        args: ImportArgPack,
     ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_ {
         self.init_gate.mark_ready();
         async move {
@@ -6868,7 +7080,11 @@ impl AsyncProcessImportHost for AsyncCtx {
             {
                 let reply = self
                     .inner
-                    .apply_caught::<_, OwnedTerm>(registration.module, registration.function, &args)
+                    .apply_packed_caught::<OwnedTerm>(
+                        registration.module,
+                        registration.function,
+                        &args,
+                    )
                     .await;
                 process_import_reply(&self.node, registration, reply)
             }
@@ -6877,6 +7093,10 @@ impl AsyncProcessImportHost for AsyncCtx {
 }
 
 impl ImportArgumentEncoder for ThreadCtx<'_, '_> {
+    fn begin_import_args(&self, arity: usize) -> Result<ImportArgBuilder<'_>, ImportError> {
+        self.node.begin_import_args(arity)
+    }
+
     fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
         self.node.encode_import_arg(value)
     }
@@ -6898,10 +7118,10 @@ impl BlockingProcessImportHost for ThreadCtx<'_, '_> {
     fn invoke_process_import(
         &mut self,
         registration: &'static BeamImportRegistration,
-        args: Vec<DetachedTermSlab>,
+        args: ImportArgPack,
     ) -> Result<ImportReply, ImportError> {
         self.init_gate.mark_ready();
-        let reply = self.inner.apply_caught::<_, OwnedTerm>(
+        let reply = self.inner.apply_packed_caught::<OwnedTerm>(
             registration.module,
             registration.function,
             &args,
@@ -6962,13 +7182,9 @@ fn map_eval_to_import_error(
             arity: registration.arity,
         },
         EvalError::Timeout => ImportError::Timeout,
-        EvalError::Raised { class, reason } => ImportError::Raised(BeamException {
-            class,
-            reason: reason
-                .as_atom()
-                .map_or_else(|| format!("{reason:?}"), |a| a.as_str().to_owned()),
-            reason_atom: reason.as_atom().map(|a| a.as_str().to_owned()),
-        }),
+        EvalError::Raised { class, reason } => {
+            ImportError::Raised(BeamException::new(class, reason))
+        }
         EvalError::Encode(e) => ImportError::Encode(e),
         EvalError::Decode { error, .. } => ImportError::Decode(error),
     }

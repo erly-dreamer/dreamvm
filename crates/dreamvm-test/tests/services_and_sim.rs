@@ -10,9 +10,8 @@ use dreamvm_host_runtime::{
     TypedCallReply, TypedGenServer,
 };
 use dreamvm_nif::{NifResource, OnOwnerDown, Resource};
-use dreamvm_resources::core_resource::CorePid;
 use dreamvm_test::{
-    Atom, Decode, Encode, EvalError, LiveVm, OwnedTerm, Request, SimVm, TestVmError, Vm,
+    Atom, Decode, Encode, EvalError, LiveVm, OwnedTerm, Pid, Request, SimVm, TestVmError, Vm,
     assert_deterministic_across_seeds, assert_resource_live_count, assert_resource_live_delta,
     live_resource_count, stub_server,
 };
@@ -199,7 +198,7 @@ impl NifResource for TrackedResource {
 }
 
 impl OnOwnerDown for TrackedResource {
-    fn on_owner_down(&self, _owner: CorePid) {
+    fn on_owner_down(&self, _owner: Pid) {
         self.owner_down.store(true, Ordering::SeqCst);
     }
 }

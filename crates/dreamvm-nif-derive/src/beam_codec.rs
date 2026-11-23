@@ -109,15 +109,78 @@ fn beam_encode_struct_body(
             entries.push((key, field, quote!(&self.#id)));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let cap = entries.len();
-        let pushes = entries
+        Ok(beam_encode_map_block(entries, None))
+    }
+}
+
+fn beam_encode_map_block(
+    entries: Vec<(String, &syn::Field, TokenStream2)>,
+    wrap_tagged_tuple: Option<TokenStream2>,
+) -> TokenStream2 {
+    let cap = entries.len();
+    let finish = |slice_expr: TokenStream2| match wrap_tagged_tuple {
+        Some(tag_expr) => quote! {
+            let __map = __sink.write_map_pairs(#slice_expr)?;
+            __sink.write_tuple(&[#tag_expr, __map])
+        },
+        None => quote!(__sink.write_map_pairs(#slice_expr)),
+    };
+    if cap == 0 {
+        return finish(quote!(&[]));
+    }
+    if cap <= 32 {
+        let slots = entries
             .into_iter()
-            .map(|(key, field, val_expr)| beam_encode_map_push(field, &key, val_expr));
-        Ok(quote! {
-            let mut __pairs = ::std::vec::Vec::with_capacity(#cap);
-            #(#pushes)*
-            __sink.write_map_pairs(&__pairs)
-        })
+            .map(|(key, field, val_expr)| beam_encode_map_stack_slot(field, &key, val_expr));
+        let end = finish(quote!(&__pairs[..__len]));
+        return quote! {
+            let mut __pairs = [(
+                dreamvm_nif::__private::RawWord::NIL,
+                dreamvm_nif::__private::RawWord::NIL,
+            ); #cap];
+            let mut __len = 0usize;
+            #(#slots)*
+            #end
+        };
+    }
+    let pushes = entries
+        .into_iter()
+        .map(|(key, field, val_expr)| beam_encode_map_push(field, &key, val_expr));
+    let end = finish(quote!(&__pairs));
+    quote! {
+        let mut __pairs = ::std::vec::Vec::with_capacity(#cap);
+        #(#pushes)*
+        #end
+    }
+}
+
+fn beam_encode_map_stack_slot(
+    field: &syn::Field,
+    key: &str,
+    value_expr: TokenStream2,
+) -> TokenStream2 {
+    if option_inner(&field.ty).is_some() {
+        quote! {
+            if let ::core::option::Option::Some(__val) = #value_expr {
+                static __KEY: dreamvm_nif::__private::CachedAtomKey =
+                    dreamvm_nif::__private::CachedAtomKey::new(#key);
+                let __k = __sink.intern_cached_atom(&__KEY)?;
+                let __v = dreamvm_nif::__private::BeamEncode::encode_beam(__val, __sink)?;
+                __pairs[__len] = (__k, __v);
+                __len += 1;
+            }
+        }
+    } else {
+        quote! {
+            {
+                static __KEY: dreamvm_nif::__private::CachedAtomKey =
+                    dreamvm_nif::__private::CachedAtomKey::new(#key);
+                let __k = __sink.intern_cached_atom(&__KEY)?;
+                let __v = dreamvm_nif::__private::BeamEncode::encode_beam(#value_expr, __sink)?;
+                __pairs[__len] = (__k, __v);
+                __len += 1;
+            }
+        }
     }
 }
 
@@ -222,19 +285,13 @@ fn beam_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
                         entries.push((key, field, quote!(#var)));
                     }
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
-                    let cap = entries.len();
-                    let pushes = entries
-                        .into_iter()
-                        .map(|(key, field, expr)| beam_encode_map_push(field, &key, expr));
+                    let map_block = beam_encode_map_block(entries, Some(quote!(__tag)));
                     arms.push(quote! {
                         Self::#v_ident { #(#pats),* } => {
                             static __TAG: dreamvm_nif::__private::CachedAtomKey =
                                 dreamvm_nif::__private::CachedAtomKey::new(#tag);
                             let __tag = __sink.intern_cached_atom(&__TAG)?;
-                            let mut __pairs = ::std::vec::Vec::with_capacity(#cap);
-                            #(#pushes)*
-                            let __map = __sink.write_map_pairs(&__pairs)?;
-                            __sink.write_tuple(&[__tag, __map])
+                            #map_block
                         }
                     });
                 }

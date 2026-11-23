@@ -99,13 +99,7 @@ where
 
 #[inline]
 pub(crate) fn lookup_atom_existing(atoms: &AtomTable, name: &str) -> Option<u32> {
-    atoms.with_read_slice(|slice| {
-        slice
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find_map(|(idx, s)| (s == name).then_some(idx as u32))
-    })
+    atoms.lookup(name)
 }
 
 #[inline]
@@ -950,12 +944,13 @@ impl CoreNodeInner {
     where
         T: for<'turn> NifBeamDecode<'turn>,
     {
-        decode_nif_on_owner(
+        crate::core_host::gen_server::decode_nif_on_owner_with_arcs(
             owner,
             word,
             &self.atoms,
             Some(&self.resources),
             Some(self.local_node()),
+            Some((&self.atoms, Some(&self.resources), Some(&self.nodes))),
         )
     }
 
@@ -1708,8 +1703,8 @@ impl CoreAsyncCtx {
     /// Awaits the next message up to `timeout` backed by `LocalTimerWheel`.
     pub async fn recv_raw_timeout(&self, timeout: Duration) -> Option<DetachedTerm> {
         let ms = duration_to_ms_ceil(timeout);
-        let mut recv_fut = Box::pin(self.handle.recv());
-        let mut sleep_fut = Box::pin(self.handle.sleep_ms(ms));
+        let mut recv_fut = core::pin::pin!(self.handle.recv());
+        let mut sleep_fut = core::pin::pin!(self.handle.sleep_ms(ms));
         core::future::poll_fn(|cx| {
             if let Poll::Ready(det) = recv_fut.as_mut().poll(cx) {
                 return Poll::Ready(Some(det));
@@ -1867,6 +1862,37 @@ impl CoreAsyncCtx {
         for a in args {
             det_args.push(self.inner.encode_detached(a).map_err(EvalError::Encode)?);
         }
+        match self
+            .handle
+            .apply_beam_caught(module, function, det_args)
+            .await
+        {
+            Ok(det) => self.inner.decode_reply(&det),
+            Err((class_w, reason_det)) => Err(self.inner.raised(class_w.as_atom(), &reason_det)),
+        }
+    }
+    /// Invokes a `.beam` `M:F(Args)` with a pre-packed [`dreamvm_nif::imports::ImportArgPack`]
+    /// on the **exact same `Pid`**, catching BEAM exceptions!
+    pub async fn apply_packed_caught<Resp>(
+        &self,
+        module: &str,
+        function: &str,
+        args: &dreamvm_nif::imports::ImportArgPack,
+    ) -> Result<Resp, EvalError>
+    where
+        Resp: for<'turn> NifBeamDecode<'turn>,
+    {
+        #[cfg(not(feature = "beam"))]
+        if module != "__dreamvm_host" {
+            let _ = (function, args);
+            return Err(EvalError::Unavailable);
+        }
+        #[cfg(feature = "beam")]
+        if module != "__dreamvm_host" && matches!(self.inner.backend, CorePoolBackend::Native(_)) {
+            let _ = (function, args);
+            return Err(EvalError::Unavailable);
+        }
+        let det_args = import_pack_to_detached_terms(args).ok_or(EvalError::VmStopped)?;
         match self
             .handle
             .apply_beam_caught(module, function, det_args)
@@ -2149,6 +2175,42 @@ impl CoreThreadCtx<'_> {
                 det_args,
                 catch_exceptions,
                 // The apply receives the mail this thread set aside first.
+                self.unread_stash.drain(..).collect(),
+            )
+            .ok_or(EvalError::VmStopped)?;
+        match outcome {
+            Ok(det) => self.inner.decode_reply(&det),
+            Err((class, reason)) => Err(self.inner.raised(class.as_atom(), &reason)),
+        }
+    }
+
+    /// Invokes a `.beam` `M:F(Args)` with a pre-packed [`dreamvm_nif::imports::ImportArgPack`]
+    /// on this OS thread's **own** `Pid`, catching BEAM exceptions.
+    pub fn apply_packed_caught<Resp>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &dreamvm_nif::imports::ImportArgPack,
+    ) -> Result<Resp, EvalError>
+    where
+        Resp: for<'turn> NifBeamDecode<'turn>,
+    {
+        #[cfg(not(feature = "beam"))]
+        let available = false;
+        #[cfg(feature = "beam")]
+        let available = !matches!(self.inner.backend, CorePoolBackend::Native(_));
+        if !available {
+            let _ = (module, function, args);
+            return Err(EvalError::Unavailable);
+        }
+        let det_args = import_pack_to_detached_terms(args).ok_or(EvalError::VmStopped)?;
+        let outcome = self
+            .raw_ctx
+            .apply_beam(
+                module.to_owned(),
+                function.to_owned(),
+                det_args,
+                true,
                 self.unread_stash.drain(..).collect(),
             )
             .ok_or(EvalError::VmStopped)?;
@@ -2538,6 +2600,25 @@ pub(crate) fn detached_term_to_slab(det: &DetachedTerm) -> Option<DetachedTermSl
     let mut temp = RegionOwner::with_capacity(32, 8);
     let w = det.materialize_into(&mut temp);
     raw_word_to_slab_on_owner(&mut temp, w)
+}
+
+pub(crate) fn import_pack_to_detached_terms(
+    pack: &dreamvm_nif::imports::ImportArgPack,
+) -> Option<Vec<DetachedTerm>> {
+    if pack.is_empty() {
+        return Some(Vec::new());
+    }
+    if let Some(imms) = pack.inline_immediates() {
+        return Some(imms.iter().copied().map(DetachedTerm::immediate).collect());
+    }
+    let mut temp = RegionOwner::with_capacity(64, 16);
+    let words = pack.materialize_onto(&mut temp)?;
+    Some(
+        words
+            .into_iter()
+            .map(|w| DetachedTerm::from_owner(&mut temp, w))
+            .collect(),
+    )
 }
 
 impl StackfulFiberDriver {
@@ -3312,17 +3393,12 @@ impl FiberCoroutine for StackfulFiberDriver {
                         catch_exceptions,
                     } => {
                         self.notify_init_ready();
-                        let mut raw_args = Vec::with_capacity(args.len());
-                        for slab in &args {
-                            if let Some(w) = slab_to_raw_word_on_owner(raw_ctx.heap, slab) {
-                                raw_args.push(w);
-                            } else {
-                                next_resume = FiberResume::ApplyResult(Err(
-                                    dreamvm_fiber::FiberApplyError::VmStopped,
-                                ));
-                                continue 'step_loop;
-                            }
-                        }
+                        let Some(raw_args) = args.materialize_onto(raw_ctx.heap) else {
+                            next_resume = FiberResume::ApplyResult(Err(
+                                dreamvm_fiber::FiberApplyError::VmStopped,
+                            ));
+                            continue 'step_loop;
+                        };
                         // The apply receives the mail this fiber set aside first.
                         let Some(unread) = self
                             .unread_stash
@@ -3361,12 +3437,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         }
                         #[cfg(feature = "beam")]
                         {
-                            let mut det_args = Vec::with_capacity(args.len());
-                            for slab in &args {
-                                if let Some(d) = slab_to_detached_term(slab) {
-                                    det_args.push(d);
-                                }
-                            }
+                            let det_args = import_pack_to_detached_terms(&args).unwrap_or_default();
                             let arity = det_args.len() as u32;
                             let spawned = match &self.inner.backend {
                                 CorePoolBackend::Beam(mtx) => {
@@ -4519,6 +4590,83 @@ impl CoreNode {
         }
     }
 
+    /// Non-generic async OTP `$gen_call` backed by `tokio::sync::oneshot` on the VM's
+    /// background Tokio runtime: zero `spawn_blocking`, zero blocked OS threads, and
+    /// instant cancellation cleanup if the caller's future is dropped.
+    pub(crate) async fn call_raw_async_until(
+        &self,
+        dst: CoreDest,
+        req_payload: DetachedTerm,
+        deadline: Instant,
+    ) -> Result<DetachedTerm, CallError> {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(CallError::VmStopped);
+        }
+        let Some(target_raw) = self.inner.resolve_dest(&dst) else {
+            return Err(CallError::noproc());
+        };
+        if Instant::now() >= deadline {
+            return Err(CallError::Timeout);
+        }
+        let (mut tx, rx) = tokio::sync::oneshot::channel::<Result<DetachedTerm, CallError>>();
+        let node = self.clone();
+        self.inner.tokio.spawn(async move {
+            let fut = node.with_process(async move |ctx| {
+                if target_raw == ctx.handle.self_pid() {
+                    return Err(CallError::CallingSelf);
+                }
+                let mut pending = ctx.handle.call_gen_server(target_raw, req_payload);
+                let mut sleep = Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
+                    deadline,
+                )));
+                core::future::poll_fn(|cx| {
+                    if let Poll::Ready(res) = Pin::new(&mut pending).poll(cx) {
+                        return Poll::Ready(match res {
+                            Ok(det) => Ok(det),
+                            Err(down_reason) => {
+                                Err(CallError::ServerDown(ctx.inner.owned_term(&down_reason)))
+                            }
+                        });
+                    }
+                    if sleep.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Err(CallError::Timeout));
+                    }
+                    Poll::Pending
+                })
+                .await
+            });
+            tokio::select! {
+                biased;
+                out = fut => {
+                    let mapped = match out {
+                        Ok(res) => res,
+                        Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
+                        Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed) => Err(CallError::VmStopped),
+                    };
+                    let _ = tx.send(mapped);
+                }
+                () = tx.closed() => {}
+            }
+        });
+        rx.await.unwrap_or(Err(CallError::VmStopped))
+    }
+
+    /// Evaluates a pre-packed [`dreamvm_nif::imports::ImportArgPack`] on an isolated `.beam` runner actor.
+    #[cfg(feature = "beam")]
+    pub fn eval_packed_blocking(
+        &self,
+        module: &str,
+        function: &str,
+        args: &dreamvm_nif::imports::ImportArgPack,
+        timeout: Duration,
+    ) -> Result<DetachedTermSlab, EvalError> {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(EvalError::VmStopped);
+        }
+        let det_args = import_pack_to_detached_terms(args).ok_or(EvalError::VmStopped)?;
+        self.eval_detached_args_blocking(module, function, &det_args, timeout)
+    }
+
     /// Evaluates pre-encoded `DetachedTermSlab` arguments on an isolated `.beam` runner actor.
     #[cfg(feature = "beam")]
     pub fn eval_slab_blocking(
@@ -4536,6 +4684,17 @@ impl CoreNode {
             let det = slab_to_detached_term(slab).ok_or(EvalError::VmStopped)?;
             det_args.push(det);
         }
+        self.eval_detached_args_blocking(module, function, &det_args, timeout)
+    }
+
+    #[cfg(feature = "beam")]
+    fn eval_detached_args_blocking(
+        &self,
+        module: &str,
+        function: &str,
+        det_args: &[DetachedTerm],
+        timeout: Duration,
+    ) -> Result<DetachedTermSlab, EvalError> {
         let runner_pid = match &self.inner.backend {
             CorePoolBackend::Beam(mtx) => {
                 let guard = mtx
@@ -4544,7 +4703,7 @@ impl CoreNode {
                 let Some(pool) = guard.as_ref() else {
                     return Err(EvalError::VmStopped);
                 };
-                pool.spawn_beam_mfa(module, function, &det_args)
+                pool.spawn_beam_mfa(module, function, det_args)
             }
             CorePoolBackend::Native(_) => return Err(EvalError::Unavailable),
         };
@@ -4572,12 +4731,12 @@ impl CoreNode {
                 };
                 // `undef` names the evaluated function only when it is not exported.
                 if reason.as_atom() == Some(dreamvm_core_word::ATOM_UNDEF)
-                    && !self.inner.exported(module, function, args.len())
+                    && !self.inner.exported(module, function, det_args.len())
                 {
                     return Err(EvalError::Undef {
                         module: module.to_owned(),
                         function: function.to_owned(),
-                        arity: args.len() as u32,
+                        arity: det_args.len() as u32,
                     });
                 }
                 return Err(self.inner.raised(class, &reason));

@@ -17,6 +17,7 @@ dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif-derive = { path = "../dreamvm-nif-derive", optional = true }
+erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 inventory = { workspace = true }

@@ -329,12 +329,18 @@ fn attribute_name(name: &str) -> bool {
 }
 
 fn text_attribute_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
     attribute_name(name)
-        && (matches!(lower.as_str(), "id" | "class" | "title" | "name" | "value")
-            || lower.starts_with("aria-")
-            || lower.starts_with("data-")
-            || lower.starts_with("phx-value-"))
+        && (name.eq_ignore_ascii_case("id")
+            || name.eq_ignore_ascii_case("class")
+            || name.eq_ignore_ascii_case("title")
+            || name.eq_ignore_ascii_case("name")
+            || name.eq_ignore_ascii_case("value")
+            || name.get(..5).is_some_and(|p| {
+                p.eq_ignore_ascii_case("aria-") || p.eq_ignore_ascii_case("data-")
+            })
+            || name
+                .get(..10)
+                .is_some_and(|p| p.eq_ignore_ascii_case("phx-value-")))
 }
 
 fn attribute(value: &str, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
@@ -385,6 +391,34 @@ pub fn attribute_text<T: AttributeText>(
     attribute(&text, name, b)
 }
 
+const BOOLEAN_ATTRIBUTES: &[&str] = &[
+    "disabled",
+    "checked",
+    "selected",
+    "required",
+    "multiple",
+    "readonly",
+    "autofocus",
+    "hidden",
+    "open",
+    "reversed",
+    "novalidate",
+    "formnovalidate",
+    "allowfullscreen",
+    "async",
+    "autoplay",
+    "controls",
+    "default",
+    "defer",
+    "inert",
+    "ismap",
+    "itemscope",
+    "loop",
+    "muted",
+    "nomodule",
+    "playsinline",
+];
+
 /// Presence/omission for an allowlisted HTML boolean attribute.
 ///
 /// # Errors
@@ -396,41 +430,27 @@ pub fn attribute_boolean(
     b: &ProjectionBudget,
 ) -> Result<Dynamic, ViewError> {
     if !attribute_name(name)
-        || !matches!(
-            name.to_ascii_lowercase().as_str(),
-            "disabled"
-                | "checked"
-                | "selected"
-                | "required"
-                | "multiple"
-                | "readonly"
-                | "autofocus"
-                | "hidden"
-                | "open"
-                | "reversed"
-                | "novalidate"
-                | "formnovalidate"
-                | "allowfullscreen"
-                | "async"
-                | "autoplay"
-                | "controls"
-                | "default"
-                | "defer"
-                | "inert"
-                | "ismap"
-                | "itemscope"
-                | "loop"
-                | "muted"
-                | "nomodule"
-                | "playsinline"
-        )
+        || !BOOLEAN_ATTRIBUTES
+            .iter()
+            .any(|allowed| name.eq_ignore_ascii_case(allowed))
     {
         return Err(ViewError::InvalidField);
     }
     b.nodes(1)?;
     if *v {
-        b.bytes(name.len() + 1)?;
-        Ok(Dynamic::text(format!(" {name}")))
+        let total_len = name.len() + 1;
+        b.bytes(total_len)?;
+        if total_len <= 23 {
+            let mut buf = [0u8; 23];
+            buf[0] = b' ';
+            buf[1..total_len].copy_from_slice(name.as_bytes());
+            Ok(Dynamic(crate::render::DynamicValue::InlineAscii {
+                buf,
+                len: total_len as u8,
+            }))
+        } else {
+            Ok(Dynamic::text(format!(" {name}")))
+        }
     } else {
         Ok(Dynamic::empty())
     }

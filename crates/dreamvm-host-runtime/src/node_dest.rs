@@ -107,32 +107,63 @@ impl NodeDest {
         }
     }
 
-    /// Resolves this destination for `node`, evaluating `whereis_name/1` for
-    /// `global` and `via` within `timeout`.
-    pub(crate) fn resolve(&self, node: &Node, timeout: Duration) -> Result<CoreDest, DestError> {
+    /// Resolves non-registry destinations (`Process`, `LocalName`, `NameOnNode`)
+    /// synchronously without evaluating BEAM code; returns `None` for `global` / `via`.
+    pub(crate) fn resolve_direct(&self, node: &Node) -> Option<Result<CoreDest, DestError>> {
         match &self.0 {
             Repr::Process(handle) => {
                 if std::sync::Arc::ptr_eq(&handle.node.core.inner, &node.core.inner) {
-                    Ok(CoreDest::RawPid(handle.core.raw_pid()))
+                    Some(Ok(CoreDest::RawPid(handle.core.raw_pid())))
                 } else {
-                    Err(DestError::Destination(
+                    Some(Err(DestError::Destination(
                         NodeDestError::ForeignProcessHandle { pid: handle.pid() },
-                    ))
+                    )))
                 }
             }
-            Repr::LocalName(name) => Ok(CoreDest::Named(name.as_str().to_owned())),
+            Repr::LocalName(name) => Some(Ok(CoreDest::Named(name.as_str().to_owned()))),
             Repr::NameOnNode(name, on) => {
                 if on.as_atom() == &node.core.inner.node_atom {
-                    Ok(CoreDest::Named(name.as_str().to_owned()))
+                    Some(Ok(CoreDest::Named(name.as_str().to_owned())))
                 } else {
-                    Err(DestError::Destination(NodeDestError::RemoteUnsupported {
-                        name: name.clone(),
-                        node: on.clone(),
-                    }))
+                    Some(Err(DestError::Destination(
+                        NodeDestError::RemoteUnsupported {
+                            name: name.clone(),
+                            node: on.clone(),
+                        },
+                    )))
                 }
             }
+            Repr::Global(_) | Repr::Via(_, _) => None,
+        }
+    }
+
+    /// Resolves this destination for `node`, evaluating `whereis_name/1` for
+    /// `global` and `via` within `timeout`.
+    pub(crate) fn resolve(&self, node: &Node, timeout: Duration) -> Result<CoreDest, DestError> {
+        if let Some(direct) = self.resolve_direct(node) {
+            return direct;
+        }
+        match &self.0 {
             Repr::Global(name) => whereis(node, &Atom::known("global"), name, timeout),
             Repr::Via(module, name) => whereis(node, module, name, timeout),
+            _ => unreachable!("handled by resolve_direct"),
+        }
+    }
+
+    /// Async twin of [`Self::resolve`], resolving `Process`, `LocalName`, and
+    /// `NameOnNode` inline without blocking threads.
+    pub(crate) async fn resolve_async(
+        &self,
+        node: &Node,
+        timeout: Duration,
+    ) -> Result<CoreDest, DestError> {
+        if let Some(direct) = self.resolve_direct(node) {
+            return direct;
+        }
+        match &self.0 {
+            Repr::Global(name) => whereis_async(node, &Atom::known("global"), name, timeout).await,
+            Repr::Via(module, name) => whereis_async(node, module, name, timeout).await,
+            _ => unreachable!("handled by resolve_direct"),
         }
     }
 }
@@ -151,6 +182,30 @@ fn whereis(
             std::slice::from_ref(name),
             timeout,
         )
+        .map_err(|source| {
+            DestError::Resolve(ResolveError::Eval {
+                module: module.clone(),
+                source,
+            })
+        })?;
+    match returned.decode::<Pid>() {
+        Ok(pid) => Ok(CoreDest::Pid(pid)),
+        Err(_) => Err(DestError::Resolve(ResolveError::NotPid {
+            module: module.clone(),
+            returned,
+        })),
+    }
+}
+
+async fn whereis_async(
+    node: &Node,
+    module: &Atom,
+    name: &OwnedTerm,
+    timeout: Duration,
+) -> Result<CoreDest, DestError> {
+    let returned: OwnedTerm = node
+        .eval(module.as_str(), "whereis_name", vec![name.clone()], timeout)
+        .await
         .map_err(|source| {
             DestError::Resolve(ResolveError::Eval {
                 module: module.clone(),

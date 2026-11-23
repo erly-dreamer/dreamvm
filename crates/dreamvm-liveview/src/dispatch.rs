@@ -1,5 +1,9 @@
 //! Scoped linked callbacks and bounded prepared Phoenix descriptors over `CoreBifEnv`.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use crate::render::{DynamicValue as D, Prepared};
 use crate::view::Navigation;
 use crate::{
@@ -12,8 +16,47 @@ use dreamvm_native::__private::core_bif::{
 };
 use dreamvm_native::__private::core_word::erly_bridge::local_raw_word_to_erly_pid;
 use dreamvm_native::__private::core_word::{ATOM_FALSE, ATOM_TRUE, RawWord};
-use dreamvm_native::codec::{BifCtxSink, EncodeError, TermSink};
-use dreamvm_native::prelude::{Pid, atom};
+use dreamvm_native::__private::{BifCtxSink, CachedAtomKey, TurnByteScratch};
+use dreamvm_native::codec::{Decode, EncodeError, TermSink, TurnDecoder};
+use dreamvm_native::prelude::{Atom, Pid, atom};
+
+static ATOM_NIL: CachedAtomKey = CachedAtomKey::new("nil");
+static ATOM_HOST: CachedAtomKey = CachedAtomKey::new("host");
+static ATOM_READY: CachedAtomKey = CachedAtomKey::new("ready");
+static ATOM_PATCH: CachedAtomKey = CachedAtomKey::new("patch");
+static ATOM_NAVIGATE: CachedAtomKey = CachedAtomKey::new("navigate");
+static ATOM_RENDERED: CachedAtomKey = CachedAtomKey::new("rendered");
+static ATOM_ROWS: CachedAtomKey = CachedAtomKey::new("rows");
+
+static VIEW_INDEX: OnceLock<HashMap<&'static str, Option<&'static Registration>>> = OnceLock::new();
+
+thread_local! {
+    static STATIC_ATOM_CACHE: RefCell<HashMap<(usize, usize, u64), u32>> =
+        RefCell::new(HashMap::new());
+}
+
+#[inline]
+fn intern_static_key<S: TermSink>(
+    sink: &mut S,
+    name: &'static str,
+) -> Result<RawWord, EncodeError> {
+    let tid = sink.atoms().table_id();
+    let cache_key = (name.as_ptr() as usize, name.len(), tid);
+    if let Some(id) = STATIC_ATOM_CACHE.with(|c| c.borrow().get(&cache_key).copied()) {
+        return Ok(RawWord::atom(id));
+    }
+    let raw = sink.intern_atom_str(name)?;
+    if let Some(id) = raw.as_atom() {
+        STATIC_ATOM_CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            if map.len() >= 4096 {
+                map.clear();
+            }
+            map.insert(cache_key, id);
+        });
+    }
+    Ok(raw)
+}
 
 type Fields = Vec<(&'static str, Value)>;
 type Pushes = Vec<(String, Vec<(String, Value)>)>;
@@ -351,41 +394,74 @@ fn boolean(args: &[BifVal<'_>], index: usize) -> Result<bool, ViewError> {
     }
 }
 
+fn view_index() -> &'static HashMap<&'static str, Option<&'static Registration>> {
+    VIEW_INDEX.get_or_init(|| {
+        let mut map: HashMap<&'static str, Option<&'static Registration>> = HashMap::new();
+        for entry in inventory::iter::<Registration> {
+            map.entry(entry.name)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(entry));
+        }
+        map
+    })
+}
+
 fn find(
     env: &CoreBifEnv<'_, '_, '_>,
     args: &[BifVal<'_>],
     b: &ProjectionBudget,
 ) -> Result<&'static Registration, ViewError> {
-    let key = text(env, args, 0, b)?;
-    if HAS_DEV_LIVEVIEWS.load(core::sync::atomic::Ordering::Acquire)
-        && let Some(&dev_entry) = DEV_LIVEVIEWS
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key.as_str())
+    b.nodes(1)?;
+    let raw = args.first().ok_or(ViewError::ProjectionRefused)?.raw();
+    let v = Payload::from_env(env, raw).value_ref();
+    v.with_binary_bytes_bounded(b.limits.binary_bytes.min(b.remaining_bytes()), |bytes| {
+        b.bytes(bytes.len())?;
+        let key = std::str::from_utf8(bytes).map_err(|_| ViewError::InvalidField)?;
+        if HAS_DEV_LIVEVIEWS.load(core::sync::atomic::Ordering::Acquire)
+            && let Some(&dev_entry) = DEV_LIVEVIEWS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+        {
+            return Ok(dev_entry);
+        }
+        view_index()
+            .get(key)
+            .copied()
+            .flatten()
+            .ok_or(ViewError::UnknownView)
+    })?
+    .ok_or(ViewError::InvalidField)?
+}
+
+fn caller_pid(env: &CoreBifEnv<'_, '_, '_>) -> Pid {
+    let local_info = env
+        .atoms
+        .node_table()
+        .and_then(|nodes| nodes.local())
+        .and_then(|(name, creation)| Atom::from_utf8(name.as_bytes()).ok().map(|a| (a, creation)));
+    if let Some((ref local_atom, creation)) = local_info
+        && let Ok(pid) = local_raw_word_to_erly_pid(env.self_pid, local_atom, creation)
     {
-        return Ok(dev_entry);
+        return pid;
     }
-    let mut entries = inventory::iter::<Registration>
-        .into_iter()
-        .filter(|entry| entry.name == key);
-    let entry = entries.next().ok_or(ViewError::UnknownView)?;
-    if entries.next().is_some() {
-        return Err(ViewError::UnknownView);
+    if env.self_pid.as_pid().is_none() {
+        let read = env.turn_read();
+        let scratch = TurnByteScratch::new();
+        let mut dec = TurnDecoder::new(&read, env.atoms, &scratch);
+        if let Some(nodes) = env.atoms.node_table() {
+            dec = dec.with_node_table(nodes);
+        }
+        if let Some((ref local_atom, creation)) = local_info {
+            dec = dec.with_local_node(local_atom, creation);
+        }
+        if let Ok(pid) = Pid::decode_beam(&dec, read.brand(env.self_pid)) {
+            return pid;
+        }
     }
-    Ok(entry)
-}
-
-fn caller_pid(raw_pid: RawWord) -> Pid {
-    local_raw_word_to_erly_pid(raw_pid, &atom("nonode@nohost"), 0)
-        .unwrap_or_else(|_| Pid::new(atom("nonode@nohost"), 0, 0, 0))
-}
-
-fn encode_list<S: TermSink>(sink: &mut S, values: &[RawWord]) -> Result<RawWord, EncodeError> {
-    let mut tail = RawWord::nil();
-    for &head in values.iter().rev() {
-        tail = sink.write_cons(head, tail)?;
-    }
-    Ok(tail)
+    let fallback = atom("nonode@nohost");
+    local_raw_word_to_erly_pid(env.self_pid, &fallback, 0)
+        .unwrap_or_else(|_| Pid::new(fallback, 0, 0, 0))
 }
 
 fn encode_value<S: TermSink>(sink: &mut S, v: Value) -> Result<RawWord, EncodeError> {
@@ -393,47 +469,71 @@ fn encode_value<S: TermSink>(sink: &mut S, v: Value) -> Result<RawWord, EncodeEr
         Value::Integer(n) => sink.write_i64(n),
         Value::Text(s) => sink.write_binary(s.as_bytes()),
         Value::Bool(b) => Ok(RawWord::atom(if b { ATOM_TRUE } else { ATOM_FALSE })),
-        Value::Atom(name) => sink.intern_atom_str(name),
-        Value::Nil => sink.intern_atom_str("nil"),
+        Value::Atom(name) => intern_static_key(sink, name),
+        Value::Nil => sink.intern_cached_atom(&ATOM_NIL),
         Value::Record(fields) => encode_fields(sink, fields),
         Value::Tuple(values) => {
-            let mut words = Vec::with_capacity(values.len());
-            for val in values {
-                words.push(encode_value(sink, val)?);
+            if values.len() <= 16 {
+                let mut words = [RawWord::NIL; 16];
+                let mut len = 0usize;
+                for val in values {
+                    words[len] = encode_value(sink, val)?;
+                    len += 1;
+                }
+                sink.write_tuple(&words[..len])
+            } else {
+                let mut words = Vec::with_capacity(values.len());
+                for val in values {
+                    words.push(encode_value(sink, val)?);
+                }
+                sink.write_tuple(&words)
             }
-            sink.write_tuple(&words)
         }
         Value::List(values) => {
-            let mut words = Vec::with_capacity(values.len());
-            for val in values {
-                words.push(encode_value(sink, val)?);
+            let mut tail = RawWord::nil();
+            for val in values.into_iter().rev() {
+                let head = encode_value(sink, val)?;
+                tail = sink.write_cons(head, tail)?;
             }
-            encode_list(sink, &words)
+            Ok(tail)
         }
     }
 }
 
 fn encode_fields<S: TermSink>(sink: &mut S, fields: Fields) -> Result<RawWord, EncodeError> {
-    let mut pairs = Vec::with_capacity(fields.len());
-    for (key, v) in fields {
-        let kw = sink.intern_atom_str(key)?;
-        let vw = encode_value(sink, v)?;
-        pairs.push((kw, vw));
+    if fields.len() <= 32 {
+        let mut pairs = [(RawWord::NIL, RawWord::NIL); 32];
+        let mut len = 0usize;
+        for (key, v) in fields {
+            let kw = intern_static_key(sink, key)?;
+            let vw = encode_value(sink, v)?;
+            pairs[len] = (kw, vw);
+            len += 1;
+        }
+        sink.write_map_pairs(&pairs[..len])
+    } else {
+        let mut pairs = Vec::with_capacity(fields.len());
+        for (key, v) in fields {
+            let kw = intern_static_key(sink, key)?;
+            let vw = encode_value(sink, v)?;
+            pairs.push((kw, vw));
+        }
+        sink.write_map_pairs(&pairs)
     }
-    sink.write_map_pairs(&pairs)
 }
 
 fn encode_pairs<S: TermSink>(
     sink: &mut S,
     pairs: Vec<(String, Value)>,
 ) -> Result<RawWord, EncodeError> {
-    let mut values = Vec::with_capacity(pairs.len());
-    for (key, v) in pairs {
+    let mut tail = RawWord::nil();
+    for (key, v) in pairs.into_iter().rev() {
         let kw = sink.write_binary(key.as_bytes())?;
         let vw = encode_value(sink, v)?;
-        values.push(sink.write_tuple(&[kw, vw])?);
+        let tup = sink.write_tuple(&[kw, vw])?;
+        tail = sink.write_cons(tup, tail)?;
     }
-    encode_list(sink, &values)
+    Ok(tail)
 }
 
 fn encode_action<S: TermSink>(sink: &mut S, action: Action) -> Result<RawWord, EncodeError> {
@@ -444,8 +544,8 @@ fn encode_action<S: TermSink>(sink: &mut S, action: Action) -> Result<RawWord, E
             request,
             continuation,
         } => {
-            let tag = sink.intern_atom_str("host")?;
-            let service = sink.intern_atom_str(service)?;
+            let tag = sink.intern_cached_atom(&ATOM_HOST)?;
+            let service = intern_static_key(sink, service)?;
             let timeout = sink.write_i64(timeout)?;
             let request = encode_value(sink, request)?;
             let cont = encode_value(sink, continuation)?;
@@ -457,58 +557,60 @@ fn encode_action<S: TermSink>(sink: &mut S, action: Action) -> Result<RawWord, E
             pushes,
             navigation,
         } => {
-            let tag = sink.intern_atom_str("ready")?;
+            let tag = sink.intern_cached_atom(&ATOM_READY)?;
             let reply = match reply {
                 Some(v) => encode_pairs(sink, v)?,
-                None => sink.intern_atom_str("nil")?,
+                None => sink.intern_cached_atom(&ATOM_NIL)?,
             };
             let fields = encode_fields(sink, fields)?;
-            let mut events = Vec::with_capacity(pushes.len());
-            for (name, payload) in pushes {
+            let mut pushes_tail = RawWord::nil();
+            for (name, payload) in pushes.into_iter().rev() {
                 let nw = sink.write_binary(name.as_bytes())?;
                 let pw = encode_pairs(sink, payload)?;
-                events.push(sink.write_tuple(&[nw, pw])?);
+                let tup = sink.write_tuple(&[nw, pw])?;
+                pushes_tail = sink.write_cons(tup, pushes_tail)?;
             }
-            let pushes = encode_list(sink, &events)?;
             let navigation = match navigation {
-                None => sink.intern_atom_str("nil")?,
+                None => sink.intern_cached_atom(&ATOM_NIL)?,
                 Some(navigation) => {
-                    let (kind, to, replace) = match navigation {
-                        Navigation::Patch(to, replace) => ("patch", to, replace),
-                        Navigation::Navigate(to, replace) => ("navigate", to, replace),
+                    let (kind_key, to, replace) = match navigation {
+                        Navigation::Patch(to, replace) => (&ATOM_PATCH, to, replace),
+                        Navigation::Navigate(to, replace) => (&ATOM_NAVIGATE, to, replace),
                     };
-                    let kind = sink.intern_atom_str(kind)?;
+                    let kind = sink.intern_cached_atom(kind_key)?;
                     let to = sink.write_binary(to.as_str().as_bytes())?;
                     let replace = RawWord::atom(if replace { ATOM_TRUE } else { ATOM_FALSE });
                     sink.write_tuple(&[kind, to, replace])?
                 }
             };
-            sink.write_tuple(&[tag, reply, fields, pushes, navigation])
+            sink.write_tuple(&[tag, reply, fields, pushes_tail, navigation])
         }
     }
 }
 
 fn encode_statics<S: TermSink>(sink: &mut S, segments: &[&str]) -> Result<RawWord, EncodeError> {
-    let mut values = Vec::with_capacity(segments.len());
-    for seg in segments {
-        values.push(sink.write_binary(seg.as_bytes())?);
+    let mut tail = RawWord::nil();
+    for seg in segments.iter().rev() {
+        let bin = sink.write_binary(seg.as_bytes())?;
+        tail = sink.write_cons(bin, tail)?;
     }
-    encode_list(sink, &values)
+    Ok(tail)
 }
 
 fn encode_dynamics<S: TermSink>(
     sink: &mut S,
     values: Vec<Dynamic>,
 ) -> Result<RawWord, EncodeError> {
-    let mut words = Vec::with_capacity(values.len());
-    for v in values {
-        words.push(encode_dynamic(sink, v)?);
+    let mut tail = RawWord::nil();
+    for v in values.into_iter().rev() {
+        let head = encode_dynamic(sink, v)?;
+        tail = sink.write_cons(head, tail)?;
     }
-    encode_list(sink, &words)
+    Ok(tail)
 }
 
 fn encode_prepared<S: TermSink>(sink: &mut S, p: Prepared) -> Result<RawWord, EncodeError> {
-    let tag = sink.intern_atom_str("rendered")?;
+    let tag = sink.intern_cached_atom(&ATOM_RENDERED)?;
     let statics = encode_statics(sink, p.statics)?;
     let fingerprint = sink.write_i64(p.fingerprint as i64)?;
     let root = RawWord::atom(if p.root { ATOM_TRUE } else { ATOM_FALSE });
@@ -518,26 +620,27 @@ fn encode_prepared<S: TermSink>(sink: &mut S, p: Prepared) -> Result<RawWord, En
 
 fn encode_dynamic<S: TermSink>(sink: &mut S, v: Dynamic) -> Result<RawWord, EncodeError> {
     match v.0 {
-        D::Unchanged => sink.intern_atom_str("nil"),
+        D::Unchanged => sink.intern_cached_atom(&ATOM_NIL),
         D::Empty => sink.write_binary(&[]),
+        D::InlineAscii { buf, len } => sink.write_binary(&buf[..usize::from(len)]),
         D::Text(s) => sink.write_binary(s.as_bytes()),
         D::Rendered(p) => encode_prepared(sink, p),
         D::Rows(rows) => {
-            let tag = sink.intern_atom_str("rows")?;
+            let tag = sink.intern_cached_atom(&ATOM_ROWS)?;
             let statics = encode_statics(sink, rows.statics)?;
             let fingerprint = sink.write_i64(rows.fingerprint as i64)?;
-            let mut entries = Vec::with_capacity(rows.entries.len());
-            for (key, snapshot, dyns) in rows.entries {
+            let mut entries_tail = RawWord::nil();
+            for (key, snapshot, dyns) in rows.entries.into_iter().rev() {
                 let key = match key {
                     RowKey::Integer(v) => sink.write_i64(v)?,
                     RowKey::Text(v) => sink.write_binary(v.as_bytes())?,
                 };
                 let snapshot = encode_value(sink, snapshot)?;
                 let dyns = encode_dynamics(sink, dyns)?;
-                entries.push(sink.write_tuple(&[key, snapshot, dyns])?);
+                let tup = sink.write_tuple(&[key, snapshot, dyns])?;
+                entries_tail = sink.write_cons(tup, entries_tail)?;
             }
-            let entries = encode_list(sink, &entries)?;
-            sink.write_tuple(&[tag, statics, fingerprint, entries])
+            sink.write_tuple(&[tag, statics, fingerprint, entries_tail])
         }
     }
 }
@@ -552,7 +655,7 @@ fn invoke<'ctx, 'call, 'vm>(
     let Ok(view) = find(env, args, &budget) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let pid = caller_pid(env.self_pid);
+    let pid = caller_pid(env);
     let ctx = ViewCtx {
         pid: &pid,
         connected,

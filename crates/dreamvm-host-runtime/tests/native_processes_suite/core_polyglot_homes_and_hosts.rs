@@ -30,7 +30,7 @@ use dreamvm_host_runtime::core_host::{
 use dreamvm_host_runtime::errors::CallError;
 use dreamvm_nif::{BeamDecode, BeamEncode};
 use dreamvm_resources::NifResource;
-use dreamvm_resources::core_resource::{CoreOnOwnerDown, CorePid, CoreResource};
+use dreamvm_resources::core_resource::{CoreOnOwnerDown, CoreResource};
 use erly_symbols::{Atom, Pid};
 
 #[cfg(feature = "beam")]

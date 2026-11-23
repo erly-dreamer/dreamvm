@@ -44,15 +44,31 @@ impl std::fmt::Display for ExceptionClass {
 pub struct BeamException {
     /// Whether the runner raised an `error`, `exit`, or `throw`.
     pub class: ExceptionClass,
-    /// Human-readable or atom name of the raised reason.
-    pub reason: String,
-    /// Optional atom name when the raised reason is an atom.
-    pub reason_atom: Option<String>,
+    /// Structured BEAM value raised as the exception reason.
+    pub reason: crate::core_codec::OwnedTerm,
+}
+
+impl BeamException {
+    /// Construct a [`BeamException`] from its exception class and structured reason term.
+    #[must_use]
+    pub const fn new(class: ExceptionClass, reason: crate::core_codec::OwnedTerm) -> Self {
+        Self { class, reason }
+    }
+
+    /// Return the raised reason as an [`Atom`](erly_symbols::Atom) when it is an atom.
+    #[must_use]
+    pub fn reason_atom(&self) -> Option<erly_symbols::Atom> {
+        self.reason.as_atom()
+    }
 }
 
 impl std::fmt::Display for BeamException {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}:{}", self.class.as_str(), self.reason)
+        if let Some(atom) = self.reason.as_atom() {
+            write!(formatter, "{}:{}", self.class.as_str(), atom.as_str())
+        } else {
+            write!(formatter, "{}:{:?}", self.class.as_str(), self.reason)
+        }
     }
 }
 
@@ -87,10 +103,16 @@ impl std::fmt::Display for ConvError {
 impl std::error::Error for ConvError {}
 
 /// Owned byte buffer encoded as a BEAM binary (`<<...>>`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Bytes(pub(crate) Vec<u8>);
 
 impl Bytes {
+    /// Construct an empty binary buffer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
     /// Copy one byte slice.
     #[must_use]
     pub fn copy_from_slice(bytes: &[u8]) -> Self {
@@ -116,9 +138,33 @@ impl From<Vec<u8>> for Bytes {
     }
 }
 
+impl From<Box<[u8]>> for Bytes {
+    fn from(value: Box<[u8]>) -> Self {
+        Self(value.into_vec())
+    }
+}
+
 impl From<&[u8]> for Bytes {
     fn from(value: &[u8]) -> Self {
         Self(value.to_vec())
+    }
+}
+
+impl<const N: usize> From<&[u8; N]> for Bytes {
+    fn from(value: &[u8; N]) -> Self {
+        Self(value.to_vec())
+    }
+}
+
+impl From<Bytes> for Vec<u8> {
+    fn from(value: Bytes) -> Self {
+        value.0
+    }
+}
+
+impl AsRef<[u8]> for Bytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
     }
 }
 
@@ -138,10 +184,22 @@ impl std::borrow::Borrow<[u8]> for Bytes {
 
 /// Intentional list of byte integers (`[0..=255]`) across a BEAM boundary,
 /// distinct from [`Bytes`] (`<<...>>` binary).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ByteList(pub Vec<u8>);
 
 impl ByteList {
+    /// Construct an empty byte list.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Copy one byte slice into a byte list.
+    #[must_use]
+    pub fn copy_from_slice(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec())
+    }
+
     /// Borrow the byte slice.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
@@ -161,11 +219,47 @@ impl From<Vec<u8>> for ByteList {
     }
 }
 
+impl From<Box<[u8]>> for ByteList {
+    fn from(value: Box<[u8]>) -> Self {
+        Self(value.into_vec())
+    }
+}
+
+impl From<&[u8]> for ByteList {
+    fn from(value: &[u8]) -> Self {
+        Self(value.to_vec())
+    }
+}
+
+impl<const N: usize> From<&[u8; N]> for ByteList {
+    fn from(value: &[u8; N]) -> Self {
+        Self(value.to_vec())
+    }
+}
+
+impl From<ByteList> for Vec<u8> {
+    fn from(value: ByteList) -> Self {
+        value.0
+    }
+}
+
+impl AsRef<[u8]> for ByteList {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 impl std::ops::Deref for ByteList {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for ByteList {
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
     }
 }
 
