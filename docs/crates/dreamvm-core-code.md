@@ -1,6 +1,6 @@
 # `dreamvm-core-code`
 
-Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-resources`, and `erly-{symbols,etf,beam-format,beam-disasm,app-resource,boot-script,config}`).
+Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-resources`, and `erly-{symbols,etf,beam-format,beam-disasm,app-resource,boot-script,config,system-info}`).
 
 ## Purpose
 
@@ -11,13 +11,19 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
 
 ## Scope
 
-- **OTP 29 `.beam` loader (`beam_loader`).** `load_beam_module` parses `.beam`
-  chunks via `erly-beam-format` and `erly-beam-disasm`, lowers instructions
-  into 1-word-per-PC `Insn(u64)` sequences, resolves labels and export tables,
+- **OTP 29 `.beam` loader (`beam_loader`, `debug_info`, `cpu_topology`).**
+  `load_beam_module` parses `.beam` chunks (including 64 MiB-bounded gzipped
+  `.beam` containers, `"DbgB"` debug chunks, and `"Recs"` native-record chunks)
+  via `erly-beam-format` and `erly-beam-disasm`, deduplicates `FunT` lambda
+  rows in `O(N)` (`erts_put_fun_entry2`), lowers instructions into 1-word-per-PC
+  `Insn(u64)` sequences, resolves labels and export tables,
   and materializes `LitT` and inline compound literals (`Tuple`, lists,
   `HeapBin`/`RefcBin`/bitstrings, `BigInt`, `Float`, `FlatMap` + canonical
   keys tuple, `HAMT` for `> 32` keys, native records, and external fun
   descriptors) directly into `SPACE_LITERAL` with zero per-turn deserialization.
+  `cpu_topology` delegates pure host CPU-topology detection, `cput_e2i` grammar
+  validation, and `cput_i2e` shaping to `erly-system-info`, wrapping only the
+  `TurnRead` entry points for `erlang:system_flag/2`.
   `beamfile_module_md5` validates executable framing and `Recs`/`DbgB` chunks
   for `erts_internal:beamfile_module_md5/1`. Like OTP's loader it admits X
   registers below `MAX_X_REGS` (`1024`, OTP `MAX_REG`) and arities up to

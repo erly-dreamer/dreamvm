@@ -15,11 +15,11 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 erly-app-resource = { workspace = true }
 erly-boot-script = { workspace = true }
 erly-config = { workspace = true }
+erly-system-info = { workspace = true }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 erly-beam-format = { workspace = true }
 erly-beam-disasm = { workspace = true }
-flate2 = { workspace = true }
 inventory = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
@@ -28,6 +28,7 @@ tracing = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]
+flate2 = { workspace = true }
 toml = { workspace = true }
 
 [lints]

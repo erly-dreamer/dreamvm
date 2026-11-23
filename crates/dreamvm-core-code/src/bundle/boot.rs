@@ -1,41 +1,9 @@
-//! Boot-script projection: parse OTP `.boot` files.
+//! OTP `.boot` script projection over [`erly_boot_script`].
 //!
-//! OTP's `.boot` files (produced from `.script` files by `systools:make_boot/2`)
-//! are ETF-encoded terms that contain the boot sequence for an Erlang node.
-//! DREAM reads them to install the initial module set in a defined order and
-//! to seed the runtime code search path.
-//!
-//! # Parsing
-//!
-//! The ETF decode and the closed-set instruction grammar live in the
-//! `erly-boot-script` crate (a typed view over the `{script, {Name, Vsn},
-//! Instructions}` triple). This module is the DREAM consumer: it converts the
-//! typed `erly_boot_script::Instruction` set into DREAM's [`BootInstruction`].
-//!
-//! # Instruction set
-//!
-//! `init:eval_script/2` accepts exactly seven instruction tags. The set is
-//! closed; any other tag surfaces as [`BootScriptError::EtfDecode`] (carrying
-//! erly's `UnknownInstruction`). There is no `stop` instruction.
-//!
-//! | OTP instruction         | DREAM action                                        |
-//! |-------------------------|-----------------------------------------------------|
-//! | `{preLoaded, [Mod]}`    | Register modules as pre-loaded stubs.               |
-//! | `{progress, Info}`      | Emit a progress event (informational).              |
-//! | `{path, [Dir]}`         | Record code path entries (resolved at boot).        |
-//! | `{primLoad, [Mod]}`     | Load listed modules from the code path.             |
-//! | `{kernelProcess, Name, {Mod, Fun, Args}}` | Record a kernel-process entry.  |
-//! | `{apply, {Mod, Fun, Args}}`               | Record an apply entry.          |
-//! | `{kernel_load_completed}` | Transition from prim_load to code_server mode.    |
-//!
-//! # The `{path, [Dir]}` directive
-//!
-//! The `path` instruction seeds the runtime code path. Callers harvest the
-//! `Path` directives' directories (with `$ROOT` / `$<Var>` placeholders
-//! expanded via [`BootScript::resolved_path_dirs`]) and feed them into
-//! [`CodePathSources::boot_paths`](crate::CodePathSources::boot_paths). OTP's
-//! `init:eval_script` applies the `{path, Path}` arm to
-//! `erl_prim_loader:set_path/1` unless a `-path` flag overrides it.
+//! ETF decoding, closed-set OTP instruction validation, and `$ROOT` / `$<Var>`
+//! path expansion live in [`erly_boot_script`]. This module projects
+//! [`erly_boot_script::BootScript`] into DREAM's [`BootScript`] and
+//! [`BootInstruction`] types.
 
 use std::path::PathBuf;
 
@@ -45,125 +13,70 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use thiserror::Error;
 
-// ---------------------------------------------------------------------------
-// BootScriptError
-// ---------------------------------------------------------------------------
-
 /// Error produced while parsing a `.boot` file.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum BootScriptError {
-    /// ETF decode or grammar error, surfaced from `erly-boot-script`.
-    ///
-    /// Covers a malformed top-level structure, an unrecognised instruction
-    /// tag (anything outside the closed OTP set), a bad MFA shape, and raw
-    /// ETF decode failures.
+    /// ETF decode or grammar error surfaced from `erly-boot-script`.
     #[error("boot script parse error: {0}")]
     EtfDecode(String),
 }
 
-// ---------------------------------------------------------------------------
-// KernelProcessEntry
-// ---------------------------------------------------------------------------
-
 /// A `{kernelProcess, Name, {Mod, Fun, Args}}` instruction.
-///
-/// In OTP this spawns a kernel process. In DREAM the entry is recorded for the
-/// scheduler to act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelProcessEntry {
-    /// The server registration name.
+    /// Registered server name.
     pub name: Atom,
     /// Module atom.
     pub module: Atom,
     /// Function atom.
     pub function: Atom,
-    /// Arguments (as ETF terms; caller converts to DREAM terms).
+    /// Arguments as ETF terms.
     pub args: Vec<EtfTerm>,
 }
 
-// ---------------------------------------------------------------------------
-// ApplyEntry
-// ---------------------------------------------------------------------------
-
-/// An `{apply, {Mod, Fun, Args}}` instruction.
-///
-/// Applied synchronously during boot.
+/// An `{apply, {Mod, Fun, Args}}` instruction applied synchronously during boot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyEntry {
     /// Module atom.
     pub module: Atom,
     /// Function atom.
     pub function: Atom,
-    /// Arguments (as ETF terms).
+    /// Arguments as ETF terms.
     pub args: Vec<EtfTerm>,
 }
 
-// ---------------------------------------------------------------------------
-// BootInstruction
-// ---------------------------------------------------------------------------
-
-/// A parsed boot-script instruction.
-///
-/// Covers the seven instructions OTP's `init:eval_script/2` accepts. This is
-/// DREAM's projection of `erly_boot_script::Instruction`; the MFA-bearing
-/// variants flatten erly's `ApplyMfa` into explicit fields.
+/// A parsed OTP `init:eval_script/2` instruction projected from [`erly_boot_script::Instruction`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootInstruction {
-    /// `{preLoaded, [Module]}`: list of pre-loaded module names.
+    /// `{preLoaded, [Module]}`: pre-loaded module names.
     PreLoaded(Vec<Atom>),
-
-    /// `{progress, Info}`: progress marker.
-    ///
-    /// `Info` is an arbitrary `term()`: `eval_script` forwards it verbatim to
-    /// `init`, which stores it as the `ProvidedStatus` half of
-    /// `init:get_status/0` (documented `term()`). In practice `systools` only
-    /// emits atoms (`preloaded`, `kernel_load_completed`, `started`, and so
-    /// on), but a hand-written `.script` may carry any term, and
-    /// `get_status/0` must report it unchanged, so DREAM preserves the full
-    /// term rather than coercing it to an atom.
+    /// `{progress, Info}`: progress marker preserved verbatim for `init:get_status/0`.
     Progress(EtfTerm),
-
     /// `{path, [Dir]}`: code path entries.
-    ///
-    /// Passed to `erl_prim_loader:set_path/1`. Callers harvest these into the
-    /// runtime code path (see [`BootScript::resolved_path_dirs`]).
     Path(Vec<String>),
-
     /// `{primLoad, [Module]}`: load listed modules.
     PrimLoad(Vec<Atom>),
-
     /// `{kernelProcess, Name, {Mod, Fun, Args}}`: spawn a kernel process.
     KernelProcess(KernelProcessEntry),
-
     /// `{apply, {Mod, Fun, Args}}`: invoke MFA synchronously.
     Apply(ApplyEntry),
-
-    /// `{kernel_load_completed}`: transition from primLoad to code_server mode.
+    /// `{kernel_load_completed}`: transition from `primLoad` to `code_server` mode.
     KernelLoadCompleted,
 }
-
-// ---------------------------------------------------------------------------
-// BootScript
-// ---------------------------------------------------------------------------
 
 /// A parsed OTP `.boot` file.
 #[derive(Debug, Clone)]
 pub struct BootScript {
-    /// Boot script name (from the `{Name, Vsn}` tuple).
+    /// Boot script name from `{Name, Vsn}`.
     pub name: String,
-    /// Boot script version (from the `{Name, Vsn}` tuple).
+    /// Boot script version from `{Name, Vsn}`.
     pub version: String,
-    /// The instruction sequence.
+    /// Instruction sequence in boot order.
     pub instructions: Vec<BootInstruction>,
 }
 
 impl BootScript {
-    /// All directories named by `{path, [Dir]}` directives, in script order.
-    ///
-    /// The dirs are raw: they may carry `$ROOT` / `$<Var>` placeholders
-    /// that OTP expands at boot. Use [`resolved_path_dirs`](Self::resolved_path_dirs)
-    /// to feed `CodePathSources::boot_paths`; it expands those placeholders via
-    /// erly's `resolve_path`.
+    /// Raw directories named by `{path, [Dir]}` directives, in script order.
     pub fn path_dirs(&self) -> Vec<String> {
         self.instructions
             .iter()
@@ -176,29 +89,12 @@ impl BootScript {
             .collect()
     }
 
-    /// Every `{path, [Dir]}` directory with its `$ROOT` / `$<Var>`
-    /// placeholders expanded, ready to feed
-    /// [`CodePathSources::boot_paths`](crate::CodePathSources::boot_paths).
-    ///
-    /// OTP's boot scripts store path entries with a leading substitution
-    /// placeholder (`"$ROOT/lib/kernel-9.2/ebin"`,
-    /// `"$RELEASE_LIB/myapp/ebin"`). The running emulator expands them against
-    /// the boot-var map (`$ROOT` is `code:root_dir()`, the rest come from
-    /// `-boot_var Key Value`) in `init:fix_path/2`. This delegates that
-    /// expansion to [`erly_boot_script::resolve_path`] (byte-for-byte `add_var`
-    /// parity: leading `$` only, name up to the first `/`,
-    /// `Value ++ "/" ++ Rest`), so DREAM does not fork the substitution.
-    ///
-    /// `lookup` maps a variable name (no leading `$`) to its binding; supply at
-    /// minimum a `ROOT` binding. The first unbound placeholder stops resolution
-    /// with [`ResolveError`], mirroring OTP's boot-time
-    /// `exit(cannot expand $Var in bootfile)`. Entries without a placeholder
-    /// pass through unchanged.
+    /// Directories from `{path, [Dir]}` directives with `$ROOT` / `$<Var>`
+    /// placeholders expanded via [`erly_boot_script::resolve_path`].
     ///
     /// # Errors
     ///
-    /// Returns [`ResolveError::UnboundVariable`] for the first placeholder
-    /// whose variable name is not present in `lookup`.
+    /// Returns [`ResolveError::UnboundVariable`] for the first unbound placeholder.
     pub fn resolved_path_dirs<'a, F>(&self, lookup: F) -> Result<Vec<PathBuf>, ResolveError>
     where
         F: Fn(&str) -> Option<&'a str>,
@@ -215,37 +111,21 @@ impl BootScript {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Parsing (delegated to erly-boot-script)
-// ---------------------------------------------------------------------------
-
-/// Parse a `.boot` file from raw ETF bytes.
-///
-/// Delegates the ETF decode and grammar to `erly_boot_script::parse_bytes`,
-/// then projects the typed `erly_boot_script::BootScript` into DREAM's
-/// [`BootScript`].
+/// Parse a `.boot` file from raw ETF bytes via [`erly_boot_script::parse_bytes`].
 ///
 /// # Errors
 ///
-/// Returns [`BootScriptError::EtfDecode`] when the bytes are not a valid
-/// OTP boot script (malformed top-level structure, an unrecognised
-/// instruction tag, a bad MFA shape, or a raw ETF decode failure).
+/// Returns [`BootScriptError::EtfDecode`] when `bytes` is not a valid OTP `.boot` script.
 pub fn parse_boot_script(bytes: &[u8]) -> Result<BootScript, BootScriptError> {
     let script = erly_boot_script::parse_bytes(bytes)
         .map_err(|e| BootScriptError::EtfDecode(e.to_string()))?;
-    Ok(project_script(script))
-}
-
-/// Project an `erly_boot_script::BootScript` into DREAM's `BootScript`.
-fn project_script(script: erly_boot_script::BootScript) -> BootScript {
-    BootScript {
+    Ok(BootScript {
         name: script.name,
         version: script.vsn,
         instructions: script.instructions.into_iter().map(project_instr).collect(),
-    }
+    })
 }
 
-/// Project one `erly_boot_script::Instruction` into a `BootInstruction`.
 fn project_instr(instr: erly_boot_script::Instruction) -> BootInstruction {
     use erly_boot_script::Instruction as EI;
     match instr {
@@ -268,37 +148,11 @@ fn project_instr(instr: erly_boot_script::Instruction) -> BootInstruction {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use erly_etf::{Term as EtfTerm, encode_with_prefix};
-    use erly_symbols::Atom;
 
-    fn make_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).expect("ascii atom")
-    }
-
-    fn atom_term(s: &str) -> EtfTerm {
-        EtfTerm::Atom(make_atom(s))
-    }
-
-    fn nil_list() -> EtfTerm {
-        EtfTerm::Nil
-    }
-
-    fn list(elems: Vec<EtfTerm>) -> EtfTerm {
-        EtfTerm::List {
-            elements: elems,
-            tail: Box::new(EtfTerm::Nil),
-        }
-    }
-
-    /// A char-list string term. The `{Name, Vsn}` slots in a `.boot` file are
-    /// Erlang strings (not atoms); erly-boot-script enforces this.
     fn string_term(s: &str) -> EtfTerm {
         EtfTerm::List {
             elements: s.bytes().map(EtfTerm::SmallInteger).collect(),
@@ -306,248 +160,37 @@ mod tests {
         }
     }
 
-    fn build_boot_term(instructions: Vec<EtfTerm>) -> EtfTerm {
-        EtfTerm::Tuple(vec![
-            atom_term("script"),
+    #[test]
+    fn resolved_path_dirs_expands_placeholders_and_reports_unbound() {
+        let boot = EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("script")),
             EtfTerm::Tuple(vec![string_term("test"), string_term("1.0")]),
-            list(instructions),
-        ])
-    }
-
-    fn encode_boot(instructions: Vec<EtfTerm>) -> Vec<u8> {
-        encode_with_prefix(&build_boot_term(instructions))
-    }
-
-    // -----------------------------------------------------------------------
-    // parse_boot_script: top-level structure (delegated to erly-boot-script)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_empty_instruction_list() {
-        let bytes = encode_boot(vec![]);
-        let script = parse_boot_script(&bytes).expect("must parse");
-        assert_eq!(script.name, "test");
-        assert_eq!(script.version, "1.0");
-        assert!(script.instructions.is_empty());
-    }
-
-    #[test]
-    fn parse_pre_loaded_instruction() {
-        let instr = EtfTerm::Tuple(vec![
-            atom_term("preLoaded"),
-            list(vec![atom_term("erlang"), atom_term("init")]),
+            EtfTerm::List {
+                elements: vec![EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(Atom::known("path")),
+                    EtfTerm::List {
+                        elements: vec![
+                            string_term("$ROOT/lib/kernel/ebin"),
+                            string_term("/abs/ebin"),
+                        ],
+                        tail: Box::new(EtfTerm::Nil),
+                    },
+                ])],
+                tail: Box::new(EtfTerm::Nil),
+            },
         ]);
-        let bytes = encode_boot(vec![instr]);
-        let script = parse_boot_script(&bytes).expect("must parse");
-        match &script.instructions[0] {
-            BootInstruction::PreLoaded(mods) => {
-                assert_eq!(mods.len(), 2);
-                assert_eq!(mods[0].as_str(), "erlang");
-                assert_eq!(mods[1].as_str(), "init");
-            }
-            other => panic!("expected PreLoaded, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_progress_instruction() {
-        let instr = EtfTerm::Tuple(vec![atom_term("progress"), atom_term("started")]);
-        let bytes = encode_boot(vec![instr]);
-        let script = parse_boot_script(&bytes).expect("must parse");
-        match &script.instructions[0] {
-            BootInstruction::Progress(info) => {
-                assert_eq!(
-                    *info,
-                    atom_term("started"),
-                    "atom progress preserved verbatim"
-                )
-            }
-            other => panic!("expected Progress, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_progress_preserves_non_atom_term() {
-        // A hand-written .script may carry a non-atom progress term. OTP forwards
-        // it verbatim into init:get_status/0's ProvidedStatus, so DREAM must not
-        // coerce it to an atom.
-        let info = EtfTerm::Tuple(vec![atom_term("phase"), atom_term("two")]);
-        let instr = EtfTerm::Tuple(vec![atom_term("progress"), info.clone()]);
-        let bytes = encode_boot(vec![instr]);
-        let script = parse_boot_script(&bytes).expect("must parse");
-        match &script.instructions[0] {
-            BootInstruction::Progress(got) => {
-                assert_eq!(
-                    *got, info,
-                    "non-atom progress term preserved, not stringified"
-                )
-            }
-            other => panic!("expected Progress, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_prim_load_instruction() {
-        let instr = EtfTerm::Tuple(vec![
-            atom_term("primLoad"),
-            list(vec![atom_term("kernel"), atom_term("stdlib")]),
-        ]);
-        let bytes = encode_boot(vec![instr]);
-        let script = parse_boot_script(&bytes).expect("must parse");
-        match &script.instructions[0] {
-            BootInstruction::PrimLoad(mods) => {
-                assert_eq!(mods[0].as_str(), "kernel");
-                assert_eq!(mods[1].as_str(), "stdlib");
-            }
-            other => panic!("expected PrimLoad, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_kernel_process_instruction() {
-        let mfa = EtfTerm::Tuple(vec![atom_term("kernel"), atom_term("start"), nil_list()]);
-        let instr = EtfTerm::Tuple(vec![
-            atom_term("kernelProcess"),
-            atom_term("kernel_sup"),
-            mfa,
-        ]);
-        let bytes = encode_boot(vec![instr]);
-        let script = parse_boot_script(&bytes).expect("must parse");
-        match &script.instructions[0] {
-            BootInstruction::KernelProcess(entry) => {
-                assert_eq!(entry.name.as_str(), "kernel_sup");
-                assert_eq!(entry.module.as_str(), "kernel");
-                assert_eq!(entry.function.as_str(), "start");
-                assert!(entry.args.is_empty());
-            }
-            other => panic!("expected KernelProcess, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_apply_instruction() {
-        let mfa = EtfTerm::Tuple(vec![
-            atom_term("application"),
-            atom_term("start_boot"),
-            nil_list(),
-        ]);
-        let instr = EtfTerm::Tuple(vec![atom_term("apply"), mfa]);
-        let bytes = encode_boot(vec![instr]);
-        let script = parse_boot_script(&bytes).expect("must parse");
-        match &script.instructions[0] {
-            BootInstruction::Apply(entry) => {
-                assert_eq!(entry.module.as_str(), "application");
-                assert_eq!(entry.function.as_str(), "start_boot");
-            }
-            other => panic!("expected Apply, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_kernel_load_completed() {
-        let instr = EtfTerm::Tuple(vec![atom_term("kernel_load_completed")]);
-        let bytes = encode_boot(vec![instr]);
-        let script = parse_boot_script(&bytes).expect("must parse");
-        assert_eq!(script.instructions[0], BootInstruction::KernelLoadCompleted);
-    }
-
-    #[test]
-    fn parse_path_instruction_collects_dirs() {
-        // A {path, [Dir]} with a char-list dir.
-        let dir_chars: Vec<EtfTerm> = b"/opt/lib/foo/ebin"
-            .iter()
-            .map(|b| EtfTerm::SmallInteger(*b))
-            .collect();
-        let dir = EtfTerm::List {
-            elements: dir_chars,
-            tail: Box::new(EtfTerm::Nil),
-        };
-        let instr = EtfTerm::Tuple(vec![atom_term("path"), list(vec![dir])]);
-        let bytes = encode_boot(vec![instr]);
-        let script = parse_boot_script(&bytes).expect("must parse");
-        assert_eq!(script.path_dirs(), vec!["/opt/lib/foo/ebin".to_string()]);
-    }
-
-    /// The story a real OTP `start.boot` tells: a `{path, [...]}` list whose
-    /// entries are `$ROOT/lib/<app>-<vsn>/ebin`. `resolved_path_dirs` must
-    /// expand `$ROOT` to the live install root (`code:root_dir()`) so the
-    /// entries name real ebin dirs the code path can load from, matching what
-    /// OTP's `init:fix_path/2` produces at boot.
-    #[test]
-    fn resolved_path_dirs_expands_root_and_boot_vars_to_real_dirs() {
-        let root_dir_term = |dir: &str| EtfTerm::List {
-            elements: dir.bytes().map(EtfTerm::SmallInteger).collect(),
-            tail: Box::new(EtfTerm::Nil),
-        };
-        // A path list shaped like a real start.script: $ROOT for the OTP
-        // libs, a $RELEASE_LIB -boot_var for a release app, and an absolute
-        // path that must survive untouched.
-        let instr = EtfTerm::Tuple(vec![
-            atom_term("path"),
-            list(vec![
-                root_dir_term("$ROOT/lib/kernel-9.2/ebin"),
-                root_dir_term("$ROOT/lib/stdlib-6.2/ebin"),
-                root_dir_term("$RELEASE_LIB/myapp-1.0/ebin"),
-                root_dir_term("/absolute/override/ebin"),
-            ]),
-        ]);
-        let bytes = encode_boot(vec![instr]);
-        let script = parse_boot_script(&bytes).expect("must parse");
-
-        let lookup = |v: &str| match v {
-            "ROOT" => Some("/usr/lib/erlang"),
-            "RELEASE_LIB" => Some("/srv/rel/lib"),
-            _ => None,
-        };
-        let resolved = script.resolved_path_dirs(lookup).expect("all vars bound");
+        let script = parse_boot_script(&encode_with_prefix(&boot)).expect("valid boot script");
+        let resolved = script
+            .resolved_path_dirs(|v| (v == "ROOT").then_some("/otp"))
+            .expect("ROOT bound");
         assert_eq!(
             resolved,
             vec![
-                PathBuf::from("/usr/lib/erlang/lib/kernel-9.2/ebin"),
-                PathBuf::from("/usr/lib/erlang/lib/stdlib-6.2/ebin"),
-                PathBuf::from("/srv/rel/lib/myapp-1.0/ebin"),
-                PathBuf::from("/absolute/override/ebin"),
+                PathBuf::from("/otp/lib/kernel/ebin"),
+                PathBuf::from("/abs/ebin")
             ]
         );
-    }
-
-    /// An unbound placeholder stops resolution with a value error, mirroring
-    /// OTP's boot-time `exit(cannot expand $Var in bootfile)`: the daemon
-    /// degrades gracefully rather than the VM crashing.
-    #[test]
-    fn resolved_path_dirs_surfaces_unbound_variable() {
-        let dir_term = |dir: &str| EtfTerm::List {
-            elements: dir.bytes().map(EtfTerm::SmallInteger).collect(),
-            tail: Box::new(EtfTerm::Nil),
-        };
-        let instr = EtfTerm::Tuple(vec![atom_term("path"), list(vec![dir_term("$NOPE/ebin")])]);
-        let bytes = encode_boot(vec![instr]);
-        let script = parse_boot_script(&bytes).expect("must parse");
-
-        let err = script
-            .resolved_path_dirs(|v| (v == "ROOT").then_some("/usr/lib/erlang"))
-            .expect_err("unbound $NOPE must error");
-        assert_eq!(err, ResolveError::UnboundVariable { var: "NOPE".into() });
-    }
-
-    #[test]
-    fn parse_bad_top_level_fails() {
-        // Not a script tuple.
-        let term = atom_term("notscript");
-        let bytes = encode_with_prefix(&term);
-        let err = parse_boot_script(&bytes).unwrap_err();
-        assert!(matches!(err, BootScriptError::EtfDecode(_)));
-    }
-
-    #[test]
-    fn parse_unknown_instruction_fails() {
-        // `stop` is NOT in OTP's closed eval_script set; erly rejects it.
-        let instr = EtfTerm::Tuple(vec![atom_term("stop"), atom_term("shutdown")]);
-        let bytes = encode_boot(vec![instr]);
-        let err = parse_boot_script(&bytes).unwrap_err();
-        assert!(
-            matches!(err, BootScriptError::EtfDecode(_)),
-            "a tag outside the OTP closed set must be rejected, got: {err:?}"
-        );
+        let err = script.resolved_path_dirs(|_| None).unwrap_err();
+        assert_eq!(err, ResolveError::UnboundVariable { var: "ROOT".into() });
     }
 }

@@ -8,7 +8,6 @@
 //!   `BifIC`, `FunctionDesc`, `BifSiteDesc`, `TupleBuildDesc`, `UpdateRecordDesc`).
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::sync::Arc;
 
 use dreamvm_core_heap::OriginAlloc;
@@ -27,7 +26,9 @@ use erly_beam_disasm::{
     Instruction as DisasmInsn, Operand, disassemble, disassemble_executable,
     validate_executable_structure,
 };
-use erly_beam_format::{AtomEncoding, BeamError, LineFile, ParsedBeam};
+use erly_beam_format::{
+    AtomEncoding, BeamError, LineFile, NativeRecordDefault, ParsedBeam, decode_recs_chunk,
+};
 use erly_etf::{Sign, Term};
 use sha2::Digest;
 
@@ -48,8 +49,6 @@ const FLATMAP_LITERAL_LIMIT: usize = 32;
 pub enum BeamLoadError {
     Format(BeamError),
     Disasm(DisasmError),
-    Gzip(std::io::Error),
-    DecodedCapacity,
     ObsoleteAtomTable,
     RegOutOfRange {
         kind: &'static str,
@@ -91,7 +90,10 @@ pub enum BeamLoadError {
 
 impl From<BeamError> for BeamLoadError {
     fn from(e: BeamError) -> Self {
-        Self::Format(e)
+        match e {
+            BeamError::RecsChunk(rc) => Self::RecordChunk(rc.detail),
+            other => Self::Format(other),
+        }
     }
 }
 
@@ -119,7 +121,7 @@ pub fn beamfile_module_md5(bytes: &[u8]) -> Result<[u8; 16], BeamLoadError> {
     parsed.lines().transpose()?;
     erly_beam_disasm::validate_executable_structure(&parsed, &literals)?;
     if let Some(recs_chunk) = parsed.chunk(b"Recs") {
-        parse_recs_chunk(recs_chunk.data, parsed.atoms(), &literals)?;
+        decode_recs_chunk(recs_chunk.data, parsed.atoms(), &literals)?;
     }
     if let Some(dbgb_chunk) = parsed.chunk(b"DbgB") {
         crate::debug_info::decode_dbgb_chunk(dbgb_chunk.data, parsed.atoms(), &literals)
@@ -128,54 +130,10 @@ pub fn beamfile_module_md5(bytes: &[u8]) -> Result<[u8; 16], BeamLoadError> {
     Ok(parsed.module_md5())
 }
 
-/// Decompresses a compiler-produced gzip `.beam` stream (`0x1f 0x8b`), retaining the declared
-/// `FOR1...BEAM` IFF form and validating all trailing gzip members.
-fn decode_gzip_form(bytes: &[u8]) -> Result<Vec<u8>, BeamLoadError> {
-    let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
-    let mut header = [0u8; 12];
-    decoder
-        .read_exact(&mut header)
-        .map_err(BeamLoadError::Gzip)?;
-    if &header[..4] != b"FOR1" || &header[8..] != b"BEAM" {
-        return Err(BeamError::InvalidMagic.into());
-    }
-    let declared = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
-    let length = declared
-        .checked_add(8)
-        .filter(|len| *len >= header.len() && declared <= i32::MAX as usize)
-        .ok_or(BeamError::BadFormSize {
-            declared,
-            actual: header.len(),
-        })?;
-    let mut form = Vec::new();
-    form.try_reserve_exact(header.len())
-        .map_err(|_| BeamLoadError::DecodedCapacity)?;
-    form.extend_from_slice(&header);
-    let mut scratch = [0u8; 8192];
-    while form.len() < length {
-        let count = scratch.len().min(length - form.len());
-        decoder
-            .read_exact(&mut scratch[..count])
-            .map_err(BeamLoadError::Gzip)?;
-        form.try_reserve_exact(count)
-            .map_err(|_| BeamLoadError::DecodedCapacity)?;
-        form.extend_from_slice(&scratch[..count]);
-    }
-    while decoder.read(&mut scratch).map_err(BeamLoadError::Gzip)? != 0 {}
-    Ok(form)
-}
-
 /// Probes the declared module name and MD5 digest of a `.beam` binary (plain or gzipped)
 /// without lowering its bytecode stream.
 pub fn probe_beam_module_meta(bytes: &[u8]) -> Result<(String, [u8; 16]), BeamLoadError> {
-    let decoded;
-    let container = if bytes.starts_with(b"\x1f\x8b") {
-        decoded = decode_gzip_form(bytes)?;
-        decoded.as_slice()
-    } else {
-        bytes
-    };
-    let parsed = ParsedBeam::parse_executable(container)?;
+    let parsed = ParsedBeam::parse_executable(bytes)?;
     let mod_name = parsed
         .atoms()
         .first()
@@ -206,14 +164,7 @@ pub fn load_beam_module_with(
     options: LoadOptions,
 ) -> Result<CodeModule, BeamLoadError> {
     let raw_sha256: [u8; 32] = sha2::Sha256::digest(bytes).into();
-    let decoded;
-    let container = if bytes.starts_with(b"\x1f\x8b") {
-        decoded = decode_gzip_form(bytes)?;
-        decoded.as_slice()
-    } else {
-        bytes
-    };
-    let parsed = ParsedBeam::parse_executable(container)?;
+    let parsed = ParsedBeam::parse_executable(bytes)?;
     if parsed.atom_encoding() == AtomEncoding::Latin1Obsolete {
         return Err(BeamLoadError::ObsoleteAtomTable);
     }
@@ -332,31 +283,48 @@ pub fn load_beam_module_with(
             lam.old_uniq,
         ));
     }
+    #[derive(Clone, Copy)]
+    struct LambdaFold {
+        old_index: u32,
+        old_uniq: u32,
+        fun_atom: u32,
+        entry_pc: u32,
+    }
+    let mut lambda_bounds: HashMap<(u32, u8), LambdaFold> =
+        HashMap::with_capacity(raw_lambdas.len());
+    for &(fun_atom, arity, _num_free, entry_pc, index, old_index, old_uniq) in &raw_lambdas {
+        lambda_bounds
+            .entry((index, arity))
+            .and_modify(|fold| {
+                fold.fun_atom = fun_atom;
+                fold.entry_pc = entry_pc;
+            })
+            .or_insert(LambdaFold {
+                old_index,
+                old_uniq,
+                fun_atom,
+                entry_pc,
+            });
+    }
     let mut lambdas: Vec<LambdaDesc> = Vec::with_capacity(raw_lambdas.len());
     for &(fun_atom, arity, num_free, entry_pc, index, old_index, old_uniq) in &raw_lambdas {
-        let first = raw_lambdas
-            .iter()
-            .find(|r| r.4 == index && r.1 == arity)
+        let fold = lambda_bounds
+            .get(&(index, arity))
             .copied()
-            .unwrap_or((
-                fun_atom, arity, num_free, entry_pc, index, old_index, old_uniq,
-            ));
-        let last = raw_lambdas
-            .iter()
-            .rev()
-            .find(|r| r.4 == index && r.1 == arity)
-            .copied()
-            .unwrap_or((
-                fun_atom, arity, num_free, entry_pc, index, old_index, old_uniq,
-            ));
+            .unwrap_or(LambdaFold {
+                old_index,
+                old_uniq,
+                fun_atom,
+                entry_pc,
+            });
         lambdas.push(LambdaDesc {
-            fun_atom: last.0,
+            fun_atom: fold.fun_atom,
             arity,
             num_free,
-            entry_pc: last.3,
+            entry_pc: fold.entry_pc,
             index,
-            old_index: first.5,
-            old_uniq: first.6,
+            old_index: fold.old_index,
+            old_uniq: fold.old_uniq,
         });
     }
 
@@ -3647,15 +3615,15 @@ impl<'a> LowerCtx<'a> {
         beam_atoms: &[erly_symbols::Atom],
         literals: &[Term],
     ) -> Result<(), BeamLoadError> {
-        for record in parse_recs_chunk(data, beam_atoms, literals)? {
+        for record in decode_recs_chunk(data, beam_atoms, literals)? {
             let mut field_atoms_raw: Vec<RawWord> = Vec::with_capacity(record.fields.len());
             let mut fields_out: Vec<(u32, Option<Op16>)> = Vec::with_capacity(record.fields.len());
-            for (field, default) in record.fields {
-                let f_atom = self.atoms.intern(field);
+            for field in record.fields {
+                let f_atom = self.atoms.intern(field.name.as_str());
                 field_atoms_raw.push(RawWord::atom(f_atom));
-                let def_op = match default {
+                let def_op = match field.default {
                     None => None,
-                    Some(RecDefault::LitIndex(ord, term)) => {
+                    Some(NativeRecordDefault::Literal { index: ord, term }) => {
                         let op16 = if let Some(&cached) = self.lit_chunk_cache.get(&ord) {
                             cached
                         } else {
@@ -3671,7 +3639,7 @@ impl<'a> LowerCtx<'a> {
                         };
                         Some(op16)
                     }
-                    Some(RecDefault::Inline(term)) => {
+                    Some(NativeRecordDefault::Inline(term)) => {
                         let w = self.materialize_etf_term(&term)?;
                         Some(self.intern_root_word(w)?)
                     }
@@ -3680,7 +3648,7 @@ impl<'a> LowerCtx<'a> {
             }
 
             let keys_lit_word = self.push_lit_tuple(&field_atoms_raw);
-            let rec_name_atom = self.atoms.intern(record.name);
+            let rec_name_atom = self.atoms.intern(record.name.as_str());
             self.record_defs.push(RecordDefDesc {
                 name_atom: rec_name_atom,
                 is_exported: record.is_exported,
@@ -3690,90 +3658,6 @@ impl<'a> LowerCtx<'a> {
         }
         Ok(())
     }
-}
-
-/// One record of a `Recs` chunk: its name, whether it is exported, and each field
-/// with its default value.
-struct RecsRecord<'a> {
-    name: &'a str,
-    is_exported: bool,
-    fields: Vec<(&'a str, Option<RecDefault>)>,
-}
-
-/// Parses and validates a `Recs` chunk: version 0, distinct non-nil record and
-/// field names, boolean export flags, and a field count and length that account
-/// for every byte. Both `beamfile_module_md5` and the loader read the chunk here.
-fn parse_recs_chunk<'a>(
-    data: &'a [u8],
-    beam_atoms: &'a [erly_symbols::Atom],
-    literals: &'a [Term],
-) -> Result<Vec<RecsRecord<'a>>, BeamLoadError> {
-    let word = |at: usize| u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
-    if data.len() < 12 {
-        return Err(BeamLoadError::RecordChunk("truncated Recs header"));
-    }
-    if word(0) != 0 {
-        return Err(BeamLoadError::RecordChunk("unsupported Recs version"));
-    }
-    let record_count = word(4) as usize;
-    let declared_fields = word(8) as usize;
-
-    let mut cur = RecsCursor {
-        bytes: data,
-        pos: 12,
-        beam_atoms,
-        literals,
-    };
-    let mut records: Vec<RecsRecord<'a>> = Vec::new();
-    let mut seen_records = std::collections::HashSet::new();
-    let mut total_fields = 0usize;
-    for _ in 0..record_count {
-        if cur.next_byte()? != 5 {
-            return Err(BeamLoadError::RecordChunk("expected opcode 5 in Recs"));
-        }
-        let Some(name) = cur.read_atom_str()? else {
-            return Err(BeamLoadError::RecordChunk("record name cannot be nil"));
-        };
-        if !seen_records.insert(name) {
-            return Err(BeamLoadError::RecordChunk("duplicate record in Recs"));
-        }
-        let is_exported = match cur.read_atom_str()? {
-            Some("true") => true,
-            Some("false") => false,
-            _ => return Err(BeamLoadError::RecordChunk("expected boolean export atom")),
-        };
-        if cur.next_byte()? != 0x17 {
-            return Err(BeamLoadError::RecordChunk("expected z=1 list in Recs"));
-        }
-        let list_len = cur.decode_nested_u()? as usize;
-        if !list_len.is_multiple_of(2) || list_len > cur.remaining() {
-            return Err(BeamLoadError::RecordChunk("invalid field list in Recs"));
-        }
-        let field_count = list_len / 2;
-        total_fields = total_fields.saturating_add(field_count);
-        let mut fields: Vec<(&'a str, Option<RecDefault>)> = Vec::with_capacity(field_count);
-        let mut seen_fields = std::collections::HashSet::with_capacity(field_count);
-        for _ in 0..field_count {
-            let Some(field) = cur.read_atom_str()? else {
-                return Err(BeamLoadError::RecordChunk("field name cannot be nil"));
-            };
-            if !seen_fields.insert(field) {
-                return Err(BeamLoadError::RecordChunk("duplicate field in Recs"));
-            }
-            fields.push((field, cur.decode_default_val()?));
-        }
-        records.push(RecsRecord {
-            name,
-            is_exported,
-            fields,
-        });
-    }
-    if total_fields != declared_fields || cur.pos != data.len() {
-        return Err(BeamLoadError::RecordChunk(
-            "Recs field count or trailing bytes mismatch",
-        ));
-    }
-    Ok(records)
 }
 
 fn try_extract_freg(arg: Option<&Operand>) -> Option<usize> {
@@ -4006,199 +3890,6 @@ fn try_extract_u64(arg: Option<&Operand>) -> Option<u64> {
 // Keep unused-import lint clean when `ON_HEAP_BIN_LIMIT` is only referenced in doc/invariants.
 const _: usize = ON_HEAP_BIN_LIMIT;
 
-enum RecDefault {
-    Inline(Term),
-    LitIndex(u32, Term),
-}
-
-struct RecsCursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    beam_atoms: &'a [erly_symbols::Atom],
-    literals: &'a [Term],
-}
-
-impl<'a> RecsCursor<'a> {
-    fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
-    }
-
-    fn next_byte(&mut self) -> Result<u8, BeamLoadError> {
-        let b = *self
-            .bytes
-            .get(self.pos)
-            .ok_or(BeamLoadError::RecordChunk("truncated Recs"))?;
-        self.pos += 1;
-        Ok(b)
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], BeamLoadError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or(BeamLoadError::RecordChunk("truncated Recs"))?;
-        let slice = self
-            .bytes
-            .get(self.pos..end)
-            .ok_or(BeamLoadError::RecordChunk("truncated Recs"))?;
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_u_or_bytes(&mut self, b: u8) -> Result<(Option<u64>, &'a [u8]), BeamLoadError> {
-        if (b & 0x08) == 0 {
-            return Ok((Some((b >> 4) as u64), &[]));
-        }
-        if (b & 0x10) == 0 {
-            let next = self.next_byte()?;
-            return Ok((Some((((b & 0xE0) as u64) << 3) | (next as u64)), &[]));
-        }
-        let n = (b >> 5) as usize;
-        let len = if n < 7 {
-            n + 2
-        } else {
-            let ext = self.decode_nested_u()?;
-            usize::try_from(ext.saturating_add(9))
-                .map_err(|_| BeamLoadError::RecordChunk("extended length overflow"))?
-        };
-        Ok((None, self.take(len)?))
-    }
-
-    fn decode_u(&mut self, b: u8) -> Result<u64, BeamLoadError> {
-        let (short, bytes) = self.read_u_or_bytes(b)?;
-        if let Some(v) = short {
-            return Ok(v);
-        }
-        if bytes.len() > 8 {
-            return Err(BeamLoadError::RecordChunk("Recs u integer out of range"));
-        }
-        let val = bytes.iter().fold(0u64, |acc, &x| (acc << 8) | (x as u64));
-        if val > i64::MAX as u64 {
-            return Err(BeamLoadError::RecordChunk("Recs u integer > SWord::MAX"));
-        }
-        Ok(val)
-    }
-
-    fn decode_nested_u(&mut self) -> Result<u64, BeamLoadError> {
-        let b = self.next_byte()?;
-        if (b & 0b111) != 0 {
-            return Err(BeamLoadError::RecordChunk("expected nested TAG_u"));
-        }
-        self.decode_u(b)
-    }
-
-    fn read_atom_str(&mut self) -> Result<Option<&'a str>, BeamLoadError> {
-        let b = self.next_byte()?;
-        if (b & 0b111) != 2 {
-            return Err(BeamLoadError::RecordChunk("expected TAG_a in Recs"));
-        }
-        let idx = self.decode_u(b)?;
-        if idx == 0 {
-            return Ok(None);
-        }
-        let atom = self
-            .beam_atoms
-            .get((idx - 1) as usize)
-            .ok_or(BeamLoadError::RecordChunk("Recs atom index out of range"))?;
-        Ok(Some(atom.as_str()))
-    }
-
-    fn decode_default_val(&mut self) -> Result<Option<RecDefault>, BeamLoadError> {
-        let b = self.next_byte()?;
-        match b & 0b111 {
-            0 => {
-                if self.decode_u(b)? != 0 {
-                    return Err(BeamLoadError::RecordChunk("non-zero TAG_u default in Recs"));
-                }
-                Ok(None)
-            }
-            2 => {
-                let idx = self.decode_u(b)?;
-                if idx == 0 {
-                    return Ok(Some(RecDefault::Inline(Term::Nil)));
-                }
-                let atom = self
-                    .beam_atoms
-                    .get((idx - 1) as usize)
-                    .cloned()
-                    .ok_or(BeamLoadError::RecordChunk("Recs default atom out of range"))?;
-                Ok(Some(RecDefault::Inline(Term::Atom(atom))))
-            }
-            1 => {
-                let (short, bytes) = self.read_u_or_bytes(b)?;
-                if let Some(v) = short {
-                    return Ok(Some(RecDefault::Inline(recs_i64_to_etf(v as i64))));
-                }
-                let neg = (bytes[0] & 0x80) != 0;
-                let mag_be = if neg {
-                    twos_comp_be(bytes)
-                } else {
-                    bytes.to_vec()
-                };
-                let mut le: Vec<u8> = mag_be.iter().rev().copied().collect();
-                while le.last() == Some(&0) {
-                    let _ = le.pop();
-                }
-                Ok(Some(RecDefault::Inline(Term::BigInt(erly_etf::BigInt {
-                    sign: if neg { Sign::Negative } else { Sign::Positive },
-                    digits: le,
-                }))))
-            }
-            7 => {
-                if (b & 0x08) != 0 || (b >> 4) != 4 {
-                    return Err(BeamLoadError::RecordChunk(
-                        "unexpected extended tag in Recs",
-                    ));
-                }
-                let idx = self.decode_nested_u()?;
-                let ord = u32::try_from(idx)
-                    .map_err(|_| BeamLoadError::RecordChunk("Recs literal index overflow"))?;
-                let term = self
-                    .literals
-                    .get(ord as usize)
-                    .cloned()
-                    .ok_or(BeamLoadError::RecordChunk("Recs literal out of range"))?;
-                Ok(Some(RecDefault::LitIndex(ord, term)))
-            }
-            _ => Err(BeamLoadError::RecordChunk("unexpected tag in Recs default")),
-        }
-    }
-}
-
-fn recs_i64_to_etf(n: i64) -> Term {
-    if (0..=255).contains(&n) {
-        Term::SmallInteger(n as u8)
-    } else if let Ok(v) = i32::try_from(n) {
-        Term::Integer(v)
-    } else {
-        let mut mag = n.unsigned_abs();
-        let mut digits = Vec::new();
-        while mag > 0 {
-            digits.push((mag & 0xFF) as u8);
-            mag >>= 8;
-        }
-        Term::BigInt(erly_etf::BigInt {
-            sign: if n < 0 {
-                Sign::Negative
-            } else {
-                Sign::Positive
-            },
-            digits,
-        })
-    }
-}
-
-fn twos_comp_be(bytes: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; bytes.len()];
-    let mut carry = 1u16;
-    for (dst, &src) in out.iter_mut().rev().zip(bytes.iter().rev()) {
-        let sum = (!src as u16) + carry;
-        *dst = sum as u8;
-        carry = sum >> 8;
-    }
-    out
-}
-
 // ============================================================================
 // OTP `beam_disasm:file/1` + `beam_lib:chunks/3` Structural Oracle Projection
 // ============================================================================
@@ -4228,14 +3919,7 @@ pub struct BeamModuleProjection {
 /// `LitT`, `Attr`, `CInf`, `Line`, `Recs`) in canonical `loader_oracle.toml` format, and also
 /// verifies full `load_beam_module` lowering into `CodeModule`.
 pub fn inspect_beam_projection(bytes: &[u8]) -> Result<BeamModuleProjection, BeamLoadError> {
-    let decoded;
-    let container = if bytes.starts_with(b"\x1f\x8b") {
-        decoded = decode_gzip_form(bytes)?;
-        decoded.as_slice()
-    } else {
-        bytes
-    };
-    let parsed = ParsedBeam::parse_executable(container)?;
+    let parsed = ParsedBeam::parse_executable(bytes)?;
     if parsed.atom_encoding() == AtomEncoding::Latin1Obsolete {
         return Err(BeamLoadError::ObsoleteAtomTable);
     }

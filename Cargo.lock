@@ -1531,6 +1531,7 @@ dependencies = [
  "erly-config",
  "erly-etf",
  "erly-symbols",
+ "erly-system-info",
  "flate2",
  "inventory",
  "sha2",
@@ -2459,6 +2460,16 @@ name = "erly-symbols"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "erly-system-info"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-rpc",
+ "erly-symbols",
+ "thiserror",
 ]
 
 [[package]]
