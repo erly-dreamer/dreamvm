@@ -910,6 +910,7 @@ fn enter_same_pid_beam_apply(
     let beam_home = BeamHome {
         module: mod_arc,
         active_mod_id: mod_id,
+        initial_slack_compacted: false,
         ic_table,
         call_frames: Vec::new_in(OriginAlloc::new()),
         catch_frames: Vec::new_in(OriginAlloc::new()),

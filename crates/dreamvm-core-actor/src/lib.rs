@@ -95,6 +95,9 @@ impl XRegFile {
     }
 
     /// [`XRegFile::save`] for an engine that keeps `X0..X5` in `ActorHot::x` while it runs.
+    /// Grow-only on hot turns (`needed <= ext.len()` writes in place and `nil`-fills the tail
+    /// with `0` allocations); trailing `nil` capacity is shrunk only on initial `WaitingRecv`
+    /// park or `hibernate` via [`Actor::compact_parked_beam_slack`].
     #[inline]
     pub fn save_ext(&mut self, window: usize, ext: &mut XExt) {
         let window = window.clamp(INLINE_X_REGS, MAX_X_REGS);
@@ -105,12 +108,9 @@ impl XRegFile {
         while needed > 0 && live[needed - 1] == RawWord::nil() {
             needed -= 1;
         }
-        if needed == 0 {
-            if !ext.is_empty() {
-                *ext = empty_x_ext();
-            }
-        } else if ext.len() == needed {
-            ext.copy_from_slice(&live[..needed]);
+        if needed <= ext.len() {
+            ext[..needed].copy_from_slice(&live[..needed]);
+            ext[needed..].fill(RawWord::nil());
         } else {
             let mut resized = Vec::with_capacity_in(needed, OriginAlloc::new());
             resized.extend_from_slice(&live[..needed]);
@@ -2245,6 +2245,10 @@ impl ColdSuspendedState {
 pub struct BeamHome {
     pub module: Arc<CodeModule>,
     pub active_mod_id: u32,
+    /// One-shot flag flipped after the actor's initial `WaitingRecv` park compacts
+    /// pre-reserved JIT frame/IC/`x_ext` slack, so Turn 2+ message loops retain warm
+    /// capacity (`0` `malloc`/`free` churn per hop).
+    pub initial_slack_compacted: bool,
     pub ic_table: Vec<u32, OriginAlloc<Processes>>,
     pub call_frames: Vec<CallFrame, OriginAlloc<Processes>>,
     pub catch_frames: Vec<CatchFrame, OriginAlloc<Processes>>,
@@ -2568,10 +2572,31 @@ impl Actor {
         self.exec.process_dict()
     }
 
-    /// Reclaims pre-reserved JIT frame/IC slack when an idle BEAM process parks in `WaitingRecv`.
+    /// Returns `true` on the actor's very first `WaitingRecv` park (`!initial_slack_compacted`)
+    /// or when parking from `erlang:hibernate/3` / `erts_internal:hibernate/0`.
+    #[cfg(feature = "beam")]
+    #[inline(always)]
+    #[must_use]
+    pub fn should_compact_parked_beam_slack(&self) -> bool {
+        let uncompacted = match &self.exec.home {
+            ExecutionHome::Beam(beam) => !beam.initial_slack_compacted,
+            _ => false,
+        };
+        uncompacted
+            || self
+                .exec
+                .cold_suspended
+                .as_ref()
+                .is_some_and(|c| c.hibernated)
+    }
+
+    /// Reclaims pre-reserved JIT frame/IC/`x_ext` slack on initial `WaitingRecv` park or
+    /// `hibernate`, while setting `initial_slack_compacted = true` so subsequent `WaitingRecv`
+    /// hops keep warm slack capacity with `0` reallocations.
     #[cfg(feature = "beam")]
     pub fn compact_parked_beam_slack(&mut self) {
         if let ExecutionHome::Beam(beam) = &mut self.exec.home {
+            beam.initial_slack_compacted = true;
             if beam.call_frames.is_empty() {
                 if beam.call_frames.capacity() > 0 {
                     beam.call_frames = Vec::new_in(OriginAlloc::new());
@@ -2596,6 +2621,19 @@ impl Actor {
             if beam.ic_table.capacity() > 0 && beam.ic_table.iter().all(|&v| v == 0) {
                 beam.ic_table = Vec::new_in(OriginAlloc::new());
             }
+        }
+        let mut needed = self.exec.x_ext.len();
+        while needed > 0 && self.exec.x_ext[needed - 1] == RawWord::nil() {
+            needed -= 1;
+        }
+        if needed == 0 {
+            if !self.exec.x_ext.is_empty() {
+                self.exec.x_ext = empty_x_ext();
+            }
+        } else if needed < self.exec.x_ext.len() {
+            let mut shrunk = Vec::with_capacity_in(needed, OriginAlloc::new());
+            shrunk.extend_from_slice(&self.exec.x_ext[..needed]);
+            self.exec.x_ext = shrunk.into_boxed_slice();
         }
     }
 
@@ -2687,6 +2725,7 @@ impl Actor {
                 home: ExecutionHome::Beam(BeamHome {
                     module,
                     active_mod_id: u32::MAX,
+                    initial_slack_compacted: false,
                     ic_table: Vec::new_in(OriginAlloc::new()),
                     call_frames: Vec::new_in(OriginAlloc::new()),
                     catch_frames: Vec::new_in(OriginAlloc::new()),
@@ -4041,8 +4080,9 @@ mod tests {
         let [s0, s_far] = paged.get_disjoint_mut([3, 99_999]).unwrap();
         assert!(s0.is_none() && s_far.is_none());
 
-        // Verify `XRegFile::save_ext` trims trailing `nil`s (`0 B` `x_ext` on idle wait)
-        // and `compact_parked_beam_slack` reclaims pre-reserved JIT frame/IC slack.
+        // Verify `XRegFile::save_ext` is grow-only (`0` reallocs on fluctuating `needed`)
+        // and `compact_parked_beam_slack` compacts once on Turn 1 + `hibernate`, leaving
+        // Turn 2+ warm slack capacity untouched.
         let mut xregs = XRegFile::new();
         xregs.save_ext(32, &mut actor.exec.x_ext);
         assert!(actor.exec.x_ext.is_empty());
@@ -4050,14 +4090,74 @@ mod tests {
         xregs.save_ext(32, &mut actor.exec.x_ext);
         assert_eq!(actor.exec.x_ext.len(), 3);
         assert_eq!(actor.reg(8), RawWord::small(123));
-        xregs.save_ext(32, &mut actor.exec.x_ext);
-        assert!(actor.exec.x_ext.is_empty());
+        let ext_ptr = actor.exec.x_ext.as_ptr();
 
+        // Fluctuating `needed` (`0`, `2`, `0`) <= `ext.len()` must reuse `ext_ptr` with `0` reallocs!
+        xregs.save_ext(32, &mut actor.exec.x_ext);
+        assert_eq!(actor.exec.x_ext.len(), 3);
+        assert_eq!(actor.exec.x_ext.as_ptr(), ext_ptr);
+        assert_eq!(actor.reg(8), RawWord::nil());
+
+        xregs.regs()[7] = RawWord::small(456);
+        xregs.save_ext(32, &mut actor.exec.x_ext);
+        assert_eq!(actor.exec.x_ext.len(), 3);
+        assert_eq!(actor.exec.x_ext.as_ptr(), ext_ptr);
+        assert_eq!(actor.reg(7), RawWord::small(456));
+        assert_eq!(actor.reg(8), RawWord::nil());
+
+        xregs.save_ext(32, &mut actor.exec.x_ext);
+        assert_eq!(actor.exec.x_ext.as_ptr(), ext_ptr);
+
+        // Turn 1 initial `WaitingRecv` park compacts `call_frames`, `catch_frames`, `ic_table`, AND `x_ext`.
+        assert!(actor.should_compact_parked_beam_slack());
         if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
             beam.call_frames.reserve(64);
             beam.catch_frames.reserve(32);
             beam.ic_table.resize(32, 0);
         }
+        actor.compact_parked_beam_slack();
+        assert!(actor.exec.x_ext.is_empty());
+        if let ExecutionHome::Beam(beam) = &actor.exec.home {
+            assert!(beam.initial_slack_compacted);
+            assert_eq!(beam.call_frames.capacity(), 0);
+            assert_eq!(beam.catch_frames.capacity(), 0);
+            assert_eq!(beam.ic_table.capacity(), 0);
+        }
+
+        // Turn 2+: `should_compact_parked_beam_slack()` stays `false` so warm slack is retained!
+        assert!(!actor.should_compact_parked_beam_slack());
+        if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+            beam.call_frames.reserve(64);
+            beam.catch_frames.reserve(32);
+            beam.ic_table.resize(32, 0);
+        }
+        let (cf_ptr, kf_ptr, ic_ptr) = match &actor.exec.home {
+            ExecutionHome::Beam(beam) => (
+                beam.call_frames.as_ptr(),
+                beam.catch_frames.as_ptr(),
+                beam.ic_table.as_ptr(),
+            ),
+            _ => unreachable!(),
+        };
+        if actor.should_compact_parked_beam_slack() {
+            actor.compact_parked_beam_slack();
+        }
+        if let ExecutionHome::Beam(beam) = &actor.exec.home {
+            assert!(beam.call_frames.capacity() >= 64);
+            assert!(beam.catch_frames.capacity() >= 32);
+            assert_eq!(beam.ic_table.len(), 32);
+            assert_eq!(beam.call_frames.as_ptr(), cf_ptr);
+            assert_eq!(beam.catch_frames.as_ptr(), kf_ptr);
+            assert_eq!(beam.ic_table.as_ptr(), ic_ptr);
+        }
+
+        // Explicit `hibernate` (`cold.hibernated = true`) re-enables compaction!
+        actor
+            .exec
+            .cold_suspended
+            .get_or_insert_with(ColdSuspendedState::new_empty)
+            .hibernated = true;
+        assert!(actor.should_compact_parked_beam_slack());
         actor.compact_parked_beam_slack();
         if let ExecutionHome::Beam(beam) = &actor.exec.home {
             assert_eq!(beam.call_frames.capacity(), 0);

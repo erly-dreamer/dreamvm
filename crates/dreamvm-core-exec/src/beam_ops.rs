@@ -2984,6 +2984,33 @@ pub fn ensure_cold_state(
     cold_opt.get_or_insert_with(ColdSuspendedState::new_empty)
 }
 
+/// Shrinks `call_frames`, `catch_frames`, and `saved_words` slack on `hibernate/3` or
+/// `erts_internal:hibernate/0`.
+pub(crate) fn compact_turn_env_slack(env: &mut InterpTurnEnv<'_, '_>) {
+    if env.call_frames.is_empty() {
+        if env.call_frames.capacity() > 0 {
+            *env.call_frames = Vec::new_in(OriginAlloc::new());
+        }
+    } else {
+        env.call_frames.shrink_to_fit();
+    }
+    if env.catch_frames.is_empty() {
+        if env.catch_frames.capacity() > 0 {
+            *env.catch_frames = Vec::new_in(OriginAlloc::new());
+        }
+    } else {
+        env.catch_frames.shrink_to_fit();
+    }
+    if env.saved_words.is_empty() {
+        if env.saved_words.capacity() > 0 {
+            *env.saved_words = Vec::new_in(OriginAlloc::new());
+        }
+    } else {
+        env.saved_words.shrink_to_fit();
+    }
+    env.ic_table.fill(0);
+}
+
 pub(crate) fn pdict_get_one(env: &InterpTurnEnv<'_, '_>, key: RawWord) -> RawWord {
     for &(k, v) in env.heap.process_dict_slice() {
         if eq_exact(env.heap, k, key) {
@@ -5472,6 +5499,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     Ok(None) => (pc + 1) as u32,
                     Err(done) => return Err(done),
                 };
+                compact_turn_env_slack(env);
                 *env.pc = resume_pc;
                 *env.reductions_left = *reds;
                 return Err(TurnOutcome::WAITING_RECV);

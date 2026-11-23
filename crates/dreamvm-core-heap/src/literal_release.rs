@@ -369,6 +369,12 @@ impl RegionOwner {
             if space == SPACE_OLD {
                 let copy = copy_literal_term(self, CopyTarget::Old, src, self.old[idx], None);
                 self.old[idx] = copy;
+            } else if idx < self.young_mature_limit {
+                // Mature young objects (`idx < young_mature_limit`) promote directly to `SPACE_OLD`
+                // on the next Minor GC; copying into `SPACE_OLD` preserves the no-remembered-set
+                // invariant (`idx < young_mature_limit => child_idx < young_mature_limit`).
+                let copy = copy_literal_term(self, CopyTarget::Old, src, self.young[idx], None);
+                self.young[idx] = copy;
             } else {
                 let copy = copy_literal_term(
                     self,
@@ -505,5 +511,61 @@ mod tests {
         let msg = heap.copy_message_literals(bin, &area);
         assert_eq!(msg.ptr_space(), SPACE_YOUNG);
         assert_eq!(heap.bin_vheap_young, 100);
+    }
+
+    #[test]
+    fn mature_young_unread_message_copies_literals_to_old_across_minor_gcs() {
+        let pool = LiteralPool::new();
+        let words = [
+            RawWord::tuple_header(2),
+            RawWord::atom(42),
+            RawWord::small(777),
+        ];
+        let area = area_with(&pool, &words);
+        let lit = RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, area.start);
+
+        let mut heap = RegionOwner::with_literals(64, 0, area.snapshot.clone());
+        let mut msg = heap.try_alloc_cons(lit, RawWord::nil()).unwrap();
+
+        // Minor GC #1: `msg` survives inside `Young` below `young_mature_limit`.
+        heap.collect_minor(core::slice::from_mut(&mut msg), None);
+        assert_eq!(msg.ptr_space(), SPACE_YOUNG);
+        assert!(msg.ptr_index() < heap.young_mature_limit);
+
+        // Copy retiring literals from `msg` while `msg` sits below `young_mature_limit`.
+        msg = heap.copy_message_literals(msg, &area);
+        let copied_head = heap.young[msg.ptr_index()];
+        assert_eq!(
+            copied_head.ptr_space(),
+            SPACE_OLD,
+            "mature young message must copy retiring literals directly into SPACE_OLD"
+        );
+        assert!(!heap.references_literal_area(&[msg], &area));
+
+        // Minor GC #2 promotes `msg` to `SPACE_OLD`; allocate fresh young garbage and run
+        // Minor GC #3 to prove no unremembered `Old -> Young` pointer gets swept or clobbered.
+        heap.collect_minor(core::slice::from_mut(&mut msg), None);
+        assert_eq!(msg.ptr_space(), SPACE_OLD);
+        for k in 0..8 {
+            let _ = heap
+                .try_alloc_tuple2(RawWord::small(k), RawWord::small(k + 100))
+                .unwrap();
+        }
+        heap.collect_minor(core::slice::from_mut(&mut msg), None);
+        assert_eq!(msg.ptr_space(), SPACE_OLD);
+
+        heap.with_turn_read(msg, |read, bw| {
+            let (head, tail) = read.as_cons(bw).unwrap();
+            assert!(tail.raw().is_nil());
+            assert_eq!(
+                read.tuple_element_1based(head, 1).unwrap().as_atom(),
+                Some(42)
+            );
+            assert_eq!(
+                read.tuple_element_1based(head, 2).unwrap().as_small(),
+                Some(777)
+            );
+        })
+        .unwrap();
     }
 }

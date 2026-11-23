@@ -7485,6 +7485,7 @@ fn eval_hibernate<'code>(
     env.call_frames.clear();
     env.catch_frames.clear();
     env.saved_words.clear();
+    crate::beam_ops::compact_turn_env_slack(env);
     *env.young_stack_watermark = 0;
     *env.save_cursor = 0;
 
@@ -9628,7 +9629,7 @@ impl SchedulerShard {
                     {
                         actor.hot.status = ActorStatus::Runnable;
                         self.run_queue.push_back(slot_idx);
-                    } else if actor.is_clauseless_beam_wait() || actor.hot.total_reds <= 64 {
+                    } else if actor.should_compact_parked_beam_slack() {
                         actor.compact_parked_beam_slack();
                     }
                 }
@@ -13630,6 +13631,7 @@ fn answer_rust_home_process_info(actor: &mut Actor, ask: ProcessInfoAsk, scope: 
     let placeholder = ExecutionHome::Beam(dreamvm_core_actor::BeamHome {
         module,
         active_mod_id: u32::MAX,
+        initial_slack_compacted: true,
         ic_table,
         call_frames: Vec::new_in(OriginAlloc::new()),
         catch_frames: Vec::new_in(OriginAlloc::new()),
