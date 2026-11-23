@@ -4662,6 +4662,7 @@ pub struct CoreVmConfig {
     env_store: EnvStore,
     process_limit: dreamvm_core_actor::ProcessLimit,
     atom_limit: dreamvm_core_word::AtomLimit,
+    frozen_atoms: Option<Arc<dreamvm_core_word::FrozenAtomBase>>,
     tokio_handle: Option<tokio::runtime::Handle>,
     os_signals: bool,
     #[cfg(feature = "beam")]
@@ -4695,6 +4696,7 @@ impl CoreVmConfig {
             env_store: EnvStore::from_host(),
             process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
             atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
+            frozen_atoms: None,
             tokio_handle: None,
             os_signals: false,
             #[cfg(feature = "beam")]
@@ -4789,6 +4791,14 @@ impl CoreVmConfig {
     #[must_use]
     pub const fn atom_limit(mut self, limit: dreamvm_core_word::AtomLimit) -> Self {
         self.atom_limit = limit;
+        self
+    }
+
+    /// Seeds the VM's [`AtomTable`] in `O(1)` from an immutable [`FrozenAtomBase`](dreamvm_core_word::FrozenAtomBase)
+    /// (`1..=N_frozen`, assigning dynamic runtime atoms strictly at `>= N_frozen + 1`).
+    #[must_use]
+    pub fn with_frozen_atoms(mut self, base: Arc<dreamvm_core_word::FrozenAtomBase>) -> Self {
+        self.frozen_atoms = Some(base);
         self
     }
 
@@ -4889,6 +4899,13 @@ impl CoreVmBuilder {
     #[must_use]
     pub fn drain_timeout(mut self, timeout: Duration) -> Self {
         self.config = self.config.drain_timeout(timeout);
+        self
+    }
+
+    /// Seeds the VM's [`AtomTable`] in `O(1)` from an immutable [`FrozenAtomBase`](dreamvm_core_word::FrozenAtomBase).
+    #[must_use]
+    pub fn with_frozen_atoms(mut self, base: Arc<dreamvm_core_word::FrozenAtomBase>) -> Self {
+        self.config = self.config.with_frozen_atoms(base);
         self
     }
 
@@ -5572,7 +5589,10 @@ impl CoreVm {
         let node_name_obj = NodeName::from_atom(node_atom.clone())
             .unwrap_or_else(|_| NodeName::from_atom(Atom::known("nonode@nohost")).expect("valid"));
 
-        let atoms = Arc::new(AtomTable::with_limit(config.atom_limit));
+        let atoms = Arc::new(match config.frozen_atoms {
+            Some(base) => AtomTable::with_frozen_base_and_limit(base, config.atom_limit),
+            None => AtomTable::with_limit(config.atom_limit),
+        });
         let (tokio_handle, tokio_runtime) = vm_tokio(config.tokio_handle.clone())?;
         #[allow(unused_mut)]
         let mut os_signals: Option<dreamvm_os_signal::OsSignalOwner> = None;
@@ -6062,7 +6082,10 @@ impl CoreVm {
         let node_name_obj = NodeName::from_atom(node_atom.clone())
             .unwrap_or_else(|_| NodeName::from_atom(Atom::known("nonode@nohost")).expect("valid"));
 
-        let atoms = Arc::new(AtomTable::with_limit(config.atom_limit));
+        let atoms = Arc::new(match config.frozen_atoms {
+            Some(base) => AtomTable::with_frozen_base_and_limit(base, config.atom_limit),
+            None => AtomTable::with_limit(config.atom_limit),
+        });
         let (tokio_handle, tokio_runtime) = vm_tokio(config.tokio_handle.clone())?;
         let signal_traps = ProcessSignalTraps::default();
         // A native-only VM has no erl_signal_server; it claims for Rust traps.

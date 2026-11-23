@@ -622,26 +622,31 @@ fn beam_eq_exact_generic<
                             return false;
                         }
                         let len = RawWord::header_payload(ha.0);
-                        let (Some(ka), Some(kb)) = (
-                            ta.get(2).and_then(|&kw| sa.object_tail(kw, TAG_BOXED)),
-                            tb.get(2).and_then(|&kw| sb.object_tail(kw, TAG_BOXED)),
-                        ) else {
-                            return false;
-                        };
-                        let (Some(kea), Some(keb)) = (ka.get(1..1 + len), kb.get(1..1 + len))
-                        else {
-                            return false;
-                        };
-                        if kea != keb {
-                            return false;
-                        }
-                        let (Some(va), Some(vb)) = (ta.get(3..3 + len), tb.get(3..3 + len)) else {
-                            return false;
-                        };
-                        for (&xa, &xb) in va.iter().zip(vb.iter()).rev() {
-                            if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
-                                stack.push((xa, xb));
+                        if len > 0 {
+                            let (Some(ka), Some(kb)) = (
+                                ta.get(2).and_then(|&kw| sa.object_tail(kw, TAG_TUPLE)),
+                                tb.get(2).and_then(|&kw| sb.object_tail(kw, TAG_TUPLE)),
+                            ) else {
+                                return false;
+                            };
+                            let (Some(kea), Some(keb)) = (ka.get(1..1 + len), kb.get(1..1 + len))
+                            else {
+                                return false;
+                            };
+                            if kea != keb {
+                                return false;
                             }
+                            let (Some(va), Some(vb)) = (ta.get(3..3 + len), tb.get(3..3 + len))
+                            else {
+                                return false;
+                            };
+                            for (&xa, &xb) in va.iter().zip(vb.iter()).rev() {
+                                if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
+                                    stack.push((xa, xb));
+                                }
+                            }
+                        } else if ta.get(2) != tb.get(2) {
+                            return false;
                         }
                     }
                     (HDR_LOCAL_REF, HDR_LOCAL_REF) => {
@@ -803,26 +808,59 @@ fn beam_cmp_generic<
                 ) else {
                     return cur_a.0.cmp(&cur_b.0);
                 };
+                let ha = ta.first().map_or(0, |h| h.0);
+                let hb = tb.first().map_or(0, |h| h.0);
                 let pa = ta.get(1).map_or(0, |w| w.0);
                 let pb = tb.get(1).map_or(0, |w| w.0);
                 let mod_ord = cmp_atom_ids((pa >> 32) as u32, (pb >> 32) as u32, resolve_atom)
-                    .then_with(|| cmp_atom_ids(pa as u32, pb as u32, resolve_atom));
+                    .then_with(|| cmp_atom_ids(pa as u32, pb as u32, resolve_atom))
+                    .then_with(|| {
+                        RawWord::native_rec_is_exported(ha)
+                            .cmp(&RawWord::native_rec_is_exported(hb))
+                    });
                 if mod_ord != Ordering::Equal {
                     mod_ord
                 } else {
-                    let la = ta.first().map_or(0, |h| RawWord::header_payload(h.0));
-                    let lb = tb.first().map_or(0, |h| RawWord::header_payload(h.0));
+                    let la = RawWord::header_payload(ha);
+                    let lb = RawWord::header_payload(hb);
                     if la != lb {
                         la.cmp(&lb)
-                    } else if let (Some(va), Some(vb)) = (ta.get(3..3 + la), tb.get(3..3 + lb)) {
-                        for (&xa, &xb) in va.iter().zip(vb.iter()).rev() {
-                            if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
-                                stack.push((xa, xb, cur_exact));
+                    } else {
+                        let mut key_ord = Ordering::Equal;
+                        if la > 0
+                            && let (Some(ka), Some(kb)) = (
+                                ta.get(2).and_then(|&kw| sa.object_tail(kw, TAG_TUPLE)),
+                                tb.get(2).and_then(|&kw| sb.object_tail(kw, TAG_TUPLE)),
+                            )
+                            && let (Some(kea), Some(keb)) = (ka.get(1..1 + la), kb.get(1..1 + la))
+                        {
+                            for (&kwa, &kwb) in kea.iter().zip(keb.iter()) {
+                                if kwa != kwb {
+                                    let ord = cmp_atom_ids(
+                                        kwa.as_atom().unwrap_or(0),
+                                        kwb.as_atom().unwrap_or(0),
+                                        resolve_atom,
+                                    );
+                                    if ord != Ordering::Equal {
+                                        key_ord = ord;
+                                        break;
+                                    }
+                                }
                             }
                         }
-                        Ordering::Equal
-                    } else {
-                        Ordering::Equal
+                        if key_ord != Ordering::Equal {
+                            key_ord
+                        } else if let (Some(va), Some(vb)) = (ta.get(3..3 + la), tb.get(3..3 + lb))
+                        {
+                            for (&xa, &xb) in va.iter().zip(vb.iter()).rev() {
+                                if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
+                                    stack.push((xa, xb, cur_exact));
+                                }
+                            }
+                            Ordering::Equal
+                        } else {
+                            Ordering::Equal
+                        }
                     }
                 }
             }

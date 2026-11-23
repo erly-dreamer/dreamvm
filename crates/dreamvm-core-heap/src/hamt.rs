@@ -624,9 +624,10 @@ fn dream_map_hash64_compound(src: &impl RawWordSource, root: RawWord) -> u64 {
                                 state = mix_step(state, HASH_TAG_NATIVE_REC);
                                 state = mix_step(state, hdr);
                                 state = mix_step(state, tail.get(1).map_or(0, |w| w.0));
-                                if let Some(&kw) = tail.get(2)
+                                if arity > 0
+                                    && let Some(&kw) = tail.get(2)
                                     && let Some(ks) = src
-                                        .read_tail(kw, TAG_BOXED)
+                                        .read_tail(kw, TAG_TUPLE)
                                         .and_then(|t| t.get(1..1 + arity))
                                 {
                                     for &k in ks {

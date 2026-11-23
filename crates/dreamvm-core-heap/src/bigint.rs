@@ -1781,25 +1781,52 @@ fn any_low_bit_set(limb_at: impl Fn(usize) -> u64, up_to_bit: usize) -> bool {
     false
 }
 
-/// OTP 29 `big_to_double` (`erts/emulator/beam/big.c`): walks `u64` limbs from MSW to LSW
-/// performing one IEEE-754 rounded multiply-and-add per limb (`d = d * 2^64 + limb`).
+/// OTP 29.1+ `big_to_double` (`erts/emulator/beam/big.c`): converts an arbitrary-precision
+/// `u64`-limb magnitude to `f64` using a single IEEE-754 round-to-nearest-even step
+/// (`None` when rounding overflows past `f64::MAX`, i.e. `>= 2^1024 - 2^970`).
 fn int_source_to_f64_inner(
     is_neg: bool,
-    len: usize,
+    mut len: usize,
     limb_at: impl Fn(usize) -> u64,
 ) -> Option<f64> {
+    while len > 0 && limb_at(len - 1) == 0 {
+        len -= 1;
+    }
     if len == 0 {
         return Some(0.0);
     }
-    const BASE_F64: f64 = 18_446_744_073_709_551_616.0; // 2^64
-    let mut d = 0.0_f64;
-    for idx in (0..len).rev() {
-        d = d * BASE_F64 + (limb_at(idx) as f64);
-        if !d.is_finite() {
-            return None;
+    let msw = limb_at(len - 1);
+    let bit_len = (len - 1)
+        .checked_mul(64)?
+        .checked_add(64 - msw.leading_zeros() as usize)?;
+    if bit_len <= 53 {
+        let v = limb_at(0) as f64;
+        return Some(if is_neg { -v } else { v });
+    }
+    if bit_len > 1024 {
+        return None;
+    }
+    let shift = bit_len - 53;
+    let mut sig = extract_53_bits(&limb_at, len, shift) & ((1u64 << 53) - 1);
+    let guard_bit = shift - 1;
+    let guard = ((limb_at(guard_bit / 64) >> (guard_bit % 64)) & 1) != 0;
+    if guard {
+        let sticky = any_low_bit_set(&limb_at, guard_bit);
+        if sticky || (sig & 1) != 0 {
+            sig += 1;
         }
     }
-    Some(if is_neg && d != 0.0 { -d } else { d })
+    let mut biased_exp = (bit_len - 1) + 1023;
+    if sig == (1u64 << 53) {
+        sig >>= 1;
+        biased_exp += 1;
+    }
+    if biased_exp >= 2047 {
+        return None;
+    }
+    let sign_bit = if is_neg { 1u64 << 63 } else { 0 };
+    let bits = sign_bit | ((biased_exp as u64) << 52) | (sig & ((1u64 << 52) - 1));
+    Some(f64::from_bits(bits))
 }
 
 fn limbs_to_f64(is_neg: bool, limbs: &[RawWord]) -> Option<f64> {
