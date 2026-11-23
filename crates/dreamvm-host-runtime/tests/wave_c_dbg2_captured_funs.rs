@@ -10,6 +10,7 @@
 //!   cross-VM remote `callback_unavailable`.
 
 #![forbid(unsafe_code)]
+#![cfg(feature = "beam")]
 
 use std::cell::Cell;
 use std::process::{Command, Stdio};
@@ -241,8 +242,8 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
     assert_eq!(async_out, 41);
 
     // 3. Mode 3 (`node.fun_mut` with `!Sync` `Cell<i64>` state): recursion -> `callback_busy`, panic -> `callback_poisoned`!
-    let holder: Arc<std::sync::Mutex<Option<Fun<(Atom,), i64>>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    type CmdFun = Fun<(Atom,), i64>;
+    let holder: Arc<std::sync::Mutex<Option<CmdFun>>> = Arc::new(std::sync::Mutex::new(None));
     let holder_cl = Arc::clone(&holder);
     let node_cl = node.clone();
     let counter_cell = Cell::new(0_i64); // `!Sync` proof!

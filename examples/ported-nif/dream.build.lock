@@ -1263,6 +1263,7 @@ dependencies = [
 name = "dreamvm-core-actor"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
@@ -1312,12 +1313,14 @@ dependencies = [
 name = "dreamvm-core-exec"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-etf",
+ "dreamvm-logging",
  "dreamvm-resources",
  "rustix",
  "tracing",
@@ -1447,6 +1450,7 @@ dependencies = [
 name = "dreamvm-host-runtime"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
  "dreamvm-bif-erlang",

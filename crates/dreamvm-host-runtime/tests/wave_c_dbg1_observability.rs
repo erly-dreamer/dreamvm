@@ -12,6 +12,9 @@
 //! 6. Unified `dreamvm:snapshot/1` CBOR <-> `dreamvm_logging::read_crashdump` & `query_crashdump_json`
 //!    (`summary | section | full`, epistemic preface, and `TruncationMarker`).
 
+#![forbid(unsafe_code)]
+#![cfg(feature = "beam")]
+
 #[global_allocator]
 static GLOBAL: dreamvm_alloc::Allocator<std::alloc::System> = dreamvm_alloc::Allocator::system();
 
@@ -258,6 +261,19 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
 
     // 1. Spawn native service via `dreamvm:spawn_native/3`, allocate 128 KiB on Rust heap,
     //    verify `OriginAlloc` attribution, `initial_call`, `current_function`, and `#[derive(Inspect)]`.
+    type MfaTuple = (Atom, Atom, i64);
+    type ScorerProbeTuple = (
+        Pid,
+        MfaTuple,
+        MfaTuple,
+        i64,
+        i64,
+        OwnedTerm,
+        OwnedTerm,
+        Vec<OwnedTerm>,
+        OwnedTerm,
+        (Atom, OwnedTerm),
+    );
     let (
         scorer_pid,
         initial_call,
@@ -269,18 +285,7 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
         cohorts,
         state1,
         tagged1,
-    ): (
-        Pid,
-        (Atom, Atom, i64),
-        (Atom, Atom, i64),
-        i64,
-        i64,
-        OwnedTerm,
-        OwnedTerm,
-        Vec<OwnedTerm>,
-        OwnedTerm,
-        (Atom, OwnedTerm),
-    ) = node
+    ): ScorerProbeTuple = node
         .eval_blocking(
             "dbg1_probe",
             "spawn_and_check_scorer",

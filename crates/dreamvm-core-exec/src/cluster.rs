@@ -8597,7 +8597,6 @@ impl SchedulerShard {
                         self.dir
                             .slot_for_pid(req.pid)
                             .and_then(|ps| ps.initial_call())
-                            .map(|(m, f, a)| (m, f, a as u8))
                     });
                     if let Some((m, f, a)) = mfa_cand
                         && !(m == dreamvm_core_word::ATOM_ERLANG && self.atoms.eq_str(f, "apply"))
@@ -11442,7 +11441,7 @@ impl SchedulerShard {
                 && !(m == dreamvm_core_word::ATOM_ERLANG && self.atoms.eq_str(f, "apply"))
             {
                 let _ = self.dir.record_abnormal_crash(
-                    dreamvm_core_actor::RecentCrashKey::InitialMfa(m, f, a as u8),
+                    dreamvm_core_actor::RecentCrashKey::InitialMfa(m, f, a),
                     exit_ns,
                 );
             }

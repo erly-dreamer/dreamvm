@@ -114,6 +114,9 @@ share the same terms, pids, and processes.
   deterministic node failure and network faults.
 - [Test from Erlang, Elixir, or Gleam](testing-from-beam.md): ExUnit, EUnit,
   and Common Test on DREAM with pinned OTP comparisons.
+- [Deterministic simulation](deterministic-simulation.md): multi-node virtual-clock
+  simulation, `SimNetFabric` partitions, `ddmin` counterexample shrinking, and
+  `dreamvm test --sim`.
 - [Acceptance testing](acceptance-testing.md): full-stack tests that build a
   real executable and drive it from outside.
 
@@ -123,8 +126,11 @@ share the same terms, pids, and processes.
   and check installation health.
 - [Distributed clusters](distributed-clusters.md): node names, cookies, EPMD,
   and the clustered registries `pg` and `global`.
-- [Observability](observability.md): logging, process inspection, service
-  state, crashdumps, and health probes.
+- [Observability](observability.md): logging, flight rings, wait profiles,
+  native state inspection, tiered CBOR snapshots, and health probes.
+- [Debugging across BEAM and Rust](debugging.md): `ShadowRing` tail-call
+  history, stitched four-language stacktraces, copy-on-write breakpoints, DAP,
+  and `dreamvm mcp`.
 - [Performance and scheduling](performance.md): reductions, process-home
   tradeoffs, message shape, and how to benchmark honestly.
 - [Troubleshooting](troubleshooting.md): build, assembly, and first-run

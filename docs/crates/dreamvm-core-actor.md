@@ -168,11 +168,18 @@ heap, and one causal message/monitor/link/alias contract.
   built only for a traced port. During a process's call into the port host,
   those events go to the caller's `PortTraceSink` as the port reports them, so
   the caller orders them against its own turn's signals.
-- **Same-scheduler fast paths, paged actor slots, and flight recording (`PagedActorSlots`, `ActorTable`, `observability`).**
+- **Same-scheduler fast paths, paged actor slots, flight recording, and debug state (`PagedActorSlots`, `ActorTable`, `observability`).**
   `PagedActorSlots` stores actors in fixed `256`-slot pages (`O(1)` shift-and-mask
   lookup without monolithic power-of-two reallocation spikes) and supports
-  `get_disjoint_mut` for zero-slab same-scheduler sends alongside lock-free
-  `FlightRing` (`FlightKind`) event capture.
+  `get_disjoint_mut` for zero-slab same-scheduler sends. Each scheduler owns a
+  `2 MiB` power-of-two `FlightRing` (`65,536` `32`-byte `FlightEvent`s written
+  with zero atomic RMW instructions) alongside `IncidentRegistry`
+  (`IncidentId(u64)`), 4-bucket `ActorWaitProfile` accounting, bounded
+  `ShadowRing` (`16` head + `48` tail frames with self- and mutual-loop
+  collapse in `ColdSuspendedState`, `0 B` when disarmed), `RecentlyCrashedSet`
+  post-crash auto-arming, polyglot `BoundaryMarker`s, `AsyncFunBeamFrame`
+  same-pid native closure continuations, and `FreezeLease` scoped auto-thaw
+  leases.
 
 ## Out of scope
 

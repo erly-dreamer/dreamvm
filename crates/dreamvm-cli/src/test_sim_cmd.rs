@@ -168,20 +168,26 @@ fn generate_chaos_faults(seed: u64, node_names: &[String], chaos_spec: &str) -> 
     out
 }
 
-fn execute_single_sim_run(
-    node_names: &[&str],
+#[derive(Clone, Copy)]
+struct SimScenarioSpec<'a> {
+    node_names: &'a [&'a str],
     schedulers: usize,
+    beam_blobs: &'a [Vec<u8>],
+    target_mfa: Option<(&'a str, &'a str)>,
+}
+
+fn execute_single_sim_run(
+    spec: SimScenarioSpec<'_>,
     seed: u64,
-    beam_blobs: &[Vec<u8>],
-    target_mfa: Option<(&str, &str)>,
     faults: &[SimFaultEntry],
     max_turns: usize,
     burst_turns: usize,
 ) -> Result<(u64, u64, usize), SimProbeFailure> {
-    let mut cluster = MultiNodeSimCluster::new(node_names, schedulers, seed);
+    let mut cluster = MultiNodeSimCluster::new(spec.node_names, spec.schedulers, seed);
     cluster.set_burst_turns(burst_turns);
     cluster.set_scheduled_faults(faults.to_vec());
-    for blob in beam_blobs {
+    let _ = cluster.load_beam_on_all_nodes(dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM);
+    for blob in spec.beam_blobs {
         if let Err(e) = cluster.load_beam_on_all_nodes(blob) {
             return Err(SimProbeFailure {
                 failure_reason: e,
@@ -190,7 +196,9 @@ fn execute_single_sim_run(
         }
     }
 
-    let root_pid = target_mfa.map(|(m, f)| cluster.nodes[0].spawn_beam_mfa(m, f, &[]));
+    let root_pid = spec
+        .target_mfa
+        .map(|(m, f)| cluster.nodes[0].spawn_beam_mfa(m, f, &[]));
     let summary = cluster.run_until_quiescent(1_000, max_turns);
 
     if let Some(pid) = root_pid {
@@ -255,24 +263,24 @@ fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCo
     };
     let node_refs: Vec<&str> = art.nodes.iter().map(String::as_str).collect();
     let mfa_pair: Option<(&str, &str)> = art.scenario.split_once(':');
+    let spec = SimScenarioSpec {
+        node_names: &node_refs,
+        schedulers: art.schedulers_per_node,
+        beam_blobs,
+        target_mfa: mfa_pair,
+    };
 
     // Run TWICE to verify bit-for-bit replay determinism on the counterexample itself!
     let r1 = execute_single_sim_run(
-        &node_refs,
-        art.schedulers_per_node,
+        spec,
         art.master_seed,
-        beam_blobs,
-        mfa_pair,
         &art.faults,
         art.max_turns,
         art.burst_turns,
     );
     let r2 = execute_single_sim_run(
-        &node_refs,
-        art.schedulers_per_node,
+        spec,
         art.master_seed,
-        beam_blobs,
-        mfa_pair,
         &art.faults,
         art.max_turns,
         art.burst_turns,
@@ -374,20 +382,17 @@ pub(crate) fn dispatch(args: TestArgs) -> ExitCode {
     let total_seeds = args.seeds.max(1);
     let mut last_digest = 0u64;
     let mut total_turns = 0usize;
+    let spec = SimScenarioSpec {
+        node_names: &node_refs,
+        schedulers: args.schedulers,
+        beam_blobs: &beam_blobs,
+        target_mfa,
+    };
 
     for idx in 0..total_seeds {
         let seed = base_seed.wrapping_add(idx as u64);
         let faults = generate_chaos_faults(seed, &owned_names, &args.chaos);
-        match execute_single_sim_run(
-            &node_refs,
-            args.schedulers,
-            seed,
-            &beam_blobs,
-            target_mfa,
-            &faults,
-            args.max_turns,
-            1,
-        ) {
+        match execute_single_sim_run(spec, seed, &faults, args.max_turns, 1) {
             Ok((digest, _vms, turns)) => {
                 last_digest = digest;
                 total_turns += turns;
@@ -404,11 +409,8 @@ pub(crate) fn dispatch(args: TestArgs) -> ExitCode {
                         &faults,
                         |cand_faults, cand_max_turns, cand_burst| {
                             execute_single_sim_run(
-                                &node_refs,
-                                args.schedulers,
+                                spec,
                                 seed,
-                                &beam_blobs,
-                                target_mfa,
                                 cand_faults,
                                 cand_max_turns,
                                 cand_burst,

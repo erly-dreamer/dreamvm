@@ -140,6 +140,46 @@ process when work needs blocking or offloaded execution, and a fiber for
 cooperative scheduler operations. See [Environment and
 suspension](env-and-suspend.md) for these boundaries.
 
+## Captured Rust Funs (`Fun<Args, Out>`)
+
+When application code wants to pass a Rust closure directly to higher-order
+BEAM functions such as `lists:map/2` or `Enum.filter/2` without defining a
+module or process protocol, `Node`, `AsyncCtx`, and `ServiceContext` provide
+five explicit closure constructors backed by `HDR_CLOSURE`
+(`CLOSURE_FLAG_NATIVE_FUN`, zero synthetic `.beam` wrapper modules, full
+`0..=255` arity):
+
+- `node.fun` / `cx.fun` / `node.fun_arity`: `Fn + Send + Sync + 'static` for
+  concurrent and recursive calls across any number of processes;
+- `node.fun_async`: async closure running on the invoking caller's exact `Pid`
+  via `SuspendedContinuation`, preserving `self()`, the process dictionary, and
+  Cranelift JIT eligibility on child `CallbackCtx::apply` and `apply_caught`
+  calls across `.await` points;
+- `node.fun_mut`: `FnMut + Send + 'static` (supporting `!Sync` captures) via a
+  short custody swap without holding a `Mutex` across user code, raising
+  `error:callback_busy` on recursion and `error:callback_poisoned` after a
+  panic;
+- `node.fun_once`: `FnOnce + Send + 'static`, validating arity (`badarity`) and
+  argument decoding (`badarg`) before claiming the body and raising
+  `error:callback_consumed` on subsequent calls;
+- `node.with_callback_scope`: safe `'scope`-borrowing closures that fence
+  admission and drain in-flight calls before scope exit, raising
+  `error:callback_closed` if escaped copies are called later.
+
+Use `node.encode_term(&fun)` when building heterogeneous `OwnedTerm` argument
+lists that carry live `Fun` or `Resource` handles, and `fun.control().close()`
+to revoke a closure early.
+
+## Inspectable state and resource owner-down hooks
+
+Derive `#[derive(Inspect)]` (using `#[redact]` on secret fields) on service or
+resource state types so `dreamvm_native:get_state/1,2`,
+`dreamvm_native:inspect_state/1,2`, and crash-frozen incidents render bounded
+Erlang map diagnostics safely. `#[resource(on_owner_down = my_hook)]` registers
+an owner-exit callback invoked inside `catch_unwind`, and poisoned resource
+mutexes report `AlreadyClosed` (`error:resource_closed`) rather than panicking
+callers.
+
 ## Door B: keep supported Rustler source
 
 Rustler calls a native function a NIF. A Rustler 0.37.4 crate marked

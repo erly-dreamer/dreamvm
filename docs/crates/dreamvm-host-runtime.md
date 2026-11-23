@@ -102,7 +102,11 @@ still selects the native pool, and BEAM operations then report
     owner goes down on every path.
   - `intern_atom`, `make_ref`, `try_assume_pid_scope` (imports a local pid
     without a liveness check), `whereis`, `memory_stats`, `trap_signal` and
-    `trap_signal_stream`, `load_beam_bytes`, and the spawn operations below.
+    `trap_signal_stream`, `load_beam_bytes`, `encode_term` (VM-bound
+    `OwnedTerm` preserving atom, resource, and node tables), Captured Rust Fun
+    constructors (`fun`, `fun_arity`, `fun_async`, `fun_mut`, `fun_once`,
+    `with_callback_scope` in `src/captured_funs.rs`), and the spawn operations
+    below.
 
 ### Destinations and errors (`src/node_dest.rs`, `src/errors.rs`)
 

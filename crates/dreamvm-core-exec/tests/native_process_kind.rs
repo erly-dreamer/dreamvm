@@ -101,11 +101,17 @@ fn live_native_processes_report_kind_park_state_and_type_name() {
     sim.dir.set_native_type_name(service, type_atom);
     sim.run_until_quiescent(32, 10_000);
 
-    let native = |pid: RawWord, kind, pending, type_name| NativeProcess {
-        pid,
-        kind,
-        pending,
-        type_name,
+    let native = |pid: RawWord, kind, pending, type_name| {
+        let actual = sim.dir.native_process(pid).expect("live native");
+        NativeProcess {
+            pid,
+            kind,
+            pending,
+            type_name,
+            origin_slot: actual.origin_slot,
+            vm_heap_bytes: actual.vm_heap_bytes,
+            queue_depth: actual.queue_depth,
+        }
     };
     let mut expected = vec![
         native(

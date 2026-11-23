@@ -45,6 +45,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocator-api2"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -634,6 +640,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-alloc"
+version = "0.1.0-dev"
+dependencies = [
+ "allocator-api2",
+ "hashbrown",
+]
+
+[[package]]
 name = "dreamvm-bif-asn1"
 version = "0.1.0-dev"
 dependencies = [
@@ -823,6 +837,7 @@ dependencies = [
 name = "dreamvm-core-actor"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
@@ -872,12 +887,14 @@ dependencies = [
 name = "dreamvm-core-exec"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-core-actor",
  "dreamvm-core-bif",
  "dreamvm-core-code",
  "dreamvm-core-heap",
  "dreamvm-core-word",
  "dreamvm-etf",
+ "dreamvm-logging",
  "dreamvm-resources",
  "rustix",
  "tracing",
@@ -979,6 +996,7 @@ dependencies = [
 name = "dreamvm-host-runtime"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm-alloc",
  "dreamvm-bif-asn1",
  "dreamvm-bif-crypto",
  "dreamvm-bif-erlang",
@@ -1705,6 +1723,9 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+dependencies = [
+ "allocator-api2",
+]
 
 [[package]]
 name = "heck"

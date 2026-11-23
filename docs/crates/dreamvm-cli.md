@@ -51,7 +51,10 @@ codes change.
 | `inspect rustler-compatibility` | Report linked Rustler NIF modules, schedules, and NIF interception coverage. |
 | `daemon` | Start a long-lived `CoreVm` node, run `.boot` scripts and configured OTP applications, optionally join Erlang distribution, and manage OS signals and health probes. |
 | `erl` | Start the `erlexec`-compatible launcher and daemon path with OTP flag handling (`-eval`, `-s`, `-run`, `-S`, `-noshell`, `-config`, `-configfd`, `-args_file`, `-pa`, `-pz`, `-sname`, `-name`, and `-setcookie`). |
-| `crashdump` | Decode a DREAM CBOR or OTP text crashdump and emit JSON. |
+| `crashdump` | Decode a DREAM CBOR or OTP text crashdump and emit JSON, or query tiered CBOR sections via `crashdump query --tier summary\|section\|full`. |
+| `debug` | Serve the Debug Adapter Protocol (`debug dap` over stdio or loopback TCP) and scoped process/module debugging commands. |
+| `mcp` | Serve the 4-surface Model Context Protocol triage and operability server (`read_only` by default unless `--allow-mutating`). |
+| `test` | Run single-OS-thread deterministic multi-node simulation suites (`test --sim`), `ddmin` fault/schedule shrinking to `.sim.cbor`, and bit-identical `--replay`. |
 | `cluster ping`, `nodes`, `status`, `app-status`, `global-converge`, `rpc` | Probe live BEAM nodes over Erlang distribution via `CoreDreamNode` and `erly-rpc-tokio`. |
 | `doctor` | Verify embedded runtime archive digests, build provenance, and local node prerequisites. |
 | `erlc`, `escript`, `ct_run`, `dialyzer`, `typer` | Execute the corresponding OTP tools directly on DREAM. |

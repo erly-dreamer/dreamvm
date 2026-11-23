@@ -111,12 +111,15 @@ Format (`etf_wire`) wire encoding and decoding.
 - **Cold resources and flat custody (`cold_resources`).** `ColdResourceTable`
   and `SharedColdResourceTable` manage generational `HDR_COLD_HANDLE` slots for
   `ResourceArc<T>` (`KeepGuard` deferred finalization), `ResourceMonitor`
-  registrations, and magic-reference payloads, with `catch_unwind`-contained
-  `PendingFinalizerQueue` and call-scoped `BytePinSlab`. Each `RegionOwner`
-  owns a flat `ColdCustodyTable` backed by `Vec<CustodyEntry, OriginAlloc<Processes>>`
-  (`0 B` when empty, linear scan up to 16 entries, Fibonacci-hashed
-  open-addressed index above 16 entries, zero SipHash and zero per-entry
-  vectors), marked, promoted, and swept during GC.
+  registrations, magic-reference payloads, and first-class `NativeCallable`
+  closures (`ColdKind::NativeCallable`, fenced cleanly on VM teardown), with
+  `catch_unwind`-contained `PendingFinalizerQueue` and call-scoped `BytePinSlab`.
+  Each `RegionOwner` owns a flat `ColdCustodyTable` backed by
+  `Vec<CustodyEntry, OriginAlloc<Processes>>` (`0 B` when empty, linear scan up
+  to 16 entries, Fibonacci-hashed open-addressed index above 16 entries, zero
+  SipHash and zero per-entry vectors), marked, promoted, and swept during GC.
+  `clock` provides the monotonic and system time primitives together with
+  thread-local `enter_virtual_clock_ns` scopes for deterministic simulation.
 - **ETS engines and match specifications (`ets`, `ets_full`, `match_spec`).**
   `ets` provides a 16-shard `ShardedEtsSet`, and `ets_full` implements all four
   BEAM table modes (`Set`, `OrderedSet`, `Bag`, `DuplicateBag`) in

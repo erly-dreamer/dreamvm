@@ -202,6 +202,31 @@ The VM has no distribution, so only its own node is reachable.
 `NodeDestError::RemotePidUnsupported` the pid. Run the VM as a distributed
 node to reach other nodes.
 
+### Calling a Captured Rust Fun raises `callback_*`
+
+Captured Rust Funs (`Node::fun`, `Node::fun_async`, `Node::fun_mut`,
+`Node::fun_once`, and `Node::with_callback_scope`) raise explicit atoms in the
+caller when a custody or lifetime rule is violated:
+
+- `error:callback_busy`: recursive re-entry into an active `Node::fun_mut`
+  closure while its state is already borrowed;
+- `error:callback_poisoned`: calling a `Node::fun_mut` closure after a prior
+  invocation panicked;
+- `error:callback_consumed`: calling a `Node::fun_once` closure a second time
+  after its body was already admitted;
+- `error:callback_closed`: calling a closure revoked via `FunControl::close()`,
+  escaped past `Node::with_callback_scope`, or decoded from `LOCAL_EXT` bytes
+  after its last strong owner was collected;
+- `error:callback_unavailable`: calling a closure sent across Erlang
+  distribution onto a foreign node.
+
+### `dreamvm_sim:*` returns `{error, not_in_simulation}`
+
+The `dreamvm_sim` fault-injection and virtual-clock module is active only inside
+`MultiNodeSimCluster` and `dreamvm test --sim`. Calling it on a normal
+`RealDriver` node returns `{error, not_in_simulation}` (and `false` from
+`dreamvm_sim:is_active/0`).
+
 ## Running a node
 
 ### The node will not start, or cannot join a cluster

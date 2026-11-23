@@ -70,6 +70,10 @@ Layer + integrity gates (wired into `just gate`):
   `RegionSetOwner`, `NifCallTermDocument`). Transitional files are carried in
   the shrink-only `crates/xtask/parity-hygiene-baseline.txt` ledger (`--write-baseline`
   rebuilds it deliberately). Wired into `just gate` and `just preflight`.
+- `check-determinism-hygiene`: scan `crates/dreamvm-core-*/src/` and reject any
+  unapproved `Instant::now`, `SystemTime::now`, `RandomState`, `thread_rng`, or
+  `OsRng` calls outside explicit real-time driver boundaries. Wired into
+  `just integrity-core` and `just preflight`.
 - `check-fixture-provenance`: for every committed `.beam`, assert a
   provenance entry exists and the `.erl`/`.S` source SHA-256 matches
   the recorded hash; flag orphan provenance records. Escript recipes hash

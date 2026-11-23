@@ -331,24 +331,55 @@ up.
 started with `ServiceSpec::gen_server` answers it as an Erlang `gen_server`
 does, and `sys:suspend/2` and `sys:resume/2` pause and continue it. Its Rust
 state has no term form, so the status omits OTP's state item unless
-`GenServer::handle_sys` answers the request. Typed services do not answer `sys`
-requests; give them an explicit call that returns the diagnostic fields you
-choose to expose. See
+`GenServer::handle_sys` answers the request. Typed services started with
+`ServiceSpec::typed_inspectable` and `#[derive(Inspect)]` (carrying `#[redact]`
+on secret fields) answer `dreamvm_native:get_state/1,2` and
+`dreamvm_native:inspect_state/1,2` safely without exposing redacted credentials.
+See
 [Observing native processes](../reference/rust-sdk/observability.md#pause-and-inspect-a-raw-gen_server-service).
 
-## Crashdumps
+## Always-on `FlightRing`, wait profiles, and native memory attribution
 
-DREAM writes a diagnostic crashdump on an uncaught panic, or on request:
+Every scheduler maintains a lock-free `2 MiB` `FlightRing` (`65,536` `32`-byte
+events) recording `SchedIn`, `SchedOut`, `Send`, `Recv`, `Spawn`, `Exit`, `Gc`,
+and polyglot boundary crossings with zero atomic RMW instructions on the hot
+path, alongside per-actor four-bucket wait profiles (`executing_ns`,
+`run_queue_wait_ns`, `receive_wait_ns`, and `trap_offload_wait_ns`).
+
+When a process crashes abnormally, DREAM assigns a monotonic `IncidentId` and
+freezes its causal senders, recent `FlightRing` events, wait profile, stitched
+stacktrace, and any `#[derive(Inspect)]` native state:
+
+```erlang
+{ok, IncidentMap} = dreamvm:incident_info(1).
+```
+
+For native Rust processes and resources, `dreamvm_native:info/0,1` and
+`dreamvm_native:resource_info/0,1` report both VM `RegionOwner` heap bytes and
+exact per-actor `OriginAlloc` `rust_heap_bytes` attributed via
+`AccountingContext` scopes on every poll, callback, and finalizer.
+
+## Snapshots and crashdumps
+
+Capture a live unified CBOR snapshot without stopping the node using
+`dreamvm:snapshot/1`:
+
+```erlang
+ok = dreamvm:snapshot(#{path => <<"live.dump.cbor">>, tier => summary}).
+```
+
+DREAM also writes a diagnostic crashdump on an uncaught panic, or on `SIGUSR1`:
 
 ```console
 kill -USR1 "$DREAM_PID"
 ```
 
-Dumps are written both in OTP-compatible text and as structured CBOR. The CBOR
-form is queryable, which makes "what was stuck?" a question you can answer
-directly:
+Query CBOR snapshots by tier (`summary`, `section`, or `full`) from the CLI so
+operators and agents inspect bounded sections before pulling raw process tables:
 
 ```console
+dreamvm crashdump query --tier summary erl_crash.dump.cbor
+dreamvm crashdump query --tier section --section incidents erl_crash.dump.cbor
 dreamvm crashdump erl_crash.dump.cbor \
   | jq '.processes[] | select(.message_queue_len > 100)'
 ```

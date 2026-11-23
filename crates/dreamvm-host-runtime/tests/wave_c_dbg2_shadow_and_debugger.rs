@@ -9,6 +9,7 @@
 //!   dev-only `node` freeze scopes, and mandatory auto-thaw guardrail events.
 
 #![forbid(unsafe_code)]
+#![cfg(feature = "beam")]
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -20,9 +21,10 @@ use dreamvm_nif::Bytes;
 use erly_symbols::Atom;
 
 fn compile_ex(dir: &Path, name: &str, beam_name: &str, src: &str) -> Vec<u8> {
+    let elixir = dreamvm_test_toolchain::ElixirInstallation::discover().expect("discover Elixir");
     let ex_path = dir.join(format!("{name}.ex"));
     std::fs::write(&ex_path, src).expect("write .ex");
-    let st = Command::new("elixirc")
+    let st = Command::new(elixir.executable("elixirc").expect("elixirc"))
         .arg("--ignore-module-conflict")
         .arg("-o")
         .arg(dir)
@@ -32,6 +34,16 @@ fn compile_ex(dir: &Path, name: &str, beam_name: &str, src: &str) -> Vec<u8> {
         .expect("run elixirc");
     assert!(st.success(), "elixirc failed for {name}");
     std::fs::read(dir.join(format!("{beam_name}.beam"))).expect("read elixir .beam")
+}
+
+fn pinned_gleam() -> std::path::PathBuf {
+    let out = Command::new("mise")
+        .args(["which", "gleam"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("mise which gleam");
+    assert!(out.status.success(), "mise which gleam failed");
+    std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
 }
 
 fn compile_gleam(dir: &Path, mod_name: &str, src: &str) -> Vec<u8> {
@@ -44,7 +56,7 @@ fn compile_gleam(dir: &Path, mod_name: &str, src: &str) -> Vec<u8> {
     )
     .expect("write gleam.toml");
     std::fs::write(src_dir.join(format!("{mod_name}.gleam")), src).expect("write .gleam");
-    let st = Command::new("gleam")
+    let st = Command::new(pinned_gleam())
         .arg("build")
         .current_dir(&proj)
         .stdin(Stdio::null())

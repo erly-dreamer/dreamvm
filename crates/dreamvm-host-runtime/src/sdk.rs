@@ -2325,17 +2325,17 @@ struct TypedGenServerHome<S: TypedGenServer> {
     /// Cached `process_flag(sensitive, bool)` bit refreshed before `step_message`.
     sensitive_hint: bool,
     /// Optional monomorphic `Inspect` renderer attached via `ServiceSpec::typed_inspectable`.
-    inspect_fn: Option<
-        fn(
-            &S,
-            Arc<dreamvm_core_word::AtomTable>,
-            Option<Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
-        ) -> Result<
-            dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab,
-            dreamvm_nif::CoreEncodeError,
-        >,
-    >,
+    inspect_fn: Option<TypedStateInspectFn<S>>,
 }
+
+type TypedStateInspectFn<S> = fn(
+    &S,
+    Arc<dreamvm_core_word::AtomTable>,
+    Option<Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
+) -> Result<
+    dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab,
+    dreamvm_nif::CoreEncodeError,
+>;
 
 /// A typed callback's same-pid import in flight.
 struct PendingTypedImport<S> {
@@ -3760,16 +3760,7 @@ fn spawn_typed_service_inner_ext<S, F>(
     node: &Node,
     placement: Placement,
     hibernation: Option<TypedHibernation<S>>,
-    inspect_fn: Option<
-        fn(
-            &S,
-            Arc<dreamvm_core_word::AtomTable>,
-            Option<Arc<dreamvm_core_heap::cold_resources::SharedColdResourceTable>>,
-        ) -> Result<
-            dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab,
-            dreamvm_nif::CoreEncodeError,
-        >,
-    >,
+    inspect_fn: Option<TypedStateInspectFn<S>>,
     init: F,
 ) -> Result<ProcessHandle, SpawnError>
 where

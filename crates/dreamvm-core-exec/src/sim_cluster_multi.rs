@@ -583,12 +583,13 @@ impl SimNetFabric {
     }
 
     fn drain_due_frames(&self, now_ms: u64, trace_digest: &mut u64) -> usize {
-        let due: Vec<(
+        type ReadyDelivery = (
             InFlightFrame,
             Arc<AtomTable>,
             Arc<CodeServer>,
             Arc<dreamvm_core_actor::PidSlotDirectory>,
-        )> = {
+        );
+        let due: Vec<ReadyDelivery> = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             st.virtual_ms = now_ms;
             let prev_frames = core::mem::take(&mut st.in_flight);
@@ -831,10 +832,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
                 .entry((self.node_idx, peer_idx))
                 .or_default()
                 .push(caller_pid);
-        } else if let Some(list) = st.node_watchers.get_mut(&(self.node_idx, peer_idx)) {
-            if let Some(pos) = list.iter().position(|&p| p == caller_pid) {
-                list.remove(pos);
-            }
+        } else if let Some(list) = st.node_watchers.get_mut(&(self.node_idx, peer_idx))
+            && let Some(pos) = list.iter().position(|&p| p == caller_pid)
+        {
+            list.remove(pos);
         }
         Ok(())
     }
@@ -1679,7 +1680,7 @@ impl MultiNodeSimCluster {
                 let rw = rec.exit_reason.materialize_into(&mut temp);
                 let vm_id = target_sim.code_server.local_vm_identity();
                 encode_word_on_owner(
-                    &mut temp,
+                    &temp,
                     rw,
                     &target_sim.atoms,
                     &target_sim.code_server.nodes,

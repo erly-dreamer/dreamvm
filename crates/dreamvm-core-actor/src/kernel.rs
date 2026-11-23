@@ -3560,7 +3560,7 @@ impl PidSlotDirectory {
     }
 
     /// Single-instruction relaxed load fast path (`false` in healthy steady state); only
-    /// consults [`RecentlyCrashedSet`] when `any_recent_crash` is `true`.
+    /// consults [`crate::RecentlyCrashedSet`] when `any_recent_crash` is `true`.
     #[inline(always)]
     #[must_use]
     pub fn should_auto_arm_shadow(&self, key: crate::RecentCrashKey, now_ns: u64) -> bool {

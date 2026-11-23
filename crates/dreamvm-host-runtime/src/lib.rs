@@ -35,6 +35,7 @@ mod snapshot_bifs;
 mod support_modules;
 pub use support_modules::{
     DREAMVM_DEBUG_MODULE_BEAM, DREAMVM_MODULE_BEAM, DREAMVM_NATIVE_MODULE_BEAM,
+    DREAMVM_SIM_MODULE_BEAM,
 };
 pub mod raw_gen_server;
 pub mod scheduler_topology;

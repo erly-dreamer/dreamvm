@@ -163,9 +163,21 @@ execution across all five polyglot Rust process homes (`polyglot`) with
 - **`erts_debug` probes that raise (`erts_debug`).** `instructions/0` and the
   dirty-scheduler test BIFs `dirty_cpu/2`, `dirty_io/2` and `dirty/3`, which
   raise reasons a core BIF cannot (`notsup`, `undef`, `noproc`).
-- **Debugger BIFs (`erl_debugger`).** `erl_debugger:*` and
-  `erts_internal:notify_breakpoint_hit/3` over the code server's
-  `DebuggerSupport`. The inspection BIFs ask a suspended target, which answers
+- **Debugger, observability snapshots, and multi-node deterministic simulation (`erl_debugger`, `dream_debug`, `snapshot_cbor`, `sim_cluster_multi`).**
+  `erl_debugger:*` and `erts_internal:notify_breakpoint_hit/3` run over
+  `CodeServer::DebuggerSupport`, while `dream_debug` implements `ShadowRing`
+  control, per-actor copy-on-write bytecode breakpoints gated on `DEBUG_BREAK`
+  (keeping unarmed actors in Cranelift JIT), and `process`/`tree`/`node` freeze
+  leases. `snapshot_cbor` builds unified `summary | section | full` CBOR
+  snapshots (`dreamvm:snapshot/1`) with `FlightRing` coverage and truncation
+  receipts. `beam_ops` and `interp` dispatch `HDR_CLOSURE`
+  `CLOSURE_FLAG_NATIVE_FUN` Captured Rust Funs inline (`0..=255` arity) and
+  resume async `SuspendedContinuation` frames on the caller's `Pid`.
+  `sim_cluster_multi` drives `1..=16` isolated `SimCluster` nodes on one OS
+  thread over `SimNetFabric` (real ETF v131 wire transcoding, asymmetric
+  partitions, causal per-pair FIFO under jitter, link resets, `dreamvm_sim`
+  BIFs, hierarchical PRNG streams, and `ddmin` + preemption-coalescing
+  `.sim.cbor` counterexample shrinking). The inspection BIFs ask a suspended target, which answers
   between its turns as it answers `process_info` from another process, mapping
   `call_frames`, `catch_frames`, and `saved_words` onto OTP's stack layout. An
   ordinary BIF call or `send` charges its reduction before the body and

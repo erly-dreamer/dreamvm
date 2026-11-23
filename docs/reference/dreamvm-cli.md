@@ -22,7 +22,10 @@ the complete options accepted by one command.
 | Inspect a BEAM file | `dreamvm inspect` |
 | Probe another node | `dreamvm cluster` |
 | Check a local installation | `dreamvm doctor` |
-| Read a DREAM or OTP crashdump | `dreamvm crashdump` |
+| Read or query a DREAM or OTP crashdump | `dreamvm crashdump` |
+| Debug BEAM and Rust processes over DAP | `dreamvm debug` |
+| Serve the four-surface MCP triage server | `dreamvm mcp` |
+| Run deterministic multi-node simulations | `dreamvm test --sim` |
 | Check native Rust code | `dreamvm lint` |
 
 ## Create a project
@@ -550,20 +553,52 @@ does not need `mise` or a separate `erl` at runtime. For assembled builds,
 `doctor` verifies the exact OTP and Elixir archive digests recorded at build
 time; a `minimal` build reports that it carries no runtime archives.
 
-### Read a crashdump
+### Read or query a crashdump
 
 ```console
 $ dreamvm crashdump erl_crash.dump | jq '.header.slogan'
+$ dreamvm crashdump query --tier summary erl_crash.dump.cbor
+$ dreamvm crashdump query --tier section --section incidents erl_crash.dump.cbor
 ```
 
-This command reads DREAM's CBOR crashdump format or an OTP
-`erl_crash.dump` text file and prints JSON. OTP text keeps the
+`dreamvm crashdump <FILE>` reads DREAM's CBOR crashdump format or an OTP
+`erl_crash.dump` text file and prints JSON. `dreamvm crashdump query` projects
+DREAM CBOR snapshots at three progressive disclosure tiers (`summary`,
+`section`, or `full`) with explicit truncation receipts. OTP text keeps the
 `erly-crashdump` section model, so fields such as the slogan live below
 `.header`; DREAM CBOR keeps DREAM's own schema. Atom-table values in the JSON
 are the decoded identities: OTP's display quotes and escapes are removed, so
 an atom written as `'X'` appears as `"X"`, not `"X'"`. See [Operator
 observability](operations/observability.md) for dump configuration and diagnostic
 workflows.
+
+### Debug processes (`dreamvm debug`) and serve MCP triage (`dreamvm mcp`)
+
+```console
+$ dreamvm debug dap --pa _build/dev/lib/my_app/ebin
+$ dreamvm debug dap --listen 127.0.0.1:4711
+$ dreamvm mcp --stdio --dump erl_crash.dump.cbor --pa _build/prod/lib/my_app/ebin
+```
+
+`dreamvm debug dap` serves the Debug Adapter Protocol over stdio or loopback TCP
+using per-actor copy-on-write `.beam` breakpoints, `ShadowRing` tail-call
+frames, and stitched polyglot stacktraces. `dreamvm mcp` exposes DREAM's
+four-surface Model Context Protocol server (`read_only` by default unless
+`--allow-mutating` is supplied), advertising `capability`, `runtime_cost`, and
+`payload_class` on every verb alongside `dreamvm://session/summary`.
+
+### Run deterministic simulations (`dreamvm test --sim`)
+
+```console
+$ dreamvm test --sim --seeds 100 --nodes 3 --chaos net,vfs \
+    --pa _build/test/lib/my_app/ebin --module my_sim --function run_suite
+$ dreamvm test --sim --pa _build/test/lib/my_app/ebin --replay counterexample.sim.cbor
+```
+
+`dreamvm test --sim` steps `1..=16` isolated simulated nodes on one OS thread
+with `O(1)` virtual-clock timeout compression, shrinks failing fault and
+interleaving schedules via `ddmin` and preemption coalescing into `.sim.cbor`
+bundles, and verifies bit-identical replay digests with `--replay`.
 
 ### Check native Rust code
 

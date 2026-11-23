@@ -53,7 +53,8 @@ stop_here(X) ->
     )
     .expect("write erl");
 
-    let st = Command::new("erlc")
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+    let st = Command::new(otp.executable("erlc").expect("erlc"))
         .arg("-o")
         .arg(tmp.path())
         .arg(&erl_src)

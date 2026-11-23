@@ -80,15 +80,23 @@ Operator configuration and `dream.toml` fields are documented in
 [`docs/reference/operations/observability.md`](../reference/operations/observability.md)
 and [`docs/reference/dream-toml-schema.md`](../reference/dream-toml-schema.md).
 
-### Crashdumps
+### Crashdumps and simulation reproducers
 
-`src/crashdump.rs` owns the serializable `CrashDump` data model and two output
+`src/crashdump.rs` owns the serializable `CrashDump` data model (including
+tiered `SnapshotPreface`, `IncidentEntry` with `IncidentAnnotationEntry`,
+`FlightEventEntry`, `WaitProfileEntry`, `NativeActorEntry`, `ShadowStackEntry`,
+and `SnapshotTruncation` records) and two output
 formats:
 
-- versioned CBOR consumed by `dreamvm crashdump` and rendered as JSON; and
+- versioned CBOR consumed by `dreamvm crashdump` and `dreamvm mcp` and rendered
+  as JSON; and
 - OTP-shaped text emitted through `erly-crashdump-encode`, including
   reverse-admission `=atoms` tables readable by OTP's `crashdump_viewer` and
   optional `MemoryStats` sections.
+
+`src/sim_reproducer.rs` owns the versioned RFC 8949 CBOR counterexample schema
+(`SimCounterexampleArtifact` and `SimFaultEntry`) written and replayed by
+`dreamvm test --sim`.
 
 Higher-layer composition roots populate `CrashDump` from actor, heap, code, ETS,
 port, distribution, and allocator snapshots; this crate owns the schema and

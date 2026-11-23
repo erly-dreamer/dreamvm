@@ -110,7 +110,12 @@ home:
 - `dev`: `take_or_bind_listener`, `ResourceReloadAction`, and
   `ServiceReloadAction` (plus `Service` derive in `process` and
   `VmConfig::enable_dev_reload` in `embed`).
-- `introspection`: `MemoryStats`, `ProcessSummary`, `IntrospectionError`.
+- `introspection`: `MemoryStats`, `ProcessSummary`, `IntrospectionError`,
+  `Inspect`, and `InspectField`.
+
+`process` also re-exports first-class Captured Rust Fun types (`Fun`,
+`FunControl`, `FunArgs`, `CallbackCtx`, `CallbackScope`, `CallbackError`,
+`CallbackResult`, and `IntoCallbackReturn`).
 
 Module docs label each group `candidate` or `experimental`. The generated
 [surface inventory](../reference/rust-sdk/surface-inventory.md) lists every

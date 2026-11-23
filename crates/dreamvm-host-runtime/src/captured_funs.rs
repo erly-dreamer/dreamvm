@@ -1552,7 +1552,7 @@ impl<'scope> CallbackScope<'scope> {
 // ============================================================================
 
 impl Node {
-    /// Encodes any [`BeamEncode`] value (including [`Fun`] closures and [`dreamvm_resources::ResourceArc`]
+    /// Encodes any [`BeamEncode`] value (including [`Fun`] closures and [`dreamvm_resources::Resource`]
     /// handles) into a VM-bound [`OwnedTerm`] preserving this node's atom, resource, and node tables.
     ///
     /// # Errors
