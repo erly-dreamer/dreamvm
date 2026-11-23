@@ -284,6 +284,27 @@ fn owned_term_cross_table_remap_rebuilds_hamt_and_remaps_closure_and_native_reco
         ],
     });
 
+    let inverted_flatmap = Term::Map(vec![
+        (Term::Atom(Atom::known("z_flat_key")), Term::SmallInteger(1)),
+        (Term::Atom(Atom::known("a_flat_key")), Term::SmallInteger(2)),
+    ]);
+    let inverted_tuple_key_flatmap = Term::Map(vec![
+        (
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("z_tuple_key")),
+                Term::SmallInteger(1),
+            ]),
+            Term::SmallInteger(10),
+        ),
+        (
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("a_tuple_key")),
+                Term::SmallInteger(2),
+            ]),
+            Term::SmallInteger(20),
+        ),
+    ]);
+
     let payload = Term::Tuple(vec![
         Term::Map(outer_pairs),
         Term::List {
@@ -294,13 +315,20 @@ fn owned_term_cross_table_remap_rebuilds_hamt_and_remaps_closure_and_native_reco
         wire_fun_term.clone(),
         native_fun_term.clone(),
         native_rec_term.clone(),
+        inverted_flatmap,
+        inverted_tuple_key_flatmap,
     ]);
 
     let owned = OwnedTerm::encode(&payload).expect("encode composite OwnedTerm");
 
     // Fresh destination `AtomTable` and `NodeIdentityTable` pre-seeded with padding entries
-    // so every non-bootstrap atom ID and every `NodeSlot` shifts across tables!
+    // AND inverted atom-ID order (`a_*` interned before `z_*`) so both CHAMP hashes and FlatMap
+    // key sort order shift across tables!
     let dst_atoms = Arc::new(AtomTable::with_bootstrap());
+    let _ = dst_atoms.intern("a_flat_key");
+    let _ = dst_atoms.intern("z_flat_key");
+    let _ = dst_atoms.intern("a_tuple_key");
+    let _ = dst_atoms.intern("z_tuple_key");
     for i in 0..64 {
         let _ = dst_atoms.intern(&format!("dst_padding_atom_{i}"));
     }
@@ -345,7 +373,47 @@ fn owned_term_cross_table_remap_rebuilds_hamt_and_remaps_closure_and_native_reco
         );
     }
 
-    dst_owner
+    // Also encode native `#{a_flat_key => 2, z_flat_key => 1}` and tuple-key flatmap directly on
+    // `dst_owner` to prove `beam_eq_exact_in_heap` (`=:=`) holds after cross-table re-sorting!
+    let native_flat_expected = Term::Map(vec![
+        (Term::Atom(Atom::known("a_flat_key")), Term::SmallInteger(2)),
+        (Term::Atom(Atom::known("z_flat_key")), Term::SmallInteger(1)),
+    ]);
+    let native_tuple_flat_expected = Term::Map(vec![
+        (
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("a_tuple_key")),
+                Term::SmallInteger(2),
+            ]),
+            Term::SmallInteger(20),
+        ),
+        (
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("z_tuple_key")),
+                Term::SmallInteger(1),
+            ]),
+            Term::SmallInteger(10),
+        ),
+    ]);
+    let from_expected = dst_owner.young_top;
+    let (exp_res, exp_ov) = dst_owner
+        .with_heap_mut(|h| {
+            let mut sink = HeapMutSink::new(h, &dst_atoms)
+                .with_node_table(&dst_nodes)
+                .with_local_node(local_node.as_str(), creation);
+            let a = native_flat_expected.encode_beam(&mut sink)?;
+            let b = native_tuple_flat_expected.encode_beam(&mut sink)?;
+            Ok::<_, dreamvm_nif::core_codec::CoreEncodeError>((a, b))
+        })
+        .expect("heap mut available");
+    let (mut exp_flat_w, mut exp_tuple_flat_w) = exp_res.expect("encode expected flatmaps");
+    if let Some(overflow) = exp_ov {
+        let mut roots = [exp_flat_w, exp_tuple_flat_w];
+        dst_owner.absorb_overflow(overflow, from_expected, &mut roots);
+        [exp_flat_w, exp_tuple_flat_w] = roots;
+    }
+
+    let (remapped_flat_raw, remapped_tuple_flat_raw) = dst_owner
         .with_turn_read(dst_root, |read, bw| {
             // 1. Verify `map_get_general` (`maps:get`) succeeds for all 40 outer HAMT keys!
             let outer_map = read.tuple_element_1based(bw, 1).expect("outer map elem");
@@ -375,7 +443,16 @@ fn owned_term_cross_table_remap_rebuilds_hamt_and_remaps_closure_and_native_reco
                 .expect("remapped ExternalId Pid key must hash to canonical CHAMP bucket");
             assert_eq!(pid_found, RawWord::small(222));
 
-            // 3. Verify `Export`, `NewFun` (`WIRE_FUN` & `NATIVE_FUN`), and `NativeRecord`
+            let remapped_flat = read
+                .tuple_element_1based(bw, 7)
+                .expect("flatmap elem")
+                .raw();
+            let remapped_tuple_flat = read
+                .tuple_element_1based(bw, 8)
+                .expect("tuple-key flatmap elem")
+                .raw();
+
+            // 4. Verify `Export`, `NewFun` (`WIRE_FUN` & `NATIVE_FUN`), and `NativeRecord`
             // decode back with exact remapped atoms!
             let scratch = TurnByteScratch::new();
             let dec = TurnDecoder::new(read, &dst_atoms, &scratch)
@@ -385,13 +462,30 @@ fn owned_term_cross_table_remap_rebuilds_hamt_and_remaps_closure_and_native_reco
                 .with_vm_arcs(&dst_atoms, Some(&dst_resources), Some(&dst_nodes));
             let decoded = Term::decode_beam(&dec, bw).expect("decode remapped composite Term");
             let Term::Tuple(ref elems) = decoded else {
-                panic!("expected 6-tuple, got {decoded:?}");
+                panic!("expected 8-tuple, got {decoded:?}");
             };
-            assert_eq!(elems.len(), 6);
+            assert_eq!(elems.len(), 8);
             assert_eq!(elems[2], export_term);
             assert_eq!(elems[3], wire_fun_term);
             assert_eq!(elems[4], native_fun_term);
             assert_eq!(elems[5], native_rec_term);
+            (remapped_flat, remapped_tuple_flat)
         })
         .expect("turn read available");
+
+    // 3. Verify `FlatMap` (`<= 32` keys) re-sorts both immediate atom keys and compound
+    // tuple keys in destination `AtomTable` order so `=:=` (`beam_eq_exact_in_heap`) is true!
+    let _ = dst_owner
+        .with_heap_mut(|h| {
+            use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
+            assert!(
+                beam_eq_exact_in_heap(h, remapped_flat_raw, exp_flat_w),
+                "remapped all-atom FlatMap must re-sort keys to match destination AtomTable =:="
+            );
+            assert!(
+                beam_eq_exact_in_heap(h, remapped_tuple_flat_raw, exp_tuple_flat_w),
+                "remapped compound-key FlatMap must re-sort keys in destination AtomTable order"
+            );
+        })
+        .expect("heap mut available");
 }

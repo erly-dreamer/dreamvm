@@ -47,13 +47,14 @@ use dreamvm_core_heap::cold_resources::{
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::etf_wire::local_ref_wire_numbers;
 use dreamvm_core_heap::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw, find_atom_key_fast,
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
+    alloc_flatmap_pairs_with_atoms_raw, find_atom_key_fast,
 };
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, HeaderLayout, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TurnRead,
-    alloc_tracked_bin_box, compute_flatmap_flags, decode_header_layout, pack_bytes_le_into_slice,
+    alloc_tracked_bin_box, decode_header_layout, pack_bytes_le_into_slice,
 };
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
 use dreamvm_core_word::erly_bridge::{
@@ -4477,6 +4478,11 @@ trait TermRemap {
     fn node(&mut self, slot: NodeSlot) -> Result<NodeSlot, CoreEncodeError> {
         Ok(slot)
     }
+
+    /// Destination atom table used to re-sort `FlatMap` compound keys after remapping.
+    fn target_atoms(&self) -> Option<&AtomTable> {
+        None
+    }
 }
 
 impl<F: FnMut(u32) -> Result<RawWord, CoreEncodeError>> TermRemap for F {
@@ -4511,20 +4517,6 @@ fn remap_boxed_metadata(
     let raw_hdr = owner.young[pos].0;
     let hdr = HeaderWord(raw_hdr);
     match raw_hdr & HDR_SUBTAG_MASK {
-        HDR_FLATMAP => {
-            let keys = owner.young[pos + 1];
-            let n = hdr.payload();
-            let flags = if keys == RawWord::EMPTY_TUPLE {
-                compute_flatmap_flags(&[])
-            } else {
-                let k = keys.ptr_index() + 1;
-                owner
-                    .young
-                    .get(k..k + n)
-                    .map_or(hdr.flags(), compute_flatmap_flags)
-            };
-            owner.young[pos] = RawWord::flatmap_header(n, flags);
-        }
         HDR_EXTERNAL_ID => {
             let slot = remap.node(NodeSlot(hdr.payload() as u32))?;
             owner.young[pos] = RawWord(
@@ -4670,7 +4662,7 @@ fn copy_turn_read_to_slab_remapped(
                     continue;
                 }
                 let hdr = src_slice.get(idx).ok_or(CoreEncodeError::SystemLimit)?.0;
-                if (hdr & HDR_SUBTAG_MASK) == HDR_HAMT_NODE {
+                if matches!(hdr & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE) {
                     let pairs = collect_map_pairs(read, w);
                     work.push(RemapStep::FinishHamt {
                         space,
@@ -4759,10 +4751,11 @@ fn copy_turn_read_to_slab_remapped(
                 }
                 vals.truncate(base);
                 let from = owner.young_top;
+                let target_atoms = remap.target_atoms();
                 let (res, ov) = owner
                     .with_heap_mut(|h| {
                         if remapped_pairs.len() <= MAX_FLATMAP_ARITY {
-                            alloc_flatmap_pairs_raw(h, &remapped_pairs)
+                            alloc_flatmap_pairs_with_atoms_raw(h, target_atoms, &remapped_pairs)
                                 .map_err(|_| CoreEncodeError::SystemLimit)
                         } else {
                             let mut map = alloc_empty_hamt_raw(h);
@@ -4920,6 +4913,10 @@ impl TermRemap for DecodeRemap<'_> {
             None => Ok(slot),
         }
     }
+
+    fn target_atoms(&self) -> Option<&AtomTable> {
+        self.atoms.map(|(_, to)| to)
+    }
 }
 
 /// Writes an [`OwnedTerm`] into a sink whose atom or node tables differ from
@@ -4946,6 +4943,10 @@ impl<S: TermSink> TermRemap for SinkRemap<'_, S> {
             Some(from) => remap_node_slot(from, self.sink.node_table(), slot),
             None => Ok(slot),
         }
+    }
+
+    fn target_atoms(&self) -> Option<&AtomTable> {
+        Some(self.sink.atoms())
     }
 }
 
