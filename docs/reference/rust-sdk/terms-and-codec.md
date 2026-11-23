@@ -120,6 +120,7 @@ remain supported.
 | `HashMap<K, V, S>` | map |
 | `Resource<T>` | local opaque resource term |
 | `OwnedTerm` | any retained BEAM term, including an opaque nested field |
+| `erly_etf::Term` | direct stack-safe term AST without byte-wire serialization |
 
 `i128`, `u128` and `BigInt` support encoding; the built-in integer decoders
 target the machine types listed above. `BTreeMap` has no built-in codec.

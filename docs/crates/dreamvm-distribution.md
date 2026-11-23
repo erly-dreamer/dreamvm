@@ -74,23 +74,31 @@ coordination live in [`dreamvm-node`](dreamvm-node.md).
   `select_hub_relay` `(sender_key, dst_node)` relay selection, and sans-I/O
   `[131, 'H', ...]` membership and `[131, 'R', ...]` 2-hop routed envelope framing.
 
-### TLS Configuration and CN/SAN Pinning
+### TLS Pinning and Multi-Stream QUIC (`tls_config`, `cn_san_verifier`, `quic_bridge`)
 
-- `DistTlsConfig` and `PeerVerifyMode` load certificate chains, private keys,
-  and CA trust anchors from PEM files for mutual-TLS (`MutualAuth`) or one-way
-  (`ServerAuth`) `-proto_dist inet_tls` connections.
-- `cn_san_verifier::verify_node_name_pin` enforces X.509 node-name pinning:
-  leaf certificates must match the expected `NodeName` host via DNS or IP SAN,
-  or match the host or full `name@host` in Subject CN. Wildcard DNS names are
-  intentionally not expanded.
-- `DistError` surfaces typed cookie, transport, TLS configuration, EPMD, and
+- **Composable Cargo features**: `default = ["distribution", "dist-tls"]`,
+  `distribution` (plaintext zero-AST framing), `dist-tls` (`erly-erldist-tls-tokio`),
+  and `dist-quic` (`erly-erldist-quic`).
+- **TLS configuration and CN/SAN pinning (`dist-tls`)**: re-exports `DistTlsConfig`,
+  `PeerVerifyMode`, `ConfigError`, and `cn_san_verifier::verify_node_name_pin`
+  directly from `erly-erldist-tls-tokio`. Leaf certificates must match the expected
+  `NodeName` host via DNS or IP SAN, or match the host or full `name@host` in
+  Subject CN when no DNS/IP SAN is present; wildcard DNS names are intentionally
+  rejected.
+- **Multi-stream QUIC bridge (`dist-quic`, `quic_bridge::QuicWireBridge`)**: bridges
+  `CoreDistPeer`'s link, monitor, `UNLINK_ID`, `spawn_request`, `seq_trace`, and
+  `hub_tier` state machines onto `erly-erldist-quic::QuicDistConnection` (`Stream
+  Class 0` control/ticks, `Stream Class 1` `64` persistent unidirectional causal
+  actor lanes with isolated per-lane `AtomCache` state, and `Stream Class 2`
+  `>= 256 KiB` ephemeral bulk streams bound by `BulkTransferToken`).
+- `DistError` surfaces typed cookie, transport, TLS/QUIC configuration, EPMD, and
   connection-bound peer-source mismatch errors.
 
 ## Layering and Verification
 
 `dreamvm-distribution` (Layer 8) depends downward on `dreamvm-core-word`,
-`dreamvm-core-heap`, `dreamvm-core-actor`, the `erly-erldist*` and
-`erly-epmd-tokio` protocol crates, `rustls`, and `x509-parser`.
+`dreamvm-core-heap`, `dreamvm-core-actor`, and the `erly-erldist*` and
+`erly-epmd-tokio` protocol crates.
 
 - `tests/core_dist_e2e.rs` verifies `CoreDistPeer` 3-lane fair scheduling,
   `EtfStreamDecoder` chunk-split streaming and early-drop `DOP_REG_SEND`
@@ -98,8 +106,9 @@ coordination live in [`dreamvm-node`](dreamvm-node.md).
   distributed spawn, and payload fidelity against the `mise.toml`-pinned OTP
   `erl` runtime.
 - `tests/dist_fragmentation_wire_format.rs` pins OTP's `DIST_FRAG_HEADER` /
-  `DIST_FRAG_CONT` wire framing invariants, and unit tests in
-  `src/cn_san_verifier.rs` verify CN/SAN certificate pinning rules.
+  `DIST_FRAG_CONT` wire framing invariants, and X.509 CN/SAN pinning and live
+  multi-stream QUIC integration are verified across `erly-erldist-tls-tokio`,
+  `erly-erldist-quic`, and `dreamvm-node`.
 
 Remaining cross-cutting distribution backlog items live in
 [`docs/process/backlog.md`](../process/backlog.md), and measured throughput

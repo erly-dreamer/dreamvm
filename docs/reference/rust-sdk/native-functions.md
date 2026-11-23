@@ -73,8 +73,7 @@ A native crate depends on `dreamvm-native`. DREAM calls a runtime-implemented
 BEAM function a BIF, or built-in function. This one adds two integers:
 
 ```rust
-use dreamvm_native::bif::{BifErr, BifRet, BifVal, CoreBifEnv, bif, bif_module};
-use dreamvm_native::codec::encode_to_bif_ctx;
+use dreamvm_native::bif::{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif, bif_module};
 
 bif_module!("native_math");
 
@@ -87,7 +86,7 @@ fn add<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArg);
     };
     let sum = i128::from(left) + i128::from(right);
-    match encode_to_bif_ctx(&sum, env.ctx, env.atoms) {
+    match env.encode(&sum) {
         Ok(term) => BifRet::ok(term),
         Err(_) => BifRet::err(BifErr::SystemLimit),
     }
@@ -101,23 +100,24 @@ Once the crate is linked into the application, Erlang code calls it as
 
 Declare `arity` explicitly. It counts BEAM arguments: the Rust callback takes
 the call context and an argument slice instead of one parameter per BEAM
-argument. `name` defaults to the Rust function name, and `cost` defaults to one
-reduction. `bif_module!` supplies the BEAM module name for the declarations in
-its crate; `#[bif(module = "...")]` names it per function instead.
+argument. `name` defaults to the Rust function name. `bif_module!` supplies the
+BEAM module name for the declarations in its crate; `#[bif(module = "...")]`
+names it per function instead.
 
 Choose the first parameter by what the function needs:
 
 | Parameter | Use it when |
 | --- | --- |
 | `&mut BifCtx<'call>` | The result is one of the arguments, or the function only inspects them |
-| `&mut CoreBifEnv<'ctx, 'call, 'vm>` | The function needs the VM: the atom table, ETS, resources, persistent terms, or the caller's pid |
+| `&mut BifEnv<'ctx, 'call, 'vm>` (`CoreBifEnv`) | The function needs the VM: the atom table, ETS, resources, persistent terms, or the caller's pid |
 
 A `BifVal<'call>` is a term handle valid only during this call.
 `BifVal::as_small` reads a small integer and `BifVal::as_atom` an atom's index;
-`env.atoms` resolves that index to its name. Build results with
-`encode_to_bif_ctx(&value, env.ctx, env.atoms)`, which writes any
-[`Encode`](terms-and-codec.md) value onto the caller's heap. With `BifEnvDecode` in scope,
-`env.decode::<T>(args[0])` decodes an argument into any owned
+`env.atoms` resolves that index to its name. With `BifEnvDecode` in scope,
+`env.encode(&value)` writes any [`Encode`](terms-and-codec.md) value onto the
+caller's heap (`encode_to_bif_ctx(&value, env.ctx, env.atoms)` is also available
+when holding split fields), and `env.decode::<T>(args[0])` decodes an argument
+into any owned
 [`Decode`](terms-and-codec.md) type, such as a nested tuple or a derived struct,
 and returns a `DecodeError` for the wrong shape. Return
 `BifRet::ok(term)`, or `BifRet::err` with a `BifErr` to raise `badarg`,
@@ -205,31 +205,15 @@ is not a substitute for a stateful service.
 
 ## Account for reductions and keep normal work bounded
 
-Reductions are the scheduler's cooperative work budget. DREAM charges the
-calling process for a BIF so other runnable processes get opportunities to run.
-The charge is accounting, not preemption: reaching the budget does not stop a
-Rust function in the middle of its body.
+Reductions are the scheduler's cooperative work budget. DREAM's scheduler
+accounts for BIF work adaptively from measured execution time and input sizes so
+other runnable processes get fair opportunities to run without hand-tuned static
+cost guesses. Reaching the reduction budget schedules preemption at the return
+boundary rather than stopping a Rust function in the middle of its body; a
+Rustler function also honors any explicit `consume_timeslice` charge its body
+makes.
 
-Declare the charge with `cost`:
-
-- Omitting `cost` charges `1`.
-- `cost = 5` or `cost = SOME_U32_CONST` declares a constant cost.
-- A string expression such as `cost = "len(arg1) / 16 + 1"` declares a cost
-  that grows with an argument. `len(argN)` names the Nth BEAM argument,
-  counting from 1. The expression supports non-negative integers, `+`, `-`,
-  `*`, `/`, parentheses, and `len(argN)`; `#[bif]` rejects an `argN` beyond
-  the declared arity.
-- Base an explicit cost on the operation's algorithmic work rather than a
-  guess. A Rustler function keeps Rustler's own accounting: one reduction per
-  call plus any `consume_timeslice` charge its body makes.
-
-After assembly, `dreamvm inspect native-costs` lists the declarations linked
-into that executable; add `--json` for the versioned machine-readable form.
-The [native cost declaration census reference](../native-cost-census.md)
-defines its fields. It reads declarations only and changes nothing.
-
-Cost metadata never makes an unbounded normal body safe. Choose the execution
-shape from the work:
+Choose the execution shape from the work:
 
 | Shape | Use it for |
 | --- | --- |

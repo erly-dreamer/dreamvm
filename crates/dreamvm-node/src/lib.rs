@@ -53,8 +53,12 @@
 //!
 //! - [`CoreDreamNode`] and [`CoreDistributionRuntime`]: distributed node
 //!   coordinator, inbound listener task, and two-phase shutdown.
-//! - [`CoreTlsConfig`] and [`CoreTlsVerifyMode`]: mutual-TLS and server-auth
-//!   TLS configuration with CN/SAN node-name pinning.
+//! - `NodeTlsConfig` (`CoreTlsConfig`) and `CoreTlsVerifyMode` (with feature
+//!   `dist-tls`, enabled by default): mutual-TLS and server-auth TLS
+//!   configuration with default-on X.509 CN/SAN node-name pinning.
+//! - `NodeQuicConfig` (`CoreQuicConfig`) and `QuicTransportTuning` (with feature
+//!   `dist-quic`): multi-stream QUIC distribution (`64` causal actor lanes plus
+//!   ephemeral bulk streams).
 //! - [`EpmdLease`], [`EpmdStrategy`], and [`EpmdOwnership`]: explicit ownership
 //!   of an embedded or external EPMD daemon.
 //! - [`LocalCluster`] and [`LocalClusterConfig`]: hermetic in-process full-mesh

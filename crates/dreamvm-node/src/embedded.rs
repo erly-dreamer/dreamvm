@@ -18,7 +18,11 @@ use dreamvm_host_runtime::{
 };
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
-use crate::core_node::{CoreDreamNode, CoreNodeError, CoreNodesKind, CoreTlsConfig};
+#[cfg(feature = "dist-quic")]
+use crate::core_node::CoreQuicConfig;
+#[cfg(feature = "dist-tls")]
+use crate::core_node::CoreTlsConfig;
+use crate::core_node::{CoreDreamNode, CoreNodeError, CoreNodesKind};
 use crate::epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 use crate::vm_hooks::{BootNode, BoundNode, NodeVmHooks, NodeVmIdentity, NodeVmParts};
 
@@ -102,7 +106,10 @@ pub struct NamedNodeConfig {
     listen_addr: SocketAddr,
     hidden: bool,
     net_ticktime: Option<Duration>,
+    #[cfg(feature = "dist-tls")]
     tls: Option<CoreTlsConfig>,
+    #[cfg(feature = "dist-quic")]
+    quic: Option<CoreQuicConfig>,
     topology: TopologyPolicy,
     peer_cookies: Vec<(NodeName, String)>,
 }
@@ -121,7 +128,10 @@ impl NamedNodeConfig {
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             hidden: false,
             net_ticktime: None,
+            #[cfg(feature = "dist-tls")]
             tls: None,
+            #[cfg(feature = "dist-quic")]
+            quic: None,
             topology: TopologyPolicy::FullMesh,
             peer_cookies: Vec::new(),
         }
@@ -164,9 +174,18 @@ impl NamedNodeConfig {
     }
 
     /// Runs distribution over TLS.
+    #[cfg(feature = "dist-tls")]
     #[must_use]
     pub fn tls(mut self, tls: CoreTlsConfig) -> Self {
         self.tls = Some(tls);
+        self
+    }
+
+    /// Runs distribution over multi-stream QUIC (`inet_quic_dist`).
+    #[cfg(feature = "dist-quic")]
+    #[must_use]
+    pub fn quic(mut self, quic: CoreQuicConfig) -> Self {
+        self.quic = Some(quic);
         self
     }
 
@@ -401,8 +420,13 @@ async fn attach(
     if let Some(ticktime) = config.net_ticktime {
         node = node.with_net_ticktime(ticktime);
     }
+    #[cfg(feature = "dist-tls")]
     if let Some(tls) = &config.tls {
         node = node.with_tls(tls.clone());
+    }
+    #[cfg(feature = "dist-quic")]
+    if let Some(quic) = &config.quic {
+        node = node.with_quic(quic.clone());
     }
     node = node.with_topology(config.topology.clone());
     for (peer, cookie) in &config.peer_cookies {

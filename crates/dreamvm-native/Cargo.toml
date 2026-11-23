@@ -8,7 +8,7 @@ license.workspace = true
 description = "DREAM's Rust SDK for terms, messaging, native processes, supervision, and embedding"
 
 [features]
-default = ["beam"]
+default = ["beam", "distribution", "dist-tls"]
 native-processes = [
     "dreamvm-host-runtime/native-processes",
 ]
@@ -16,8 +16,20 @@ beam = [
     "native-processes",
     "dep:dreamvm-bif-macro",
     "dep:dreamvm-core-code",
-    "dep:dreamvm-node",
     "dreamvm-host-runtime/beam",
+]
+distribution = [
+    "beam",
+    "dep:dreamvm-node",
+    "dreamvm-node/distribution",
+]
+dist-tls = [
+    "distribution",
+    "dreamvm-node/dist-tls",
+]
+dist-quic = [
+    "dist-tls",
+    "dreamvm-node/dist-quic",
 ]
 
 [dependencies]
@@ -38,8 +50,8 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-dev-reload = { path = "../dreamvm-dev-reload", default-features = false, features = ["dev-reload"] }
 # The VM owner, process homes, typed services, and supervision.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false }
-# Named-node and local-cluster embedding over Erlang distribution (with `beam`).
-dreamvm-node = { path = "../dreamvm-node", optional = true }
+# Named-node and local-cluster embedding over Erlang distribution.
+dreamvm-node = { path = "../dreamvm-node", default-features = false, optional = true }
 # The scheduler-fiber destination, deadline, and multi-call vocabulary.
 dreamvm-fiber = { path = "../dreamvm-fiber" }
 # Link-time metadata for unchanged NIF wrapper packages. The public facade
@@ -53,6 +65,8 @@ tokio = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+# Used by `doc_pages` doctests in `docs/guides/calling-beam-from-rust.md`.
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 stats_alloc = "0.1"
 trybuild = { workspace = true }
 

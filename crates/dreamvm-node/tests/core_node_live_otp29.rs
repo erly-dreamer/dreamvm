@@ -1062,6 +1062,7 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
     epmd.shutdown().await;
 }
 
+#[cfg(feature = "dist-tls")]
 const TEST_TLS_CA_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBkzCCATmgAwIBAgIUVm8CIjjRZENYlk/1cirwb2v4JT0wCgYIKoZIzj0EAwIw
@@ -1076,6 +1077,7 @@ vQ6zqLk1h2qbW2uiqMhzXNwUJsHG6yY=
 -----END CERTIFICATE-----
 ";
 
+#[cfg(feature = "dist-tls")]
 const TEST_TLS_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIByjCCAXGgAwIBAgIUA97UHK0gQ0+qLcj9dXJvXBJlCSowCgYIKoZIzj0EAwIw
@@ -1091,6 +1093,7 @@ zj0EAwIDRwAwRAIgMXPIoLWcHck1Elzp80KnPBiwQj6ZLp0mIGQAWS3JUvQCICng
 -----END CERTIFICATE-----
 ";
 
+#[cfg(feature = "dist-tls")]
 const TEST_TLS_KEY_PEM: &str = "\
 -----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg1eNTiZNnJt+k7ias
@@ -1380,6 +1383,7 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
     epmd.shutdown().await;
 }
 
+#[cfg(feature = "dist-tls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn core_node_mutual_tls_and_four_tick_silence_timeout() {
     use dreamvm_core_heap::term_cmp::map_get_general;

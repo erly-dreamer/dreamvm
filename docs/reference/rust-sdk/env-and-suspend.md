@@ -28,8 +28,7 @@ A DREAM-native function receives the call context and its arguments, and
 returns a result or an error. Declare the BEAM arity explicitly:
 
 ```rust
-use dreamvm_native::bif::{BifErr, BifRet, BifVal, CoreBifEnv, bif};
-use dreamvm_native::codec::encode_to_bif_ctx;
+use dreamvm_native::bif::{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif};
 
 #[bif(module = "demo", arity = 1)]
 fn double<'ctx, 'call, 'vm>(
@@ -39,14 +38,15 @@ fn double<'ctx, 'call, 'vm>(
     let Some(n) = args[0].as_small() else {
         return BifRet::err(BifErr::BadArg);
     };
-    match encode_to_bif_ctx(&(i128::from(n) * 2), env.ctx, env.atoms) {
+    match env.encode(&(i128::from(n) * 2)) {
         Ok(doubled) => BifRet::ok(doubled),
         Err(_) => BifRet::err(BifErr::SystemLimit),
     }
 }
 ```
 
-`CoreBifEnv` lends the caller's heap and the VM's atom table, ETS, resources,
+`CoreBifEnv` (also aliased as `BifEnv`) lends the
+caller's heap and the VM's atom table, ETS, resources,
 and persistent terms for this call only; a function that needs none of them can
 take a plain `BifCtx`. Neither is a process handle: a native function cannot
 receive, monitor, link, start timers, or call another process. Use a native

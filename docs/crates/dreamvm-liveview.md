@@ -7,8 +7,10 @@ live in `dreamvm-liveview-macro`.
 
 Typed Rust callbacks run on Phoenix's original static-render/channel process.
 Phoenix owns the Socket, persistent assigns, change tracking, render/comprehension
-fingerprint trees, navigation, transport and lifecycle. Immutable inventory
-registration selects compiled callbacks; no Rust view-state registry exists.
+fingerprint trees, navigation, transport and lifecycle. An immutable `OnceLock`
+hash index over `inventory` registrations resolves compiled callbacks in `O(1)`
+with zero per-call `String` allocations; no Rust view-state registry exists, and
+internal VM hook registrations stay hidden under `#[doc(hidden)]`.
 
 The companion source and normalized BEAM fixture implement the real Phoenix
 adapter. The public [guide](../guides/phoenix-liveview.md) explains authoring;

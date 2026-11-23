@@ -33,12 +33,15 @@ assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 
 | Feature selection | Available API |
 | --- | --- |
-| Default `beam` feature | Complete native process API plus BEAM execution, code loading, runtime and application bundles, BIF authoring, NIF interception, and typed imports into loaded modules |
+| Default (`beam`, `distribution`, `dist-tls`) | Complete native process API, BEAM execution, code loading, runtime and application bundles, BIF authoring, NIF interception, typed imports, and TCP/TLS Erlang distribution |
 | `default-features = false, features = ["native-processes"]` | Local pids, mailboxes, links, monitors, supervision, embedding, introspection, and the async, thread, and fiber process homes |
+| `default-features = false, features = ["beam"]` | `native-processes` plus local BEAM execution, BIF authoring, and bundles without linking `dreamvm-node` or TLS |
+| `features = ["dist-quic"]` | Adds multi-stream QUIC distribution (`NodeQuicConfig`, `QuicTransportTuning`, `QuicDistStats`) on top of `dist-tls` |
 
-`beam` implies `native-processes`, so Cargo feature unification can add the
-BEAM surface but cannot remove the native process API. `VmConfig::new()`
-starts with an empty code path in both modes; `with_beam_bytes`,
+`beam` implies `native-processes`, `distribution` implies `beam`, `dist-tls`
+implies `distribution`, and `dist-quic` implies `dist-tls`, so Cargo feature
+unification only adds capabilities cleanly. `VmConfig::new()`
+starts with an empty code path in all modes; `with_beam_bytes`,
 `library_dir`, `runtime_bundle`, and `application_bundle` add code explicitly.
 `VmConfig::native_only` forces the pure-Rust process pool even when `beam` is
 unified in.
@@ -63,13 +66,12 @@ receive-loop processes, and embedding. Every prelude item has one named-module
 home:
 
 - `codec`: `Encode`/`Decode` traits and derives, `Bytes`, `ByteList`,
-  `OwnedTerm`, `BigInt`, `BeamException`, `ExceptionClass`, `ConvError`,
-  `EncodeError`/`DecodeError`, and the sink and decoder vocabulary a manual
-  implementation uses (`TermSink`, `TurnDecoder`, `RawWord`, `BrandWord`,
-  `CachedAtomKey`, `FlatMapFieldCache`), plus `BifCtxSink`,
-  `encode_to_bif_ctx`, and `TurnByteScratch` for BIF results and typed BIF
-  arguments. Helpers that need VM tables the SDK
-  does not expose stay in `dreamvm-nif` and `dreamvm-host-runtime`.
+  `OwnedTerm`, `BigInt`, `BeamException` (retaining structured `OwnedTerm`
+  reasons), `ExceptionClass`, `ConvError`, `EncodeError`/`DecodeError`, and the
+  sink and decoder vocabulary a manual implementation uses (`TermSink`,
+  `TurnDecoder`, `RawWord`, `BrandWord`, and `encode_to_bif_ctx`). Internal
+  macro/scratch helpers (`BifCtxSink`, `CachedAtomKey`, `FlatMapFieldCache`,
+  `TurnByteScratch`) live in `#[doc(hidden)] __private`.
 - `messaging`: `Request` trait and derive, `Delivery`, `DownObject`,
   `NodeInfo`, `NodeType`, `NodeDownReason`, `ReplyTo`.
 - `process`: `Node`, `ProcessHandle`, `ProcessSpec` and its home aliases,
@@ -108,14 +110,17 @@ home:
   `SignedCodeVerifier`, `sign_beam_ed25519`, `attach_signed_beam_envelope`,
   `IsolateBridge`, `IsolateEndpoint`, `IsolateBridgeError`, `AuditSink`,
   `AuditEvent`, `AuditRecord`, and `CborVecAuditSink`.
-- `distribution` (with `beam`): named-node embedding from `dreamvm-node`:
-  `NamedVm`, `NamedNodeConfig`, `NamedNodeError`, `VmNodeExt`, `VmCluster`,
-  `VmClusterConfig`, `VmClusterError`, `EpmdStrategy`, `EpmdOwnership`,
-  `EpmdStartError`, `CoreNodeError`, and `CoreTlsConfig`. `VmNodeExt::named_node_epmd`
-  reads the EPMD address a running `Vm` registered with and who owns that
-  daemon.
+- `distribution` (with `distribution`, enabled by default): named-node embedding
+  from `dreamvm-node`: `NamedVm`, `NamedNodeConfig`, `NamedNodeError`, `VmNodeExt`,
+  `VmCluster`, `VmClusterConfig`, `VmClusterError`, `EpmdStrategy`,
+  `EpmdOwnership`, `EpmdStartError`, and `CoreNodeError`, plus `NodeTlsConfig`,
+  `CoreTlsConfig`, and `CoreTlsVerifyMode` (with `dist-tls`) and `NodeQuicConfig`,
+  `CoreQuicConfig`, `QuicDistStats`, and `QuicTransportTuning` (with `dist-quic`).
+  `VmNodeExt::named_node_epmd` reads the EPMD address a running `Vm` registered
+  with and who owns that daemon.
 - `bif` (with `beam`): `#[bif]`, `bif_module!`, `BifCtx`, `BifVal`, `BifRet`,
-  `BifErr`, `CoreBifEnv`, and `register_nif_interception!`.
+  `BifErr`, `BifEnv` (`CoreBifEnv`), `BifEnvDecode` (`env.decode` and `env.encode`),
+  and `register_nif_interception!`.
 - `imports`: `#[beam_module]`, `ImportError`, `ProcessImport`.
 - `resources`: `Resource` (handle type and derive), `#[resource]`, `NifResource`,
   `OnOwnerDown` (receiving canonical `Pid`), `OwnerDownCtx`, `ExitReasonView`,

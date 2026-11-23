@@ -70,8 +70,11 @@ still selects the native pool, and BEAM operations then report
   scheduler without draining. An owned Tokio runtime is shut down after the
   core VM.
 - **`Node`.** A cloneable handle to one VM; two `Node`s are equal when they
-  share the VM. Every synchronous operation goes through `blocking::run`, and
-  each async twin runs the synchronous one on `spawn_blocking`.
+  share the VM. Local sends and casts (`M: BeamEncode`, including borrowed `&M`)
+  encode inline without `spawn_blocking`, while `call`, `ProcessHandle::call`,
+  `multi_call`, and `SupervisorHandle` operations await non-blocking
+  `tokio::sync::oneshot` channels rather than occupying Tokio blocking pool
+  threads.
   - `send` and `cast` follow `erlang:send/2`: a dead pid drops the message, an
     unregistered name is `SendError::NotRegistered`. `global` and `via` names
     resolve within `RESOLVE_TIMEOUT`.
@@ -80,7 +83,7 @@ still selects the native pool, and BEAM operations then report
     returns its exit reason, and a self-call is `CallError::CallingSelf`. A
     reply that does not decode is kept in `CallError::Decode` or
     `DecodeRejected`.
-  - `multi_call` calls each destination on its own scoped thread under one
+  - `multi_call` calls each destination concurrently under one
     deadline and returns outcomes in input order.
   - `reply` echoes the caller's exact tag: through an alias when the tag
     carries one, otherwise to the caller's pid, locally or through

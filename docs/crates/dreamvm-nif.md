@@ -168,8 +168,17 @@ two orders coincide.
 `#[derive(Encode, Decode)]` when `#[term(core_codec)]` is present) provide
 direct zero-staging `BeamEncode` and `BeamDecode<'a>` paths over
 `dreamvm-core-heap` and `dreamvm-core-bif`. `TermSink` writes directly into
-caller `BifCtx` young words, inline four-word packets, or `SPACE_DETACHED`
-slabs without intermediate build plans, while `TurnDecoder` reads `'turn`-branded
-words directly with a one-slot keys-tuple inline cache for flat-map
-structs, zero-copy `&'a [u8]` and `&'a str` slices over reference-counted
-binaries, and stack scratch buffers for small heap binaries.
+caller `BifCtx` young words, `RegionOwner` heaps (`HeapMutSink`), inline
+four-word packets, or `SPACE_DETACHED` slabs (`owner_into_detached_slab` /
+`copy_detached_slab_into_heap`) without intermediate build plans, while
+`TurnDecoder` reads `'turn`-branded words directly with `O(1)` per-VM
+`AtomTable::table_id()`-keyed `CachedAtomKey` lookups, a one-slot keys-tuple
+inline cache for flat-map structs, zero-copy `&'a [u8]` and `&'a str` slices
+over reference-counted binaries, and stack scratch buffers for small heap
+binaries. `BifEnv` (`CoreBifEnv`) exposes symmetric `BifEnvDecode::{decode, encode}`;
+`Bytes` and `ByteList` share unified slice/collection traits; `BeamException`
+and `ImportError` preserve structured `OwnedTerm` exception reasons; all 17
+`erly_etf::Term` variants implement direct stack-safe `BeamEncode`, `BeamDecode`,
+and `Inspect` without ETF byte serialization; and `ImportArgPack` stages up to
+8 immediate `#[import]` arguments inline or packs compound arguments into a
+single multi-root `SPACE_DETACHED` slab.

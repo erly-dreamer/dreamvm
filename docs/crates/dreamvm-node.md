@@ -38,11 +38,17 @@ over [`dreamvm-core-word`](dreamvm-core-word.md),
   `with_dynamic_name` is hidden, starts as `undefined@Host` with creation 0, and
   adopts the name and creation its first peer assigns (`DFLAG_NAME_ME`), telling
   a `set_name_assigned_listener` callback before the connection carries traffic.
-- **Handshakes and arbitration**: drives `erly-erldist`'s 5-step OTP 29
-  distribution handshake (`Framing::Packet2` on TCP, `Framing::Packet4` on
-  mutual or server-auth rustls TLS via `CoreTlsConfig`) and applies `net_kernel`
-  simultaneous-connect arbitration so concurrent dials converge on one shared
-  connection.
+- **Handshakes, TLS CN/SAN pinning, and multi-stream QUIC**: drives `erly-erldist`'s
+  5-step OTP 29 distribution handshake (`Framing::Packet2` on TCP, `Framing::Packet4`
+  on mutual or server-auth TLS via `NodeTlsConfig` / `CoreTlsConfig` behind feature
+  `dist-tls`, and multi-stream QUIC over `erly-erldist-quic` via `NodeQuicConfig` /
+  `CoreQuicConfig` behind feature `dist-quic`). `NodeTlsConfig` delegates PEM
+  loading and default-on X.509 CN/SAN node-name pinning (`with_node_name_pin`) to
+  `erly-erldist-tls-tokio` on both initiator dials and post-handshake mutual-TLS
+  acceptors. `NodeQuicConfig` runs `64` persistent unidirectional causal actor lanes
+  plus `>= 256 KiB` Stream Class 2 ephemeral bulk transfers while exposing live
+  connection counters through `CoreDreamNode::peer_quic_stats`. Simultaneous-connect
+  arbitration converges concurrent dials onto one shared connection.
 - **Zero-AST routing and backpressure**: normalizes `'p'` pass-through and
   `DIST_HEADER` / `DIST_FRAG_*` frames directly into `CoreDistPeer`, encodes
   outbound `DetachedTerm` payloads and signals (`DOP_SEND*`, `DOP_REG_SEND*`,
@@ -186,11 +192,13 @@ from its `distribution` module.
 
 ## Layering and Verification
 
-`dreamvm-node` (Layer 9) depends downward on `dreamvm-host-runtime` (for
-`embedded`), `dreamvm-distribution` (Layer 8),
-`dreamvm-core-actor` (Layer 7), `dreamvm-core-heap` (Layer 5),
-`dreamvm-core-word` (Layer 4), `erly-erldist`, `erly-epmd-tokio`,
-`erly-epmd-host-tokio`, `erly-symbols`, `tokio`, and `rustls`.
+`dreamvm-node` (Layer 9) exposes composable Cargo features (`default =
+["distribution", "dist-tls"]`, `distribution`, `dist-tls`, `dist-quic`) and depends
+downward on `dreamvm-host-runtime` (for `embedded`), `dreamvm-distribution`
+(Layer 8), `dreamvm-core-actor` (Layer 7), `dreamvm-core-heap` (Layer 5),
+`dreamvm-core-word` (Layer 4), `erly-erldist*`, `erly-epmd-tokio`,
+`erly-epmd-host-tokio`, `erly-symbols`, and `tokio` (plus optional `rustls` and
+`tokio-rustls` under `dist-tls`).
 
 Integration and unit suites verify:
 
@@ -198,6 +206,11 @@ Integration and unit suites verify:
   echo and remote monitor `DOWN` against the `mise.toml`-pinned OTP `erl` node,
   simultaneous connect + `monitor_nodes` + backpressure, and mutual TLS +
   four-tick silence timeout;
+- `tests/tls_pinning_and_quic_cluster.rs`: `NamedVm` mutual-TLS X.509 CN/SAN
+  node-name pinning (rejecting CA-valid certificates with mismatched SANs on both
+  initiator and post-handshake acceptor paths) and live 2-node multi-stream QUIC
+  clustering across multiple causal actor lanes, `384 KiB` bidirectional ephemeral
+  bulk streams, and remote monitor `DOWN` delivery;
 - `tests/hub_tier_cluster.rs` and `tests/embedded_vm_cluster.rs`: two-VM full
   mesh and multi-node `hub_tier` (`Core` + `Worker`) clusters verifying `O(N)`
   edge socket bounds, `dreamvm_cluster:members/0` vs `erlang:nodes/0`, 2-hop

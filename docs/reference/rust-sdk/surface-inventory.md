@@ -49,7 +49,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:resource_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:resource_info/1` | `experimental` | `dreamvm-host-runtime` |
 
-## The Rust SDK surface: `dreamvm-native` (275 items, 14 modules)
+## The Rust SDK surface: `dreamvm-native` (277 items, 14 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -99,28 +99,24 @@ The named modules below remain the complete facade.
 - `atom`
 - `calls`
 
-### `dreamvm_native::codec` (tier `candidate`, 20 items)
+### `dreamvm_native::codec` (tier `candidate`, 16 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `BeamException` | `dreamvm-nif` |
-| `BifCtxSink` | `dreamvm-nif` |
 | `BigInt` | `dreamvm-nif` |
 | `BrandWord` | `dreamvm-core-word` |
 | `ByteList` | `dreamvm-nif` |
 | `Bytes` | `dreamvm-nif` |
-| `CachedAtomKey` | `dreamvm-nif` |
 | `ConvError` | `dreamvm-nif` |
 | `Decode` | `dreamvm-nif` |
 | `DecodeError` | `dreamvm-nif` |
 | `Encode` | `dreamvm-nif` |
 | `EncodeError` | `dreamvm-nif` |
 | `ExceptionClass` | `dreamvm-nif` |
-| `FlatMapFieldCache` | `dreamvm-nif` |
 | `OwnedTerm` | `dreamvm-nif` |
 | `RawWord` | `dreamvm-core-word` |
 | `TermSink` | `dreamvm-nif` |
-| `TurnByteScratch` | `dreamvm-nif` |
 | `TurnDecoder` | `dreamvm-nif` |
 | `encode_to_bif_ctx` | `dreamvm-nif` |
 
@@ -136,11 +132,12 @@ The named modules below remain the complete facade.
 | `ReplyTo` | `dreamvm-host-runtime` |
 | `Request` | `dreamvm-nif` |
 
-### `dreamvm_native::bif` (tier `experimental`, 9 items)
+### `dreamvm_native::bif` (tier `experimental`, 10 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `BifCtx` | `dreamvm-core-bif` |
+| `BifEnv` | `dreamvm-nif` |
 | `BifEnvDecode` | `dreamvm-nif` |
 | `BifErr` | `dreamvm-core-bif` |
 | `BifRet` | `dreamvm-core-bif` |
@@ -240,18 +237,24 @@ The named modules below remain the complete facade.
 | `attach_signed_beam_envelope` | `dreamvm-host-runtime` |
 | `sign_beam_ed25519` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::distribution` (tier `experimental`, 12 items)
+### `dreamvm_native::distribution` (tier `experimental`, 18 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `CoreNodeError` | `dreamvm-node` |
+| `CoreQuicConfig` | `dreamvm-node` |
 | `CoreTlsConfig` | `dreamvm-node` |
+| `CoreTlsVerifyMode` | `dreamvm-node` |
 | `EpmdOwnership` | `dreamvm-node` |
 | `EpmdStartError` | `dreamvm-node` |
 | `EpmdStrategy` | `dreamvm-node` |
 | `NamedNodeConfig` | `dreamvm-node` |
 | `NamedNodeError` | `dreamvm-node` |
 | `NamedVm` | `dreamvm-node` |
+| `NodeQuicConfig` | `dreamvm-node` |
+| `NodeTlsConfig` | `dreamvm-node` |
+| `QuicDistStats` | `dreamvm-node` |
+| `QuicTransportTuning` | `dreamvm-node` |
 | `VmCluster` | `dreamvm-node` |
 | `VmClusterConfig` | `dreamvm-node` |
 | `VmClusterError` | `dreamvm-node` |
@@ -409,11 +412,10 @@ The named modules below remain the complete facade.
 | `ProcessImport` | `dreamvm-nif` |
 | `beam_module` | `dreamvm-nif-derive` |
 
-### `dreamvm_native::resources` (tier `experimental`, 11 items)
+### `dreamvm_native::resources` (tier `experimental`, 10 items)
 
 | Item | Owning subsystem |
 | --- | --- |
-| `CorePid` | `dreamvm-resources` |
 | `ExitReasonView` | `dreamvm-nif` |
 | `NifResource` | `dreamvm-nif` |
 | `OnOwnerDown` | `dreamvm-nif` |

@@ -93,9 +93,11 @@
 //! - [`introspection`] reads process and memory information.
 //! - [`imports`] calls BEAM functions from Rust through typed wrappers.
 //!
-//! With the default `beam` feature, the `bif` module adds BEAM-callable Rust
-//! function authoring, and the `distribution` module runs a VM as a named
-//! node that Erlang, Elixir, and other DREAM nodes connect to.
+//! With the default features (`beam`, `distribution`, `dist-tls`), the `bif`
+//! module adds BEAM-callable Rust function authoring and the `distribution`
+//! module runs a VM as a named node that Erlang, Elixir, and other DREAM nodes
+//! connect to over TCP or TLS (and multi-stream QUIC when `dist-quic` is
+//! enabled).
 //!
 //! Use [`process::TypedGenServer`] for request/reply services. Use
 //! [`process::ProcessSpec`] when the work is better expressed as a receive loop,
@@ -512,7 +514,7 @@ pub mod sandbox {
     };
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "distribution")]
 pub mod distribution {
     //! Run a VM as a distributed Erlang node.
     //!
@@ -570,7 +572,9 @@ pub mod distribution {
     //! BEAM code on a named VM sees `node()`, `nodes()`, and remote pids as on
     //! an `erl -name` node. [`NamedNodeConfig`] sets the cookie, the EPMD
     //! [`EpmdStrategy`] and address, the listener, hidden-node mode,
-    //! `net_ticktime`, TLS through [`CoreTlsConfig`], and per-peer cookies.
+    //! `net_ticktime`, TLS through `NodeTlsConfig` (also exported as
+    //! `CoreTlsConfig` with `dist-tls`), multi-stream QUIC through
+    //! `NodeQuicConfig` (`dist-quic`), and per-peer cookies.
     //! [`VmNodeExt::named_node_epmd`] reports the EPMD address a running VM
     //! registered with and its [`EpmdOwnership`]. [`NamedVm::stop`] and
     //! [`VmCluster::stop`] close the listener and peer connections and release
@@ -585,9 +589,11 @@ pub mod distribution {
         NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError,
         VmNodeExt,
     };
-    pub use dreamvm_node::{
-        CoreNodeError, CoreTlsConfig, EpmdOwnership, EpmdStartError, EpmdStrategy,
-    };
+    pub use dreamvm_node::{CoreNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy};
+    #[cfg(feature = "dist-quic")]
+    pub use dreamvm_node::{CoreQuicConfig, NodeQuicConfig, QuicDistStats, QuicTransportTuning};
+    #[cfg(feature = "dist-tls")]
+    pub use dreamvm_node::{CoreTlsConfig, CoreTlsVerifyMode, NodeTlsConfig};
 }
 
 pub mod process {
@@ -937,6 +943,7 @@ mod doc_pages {
         };
     }
 
+    #[cfg(feature = "distribution")]
     page!(RefEmbedding, "docs/reference/rust-sdk/embedding.md");
     page!(RefDevReload, "docs/reference/rust-sdk/dev-reload.md");
     page!(
@@ -970,6 +977,7 @@ mod doc_pages {
         GuideDevWorkflow,
         "docs/guides/dev-workflow-and-hot-reload.md"
     );
+    #[cfg(feature = "distribution")]
     page!(
         GuideDistributedClusters,
         "docs/guides/distributed-clusters.md"

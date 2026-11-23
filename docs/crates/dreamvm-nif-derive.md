@@ -18,11 +18,15 @@ absent because their runtime APIs are absent. Service state inspection uses the
 current owned-value hook on the service itself.
 
 Derived map structs and default `{tag, map}` named enum variants resolve known
-atom keys through `CachedAtomKey` without interning untrusted atoms and cache
-flat-map key offsets through `FlatMapFieldCache` with automatic `HAMT` fallback.
+atom keys through `O(1)` `CachedAtomKey` slots without interning untrusted atoms,
+build small maps (`<= 32` fields) on a fixed stack `[(RawWord::NIL, RawWord::NIL); N]`
+array without heap `Vec` allocation, and cache flat-map key offsets through
+`FlatMapFieldCache` with automatic `HAMT` fallback.
 Field renames, missing optional fields, `#[term(default)]` fallbacks, and
 ignored unknown keys share one generated field reader. Tuple tag and arity
 validation runs directly against `TurnRead` before decoding positional payloads.
+`#[beam_module]` packs immediate call arguments inline via `ImportArgPack` and
+stages compound call arguments into one shared `SPACE_DETACHED` slab.
 
 ## Enum codec identifier hygiene
 

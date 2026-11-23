@@ -1226,6 +1226,11 @@ impl CoreDistPeer {
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
+        let from_pid = if from_local_pid.is_nil() {
+            RawWord::pid(0, 0)
+        } else {
+            from_local_pid
+        };
         let mut ctrl_slab = DetachedEtfSlab::new();
         let empty_cookie = RawWord::atom(self.atoms_id.empty);
         let ctrl = if let Some(tok) = trace_token {
@@ -1234,7 +1239,7 @@ impl CoreDistPeer {
                 &mut ctrl_slab,
                 &[
                     RawWord::small(i64::from(DOP_REG_SEND_TT)),
-                    from_local_pid,
+                    from_pid,
                     empty_cookie,
                     RawWord::atom(to_name_atom),
                     tok_w,
@@ -1245,7 +1250,7 @@ impl CoreDistPeer {
                 &mut ctrl_slab,
                 &[
                     RawWord::small(i64::from(DOP_REG_SEND)),
-                    from_local_pid,
+                    from_pid,
                     empty_cookie,
                     RawWord::atom(to_name_atom),
                 ],
@@ -1254,7 +1259,7 @@ impl CoreDistPeer {
         self.encode_ctrl_and_payload_for_sender(
             &ctrl_slab,
             ctrl,
-            SenderKey::Pid(from_local_pid.0),
+            SenderKey::Pid(from_pid.0),
             payload_src,
             payload,
             atoms,
@@ -1278,6 +1283,11 @@ impl CoreDistPeer {
         atoms: &AtomTable,
         nodes: &NodeIdentityTable,
     ) -> Result<(), CoreDistErr> {
+        let from_pid = if from_local_pid.is_nil() {
+            RawWord::pid(0, 0)
+        } else {
+            from_local_pid
+        };
         let mut ctrl_slab = DetachedEtfSlab::new();
         let empty_cookie = RawWord::atom(self.atoms_id.empty);
         let ctrl = if let Some((tok_src, tok)) = trace_token {
@@ -1286,7 +1296,7 @@ impl CoreDistPeer {
                 &mut ctrl_slab,
                 &[
                     RawWord::small(i64::from(DOP_REG_SEND_TT)),
-                    from_local_pid,
+                    from_pid,
                     empty_cookie,
                     RawWord::atom(to_name_atom),
                     tok_w,
@@ -1297,7 +1307,7 @@ impl CoreDistPeer {
                 &mut ctrl_slab,
                 &[
                     RawWord::small(i64::from(DOP_REG_SEND)),
-                    from_local_pid,
+                    from_pid,
                     empty_cookie,
                     RawWord::atom(to_name_atom),
                 ],
@@ -1306,7 +1316,7 @@ impl CoreDistPeer {
         self.encode_ctrl_and_turn_read(
             &ctrl_slab,
             ctrl,
-            SenderKey::Pid(from_local_pid.0),
+            SenderKey::Pid(from_pid.0),
             payload_read,
             payload,
             atoms,
@@ -2135,6 +2145,11 @@ impl CoreDistPeer {
         if !self.negotiated_dflags.contains(DFlag::Alias) {
             return Err(CoreDistErr::MissingCapability(DFlag::Alias));
         }
+        let from_pid = if from_local_pid.is_nil() {
+            RawWord::pid(0, 0)
+        } else {
+            from_local_pid
+        };
         let mut ctrl_slab = DetachedEtfSlab::new();
         let alias_w = alloc_external_ref_into_slab(&mut ctrl_slab, remote_alias_ref)?;
         let ctrl = if let Some(tok) = trace_token {
@@ -2143,7 +2158,7 @@ impl CoreDistPeer {
                 &mut ctrl_slab,
                 &[
                     RawWord::small(i64::from(DOP_ALIAS_SEND_TT)),
-                    from_local_pid,
+                    from_pid,
                     alias_w,
                     tok_w,
                 ],
@@ -2151,17 +2166,13 @@ impl CoreDistPeer {
         } else {
             alloc_slab_tuple(
                 &mut ctrl_slab,
-                &[
-                    RawWord::small(i64::from(DOP_ALIAS_SEND)),
-                    from_local_pid,
-                    alias_w,
-                ],
+                &[RawWord::small(i64::from(DOP_ALIAS_SEND)), from_pid, alias_w],
             )
         };
         self.encode_ctrl_and_payload_for_sender(
             &ctrl_slab,
             ctrl,
-            SenderKey::Pid(from_local_pid.0),
+            SenderKey::Pid(from_pid.0),
             payload_src,
             payload,
             atoms,
@@ -2187,6 +2198,11 @@ impl CoreDistPeer {
         if !self.negotiated_dflags.contains(DFlag::Alias) {
             return Err(CoreDistErr::MissingCapability(DFlag::Alias));
         }
+        let from_pid = if from_local_pid.is_nil() {
+            RawWord::pid(0, 0)
+        } else {
+            from_local_pid
+        };
         let mut ctrl_slab = DetachedEtfSlab::new();
         let alias_w = alloc_external_ref_into_slab(&mut ctrl_slab, remote_alias_ref)?;
         let ctrl = if let Some((tok_src, tok)) = trace_token {
@@ -2195,7 +2211,7 @@ impl CoreDistPeer {
                 &mut ctrl_slab,
                 &[
                     RawWord::small(i64::from(DOP_ALIAS_SEND_TT)),
-                    from_local_pid,
+                    from_pid,
                     alias_w,
                     tok_w,
                 ],
@@ -2203,17 +2219,13 @@ impl CoreDistPeer {
         } else {
             alloc_slab_tuple(
                 &mut ctrl_slab,
-                &[
-                    RawWord::small(i64::from(DOP_ALIAS_SEND)),
-                    from_local_pid,
-                    alias_w,
-                ],
+                &[RawWord::small(i64::from(DOP_ALIAS_SEND)), from_pid, alias_w],
             )
         };
         self.encode_ctrl_and_turn_read(
             &ctrl_slab,
             ctrl,
-            SenderKey::Pid(from_local_pid.0),
+            SenderKey::Pid(from_pid.0),
             payload_read,
             payload,
             atoms,

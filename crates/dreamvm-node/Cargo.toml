@@ -8,23 +8,37 @@ license.workspace = true
 description = "Runtime coordination and process routing for Erlang distribution"
 
 [features]
-default = []
+default = ["distribution", "dist-tls"]
+distribution = ["dreamvm-distribution/distribution"]
+dist-tls = [
+    "distribution",
+    "dreamvm-distribution/dist-tls",
+    "dep:erly-erldist-tls-tokio",
+    "dep:rustls",
+    "dep:tokio-rustls",
+]
+dist-quic = [
+    "dist-tls",
+    "dreamvm-distribution/dist-quic",
+    "dep:erly-erldist-quic",
+]
 
 [dependencies]
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
-dreamvm-distribution = { path = "../dreamvm-distribution" }
+dreamvm-distribution = { path = "../dreamvm-distribution", default-features = false }
 # The embedded VM a `NamedVm` runs as a node.
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 erly-erldist = { workspace = true }
+erly-erldist-tls-tokio = { workspace = true, optional = true }
+erly-erldist-quic = { workspace = true, optional = true }
 erly-epmd-host-tokio = { workspace = true }
 erly-epmd-tokio = { workspace = true }
 erly-symbols = { workspace = true }
 tokio = { workspace = true }
-rustls = { workspace = true }
-tokio-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
@@ -34,6 +48,7 @@ dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 erly-erldist-tokio = { workspace = true }
+rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 

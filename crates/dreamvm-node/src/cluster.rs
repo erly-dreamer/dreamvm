@@ -23,9 +23,12 @@ use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use dreamvm_distribution::topology::{TopologyPolicy, select_worker_core_uplinks};
 use erly_symbols::NodeName;
 
+#[cfg(feature = "dist-quic")]
+use crate::core_node::CoreQuicConfig;
+#[cfg(feature = "dist-tls")]
+use crate::core_node::CoreTlsConfig;
 use crate::core_node::{
-    CoreDistributionRuntime, CoreDreamNode, CoreNodeError, CoreNodesKind, CoreTlsConfig,
-    DEFAULT_NET_TICKTIME,
+    CoreDistributionRuntime, CoreDreamNode, CoreNodeError, CoreNodesKind, DEFAULT_NET_TICKTIME,
 };
 use crate::epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 use crate::link_fault::LinkFaultMode;
@@ -39,7 +42,10 @@ const TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub struct LocalClusterNodeConfig {
     visible: bool,
     net_ticktime: Duration,
+    #[cfg(feature = "dist-tls")]
     tls: Option<CoreTlsConfig>,
+    #[cfg(feature = "dist-quic")]
+    quic: Option<CoreQuicConfig>,
     topology: Option<TopologyPolicy>,
     atoms: Option<Arc<AtomTable>>,
     nodes: Option<Arc<NodeIdentityTable>>,
@@ -48,11 +54,14 @@ pub struct LocalClusterNodeConfig {
 
 impl fmt::Debug for LocalClusterNodeConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LocalClusterNodeConfig")
-            .field("visible", &self.visible)
-            .field("net_ticktime", &self.net_ticktime)
-            .field("tls", &self.tls.is_some())
-            .finish_non_exhaustive()
+        let mut ds = f.debug_struct("LocalClusterNodeConfig");
+        ds.field("visible", &self.visible)
+            .field("net_ticktime", &self.net_ticktime);
+        #[cfg(feature = "dist-tls")]
+        ds.field("tls", &self.tls.is_some());
+        #[cfg(feature = "dist-quic")]
+        ds.field("quic", &self.quic.is_some());
+        ds.finish_non_exhaustive()
     }
 }
 
@@ -69,7 +78,10 @@ impl LocalClusterNodeConfig {
         Self {
             visible: true,
             net_ticktime: DEFAULT_NET_TICKTIME,
+            #[cfg(feature = "dist-tls")]
             tls: None,
+            #[cfg(feature = "dist-quic")]
+            quic: None,
             topology: None,
             atoms: None,
             nodes: None,
@@ -99,9 +111,18 @@ impl LocalClusterNodeConfig {
     }
 
     /// Enable TLS distribution on this member's listener and outbound dials.
+    #[cfg(feature = "dist-tls")]
     #[must_use]
     pub fn tls(mut self, tls: CoreTlsConfig) -> Self {
         self.tls = Some(tls);
+        self
+    }
+
+    /// Enable multi-stream QUIC distribution on this member's listener and outbound dials.
+    #[cfg(feature = "dist-quic")]
+    #[must_use]
+    pub fn quic(mut self, quic: CoreQuicConfig) -> Self {
+        self.quic = Some(quic);
         self
     }
 
@@ -944,8 +965,13 @@ async fn boot_member(
         .with_visibility(cfg.visible)
         .with_net_ticktime(cfg.net_ticktime);
 
+    #[cfg(feature = "dist-tls")]
     if let Some(tls) = cfg.tls.clone() {
         node = node.with_tls(tls);
+    }
+    #[cfg(feature = "dist-quic")]
+    if let Some(quic) = cfg.quic.clone() {
+        node = node.with_quic(quic);
     }
     if let Some(topology) = cfg.topology.clone() {
         node = node.with_topology(topology);

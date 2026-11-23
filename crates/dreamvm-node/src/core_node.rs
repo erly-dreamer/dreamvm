@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(feature = "dist-tls")]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -59,13 +60,14 @@ use erly_erldist::{
     HandshakeIdentity, HandshakeRole, MAX_HANDSHAKE_FRAME_LEN, NodeDownReason, PeerInfo,
 };
 use erly_symbols::NodeName;
-use rustls::RootCertStore;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+#[cfg(feature = "dist-tls")]
+use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time;
+#[cfg(feature = "dist-tls")]
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
 use crate::{EpmdLease, EpmdStartError};
@@ -144,10 +146,11 @@ pub fn core_node_can_admit_tx(queued_bytes: usize, max_bytes: usize) -> bool {
 }
 
 // ============================================================================
-// Configuration, Errors, & TLS Types
+// Configuration, Errors, TLS, & QUIC Types
 // ============================================================================
 
 /// Peer certificate verification posture for TLS distribution (`inet_tls_dist`).
+#[cfg(feature = "dist-tls")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreTlsVerifyMode {
     /// Both ends present certificates verified against `ca_pem`.
@@ -156,17 +159,23 @@ pub enum CoreTlsVerifyMode {
     ServerAuth,
 }
 
-/// TLS certificate, key, and trust-anchor configuration for [`CoreDreamNode`].
+/// TLS certificate, key, and trust-anchor configuration for [`CoreDreamNode`],
+/// delegating PEM loading and default-on X.509 CN/SAN node-name pinning to
+/// `erly-erldist-tls-tokio`.
+#[cfg(feature = "dist-tls")]
 #[derive(Debug, Clone)]
 pub struct CoreTlsConfig {
-    mode: CoreTlsVerifyMode,
-    cert_pem: PathBuf,
-    key_pem: PathBuf,
-    ca_pem: PathBuf,
+    inner: erly_erldist_tls_tokio::DistTlsConfig,
 }
 
+/// Public SDK alias for [`CoreTlsConfig`].
+#[cfg(feature = "dist-tls")]
+pub type NodeTlsConfig = CoreTlsConfig;
+
+#[cfg(feature = "dist-tls")]
 impl CoreTlsConfig {
-    /// Mutual-TLS distribution configuration from PEM file paths.
+    /// Mutual-TLS distribution configuration from PEM file paths, with X.509
+    /// CN/SAN node-name pinning enabled by default.
     #[must_use]
     pub fn mutual_auth(
         cert_pem: impl Into<PathBuf>,
@@ -174,14 +183,12 @@ impl CoreTlsConfig {
         ca_pem: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            mode: CoreTlsVerifyMode::MutualAuth,
-            cert_pem: cert_pem.into(),
-            key_pem: key_pem.into(),
-            ca_pem: ca_pem.into(),
+            inner: erly_erldist_tls_tokio::DistTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem),
         }
     }
 
-    /// One-way server-auth TLS distribution configuration from PEM file paths.
+    /// One-way server-auth TLS distribution configuration from PEM file paths,
+    /// with X.509 CN/SAN node-name pinning enabled by default.
     #[must_use]
     pub fn server_auth(
         cert_pem: impl Into<PathBuf>,
@@ -189,113 +196,200 @@ impl CoreTlsConfig {
         ca_pem: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            mode: CoreTlsVerifyMode::ServerAuth,
-            cert_pem: cert_pem.into(),
-            key_pem: key_pem.into(),
-            ca_pem: ca_pem.into(),
+            inner: erly_erldist_tls_tokio::DistTlsConfig::server_auth(cert_pem, key_pem, ca_pem),
         }
     }
 
-    fn build_client_config(&self) -> Result<Arc<rustls::ClientConfig>, CoreNodeError> {
-        ensure_rustls_provider();
-        let root_store = Arc::new(load_ca_store(&self.ca_pem)?);
-        let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
-        let cfg = match self.mode {
-            CoreTlsVerifyMode::ServerAuth => builder.with_no_client_auth(),
-            CoreTlsVerifyMode::MutualAuth => builder
-                .with_client_auth_cert(
-                    load_cert_chain(&self.cert_pem)?,
-                    load_private_key(&self.key_pem)?,
-                )
-                .map_err(|e| CoreNodeError::TlsConfig {
-                    path: self.cert_pem.display().to_string(),
-                    reason: e.to_string(),
-                })?,
-        };
-        Ok(Arc::new(cfg))
+    /// Enables or disables post-chain X.509 CN/SAN node-name pinning (default `true`).
+    #[must_use]
+    pub fn with_node_name_pin(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.with_node_name_pin(enabled);
+        self
+    }
+
+    /// Returns whether X.509 CN/SAN node-name pinning is enabled.
+    #[must_use]
+    pub fn node_name_pin(&self) -> bool {
+        self.inner.node_name_pin()
+    }
+
+    /// Returns the configured peer verification posture.
+    #[must_use]
+    pub fn mode(&self) -> CoreTlsVerifyMode {
+        match self.inner.mode() {
+            erly_erldist_tls_tokio::PeerVerifyMode::MutualAuth => CoreTlsVerifyMode::MutualAuth,
+            erly_erldist_tls_tokio::PeerVerifyMode::ServerAuth => CoreTlsVerifyMode::ServerAuth,
+        }
+    }
+
+    /// Path to this node's certificate chain PEM file.
+    #[must_use]
+    pub fn cert_pem(&self) -> &Path {
+        self.inner.cert_pem()
+    }
+
+    /// Path to this node's private key PEM file.
+    #[must_use]
+    pub fn key_pem(&self) -> &Path {
+        self.inner.key_pem()
+    }
+
+    /// Path to the trust-anchor CA bundle PEM file.
+    #[must_use]
+    pub fn ca_pem(&self) -> &Path {
+        self.inner.ca_pem()
+    }
+
+    /// Borrows the underlying `erly_erldist_tls_tokio::DistTlsConfig`.
+    #[must_use]
+    pub fn as_dist_tls(&self) -> &erly_erldist_tls_tokio::DistTlsConfig {
+        &self.inner
+    }
+
+    fn build_client_config(
+        &self,
+        peer_node: NodeName,
+    ) -> Result<Arc<rustls::ClientConfig>, CoreNodeError> {
+        self.inner
+            .build_rustls_client_config(peer_node)
+            .map_err(map_tls_config_err)
     }
 
     fn build_server_config(&self) -> Result<Arc<rustls::ServerConfig>, CoreNodeError> {
-        ensure_rustls_provider();
-        let builder = match self.mode {
-            CoreTlsVerifyMode::ServerAuth => rustls::ServerConfig::builder().with_no_client_auth(),
-            CoreTlsVerifyMode::MutualAuth => {
-                let ca_store = Arc::new(load_ca_store(&self.ca_pem)?);
-                let verifier = rustls::server::WebPkiClientVerifier::builder(ca_store)
-                    .build()
-                    .map_err(|e| CoreNodeError::TlsConfig {
-                        path: self.ca_pem.display().to_string(),
-                        reason: e.to_string(),
-                    })?;
-                rustls::ServerConfig::builder().with_client_cert_verifier(verifier)
-            }
-        };
-        let cfg = builder
-            .with_single_cert(
-                load_cert_chain(&self.cert_pem)?,
-                load_private_key(&self.key_pem)?,
-            )
-            .map_err(|e| CoreNodeError::TlsConfig {
-                path: self.cert_pem.display().to_string(),
-                reason: e.to_string(),
-            })?;
-        Ok(Arc::new(cfg))
+        self.inner
+            .build_rustls_server_config()
+            .map_err(map_tls_config_err)
     }
 }
 
-fn ensure_rustls_provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+#[cfg(feature = "dist-tls")]
+fn map_tls_config_err(err: erly_erldist_tls_tokio::TlsDistTokioError) -> CoreNodeError {
+    match err {
+        erly_erldist_tls_tokio::TlsDistTokioError::TlsConfiguration(cfg_err) => {
+            map_erly_cfg_err(cfg_err)
+        }
+        other => CoreNodeError::TlsConfig {
+            path: "<tls>".to_owned(),
+            reason: other.to_string(),
+        },
     }
 }
 
-fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, CoreNodeError> {
-    let data = std::fs::read(path).map_err(|e| CoreNodeError::TlsConfig {
-        path: path.display().to_string(),
-        reason: e.to_string(),
-    })?;
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut data.as_slice())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| CoreNodeError::TlsConfig {
+#[cfg(feature = "dist-tls")]
+fn map_erly_cfg_err(cfg_err: erly_erldist_tls_tokio::ConfigError) -> CoreNodeError {
+    match cfg_err {
+        erly_erldist_tls_tokio::ConfigError::Io { path, source } => CoreNodeError::TlsConfig {
             path: path.display().to_string(),
-            reason: e.to_string(),
-        })?;
-    if certs.is_empty() {
-        return Err(CoreNodeError::TlsConfig {
+            reason: source.to_string(),
+        },
+        erly_erldist_tls_tokio::ConfigError::InvalidPem { path, reason } => {
+            CoreNodeError::TlsConfig {
+                path: path.display().to_string(),
+                reason,
+            }
+        }
+        erly_erldist_tls_tokio::ConfigError::NoCertsInChain { path } => CoreNodeError::TlsConfig {
             path: path.display().to_string(),
             reason: "no certificate found in PEM".to_owned(),
-        });
+        },
+        other => CoreNodeError::TlsConfig {
+            path: "<tls-config>".to_owned(),
+            reason: other.to_string(),
+        },
     }
-    Ok(certs)
 }
 
-fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, CoreNodeError> {
-    let data = std::fs::read(path).map_err(|e| CoreNodeError::TlsConfig {
-        path: path.display().to_string(),
-        reason: e.to_string(),
-    })?;
-    rustls_pemfile::private_key(&mut data.as_slice())
-        .map_err(|e| CoreNodeError::TlsConfig {
-            path: path.display().to_string(),
-            reason: e.to_string(),
-        })?
-        .ok_or_else(|| CoreNodeError::TlsConfig {
-            path: path.display().to_string(),
-            reason: "no private key found in PEM".to_owned(),
-        })
+/// Multi-stream QUIC distribution transport statistics and tuning parameters.
+#[cfg(feature = "dist-quic")]
+pub use erly_erldist_quic::{QuicDistStats, QuicTransportTuning};
+
+/// Multi-stream QUIC (`inet_quic_dist`) configuration for [`CoreDreamNode`],
+/// combining [`CoreTlsConfig`] TLS 1.3 credentials and CN/SAN pinning with
+/// [`QuicTransportTuning`] (`64` causal actor lanes plus `>= 256 KiB` ephemeral
+/// bulk streams by default).
+#[cfg(feature = "dist-quic")]
+#[derive(Debug, Clone)]
+pub struct CoreQuicConfig {
+    tls: CoreTlsConfig,
+    tuning: QuicTransportTuning,
 }
 
-fn load_ca_store(path: &Path) -> Result<RootCertStore, CoreNodeError> {
-    let certs = load_cert_chain(path)?;
-    let mut store = RootCertStore::empty();
-    let (added, _) = store.add_parsable_certificates(certs);
-    if added == 0 {
-        return Err(CoreNodeError::TlsConfig {
-            path: path.display().to_string(),
-            reason: "no valid CA certificate found in PEM".to_owned(),
-        });
+/// Public SDK alias for [`CoreQuicConfig`].
+#[cfg(feature = "dist-quic")]
+pub type NodeQuicConfig = CoreQuicConfig;
+
+#[cfg(feature = "dist-quic")]
+impl CoreQuicConfig {
+    /// Constructs a QUIC distribution configuration from `tls` with default
+    /// multi-stream [`QuicTransportTuning`].
+    #[must_use]
+    pub fn new(tls: CoreTlsConfig) -> Self {
+        Self {
+            tls,
+            tuning: QuicTransportTuning::default(),
+        }
     }
-    Ok(store)
+
+    /// Mutual-TLS QUIC distribution configuration from PEM file paths.
+    #[must_use]
+    pub fn mutual_auth(
+        cert_pem: impl Into<PathBuf>,
+        key_pem: impl Into<PathBuf>,
+        ca_pem: impl Into<PathBuf>,
+    ) -> Self {
+        Self::new(CoreTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem))
+    }
+
+    /// One-way server-auth QUIC distribution configuration from PEM file paths.
+    #[must_use]
+    pub fn server_auth(
+        cert_pem: impl Into<PathBuf>,
+        key_pem: impl Into<PathBuf>,
+        ca_pem: impl Into<PathBuf>,
+    ) -> Self {
+        Self::new(CoreTlsConfig::server_auth(cert_pem, key_pem, ca_pem))
+    }
+
+    /// Enables or disables X.509 CN/SAN node-name pinning (default `true`).
+    #[must_use]
+    pub fn with_node_name_pin(mut self, enabled: bool) -> Self {
+        self.tls = self.tls.with_node_name_pin(enabled);
+        self
+    }
+
+    /// Overrides the multi-stream [`QuicTransportTuning`] parameters.
+    #[must_use]
+    pub fn with_tuning(mut self, tuning: QuicTransportTuning) -> Self {
+        self.tuning = tuning;
+        self
+    }
+
+    /// Sets the number of persistent unidirectional causal actor lanes (`1..=256` power of two).
+    #[must_use]
+    pub fn with_causal_lanes(mut self, causal_lanes: usize) -> Self {
+        self.tuning.causal_lanes = causal_lanes;
+        self
+    }
+
+    /// Sets the payload byte threshold at or above which outbound messages offload
+    /// onto short-lived Stream Class 2 ephemeral bulk streams.
+    #[must_use]
+    pub fn with_bulk_threshold_bytes(mut self, bulk_threshold_bytes: usize) -> Self {
+        self.tuning.bulk_threshold_bytes = bulk_threshold_bytes;
+        self
+    }
+
+    /// Borrows the TLS configuration.
+    #[must_use]
+    pub fn tls(&self) -> &CoreTlsConfig {
+        &self.tls
+    }
+
+    /// Borrows the multi-stream QUIC transport tuning parameters.
+    #[must_use]
+    pub fn tuning(&self) -> &QuicTransportTuning {
+        &self.tuning
+    }
 }
 
 /// Errors returned by [`CoreDreamNode`] and [`CoreDistributionRuntime`].
@@ -704,6 +798,8 @@ pub struct CorePeerHandle {
     cmd_tx: mpsc::Sender<QueuedPeerCmd>,
     /// Processes suspended on this busy connection, resumed once it drains.
     busy_senders: Arc<Mutex<Vec<RawWord>>>,
+    #[cfg(feature = "dist-quic")]
+    quic_stats: Option<Arc<RwLock<QuicDistStats>>>,
 }
 
 /// How a command counts against a connection's `max_tx_queue_bytes`.
@@ -773,6 +869,15 @@ impl CorePeerHandle {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// Multi-stream QUIC transport statistics snapshot when this peer is connected over QUIC.
+    #[cfg(feature = "dist-quic")]
+    #[must_use]
+    pub fn quic_stats(&self) -> Option<QuicDistStats> {
+        self.quic_stats
+            .as_ref()
+            .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     fn enqueue_cmd(&self, cmd: CorePeerCmd, check_backpressure: bool) -> Result<(), CoreNodeError> {
@@ -1056,6 +1161,7 @@ enum CorePeerCmd {
 
 enum CoreStream {
     Plain(TcpStream),
+    #[cfg(feature = "dist-tls")]
     Tls(Box<TlsStream<TcpStream>>),
 }
 
@@ -1066,6 +1172,7 @@ impl CoreStream {
                 let (rd, wr) = tcp.into_split();
                 (CoreReadHalf::Plain(rd), CoreWriteHalf::Plain(wr))
             }
+            #[cfg(feature = "dist-tls")]
             Self::Tls(tls) => {
                 let (rd, wr) = tokio::io::split(*tls);
                 (
@@ -1079,6 +1186,7 @@ impl CoreStream {
 
 enum CoreReadHalf {
     Plain(tokio::net::tcp::OwnedReadHalf),
+    #[cfg(feature = "dist-tls")]
     Tls(Box<tokio::io::ReadHalf<TlsStream<TcpStream>>>),
 }
 
@@ -1086,6 +1194,7 @@ impl CoreReadHalf {
     async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Plain(rd) => rd.read(buf).await,
+            #[cfg(feature = "dist-tls")]
             Self::Tls(rd) => rd.read(buf).await,
         }
     }
@@ -1093,6 +1202,7 @@ impl CoreReadHalf {
 
 enum CoreWriteHalf {
     Plain(tokio::net::tcp::OwnedWriteHalf),
+    #[cfg(feature = "dist-tls")]
     Tls(Box<tokio::io::WriteHalf<TlsStream<TcpStream>>>),
 }
 
@@ -1100,6 +1210,7 @@ impl CoreWriteHalf {
     async fn write_some(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::Plain(wr) => wr.write(buf).await,
+            #[cfg(feature = "dist-tls")]
             Self::Tls(wr) => wr.write(buf).await,
         }
     }
@@ -1110,6 +1221,7 @@ impl CoreWriteHalf {
     ) -> std::io::Result<usize> {
         match self {
             Self::Plain(wr) => wr.write_vectored(bufs).await,
+            #[cfg(feature = "dist-tls")]
             Self::Tls(wr) => wr.write_vectored(bufs).await,
         }
     }
@@ -1117,6 +1229,7 @@ impl CoreWriteHalf {
     async fn shutdown(&mut self) {
         let _ = match self {
             Self::Plain(wr) => time::timeout(Duration::from_millis(500), wr.shutdown()).await,
+            #[cfg(feature = "dist-tls")]
             Self::Tls(wr) => time::timeout(Duration::from_millis(500), wr.shutdown()).await,
         };
     }
@@ -1894,10 +2007,18 @@ pub struct CoreDreamNode {
     shared: Arc<CoreSharedState>,
     epmd_addr: SocketAddr,
     erl_dist_port: Option<u16>,
+    #[cfg(feature = "dist-tls")]
     tls: Option<CoreTlsConfig>,
+    #[cfg(feature = "dist-quic")]
+    quic: Option<CoreQuicConfig>,
     connect_timeout: Duration,
     handshake_timeout: Duration,
     listener: RwLock<Option<Arc<TcpListener>>>,
+    #[cfg(feature = "dist-quic")]
+    quic_listener:
+        RwLock<Option<Arc<tokio::sync::Mutex<erly_erldist_quic::QuicDistListenerNoEpmd>>>>,
+    #[cfg(feature = "dist-quic")]
+    quic_client_endpoint: Mutex<Option<erly_erldist_quic::QuicClientEndpoint>>,
     listen_addr: RwLock<Option<SocketAddr>>,
     epmd_reg: Mutex<Option<EpmdRegistration>>,
 }
@@ -1965,10 +2086,17 @@ impl CoreDreamNode {
             shared,
             epmd_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 4369)),
             erl_dist_port: None,
+            #[cfg(feature = "dist-tls")]
             tls: None,
+            #[cfg(feature = "dist-quic")]
+            quic: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             listener: RwLock::new(None),
+            #[cfg(feature = "dist-quic")]
+            quic_listener: RwLock::new(None),
+            #[cfg(feature = "dist-quic")]
+            quic_client_endpoint: Mutex::new(None),
             listen_addr: RwLock::new(None),
             epmd_reg: Mutex::new(None),
         })
@@ -1995,10 +2123,27 @@ impl CoreDreamNode {
     }
 
     /// Configures TLS distribution (`inet_tls_dist`) for both inbound and outbound links.
+    #[cfg(feature = "dist-tls")]
     #[must_use]
     pub fn with_tls(mut self, tls: CoreTlsConfig) -> Self {
         self.tls = Some(tls);
         self
+    }
+
+    /// Configures multi-stream QUIC distribution (`inet_quic_dist`) for both inbound
+    /// and outbound links.
+    #[cfg(feature = "dist-quic")]
+    #[must_use]
+    pub fn with_quic(mut self, quic: CoreQuicConfig) -> Self {
+        self.quic = Some(quic);
+        self
+    }
+
+    /// Returns multi-stream QUIC transport statistics for `peer` when connected over QUIC.
+    #[cfg(feature = "dist-quic")]
+    #[must_use]
+    pub fn peer_quic_stats(&self, peer: &NodeName) -> Option<QuicDistStats> {
+        self.peer_handle(peer).and_then(|h| h.quic_stats())
     }
 
     /// Configures `net_ticktime` (default `60s`).
@@ -2504,7 +2649,7 @@ impl CoreDreamNode {
         guard.drain(..).collect()
     }
 
-    /// Closes the inbound TCP listener and drops any held EPMD registration while
+    /// Closes the inbound TCP/TLS/QUIC listener and drops any held EPMD registration while
     /// keeping existing established peer connections alive.
     pub fn stop_listening(&self) {
         let _ = self
@@ -2512,6 +2657,14 @@ impl CoreDreamNode {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        #[cfg(feature = "dist-quic")]
+        {
+            let _ = self
+                .quic_listener
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
         let _ = self
             .listen_addr
             .write()
@@ -2627,18 +2780,31 @@ impl CoreDreamNode {
         Ok(local_addr)
     }
 
-    /// Binds the distribution TCP (or TLS) listener and registers with EPMD unless
-    /// `erl_dist_port` bypass is configured.
-    ///
-    /// # Errors
-    /// Returns [`CoreNodeError`] if already listening, TCP bind fails, or EPMD registration fails.
-    pub async fn listen(&self, bind_addr: SocketAddr) -> Result<SocketAddr, CoreNodeError> {
-        if self
+    fn has_bound_listener(&self) -> bool {
+        let has_tcp = self
             .listener
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        #[cfg(feature = "dist-quic")]
+        if self
+            .quic_listener
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
         {
+            return true;
+        }
+        has_tcp
+    }
+
+    /// Binds the distribution TCP, TLS, or QUIC listener and registers with EPMD unless
+    /// `erl_dist_port` bypass is configured.
+    ///
+    /// # Errors
+    /// Returns [`CoreNodeError`] if already listening, socket bind fails, or EPMD registration fails.
+    pub async fn listen(&self, bind_addr: SocketAddr) -> Result<SocketAddr, CoreNodeError> {
+        if self.has_bound_listener() {
             return Err(CoreNodeError::AlreadyListening);
         }
         self.shared.shutting_down.store(false, Ordering::Release);
@@ -2646,6 +2812,12 @@ impl CoreDreamNode {
             Some(port) => SocketAddr::new(bind_addr.ip(), port),
             None => bind_addr,
         };
+
+        #[cfg(feature = "dist-quic")]
+        if let Some(ref quic_cfg) = self.quic {
+            return self.listen_quic(target_addr, quic_cfg).await;
+        }
+
         let tcp_listener = TcpListener::bind(target_addr).await?;
         let local_addr = tcp_listener.local_addr()?;
 
@@ -2681,11 +2853,102 @@ impl CoreDreamNode {
         Ok(local_addr)
     }
 
+    #[cfg(feature = "dist-quic")]
+    async fn listen_quic(
+        &self,
+        target_addr: SocketAddr,
+        quic_cfg: &CoreQuicConfig,
+    ) -> Result<SocketAddr, CoreNodeError> {
+        let mut accept_opts =
+            erly_erldist_quic::QuicAcceptOptions::from_dist_tls(quic_cfg.tls.as_dist_tls())
+                .map_err(map_erly_cfg_err)?;
+        accept_opts.transport = quic_cfg.tuning.clone();
+        accept_opts.epmd_address = self.epmd_addr;
+        accept_opts.handshake_timeout = self.handshake_timeout;
+        accept_opts.net_ticktime = self.net_ticktime();
+        accept_opts.tick_intensity =
+            (self.shared.tick_intensity.load(Ordering::Acquire) as u32).clamp(4, 1000);
+        accept_opts.max_pending_writes_bytes = usize::MAX / 2;
+        let shared_cookie = Arc::clone(&self.shared);
+        let hs_timeout = self.handshake_timeout;
+        accept_opts.cookie_resolver = Some(Arc::new(move |peer: NodeName| {
+            let s = Arc::clone(&shared_cookie);
+            Box::pin(async move { Ok(Some(s.handshake_cookie(&peer, hs_timeout).await?)) })
+        }));
+
+        let local_id = self.shared.handshake_identity(HandshakeRole::Acceptor);
+        let default_cookie = self.default_cookie();
+        let mut quic_listener = erly_erldist_quic::bind_without_epmd(
+            &local_id,
+            &default_cookie,
+            target_addr,
+            accept_opts,
+        )
+        .await
+        .map_err(map_quic_err)?;
+        let local_addr = quic_listener.local_addr();
+
+        if self.erl_dist_port.is_none() {
+            let epmd = EpmdClient::new(self.epmd_addr);
+            let req = RegisterRequest {
+                name: self.shared.local_name().name().to_owned(),
+                port: local_addr.port(),
+                node_type: if self.shared.is_visible() {
+                    NodeType::Normal
+                } else {
+                    NodeType::Hidden
+                },
+                protocol: Protocol::TcpIpv4,
+                highest_version: OUR_DIST_HIGH,
+                lowest_version: OUR_DIST_LOW,
+                extra: vec![],
+            };
+            let reg = epmd.register(&req).await?;
+            let assigned = reg.creation().max(1);
+            quic_listener.set_creation(assigned);
+            self.shared
+                .creation
+                .store(u64::from(assigned), Ordering::Release);
+            *self.epmd_reg.lock().unwrap_or_else(|e| e.into_inner()) = Some(reg);
+        } else {
+            quic_listener.set_creation(self.shared.local_creation());
+        }
+        self.shared.nodes.set_local(
+            self.shared.local_name().as_str(),
+            self.shared.local_creation(),
+        );
+
+        *self.listen_addr.write().unwrap_or_else(|e| e.into_inner()) = Some(local_addr);
+        *self
+            .quic_listener
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(tokio::sync::Mutex::new(quic_listener)));
+        Ok(local_addr)
+    }
+
     /// Accepts and completes one inbound peer connection (`5`-step OTP 29 handshake).
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if not listening, TCP accept fails, or handshake fails.
+    /// Returns [`CoreNodeError`] if not listening, accept fails, or handshake fails.
     pub async fn accept_one(&self) -> Result<NodeName, CoreNodeError> {
+        #[cfg(feature = "dist-quic")]
+        let maybe_ql = {
+            let guard = self.quic_listener.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(Arc::clone)
+        };
+        #[cfg(feature = "dist-quic")]
+        if let Some(ql) = maybe_ql {
+            let conn = ql.lock().await.accept().await.map_err(map_quic_err)?;
+            let peer_name = conn.peer().name.clone();
+            if !admit_quic_peer(&self.shared, conn, CorePeerDirection::Inbound) {
+                return Err(CoreNodeError::HandshakeFailed(
+                    "inbound QUIC peer rejected at admission".to_owned(),
+                ));
+            }
+            return Ok(peer_name);
+        }
+
         let tcp_listener = {
             let guard = self.listener.read().unwrap_or_else(|e| e.into_inner());
             guard.as_ref().map(Arc::clone)
@@ -2696,6 +2959,7 @@ impl CoreDreamNode {
         accept_socket_and_admit(
             Arc::clone(&self.shared),
             stream,
+            #[cfg(feature = "dist-tls")]
             self.tls.as_ref(),
             self.handshake_timeout,
         )
@@ -2747,13 +3011,7 @@ impl CoreDreamNode {
         if *peer == self.shared.local_name() || self.is_connected(peer) {
             return Ok(true);
         }
-        if !self.awaits_dynamic_name()
-            && self
-                .listener
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none()
-        {
+        if !self.awaits_dynamic_name() && !self.has_bound_listener() {
             let local_name = self.shared.local_name();
             let local_creation = self.shared.local_creation();
             let needs_sync = match self.shared.nodes.local() {
@@ -2806,6 +3064,33 @@ impl CoreDreamNode {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(peer.clone(), dial_token);
         }
+
+        #[cfg(feature = "dist-quic")]
+        if let Some(ref quic_cfg) = self.quic {
+            let quic_res = self
+                .dial_quic_and_handshake(peer, peer_addr, dial_token, quic_cfg)
+                .await;
+            {
+                let mut pending = self
+                    .shared
+                    .pending_outbound_dials
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if pending.get(peer) == Some(&dial_token) {
+                    pending.remove(peer);
+                }
+            }
+            return match quic_res? {
+                QuicDialOutcome::Connected(conn) => {
+                    admit_quic_peer(&self.shared, *conn, CorePeerDirection::Outbound);
+                    Ok(true)
+                }
+                QuicDialOutcome::SimultaneousHandover => {
+                    self.await_simultaneous_inbound(peer).await
+                }
+            };
+        }
+
         let dial_res = self.dial_and_handshake(peer, peer_addr, dial_token).await;
         {
             let mut pending = self
@@ -2836,29 +3121,109 @@ impl CoreDreamNode {
                 Ok(true)
             }
             InitiatorDialOutcome::SimultaneousHandover => {
-                // Our outbound dial yielded to the greater-named peer's simultaneous inbound
-                // connection (`nok` or remarked `alive`). Wait boundedly for that inbound
-                // handshake to complete and admit the peer, mirroring `net_kernel:reply_waiting`.
-                let deadline = tokio::time::Instant::now() + self.handshake_timeout;
-                loop {
-                    let notified = self.shared.peer_admitted_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if self.is_connected(peer) {
-                        return Ok(true);
-                    }
-                    if time::timeout_at(deadline, notified).await.is_err() {
-                        return if self.is_connected(peer) {
-                            Ok(true)
-                        } else {
-                            Err(CoreNodeError::HandshakeFailed(
-                                "simultaneous inbound connection did not complete before timeout"
-                                    .to_owned(),
-                            ))
-                        };
-                    }
-                }
+                self.await_simultaneous_inbound(peer).await
             }
+        }
+    }
+
+    async fn await_simultaneous_inbound(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
+        // Our outbound dial yielded to the greater-named peer's simultaneous inbound
+        // connection (`nok` or remarked `alive`). Wait boundedly for that inbound
+        // handshake to complete and admit the peer, mirroring `net_kernel:reply_waiting`.
+        let deadline = tokio::time::Instant::now() + self.handshake_timeout;
+        loop {
+            let notified = self.shared.peer_admitted_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_connected(peer) {
+                return Ok(true);
+            }
+            if time::timeout_at(deadline, notified).await.is_err() {
+                return if self.is_connected(peer) {
+                    Ok(true)
+                } else {
+                    Err(CoreNodeError::HandshakeFailed(
+                        "simultaneous inbound connection did not complete before timeout"
+                            .to_owned(),
+                    ))
+                };
+            }
+        }
+    }
+
+    #[cfg(feature = "dist-quic")]
+    async fn dial_quic_and_handshake(
+        &self,
+        peer: &NodeName,
+        peer_addr: SocketAddr,
+        dial_token: u64,
+        quic_cfg: &CoreQuicConfig,
+    ) -> Result<QuicDialOutcome, CoreNodeError> {
+        let endpoint = {
+            let mut guard = self
+                .quic_client_endpoint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref ep) = *guard {
+                ep.clone()
+            } else {
+                let bind_ip = if peer_addr.is_ipv4() {
+                    std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                } else {
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                };
+                let ep = erly_erldist_quic::QuicClientEndpoint::bind(SocketAddr::new(bind_ip, 0))
+                    .map_err(map_quic_err)?;
+                *guard = Some(ep.clone());
+                ep
+            }
+        };
+
+        let mut connect_opts =
+            erly_erldist_quic::QuicConnectOptions::from_dist_tls(quic_cfg.tls.as_dist_tls())
+                .map_err(map_erly_cfg_err)?;
+        connect_opts.transport = quic_cfg.tuning.clone();
+        connect_opts.epmd_address = self.epmd_addr;
+        connect_opts.connect_timeout = self.connect_timeout;
+        connect_opts.handshake_timeout = self.handshake_timeout;
+        connect_opts.net_ticktime = self.net_ticktime();
+        connect_opts.tick_intensity =
+            (self.shared.tick_intensity.load(Ordering::Acquire) as u32).clamp(4, 1000);
+        connect_opts.max_pending_writes_bytes = usize::MAX / 2;
+        let dial_still_pending = self
+            .shared
+            .pending_outbound_dials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer)
+            == Some(&dial_token);
+        connect_opts.alive_resolution = if dial_still_pending {
+            erly_erldist_quic::AliveResolution::Replace
+        } else {
+            erly_erldist_quic::AliveResolution::Decline
+        };
+
+        let cookie = self
+            .shared
+            .handshake_cookie(peer, self.handshake_timeout)
+            .await
+            .map_err(|e| CoreNodeError::HandshakeFailed(format!("cookie for '{peer}': {e}")))?;
+        let local_id = self.shared.handshake_identity(HandshakeRole::Initiator);
+
+        match endpoint
+            .connect_at(peer_addr, &local_id, peer, &cookie, &connect_opts)
+            .await
+        {
+            Ok(conn) => Ok(QuicDialOutcome::Connected(Box::new(conn))),
+            Err(erly_erldist_quic::QuicDistError::ConnectionAliveDeclined) => {
+                Ok(QuicDialOutcome::SimultaneousHandover)
+            }
+            Err(erly_erldist_quic::QuicDistError::ClosedDuringHandshake {
+                reason: CloseReason::ProtocolError(ref err),
+            }) if matches!(**err, DistError::PeerStatusNok) && self.shared.local_name() < *peer => {
+                Ok(QuicDialOutcome::SimultaneousHandover)
+            }
+            Err(err) => Err(map_quic_err(err)),
         }
     }
 
@@ -2878,15 +3243,20 @@ impl CoreDreamNode {
             })??;
         let _ = tcp.set_nodelay(true);
 
+        #[cfg(feature = "dist-tls")]
         let (stream, framing) = match &self.tls {
             None => (CoreStream::Plain(tcp), Framing::Packet2),
             Some(tls_cfg) => {
-                let client_cfg = tls_cfg.build_client_config()?;
+                let client_cfg = tls_cfg.build_client_config(peer.clone())?;
                 let connector = TlsConnector::from(client_cfg);
-                let server_name =
-                    ServerName::try_from(peer.host().to_owned()).unwrap_or_else(|_| {
-                        ServerName::try_from("localhost".to_owned()).expect("valid fallback DNS")
-                    });
+                let bare_host = peer
+                    .host()
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(peer.host());
+                let server_name = ServerName::try_from(bare_host.to_owned()).unwrap_or_else(|_| {
+                    ServerName::try_from("localhost".to_owned()).expect("valid fallback DNS")
+                });
                 let tls_stream =
                     time::timeout(self.handshake_timeout, connector.connect(server_name, tcp))
                         .await
@@ -2902,6 +3272,8 @@ impl CoreDreamNode {
                 )
             }
         };
+        #[cfg(not(feature = "dist-tls"))]
+        let (stream, framing) = (CoreStream::Plain(tcp), Framing::Packet2);
 
         let cookie = self
             .shared
@@ -2984,6 +3356,17 @@ impl CoreDreamNode {
     pub async fn shutdown(&self) {
         self.shared.shutting_down.store(true, Ordering::Release);
         *self.listener.write().unwrap_or_else(|e| e.into_inner()) = None;
+        #[cfg(feature = "dist-quic")]
+        {
+            *self
+                .quic_listener
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .quic_client_endpoint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
         *self.epmd_reg.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         let entries: Vec<(NodeName, PeerPoolEntry)> = {
@@ -4014,6 +4397,52 @@ impl CoreDistributionRuntime {
         node: Arc<CoreDreamNode>,
         epmd_lease: Option<EpmdLease>,
     ) -> Result<Self, CoreNodeError> {
+        #[cfg(feature = "dist-quic")]
+        let maybe_quic_listener = {
+            let guard = node.quic_listener.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(Arc::clone)
+        };
+        #[cfg(feature = "dist-quic")]
+        if let Some(quic_listener) = maybe_quic_listener {
+            let (accept_stop, mut stop_rx) = watch::channel(false);
+            let shared = Arc::clone(&node.shared);
+            let accept_task = tokio::spawn(async move {
+                loop {
+                    let mut ql = quic_listener.lock().await;
+                    tokio::select! {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        accepted = ql.accept() => {
+                            drop(ql);
+                            match accepted {
+                                Ok(conn) => {
+                                    if shared.shutting_down.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    let _ = admit_quic_peer(&shared, conn, CorePeerDirection::Inbound);
+                                }
+                                Err(erly_erldist_quic::QuicDistError::Closed) => break,
+                                Err(_) => {
+                                    if shared.shutting_down.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            return Ok(Self {
+                node,
+                epmd_lease,
+                accept_stop,
+                accept_task: Some(accept_task),
+            });
+        }
+
         let tcp_listener = {
             let guard = node.listener.read().unwrap_or_else(|e| e.into_inner());
             guard.as_ref().map(Arc::clone)
@@ -4022,6 +4451,7 @@ impl CoreDistributionRuntime {
 
         let (accept_stop, mut stop_rx) = watch::channel(false);
         let shared = Arc::clone(&node.shared);
+        #[cfg(feature = "dist-tls")]
         let tls = node.tls.clone();
         let handshake_timeout = node.handshake_timeout;
 
@@ -4042,9 +4472,17 @@ impl CoreDistributionRuntime {
                                     break;
                                 }
                                 let s = Arc::clone(&shared);
+                                #[cfg(feature = "dist-tls")]
                                 let t = tls.clone();
                                 handshakes.spawn(async move {
-                                    let _ = accept_socket_and_admit(s, stream, t.as_ref(), handshake_timeout).await;
+                                    let _ = accept_socket_and_admit(
+                                        s,
+                                        stream,
+                                        #[cfg(feature = "dist-tls")]
+                                        t.as_ref(),
+                                        handshake_timeout,
+                                    )
+                                    .await;
                                 });
                             }
                             Err(_) => break,
@@ -4158,6 +4596,38 @@ enum InitiatorDialOutcome {
     SimultaneousHandover,
 }
 
+#[cfg(feature = "dist-quic")]
+enum QuicDialOutcome {
+    Connected(Box<erly_erldist_quic::QuicDistConnection>),
+    SimultaneousHandover,
+}
+
+#[cfg(feature = "dist-quic")]
+fn map_quic_err(err: erly_erldist_quic::QuicDistError) -> CoreNodeError {
+    match err {
+        erly_erldist_quic::QuicDistError::EpmdLookup(e)
+        | erly_erldist_quic::QuicDistError::EpmdRegister(e) => CoreNodeError::Epmd(e),
+        erly_erldist_quic::QuicDistError::PeerNotRegistered { name } => NodeName::parse(&name)
+            .map_or_else(
+                |_| CoreNodeError::HandshakeFailed(format!("peer '{name}' not registered")),
+                |peer| CoreNodeError::PeerNotRegistered { peer },
+            ),
+        erly_erldist_quic::QuicDistError::TlsConfiguration(cfg_err) => map_erly_cfg_err(cfg_err),
+        erly_erldist_quic::QuicDistError::AuthFailed { stage } => {
+            CoreNodeError::AuthFailed { stage }
+        }
+        erly_erldist_quic::QuicDistError::MissingMandatoryFlags { missing } => {
+            CoreNodeError::MissingMandatoryFlags { missing }
+        }
+        erly_erldist_quic::QuicDistError::InvalidConfig { reason } => {
+            CoreNodeError::InvalidConfig(reason.to_owned())
+        }
+        erly_erldist_quic::QuicDistError::EndpointBind { source, .. }
+        | erly_erldist_quic::QuicDistError::EndpointRebind(source) => CoreNodeError::Io(source),
+        other => CoreNodeError::HandshakeFailed(other.to_string()),
+    }
+}
+
 async fn shutdown_peer_entry(mut entry: PeerPoolEntry, cause: Option<CoreNodeDownCause>) {
     entry.handle.closed.store(true, Ordering::Release);
     let (done_tx, done_rx) = oneshot::channel();
@@ -4222,7 +4692,7 @@ async fn resolve_peer_socket_addr(
 async fn accept_socket_and_admit(
     shared: Arc<CoreSharedState>,
     tcp: TcpStream,
-    tls: Option<&CoreTlsConfig>,
+    #[cfg(feature = "dist-tls")] tls: Option<&CoreTlsConfig>,
     handshake_timeout: Duration,
 ) -> Result<NodeName, CoreNodeError> {
     if shared.shutting_down.load(Ordering::Acquire) {
@@ -4231,6 +4701,7 @@ async fn accept_socket_and_admit(
         ));
     }
     let _ = tcp.set_nodelay(true);
+    #[cfg(feature = "dist-tls")]
     let (stream, framing) = match tls {
         None => (CoreStream::Plain(tcp), Framing::Packet2),
         Some(tls_cfg) => {
@@ -4250,10 +4721,30 @@ async fn accept_socket_and_admit(
             )
         }
     };
+    #[cfg(not(feature = "dist-tls"))]
+    let (stream, framing) = (CoreStream::Plain(tcp), Framing::Packet2);
 
     let local_id = shared.handshake_identity(HandshakeRole::Acceptor);
     let (stream, peer_info, negotiated_dflags, remainder) =
         run_acceptor_handshake(stream, local_id, &shared, framing, handshake_timeout).await?;
+
+    #[cfg(feature = "dist-tls")]
+    if let (Some(tls_cfg), CoreStream::Tls(tls_box)) = (tls, &stream)
+        && tls_cfg.mode() == CoreTlsVerifyMode::MutualAuth
+        && tls_cfg.node_name_pin()
+    {
+        let certs = match tls_box.as_ref() {
+            TlsStream::Server(s) => s.get_ref().1.peer_certificates(),
+            TlsStream::Client(c) => c.get_ref().1.peer_certificates(),
+        };
+        let leaf = certs.and_then(|c| c.first()).ok_or_else(|| {
+            CoreNodeError::HandshakeFailed(
+                "mutual TLS acceptor missing client certificate".to_owned(),
+            )
+        })?;
+        erly_erldist_tls_tokio::verify_node_name_pin(leaf, &peer_info.name)
+            .map_err(|err| CoreNodeError::HandshakeFailed(err.to_string()))?;
+    }
 
     let peer_name = peer_info.name.clone();
     if !admit_connected_peer(
@@ -4595,6 +5086,7 @@ async fn read_stream(
     let fut = async {
         match stream {
             CoreStream::Plain(tcp) => tcp.read(buf).await,
+            #[cfg(feature = "dist-tls")]
             CoreStream::Tls(tls) => tls.read(buf).await,
         }
     };
@@ -4614,6 +5106,7 @@ async fn write_all_stream(
     let fut = async {
         match stream {
             CoreStream::Plain(tcp) => tcp.write_all(buf).await,
+            #[cfg(feature = "dist-tls")]
             CoreStream::Tls(tls) => tls.write_all(buf).await,
         }
     };
@@ -4704,6 +5197,8 @@ fn admit_connected_peer(
         closed: Arc::clone(&closed),
         cmd_tx,
         busy_senders: Arc::clone(&busy_senders),
+        #[cfg(feature = "dist-quic")]
+        quic_stats: None,
     };
 
     let decision = {
@@ -5108,6 +5603,358 @@ async fn finalize_peer_exit(
     if let Some(tx) = shutdown_done {
         let _ = tx.send(());
     }
+}
+
+#[cfg(feature = "dist-quic")]
+fn admit_quic_peer(
+    shared: &Arc<CoreSharedState>,
+    conn: erly_erldist_quic::QuicDistConnection,
+    direction: CorePeerDirection,
+) -> bool {
+    if shared.shutting_down.load(Ordering::Acquire) {
+        return false;
+    }
+    let peer_name = conn.peer().name.clone();
+    let peer_creation = conn.peer().creation;
+    let negotiated_dflags = conn.negotiated_flags();
+    let visible = negotiated_dflags.contains(DFlag::Published);
+    let max_tx_queue_bytes = shared.max_tx_queue_bytes.load(Ordering::Acquire);
+
+    enum AdmitDecision {
+        RejectIncoming,
+        Accept {
+            displaced: Option<(PeerPoolEntry, bool)>,
+            emit_nodeup: bool,
+        },
+    }
+
+    let mut core_peer = CoreDistPeer::new(
+        shared.vm_identity(),
+        peer_name.as_str(),
+        peer_creation,
+        negotiated_dflags,
+        &shared.atoms,
+        &shared.nodes,
+    );
+    dreamvm_distribution::quic_bridge::QuicWireBridge::configure_peer(&mut core_peer);
+    core_peer.framer.local_funs = shared
+        .local_funs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    core_peer.export_stubs = shared
+        .export_stubs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let peer_slot = core_peer.peer_slot;
+    let conn_id = shared.next_conn_id.fetch_add(1, Ordering::AcqRel);
+    let wire_tx_bytes = Arc::new(AtomicUsize::new(0));
+    let pending_cmd_bytes = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicBool::new(false));
+    let busy_senders = Arc::new(Mutex::new(Vec::new()));
+    let quic_stats = Arc::new(RwLock::new(conn.stats()));
+    let (cmd_tx, cmd_rx) = mpsc::channel(MAX_PEER_CMD_QUEUE);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+    let handle = CorePeerHandle {
+        peer_name: peer_name.clone(),
+        connection_id: conn_id,
+        peer_slot,
+        peer_creation,
+        direction,
+        visible,
+        negotiated_dflags,
+        max_tx_queue_bytes,
+        wire_tx_bytes: Arc::clone(&wire_tx_bytes),
+        pending_cmd_bytes: Arc::clone(&pending_cmd_bytes),
+        closed: Arc::clone(&closed),
+        cmd_tx,
+        busy_senders: Arc::clone(&busy_senders),
+        quic_stats: Some(Arc::clone(&quic_stats)),
+    };
+
+    let decision = {
+        let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.shutting_down.load(Ordering::Acquire) {
+            drop(conn);
+            AdmitDecision::RejectIncoming
+        } else if let Some(existing) = peers.get(&peer_name)
+            && !existing.handle.is_closed()
+            && existing.handle.direction != direction
+            && existing.handle.peer_creation == peer_creation
+            && !shared.incoming_wins_simultaneous(&peer_name, direction)
+        {
+            drop(conn);
+            AdmitDecision::RejectIncoming
+        } else {
+            let displaced_entry = peers.remove(&peer_name);
+            let silent_handover = displaced_entry.as_ref().is_some_and(|old| {
+                !old.handle.is_closed()
+                    && old.handle.direction != direction
+                    && old.handle.peer_creation == peer_creation
+            });
+            let emit_nodeup = !silent_handover;
+            let displaced = displaced_entry.map(|old| (old, !silent_handover));
+            let shared_task = Arc::clone(shared);
+            let peer_name_task = peer_name.clone();
+            let task = tokio::spawn(async move {
+                run_quic_peer_task(
+                    shared_task,
+                    peer_name_task,
+                    conn_id,
+                    visible,
+                    conn,
+                    core_peer,
+                    cmd_rx,
+                    shutdown_rx,
+                    wire_tx_bytes,
+                    pending_cmd_bytes,
+                    closed,
+                    busy_senders,
+                    quic_stats,
+                )
+                .await;
+            });
+            peers.insert(
+                peer_name.clone(),
+                PeerPoolEntry {
+                    handle,
+                    shutdown_tx: Some(shutdown_tx),
+                    task: Some(task),
+                },
+            );
+            AdmitDecision::Accept {
+                displaced,
+                emit_nodeup,
+            }
+        }
+    };
+
+    match decision {
+        AdmitDecision::RejectIncoming => false,
+        AdmitDecision::Accept {
+            displaced,
+            emit_nodeup,
+        } => {
+            if let Some((old, announce_down)) = displaced {
+                let old_vis = old.handle.visible;
+                let old_cid = old.handle.connection_id;
+                if announce_down {
+                    abort_peer_entry_silent(old, Some(CoreNodeDownCause::ConnectionClosed));
+                    shared.notify_nodedown(
+                        &peer_name,
+                        old_vis,
+                        old_cid,
+                        CoreNodeDownCause::ConnectionClosed,
+                    );
+                    shared.push_node_event(CoreNodeEvent::NodeDown {
+                        peer: peer_name.clone(),
+                        cause: CoreNodeDownCause::ConnectionClosed,
+                    });
+                } else {
+                    abort_peer_entry_silent(old, None);
+                }
+            }
+            {
+                shared
+                    .known_nodes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(peer_name.clone());
+            }
+            if emit_nodeup {
+                shared.notify_nodeup(&peer_name, visible, conn_id);
+                shared.push_node_event(CoreNodeEvent::NodeUp {
+                    peer: peer_name,
+                    visible,
+                    connection_id: conn_id,
+                });
+            }
+            shared.sync_hub_membership_after_peer_change();
+            shared.peer_admitted_notify.notify_waiters();
+            true
+        }
+    }
+}
+
+#[cfg(feature = "dist-quic")]
+#[allow(clippy::too_many_arguments)]
+async fn run_quic_peer_task(
+    shared: Arc<CoreSharedState>,
+    peer_name: NodeName,
+    connection_id: u64,
+    visible: bool,
+    mut conn: erly_erldist_quic::QuicDistConnection,
+    mut core_peer: CoreDistPeer,
+    mut cmd_rx: mpsc::Receiver<QueuedPeerCmd>,
+    mut shutdown_rx: oneshot::Receiver<PeerShutdownReq>,
+    wire_tx_bytes: Arc<AtomicUsize>,
+    pending_cmd_bytes: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
+    busy_senders: Arc<Mutex<Vec<RawWord>>>,
+    quic_stats: Arc<RwLock<QuicDistStats>>,
+) {
+    use dreamvm_distribution::quic_bridge::QuicWireBridge;
+    use erly_erldist_quic::AsyncAdapter;
+
+    let resume_senders = |all: bool| {
+        let mut waiters = busy_senders.lock().unwrap_or_else(|e| e.into_inner());
+        if waiters.is_empty() {
+            return;
+        }
+        let queued = wire_tx_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(pending_cmd_bytes.load(Ordering::Acquire));
+        let max = shared.max_tx_queue_bytes.load(Ordering::Acquire);
+        if all || core_node_can_admit_tx(queued, max) {
+            for pid in waiters.drain(..) {
+                let _ = shared.dir.send_signal(pid, SignalEnvelope::PollHome);
+            }
+        }
+    };
+
+    let flush_outbound = |conn: &mut erly_erldist_quic::QuicDistConnection,
+                          bridge: &mut QuicWireBridge,
+                          core_peer: &mut CoreDistPeer,
+                          wire_tx_bytes: &AtomicUsize,
+                          quic_stats: &RwLock<QuicDistStats>|
+     -> Result<(), CoreNodeDownCause> {
+        let msgs = bridge
+            .drain_outbound_messages(core_peer)
+            .map_err(|_| CoreNodeDownCause::BadFrame)?;
+        for (msg, _) in msgs {
+            if conn.enqueue(msg).is_err() {
+                return Err(CoreNodeDownCause::ConnectionClosed);
+            }
+        }
+        let snap = conn.stats();
+        wire_tx_bytes.store(snap.inner.current_pending_write_bytes, Ordering::Release);
+        *quic_stats.write().unwrap_or_else(|e| e.into_inner()) = snap;
+        Ok(())
+    };
+
+    let mut bridge = QuicWireBridge::new(
+        conn.local_node_name(),
+        conn.local_creation(),
+        conn.peer().creation,
+        conn.negotiated_flags(),
+    );
+    let mut rx_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut shutdown_done: Option<oneshot::Sender<()>> = None;
+    let mut shutdown_rx_open = true;
+    let exit_cause: Option<CoreNodeDownCause>;
+
+    loop {
+        let snap = conn.stats();
+        wire_tx_bytes.store(snap.inner.current_pending_write_bytes, Ordering::Release);
+        *quic_stats.write().unwrap_or_else(|e| e.into_inner()) = snap;
+        resume_senders(false);
+
+        tokio::select! {
+            shutdown_res = &mut shutdown_rx, if shutdown_rx_open => {
+                match shutdown_res {
+                    Ok(req) => {
+                        exit_cause = req.cause;
+                        shutdown_done = req.done;
+                        break;
+                    }
+                    Err(_) => {
+                        shutdown_rx_open = false;
+                    }
+                }
+            }
+
+            cmd_opt = cmd_rx.recv() => {
+                let Some(queued_cmd) = cmd_opt else {
+                    exit_cause = Some(CoreNodeDownCause::ConnectionClosed);
+                    break;
+                };
+                let mut released_est = queued_cmd.est_bytes;
+                if !matches!(queued_cmd.cmd, CorePeerCmd::UpdateTicktime { .. }) {
+                    let _ = apply_peer_cmd(&shared, &mut core_peer, queued_cmd.cmd);
+                }
+                while let Ok(next_q) = cmd_rx.try_recv() {
+                    released_est = released_est.saturating_add(next_q.est_bytes);
+                    if !matches!(next_q.cmd, CorePeerCmd::UpdateTicktime { .. }) {
+                        let _ = apply_peer_cmd(&shared, &mut core_peer, next_q.cmd);
+                    }
+                }
+                if let Err(cause) = flush_outbound(&mut conn, &mut bridge, &mut core_peer, &wire_tx_bytes, &quic_stats) {
+                    if released_est > 0 {
+                        pending_cmd_bytes.fetch_sub(released_est, Ordering::AcqRel);
+                    }
+                    exit_cause = Some(cause);
+                    break;
+                }
+                if released_est > 0 {
+                    pending_cmd_bytes.fetch_sub(released_est, Ordering::AcqRel);
+                }
+            }
+
+            poll_res = conn.poll_with_timeout(Duration::from_millis(50)) => {
+                match poll_res {
+                    Ok(events) => {
+                        let mut fatal_cause = None;
+                        for ev in events {
+                            match ev {
+                                erly_erldist::DistEvent::Message(msg) => {
+                                    if bridge.encode_inbound_message(*msg, &mut rx_buf).is_err() {
+                                        fatal_cause = Some(CoreNodeDownCause::BadFrame);
+                                        break;
+                                    }
+                                    if let Err(cause) = process_inbound_rx_buf(&shared, &peer_name, &mut core_peer, &mut rx_buf) {
+                                        fatal_cause = Some(cause);
+                                        break;
+                                    }
+                                }
+                                erly_erldist::DistEvent::BadFrame { .. } => {
+                                    fatal_cause = Some(CoreNodeDownCause::BadFrame);
+                                    break;
+                                }
+                                erly_erldist::DistEvent::Closed { reason } => {
+                                    fatal_cause = Some(match reason {
+                                        NodeDownReason::NetTickTimeout => CoreNodeDownCause::NetTickTimeout,
+                                        NodeDownReason::SendNetTickFailed { .. } => CoreNodeDownCause::SendNetTickFailed,
+                                        NodeDownReason::ConnectionClosed => CoreNodeDownCause::ConnectionClosed,
+                                    });
+                                    break;
+                                }
+                                erly_erldist::DistEvent::Tick
+                                | erly_erldist::DistEvent::FragmentFrame { .. } => {}
+                            }
+                        }
+                        if fatal_cause.is_none()
+                            && let Err(cause) = flush_outbound(&mut conn, &mut bridge, &mut core_peer, &wire_tx_bytes, &quic_stats)
+                        {
+                            fatal_cause = Some(cause);
+                        }
+                        if let Some(cause) = fatal_cause {
+                            exit_cause = Some(cause);
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        exit_cause = Some(CoreNodeDownCause::ConnectionClosed);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    closed.store(true, Ordering::Release);
+    wire_tx_bytes.store(0, Ordering::Release);
+    pending_cmd_bytes.store(0, Ordering::Release);
+    *quic_stats.write().unwrap_or_else(|e| e.into_inner()) = conn.stats();
+    let _ = time::timeout(Duration::from_millis(500), conn.close()).await;
+    let nd_reason = exit_cause.and_then(CoreNodeDownCause::to_node_down_reason);
+    let _ = core_peer.on_nodedown(&shared.dir, &shared.atoms, nd_reason);
+    shared.on_peer_task_exited(&peer_name, connection_id, visible, exit_cause);
+    if let Some(tx) = shutdown_done {
+        let _ = tx.send(());
+    }
+    resume_senders(true);
 }
 
 fn compute_tick_interval(net_ticktime: Duration, tick_intensity: u32) -> Duration {

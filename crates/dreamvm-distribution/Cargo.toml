@@ -5,10 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Plaintext and TLS Erlang distribution transport for DREAM nodes"
+description = "Plaintext, TLS, and multi-stream QUIC Erlang distribution wire engine for DREAM nodes"
 
 [features]
-default = []
+default = ["distribution", "dist-tls"]
+distribution = []
+dist-tls = ["distribution", "dep:erly-erldist-tls-tokio"]
+dist-quic = ["dist-tls", "dep:erly-erldist-quic"]
 
 [dependencies]
 dreamvm-core-actor = { path = "../dreamvm-core-actor", default-features = false, features = ["native-processes"] }
@@ -17,18 +20,14 @@ dreamvm-core-word = { workspace = true }
 erly-symbols = { workspace = true }
 erly-erldist = { workspace = true }
 erly-erldist-tokio = { workspace = true }
-erly-erldist-tls-tokio = { workspace = true }
+erly-erldist-tls-tokio = { workspace = true, optional = true }
+erly-erldist-quic = { workspace = true, optional = true }
 erly-epmd-tokio = { workspace = true }
-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
-x509-parser = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 erly-etf = { workspace = true }
-rcgen = { workspace = true }
 
 [lints]
 workspace = true
