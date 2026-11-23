@@ -632,7 +632,7 @@ mod tests {
         let src = r#"
 dreamvm_native::bif::bif_module!("dreamvm_liveview");
 
-#[dreamvm_bif_macro::bif(module = "math", name = "sin", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "math", name = "sin", arity = 1)]
 fn bif_sin() {}
 
 pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[

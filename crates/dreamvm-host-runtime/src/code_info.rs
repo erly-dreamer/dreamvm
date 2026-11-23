@@ -129,7 +129,7 @@ fn unpack_cur_mfa(packed: u64) -> Option<(u32, u32, u8)> {
 /// resource layouts, stale handles, and dangling imports.
 ///
 /// stability: experimental
-#[bif(module = "dreamvm", name = "code_info", arity = 0, cost = 4)]
+#[bif(module = "dreamvm", name = "code_info", arity = 0)]
 fn dreamvm_code_info_all<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
@@ -236,7 +236,7 @@ struct ResolvedLingeringSite {
 /// no loaded module or dev crate matches.
 ///
 /// stability: experimental
-#[bif(module = "dreamvm", name = "code_info", arity = 1, cost = 4)]
+#[bif(module = "dreamvm", name = "code_info", arity = 1)]
 fn dreamvm_code_info_one<'call>(
     call: &mut CompatNativeCall<'call>,
     args: CompatBifArgs<'call>,

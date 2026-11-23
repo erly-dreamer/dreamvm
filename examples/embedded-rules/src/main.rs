@@ -50,7 +50,7 @@ struct Quote {
 
 // This lexical helper runs at the BEAM call site. It does not own a process
 // context or wait for another BEAM call.
-#[bif(module = "order_rules", name = "service_fee", arity = 1, cost = 1)]
+#[bif(module = "order_rules", name = "service_fee", arity = 1)]
 fn service_fee<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     match args[0].as_small() {
         Some(net) if net >= 0 => BifRet::ok(BifVal::small(net / 10)),

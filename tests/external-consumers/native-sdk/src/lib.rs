@@ -214,8 +214,7 @@ pub fn classify_spawn_error(error: &SpawnError) -> &'static str {
 #[bif(
     module = "Elixir.NativeSdkConsumer.Nif",
     name = "echo",
-    arity = 1,
-    cost = 1
+    arity = 1
 )]
 fn echo<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])
@@ -224,8 +223,7 @@ fn echo<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call
 #[bif(
     module = "Elixir.NativeSdkConsumer.Nif",
     name = "increment",
-    arity = 1,
-    cost = 1
+    arity = 1
 )]
 fn increment<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
@@ -252,8 +250,7 @@ pub fn current_process_from_context(context: &AsyncCtx) -> Pid {
 #[bif(
     module = "Elixir.NativeSdkConsumer.Nif",
     name = "list_size",
-    arity = 1,
-    cost = "len(arg1)"
+    arity = 1
 )]
 fn list_size<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
@@ -272,8 +269,7 @@ fn list_size<'ctx, 'call, 'vm>(
 #[bif(
     module = "Elixir.NativeSdkConsumer.Nif",
     name = "byte_count",
-    arity = 1,
-    cost = 10
+    arity = 1
 )]
 fn byte_count<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
@@ -585,8 +581,7 @@ pub fn reply_from_detached_work(node: &Node, from: ReplyTo, value: Pong) -> Resu
 #[bif(
     module = "native_sdk_consumer",
     name = "detach_open_term",
-    arity = 1,
-    cost = 1
+    arity = 1
 )]
 fn detach_open_term<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])

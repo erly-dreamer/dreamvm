@@ -11,12 +11,7 @@ use crate::{WarningMapMode, backend, event};
 /// `dreamvm_internal:emit_log_event/1`: forwards an ETF-encoded log event.
 ///
 /// stability: internal
-#[bif(
-    module = "dreamvm_internal",
-    name = "emit_log_event",
-    arity = 1,
-    cost = 2
-)]
+#[bif(module = "dreamvm_internal", name = "emit_log_event", arity = 1)]
 fn emit_log_event<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],

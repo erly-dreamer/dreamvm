@@ -21,7 +21,7 @@ use crate::native_children::NativeChildHost;
 /// `dreamvm:blocking_pool_info/0`: thread-home permits in use and the pool ceiling.
 ///
 /// stability: experimental
-#[bif(module = "dreamvm", name = "blocking_pool_info", arity = 0, cost = 2)]
+#[bif(module = "dreamvm", name = "blocking_pool_info", arity = 0)]
 fn blocking_pool_info<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,

@@ -360,7 +360,7 @@ fn bool_atom<'call>(
 ///
 /// stability: experimental
 #[cfg(feature = "beam")]
-#[bif(module = "dreamvm", name = "compat_report", arity = 0, cost = 4)]
+#[bif(module = "dreamvm", name = "compat_report", arity = 0)]
 fn compat_report<'call>(
     call: &mut CompatNativeCall<'call>,
     _args: CompatBifArgs<'call>,
