@@ -7671,9 +7671,15 @@ impl CompletedRecords {
         self.done.get(&pid.0)
     }
 
-    /// Removes and returns `pid`'s record.
+    /// Removes and returns `pid`'s record once exited.
     pub fn take(&mut self, pid: RawWord) -> Option<CompletedActorRecord> {
         self.done.remove(&pid.0)
+    }
+
+    /// Stops watching `pid` and drops any completed record it already produced.
+    pub fn discard(&mut self, pid: RawWord) {
+        self.watched.remove(&pid.0);
+        self.done.remove(&pid.0);
     }
 
     pub fn clear(&mut self) {
@@ -9026,9 +9032,10 @@ impl SchedulerShard {
     ) -> bool {
         self.drain_spawns_and_signals();
 
-        let shard_stats = &self.dir.shards[self.sched_id as usize].stats;
+        let shard_dir = &self.dir.shards[self.sched_id as usize];
         let Some(slot_idx) = self.run_queue.pop_front() else {
-            shard_stats.idle();
+            shard_dir.set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
+            shard_dir.stats.idle();
             return false;
         };
         let prev_in_progress = self.in_progress_slot.replace(slot_idx);
@@ -9059,9 +9066,17 @@ impl SchedulerShard {
 
         let (pid, outcome, self_term, monitor_report) = {
             let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) else {
+                let _ = dreamvm_core_actor::kernel::msacc_turn::finish();
+                let shard_dir = &self.dir.shards[self.sched_id as usize];
+                shard_dir.set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
+                shard_dir.stats.finish_turn_dispatch(self.run_queue.len());
                 return false;
             };
             if actor.hot.status != ActorStatus::Runnable {
+                let _ = dreamvm_core_actor::kernel::msacc_turn::finish();
+                let shard_dir = &self.dir.shards[self.sched_id as usize];
+                shard_dir.set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
+                shard_dir.stats.finish_turn_dispatch(self.run_queue.len());
                 return false;
             }
             // A process bound to an offline scheduler waits for it, as on OTP; unbound
@@ -9075,6 +9090,10 @@ impl SchedulerShard {
                 && usize::from(self.sched_id) >= self.dir.online_schedulers()
             {
                 self.offline_bound.push(slot_idx);
+                let _ = dreamvm_core_actor::kernel::msacc_turn::finish();
+                let shard_dir = &self.dir.shards[self.sched_id as usize];
+                shard_dir.set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
+                shard_dir.stats.finish_turn_dispatch(self.run_queue.len());
                 return false;
             }
             let pid = actor.hot.pid;
@@ -9322,11 +9341,9 @@ impl SchedulerShard {
                 u32::try_from(actor.take_reductions_overdraft()).unwrap_or(u32::MAX),
             );
             actor.hot.total_reds = actor.hot.total_reds.saturating_add(consumed as u64);
-            self.dir.shards[self.sched_id as usize].stats.end_turn(
-                consumed,
-                self.run_queue.len(),
-                busy_since.map(|since| since.elapsed()),
-            );
+            self.dir.shards[self.sched_id as usize]
+                .stats
+                .record_turn_slice(consumed, busy_since.map(|since| since.elapsed()));
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
             if (actor.hot.gates & gate_bits::TRACE_CALLS) != 0
@@ -9448,6 +9465,9 @@ impl SchedulerShard {
                         actor.hot.status = ActorStatus::Runnable;
                     }
                     self.run_queue.push_back(slot_idx);
+                    let shard_dir = &self.dir.shards[self.sched_id as usize];
+                    shard_dir.set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
+                    shard_dir.stats.finish_turn_dispatch(self.run_queue.len());
                     return true;
                 }
 
@@ -9489,6 +9509,10 @@ impl SchedulerShard {
                             actor.hot.status = ActorStatus::Runnable;
                         }
                         self.run_queue.push_back(slot_idx);
+                        let shard_dir = &self.dir.shards[self.sched_id as usize];
+                        shard_dir
+                            .set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
+                        shard_dir.stats.finish_turn_dispatch(self.run_queue.len());
                         return true;
                     }
                 }
@@ -9676,6 +9700,9 @@ impl SchedulerShard {
                 }
             }
         }
+        let shard_dir = &self.dir.shards[self.sched_id as usize];
+        shard_dir.set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
+        shard_dir.stats.finish_turn_dispatch(self.run_queue.len());
         true
     }
 
@@ -10678,6 +10705,8 @@ impl SchedulerShard {
         self.expired_pids.clear();
         self.timer_wheel
             .advance_to(target_ms, &mut self.expired_pids);
+        self.dir.shards[self.sched_id as usize]
+            .set_timer_wheel_deadline_hint(self.timer_wheel.next_deadline_hint_ms);
         for i in 0..self.expired_pids.len() {
             let pid = self.expired_pids[i];
             if let Some(slot_idx) = self.local_index(pid)
@@ -10922,6 +10951,9 @@ impl SimCluster {
         let mod_atom = self.atoms.intern(mod_name);
         let fun_atom = self.atoms.intern(fun_name);
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        if let (Ok(arity), Some(slot)) = (u8::try_from(args.len()), self.dir.slot_for_pid(pid)) {
+            slot.set_initial_call(mod_atom, fun_atom, arity);
+        }
         self.watch_result(pid);
         let det_args = detached_list(args, &self.code_server);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
@@ -11098,6 +11130,11 @@ impl SimCluster {
     /// Removes and returns the exit record of a host-spawned process.
     pub fn take_completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
         self.results.lock().unwrap().take(pid)
+    }
+
+    /// Stops watching `pid` and discards any recorded exit record.
+    pub fn discard_completed_record(&self, pid: RawWord) {
+        self.results.lock().unwrap().discard(pid);
     }
 
     fn watch_result(&self, pid: RawWord) {
@@ -12096,6 +12133,8 @@ impl MultiSchedulerPool {
                         }
 
                         let wheel_min = shard.timer_wheel.earliest_active_deadline();
+                        dir_c.shards[i]
+                            .set_timer_wheel_deadline_hint(wheel_min.unwrap_or(u64::MAX));
                         let bif_min = dir_c.earliest_bif_timer_deadline();
                         let earliest = match (wheel_min, bif_min) {
                             (Some(a), Some(b)) => Some(a.min(b)),
@@ -12368,6 +12407,9 @@ impl MultiSchedulerPool {
         let mod_atom = self.atoms.intern(mod_name);
         let fun_atom = self.atoms.intern(fun_name);
         let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        if let (Ok(arity), Some(slot)) = (u8::try_from(args.len()), self.dir.slot_for_pid(pid)) {
+            slot.set_initial_call(mod_atom, fun_atom, arity);
+        }
         self.watch_result(pid);
         let det_args = detached_list(args, &self.code_server);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
@@ -12617,6 +12659,11 @@ impl MultiSchedulerPool {
     /// Removes and returns the exit record of a host-spawned process.
     pub fn take_completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
         self.results.lock().unwrap().take(pid)
+    }
+
+    /// Stops watching `pid` and discards any recorded exit record.
+    pub fn discard_completed_record(&self, pid: RawWord) {
+        self.results.lock().unwrap().discard(pid);
     }
 
     fn watch_result(&self, pid: RawWord) {

@@ -3413,11 +3413,25 @@ enum CoreProcessSpecKind {
 pub struct CoreProcessSpec {
     registered_name: Option<String>,
     initial_link: Option<RawWord>,
+    initial_call: Option<(&'static str, &'static str, u8)>,
     trap_exit: bool,
     kind: CoreProcessSpecKind,
 }
 
 impl CoreProcessSpec {
+    /// Overrides the `{Module, Function, Arity}` stamped onto `PidSlot::initial_call`
+    /// before the spawn request is published to the scheduler inbox.
+    #[must_use]
+    pub(crate) fn with_initial_call(
+        mut self,
+        module: &'static str,
+        function: &'static str,
+        arity: u8,
+    ) -> Self {
+        self.initial_call = Some((module, function, arity));
+        self
+    }
+
     /// Builds an `AsyncFutureHome` process specification (`HomeTag::RustAsync`).
     pub fn async_fn<F, Fut>(factory: F) -> Self
     where
@@ -3427,6 +3441,7 @@ impl CoreProcessSpec {
         Self {
             registered_name: None,
             initial_link: None,
+            initial_call: None,
             trap_exit: false,
             kind: CoreProcessSpecKind::Async(Box::new(move |ctx| {
                 Box::pin(async move {
@@ -3445,6 +3460,7 @@ impl CoreProcessSpec {
         Self {
             registered_name: None,
             initial_link: None,
+            initial_call: None,
             trap_exit: false,
             kind: CoreProcessSpecKind::Thread {
                 body: Box::new(move |ctx| {
@@ -3484,6 +3500,7 @@ impl CoreProcessSpec {
         Self {
             registered_name: None,
             initial_link: None,
+            initial_call: None,
             trap_exit: false,
             kind: CoreProcessSpecKind::Fiber(Box::new(move |inner| {
                 Box::new(CoreFiberAdapter {
@@ -3515,6 +3532,7 @@ impl CoreProcessSpec {
         Self {
             registered_name: None,
             initial_link: None,
+            initial_call: None,
             trap_exit: false,
             kind: CoreProcessSpecKind::Fiber(Box::new(move |inner| {
                 let coro = PinnedCoroutine::from_body(
@@ -3938,6 +3956,9 @@ impl CoreNode {
                 )
             }
         };
+        let (init_mod, init_fun, init_arity) = spec
+            .initial_call
+            .unwrap_or((init_mod, init_fun, init_arity));
         if let Some(slot) = dir.slot_for_pid(raw_pid) {
             slot.set_initial_call(
                 self.inner.atoms.intern(init_mod),
@@ -4358,16 +4379,6 @@ impl CoreNode {
             }
             CorePoolBackend::Native(_) => return Err(EvalError::Unavailable),
         };
-        if let (Ok(arity), Some(slot)) = (
-            u8::try_from(args.len()),
-            self.inner.dir.slot_for_pid(runner_pid),
-        ) {
-            slot.set_initial_call(
-                self.inner.atoms.intern(module),
-                self.inner.atoms.intern(function),
-                arity,
-            );
-        }
 
         let deadline = dreamvm_core_actor::instant_after(timeout);
         loop {
@@ -4403,13 +4414,34 @@ impl CoreNode {
                 return Err(self.inner.raised(class, &reason));
             }
             if self.inner.stopped.load(Ordering::Acquire) {
+                self.reap_killed_eval_runner(runner_pid);
                 return Err(EvalError::VmStopped);
             }
             if Instant::now() >= deadline {
                 let _ = self.exit_raw(runner_pid, "kill");
+                self.reap_killed_eval_runner(runner_pid);
                 return Err(EvalError::Timeout);
             }
             std::thread::sleep(Duration::from_micros(250));
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn reap_killed_eval_runner(&self, runner_pid: RawWord) {
+        let reap_deadline = Instant::now() + Duration::from_millis(50);
+        while self.inner.dir.is_alive(runner_pid)
+            && !self.inner.stopped.load(Ordering::Acquire)
+            && Instant::now() < reap_deadline
+        {
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        if let CorePoolBackend::Beam(mtx) = &self.inner.backend {
+            let guard = mtx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pool) = guard.as_ref() {
+                pool.discard_completed_record(runner_pid);
+            }
         }
     }
 
@@ -4449,14 +4481,16 @@ impl CoreNode {
                 .fold(0u64, u64::wrapping_add)
         };
         let has_active_work = || {
-            dir.shards
-                .iter()
-                .any(|s| s.stats.active_tasks() > 0 || s.has_pending_dirty_signals())
+            dir.shards.iter().any(|s| {
+                s.stats.active_tasks() > 0
+                    || s.has_pending_dirty_signals()
+                    || s.has_pending_spawns()
+            })
         };
         let start_reds = total_reds();
         let start_turns = total_turns();
         let mut idle_left = budget.max_idle;
-        let mut charged_timer: Option<u64> = None;
+        let mut paid_until_ms: Option<u64> = None;
 
         let runner_pid = match &self.inner.backend {
             CorePoolBackend::Beam(mtx) => {
@@ -4472,13 +4506,6 @@ impl CoreNode {
                 return Err(BoundedEvalError::Eval(EvalError::Unavailable));
             }
         };
-        if let (Ok(arity), Some(slot)) = (u8::try_from(args.len()), dir.slot_for_pid(runner_pid)) {
-            slot.set_initial_call(
-                self.inner.atoms.intern(module),
-                self.inner.atoms.intern(function),
-                arity,
-            );
-        }
 
         let spawned_at = Instant::now();
         loop {
@@ -4514,31 +4541,34 @@ impl CoreNode {
                 return Err(BoundedEvalError::Eval(self.inner.raised(class, &reason)));
             }
             if self.inner.stopped.load(Ordering::Acquire) {
+                self.reap_killed_eval_runner(runner_pid);
                 return Err(BoundedEvalError::Eval(EvalError::VmStopped));
             }
             let used = total_reds().saturating_sub(start_reds);
             if used > budget.max_reductions {
                 let _ = self.exit_raw(runner_pid, "kill");
+                self.reap_killed_eval_runner(runner_pid);
                 return Err(BoundedEvalError::ReductionLimit { used });
             }
             let started_running =
                 total_turns() > start_turns || spawned_at.elapsed() >= Duration::from_millis(5);
             if started_running && !has_active_work() {
-                if let Some(deadline) = dir.earliest_bif_timer_deadline() {
+                if let Some(deadline) = dir.earliest_timer_deadline() {
                     let now_ms = dir.current_clock_ms();
-                    let wait = Duration::from_millis(deadline.saturating_sub(now_ms));
-                    if charged_timer != Some(deadline) {
-                        let Some(rem) = idle_left.checked_sub(wait) else {
-                            let _ = self.exit_raw(runner_pid, "kill");
-                            return Err(BoundedEvalError::IdleLimit);
-                        };
-                        idle_left = rem;
-                        charged_timer = Some(deadline);
-                    }
+                    let unpaid_from = now_ms.max(paid_until_ms.unwrap_or(now_ms));
+                    let charge = Duration::from_millis(deadline.saturating_sub(unpaid_from));
+                    let Some(rem) = idle_left.checked_sub(charge) else {
+                        let _ = self.exit_raw(runner_pid, "kill");
+                        self.reap_killed_eval_runner(runner_pid);
+                        return Err(BoundedEvalError::IdleLimit);
+                    };
+                    idle_left = rem;
+                    paid_until_ms = Some(paid_until_ms.map_or(deadline, |p| p.max(deadline)));
                 } else {
                     let step = idle_left.min(IDLE_POLL);
                     if step.is_zero() {
                         let _ = self.exit_raw(runner_pid, "kill");
+                        self.reap_killed_eval_runner(runner_pid);
                         return Err(BoundedEvalError::IdleLimit);
                     }
                     let t0 = Instant::now();

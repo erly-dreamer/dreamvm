@@ -16,7 +16,20 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 const PROBE_ERL: &str = "\
 -module(sdk_bounded_ic_probe).
--export([add/2, my_ic/2, ic_of/1, unset_processes/0, spin/0, bare_wait/0, distant_bif_timer/0]).
+-export([
+    add/2,
+    my_ic/2,
+    ic_of/1,
+    unset_processes/0,
+    spin/0,
+    bare_wait/0,
+    distant_bif_timer/0,
+    distant_recv_timer/0,
+    short_recv_timer/0,
+    overlapping_timers/0,
+    spawn_bg_distant_bif_timer/0,
+    stop_bg/1
+]).
 add(A, B) -> A + B.
 my_ic(_A, _B) -> erlang:process_info(self(), initial_call).
 ic_of(P) -> erlang:process_info(P, initial_call).
@@ -32,6 +45,25 @@ bare_wait() -> receive never -> ok end.
 distant_bif_timer() ->
     _ = erlang:send_after(60000, self(), wake),
     receive wake -> ok end.
+distant_recv_timer() ->
+    receive never -> ok after 60000 -> timeout end.
+short_recv_timer() ->
+    receive never -> ok after 5 -> 99 end.
+overlapping_timers() ->
+    _ = erlang:send_after(20, self(), first),
+    _ = erlang:send_after(35, self(), second),
+    receive first ->
+        receive second -> 77 end
+    end.
+spawn_bg_distant_bif_timer() ->
+    Parent = self(),
+    Pid = erlang:spawn(fun() ->
+        Ref = erlang:send_after(30000, self(), wake),
+        Parent ! armed,
+        receive stop -> erlang:cancel_timer(Ref), ok end
+    end),
+    receive armed -> Pid end.
+stop_bg(P) -> P ! stop, ok.
 ";
 
 #[derive(Decode, Encode, Request)]
@@ -91,6 +123,16 @@ fn eval_bounded_enforces_reduction_and_idle_budgets() {
         matches!(looped, Err(BoundedEvalError::ReductionLimit { used }) if used > 40_000),
         "expected ReductionLimit, got {looped:?}"
     );
+    // Immediately after killing a runaway runner, its final slice must not bleed
+    // reductions into the next bounded evaluation.
+    let tiny_reds = EntryBudget {
+        max_reductions: 200,
+        max_idle: Duration::from_millis(200),
+    };
+    let clean_after_kill: i64 = node
+        .eval_bounded_blocking("sdk_bounded_ic_probe", "add", &[20_i64, 22_i64], tiny_reds)
+        .expect("killed runner reductions must not bleed into next eval_bounded");
+    assert_eq!(clean_after_kill, 42);
 
     let tight_idle = EntryBudget {
         max_reductions: 500_000,
@@ -123,7 +165,77 @@ fn eval_bounded_enforces_reduction_and_idle_budgets() {
         "distant BIF timer should fail without waiting 60s"
     );
 
+    let t1 = Instant::now();
+    let distant_recv: Result<Atom, BoundedEvalError> = node.eval_bounded_blocking(
+        "sdk_bounded_ic_probe",
+        "distant_recv_timer",
+        &[] as &[i64],
+        Duration::from_millis(15).pipe_idle(500_000),
+    );
+    assert!(
+        matches!(distant_recv, Err(BoundedEvalError::IdleLimit)),
+        "expected IdleLimit on distant receive-after timer, got {distant_recv:?}"
+    );
+    assert!(
+        t1.elapsed() < Duration::from_millis(500),
+        "distant receive-after timer should fail up front via shard timer_wheel hint"
+    );
+
+    // Overlapping timers (20ms and 35ms) span 35ms total; a 50ms budget must not
+    // multiply-charge the shared [0..20ms] window.
+    let overlap_budget = EntryBudget {
+        max_reductions: 500_000,
+        max_idle: Duration::from_millis(50),
+    };
+    let overlap_val: i64 = node
+        .eval_bounded_blocking(
+            "sdk_bounded_ic_probe",
+            "overlapping_timers",
+            &[] as &[i64],
+            overlap_budget,
+        )
+        .expect("overlapping timers charge incremental span");
+    assert_eq!(overlap_val, 77);
+
+    // A background 30s BIF timer must not starve a 5ms receive-after sleep.
+    let bg_pid: Pid = node
+        .eval_blocking(
+            "sdk_bounded_ic_probe",
+            "spawn_bg_distant_bif_timer",
+            &[] as &[i64],
+            TIMEOUT,
+        )
+        .expect("spawn_bg_distant_bif_timer");
+    let short_val: i64 = node
+        .eval_bounded_blocking(
+            "sdk_bounded_ic_probe",
+            "short_recv_timer",
+            &[] as &[i64],
+            EntryBudget {
+                max_reductions: 500_000,
+                max_idle: Duration::from_millis(100),
+            },
+        )
+        .expect("5ms receive-after succeeds despite background 30s BIF timer");
+    assert_eq!(short_val, 99);
+    let _: Atom = node
+        .eval_blocking("sdk_bounded_ic_probe", "stop_bg", &[bg_pid], TIMEOUT)
+        .expect("stop bg timer process");
+
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+trait PipeIdle {
+    fn pipe_idle(self, max_reductions: u64) -> EntryBudget;
+}
+
+impl PipeIdle for Duration {
+    fn pipe_idle(self, max_reductions: u64) -> EntryBudget {
+        EntryBudget {
+            max_reductions,
+            max_idle: self,
+        }
+    }
 }
 
 #[test]

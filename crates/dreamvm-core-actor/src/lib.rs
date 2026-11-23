@@ -350,6 +350,7 @@ pub struct LocalTimerWheel {
     buckets: Box<[TimerBucket; WHEEL_SLOTS]>,
     pub current_ms: u64,
     pub next_deadline_hint_ms: u64,
+    active_count: usize,
     /// The instant `current_ms` counts from on a real clock, read when a timer
     /// is armed; `None` for a virtual clock, which `current_ms` alone states.
     origin: Option<std::time::Instant>,
@@ -371,6 +372,7 @@ impl LocalTimerWheel {
             buckets,
             current_ms: now_ms,
             next_deadline_hint_ms: u64::MAX,
+            active_count: 0,
             origin: None,
         }
     }
@@ -412,6 +414,7 @@ impl LocalTimerWheel {
     /// Arms a timer that fires at wheel millisecond `deadline_ms`.
     #[inline(always)]
     pub fn schedule_at(&mut self, deadline_ms: u64, target_pid: u64) -> TimerToken {
+        self.active_count = self.active_count.saturating_add(1);
         // Branchless `cmov` update via Rust `1.88` `select_unpredictable`.
         self.next_deadline_hint_ms = select_unpredictable(
             deadline_ms < self.next_deadline_hint_ms,
@@ -458,16 +461,26 @@ impl LocalTimerWheel {
         let bucket = &mut self.buckets[slot & WHEEL_MASK];
         let entry = bucket.entries.get_mut(idx)?;
         if entry.active != 0 && entry.generation == generation {
+            let cancelled_deadline = entry.deadline_ms;
             entry.active = 0;
             entry.next_free = bucket.free_head;
             bucket.free_head = idx as u32;
-            Some(timeout::left(now, entry.deadline_ms))
+            self.active_count = self.active_count.saturating_sub(1);
+            if self.active_count == 0 {
+                self.next_deadline_hint_ms = u64::MAX;
+            } else if cancelled_deadline <= self.next_deadline_hint_ms {
+                self.next_deadline_hint_ms = self.earliest_active_deadline().unwrap_or(u64::MAX);
+            }
+            Some(timeout::left(now, cancelled_deadline))
         } else {
             None
         }
     }
 
     pub fn earliest_active_deadline(&self) -> Option<u64> {
+        if self.active_count == 0 {
+            return None;
+        }
         let mut best = u64::MAX;
         for bucket in self.buckets.iter() {
             for e in &bucket.entries {
@@ -500,15 +513,15 @@ impl LocalTimerWheel {
                     entry.active = 0;
                     entry.next_free = bucket.free_head;
                     bucket.free_head = idx as u32;
+                    self.active_count = self.active_count.saturating_sub(1);
                     expired_pids.push(RawWord(entry.target_pid));
                 }
             }
         }
         self.current_ms = target_ms;
-        // Only entries due by `target_ms` expired, so a hint past it is still the earliest
-        // deadline (or below it, when a cancelled entry was the earliest): rescan the wheel
-        // only when the earliest entry may have expired.
-        if self.next_deadline_hint_ms <= target_ms {
+        if self.active_count == 0 {
+            self.next_deadline_hint_ms = u64::MAX;
+        } else if self.next_deadline_hint_ms <= target_ms {
             self.next_deadline_hint_ms = self.earliest_active_deadline().unwrap_or(u64::MAX);
         }
     }

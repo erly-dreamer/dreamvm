@@ -1765,6 +1765,7 @@ pub struct SchedulerShardDir {
     /// Processes `process_flag(scheduler, N)` moves here. Posting one raises
     /// `has_spawns`, as control work does.
     immigrants: Mutex<Vec<crate::Actor>>,
+    next_timer_wheel_deadline_ms: AtomicU64,
     pub doorbell: SchedulerDoorbell,
     /// Counters `erlang:statistics/1` reads; only this shard's scheduler writes them.
     pub stats: ShardStatistics,
@@ -1874,18 +1875,15 @@ impl ShardStatistics {
         self.running.store(true, Ordering::Relaxed);
     }
 
-    /// Records a finished turn that consumed `reductions` and left `queued`
-    /// processes waiting; `busy` is its wall time while `scheduler_wall_time`
-    /// sampling is on. A turn [`msacc_turn`] armed adds its microstates.
+    /// Records a finished turn slice's reductions, turn count, and busy/msacc
+    /// time while keeping `running` raised until post-turn dispatch finishes.
     #[inline]
-    pub fn end_turn(&self, reductions: u32, queued: usize, busy: Option<Duration>) {
+    pub fn record_turn_slice(&self, reductions: u32, busy: Option<Duration>) {
         let total = self.reductions.load(Ordering::Relaxed);
         self.reductions
             .store(total.wrapping_add(u64::from(reductions)), Ordering::Relaxed);
         let turns = self.turns.load(Ordering::Relaxed);
         self.turns.store(turns.wrapping_add(1), Ordering::Relaxed);
-        self.queued.store(queued as u32, Ordering::Relaxed);
-        self.running.store(false, Ordering::Relaxed);
         if let Some(busy) = busy {
             add_ns(
                 &self.busy_ns,
@@ -1896,6 +1894,22 @@ impl ShardStatistics {
             add_ns(&self.msacc_gc_ns, gc);
             add_ns(&self.msacc_emulator_ns, busy - gc);
         }
+    }
+
+    /// Publishes `queued` after post-turn outcome/signal dispatch and clears `running`.
+    #[inline]
+    pub fn finish_turn_dispatch(&self, queued: usize) {
+        self.queued.store(queued as u32, Ordering::Release);
+        self.running.store(false, Ordering::Release);
+    }
+
+    /// Records a finished turn that consumed `reductions` and left `queued`
+    /// processes waiting; `busy` is its wall time while `scheduler_wall_time`
+    /// sampling is on. A turn [`msacc_turn`] armed adds its microstates.
+    #[inline]
+    pub fn end_turn(&self, reductions: u32, queued: usize, busy: Option<Duration>) {
+        self.record_turn_slice(reductions, busy);
+        self.finish_turn_dispatch(queued);
     }
 
     /// Records `elapsed` spent parked waiting for work.
@@ -2097,9 +2111,25 @@ impl SchedulerShardDir {
             code_events: Mutex::new(Vec::new()),
             control: Mutex::new(Vec::new()),
             immigrants: Mutex::new(Vec::new()),
+            next_timer_wheel_deadline_ms: AtomicU64::new(u64::MAX),
             doorbell: SchedulerDoorbell::new(),
             stats: ShardStatistics::default(),
         }
+    }
+
+    /// Publishes this shard's earliest `LocalTimerWheel` deadline (`u64::MAX` when none).
+    #[inline]
+    pub fn set_timer_wheel_deadline_hint(&self, deadline_ms: u64) {
+        self.next_timer_wheel_deadline_ms
+            .store(deadline_ms, Ordering::Release);
+    }
+
+    /// Earliest `LocalTimerWheel` deadline published by this shard, if any.
+    #[inline]
+    #[must_use]
+    pub fn timer_wheel_deadline_hint(&self) -> Option<u64> {
+        let d = self.next_timer_wheel_deadline_ms.load(Ordering::Acquire);
+        (d != u64::MAX).then_some(d)
     }
 
     #[inline]
@@ -3628,6 +3658,22 @@ impl PidSlotDirectory {
     pub fn earliest_bif_timer_deadline(&self) -> Option<u64> {
         let d = self.next_bif_timer_deadline_ms.load(Ordering::Acquire);
         (d != u64::MAX).then_some(d)
+    }
+
+    /// Earliest active timer deadline across per-shard `LocalTimerWheel`s and BIF timers.
+    #[inline]
+    pub fn earliest_timer_deadline(&self) -> Option<u64> {
+        let wheel_min = self
+            .shards
+            .iter()
+            .filter_map(SchedulerShardDir::timer_wheel_deadline_hint)
+            .min();
+        match (wheel_min, self.earliest_bif_timer_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     pub fn advance_bif_timers_to(&self, target_ms: u64) -> usize {

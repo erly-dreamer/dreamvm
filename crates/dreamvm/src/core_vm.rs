@@ -306,9 +306,9 @@ fn total_dir_turns(dir: &dreamvm_core_actor::PidSlotDirectory) -> u64 {
 }
 
 fn dir_has_active_work(dir: &dreamvm_core_actor::PidSlotDirectory) -> bool {
-    dir.shards
-        .iter()
-        .any(|s| s.stats.active_tasks() > 0 || s.has_pending_dirty_signals())
+    dir.shards.iter().any(|s| {
+        s.stats.active_tasks() > 0 || s.has_pending_dirty_signals() || s.has_pending_spawns()
+    })
 }
 
 enum CoreClusterBackend {
@@ -943,9 +943,7 @@ impl CoreVm {
 
     /// `erl_first_process_otp`: `erl_init:start/2` with `args`.
     fn spawn_init_process(&mut self, args: &[EtfTerm]) -> RawWord {
-        let pid = self.spawn_background_beam_mfa("erl_init", "start", args);
-        self.set_boot_initial_call(pid, "erl_init", "start", args.len());
-        pid
+        self.spawn_background_beam_mfa("erl_init", "start", args)
     }
 }
 
@@ -1032,27 +1030,13 @@ impl CoreVm {
         module: &str,
         priority: dreamvm_core_actor::ProcessPriority,
     ) -> RawWord {
-        let pid = match &mut self.cluster {
+        match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
                 sim.spawn_system_beam_mfa(module, "start", &[], priority)
             }
             CoreClusterBackend::Multi(pool) => {
                 pool.spawn_system_beam_mfa(module, "start", &[], priority)
             }
-        };
-        self.set_boot_initial_call(pid, module, "start", 0);
-        pid
-    }
-
-    /// The processes `erl_start` starts report the function they were started
-    /// with as their `initial_call`.
-    fn set_boot_initial_call(&self, pid: RawWord, module: &str, function: &str, arity: usize) {
-        if let (Ok(arity), Some(slot)) = (u8::try_from(arity), self.dir().slot_for_pid(pid)) {
-            slot.set_initial_call(
-                self.atoms.intern(module),
-                self.atoms.intern(function),
-                arity,
-            );
         }
     }
 
@@ -1112,12 +1096,10 @@ impl CoreVm {
             .iter()
             .map(|t| etf_to_detached(&self.atoms, &cs.global_literals(), t))
             .collect();
-        let pid = match &mut self.cluster {
+        match &mut self.cluster {
             CoreClusterBackend::Single(sim) => sim.spawn_beam_mfa(module, function, &det_args),
             CoreClusterBackend::Multi(pool) => pool.spawn_beam_mfa(module, function, &det_args),
-        };
-        self.set_boot_initial_call(pid, module, function, args.len());
-        pid
+        }
     }
 
     /// Spawns `module:function(args...)` on the multi-scheduler cluster and drives it
@@ -1141,7 +1123,6 @@ impl CoreVm {
             CoreClusterBackend::Single(sim) => {
                 sim.clear_halt_status();
                 let root_pid = sim.spawn_beam_mfa(module, function, &det_args);
-                self.set_boot_initial_call(root_pid, module, function, args.len());
                 if let CoreClusterBackend::Single(sim) = &mut self.cluster {
                     sim.set_target_actor(Some(root_pid));
                 }
@@ -1163,7 +1144,6 @@ impl CoreVm {
             CoreClusterBackend::Multi(pool) => {
                 pool.clear_halt_status();
                 let root_pid = pool.spawn_beam_mfa(module, function, &det_args);
-                self.set_boot_initial_call(root_pid, module, function, args.len());
                 let finished = if let CoreClusterBackend::Multi(pool) = &self.cluster {
                     if self.config.max_turns == usize::MAX {
                         loop {
@@ -1225,13 +1205,12 @@ impl CoreVm {
         let start_reds = total_dir_reductions(&self.dir);
         let start_turns = total_dir_turns(&self.dir);
         let mut idle_left = budget.max_idle;
-        let mut charged_timer: Option<u64> = None;
+        let mut paid_until_ms: Option<u64> = None;
 
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
                 sim.clear_halt_status();
                 let root_pid = sim.spawn_beam_mfa(module, function, &det_args);
-                self.set_boot_initial_call(root_pid, module, function, args.len());
                 let ets_reg = Arc::clone(&self.ets_registry);
                 let file_reg = Arc::clone(&self.file_registry);
                 let sock_reg = Arc::clone(&self.socket_registry);
@@ -1372,19 +1351,26 @@ impl CoreVm {
                                                                     } else {
                                                                         sim.virtual_ms
                                                                     };
-                                                                let wait =
+                                                                let unpaid_from = now_ms.max(
+                                                                    paid_until_ms.unwrap_or(now_ms),
+                                                                );
+                                                                let charge =
                                                                     std::time::Duration::from_millis(
-                                                                        deadline
-                                                                            .saturating_sub(now_ms),
+                                                                        deadline.saturating_sub(
+                                                                            unpaid_from,
+                                                                        ),
                                                                     );
-                                                                if charged_timer != Some(deadline) {
-                                                                    idle_left = idle_left
-                                                                        .checked_sub(wait)
-                                                                        .ok_or(
-                                                                            BoundedRunError::IdleLimit,
-                                                                        )?;
-                                                                    charged_timer = Some(deadline);
-                                                                }
+                                                                idle_left = idle_left
+                                                                    .checked_sub(charge)
+                                                                    .ok_or(
+                                                                        BoundedRunError::IdleLimit,
+                                                                    )?;
+                                                                paid_until_ms = Some(
+                                                                    paid_until_ms.map_or(
+                                                                        deadline,
+                                                                        |p| p.max(deadline),
+                                                                    ),
+                                                                );
                                                                 if sim.dir.is_real_time_clock() {
                                                                     if deadline > now_ms {
                                                                         let step_ms = deadline
@@ -1456,6 +1442,7 @@ impl CoreVm {
                         for shard in &mut sim.shards {
                             shard.drain_spawns_and_signals();
                         }
+                        sim.discard_completed_record(root_pid);
                     }
                     out
                 } else {
@@ -1473,7 +1460,6 @@ impl CoreVm {
             CoreClusterBackend::Multi(pool) => {
                 pool.clear_halt_status();
                 let root_pid = pool.spawn_beam_mfa(module, function, &det_args);
-                self.set_boot_initial_call(root_pid, module, function, args.len());
                 let spawned_at = std::time::Instant::now();
                 let res = loop {
                     let (done, halt_opt) = match &self.cluster {
@@ -1493,62 +1479,30 @@ impl CoreVm {
                     }
                     let used = total_dir_reductions(&self.dir).saturating_sub(start_reds);
                     if used > budget.max_reductions {
-                        let _ = self.dir.send_signal(
-                            root_pid,
-                            dreamvm_core_actor::SignalEnvelope::Exit {
-                                from: RawWord::nil(),
-                                reason: DetachedTerm::immediate(RawWord::atom(
-                                    self.atoms.intern("kill"),
-                                )),
-                                linked: false,
-                                direct_kill: true,
-                                seq_token: None,
-                            },
-                        );
+                        self.kill_and_reap_multi_runner(root_pid);
                         break Err(BoundedRunError::ReductionLimit { used });
                     }
                     let started_running = total_dir_turns(&self.dir) > start_turns
                         || spawned_at.elapsed() >= std::time::Duration::from_millis(5);
                     if started_running && !dir_has_active_work(&self.dir) {
-                        if let Some(deadline) = self.dir.earliest_bif_timer_deadline() {
+                        if let Some(deadline) = self.dir.earliest_timer_deadline() {
                             let now_ms = self.dir.current_clock_ms();
-                            let wait =
-                                std::time::Duration::from_millis(deadline.saturating_sub(now_ms));
-                            if charged_timer != Some(deadline) {
-                                if let Some(rem) = idle_left.checked_sub(wait) {
-                                    idle_left = rem;
-                                    charged_timer = Some(deadline);
-                                } else {
-                                    let _ = self.dir.send_signal(
-                                        root_pid,
-                                        dreamvm_core_actor::SignalEnvelope::Exit {
-                                            from: RawWord::nil(),
-                                            reason: DetachedTerm::immediate(RawWord::atom(
-                                                self.atoms.intern("kill"),
-                                            )),
-                                            linked: false,
-                                            direct_kill: true,
-                                            seq_token: None,
-                                        },
-                                    );
-                                    break Err(BoundedRunError::IdleLimit);
-                                }
+                            let unpaid_from = now_ms.max(paid_until_ms.unwrap_or(now_ms));
+                            let charge = std::time::Duration::from_millis(
+                                deadline.saturating_sub(unpaid_from),
+                            );
+                            if let Some(rem) = idle_left.checked_sub(charge) {
+                                idle_left = rem;
+                                paid_until_ms =
+                                    Some(paid_until_ms.map_or(deadline, |p| p.max(deadline)));
+                            } else {
+                                self.kill_and_reap_multi_runner(root_pid);
+                                break Err(BoundedRunError::IdleLimit);
                             }
                         } else {
                             let step = idle_left.min(BOUNDED_IDLE_POLL);
                             if step.is_zero() {
-                                let _ = self.dir.send_signal(
-                                    root_pid,
-                                    dreamvm_core_actor::SignalEnvelope::Exit {
-                                        from: RawWord::nil(),
-                                        reason: DetachedTerm::immediate(RawWord::atom(
-                                            self.atoms.intern("kill"),
-                                        )),
-                                        linked: false,
-                                        direct_kill: true,
-                                        seq_token: None,
-                                    },
-                                );
+                                self.kill_and_reap_multi_runner(root_pid);
                                 break Err(BoundedRunError::IdleLimit);
                             }
                             let t0 = std::time::Instant::now();
@@ -1561,10 +1515,35 @@ impl CoreVm {
                 };
                 self.drain_resource_finalizers();
                 match res? {
-                    Some(status) => Ok(CoreExecOutcome::Halted(status)),
+                    Some(status) => {
+                        if let CoreClusterBackend::Multi(pool) = &self.cluster {
+                            pool.discard_completed_record(root_pid);
+                        }
+                        Ok(CoreExecOutcome::Halted(status))
+                    }
                     None => Ok(self.project_completed_actor(root_pid)),
                 }
             }
+        }
+    }
+
+    fn kill_and_reap_multi_runner(&self, root_pid: RawWord) {
+        let _ = self.dir.send_signal(
+            root_pid,
+            dreamvm_core_actor::SignalEnvelope::Exit {
+                from: RawWord::nil(),
+                reason: DetachedTerm::immediate(RawWord::atom(self.atoms.intern("kill"))),
+                linked: false,
+                direct_kill: true,
+                seq_token: None,
+            },
+        );
+        let reap_deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        while self.dir.is_alive(root_pid) && std::time::Instant::now() < reap_deadline {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        if let CoreClusterBackend::Multi(pool) = &self.cluster {
+            pool.discard_completed_record(root_pid);
         }
     }
 
@@ -1772,8 +1751,8 @@ impl CoreVm {
 
     fn project_completed_actor(&self, pid: RawWord) -> CoreExecOutcome {
         let rec_opt = match &self.cluster {
-            CoreClusterBackend::Single(sim) => sim.completed_record(pid),
-            CoreClusterBackend::Multi(pool) => pool.completed_record(pid),
+            CoreClusterBackend::Single(sim) => sim.take_completed_record(pid),
+            CoreClusterBackend::Multi(pool) => pool.take_completed_record(pid),
         };
         let Some(rec) = rec_opt else {
             return CoreExecOutcome::Exception {
@@ -4236,5 +4215,43 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
             .run_scheduled_etf_bounded("bounded_vm_probe", "short_timer", &[], roomy)
             .expect("short timer fits in roomy idle budget");
         assert_eq!(short, CoreExecOutcome::Value(EtfTerm::SmallInteger(7)));
+
+        let mut mt_vm = CoreVm::with_config(CoreVmConfig {
+            multi_threaded: true,
+            schedulers: 2,
+            ..CoreVmConfig::default()
+        });
+        mt_vm
+            .load_file(dir.path().join("bounded_vm_probe.beam"))
+            .expect("load bounded_vm_probe into multi-scheduler CoreVm");
+        let mt_spin = mt_vm.run_scheduled_etf_bounded("bounded_vm_probe", "spin", &[], tight_reds);
+        assert!(
+            matches!(mt_spin, Err(BoundedRunError::ReductionLimit { used }) if used > 20_000),
+            "expected Multi ReductionLimit, got {mt_spin:?}"
+        );
+        let mt_clean = mt_vm
+            .run_scheduled_etf_bounded(
+                "bounded_vm_probe",
+                "sum",
+                &[EtfTerm::SmallInteger(5)],
+                EntryBudget {
+                    max_reductions: 200,
+                    max_idle: std::time::Duration::from_millis(100),
+                },
+            )
+            .expect("killed Multi runner must not bleed reductions into next bounded run");
+        assert_eq!(mt_clean, CoreExecOutcome::Value(EtfTerm::SmallInteger(15)));
+
+        let mt_t0 = std::time::Instant::now();
+        let mt_distant =
+            mt_vm.run_scheduled_etf_bounded("bounded_vm_probe", "distant_timer", &[], tight_idle);
+        assert!(
+            matches!(mt_distant, Err(BoundedRunError::IdleLimit)),
+            "expected Multi IdleLimit on distant receive-after timer, got {mt_distant:?}"
+        );
+        assert!(
+            mt_t0.elapsed() < std::time::Duration::from_millis(500),
+            "Multi distant timer should fail without sleeping via shard timer_wheel hint"
+        );
     }
 }

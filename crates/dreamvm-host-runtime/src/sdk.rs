@@ -450,8 +450,11 @@ pub enum EvalError {
 ///
 /// - `max_reductions` bounds cumulative VM reductions while the evaluation runs,
 ///   checked between scheduler turns.
-/// - `max_idle` bounds time spent with nothing runnable. Runnable processes
-///   never consume the idle budget, so host load does not exhaust it.
+/// - `max_idle` bounds time spent with nothing runnable. Each VM timer wait is
+///   charged up front from its deadline before sleeping, so a timer further away
+///   than what remains ends the evaluation immediately without sleeping.
+///   Runnable processes never consume the idle budget, so host load does not
+///   exhaust it.
 /// - Neither limit interrupts native code that does not yield, and neither
 ///   bounds memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6201,6 +6204,7 @@ impl Node {
         }
 
         let (core_spec, _, _) = proc_spec.into_core_spec(self.clone(), InitGate::noop());
+        let core_spec = core_spec.with_initial_call("dreamvm_native", "supervisor", 0);
         let core_handle = self.core.spawn_process(core_spec).map_err(|e| match e {
             CoreSpawnError::VmStopped => SpecError::VmStopped,
             CoreSpawnError::NameRegistrationFailed(n) => SpecError::NameRegistrationFailed(n),
@@ -6210,13 +6214,6 @@ impl Node {
             }
         })?;
         let sup_raw_pid = core_handle.raw_pid();
-        if let Some(slot) = self.core.inner.dir.slot_for_pid(sup_raw_pid) {
-            slot.set_initial_call(
-                self.core.inner.atoms.intern("dreamvm_native"),
-                self.core.inner.atoms.intern("supervisor"),
-                0,
-            );
-        }
 
         match wait.recv(&startup_rx, None) {
             Ok(Ok(())) => {
