@@ -52,7 +52,7 @@ pub trait NifResource: Send + Sync + 'static {
     fn invoke_auto_owner_down(
         &self,
         _ctx: &mut crate::core_resource::OwnerDownCtx<'_>,
-        _owner: crate::core_resource::CorePid,
+        _owner: erly_symbols::Pid,
     ) {
     }
 

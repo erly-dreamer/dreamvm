@@ -651,10 +651,8 @@ already-closed resource is a no-op. Hook dispatch catches panics. `Drop` may run
 on any thread; owner-visible scheduler work belongs in `OnOwnerDown`, and both
 paths must tolerate being followed by the other.
 
-`OnOwnerDown` receives the VM-bound `dreamvm_term::Pid` used by DREAM's native
-SDK. Keeping that wrapper intact preserves which VM granted the authority;
-code that only needs a wire/storage value can project the canonical pid
-explicitly with `Pid::to_erly`.
+`OnOwnerDown` receives the canonical `erly_symbols::Pid` of the exiting owner,
+stamped with the owning VM's node name and creation.
 
 `ResourceOwner::current` succeeds only while a BEAM process is running with its
 VM context installed. Missing process context, a process that exits after
@@ -1050,58 +1048,20 @@ revocation, and transfers between VM registries.
 
 The `cfg(loom)` test binaries model the shared concurrency seams:
 
-- `loom_socket_delivery`
-- `loom_cross_sched_inbox`
-- `loom_owner_grant`
-- `loom_demand_cell`
 - `loom_pid_directory_reclamation`
 - `loom_run_transfer_lease`
-- `loom_introspect_reply`
 
 Run them separately because loom substitutes synchronization primitives:
 
 ```bash
 cargo test -p dreamvm-resources
-RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_socket_delivery
-RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_cross_sched_inbox
-RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_owner_grant
-RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_owner_grant_runtime
-RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_demand_cell
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_pid_directory_reclamation
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_run_transfer_lease
-RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_introspect_reply
 ```
 
 The process-ingress arrival model lives in `dreamvm-process` as
 `loom_current_routing_wake`, exercising production `ArrivalIngress` staged
 message commit, drain, and wake claims directly.
-
-`loom_owner_grant` is the bounded resources-side model for the selected
-shadow-only balancing reservation protocol. It uses the real Loom-backed
-cross-scheduler channel and treats notifications only as poll prompts. It
-covers producer publication and drain-before-park, competing source owners,
-destination cancellation after an offer, source eligibility loss after
-acceptance, source and destination close, stale grant notification, and
-terminal generation exhaustion. The model's record-location mutex serializes
-entry into and drain from the channel-owned grant; production remains
-local-only until a concrete run-lease or transfer-lease mapping can adopt the
-protocol. The named Loom model is the bounded proof; it does not establish production
-movement or measured performance.
-
-`loom_demand_cell` model-checks the shared, packed 64-bit `DemandCell` proof
-surface for the next owner-grant integration slice. It imports the real
-transition code, not a reduced mirror. The raw state machine is compiled only
-for standard unit tests and `cfg(loom)`. Ordinary builds cannot name it until
-the later move-only source, grant, and cleanup authorities control its
-transitions. The cell has four phase bits, ten source-home bits, and 50
-non-wrapping generation bits. A one-scheduler VM installs neither the table nor
-its advisory hint. `target_has_atomic = "64"` establishes target support for
-the operations, not that they are lock-free; production adoption must prove
-that property on each supported target. The word itself publishes no pointer
-or payload, so all of its operations are relaxed. Queue, channel, and lifecycle
-owners retain their own happens-before edges. The 128-byte-aligned cell
-contains a coalescing hint that only prompts bounded source polling and never
-authorizes a grant.
 
 `loom_pid_directory_reclamation` is the bounded resources-side model for the
 selected shadow-only PID-directory and resident-layout lifetime protocol. It

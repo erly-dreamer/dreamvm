@@ -5799,6 +5799,7 @@ impl CoreVm {
         let signal_traps = ProcessSignalTraps::default();
         let nodes = Arc::new(NodeIdentityTable::new());
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
+        owners.set_node_identity(node_atom.clone(), config.creation);
         let env_store = Arc::new(config.env_store);
         let thread_pool = ThreadTierPool::new(config.max_threads);
         let wake_queue = FiberWakeQueue::new();
@@ -6313,6 +6314,7 @@ impl CoreVm {
         let nodes = Arc::new(NodeIdentityTable::new());
         let resources = Arc::new(SharedColdResourceTable::new());
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
+        owners.set_node_identity(node_atom.clone(), config.creation);
         let env_store = Arc::new(config.env_store);
         let thread_pool = ThreadTierPool::new(config.max_threads);
         let wake_queue = FiberWakeQueue::new();
@@ -6404,6 +6406,8 @@ impl CoreVm {
             node_atom.clone(),
             Arc::clone(&creation_cell),
         );
+        let owners = Arc::new(CoreResourceOwnerRegistry::new());
+        owners.set_node_identity(node_atom.clone(), vm.creation);
         let inner = Arc::new(CoreNodeInner {
             node_atom,
             node_name_obj,
@@ -6412,7 +6416,7 @@ impl CoreVm {
             nodes: vm.nodes,
             dir: vm.dir,
             resources: Arc::new(vm.resources),
-            owners: Arc::new(CoreResourceOwnerRegistry::new()),
+            owners,
             env_store: Arc::new(config.env_store),
             thread_pool: ThreadTierPool::new(config.max_threads),
             thread_acquire_timeout: config.thread_acquire_timeout,
@@ -6480,6 +6484,7 @@ impl CoreVm {
     pub fn adopt_creation(&self, creation: u32) {
         let inner = &self.node.inner;
         inner.creation_cell.store(creation, Ordering::Release);
+        inner.owners.set_creation(creation);
         if let Some(cs) = &inner.code_server {
             cs.set_local_vm_identity(dreamvm_core_heap::etf_wire::VmIdentity::new(
                 &inner.atoms,
@@ -6511,6 +6516,7 @@ impl CoreVm {
                 Arc::clone(&inner.dir),
                 code.clone(),
                 Arc::clone(&inner.creation_cell),
+                Arc::clone(&inner.owners),
             ),
             local_fun_resolver: crate::distribution::local_fun_resolver(code.clone()),
             literal_resolver: crate::distribution::literal_resolver(code.clone()),

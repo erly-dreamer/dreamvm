@@ -31,7 +31,7 @@ use dreamvm_host_runtime::errors::CallError;
 use dreamvm_nif::{BeamDecode, BeamEncode};
 use dreamvm_resources::NifResource;
 use dreamvm_resources::core_resource::{CoreOnOwnerDown, CorePid, CoreResource};
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Pid};
 
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::core_host::{
@@ -67,7 +67,7 @@ impl NifResource for TrackedOwnerHandle {
 }
 
 impl CoreOnOwnerDown for TrackedOwnerHandle {
-    fn on_owner_down(&self, _owner: CorePid) {
+    fn on_owner_down(&self, _owner: Pid) {
         self.hits.fetch_add(1, Ordering::AcqRel);
     }
 }

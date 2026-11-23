@@ -11,6 +11,7 @@ description = "Erlang external term format encoding and decoding for DREAM terms
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
 erly-etf = { workspace = true }
+erly-term-hash = { workspace = true }
 flate2 = { workspace = true }
 
 [dev-dependencies]

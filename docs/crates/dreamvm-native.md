@@ -118,7 +118,8 @@ home:
   `BifErr`, `CoreBifEnv`, and `register_nif_interception!`.
 - `imports`: `#[beam_module]`, `ImportError`, `ProcessImport`.
 - `resources`: `Resource` (handle type and derive), `#[resource]`, `NifResource`,
-  `OnOwnerDown` and the `CorePid` it receives, `ResourceOwner`, and their errors.
+  `OnOwnerDown` (receiving canonical `Pid`), `OwnerDownCtx`, `ExitReasonView`,
+  `ResourceOwner`, and their errors.
 - `dev`: `take_or_bind_listener`, `ResourceReloadAction`, and
   `ServiceReloadAction` (plus `Service` derive in `process` and
   `VmConfig::enable_dev_reload` in `embed`).

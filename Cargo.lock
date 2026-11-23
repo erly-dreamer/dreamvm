@@ -1679,6 +1679,7 @@ dependencies = [
  "dreamvm-test-toolchain",
  "erly-etf",
  "erly-symbols",
+ "erly-term-hash",
  "flate2",
 ]
 
@@ -1902,7 +1903,6 @@ name = "dreamvm-port"
 version = "0.1.0-dev"
 dependencies = [
  "command-fds",
- "dreamvm-bif-erlang",
  "dreamvm-bif-inet",
  "dreamvm-core-actor",
  "dreamvm-core-code",
@@ -1911,6 +1911,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-resources",
  "dreamvm-test-toolchain",
+ "erly-packet",
  "libc",
  "rustix",
 ]
@@ -2382,6 +2383,13 @@ version = "0.1.0"
 dependencies = [
  "erly-erldist",
  "erly-etf",
+ "erly-symbols",
+]
+
+[[package]]
+name = "erly-packet"
+version = "0.1.0"
+dependencies = [
  "erly-symbols",
 ]
 

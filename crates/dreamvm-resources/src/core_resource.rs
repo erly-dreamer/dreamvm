@@ -310,7 +310,7 @@ impl<'a> ExitReasonView<'a> {
 
 /// Execution context passed to 4-argument `#[resource(on_owner_down = ...)]` hooks.
 pub struct OwnerDownCtx<'a> {
-    owner: CorePid,
+    owner: ErlyPid,
     reason: ExitReasonView<'a>,
     deregistered_fds: usize,
 }
@@ -318,7 +318,7 @@ pub struct OwnerDownCtx<'a> {
 impl<'a> OwnerDownCtx<'a> {
     /// Construct a context for `owner` exiting with `reason`.
     #[must_use]
-    pub const fn new(owner: CorePid, reason: ExitReasonView<'a>) -> Self {
+    pub const fn new(owner: ErlyPid, reason: ExitReasonView<'a>) -> Self {
         Self {
             owner,
             reason,
@@ -326,11 +326,11 @@ impl<'a> OwnerDownCtx<'a> {
         }
     }
 
-    /// Return the exiting owner's [`CorePid`].
+    /// Return the exiting owner's canonical [`Pid`](erly_symbols::Pid).
     #[inline]
     #[must_use]
-    pub const fn owner(&self) -> CorePid {
-        self.owner
+    pub fn owner(&self) -> ErlyPid {
+        self.owner.clone()
     }
 
     /// Return the exiting owner's [`ExitReasonView`].
@@ -354,10 +354,10 @@ impl<'a> OwnerDownCtx<'a> {
 }
 
 /// Adapter trait allowing `#[resource(on_owner_down = path)]` to accept `fn(&Self)`,
-/// `fn(&Self, CorePid)`, or `fn(&Self, &mut OwnerDownCtx<'_>, Pid, ExitReasonView<'_>)`.
+/// `fn(&Self, Pid)`, or `fn(&Self, &mut OwnerDownCtx<'_>, Pid, ExitReasonView<'_>)`.
 pub trait IntoOwnerDownHook<T: ?Sized, Marker> {
     /// Invoke the owner-down hook on `value`.
-    fn call_owner_down(&self, value: &T, ctx: &mut OwnerDownCtx<'_>, owner: CorePid);
+    fn call_owner_down(&self, value: &T, ctx: &mut OwnerDownCtx<'_>, owner: ErlyPid);
 }
 
 #[doc(hidden)]
@@ -368,13 +368,13 @@ pub struct HookArity1;
 pub struct HookArity3;
 
 impl<T: ?Sized, F: Fn(&T)> IntoOwnerDownHook<T, HookArity0> for F {
-    fn call_owner_down(&self, value: &T, _ctx: &mut OwnerDownCtx<'_>, _owner: CorePid) {
+    fn call_owner_down(&self, value: &T, _ctx: &mut OwnerDownCtx<'_>, _owner: ErlyPid) {
         (self)(value);
     }
 }
 
-impl<T: ?Sized, F: Fn(&T, CorePid)> IntoOwnerDownHook<T, HookArity1> for F {
-    fn call_owner_down(&self, value: &T, _ctx: &mut OwnerDownCtx<'_>, owner: CorePid) {
+impl<T: ?Sized, F: Fn(&T, ErlyPid)> IntoOwnerDownHook<T, HookArity1> for F {
+    fn call_owner_down(&self, value: &T, _ctx: &mut OwnerDownCtx<'_>, owner: ErlyPid) {
         (self)(value, owner);
     }
 }
@@ -383,12 +383,9 @@ impl<T: ?Sized, F> IntoOwnerDownHook<T, HookArity3> for F
 where
     F: for<'a, 'b> Fn(&T, &'a mut OwnerDownCtx<'b>, ErlyPid, ExitReasonView<'b>),
 {
-    fn call_owner_down(&self, value: &T, ctx: &mut OwnerDownCtx<'_>, owner: CorePid) {
-        let node =
-            NodeName::from_atom(erly_symbols::Atom::known("nonode@nohost")).expect("valid node");
-        let erly_pid = owner.to_erly_pid(node, 0);
+    fn call_owner_down(&self, value: &T, ctx: &mut OwnerDownCtx<'_>, owner: ErlyPid) {
         let reason = ctx.reason();
-        (self)(value, ctx, erly_pid, reason);
+        (self)(value, ctx, owner, reason);
     }
 }
 
@@ -398,7 +395,7 @@ pub fn dispatch_owner_down_hook<T: ?Sized, Marker, H: IntoOwnerDownHook<T, Marke
     hook: H,
     value: &T,
     ctx: &mut OwnerDownCtx<'_>,
-    owner: CorePid,
+    owner: ErlyPid,
 ) {
     hook.call_owner_down(value, ctx, owner);
 }
@@ -410,10 +407,10 @@ pub trait CoreOnOwnerDown: NifResource {
     ///
     /// Invoked at most once per registration inside [`CaughtDispatch`] +
     /// `catch_unwind`. Panics are contained and never abort the exit sweep.
-    fn on_owner_down(&self, owner: CorePid);
+    fn on_owner_down(&self, owner: ErlyPid);
 
     /// Context-carrying entry point invoked by the owner registry; defaults to [`Self::on_owner_down`].
-    fn on_owner_down_with_ctx(&self, _ctx: &mut OwnerDownCtx<'_>, owner: CorePid) {
+    fn on_owner_down_with_ctx(&self, _ctx: &mut OwnerDownCtx<'_>, owner: ErlyPid) {
         self.on_owner_down(owner);
     }
 }
@@ -421,7 +418,7 @@ pub trait CoreOnOwnerDown: NifResource {
 trait ErasedCoreOwnerDownHook: Send + Sync {
     fn resource_label(&self) -> &'static str;
     fn is_live_open(&self) -> bool;
-    fn fire_owner_down(&self, owner: CorePid, reason: Option<&str>);
+    fn fire_owner_down(&self, owner: ErlyPid, reason: Option<&str>);
 }
 
 #[derive(Default)]
@@ -438,6 +435,8 @@ struct CoreOwnerLease {
 pub struct CoreResourceOwnerRegistry {
     domain: CoreVmDomainId,
     stopped: AtomicBool,
+    has_custom_node: AtomicBool,
+    node_identity: RwLock<(erly_symbols::Atom, u32)>,
     buckets: Mutex<HashMap<RawWord, OwnerProcessBucket>>,
     leases: Mutex<HashMap<RawWord, Arc<CoreOwnerLease>>>,
 }
@@ -455,9 +454,57 @@ impl CoreResourceOwnerRegistry {
         Self {
             domain: CoreVmDomainId::next(),
             stopped: AtomicBool::new(false),
+            has_custom_node: AtomicBool::new(false),
+            node_identity: RwLock::new((erly_symbols::Atom::from_static("nonode@nohost"), 0)),
             buckets: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Update the VM's canonical node atom and creation stamped on [`Pid`](erly_symbols::Pid)
+    /// values delivered to [`CoreOnOwnerDown::on_owner_down`].
+    pub fn set_node_identity(&self, node: erly_symbols::Atom, creation: u32) {
+        let is_default = node.as_str() == "nonode@nohost" && creation == 0;
+        *self
+            .node_identity
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (node, creation);
+        self.has_custom_node.store(!is_default, Ordering::Release);
+    }
+
+    /// Update the VM's incarnation creation while preserving the configured node atom.
+    pub fn set_creation(&self, creation: u32) {
+        let mut guard = self
+            .node_identity
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.1 = creation;
+        let is_default = guard.0.as_str() == "nonode@nohost" && creation == 0;
+        self.has_custom_node.store(!is_default, Ordering::Release);
+    }
+
+    #[inline]
+    fn resolve_erly_pid(&self, owner: CorePid) -> ErlyPid {
+        let parts = owner.parts();
+        if !self.has_custom_node.load(Ordering::Acquire) {
+            return ErlyPid::new(
+                erly_symbols::Atom::from_static("nonode@nohost"),
+                parts.local_id(),
+                u32::from(parts.generation()),
+                0,
+            );
+        }
+        let (node, creation) = self
+            .node_identity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        ErlyPid::new(
+            node,
+            parts.local_id(),
+            u32::from(parts.generation()),
+            creation,
+        )
     }
 
     /// Return this registry's VM domain identifier.
@@ -545,12 +592,17 @@ impl CoreResourceOwnerRegistry {
                 })
                 .unwrap_or_default()
         };
+        if hooks.is_empty() {
+            return 0;
+        }
+        let erly_owner = self.resolve_erly_pid(owner);
         let mut fired = 0usize;
         for hook in hooks {
             fired += 1;
+            let pid_clone = erly_owner.clone();
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 let _caught = CaughtDispatch::new();
-                hook.fire_owner_down(owner, reason);
+                hook.fire_owner_down(pid_clone, reason);
             }));
         }
         fired
@@ -909,7 +961,7 @@ impl<T: NifResource> ErasedCoreOwnerDownHook for AutoNifOwnerHook<T> {
         self.0.upgrade().is_some_and(|inner| !inner.is_closed())
     }
 
-    fn fire_owner_down(&self, owner: CorePid, reason: Option<&str>) {
+    fn fire_owner_down(&self, owner: ErlyPid, reason: Option<&str>) {
         if !T::HAS_OWNER_DOWN {
             return;
         }
@@ -927,7 +979,7 @@ impl<T: NifResource> ErasedCoreOwnerDownHook for AutoNifOwnerHook<T> {
         if let Some(value) = guard.as_ref() {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 let _caught = CaughtDispatch::new();
-                let mut ctx = OwnerDownCtx::new(owner, ExitReasonView::new(reason));
+                let mut ctx = OwnerDownCtx::new(owner.clone(), ExitReasonView::new(reason));
                 value.invoke_auto_owner_down(&mut ctx, owner);
             }));
         }
@@ -945,7 +997,7 @@ impl<T: CoreOnOwnerDown> ErasedCoreOwnerDownHook for ExplicitOwnerHook<T> {
         self.0.upgrade().is_some_and(|inner| !inner.is_closed())
     }
 
-    fn fire_owner_down(&self, owner: CorePid, reason: Option<&str>) {
+    fn fire_owner_down(&self, owner: ErlyPid, reason: Option<&str>) {
         let Some(inner) = self.0.upgrade() else {
             return;
         };
@@ -958,7 +1010,7 @@ impl<T: CoreOnOwnerDown> ErasedCoreOwnerDownHook for ExplicitOwnerHook<T> {
         if let Some(value) = guard.as_ref() {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 let _caught = CaughtDispatch::new();
-                let mut ctx = OwnerDownCtx::new(owner, ExitReasonView::new(reason));
+                let mut ctx = OwnerDownCtx::new(owner.clone(), ExitReasonView::new(reason));
                 value.on_owner_down_with_ctx(&mut ctx, owner);
             }));
         }
@@ -1912,7 +1964,7 @@ mod tests {
     }
 
     impl CoreOnOwnerDown for Probe {
-        fn on_owner_down(&self, _owner: CorePid) {}
+        fn on_owner_down(&self, _owner: ErlyPid) {}
     }
 
     fn tracked(registry: &CoreResourceOwnerRegistry) -> (usize, usize) {

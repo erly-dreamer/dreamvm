@@ -7,9 +7,9 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dreamvm_bif_erlang::decode_packet::{Options, PacketType, PacketValue, parse_packet};
 use dreamvm_core_actor::io_port_driver::PortConfig;
 use dreamvm_core_word::RawWord;
+use erly_packet::{Options, PacketType, PacketValue, parse_packet};
 use rustix::io::Errno;
 use rustix::net::{RecvFlags, SendFlags, Shutdown, SocketFlags};
 

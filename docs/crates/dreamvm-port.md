@@ -74,7 +74,7 @@ execution and in-VM linked-in drivers over
     size is the truncation length `packet_get_length` is given, so a line is cut
     at it and an HTTP line longer than it fails with `emsgsize` unless
     `packet_size` allows more. Every packet type is framed by
-    `dreamvm_bif_erlang::decode_packet`, the parser behind
+    `erly_packet::parse_packet`, the shared sans-I/O parser behind
     `erlang:decode_packet/3`.
   - Growing that size reserves memory without touching it, as
     `tcp_expand_buffer` reallocates; a reservation that fails ends the receive

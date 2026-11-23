@@ -317,14 +317,14 @@ which runs when that process exits:
 ```rust
 use dreamvm_native::prelude::*;
 use dreamvm_native::resources::{
-    CorePid, OnOwnerDown, Resource, ResourceOwner, ResourceOwnerError, resource,
+    OnOwnerDown, Resource, ResourceOwner, ResourceOwnerError, resource,
 };
 
 #[resource(name = "session")]
 struct Session;
 
 impl OnOwnerDown for Session {
-    fn on_owner_down(&self, _owner: CorePid) {
+    fn on_owner_down(&self, _owner: Pid) {
         // Release state associated with the process here.
     }
 }

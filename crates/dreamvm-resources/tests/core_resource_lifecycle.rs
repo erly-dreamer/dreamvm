@@ -72,13 +72,13 @@ impl NifResource for OwnedSocket {
 }
 
 impl CoreOnOwnerDown for OwnedSocket {
-    fn on_owner_down(&self, owner: CorePid) {
+    fn on_owner_down(&self, owner: erly_symbols::Pid) {
         assert!(
             in_caught_dispatch(),
             "on_owner_down must run inside CaughtDispatch"
         );
         self.owner_down_pid
-            .store(owner.local_id() as usize, Ordering::SeqCst);
+            .store(owner.id() as usize, Ordering::SeqCst);
         assert!(
             !self.panic_on_down,
             "deliberate OwnedSocket::on_owner_down panic"

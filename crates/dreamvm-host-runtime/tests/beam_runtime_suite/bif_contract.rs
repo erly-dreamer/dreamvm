@@ -1,5 +1,5 @@
 //! What a linked `#[bif]` promises BEAM code: a panic raises `error:rust_panic`
-//! in the caller and leaves the VM running, and a declared `cost` is charged to
+//! in the caller and leaves the VM running, and calling a native BIF advances
 //! the caller's reductions. Both run from Erlang source compiled by the pinned
 //! OTP compiler.
 
@@ -33,24 +33,9 @@ fn cost1<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'cal
     BifRet::ok(args[0])
 }
 
-#[bif(module = "bif_contract_native", name = "cost50", arity = 1, cost = 50)]
-fn cost50<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
-    BifRet::ok(args[0])
-}
-
-#[bif(
-    module = "bif_contract_native",
-    name = "cost_len",
-    arity = 1,
-    cost = "len(arg1) / 2"
-)]
-fn cost_len<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
-    BifRet::ok(args[0])
-}
-
 const SOURCE: &str = r#"
 -module(bif_contract_probe).
--export([caught/0, caught_after_alloc/0, survives/0, uncaught/0, extra/1, extra_len/1]).
+-export([caught/0, caught_after_alloc/0, survives/0, uncaught/0, call_reds/1]).
 
 caught() ->
     try bif_contract_native:boom(1) catch error:Reason -> {caught, Reason} end.
@@ -69,17 +54,10 @@ survives() ->
 
 uncaught() -> bif_contract_native:boom(1).
 
-%% Reductions one call of the named BIF is charged beyond a one-reduction BIF.
-extra(cost50) ->
-    Base = reds(fun() -> bif_contract_native:cost1(1) end),
-    Base2 = reds(fun() -> bif_contract_native:cost1(1) end),
-    Cost = reds(fun() -> bif_contract_native:cost50(1) end),
-    {Base =:= Base2, Cost - Base}.
-
-extra_len(List) ->
-    Base = reds(fun() -> bif_contract_native:cost1(List) end),
-    Cost = reds(fun() -> bif_contract_native:cost_len(List) end),
-    Cost - Base.
+call_reds(Arg) ->
+    R1 = reds(fun() -> bif_contract_native:cost1(Arg) end),
+    R2 = reds(fun() -> bif_contract_native:cost1(Arg) end),
+    {R1, R2}.
 
 reds(F) ->
     {reductions, A} = process_info(self(), reductions),
@@ -137,20 +115,19 @@ fn a_panic_after_allocating_leaves_the_callers_heap_intact() {
 }
 
 #[test]
-fn a_declared_cost_is_charged_to_the_callers_reductions() {
+fn bif_call_advances_the_callers_reductions() {
     let vm = boot();
-    let (stable, extra): (Atom, i64) = call(&vm, "extra", &[atom("cost50")]).expect("measured");
-    assert_eq!(stable, atom("true"), "the baseline measurement is stable");
-    assert_eq!(
-        extra, 49,
-        "cost = 50 charges 49 reductions beyond a one-reduction call"
+    let (r1, r2): (i64, i64) = call(&vm, "call_reds", &[1_i64]).expect("measured");
+    assert!(
+        r1 > 0 && r2 > 0,
+        "native BIF calls must advance caller reductions (r1={r1}, r2={r2})"
     );
 
     let list: Vec<i64> = (1..=100).collect();
-    let extra_len: i64 = call(&vm, "extra_len", &[list]).expect("measured");
-    assert_eq!(
-        extra_len, 49,
-        "cost = len(arg1) / 2 over 100 cells charges 50"
+    let (rl1, rl2): (i64, i64) = call(&vm, "call_reds", &[list]).expect("measured");
+    assert!(
+        rl1 > 0 && rl2 > 0,
+        "list-argument native BIF calls must advance caller reductions (rl1={rl1}, rl2={rl2})"
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

@@ -48,12 +48,6 @@ pub mod native_panic;
 pub mod native_registration;
 mod nif_resource;
 pub mod os_monitor;
-#[cfg(not(loom))]
-#[allow(dead_code)]
-mod owner_grant;
-#[cfg(loom)]
-#[doc(hidden)]
-pub mod owner_grant;
 #[doc(hidden)]
 pub mod process_exit;
 pub mod sendfile_source;
@@ -106,6 +100,8 @@ pub type Resource<T> = CoreResource<T>;
 #[doc(hidden)]
 pub type WeakResource<T> = WeakCoreResource<T>;
 
+#[doc(hidden)]
+pub use erly_symbols::Pid as ErlyPid;
 #[doc(hidden)]
 pub use inventory;
 

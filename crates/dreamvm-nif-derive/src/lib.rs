@@ -1109,16 +1109,16 @@ fn expand_resource(
                 fn invoke_auto_owner_down(
                     &self,
                     __ctx: &mut dreamvm_resources::OwnerDownCtx<'_>,
-                    __owner: dreamvm_resources::CorePid,
+                    __owner: dreamvm_resources::ErlyPid,
                 ) {
                     dreamvm_resources::dispatch_owner_down_hook(#hook_path, self, __ctx, __owner);
                 }
             },
             quote! {
                 impl dreamvm_resources::CoreOnOwnerDown for #ident {
-                    fn on_owner_down(&self, __owner: dreamvm_resources::CorePid) {
+                    fn on_owner_down(&self, __owner: dreamvm_resources::ErlyPid) {
                         let mut __ctx = dreamvm_resources::OwnerDownCtx::new(
-                            __owner,
+                            ::core::clone::Clone::clone(&__owner),
                             dreamvm_resources::ExitReasonView::new(::core::option::Option::None),
                         );
                         dreamvm_resources::dispatch_owner_down_hook(#hook_path, self, &mut __ctx, __owner);
@@ -1127,7 +1127,7 @@ fn expand_resource(
                     fn on_owner_down_with_ctx(
                         &self,
                         __ctx: &mut dreamvm_resources::OwnerDownCtx<'_>,
-                        __owner: dreamvm_resources::CorePid,
+                        __owner: dreamvm_resources::ErlyPid,
                     ) {
                         dreamvm_resources::dispatch_owner_down_hook(#hook_path, self, __ctx, __owner);
                     }

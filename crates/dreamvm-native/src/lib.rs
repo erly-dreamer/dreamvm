@@ -857,7 +857,7 @@ pub mod resources {
     //! [`macro@resource`] to the state type, then construct it with
     //! [`Resource::new`]. The attribute implements [`NifResource`].
     //! [`OnOwnerDown`] is the cleanup hook that fires when the owning process
-    //! exits; it receives that process as a [`CorePid`]. Native process and service contexts expose the
+    //! exits; it receives that process as a [`Pid`](crate::process::Pid). Native process and service contexts expose the
     //! [`ResourceOwner`] capability through their `resource_owner` method.
     //! [`ResourceError`] reports closed, poisoned, and mismatched handles.
     //!
@@ -885,7 +885,6 @@ pub mod resources {
         ResourceOwner, ResourceOwnerError, ResourceState,
     };
     pub use dreamvm_nif_derive::{NativeResource as Resource, native_resource as resource};
-    pub use dreamvm_resources::core_resource::CorePid;
 }
 
 pub mod dev {

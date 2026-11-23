@@ -1501,7 +1501,7 @@ fn safe_read_i32_be(bytes: &[u8], pos: &mut usize) -> Result<i32, CoreEtfErr> {
 
 #[inline]
 fn atom_is_interned(atoms: &AtomTable, target: &str) -> bool {
-    atoms.with_read_slice(|by_id| by_id.iter().skip(1).any(|s| s == target))
+    atoms.lookup(target).is_some()
 }
 
 fn check_safe_atom_with_tag(

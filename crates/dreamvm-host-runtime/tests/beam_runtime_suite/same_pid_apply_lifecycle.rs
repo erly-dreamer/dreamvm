@@ -21,7 +21,7 @@ use dreamvm_nif::core_codec::{
 };
 use dreamvm_nif::imports::ImportError;
 use dreamvm_resources::NifResource;
-use dreamvm_resources::core_resource::{CoreOnOwnerDown, CorePid, CoreResource};
+use dreamvm_resources::core_resource::{CoreOnOwnerDown, CoreResource};
 use erly_symbols::{Atom, Pid};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -261,7 +261,7 @@ impl NifResource for OwnerDown {
 }
 
 impl CoreOnOwnerDown for OwnerDown {
-    fn on_owner_down(&self, _owner: CorePid) {
+    fn on_owner_down(&self, _owner: Pid) {
         self.0.fetch_add(1, Ordering::SeqCst);
     }
 }

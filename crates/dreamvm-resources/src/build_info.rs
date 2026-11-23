@@ -58,7 +58,7 @@ pub struct BuildInfo {
     pub elixir_archive_sha256: Option<String>,
     /// Rust target triple selected for the assembled executable.
     pub rust_target: String,
-    /// SHA-256 (lowercase hex) of the `dream.build.toml` the binary was built
+    /// SHA-256 (lowercase hex) of the `dream.toml` the binary was built
     /// from.
     pub manifest_sha256: String,
     /// SHA-256 (lowercase hex) of the `Cargo.lock` committed beside the

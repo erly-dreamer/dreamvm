@@ -26,7 +26,7 @@ AST.
   `deterministic` canonical map sorting, `compressed` / `{compressed, 0..9}`
   zlib framing (`tag 80` when compressed output is smaller than the raw body),
   and `local` (`LOCAL_EXT`, `tag 121`) lookup2 block hashing via
-  `SelectedBlockHash`. A `local` body writes this VM's pids, ports and
+  `erly_term_hash::SelectedBlockHash`. A `local` body writes this VM's pids, ports and
   references with a `NIL` node and creation 0, and the decoder accepts that
   form only inside `LOCAL_EXT`. A local port's number (`generation << 32 |
   slot`) is the one `port_to_list/1` prints and the wire carries, and it orders

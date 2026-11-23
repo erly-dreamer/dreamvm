@@ -14,6 +14,7 @@ use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_resources::{
     CorePid, NifResource, OnOwnerDown, Resource, ResourceOwner, ResourceOwnerRegistry,
 };
+use erly_symbols::Pid;
 
 struct Bench;
 impl NifResource for Bench {
@@ -24,7 +25,7 @@ impl NifResource for Bench {
     }
 }
 impl OnOwnerDown for Bench {
-    fn on_owner_down(&self, _owner: CorePid) {
+    fn on_owner_down(&self, _owner: Pid) {
         black_box(());
     }
 }
