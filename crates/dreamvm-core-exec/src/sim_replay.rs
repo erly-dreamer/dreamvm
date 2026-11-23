@@ -1,0 +1,1104 @@
+//! Deterministic Time-Travel Replay Engine (`dreamvm debug replay` & DAP `stepBack` / `step-cause`
+//! / counterfactual branching) built on zero-swizzle `[RawWord]` [`ActorSliceCheckpoint`]s.
+//!
+//! Because `RawWord(u64)` coordinates are base-relative `(SpaceId, word_idx)` indices rather
+//! than virtual memory pointers, actor heaps snapshot and restore via plain `Vec<RawWord>`
+//! slice `memcpy` (`0` pointer swizzling), bounding `step_back(k)` and `goto_turn(n)` to
+//! `O(checkpoint_interval)` scheduler turns!
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, VecDeque};
+
+use dreamvm_core_actor::{
+    ActorSliceCheckpoint, CausalToken, DetachedTerm, ExecutionHome, FlightKind, LocalTimerWheel,
+    StateLineageEntry,
+};
+use dreamvm_core_heap::term_printer::render_term;
+use dreamvm_core_word::{ATOM_ERROR, ATOM_OK, RawWord};
+use dreamvm_logging::sim_reproducer::{SimCounterexampleArtifact, SimFaultEntry};
+
+use crate::sim_cluster_multi::{FabricSnapshot, MultiNodeSimCluster, SimHierarchyRng};
+use crate::snapshot_cbor::format_pid_for_dump;
+
+/// Configuration for initializing a [`SimReplayEngine`].
+#[derive(Clone, Debug)]
+pub struct ReplayScenarioConfig {
+    pub artifact: SimCounterexampleArtifact,
+    pub beam_blobs: Vec<Vec<u8>>,
+    pub override_entry: Option<(String, String)>,
+    pub checkpoint_interval: usize,
+}
+
+impl ReplayScenarioConfig {
+    #[must_use]
+    pub fn new(artifact: SimCounterexampleArtifact, beam_blobs: Vec<Vec<u8>>) -> Self {
+        Self {
+            artifact,
+            beam_blobs,
+            override_entry: None,
+            checkpoint_interval: 32,
+        }
+    }
+}
+
+/// One recorded causal send edge `(send_turn, sender) -> (dst_node, dst_pid_or_reg)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayCausalSend {
+    pub send_turn: usize,
+    pub send_node: usize,
+    pub sender_pid: RawWord,
+    pub dst_node: usize,
+    pub dst_pid: Option<RawWord>,
+    pub description: String,
+    pub causal_serial: Option<u64>,
+}
+
+/// Resolved happens-before jump returned by [`SimReplayEngine::step_cause`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepCauseJump {
+    pub recv_turn: usize,
+    pub recv_node: usize,
+    pub recv_node_name: String,
+    pub recv_pid: RawWord,
+    pub send_turn: usize,
+    pub send_node: usize,
+    pub send_node_name: String,
+    pub sender_pid: RawWord,
+    pub description: String,
+    pub causal_serial: Option<u64>,
+    pub replay_steps_from_checkpoint: usize,
+}
+
+/// Per-turn metadata recorded by [`SimReplayEngine`].
+#[derive(Clone, Debug)]
+pub struct ReplayTurnRecord {
+    pub turn: usize,
+    pub virtual_ms: u64,
+    pub node_idx: usize,
+    pub node_name: String,
+    pub sched_idx: usize,
+    pub actor_pid: RawWord,
+    pub mfa: Option<String>,
+    pub flight_seq_min: u64,
+    pub flight_seq_max: u64,
+    pub sends: Vec<ReplayCausalSend>,
+    pub causal_recv_from: Option<ReplayCausalSend>,
+}
+
+/// Counterfactual schedule or fault perturbation applied at a paused replay turn `N`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CounterfactualMutation {
+    /// Inject a symmetric (`asymmetric == false`) or one-way (`asymmetric == true`) partition.
+    InjectPartition {
+        node_a: String,
+        node_b: String,
+        asymmetric: bool,
+    },
+    /// Heal all active network partitions and link packet drops at turn `N`.
+    HealNetwork,
+    /// Cancel active `LocalTimerWheel` and `erlang:send_after`/`start_timer` timers at turn `N`.
+    DropTimers {
+        node_idx: Option<usize>,
+        pid: Option<RawWord>,
+    },
+    /// Permute the runnable `(node, scheduler)` and `run_queue` head selection at turn `N`.
+    PermuteRunnableTurns,
+    /// Inject a deterministic VFS fault (`enospc`, `eio`, `eacces`, `short_write`) at turn `N`.
+    InjectFsFault {
+        node: String,
+        path: String,
+        kind: String,
+    },
+}
+
+/// Outcome of forking a counterfactual simulation branch from turn `N`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CounterfactualOutcome {
+    pub branched_at_turn: usize,
+    pub mutation_description: String,
+    pub invariant_still_fails: bool,
+    pub failure_reason: Option<String>,
+    pub turns_executed: usize,
+    pub final_virtual_ms: u64,
+    pub trace_digest: u64,
+}
+
+/// Rich point-in-time actor & cluster inspection at `cursor_turn`.
+#[derive(Clone, Debug)]
+pub struct ReplayTurnInspection {
+    pub turn: usize,
+    pub total_recorded_turns: usize,
+    pub virtual_ms: u64,
+    pub trace_digest: u64,
+    pub focus_node_idx: usize,
+    pub focus_node_name: String,
+    pub focus_pid: Option<RawWord>,
+    pub focus_mfa: Option<String>,
+    pub stitched_stack: Vec<String>,
+    pub heap_registers: Vec<(String, String)>,
+    pub mailbox_preview: Vec<String>,
+    pub causal_token: Option<CausalToken>,
+    pub causal_ingress: Option<String>,
+    pub state_lineage: Vec<StateLineageEntry>,
+    pub checkpoints_retained: usize,
+    pub checkpoint_raw_words: usize,
+    pub last_replay_steps: usize,
+}
+
+#[derive(Clone)]
+struct ShardSliceCheckpoint {
+    run_queue: VecDeque<u32>,
+    timer_wheel: LocalTimerWheel,
+    actors: Vec<(u32, ActorSliceCheckpoint)>,
+}
+
+#[derive(Clone)]
+struct NodeSliceCheckpoint {
+    virtual_ms: u64,
+    shards: Vec<ShardSliceCheckpoint>,
+}
+
+/// Periodic zero-swizzle `[RawWord]` slice checkpoint across all simulated nodes.
+#[derive(Clone)]
+struct ClusterSliceCheckpoint {
+    turn: usize,
+    topology_epoch: u64,
+    virtual_ms: u64,
+    epoch: u64,
+    rng: SimHierarchyRng,
+    trace_digest: u64,
+    schedule_switches: usize,
+    causal_steps: Vec<String>,
+    fault_cursor: usize,
+    last_picked: Option<(usize, usize)>,
+    fabric: FabricSnapshot,
+    nodes: Vec<NodeSliceCheckpoint>,
+}
+
+impl ClusterSliceCheckpoint {
+    fn total_raw_words(&self) -> usize {
+        self.nodes
+            .iter()
+            .flat_map(|n| &n.shards)
+            .flat_map(|s| &s.actors)
+            .map(|(_, cp)| {
+                cp.young_words.len() + cp.old_top + cp.saved_words.len() + cp.mailbox_entries.len()
+            })
+            .sum()
+    }
+}
+
+/// Interactive deterministic replay engine supporting `goto_turn`, `step_back`, `step_cause`,
+/// and counterfactual branching.
+pub struct SimReplayEngine {
+    cfg: ReplayScenarioConfig,
+    pub cluster: MultiNodeSimCluster,
+    root_pid: Option<RawWord>,
+    last_picked: Option<(usize, usize)>,
+    cursor_turn: usize,
+    focus: Option<(usize, RawWord)>,
+    topology_epoch: u64,
+    last_live_counts: Vec<usize>,
+    records: Vec<ReplayTurnRecord>,
+    /// FIFO unconsumed causal sends per `(dst_node, dst_pid_raw)`.
+    pending_deliveries: BTreeMap<(usize, u64), VecDeque<ReplayCausalSend>>,
+    /// Cross-node frames enqueued on `SimNetFabric` indexed by `frame_seq`.
+    wire_enqueued: BTreeMap<u64, ReplayCausalSend>,
+    /// Resolved `(recv_turn, recv_node, recv_pid_raw) -> ReplayCausalSend`.
+    recv_links: Vec<(usize, usize, RawWord, ReplayCausalSend)>,
+    checkpoints: Vec<ClusterSliceCheckpoint>,
+    last_replay_steps: usize,
+}
+
+impl SimReplayEngine {
+    /// Initializes a fresh deterministic replay session at turn `0` (post-spawn).
+    pub fn new(mut cfg: ReplayScenarioConfig) -> Result<Self, String> {
+        cfg.checkpoint_interval = cfg.checkpoint_interval.max(1);
+        let (cluster, root_pid) = Self::build_fresh_cluster(&cfg)?;
+        let initial_focus = root_pid.map(|p| (0usize, p));
+        let last_live_counts = cluster
+            .nodes
+            .iter()
+            .map(|n| n.dir.all_live_pids().len())
+            .collect();
+        let mut engine = Self {
+            cfg,
+            cluster,
+            root_pid,
+            last_picked: None,
+            cursor_turn: 0,
+            focus: initial_focus,
+            topology_epoch: 0,
+            last_live_counts,
+            records: Vec::new(),
+            pending_deliveries: BTreeMap::new(),
+            wire_enqueued: BTreeMap::new(),
+            recv_links: Vec::new(),
+            checkpoints: Vec::new(),
+            last_replay_steps: 0,
+        };
+        engine.maybe_capture_checkpoint(true);
+        Ok(engine)
+    }
+
+    fn build_fresh_cluster(
+        cfg: &ReplayScenarioConfig,
+    ) -> Result<(MultiNodeSimCluster, Option<RawWord>), String> {
+        let node_names: Vec<String> = if cfg.artifact.nodes.is_empty() {
+            vec!["node_a@sim".to_owned()]
+        } else {
+            cfg.artifact.nodes.clone()
+        };
+        let node_refs: Vec<&str> = node_names.iter().map(String::as_str).collect();
+        let scheds = cfg.artifact.schedulers_per_node.max(1);
+        let mut cluster = MultiNodeSimCluster::new(&node_refs, scheds, cfg.artifact.master_seed);
+        cluster.set_burst_turns(1);
+        cluster.set_scheduled_faults(cfg.artifact.faults.clone());
+        for blob in &cfg.beam_blobs {
+            cluster.load_beam_on_all_nodes(blob)?;
+        }
+        let entry = cfg
+            .override_entry
+            .as_ref()
+            .map(|(m, f)| (m.as_str(), f.as_str()))
+            .or_else(|| cfg.artifact.scenario.split_once(':'));
+        let root_pid = entry.and_then(|(m, f)| {
+            let ma = cluster.nodes[0].atoms.intern(m);
+            if cluster.nodes[0].code_server.get_active(ma).is_some() {
+                let p = cluster.nodes[0].spawn_beam_mfa(m, f, &[]);
+                for shard in &mut cluster.nodes[0].shards {
+                    shard.drain_spawns_and_signals();
+                }
+                Some(p)
+            } else {
+                None
+            }
+        });
+        Ok((cluster, root_pid))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn cursor_turn(&self) -> usize {
+        self.cursor_turn
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn recorded_turns(&self) -> &[ReplayTurnRecord] {
+        &self.records
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn last_replay_steps(&self) -> usize {
+        self.last_replay_steps
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn checkpoint_count(&self) -> usize {
+        self.checkpoints.len()
+    }
+
+    pub fn set_focus(&mut self, node_idx: usize, pid: RawWord) {
+        self.focus = Some((node_idx, pid));
+    }
+
+    fn compute_topology_changed(&mut self) -> bool {
+        let cur: Vec<usize> = self
+            .cluster
+            .nodes
+            .iter()
+            .map(|n| n.dir.all_live_pids().len())
+            .collect();
+        if cur != self.last_live_counts {
+            self.last_live_counts = cur;
+            self.topology_epoch = self.topology_epoch.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn has_any_pending_inbox_or_bif_timers(&self) -> bool {
+        self.cluster.nodes.iter().any(|sim| {
+            sim.dir.earliest_bif_timer_deadline().is_some()
+                || sim.shards.iter().any(|s| s.has_pending_inbox_work())
+        })
+    }
+
+    fn maybe_capture_checkpoint(&mut self, force: bool) {
+        let interval = self.cfg.checkpoint_interval;
+        if !force && !self.cursor_turn.is_multiple_of(interval) {
+            return;
+        }
+        if self.checkpoints.iter().any(|c| c.turn == self.cursor_turn) {
+            return;
+        }
+        if self.has_any_pending_inbox_or_bif_timers() && !force {
+            return;
+        }
+        let mut nodes_cp = Vec::with_capacity(self.cluster.nodes.len());
+        for sim in &self.cluster.nodes {
+            let mut shards_cp = Vec::with_capacity(sim.shards.len());
+            for shard in &sim.shards {
+                let mut actors = Vec::new();
+                for (slot_idx, slot_opt) in shard.slots.iter().enumerate() {
+                    if let Some(actor) = slot_opt.as_ref() {
+                        let Some(actor_cp) = actor.capture_slice_checkpoint() else {
+                            return;
+                        };
+                        actors.push((slot_idx as u32, actor_cp));
+                    }
+                }
+                shards_cp.push(ShardSliceCheckpoint {
+                    run_queue: shard.run_queue.clone(),
+                    timer_wheel: shard.timer_wheel.clone(),
+                    actors,
+                });
+            }
+            nodes_cp.push(NodeSliceCheckpoint {
+                virtual_ms: sim.virtual_ms,
+                shards: shards_cp,
+            });
+        }
+        if self.checkpoints.len() >= 128 {
+            // Keep checkpoint 0 and drop every other older middle checkpoint.
+            self.checkpoints.remove(1);
+        }
+        self.checkpoints.push(ClusterSliceCheckpoint {
+            turn: self.cursor_turn,
+            topology_epoch: self.topology_epoch,
+            virtual_ms: self.cluster.virtual_ms,
+            epoch: self.cluster.epoch,
+            rng: self.cluster.rng.clone(),
+            trace_digest: self.cluster.trace_digest,
+            schedule_switches: self.cluster.schedule_switches,
+            causal_steps: self.cluster.causal_steps.clone(),
+            fault_cursor: self.cluster.fault_cursor(),
+            last_picked: self.last_picked,
+            fabric: self.cluster.fabric.capture_snapshot(),
+            nodes: nodes_cp,
+        });
+    }
+
+    fn try_restore_checkpoint_in_place(&mut self, cp_idx: usize) -> bool {
+        let cp = &self.checkpoints[cp_idx];
+        if cp.topology_epoch != self.topology_epoch || self.has_any_pending_inbox_or_bif_timers() {
+            return false;
+        }
+        // Verify exact live slot match across all shards before mutating:
+        for (n_idx, n_cp) in cp.nodes.iter().enumerate() {
+            let Some(sim) = self.cluster.nodes.get(n_idx) else {
+                return false;
+            };
+            for (s_idx, s_cp) in n_cp.shards.iter().enumerate() {
+                let Some(shard) = sim.shards.get(s_idx) else {
+                    return false;
+                };
+                let cur_live = shard.slots.iter().filter(|o| o.is_some()).count();
+                if cur_live != s_cp.actors.len() {
+                    return false;
+                }
+                for &(slot_idx, _) in &s_cp.actors {
+                    if shard
+                        .slots
+                        .get(slot_idx as usize)
+                        .and_then(Option::as_ref)
+                        .is_none()
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // Restore zero-swizzle `[RawWord]` actor slices + shard run queues + fabric state!
+        self.cluster.virtual_ms = cp.virtual_ms;
+        self.cluster.epoch = cp.epoch;
+        self.cluster.rng = cp.rng.clone();
+        self.cluster.trace_digest = cp.trace_digest;
+        self.cluster.schedule_switches = cp.schedule_switches;
+        self.cluster.causal_steps.clone_from(&cp.causal_steps);
+        self.cluster.set_fault_cursor(cp.fault_cursor);
+        self.cluster.fabric.restore_snapshot(&cp.fabric);
+        self.last_picked = cp.last_picked;
+        self.cursor_turn = cp.turn;
+
+        for (n_idx, n_cp) in cp.nodes.iter().enumerate() {
+            let sim = &mut self.cluster.nodes[n_idx];
+            sim.virtual_ms = n_cp.virtual_ms;
+            let cs = &sim.code_server;
+            for (s_idx, s_cp) in n_cp.shards.iter().enumerate() {
+                let shard = &mut sim.shards[s_idx];
+                shard.run_queue.clone_from(&s_cp.run_queue);
+                shard.timer_wheel = s_cp.timer_wheel.clone();
+                for (slot_idx, actor_cp) in &s_cp.actors {
+                    if let Some(Some(actor)) = shard.slots.get_mut(*slot_idx as usize) {
+                        let _ = actor.restore_slice_checkpoint(actor_cp, |mid| {
+                            cs.get_arc_by_id(mid).cloned()
+                        });
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn snapshot_flight_max_seqs(&self) -> Vec<Vec<u64>> {
+        self.cluster
+            .nodes
+            .iter()
+            .map(|sim| {
+                sim.dir
+                    .shard_flight_rings
+                    .iter()
+                    .take(sim.dir.online_schedulers())
+                    .map(|r| r.coverage_bounds().0)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn step_one_internal(&mut self, permute_choice: bool) -> bool {
+        let next_turn = self.cursor_turn + 1;
+        let record_new = next_turn > self.records.len();
+        let before_flight = if record_new {
+            self.snapshot_flight_max_seqs()
+        } else {
+            Vec::new()
+        };
+        let before_net_seq = self.cluster.fabric.next_frame_seq();
+        let budget = self.cfg.artifact.reduction_budget.max(100);
+
+        let Some((node_idx, sched_idx, actor_pid)) = self.cluster.step_single_turn_for_replay(
+            self.cursor_turn,
+            budget,
+            &mut self.last_picked,
+            permute_choice,
+        ) else {
+            return false;
+        };
+
+        self.cursor_turn = next_turn;
+        self.focus = Some((node_idx, actor_pid));
+        let topo_changed = self.compute_topology_changed();
+
+        if record_new {
+            let mfa = self.resolve_actor_mfa(node_idx, actor_pid);
+            let mut sends = Vec::new();
+            let mut causal_recv_from: Option<ReplayCausalSend> = None;
+            let mut seq_min = u64::MAX;
+            let mut seq_max = 0u64;
+
+            // Check newly enqueued cross-node wire frames:
+            for (f_seq, from_n, to_n, desc) in
+                self.cluster.fabric.inspect_frames_since(before_net_seq)
+            {
+                let serial = self.read_actor_causal_serial(from_n, actor_pid);
+                let edge = ReplayCausalSend {
+                    send_turn: next_turn,
+                    send_node: from_n,
+                    sender_pid: actor_pid,
+                    dst_node: to_n,
+                    dst_pid: None,
+                    description: desc,
+                    causal_serial: serial,
+                };
+                self.wire_enqueued.insert(f_seq, edge.clone());
+                sends.push(edge);
+            }
+
+            // Check newly written `FlightEvent`s across nodes/shards:
+            for (n_idx, sim) in self.cluster.nodes.iter().enumerate() {
+                let online = sim.dir.online_schedulers();
+                for (r_idx, ring) in sim.dir.shard_flight_rings.iter().take(online).enumerate() {
+                    let prev_seq = before_flight
+                        .get(n_idx)
+                        .and_then(|v| v.get(r_idx))
+                        .copied()
+                        .unwrap_or(0);
+                    let cur_written = ring.coverage_bounds().0;
+                    if cur_written <= prev_seq {
+                        continue;
+                    }
+                    let delta = (cur_written - prev_seq).min(128) as usize;
+                    for ev in ring.snapshot_tail(delta) {
+                        if ev.seq <= prev_seq {
+                            continue;
+                        }
+                        seq_min = seq_min.min(ev.seq);
+                        seq_max = seq_max.max(ev.seq);
+                        match ev.kind {
+                            FlightKind::Send => {
+                                let dst_pid = RawWord(ev.peer_or_aux);
+                                let serial = self.read_actor_causal_serial(n_idx, ev.actor_pid);
+                                let edge = ReplayCausalSend {
+                                    send_turn: next_turn,
+                                    send_node: n_idx,
+                                    sender_pid: ev.actor_pid,
+                                    dst_node: n_idx,
+                                    dst_pid: Some(dst_pid),
+                                    description: format!(
+                                        "{} -> {}",
+                                        format_pid_for_dump(ev.actor_pid),
+                                        format_pid_for_dump(dst_pid)
+                                    ),
+                                    causal_serial: serial,
+                                };
+                                self.pending_deliveries
+                                    .entry((n_idx, dst_pid.0))
+                                    .or_default()
+                                    .push_back(edge.clone());
+                                sends.push(edge);
+                            }
+                            FlightKind::Recv => {
+                                if let Some(edge) = self
+                                    .pending_deliveries
+                                    .get_mut(&(n_idx, ev.actor_pid.0))
+                                    .and_then(VecDeque::pop_front)
+                                {
+                                    self.recv_links.push((
+                                        next_turn,
+                                        n_idx,
+                                        ev.actor_pid,
+                                        edge.clone(),
+                                    ));
+                                    if n_idx == node_idx && ev.actor_pid == actor_pid {
+                                        causal_recv_from = Some(edge);
+                                    }
+                                } else if let Some((&_fseq, wire_edge)) =
+                                    self.wire_enqueued.iter().rev().find(|(_, we)| {
+                                        we.dst_node == n_idx && we.send_turn < next_turn
+                                    })
+                                {
+                                    let resolved = wire_edge.clone();
+                                    self.recv_links.push((
+                                        next_turn,
+                                        n_idx,
+                                        ev.actor_pid,
+                                        resolved.clone(),
+                                    ));
+                                    if n_idx == node_idx && ev.actor_pid == actor_pid {
+                                        causal_recv_from = Some(resolved);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            if seq_min == u64::MAX {
+                seq_min = 0;
+            }
+            self.records.push(ReplayTurnRecord {
+                turn: next_turn,
+                virtual_ms: self.cluster.virtual_ms,
+                node_idx,
+                node_name: self.cluster.node_names[node_idx].clone(),
+                sched_idx,
+                actor_pid,
+                mfa,
+                flight_seq_min: seq_min,
+                flight_seq_max: seq_max,
+                sends,
+                causal_recv_from,
+            });
+        }
+
+        self.maybe_capture_checkpoint(topo_changed);
+        true
+    }
+
+    /// Steps forward up to `steps` turns, returning the number of turns actually executed.
+    pub fn step_forward(&mut self, steps: usize) -> usize {
+        let mut ran = 0usize;
+        for _ in 0..steps {
+            if !self.step_one_internal(false) {
+                break;
+            }
+            ran += 1;
+        }
+        self.last_replay_steps = ran;
+        ran
+    }
+
+    /// Deterministically jumps to exact scheduler `target_turn` (`0..=max`), using periodic
+    /// zero-swizzle `[RawWord]` slice checkpoints when stepping backward (`O(checkpoint_interval)`!).
+    pub fn goto_turn(&mut self, target_turn: usize) -> Result<usize, String> {
+        if target_turn == self.cursor_turn {
+            self.last_replay_steps = 0;
+            return Ok(self.cursor_turn);
+        }
+        if target_turn > self.cursor_turn {
+            let delta = target_turn - self.cursor_turn;
+            let _ = self.step_forward(delta);
+            return Ok(self.cursor_turn);
+        }
+
+        // Backward seek: pick latest `ClusterSliceCheckpoint` with `cp.turn <= target_turn`!
+        let mut restored = false;
+        let cand_indices: Vec<usize> = self
+            .checkpoints
+            .iter()
+            .enumerate()
+            .filter(|(_, cp)| cp.turn <= target_turn)
+            .map(|(i, _)| i)
+            .rev()
+            .collect();
+        for idx in cand_indices {
+            if self.try_restore_checkpoint_in_place(idx) {
+                restored = true;
+                break;
+            }
+        }
+        if !restored {
+            // Topology changed (an actor spawned or exited since `target_turn`): reset to turn 0
+            // and replay forward to `target_turn`.
+            let (fresh_cluster, root_pid) = Self::build_fresh_cluster(&self.cfg)?;
+            self.cluster = fresh_cluster;
+            self.root_pid = root_pid;
+            self.last_picked = None;
+            self.cursor_turn = 0;
+            self.topology_epoch = 0;
+            self.last_live_counts = self
+                .cluster
+                .nodes
+                .iter()
+                .map(|n| n.dir.all_live_pids().len())
+                .collect();
+        }
+
+        let needed = target_turn.saturating_sub(self.cursor_turn);
+        let mut steps = 0usize;
+        for _ in 0..needed {
+            if !self.step_one_internal(false) {
+                break;
+            }
+            steps += 1;
+        }
+        self.last_replay_steps = steps;
+        if let Some(rec) = self
+            .cursor_turn
+            .checked_sub(1)
+            .and_then(|i| self.records.get(i))
+        {
+            self.focus = Some((rec.node_idx, rec.actor_pid));
+        }
+        Ok(self.cursor_turn)
+    }
+
+    /// Fast-forwards or rewinds to the scheduler turn that emitted `FlightEvent` `seq`.
+    pub fn goto_flight_seq(&mut self, target_seq: u64, max_turns: usize) -> Result<usize, String> {
+        while self.records.len() < max_turns {
+            if let Some(found) = self
+                .records
+                .iter()
+                .find(|r| r.flight_seq_max >= target_seq && r.flight_seq_min > 0)
+            {
+                let t = found.turn;
+                return self.goto_turn(t);
+            }
+            if !self.step_one_internal(false) {
+                break;
+            }
+        }
+        if let Some(found) = self
+            .records
+            .iter()
+            .find(|r| r.flight_seq_max >= target_seq && r.flight_seq_min > 0)
+        {
+            let t = found.turn;
+            return self.goto_turn(t);
+        }
+        Ok(self.cursor_turn)
+    }
+
+    /// Reverses `k` turns (`step-back` / DAP `stepBack`), bounded by `O(checkpoint_interval)`.
+    pub fn step_back(&mut self, k: usize) -> Result<usize, String> {
+        let target = self.cursor_turn.saturating_sub(k.max(1));
+        self.goto_turn(target)
+    }
+
+    /// Causal happens-before reverse step (`step-cause`): jumps backward from the message
+    /// received by `target_pid` (or the currently focused actor) at `<= cursor_turn` directly
+    /// to the exact `send_turn` and `sender_pid` that sent it (across schedulers and nodes!).
+    pub fn step_cause(
+        &mut self,
+        target_pid: Option<RawWord>,
+    ) -> Result<Option<StepCauseJump>, String> {
+        let cur = self.cursor_turn;
+        let focus_pid = target_pid.or_else(|| self.focus.map(|(_, p)| p));
+        let found = self
+            .recv_links
+            .iter()
+            .rev()
+            .find(|(r_turn, _, r_pid, _)| *r_turn <= cur && focus_pid.is_none_or(|fp| *r_pid == fp))
+            .or_else(|| {
+                self.recv_links
+                    .iter()
+                    .rev()
+                    .find(|(r_turn, _, _, _)| *r_turn <= cur)
+            })
+            .cloned();
+
+        let Some((recv_turn, recv_node, recv_pid, edge)) = found else {
+            return Ok(None);
+        };
+        let _ = self.goto_turn(edge.send_turn)?;
+        self.focus = Some((edge.send_node, edge.sender_pid));
+        Ok(Some(StepCauseJump {
+            recv_turn,
+            recv_node,
+            recv_node_name: self.cluster.node_names[recv_node].clone(),
+            recv_pid,
+            send_turn: edge.send_turn,
+            send_node: edge.send_node,
+            send_node_name: self.cluster.node_names[edge.send_node].clone(),
+            sender_pid: edge.sender_pid,
+            description: edge.description,
+            causal_serial: edge.causal_serial,
+            replay_steps_from_checkpoint: self.last_replay_steps,
+        }))
+    }
+
+    /// Forks an isolated counterfactual replay at the current `cursor_turn`, injects `mutation`,
+    /// runs up to `remaining_max_turns`, and reports whether the scenario invariant still fails
+    /// (leaving `self`'s paused state untouched!).
+    pub fn fork_counterfactual(
+        &self,
+        mutation: CounterfactualMutation,
+        remaining_max_turns: usize,
+    ) -> Result<CounterfactualOutcome, String> {
+        let mut forked = Self::new(self.cfg.clone())?;
+        let branch_turn = self.cursor_turn;
+        let _ = forked.goto_turn(branch_turn)?;
+
+        let mut permute_first = false;
+        let mutation_description = match &mutation {
+            CounterfactualMutation::InjectPartition {
+                node_a,
+                node_b,
+                asymmetric,
+            } => {
+                forked.cluster.fabric.partition(
+                    &[node_a.as_str()],
+                    &[node_b.as_str()],
+                    *asymmetric,
+                );
+                format!(
+                    "partition({node_a} {} {node_b})",
+                    if *asymmetric { "->" } else { "<->" }
+                )
+            }
+            CounterfactualMutation::HealNetwork => {
+                forked.cluster.fabric.heal_network();
+                "heal_network()".to_owned()
+            }
+            CounterfactualMutation::DropTimers { node_idx, pid } => {
+                let mut dropped = 0usize;
+                for (idx, sim) in forked.cluster.nodes.iter_mut().enumerate() {
+                    if node_idx.is_none_or(|n| n == idx) {
+                        dropped += sim.dir.clear_bif_timers(*pid);
+                        for shard in &mut sim.shards {
+                            dropped += shard.timer_wheel.clear_timers(*pid);
+                        }
+                    }
+                }
+                format!("drop_timers(dropped={dropped})")
+            }
+            CounterfactualMutation::PermuteRunnableTurns => {
+                permute_first = true;
+                "permute_runnable_turns".to_owned()
+            }
+            CounterfactualMutation::InjectFsFault { node, path, kind } => {
+                forked.cluster.apply_fault_entry(&SimFaultEntry {
+                    step: branch_turn,
+                    kind: "fs_fault".to_owned(),
+                    node_a: node.clone(),
+                    node_b: path.clone(),
+                    param: 0,
+                    detail: kind.clone(),
+                });
+                format!("inject_fs_fault({node}, {path:?}, {kind})")
+            }
+        };
+
+        let mut executed = 0usize;
+        let cap = remaining_max_turns.max(1);
+        for step_i in 0..cap {
+            if !forked.step_one_internal(permute_first && step_i == 0) {
+                break;
+            }
+            executed += 1;
+        }
+
+        let failure_reason = forked.evaluate_failure_reason();
+        Ok(CounterfactualOutcome {
+            branched_at_turn: branch_turn,
+            mutation_description,
+            invariant_still_fails: failure_reason.is_some(),
+            failure_reason,
+            turns_executed: executed,
+            final_virtual_ms: forked.cluster.virtual_ms,
+            trace_digest: forked.cluster.trace_digest,
+        })
+    }
+
+    /// Evaluates whether the replay cluster currently exhibits an uncaught exception, recorded
+    /// abnormal incident, or `{error, ...}` return from the root entrypoint.
+    #[must_use]
+    pub fn evaluate_failure_reason(&self) -> Option<String> {
+        if let Some(pid) = self.root_pid
+            && let Some(rec) = self.cluster.nodes[0].completed_record(pid)
+        {
+            if rec.uncaught_exception.is_some() {
+                return Some(format!("uncaught_exception:{:?}", rec.exit_reason));
+            }
+            if let Some(ref ret) = rec.normal_return
+                && !matches!(ret, DetachedTerm::Immediate(w) if *w == RawWord::atom(ATOM_OK))
+            {
+                let mut tmp = dreamvm_core_heap::RegionOwner::with_capacity(16, 2);
+                let rw = ret.materialize_into(&mut tmp);
+                let is_err = tmp
+                    .with_turn_read(rw, |read, bw| {
+                        read.tuple_arity(bw).is_some_and(|a| a >= 1)
+                            && read.tuple_element_1based(bw, 1).and_then(|e| e.as_atom())
+                                == Some(ATOM_ERROR)
+                    })
+                    .unwrap_or(false);
+                if is_err {
+                    return Some(format!("invariant_failed:{ret:?}"));
+                }
+            }
+        }
+        for (idx, sim) in self.cluster.nodes.iter().enumerate() {
+            let incs = sim.dir.incidents.recent();
+            if let Some(last) = incs.last() {
+                return Some(format!(
+                    "incident_on_{}:{}",
+                    self.cluster.node_names[idx], last.exit_reason
+                ));
+            }
+        }
+        None
+    }
+
+    fn read_actor_causal_serial(&self, node_idx: usize, pid: RawWord) -> Option<u64> {
+        let sim = self.cluster.nodes.get(node_idx)?;
+        for shard in &sim.shards {
+            if let Some(slot_idx) = shard.local_index(pid)
+                && let Some(Some(actor)) = shard.slots.get(slot_idx as usize)
+            {
+                return actor
+                    .exec
+                    .cold_suspended
+                    .as_deref()
+                    .and_then(|c| c.causal_token.as_deref().map(|t| t.serial));
+            }
+        }
+        None
+    }
+
+    fn resolve_actor_mfa(&self, node_idx: usize, pid: RawWord) -> Option<String> {
+        let sim = self.cluster.nodes.get(node_idx)?;
+        for shard in &sim.shards {
+            if let Some(slot_idx) = shard.local_index(pid)
+                && let Some(Some(actor)) = shard.slots.get(slot_idx as usize)
+                && let ExecutionHome::Beam(ref beam) = actor.exec.home
+            {
+                let m = sim
+                    .code_server
+                    .get_by_id(beam.active_mod_id)
+                    .unwrap_or(&beam.module);
+                if let Some(f) = m.function_containing_pc(actor.hot.pc) {
+                    return Some(format!(
+                        "{}:{}/{}",
+                        sim.atoms.resolve(m.name_atom).unwrap_or_default(),
+                        sim.atoms.resolve(f.fun_atom).unwrap_or_default(),
+                        f.arity
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Inspects stacks, `ShadowRing`, `RegionOwner` live heap registers/mailbox, `CausalToken`,
+    /// and `StateLineage` at `cursor_turn`.
+    #[must_use]
+    pub fn inspect_turn(&self, focus_override: Option<(usize, RawWord)>) -> ReplayTurnInspection {
+        let (n_idx, pid_opt) = match focus_override.or(self.focus) {
+            Some((n, p)) => (n.min(self.cluster.nodes.len() - 1), Some(p)),
+            None => (
+                0,
+                self.cluster.nodes[0].dir.all_live_pids().first().copied(),
+            ),
+        };
+        let sim = &self.cluster.nodes[n_idx];
+        let mut stitched_stack = Vec::new();
+        let mut heap_registers = Vec::new();
+        let mut mailbox_preview = Vec::new();
+        let mut causal_token = None;
+        let mut causal_ingress = None;
+        let mut state_lineage = Vec::new();
+        let mut focus_mfa = None;
+
+        if let Some(pid) = pid_opt {
+            let mut found_live = false;
+            for shard in &sim.shards {
+                let Some(slot_idx) = shard.local_index(pid) else {
+                    continue;
+                };
+                let Some(Some(actor)) = shard.slots.get(slot_idx as usize) else {
+                    continue;
+                };
+                found_live = true;
+                for (i, &w) in actor.hot.x.iter().enumerate() {
+                    if !w.is_nil() {
+                        let rendered = actor
+                            .exec
+                            .heap
+                            .with_turn_read(w, |read, _| {
+                                render_term(read, &sim.atoms, None, w, 16, Some(120))
+                                    .ok()
+                                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                            })
+                            .flatten()
+                            .unwrap_or_else(|| format!("{w:?}"));
+                        heap_registers.push((format!("X{i}"), rendered));
+                    }
+                }
+                let mut unread = Vec::new();
+                actor
+                    .exec
+                    .mailbox
+                    .push_live_roots(actor.hot.msg_head, &mut unread);
+                for mw in unread.into_iter().take(8) {
+                    if let Some(s) = actor
+                        .exec
+                        .heap
+                        .with_turn_read(mw, |read, _| {
+                            render_term(read, &sim.atoms, None, mw, 16, Some(120))
+                                .ok()
+                                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        })
+                        .flatten()
+                    {
+                        mailbox_preview.push(s);
+                    }
+                }
+                if let ExecutionHome::Beam(ref beam) = actor.exec.home {
+                    let cur_mod = sim
+                        .code_server
+                        .get_by_id(beam.active_mod_id)
+                        .unwrap_or(&beam.module);
+                    if let Some(f) = cur_mod.function_containing_pc(actor.hot.pc) {
+                        let mfa_s = format!(
+                            "{}:{}/{}",
+                            sim.atoms.resolve(cur_mod.name_atom).unwrap_or_default(),
+                            sim.atoms.resolve(f.fun_atom).unwrap_or_default(),
+                            f.arity
+                        );
+                        focus_mfa = Some(mfa_s.clone());
+                        stitched_stack.push(mfa_s);
+                    }
+                    if let Some(ring) = actor
+                        .exec
+                        .cold_suspended
+                        .as_deref()
+                        .and_then(|c| c.shadow_ring.as_deref())
+                    {
+                        let (head, _dropped, tail) = ring.ordered_frames();
+                        for sf in tail.into_iter().rev().chain(head.into_iter().rev()) {
+                            stitched_stack.push(format!(
+                                "[elided] {}:{}/{} x{}",
+                                sim.atoms.resolve(sf.module_atom).unwrap_or_default(),
+                                sim.atoms.resolve(sf.fun_atom).unwrap_or_default(),
+                                sf.arity,
+                                sf.repeat
+                            ));
+                        }
+                    }
+                    for cf in beam.call_frames.iter().rev().take(16) {
+                        if cf.ret_dst == dreamvm_core_code::CALL_FRAME_BEAM_MARKER {
+                            let cpc = cf.ret_pc.saturating_sub(1);
+                            if let Some(cm) = sim.code_server.get_by_id(cf.caller_mod_id)
+                                && let Some(fd) = cm.function_containing_pc(cpc)
+                            {
+                                stitched_stack.push(format!(
+                                    "{}:{}/{}",
+                                    sim.atoms.resolve(cm.name_atom).unwrap_or_default(),
+                                    sim.atoms.resolve(fd.fun_atom).unwrap_or_default(),
+                                    fd.arity
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(cold) = actor.exec.cold_suspended.as_deref() {
+                    causal_token = cold.causal_token.as_deref().copied();
+                    if let Some(ct) = causal_token {
+                        causal_ingress = sim
+                            .dir
+                            .causal_contexts
+                            .get(ct.context_id)
+                            .map(|r| r.ingress_label)
+                            .or_else(|| sim.atoms.resolve(ct.ingress_tag));
+                    }
+                    if let Some(lin) = cold.state_lineage.as_deref() {
+                        state_lineage = lin.ordered_entries();
+                    }
+                }
+                break;
+            }
+            // If `pid` already crashed at or before `cursor_turn`, pull its frozen `IncidentRecord`!
+            if !found_live
+                && let Some(inc) = sim
+                    .dir
+                    .incidents
+                    .recent()
+                    .into_iter()
+                    .rev()
+                    .find(|i| i.crashed_pid == pid)
+            {
+                stitched_stack = inc.stitched_stack;
+                mailbox_preview = inc.mailbox_heads;
+                causal_token = inc.causal_token;
+                causal_ingress = inc.causal_ingress;
+                state_lineage = inc.state_lineage;
+                focus_mfa = stitched_stack.first().cloned();
+            }
+        }
+
+        let cp_words: usize = self
+            .checkpoints
+            .iter()
+            .map(ClusterSliceCheckpoint::total_raw_words)
+            .sum();
+
+        ReplayTurnInspection {
+            turn: self.cursor_turn,
+            total_recorded_turns: self.records.len(),
+            virtual_ms: self.cluster.virtual_ms,
+            trace_digest: self.cluster.trace_digest,
+            focus_node_idx: n_idx,
+            focus_node_name: self.cluster.node_names[n_idx].clone(),
+            focus_pid: pid_opt,
+            focus_mfa,
+            stitched_stack,
+            heap_registers,
+            mailbox_preview,
+            causal_token,
+            causal_ingress,
+            state_lineage,
+            checkpoints_retained: self.checkpoints.len(),
+            checkpoint_raw_words: cp_words,
+            last_replay_steps: self.last_replay_steps,
+        }
+    }
+}

@@ -197,6 +197,15 @@ fn classify_host_intercept(
                     | ("freeze", 2 | 3)
                     | ("thaw", 1)
                     | ("guardrails", 0)
+                    | ("arm_lineage", 2)
+                    | ("lineage", 1)
+                    | ("arm_context", 1 | 2)
+                    | ("context_info", 1)
+                    | ("incident_info", 1)
+            )),
+            "dreamvm" => Some(matches!(
+                (fname, arity),
+                ("context", 1) | ("context_info", 1) | ("incident_info", 1)
             )),
             "dreamvm_sim" => Some(matches!(
                 (fname, arity),
@@ -209,6 +218,7 @@ fn classify_host_intercept(
                     | ("advance_time", 1)
                     | ("inject_fs_fault", 3)
                     | ("check_fs_fault", 1)
+                    | ("clear_fs_faults", 0)
             )),
             "net_kernel" => Some(matches!(
                 (fname, arity),
@@ -6757,6 +6767,21 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             *reds = reds.saturating_sub(1);
             let jit_excluded = (*kc.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0;
             return match ddbg_res {
+                Ok(val) => match finish_bif_call_return(env, pc, reds, val, is_tail, kctx) {
+                    Ok(None) if jit_excluded => Ok(Some(pc + 1)),
+                    other => other,
+                },
+                Err(handler_or_out) => handler_or_out.map(Some),
+            };
+        }
+        if mname == "dreamvm"
+            && let Some(kc) = kctx.as_deref_mut()
+            && let Some(dvm_res) =
+                crate::dream_debug::try_eval_dreamvm_bif(env, kc, pc, *reds, fname.as_str(), arity)
+        {
+            *reds = reds.saturating_sub(1);
+            let jit_excluded = (*kc.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0;
+            return match dvm_res {
                 Ok(val) => match finish_bif_call_return(env, pc, reds, val, is_tail, kctx) {
                     Ok(None) if jit_excluded => Ok(Some(pc + 1)),
                     other => other,

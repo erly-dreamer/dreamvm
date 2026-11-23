@@ -248,11 +248,454 @@ struct AtomicFlightSlot {
 
 const _: () = assert!(core::mem::size_of::<AtomicFlightSlot>() == 32);
 
+/// Epistemic honesty status for crash-frozen `FlightRing` recent-senders mining (`D2`).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum RecentSendersStatus {
+    /// At least one sender event targeting `crashed_pid` was captured in the ring window.
+    Found,
+    /// Zero senders were found and no scheduler `FlightRing` had wrapped since boot.
+    #[default]
+    NoneWithinFullHistory,
+    /// Zero senders were found in the retained tail, AND at least one scheduler `FlightRing`
+    /// had wrapped/exhausted its retention window (so earlier sends may have rolled off).
+    InconclusiveWindowExhausted { window_ns: u64, earliest_seq: u64 },
+}
+
+impl RecentSendersStatus {
+    #[must_use]
+    pub fn verdict_label(&self) -> String {
+        match *self {
+            Self::Found => "found".to_string(),
+            Self::NoneWithinFullHistory => "none (complete FlightRing history)".to_string(),
+            Self::InconclusiveWindowExhausted { window_ns, .. } => {
+                let secs = (window_ns as f64) / 1_000_000_000.0;
+                format!("inconclusive (FlightRing window exhausted at {secs:.2}s)")
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn is_inconclusive(&self) -> bool {
+        matches!(self, Self::InconclusiveWindowExhausted { .. })
+    }
+}
+
+/// 64-bit armed causal request token (`gate_bits::SEQ_CAUSAL`, `0 B` heap when unarmed).
+///
+/// Propagates automatically across local/cross-scheduler `send`, `spawn`, polyglot Rust
+/// homes, and DREAM-to-DREAM distribution with a 64-bit Lamport `serial` (`serial + 1` per hop),
+/// downgrading to 27-bit wire `seq_trace` *only* on external C-BEAM edges.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CausalToken {
+    pub context_id: u64,
+    pub serial: u64,
+    pub ingress_tag: u32,
+    pub flags: u16,
+    pub origin_ts_ns: u64,
+    pub origin_pid: RawWord,
+    pub parent_pid: RawWord,
+}
+
+pub const CAUSAL_FLAG_CRASH_REPORT: u16 = 1 << 0;
+pub const CAUSAL_FLAG_SAMPLE_OTEL: u16 = 1 << 1;
+
+impl CausalToken {
+    #[must_use]
+    pub const fn new_ingress(
+        context_id: u64,
+        ingress_tag: u32,
+        flags: u16,
+        origin_pid: RawWord,
+        origin_ts_ns: u64,
+    ) -> Self {
+        Self {
+            context_id,
+            serial: 0,
+            ingress_tag,
+            flags,
+            origin_ts_ns,
+            origin_pid,
+            parent_pid: origin_pid,
+        }
+    }
+
+    /// Produces the child/hop token with `serial + 1` and `parent_pid = sender_pid`.
+    #[inline]
+    #[must_use]
+    pub const fn next_hop(&self, sender_pid: RawWord) -> Self {
+        Self {
+            context_id: self.context_id,
+            serial: self.serial.saturating_add(1),
+            ingress_tag: self.ingress_tag,
+            flags: self.flags,
+            origin_ts_ns: self.origin_ts_ns,
+            origin_pid: self.origin_pid,
+            parent_pid: sender_pid,
+        }
+    }
+
+    /// Downgrades this 64-bit [`CausalToken`] to OTP's 27-bit wire `seq_trace` tuple
+    /// `(flags, label_27bit, serial_27bit)` strictly at external C-BEAM distribution edges.
+    #[inline]
+    #[must_use]
+    pub const fn to_external_seq_trace_27bit(&self) -> (u8, u32, u32) {
+        const MASK_27: u64 = (1 << 27) - 1;
+        (
+            (self.flags & 0xFF) as u8,
+            (self.context_id & MASK_27) as u32,
+            (self.serial & MASK_27) as u32,
+        )
+    }
+}
+
+/// One recorded cross-actor hop within a [`CausalContextRecord`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CausalHopSnapshot {
+    pub serial: u64,
+    pub from_pid: RawWord,
+    pub to_pid: RawWord,
+    pub ts_ns: u64,
+    pub note: String,
+}
+
+/// Live or post-mortem summary of an armed `context_id` (`dreamvm:context_info/1`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CausalContextRecord {
+    pub context_id: u64,
+    pub ingress_tag: u32,
+    pub ingress_label: String,
+    pub flags: u16,
+    pub origin_pid: RawWord,
+    pub origin_ts_ns: u64,
+    pub max_serial: u64,
+    pub hops: Vec<CausalHopSnapshot>,
+}
+
+/// Optional MFA ingress rule armed via `dreamvm debug arm-context` / `dreamvm_debug:arm_context`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CausalIngressRule {
+    pub mod_atom: u32,
+    pub fun_atom: u32,
+    pub arity: Option<u8>,
+    pub ingress_tag: u32,
+    pub ingress_label: String,
+    pub flags: u16,
+    pub expires_at_ns: u64,
+}
+
+/// Bounded per-VM registry of active `CausalToken` contexts and ingress auto-arming rules.
+pub struct CausalContextRegistry {
+    next_context_id: AtomicU64,
+    has_rules: std::sync::atomic::AtomicBool,
+    rules: Mutex<Vec<CausalIngressRule>>,
+    contexts: Mutex<Vec<CausalContextRecord>>,
+}
+
+impl Default for CausalContextRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CausalContextRegistry {
+    pub const MAX_RETAINED_CONTEXTS: usize = 256;
+    pub const MAX_HOPS_PER_CONTEXT: usize = 64;
+
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            next_context_id: AtomicU64::new(0x9F3A_0000_0000_0001),
+            has_rules: std::sync::atomic::AtomicBool::new(false),
+            rules: Mutex::new(Vec::new()),
+            contexts: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn has_ingress_rules(&self) -> bool {
+        self.has_rules.load(Ordering::Relaxed)
+    }
+
+    /// Mints a fresh 64-bit [`CausalToken`] and registers its origin in [`Self`].
+    pub fn mint_context(
+        &self,
+        ingress_label: impl Into<String>,
+        ingress_tag: u32,
+        flags: u16,
+        origin_pid: RawWord,
+        origin_ts_ns: u64,
+    ) -> CausalToken {
+        let cid = self.next_context_id.fetch_add(1, Ordering::Relaxed);
+        let tok = CausalToken::new_ingress(cid, ingress_tag, flags, origin_pid, origin_ts_ns);
+        self.register_token(&tok, ingress_label.into());
+        tok
+    }
+
+    /// Ensures `tok` is recorded in [`Self`] (for externally supplied or cross-node `context_id`s).
+    pub fn register_token(&self, tok: &CausalToken, ingress_label: String) {
+        let mut guard = self
+            .contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.iter_mut().find(|c| c.context_id == tok.context_id) {
+            existing.max_serial = existing.max_serial.max(tok.serial);
+            if existing.ingress_label.is_empty() && !ingress_label.is_empty() {
+                existing.ingress_label = ingress_label;
+            }
+            return;
+        }
+        if guard.len() >= Self::MAX_RETAINED_CONTEXTS {
+            guard.remove(0);
+        }
+        guard.push(CausalContextRecord {
+            context_id: tok.context_id,
+            ingress_tag: tok.ingress_tag,
+            ingress_label,
+            flags: tok.flags,
+            origin_pid: tok.origin_pid,
+            origin_ts_ns: tok.origin_ts_ns,
+            max_serial: tok.serial,
+            hops: Vec::new(),
+        });
+    }
+
+    pub fn record_hop(
+        &self,
+        tok: &CausalToken,
+        from_pid: RawWord,
+        to_pid: RawWord,
+        ts_ns: u64,
+        note: impl Into<String>,
+    ) {
+        let mut guard = self
+            .contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rec) = guard.iter_mut().find(|c| c.context_id == tok.context_id) {
+            rec.max_serial = rec.max_serial.max(tok.serial);
+            if rec.hops.len() >= Self::MAX_HOPS_PER_CONTEXT {
+                rec.hops.remove(0);
+            }
+            rec.hops.push(CausalHopSnapshot {
+                serial: tok.serial,
+                from_pid,
+                to_pid,
+                ts_ns,
+                note: note.into(),
+            });
+        } else {
+            if guard.len() >= Self::MAX_RETAINED_CONTEXTS {
+                guard.remove(0);
+            }
+            guard.push(CausalContextRecord {
+                context_id: tok.context_id,
+                ingress_tag: tok.ingress_tag,
+                ingress_label: String::new(),
+                flags: tok.flags,
+                origin_pid: tok.origin_pid,
+                origin_ts_ns: tok.origin_ts_ns,
+                max_serial: tok.serial,
+                hops: vec![CausalHopSnapshot {
+                    serial: tok.serial,
+                    from_pid,
+                    to_pid,
+                    ts_ns,
+                    note: note.into(),
+                }],
+            });
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self, context_id: u64) -> Option<CausalContextRecord> {
+        let guard = self
+            .contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.iter().find(|c| c.context_id == context_id).cloned()
+    }
+
+    #[must_use]
+    pub fn recent(&self) -> Vec<CausalContextRecord> {
+        self.contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn arm_ingress_rule(&self, rule: CausalIngressRule) {
+        let mut guard = self
+            .rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|r| {
+            !(r.mod_atom == rule.mod_atom && r.fun_atom == rule.fun_atom && r.arity == rule.arity)
+        });
+        if guard.len() >= 64 {
+            guard.remove(0);
+        }
+        guard.push(rule);
+        self.has_rules.store(true, Ordering::Release);
+    }
+
+    pub fn clear_ingress_rules(&self) {
+        let mut guard = self
+            .rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+        self.has_rules.store(false, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn match_and_mint(
+        &self,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+        caller_pid: RawWord,
+        now_ns: u64,
+    ) -> Option<CausalToken> {
+        if !self.has_ingress_rules() {
+            return None;
+        }
+        let matched = {
+            let mut guard = self
+                .rules
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|r| r.expires_at_ns == 0 || now_ns <= r.expires_at_ns);
+            if guard.is_empty() {
+                self.has_rules.store(false, Ordering::Release);
+                return None;
+            }
+            guard
+                .iter()
+                .find(|r| {
+                    r.mod_atom == mod_atom
+                        && r.fun_atom == fun_atom
+                        && r.arity.is_none_or(|a| a == arity)
+                })
+                .map(|r| (r.ingress_label.clone(), r.ingress_tag, r.flags))
+        }?;
+        Some(self.mint_context(matched.0, matched.1, matched.2, caller_pid, now_ns))
+    }
+}
+
+/// Bounded ring capacity for [`StateLineageRing`] (`gate_bits::STATE_LINEAGE`, `0 B` when unarmed).
+pub const STATE_LINEAGE_CAP: usize = 16;
+
+/// One state-mutating transition recorded when `post_state_digest != pre_state_digest`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StateLineageEntry {
+    pub sender_pid: RawWord,
+    pub msg_summary_hash: u64,
+    pub pre_state_digest: u64,
+    pub post_state_digest: u64,
+    pub ts_ns: u64,
+}
+
+/// 16-slot ring inside `ColdSuspendedState` tracking which inbound messages mutated actor state.
+#[derive(Clone, Debug)]
+pub struct StateLineageRing {
+    entries: [Option<StateLineageEntry>; STATE_LINEAGE_CAP],
+    cursor: usize,
+    total_transitions: u64,
+    pub last_state_digest: Option<u64>,
+    pub pending_sender_pid: RawWord,
+    pub pending_msg_hash: u64,
+}
+
+impl Default for StateLineageRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StateLineageRing {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; STATE_LINEAGE_CAP],
+            cursor: 0,
+            total_transitions: 0,
+            last_state_digest: None,
+            pending_sender_pid: RawWord::NIL,
+            pending_msg_hash: 0,
+        }
+    }
+
+    /// Records the sender & structural summary hash of the message currently being handled.
+    #[inline]
+    pub fn note_inbound_message(&mut self, sender_pid: RawWord, msg_summary_hash: u64) {
+        self.pending_sender_pid = sender_pid;
+        self.pending_msg_hash = msg_summary_hash;
+    }
+
+    /// Seeds the initial baseline state digest before any message turn runs.
+    #[inline]
+    pub fn seed_baseline_if_unset(&mut self, digest: u64) {
+        if self.last_state_digest.is_none() {
+            self.last_state_digest = Some(digest);
+        }
+    }
+
+    /// Compares `post_state_digest` against `pre_state_digest` (`last_state_digest`), appending
+    /// a [`StateLineageEntry`] iff the state digest changed (`post != pre`).
+    #[inline]
+    pub fn record_if_changed(
+        &mut self,
+        pre_override: Option<u64>,
+        post_state_digest: u64,
+        ts_ns: u64,
+    ) -> bool {
+        let Some(pre) = pre_override.or(self.last_state_digest) else {
+            self.last_state_digest = Some(post_state_digest);
+            return false;
+        };
+        self.last_state_digest = Some(post_state_digest);
+        if pre == post_state_digest {
+            return false;
+        }
+        self.entries[self.cursor] = Some(StateLineageEntry {
+            sender_pid: self.pending_sender_pid,
+            msg_summary_hash: self.pending_msg_hash,
+            pre_state_digest: pre,
+            post_state_digest,
+            ts_ns,
+        });
+        self.cursor = (self.cursor + 1) % STATE_LINEAGE_CAP;
+        self.total_transitions = self.total_transitions.saturating_add(1);
+        true
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn total_transitions(&self) -> u64 {
+        self.total_transitions
+    }
+
+    /// Returns recorded transitions ordered oldest-to-newest (`<= 16` items).
+    #[must_use]
+    pub fn ordered_entries(&self) -> Vec<StateLineageEntry> {
+        let mut out = Vec::with_capacity(STATE_LINEAGE_CAP);
+        for offset in 0..STATE_LINEAGE_CAP {
+            let idx = (self.cursor + offset) % STATE_LINEAGE_CAP;
+            if let Some(entry) = self.entries[idx] {
+                out.push(entry);
+            }
+        }
+        out
+    }
+}
+
 /// Crash-time diagnostic bundle extracted from `FlightRing` without stopping healthy actors.
 #[derive(Clone, Debug)]
 pub struct IncidentSnapshot {
     pub crashed_pid: RawWord,
     pub recent_senders: Vec<RawWord>,
+    pub recent_senders_status: RecentSendersStatus,
     pub actor_events: Vec<FlightEvent>,
 }
 
@@ -278,6 +721,16 @@ pub struct IncidentAnnotation {
     pub timestamp_ns: u64,
 }
 
+/// Additional causal, lineage, and mailbox provenance attached to an [`IncidentRecord`].
+#[derive(Clone, Debug, Default)]
+pub struct IncidentProvenanceExtras {
+    pub causal_token: Option<CausalToken>,
+    pub causal_ingress: Option<String>,
+    pub causal_hops: Vec<CausalHopSnapshot>,
+    pub state_lineage: Vec<StateLineageEntry>,
+    pub mailbox_heads: Vec<String>,
+}
+
 /// Frozen post-mortem incident record retrievable via `dreamvm:incident_info/1`.
 #[derive(Clone, Debug)]
 pub struct IncidentRecord {
@@ -289,6 +742,7 @@ pub struct IncidentRecord {
     pub fingerprint: u64,
     pub occurrence: u32,
     pub recent_senders: Vec<RawWord>,
+    pub recent_senders_status: RecentSendersStatus,
     pub actor_events: Vec<FlightEvent>,
     pub wait_profile: ActorWaitProfile,
     pub native_backtrace: Option<String>,
@@ -296,6 +750,11 @@ pub struct IncidentRecord {
     pub stitched_stack: Vec<String>,
     pub shadow_frames: Vec<ShadowFrameSnapshot>,
     pub shadow_dropped: u64,
+    pub causal_token: Option<CausalToken>,
+    pub causal_ingress: Option<String>,
+    pub causal_hops: Vec<CausalHopSnapshot>,
+    pub state_lineage: Vec<StateLineageEntry>,
+    pub mailbox_heads: Vec<String>,
     pub annotations: Vec<IncidentAnnotation>,
 }
 
@@ -366,6 +825,40 @@ impl IncidentRegistry {
         shadow_frames: Vec<ShadowFrameSnapshot>,
         shadow_dropped: u64,
     ) -> IncidentId {
+        self.record_incident_full(
+            timestamp_ns,
+            crashed_pid,
+            sched_id,
+            exit_reason,
+            fingerprint,
+            snapshot,
+            wait_profile,
+            native_backtrace,
+            inspected_state,
+            stitched_stack,
+            shadow_frames,
+            shadow_dropped,
+            IncidentProvenanceExtras::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_incident_full(
+        &self,
+        timestamp_ns: u64,
+        crashed_pid: RawWord,
+        sched_id: u16,
+        exit_reason: String,
+        fingerprint: u64,
+        snapshot: IncidentSnapshot,
+        wait_profile: ActorWaitProfile,
+        native_backtrace: Option<String>,
+        inspected_state: Option<String>,
+        stitched_stack: Vec<String>,
+        shadow_frames: Vec<ShadowFrameSnapshot>,
+        shadow_dropped: u64,
+        extras: IncidentProvenanceExtras,
+    ) -> IncidentId {
         let id = IncidentId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let mut guard = self
             .records
@@ -392,6 +885,7 @@ impl IncidentRegistry {
             fingerprint,
             occurrence: prev_occ.saturating_add(1),
             recent_senders: snapshot.recent_senders,
+            recent_senders_status: snapshot.recent_senders_status,
             actor_events: snapshot.actor_events,
             wait_profile,
             native_backtrace,
@@ -399,6 +893,11 @@ impl IncidentRegistry {
             stitched_stack,
             shadow_frames,
             shadow_dropped,
+            causal_token: extras.causal_token,
+            causal_ingress: extras.causal_ingress,
+            causal_hops: extras.causal_hops,
+            state_lineage: extras.state_lineage,
+            mailbox_heads: extras.mailbox_heads,
             annotations: Vec::new(),
         });
         id
@@ -647,10 +1146,16 @@ impl FlightRing {
     }
 
     /// Extracts a crash-time `IncidentSnapshot` listing recent unique senders (`Send` events
-    /// whose `peer_or_aux == crashed_pid.0`) and all recent events involving `crashed_pid`.
+    /// whose `peer_or_aux == crashed_pid.0`) and all recent events involving `crashed_pid`,
+    /// reporting `InconclusiveWindowExhausted` when the ring wrapped and no senders remain.
     #[must_use]
     pub fn extract_incident(&self, crashed_pid: RawWord) -> IncidentSnapshot {
-        Self::extract_incident_from_events(self.snapshot(), crashed_pid)
+        let (written, first_ts, last_ts) = self.coverage_bounds();
+        let wrapped = written > self.capacity() as u64;
+        let window_ns = last_ts.saturating_sub(first_ts);
+        let snap = self.snapshot();
+        let earliest_seq = snap.first().map_or(0, |e| e.seq);
+        Self::extract_incident_with_window(snap, crashed_pid, wrapped, window_ns, earliest_seq)
     }
 
     /// Extracts a crash-time [`IncidentSnapshot`] across a merged list of events from
@@ -659,6 +1164,20 @@ impl FlightRing {
     pub fn extract_incident_from_events(
         events: Vec<FlightEvent>,
         crashed_pid: RawWord,
+    ) -> IncidentSnapshot {
+        let earliest_seq = events.first().map_or(0, |e| e.seq);
+        Self::extract_incident_with_window(events, crashed_pid, earliest_seq > 1, 0, earliest_seq)
+    }
+
+    /// Extracts a crash-time [`IncidentSnapshot`] with explicit `FlightRing` window-exhaustion
+    /// metadata so crash reports never print a misleading `"none"` when sends rolled off.
+    #[must_use]
+    pub fn extract_incident_with_window(
+        events: Vec<FlightEvent>,
+        crashed_pid: RawWord,
+        window_exhausted: bool,
+        window_ns: u64,
+        earliest_seq: u64,
     ) -> IncidentSnapshot {
         let mut recent_senders = Vec::new();
         let mut actor_events = Vec::new();
@@ -675,9 +1194,20 @@ impl FlightRing {
             }
         }
         actor_events.reverse();
+        let recent_senders_status = if !recent_senders.is_empty() {
+            RecentSendersStatus::Found
+        } else if window_exhausted {
+            RecentSendersStatus::InconclusiveWindowExhausted {
+                window_ns,
+                earliest_seq,
+            }
+        } else {
+            RecentSendersStatus::NoneWithinFullHistory
+        };
         IncidentSnapshot {
             crashed_pid,
             recent_senders,
+            recent_senders_status,
             actor_events,
         }
     }

@@ -167,12 +167,14 @@ pub use kernel::{
     send_tagged_reply, unpack_alias_ref_id,
 };
 pub use observability::{
-    ActorWaitProfile, BoundaryKind, BoundaryMarker, DEFAULT_FREEZE_LEASE_MS,
-    DEFAULT_SCHED_FLIGHT_RING_SLOTS, DebugFreezeTable, DebugGuardrailEvent, DescheduleReason,
-    FlightEvent, FlightKind, FlightRing, FreezeLease, FreezeScope, IncidentAnnotation, IncidentId,
-    IncidentRecord, IncidentRegistry, IncidentSnapshot, RecentCrashKey, RecentlyCrashedSet,
-    SHADOW_HEAD_CAP, SHADOW_TAIL_CAP, ShadowFrame, ShadowFrameSnapshot, ShadowRing, WaitBucket,
-    gate_bits,
+    ActorWaitProfile, BoundaryKind, BoundaryMarker, CAUSAL_FLAG_CRASH_REPORT,
+    CAUSAL_FLAG_SAMPLE_OTEL, CausalContextRecord, CausalContextRegistry, CausalHopSnapshot,
+    CausalIngressRule, CausalToken, DEFAULT_FREEZE_LEASE_MS, DEFAULT_SCHED_FLIGHT_RING_SLOTS,
+    DebugFreezeTable, DebugGuardrailEvent, DescheduleReason, FlightEvent, FlightKind, FlightRing,
+    FreezeLease, FreezeScope, IncidentAnnotation, IncidentId, IncidentProvenanceExtras,
+    IncidentRecord, IncidentRegistry, IncidentSnapshot, RecentCrashKey, RecentSendersStatus,
+    RecentlyCrashedSet, SHADOW_HEAD_CAP, SHADOW_TAIL_CAP, STATE_LINEAGE_CAP, ShadowFrame,
+    ShadowFrameSnapshot, ShadowRing, StateLineageEntry, StateLineageRing, WaitBucket, gate_bits,
 };
 
 // ============================================================================
@@ -314,6 +316,7 @@ pub struct TimerEntry {
 
 const _: () = assert!(core::mem::size_of::<TimerEntry>() == 32);
 
+#[derive(Clone)]
 pub struct TimerBucket {
     entries: Vec<TimerEntry>,
     free_head: u32,
@@ -354,6 +357,7 @@ pub mod timeout {
     }
 }
 
+#[derive(Clone)]
 pub struct LocalTimerWheel {
     buckets: Box<[TimerBucket; WHEEL_SLOTS]>,
     pub current_ms: u64,
@@ -533,6 +537,28 @@ impl LocalTimerWheel {
             self.next_deadline_hint_ms = self.earliest_active_deadline().unwrap_or(u64::MAX);
         }
     }
+
+    /// Drops active wheel timers matching `pid_filter` (`None` drops all timers on this wheel).
+    pub fn clear_timers(&mut self, pid_filter: Option<RawWord>) -> usize {
+        let mut dropped = 0usize;
+        for bucket in self.buckets.iter_mut() {
+            for (idx, entry) in bucket.entries.iter_mut().enumerate() {
+                if entry.active != 0 && pid_filter.is_none_or(|p| entry.target_pid == p.0) {
+                    entry.active = 0;
+                    entry.next_free = bucket.free_head;
+                    bucket.free_head = idx as u32;
+                    self.active_count = self.active_count.saturating_sub(1);
+                    dropped += 1;
+                }
+            }
+        }
+        self.next_deadline_hint_ms = if self.active_count == 0 {
+            u64::MAX
+        } else {
+            self.earliest_active_deadline().unwrap_or(u64::MAX)
+        };
+        dropped
+    }
 }
 
 // ============================================================================
@@ -565,6 +591,9 @@ struct MailboxSide {
     /// Sequential trace tokens of queued messages, by absolute entry index. A
     /// message without one carries none (`[]`) and resets the receiver's token.
     seq_tokens: Vec<(u32, MessageSeqToken)>,
+    /// Armed 64-bit `CausalToken`s (`Some(Box<CausalToken>)`) or `None` (`Preserve`
+    /// system signal) by absolute entry index (`0 B` heap when unarmed).
+    causal_tokens: Vec<(u32, Option<Box<observability::CausalToken>>)>,
     /// Messages the process sent itself while its queue is on the heap, kept on that
     /// heap uncopied until their sends are handled, oldest first. OTP copies nothing
     /// for such a send (`erts_send_message`, erl_message.c). The collector roots them
@@ -698,6 +727,16 @@ impl MailboxQueue {
 
     #[inline]
     pub fn push_back_with_seq(&mut self, msg: RawWord, seq_tok: Option<DetachedSeqTraceToken>) {
+        self.push_back_with_seq_and_causal(msg, seq_tok, None);
+    }
+
+    #[inline]
+    pub fn push_back_with_seq_and_causal(
+        &mut self,
+        msg: RawWord,
+        seq_tok: Option<DetachedSeqTraceToken>,
+        causal_tok: Option<Box<observability::CausalToken>>,
+    ) {
         let abs_idx = self.entries.len() as u32;
         self.entries.push(msg);
         if msg != MAILBOX_TOMBSTONE {
@@ -708,6 +747,9 @@ impl MailboxQueue {
             self.side_mut()
                 .seq_tokens
                 .push((abs_idx, MessageSeqToken::Token(tok)));
+        }
+        if let Some(ctok) = causal_tok {
+            self.side_mut().causal_tokens.push((abs_idx, Some(ctok)));
         }
     }
 
@@ -722,6 +764,13 @@ impl MailboxQueue {
             self.side_mut()
                 .seq_tokens
                 .push((abs_idx, MessageSeqToken::Preserve));
+        }
+        if self
+            .side
+            .as_ref()
+            .is_some_and(|s| !s.causal_tokens.is_empty())
+        {
+            self.side_mut().causal_tokens.push((abs_idx, None));
         }
     }
 
@@ -753,6 +802,38 @@ impl MailboxQueue {
         );
     }
 
+    pub fn push_priority_with_seq_and_causal(
+        &mut self,
+        msg_head: u32,
+        prio_count: &mut u16,
+        save_cursor: &mut u32,
+        msg: RawWord,
+        seq_tok: Option<DetachedSeqTraceToken>,
+        causal_tok: Option<Box<CausalToken>>,
+    ) {
+        self.push_priority_token(
+            msg_head,
+            prio_count,
+            save_cursor,
+            msg,
+            seq_tok.map(MessageSeqToken::Token),
+        );
+        if let Some(ctok) = causal_tok {
+            let mut ins_abs = msg_head as usize;
+            let mut seen_prio = 0usize;
+            let target_prio = (*prio_count).saturating_sub(1) as usize;
+            while ins_abs < self.entries.len() && seen_prio < target_prio {
+                if self.entries[ins_abs] != MAILBOX_TOMBSTONE {
+                    seen_prio += 1;
+                }
+                ins_abs += 1;
+            }
+            self.side_mut()
+                .causal_tokens
+                .push((ins_abs as u32, Some(ctok)));
+        }
+    }
+
     /// [`Self::push_priority_with_seq`] for any [`MessageSeqToken`].
     pub fn push_priority_token(
         &mut self,
@@ -776,8 +857,13 @@ impl MailboxQueue {
             self.unread_count = self.unread_count.saturating_add(1);
             self.note_grown();
         }
-        if let Some(vec) = self.seq_tokens_mut() {
-            for (idx, _) in vec.iter_mut() {
+        if let Some(side) = self.side.as_mut() {
+            for (idx, _) in &mut side.seq_tokens {
+                if (*idx as usize) >= ins_abs {
+                    *idx = idx.saturating_add(1);
+                }
+            }
+            for (idx, _) in &mut side.causal_tokens {
                 if (*idx as usize) >= ins_abs {
                     *idx = idx.saturating_add(1);
                 }
@@ -827,8 +913,13 @@ impl MailboxQueue {
         self.entries[ins_abs..].rotate_right(n);
         self.unread_count = self.unread_count.saturating_add(n as u32);
         self.note_grown();
-        if let Some(vec) = self.seq_tokens_mut() {
-            for (idx, _) in vec.iter_mut() {
+        if let Some(side) = self.side.as_mut() {
+            for (idx, _) in &mut side.seq_tokens {
+                if (*idx as usize) >= ins_abs {
+                    *idx = idx.saturating_add(n as u32);
+                }
+            }
+            for (idx, _) in &mut side.causal_tokens {
                 if (*idx as usize) >= ins_abs {
                     *idx = idx.saturating_add(n as u32);
                 }
@@ -997,14 +1088,57 @@ impl MailboxQueue {
     }
 
     #[inline]
+    pub fn pop_front_with_causal(
+        &mut self,
+        msg_head: &mut u32,
+        save_cursor: &mut u32,
+    ) -> Option<(RawWord, MessageCausalToken)> {
+        if self.unread_count == 0 {
+            *msg_head = self.entries.len() as u32;
+            self.reclaim_if_drained(msg_head);
+            return None;
+        }
+        let mut idx = *msg_head as usize;
+        while let Some(&w) = self.entries.get(idx) {
+            let cur_abs = idx as u32;
+            idx += 1;
+            if w != MAILBOX_TOMBSTONE {
+                let ctok = self.take_causal_token_at(cur_abs);
+                self.unread_count = self.unread_count.saturating_sub(1);
+                self.note_shrunk();
+                *msg_head = idx as u32;
+                *save_cursor = 0;
+                self.reclaim_if_drained(msg_head);
+                return Some((w, ctok));
+            }
+        }
+        self.unread_count = 0;
+        *msg_head = self.entries.len() as u32;
+        self.reclaim_if_drained(msg_head);
+        None
+    }
+
+    #[inline]
     pub fn remove_at_cursor_with_prio_and_seq(
         &mut self,
         msg_head: &mut u32,
         save_cursor: &mut u32,
         prio_count: &mut u16,
     ) -> Option<MessageSeqToken> {
+        self.remove_at_cursor_with_prio_seq_and_causal(msg_head, save_cursor, prio_count)
+            .0
+    }
+
+    #[inline]
+    pub fn remove_at_cursor_with_prio_seq_and_causal(
+        &mut self,
+        msg_head: &mut u32,
+        save_cursor: &mut u32,
+        prio_count: &mut u16,
+    ) -> (Option<MessageSeqToken>, MessageCausalToken) {
         let abs = (*msg_head as usize) + (*save_cursor as usize);
         let arrived_seq = self.take_seq_token_at(abs as u32);
+        let arrived_causal = self.take_causal_token_at(abs as u32);
         if *prio_count > 0 {
             let non_tomb_before = self
                 .entries
@@ -1042,7 +1176,7 @@ impl MailboxQueue {
         }
         self.reclaim_if_drained(msg_head);
         *save_cursor = 0;
-        arrived_seq
+        (arrived_seq, arrived_causal)
     }
 
     #[inline]
@@ -1052,6 +1186,24 @@ impl MailboxQueue {
         Some(vec.swap_remove(pos).1)
     }
 
+    #[inline]
+    fn take_causal_token_at(&mut self, abs_idx: u32) -> MessageCausalToken {
+        let Some(side) = self.side.as_mut() else {
+            return MessageCausalToken::Reset;
+        };
+        let Some(pos) = side
+            .causal_tokens
+            .iter()
+            .position(|(idx, _)| *idx == abs_idx)
+        else {
+            return MessageCausalToken::Reset;
+        };
+        match side.causal_tokens.swap_remove(pos).1 {
+            Some(tok) => MessageCausalToken::Token(tok),
+            None => MessageCausalToken::Preserve,
+        }
+    }
+
     #[inline(always)]
     fn reclaim_if_drained(&mut self, msg_head: &mut u32) {
         let head_usize = *msg_head as usize;
@@ -1059,8 +1211,9 @@ impl MailboxQueue {
             && self.markers.iter().all(|m| !m.active)
         {
             self.entries.clear();
-            if let Some(vec) = self.seq_tokens_mut() {
-                vec.clear();
+            if let Some(side) = self.side.as_mut() {
+                side.seq_tokens.clear();
+                side.causal_tokens.clear();
             }
             *msg_head = 0;
             self.unread_count = 0;
@@ -1074,8 +1227,11 @@ impl MailboxQueue {
                     m.abs_idx = m.abs_idx.saturating_sub(drained);
                 }
             }
-            if let Some(vec) = self.seq_tokens_mut() {
-                for (idx, _) in vec.iter_mut() {
+            if let Some(side) = self.side.as_mut() {
+                for (idx, _) in &mut side.seq_tokens {
+                    *idx = idx.saturating_sub(drained);
+                }
+                for (idx, _) in &mut side.causal_tokens {
                     *idx = idx.saturating_sub(drained);
                 }
             }
@@ -1485,6 +1641,17 @@ pub enum MessageSeqToken {
     Token(DetachedSeqTraceToken),
     /// A system message, which leaves the token as it is (`am_undefined`).
     Preserve,
+}
+
+/// What a queued message does to the receiver's 64-bit [`observability::CausalToken`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageCausalToken {
+    /// Ordinary untraced message: clears the receiver's active `CausalToken`.
+    Reset,
+    /// System signal (`DOWN`, timer): leaves the receiver's `CausalToken` unchanged.
+    Preserve,
+    /// Armed message: transfers `Box<CausalToken>` to the receiver.
+    Token(Box<observability::CausalToken>),
 }
 
 /// Heap-independent `seq_trace` token carried across MPSC `SignalEnvelope`s and `MailboxQueue`.
@@ -2220,6 +2387,10 @@ pub struct ColdSuspendedState {
     pub async_fun_beam_stack: Vec<homes::AsyncFunBeamFrame>,
     /// Pending resumption action delivered back into `BeamHome` when `node.fun_async` finishes.
     pub pending_async_fun_resume: Option<homes::AsyncFunResume>,
+    /// Armed 64-bit `CausalToken` (`gate_bits::SEQ_CAUSAL`), `None` (`0 B` heap) when unarmed.
+    pub causal_token: Option<Box<observability::CausalToken>>,
+    /// Bounded 16-slot `StateLineageRing` (`gate_bits::STATE_LINEAGE`), `None` (`0 B` heap) when unarmed.
+    pub state_lineage: Option<Box<observability::StateLineageRing>>,
 }
 
 /// A link to a process on another node: the remote pid's node slot and packed
@@ -2305,6 +2476,8 @@ impl ColdSuspendedState {
                 pending_async_fun_start: None,
                 async_fun_beam_stack: Vec::new(),
                 pending_async_fun_resume: None,
+                causal_token: None,
+                state_lineage: None,
             },
             OriginAlloc::new(),
         )
@@ -2386,6 +2559,7 @@ pub enum ExecutionHome {
 }
 
 /// Exact **128-byte** (`2 × 64 B` cache-line-aligned) hot actor prefix.
+#[derive(Clone, Copy)]
 #[repr(C, align(64))]
 pub struct ActorHot {
     // --- Cache Line 0 (64 B = 0x00..0x40): Dispatch, Gates, Heap & Mailbox Cursors ---
@@ -2705,6 +2879,228 @@ impl Actor {
             shrunk.extend_from_slice(&self.exec.x_ext[..needed]);
             self.exec.x_ext = shrunk.into_boxed_slice();
         }
+    }
+}
+
+/// Zero-swizzle `[RawWord]` actor state checkpoint (`provenance-and-replay.md` §4.1).
+///
+/// Because every pointer in `RegionOwner`, `BeamHome`, and `MailboxQueue` uses base-relative
+/// `(SpaceId, word_idx)` coordinates rather than raw virtual addresses, capturing and
+/// restoring an actor's heap, stack, registers, mailbox, `ShadowRing`, `CausalToken`, and
+/// `StateLineage` is a pure safe-Rust slice `memcpy` (`copy_from_slice`) + `Arc` clone on
+/// `OldSpace` / `OffHeapBinTable`, with zero pointer swizzling.
+#[cfg(feature = "beam")]
+#[derive(Clone)]
+pub struct ActorSliceCheckpoint {
+    pub hot: ActorHot,
+    pub x_ext: Box<[RawWord]>,
+    pub young_words: Box<[RawWord]>,
+    pub young_mature_limit: usize,
+    pub old_words: Arc<[RawWord]>,
+    pub old_top: usize,
+    pub bins_slots: Vec<Option<Arc<dreamvm_core_heap::region::TrackedBinBox>>>,
+    pub process_dict: Box<[(RawWord, RawWord)]>,
+    pub group_leader: RawWord,
+    pub active_mod_id: u32,
+    pub saved_words: Box<[RawWord]>,
+    pub call_frames: Box<[CallFrame]>,
+    pub catch_frames: Box<[CatchFrame]>,
+    pub mailbox_entries: Box<[RawWord]>,
+    pub mailbox_markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
+    pub mailbox_unread_count: u32,
+    pub monitors_raw: Box<[(u64, RawWord, u32)]>,
+    pub links: Box<[RawWord]>,
+    pub causal_token: Option<Box<observability::CausalToken>>,
+    pub state_lineage: Option<Box<observability::StateLineageRing>>,
+    pub shadow_ring: Option<Box<observability::ShadowRing>>,
+}
+
+impl Actor {
+    /// Captures a zero-swizzle `[RawWord]` slice checkpoint of this BEAM actor, or returns
+    /// `None` if the actor runs a non-BEAM home or has transient in-flight async continuations.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn capture_slice_checkpoint(&self) -> Option<ActorSliceCheckpoint> {
+        let ExecutionHome::Beam(beam) = &self.exec.home else {
+            return None;
+        };
+        if let Some(cold) = self.exec.cold_suspended.as_ref()
+            && (!cold.suspended_continuations.is_empty()
+                || cold.pending_service_step.is_some()
+                || cold.pending_fiber_outcome.is_some()
+                || cold.pending_async_fun_start.is_some()
+                || !cold.async_fun_beam_stack.is_empty()
+                || cold.pending_async_fun_resume.is_some())
+        {
+            return None;
+        }
+        let heap = &self.exec.heap;
+        let young_top = heap.young_top.min(heap.young.len());
+        let young_words: Box<[RawWord]> = heap.young[..young_top].into();
+        let old_slice = heap.old.as_slice();
+        let old_top = heap.old_top.min(old_slice.len());
+        let old_words: Arc<[RawWord]> = Arc::from(&old_slice[..old_top]);
+        let bins_slots = heap
+            .bins
+            .slots
+            .iter()
+            .map(|slot| {
+                slot.backing.as_ref().map(|b| match b {
+                    dreamvm_core_heap::region::BinBacking::Shared(arc) => Arc::clone(arc),
+                    dreamvm_core_heap::region::BinBacking::Writable(vec) => Arc::new(
+                        dreamvm_core_heap::region::alloc_tracked_bin_box(vec.as_slice()),
+                    ),
+                })
+            })
+            .collect();
+        let process_dict: Box<[(RawWord, RawWord)]> = heap.process_dict_slice().into();
+        let monitors_raw: Box<[(u64, RawWord, u32)]> = self
+            .exec
+            .monitors
+            .iter()
+            .map(|m| (m.monitor_ref, m.observer_pid, m.named_target_atom))
+            .collect();
+        let (causal_token, state_lineage, shadow_ring) = match self.exec.cold_suspended.as_deref() {
+            Some(cold) => (
+                cold.causal_token.clone(),
+                cold.state_lineage.clone(),
+                cold.shadow_ring.clone(),
+            ),
+            None => (None, None, None),
+        };
+        Some(ActorSliceCheckpoint {
+            hot: self.hot,
+            x_ext: self.exec.x_ext[..].into(),
+            young_words,
+            young_mature_limit: heap.young_mature_limit,
+            old_words,
+            old_top,
+            bins_slots,
+            process_dict,
+            group_leader: heap.group_leader,
+            active_mod_id: beam.active_mod_id,
+            saved_words: beam.saved_words[..].into(),
+            call_frames: beam.call_frames[..].into(),
+            catch_frames: beam.catch_frames[..].into(),
+            mailbox_entries: self.exec.mailbox.entries[..].into(),
+            mailbox_markers: self.exec.mailbox.markers,
+            mailbox_unread_count: self.exec.mailbox.unread_count,
+            monitors_raw,
+            links: self.exec.links[..].into(),
+            causal_token,
+            state_lineage,
+            shadow_ring,
+        })
+    }
+
+    /// Restores a previously captured [`ActorSliceCheckpoint`] in-place via zero-swizzle
+    /// `[RawWord]` `copy_from_slice` and `OldSpace::from_shared`.
+    #[cfg(feature = "beam")]
+    pub fn restore_slice_checkpoint(
+        &mut self,
+        ckpt: &ActorSliceCheckpoint,
+        code_lookup: impl FnOnce(u32) -> Option<Arc<CodeModule>>,
+    ) -> bool {
+        let ExecutionHome::Beam(beam) = &mut self.exec.home else {
+            return false;
+        };
+        if beam.active_mod_id != ckpt.active_mod_id {
+            let Some(m) = code_lookup(ckpt.active_mod_id) else {
+                return false;
+            };
+            beam.module = m;
+            beam.active_mod_id = ckpt.active_mod_id;
+        }
+        self.hot = ckpt.hot;
+        if ckpt.x_ext.is_empty() {
+            self.exec.x_ext = empty_x_ext();
+        } else {
+            let mut ext = Vec::with_capacity_in(ckpt.x_ext.len(), OriginAlloc::new());
+            ext.extend_from_slice(&ckpt.x_ext);
+            self.exec.x_ext = ext.into_boxed_slice();
+        }
+
+        let heap = &mut self.exec.heap;
+        if heap.young.len() < ckpt.young_words.len() {
+            heap.young.resize(ckpt.young_words.len(), RawWord::nil());
+        }
+        heap.young[..ckpt.young_words.len()].copy_from_slice(&ckpt.young_words);
+        heap.young_top = ckpt.young_words.len();
+        heap.young_mature_limit = ckpt.young_mature_limit.min(heap.young_top);
+        heap.old = dreamvm_core_heap::region::OldSpace::from_shared(Arc::clone(&ckpt.old_words));
+        heap.old_top = ckpt.old_top;
+        heap.needs_gc = false;
+        heap.group_leader = ckpt.group_leader;
+        let _ = heap.take_process_dict();
+        if !ckpt.process_dict.is_empty() {
+            heap.process_dict_vec_mut()
+                .extend_from_slice(&ckpt.process_dict);
+        }
+        let mut new_bins = dreamvm_core_heap::region::OffHeapBinTable::new();
+        for (idx, opt_arc) in ckpt.bins_slots.iter().enumerate() {
+            match opt_arc {
+                Some(arc) => {
+                    let _ = new_bins.alloc_shared_arc(Arc::clone(arc));
+                }
+                None => {
+                    let _ = new_bins.alloc_shared_bytes(&[]);
+                    if let Some(s) = new_bins.slots.get_mut(idx) {
+                        s.backing = None;
+                    }
+                }
+            }
+        }
+        heap.bins = new_bins;
+        self.hot.young_top = heap.young_used() as u32;
+        self.hot.young_limit = heap.young_alloc_limit() as u32;
+
+        beam.saved_words.clear();
+        beam.saved_words.extend_from_slice(&ckpt.saved_words);
+        beam.call_frames.clear();
+        beam.call_frames.extend_from_slice(&ckpt.call_frames);
+        beam.catch_frames.clear();
+        beam.catch_frames.extend_from_slice(&ckpt.catch_frames);
+        self.hot.y_top = beam.saved_words.len() as u32;
+
+        self.exec.mailbox.entries.clear();
+        self.exec
+            .mailbox
+            .entries
+            .extend_from_slice(&ckpt.mailbox_entries);
+        self.exec.mailbox.markers = ckpt.mailbox_markers;
+        self.exec.mailbox.unread_count = ckpt.mailbox_unread_count;
+        if let Some(side) = self.exec.mailbox.side.as_mut() {
+            side.seq_tokens.clear();
+            side.causal_tokens.clear();
+            side.self_sends.clear();
+        }
+
+        self.exec.monitors.clear();
+        for &(monitor_ref, observer_pid, named_target_atom) in &ckpt.monitors_raw {
+            self.exec.monitors.push(MonitorEntry {
+                monitor_ref,
+                observer_pid,
+                named_target_atom,
+            });
+        }
+        self.exec.links.clear();
+        self.exec.links.extend_from_slice(&ckpt.links);
+
+        if ckpt.causal_token.is_some() || ckpt.state_lineage.is_some() || ckpt.shadow_ring.is_some()
+        {
+            let cold = self
+                .exec
+                .cold_suspended
+                .get_or_insert_with(ColdSuspendedState::new_empty);
+            cold.causal_token = ckpt.causal_token.clone();
+            cold.state_lineage = ckpt.state_lineage.clone();
+            cold.shadow_ring = ckpt.shadow_ring.clone();
+        } else if let Some(cold) = self.exec.cold_suspended.as_mut() {
+            cold.causal_token = None;
+            cold.state_lineage = None;
+            cold.shadow_ring = None;
+        }
+        true
     }
 
     /// The native kind and park state to publish for this actor, or `None` for a BEAM
@@ -4257,5 +4653,182 @@ mod tests {
             assert_eq!(beam.catch_frames.capacity(), 0);
             assert_eq!(beam.ic_table.capacity(), 0);
         }
+    }
+
+    #[test]
+    fn causal_token_64bit_serial_and_27bit_wire_downgrade_and_zero_heap_unarmed() {
+        assert_eq!(core::mem::size_of::<ActorHot>(), 128);
+        assert!(core::mem::size_of::<ActorColdExec>() <= 512);
+        assert_eq!(
+            core::mem::size_of::<Option<Box<CausalToken>>>(),
+            core::mem::size_of::<usize>(),
+            "unarmed CausalToken must occupy an 8 B None niche with 0 B heap allocation"
+        );
+        assert_eq!(
+            core::mem::size_of::<Option<Box<StateLineageRing>>>(),
+            core::mem::size_of::<usize>(),
+            "unarmed StateLineageRing must occupy an 8 B None niche with 0 B heap allocation"
+        );
+
+        let origin = RawWord::local_pid(0, 0, 1);
+        let hop1_pid = RawWord::local_pid(1, 0, 2);
+        let mut tok = CausalToken::new_ingress(
+            0x9F3A_1102_DEAD_BEEF,
+            77,
+            CAUSAL_FLAG_CRASH_REPORT | CAUSAL_FLAG_SAMPLE_OTEL,
+            origin,
+            123_456,
+        );
+        tok.serial = (1_u64 << 30) + 41;
+        let next = tok.next_hop(hop1_pid);
+        assert_eq!(next.serial, (1_u64 << 30) + 42);
+        assert_eq!(next.parent_pid, hop1_pid);
+        assert_eq!(next.origin_pid, origin);
+
+        let (w_flags, w_label, w_serial) = next.to_external_seq_trace_27bit();
+        assert_eq!(
+            w_flags,
+            (CAUSAL_FLAG_CRASH_REPORT | CAUSAL_FLAG_SAMPLE_OTEL) as u8
+        );
+        assert_eq!(
+            w_label,
+            (0x9F3A_1102_DEAD_BEEF_u64 & ((1 << 27) - 1)) as u32
+        );
+        assert_eq!(w_serial, 42);
+    }
+
+    #[test]
+    fn state_lineage_ring_records_only_mutating_turns_and_caps_at_sixteen() {
+        let mut ring = StateLineageRing::new();
+        ring.seed_baseline_if_unset(0x100);
+        let sender = RawWord::local_pid(0, 0, 9);
+
+        ring.note_inbound_message(sender, 0xAA);
+        assert!(
+            !ring.record_if_changed(None, 0x100, 1_000),
+            "read-only message leaving state digest unchanged must not record a transition"
+        );
+        assert!(ring.ordered_entries().is_empty());
+
+        for step in 1..=20_u64 {
+            ring.note_inbound_message(sender, 0x1000 + step);
+            assert!(ring.record_if_changed(None, 0x100 + step, step * 10));
+        }
+        assert_eq!(ring.total_transitions(), 20);
+        let entries = ring.ordered_entries();
+        assert_eq!(entries.len(), STATE_LINEAGE_CAP);
+        assert_eq!(entries[0].msg_summary_hash, 0x1005);
+        assert_eq!(entries[15].msg_summary_hash, 0x1014);
+        assert_eq!(entries[15].pre_state_digest, 0x100 + 19);
+        assert_eq!(entries[15].post_state_digest, 0x100 + 20);
+    }
+
+    #[test]
+    fn flight_ring_window_exhaustion_reports_inconclusive_never_false_none() {
+        let ring = FlightRing::with_capacity_pow2(16);
+        let mut seq = 1_u64;
+        let victim = RawWord::local_pid(0, 0, 42);
+        let noisy = RawWord::local_pid(0, 0, 7);
+        let sender = RawWord::local_pid(0, 0, 3);
+
+        // Early send to `victim`, then 24 noisy events roll the 16-slot ring past it!
+        ring.record_local(
+            &mut seq,
+            0,
+            sender,
+            0,
+            DescheduleReason::None,
+            FlightKind::Send,
+            1,
+            victim.0,
+            1_000_000_000,
+        );
+        for i in 0..24_u64 {
+            ring.record_local(
+                &mut seq,
+                0,
+                noisy,
+                0,
+                DescheduleReason::Preempt,
+                FlightKind::SchedOut,
+                10,
+                i,
+                1_000_000_000 + (i + 1) * 80_000_000,
+            );
+        }
+        let snap = ring.extract_incident(victim);
+        assert!(snap.recent_senders.is_empty());
+        assert!(snap.recent_senders_status.is_inconclusive());
+        let verdict = snap.recent_senders_status.verdict_label();
+        assert!(
+            verdict.starts_with("inconclusive (FlightRing window exhausted at "),
+            "got verdict: {verdict}"
+        );
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn actor_slice_checkpoint_captures_and_restores_zero_swizzle_heap_and_lineage() {
+        let m = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let pid = RawWord::local_pid(0, 0, 5);
+        let mut actor = Actor::new_beam(pid, Arc::clone(&m), 64, 16);
+
+        // Allocate a 2-tuple `{11, 22}` on young heap at index 0.
+        actor.exec.heap.reserve_young(3);
+        let tup_idx = actor.exec.heap.young_top;
+        actor.exec.heap.young[tup_idx] = RawWord::tuple_header(2);
+        actor.exec.heap.young[tup_idx + 1] = RawWord::small(11);
+        actor.exec.heap.young[tup_idx + 2] = RawWord::small(22);
+        actor.exec.heap.young_top = tup_idx + 3;
+        let tup_w = RawWord::direct(
+            dreamvm_core_word::TAG_TUPLE,
+            dreamvm_core_word::SPACE_YOUNG,
+            tup_idx,
+        );
+        actor.hot.x[0] = tup_w;
+        actor.hot.pc = 7;
+
+        let mut lineage = StateLineageRing::new();
+        lineage.seed_baseline_if_unset(0xAAA);
+        lineage.note_inbound_message(pid, 0x111);
+        lineage.record_if_changed(None, 0xBBB, 500);
+        actor.cold_mut().state_lineage = Some(Box::new(lineage));
+        actor.hot.gates |= gate_bits::STATE_LINEAGE;
+
+        let ckpt = actor
+            .capture_slice_checkpoint()
+            .expect("capture slice checkpoint");
+
+        // Mutate actor heavily: advance PC, overwrite X0, allocate more young words, add lineage.
+        actor.hot.pc = 99;
+        actor.hot.x[0] = RawWord::small(999);
+        actor.exec.heap.reserve_young(4);
+        actor.exec.heap.young[actor.exec.heap.young_top] = RawWord::small(777);
+        actor.exec.heap.young_top += 4;
+        actor
+            .cold_mut()
+            .state_lineage
+            .as_mut()
+            .unwrap()
+            .record_if_changed(None, 0xCCC, 900);
+
+        // Restore zero-swizzle checkpoint!
+        assert!(actor.restore_slice_checkpoint(&ckpt, |_| Some(Arc::clone(&m))));
+        assert_eq!(actor.hot.pc, 7);
+        assert_eq!(actor.hot.x[0], tup_w);
+        assert_eq!(actor.exec.heap.young_top, tup_idx + 3);
+        assert_eq!(actor.exec.heap.young[tup_idx + 1], RawWord::small(11));
+        assert_eq!(actor.exec.heap.young[tup_idx + 2], RawWord::small(22));
+        let restored_lineage = actor
+            .exec
+            .cold_suspended
+            .as_ref()
+            .unwrap()
+            .state_lineage
+            .as_ref()
+            .unwrap()
+            .ordered_entries();
+        assert_eq!(restored_lineage.len(), 1);
+        assert_eq!(restored_lineage[0].post_state_digest, 0xBBB);
     }
 }

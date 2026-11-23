@@ -1438,6 +1438,10 @@ pub trait TypedGenServer: Send + 'static {
     fn on_apply_complete(&mut self, outcome: BoundaryOutcome, ctx: &mut ServiceCtx<'_>) {
         let _ = (outcome, ctx);
     }
+
+    fn inspect_crash_summary(&self, _sensitive: bool) -> Option<String> {
+        None
+    }
 }
 
 pub enum ServiceTurnStep {
@@ -1721,6 +1725,10 @@ impl<S: TypedGenServer> ServiceHomeObj for ServiceHome<S> {
             },
             None => ServiceTurnStep::YieldMore,
         }
+    }
+
+    fn inspect_crash_summary(&self, sensitive: bool) -> Option<String> {
+        self.state.inspect_crash_summary(sensitive)
     }
 }
 

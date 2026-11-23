@@ -63,6 +63,12 @@ pub enum KernelTurnEvent {
         payload: DetachedTerm,
         seq_token: dreamvm_core_actor::DetachedSeqTraceToken,
     },
+    CausalSend {
+        target: RawWord,
+        payload: DetachedTerm,
+        seq_token: Option<dreamvm_core_actor::DetachedSeqTraceToken>,
+        causal_token: Box<dreamvm_core_actor::CausalToken>,
+    },
     /// A message the process sent itself, held uncopied on its own heap by
     /// [`dreamvm_core_actor::MailboxQueue::hold_self_send`] until the send is handled.
     HeldSelfSend {
@@ -78,6 +84,13 @@ pub enum KernelTurnEvent {
         payload: DetachedTerm,
         priority: bool,
         seq_token: dreamvm_core_actor::DetachedSeqTraceToken,
+    },
+    CausalAliasSend {
+        alias_ref: u64,
+        payload: DetachedTerm,
+        priority: bool,
+        seq_token: Option<dreamvm_core_actor::DetachedSeqTraceToken>,
+        causal_token: Box<dreamvm_core_actor::CausalToken>,
     },
     TraceDeliver {
         tracer: RawWord,
@@ -138,6 +151,7 @@ impl KernelTurnEvent {
         match self {
             Self::Send { target, .. }
             | Self::TracedSend { target, .. }
+            | Self::CausalSend { target, .. }
             | Self::HeldSelfSend { target }
             | Self::SetTrace { target, .. }
             | Self::Link { target }
@@ -150,6 +164,7 @@ impl KernelTurnEvent {
             Self::TraceDeliver { tracer, .. } => Some(*tracer),
             Self::AliasSend { .. }
             | Self::TracedAliasSend { .. }
+            | Self::CausalAliasSend { .. }
             | Self::AliasExit { .. }
             | Self::Deferred(_) => None,
         }
@@ -425,8 +440,25 @@ fn send_local_message(
     priority: bool,
 ) -> u32 {
     let seq_token = crate::trace_ops::on_send(env, kctx, to, target, msg);
+    let causal_token = if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0 {
+        crate::provenance::prepare_causal_hop(
+            env.cold_suspended,
+            env.self_pid,
+            target,
+            kctx.dir,
+            env.timer_wheel.current_ms.saturating_mul(1_000_000),
+            "send",
+        )
+    } else {
+        None
+    };
     let to_self = target == env.self_pid;
-    if to_self && seq_token.is_none() && !priority && !own_queue_off_heap(env) {
+    if to_self
+        && seq_token.is_none()
+        && causal_token.is_none()
+        && !priority
+        && !own_queue_off_heap(env)
+    {
         env.mailbox.hold_self_send(msg);
         kctx.events.push(KernelTurnEvent::HeldSelfSend { target });
         return 0;
@@ -436,13 +468,19 @@ fn send_local_message(
     }
     let payload = DetachedTerm::from_owner_sharing_literals(env.heap, msg);
     let copy_reductions = copy_words_to_reductions(payload.heap_words());
-    kctx.events.push(match seq_token {
-        Some(seq_token) => KernelTurnEvent::TracedSend {
+    kctx.events.push(match (causal_token, seq_token) {
+        (Some(causal_token), seq_token) => KernelTurnEvent::CausalSend {
+            target,
+            payload,
+            seq_token,
+            causal_token,
+        },
+        (None, Some(seq_token)) => KernelTurnEvent::TracedSend {
             target,
             payload,
             seq_token,
         },
-        None => KernelTurnEvent::Send { target, payload },
+        (None, None) => KernelTurnEvent::Send { target, payload },
     });
     copy_reductions
 }
@@ -759,16 +797,37 @@ pub fn emit_beam_send_with_opts(
         if !to_self && !kctx.dir.alias_owner_alive(ref_id) {
             return Ok(SentMessage::uncharged("ok"));
         }
+        let causal_token = if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0 {
+            let dst_pid = dreamvm_core_actor::unpack_alias_ref_id(ref_id)
+                .map_or(RawWord::NIL, |(sc, sl, _)| RawWord::local_pid(sc, 0, sl));
+            crate::provenance::prepare_causal_hop(
+                env.cold_suspended,
+                env.self_pid,
+                dst_pid,
+                kctx.dir,
+                env.timer_wheel.current_ms.saturating_mul(1_000_000),
+                "alias_reply",
+            )
+        } else {
+            None
+        };
         let det = DetachedTerm::from_owner_sharing_literals(env.heap, msg);
         let copy_reductions = copy_words_to_reductions(det.heap_words());
-        kctx.events.push(match seq_token {
-            Some(tok) => KernelTurnEvent::TracedAliasSend {
+        kctx.events.push(match (causal_token, seq_token) {
+            (Some(ctok), sq) => KernelTurnEvent::CausalAliasSend {
+                alias_ref: ref_id,
+                payload: det,
+                priority: prio,
+                seq_token: sq,
+                causal_token: ctok,
+            },
+            (None, Some(tok)) => KernelTurnEvent::TracedAliasSend {
                 alias_ref: ref_id,
                 payload: det,
                 priority: prio,
                 seq_token: tok,
             },
-            None => KernelTurnEvent::AliasSend {
+            (None, None) => KernelTurnEvent::AliasSend {
                 alias_ref: ref_id,
                 payload: det,
                 priority: prio,
@@ -825,6 +884,17 @@ pub fn emit_beam_send_with_opts(
         }
         let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
         if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
+            if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0 {
+                let hop = crate::provenance::prepare_causal_hop(
+                    env.cold_suspended,
+                    env.self_pid,
+                    dst,
+                    kctx.dir,
+                    env.timer_wheel.current_ms.saturating_mul(1_000_000),
+                    "dist_send_reg",
+                );
+                crate::provenance::stage_dist_causal_token(hop);
+            }
             let sent = subs.dist_send_remote_reg(
                 env.self_pid,
                 reg_atom,
@@ -836,6 +906,7 @@ pub fn emit_beam_send_with_opts(
                 env.heap,
                 atoms,
             );
+            crate::provenance::stage_dist_causal_token(None);
             return before
                 .unless_suspended(env, kctx, sent)
                 .map(SentMessage::uncharged);
@@ -852,6 +923,17 @@ pub fn emit_beam_send_with_opts(
         if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_PID {
             let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
             if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
+                if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0 {
+                    let hop = crate::provenance::prepare_causal_hop(
+                        env.cold_suspended,
+                        env.self_pid,
+                        dst,
+                        kctx.dir,
+                        env.timer_wheel.current_ms.saturating_mul(1_000_000),
+                        "dist_send_pid",
+                    );
+                    crate::provenance::stage_dist_causal_token(hop);
+                }
                 let sent = subs.dist_send_remote_pid(
                     env.self_pid,
                     dst,
@@ -862,6 +944,7 @@ pub fn emit_beam_send_with_opts(
                     env.heap,
                     atoms,
                 );
+                crate::provenance::stage_dist_causal_token(None);
                 return before
                     .unless_suspended(env, kctx, sent)
                     .map(SentMessage::uncharged);
@@ -910,10 +993,12 @@ pub fn has_self_turn_events(self_pid: RawWord, events: &[KernelTurnEvent]) -> bo
         KernelTurnEvent::HeldSelfSend { .. } => true,
         KernelTurnEvent::Exit { target, .. }
         | KernelTurnEvent::Send { target, .. }
-        | KernelTurnEvent::TracedSend { target, .. } => *target == self_pid,
+        | KernelTurnEvent::TracedSend { target, .. }
+        | KernelTurnEvent::CausalSend { target, .. } => *target == self_pid,
         KernelTurnEvent::AliasExit { alias_ref, .. }
         | KernelTurnEvent::AliasSend { alias_ref, .. }
-        | KernelTurnEvent::TracedAliasSend { alias_ref, .. } => {
+        | KernelTurnEvent::TracedAliasSend { alias_ref, .. }
+        | KernelTurnEvent::CausalAliasSend { alias_ref, .. } => {
             dreamvm_core_actor::unpack_alias_ref_id(*alias_ref)
                 .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot)
         }
@@ -1013,6 +1098,17 @@ pub fn flush_self_turn_signals(
                 trace_self_receive(env, kctx, &mut kept, msg_w);
                 env.mailbox.push_back_with_seq(msg_w, Some(seq_token));
             }
+            KernelTurnEvent::CausalSend {
+                target,
+                payload,
+                seq_token,
+                causal_token,
+            } if target == self_pid => {
+                let msg_w = env.materialize_message(payload);
+                trace_self_receive(env, kctx, &mut kept, msg_w);
+                env.mailbox
+                    .push_back_with_seq_and_causal(msg_w, seq_token, Some(causal_token));
+            }
             KernelTurnEvent::AliasSend {
                 alias_ref,
                 payload,
@@ -1020,7 +1116,7 @@ pub fn flush_self_turn_signals(
             } if dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
                 .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot) =>
             {
-                fold_self_alias_signal(env, &mut kept, alias_ref, payload, priority, None);
+                fold_self_alias_signal(env, &mut kept, alias_ref, payload, priority, None, None);
             }
             KernelTurnEvent::TracedAliasSend {
                 alias_ref,
@@ -1037,6 +1133,26 @@ pub fn flush_self_turn_signals(
                     payload,
                     priority,
                     Some(seq_token),
+                    None,
+                );
+            }
+            KernelTurnEvent::CausalAliasSend {
+                alias_ref,
+                payload,
+                priority,
+                seq_token,
+                causal_token,
+            } if dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
+                .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot) =>
+            {
+                fold_self_alias_signal(
+                    env,
+                    &mut kept,
+                    alias_ref,
+                    payload,
+                    priority,
+                    seq_token,
+                    Some(causal_token),
                 );
             }
             other => kept.push(other),
@@ -1629,6 +1745,7 @@ fn fold_self_alias_signal(
     payload: DetachedTerm,
     priority: bool,
     seq_token: Option<dreamvm_core_actor::DetachedSeqTraceToken>,
+    causal_token: Option<Box<dreamvm_core_actor::CausalToken>>,
 ) {
     let accepted = if let Some(cold) = env.cold_suspended.as_mut()
         && let Some(pos) = cold.active_aliases.iter().position(|&r| r == alias_ref)
@@ -1661,15 +1778,17 @@ fn fold_self_alias_signal(
     }
     let msg_w = env.materialize_message(payload);
     if priority && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
-        env.mailbox.push_priority_with_seq(
+        env.mailbox.push_priority_with_seq_and_causal(
             *env.msg_head,
             env.prio_save_cursor,
             env.save_cursor,
             msg_w,
             seq_token,
+            causal_token,
         );
     } else {
-        env.mailbox.push_back_with_seq(msg_w, seq_token);
+        env.mailbox
+            .push_back_with_seq_and_causal(msg_w, seq_token, causal_token);
     }
 }
 
@@ -3938,6 +4057,20 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 trace,
                 seq_token: None,
             });
+            if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
+                && let Some(hop) = crate::provenance::prepare_causal_hop(
+                    env.cold_suspended,
+                    env.self_pid,
+                    child_pid,
+                    kctx.dir,
+                    env.timer_wheel.current_ms.saturating_mul(1_000_000),
+                    "spawn_request",
+                )
+            {
+                let _ = kctx
+                    .dir
+                    .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
+            }
             Some(Ok(child_pid))
         }
         ("is_system_process", 1) => {
@@ -4672,6 +4805,20 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 trace,
                 seq_token: None,
             });
+            if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
+                && let Some(hop) = crate::provenance::prepare_causal_hop(
+                    env.cold_suspended,
+                    env.self_pid,
+                    child_pid,
+                    kctx.dir,
+                    env.timer_wheel.current_ms.saturating_mul(1_000_000),
+                    "spawn_request",
+                )
+            {
+                let _ = kctx
+                    .dir
+                    .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
+            }
             env.saved_words.push(reply_tag);
             let ref_w = alloc_local_ref_gc(env, req_ref_id);
             let tag_restored = env.saved_words.pop().unwrap_or(reply_tag);
@@ -5921,6 +6068,20 @@ fn spawn_closure_with_opts(
         trace,
         seq_token: None,
     });
+    if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
+        && let Some(hop) = crate::provenance::prepare_causal_hop(
+            env.cold_suspended,
+            env.self_pid,
+            child_pid,
+            kctx.dir,
+            env.timer_wheel.current_ms.saturating_mul(1_000_000),
+            "spawn_fun",
+        )
+    {
+        let _ = kctx
+            .dir
+            .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
+    }
     if let Some(atoms) = env.atoms
         && ((*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
             || env
@@ -6149,6 +6310,20 @@ fn spawn_mfa_with_opts(
         trace,
         seq_token: None,
     });
+    if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
+        && let Some(hop) = crate::provenance::prepare_causal_hop(
+            env.cold_suspended,
+            env.self_pid,
+            child_pid,
+            kctx.dir,
+            env.timer_wheel.current_ms.saturating_mul(1_000_000),
+            "spawn_mfa",
+        )
+    {
+        let _ = kctx
+            .dir
+            .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
+    }
     if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
         || env
             .cold_suspended
@@ -6474,6 +6649,9 @@ pub(crate) const DEBUGGER_INSPECT_ASK: u8 = u8::MAX;
 /// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks for
 /// `dreamvm_debug:shadow_stack(Pid)` on a foreign live process.
 pub(crate) const SHADOW_STACK_INSPECT_ASK: u8 = u8::MAX - 1;
+/// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks for
+/// `dreamvm_debug:lineage(Pid)` on a foreign live process.
+pub(crate) const LINEAGE_INSPECT_ASK: u8 = u8::MAX - 2;
 
 /// Asks the BEAM process `target` to answer `items` between its turns, after every
 /// signal this process sent it earlier, and parks this process as a trap until the
@@ -8617,6 +8795,21 @@ impl SchedulerShard {
                         cold.shadow_backtrace_depth = Some(32);
                     }
                 }
+                if self.dir.causal_contexts.has_ingress_rules()
+                    && (actor.hot.gates & gate_bits::SEQ_CAUSAL) == 0
+                    && let Some((m, f, a)) = spawned_mfa
+                {
+                    crate::provenance::maybe_arm_ingress_mfa(
+                        &mut actor.hot.gates,
+                        &mut actor.exec.cold_suspended,
+                        &self.dir,
+                        m,
+                        f,
+                        a,
+                        actor.hot.pid,
+                        spawn_now_ns,
+                    );
+                }
                 self.record_flight_event(
                     actor.hot.gates,
                     actor.hot.pid,
@@ -9651,6 +9844,7 @@ impl SchedulerShard {
                 // Every process's calls hit `meta` and `call_count` breakpoints at
                 // interpreter call seams only.
                 && !self.code_server.has_every_process_breakpoints()
+                && !self.dir.causal_contexts.has_ingress_rules()
                 && let Some(runner) = custom_beam
             {
                 runner(
@@ -9669,7 +9863,24 @@ impl SchedulerShard {
                 )
             } else {
                 match &mut actor.exec.home {
-                    ExecutionHome::Beam(beam) => {
+                    ExecutionHome::Beam(_) => {
+                        if (actor.hot.gates & gate_bits::STATE_LINEAGE) != 0 {
+                            let pre_digest = crate::provenance::digest_actor_beam_state(actor);
+                            actor
+                                .exec
+                                .cold_suspended
+                                .get_or_insert_with(
+                                    dreamvm_core_actor::ColdSuspendedState::new_empty,
+                                )
+                                .state_lineage
+                                .get_or_insert_with(|| {
+                                    Box::new(dreamvm_core_actor::StateLineageRing::new())
+                                })
+                                .seed_baseline_if_unset(pre_digest);
+                        }
+                        let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+                            unreachable!()
+                        };
                         let x_window = self.xregs.load(&actor.hot.x, &actor.exec.x_ext);
 
                         let active_mod: &CodeModule =
@@ -9738,6 +9949,26 @@ impl SchedulerShard {
                         self.xregs
                             .save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
                         actor.hot.y_top = beam.saved_words.len() as u32;
+                        if (actor.hot.gates & gate_bits::STATE_LINEAGE) != 0
+                            && !matches!(
+                                out.view(),
+                                TurnOutcomeView::Fault(_) | TurnOutcomeView::Completed(_)
+                            )
+                        {
+                            let post_digest = crate::provenance::digest_actor_beam_state(actor);
+                            let lineage_ts_ns =
+                                self.timer_wheel.current_ms.saturating_mul(1_000_000);
+                            if let Some(lin) = actor
+                                .exec
+                                .cold_suspended
+                                .as_mut()
+                                .and_then(|c| c.state_lineage.as_mut())
+                                && lin.pending_msg_hash != 0
+                            {
+                                let _ = lin.record_if_changed(None, post_digest, lineage_ts_ns);
+                                lin.pending_msg_hash = 0;
+                            }
+                        }
                         out
                     }
                     ExecutionHome::RustAsync(body) => {
@@ -10603,6 +10834,47 @@ impl SchedulerShard {
                     },
                 );
             }
+            KernelTurnEvent::CausalSend {
+                target,
+                payload,
+                seq_token,
+                causal_token,
+            } => {
+                self.record_flight_event(
+                    sender_gates.0,
+                    from_pid,
+                    sender_gates.1,
+                    dreamvm_core_actor::DescheduleReason::None,
+                    FlightKind::Send,
+                    0,
+                    target.0,
+                );
+                self.route_signal(
+                    target,
+                    SignalEnvelope::CausalMessage {
+                        from: from_pid,
+                        payload,
+                        seq_token,
+                        causal_token,
+                    },
+                );
+            }
+            KernelTurnEvent::CausalAliasSend {
+                alias_ref,
+                payload,
+                priority,
+                seq_token,
+                causal_token,
+            } => {
+                let _ = self.dir.send_alias_reply_with_seq_and_causal(
+                    from_pid,
+                    alias_ref,
+                    payload,
+                    priority,
+                    seq_token,
+                    causal_token,
+                );
+            }
             KernelTurnEvent::AliasSend {
                 alias_ref,
                 payload,
@@ -10952,7 +11224,10 @@ impl SchedulerShard {
             sig,
             SignalEnvelope::Message { .. }
                 | SignalEnvelope::TracedMessage { .. }
+                | SignalEnvelope::CausalMessage { .. }
+                | SignalEnvelope::InitCausalToken { .. }
                 | SignalEnvelope::AliasReply { .. }
+                | SignalEnvelope::CausalAliasReply { .. }
                 | SignalEnvelope::Link { .. }
                 | SignalEnvelope::Unlink { .. }
                 | SignalEnvelope::Monitor { .. }
@@ -11525,16 +11800,39 @@ impl SchedulerShard {
             }
 
             let mut merged = Vec::new();
+            let mut window_exhausted = false;
+            let mut min_first_ts = u64::MAX;
+            let mut max_last_ts = 0u64;
             for ring in self
                 .dir
                 .shard_flight_rings
                 .iter()
                 .take(self.dir.online_schedulers())
             {
+                let (written, f_ts, l_ts) = ring.coverage_bounds();
+                if written > (ring.capacity() as u64).min(512) {
+                    window_exhausted = true;
+                }
+                if f_ts != 0 {
+                    min_first_ts = min_first_ts.min(f_ts);
+                }
+                max_last_ts = max_last_ts.max(l_ts);
                 merged.extend(ring.snapshot_tail(512));
             }
             merged.sort_by_key(|e| (e.seq, e.sched_id));
-            let snap = FlightRing::extract_incident_from_events(merged, actor.hot.pid);
+            let earliest_seq = merged.first().map_or(0, |e| e.seq);
+            let window_ns = if min_first_ts != u64::MAX {
+                exit_ns.max(max_last_ts).saturating_sub(min_first_ts)
+            } else {
+                0
+            };
+            let snap = FlightRing::extract_incident_with_window(
+                merged,
+                actor.hot.pid,
+                window_exhausted,
+                window_ns,
+                earliest_seq,
+            );
             let wp = self
                 .dir
                 .slot_for_pid(actor.hot.pid)
@@ -11574,6 +11872,60 @@ impl SchedulerShard {
                 ExecutionHome::RustService(svc) => svc.inspect_crash_summary(is_sens),
                 _ => None,
             };
+            let causal_token = actor
+                .exec
+                .cold_suspended
+                .as_deref()
+                .and_then(|c| c.causal_token.as_deref().copied());
+            let (causal_ingress, causal_hops) = match causal_token {
+                Some(tok) => match self.dir.causal_contexts.get(tok.context_id) {
+                    Some(ctx) => (Some(ctx.ingress_label), ctx.hops),
+                    None => (self.atoms.resolve(tok.ingress_tag), Vec::new()),
+                },
+                None => (None, Vec::new()),
+            };
+            let state_lineage = if is_sens {
+                Vec::new()
+            } else {
+                actor
+                    .exec
+                    .cold_suspended
+                    .as_deref()
+                    .and_then(|c| c.state_lineage.as_deref())
+                    .map_or_else(
+                        Vec::new,
+                        dreamvm_core_actor::StateLineageRing::ordered_entries,
+                    )
+            };
+            let mut mailbox_heads = Vec::new();
+            if !is_sens {
+                let mut unread_words = Vec::new();
+                actor
+                    .exec
+                    .mailbox
+                    .push_live_roots(actor.hot.msg_head, &mut unread_words);
+                for mw in unread_words.into_iter().take(8) {
+                    if let Some(rendered) = actor
+                        .exec
+                        .heap
+                        .with_turn_read(mw, |read, _| {
+                            dreamvm_core_heap::term_printer::render_term(
+                                read,
+                                &self.atoms,
+                                None,
+                                mw,
+                                32,
+                                Some(160),
+                            )
+                            .ok()
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        })
+                        .flatten()
+                    {
+                        mailbox_heads.push(rendered);
+                    }
+                }
+            }
 
             let mut shadow_snaps: Vec<dreamvm_core_actor::ShadowFrameSnapshot> = Vec::new();
             let mut shadow_dropped: u64 = 0;
@@ -11683,7 +12035,7 @@ impl SchedulerShard {
                 }
             }
 
-            let _ = self.dir.incidents.record_incident_ext(
+            let _ = self.dir.incidents.record_incident_full(
                 exit_ns,
                 actor.hot.pid,
                 self.sched_id,
@@ -11696,6 +12048,13 @@ impl SchedulerShard {
                 stitched_stack,
                 shadow_snaps,
                 shadow_dropped,
+                dreamvm_core_actor::IncidentProvenanceExtras {
+                    causal_token,
+                    causal_ingress,
+                    causal_hops,
+                    state_lineage,
+                    mailbox_heads,
+                },
             );
         }
         // A thread home parked under a same-pid apply waits for it too.
@@ -15551,6 +15910,11 @@ fn answer_process_info(
             Some(crate::dream_debug::build_shadow_stack_map(
                 env,
                 (*kctx.gates & gate_bits::SHADOW_STACK) != 0,
+            ))
+        } else if ask.arity == LINEAGE_INSPECT_ASK {
+            Some(crate::dream_debug::build_lineage_map(
+                env,
+                (*kctx.gates & gate_bits::STATE_LINEAGE) != 0,
             ))
         } else {
             compute_process_info(env, kctx, pc, 0, pid, ask.arity, items_w, self_status)

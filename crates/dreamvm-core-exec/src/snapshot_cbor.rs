@@ -375,17 +375,100 @@ pub fn capture_live_crashdump(
                     elided_gap: rec.shadow_dropped,
                 });
             }
+            let mut annotations: Vec<dreamvm_logging::crashdump::IncidentAnnotationEntry> = rec
+                .annotations
+                .iter()
+                .map(|a| dreamvm_logging::crashdump::IncidentAnnotationEntry {
+                    principal: a.principal.clone(),
+                    summary: a.summary.clone(),
+                    proposed_next_steps: a.proposed_next_steps.clone(),
+                    timestamp_ns: a.timestamp_ns,
+                })
+                .collect();
+            let recent_senders_vec: Vec<String> = if !rec.recent_senders.is_empty() {
+                rec.recent_senders
+                    .into_iter()
+                    .map(format_pid_for_dump)
+                    .collect()
+            } else if rec.recent_senders_status.is_inconclusive() {
+                vec![rec.recent_senders_status.verdict_label()]
+            } else {
+                Vec::new()
+            };
+            annotations.push(dreamvm_logging::crashdump::IncidentAnnotationEntry {
+                principal: "dreamvm:senders_verdict".to_string(),
+                summary: rec.recent_senders_status.verdict_label(),
+                proposed_next_steps: Vec::new(),
+                timestamp_ns: rec.timestamp_ns,
+            });
+            if let Some(ctok) = rec.causal_token {
+                let ingress = rec
+                    .causal_ingress
+                    .clone()
+                    .unwrap_or_else(|| format!("tag:{}", ctok.ingress_tag));
+                let hop_lines: Vec<String> = rec
+                    .causal_hops
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "hop {} -> {} -> {} ({})",
+                            h.serial,
+                            format_pid_for_dump(h.from_pid),
+                            format_pid_for_dump(h.to_pid),
+                            h.note
+                        )
+                    })
+                    .collect();
+                annotations.push(dreamvm_logging::crashdump::IncidentAnnotationEntry {
+                    principal: "dreamvm:causal_context".to_string(),
+                    summary: format!(
+                        "context_id=0x{:016x} serial={} ingress={} origin={}",
+                        ctok.context_id,
+                        ctok.serial,
+                        ingress,
+                        format_pid_for_dump(ctok.origin_pid)
+                    ),
+                    proposed_next_steps: hop_lines,
+                    timestamp_ns: ctok.origin_ts_ns,
+                });
+            }
+            if !rec.state_lineage.is_empty() {
+                let steps: Vec<String> = rec
+                    .state_lineage
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "sender={} msg_hash=0x{:016x} 0x{:016x}->0x{:016x} @{}ns",
+                            format_pid_for_dump(e.sender_pid),
+                            e.msg_summary_hash,
+                            e.pre_state_digest,
+                            e.post_state_digest,
+                            e.ts_ns
+                        )
+                    })
+                    .collect();
+                annotations.push(dreamvm_logging::crashdump::IncidentAnnotationEntry {
+                    principal: "dreamvm:state_lineage".to_string(),
+                    summary: format!("{} state-mutating transition(s)", steps.len()),
+                    proposed_next_steps: steps,
+                    timestamp_ns: rec.timestamp_ns,
+                });
+            }
+            if !rec.mailbox_heads.is_empty() {
+                annotations.push(dreamvm_logging::crashdump::IncidentAnnotationEntry {
+                    principal: "dreamvm:mailbox_heads".to_string(),
+                    summary: format!("{} unread mailbox head(s)", rec.mailbox_heads.len()),
+                    proposed_next_steps: rec.mailbox_heads.clone(),
+                    timestamp_ns: rec.timestamp_ns,
+                });
+            }
             dump.incidents.push(IncidentEntry {
                 incident_id: rec.id.0,
                 timestamp_ns: rec.timestamp_ns,
                 crashed_pid: pid_str.clone(),
                 sched_id: rec.sched_id,
                 exit_reason: rec.exit_reason,
-                recent_senders: rec
-                    .recent_senders
-                    .into_iter()
-                    .map(format_pid_for_dump)
-                    .collect(),
+                recent_senders: recent_senders_vec,
                 events: rec
                     .actor_events
                     .into_iter()
@@ -405,7 +488,7 @@ pub fn capture_live_crashdump(
                 stitched_stack: rec.stitched_stack,
                 shadow_frames: shadow_strs,
                 shadow_dropped: rec.shadow_dropped,
-                annotations: Vec::new(),
+                annotations,
             });
         }
     }

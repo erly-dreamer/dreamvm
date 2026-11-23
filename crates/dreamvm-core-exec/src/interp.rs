@@ -1092,6 +1092,21 @@ pub fn run_turn_with_kernel_osr_tracked(
                     saved_count: 0,
                 });
                 let target_pc = insn.imm_u32();
+                if let Some(kc) = kctx.as_deref_mut()
+                    && kc.dir.causal_contexts.has_ingress_rules()
+                    && let Some(&f) = env.module.find_function_by_entry_pc(target_pc)
+                {
+                    crate::provenance::maybe_arm_ingress_mfa(
+                        kc.gates,
+                        env.cold_suspended,
+                        kc.dir,
+                        env.module.name_atom,
+                        f.fun_atom,
+                        f.arity,
+                        env.self_pid,
+                        env.timer_wheel.current_ms.saturating_mul(1_000_000),
+                    );
+                }
                 if crate::trace_ops::breakpoints_armed(env, kctx.as_deref())
                     && let Some(&f) = env.module.find_function_by_entry_pc(target_pc)
                 {
@@ -1158,6 +1173,40 @@ pub fn run_turn_with_kernel_osr_tracked(
                         *env.active_mod_id,
                         pc as u32,
                     );
+                }
+                if let Some(kc) = kctx.as_deref_mut() {
+                    if kc.dir.causal_contexts.has_ingress_rules()
+                        && let Some(&f) = env.module.find_function_by_entry_pc(target_pc)
+                    {
+                        crate::provenance::maybe_arm_ingress_mfa(
+                            kc.gates,
+                            env.cold_suspended,
+                            kc.dir,
+                            env.module.name_atom,
+                            f.fun_atom,
+                            f.arity,
+                            env.self_pid,
+                            env.timer_wheel.current_ms.saturating_mul(1_000_000),
+                        );
+                    }
+                    if (*kc.gates & dreamvm_core_actor::gate_bits::STATE_LINEAGE) != 0
+                        && let Some(&f) = env.module.find_function_by_entry_pc(target_pc)
+                        && let Some(lineage) = env
+                            .cold_suspended
+                            .as_deref_mut()
+                            .and_then(|c| c.state_lineage.as_deref_mut())
+                    {
+                        crate::provenance::observe_tail_call_lineage(
+                            env.heap,
+                            env.atoms,
+                            env.regs,
+                            lineage,
+                            env.module.name_atom,
+                            f.fun_atom,
+                            f.arity,
+                            env.timer_wheel.current_ms.saturating_mul(1_000_000),
+                        );
+                    }
                 }
                 if crate::trace_ops::breakpoints_armed(env, kctx.as_deref())
                     && let Some(&f) = env.module.find_function_by_entry_pc(target_pc)
@@ -1292,6 +1341,38 @@ pub fn run_turn_with_kernel_osr_tracked(
                             *env.active_mod_id,
                             pc as u32,
                         );
+                    }
+                    if let Some(kc) = kctx.as_deref_mut() {
+                        if kc.dir.causal_contexts.has_ingress_rules() {
+                            crate::provenance::maybe_arm_ingress_mfa(
+                                kc.gates,
+                                env.cold_suspended,
+                                kc.dir,
+                                ext.mod_atom,
+                                ext.fun_atom,
+                                ext.arity,
+                                env.self_pid,
+                                env.timer_wheel.current_ms.saturating_mul(1_000_000),
+                            );
+                        }
+                        if is_tail
+                            && (*kc.gates & dreamvm_core_actor::gate_bits::STATE_LINEAGE) != 0
+                            && let Some(lineage) = env
+                                .cold_suspended
+                                .as_deref_mut()
+                                .and_then(|c| c.state_lineage.as_deref_mut())
+                        {
+                            crate::provenance::observe_tail_call_lineage(
+                                env.heap,
+                                env.atoms,
+                                env.regs,
+                                lineage,
+                                ext.mod_atom,
+                                ext.fun_atom,
+                                ext.arity,
+                                env.timer_wheel.current_ms.saturating_mul(1_000_000),
+                            );
+                        }
                     }
                     if crate::trace_ops::breakpoints_armed(env, kctx.as_deref()) {
                         let depth = env.call_frames.len() as u32;

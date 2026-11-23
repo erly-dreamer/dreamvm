@@ -44,6 +44,11 @@ pub fn try_eval_dreamvm_debug_bif(
             | ("freeze", 2 | 3)
             | ("thaw", 1)
             | ("guardrails", 0)
+            | ("arm_lineage", 2)
+            | ("lineage", 1)
+            | ("arm_context", 1 | 2)
+            | ("context_info", 1)
+            | ("incident_info", 1)
     );
     if !known {
         return None;
@@ -63,8 +68,32 @@ pub fn try_eval_dreamvm_debug_bif(
         }
         ("thaw", 1) => thaw_lease(env, kctx, pc, reds),
         ("guardrails", 0) => list_guardrails(env, kctx),
+        ("arm_lineage", 2) => arm_lineage(env, kctx, pc, reds),
+        ("lineage", 1) => lineage_get(env, kctx, pc, reds),
+        ("arm_context", 1) => arm_context_current(env, kctx, pc, reds),
+        ("arm_context", 2) => arm_context_rule_or_pid(env, kctx, pc, reds),
+        ("context_info", 1) => get_context_info(env, kctx, pc, reds),
+        ("incident_info", 1) => get_incident_info(env, kctx, pc, reds),
         _ => unreachable!(),
     })
+}
+
+/// Evaluates `dreamvm:*` provenance/context BIFs (`dreamvm:context/1`, `dreamvm:context_info/1`,
+/// `dreamvm:incident_info/1`).
+pub fn try_eval_dreamvm_bif(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    fname: &str,
+    arity: u8,
+) -> Option<BifResult> {
+    match (fname, arity) {
+        ("context", 1) => Some(arm_context_current(env, kctx, pc, reds)),
+        ("context_info", 1) => Some(get_context_info(env, kctx, pc, reds)),
+        ("incident_info", 1) => Some(get_incident_info(env, kctx, pc, reds)),
+        _ => None,
+    }
 }
 
 fn badarg(
@@ -371,7 +400,7 @@ fn shadow_stack_set(
                 cold.shadow_ring = None;
                 cold.shadow_backtrace_depth = None;
             }
-            DebugControlOp::ArmBreak { .. } => unreachable!(),
+            _ => unreachable!(),
         }
         return Ok(RawWord::atom(ATOM_OK));
     }
@@ -684,4 +713,625 @@ fn list_guardrails(env: &mut InterpTurnEnv<'_, '_>, kctx: &KernelTurnCtx<'_>) ->
 #[allow(dead_code)]
 fn _is_tuple(w: RawWord) -> bool {
     w.tag() == TAG_TUPLE
+}
+
+/// Builds `#{armed => Bool, entries => [...]}` for `dreamvm_debug:lineage/1`.
+pub(crate) fn build_lineage_map(env: &mut InterpTurnEnv<'_, '_>, armed_gate: bool) -> RawWord {
+    let Some(atoms) = env.atoms else {
+        return RawWord::nil();
+    };
+    let entries = env
+        .cold_suspended
+        .as_deref()
+        .and_then(|c| c.state_lineage.as_deref())
+        .map_or_else(
+            Vec::new,
+            dreamvm_core_actor::StateLineageRing::ordered_entries,
+        );
+    let armed = armed_gate
+        || env
+            .cold_suspended
+            .as_deref()
+            .is_some_and(|c| c.state_lineage.is_some());
+
+    let base = env.saved_words.len();
+    for e in &entries {
+        let sender_w = if e.sender_pid.as_pid().is_some() {
+            e.sender_pid
+        } else {
+            RawWord::atom(atoms.intern("unknown"))
+        };
+        let m = alloc_flatmap_gc(
+            env,
+            &[
+                (
+                    RawWord::atom(atoms.intern("msg_hash")),
+                    RawWord::small((e.msg_summary_hash & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+                ),
+                (
+                    RawWord::atom(atoms.intern("post_digest")),
+                    RawWord::small((e.post_state_digest & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+                ),
+                (
+                    RawWord::atom(atoms.intern("pre_digest")),
+                    RawWord::small((e.pre_state_digest & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+                ),
+                (RawWord::atom(atoms.intern("sender")), sender_w),
+                (
+                    RawWord::atom(atoms.intern("ts_ns")),
+                    RawWord::small((e.ts_ns & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+                ),
+            ],
+        );
+        env.saved_words.push(m);
+    }
+    let count = entries.len();
+    let mut list = RawWord::nil();
+    for idx in (0..count).rev() {
+        env.saved_words.push(list);
+        let elem = env.saved_words[base + idx];
+        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, elem, prev);
+    }
+    env.saved_words.truncate(base);
+
+    alloc_flatmap_gc(
+        env,
+        &[
+            (
+                RawWord::atom(atoms.intern("armed")),
+                RawWord::atom(if armed { ATOM_TRUE } else { ATOM_FALSE }),
+            ),
+            (RawWord::atom(atoms.intern("entries")), list),
+        ],
+    )
+}
+
+fn arm_lineage(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> BifResult {
+    let (spec, enable_w) = (env.regs[0], env.regs[1]);
+    let on = if enable_w == RawWord::atom(ATOM_TRUE) {
+        true
+    } else if enable_w == RawWord::atom(ATOM_FALSE) {
+        false
+    } else {
+        return badarg(env, pc, reds, "arm_lineage", 2);
+    };
+    let atoms = env.atoms.expect("atom table");
+    let noproc = RawWord::atom(atoms.intern("noproc"));
+    let Ok(target_opt) = resolve_target_pid(kctx, spec) else {
+        return badarg(env, pc, reds, "arm_lineage", 2);
+    };
+    let Some(target) = target_opt else {
+        return Ok(noproc);
+    };
+    if target == env.self_pid {
+        let cold = env
+            .cold_suspended
+            .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty);
+        if on {
+            *kctx.gates |= gate_bits::STATE_LINEAGE | gate_bits::JIT_EXCLUDE;
+            if cold.state_lineage.is_none() {
+                cold.state_lineage = Some(Box::new(dreamvm_core_actor::StateLineageRing::new()));
+            }
+        } else {
+            *kctx.gates &= !gate_bits::STATE_LINEAGE;
+            if (*kctx.gates & gate_bits::INTERP_REQUIRED_MASK) == 0 {
+                *kctx.gates &= !gate_bits::JIT_EXCLUDE;
+            }
+            cold.state_lineage = None;
+        }
+        return Ok(RawWord::atom(ATOM_OK));
+    }
+    if !kctx.dir.is_alive(target) {
+        return Ok(noproc);
+    }
+    kctx.events.push(KernelTurnEvent::TargetRequest {
+        target,
+        signal: SignalEnvelope::DebugControl(DebugControlOp::ArmStateLineage { on }),
+        dead_reply: None,
+    });
+    Ok(RawWord::atom(ATOM_OK))
+}
+
+fn lineage_get(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> BifResult {
+    let spec = env.regs[0];
+    let atoms = env.atoms.expect("atom table");
+    let noproc = RawWord::atom(atoms.intern("noproc"));
+
+    if let Some(reply) = env
+        .cold_suspended
+        .as_mut()
+        .and_then(|c| c.process_info_reply.take())
+    {
+        let reply = reply.materialize_into(env.heap);
+        return Ok(match crate::cluster::tuple2_elements(env.heap, reply) {
+            Some([_, answer]) => alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), answer]),
+            None => noproc,
+        });
+    }
+
+    let Ok(target_opt) = resolve_target_pid(kctx, spec) else {
+        return badarg(env, pc, reds, "lineage", 1);
+    };
+    let Some(target) = target_opt else {
+        return Ok(noproc);
+    };
+    if target == env.self_pid {
+        let armed = (*kctx.gates & gate_bits::STATE_LINEAGE) != 0;
+        let map = build_lineage_map(env, armed);
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), map]));
+    }
+    Err(crate::cluster::park_on_target_answer(
+        env,
+        kctx,
+        pc,
+        reds,
+        target,
+        DetachedTerm::immediate(RawWord::nil()),
+        crate::cluster::LINEAGE_INSPECT_ASK,
+    ))
+}
+
+fn read_text_or_atom(env: &InterpTurnEnv<'_, '_>, w: RawWord) -> Option<String> {
+    let atoms = env.atoms?;
+    if let Some(a) = w.as_atom() {
+        return atoms.resolve(a);
+    }
+    env.heap
+        .with_turn_read(w, |read, bw| {
+            if let Some(bv) = dreamvm_core_heap::binary::read_binary(read, bw) {
+                return std::str::from_utf8(bv.as_slice()).ok().map(str::to_owned);
+            }
+            let mut cur = bw;
+            let mut out = String::new();
+            for _ in 0..512 {
+                if cur.raw().is_nil() {
+                    return Some(out);
+                }
+                let (h, t) = read.as_cons(cur)?;
+                let cp = u32::try_from(h.as_small()?).ok()?;
+                out.push(char::from_u32(cp)?);
+                cur = t;
+            }
+            None
+        })
+        .flatten()
+}
+
+fn arm_context_current(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> BifResult {
+    let arg = env.regs[0];
+    let Some(atoms) = env.atoms else {
+        return badarg(env, pc, reds, "arm_context", 1);
+    };
+    if arg == RawWord::atom(ATOM_FALSE) || arg == RawWord::atom(atoms.intern("clear")) {
+        if let Some(cold) = env.cold_suspended.as_mut() {
+            cold.causal_token = None;
+            if cold.seq_token.is_none() {
+                *kctx.gates &= !gate_bits::SEQ_CAUSAL;
+            }
+        }
+        return Ok(RawWord::atom(ATOM_OK));
+    }
+    let label = if eval_type_test(env.heap, dreamvm_core_code::TypeTestKind::Map, arg) {
+        let route_k = RawWord::atom(atoms.intern("route"));
+        let route_w = env
+            .heap
+            .with_turn_read(arg, |read, _| {
+                dreamvm_core_heap::term_cmp::map_get_general(read, arg, route_k, None)
+                    .ok()
+                    .flatten()
+            })
+            .flatten();
+        route_w
+            .and_then(|rw| read_text_or_atom(env, rw))
+            .unwrap_or_else(|| "context".to_string())
+    } else if let Some(s) = read_text_or_atom(env, arg) {
+        s
+    } else {
+        return badarg(env, pc, reds, "arm_context", 1);
+    };
+    let now_ns = env.timer_wheel.current_ms.saturating_mul(1_000_000);
+    let tok = crate::provenance::arm_explicit_context(
+        kctx.gates,
+        env.cold_suspended,
+        kctx.dir,
+        atoms,
+        label,
+        env.self_pid,
+        now_ns,
+    );
+    Ok(alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(ATOM_OK),
+            RawWord::small((tok.context_id & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+        ],
+    ))
+}
+
+fn arm_context_rule_or_pid(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> BifResult {
+    let (target_or_mfa, opts_w) = (env.regs[0], env.regs[1]);
+    let Some(atoms) = env.atoms else {
+        return badarg(env, pc, reds, "arm_context", 2);
+    };
+    // Form 1: `{Mod, Fun, Arity}` ingress rule + `RouteOrOpts` (`ttl_ms`, `route`).
+    if let Some((m_atom, f_atom, arity)) = env
+        .heap
+        .with_turn_read(target_or_mfa, |read, bw| {
+            if read.tuple_arity(bw)? != 3 {
+                return None;
+            }
+            let m = read.tuple_element_1based(bw, 1)?.as_atom()?;
+            let f = read.tuple_element_1based(bw, 2)?.as_atom()?;
+            let a = u8::try_from(read.tuple_element_1based(bw, 3)?.as_small()?).ok()?;
+            Some((m, f, a))
+        })
+        .flatten()
+    {
+        let mut route_label = format!(
+            "{}:{}/{}",
+            atoms.resolve(m_atom).unwrap_or_default(),
+            atoms.resolve(f_atom).unwrap_or_default(),
+            arity
+        );
+        let mut ttl_ms: u64 = 300_000;
+        if eval_type_test(env.heap, dreamvm_core_code::TypeTestKind::Map, opts_w) {
+            let rk = RawWord::atom(atoms.intern("route"));
+            let tk = RawWord::atom(atoms.intern("ttl_ms"));
+            let (rw, tw) = env
+                .heap
+                .with_turn_read(opts_w, |read, _| {
+                    let r = dreamvm_core_heap::term_cmp::map_get_general(read, opts_w, rk, None)
+                        .ok()
+                        .flatten();
+                    let t = dreamvm_core_heap::term_cmp::map_get_general(read, opts_w, tk, None)
+                        .ok()
+                        .flatten();
+                    (r, t)
+                })
+                .unwrap_or((None, None));
+            if let Some(r_word) = rw
+                && let Some(s) = read_text_or_atom(env, r_word)
+            {
+                route_label = s;
+            }
+            if let Some(t_word) = tw
+                && let Some(ms) = t_word.as_small().filter(|&m| m > 0)
+            {
+                ttl_ms = ms as u64;
+            }
+        } else if let Some(s) = read_text_or_atom(env, opts_w) {
+            route_label = s;
+        }
+        let now_ns = env.timer_wheel.current_ms.saturating_mul(1_000_000);
+        let expires_ns = now_ns.saturating_add(ttl_ms.saturating_mul(1_000_000));
+        let ingress_tag = atoms.intern(&route_label);
+        kctx.dir
+            .causal_contexts
+            .arm_ingress_rule(dreamvm_core_actor::CausalIngressRule {
+                mod_atom: m_atom,
+                fun_atom: f_atom,
+                arity: Some(arity),
+                ingress_label: route_label,
+                ingress_tag,
+                flags: dreamvm_core_actor::CAUSAL_FLAG_CRASH_REPORT,
+                expires_at_ns: expires_ns,
+            });
+        return Ok(RawWord::atom(ATOM_OK));
+    }
+
+    // Form 2: `(PidOrReg, RouteOrFalse)`.
+    let noproc = RawWord::atom(atoms.intern("noproc"));
+    let Ok(target_opt) = resolve_target_pid(kctx, target_or_mfa) else {
+        return badarg(env, pc, reds, "arm_context", 2);
+    };
+    let Some(target) = target_opt else {
+        return Ok(noproc);
+    };
+    if opts_w == RawWord::atom(ATOM_FALSE) {
+        if target == env.self_pid {
+            if let Some(c) = env.cold_suspended.as_mut() {
+                c.causal_token = None;
+                if c.seq_token.is_none() {
+                    *kctx.gates &= !gate_bits::SEQ_CAUSAL;
+                }
+            }
+        } else {
+            kctx.events.push(KernelTurnEvent::TargetRequest {
+                target,
+                signal: SignalEnvelope::DebugControl(DebugControlOp::ArmCausal { token: None }),
+                dead_reply: None,
+            });
+        }
+        return Ok(RawWord::atom(ATOM_OK));
+    }
+    let Some(label) = read_text_or_atom(env, opts_w) else {
+        return badarg(env, pc, reds, "arm_context", 2);
+    };
+    let now_ns = env.timer_wheel.current_ms.saturating_mul(1_000_000);
+    let ingress_tag = atoms.intern(&label);
+    let tok = kctx.dir.causal_contexts.mint_context(
+        label,
+        ingress_tag,
+        dreamvm_core_actor::CAUSAL_FLAG_CRASH_REPORT,
+        target,
+        now_ns,
+    );
+    if target == env.self_pid {
+        *kctx.gates |= gate_bits::SEQ_CAUSAL;
+        env.cold_suspended
+            .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
+            .causal_token = Some(Box::new(tok));
+    } else {
+        kctx.events.push(KernelTurnEvent::TargetRequest {
+            target,
+            signal: SignalEnvelope::DebugControl(DebugControlOp::ArmCausal { token: Some(tok) }),
+            dead_reply: None,
+        });
+    }
+    Ok(alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(ATOM_OK),
+            RawWord::small((tok.context_id & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+        ],
+    ))
+}
+
+fn build_context_record_map(
+    env: &mut InterpTurnEnv<'_, '_>,
+    rec: &dreamvm_core_actor::CausalContextRecord,
+) -> RawWord {
+    let atoms = env.atoms.expect("atom table");
+    let base = env.saved_words.len();
+    for hop in &rec.hops {
+        let note_w = alloc_utf8_charlist_gc(env, &hop.note);
+        let hm = alloc_flatmap_gc(
+            env,
+            &[
+                (RawWord::atom(atoms.intern("from")), hop.from_pid),
+                (RawWord::atom(atoms.intern("note")), note_w),
+                (
+                    RawWord::atom(atoms.intern("serial")),
+                    RawWord::small((hop.serial & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+                ),
+                (RawWord::atom(atoms.intern("to")), hop.to_pid),
+            ],
+        );
+        env.saved_words.push(hm);
+    }
+    let count = rec.hops.len();
+    let mut hops_list = RawWord::nil();
+    for idx in (0..count).rev() {
+        env.saved_words.push(hops_list);
+        let elem = env.saved_words[base + idx];
+        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+        hops_list = alloc_cons_gc(env, elem, prev);
+    }
+    env.saved_words.truncate(base);
+    env.saved_words.push(hops_list);
+    let route_w = alloc_utf8_charlist_gc(env, &rec.ingress_label);
+    let hl = env.saved_words.pop().unwrap_or(RawWord::nil());
+    alloc_flatmap_gc(
+        env,
+        &[
+            (
+                RawWord::atom(atoms.intern("context_id")),
+                RawWord::small((rec.context_id & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+            ),
+            (RawWord::atom(atoms.intern("hops")), hl),
+            (RawWord::atom(atoms.intern("ingress_route")), route_w),
+            (RawWord::atom(atoms.intern("origin_pid")), rec.origin_pid),
+        ],
+    )
+}
+
+fn get_context_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> BifResult {
+    let spec = env.regs[0];
+    let Some(atoms) = env.atoms else {
+        return badarg(env, pc, reds, "context_info", 1);
+    };
+    if spec == RawWord::atom(atoms.intern("self")) {
+        let Some(tok) = env
+            .cold_suspended
+            .as_deref()
+            .and_then(|c| c.causal_token.as_deref())
+            .copied()
+        else {
+            return Ok(RawWord::atom(atoms.intern("undefined")));
+        };
+        if let Some(rec) = kctx.dir.causal_contexts.get(tok.context_id) {
+            let map = build_context_record_map(env, &rec);
+            let serial_k = RawWord::atom(atoms.intern("current_serial"));
+            env.saved_words.push(map);
+            let cur_map = alloc_flatmap_gc(
+                env,
+                &[
+                    (
+                        RawWord::atom(atoms.intern("context")),
+                        env.saved_words[env.saved_words.len() - 1],
+                    ),
+                    (
+                        serial_k,
+                        RawWord::small((tok.serial & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+                    ),
+                    (RawWord::atom(atoms.intern("parent_pid")), tok.parent_pid),
+                ],
+            );
+            let _ = env.saved_words.pop();
+            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), cur_map]));
+        }
+        return Ok(RawWord::atom(atoms.intern("undefined")));
+    }
+    if spec == RawWord::atom(atoms.intern("all")) {
+        let all = kctx.dir.causal_contexts.recent();
+        let base = env.saved_words.len();
+        for rec in &all {
+            let m = build_context_record_map(env, rec);
+            env.saved_words.push(m);
+        }
+        let count = all.len();
+        let mut list = RawWord::nil();
+        for idx in (0..count).rev() {
+            env.saved_words.push(list);
+            let elem = env.saved_words[base + idx];
+            let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+            list = alloc_cons_gc(env, elem, prev);
+        }
+        env.saved_words.truncate(base);
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), list]));
+    }
+    if let Some(cid) = spec.as_small().filter(|&n| n > 0) {
+        if let Some(rec) = kctx.dir.causal_contexts.get(cid as u64) {
+            let m = build_context_record_map(env, &rec);
+            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), m]));
+        }
+        return Ok(alloc_tuple_gc(
+            env,
+            &[
+                RawWord::atom(ATOM_ERROR),
+                RawWord::atom(atoms.intern("not_found")),
+            ],
+        ));
+    }
+    badarg(env, pc, reds, "context_info", 1)
+}
+
+fn build_incident_map(
+    env: &mut InterpTurnEnv<'_, '_>,
+    inc: &dreamvm_core_actor::IncidentRecord,
+) -> RawWord {
+    let atoms = env.atoms.expect("atom table");
+    let verdict_s = inc.recent_senders_status.verdict_label();
+    let verdict_w = alloc_utf8_charlist_gc(env, &verdict_s);
+    env.saved_words.push(verdict_w);
+    let reason_w = alloc_utf8_charlist_gc(env, &inc.exit_reason);
+    env.saved_words.push(reason_w);
+    let mut senders_list = RawWord::nil();
+    for &spid in inc.recent_senders.iter().rev() {
+        env.saved_words.push(senders_list);
+        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+        senders_list = alloc_cons_gc(env, spid, prev);
+    }
+    env.saved_words.push(senders_list);
+    let ingress_w = match &inc.causal_ingress {
+        Some(r) => alloc_utf8_charlist_gc(env, r),
+        None => RawWord::atom(atoms.intern("undefined")),
+    };
+    env.saved_words.push(ingress_w);
+    let lineage_count = inc.state_lineage.len() as i64;
+    let hops_count = inc.causal_hops.len() as i64;
+    let ctx_id_w = match inc.causal_token {
+        Some(ct) => RawWord::small((ct.context_id & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+        None => RawWord::atom(atoms.intern("undefined")),
+    };
+    let ing = env.saved_words.pop().unwrap_or(RawWord::nil());
+    let sl = env.saved_words.pop().unwrap_or(RawWord::nil());
+    let rsn = env.saved_words.pop().unwrap_or(RawWord::nil());
+    let vrd = env.saved_words.pop().unwrap_or(RawWord::nil());
+    alloc_flatmap_gc(
+        env,
+        &[
+            (
+                RawWord::atom(atoms.intern("causal_hops_len")),
+                RawWord::small(hops_count),
+            ),
+            (RawWord::atom(atoms.intern("causal_ingress")), ing),
+            (RawWord::atom(atoms.intern("context_id")), ctx_id_w),
+            (RawWord::atom(atoms.intern("crashed_pid")), inc.crashed_pid),
+            (
+                RawWord::atom(atoms.intern("incident_id")),
+                RawWord::small(inc.id.0 as i64),
+            ),
+            (
+                RawWord::atom(atoms.intern("lineage_len")),
+                RawWord::small(lineage_count),
+            ),
+            (RawWord::atom(atoms.intern("reason")), rsn),
+            (RawWord::atom(atoms.intern("recent_senders")), sl),
+            (RawWord::atom(atoms.intern("senders_verdict")), vrd),
+        ],
+    )
+}
+
+fn get_incident_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> BifResult {
+    let spec = env.regs[0];
+    let Some(atoms) = env.atoms else {
+        return badarg(env, pc, reds, "incident_info", 1);
+    };
+    let all = kctx.dir.incidents.recent();
+    if spec == RawWord::atom(atoms.intern("latest")) {
+        let Some(last) = all.last() else {
+            return Ok(alloc_tuple_gc(
+                env,
+                &[
+                    RawWord::atom(ATOM_ERROR),
+                    RawWord::atom(atoms.intern("not_found")),
+                ],
+            ));
+        };
+        let m = build_incident_map(env, last);
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), m]));
+    }
+    if spec == RawWord::atom(atoms.intern("all")) {
+        let base = env.saved_words.len();
+        for inc in &all {
+            let m = build_incident_map(env, inc);
+            env.saved_words.push(m);
+        }
+        let count = all.len();
+        let mut list = RawWord::nil();
+        for idx in (0..count).rev() {
+            env.saved_words.push(list);
+            let elem = env.saved_words[base + idx];
+            let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+            list = alloc_cons_gc(env, elem, prev);
+        }
+        env.saved_words.truncate(base);
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), list]));
+    }
+    if let Some(id) = spec.as_small().filter(|&n| n > 0) {
+        if let Some(found) = all.iter().find(|i| i.id.0 == id as u64) {
+            let m = build_incident_map(env, found);
+            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), m]));
+        }
+        return Ok(alloc_tuple_gc(
+            env,
+            &[
+                RawWord::atom(ATOM_ERROR),
+                RawWord::atom(atoms.intern("not_found")),
+            ],
+        ));
+    }
+    badarg(env, pc, reds, "incident_info", 1)
 }

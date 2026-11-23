@@ -1624,7 +1624,9 @@ fn sync_actor_seq_epoch(
         cold.seq_trace_clock = 0;
         cold.seq_trace_lastcnt = 0;
         cold.seq_token = None;
-        *gates &= !gate_bits::SEQ_CAUSAL;
+        if cold.causal_token.is_none() {
+            *gates &= !gate_bits::SEQ_CAUSAL;
+        }
     }
     cur_ep
 }
@@ -2277,7 +2279,7 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
         .get(abs)
         .copied()
         .unwrap_or(RawWord::nil());
-    let arrived = env.mailbox.remove_at_cursor_with_prio_and_seq(
+    let (arrived, arrived_causal) = env.mailbox.remove_at_cursor_with_prio_seq_and_causal(
         env.msg_head,
         env.save_cursor,
         env.prio_save_cursor,
@@ -2286,6 +2288,27 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
     let Some(kc) = kctx else {
         return;
     };
+    crate::provenance::apply_received_causal_token(kc.gates, env.cold_suspended, arrived_causal);
+    if (*kc.gates & gate_bits::STATE_LINEAGE) != 0 {
+        let msg_hash = crate::provenance::digest_word_bounded(env.heap, msg_word, 4);
+        let causal_ref = env
+            .cold_suspended
+            .as_deref()
+            .and_then(|c| c.causal_token.as_deref());
+        let sender_pid = crate::provenance::infer_message_sender_pid(
+            env.heap,
+            msg_word,
+            causal_ref,
+            None,
+            kc.dir,
+            env.self_pid,
+        );
+        let cold = ensure_cold_state(env.cold_suspended);
+        let lineage = cold
+            .state_lineage
+            .get_or_insert_with(|| Box::new(dreamvm_core_actor::StateLineageRing::new()));
+        lineage.note_inbound_message(sender_pid, msg_hash);
+    }
     let cur_ep = sync_actor_seq_epoch(env.cold_suspended, kc.gates, kc.dir);
     let arrived = match arrived {
         // A system message, such as a `DOWN`, leaves the token as it is.
@@ -2340,16 +2363,16 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
                 payload: ev_det,
             });
         }
-    } else if (*kc.gates & gate_bits::SEQ_CAUSAL) != 0
-        || env
-            .cold_suspended
-            .as_ref()
-            .is_some_and(|c| c.seq_token.is_some())
+    } else if env
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|c| c.seq_token.is_some())
+        && let Some(cold) = env.cold_suspended.as_mut()
     {
-        if let Some(cold) = env.cold_suspended.as_mut() {
-            cold.seq_token = None;
+        cold.seq_token = None;
+        if cold.causal_token.is_none() {
+            *kc.gates &= !gate_bits::SEQ_CAUSAL;
         }
-        *kc.gates &= !gate_bits::SEQ_CAUSAL;
     }
 }
 
@@ -4905,10 +4928,15 @@ fn eval_seq_trace(
             }
         };
         if val_w.is_nil() {
-            if let Some(cold) = env.cold_suspended.as_mut() {
+            let keep_causal = if let Some(cold) = env.cold_suspended.as_mut() {
                 cold.seq_token = None;
+                cold.causal_token.is_some()
+            } else {
+                false
+            };
+            if !keep_causal {
+                *kctx.gates &= !gate_bits::SEQ_CAUSAL;
             }
-            *kctx.gates &= !gate_bits::SEQ_CAUSAL;
             return Ok(prev_word);
         }
         let parsed = env
@@ -5471,13 +5499,18 @@ fn eval_system_flag(
                 )));
             }
             let new_ep = kctx.dir.reset_seq_trace();
-            if let Some(cold) = env.cold_suspended.as_mut() {
+            let keep_causal = if let Some(cold) = env.cold_suspended.as_mut() {
                 cold.seq_reset_epoch = new_ep;
                 cold.seq_trace_clock = 0;
                 cold.seq_trace_lastcnt = 0;
                 cold.seq_token = None;
+                cold.causal_token.is_some()
+            } else {
+                false
+            };
+            if !keep_causal {
+                *kctx.gates &= !gate_bits::SEQ_CAUSAL;
             }
-            *kctx.gates &= !gate_bits::SEQ_CAUSAL;
             Some(Ok(RawWord::atom(ATOM_TRUE)))
         }
         "sequential_tracer" => {

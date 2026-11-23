@@ -109,6 +109,70 @@ pub fn poll_polyglot_home_turn(
             &named_sends,
         );
     }
+    if (actor.hot.gates & gate_bits::SEQ_CAUSAL) != 0 && events.len() > first_event {
+        let self_pid = actor.hot.pid;
+        for ev in &mut events[first_event..] {
+            match ev {
+                KernelTurnEvent::Send { target, .. } => {
+                    let target_pid = *target;
+                    if let Some(hop) = crate::provenance::prepare_causal_hop(
+                        &mut actor.exec.cold_suspended,
+                        self_pid,
+                        target_pid,
+                        dir,
+                        now_ns,
+                        "rust_send",
+                    ) {
+                        let old = core::mem::replace(
+                            ev,
+                            KernelTurnEvent::HeldSelfSend { target: target_pid },
+                        );
+                        if let KernelTurnEvent::Send { target, payload } = old {
+                            *ev = KernelTurnEvent::CausalSend {
+                                target,
+                                payload,
+                                seq_token: None,
+                                causal_token: hop,
+                            };
+                        }
+                    }
+                }
+                KernelTurnEvent::AliasSend { alias_ref, .. } => {
+                    let aref = *alias_ref;
+                    let dst_pid = dreamvm_core_actor::unpack_alias_ref_id(aref)
+                        .map_or(RawWord::NIL, |(sc, sl, _)| RawWord::local_pid(sc, 0, sl));
+                    if let Some(hop) = crate::provenance::prepare_causal_hop(
+                        &mut actor.exec.cold_suspended,
+                        self_pid,
+                        dst_pid,
+                        dir,
+                        now_ns,
+                        "rust_alias_reply",
+                    ) {
+                        let old = core::mem::replace(
+                            ev,
+                            KernelTurnEvent::HeldSelfSend { target: dst_pid },
+                        );
+                        if let KernelTurnEvent::AliasSend {
+                            alias_ref,
+                            payload,
+                            priority,
+                        } = old
+                        {
+                            *ev = KernelTurnEvent::CausalAliasSend {
+                                alias_ref,
+                                payload,
+                                priority,
+                                seq_token: None,
+                                causal_token: hop,
+                            };
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     outcome
 }
 
@@ -248,11 +312,16 @@ fn drive_home_turn(
     let outcome = match &mut actor.exec.home {
         ExecutionHome::RustFuture(fh) => {
             // 2. Drain unread mailbox entries into either active `PendingRequest`s or `fh.inbound_msgs`.
-            while let Some(msg) = actor
+            while let Some((msg, ctok)) = actor
                 .exec
                 .mailbox
-                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
+                .pop_front_with_causal(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
             {
+                crate::provenance::apply_received_causal_token(
+                    &mut actor.hot.gates,
+                    &mut actor.exec.cold_suspended,
+                    ctok,
+                );
                 local_ring.record_local(
                     local_seq,
                     sched_id,
@@ -428,6 +497,11 @@ fn drive_home_turn(
         ExecutionHome::RustService(svc) => {
             let mut outbound = Vec::new();
             let mut alias_outbound = Vec::new();
+            let lineage_armed = (actor.hot.gates & gate_bits::STATE_LINEAGE) != 0;
+            let pre_digest = lineage_armed
+                .then(|| svc.inspect_crash_summary(false))
+                .flatten()
+                .map(|s| crate::provenance::digest_str_fnv1a(&s));
             // A step the service returned when it resumed from a same-pid apply
             // runs before its next mailbox message.
             let pending = actor
@@ -438,13 +512,35 @@ fn drive_home_turn(
             let step = if let Some(step) = pending {
                 step
             } else {
-                let Some(msg) = actor
+                let Some((msg, ctok)) = actor
                     .exec
                     .mailbox
-                    .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
+                    .pop_front_with_causal(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
                 else {
                     return TurnOutcome::WAITING_RECV;
                 };
+                crate::provenance::apply_received_causal_token(
+                    &mut actor.hot.gates,
+                    &mut actor.exec.cold_suspended,
+                    ctok,
+                );
+                if lineage_armed {
+                    let msg_hash = crate::provenance::digest_word_bounded(&actor.exec.heap, msg, 4);
+                    let sender_pid = actor
+                        .exec
+                        .cold_suspended
+                        .as_deref()
+                        .and_then(|c| c.causal_token.as_deref())
+                        .map_or(RawWord::NIL, |t| t.parent_pid);
+                    let cold = actor
+                        .exec
+                        .cold_suspended
+                        .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty);
+                    let ring = cold.state_lineage.get_or_insert_with(|| {
+                        Box::new(dreamvm_core_actor::StateLineageRing::new())
+                    });
+                    ring.note_inbound_message(sender_pid, msg_hash);
+                }
                 local_ring.record_local(
                     local_seq,
                     sched_id,
@@ -482,6 +578,17 @@ fn drive_home_turn(
                     &mut alias_outbound,
                 )
             };
+            if lineage_armed && let Some(post_s) = svc.inspect_crash_summary(false) {
+                let post_digest = crate::provenance::digest_str_fnv1a(&post_s);
+                let cold = actor
+                    .exec
+                    .cold_suspended
+                    .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty);
+                let ring = cold
+                    .state_lineage
+                    .get_or_insert_with(|| Box::new(dreamvm_core_actor::StateLineageRing::new()));
+                let _ = ring.record_if_changed(pre_digest, post_digest, now_ns);
+            }
             dreamvm_core_actor::flush_monitors(
                 &mut actor.exec.cold_suspended,
                 svc.take_flushed_monitors(),

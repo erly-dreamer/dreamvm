@@ -1075,6 +1075,12 @@ pub enum DebugControlOp {
     ArmBreak {
         on: bool,
     },
+    ArmStateLineage {
+        on: bool,
+    },
+    ArmCausal {
+        token: Option<crate::CausalToken>,
+    },
 }
 
 /// Causal cross-scheduler OTP signal envelope queued on a target `PidSlot`.
@@ -1089,12 +1095,29 @@ pub enum SignalEnvelope {
         payload: DetachedTerm,
         seq_token: DetachedSeqTraceToken,
     },
+    CausalMessage {
+        from: RawWord,
+        payload: DetachedTerm,
+        seq_token: Option<DetachedSeqTraceToken>,
+        causal_token: Box<crate::CausalToken>,
+    },
+    InitCausalToken {
+        token: Box<crate::CausalToken>,
+    },
     AliasReply {
         from: RawWord,
         alias_ref: u64,
         payload: DetachedTerm,
         priority_send: bool,
         seq_token: Option<DetachedSeqTraceToken>,
+    },
+    CausalAliasReply {
+        from: RawWord,
+        alias_ref: u64,
+        payload: DetachedTerm,
+        priority_send: bool,
+        seq_token: Option<DetachedSeqTraceToken>,
+        causal_token: Box<crate::CausalToken>,
     },
     SetTrace {
         caller: RawWord,
@@ -3514,6 +3537,8 @@ pub struct PidSlotDirectory {
     pub recently_crashed: crate::RecentlyCrashedSet,
     /// Active scoped debugger freezes (`process | tree | node`) and auto-thaw leases.
     pub debug_freezes: crate::DebugFreezeTable,
+    /// Bounded registry of armed 64-bit `CausalToken` contexts and ingress MFA rules.
+    pub causal_contexts: crate::CausalContextRegistry,
 }
 
 impl PidSlotDirectory {
@@ -3576,6 +3601,7 @@ impl PidSlotDirectory {
             any_recent_crash: AtomicBool::new(false),
             recently_crashed: crate::RecentlyCrashedSet::new(),
             debug_freezes: crate::DebugFreezeTable::new(),
+            causal_contexts: crate::CausalContextRegistry::new(),
         })
     }
 
@@ -3967,6 +3993,29 @@ impl PidSlotDirectory {
     pub fn earliest_bif_timer_deadline(&self) -> Option<u64> {
         let d = self.next_bif_timer_deadline_ms.load(Ordering::Acquire);
         (d != u64::MAX).then_some(d)
+    }
+
+    /// Drops scheduled BIF timers (`erlang:send_after` / `start_timer`), optionally scoped to `pid_filter`.
+    pub fn clear_bif_timers(&self, pid_filter: Option<RawWord>) -> usize {
+        let mut dropped = 0usize;
+        for shard in &self.bif_timer_shards {
+            let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.entries.len();
+            match pid_filter {
+                None => {
+                    guard.entries.clear();
+                    guard.heap.clear();
+                }
+                Some(p) => {
+                    guard.entries.retain(|_, t| t.dest != p);
+                }
+            }
+            dropped += before.saturating_sub(guard.entries.len());
+            let live_min = guard.peek_live_deadline();
+            shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
+        }
+        self.recompute_global_bif_min();
+        dropped
     }
 
     /// Earliest active timer deadline across per-shard `LocalTimerWheel`s and BIF timers.
@@ -4493,7 +4542,10 @@ impl PidSlotDirectory {
                 // receiver left to act on. New signal kinds must choose an answer here.
                 SignalEnvelope::Message { .. }
                 | SignalEnvelope::TracedMessage { .. }
+                | SignalEnvelope::CausalMessage { .. }
+                | SignalEnvelope::InitCausalToken { .. }
                 | SignalEnvelope::AliasReply { .. }
+                | SignalEnvelope::CausalAliasReply { .. }
                 | SignalEnvelope::SetTrace { .. }
                 | SignalEnvelope::TraceChanged
                 | SignalEnvelope::InitSeqToken { .. }
@@ -4822,6 +4874,39 @@ impl PidSlotDirectory {
             payload,
             priority_send,
             seq_token,
+        }) {
+            self.notify_owner(&slot);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn send_alias_reply_with_seq_and_causal(
+        &self,
+        from: RawWord,
+        alias_ref: u64,
+        payload: DetachedTerm,
+        priority_send: bool,
+        seq_token: Option<DetachedSeqTraceToken>,
+        causal_token: Box<crate::CausalToken>,
+    ) -> bool {
+        let Some((sched, slot_idx, _)) = unpack_alias_ref_id(alias_ref) else {
+            return false;
+        };
+        let Some(shard) = self.shards.get(sched as usize) else {
+            return false;
+        };
+        let Some(slot) = shard.slot_arc(slot_idx) else {
+            return false;
+        };
+        if slot.push_alias_signal(SignalEnvelope::CausalAliasReply {
+            from,
+            alias_ref,
+            payload,
+            priority_send,
+            seq_token,
+            causal_token,
         }) {
             self.notify_owner(&slot);
             true
@@ -5339,6 +5424,42 @@ pub fn fold_signal_into_actor(
             let woke = actor.wake_on_message(wheel);
             SignalFoldResult::KeepRunning { woke }
         }
+        SignalEnvelope::CausalMessage {
+            payload,
+            seq_token,
+            causal_token,
+            ..
+        } => {
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let unread = actor.exec.mailbox.unread_len(actor.hot.msg_head);
+                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.check_mailbox_enqueue(actor.hot.pid.0, unread)
+                })
+                .unwrap_or(true);
+                if !ok {
+                    return SignalFoldResult::KeepRunning { woke: false };
+                }
+            }
+            let msg_word = actor.materialize_message(payload);
+            actor.hot.young_top = actor.exec.heap.young_used() as u32;
+            actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
+            actor.exec.mailbox.push_back_with_seq_and_causal(
+                msg_word,
+                seq_token,
+                Some(causal_token),
+            );
+            let woke = actor.wake_on_message(wheel);
+            SignalFoldResult::KeepRunning { woke }
+        }
+        SignalEnvelope::InitCausalToken { token } => {
+            actor.hot.gates |= crate::gate_bits::SEQ_CAUSAL;
+            actor
+                .exec
+                .cold_suspended
+                .get_or_insert_with(crate::ColdSuspendedState::new_empty)
+                .causal_token = Some(token);
+            SignalFoldResult::KeepRunning { woke: false }
+        }
         SignalEnvelope::AliasReply {
             alias_ref,
             payload,
@@ -5391,6 +5512,67 @@ pub fn fold_signal_into_actor(
                 );
             } else {
                 actor.exec.mailbox.push_back_with_seq(msg_word, seq_token);
+            }
+            let woke = actor.wake_on_message(wheel);
+            SignalFoldResult::KeepRunning { woke }
+        }
+        SignalEnvelope::CausalAliasReply {
+            alias_ref,
+            payload,
+            priority_send,
+            seq_token,
+            causal_token,
+            ..
+        } => {
+            let (accepted, auto_demon_target) = actor.consume_or_check_alias(alias_ref);
+            if !accepted {
+                return SignalFoldResult::KeepRunning { woke: false };
+            }
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let unread = actor.exec.mailbox.unread_len(actor.hot.msg_head);
+                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.check_mailbox_enqueue(actor.hot.pid.0, unread)
+                })
+                .unwrap_or(true);
+                if !ok {
+                    return SignalFoldResult::KeepRunning { woke: false };
+                }
+            }
+            match auto_demon_target {
+                Some(RawWord::NIL) => {
+                    if let Some(subs) = dir.subsystems() {
+                        subs.dist_demonitor_remote(actor.hot.pid, alias_ref);
+                    }
+                }
+                Some(target_pid) => {
+                    let _ = dir.send_signal(
+                        target_pid,
+                        SignalEnvelope::Demonitor {
+                            observer: actor.hot.pid,
+                            monitor_ref: alias_ref,
+                        },
+                    );
+                }
+                None => {}
+            }
+            let msg_word = actor.materialize_message(payload);
+            actor.hot.young_top = actor.exec.heap.young_used() as u32;
+            actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
+            if priority_send && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
+                actor.exec.mailbox.push_priority_with_seq_and_causal(
+                    actor.hot.msg_head,
+                    &mut actor.hot.prio_save_cursor,
+                    &mut actor.hot.save_cursor,
+                    msg_word,
+                    seq_token,
+                    Some(causal_token),
+                );
+            } else {
+                actor.exec.mailbox.push_back_with_seq_and_causal(
+                    msg_word,
+                    seq_token,
+                    Some(causal_token),
+                );
             }
             let woke = actor.wake_on_message(wheel);
             SignalFoldResult::KeepRunning { woke }
@@ -5743,6 +5925,33 @@ pub fn fold_signal_into_actor(
                         cold.cow_step_skip = None;
                     }
                 }
+                DebugControlOp::ArmStateLineage { on } => {
+                    if on {
+                        actor.hot.gates |=
+                            crate::gate_bits::STATE_LINEAGE | crate::gate_bits::JIT_EXCLUDE;
+                        if cold.state_lineage.is_none() {
+                            cold.state_lineage = Some(Box::new(crate::StateLineageRing::new()));
+                        }
+                    } else {
+                        actor.hot.gates &= !crate::gate_bits::STATE_LINEAGE;
+                        if (actor.hot.gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0 {
+                            actor.hot.gates &= !crate::gate_bits::JIT_EXCLUDE;
+                        }
+                        cold.state_lineage = None;
+                    }
+                }
+                DebugControlOp::ArmCausal { token } => match token {
+                    Some(tok) => {
+                        actor.hot.gates |= crate::gate_bits::SEQ_CAUSAL;
+                        cold.causal_token = Some(Box::new(tok));
+                    }
+                    None => {
+                        cold.causal_token = None;
+                        if cold.seq_token.is_none() {
+                            actor.hot.gates &= !crate::gate_bits::SEQ_CAUSAL;
+                        }
+                    }
+                },
             }
             SignalFoldResult::KeepRunning { woke: false }
         }

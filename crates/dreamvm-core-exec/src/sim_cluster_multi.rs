@@ -134,11 +134,15 @@ enum WirePayload {
         target_id_serial: u64,
         etf_bytes: Vec<u8>,
         sender_etf: Vec<u8>,
+        seq_token: Option<DetachedSeqTraceToken>,
+        causal_token: Option<Box<dreamvm_core_actor::CausalToken>>,
     },
     SendReg {
         reg_name: String,
         etf_bytes: Vec<u8>,
         sender_etf: Vec<u8>,
+        seq_token: Option<DetachedSeqTraceToken>,
+        causal_token: Option<Box<dreamvm_core_actor::CausalToken>>,
     },
 }
 
@@ -194,6 +198,25 @@ struct FabricState {
     flow_last_arrival_ms: BTreeMap<(usize, usize, u64, FlowDestKey), u64>,
     in_flight: Vec<InFlightFrame>,
     /// `(watcher_node, watched_node) -> Vec<watcher_pid>` for `erlang:monitor_node/2` & `net_kernel:monitor_nodes/1`.
+    node_watchers: BTreeMap<(usize, usize), Vec<RawWord>>,
+    monitor_all_nodes: BTreeMap<usize, BTreeSet<u64>>,
+    proc_monitors: Vec<RemoteProcMonitor>,
+    proc_links: Vec<RemoteProcLink>,
+    fs_faults: BTreeMap<(usize, String), FsFaultKind>,
+    delivered_frames: u64,
+    dropped_frames: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct FabricSnapshot {
+    rng: SimHierarchyRng,
+    virtual_ms: u64,
+    pending_advance_ms: u64,
+    next_seq: u64,
+    connected: BTreeSet<(usize, usize)>,
+    links: BTreeMap<(usize, usize), LinkPolicy>,
+    flow_last_arrival_ms: BTreeMap<(usize, usize, u64, FlowDestKey), u64>,
+    in_flight: Vec<InFlightFrame>,
     node_watchers: BTreeMap<(usize, usize), Vec<RawWord>>,
     monitor_all_nodes: BTreeMap<usize, BTreeSet<u64>>,
     proc_monitors: Vec<RemoteProcMonitor>,
@@ -566,6 +589,12 @@ impl SimNetFabric {
         None
     }
 
+    /// Clears all injected VFS faults across the simulated cluster.
+    pub fn clear_fs_faults(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.fs_faults.clear();
+    }
+
     /// Requests an immediate virtual-clock advance of `delta_ms` on the next scheduler boundary.
     pub fn request_advance_time(&self, delta_ms: u64) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -577,6 +606,71 @@ impl SimNetFabric {
     pub fn stats(&self) -> (u64, u64) {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (st.delivered_frames, st.dropped_frames)
+    }
+
+    pub(crate) fn next_frame_seq(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq
+    }
+
+    pub(crate) fn inspect_frames_since(&self, min_seq: u64) -> Vec<(u64, usize, usize, String)> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight
+            .iter()
+            .filter(|f| f.seq >= min_seq)
+            .map(|f| {
+                let desc = match &f.payload {
+                    WirePayload::SendPid {
+                        target_id_serial, ..
+                    } => format!("remote_pid(0x{target_id_serial:x})"),
+                    WirePayload::SendReg { reg_name, .. } => format!("{{{reg_name}, peer}}"),
+                };
+                (f.seq, f.from_node, f.to_node, desc)
+            })
+            .collect()
+    }
+
+    pub(crate) fn capture_snapshot(&self) -> FabricSnapshot {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        FabricSnapshot {
+            rng: st.rng.clone(),
+            virtual_ms: st.virtual_ms,
+            pending_advance_ms: st.pending_advance_ms,
+            next_seq: st.next_seq,
+            connected: st.connected.clone(),
+            links: st.links.clone(),
+            flow_last_arrival_ms: st.flow_last_arrival_ms.clone(),
+            in_flight: st.in_flight.clone(),
+            node_watchers: st.node_watchers.clone(),
+            monitor_all_nodes: st.monitor_all_nodes.clone(),
+            proc_monitors: st.proc_monitors.clone(),
+            proc_links: st.proc_links.clone(),
+            fs_faults: st.fs_faults.clone(),
+            delivered_frames: st.delivered_frames,
+            dropped_frames: st.dropped_frames,
+        }
+    }
+
+    pub(crate) fn restore_snapshot(&self, snap: &FabricSnapshot) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.rng = snap.rng.clone();
+        st.virtual_ms = snap.virtual_ms;
+        st.pending_advance_ms = snap.pending_advance_ms;
+        st.next_seq = snap.next_seq;
+        st.connected.clone_from(&snap.connected);
+        st.links.clone_from(&snap.links);
+        st.flow_last_arrival_ms
+            .clone_from(&snap.flow_last_arrival_ms);
+        st.in_flight.clone_from(&snap.in_flight);
+        st.node_watchers.clone_from(&snap.node_watchers);
+        st.monitor_all_nodes.clone_from(&snap.monitor_all_nodes);
+        st.proc_monitors.clone_from(&snap.proc_monitors);
+        st.proc_links.clone_from(&snap.proc_links);
+        st.fs_faults.clone_from(&snap.fs_faults);
+        st.delivered_frames = snap.delivered_frames;
+        st.dropped_frames = snap.dropped_frames;
     }
 
     fn earliest_delivery_ms(&self) -> Option<u64> {
@@ -628,6 +722,8 @@ impl SimNetFabric {
                     target_id_serial,
                     etf_bytes,
                     sender_etf,
+                    seq_token,
+                    causal_token,
                 } => {
                     let id = target_id_serial as u32;
                     let serial = (target_id_serial >> 32) as u32;
@@ -640,19 +736,41 @@ impl SimNetFabric {
                             Some(DetachedTerm::Immediate(w)) => w,
                             _ => RawWord::nil(),
                         };
-                        let _ = dst_dir.send_signal(
-                            dst_pid,
-                            SignalEnvelope::Message {
+                        if let Some(ref ctok) = causal_token {
+                            dst_dir.causal_contexts.record_hop(
+                                ctok,
+                                from_w,
+                                dst_pid,
+                                frame.deliver_at_ms.saturating_mul(1_000_000),
+                                "dist_recv",
+                            );
+                        }
+                        let sig = match (causal_token, seq_token) {
+                            (Some(ctok), sq) => SignalEnvelope::CausalMessage {
+                                from: from_w,
+                                payload,
+                                seq_token: sq,
+                                causal_token: ctok,
+                            },
+                            (None, Some(sq)) => SignalEnvelope::TracedMessage {
+                                from: from_w,
+                                payload,
+                                seq_token: sq,
+                            },
+                            (None, None) => SignalEnvelope::Message {
                                 from: from_w,
                                 payload,
                             },
-                        );
+                        };
+                        let _ = dst_dir.send_signal(dst_pid, sig);
                     }
                 }
                 WirePayload::SendReg {
                     reg_name,
                     etf_bytes,
                     sender_etf,
+                    seq_token,
+                    causal_token,
                 } => {
                     let reg_atom = dst_atoms.intern(&reg_name);
                     if let Some(dst_pid) = dst_dir.whereis_name(reg_atom)
@@ -664,13 +782,33 @@ impl SimNetFabric {
                             Some(DetachedTerm::Immediate(w)) => w,
                             _ => RawWord::nil(),
                         };
-                        let _ = dst_dir.send_signal(
-                            dst_pid,
-                            SignalEnvelope::Message {
+                        if let Some(ref ctok) = causal_token {
+                            dst_dir.causal_contexts.record_hop(
+                                ctok,
+                                from_w,
+                                dst_pid,
+                                frame.deliver_at_ms.saturating_mul(1_000_000),
+                                "dist_recv_reg",
+                            );
+                        }
+                        let sig = match (causal_token, seq_token) {
+                            (Some(ctok), sq) => SignalEnvelope::CausalMessage {
+                                from: from_w,
+                                payload,
+                                seq_token: sq,
+                                causal_token: ctok,
+                            },
+                            (None, Some(sq)) => SignalEnvelope::TracedMessage {
+                                from: from_w,
+                                payload,
+                                seq_token: sq,
+                            },
+                            (None, None) => SignalEnvelope::Message {
                                 from: from_w,
                                 payload,
                             },
-                        );
+                        };
+                        let _ = dst_dir.send_signal(dst_pid, sig);
                     }
                 }
             }
@@ -849,10 +987,11 @@ impl CoreSubsystemHooks for SimNodeHooks {
         msg_word: RawWord,
         noconnect: bool,
         _nosuspend: bool,
-        _seq_token: Option<DetachedSeqTraceToken>,
+        seq_token: Option<DetachedSeqTraceToken>,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
+        let causal_token = crate::provenance::take_dist_causal_token();
         let cs = self.code_view.current();
         let (slot, target_id_serial) = read_ext_pid(heap, remote_pid_word).ok_or(ATOM_BADARG)?;
         let Some((peer_name, _)) = cs.nodes.resolve(slot) else {
@@ -880,6 +1019,8 @@ impl CoreSubsystemHooks for SimNodeHooks {
                 target_id_serial,
                 etf_bytes,
                 sender_etf,
+                seq_token,
+                causal_token,
             },
         ))
     }
@@ -892,10 +1033,11 @@ impl CoreSubsystemHooks for SimNodeHooks {
         msg_word: RawWord,
         noconnect: bool,
         _nosuspend: bool,
-        _seq_token: Option<DetachedSeqTraceToken>,
+        seq_token: Option<DetachedSeqTraceToken>,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<&'static str, u32> {
+        let causal_token = crate::provenance::take_dist_causal_token();
         let Some(reg_name) = atoms.resolve(reg_atom) else {
             return Err(ATOM_BADARG);
         };
@@ -925,6 +1067,8 @@ impl CoreSubsystemHooks for SimNodeHooks {
                 reg_name,
                 etf_bytes,
                 sender_etf,
+                seq_token,
+                causal_token,
             },
         ))
     }
@@ -1556,6 +1700,7 @@ pub fn try_eval_dreamvm_sim_bif(
             | ("advance_time", 1)
             | ("inject_fs_fault", 3)
             | ("check_fs_fault", 1)
+            | ("clear_fs_faults", 0)
     );
     if !known {
         return None;
@@ -1695,6 +1840,10 @@ pub fn try_eval_dreamvm_sim_bif(
                 }
                 None => Ok(RawWord::atom(ATOM_OK)),
             }
+        }
+        ("clear_fs_faults", 0) => {
+            sim_ctx.fabric.clear_fs_faults();
+            Ok(RawWord::atom(ATOM_OK))
         }
         _ => unreachable!(),
     })
@@ -2289,6 +2438,162 @@ impl MultiNodeSimCluster {
             trace_digest: self.trace_digest,
             net_delivered_and_dropped: self.fabric.stats(),
             causal_steps: self.causal_steps.clone(),
+        }
+    }
+
+    pub(crate) fn scheduled_faults_slice(&self) -> &[SimFaultEntry] {
+        &self.scheduled_faults
+    }
+
+    pub(crate) fn fault_cursor(&self) -> usize {
+        self.next_fault_cursor
+    }
+
+    pub(crate) fn set_fault_cursor(&mut self, cursor: usize) {
+        self.next_fault_cursor = cursor;
+    }
+
+    /// Steps the multi-node simulation forward by at most ONE actor turn, returning details
+    /// `(node_idx, sched_idx, actor_pid)` if a turn ran, or `None` when quiescent.
+    pub(crate) fn step_single_turn_for_replay(
+        &mut self,
+        current_turn: usize,
+        reduction_budget: u32,
+        last_picked: &mut Option<(usize, usize)>,
+        permute_choice: bool,
+    ) -> Option<(usize, usize, RawWord)> {
+        let _clock_guard = dreamvm_core_heap::clock::enter_virtual_clock_ns(
+            self.virtual_ms.saturating_mul(1_000_000),
+        );
+        let mut timer_advances = 0usize;
+        let mut ready: Vec<(usize, usize)> = Vec::new();
+
+        loop {
+            self.apply_due_scheduled_faults(current_turn);
+
+            let pending_adv = {
+                let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let adv = st.pending_advance_ms;
+                st.pending_advance_ms = 0;
+                adv
+            };
+            if pending_adv > 0 {
+                self.advance_virtual_clock_to(self.virtual_ms.saturating_add(pending_adv));
+            }
+
+            let _ = self
+                .fabric
+                .drain_due_frames(self.virtual_ms, &mut self.trace_digest);
+
+            for _ in 0..32 {
+                let mut any_progress = false;
+                for sim in &mut self.nodes {
+                    for shard in &mut sim.shards {
+                        shard.drain_spawns_and_signals();
+                    }
+                    if sim.service_code_traps() {
+                        any_progress = true;
+                    }
+                }
+                self.drain_remote_process_exits();
+                if !any_progress
+                    && !self.nodes.iter().any(|sim| {
+                        sim.shards
+                            .iter()
+                            .any(SchedulerShard::has_pending_inbox_work)
+                    })
+                {
+                    break;
+                }
+            }
+
+            ready.clear();
+            for (n_idx, sim) in self.nodes.iter().enumerate() {
+                for (s_idx, shard) in sim.shards.iter().enumerate() {
+                    if !shard.run_queue.is_empty() {
+                        ready.push((n_idx, s_idx));
+                    }
+                }
+            }
+
+            if ready.is_empty() {
+                if timer_advances >= 256 {
+                    return None;
+                }
+                let mut earliest: Option<u64> = self.fabric.earliest_delivery_ms();
+                for sim in &self.nodes {
+                    let shard_min = sim
+                        .shards
+                        .iter()
+                        .filter_map(|s| s.timer_wheel.earliest_active_deadline())
+                        .min();
+                    for cand in [shard_min, sim.dir.earliest_bif_timer_deadline()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        earliest = Some(earliest.map_or(cand, |cur| cur.min(cand)));
+                    }
+                }
+                if earliest.is_none()
+                    && let Some(f) = self.scheduled_faults.get(self.next_fault_cursor)
+                    && f.step <= current_turn
+                {
+                    continue;
+                }
+                let next_ms = earliest?;
+                timer_advances += 1;
+                self.advance_virtual_clock_to(next_ms);
+                continue;
+            }
+
+            self.epoch = self.epoch.wrapping_add(1);
+            let draw = self.rng.draw(self.epoch, SimStreamTag::SchedChoice, 0);
+            let mut pick_idx = (draw as usize) % ready.len();
+            if permute_choice && ready.len() >= 2 {
+                pick_idx = (pick_idx + 1) % ready.len();
+            }
+            let (node_idx, sched_idx) = ready[pick_idx];
+            if permute_choice && self.nodes[node_idx].shards[sched_idx].run_queue.len() >= 2 {
+                self.nodes[node_idx].shards[sched_idx]
+                    .run_queue
+                    .rotate_left(1);
+            }
+
+            if *last_picked != Some((node_idx, sched_idx)) {
+                if last_picked.is_some() {
+                    self.schedule_switches += 1;
+                }
+                *last_picked = Some((node_idx, sched_idx));
+                if self.causal_steps.len() < 24 {
+                    self.causal_steps.push(format!(
+                        "turn {current_turn} (@{}ms): run {}[sched {sched_idx}]",
+                        self.virtual_ms, self.node_names[node_idx]
+                    ));
+                }
+            }
+
+            let front_slot = self.nodes[node_idx].shards[sched_idx]
+                .run_queue
+                .front()
+                .copied()?;
+            let actor_pid = self.nodes[node_idx].shards[sched_idx]
+                .slots
+                .get(front_slot as usize)
+                .and_then(|o| o.as_ref())
+                .map_or(RawWord::NIL, |a| a.hot.pid);
+
+            let _sim_guard = enter_active_sim_ctx(node_idx, self.fabric.clone());
+            dreamvm_core_heap::clock::set_virtual_clock_ns(
+                self.virtual_ms.saturating_mul(1_000_000),
+            );
+            if self.nodes[node_idx].shards[sched_idx].step_one_turn_with(reduction_budget, None) {
+                mix_digest(&mut self.trace_digest, node_idx as u64);
+                mix_digest(&mut self.trace_digest, sched_idx as u64);
+                mix_digest(&mut self.trace_digest, self.virtual_ms);
+                self.nodes[node_idx].shards[sched_idx].drain_spawns_and_signals();
+                return Some((node_idx, sched_idx, actor_pid));
+            }
+            return None;
         }
     }
 }
