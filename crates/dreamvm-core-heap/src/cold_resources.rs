@@ -320,6 +320,12 @@ impl ColdCustodyTable {
         self.backing_bytes
     }
 
+    /// Iterates over every live [`ColdRef`] carrier tracked by this heap.
+    #[inline]
+    pub fn iter_carriers(&self) -> impl Iterator<Item = &ColdRef> {
+        self.entries.iter().map(|e| &e.carrier)
+    }
+
     #[inline]
     fn has_custody(&self, key: u64, cold: &ColdRef) -> bool {
         if let Some(idx) = self.index.as_deref() {
@@ -963,11 +969,106 @@ pub trait NativeCallableObj: Send + Sync + 'static {
 }
 
 struct ResourceEntry {
+    type_name: &'static str,
     arc: Arc<dyn Any + Send + Sync + 'static>,
     dtor: Option<Mutex<ResourceDtor>>,
     monitors: Vec<ResourceMonitor>,
     lifecycle: Arc<ResourceLifecycle>,
     layout: ResourceLayoutMeta,
+}
+
+/// Typed, portable boot-time cold-resource descriptor stored in a `PrevalidatedBootImage`.
+///
+/// Only explicit value-reconstructible resources (`Counters`, `Atomics`, `CompiledRegex`,
+/// `PrimBuffer`, `Tty`, and `binary:compile_pattern` `CompiledPattern`) are admitted into
+/// `.rodata` boot snapshots; any other live `ColdEntry::Resource` (open sockets, files,
+/// custom Rust/NIF resources) fails closed at capture time naming its Rust `type_name`!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootColdDescriptor {
+    /// Striped `counters:new/2` resource (`size`, `stripes`, current logical element sums).
+    Counters {
+        size: usize,
+        stripes: usize,
+        values: Vec<i64>,
+    },
+    /// `atomics:new/2` array (`signed`, current `u64` words).
+    Atomics {
+        signed: bool,
+        words: Vec<u64>,
+    },
+    /// `MagicRefPayload::Counters` variant.
+    MagicCounters {
+        values: Vec<i64>,
+    },
+    /// `MagicRefPayload::Atomics` variant.
+    MagicAtomics {
+        signed: bool,
+        words: Vec<u64>,
+    },
+    /// Compiled `re:mp()` regular expression (`pattern`, `caseless`/`multiline`/etc. serialized spec).
+    CompiledRegex {
+        spec_bytes: Vec<u8>,
+    },
+    /// `prim_buffer` byte queue snapshot.
+    PrimBuffer {
+        bytes: Vec<u8>,
+    },
+    /// `prim_tty` terminal state (`unicode` mode, dimensions).
+    Tty {
+        spec_bytes: Vec<u8>,
+    },
+    /// `binary:compile_pattern/1` (`bm` or `ac`) magic reference.
+    CompiledPattern {
+        is_bm: bool,
+        patterns: Vec<Vec<u8>>,
+    },
+}
+
+/// Reason a live [`ColdHandleId`] refused build-time snapshot serialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColdSnapshotError {
+    /// Handle was already retired or invalid.
+    DeadHandle(ColdHandleId),
+    /// Live opaque `ColdEntry::Resource` with no registered [`BootColdSerializer`].
+    UnsupportedResource {
+        handle_id: ColdHandleId,
+        type_name: &'static str,
+    },
+    /// Live process alias or non-portable magic ref.
+    UnsupportedMagicRef {
+        handle_id: ColdHandleId,
+        kind: &'static str,
+    },
+}
+
+/// Pluggable serializer registered by BIF crates (such as `dreamvm-bif-erlang`) so Layer-5
+/// `dreamvm-core-heap` can snapshot and rehydrate known built-in cold resources (`Counters`,
+/// `Atomics`, `CompiledRegex`, `PrimBuffer`, `Tty`) without upward crate dependencies.
+pub trait BootColdSerializer: Send + Sync + 'static {
+    /// Inspects `any` and returns `Some(BootColdDescriptor)` if this serializer owns its concrete type.
+    fn try_capture(&self, any: &(dyn Any + Send + Sync + 'static)) -> Option<BootColdDescriptor>;
+
+    /// Reconstructs the concrete resource from `desc`, returning `(erased_arc, optional_dtor, backing_bytes, type_name)`.
+    fn try_rehydrate(
+        &self,
+        desc: &BootColdDescriptor,
+    ) -> Option<(
+        Arc<dyn Any + Send + Sync + 'static>,
+        Option<ResourceDtor>,
+        usize,
+        &'static str,
+    )>;
+}
+
+static BOOT_COLD_SERIALIZERS: std::sync::LazyLock<RwLock<Vec<Arc<dyn BootColdSerializer>>>> =
+    std::sync::LazyLock::new(|| RwLock::new(Vec::new()));
+
+/// Registers a [`BootColdSerializer`] (idempotent by type check when called via `OnceLock`).
+pub fn register_boot_cold_serializer(serializer: Arc<dyn BootColdSerializer>) {
+    BOOT_COLD_SERIALIZERS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(serializer);
 }
 
 enum ColdEntry {
@@ -1208,6 +1309,7 @@ impl ColdResourceTable {
         self.alloc_entry(
             ColdKind::Resource,
             ColdEntry::Resource(ResourceEntry {
+                type_name: core::any::type_name::<T>(),
                 arc,
                 dtor: None,
                 monitors: Vec::new(),
@@ -1228,6 +1330,7 @@ impl ColdResourceTable {
         self.alloc_entry(
             ColdKind::Resource,
             ColdEntry::Resource(ResourceEntry {
+                type_name: core::any::type_name::<T>(),
                 arc,
                 dtor: Some(Mutex::new(Box::new(dtor))),
                 monitors: Vec::new(),
@@ -1260,6 +1363,7 @@ impl ColdResourceTable {
         let id = self.alloc_entry(
             ColdKind::Resource,
             ColdEntry::Resource(ResourceEntry {
+                type_name: core::any::type_name::<T>(),
                 arc: dyn_arc,
                 dtor: dtor.map(Mutex::new),
                 monitors: Vec::new(),
@@ -2222,6 +2326,201 @@ impl SharedColdResourceTable {
             }
         }
         stats
+    }
+
+    /// Captures a portable [`BootColdDescriptor`] for a live `id`, failing closed with
+    /// [`ColdSnapshotError::UnsupportedResource`] naming the concrete Rust `type_name` if the
+    /// slot holds an unserializable `ColdEntry::Resource` (e.g. open socket, file, or custom NIF).
+    pub fn capture_boot_descriptor(
+        &self,
+        id: ColdHandleId,
+    ) -> Result<BootColdDescriptor, ColdSnapshotError> {
+        let (shard_idx, local_slot) = Self::decode_slot(id.slot_idx);
+        let guard = self.inner.shards[shard_idx]
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = guard.slots.get(local_slot as usize) else {
+            return Err(ColdSnapshotError::DeadHandle(id));
+        };
+        if slot.generation != id.generation {
+            return Err(ColdSnapshotError::DeadHandle(id));
+        }
+        let Some(entry) = slot.entry.as_ref() else {
+            return Err(ColdSnapshotError::DeadHandle(id));
+        };
+        match entry {
+            ColdEntry::MagicRef(payload) => match payload {
+                MagicRefPayload::Counters(arr) => Ok(BootColdDescriptor::MagicCounters {
+                    values: arr.iter().map(|a| a.load(AtomicOrd::Acquire)).collect(),
+                }),
+                MagicRefPayload::Atomics { words, signed } => Ok(BootColdDescriptor::MagicAtomics {
+                    signed: *signed,
+                    words: words.iter().map(|w| w.load(AtomicOrd::Acquire)).collect(),
+                }),
+                MagicRefPayload::Custom { data, .. } => {
+                    let serializers = BOOT_COLD_SERIALIZERS
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for s in serializers.iter() {
+                        if let Some(desc) = s.try_capture(&**data) {
+                            return Ok(desc);
+                        }
+                    }
+                    Err(ColdSnapshotError::UnsupportedMagicRef {
+                        handle_id: id,
+                        kind: "Custom",
+                    })
+                }
+                MagicRefPayload::Alias { .. } => Err(ColdSnapshotError::UnsupportedMagicRef {
+                    handle_id: id,
+                    kind: "Alias",
+                }),
+                MagicRefPayload::PersistentTerm { .. } => {
+                    Err(ColdSnapshotError::UnsupportedMagicRef {
+                        handle_id: id,
+                        kind: "PersistentTerm",
+                    })
+                }
+            },
+            ColdEntry::Resource(res) => {
+                let serializers = BOOT_COLD_SERIALIZERS
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                for s in serializers.iter() {
+                    if let Some(desc) = s.try_capture(&*res.arc) {
+                        return Ok(desc);
+                    }
+                }
+                Err(ColdSnapshotError::UnsupportedResource {
+                    handle_id: id,
+                    type_name: res.type_name,
+                })
+            }
+            ColdEntry::NativeCallable(_) => Err(ColdSnapshotError::UnsupportedResource {
+                handle_id: id,
+                type_name: "NativeCallable",
+            }),
+        }
+    }
+
+    /// Rehydrates `desc` at the **exact** `(slot_idx, generation)` in `self`, returning its
+    /// initial [`ColdRef`] custody so `.rodata` `HDR_COLD_HANDLE` words in `OldSpace::StaticBorrowed`
+    /// and `SPACE_LITERAL` resolve in `O(1)` without rewriting a single word!
+    pub fn restore_boot_descriptor_at(
+        &self,
+        id: ColdHandleId,
+        desc: &BootColdDescriptor,
+    ) -> Option<ColdRef> {
+        if let Some(existing) = self.custody(id) {
+            return Some(existing);
+        }
+        let (entry, backing_bytes) = match desc {
+            BootColdDescriptor::MagicCounters { values } => {
+                let arr: Vec<AtomicI64> = values.iter().map(|&v| AtomicI64::new(v)).collect();
+                (
+                    ColdEntry::MagicRef(MagicRefPayload::Counters(arr.into())),
+                    0usize,
+                )
+            }
+            BootColdDescriptor::MagicAtomics { signed, words } => {
+                let arr: Vec<AtomicU64> = words.iter().map(|&v| AtomicU64::new(v)).collect();
+                (
+                    ColdEntry::MagicRef(MagicRefPayload::Atomics {
+                        words: arr.into(),
+                        signed: *signed,
+                    }),
+                    0usize,
+                )
+            }
+            _ => {
+                let serializers = BOOT_COLD_SERIALIZERS
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut found = None;
+                for s in serializers.iter() {
+                    if let Some(rehydrated) = s.try_rehydrate(desc) {
+                        found = Some(rehydrated);
+                        break;
+                    }
+                }
+                let (arc, dtor, bytes, type_name) = found?;
+                if id.kind == ColdKind::MagicRef {
+                    // `CompiledPattern` uses `MagicRefPayload::Custom`.
+                    (
+                        ColdEntry::MagicRef(MagicRefPayload::Custom {
+                            kind_tag: 0x4350_4154,
+                            data: arc,
+                        }),
+                        bytes,
+                    )
+                } else {
+                    let lifecycle = Arc::new(ResourceLifecycle {
+                        keep_count: AtomicUsize::new(0),
+                        deferred_on_keep_drop: Mutex::new(None),
+                        pending_sink: Arc::downgrade(&self.inner.pending_sink),
+                    });
+                    (
+                        ColdEntry::Resource(ResourceEntry {
+                            type_name,
+                            arc,
+                            dtor: dtor.map(Mutex::new),
+                            monitors: Vec::new(),
+                            lifecycle,
+                            layout: ResourceLayoutMeta::new(type_name, 0, 0),
+                        }),
+                        bytes,
+                    )
+                }
+            }
+        };
+
+        let (shard_idx, local_slot) = Self::decode_slot(id.slot_idx);
+        let mut shard = self.inner.shards[shard_idx]
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let target_idx = local_slot as usize;
+        while shard.slots.len() <= target_idx {
+            let idx_u32 = shard.slots.len() as u32;
+            let free_head = shard.free_head;
+            shard.slots.push(ColdSlot {
+                generation: 1,
+                entry: None,
+                next_free: free_head,
+                custody: Weak::new(),
+            });
+            shard.free_head = idx_u32;
+        }
+        // Unlink `local_slot` from `shard.free_head` chain if present.
+        if shard.slots[target_idx].entry.is_none() {
+            if shard.free_head == local_slot {
+                shard.free_head = shard.slots[target_idx].next_free;
+            } else {
+                let mut prev = shard.free_head;
+                while prev != NO_FREE_SLOT {
+                    let next = shard.slots[prev as usize].next_free;
+                    if next == local_slot {
+                        shard.slots[prev as usize].next_free = shard.slots[target_idx].next_free;
+                        break;
+                    }
+                    prev = next;
+                }
+            }
+            shard.live_count += 1;
+        }
+        let cold = ColdRef(Arc::new(ColdCustody {
+            id,
+            backing_bytes,
+            table: Arc::downgrade(&self.inner),
+        }));
+        shard.slots[target_idx] = ColdSlot {
+            generation: id.generation,
+            entry: Some(entry),
+            next_free: NO_FREE_SLOT,
+            custody: Arc::downgrade(&cold.0),
+        };
+        Some(cold)
     }
 }
 

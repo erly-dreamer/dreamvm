@@ -649,6 +649,7 @@ pub fn with_nif_env<'call, R>(
         bin_vheap_limit: ctx.heap.bin_vheap_limit,
         needs_gc: *needs_gc_slot,
         overflow: overflow_slot.take(),
+        old_writes: None,
         lit_upgrade: None,
     };
     let frame = NifEnvFrame {
@@ -2401,7 +2402,7 @@ impl DetachedArena {
         let heap = HeapMut {
             young: self.words.as_mut_slice(),
             young_top: *young_top_slot,
-            old: self.old.as_mut_slice(),
+            old: self.old.as_slice(),
             lit: &self.lit,
             lit_version: self.lit.version(),
             bins: &mut self.bins,
@@ -2410,6 +2411,7 @@ impl DetachedArena {
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: *needs_gc_slot,
             overflow: overflow_slot.take(),
+            old_writes: None,
             lit_upgrade: None,
         };
         let frame = NifEnvFrame {
@@ -2462,7 +2464,7 @@ impl DetachedArena {
         let dst_heap = HeapMut {
             young: self.words.as_mut_slice(),
             young_top: *young_top_slot,
-            old: self.old.as_mut_slice(),
+            old: self.old.as_slice(),
             lit: &self.lit,
             lit_version: self.lit.version(),
             bins: &mut self.bins,
@@ -2471,6 +2473,7 @@ impl DetachedArena {
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: *needs_gc_slot,
             overflow: overflow_slot.take(),
+            old_writes: None,
             lit_upgrade: None,
         };
         let mut guard = DropGuard::new(

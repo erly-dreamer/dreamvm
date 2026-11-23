@@ -830,7 +830,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
                 .pop_front(&mut client.hot.msg_head, &mut client.hot.save_cursor)
                 .unwrap();
             let word = |w: RawWord, off: usize| {
-                let space = if w.ptr_space() == SPACE_YOUNG {
+                let space: &[RawWord] = if w.ptr_space() == SPACE_YOUNG {
                     &client.exec.heap.young
                 } else {
                     &client.exec.heap.old

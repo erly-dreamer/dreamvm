@@ -1412,9 +1412,10 @@ fn hash_term_exact_slow<'a, S: TermSource<'a>>(src: S, root: RawWord) -> u64 {
                                 acc = mix_hash(acc, 0x4E52_0000);
                                 acc = mix_hash(acc, hdr);
                                 acc = mix_hash(acc, tail.get(1).map_or(0, |w| w.0));
-                                if let Some(&kw) = tail.get(2)
+                                if arity > 0
+                                    && let Some(&kw) = tail.get(2)
                                     && let Some(ks) = src
-                                        .object_tail(kw, TAG_BOXED)
+                                        .object_tail(kw, TAG_TUPLE)
                                         .and_then(|t| t.get(1..1 + arity))
                                 {
                                     for &k in ks {

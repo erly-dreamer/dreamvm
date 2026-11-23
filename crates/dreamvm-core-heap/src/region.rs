@@ -37,17 +37,68 @@ pub const fn vheap_charge(byte_len: usize) -> usize {
 }
 pub type TrackedBinVec = Vec<u8, OriginAlloc<Binary>>;
 
-/// Immutable off-heap binary bytes tracked under the `Binary` category.
+enum TrackedBinStorage {
+    /// Zero-copy `.rodata` slice from a build-time `PrevalidatedBootImage` (`0` `OriginAlloc<Binary>` bytes).
+    Static(&'static [u8]),
+    /// Shared immutable slice from a runtime-loaded snapshot image (`0` per-isolate copies).
+    SharedSlice(Arc<[u8]>),
+    /// Standard heap-allocated binary buffer accounted under `OriginAlloc<Binary>`.
+    Owned(Box<[u8], OriginAlloc<Binary>>),
+}
+
+impl TrackedBinStorage {
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(s) => s,
+            Self::SharedSlice(s) => s,
+            Self::Owned(b) => b,
+        }
+    }
+}
+
+/// Immutable off-heap binary bytes tracked under the `Binary` category (or borrowed zero-copy
+/// from `.rodata` when rehydrated from a `PrevalidatedBootImage`).
 ///
 /// A resource binary (`enif_make_resource_binary`) also holds custody of its
 /// native resource, so the resource lives while any term refers to the bytes,
 /// and the binary decodes back to that resource.
 pub struct TrackedBinBox {
-    bytes: Box<[u8], OriginAlloc<Binary>>,
+    bytes: TrackedBinStorage,
     resource: Option<ColdRef>,
 }
 
 impl TrackedBinBox {
+    /// Wraps a `'static` `.rodata` byte slice with zero heap allocation.
+    #[inline]
+    #[must_use]
+    pub const fn from_static(bytes: &'static [u8]) -> Self {
+        Self {
+            bytes: TrackedBinStorage::Static(bytes),
+            resource: None,
+        }
+    }
+
+    /// Wraps a shared immutable byte slice (`Arc<[u8]>`) from a loaded snapshot image.
+    #[inline]
+    #[must_use]
+    pub fn from_shared_slice(bytes: Arc<[u8]>) -> Self {
+        Self {
+            bytes: TrackedBinStorage::SharedSlice(bytes),
+            resource: None,
+        }
+    }
+
+    /// Whether this binary borrows `.rodata` or a shared snapshot slice rather than owning an `OriginAlloc<Binary>` box.
+    #[inline]
+    #[must_use]
+    pub const fn is_snapshot_borrowed(&self) -> bool {
+        matches!(
+            self.bytes,
+            TrackedBinStorage::Static(_) | TrackedBinStorage::SharedSlice(_)
+        )
+    }
+
     /// Bytes that belong to `resource`.
     #[must_use]
     pub fn with_resource(bytes: &[u8], resource: ColdRef) -> Self {
@@ -68,7 +119,7 @@ impl TrackedBinBox {
     #[inline]
     #[must_use]
     pub fn vheap_bytes(&self) -> usize {
-        self.bytes.len()
+        self.bytes.as_slice().len()
     }
 
     /// A copy of the first `len` bytes, belonging to the same resource.
@@ -76,7 +127,7 @@ impl TrackedBinBox {
     pub fn prefix(&self, len: usize) -> Option<Self> {
         Some(Self {
             resource: self.resource.clone(),
-            ..alloc_tracked_bin_box(self.bytes.get(..len)?)
+            ..alloc_tracked_bin_box(self.bytes.as_slice().get(..len)?)
         })
     }
 }
@@ -84,7 +135,7 @@ impl TrackedBinBox {
 impl From<TrackedBinVec> for TrackedBinBox {
     fn from(bytes: TrackedBinVec) -> Self {
         Self {
-            bytes: bytes.into_boxed_slice(),
+            bytes: TrackedBinStorage::Owned(bytes.into_boxed_slice()),
             resource: None,
         }
     }
@@ -95,14 +146,14 @@ impl core::ops::Deref for TrackedBinBox {
 
     #[inline(always)]
     fn deref(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_slice()
     }
 }
 
 impl AsRef<[u8]> for TrackedBinBox {
     #[inline(always)]
     fn as_ref(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_slice()
     }
 }
 
@@ -787,12 +838,197 @@ pub struct RawBifParts<'a> {
     pub needs_gc: &'a mut bool,
 }
 
+/// Quota-preserving backing storage for an actor's `SPACE_OLD` (`0b01`) generation.
+///
+/// Snapshot-restored resident actors start with [`OldSpace::StaticBorrowed`] (directly over
+/// `64 B`-aligned `.rodata` words) or [`OldSpace::SharedSlice`] (shared zero-copy across
+/// runtime-loaded isolates), paying **`0` `OriginAlloc<Processes>` bytes** while read-only.
+/// Unlike `std::borrow::Cow`, promotion to [`OldSpace::Owned`] allocates strictly inside
+/// `OriginAlloc<Processes>` so per-isolate and VM-wide process memory accounting cannot be
+/// bypassed, and `OldSpace` intentionally omits `DerefMut` so `.rodata` can never be written.
+pub enum OldSpace {
+    /// Immutable `'static` `.rodata` slice from a compiled `PrevalidatedBootImage`.
+    StaticBorrowed(&'static [RawWord]),
+    /// Immutable reference-counted slice shared zero-copy across isolates from an in-memory snapshot.
+    SharedSlice(Arc<[RawWord]>),
+    /// Mutable per-actor heap vector accounted under `OriginAlloc<Processes>`.
+    Owned(ProcWordVec),
+}
+
+impl OldSpace {
+    #[inline]
+    #[must_use]
+    pub const fn from_static(words: &'static [RawWord]) -> Self {
+        Self::StaticBorrowed(words)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_shared(words: Arc<[RawWord]>) -> Self {
+        Self::SharedSlice(words)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_capacity(words: usize) -> Self {
+        Self::Owned(alloc_zeroed_proc_vec(words))
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_borrowed(&self) -> bool {
+        matches!(self, Self::StaticBorrowed(_) | Self::SharedSlice(_))
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_static_borrowed(&self) -> bool {
+        matches!(self, Self::StaticBorrowed(_))
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn as_slice(&self) -> &[RawWord] {
+        match self {
+            Self::StaticBorrowed(s) => s,
+            Self::SharedSlice(s) => s,
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+
+    /// Physical allocated `OriginAlloc<Processes>` capacity (`0` while borrowed from `.rodata` / snapshot).
+    #[inline(always)]
+    #[must_use]
+    pub fn owned_capacity(&self) -> usize {
+        match self {
+            Self::StaticBorrowed(_) | Self::SharedSlice(_) => 0,
+            Self::Owned(v) => v.capacity(),
+        }
+    }
+
+    /// Promotes `StaticBorrowed` or `SharedSlice` into an `OriginAlloc<Processes>` `ProcWordVec`
+    /// copying `0..old_top`, and returns `&mut ProcWordVec`.
+    #[inline]
+    pub fn make_owned_mut(&mut self, old_top: usize) -> &mut ProcWordVec {
+        if !matches!(self, Self::Owned(_)) {
+            cold_path();
+            let src = self.as_slice();
+            let copy_len = old_top.min(src.len());
+            let mut vec: ProcWordVec = Vec::with_capacity_in(copy_len, OriginAlloc::new());
+            vec.extend_from_slice(&src[..copy_len]);
+            *self = Self::Owned(vec);
+        }
+        match self {
+            Self::Owned(vec) => vec,
+            Self::StaticBorrowed(_) | Self::SharedSlice(_) => unreachable!(),
+        }
+    }
+
+    /// Promotes to `Owned(ProcWordVec)` (if borrowed) and ensures `len() >= new_len` (zero-filled).
+    pub fn promote_and_resize(&mut self, old_top: usize, new_len: usize) {
+        let target = new_len.max(old_top);
+        match self {
+            Self::Owned(vec) => {
+                if vec.len() < target {
+                    vec.resize(target, RawWord(0));
+                }
+            }
+            Self::StaticBorrowed(_) | Self::SharedSlice(_) => {
+                cold_path();
+                let src = self.as_slice();
+                let copy_len = old_top.min(src.len());
+                let mut vec: ProcWordVec = Vec::with_capacity_in(target, OriginAlloc::new());
+                vec.extend_from_slice(&src[..copy_len]);
+                vec.resize(target, RawWord(0));
+                *self = Self::Owned(vec);
+            }
+        }
+    }
+
+    /// Updates word `idx` inside `0..old_top`, promoting a borrowed snapshot slice to
+    /// `Owned(ProcWordVec)` in `OriginAlloc<Processes>` on demand.
+    #[inline]
+    pub fn write_word(&mut self, old_top: usize, idx: usize, word: RawWord) -> bool {
+        if idx >= old_top {
+            return false;
+        }
+        let vec = self.make_owned_mut(old_top);
+        let Some(slot) = vec.get_mut(idx) else {
+            return false;
+        };
+        *slot = word;
+        true
+    }
+
+    /// Clears `old` after a Full GC evacuated all live objects into `young`.
+    pub fn reset_after_full_gc(&mut self, shrink_to_live: bool) {
+        match self {
+            Self::StaticBorrowed(_) | Self::SharedSlice(_) => {
+                *self = Self::Owned(Vec::new_in(OriginAlloc::new()));
+            }
+            Self::Owned(vec) => {
+                vec.clear();
+                if shrink_to_live || vec.capacity() > 4096 {
+                    vec.shrink_to_fit();
+                }
+            }
+        }
+    }
+}
+
+impl core::ops::Deref for OldSpace {
+    type Target = [RawWord];
+
+    #[inline(always)]
+    fn deref(&self) -> &[RawWord] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[RawWord]> for OldSpace {
+    #[inline(always)]
+    fn as_ref(&self) -> &[RawWord] {
+        self.as_slice()
+    }
+}
+
+/// Validates that a compacted `SPACE_OLD` slice contains **`0` `HDR_MATCH_CTX` headers**
+/// (`Err(word_idx)` if any match context or malformed header is encountered).
+///
+/// Enforcing this invariant at snapshot capture time (and verifying on snapshot load) guarantees
+/// that Cranelift inline bitstring instructions (`ctx.space_ptrs[1]`) can never mutate `.rodata`!
+pub fn validate_no_match_ctx_in_old_slice(words: &[RawWord]) -> Result<(), usize> {
+    let mut idx = 0usize;
+    while idx < words.len() {
+        let w0 = words[idx];
+        if (w0.0 & TAG_MASK) != TAG_HEADER {
+            // 2-word `Cons` cell (`[head, tail]`).
+            if idx + 2 > words.len() {
+                return Err(idx);
+            }
+            idx += 2;
+        } else {
+            if (w0.0 & HDR_SUBTAG_MASK) == HDR_MATCH_CTX {
+                return Err(idx);
+            }
+            let Some(layout) = decode_header_layout(w0.0) else {
+                return Err(idx);
+            };
+            if layout.total_words == 0 || idx.saturating_add(layout.total_words) > words.len() {
+                return Err(idx);
+            }
+            idx += layout.total_words;
+        }
+    }
+    Ok(())
+}
+
 /// Mutable allocation and inspection context over an actor's generational heap
-/// (`Young` bump arena + `split_at_mut(young_top)` + cold `OverflowScratch` spill fallback).
+/// (`Young` bump arena + `split_at_mut(young_top)` + read-only `Old` slice + cold `OverflowScratch`).
 pub struct HeapMut<'a> {
     pub young: &'a mut [RawWord],
     pub young_top: usize,
-    pub old: &'a mut [RawWord],
+    pub old: &'a [RawWord],
     pub lit: &'a [RawWord],
     /// The version of the snapshot `lit` is ([`LiteralSnapshot::version`]).
     pub lit_version: u64,
@@ -803,6 +1039,10 @@ pub struct HeapMut<'a> {
     pub bin_vheap_limit: usize,
     pub needs_gc: bool,
     pub overflow: Option<OverflowScratch>,
+    /// Deferred writes to `SPACE_OLD` for rare `MatchLoc::Old` `HDR_MATCH_CTX` cursor updates,
+    /// applied onto `RegionOwner::old` (promoting `OldSpace` into `OriginAlloc<Processes>`) when
+    /// the scope closes so read-only `HeapMut` / BIF calls never clone `.rodata` `Old` slices!
+    pub old_writes: Option<Vec<(usize, RawWord), OriginAlloc<Processes>>>,
     /// A newer literal snapshot this heap's owner adopts when the scope ends, so the
     /// process can read a literal pointer it was just handed (a `persistent_term`
     /// lookup). See [`Self::request_literals`].
@@ -835,7 +1075,7 @@ impl<'a> HeapMut<'a> {
         let mut view = HeapMut {
             young: &mut *self.young,
             young_top: self.young_top,
-            old: &mut *self.old,
+            old: self.old,
             lit,
             lit_version: lit.version(),
             bins: &mut *self.bins,
@@ -844,6 +1084,7 @@ impl<'a> HeapMut<'a> {
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: self.needs_gc,
             overflow: self.overflow.take(),
+            old_writes: self.old_writes.take(),
             lit_upgrade: self.lit_upgrade.take(),
         };
         let out = f(&mut view);
@@ -851,8 +1092,32 @@ impl<'a> HeapMut<'a> {
         self.bin_vheap_young = view.bin_vheap_young;
         self.needs_gc = view.needs_gc;
         self.overflow = view.overflow;
+        self.old_writes = view.old_writes;
         self.lit_upgrade = view.lit_upgrade;
         out
+    }
+
+    /// Reads word `idx` from `SPACE_OLD`, observing any pending intra-scope `old_writes`.
+    #[inline]
+    pub fn read_old_word(&self, idx: usize) -> Option<RawWord> {
+        if let Some(writes) = self.old_writes.as_ref() {
+            for &(w_idx, val) in writes.iter().rev() {
+                if w_idx == idx {
+                    return Some(val);
+                }
+            }
+        }
+        self.old.get(idx).copied()
+    }
+
+    /// Queues a `SPACE_OLD` word update (used only by rare `MatchLoc::Old` `HDR_MATCH_CTX` advances).
+    #[cold]
+    pub fn write_old_word(&mut self, idx: usize, val: RawWord) {
+        if idx < self.old.len() {
+            self.old_writes
+                .get_or_insert_with(|| Vec::with_capacity_in(2, OriginAlloc::new()))
+                .push((idx, val));
+        }
     }
 
     #[inline(always)]
@@ -1105,7 +1370,8 @@ pub struct YoungMark {
     gc_count: u32,
 }
 
-/// Generational per-actor memory owner backed by `Vec<RawWord, OriginAlloc<Processes>>`.
+/// Generational per-actor memory owner backed by `Vec<RawWord, OriginAlloc<Processes>>`
+/// (with quota-preserving [`OldSpace`] supporting zero-copy `.rodata` snapshot restoration).
 pub struct RegionOwner {
     pub young: ProcWordVec,
     pub young_top: usize,
@@ -1114,7 +1380,7 @@ pub struct RegionOwner {
     pub young_mature_limit: usize,
     /// Secondary young semi-space allocated lazily on the first collection (`0 B` when idle).
     pub spare_young: ProcWordVec,
-    pub old: ProcWordVec,
+    pub old: OldSpace,
     pub old_top: usize,
     pub lit: LiteralSnapshot,
     pub bins: OffHeapBinTable,
@@ -1157,7 +1423,7 @@ impl RegionOwner {
             young_top: 0,
             young_mature_limit: 0,
             spare_young: Vec::new_in(OriginAlloc::new()),
-            old: alloc_zeroed_proc_vec(old_cap),
+            old: OldSpace::with_capacity(old_cap),
             old_top: 0,
             lit,
             bins: OffHeapBinTable::new(),
@@ -1172,6 +1438,48 @@ impl RegionOwner {
             group_leader: RawWord::NIL,
             process_dict: None,
             alloc_counter: None,
+        }
+    }
+
+    /// Rehydrates a resident actor heap from a compacted `OldSpace` snapshot (`StaticBorrowed`
+    /// or `SharedSlice`) with a small `young_cap` nursery and `0` copies of `OldSpace`.
+    #[must_use]
+    pub fn from_snapshot_old_space(young_cap: usize, old: OldSpace, lit: LiteralSnapshot) -> Self {
+        let old_top = old.len();
+        Self {
+            young: alloc_zeroed_proc_vec(young_cap),
+            young_top: 0,
+            young_mature_limit: 0,
+            spare_young: Vec::new_in(OriginAlloc::new()),
+            old,
+            old_top,
+            lit,
+            bins: OffHeapBinTable::new(),
+            cold: ColdCustodyTable::new(),
+            bin_vheap_young: 0,
+            bin_vheap_old: 0,
+            bin_vheap_limit: DEFAULT_BIN_VHEAP_LIMIT,
+            bin_old_vheap_limit: DEFAULT_BIN_VHEAP_LIMIT,
+            needs_gc: false,
+            minor_gc_count: 0,
+            gc_count: 0,
+            group_leader: RawWord::NIL,
+            process_dict: None,
+            alloc_counter: None,
+        }
+    }
+
+    /// Applies deferred `old_writes` queued on a [`HeapMut`], promoting `OldSpace` to `Owned` on demand.
+    #[cold]
+    pub fn apply_old_writes(&mut self, writes: &[(usize, RawWord)]) {
+        if writes.is_empty() {
+            return;
+        }
+        let vec = self.old.make_owned_mut(self.old_top);
+        for &(idx, val) in writes {
+            if let Some(slot) = vec.get_mut(idx) {
+                *slot = val;
+            }
         }
     }
 
@@ -1484,7 +1792,7 @@ impl RegionOwner {
         &mut self,
         f: impl FnOnce(&mut HeapMut<'_>) -> R,
     ) -> Option<(R, Option<OverflowScratch>)> {
-        let old = self.old.get_mut(..self.old_top)?;
+        let old = self.old.get(..self.old_top)?;
         let mut ctx = HeapMut {
             young: &mut self.young,
             young_top: self.young_top,
@@ -1497,14 +1805,19 @@ impl RegionOwner {
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: self.needs_gc,
             overflow: None,
+            old_writes: None,
             lit_upgrade: None,
         };
         let out = f(&mut ctx);
         let overflow = ctx.overflow;
+        let old_writes = ctx.old_writes;
         let lit_upgrade = ctx.lit_upgrade;
         self.young_top = ctx.young_top;
         self.bin_vheap_young = ctx.bin_vheap_young;
         self.needs_gc = ctx.needs_gc;
+        if let Some(writes) = old_writes {
+            self.apply_old_writes(&writes);
+        }
         if let Some(lit) = lit_upgrade {
             self.adopt_literals(&lit);
         }
@@ -1717,10 +2030,19 @@ impl RegionOwner {
 
         {
             let from_young = &mut self.young[..self.young_top];
+            // Only promote `OldSpace` to `Owned(ProcWordVec)` when `mature_limit > 0` (meaning mature
+            // young survivors can actually be appended to `old_space`!). On the first Minor GC after
+            // `CoreVm::from_snapshot`, `mature_limit == 0`, so `StaticBorrowed` stays in `.rodata`
+            // with `0` `OriginAlloc<Processes>` copies!
+            let mut dummy_old: ProcWordVec = Vec::new_in(OriginAlloc::new());
+            let old_vec: &mut ProcWordVec = if mature_limit > 0 {
+                self.old.make_owned_mut(self.old_top)
+            } else {
+                &mut dummy_old
+            };
 
             // Phase 1: Relocate root set in place (with iterative cons-spine evacuation).
             {
-                let old = &mut self.old;
                 let old_top = &mut self.old_top;
                 let mut relocate_root = |root: &mut RawWord| {
                     *root = relocate_one(
@@ -1730,7 +2052,7 @@ impl RegionOwner {
                         &mut to_space,
                         &mut to_top,
                         &mut young_scan,
-                        old,
+                        old_vec,
                         old_top,
                         &mut old_scan,
                         overflow,
@@ -1768,7 +2090,7 @@ impl RegionOwner {
                             &mut to_space,
                             &mut to_top,
                             &mut young_scan,
-                            &mut self.old,
+                            old_vec,
                             &mut self.old_top,
                             &mut old_scan,
                             overflow,
@@ -1799,7 +2121,7 @@ impl RegionOwner {
                                 &mut to_space,
                                 &mut to_top,
                                 &mut young_scan,
-                                &mut self.old,
+                                old_vec,
                                 &mut self.old_top,
                                 &mut old_scan,
                                 overflow,
@@ -1812,7 +2134,7 @@ impl RegionOwner {
                 }
 
                 while old_scan < self.old_top {
-                    let w0 = self.old[old_scan];
+                    let w0 = old_vec[old_scan];
                     if (w0.0 & 0b110) == 0 {
                         old_scan += 2;
                     } else if (w0.0 & TAG_MASK) != TAG_HEADER {
@@ -1825,39 +2147,39 @@ impl RegionOwner {
                             &mut to_space,
                             &mut to_top,
                             &mut young_scan,
-                            &mut self.old,
+                            old_vec,
                             &mut self.old_top,
                             &mut old_scan,
                             overflow,
                             &mut ov_forward,
                             &mut stats,
                         );
-                        self.old[head_idx] = relocated_h;
+                        old_vec[head_idx] = relocated_h;
                     } else {
                         let layout = decode_header_layout(w0.0)
                             .expect("valid heap header at object boundary in old_space");
                         if layout.marks_refc_bin {
                             let byte_len = RawWord::header_payload(w0.0);
-                            let bin_id = self.old[old_scan + 1].0 as u32;
+                            let bin_id = old_vec[old_scan + 1].0 as u32;
                             if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len) {
                                 self.bin_vheap_old =
                                     self.bin_vheap_old.saturating_add(vheap_charge(charge));
                             }
                         } else if track_cold
-                            && let Some((slot, generation)) = cold_handle_key(&self.old[old_scan..])
+                            && let Some((slot, generation)) = cold_handle_key(&old_vec[old_scan..])
                         {
                             self.cold.mark_promoted_old(slot, generation);
                         }
                         for off in layout.traced_start..layout.traced_end {
-                            let child = self.old[old_scan + off];
-                            self.old[old_scan + off] = relocate_one(
+                            let child = old_vec[old_scan + off];
+                            old_vec[old_scan + off] = relocate_one(
                                 child,
                                 from_young,
                                 mature_limit,
                                 &mut to_space,
                                 &mut to_top,
                                 &mut young_scan,
-                                &mut self.old,
+                                old_vec,
                                 &mut self.old_top,
                                 &mut old_scan,
                                 overflow,
@@ -1970,7 +2292,13 @@ impl RegionOwner {
 
         {
             let from_young = &mut self.young[..self.young_top];
-            let from_old = &mut self.old[..self.old_top];
+            let mut empty_old: [RawWord; 0] = [];
+            let from_old: &mut [RawWord] = if self.old_top > 0 {
+                let old_top = self.old_top;
+                &mut self.old.make_owned_mut(old_top)[..old_top]
+            } else {
+                &mut empty_old
+            };
 
             // Phase 1: Relocate root set in place (with iterative cons-spine evacuation).
             {
@@ -2061,18 +2389,14 @@ impl RegionOwner {
             to_space.shrink_to_fit();
             self.spare_young = Vec::new_in(OriginAlloc::new());
             self.young = to_space;
-            self.old.clear();
-            self.old.shrink_to_fit();
+            self.old.reset_after_full_gc(true);
         } else {
             let target_len = young_words.max(to_top);
             if to_space.len() > target_len {
                 to_space.truncate(target_len);
             }
             self.spare_young = core::mem::replace(&mut self.young, to_space);
-            self.old.clear();
-            if self.old.capacity() > 4096 {
-                self.old.shrink_to_fit();
-            }
+            self.old.reset_after_full_gc(false);
         }
 
         self.young_top = to_top;

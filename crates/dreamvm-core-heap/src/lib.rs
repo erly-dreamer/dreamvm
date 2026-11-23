@@ -193,6 +193,8 @@ pub mod persistent_term;
 #[forbid(unsafe_code)]
 pub mod portable_hash;
 #[forbid(unsafe_code)]
+pub mod quota;
+#[forbid(unsafe_code)]
 pub mod region;
 #[forbid(unsafe_code)]
 pub mod term_cmp;
@@ -203,9 +205,15 @@ pub mod term_size;
 pub mod term_printer;
 
 pub use origin_alloc::{AllocCategory, Binary, Code, Ets, OriginAlloc, OriginStats, Processes};
+pub use quota::{
+    ExhaustionPolicy, IsolateMemoryQuota, IsolateMemorySnapshot, IsolateQuotaAccount,
+    IsolateQuotaAuditEvent, IsolateQuotaAuditFn, IsolateQuotaKind, has_active_isolate_quota,
+    with_current_isolate_quota, with_isolate_quota,
+};
 pub use region::{
     BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, HeapErr, HeapMut, MaxHeapSize, MinorGcStats,
-    OffHeapBinTable, OverflowScratch, ProcWordVec, RawBifParts, RegionOwner, TrackedBinBox,
-    TrackedBinVec, TurnRead, compute_flatmap_flags, decode_header_layout, gc_cost,
+    OffHeapBinTable, OldSpace, OverflowScratch, ProcWordVec, RawBifParts, RegionOwner,
+    TrackedBinBox, TrackedBinVec, TurnRead, compute_flatmap_flags, decode_header_layout, gc_cost,
     pack_bytes_le_into_proc_vec, pack_bytes_le_into_slice, pack_bytes_le_into_std_vec,
+    validate_no_match_ctx_in_old_slice,
 };

@@ -871,7 +871,6 @@ impl BifIC {
 // Jump Tables & `.beam` Side-Table Descriptors Accounted Under `OriginAlloc<Code>`
 // ============================================================================
 
-#[derive(Clone)]
 pub enum JumpTableDesc {
     /// `O(1)` dense small-integer jump table (`select_val` over contiguous integer ranges).
     DenseInt {
@@ -988,10 +987,60 @@ impl JumpTableDesc {
     }
 }
 
+impl Clone for JumpTableDesc {
+    fn clone(&self) -> Self {
+        match self {
+            Self::DenseInt {
+                min_val,
+                targets,
+                fail_pc,
+            } => Self::DenseInt {
+                min_val: *min_val,
+                targets: alloc_code_slice(targets),
+                fail_pc: *fail_pc,
+            },
+            Self::SortedWord {
+                keys,
+                targets,
+                fail_pc,
+            } => Self::SortedWord {
+                keys: alloc_code_slice(keys),
+                targets: alloc_code_slice(targets),
+                fail_pc: *fail_pc,
+            },
+            Self::TupleArity {
+                arities,
+                targets,
+                fail_pc,
+            } => Self::TupleArity {
+                arities: alloc_code_slice(arities),
+                targets: alloc_code_slice(targets),
+                fail_pc: *fail_pc,
+            },
+            Self::LinearLiteral {
+                keys,
+                targets,
+                fail_pc,
+            } => Self::LinearLiteral {
+                keys: alloc_code_slice(keys),
+                targets: alloc_code_slice(targets),
+                fail_pc: *fail_pc,
+            },
+        }
+    }
+}
+
 /// Maps compile-time `receive` block IDs to actor mailbox marker slots (`0..4`).
-#[derive(Clone)]
 pub struct RecvMarkerTable {
     pub slots: Box<[u32], OriginAlloc<Code>>,
+}
+
+impl Clone for RecvMarkerTable {
+    fn clone(&self) -> Self {
+        Self {
+            slots: alloc_code_slice(&self.slots),
+        }
+    }
 }
 
 impl RecvMarkerTable {
@@ -1006,6 +1055,107 @@ pub(crate) fn alloc_code_slice<T: Copy>(src: &[T]) -> Box<[T], OriginAlloc<Code>
     let mut vec: Vec<T, OriginAlloc<Code>> = Vec::with_capacity_in(src.len(), OriginAlloc::new());
     vec.extend_from_slice(src);
     vec.into_boxed_slice()
+}
+
+pub(crate) fn clone_code_box<T: Clone>(
+    src: &[T],
+) -> Box<[T], OriginAlloc<Code>> {
+    let mut vec: Vec<T, OriginAlloc<Code>> = Vec::with_capacity_in(src.len(), OriginAlloc::new());
+    for item in src {
+        vec.push(item.clone());
+    }
+    vec.into_boxed_slice()
+}
+
+pub(crate) fn clone_code_vec<T: Clone>(
+    src: &[T],
+) -> Vec<T, OriginAlloc<Code>> {
+    let mut vec: Vec<T, OriginAlloc<Code>> = Vec::with_capacity_in(src.len(), OriginAlloc::new());
+    for item in src {
+        vec.push(item.clone());
+    }
+    vec
+}
+
+/// Immutable bytecode instruction stream shared zero-copy (`Static` `.rodata` or `Arc`-backed
+/// `OriginAlloc<Code>`) across host and sandboxed `CoreVm` isolates.
+pub enum CodeSlice<T: 'static> {
+    Static(&'static [T]),
+    Shared(Arc<Box<[T], OriginAlloc<Code>>>),
+}
+
+impl<T: 'static> CodeSlice<T> {
+    #[inline]
+    #[must_use]
+    pub const fn from_static(slice: &'static [T]) -> Self {
+        Self::Static(slice)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_boxed(boxed: Box<[T], OriginAlloc<Code>>) -> Self {
+        Self::Shared(Arc::new(boxed))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_slice(src: &[T]) -> Self
+    where
+        T: Copy,
+    {
+        Self::from_boxed(alloc_code_slice(src))
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(b) => b.as_ref().as_ref(),
+        }
+    }
+}
+
+impl<T: 'static> Clone for CodeSlice<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Static(s) => Self::Static(s),
+            Self::Shared(arc) => Self::Shared(Arc::clone(arc)),
+        }
+    }
+}
+
+impl<T: core::fmt::Debug + 'static> core::fmt::Debug for CodeSlice<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl<T: 'static> core::ops::Deref for CodeSlice<T> {
+    type Target = [T];
+
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: 'static> AsRef<[T]> for CodeSlice<T> {
+    #[inline(always)]
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<'a, T: 'static> IntoIterator for &'a CodeSlice<T> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
 }
 
 pub(crate) fn alloc_code_vec_with<T>(
@@ -1144,16 +1294,32 @@ pub struct TaggedTupleDesc {
     pub tag_atom: u32,
 }
 
-#[derive(Clone)]
 pub struct TupleBuildDesc {
     pub elems: Box<[Op16], OriginAlloc<Code>>,
 }
 
-#[derive(Clone)]
+impl Clone for TupleBuildDesc {
+    fn clone(&self) -> Self {
+        Self {
+            elems: alloc_code_slice(&self.elems),
+        }
+    }
+}
+
 pub struct UpdateRecordDesc {
     pub size: u32,
     pub src: Op16,
     pub updates: Box<[(u32, Op16)], OriginAlloc<Code>>,
+}
+
+impl Clone for UpdateRecordDesc {
+    fn clone(&self) -> Self {
+        Self {
+            size: self.size,
+            src: self.src,
+            updates: alloc_code_slice(&self.updates),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1206,13 +1372,20 @@ impl FunCode<'_> {
     }
 }
 
-#[derive(Clone)]
 pub struct MakeFunDesc {
     pub lambda_idx: u32,
     pub env: Box<[Op16], OriginAlloc<Code>>,
 }
 
-#[derive(Clone)]
+impl Clone for MakeFunDesc {
+    fn clone(&self) -> Self {
+        Self {
+            lambda_idx: self.lambda_idx,
+            env: alloc_code_slice(&self.env),
+        }
+    }
+}
+
 pub struct MapOpDesc {
     pub fail_pc: u32,
     pub src: Op16,
@@ -1223,6 +1396,18 @@ pub struct MapOpDesc {
     /// For `put_map_*`, `val_or_dst` is `Op16(u16)`; for `get_map_elements`, `Reg16(u16)`;
     /// for `has_map_fields`, `0`.
     pub entries: Box<[(Op16, u16, u32)], OriginAlloc<Code>>,
+}
+
+impl Clone for MapOpDesc {
+    fn clone(&self) -> Self {
+        Self {
+            fail_pc: self.fail_pc,
+            src: self.src,
+            live: self.live,
+            literal_key_tuple: self.literal_key_tuple,
+            entries: alloc_code_slice(&self.entries),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1245,7 +1430,6 @@ pub struct BsTailDesc {
     pub exact: bool,
 }
 
-#[derive(Clone)]
 pub enum BsGeneralOp {
     Int {
         ctx: Op16,
@@ -1294,14 +1478,90 @@ pub enum BsGeneralOp {
     NeverMatches,
 }
 
-#[derive(Clone)]
 pub struct BsGeneralDesc {
     pub fail_pc: u32,
     pub op: BsGeneralOp,
 }
 
+impl Clone for BsGeneralOp {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Int {
+                ctx,
+                size_units,
+                unit,
+                signed,
+                little,
+                dst,
+            } => Self::Int {
+                ctx: *ctx,
+                size_units: *size_units,
+                unit: *unit,
+                signed: *signed,
+                little: *little,
+                dst: *dst,
+            },
+            Self::Float {
+                ctx,
+                size_units,
+                unit,
+                little,
+                dst,
+            } => Self::Float {
+                ctx: *ctx,
+                size_units: *size_units,
+                unit: *unit,
+                little: *little,
+                dst: *dst,
+            },
+            Self::Utf8 { ctx, dst } => Self::Utf8 {
+                ctx: *ctx,
+                dst: *dst,
+            },
+            Self::Utf16 { ctx, little, dst } => Self::Utf16 {
+                ctx: *ctx,
+                little: *little,
+                dst: *dst,
+            },
+            Self::Utf32 { ctx, little, dst } => Self::Utf32 {
+                ctx: *ctx,
+                little: *little,
+                dst: *dst,
+            },
+            Self::Skip {
+                ctx,
+                size_units,
+                unit,
+            } => Self::Skip {
+                ctx: *ctx,
+                size_units: *size_units,
+                unit: *unit,
+            },
+            Self::EqBits { ctx, bits, value } => Self::EqBits {
+                ctx: *ctx,
+                bits: *bits,
+                value: *value,
+            },
+            Self::MatchString { ctx, bits, bytes } => Self::MatchString {
+                ctx: *ctx,
+                bits: *bits,
+                bytes: alloc_code_slice(bytes),
+            },
+            Self::NeverMatches => Self::NeverMatches,
+        }
+    }
+}
+
+impl Clone for BsGeneralDesc {
+    fn clone(&self) -> Self {
+        Self {
+            fail_pc: self.fail_pc,
+            op: self.op.clone(),
+        }
+    }
+}
+
 /// Lowered segment operation for `Opcode::BBsCreateBin`.
-#[derive(Clone)]
 pub enum BsCreateSegOp {
     Integer {
         seg: u32,
@@ -1367,7 +1627,6 @@ impl BsCreateSegOp {
     }
 }
 
-#[derive(Clone)]
 pub struct BsCreateBinDesc {
     pub fail_pc: u32,
     pub dst: Reg16,
@@ -1375,8 +1634,91 @@ pub struct BsCreateBinDesc {
     pub segs: Box<[BsCreateSegOp], OriginAlloc<Code>>,
 }
 
+impl Clone for BsCreateSegOp {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Integer {
+                seg,
+                flags,
+                unit,
+                size,
+                value,
+            } => Self::Integer {
+                seg: *seg,
+                flags: *flags,
+                unit: *unit,
+                size: *size,
+                value: *value,
+            },
+            Self::Float {
+                seg,
+                flags,
+                unit,
+                size,
+                value,
+            } => Self::Float {
+                seg: *seg,
+                flags: *flags,
+                unit: *unit,
+                size: *size,
+                value: *value,
+            },
+            Self::Utf8 { seg, value } => Self::Utf8 {
+                seg: *seg,
+                value: *value,
+            },
+            Self::Utf16 { seg, flags, value } => Self::Utf16 {
+                seg: *seg,
+                flags: *flags,
+                value: *value,
+            },
+            Self::Utf32 { seg, flags, value } => Self::Utf32 {
+                seg: *seg,
+                flags: *flags,
+                value: *value,
+            },
+            Self::Binary {
+                seg,
+                unit,
+                size,
+                value,
+            } => Self::Binary {
+                seg: *seg,
+                unit: *unit,
+                size: *size,
+                value: *value,
+            },
+            Self::String { seg, bytes } => Self::String {
+                seg: *seg,
+                bytes: alloc_code_slice(bytes),
+            },
+            Self::Append {
+                seg,
+                unit,
+                private,
+                value,
+            } => Self::Append {
+                seg: *seg,
+                unit: *unit,
+                private: *private,
+                value: *value,
+            },
+        }
+    }
+}
+
+impl Clone for BsCreateBinDesc {
+    fn clone(&self) -> Self {
+        Self {
+            fail_pc: self.fail_pc,
+            dst: self.dst,
+            alloc_words: self.alloc_words,
+            segs: clone_code_box(&self.segs),
+        }
+    }
+}
+
 /// OTP 29 native-record definition decoded from the `"Recs"` chunk.
-#[derive(Clone)]
 pub struct RecordDefDesc {
     pub name_atom: u32,
     pub is_exported: bool,
@@ -1386,8 +1728,18 @@ pub struct RecordDefDesc {
     pub fields: Box<[(u32, Option<Op16>)], OriginAlloc<Code>>,
 }
 
+impl Clone for RecordDefDesc {
+    fn clone(&self) -> Self {
+        Self {
+            name_atom: self.name_atom,
+            is_exported: self.is_exported,
+            keys_lit_word: self.keys_lit_word,
+            fields: alloc_code_slice(&self.fields),
+        }
+    }
+}
+
 /// Lowered OTP 29 native-record instruction descriptor (`Opcode::BNativeRecord`).
-#[derive(Clone)]
 pub enum NativeRecordOp {
     Put {
         fail_pc: u32,
@@ -1418,6 +1770,66 @@ pub enum NativeRecordOp {
         src: Op16,
         external_only: bool,
     },
+}
+
+impl Clone for NativeRecordOp {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Put {
+                fail_pc,
+                id,
+                src,
+                dst,
+                updates,
+            } => Self::Put {
+                fail_pc: *fail_pc,
+                id: *id,
+                src: *src,
+                dst: *dst,
+                updates: alloc_code_slice(updates),
+            },
+            Self::GetElements {
+                fail_pc,
+                src,
+                elems,
+            } => Self::GetElements {
+                fail_pc: *fail_pc,
+                src: *src,
+                elems: alloc_code_slice(elems),
+            },
+            Self::GetField {
+                fail_pc,
+                src,
+                id,
+                field_atom,
+                dst,
+            } => Self::GetField {
+                fail_pc: *fail_pc,
+                src: *src,
+                id: *id,
+                field_atom: *field_atom,
+                dst: *dst,
+            },
+            Self::IsNativeRecord {
+                fail_pc,
+                src,
+                target,
+            } => Self::IsNativeRecord {
+                fail_pc: *fail_pc,
+                src: *src,
+                target: *target,
+            },
+            Self::IsAccessible {
+                fail_pc,
+                src,
+                external_only,
+            } => Self::IsAccessible {
+                fail_pc: *fail_pc,
+                src: *src,
+                external_only: *external_only,
+            },
+        }
+    }
 }
 
 impl NativeRecordOp {
@@ -1852,7 +2264,7 @@ pub struct CodeModule {
     pub module_epoch: Arc<ModuleEpoch>,
     pub flags: AtomicU8,
     pub on_load_entry_pc: Option<u32>,
-    pub insns: Box<[Insn], OriginAlloc<Code>>,
+    pub insns: CodeSlice<Insn>,
     /// The module's own literals until it loads. After that, a pool snapshot to start a
     /// heap from, which may not hold the module's literals yet: read them through
     /// [`CodeServer::global_literals`].
@@ -1966,7 +2378,7 @@ impl CodeModule {
             module_epoch: Arc::new(ModuleEpoch::new(1)),
             flags: AtomicU8::new(0),
             on_load_entry_pc: None,
-            insns: alloc_code_slice(insns),
+            insns: CodeSlice::from_slice(insns),
             literal_pool,
             literal_block: None,
             root_literals: alloc_code_slice(root_literals),
@@ -2050,6 +2462,106 @@ impl CodeModule {
         }]);
         m.x_regs_needed = u32::from(arity);
         m
+    }
+
+    /// Creates a per-isolate instance of `self` sharing `insns` (`BytecodeStream`),
+    /// `literal_pool` (`SPACE_LITERAL`), and any pre-linked AOT `.text` entry pointers
+    /// zero-copy while allocating private zero-initialized `export_ics`, `map_key_ics`,
+    /// `bif_ics`, and `module_epoch` side-tables so Tenant A cannot pollute or side-channel
+    /// Tenant B's inline caches!
+    #[must_use]
+    pub fn clone_with_fresh_ics(&self) -> Self {
+        let mrx = self.module_rx_entry_ptr.load(Ordering::Acquire);
+        let jit_ka = self.jit_keepalive.get().cloned();
+        let func_jit_slots = alloc_code_vec_with(self.func_jit_slots.len(), |i| {
+            let slot = FuncJitSlot::new();
+            let src = &self.func_jit_slots[i];
+            let rx = src.rx_entry_ptr.load(Ordering::Acquire);
+            if rx != 0 && src.state.load(Ordering::Acquire) == JIT_STATE_READY {
+                slot.rx_entry_ptr.store(rx, Ordering::Release);
+                slot.state.store(JIT_STATE_READY, Ordering::Release);
+            }
+            slot
+        });
+        let func_fast_rx_ptrs = alloc_code_vec_with(self.func_fast_rx_ptrs.len(), |i| {
+            AtomicU64::new(self.func_fast_rx_ptrs[i].load(Ordering::Acquire))
+        });
+        let func_jit_keepalives = alloc_code_vec_with(self.func_jit_keepalives.len(), |i| {
+            let cell = std::sync::OnceLock::new();
+            if let Some(ka) = self.func_jit_keepalives[i].get() {
+                let _ = cell.set(Arc::clone(ka));
+            }
+            cell
+        });
+        let jit_keepalive = std::sync::OnceLock::new();
+        if let Some(ka) = jit_ka {
+            let _ = jit_keepalive.set(ka);
+        }
+        let line_files = alloc_code_vec_with(self.line_files.len(), |i| {
+            alloc_code_slice(&self.line_files[i])
+        });
+        Self {
+            name_atom: self.name_atom,
+            module_epoch: Arc::new(ModuleEpoch::new(1)),
+            flags: AtomicU8::new(self.flags.load(Ordering::Acquire)),
+            on_load_entry_pc: self.on_load_entry_pc,
+            insns: self.insns.clone(),
+            literal_pool: self.literal_pool.clone(),
+            literal_block: self.literal_block,
+            root_literals: alloc_code_slice(&self.root_literals),
+            jump_tables: clone_code_vec(&self.jump_tables),
+            recv_markers: self.recv_markers.clone(),
+            export_ics: alloc_code_vec_with(self.export_ics.len(), |_| ExportIC::new(0)),
+            map_key_ics: alloc_code_vec_with(self.map_key_ics.len(), |i| {
+                MapKeyIC::new(self.map_key_ics[i].atom_idx as u32)
+            }),
+            bif_ics: alloc_code_vec_with(self.bif_ics.len(), |i| {
+                BifIC::new(self.bif_ics[i].arity_and_name)
+            }),
+            functions: alloc_code_slice(&self.functions),
+            exports: self.exports.clone(),
+            ext_calls: alloc_code_slice(&self.ext_calls),
+            ext_call_inline_kinds: alloc_code_slice(&self.ext_call_inline_kinds),
+            insn_type_hints: alloc_code_slice(&self.insn_type_hints),
+            bif_sites: alloc_code_slice(&self.bif_sites),
+            bif_inline_kinds: alloc_code_slice(&self.bif_inline_kinds),
+            tagged_tuples: alloc_code_slice(&self.tagged_tuples),
+            tuple_builds: clone_code_vec(&self.tuple_builds),
+            update_records: clone_code_vec(&self.update_records),
+            lambdas: alloc_code_slice(&self.lambdas),
+            make_funs: clone_code_vec(&self.make_funs),
+            map_ops: clone_code_vec(&self.map_ops),
+            bs_binaries: alloc_code_slice(&self.bs_binaries),
+            bs_tails: alloc_code_slice(&self.bs_tails),
+            bs_generals: clone_code_box(&self.bs_generals),
+            bs_creates: clone_code_box(&self.bs_creates),
+            record_defs: clone_code_box(&self.record_defs),
+            native_record_ops: clone_code_box(&self.native_record_ops),
+            md5: self.md5,
+            fun_entry_id: self.fun_entry_id,
+            raw_sha256: self.raw_sha256,
+            attributes_lit: self.attributes_lit,
+            compile_info_lit: self.compile_info_lit,
+            has_debug_table: self.has_debug_table,
+            line_breakpoints_instrumented: self.line_breakpoints_instrumented,
+            debug_line_sites: alloc_code_slice(&self.debug_line_sites),
+            debug_info_lit: self.debug_info_lit,
+            lit_table_roots: alloc_code_slice(&self.lit_table_roots),
+            imports_table: alloc_code_slice(&self.imports_table),
+            exports_table: alloc_code_slice(&self.exports_table),
+            locals_table: alloc_code_slice(&self.locals_table),
+            disasm_functions: alloc_code_slice(&self.disasm_functions),
+            line_files,
+            line_spans: alloc_code_slice(&self.line_spans),
+            func_jit_slots,
+            func_fast_rx_ptrs,
+            func_jit_keepalives,
+            pending_func_tierup: AtomicU32::new(u32::MAX),
+            module_rx_entry_ptr: AtomicU64::new(mrx),
+            jit_keepalive,
+            ic_count: self.ic_count,
+            x_regs_needed: self.x_regs_needed,
+        }
     }
 
     /// Whether this module lowers as a single multi-entry Cranelift unit (`<= 512` insns or

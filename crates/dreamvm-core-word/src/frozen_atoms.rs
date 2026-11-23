@@ -20,6 +20,10 @@ use crate::{AtomLimit, BOOTSTRAP_ATOMS};
 /// 8-byte binary header magic for serialized `FrozenAtomBase` blobs (`frozen_atoms.bin`).
 pub const FROZEN_ATOMS_MAGIC: [u8; 8] = *b"DRMFAT01";
 
+/// Header flag indicating IDs `49..=N_frozen` preserve exact boot-time admission order
+/// (sealed at snapshot capture so all pre-boot atom IDs remain bit-for-bit invariant).
+pub const FROZEN_ATOM_FLAG_ORDERED_SEALED: u32 = 1;
+
 const HEADER_LEN: usize = 24;
 
 /// Errors returned when constructing or validating a [`FrozenAtomBase`].
@@ -216,12 +220,42 @@ impl FrozenAtomBase {
                 tail.insert(s.to_owned());
             }
         }
+        let ordered: Vec<String> = BOOTSTRAP_ATOMS
+            .iter()
+            .map(|&s| s.to_owned())
+            .chain(tail)
+            .collect();
+        Self::encode_sequence(&ordered, 0)
+    }
 
-        let total_count = BOOTSTRAP_ATOMS
-            .len()
-            .checked_add(tail.len())
-            .ok_or(FrozenAtomError::InvalidCount(u32::MAX))?;
-        if total_count as u64 > AtomLimit::MAX_REQUEST {
+    /// Seals an exact 1-based sequence of unique atoms (`1..=N_frozen`, starting with
+    /// `BOOTSTRAP_ATOMS` at `1..=48`) into an `O(1)` `FrozenAtomBase` without reordering
+    /// IDs `49..=N_frozen`. Used by build-time heap snapshots so every atom ID already
+    /// embedded in heap words, literals, ETS tables, and bytecode remains invariant.
+    pub fn from_ordered_atoms<I, S>(atoms_1based: I) -> Result<Self, FrozenAtomError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let ordered: Vec<String> = atoms_1based.into_iter().map(|s| s.as_ref().to_owned()).collect();
+        if ordered.len() < BOOTSTRAP_ATOMS.len() {
+            return Err(FrozenAtomError::InvalidCount(ordered.len() as u32));
+        }
+        for (idx0, &expected) in BOOTSTRAP_ATOMS.iter().enumerate() {
+            if ordered[idx0] != expected {
+                return Err(FrozenAtomError::BootstrapMismatch {
+                    id: (idx0 + 1) as u32,
+                });
+            }
+        }
+        let encoded = Self::encode_sequence(&ordered, FROZEN_ATOM_FLAG_ORDERED_SEALED)?;
+        // Validate uniqueness across the open-addressed table.
+        Self::parse_and_validate(encoded.backing)
+    }
+
+    fn encode_sequence(ordered: &[String], header_flags: u32) -> Result<Self, FrozenAtomError> {
+        let total_count = ordered.len();
+        if total_count < BOOTSTRAP_ATOMS.len() || total_count as u64 > AtomLimit::MAX_REQUEST {
             return Err(FrozenAtomError::InvalidCount(
                 u32::try_from(total_count).unwrap_or(u32::MAX),
             ));
@@ -238,10 +272,9 @@ impl FrozenAtomBase {
             u32::try_from(min_cap - 1).map_err(|_| FrozenAtomError::InvalidTableMask(u32::MAX))?;
         let table_mask = min_cap - 1;
 
-        let utf8_len: usize = BOOTSTRAP_ATOMS
+        let utf8_len: usize = ordered
             .iter()
-            .map(|s| s.len())
-            .chain(tail.iter().map(String::len))
+            .map(String::len)
             .try_fold(0usize, usize::checked_add)
             .ok_or(FrozenAtomError::InvalidOffsets)?;
         let utf8_len_u32 = u32::try_from(utf8_len).map_err(|_| FrozenAtomError::InvalidOffsets)?;
@@ -263,7 +296,7 @@ impl FrozenAtomBase {
         buf[8..12].copy_from_slice(&count_u32.to_le_bytes());
         buf[12..16].copy_from_slice(&table_mask_u32.to_le_bytes());
         buf[16..20].copy_from_slice(&utf8_len_u32.to_le_bytes());
-        buf[20..24].copy_from_slice(&0u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&header_flags.to_le_bytes());
 
         let offsets_start = HEADER_LEN;
         let buckets_start = offsets_start + offsets_bytes;
@@ -272,12 +305,7 @@ impl FrozenAtomBase {
         let mut cur_utf8 = 0usize;
         buf[offsets_start..offsets_start + 4].copy_from_slice(&0u32.to_le_bytes());
 
-        let all_names = BOOTSTRAP_ATOMS
-            .iter()
-            .copied()
-            .chain(tail.iter().map(String::as_str));
-
-        for (idx0, name) in all_names.enumerate() {
+        for (idx0, name) in ordered.iter().enumerate() {
             let id = (idx0 + 1) as u32;
             let bytes = name.as_bytes();
             let dst_start = utf8_start + cur_utf8;
@@ -371,10 +399,11 @@ impl FrozenAtomBase {
         let count = read_u32_le(bytes, 8);
         let table_mask_u32 = read_u32_le(bytes, 12);
         let utf8_len = read_u32_le(bytes, 16) as usize;
-        let reserved = read_u32_le(bytes, 20);
-        if reserved != 0 {
+        let header_flags = read_u32_le(bytes, 20);
+        if header_flags & !FROZEN_ATOM_FLAG_ORDERED_SEALED != 0 {
             return Err(FrozenAtomError::UnsupportedHeaderFlags);
         }
+        let ordered_sealed = (header_flags & FROZEN_ATOM_FLAG_ORDERED_SEALED) != 0;
         if (count as usize) < BOOTSTRAP_ATOMS.len() || (count as u64) > AtomLimit::MAX_REQUEST {
             return Err(FrozenAtomError::InvalidCount(count));
         }
@@ -426,12 +455,14 @@ impl FrozenAtomBase {
                 if BOOTSTRAP_ATOMS.contains(&s) {
                     return Err(FrozenAtomError::UnsortedTail { id });
                 }
-                if let Some(prev) = prev_tail_str
-                    && prev >= s
-                {
-                    return Err(FrozenAtomError::UnsortedTail { id });
+                if !ordered_sealed {
+                    if let Some(prev) = prev_tail_str
+                        && prev >= s
+                    {
+                        return Err(FrozenAtomError::UnsortedTail { id });
+                    }
+                    prev_tail_str = Some(s);
                 }
-                prev_tail_str = Some(s);
             }
             prev_off = end_off;
         }

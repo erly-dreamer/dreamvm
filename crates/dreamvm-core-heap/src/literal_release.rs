@@ -108,9 +108,11 @@ fn alloc_words(dst: &mut RegionOwner, target: CopyTarget, words: &[RawWord]) -> 
             at
         }
         CopyTarget::Old => {
-            ensure_proc_vec_space(&mut dst.old, dst.old_top, words.len());
-            let at = dst.old_top;
-            dst.old[at..at + words.len()].copy_from_slice(words);
+            let old_top = dst.old_top;
+            let old_vec = dst.old.make_owned_mut(old_top);
+            ensure_proc_vec_space(old_vec, old_top, words.len());
+            let at = old_top;
+            old_vec[at..at + words.len()].copy_from_slice(words);
             dst.old_top = at + words.len();
             at
         }
@@ -134,7 +136,10 @@ fn target_words(dst: &RegionOwner, target: CopyTarget) -> &[RawWord] {
 fn target_words_mut(dst: &mut RegionOwner, target: CopyTarget) -> &mut [RawWord] {
     match target {
         CopyTarget::Young { .. } => &mut dst.young[..dst.young_top],
-        CopyTarget::Old => &mut dst.old[..dst.old_top],
+        CopyTarget::Old => {
+            let old_top = dst.old_top;
+            &mut dst.old.make_owned_mut(old_top)[..old_top]
+        }
     }
 }
 
@@ -368,7 +373,7 @@ impl RegionOwner {
         for (space, idx) in fields {
             if space == SPACE_OLD {
                 let copy = copy_literal_term(self, CopyTarget::Old, src, self.old[idx], None);
-                self.old[idx] = copy;
+                let _ = self.old.write_word(self.old_top, idx, copy);
             } else if idx < self.young_mature_limit {
                 // Mature young objects (`idx < young_mature_limit`) promote directly to `SPACE_OLD`
                 // on the next Minor GC; copying into `SPACE_OLD` preserves the no-remembered-set
@@ -402,8 +407,8 @@ impl RegionOwner {
         old_block_words: usize,
     ) {
         debug_assert_eq!(self.old_top, 0);
-        if self.old.len() < old_block_words {
-            self.old.resize(old_block_words, RawWord(0));
+        if self.old.len() < old_block_words || self.old.is_borrowed() {
+            self.old.promote_and_resize(self.old_top, old_block_words);
         }
         let src = LiteralSource::of_area(area);
         let mut memo: HashMap<usize, RawWord> = HashMap::new();

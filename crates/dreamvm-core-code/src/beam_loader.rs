@@ -939,7 +939,7 @@ impl<'a> LowerCtx<'a> {
             module_epoch: Arc::new(crate::ModuleEpoch::new(1)),
             flags: core::sync::atomic::AtomicU8::new(0),
             on_load_entry_pc,
-            insns: alloc_code_slice(&self.insns),
+            insns: crate::CodeSlice::from_boxed(alloc_code_slice(&self.insns)),
             literal_pool: LiteralSnapshot::from_words(&self.lit_words),
             literal_block: None,
             root_literals: alloc_code_slice(&self.root_literals),

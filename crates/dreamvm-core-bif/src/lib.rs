@@ -291,7 +291,7 @@ impl RegionOwnerBifExt for RegionOwner {
         reserved: usize,
         f: impl for<'call> FnOnce(&mut BifCtx<'call>) -> R,
     ) -> Option<(R, Option<OverflowScratch>)> {
-        let old = self.old.get_mut(..self.old_top)?;
+        let old = self.old.get(..self.old_top)?;
         let young_top = self.young_top;
         if young_top > self.young.len() {
             return None;
@@ -310,16 +310,21 @@ impl RegionOwnerBifExt for RegionOwner {
                 bin_vheap_limit: self.bin_vheap_limit,
                 needs_gc: self.needs_gc,
                 overflow: None,
+                old_writes: None,
                 lit_upgrade: None,
             },
             _brand: PhantomData,
         };
         let out = f(&mut ctx);
         let lit_upgrade = ctx.heap.lit_upgrade;
+        let old_writes = ctx.heap.old_writes;
         let overflow = ctx.heap.overflow;
         self.young_top = ctx.heap.young_top;
         self.bin_vheap_young = ctx.heap.bin_vheap_young;
         self.needs_gc = ctx.heap.needs_gc;
+        if let Some(writes) = old_writes {
+            self.apply_old_writes(&writes);
+        }
         if let Some(lit) = lit_upgrade {
             self.adopt_literals(&lit);
         }

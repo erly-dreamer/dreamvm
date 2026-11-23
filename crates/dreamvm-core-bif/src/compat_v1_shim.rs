@@ -4007,6 +4007,7 @@ fn with_compat_call_many_args<'call, R>(
         bin_vheap_limit: ctx.heap.bin_vheap_limit,
         needs_gc: *needs_gc_slot,
         overflow: overflow_slot.take(),
+        old_writes: None,
         lit_upgrade: None,
     };
     let heap_args = build_heap_args_slow(args);
@@ -4075,6 +4076,7 @@ pub fn with_compat_call<'call, R>(
         bin_vheap_limit: ctx.heap.bin_vheap_limit,
         needs_gc: *needs_gc_slot,
         overflow: overflow_slot.take(),
+        old_writes: None,
         lit_upgrade: None,
     };
     let mut stack_args = [BifVal::nil(); 16];
@@ -4697,7 +4699,7 @@ fn cross_frame_cmp_slow(a: CompatTermRef<'_>, b: CompatTermRef<'_>, exact: bool)
     let mut dst_heap = HeapMut {
         young: scratch.young.as_mut_slice(),
         young_top: 0,
-        old: &mut [],
+        old: &[],
         lit: &scratch.lit,
         lit_version: scratch.lit.version(),
         bins: &mut scratch.bins,
@@ -4706,6 +4708,7 @@ fn cross_frame_cmp_slow(a: CompatTermRef<'_>, b: CompatTermRef<'_>, exact: bool)
         bin_vheap_limit: scratch.bin_vheap_limit,
         needs_gc: false,
         overflow: None,
+        old_writes: None,
         lit_upgrade: None,
     };
     if core::ptr::eq(st_a.atoms, st_b.atoms) {
@@ -4754,7 +4757,7 @@ fn cross_frame_eq_slow(a: CompatTermRef<'_>, b: CompatTermRef<'_>, exact: bool) 
     let mut dst_heap = HeapMut {
         young: scratch.young.as_mut_slice(),
         young_top: 0,
-        old: &mut [],
+        old: &[],
         lit: &scratch.lit,
         lit_version: scratch.lit.version(),
         bins: &mut scratch.bins,
@@ -4763,6 +4766,7 @@ fn cross_frame_eq_slow(a: CompatTermRef<'_>, b: CompatTermRef<'_>, exact: bool) 
         bin_vheap_limit: scratch.bin_vheap_limit,
         needs_gc: false,
         overflow: None,
+        old_writes: None,
         lit_upgrade: None,
     };
     let (ra, rb) = if core::ptr::eq(st_a.atoms, st_b.atoms) {
@@ -5293,7 +5297,7 @@ impl RegionOwnerCompatExt for RegionOwner {
         self_pid: Option<RawWord>,
         f: impl for<'call> FnOnce(&mut CompatNativeCall<'call>) -> R,
     ) -> Option<(R, Option<OverflowScratch>)> {
-        let old = self.old.get_mut(..self.old_top)?;
+        let old = self.old.get(..self.old_top)?;
         let young_top = self.young_top;
         if young_top > self.young.len() {
             return None;
@@ -5310,6 +5314,7 @@ impl RegionOwnerCompatExt for RegionOwner {
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: self.needs_gc,
             overflow: None,
+            old_writes: None,
             lit_upgrade: None,
         };
         let frame = CompatCallFrame::new(heap, atoms, resources, self_pid, u32::MAX);
@@ -5319,7 +5324,12 @@ impl RegionOwnerCompatExt for RegionOwner {
         self.young_top = st.heap.young_top;
         self.bin_vheap_young = st.heap.bin_vheap_young;
         self.needs_gc = st.heap.needs_gc;
+        let old_writes = st.heap.old_writes.take();
         let ov = st.heap.overflow.take();
+        drop(st);
+        if let Some(writes) = old_writes {
+            self.apply_old_writes(&writes);
+        }
         Some((out, ov))
     }
 }

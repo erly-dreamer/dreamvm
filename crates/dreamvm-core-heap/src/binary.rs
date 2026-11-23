@@ -62,6 +62,28 @@ impl<'a> BinView<'a> {
     }
 }
 
+/// Checks the thread's active isolate binary quota (if any) before allocating an off-heap
+/// binary of `byte_len` bytes, returning `Err(HeapErr::SystemLimit)` on quota refusal.
+#[inline]
+pub fn check_offheap_binary_quota(byte_len: usize) -> Result<(), HeapErr> {
+    if let Some(allowed) =
+        crate::quota::with_current_isolate_quota(|q| q.enforce_binary_bytes(byte_len))
+        && !allowed
+    {
+        return Err(HeapErr::SystemLimit);
+    }
+    Ok(())
+}
+
+/// Fallible counterpart to [`alloc_binary_raw`] enforcing per-isolate `max_binary_bytes`
+/// and `max_total_bytes` on off-heap (`> 64 B`) `RefcBin` allocations.
+pub fn try_alloc_binary_raw(heap: &mut HeapMut<'_>, bytes: &[u8]) -> Result<RawWord, HeapErr> {
+    if bytes.len() > ON_HEAP_BIN_LIMIT {
+        check_offheap_binary_quota(bytes.len())?;
+    }
+    Ok(alloc_binary_raw(heap, bytes))
+}
+
 /// Allocates a binary from `bytes`: inline `HeapBin` when `<= 64B`, or shared `RefcBin`
 /// (`Arc<TrackedBinBox>` under `OriginAlloc<Binary>`) when `> 64B`.
 pub fn alloc_binary_raw(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
@@ -146,7 +168,9 @@ pub fn bs_append_bytes_raw(
     {
         let new_len = hdr_byte_len.saturating_add(extra.len());
         if vec.capacity() < new_len {
-            vec.reserve(new_len.saturating_sub(vec.len()).max(vec.len()));
+            let add_cap = new_len.saturating_sub(vec.len()).max(vec.len());
+            check_offheap_binary_quota(add_cap)?;
+            vec.reserve(add_cap);
         }
         vec.extend_from_slice(extra);
         heap.note_refc_bin_young(extra.len());

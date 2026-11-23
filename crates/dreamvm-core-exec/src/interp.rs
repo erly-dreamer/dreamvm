@@ -2898,16 +2898,19 @@ fn old_generation_takes_mature(
     if mature == 0 {
         return true;
     }
-    if heap.old.is_empty() {
+    if heap.old.is_empty() || heap.old.is_borrowed() {
         if max_heap_size > 0 {
-            let init_old = mature.saturating_mul(2).max(128);
+            let init_old = heap
+                .old_top
+                .saturating_add(mature.saturating_mul(2).max(128));
             if init_old.saturating_add(young_usage) as u64 > max_heap_size {
                 return false;
             }
-            heap.old.resize(init_old, RawWord(0));
+            heap.old.promote_and_resize(heap.old_top, init_old);
         } else {
-            let init_old = young_usage.saturating_mul(2).max(256).next_power_of_two();
-            heap.old.resize(init_old, RawWord(0));
+            let extra = young_usage.saturating_mul(2).max(256).next_power_of_two();
+            let init_old = heap.old_top.saturating_add(extra);
+            heap.old.promote_and_resize(heap.old_top, init_old);
         }
     }
     !heap.old.is_empty()

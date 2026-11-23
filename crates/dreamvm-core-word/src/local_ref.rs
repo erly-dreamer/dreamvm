@@ -58,34 +58,87 @@ const BLOCK: u64 = 1 << 12;
 /// The next unclaimed block. Id `0` is never issued.
 static NEXT_BLOCK: AtomicU64 = AtomicU64::new(BLOCK);
 
+/// Monotonic floor advanced when restoring a snapshot (`advance_ref_id_past`),
+/// ensuring even pre-existing threads discard cached `BLOCK_RANGE` entries below `min_next`.
+static MIN_REF_ID_FLOOR: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     /// `(next, end)` of this thread's current block; `next == end` means empty.
     static BLOCK_RANGE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Returns the current upper-bound watermark of claimed local reference IDs.
+///
+/// Any local reference ID issued before this call is strictly `< current_ref_id_watermark()`.
+#[inline]
+#[must_use]
+pub fn current_ref_id_watermark() -> u64 {
+    NEXT_BLOCK.load(Ordering::Acquire)
+}
+
+/// Advances the process-wide local reference generator past `min_next` so every
+/// subsequent [`alloc_ref_id`] on any thread returns an ID `>= min_next`.
+pub fn advance_ref_id_past(min_next: u64) {
+    if min_next == 0 {
+        return;
+    }
+    let aligned = min_next
+        .saturating_add(BLOCK - 1)
+        .checked_and_not(BLOCK - 1)
+        .max(BLOCK);
+    assert!(
+        aligned < REF_ID_LIMIT,
+        "snapshot reference id watermark exceeds local reference id space"
+    );
+    MIN_REF_ID_FLOOR.fetch_max(min_next, Ordering::AcqRel);
+    NEXT_BLOCK.fetch_max(aligned, Ordering::AcqRel);
+    BLOCK_RANGE.with(|range| {
+        let (next, end) = range.get();
+        if next < min_next || end <= min_next {
+            range.set((0, 0));
+        }
+    });
+}
+
+trait CheckedBitAndNot {
+    fn checked_and_not(self, mask: Self) -> Self;
+}
+
+impl CheckedBitAndNot for u64 {
+    #[inline(always)]
+    fn checked_and_not(self, mask: Self) -> Self {
+        self & !mask
+    }
 }
 
 /// Returns a fresh local reference id, unique within the OS process.
 #[inline]
 #[must_use]
 pub fn alloc_ref_id() -> u64 {
+    let floor = MIN_REF_ID_FLOOR.load(Ordering::Relaxed);
     BLOCK_RANGE.with(|range| {
         let (next, end) = range.get();
-        if next < end {
+        if next < end && next >= floor {
             range.set((next + 1, end));
             return next;
         }
-        let start = claim_block();
+        let start = claim_block(floor);
         range.set((start + 1, start + BLOCK));
         start
     })
 }
 
 #[cold]
-fn claim_block() -> u64 {
-    let start = NEXT_BLOCK.fetch_add(BLOCK, Ordering::Relaxed);
-    // At a billion references per second the id space lasts more than half a year
-    // of uptime; running out is an implementation limit, not a recoverable state.
-    assert!(start < REF_ID_LIMIT, "local reference id space exhausted");
-    start
+fn claim_block(floor: u64) -> u64 {
+    loop {
+        let start = NEXT_BLOCK.fetch_add(BLOCK, Ordering::AcqRel);
+        // At a billion references per second the id space lasts more than half a year
+        // of uptime; running out is an implementation limit, not a recoverable state.
+        assert!(start < REF_ID_LIMIT, "local reference id space exhausted");
+        if start + BLOCK > floor {
+            return start.max(floor);
+        }
+    }
 }
 
 #[cfg(test)]

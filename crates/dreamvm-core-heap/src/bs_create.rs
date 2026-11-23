@@ -15,6 +15,7 @@ use dreamvm_core_word::{
 
 use crate::binary::{
     ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw, alloc_sub_bin_raw,
+    check_offheap_binary_quota,
 };
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{BinBacking, HeapErr, HeapMut, TrackedBinBox, TrackedBinVec};
@@ -813,16 +814,22 @@ fn prepare_append(
         && let Some(BinBacking::Writable(vec)) = slot.backing.as_mut()
     {
         if vec.capacity() < used_bytes {
-            vec.reserve_exact(grow_proc_bin_size(used_bytes) - vec.len());
+            let grown = grow_proc_bin_size(used_bytes);
+            check_offheap_binary_quota(grown.saturating_sub(vec.capacity()))
+                .map_err(|_| BsCreateErr::system_limit(seg, BsFailValue::Source))?;
+            vec.reserve_exact(grown - vec.len());
             *reductions += (info.total_bits / BITS_PER_REDUCTION) as u64;
         }
         return Ok(AppendTarget::InPlace { info, bin_id });
     }
     *reductions += (info.total_bits / BITS_PER_REDUCTION) as u64;
     let grown = grow_proc_bin_size(used_bytes);
+    let fork_cap = if private { grown } else { grown.max(256) };
+    check_offheap_binary_quota(fork_cap)
+        .map_err(|_| BsCreateErr::system_limit(seg, BsFailValue::Source))?;
     Ok(AppendTarget::Fork {
         info,
-        capacity: if private { grown } else { grown.max(256) },
+        capacity: fork_cap,
     })
 }
 
@@ -934,6 +941,8 @@ fn materialize_offheap_plans(
     total_bytes: usize,
 ) -> Result<RawWord, BsCreateErr> {
     cold_path();
+    check_offheap_binary_quota(total_bytes)
+        .map_err(|_| BsCreateErr::system_limit(1, BsFailValue::Size))?;
     let mut vec: TrackedBinVec = Vec::with_capacity_in(total_bytes, OriginAlloc::new());
     vec.resize(total_bytes, 0);
     let mut bit_pos = 0usize;

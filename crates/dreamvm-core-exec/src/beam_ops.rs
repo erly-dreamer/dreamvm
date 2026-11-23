@@ -7117,11 +7117,7 @@ pub fn write_mctx_bit_offset(heap: &mut RegionOwner, mctx: RawWord, new_bit_off:
             true
         }
         dreamvm_core_word::SPACE_OLD => {
-            let Some(slot) = heap.old.get_mut(idx + 2) else {
-                return false;
-            };
-            *slot = RawWord(new_bit_off);
-            true
+            heap.old.write_word(heap.old_top, idx + 2, RawWord(new_bit_off))
         }
         _ => false,
     }

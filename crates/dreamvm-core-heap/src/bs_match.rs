@@ -248,7 +248,8 @@ fn read_match_ctx_header(
                 if mc[0].0 != HDR_MATCH_CTX {
                     return None;
                 }
-                Some((mc[1], mc[2].0, mc[3].0, MatchLoc::Old(idx)))
+                let bit_off = heap.read_old_word(idx + 2).unwrap_or(mc[2]).0;
+                Some((mc[1], bit_off, mc[3].0, MatchLoc::Old(idx)))
             }
             _ => None,
         }
@@ -281,9 +282,7 @@ fn write_match_ctx_offset(heap: &mut HeapMut<'_>, loc: MatchLoc, new_bit_off: u6
             }
         }
         MatchLoc::Old(idx) => {
-            if let Some(slot) = heap.old.get_mut(idx + 2) {
-                *slot = RawWord(new_bit_off);
-            }
+            heap.write_old_word(idx + 2, RawWord(new_bit_off));
         }
         MatchLoc::Overflow(idx) => {
             if let Some(ov) = heap.overflow.as_mut()
@@ -337,7 +336,12 @@ fn unwrap_matchable_binary(heap: &HeapMut<'_>, raw: RawWord) -> Option<(RawWord,
         }
         HDR_MATCH_CTX => {
             let mc = tail.first_chunk::<4>()?;
-            Some((mc[1], mc[2].0, mc[3].0))
+            let bit_off = if (raw.0 & TAG_MASK) == TAG_BOXED && raw.ptr_space() == SPACE_OLD {
+                heap.read_old_word(raw.ptr_index() + 2).unwrap_or(mc[2]).0
+            } else {
+                mc[2].0
+            };
+            Some((mc[1], bit_off, mc[3].0))
         }
         _ => None,
     }
