@@ -320,6 +320,13 @@ another. Call `pid()` on it when a protocol needs the plain BEAM pid.
 
 ## What to read next
 
+- [Configuring DREAM with `dream.toml`](configuration.md) — unified project,
+  profile, target, and runtime configuration (`dreamvm init` and
+  `dreamvm config effective`).
+- [Building and deploying](building-and-deploying.md) — assembling lean
+  `dreamvm-runner` executables and running `dreamvm daemon`.
+- [Unified `dream.toml` reference](../reference/configuration.md) — every
+  schema field, precedence rung, feature preset, and environment variable.
 - [Messages and terms](messages-and-terms.md) — the full mapping between Rust
   types and BEAM terms.
 - [Supervision](supervision.md) — restart policies for the service you just

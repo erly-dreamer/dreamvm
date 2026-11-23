@@ -125,12 +125,9 @@ pub(crate) fn ensure_cargo_sdk_patch_config(
     let patch_entry = doc
         .entry("patch")
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    let patch_table = patch_entry.as_table_mut().ok_or_else(|| {
-        format!(
-            "`patch` in {} must be a TOML table",
-            config_path.display()
-        )
-    })?;
+    let patch_table = patch_entry
+        .as_table_mut()
+        .ok_or_else(|| format!("`patch` in {} must be a TOML table", config_path.display()))?;
     let crates_io_entry = patch_table
         .entry("crates-io")
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
@@ -191,8 +188,11 @@ fn collect_cargo_toml_texts(dir: &Path, depth: usize, out: &mut String) {
     }
     let manifest = dir.join("Cargo.toml");
     if let Ok(text) = std::fs::read_to_string(&manifest) {
-        out.push_str(&text);
-        out.push('\n');
+        for line in text.lines() {
+            let uncommented = line.split('#').next().unwrap_or("");
+            out.push_str(uncommented);
+            out.push('\n');
+        }
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;

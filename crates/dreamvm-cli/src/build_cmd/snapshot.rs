@@ -40,6 +40,7 @@ pub(super) fn emit_boot_snapshot_module(
         .map_err(|e| format!("invalid application bundle for --snapshot: {e}"))?;
 
     let profile = match manifest.runtime.profile {
+        ManifestRuntimeProfile::None => return Ok(()),
         ManifestRuntimeProfile::Minimal => RuntimeProfile::Minimal,
         ManifestRuntimeProfile::Otp => RuntimeProfile::Otp,
         ManifestRuntimeProfile::Elixir => RuntimeProfile::Elixir,
@@ -80,7 +81,7 @@ pub(super) fn emit_boot_snapshot_module(
     let rust_source = capture_bundle_snapshot_rodata_with_support(
         &runtime_bundle,
         &extra_support,
-        "dreamvm_cli::__snapshot_rt",
+        "dreamvm_runner::__snapshot_rt",
     )
     .map_err(|e| e.to_string())?;
 

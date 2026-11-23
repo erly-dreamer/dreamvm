@@ -1,6 +1,6 @@
 # `dreamvm-build`
 
-Layer: 8
+Layer: 9
 
 ## Purpose
 
@@ -63,7 +63,7 @@ executable generation around this packer.
 
 ## Dependencies
 
-- [`dreamvm`](dreamvm.md) (Layer 7), [`dreamvm-core-code`](dreamvm-core-code.md)
+- [`dreamvm`](dreamvm.md) (Layer 9), [`dreamvm-core-code`](dreamvm-core-code.md)
   (Layer 6), and [`dreamvm-core-word`](dreamvm-core-word.md) (Layer 4) for
   snapshot capture, `.beam` structural and lowering validation, and application
   archive limits.

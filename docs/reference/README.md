@@ -14,6 +14,8 @@ instead.
 
 - [`dreamvm` command reference](dreamvm-cli.md) — every subcommand, its
   options, and its exit status.
+- [Unified `dream.toml` configuration](configuration.md) — project, Cargo,
+  build, profile, target, and VM runtime configuration plus 8-rung precedence.
 - [`dream.toml` schema](dream-toml-schema.md) — every configuration field for a
   running VM.
 - [Native Rust lints](native-lints.md) — every `dreamvm lint` finding and why
@@ -63,7 +65,6 @@ Deeper than the [guides](../guides/README.md), for running DREAM in production.
 Generated or maintainer-facing records, listed here because they describe the
 current tree rather than a plan:
 
-- [Native cost declaration census](native-cost-census.md)
 - [Rust SDK surface inventory](rust-sdk/surface-inventory.md)
 
 ## Also

@@ -83,6 +83,8 @@ erly-beam-format = { workspace = true }
 erly-epmd-tokio = { workspace = true }
 erly-erldist-tokio = { workspace = true }
 erly-etf = { workspace = true }
+erly-rpc = { workspace = true }
+erly-rpc-tokio = { workspace = true }
 predicates = { workspace = true }
 rcgen = { workspace = true }
 tokio = { workspace = true }

@@ -1,6 +1,6 @@
 # dreamvm-config
 
-Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
+Layer: 7 (see `crates/xtask/src/check_layers.rs::layer_map`)
 
 ## Purpose
 
@@ -33,8 +33,9 @@ parser.
 section so typos and misplaced keys fail immediately:
 
 - `[project]`: `name`, `runtime = "none" | "minimal" | "otp" | "elixir"`,
-  `beam = { kind = "mix" | "gleam" | "rebar3" }` or `[[project.applications]]`,
-  `start_apps`, `code_paths`;
+  `beam = { kind = "mix" | "gleam" | "rebar3", project?, manifest?, tool?, profile?, timeout_seconds? }`,
+  `[[project.beam_projects]]`, or `[[project.applications]]` (`name`, `path`,
+  optional `version`), `start_apps`, `code_paths`;
 - `[rust]`: strictly Cargo invocation controls (`manifest`, `packages`,
   `features`, `default_features`, `cargo_profile`,
   `build_tool = "cargo" | "zigbuild" | "cross"`, `rustflags`,

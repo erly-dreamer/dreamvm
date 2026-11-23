@@ -2474,9 +2474,12 @@ fn run_beam_outer(
             }
             dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
-        BeamBuildTool::DreamManifest => {
-            dreamvm_runner::run_as_erl_tool_with_bundle("erl", args.runner_args.clone(), bundle, false)
-        }
+        BeamBuildTool::DreamManifest => dreamvm_runner::run_as_erl_tool_with_bundle(
+            "erl",
+            args.runner_args.clone(),
+            bundle,
+            false,
+        ),
     };
 
     stop_watcher.store(true, Ordering::Release);

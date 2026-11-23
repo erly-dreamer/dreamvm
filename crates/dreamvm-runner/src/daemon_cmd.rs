@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Args;
-#[cfg(feature = "distribution")]
-use dreamvm_config::{CookieMode, EpmdMode};
 use dreamvm_config::{
     CliOverrides, DreamToml, EnvOverrides, EnvTuple, NodeNameMode, VmConfig, VmFlags,
     collect_env_tuples_from_app, collect_env_tuples_from_sys_config, resolve, validate_mode_flag,
 };
+#[cfg(feature = "distribution")]
+use dreamvm_config::{CookieMode, EpmdMode};
 use dreamvm_core_code::{EmbeddedArchive, RuntimeBundle};
 #[cfg(feature = "distribution")]
 use dreamvm_node::{EpmdLease, EpmdStrategy};

@@ -22,12 +22,12 @@ fn fixture_root(name: &str) -> PathBuf {
 #[ignore = "assembles a release executable; run in the strict acceptance lane"]
 fn assembled_binary_runs_bundled_application_without_loose_files() {
     let project = tempdir("application-bundle-build");
-    let manifest = project.join("dream.build.toml");
+    let manifest = project.join("dream.toml");
     let output = project.join("dist/dreamvm");
     std::fs::write(
         &manifest,
         format!(
-            "[runtime]\nprofile = \"otp\"\n\n[[applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n\n[[applications]]\nname = \"dependency_probe\"\nversion = \"2.0.0\"\npath = {:?}\n",
+            "[project]\nruntime = \"otp\"\n\n[[project.applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n\n[[project.applications]]\nname = \"dependency_probe\"\nversion = \"2.0.0\"\npath = {:?}\n\n[build]\nsnapshot = false\n",
             fixture_root("bundle_probe-1.0.0").display().to_string(),
             fixture_root("dependency_probe-2.0.0").display().to_string()
         ),

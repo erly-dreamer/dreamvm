@@ -980,8 +980,8 @@ pub(crate) fn load_dream_toml_for_runtime(
         }
     }
 
-    let u_env = UnifiedEnvOverrides::from_process_env()
-        .map_err(|e| DaemonError::usage(e.to_string()))?;
+    let u_env =
+        UnifiedEnvOverrides::from_process_env().map_err(|e| DaemonError::usage(e.to_string()))?;
     let u_cli = UnifiedCliOverrides {
         profile: profile.map(str::to_owned),
         config_path: explicit.map(Path::to_path_buf),

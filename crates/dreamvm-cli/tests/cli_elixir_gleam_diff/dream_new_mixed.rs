@@ -27,12 +27,15 @@ fn generate(kind: &str, name: &str) -> (tempfile::TempDir, PathBuf) {
 fn erlang_starter_is_an_ordinary_rebar3_and_rust_project() {
     let (_temp, project) = generate("--erlang", "sample-service");
 
-    assert_contains(&project.join("dream.build.toml"), "kind = \"rebar3\"");
-    assert_contains(&project.join("dream.build.toml"), "profile = \"otp\"");
+    assert_contains(&project.join("dream.toml"), "kind = \"rebar3\"");
+    assert_contains(&project.join("dream.toml"), "runtime = \"otp\"");
+    assert!(!project.join("dream.build.toml").exists());
     assert_contains(
         &project.join("native/service/Cargo.toml"),
         "name = \"sample-service-native\"",
     );
+    assert!(project.join("native/service/.cargo/config.toml").is_file());
+    assert!(project.join("native/service/Cargo.lock").is_file());
     assert_contains(
         &project.join("src/sample_service.erl"),
         "dreamvm:spawn_native(dreamvm_counter",
@@ -45,22 +48,46 @@ fn erlang_starter_is_an_ordinary_rebar3_and_rust_project() {
 fn elixir_starter_is_an_ordinary_mix_and_rust_project() {
     let (_temp, project) = generate("--elixir", "sample-service");
 
-    assert_contains(&project.join("dream.build.toml"), "kind = \"mix\"");
-    assert_contains(&project.join("dream.build.toml"), "profile = \"elixir\"");
+    assert_contains(&project.join("dream.toml"), "kind = \"mix\"");
+    assert_contains(&project.join("dream.toml"), "runtime = \"elixir\"");
+    assert!(!project.join("dream.build.toml").exists());
     assert_contains(&project.join("mix.exs"), "SampleService.MixProject");
     assert_contains(
         &project.join("lib/sample_service.ex"),
         ":dreamvm.spawn_native(:dreamvm_counter",
     );
     assert!(project.join("native/service/src/lib.rs").is_file());
+    assert!(project.join("native/service/.cargo/config.toml").is_file());
+    assert!(project.join("native/service/Cargo.lock").is_file());
+
+    // `cargo check --offline` inside `native/service` must succeed out of the box
+    // without running `dreamvm build` first.
+    let target = support::dream_bin()
+        .parent()
+        .and_then(Path::parent)
+        .expect("dreamvm binary is below the Cargo target directory")
+        .join("tests/mixed-starter-check");
+    let checked = Command::new("cargo")
+        .args(["check", "--offline"])
+        .current_dir(project.join("native/service"))
+        .env("CARGO_TARGET_DIR", target)
+        .output()
+        .expect("run cargo check inside native/service");
+    assert!(
+        checked.status.success(),
+        "cargo check inside native/service failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
 }
 
 #[test]
 fn gleam_starter_is_an_ordinary_gleam_and_rust_project() {
     let (_temp, project) = generate("--gleam", "sample-service");
 
-    assert_contains(&project.join("dream.build.toml"), "kind = \"gleam\"");
-    assert_contains(&project.join("dream.build.toml"), "profile = \"otp\"");
+    assert_contains(&project.join("dream.toml"), "kind = \"gleam\"");
+    assert_contains(&project.join("dream.toml"), "runtime = \"otp\"");
+    assert!(!project.join("dream.build.toml").exists());
     assert_contains(&project.join("gleam.toml"), "name = \"sample_service\"");
     assert_contains(
         &project.join("src/sample_service.gleam"),
@@ -68,6 +95,7 @@ fn gleam_starter_is_an_ordinary_gleam_and_rust_project() {
     );
     assert!(project.join("manifest.toml").is_file());
     assert!(project.join("native/service/src/lib.rs").is_file());
+    assert!(project.join("native/service/.cargo/config.toml").is_file());
 }
 
 #[test]

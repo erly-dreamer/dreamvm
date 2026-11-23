@@ -3023,10 +3023,7 @@ impl CoreVmSubsystems {
         let with_ets = || {
             #[cfg(feature = "ets")]
             {
-                dreamvm_ets::core_rehost::with_active_core_ets_registry(
-                    &self.ets_registry,
-                    with_fs,
-                )
+                dreamvm_ets::core_rehost::with_active_core_ets_registry(&self.ets_registry, with_fs)
             }
             #[cfg(not(feature = "ets"))]
             {

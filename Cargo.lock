@@ -1428,6 +1428,8 @@ dependencies = [
  "erly-epmd-tokio",
  "erly-erldist-tokio",
  "erly-etf",
+ "erly-rpc",
+ "erly-rpc-tokio",
  "erly-symbols",
  "flate2",
  "nix",

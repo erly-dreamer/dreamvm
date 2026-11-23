@@ -1,0 +1,6 @@
+[project]
+name = "dream_acceptance_dev"
+runtime = "elixir"
+
+[build]
+snapshot = false

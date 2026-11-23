@@ -21,8 +21,8 @@ use dreamvm_bif_file::core_file::CoreVfsPolicy;
 use dreamvm_bif_inet::core_inet::CoreNetPolicy;
 #[cfg(feature = "net")]
 pub use dreamvm_bif_inet::core_inet::IpCidr;
-use dreamvm_core_actor::io_port_driver::{PortDriver, SyncWriteOutcome};
 use dreamvm_core_actor::SignalEnvelope;
+use dreamvm_core_actor::io_port_driver::{PortDriver, SyncWriteOutcome};
 #[cfg(feature = "logging")]
 use dreamvm_core_actor::{ActorStatus, ExecutionHome};
 use dreamvm_core_exec::cluster::ClusterFuelStep;

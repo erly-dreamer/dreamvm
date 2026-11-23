@@ -179,7 +179,7 @@ fn beam_project_tool_selection_and_runtime_boundary_are_documented() {
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).expect("build help is UTF-8");
     let help_words = help.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(help.contains("`[[beam_projects]] kind = \"gleam\"`"));
+    assert!(help.contains("`[[project.beam_projects]] kind = \"gleam\"`"));
     assert!(help.contains("gleam export erlang-shipment"));
     assert!(help.contains("--scratch-dir <DIR>"));
     assert!(help.contains("--locked"));
@@ -203,10 +203,21 @@ fn beam_project_tool_selection_and_runtime_boundary_are_documented() {
 }
 
 #[test]
-fn locked_build_requires_a_committed_generated_lock() {
+fn locked_build_requires_a_committed_cargo_lock_for_rust_projects() {
     let project = tempfile::tempdir().expect("temporary project");
-    let manifest = project.path().join("dream.build.toml");
-    std::fs::write(&manifest, "[runtime]\nprofile = \"minimal\"\n").expect("write build manifest");
+    let manifest = project.path().join("dream.toml");
+    std::fs::create_dir_all(project.path().join("native/src")).expect("create native src");
+    std::fs::write(
+        project.path().join("native/Cargo.toml"),
+        "[workspace]\n[package]\nname = \"probe_native\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(project.path().join("native/src/lib.rs"), "").expect("write lib.rs");
+    std::fs::write(
+        &manifest,
+        "[project]\nruntime = \"minimal\"\n[rust]\nmanifest = \"native/Cargo.toml\"\n",
+    )
+    .expect("write build manifest");
 
     dreamvm_cli()
         .args(["build", "--locked", "--manifest"])
@@ -214,5 +225,5 @@ fn locked_build_requires_a_committed_generated_lock() {
         .assert()
         .code(5)
         .stderr(predicate::str::contains("--locked requires a readable"))
-        .stderr(predicate::str::contains("Run `dreamvm build` once"));
+        .stderr(predicate::str::contains("Cargo.lock"));
 }

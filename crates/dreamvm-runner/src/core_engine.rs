@@ -10,9 +10,9 @@ use std::sync::{Arc, OnceLock};
 use dreamvm::{
     CoreExecOutcome, CoreJitBackend, CoreVm, CoreVmConfig, CoreVmError, PrevalidatedBootImage,
 };
-use dreamvm_core_actor::PidSlotDirectory;
 #[cfg(feature = "distribution")]
 use dreamvm_core_actor::CoreSubsystemHooks;
+use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_code::{CodePath, CodeServer, RuntimeBundle};
 #[cfg(feature = "distribution")]
 use dreamvm_core_heap::etf_wire::VmIdentity;

@@ -526,23 +526,38 @@ impl ClusterTopology {
 // Raw `#[serde(deny_unknown_fields)]` unified `dream.toml` tables
 // ---------------------------------------------------------------------------
 
-/// `[project.beam]` build-tool specification.
+/// `[project.beam]` or `[[project.beam_projects]]` build-tool specification.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BeamBuildSpec {
     /// `"mix"`, `"gleam"`, or `"rebar3"`.
     pub kind: BeamProjectKind,
+    /// Optional project directory relative to `dream.toml` (defaults to `.`).
+    #[serde(default)]
+    pub project: Option<PathBuf>,
     /// Optional explicit manifest path when non-root.
     #[serde(default)]
     pub manifest: Option<PathBuf>,
+    /// Optional build-host producer executable override.
+    #[serde(default)]
+    pub tool: Option<PathBuf>,
+    /// Optional rebar3 profile name (defaults to `"default"`).
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Optional per-command producer timeout in seconds (`>= 1`).
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
 }
 
-/// Explicit `[[project.applications]]` entry when not using `mix`/`gleam`/`rebar3`.
+/// Explicit `[[project.applications]]` entry when embedding pre-built OTP application trees.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectApplicationSpec {
     /// OTP application name.
     pub name: String,
+    /// Optional literal application version (auto-read from `ebin/<name>.app` when omitted).
+    #[serde(default)]
+    pub version: Option<String>,
     /// Application directory path.
     pub path: PathBuf,
 }
@@ -557,9 +572,12 @@ pub struct ProjectTable {
     /// Runtime boot tier (`"none" | "minimal" | "otp" | "elixir"`).
     #[serde(default)]
     pub runtime: Option<ProjectRuntime>,
-    /// BEAM build-tool integration (`{ kind = "mix" | "gleam" | "rebar3" }`).
+    /// Single BEAM build-tool integration (`{ kind = "mix" | "gleam" | "rebar3" }`).
     #[serde(default)]
     pub beam: Option<BeamBuildSpec>,
+    /// Ordered multi-project BEAM build-tool producers (`[[project.beam_projects]]`).
+    #[serde(default)]
+    pub beam_projects: Option<Vec<BeamBuildSpec>>,
     /// Explicit OTP application list (`[[project.applications]]`).
     #[serde(default)]
     pub applications: Option<Vec<ProjectApplicationSpec>>,
@@ -984,6 +1002,53 @@ fn parse_dist_tls_verify(s: &str) -> Option<DistTlsVerify> {
     }
 }
 
+fn valid_app_or_profile_ident(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && value != "."
+        && value != ".."
+}
+
+fn validate_beam_build_spec(spec: &BeamBuildSpec, prefix: &str) -> Result<(), UnifiedConfigError> {
+    if let Some(proj) = &spec.project
+        && proj.as_os_str().is_empty()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: format!("{prefix}.project"),
+            value: String::new(),
+            expected: "a non-empty directory path",
+        });
+    }
+    if let Some(tool) = &spec.tool
+        && tool.as_os_str().is_empty()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: format!("{prefix}.tool"),
+            value: String::new(),
+            expected: "a non-empty producer tool executable",
+        });
+    }
+    if let Some(profile) = &spec.profile
+        && !valid_app_or_profile_ident(profile)
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: format!("{prefix}.profile"),
+            value: profile.clone(),
+            expected: "a simple profile name such as `default` or `prod`",
+        });
+    }
+    if spec.timeout_seconds == Some(0) {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: format!("{prefix}.timeout_seconds"),
+            value: "0".to_owned(),
+            expected: "at least 1 second",
+        });
+    }
+    Ok(())
+}
+
 fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
     if let Some(name) = &ov.project.name
         && name.trim().is_empty()
@@ -997,11 +1062,67 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
     if ov.project.beam.is_some()
         && ov
             .project
+            .beam_projects
+            .as_ref()
+            .is_some_and(|projs| !projs.is_empty())
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "project.beam_projects".to_owned(),
+            value: "both `beam` and `beam_projects`".to_owned(),
+            expected: "either `project.beam` or `[[project.beam_projects]]`, not both",
+        });
+    }
+    if ov.project.beam.is_some()
+        && ov
+            .project
             .applications
             .as_ref()
             .is_some_and(|apps| !apps.is_empty())
     {
         return Err(UnifiedConfigError::ConflictingBeamApplications);
+    }
+    if let Some(beam) = &ov.project.beam {
+        validate_beam_build_spec(beam, "project.beam")?;
+    }
+    if let Some(beam_projects) = &ov.project.beam_projects {
+        for spec in beam_projects {
+            validate_beam_build_spec(spec, "project.beam_projects")?;
+        }
+    }
+    if let Some(apps) = &ov.project.applications {
+        let mut seen = std::collections::BTreeSet::new();
+        for app in apps {
+            if !valid_app_or_profile_ident(&app.name) {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "project.applications.name".to_owned(),
+                    value: app.name.clone(),
+                    expected: "a valid OTP application name",
+                });
+            }
+            if let Some(vsn) = &app.version
+                && !valid_app_or_profile_ident(vsn)
+            {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "project.applications.version".to_owned(),
+                    value: vsn.clone(),
+                    expected: "a valid literal application version",
+                });
+            }
+            if app.path.as_os_str().is_empty() {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "project.applications.path".to_owned(),
+                    value: String::new(),
+                    expected: "a non-empty directory path",
+                });
+            }
+            if !seen.insert(app.name.as_str()) {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "project.applications.name".to_owned(),
+                    value: app.name.clone(),
+                    expected: "unique application names (declared more than once)",
+                });
+            }
+        }
     }
     if let Some(profile) = &ov.rust.cargo_profile
         && profile.trim().is_empty()
@@ -1354,6 +1475,8 @@ pub struct UnifiedCliOverrides {
     pub crashdump_format: Option<CrashdumpFormat>,
     /// `--codegen <jit|aot|aot-only|aot-closed>`.
     pub codegen: Option<BuildCodegen>,
+    /// `--snapshot`.
+    pub snapshot: Option<bool>,
     /// `--shake <none|modules|deep>`.
     pub shake: Option<TreeShakeMode>,
     /// `-mode interactive|embedded|minimal`.
@@ -1703,6 +1826,8 @@ pub struct EffectiveDreamConfig {
     pub runtime: ProjectRuntime,
     /// BEAM build-tool spec (`mix` / `gleam` / `rebar3`).
     pub beam: Option<BeamBuildSpec>,
+    /// Ordered BEAM build-tool producers (`[[project.beam_projects]]` or `[project.beam]`).
+    pub beam_projects: Vec<BeamBuildSpec>,
     /// Explicit OTP application list (`[[project.applications]]`).
     pub applications: Vec<ProjectApplicationSpec>,
     /// Applications started automatically on boot.
@@ -2309,6 +2434,18 @@ pub fn resolve_unified(
         |o| o.project.beam.clone().map(Some),
         None,
     );
+    let (explicit_beam_projects, _) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.project.beam_projects.clone(),
+        Vec::new(),
+    );
+    let beam_projects = if !explicit_beam_projects.is_empty() {
+        explicit_beam_projects
+    } else {
+        beam.iter().cloned().collect()
+    };
     let (applications, _) = pick_layered(
         None,
         None,
@@ -2382,7 +2519,8 @@ pub fn resolve_unified(
         |o| o.build.codegen,
         BuildCodegen::Jit,
     );
-    let (snapshot, r_snapshot) = pick_layered(None, None, &layers, |o| o.build.snapshot, true);
+    let (snapshot, r_snapshot) =
+        pick_layered(cli.snapshot, None, &layers, |o| o.build.snapshot, true);
     let (shake, r_shake) = pick_layered(
         cli.shake,
         None,
@@ -2809,6 +2947,7 @@ pub fn resolve_unified(
         project_name: project_name.clone(),
         runtime,
         beam: beam.clone(),
+        beam_projects,
         applications,
         start_apps: start_apps.clone(),
         code_paths: code_paths.clone(),

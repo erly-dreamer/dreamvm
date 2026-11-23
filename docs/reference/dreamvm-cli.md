@@ -15,6 +15,8 @@ the complete options accepted by one command.
 | Start a long-lived node | `dreamvm daemon` |
 | Open an Erlang or Elixir shell | `dreamvm erl`, `dreamvm iex` |
 | Use an Erlang or Elixir tool | `dreamvm erlc`, `escript`, `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, or `mix` |
+| Initialize `dream.toml` in an existing repository | `dreamvm init` |
+| Validate or inspect resolved configuration | `dreamvm config check`, `dreamvm config effective` |
 | Create a Rust, Erlang, Elixir, or Gleam project | `dreamvm new` |
 | Run the interactive polyglot hot-reload loop | `dreamvm dev` |
 | Assemble a self-contained executable | `dreamvm build` |
@@ -27,6 +29,29 @@ the complete options accepted by one command.
 | Serve the four-surface MCP triage server | `dreamvm mcp` |
 | Run deterministic multi-node simulations | `dreamvm test --sim` |
 | Check native Rust code | `dreamvm lint` |
+
+## Initialize and inspect configuration (`dreamvm init`, `dreamvm config`)
+
+`dreamvm init` inspects an existing Mix, Phoenix, Gleam, rebar3, or Cargo
+directory, writes a starter `dream.toml`, materializes `.cargo/config.toml` SDK
+patches when a Cargo manifest is present so `rust-analyzer` and `cargo check`
+work immediately, and adds `/dream.local.toml` to `.gitignore`. It refuses to
+overwrite an existing `dream.toml` unless `--force` is passed.
+
+```console
+$ dreamvm init
+$ dreamvm config check
+$ dreamvm config effective --profile prod --json
+```
+
+`dreamvm config check` validates `dream.toml` and recognized environment
+variables without starting the VM. `dreamvm config effective` prints every
+resolved setting alongside its winning provenance source (`cli`, `env:...`,
+`runtime-file`, `local:dream.local.toml`, `target:...`, `profile:...`,
+`base:dream.toml`, or `default`). Pass `--locked` to omit `dream.local.toml`,
+matching `dreamvm build` and CI evaluation. See the
+[unified configuration reference](configuration.md) for every field and
+precedence rule.
 
 ## Create a project
 
@@ -61,10 +86,12 @@ $ ./build/sample-service elixir -e 'IO.inspect(SampleService.run())'
 
 The Erlang starter is an ordinary rebar3 project, the Elixir starter is an
 ordinary Mix project, and the Gleam starter is an ordinary Gleam project. Each
-includes a small typed Rust service and a
-`dream.build.toml` manifest. The assembled executable contains the application,
-native service, and selected runtime. Choose the language explicitly so the
-generated source tree follows that ecosystem's normal conventions.
+includes a small typed Rust service, pre-configured `.cargo/config.toml` SDK
+patches so `cargo check` and `cargo test` work directly inside `native/service`,
+and a unified `dream.toml` manifest. The assembled executable contains the
+application, native service, and selected runtime. Choose the language
+explicitly so the generated source tree follows that ecosystem's normal
+conventions.
 
 ## Develop with hot reload (`dreamvm dev`)
 
@@ -81,7 +108,7 @@ $ dreamvm dev --once path/to/project
 
 | Option | Purpose |
 | ------ | ------- |
-| `PATH` | Project root containing `mix.exs`, `gleam.toml`, `rebar.config`, `dream.build.toml`, or a Rust binary `Cargo.toml`. Defaults to the current directory. |
+| `PATH` | Project root containing `mix.exs`, `gleam.toml`, `rebar.config`, `dream.toml`, or a Rust binary `Cargo.toml`. Defaults to the current directory. |
 | `--port PORT` | Set `PORT` for the supervised web or application server. |
 | `--no-overlay` | Disable the loopback browser error overlay HTTP endpoint. |
 | `--overlay-port PORT` | Bind the browser error overlay on a specific `127.0.0.1` port (`0` picks an ephemeral port). |
@@ -474,30 +501,33 @@ as a subcommand name.
 
 ## Assemble an executable
 
-`dreamvm build` reads `dream.build.toml`, compiles configured Rust and BEAM
-projects, and writes one executable containing the selected runtime and
-applications.
+`dreamvm build` reads `dream.toml`, compiles configured BEAM projects and
+auto-discovered Cargo crates, and writes one self-contained executable linked
+against `dreamvm-runner`.
 
 ```console
 $ dreamvm build
+$ dreamvm build --locked --profile prod
 $ ./dreamvm daemon --start my_app
 ```
 
-The manifest may include Mix, rebar3, and Gleam project producers. Omitted
-rebar3 and Gleam tools use DREAM's pinned content-addressed build cache; the
-first build imports a matching host executable or downloads the checked
-official release. Later builds can reuse that tool offline. Producer tools are
-not added as commands to the result. rebar3 and Gleam use the distribution
-executable's standard Erlang tools for compiler subprocesses. Project tasks
-which call Git, a native compiler, or another program still need that program
-on the build host. Use `--target TRIPLE` for a configured Rust target,
-`--output FILE` to choose the destination, `--snapshot` to embed a pre-warmed
-read-only boot heap snapshot for sub-millisecond `run` cold start, or `--eject DIR`
-to keep the generated Rust binary crate for customization.
+`Cargo.toml` and `Cargo.lock` own the Rust dependency graph, while `[rust]` in
+`dream.toml` controls Cargo invocation (`manifest`, `packages`, `features`,
+`default_features`, `cargo_profile`, `build_tool`, `rustflags`). The manifest
+may include Mix, rebar3, and Gleam project producers (`[project] beam` or
+`[[project.beam_projects]]`). Omitted rebar3 and Gleam tools use DREAM's pinned
+content-addressed build cache; the first build imports a matching host
+executable or downloads the checked official release, and later builds reuse
+that verified object offline. Use `--target TRIPLE` for a configured Rust
+target, `--profile NAME` for a `[profiles.<NAME>]` overlay, `--codegen`
+(`jit`, `aot`, `aot-only`, `aot-closed`), `--output FILE` to choose the
+destination, `--locked` to enforce committed `Cargo.lock` and BEAM lockfiles,
+`--snapshot` to embed a pre-warmed `.rodata` boot snapshot, or `--eject DIR` to
+keep the generated Rust binary crate for inspection.
 
-See [Assembling an application](../reference/rust-sdk/assembly.md) for the manifest
-format, runtime profiles, native Rust crates, BEAM applications, and deployment
-workflow.
+See [Building and deploying](../guides/building-and-deploying.md) and the
+[unified configuration reference](configuration.md) for the manifest schema,
+runtime profiles, Cargo feature presets, and deployment workflow.
 
 ## Inspect and diagnose
 
@@ -511,19 +541,6 @@ $ dreamvm inspect ir example.beam example:handle/1
 
 `chunks` summarizes the file's IFF chunks, `atoms` prints its atom table, and
 `ir` lowers one function and prints DREAM's instruction representation.
-
-### Inspect linked native cost declarations
-
-```console
-$ dreamvm inspect native-costs
-$ dreamvm inspect native-costs --json
-```
-
-This read-only command reports the stateless, process-aware, and
-environment-aware registrations linked into the running executable. It does
-not run bodies, measure them, calibrate costs, or change a cost table. See the
-[native cost declaration census reference](native-cost-census.md)
-for the JSON schema, dispositions, hashes, and coverage limits.
 
 ### Inspect linked Rustler compatibility
 

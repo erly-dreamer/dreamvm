@@ -10,9 +10,13 @@ use support::{TempDir, dream_bin, elixir_root, tempdir, tool_bin};
 
 fn build_elixir_application() -> (TempDir, PathBuf) {
     let workspace = tempdir("child-tools-build");
-    let manifest = workspace.join("dream.build.toml");
+    let manifest = workspace.join("dream.toml");
     let output = workspace.join("dist/guide");
-    std::fs::write(&manifest, "[runtime]\nprofile = \"elixir\"\n").expect("write build manifest");
+    std::fs::write(
+        &manifest,
+        "[project]\nruntime = \"elixir\"\n\n[build]\nsnapshot = false\n",
+    )
+    .expect("write build manifest");
 
     let mut build = assert_cmd::Command::new(dream_bin());
     let built = build

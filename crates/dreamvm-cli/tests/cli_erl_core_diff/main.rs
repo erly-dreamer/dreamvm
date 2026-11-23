@@ -73,6 +73,7 @@ mod dream_gc_trace_major_tag_diff;
 mod dream_hibernate_into_bif_diff;
 mod dream_identity_provenance_lifecycle_diff;
 mod dream_inbound_call_diff;
+mod dream_init_and_config;
 mod dream_inline_copy_blowup_diff;
 mod dream_inspect_rustler_compatibility;
 mod dream_intercept_send_trace_diff;

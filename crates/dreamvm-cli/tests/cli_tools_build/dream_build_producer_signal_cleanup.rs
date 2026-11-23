@@ -75,11 +75,11 @@ fn assert_signal_cleans_up_producer(signal: Signal) {
     permissions.set_mode(0o755);
     std::fs::set_permissions(&tool, permissions).expect("make producer executable");
 
-    let manifest = workspace.join("dream.build.toml");
+    let manifest = workspace.join("dream.toml");
     std::fs::write(
         &manifest,
         format!(
-            "[runtime]\nprofile = \"otp\"\n\n[[beam_projects]]\nkind = \"rebar3\"\nproject = \"project\"\ntool = {:?}\n",
+            "[project]\nruntime = \"otp\"\n\n[[project.beam_projects]]\nkind = \"rebar3\"\nproject = \"project\"\ntool = {:?}\n",
             tool.display().to_string()
         ),
     )
@@ -152,11 +152,11 @@ fn producer_supervisor_preserves_failure_status_and_output() {
     permissions.set_mode(0o755);
     std::fs::set_permissions(&tool, permissions).expect("make producer executable");
 
-    let manifest = workspace.join("dream.build.toml");
+    let manifest = workspace.join("dream.toml");
     std::fs::write(
         &manifest,
         format!(
-            "[runtime]\nprofile = \"otp\"\n\n[[beam_projects]]\nkind = \"rebar3\"\nproject = \"project\"\ntool = {:?}\n",
+            "[project]\nruntime = \"otp\"\n\n[[project.beam_projects]]\nkind = \"rebar3\"\nproject = \"project\"\ntool = {:?}\n",
             tool.display().to_string()
         ),
     )

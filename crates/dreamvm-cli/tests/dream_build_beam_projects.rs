@@ -217,12 +217,12 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
     let build_host_path = host_path_with_beam_tool_traps(&workspace, &tools);
     let tool_cache = workspace.join("producer-tool-cache");
 
-    let manifest = workspace.join("dream.build.toml");
+    let manifest = workspace.join("dream.toml");
     let output = workspace.join("dist/dreamvm");
     std::fs::write(
         &manifest,
         format!(
-            "[runtime]\nprofile = \"elixir\"\n\n[[applications]]\nname = \"dependency_probe\"\nversion = \"2.0.0\"\npath = \"source/applications/dependency_probe-2.0.0\"\n\n[[applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = \"source/applications/bundle_probe-1.0.0\"\n\n[[beam_projects]]\nkind = \"rebar3\"\nproject = \"source/build-projects/rebar3\"\n\n[[beam_projects]]\nkind = \"gleam\"\nproject = \"source/build-projects/gleam/app\"\n\n[[beam_projects]]\nkind = \"mix\"\nproject = \"source/mix\"\ntool = {:?}\n\n[native]\ncrates = [{{ name = \"supervised-counter-native\", path = \"source/native\" }}]\n",
+            "[project]\nruntime = \"elixir\"\n\n[[project.applications]]\nname = \"dependency_probe\"\nversion = \"2.0.0\"\npath = \"source/applications/dependency_probe-2.0.0\"\n\n[[project.applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = \"source/applications/bundle_probe-1.0.0\"\n\n[[project.beam_projects]]\nkind = \"rebar3\"\nproject = \"source/build-projects/rebar3\"\n\n[[project.beam_projects]]\nkind = \"gleam\"\nproject = \"source/build-projects/gleam/app\"\n\n[[project.beam_projects]]\nkind = \"mix\"\nproject = \"source/mix\"\ntool = {:?}\n\n[rust]\nmanifest = \"source/native/Cargo.toml\"\n\n[build]\nsnapshot = false\n",
             mix.display().to_string(),
         ),
     )

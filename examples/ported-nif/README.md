@@ -7,7 +7,7 @@ the same Rust source through its Rustler compatibility shim.
 Build the DREAM executable from the repository root:
 
 ```console
-cargo run -p dreamvm-cli -- build --manifest examples/ported-nif/dream.build.toml
+cargo run -p dreamvm-cli -- build --manifest examples/ported-nif/dream.toml
 examples/ported-nif/dreamvm elixir -e 'Application.ensure_all_started(:ported_nif); IO.inspect(PortedNif.verify!())'
 ```
 

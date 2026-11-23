@@ -23,16 +23,17 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 pub use dreamvm_runner::{
-    ApplicationBuildInfo, ApplicationBundle, BuildInfo, EXIT_EXCEPTION, EXIT_INTERNAL,
-    EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE, EmbeddedApplication, NativeCrate,
-    PrevalidatedBootImage, RuntimeBundle, RuntimeBundleError, RuntimeProfile, __snapshot_rt,
+    __snapshot_rt, ApplicationBuildInfo, ApplicationBundle, BuildInfo, EXIT_EXCEPTION,
+    EXIT_INTERNAL, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE, EmbeddedApplication, NativeCrate,
+    PrevalidatedBootImage, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
     compiled_runtime_bundle, default_runtime_bundle, dispatch_compat_tool_with_bundle,
     register_build_info, run_assembled,
 };
 
 mod build_cmd;
 mod debug_cmd;
-mod dev_cmd;
+#[doc(hidden)]
+pub mod dev_cmd;
 /// Initialize unified `dream.toml` in an existing project directory (`dreamvm init`).
 pub mod init_cmd;
 mod lint_cmd;
@@ -151,7 +152,7 @@ mod tests {
             .expect("config effective parses");
         assert!(matches!(
             cfg_cli.command,
-            Command::Runner(dreamvm_runner::RunnerCommand::Config(_))
+            Command::Runner(ref cmd) if matches!(cmd.as_ref(), dreamvm_runner::RunnerCommand::Config(_))
         ));
     }
 }

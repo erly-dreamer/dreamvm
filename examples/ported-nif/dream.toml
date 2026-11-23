@@ -1,0 +1,15 @@
+[project]
+name = "ported_nif"
+runtime = "elixir"
+start_apps = ["ported_nif"]
+
+[[project.beam_projects]]
+kind = "mix"
+project = "."
+tool = "../../scripts/acceptance-host-mix.sh"
+
+[rust]
+manifest = "native/rustler/Cargo.toml"
+
+[build]
+snapshot = false

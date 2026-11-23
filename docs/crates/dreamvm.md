@@ -1,20 +1,22 @@
 # `dreamvm`
 
-Layer: 7
+Layer: 9
 
 ## Purpose
 
 `dreamvm` is the sole low-level embeddable BEAM virtual machine facade (`CoreVm`,
 aliased as `Vm`). It composes the `dreamvm-core-*` runtime stack (`dreamvm-core-word`,
 `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-core-code`, `dreamvm-core-actor`,
-`dreamvm-core-exec`, and `dreamvm-core-jit`) with the linked first-party BIF,
-NIF, ETS, port, and logging crates.
+`dreamvm-core-exec`, and optional `dreamvm-core-jit`) with composable Cargo
+features (`native-processes`, `beam-core`, `aot`, `jit`, subsystem flags, and the
+`beam-std`, `mobile-aot`, and `server` presets).
 
 Application authors should normally use [`dreamvm-native`](dreamvm-native.md). That
 SDK provides host-owned lifecycles, typed native services, messaging, and
 process handles. `dreamvm::Vm` (`CoreVm`) is the direct runtime surface used by
-[`dreamvm-cli`](dreamvm-cli.md), [`dreamvm-host-runtime`](dreamvm-host-runtime.md),
-and real `.beam` differential tests.
+[`dreamvm-runner`](dreamvm-runner.md), [`dreamvm-cli`](dreamvm-cli.md),
+[`dreamvm-host-runtime`](dreamvm-host-runtime.md), and real `.beam` differential
+tests.
 
 ## Public surface
 

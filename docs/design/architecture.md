@@ -25,9 +25,9 @@ layers above them rather than redefining the lower tiers.
 | 4 | Tagged words, identity tables, allocation accounting, and OS signal ownership | `dreamvm-core-word`, `dreamvm-alloc`, `dreamvm-os-signal` |
 | 5 | Generational process heaps, ETF boundary, typed codecs, and resources | `dreamvm-core-heap`, `dreamvm-etf`, `dreamvm-nif`, `dreamvm-resources` |
 | 6 | BIF ABI, `.beam` loader and code server, embedded runtime archives, and BIF families | `dreamvm-core-bif`, `dreamvm-core-code`, `dreamvm-embedded-bundles`, `dreamvm-bif-erlang`, `dreamvm-bif-crypto` |
-| 7 | Actor runtime, bytecode interpreter, fibers, and VM subsystems | `dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-fiber`, `dreamvm`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
-| 8 | Tier-2 JIT, host and protocol adapters, dev hot-reload boundary, and BEAM build support | `dreamvm-core-jit`, `dreamvm-host-runtime`, `dreamvm-dev-reload`, `dreamvm-distribution`, `dreamvm-build` |
-| 9 | Node and application composition | `dreamvm-node`, `dreamvm-cli`, `dreamvm-code-server-cluster` |
+| 7 | Actor runtime, bytecode interpreter, fibers, and VM subsystems | `dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-fiber`, `dreamvm-ets`, `dreamvm-port`, `dreamvm-config`, `dreamvm-logging` |
+| 8 | Tiered JIT and `.text` AOT runtime, protocol adapters, and dev hot-reload boundary | `dreamvm-core-jit`, `dreamvm-dev-reload`, `dreamvm-distribution` |
+| 9 | Embeddable VM facade, host and build support, deployed runner, and workstation CLI | `dreamvm`, `dreamvm-host-runtime`, `dreamvm-build`, `dreamvm-node`, `dreamvm-runner`, `dreamvm-cli`, `dreamvm-code-server-cluster` |
 | 10 | External Rust SDK facade | `dreamvm-native`, `dreamvm-liveview` |
 
 Build-time macros, test support, and acceptance crates are outside the runtime
@@ -64,21 +64,30 @@ The BEAM build contains the same actor runtime and adds `dreamvm-core-code`,
 services. The exact boundary is described in the
 [native process capability design](native/native-process-capability-boundary.md).
 
-## Native-only and BEAM-capable builds
+## Native-only, AOT, and BEAM-capable builds
 
-The SDK has two additive feature levels:
+`dreamvm`, [`dreamvm-runner`](../crates/dreamvm-runner.md), and `dreamvm-native`
+expose composable compile-time feature tiers and target presets:
 
 - `native-processes` provides pids, mailboxes, links, monitors, names,
-  supervision, and async, thread, and fiber process homes.
-- `beam` adds bytecode execution, Tier-2 JIT compilation, BIFs, ETS, ports,
-  distribution, code loading, imports, and runtime bundles. It is the default
-  and includes `native-processes`.
+  supervision, and async, thread, and fiber process homes without `.beam`
+  loading or bytecode execution.
+- `beam-core` adds `.beam` loading, bytecode interpretation, and the core
+  `erlang`, `lists`, and `maps` BIFs in pure safe Rust.
+- `aot` adds static `.text` AOT binding (`dreamvm-core-jit/aot-runtime`) with
+  zero `cranelift-*` or `memmap2` dependencies for iOS, tvOS, and W^X-restricted
+  targets.
+- `jit` adds dynamic Cranelift runtime compilation (`dreamvm-core-jit/jit`).
+- Granular subsystem flags (`ets`, `fs`, `net`, `ports`, `crypto`, `asn1`,
+  `tls`, `password`, `json`, `zstd`, `os-mon`, `rustler-compat`, `logging`,
+  `distribution`, `dist-tls`, `dist-quic`) compose into the `beam-std`,
+  `mobile-aot`, and default `server` presets.
 
 The native-only dependency graph omits `dreamvm-core-code`, `dreamvm-core-exec`,
-`dreamvm-core-jit`, ETS, ports, distribution, and BIF implementation crates.
-This is a compile-time capability boundary, not merely a smaller runtime
-payload. Runtime profiles such as `minimal`, `otp`, and `elixir` select what a
-BEAM-capable executable carries after the `beam` feature is already enabled.
+`dreamvm-core-jit`, ETS, ports, distribution, and BIF implementation crates, and
+`mobile-aot` omits `cranelift-*` and `memmap2`. Runtime profiles (`none`,
+`minimal`, `otp`, and `elixir` in `dream.toml`) select which runtime archives an
+assembled executable embeds.
 
 See [Native process capability boundary](native/native-process-capability-boundary.md)
 for the checked package exclusions and supported behavior.
@@ -154,9 +163,11 @@ The detailed invariants live in the
 ## Distribution and applications
 
 `dreamvm-distribution` owns the wire protocol and connection machinery.
-`dreamvm-node` composes that protocol into a live distributed node. The stock
-`dreamvm` executable is provided by `dreamvm-cli`; it is an application of the
-same lower-level crates available to embedders, not part of the VM core.
+`dreamvm-node` composes that protocol into a live distributed node. Assembled
+application executables produced by `dreamvm build` link
+[`dreamvm-runner`](../crates/dreamvm-runner.md), while developer workstation
+tooling (`init`, `new`, `build`, `dev`, `lint`, `debug`, `mcp`, `test`) lives in
+[`dreamvm-cli`](../crates/dreamvm-cli.md) above `dreamvm-runner`.
 
 `dreamvm-native` exposes embedded distribution through `dreamvm-node`'s
 `NamedVm` and `VmCluster`. The dependency direction stays clean: host-runtime

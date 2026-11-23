@@ -27,18 +27,18 @@ fn build(profile: &str, application: bool) -> (tempfile::TempDir, PathBuf) {
         .prefix(&format!("dream-runtime-profile-{profile}-"))
         .tempdir()
         .expect("runtime profile project");
-    let manifest = project.path().join("dream.build.toml");
+    let manifest = project.path().join("dream.toml");
     let output = project.path().join("dist/dreamvm");
     let application = application.then(|| {
         format!(
-            "\n[[applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
+            "\n[[project.applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
             fixture_root().display().to_string()
         )
     });
     std::fs::write(
         &manifest,
         format!(
-            "[runtime]\nprofile = {profile:?}\n{}",
+            "[project]\nruntime = {profile:?}\n{}\n[build]\nsnapshot = false\n",
             application.unwrap_or_default()
         ),
     )

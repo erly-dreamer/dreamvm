@@ -17,8 +17,9 @@ use crate::{EXIT_SUCCESS, EXIT_USAGE};
   --elixir  A Mix application and a typed Rust service
   --gleam   A Gleam application and a typed Rust service
 
-The mixed-language starters include dream.build.toml and produce one
-executable containing the selected runtime, BEAM application, and Rust code."#
+The starters include unified `dream.toml` configuration and pre-configured
+Cargo SDK patches so `cargo check` and `cargo test` work out of the box, and
+`dreamvm build` produces one self-contained executable."#
 )]
 pub(crate) struct NewArgs {
     /// Create a Rust project using DREAM's native process runtime.
@@ -170,21 +171,38 @@ fn create_native_project(path: &Path, name: &str) -> Result<(), String> {
         )
         .map_err(|error| format!("cannot seed the project lockfile: {error}"))?;
 
+        write(path.join("dream.toml"), &native_dream_toml(name))?;
         write(path.join("Cargo.toml"), &cargo_toml(name))?;
         write(path.join("src/lib.rs"), LIB_RS)?;
         write(path.join("tests/calculator.rs"), &test_rs(name))?;
         write(path.join("README.md"), &readme(name))?;
-        write(path.join(".gitignore"), "/target/\n")?;
+        write(
+            path.join(".gitignore"),
+            "/target/\n/.dreamvm/\n/dream.local.toml\n",
+        )?;
         Ok(())
     })()
+}
+
+fn prepare_mixed_rust_sdk(path: &Path) -> Result<(), String> {
+    if !crate::build_cmd::has_embedded_source() {
+        return Ok(());
+    }
+    crate::build_cmd::materialize_runtime_source(path)
+        .map_err(|error| format!("cannot prepare the DREAM SDK: {error}"))?;
+    crate::init_cmd::ensure_cargo_sdk_patch_config(
+        &path.join("native/service"),
+        "../../.dreamvm/source",
+        &path.join(".dreamvm/source/dreamvm/Cargo.lock"),
+    )
 }
 
 fn create_erlang_project(path: &Path, name: &str) -> Result<(), String> {
     let app = name.replace('-', "_");
     create_dirs(path, &["src", "native/service/src"])?;
     write(
-        path.join("dream.build.toml"),
-        &build_manifest("otp", "rebar3", name),
+        path.join("dream.toml"),
+        &mixed_dream_toml(&app, "otp", "rebar3"),
     )?;
     write(
         path.join("rebar.config"),
@@ -195,8 +213,12 @@ fn create_erlang_project(path: &Path, name: &str) -> Result<(), String> {
     write(path.join(format!("src/{app}.erl")), &erlang_module(&app))?;
     write(path.join("native/service/Cargo.toml"), &native_cargo(name))?;
     write(path.join("native/service/src/lib.rs"), MIXED_NATIVE_RS)?;
+    prepare_mixed_rust_sdk(path)?;
     write(path.join("README.md"), &mixed_readme(name, "Erlang"))?;
-    write(path.join(".gitignore"), "/_build/\n/build/\n")
+    write(
+        path.join(".gitignore"),
+        "/_build/\n/build/\n/.dreamvm/\n/dream.local.toml\n/native/service/target/\n",
+    )
 }
 
 fn create_elixir_project(path: &Path, name: &str) -> Result<(), String> {
@@ -204,27 +226,31 @@ fn create_elixir_project(path: &Path, name: &str) -> Result<(), String> {
     let module = elixir_module_name(name);
     create_dirs(path, &["lib", "native/service/src", "test"])?;
     write(
-        path.join("dream.build.toml"),
-        &build_manifest("elixir", "mix", name),
+        path.join("dream.toml"),
+        &mixed_dream_toml(&app, "elixir", "mix"),
     )?;
     write(path.join("mix.exs"), &mix_exs(&app, &module))?;
     write(path.join(format!("lib/{app}.ex")), &elixir_app(&module))?;
     write(path.join("native/service/Cargo.toml"), &native_cargo(name))?;
     write(path.join("native/service/src/lib.rs"), MIXED_NATIVE_RS)?;
+    prepare_mixed_rust_sdk(path)?;
     write(path.join("README.md"), &mixed_readme(name, "Elixir"))?;
     write(
         path.join(".formatter.exs"),
         "[inputs: [\"{mix,.formatter}.exs\", \"{config,lib,test}/**/*.{ex,exs}\"]]\n",
     )?;
-    write(path.join(".gitignore"), "/_build/\n/deps/\n/build/\n")
+    write(
+        path.join(".gitignore"),
+        "/_build/\n/deps/\n/build/\n/.dreamvm/\n/dream.local.toml\n/native/service/target/\n",
+    )
 }
 
 fn create_gleam_project(path: &Path, name: &str) -> Result<(), String> {
     let app = name.replace('-', "_");
     create_dirs(path, &["src", "native/service/src"])?;
     write(
-        path.join("dream.build.toml"),
-        &build_manifest("otp", "gleam", name),
+        path.join("dream.toml"),
+        &mixed_dream_toml(&app, "otp", "gleam"),
     )?;
     write(path.join("gleam.toml"), &gleam_toml(&app))?;
     write(
@@ -234,8 +260,12 @@ fn create_gleam_project(path: &Path, name: &str) -> Result<(), String> {
     write(path.join(format!("src/{app}.gleam")), &gleam_module())?;
     write(path.join("native/service/Cargo.toml"), &native_cargo(name))?;
     write(path.join("native/service/src/lib.rs"), MIXED_NATIVE_RS)?;
+    prepare_mixed_rust_sdk(path)?;
     write(path.join("README.md"), &mixed_readme(name, "Gleam"))?;
-    write(path.join(".gitignore"), "/build/\n")
+    write(
+        path.join(".gitignore"),
+        "/build/\n/.dreamvm/\n/dream.local.toml\n/native/service/target/\n",
+    )
 }
 
 fn create_dirs(path: &Path, directories: &[&str]) -> Result<(), String> {
@@ -380,18 +410,50 @@ impl HandleCall<CalculatorCall> for Calculator {
 }
 "#;
 
-fn build_manifest(profile: &str, producer: &str, name: &str) -> String {
+fn native_dream_toml(name: &str) -> String {
     format!(
-        "[runtime]\n\
-         profile = \"{profile}\"\n\
+        "# dream.toml - Unified project, build, and VM configuration.\n\
+         # Inspect resolved settings anytime: `dreamvm config effective`\n\
          \n\
-         [[beam_projects]]\n\
-         kind = \"{producer}\"\n\
+         [project]\n\
+         name = \"{name}\"\n\
+         runtime = \"none\"\n\
          \n\
-         [native]\n\
-         crates = [\n\
-         \x20 {{ name = \"{name}-native\", path = \"native/service\" }},\n\
-         ]\n"
+         [rust]\n\
+         manifest = \"Cargo.toml\"\n\
+         \n\
+         [logging]\n\
+         level = \"info\"\n\
+         format = \"text\"\n"
+    )
+}
+
+fn mixed_dream_toml(app: &str, runtime: &str, producer: &str) -> String {
+    format!(
+        "# dream.toml - Unified project, build, and VM configuration.\n\
+         # Inspect resolved settings anytime: `dreamvm config effective`\n\
+         \n\
+         [project]\n\
+         name = \"{app}\"\n\
+         runtime = \"{runtime}\"\n\
+         beam = {{ kind = \"{producer}\" }}\n\
+         start_apps = [\"{app}\"]\n\
+         \n\
+         [rust]\n\
+         manifest = \"native/service/Cargo.toml\"\n\
+         \n\
+         [build]\n\
+         codegen = \"jit\"\n\
+         snapshot = true\n\
+         shake = \"none\"\n\
+         allocator = \"jemalloc\"\n\
+         \n\
+         [logging]\n\
+         level = \"info\"\n\
+         format = \"text\"\n\
+         \n\
+         [observability]\n\
+         crashdump = {{ enabled = true, format = \"both\" }}\n"
     )
 }
 
@@ -407,11 +469,9 @@ fn native_cargo(name: &str) -> String {
          rust-version = \"1.100\"\n\
          publish = false\n\
          \n\
-         # `dreamvm build` injects a [patch.crates-io] pointing this at the SDK\n\
-         # sources carried by your `dreamvm` executable. DREAM is not published\n\
-         # to crates.io, so `cargo` commands run directly in this directory\n\
-         # cannot resolve it; build through `dreamvm build` from the project\n\
-         # root instead.\n\
+         # `native/service/.cargo/config.toml` patches crates.io against the\n\
+         # bundled `.dreamvm/source` SDK so `rust-analyzer`, `cargo check`,\n\
+         # `cargo clippy`, and `cargo test` work directly in this directory.\n\
          [dependencies]\n\
          dreamvm-native = \"={version}\"\n"
     )
@@ -547,20 +607,17 @@ fn mixed_readme(name: &str, language: &str) -> String {
          {run}\n\
          ```\n\
          \n\
-         `dream.build.toml` selects the runtime and project producer. The code under\n\
-         `native/service` is linked into the executable and registered as\n\
-         `dreamvm_counter`; the {language} module calls it through the ordinary\n\
-         `gen_server` protocol.\n\
+         `dream.toml` configures the runtime, BEAM producer, Cargo manifest, and VM\n\
+         settings. The code under `native/service` is linked into the executable and\n\
+         registered as `dreamvm_counter`; the {language} module calls it through the\n\
+         ordinary `gen_server` protocol.\n\
          \n\
-         ## About `native/service`\n\
+         ## Working in `native/service`\n\
          \n\
-         Build it through `dreamvm build`, not with `cargo` directly. DREAM's\n\
-         crates are not published to crates.io yet, so the `dreamvm-native`\n\
-         dependency resolves through a `[patch.crates-io]` that `dreamvm build`\n\
-         injects from the SDK sources inside your `dreamvm` executable. Running\n\
-         `cargo check` inside `native/service` fails to resolve it, and editors\n\
-         relying on `cargo` metadata will report the same until the crates are\n\
-         published.\n"
+         `native/service/.cargo/config.toml` points Cargo at the bundled\n\
+         `.dreamvm/source` SDK, so `rust-analyzer`, `cargo check`, `cargo clippy`,\n\
+         and `cargo test` work directly inside `native/service` before running\n\
+         `dreamvm build`.\n"
     )
 }
 

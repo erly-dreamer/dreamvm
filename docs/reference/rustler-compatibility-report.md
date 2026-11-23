@@ -157,5 +157,3 @@ mismatch is intentional for the executable being inspected.
   authoring paths.
 - [Assembling an application](../reference/rust-sdk/assembly.md) documents
   `rustler_shim = true`.
-- [Native cost declaration census](native-cost-census.md) reports every
-  native cost row, not only Rustler-authored rows.

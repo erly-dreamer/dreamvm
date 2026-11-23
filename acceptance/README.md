@@ -8,11 +8,10 @@ PubSub, Presence, JSON endpoints, TLS, and HTTP/2.
 
 - `phoenix_app/` contains the Elixir and Phoenix source and locked Mix
   dependencies.
-- `phoenix.dream.build.toml` assembles the Elixir runtime and embeds the
-  Phoenix application.
-- `phoenix-dev.dream.build.toml` builds a source-backed runtime for code
-  reload checks.
-- Each build manifest has a matching committed `*.dream.build.lock`.
+- `phoenix.dream.toml` assembles the Elixir runtime and embeds the Phoenix
+  application.
+- `phoenix-dev.dream.toml` builds a source-backed runtime for code reload
+  checks.
 - `crates/dreamvm-acceptance/` contains the Rust harness and scenarios.
 
 The former Tokenboard native services and Rust LiveView adapter required the

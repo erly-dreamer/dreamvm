@@ -1,20 +1,24 @@
-//! Assemble a self-contained DREAM executable from `dream.build.toml`.
+//! Assemble a self-contained DREAM executable from unified `dream.toml`.
 //!
-//! The manifest selects minimal, OTP, or Elixir runtime contents and may add
-//! ordered BEAM projects, already-built applications, and native Rust crates.
-//! `dreamvm build` validates those inputs, emits a small Cargo binary around the shared CLI,
-//! resolves and records its dependency lockfile, and stamps runtime profile,
-//! application, and native-crate provenance into the executable. Generated
-//! application binaries contain only their selected runtime archives; the
-//! assembly source bundle remains a build input, not runtime payload.
+//! `dream.toml` selects `none`, `minimal`, `otp`, or `elixir` runtime contents,
+//! optional BEAM project producers (`mix`, `rebar3`, `gleam`) or explicit OTP
+//! application trees, and `[rust]` Cargo invocation settings while `Cargo.toml`
+//! and `Cargo.lock` own 100% of the Rust dependency graph. `dreamvm build`
+//! validates those inputs, emits a small Cargo binary around `dreamvm-runner`
+//! (never `dreamvm-cli`), locks against `Cargo.lock`, and stamps runtime
+//! profile, application, and native-crate provenance into the executable.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
-
 use dreamvm_build::pack_application;
+use dreamvm_config::unified::{
+    BeamProjectKind, BuildAllocator, BuildCodegen, ConfigRung, ProjectRuntime, RustBuildTool,
+    SubcommandKind, TreeShakeMode, UnifiedCliOverrides, UnifiedConfigError, UnifiedDreamToml,
+    UnifiedEnvOverrides, UnifiedResolveInputs, resolve_unified,
+};
+use sha2::{Digest, Sha256};
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
@@ -25,9 +29,9 @@ pub(super) fn maybe_run_internal_producer_supervisor() -> Option<ExitCode> {
     beam_project::maybe_run_internal_producer_supervisor()
 }
 
-/// Exit 5: the generated `cargo build` failed (a native crate did not compile,
-/// or the toolchain is missing). Distinct from a manifest/usage error (2) so CI
-/// can tell "you wrote the manifest wrong" from "the build broke."
+/// Exit 5: the generated Cargo build or producer failed (a native crate did not
+/// compile, a required `Cargo.lock` is missing under `--locked`, or the
+/// toolchain is missing). Distinct from a manifest/usage error (2).
 const EXIT_BUILD_FAILED: u8 = 5;
 
 /// Maximum application archives carried by one generated executable.
@@ -42,31 +46,79 @@ pub(crate) const MAX_APPLICATION_BUNDLE_FILES: usize = 65_536;
 const DEFAULT_PRODUCER_TIMEOUT_SECONDS: u64 = 30 * 60;
 
 // ---------------------------------------------------------------------------
-// The build manifest (dream.build.toml)
+// Unified build plan resolved from `dream.toml`
 // ---------------------------------------------------------------------------
 
-/// The parsed `dream.build.toml`. Strict: an unknown top-level key is a loud
-/// error, pointing a confused operator at the runtime/`dream.toml` split.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Resolved build plan derived from unified `dream.toml` (`SubcommandKind::Build`).
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BuildManifest {
     /// Runtime contents selected for the generated executable.
     pub runtime: RuntimeSection,
     /// Already-built OTP applications, in deterministic code-path order.
-    #[serde(default)]
     pub applications: Vec<ApplicationSection>,
     /// BEAM-language projects that produce already-built OTP application trees.
-    #[serde(default)]
     pub beam_projects: Vec<BeamProjectSection>,
-    /// The `[native]` section.
-    #[serde(default)]
+    /// Discovered Rust native crates linked into the assembled executable.
     pub native: NativeSection,
+    /// `[rust]` Cargo invocation orchestration.
+    pub rust: ResolvedRustBuild,
+    /// `[build]` codegen, allocator, and feature selection.
+    pub build: ResolvedBuildPolicy,
+}
+
+/// Resolved `[rust]` Cargo invocation settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedRustBuild {
+    pub manifest: Option<PathBuf>,
+    pub packages: Vec<String>,
+    pub features: Vec<String>,
+    pub default_features: bool,
+    pub cargo_profile: String,
+    pub build_tool: RustBuildTool,
+    pub rustflags: Vec<String>,
+    pub lockfile_path: Option<PathBuf>,
+}
+
+impl Default for ResolvedRustBuild {
+    fn default() -> Self {
+        Self {
+            manifest: None,
+            packages: Vec::new(),
+            features: Vec::new(),
+            default_features: true,
+            cargo_profile: "release".to_owned(),
+            build_tool: RustBuildTool::Cargo,
+            rustflags: Vec::new(),
+            lockfile_path: None,
+        }
+    }
+}
+
+/// Resolved `[build]` codegen, tree-shaking, allocator, and runtime feature settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedBuildPolicy {
+    pub codegen: BuildCodegen,
+    pub shake: TreeShakeMode,
+    pub allocator: BuildAllocator,
+    pub runtime_features: Vec<String>,
+    pub runtime_features_explicit: bool,
+}
+
+impl Default for ResolvedBuildPolicy {
+    fn default() -> Self {
+        Self {
+            codegen: BuildCodegen::Jit,
+            shake: TreeShakeMode::None,
+            allocator: BuildAllocator::Jemalloc,
+            runtime_features: vec!["server".to_owned()],
+            runtime_features_explicit: false,
+        }
+    }
 }
 
 /// A build-tool adapter. Producers only create application trees; the
 /// canonical DREAM application packer still owns validation and embedding.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BeamProjectSection {
     /// A Mix project compiled with `MIX_ENV=prod`.
     Mix(MixProjectSection),
@@ -77,96 +129,58 @@ pub(crate) enum BeamProjectSection {
 }
 
 /// One production Mix project.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MixProjectSection {
-    /// Project directory containing `mix.exs`, relative to the build manifest.
-    /// Defaults to the manifest directory.
-    #[serde(default = "default_mix_project")]
+    /// Project directory containing `mix.exs`, relative to `dream.toml`.
     pub project: PathBuf,
-    /// Optional Mix executable override. A relative path containing a separator
-    /// is resolved from the build manifest; a bare name is resolved through
-    /// PATH. When omitted, DREAM runs the current executable's `mix` command.
-    #[serde(default)]
+    /// Optional Mix executable override.
     pub tool: Option<PathBuf>,
     /// Deadline for each Mix command run by this producer.
-    #[serde(default = "default_producer_timeout_seconds")]
     pub timeout_seconds: u64,
-}
-
-fn default_mix_project() -> PathBuf {
-    PathBuf::from(".")
-}
-
-fn default_producer_timeout_seconds() -> u64 {
-    DEFAULT_PRODUCER_TIMEOUT_SECONDS
 }
 
 /// One rebar3 project.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Rebar3ProjectSection {
-    /// Project directory containing `rebar.config`, relative to the build
-    /// manifest. Defaults to the manifest directory.
-    #[serde(default = "default_beam_project")]
+    /// Project directory containing `rebar.config`, relative to `dream.toml`.
     pub project: PathBuf,
-    /// Optional rebar3 executable override. When omitted, DREAM acquires the
-    /// repository-pinned version from the build host or its checked official
-    /// download, then reuses the verified object from its persistent cache.
-    #[serde(default)]
+    /// Optional rebar3 executable override.
     pub tool: Option<PathBuf>,
-    /// rebar3 profile to compile. The default profile invokes `rebar3 compile`
-    /// without an `as` clause.
-    #[serde(default = "default_rebar3_profile")]
+    /// rebar3 profile to compile.
     pub profile: String,
     /// Deadline for each rebar3 command run by this producer.
-    #[serde(default = "default_producer_timeout_seconds")]
     pub timeout_seconds: u64,
-}
-
-fn default_rebar3_profile() -> String {
-    "default".to_string()
 }
 
 /// One Gleam project exported for the Erlang target.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GleamProjectSection {
-    /// Project directory containing `gleam.toml`, relative to the build
-    /// manifest. Defaults to the manifest directory.
-    #[serde(default = "default_beam_project")]
+    /// Project directory containing `gleam.toml`, relative to `dream.toml`.
     pub project: PathBuf,
-    /// Optional Gleam executable override. When omitted, DREAM acquires the
-    /// repository-pinned version from the build host or its checked official
-    /// download, then reuses the verified object from its persistent cache.
-    #[serde(default)]
+    /// Optional Gleam executable override.
     pub tool: Option<PathBuf>,
     /// Deadline for each Gleam command run by this producer.
-    #[serde(default = "default_producer_timeout_seconds")]
     pub timeout_seconds: u64,
 }
 
-fn default_beam_project() -> PathBuf {
-    PathBuf::from(".")
-}
-
 /// Runtime selection for an assembled executable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RuntimeSection {
-    /// `minimal`, `otp`, or `elixir`.
+    /// `none`, `minimal`, `otp`, or `elixir`.
     pub profile: ManifestRuntimeProfile,
     /// Pre-warm the assembled bundle at build time and embed a `64 B`-aligned `.rodata`
-    /// `PrevalidatedBootImage` (`SNAP-1`).
-    #[serde(default)]
+    /// `PrevalidatedBootImage`.
     pub snapshot: bool,
+    /// Whether `snapshot` was explicitly set via `--snapshot` or `dream.toml` rather than default.
+    pub snapshot_explicit: bool,
 }
 
-/// Strict manifest spelling for [`dreamvm_core_code::RuntimeProfile`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Runtime boot tier selected in `dream.toml` (`[project] runtime`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ManifestRuntimeProfile {
-    /// No bundled OTP or Elixir; may carry a self-contained application.
+    /// Pure-Rust actor runtime with no bundled BEAM archives.
+    None,
+    /// BEAM interpreter/JIT with no bundled OTP or Elixir; may carry self-contained apps.
     Minimal,
     /// OTP and optional application payloads.
     Otp,
@@ -175,80 +189,59 @@ pub(crate) enum ManifestRuntimeProfile {
 }
 
 impl ManifestRuntimeProfile {
-    fn runtime_profile(self) -> dreamvm_core_code::RuntimeProfile {
+    fn from_project_runtime(rt: ProjectRuntime) -> Self {
+        match rt {
+            ProjectRuntime::None => Self::None,
+            ProjectRuntime::Minimal => Self::Minimal,
+            ProjectRuntime::Otp => Self::Otp,
+            ProjectRuntime::Elixir => Self::Elixir,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
         match self {
-            Self::Minimal => dreamvm_core_code::RuntimeProfile::Minimal,
-            Self::Otp => dreamvm_core_code::RuntimeProfile::Otp,
-            Self::Elixir => dreamvm_core_code::RuntimeProfile::Elixir,
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Otp => "otp",
+            Self::Elixir => "elixir",
         }
     }
 }
 
 /// One already-built OTP application tree.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ApplicationSection {
     /// OTP application atom name.
     pub name: String,
-    /// Application version used in its virtual library directory.
+    /// Application version used in its virtual library directory (populated from `.app` if empty).
     pub version: String,
-    /// Directory containing `ebin/` and optional `priv/`, relative to the
-    /// build manifest unless absolute.
+    /// Directory containing `ebin/` and optional `priv/`, relative to `dream.toml` unless absolute.
     pub path: PathBuf,
 }
 
-/// The `[native]` section: the crate list to compile in.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+/// Discovered native Rust crates to link into the assembled executable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct NativeSection {
-    /// `crates = [ { name = "...", version = "..." }, ... ]`.
     pub crates: Vec<CrateEntry>,
 }
 
-/// One native crate declaration. Exactly one source must be given: a registry
-/// `version`, a `git` URL, or a local `path`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One native Rust crate linked into the generated runner binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CrateEntry {
-    /// The crate name (the Rust crate that carries the `#[bif]`/inventory
-    /// registrations linked in via `use <name> as _;`).
     pub name: String,
-    /// A registry version requirement (`"1.3.0"`), written to the generated
-    /// `Cargo.toml` verbatim.
-    #[serde(default)]
     pub version: Option<String>,
-    /// A git source URL, mutually exclusive with `version`.
-    #[serde(default)]
     pub git: Option<String>,
-    /// A local crate directory, relative to `dream.build.toml` unless absolute.
-    #[serde(default)]
     pub path: Option<PathBuf>,
-    /// A git revision to pin (only meaningful with `git`).
-    #[serde(default)]
     pub rev: Option<String>,
-    /// Cargo features enabled for this native crate.
-    #[serde(default)]
     pub features: Vec<String>,
-    /// Whether Cargo enables the crate's default feature set.
-    #[serde(default = "default_cargo_features_enabled")]
     pub default_features: bool,
-    /// Whether this crate is an unmodified Rustler NIF crate that should build
-    /// against DREAM's `rustler` drop-in shim. When set, the generator injects a
-    /// `[patch.crates-io] rustler = { path = <bundled shim> }` so the crate's
-    /// `rustler = "..."` dependency resolves to the shim (a hand-written
-    /// `[patch]` in the source crate is ignored; it must be in the generated
-    /// manifest). See `docs/crates/dreamvm-rustler-shim.md`.
-    #[serde(default)]
     pub rustler_shim: bool,
-}
-
-const fn default_cargo_features_enabled() -> bool {
-    true
+    pub uses_dreamvm_native: bool,
+    pub uses_dreamvm_liveview: bool,
+    pub uses_dreamvm: bool,
 }
 
 impl CrateEntry {
-    /// The human-readable provenance string stamped into `dreamvm:build_info/0`:
-    /// the version requirement, or a `git:<url>[#<rev>]` pin.
     fn source_label(&self) -> String {
         match (&self.version, &self.git, &self.path, &self.rev) {
             (Some(v), _, _, _) => v.clone(),
@@ -259,7 +252,6 @@ impl CrateEntry {
         }
     }
 
-    /// The generated `Cargo.toml` dependency line body (right of `name = `).
     fn cargo_dep_value(
         &self,
         manifest_dir: &Path,
@@ -308,14 +300,6 @@ impl CrateEntry {
                 } else {
                     manifest_dir.join(path)
                 };
-                // A native crate from DREAM's own workspace must use the copy
-                // carried inside the assembled project. Leaving it pointed at
-                // the generator checkout gives Cargo two sources for each
-                // DREAM package: the bundled runtime used by dreamvm-cli and
-                // the original workspace reached through the native crate's
-                // path dependencies. Besides breaking copied/ejected builds,
-                // that can make lockfile generation fail on duplicate package
-                // identities.
                 let relative_source = path.canonicalize().unwrap_or_else(|_| path.clone());
                 let path = bundled_dream_workspace_path(&path, source_prefix)
                     .or_else(|| relative_path(generated_dir, &relative_source))
@@ -348,14 +332,9 @@ fn dream_workspace_relative(path: &Path) -> Option<PathBuf> {
         .ok()?;
     let source = path.canonicalize().ok()?;
     let relative = source.strip_prefix(workspace).ok()?;
-
-    // Native entries are crates, not arbitrary workspace files. Keeping this
-    // narrow also avoids surprising remaps for an application directory that
-    // merely happens to sit inside a DREAM checkout.
     if relative.components().next()?.as_os_str() != "crates" {
         return None;
     }
-
     Some(relative.to_path_buf())
 }
 
@@ -383,238 +362,499 @@ fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
 /// A `dreamvm build` failure.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum BuildError {
-    /// The manifest did not parse or carried an unknown key.
-    #[error("dream.build.toml parse error: {0}")]
-    Toml(#[from] toml::de::Error),
-    /// A `[native] crates` entry has an invalid source declaration.
-    #[error("dream.build.toml [native]: {0}")]
+    /// Unified `dream.toml` parse or schema validation error.
+    #[error("dream.toml configuration error: {0}")]
+    Config(#[from] UnifiedConfigError),
+    /// A `[rust]` or discovered Cargo package entry is invalid.
+    #[error("dream.toml [rust]: {0}")]
     BadEntry(String),
-    /// The manifest omitted the required runtime selection.
-    #[error(
-        "dream.build.toml requires an explicit [runtime] section; add `profile = \"minimal\"`, `profile = \"otp\"`, or `profile = \"elixir\"`"
-    )]
-    MissingRuntime,
-    /// The runtime section omitted its required profile.
-    #[error(
-        "dream.build.toml [runtime] requires `profile = \"minimal\"`, `profile = \"otp\"`, or `profile = \"elixir\"`"
-    )]
-    MissingRuntimeProfile,
-    /// The retired one-application manifest shape was used.
-    #[error(
-        "dream.build.toml no longer accepts [application]; use one or more [[applications]] entries"
-    )]
-    RetiredApplicationShape,
     /// An assembled OTP application declaration or tree is invalid.
-    #[error("dream.build.toml [[applications]]: {0}")]
+    #[error("dream.toml [[project.applications]]: {0}")]
     BadApplication(String),
-    /// A declared build producer could not create a normalized application
-    /// graph.
-    #[error("dream.build.toml [[beam_projects]]: {0}")]
+    /// A declared build producer could not create a normalized application graph.
+    #[error("dream.toml [project.beam]: {0}")]
     BadProducer(String),
-    /// The build environment forces `panic = "abort"`, which breaks the native
-    /// panic contract (a Rust panic must unwind to the catch at the call
-    /// boundary, not abort the whole VM).
+    /// The build environment forces `panic = "abort"`.
     #[error(
         "dreamvm build refuses panic=abort: {0}\n\
-         the native panic contract requires unwinding (05-lifecycle.md); \
+         the native panic contract requires unwinding; \
          remove `-C panic=abort` from RUSTFLAGS / your cargo profile"
     )]
     PanicAbort(String),
 }
 
 impl BuildManifest {
-    /// Parse + validate a `dream.build.toml`. Every entry must name exactly one
-    /// source.
+    /// Parse and resolve unified `dream.toml` with default `SubcommandKind::Build` inputs.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn parse(text: &str) -> Result<Self, BuildError> {
-        // Deserialize the document straight into a `toml::Table` rather than a
-        // `toml::Value` that is then asserted to be a table: a manifest whose
-        // top level is not a table is then a `BuildError::Toml` from the
-        // parser, not a panic.
-        let table: toml::Table = toml::from_str(text)?;
-        if table.contains_key("application") {
-            return Err(BuildError::RetiredApplicationShape);
-        }
-        let Some(runtime) = table.get("runtime") else {
-            return Err(BuildError::MissingRuntime);
-        };
-        if runtime
-            .as_table()
-            .is_some_and(|runtime| !runtime.contains_key("profile"))
-        {
-            return Err(BuildError::MissingRuntimeProfile);
-        }
-        let manifest: BuildManifest = toml::from_str(text)?;
-        enforce_application_bundle_limits(manifest.applications.len(), 0, 0, 0)?;
-        for producer in &manifest.beam_projects {
-            match producer {
-                BeamProjectSection::Mix(producer) => {
-                    validate_beam_project_project("Mix", &producer.project)?;
-                    if let Some(tool) = &producer.tool {
-                        validate_beam_project_tool("Mix", tool)?;
-                    }
-                    validate_producer_timeout("Mix", producer.timeout_seconds)?;
+        Self::parse_with_overrides(
+            text,
+            &UnifiedCliOverrides::default(),
+            &UnifiedEnvOverrides::default(),
+            None,
+        )
+    }
+
+    /// Parse and resolve unified `dream.toml` under `SubcommandKind::Build` (`dream.local.toml` is
+    /// never loaded into build artifacts).
+    pub fn parse_with_overrides(
+        text: &str,
+        cli: &UnifiedCliOverrides,
+        env: &UnifiedEnvOverrides,
+        host_target: Option<String>,
+    ) -> Result<Self, BuildError> {
+        let doc = UnifiedDreamToml::parse(text)?;
+        let resolved = resolve_unified(&UnifiedResolveInputs {
+            subcommand: SubcommandKind::Build,
+            cli: cli.clone(),
+            env: env.clone(),
+            runtime_file: None,
+            local_file: None,
+            base_file: Some(doc),
+            host_target,
+        })?;
+        let eff = &resolved.effective;
+        enforce_application_bundle_limits(eff.applications.len(), 0, 0, 0)?;
+
+        let mut beam_projects = Vec::with_capacity(eff.beam_projects.len());
+        for spec in &eff.beam_projects {
+            let project = spec
+                .project
+                .clone()
+                .or_else(|| {
+                    spec.manifest
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                })
+                .unwrap_or_else(|| PathBuf::from("."));
+            let timeout_seconds = spec
+                .timeout_seconds
+                .unwrap_or(DEFAULT_PRODUCER_TIMEOUT_SECONDS);
+            match spec.kind {
+                BeamProjectKind::Mix => {
+                    beam_projects.push(BeamProjectSection::Mix(MixProjectSection {
+                        project,
+                        tool: spec.tool.clone(),
+                        timeout_seconds,
+                    }));
                 }
-                BeamProjectSection::Rebar3(producer) => {
-                    validate_beam_project_project("rebar3", &producer.project)?;
-                    if let Some(tool) = &producer.tool {
-                        validate_beam_project_tool("rebar3", tool)?;
-                    }
-                    if !valid_application_identity(&producer.profile) {
-                        return Err(BuildError::BadProducer(format!(
-                            "invalid rebar3 profile {:?}; use a simple profile name such as `default` or `prod`",
-                            producer.profile
-                        )));
-                    }
-                    validate_producer_timeout("rebar3", producer.timeout_seconds)?;
+                BeamProjectKind::Rebar3 => {
+                    beam_projects.push(BeamProjectSection::Rebar3(Rebar3ProjectSection {
+                        project,
+                        tool: spec.tool.clone(),
+                        profile: spec.profile.clone().unwrap_or_else(|| "default".to_owned()),
+                        timeout_seconds,
+                    }));
                 }
-                BeamProjectSection::Gleam(producer) => {
-                    validate_beam_project_project("Gleam", &producer.project)?;
-                    if let Some(tool) = &producer.tool {
-                        validate_beam_project_tool("Gleam", tool)?;
-                    }
-                    validate_producer_timeout("Gleam", producer.timeout_seconds)?;
+                BeamProjectKind::Gleam => {
+                    beam_projects.push(BeamProjectSection::Gleam(GleamProjectSection {
+                        project,
+                        tool: spec.tool.clone(),
+                        timeout_seconds,
+                    }));
                 }
             }
         }
-        let mut application_names = std::collections::BTreeSet::new();
-        for application in &manifest.applications {
-            if !valid_application_identity(&application.name) {
-                return Err(BuildError::BadApplication(format!(
-                    "invalid name {:?}",
-                    application.name
-                )));
-            }
-            if !valid_application_identity(&application.version) {
-                return Err(BuildError::BadApplication(format!(
-                    "invalid version {:?}",
-                    application.version
-                )));
-            }
-            if application.path.as_os_str().is_empty() {
-                return Err(BuildError::BadApplication(
-                    "path must not be empty".to_string(),
-                ));
-            }
-            if !application_names.insert(application.name.clone()) {
-                return Err(BuildError::BadApplication(format!(
-                    "application name {:?} is declared more than once",
-                    application.name
-                )));
-            }
-        }
-        for entry in &manifest.native.crates {
-            if entry.name.trim().is_empty() {
+
+        let applications = eff
+            .applications
+            .iter()
+            .map(|app| ApplicationSection {
+                name: app.name.clone(),
+                version: app.version.clone().unwrap_or_default(),
+                path: app.path.clone(),
+            })
+            .collect::<Vec<_>>();
+
+        let mut rust_feats_seen = BTreeSet::new();
+        for feat in &eff.rust_features {
+            if feat.trim().is_empty() {
                 return Err(BuildError::BadEntry(
-                    "a crate entry has an empty name".to_string(),
+                    "rust.features must not contain an empty feature name".to_owned(),
                 ));
             }
-            let source_count = usize::from(entry.version.is_some())
-                + usize::from(entry.git.is_some())
-                + usize::from(entry.path.is_some());
-            match source_count {
-                1 => {}
-                0 => {
-                    return Err(BuildError::BadEntry(format!(
-                        "{:?} names no source (need `version`, `git`, or `path`)",
-                        entry.name
-                    )));
+            if !rust_feats_seen.insert(feat.as_str()) {
+                return Err(BuildError::BadEntry(format!(
+                    "rust.features repeats Cargo feature {feat:?}"
+                )));
+            }
+        }
+
+        let snapshot_explicit = cli.snapshot.is_some()
+            || resolved.provenance_of("build.snapshot") != Some(&ConfigRung::Default);
+        let runtime_features_explicit =
+            resolved.provenance_of("build.runtime_features") != Some(&ConfigRung::Default);
+        let profile = ManifestRuntimeProfile::from_project_runtime(eff.runtime);
+        let snapshot = eff.snapshot && profile != ManifestRuntimeProfile::None;
+
+        Ok(Self {
+            runtime: RuntimeSection {
+                profile,
+                snapshot,
+                snapshot_explicit,
+            },
+            applications,
+            beam_projects,
+            native: NativeSection::default(),
+            rust: ResolvedRustBuild {
+                manifest: eff.rust_manifest.clone(),
+                packages: eff.rust_packages.clone(),
+                features: eff.rust_features.clone(),
+                default_features: eff.rust_default_features,
+                cargo_profile: eff.rust_cargo_profile.clone(),
+                build_tool: eff.rust_build_tool,
+                rustflags: eff.rust_rustflags.clone(),
+                lockfile_path: None,
+            },
+            build: ResolvedBuildPolicy {
+                codegen: eff.codegen,
+                shake: eff.shake,
+                allocator: eff.allocator,
+                runtime_features: eff.runtime_features.clone(),
+                runtime_features_explicit,
+            },
+        })
+    }
+}
+
+/// Auto-discover Cargo workspace/package manifests from `manifest.rust` (or `./native/Cargo.toml`,
+/// `./native/service/Cargo.toml`, `./Cargo.toml`) and populate `manifest.native.crates` and
+/// `manifest.rust.lockfile_path`.
+pub(crate) fn discover_rust_crates(
+    manifest: &mut BuildManifest,
+    manifest_dir: &Path,
+) -> Result<(), BuildError> {
+    let (cargo_toml_path, explicit_manifest) = if let Some(rel) = &manifest.rust.manifest {
+        if rel.as_os_str().is_empty() {
+            return Err(BuildError::BadEntry(
+                "rust.manifest must not be empty".to_owned(),
+            ));
+        }
+        let path = if rel.is_absolute() {
+            rel.clone()
+        } else {
+            manifest_dir.join(rel)
+        };
+        if !path.is_file() {
+            return Err(BuildError::BadEntry(format!(
+                "rust.manifest {} does not exist",
+                path.display()
+            )));
+        }
+        (path, true)
+    } else if manifest_dir.join("native/Cargo.toml").is_file() {
+        (manifest_dir.join("native/Cargo.toml"), false)
+    } else if manifest_dir.join("native/service/Cargo.toml").is_file() {
+        (manifest_dir.join("native/service/Cargo.toml"), false)
+    } else if manifest_dir.join("Cargo.toml").is_file() {
+        (manifest_dir.join("Cargo.toml"), false)
+    } else {
+        if !manifest.rust.packages.is_empty() {
+            return Err(BuildError::BadEntry(
+                "rust.packages was specified, but no Cargo.toml was found".to_owned(),
+            ));
+        }
+        return Ok(());
+    };
+
+    let root_raw = std::fs::read_to_string(&cargo_toml_path).map_err(|e| {
+        BuildError::BadEntry(format!("cannot read {}: {e}", cargo_toml_path.display()))
+    })?;
+    let root_doc: toml::Table = toml::from_str(&root_raw).map_err(|e| {
+        BuildError::BadEntry(format!("cannot parse {}: {e}", cargo_toml_path.display()))
+    })?;
+    let manifest_parent = cargo_toml_path.parent().unwrap_or(manifest_dir);
+    let workspace_root = find_cargo_workspace_root(manifest_parent, manifest_dir, &root_doc);
+    manifest.rust.lockfile_path = Some(workspace_root.join("Cargo.lock"));
+
+    let ws_deps = read_workspace_dependencies(&workspace_root);
+    let mut member_manifests: Vec<(PathBuf, toml::Table)> = Vec::new();
+    if root_doc.contains_key("package") {
+        member_manifests.push((cargo_toml_path.clone(), root_doc.clone()));
+    }
+    if let Some(ws) = root_doc.get("workspace").and_then(toml::Value::as_table)
+        && let Some(members) = ws.get("members").and_then(toml::Value::as_array)
+    {
+        for member in members.iter().filter_map(toml::Value::as_str) {
+            for member_toml in expand_workspace_member(manifest_parent, member)? {
+                if member_toml == cargo_toml_path {
+                    continue;
                 }
-                _ => {
-                    return Err(BuildError::BadEntry(format!(
-                        "{:?} names multiple sources (pick one of `version`, `git`, or `path`)",
-                        entry.name
-                    )));
-                }
-            }
-            if entry.rev.is_some() && entry.git.is_none() {
-                return Err(BuildError::BadEntry(format!(
-                    "{:?} sets `rev` without a `git` source",
-                    entry.name
-                )));
-            }
-            if entry
-                .version
-                .as_ref()
-                .is_some_and(|value| value.trim().is_empty())
-            {
-                return Err(BuildError::BadEntry(format!(
-                    "{:?} has an empty `version`",
-                    entry.name
-                )));
-            }
-            if entry
-                .git
-                .as_ref()
-                .is_some_and(|value| value.trim().is_empty())
-            {
-                return Err(BuildError::BadEntry(format!(
-                    "{:?} has an empty `git` URL",
-                    entry.name
-                )));
-            }
-            if entry
-                .path
-                .as_ref()
-                .is_some_and(|value| value.as_os_str().is_empty())
-            {
-                return Err(BuildError::BadEntry(format!(
-                    "{:?} has an empty `path`",
-                    entry.name
-                )));
-            }
-            if entry
-                .rev
-                .as_ref()
-                .is_some_and(|value| value.trim().is_empty())
-            {
-                return Err(BuildError::BadEntry(format!(
-                    "{:?} has an empty `rev`",
-                    entry.name
-                )));
-            }
-            let mut features = std::collections::BTreeSet::new();
-            for feature in &entry.features {
-                if feature.trim().is_empty() {
-                    return Err(BuildError::BadEntry(format!(
-                        "{:?} has an empty Cargo feature",
-                        entry.name
-                    )));
-                }
-                if !features.insert(feature) {
-                    return Err(BuildError::BadEntry(format!(
-                        "{:?} repeats Cargo feature {:?}",
-                        entry.name, feature
-                    )));
+                let raw = std::fs::read_to_string(&member_toml).map_err(|e| {
+                    BuildError::BadEntry(format!("cannot read {}: {e}", member_toml.display()))
+                })?;
+                let doc: toml::Table = toml::from_str(&raw).map_err(|e| {
+                    BuildError::BadEntry(format!("cannot parse {}: {e}", member_toml.display()))
+                })?;
+                if doc.contains_key("package") {
+                    member_manifests.push((member_toml, doc));
                 }
             }
         }
-        Ok(manifest)
     }
-}
 
-fn validate_beam_project_project(label: &str, project: &Path) -> Result<(), BuildError> {
-    if project.as_os_str().is_empty() {
-        return Err(BuildError::BadProducer(format!(
-            "{label} project must not be empty"
-        )));
+    let single_package_manifest = member_manifests.len() == 1
+        && !root_doc.contains_key("workspace")
+        || (member_manifests.len() == 1 && root_doc.contains_key("package"));
+    let mut found_requested = BTreeSet::new();
+    let mut discovered = Vec::new();
+
+    for (pkg_toml, pkg_doc) in &member_manifests {
+        let Some(pkg_name) = pkg_doc
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(toml::Value::as_str)
+        else {
+            continue;
+        };
+        let pkg_dir = pkg_toml.parent().unwrap_or(manifest_parent);
+        let is_lib = pkg_doc.contains_key("lib") || pkg_dir.join("src/lib.rs").is_file();
+        let dep_usage = inspect_package_sdk_usage(pkg_doc, &ws_deps);
+
+        let selected = if !manifest.rust.packages.is_empty() {
+            let wanted = manifest.rust.packages.iter().any(|p| p == pkg_name);
+            if wanted {
+                if !is_lib {
+                    return Err(BuildError::BadEntry(format!(
+                        "package {pkg_name:?} in {} has no library target (`[lib]` or `src/lib.rs`)",
+                        pkg_toml.display()
+                    )));
+                }
+                found_requested.insert(pkg_name.to_owned());
+            }
+            wanted
+        } else {
+            is_lib
+                && (dep_usage.any_dream_or_rustler()
+                    || (explicit_manifest && single_package_manifest))
+        };
+
+        if selected {
+            let rel_path = pkg_dir
+                .strip_prefix(manifest_dir)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|_| pkg_dir.to_path_buf());
+            discovered.push(CrateEntry {
+                name: pkg_name.to_owned(),
+                version: None,
+                git: None,
+                path: Some(rel_path),
+                rev: None,
+                features: manifest.rust.features.clone(),
+                default_features: manifest.rust.default_features,
+                rustler_shim: dep_usage.rustler,
+                uses_dreamvm_native: dep_usage.dreamvm_native,
+                uses_dreamvm_liveview: dep_usage.dreamvm_liveview,
+                uses_dreamvm: dep_usage.dreamvm,
+            });
+        }
     }
+
+    for req in &manifest.rust.packages {
+        if !found_requested.contains(req.as_str()) {
+            return Err(BuildError::BadEntry(format!(
+                "rust.packages entry {req:?} was not found in {}",
+                cargo_toml_path.display()
+            )));
+        }
+    }
+
+    manifest.native.crates = discovered;
     Ok(())
 }
 
-fn validate_beam_project_tool(label: &str, tool: &Path) -> Result<(), BuildError> {
-    if tool.as_os_str().is_empty() {
-        return Err(BuildError::BadProducer(format!(
-            "{label} tool must not be empty; name the executable to use"
-        )));
-    }
-    Ok(())
+#[derive(Default)]
+struct SdkDepUsage {
+    rustler: bool,
+    dreamvm_native: bool,
+    dreamvm_liveview: bool,
+    dreamvm_nif: bool,
+    dreamvm: bool,
 }
 
-fn validate_producer_timeout(label: &str, timeout_seconds: u64) -> Result<(), BuildError> {
-    if timeout_seconds == 0 {
-        return Err(BuildError::BadProducer(format!(
-            "{label} timeout_seconds must be at least 1"
-        )));
+impl SdkDepUsage {
+    fn any_dream_or_rustler(&self) -> bool {
+        self.rustler
+            || self.dreamvm_native
+            || self.dreamvm_liveview
+            || self.dreamvm_nif
+            || self.dreamvm
+    }
+}
+
+fn inspect_package_sdk_usage(pkg_doc: &toml::Table, ws_deps: &toml::Table) -> SdkDepUsage {
+    let mut usage = SdkDepUsage::default();
+    let mut tables = Vec::new();
+    if let Some(deps) = pkg_doc.get("dependencies").and_then(toml::Value::as_table) {
+        tables.push(deps);
+    }
+    if let Some(targets) = pkg_doc.get("target").and_then(toml::Value::as_table) {
+        for target_cfg in targets.values().filter_map(toml::Value::as_table) {
+            if let Some(deps) = target_cfg
+                .get("dependencies")
+                .and_then(toml::Value::as_table)
+            {
+                tables.push(deps);
+            }
+        }
+    }
+    for deps in tables {
+        for (key, val) in deps {
+            let mut actual_pkg = key.as_str();
+            let mut is_path_dep = false;
+            if let Some(tbl) = val.as_table() {
+                if let Some(p) = tbl.get("package").and_then(toml::Value::as_str) {
+                    actual_pkg = p;
+                } else if tbl.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+                    && let Some(ws_tbl) = ws_deps.get(key).and_then(toml::Value::as_table)
+                {
+                    if let Some(p) = ws_tbl.get("package").and_then(toml::Value::as_str) {
+                        actual_pkg = p;
+                    }
+                    if ws_tbl.contains_key("path") {
+                        is_path_dep = true;
+                    }
+                }
+                if tbl.contains_key("path") {
+                    is_path_dep = true;
+                }
+            }
+            match actual_pkg {
+                "rustler" => usage.rustler = true,
+                "dreamvm-native" => {
+                    usage.dreamvm_native = !is_path_dep;
+                    usage.dreamvm_nif = true;
+                }
+                "dreamvm-liveview" => {
+                    usage.dreamvm_liveview = !is_path_dep;
+                    usage.dreamvm_nif = true;
+                }
+                "dreamvm" => {
+                    usage.dreamvm = !is_path_dep;
+                    usage.dreamvm_nif = true;
+                }
+                "dreamvm-nif" => usage.dreamvm_nif = true,
+                _ => {}
+            }
+        }
+    }
+    usage
+}
+
+fn find_cargo_workspace_root(
+    manifest_parent: &Path,
+    project_root: &Path,
+    root_doc: &toml::Table,
+) -> PathBuf {
+    if root_doc.contains_key("workspace") {
+        return manifest_parent.to_path_buf();
+    }
+    for ancestor in manifest_parent.ancestors().skip(1).take(4) {
+        let candidate = ancestor.join("Cargo.toml");
+        if candidate.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&candidate)
+            && let Ok(doc) = toml::from_str::<toml::Table>(&raw)
+            && doc.contains_key("workspace")
+        {
+            return ancestor.to_path_buf();
+        }
+        if ancestor == project_root {
+            break;
+        }
+    }
+    manifest_parent.to_path_buf()
+}
+
+fn read_workspace_dependencies(workspace_root: &Path) -> toml::Table {
+    let Ok(raw) = std::fs::read_to_string(workspace_root.join("Cargo.toml")) else {
+        return toml::Table::new();
+    };
+    let Ok(doc) = toml::from_str::<toml::Table>(&raw) else {
+        return toml::Table::new();
+    };
+    doc.get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn expand_workspace_member(base: &Path, pattern: &str) -> Result<Vec<PathBuf>, BuildError> {
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+        let dir = if prefix.is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(prefix)
+        };
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            BuildError::BadEntry(format!(
+                "cannot read Cargo workspace member glob {pattern:?} at {}: {e}",
+                dir.display()
+            ))
+        })?;
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                BuildError::BadEntry(format!("cannot read workspace member entry: {e}"))
+            })?;
+            let candidate = entry.path().join("Cargo.toml");
+            if candidate.is_file() {
+                out.push(candidate);
+            }
+        }
+        out.sort();
+        Ok(out)
+    } else {
+        let candidate = base.join(pattern).join("Cargo.toml");
+        if candidate.is_file() {
+            Ok(vec![candidate])
+        } else {
+            Err(BuildError::BadEntry(format!(
+                "Cargo workspace member {pattern:?} missing {}",
+                candidate.display()
+            )))
+        }
+    }
+}
+
+fn resolve_missing_application_versions(
+    applications: &mut [ApplicationSection],
+    manifest_dir: &Path,
+) -> Result<(), BuildError> {
+    for app in applications {
+        if !app.version.is_empty() {
+            continue;
+        }
+        let root = if app.path.is_absolute() {
+            app.path.clone()
+        } else {
+            manifest_dir.join(&app.path)
+        };
+        let resource_path = root.join("ebin").join(format!("{}.app", app.name));
+        let bytes = read_bounded_file(
+            &resource_path,
+            dreamvm_core_code::MAX_APP_RESOURCE_BYTES as u64,
+            ".app resource limit",
+        )
+        .map_err(|error| {
+            BuildError::BadApplication(format!("cannot read {}: {error}", resource_path.display()))
+        })?;
+        let resource = erly_app_resource::from_source_bytes(&bytes).map_err(|error| {
+            BuildError::BadApplication(format!("{}: {error}", resource_path.display()))
+        })?;
+        match resource.vsn {
+            Some(erly_app_resource::Vsn::Literal(vsn)) if valid_application_identity(&vsn) => {
+                app.version = vsn;
+            }
+            _ => {
+                return Err(BuildError::BadApplication(format!(
+                    "{} must declare a valid literal {{vsn, ...}}",
+                    resource_path.display()
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -682,52 +922,84 @@ fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_owned()).to_string()
 }
 
-/// The `dreamvm-cli` version the generated crate pins. The generated bin MUST
-/// link the SAME CLI the generator ships, so this is an exact `=` pin.
-fn cli_version() -> &'static str {
+/// The `dreamvm-runner` version the generated crate pins (`=X.Y.Z` lockstep).
+fn runner_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// The Cargo features a generated executable carries, in manifest order. The
-/// emitted `Cargo.toml` and the stamped runtime identity both derive from this.
-fn generated_runtime_features(profile: ManifestRuntimeProfile) -> Vec<&'static str> {
-    let mut features = vec!["alloc-jemalloc"];
-    match profile {
-        ManifestRuntimeProfile::Minimal => {}
-        ManifestRuntimeProfile::Otp => features.push("embedded-otp"),
-        ManifestRuntimeProfile::Elixir => features.extend(["embedded-otp", "embedded-elixir"]),
+/// The Cargo features enabled on `dreamvm-runner` for the generated executable.
+fn generated_runner_features(manifest: &BuildManifest) -> Vec<String> {
+    let mut features = if manifest.runtime.profile == ManifestRuntimeProfile::None
+        && !manifest.build.runtime_features_explicit
+    {
+        vec!["native-processes".to_owned()]
+    } else if manifest.build.codegen == BuildCodegen::AotOnly
+        && manifest.build.runtime_features == ["server"]
+    {
+        vec![
+            "beam-std".to_owned(),
+            "aot".to_owned(),
+            "fiber".to_owned(),
+            "ports".to_owned(),
+            "tls".to_owned(),
+            "password".to_owned(),
+            "zstd".to_owned(),
+            "os-mon".to_owned(),
+            "rustler-compat".to_owned(),
+            "distribution".to_owned(),
+            "dist-tls".to_owned(),
+        ]
+    } else {
+        manifest.build.runtime_features.clone()
+    };
+
+    let push_unique = |list: &mut Vec<String>, item: &str| {
+        if !list.iter().any(|existing| existing == item) {
+            list.push(item.to_owned());
+        }
+    };
+
+    match manifest.build.allocator {
+        BuildAllocator::Jemalloc => push_unique(&mut features, "alloc-jemalloc"),
+        BuildAllocator::Mimalloc => push_unique(&mut features, "alloc-mimalloc"),
+        BuildAllocator::System => {}
     }
+
+    match manifest.runtime.profile {
+        ManifestRuntimeProfile::None | ManifestRuntimeProfile::Minimal => {}
+        ManifestRuntimeProfile::Otp => push_unique(&mut features, "embedded-otp"),
+        ManifestRuntimeProfile::Elixir => {
+            push_unique(&mut features, "embedded-otp");
+            push_unique(&mut features, "embedded-elixir");
+        }
+    }
+
     if cfg!(feature = "test-observability") {
-        features.push("test-observability");
+        push_unique(&mut features, "test-observability");
     }
+
     features
 }
 
-/// The `dreamvm-cli` dependency line the generated crate carries.
-///
-/// DREAM's crates are not published yet, so the distributed CLI carries a
-/// source bundle and extracts it into the generated project. The relative path
-/// is deliberate: `--eject` output can be copied or checked into another
-/// repository without retaining a path to the generator's build machine.
-/// Once the crates are published this becomes a bare exact registry pin.
-fn cli_dep_line(profile: ManifestRuntimeProfile, source_prefix: &str) -> String {
-    let features = generated_runtime_features(profile)
+/// The `dreamvm-runner` dependency line emitted in the generated `Cargo.toml`.
+fn runner_dep_line(manifest: &BuildManifest, source_prefix: &str) -> String {
+    let features = generated_runner_features(manifest)
         .iter()
-        .map(|feature| format!("\"{feature}\""))
+        .map(|feature| toml_string(feature))
         .collect::<Vec<_>>()
         .join(", ");
-    let cli_path = toml_string(&format!("{source_prefix}/dreamvm/crates/dreamvm-cli"));
+    let runner_path = toml_string(&format!("{source_prefix}/dreamvm/crates/dreamvm-runner"));
     format!(
-        "dreamvm-cli = {{ version = \"={}\", path = {cli_path}, default-features = false, features = [{features}] }}\n",
-        cli_version(),
+        "dreamvm-runner = {{ version = \"={}\", path = {runner_path}, default-features = false, features = [{features}] }}\n",
+        runner_version(),
     )
 }
 
-fn native_facade_patch(source_prefix: &str) -> String {
-    let facade_path = toml_string(&format!("{source_prefix}/dreamvm/crates/dreamvm-native"));
+fn sdk_crate_patch(crate_name: &str, subdir: &str, source_prefix: &str) -> String {
+    let crate_path = toml_string(&format!("{source_prefix}/dreamvm/crates/{subdir}"));
     format!(
-        "dreamvm-native = {{ version = \"={}\", path = {facade_path} }}\n",
-        cli_version()
+        "{crate_name} = {{ version = \"={}\", path = {crate_path} }}\n",
+        runner_version()
     )
 }
 
@@ -974,7 +1246,7 @@ fn materialize_runtime_archives_from(
     let otp_path = runtime_dir.join("otp.zip");
     let elixir_path = runtime_dir.join("elixir.zip");
     let provenance = match profile {
-        ManifestRuntimeProfile::Minimal => {
+        ManifestRuntimeProfile::None | ManifestRuntimeProfile::Minimal => {
             remove_generated_file(&otp_path)?;
             remove_generated_file(&elixir_path)?;
             MaterializedRuntimeArchives::default()
@@ -1097,7 +1369,9 @@ fn materialize_cached_runtime_archives_from(
     let mut otp_cached_path = None;
     let mut elixir_cached_path = None;
     let provenance = match profile {
-        ManifestRuntimeProfile::Minimal => MaterializedRuntimeArchives::default(),
+        ManifestRuntimeProfile::None | ManifestRuntimeProfile::Minimal => {
+            MaterializedRuntimeArchives::default()
+        }
         ManifestRuntimeProfile::Otp => {
             let (path, sha256) =
                 write_cached_archive(&runtimes_dir, "otp", otp_archive, "OTP", "embedded-otp")?;
@@ -1213,11 +1487,10 @@ fn write_cached_archive(
     }
 }
 
-/// Generate the `Cargo.toml` for the thin bin crate.
+/// Generate the `Cargo.toml` for the thin assembled runner crate.
 ///
-/// Pins `dreamvm-cli` to an exact `=X.Y.Z` (ABI lockstep with the generator),
-/// writes registry and git native sources verbatim, rebases local paths
-/// relative to the generated crate, and pins `panic = "unwind"` in the release
+/// Pins `dreamvm-runner` to an exact `=X.Y.Z` (ABI lockstep with the generator),
+/// links discovered native crates, and pins `panic = "unwind"` in the release
 /// profile so a workspace-inherited abort cannot apply.
 pub(crate) fn generate_cargo_toml(
     manifest: &BuildManifest,
@@ -1238,7 +1511,7 @@ fn generate_cargo_toml_with_source_prefix(
     generated_dir: &Path,
     source_prefix: &str,
 ) -> String {
-    let mut deps = cli_dep_line(manifest.runtime.profile, source_prefix);
+    let mut deps = runner_dep_line(manifest, source_prefix);
     for entry in &manifest.native.crates {
         deps.push_str(&format!(
             "{} = {}\n",
@@ -1246,34 +1519,54 @@ fn generate_cargo_toml_with_source_prefix(
             entry.cargo_dep_value(manifest_dir, generated_dir, source_prefix)
         ));
     }
-    let needs_facade_patch = manifest
+    let is_external_entry = |entry: &CrateEntry| match &entry.path {
+        Some(path) => {
+            let path = if path.is_absolute() {
+                path.clone()
+            } else {
+                manifest_dir.join(path)
+            };
+            dream_workspace_relative(&path).is_none()
+        }
+        None => true,
+    };
+    let needs_native_patch = manifest
         .native
         .crates
         .iter()
-        // A `rustler_shim` crate resolves its `rustler` dependency through the
-        // shim patch (below), not the `dreamvm-native` facade, so it does not
-        // pull the facade patch in on its own -- injecting an unused one would
-        // warn.
-        .filter(|entry| !entry.rustler_shim)
-        .any(|entry| match &entry.path {
-            Some(path) => {
-                let path = if path.is_absolute() {
-                    path.clone()
-                } else {
-                    manifest_dir.join(path)
-                };
-                dream_workspace_relative(&path).is_none()
-            }
-            None => true,
-        });
+        .any(|e| e.uses_dreamvm_native && is_external_entry(e));
+    let needs_liveview_patch = manifest
+        .native
+        .crates
+        .iter()
+        .any(|e| e.uses_dreamvm_liveview && is_external_entry(e));
+    let needs_dreamvm_patch = manifest
+        .native
+        .crates
+        .iter()
+        .any(|e| e.uses_dreamvm && is_external_entry(e));
     let needs_rustler_patch = manifest
         .native
         .crates
         .iter()
         .any(|entry| entry.rustler_shim);
     let mut patch_body = String::new();
-    if needs_facade_patch {
-        patch_body.push_str(&native_facade_patch(source_prefix));
+    if needs_native_patch {
+        patch_body.push_str(&sdk_crate_patch(
+            "dreamvm-native",
+            "dreamvm-native",
+            source_prefix,
+        ));
+    }
+    if needs_liveview_patch {
+        patch_body.push_str(&sdk_crate_patch(
+            "dreamvm-liveview",
+            "dreamvm-liveview",
+            source_prefix,
+        ));
+    }
+    if needs_dreamvm_patch {
+        patch_body.push_str(&sdk_crate_patch("dreamvm", "dreamvm", source_prefix));
     }
     if needs_rustler_patch {
         patch_body.push_str(&rustler_shim_patch(source_prefix));
@@ -1284,14 +1577,14 @@ fn generate_cargo_toml_with_source_prefix(
         format!(
             "# Until DREAM's crates are published, external native crates resolve\n\
              # public SDK packages (and the `rustler` shim) from the same\n\
-             # compilation bundle as the CLI.\n\
+             # compilation bundle as `dreamvm-runner`.\n\
              [patch.crates-io]\n\
              {patch_body}"
         )
     };
     format!(
         "# GENERATED by `dreamvm build` -- do not edit.\n\
-         # Regenerate from dream.build.toml. See docs/reference/rust-sdk/assembly.md.\n\
+         # Regenerate from dream.toml.\n\
          [workspace]\n\
          exclude = [\".dreamvm/source/dreamvm\", \".dreamvm/source/erly\"]\n\
          \n\
@@ -1309,23 +1602,20 @@ fn generate_cargo_toml_with_source_prefix(
          [dependencies]\n\
          {deps}\n\
          {facade_patch}\n\
-         # The native panic contract rides unwinding (05-lifecycle.md); pinned\n\
-         # explicitly so a workspace-inherited `panic = \"abort\"` cannot apply.\n\
+         # The native panic contract rides unwinding; pinned explicitly so a\n\
+         # workspace-inherited `panic = \"abort\"` cannot apply.\n\
          [profile.release]\n\
          panic = \"unwind\"\n"
     )
 }
 
 fn generate_static_build_rs() -> &'static str {
-    "//! GENERATED by `dreamvm build`. Regenerate from dream.build.toml.\nfn main() {}\n"
+    "//! GENERATED by `dreamvm build`. Regenerate from dream.toml.\nfn main() {}\n"
 }
 
-/// Generate `src/main.rs` for the thin bin crate: the `use <crate> as _;` link
-/// lines, the `register_build_info` stamp, and the delegation to
-/// `dreamvm_cli::run()`.
-///
-/// The selected Rust target and the manifest and lockfile hashes are threaded
-/// in here so the running binary reports its own provenance.
+/// Generate `src/main.rs` for the thin assembled runner crate: the
+/// `use <crate> as _;` link lines, the `register_build_info` stamp, and the
+/// delegation to `dreamvm_runner`.
 pub(crate) fn generate_main_rs(
     manifest: &BuildManifest,
     rust_target: &str,
@@ -1340,14 +1630,13 @@ pub(crate) fn generate_main_rs(
         uses.push_str("mod boot_snapshot;\n");
     }
     for entry in &manifest.native.crates {
-        // Link the crate purely for its inventory/`#[bif]` registrations.
         uses.push_str(&format!("use {} as _;\n", entry.rust_name()));
     }
 
     let mut natives = String::new();
     for entry in &manifest.native.crates {
         natives.push_str(&format!(
-            "        dreamvm_cli::NativeCrate {{ name: {:?}.to_string(), source: {:?}.to_string(), rustler_shim: {} }},\n",
+            "        dreamvm_runner::NativeCrate {{ name: {:?}.to_string(), source: {:?}.to_string(), rustler_shim: {} }},\n",
             entry.name,
             entry.source_label(),
             entry.rustler_shim,
@@ -1355,14 +1644,14 @@ pub(crate) fn generate_main_rs(
     }
 
     let applications = if manifest.applications.is_empty() {
-        "    let applications = dreamvm_cli::ApplicationBundle::empty()".to_string()
+        "    let applications = dreamvm_runner::ApplicationBundle::empty()".to_string()
     } else {
         let mut source =
-            "    let applications = dreamvm_cli::ApplicationBundle::new([\n".to_string();
+            "    let applications = dreamvm_runner::ApplicationBundle::new([\n".to_string();
         for application in &manifest.applications {
             let archive = format!("{}-{}.zip", application.name, application.version);
             source.push_str(&format!(
-                "        dreamvm_cli::EmbeddedApplication::from_zip_bytes({:?}, {:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {:?}))).expect(\"generated application payload must be valid\"),\n",
+                "        dreamvm_runner::EmbeddedApplication::from_zip_bytes({:?}, {:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {:?}))).expect(\"generated application payload must be valid\"),\n",
                 application.name,
                 application.version,
                 format!("/.dreamvm/applications/{archive}")
@@ -1372,17 +1661,17 @@ pub(crate) fn generate_main_rs(
         source
     };
     let profile = match manifest.runtime.profile {
-        ManifestRuntimeProfile::Minimal => "Minimal",
+        ManifestRuntimeProfile::None | ManifestRuntimeProfile::Minimal => "Minimal",
         ManifestRuntimeProfile::Otp => "Otp",
         ManifestRuntimeProfile::Elixir => "Elixir",
     };
     let entry_fn = if manifest.runtime.snapshot {
-        "dreamvm_cli::run_with_snapshot(bundle, &boot_snapshot::BOOT_SNAPSHOT)"
+        "dreamvm_runner::run_with_snapshot(bundle, &boot_snapshot::BOOT_SNAPSHOT)"
     } else {
-        "dreamvm_cli::run_with_bundle(bundle)"
+        "dreamvm_runner::run_with_bundle(bundle)"
     };
     let run_call = format!(
-        "{applications};\n    let bundle = dreamvm_cli::compiled_runtime_bundle(\n        dreamvm_cli::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    {entry_fn}"
+        "{applications};\n    let bundle = dreamvm_runner::compiled_runtime_bundle(\n        dreamvm_runner::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    {entry_fn}"
     );
     let application_bundle_sha256 = match application_bundle_sha256 {
         Some(digest) => format!("Some({digest:?}.to_string())"),
@@ -1393,18 +1682,18 @@ pub(crate) fn generate_main_rs(
     let mut application_build_info = String::new();
     for application in application_provenance {
         application_build_info.push_str(&format!(
-            "            dreamvm_cli::ApplicationBuildInfo {{ name: {:?}.to_string(), version: {:?}.to_string(), sha256: {:?}.to_string() }},\n",
+            "            dreamvm_runner::ApplicationBuildInfo {{ name: {:?}.to_string(), version: {:?}.to_string(), sha256: {:?}.to_string() }},\n",
             application.name, application.version, application.sha256
         ));
     }
 
     format!(
         "//! GENERATED by `dreamvm build` -- do not edit.\n\
-         //! Regenerate from dream.build.toml. See docs/reference/rust-sdk/assembly.md.\n\
+         //! Regenerate from dream.toml.\n\
          \n\
          {uses}\n\
          fn main() -> std::process::ExitCode {{\n\
-         \x20   dreamvm_cli::register_build_info(dreamvm_cli::BuildInfo {{\n\
+         \x20   dreamvm_runner::register_build_info(dreamvm_runner::BuildInfo {{\n\
          \x20       runtime_profile: {runtime_profile:?}.to_string(),\n\
          \x20       otp_archive_sha256: {otp_archive_sha256},\n\
          \x20       elixir_archive_sha256: {elixir_archive_sha256},\n\
@@ -1421,7 +1710,7 @@ pub(crate) fn generate_main_rs(
          \x20   }});\n\
          {run_call}\n\
          }}\n",
-        runtime_profile = manifest.runtime.profile.runtime_profile().as_str(),
+        runtime_profile = manifest.runtime.profile.as_str(),
     )
 }
 
@@ -1439,9 +1728,9 @@ fn option_string(value: Option<&str>) -> String {
 /// `dreamvm build` arguments.
 #[derive(Debug, clap::Args)]
 #[command(after_long_help = r#"BEAM project producers:
-  `[[beam_projects]] kind = "mix"` compiles a Mix project for production.
-  `[[beam_projects]] kind = "rebar3"` compiles a rebar3 project.
-  `[[beam_projects]] kind = "gleam"` runs `gleam export erlang-shipment`.
+  `[project] beam = { kind = "mix" }` or `[[project.beam_projects]] kind = "mix"` compiles a Mix project for production.
+  `[project] beam = { kind = "rebar3" }` or `[[project.beam_projects]] kind = "rebar3"` compiles a rebar3 project.
+  `[project] beam = { kind = "gleam" }` or `[[project.beam_projects]] kind = "gleam"` runs `gleam export erlang-shipment`.
 
 An omitted Mix tool uses this executable's `mix` command. Omitted rebar3 and
 Gleam tools use the versions pinned by DREAM. The first build imports a matching
@@ -1452,14 +1741,19 @@ standard Erlang and Elixir commands used by those producers. Other programs
 started by project tasks must be on the build-host PATH. The resulting
 executable contains the produced OTP applications, not the producer tools."#)]
 pub struct BuildArgs {
-    /// The build manifest. Default: `dream.build.toml` in the current
+    /// Unified configuration manifest. Default: `dream.toml` in the current
     /// directory.
-    #[arg(
-        long = "manifest",
-        value_name = "FILE",
-        default_value = "dream.build.toml"
-    )]
+    #[arg(long = "manifest", value_name = "FILE", default_value = "dream.toml")]
     manifest: PathBuf,
+    /// Active `[profiles.<NAME>]` overlay (defaults to `DREAM_PROFILE` or `"prod"`).
+    #[arg(long = "profile", value_name = "NAME")]
+    profile: Option<String>,
+    /// Override `[build] codegen` (`jit`, `aot`, `aot-only`, or `aot-closed`).
+    #[arg(long = "codegen", value_name = "MODE", value_parser = parse_build_codegen)]
+    codegen: Option<BuildCodegen>,
+    /// Override `[build] shake` (`none`, `modules`, or `deep`).
+    #[arg(long = "shake", value_name = "MODE", value_parser = parse_tree_shake)]
+    shake: Option<TreeShakeMode>,
     /// Keep the generated Rust binary crate at DIR for inspection or
     /// customization instead of using a self-cleaning build workspace.
     #[arg(long = "eject", value_name = "DIR")]
@@ -1469,28 +1763,47 @@ pub struct BuildArgs {
     #[arg(long = "scratch-dir", value_name = "DIR", conflicts_with = "eject")]
     scratch_dir: Option<PathBuf>,
     /// Persistent package-object cache shared by BEAM project producers.
-    /// Overrides DREAM_BUILD_PACKAGE_CACHE. Mix stores Hex objects here,
-    /// rebar3 uses its package cache here, and Gleam receives this as its XDG
-    /// cache root. The directory is a build-host input, not artifact content.
+    /// Overrides DREAM_BUILD_PACKAGE_CACHE.
     #[arg(long = "package-cache", value_name = "DIR")]
     package_cache: Option<PathBuf>,
     /// Copy the assembled release binary to FILE. By default DREAM uses the
     /// name `dreamvm` with the target's executable suffix, beside the manifest.
     #[arg(long = "output", value_name = "FILE")]
     output: Option<PathBuf>,
-    /// Rust target triple for the assembled executable. The target and its
-    /// linker must already be installed for the active Rust toolchain.
+    /// Rust target triple for the assembled executable.
     #[arg(long = "target", value_name = "TRIPLE", value_parser = parse_target_triple)]
     target: Option<String>,
-    /// Require an existing dream.build.lock and refuse Cargo dependency
-    /// changes. BEAM producers already require their native lockfiles to stay
-    /// unchanged.
+    /// Require committed lockfiles (`Cargo.lock`, `mix.lock`, `rebar.lock`,
+    /// `manifest.toml`) and refuse dependency changes.
     #[arg(long)]
     locked: bool,
     /// Pre-warm the assembled bundle at build time and embed a 64-byte-aligned
     /// `.rodata` heap and code snapshot (`boot_snapshot.rs`) for sub-200 us startup.
     #[arg(long)]
     snapshot: bool,
+}
+
+fn parse_build_codegen(value: &str) -> Result<BuildCodegen, String> {
+    match value {
+        "jit" => Ok(BuildCodegen::Jit),
+        "aot" => Ok(BuildCodegen::Aot),
+        "aot-only" => Ok(BuildCodegen::AotOnly),
+        "aot-closed" => Ok(BuildCodegen::AotClosed),
+        _ => Err(format!(
+            "invalid `--codegen {value}`; expected `jit`, `aot`, `aot-only`, or `aot-closed`"
+        )),
+    }
+}
+
+fn parse_tree_shake(value: &str) -> Result<TreeShakeMode, String> {
+    match value {
+        "none" => Ok(TreeShakeMode::None),
+        "modules" => Ok(TreeShakeMode::Modules),
+        "deep" => Ok(TreeShakeMode::Deep),
+        _ => Err(format!(
+            "invalid `--shake {value}`; expected `none`, `modules`, or `deep`"
+        )),
+    }
 }
 
 fn parse_target_triple(value: &str) -> Result<String, String> {
@@ -1530,7 +1843,29 @@ pub fn run(args: BuildArgs) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
-    let manifest = match BuildManifest::parse(manifest_text) {
+    let env_overrides = match UnifiedEnvOverrides::from_process_env() {
+        Ok(env) => env,
+        Err(e) => {
+            eprintln!("dreamvm build: {e}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let cli_overrides = UnifiedCliOverrides {
+        profile: args.profile.clone(),
+        target: args.target.clone(),
+        locked: args.locked,
+        codegen: args.codegen,
+        snapshot: args.snapshot.then_some(true),
+        shake: args.shake,
+        ..Default::default()
+    };
+    let host_target = resolve_rust_target(args.target.as_deref()).ok();
+    let manifest = match BuildManifest::parse_with_overrides(
+        manifest_text,
+        &cli_overrides,
+        &env_overrides,
+        host_target.clone(),
+    ) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("dreamvm build: {e}");
@@ -1538,10 +1873,10 @@ pub fn run(args: BuildArgs) -> ExitCode {
         }
     };
 
-    // panic=abort refusal: check the effective RUSTFLAGS before generating.
     let rustflags = [
         std::env::var("RUSTFLAGS").unwrap_or_default(),
         std::env::var("CARGO_BUILD_RUSTFLAGS").unwrap_or_default(),
+        manifest.rust.rustflags.join(" "),
     ]
     .join(" ");
     if let Err(e) = refuse_panic_abort(&rustflags) {
@@ -1576,11 +1911,7 @@ struct BuildOptions<'a> {
     snapshot: bool,
 }
 
-/// Emit the crate, resolve the lockfile, re-emit `main.rs` with the hashes, run
-/// the release build, and commit or verify the lockfile beside the manifest.
-///
-/// The cargo shell-outs are the non-thin-generator's only privilege: it never
-/// links cargo, it drives it. Returns the exit code to surface on failure.
+/// Emit the runner crate, seed and verify `Cargo.lock`, stamp `main.rs`, and build.
 fn generate_and_build(
     manifest: &BuildManifest,
     manifest_bytes: &[u8],
@@ -1602,27 +1933,45 @@ fn generate_and_build(
             })?
             .join(manifest_dir)
     };
-    // The committed lockfile sits beside the manifest and mirrors its stem:
-    // `dream.build.toml` -> `dream.build.lock`, `dream.build.rustler.toml` ->
-    // `dream.build.rustler.lock`. Deriving it from the manifest name lets one
-    // directory carry several manifests (e.g. a DREAM-native and a
-    // Rustler-through-shim assembly of the same app) without their locks
-    // colliding.
-    let committed_lock = manifest_path.with_file_name(committed_lock_name(manifest_path));
-    let locked_seed = if options.locked {
-        match std::fs::read(&committed_lock) {
-            Ok(bytes) => Some(bytes),
-            Err(error) => {
-                eprintln!(
-                    "dreamvm build: --locked requires a readable {}: {error}. Run `dreamvm build` once to create it, review and commit it, then retry with --locked",
-                    committed_lock.display()
-                );
-                return Err(EXIT_BUILD_FAILED);
+
+    let mut effective_manifest = manifest.clone();
+    if options.snapshot && effective_manifest.runtime.profile != ManifestRuntimeProfile::None {
+        effective_manifest.runtime.snapshot = true;
+        effective_manifest.runtime.snapshot_explicit = true;
+    }
+
+    discover_rust_crates(&mut effective_manifest, &manifest_dir).map_err(|error| {
+        eprintln!("dreamvm build: {error}");
+        EXIT_USAGE
+    })?;
+
+    let user_lock_bytes = if let Some(user_lock_path) = &effective_manifest.rust.lockfile_path {
+        if options.locked {
+            match std::fs::read(user_lock_path) {
+                Ok(bytes) => Some((user_lock_path.clone(), bytes)),
+                Err(error) => {
+                    eprintln!(
+                        "dreamvm build: --locked requires a readable {}: {error}. Generate and commit Cargo.lock, then retry with --locked",
+                        user_lock_path.display()
+                    );
+                    return Err(EXIT_BUILD_FAILED);
+                }
             }
+        } else {
+            std::fs::read(user_lock_path)
+                .ok()
+                .map(|bytes| (user_lock_path.clone(), bytes))
         }
     } else {
         None
     };
+
+    resolve_missing_application_versions(&mut effective_manifest.applications, &manifest_dir)
+        .map_err(|error| {
+            eprintln!("dreamvm build: {error}");
+            EXIT_BUILD_FAILED
+        })?;
+
     let crate_dir = match resolve_crate_dir(options.eject, options.scratch_dir) {
         Ok(directory) => directory,
         Err(error) => {
@@ -1631,10 +1980,8 @@ fn generate_and_build(
         }
     };
 
-    let mut effective_manifest = manifest.clone();
-    effective_manifest.runtime.snapshot |= options.snapshot;
     let produced = beam_project::produce(
-        &manifest.beam_projects,
+        &effective_manifest.beam_projects,
         &manifest_dir,
         crate_dir.path(),
         options.package_cache,
@@ -1725,14 +2072,24 @@ fn generate_and_build(
         }
     };
     if effective_manifest.runtime.snapshot {
-        if let Err(error) = snapshot::emit_boot_snapshot_module(
+        match snapshot::emit_boot_snapshot_module(
             &effective_manifest,
             crate_dir.path(),
             dreamvm_runner::embedded_otp_zip(),
             dreamvm_runner::embedded_elixir_zip(),
         ) {
-            eprintln!("dreamvm build: --snapshot capture failed: {error}");
-            return Err(EXIT_BUILD_FAILED);
+            Ok(()) => {}
+            Err(error) if effective_manifest.runtime.snapshot_explicit => {
+                eprintln!("dreamvm build: --snapshot capture failed: {error}");
+                return Err(EXIT_BUILD_FAILED);
+            }
+            Err(_) => {
+                effective_manifest.runtime.snapshot = false;
+                if let Err(error) = snapshot::remove_stale_boot_snapshot_module(crate_dir.path()) {
+                    eprintln!("dreamvm build: {error}");
+                    return Err(EXIT_BUILD_FAILED);
+                }
+            }
         }
     } else if let Err(error) = snapshot::remove_stale_boot_snapshot_module(crate_dir.path()) {
         eprintln!("dreamvm build: {error}");
@@ -1754,8 +2111,6 @@ fn generate_and_build(
     };
     write_file(&crate_dir.path().join("Cargo.toml"), cargo_toml.as_bytes())?;
 
-    // Phase 1: a placeholder main so `cargo fetch` can resolve the complete
-    // generated crate.
     let manifest_sha = sha256_hex(manifest_bytes);
     let placeholder = generate_main_rs(
         &effective_manifest,
@@ -1771,20 +2126,26 @@ fn generate_and_build(
         write_file(&main_rs, placeholder.as_bytes())?;
     }
 
-    if let Some(seed_lock) = locked_seed.as_deref() {
-        write_file(&crate_dir.path().join("Cargo.lock"), seed_lock)?;
-    } else if let Ok(seed_lock) =
-        std::fs::read(&committed_lock).or_else(|_| std::fs::read(&bundled_lock))
-    {
-        write_file(&crate_dir.path().join("Cargo.lock"), &seed_lock)?;
-    }
-    // `cargo fetch` resolves and writes the lock while preserving compatible
-    // versions from the seed. `cargo generate-lockfile` would discard the seed
-    // and silently upgrade the distribution's pinned dependency graph.
-    let fetch_args = cargo_fetch_args(&target, options.locked);
+    let bundled_lock_bytes = std::fs::read(&bundled_lock).map_err(|error| {
+        eprintln!(
+            "dreamvm build: cannot read bundled runtime lockfile {}: {error}",
+            bundled_lock.display()
+        );
+        EXIT_BUILD_FAILED
+    })?;
+    let (seeded_lock_bytes, allowed_external_pkgs) = seed_assembled_cargo_lock(
+        &bundled_lock_bytes,
+        user_lock_bytes.as_ref().map(|(_, b)| b.as_slice()),
+    )
+    .map_err(|error| {
+        eprintln!("dreamvm build: {error}");
+        EXIT_BUILD_FAILED
+    })?;
+    write_file(&crate_dir.path().join("Cargo.lock"), &seeded_lock_bytes)?;
+
+    let fetch_args = cargo_fetch_args(&target, false);
     run_cargo(crate_dir.path(), &fetch_args)?;
 
-    // Commit the resolved lockfile beside the manifest and hash it.
     let lockfile_src = crate_dir.path().join("Cargo.lock");
     let lockfile_bytes = match std::fs::read(&lockfile_src) {
         Ok(b) => b,
@@ -1793,20 +2154,18 @@ fn generate_and_build(
             return Err(EXIT_BUILD_FAILED);
         }
     };
-    if let Some(expected) = locked_seed.as_deref() {
-        if lockfile_bytes != expected {
-            eprintln!(
-                "dreamvm build: Cargo changed {} despite --locked",
-                committed_lock.display()
-            );
-            return Err(EXIT_BUILD_FAILED);
-        }
-    } else {
-        write_file(&committed_lock, &lockfile_bytes)?;
+    if options.locked
+        && let Err(error) = verify_locked_resolution(
+            &lockfile_bytes,
+            &allowed_external_pkgs,
+            user_lock_bytes.as_ref(),
+        )
+    {
+        eprintln!("dreamvm build: {error}");
+        return Err(EXIT_BUILD_FAILED);
     }
     let lockfile_sha = sha256_hex(&lockfile_bytes);
 
-    // Phase 2: re-emit main.rs with both hashes now known, then build.
     let stamped = generate_main_rs(
         &effective_manifest,
         &target,
@@ -1818,19 +2177,15 @@ fn generate_and_build(
     );
     write_file(&main_rs, stamped.as_bytes())?;
 
-    // Pin the generated crate's target directory so a caller-level
-    // CARGO_TARGET_DIR cannot move the artifact away from the path below.
-    // Temporary builds share `<scratch_root>/cargo-target` under an exclusive
-    // advisory lock held through artifact publication so compiled dependencies
-    // persist across invocations without racing on the linked `dreamvm` binary.
     let output = if let Some(scratch_root) = crate_dir.scratch_root() {
         let shared_target_dir = scratch_root.join("cargo-target");
         let _target_lock = acquire_shared_target_lock(scratch_root)?;
         let built_binary = run_cargo_build_in_target(
             crate_dir.path(),
             &target,
-            options.locked,
+            true,
             &shared_target_dir,
+            &effective_manifest.rust,
         )?;
         let output = options
             .output
@@ -1839,7 +2194,8 @@ fn generate_and_build(
         publish_artifact(&built_binary, &output)?;
         output
     } else {
-        let built_binary = run_cargo_build(crate_dir.path(), &target, options.locked)?;
+        let built_binary =
+            run_cargo_build_with_rust(crate_dir.path(), &target, true, &effective_manifest.rust)?;
         let output = options
             .output
             .map(Path::to_path_buf)
@@ -1848,36 +2204,143 @@ fn generate_and_build(
         output
     };
 
-    // Tier-A lint warn hook (E6, docs/reference/native-lints.md): scan each
-    // named native crate's source for the footgun catalog. Warn-only and
-    // best-effort -- a metadata/scan failure never fails a build that compiled.
     let native_srcs = locate_native_sources(crate_dir.path(), &effective_manifest);
     crate::lint_cmd::build_warn_scan(&native_srcs);
 
-    let lock_action = if options.locked {
-        "verified"
-    } else {
-        "committed"
-    };
     eprintln!(
-        "dreamvm build: ok -- {} native crate(s), binary written to {}, lockfile {lock_action} at {}",
-        manifest.native.crates.len(),
+        "dreamvm build: ok -- {} native crate(s), binary written to {}",
+        effective_manifest.native.crates.len(),
         output.display(),
-        committed_lock.display()
     );
     Ok(())
 }
 
-/// The committed lockfile name for a build manifest: its file name with the
-/// `.toml` extension replaced by `.lock` (falling back to `dream.build.lock`
-/// for a name that does not end in `.toml`).
-fn committed_lock_name(manifest_path: &Path) -> String {
-    manifest_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_suffix(".toml"))
-        .map(|stem| format!("{stem}.lock"))
-        .unwrap_or_else(|| "dream.build.lock".to_string())
+type ExternalPkgKey = (String, String, String);
+
+fn collect_external_packages_from_lock(doc: &toml::Table, out: &mut BTreeSet<ExternalPkgKey>) {
+    let Some(pkgs) = doc.get("package").and_then(toml::Value::as_array) else {
+        return;
+    };
+    for pkg in pkgs.iter().filter_map(toml::Value::as_table) {
+        let Some(source) = pkg.get("source").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let Some(name) = pkg.get("name").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let Some(version) = pkg.get("version").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        out.insert((name.to_owned(), version.to_owned(), source.to_owned()));
+    }
+}
+
+fn seed_assembled_cargo_lock(
+    bundled_lock_bytes: &[u8],
+    user_lock_bytes: Option<&[u8]>,
+) -> Result<(Vec<u8>, BTreeSet<ExternalPkgKey>), String> {
+    let bundled_str = std::str::from_utf8(bundled_lock_bytes)
+        .map_err(|e| format!("bundled Cargo.lock is not UTF-8: {e}"))?;
+    let mut bundled_doc: toml::Table =
+        toml::from_str(bundled_str).map_err(|e| format!("cannot parse bundled Cargo.lock: {e}"))?;
+    let mut allowed = BTreeSet::new();
+    collect_external_packages_from_lock(&bundled_doc, &mut allowed);
+
+    let Some(user_bytes) = user_lock_bytes else {
+        return Ok((bundled_lock_bytes.to_vec(), allowed));
+    };
+    let user_str =
+        std::str::from_utf8(user_bytes).map_err(|e| format!("Cargo.lock is not UTF-8: {e}"))?;
+    let user_doc: toml::Table =
+        toml::from_str(user_str).map_err(|e| format!("cannot parse Cargo.lock: {e}"))?;
+    collect_external_packages_from_lock(&user_doc, &mut allowed);
+
+    if let Some(user_pkgs) = user_doc.get("package").and_then(toml::Value::as_array)
+        && let Some(bundled_pkgs) = bundled_doc
+            .get_mut("package")
+            .and_then(toml::Value::as_array_mut)
+    {
+        let mut existing_keys = BTreeSet::new();
+        for pkg in bundled_pkgs.iter().filter_map(toml::Value::as_table) {
+            if let (Some(n), Some(v), Some(s)) = (
+                pkg.get("name").and_then(toml::Value::as_str),
+                pkg.get("version").and_then(toml::Value::as_str),
+                pkg.get("source").and_then(toml::Value::as_str),
+            ) {
+                existing_keys.insert((n.to_owned(), v.to_owned(), s.to_owned()));
+            }
+        }
+        for pkg in user_pkgs {
+            let Some(tbl) = pkg.as_table() else {
+                continue;
+            };
+            let Some(source) = tbl.get("source").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let Some(name) = tbl.get("name").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let Some(version) = tbl.get("version").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            if matches!(
+                name,
+                "rustler" | "dreamvm" | "dreamvm-native" | "dreamvm-liveview" | "dreamvm-test"
+            ) {
+                continue;
+            }
+            let key = (name.to_owned(), version.to_owned(), source.to_owned());
+            if existing_keys.insert(key) {
+                bundled_pkgs.push(pkg.clone());
+            }
+        }
+        bundled_pkgs.sort_by(|a, b| {
+            let ka = (
+                a.get("name").and_then(toml::Value::as_str).unwrap_or(""),
+                a.get("version").and_then(toml::Value::as_str).unwrap_or(""),
+                a.get("source").and_then(toml::Value::as_str).unwrap_or(""),
+            );
+            let kb = (
+                b.get("name").and_then(toml::Value::as_str).unwrap_or(""),
+                b.get("version").and_then(toml::Value::as_str).unwrap_or(""),
+                b.get("source").and_then(toml::Value::as_str).unwrap_or(""),
+            );
+            ka.cmp(&kb)
+        });
+    }
+
+    let rendered =
+        toml::to_string(&bundled_doc).map_err(|e| format!("cannot serialize Cargo.lock: {e}"))?;
+    Ok((rendered.into_bytes(), allowed))
+}
+
+fn verify_locked_resolution(
+    resolved_lock_bytes: &[u8],
+    allowed_external: &BTreeSet<ExternalPkgKey>,
+    original_user_lock: Option<&(PathBuf, Vec<u8>)>,
+) -> Result<(), String> {
+    if let Some((path, expected)) = original_user_lock {
+        let current = std::fs::read(path)
+            .map_err(|e| format!("cannot re-read {} under --locked: {e}", path.display()))?;
+        if &current != expected {
+            return Err(format!(
+                "Cargo modified {} despite --locked",
+                path.display()
+            ));
+        }
+    }
+    let resolved_str = std::str::from_utf8(resolved_lock_bytes)
+        .map_err(|e| format!("resolved Cargo.lock is not UTF-8: {e}"))?;
+    let resolved_doc: toml::Table = toml::from_str(resolved_str)
+        .map_err(|e| format!("cannot parse resolved Cargo.lock: {e}"))?;
+    let mut resolved_external = BTreeSet::new();
+    collect_external_packages_from_lock(&resolved_doc, &mut resolved_external);
+    if let Some((name, version, source)) = resolved_external.difference(allowed_external).next() {
+        return Err(format!(
+            "Cargo resolved unlocked dependency {name} {version} ({source}) despite --locked; update and commit Cargo.lock first"
+        ));
+    }
+    Ok(())
 }
 
 fn parse_cargo_host(output: &str) -> Option<&str> {
@@ -2217,19 +2680,21 @@ fn validate_application_resource(
             .any(|dependency| dependency.as_str() == "elixir")
     {
         return Err(BuildError::BadApplication(
-            ".app requires the elixir application, but [runtime].profile is \"otp\"; use profile = \"elixir\""
+            ".app requires the elixir application, but [project].runtime is \"otp\"; use runtime = \"elixir\""
                 .to_string(),
         ));
     }
-    if profile == ManifestRuntimeProfile::Minimal
-        && let Some(dependency) = resource
-            .applications
-            .iter()
-            .chain(&resource.included_applications)
-            .find(|dependency| !bundled_names.contains(dependency.as_str()))
+    if matches!(
+        profile,
+        ManifestRuntimeProfile::None | ManifestRuntimeProfile::Minimal
+    ) && let Some(dependency) = resource
+        .applications
+        .iter()
+        .chain(&resource.included_applications)
+        .find(|dependency| !bundled_names.contains(dependency.as_str()))
     {
         return Err(BuildError::BadApplication(format!(
-            "{} requires application {:?}, but the minimal profile contains only declared [[applications]] payloads",
+            "{} requires application {:?}, but the minimal runtime contains only declared [[project.applications]] payloads",
             application.name,
             dependency.as_str()
         )));
@@ -2753,15 +3218,30 @@ fn cargo_fetch_args(target: &str, locked: bool) -> Vec<&str> {
     args
 }
 
+fn cargo_driver_program_and_subcommand(tool: RustBuildTool) -> (&'static str, &'static str) {
+    match tool {
+        RustBuildTool::Cargo => ("cargo", "build"),
+        RustBuildTool::Zigbuild => ("cargo", "zigbuild"),
+        RustBuildTool::Cross => ("cross", "build"),
+    }
+}
+
 fn cargo_build_args<'a>(
     target: &'a str,
     locked: bool,
     target_dir: &'a Path,
+    rust: &'a ResolvedRustBuild,
 ) -> Vec<&'a std::ffi::OsStr> {
-    let mut args = vec![
-        std::ffi::OsStr::new("build"),
-        std::ffi::OsStr::new("--release"),
-    ];
+    let (_, subcommand) = cargo_driver_program_and_subcommand(rust.build_tool);
+    let mut args = vec![std::ffi::OsStr::new(subcommand)];
+    match rust.cargo_profile.as_str() {
+        "release" => args.push(std::ffi::OsStr::new("--release")),
+        "dev" => {}
+        custom => {
+            args.push(std::ffi::OsStr::new("--profile"));
+            args.push(std::ffi::OsStr::new(custom));
+        }
+    }
     if locked {
         args.push(std::ffi::OsStr::new("--locked"));
     }
@@ -2775,8 +3255,13 @@ fn cargo_build_args<'a>(
     args
 }
 
-fn run_cargo_build(dir: &Path, target: &str, locked: bool) -> Result<PathBuf, u8> {
-    run_cargo_build_in_target(dir, target, locked, Path::new("target"))
+fn run_cargo_build_with_rust(
+    dir: &Path,
+    target: &str,
+    locked: bool,
+    rust: &ResolvedRustBuild,
+) -> Result<PathBuf, u8> {
+    run_cargo_build_in_target(dir, target, locked, Path::new("target"), rust)
 }
 
 fn run_cargo_build_in_target(
@@ -2784,21 +3269,33 @@ fn run_cargo_build_in_target(
     target: &str,
     locked: bool,
     target_dir: &Path,
+    rust: &ResolvedRustBuild,
 ) -> Result<PathBuf, u8> {
     use std::io::BufRead as _;
     use std::process::Stdio;
 
-    let mut child = std::process::Command::new("cargo")
-        .args(cargo_build_args(target, locked, target_dir))
+    let (program, subcommand) = cargo_driver_program_and_subcommand(rust.build_tool);
+    let mut command = std::process::Command::new(program);
+    command
+        .args(cargo_build_args(target, locked, target_dir, rust))
         .current_dir(dir)
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            eprintln!(
-                "dreamvm build: cannot run `cargo build` (is the Rust toolchain installed?): {error}"
-            );
-            EXIT_BUILD_FAILED
-        })?;
+        .stdout(Stdio::piped());
+    if !rust.rustflags.is_empty() {
+        let mut combined = std::env::var("RUSTFLAGS").unwrap_or_default();
+        for flag in &rust.rustflags {
+            if !combined.is_empty() {
+                combined.push(' ');
+            }
+            combined.push_str(flag);
+        }
+        command.env("RUSTFLAGS", combined);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        eprintln!(
+            "dreamvm build: cannot run `{program} {subcommand}` (is the Rust toolchain installed?): {error}"
+        );
+        EXIT_BUILD_FAILED
+    })?;
     let stdout = child
         .stdout
         .take()
@@ -2899,23 +3396,60 @@ mod tests {
             );
             EXIT_BUILD_FAILED
         })?;
-        run_cargo_build_in_target(dir, target, locked, &target_dir)
+        run_cargo_build_in_target(
+            dir,
+            target,
+            locked,
+            &target_dir,
+            &ResolvedRustBuild::default(),
+        )
     }
 
     const SAMPLE: &str = r#"
-        [runtime]
-        profile = "elixir"
+        [project]
+        name = "sample_app"
+        runtime = "elixir"
 
-        [native]
-        crates = [
-          { name = "ex_tokenize_native", version = "1.3.0", default_features = false, features = ["unicode"] },
-          { name = "acme_hsm", git = "https://example.com/acme_hsm.git", rev = "abc123" },
-        ]
+        [build]
+        snapshot = false
     "#;
 
+    fn sample_manifest_with_natives() -> BuildManifest {
+        let mut m = BuildManifest::parse(SAMPLE).expect("parses");
+        m.native.crates = vec![
+            CrateEntry {
+                name: "ex_tokenize_native".to_owned(),
+                version: Some("1.3.0".to_owned()),
+                git: None,
+                path: None,
+                rev: None,
+                features: vec!["unicode".to_owned()],
+                default_features: false,
+                rustler_shim: false,
+                uses_dreamvm_native: true,
+                uses_dreamvm_liveview: false,
+                uses_dreamvm: false,
+            },
+            CrateEntry {
+                name: "acme_hsm".to_owned(),
+                version: None,
+                git: Some("https://example.com/acme_hsm.git".to_owned()),
+                path: None,
+                rev: Some("abc123".to_owned()),
+                features: Vec::new(),
+                default_features: true,
+                rustler_shim: false,
+                uses_dreamvm_native: true,
+                uses_dreamvm_liveview: false,
+                uses_dreamvm: false,
+            },
+        ];
+        m
+    }
+
     #[test]
-    fn manifest_parses_both_source_shapes() {
-        let m = BuildManifest::parse(SAMPLE).expect("parses");
+    fn manifest_parses_unified_dream_toml_and_native_source_labels() {
+        let m = sample_manifest_with_natives();
         assert_eq!(m.runtime.profile, ManifestRuntimeProfile::Elixir);
         assert_eq!(m.native.crates.len(), 2);
         assert_eq!(m.native.crates[0].name, "ex_tokenize_native");
@@ -2929,18 +3463,36 @@ mod tests {
     }
 
     #[test]
-    fn runtime_profiles_generate_exact_archive_features() {
+    fn runtime_profiles_and_codegen_generate_exact_runner_features() {
         for (profile, present, absent) in [
-            ("minimal", vec![], vec!["embedded-otp", "embedded-elixir"]),
-            ("otp", vec!["embedded-otp"], vec!["embedded-elixir"]),
-            ("elixir", vec!["embedded-otp", "embedded-elixir"], vec![]),
+            (
+                "none",
+                vec!["native-processes"],
+                vec!["embedded-otp", "embedded-elixir", "server"],
+            ),
+            (
+                "minimal",
+                vec!["server"],
+                vec!["embedded-otp", "embedded-elixir"],
+            ),
+            (
+                "otp",
+                vec!["server", "embedded-otp"],
+                vec!["embedded-elixir"],
+            ),
+            (
+                "elixir",
+                vec!["server", "embedded-otp", "embedded-elixir"],
+                vec![],
+            ),
         ] {
             let manifest =
-                BuildManifest::parse(&format!("[runtime]\nprofile = {profile:?}\n")).unwrap();
+                BuildManifest::parse(&format!("[project]\nruntime = {profile:?}\n")).unwrap();
             let generated = generate_cargo_toml(&manifest, Path::new("/tmp"), Path::new("/tmp"));
+            assert!(!generated.contains("dreamvm-cli ="), "{generated}");
             let dependency = generated
                 .lines()
-                .find(|line| line.starts_with("dreamvm-cli ="))
+                .find(|line| line.starts_with("dreamvm-runner ="))
                 .unwrap();
             assert!(!dependency.contains("\"unsafe-arena\""), "{dependency}");
             assert!(!dependency.contains("\"unsafe-jit\""), "{dependency}");
@@ -2958,6 +3510,23 @@ mod tests {
             }
             assert!(!dependency.contains("embedded-source"), "{dependency}");
         }
+
+        let aot_only = BuildManifest::parse(
+            "[project]\nruntime = \"otp\"\n[build]\ncodegen = \"aot-only\"\nallocator = \"system\"\n",
+        )
+        .unwrap();
+        let aot_toml = generate_cargo_toml(&aot_only, Path::new("/tmp"), Path::new("/tmp"));
+        let dep = aot_toml
+            .lines()
+            .find(|line| line.starts_with("dreamvm-runner ="))
+            .unwrap();
+        assert!(dep.contains("\"aot\""), "{dep}");
+        assert!(!dep.contains("\"jit\""), "aot-only must omit jit: {dep}");
+        assert!(
+            !dep.contains("\"server\""),
+            "aot-only must expand server without jit: {dep}"
+        );
+        assert!(!dep.contains("alloc-jemalloc"), "{dep}");
     }
 
     #[test]
@@ -3086,7 +3655,7 @@ mod tests {
 
     #[test]
     fn default_output_keeps_the_targets_executable_suffix() {
-        let manifest = Path::new("/workspace/app/dream.build.toml");
+        let manifest = Path::new("/workspace/app/dream.toml");
         assert_eq!(
             default_output_path(manifest, Path::new("target/release/dreamvm")),
             Path::new("/workspace/app/dreamvm")
@@ -3100,10 +3669,7 @@ mod tests {
             Path::new("/workspace/app/dreamvm.wasm")
         );
         assert_eq!(
-            default_output_path(
-                Path::new("dream.build.toml"),
-                Path::new("target/release/dreamvm")
-            ),
+            default_output_path(Path::new("dream.toml"), Path::new("target/release/dreamvm")),
             Path::new("dreamvm")
         );
     }
@@ -3118,13 +3684,19 @@ mod tests {
     }
 
     #[test]
-    fn locked_builds_enforce_the_generated_cargo_lock() {
+    fn locked_builds_and_build_tools_emit_expected_cargo_args() {
         assert_eq!(
             cargo_fetch_args("x86_64-unknown-linux-gnu", true),
             ["fetch", "--locked", "--target", "x86_64-unknown-linux-gnu"]
         );
+        let default_rust = ResolvedRustBuild::default();
         assert_eq!(
-            cargo_build_args("x86_64-unknown-linux-gnu", true, Path::new("target")),
+            cargo_build_args(
+                "x86_64-unknown-linux-gnu",
+                true,
+                Path::new("target"),
+                &default_rust
+            ),
             [
                 "build",
                 "--release",
@@ -3133,6 +3705,30 @@ mod tests {
                 "target",
                 "--target",
                 "x86_64-unknown-linux-gnu",
+                "--message-format=json-render-diagnostics",
+            ]
+        );
+        let zig_rust = ResolvedRustBuild {
+            build_tool: RustBuildTool::Zigbuild,
+            cargo_profile: "dist".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cargo_build_args(
+                "x86_64-unknown-linux-musl",
+                true,
+                Path::new("target"),
+                &zig_rust
+            ),
+            [
+                "zigbuild",
+                "--profile",
+                "dist",
+                "--locked",
+                "--target-dir",
+                "target",
+                "--target",
+                "x86_64-unknown-linux-musl",
                 "--message-format=json-render-diagnostics",
             ]
         );
@@ -3163,47 +3759,36 @@ mod tests {
     #[test]
     fn minimal_profile_accepts_a_self_contained_beam_application() {
         let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"minimal\"\n[[applications]]\nname = \"probe\"\nversion = \"1\"\npath = \"probe\"\n",
+            "[project]\nruntime = \"minimal\"\n[[project.applications]]\nname = \"probe\"\nversion = \"1\"\npath = \"probe\"\n",
         )
         .unwrap();
         assert_eq!(manifest.applications.len(), 1);
     }
 
     #[test]
-    fn manifest_requires_an_explicit_runtime_profile() {
+    fn manifest_rejects_legacy_dream_build_toml_sections_and_unknown_keys() {
         assert!(matches!(
-            BuildManifest::parse(""),
-            Err(BuildError::MissingRuntime)
+            BuildManifest::parse("[runtime]\nprofile = \"minimal\"\n"),
+            Err(BuildError::Config(_))
         ));
         assert!(matches!(
-            BuildManifest::parse("[runtime]\n"),
-            Err(BuildError::MissingRuntimeProfile)
+            BuildManifest::parse("[project]\nruntime = \"otp\"\n[application]\nname = \"probe\"\n"),
+            Err(BuildError::Config(_))
         ));
-    }
-
-    #[test]
-    fn manifest_rejects_the_retired_single_application_shape() {
-        let error = BuildManifest::parse(
-            "[runtime]\nprofile = \"otp\"\n[application]\nname = \"probe\"\nversion = \"1\"\npath = \"probe\"\n",
-        )
-        .unwrap_err();
-        assert!(matches!(error, BuildError::RetiredApplicationShape));
-    }
-
-    #[test]
-    fn manifest_unknown_key_is_a_loud_error() {
-        // A build-time key in the wrong file (or a typo) fails loud.
-        let err = BuildManifest::parse(
-            "[runtime]\nprofile = \"minimal\"\n[native]\nverified_against = {}\n",
-        )
-        .unwrap_err();
-        assert!(matches!(err, BuildError::Toml(_)));
+        assert!(matches!(
+            BuildManifest::parse("[project]\nruntime = \"minimal\"\n[native]\ncrates = []\n"),
+            Err(BuildError::Config(_))
+        ));
+        assert!(matches!(
+            BuildManifest::parse("[rust]\ndependencies = { serde = \"1.0\" }\n"),
+            Err(BuildError::Config(_))
+        ));
     }
 
     #[test]
     fn manifest_parses_explicit_application_identity() {
         let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"otp\"\n[[applications]]\nname = \"probe\"\nversion = \"1.0.0\"\npath = \"build/probe\"\n",
+            "[project]\nruntime = \"otp\"\n[[project.applications]]\nname = \"probe\"\nversion = \"1.0.0\"\npath = \"build/probe\"\n",
         )
         .unwrap();
         let application = &manifest.applications[0];
@@ -3214,10 +3799,9 @@ mod tests {
 
     #[test]
     fn manifest_parses_beam_project_producers() {
-        let common = BuildManifest::parse(
-            "[runtime]\nprofile = \"elixir\"\n[[beam_projects]]\nkind = \"mix\"\n",
-        )
-        .unwrap();
+        let common =
+            BuildManifest::parse("[project]\nruntime = \"elixir\"\nbeam = { kind = \"mix\" }\n")
+                .unwrap();
         assert_eq!(
             common.beam_projects,
             vec![BeamProjectSection::Mix(MixProjectSection {
@@ -3228,7 +3812,7 @@ mod tests {
         );
 
         let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"elixir\"\n[[beam_projects]]\nkind = \"mix\"\nproject = \".\"\ntool = \".mise/shims/mix\"\ntimeout_seconds = 42\n",
+            "[project]\nruntime = \"elixir\"\n[[project.beam_projects]]\nkind = \"mix\"\nproject = \".\"\ntool = \".mise/shims/mix\"\ntimeout_seconds = 42\n",
         )
         .unwrap();
         assert_eq!(
@@ -3241,23 +3825,19 @@ mod tests {
         );
 
         let error = BuildManifest::parse(
-            "[runtime]\nprofile = \"elixir\"\n[[beam_projects]]\nkind = \"mix\"\nproject = \".\"\ntool = \"\"\n",
+            "[project]\nruntime = \"elixir\"\n[[project.beam_projects]]\nkind = \"mix\"\nproject = \".\"\ntool = \"\"\n",
         )
         .unwrap_err();
-        assert!(error.to_string().contains("Mix tool must not be empty"));
+        assert!(error.to_string().contains("project.beam_projects.tool"));
 
         let error = BuildManifest::parse(
-            "[runtime]\nprofile = \"otp\"\n[[beam_projects]]\nkind = \"gleam\"\ntimeout_seconds = 0\n",
+            "[project]\nruntime = \"otp\"\n[[project.beam_projects]]\nkind = \"gleam\"\ntimeout_seconds = 0\n",
         )
         .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("timeout_seconds must be at least 1")
-        );
+        assert!(error.to_string().contains("timeout_seconds"));
 
         let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"otp\"\n[[beam_projects]]\nkind = \"rebar3\"\n[[beam_projects]]\nkind = \"gleam\"\nproject = \"rules\"\n",
+            "[project]\nruntime = \"otp\"\n[[project.beam_projects]]\nkind = \"rebar3\"\n[[project.beam_projects]]\nkind = \"gleam\"\nproject = \"rules\"\n",
         )
         .unwrap();
         assert_eq!(
@@ -3278,10 +3858,10 @@ mod tests {
         );
 
         let error = BuildManifest::parse(
-            "[runtime]\nprofile = \"otp\"\n[[beam_projects]]\nkind = \"rebar3\"\nprofile = \"../prod\"\n",
+            "[project]\nruntime = \"otp\"\n[[project.beam_projects]]\nkind = \"rebar3\"\nprofile = \"../prod\"\n",
         )
         .unwrap_err();
-        assert!(error.to_string().contains("invalid rebar3 profile"));
+        assert!(error.to_string().contains("project.beam_projects.profile"));
     }
 
     #[test]
@@ -3305,14 +3885,14 @@ mod tests {
     #[test]
     fn manifest_preserves_application_order_and_rejects_duplicate_names() {
         let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"otp\"\n[[applications]]\nname = \"app_a\"\nversion = \"1\"\npath = \"a\"\n[[applications]]\nname = \"app_b\"\nversion = \"2\"\npath = \"b\"\n",
+            "[project]\nruntime = \"otp\"\n[[project.applications]]\nname = \"app_a\"\nversion = \"1\"\npath = \"a\"\n[[project.applications]]\nname = \"app_b\"\nversion = \"2\"\npath = \"b\"\n",
         )
         .unwrap();
         assert_eq!(manifest.applications[0].name, "app_a");
         assert_eq!(manifest.applications[1].name, "app_b");
 
         let duplicate = BuildManifest::parse(
-            "[runtime]\nprofile = \"otp\"\n[[applications]]\nname = \"app_a\"\nversion = \"1\"\npath = \"a\"\n[[applications]]\nname = \"app_a\"\nversion = \"2\"\npath = \"b\"\n",
+            "[project]\nruntime = \"otp\"\n[[project.applications]]\nname = \"app_a\"\nversion = \"1\"\npath = \"a\"\n[[project.applications]]\nname = \"app_a\"\nversion = \"2\"\npath = \"b\"\n",
         )
         .unwrap_err();
         assert!(duplicate.to_string().contains("declared more than once"));
@@ -3350,10 +3930,10 @@ mod tests {
                 .contains("files; limit")
         );
 
-        let mut manifest = String::from("[runtime]\nprofile = \"minimal\"\n");
+        let mut manifest = String::from("[project]\nruntime = \"minimal\"\n");
         for index in 0..=MAX_BUNDLED_APPLICATIONS {
             manifest.push_str(&format!(
-                "[[applications]]\nname = \"app_{index}\"\nversion = \"1\"\npath = \"app_{index}\"\n"
+                "[[project.applications]]\nname = \"app_{index}\"\nversion = \"1\"\npath = \"app_{index}\"\n"
             ));
         }
         assert!(
@@ -3365,59 +3945,72 @@ mod tests {
     }
 
     #[test]
-    fn manifest_entry_needs_exactly_one_source() {
-        let none = BuildManifest::parse(
-            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\" }]\n",
-        )
-        .unwrap_err();
-        assert!(matches!(none, BuildError::BadEntry(_)));
-
-        let both = BuildManifest::parse(
-            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\", version = \"1.0\", git = \"g\" }]\n",
-        )
-        .unwrap_err();
-        assert!(matches!(both, BuildError::BadEntry(_)));
-
-        let stray_rev = BuildManifest::parse(
-            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\", version = \"1.0\", rev = \"abc\" }]\n",
-        )
-        .unwrap_err();
-        assert!(matches!(stray_rev, BuildError::BadEntry(_)));
-
-        let empty_path =
-            BuildManifest::parse("[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\", path = \"\" }]\n")
+    fn rust_table_validates_features_and_discovers_cargo_workspace_members() {
+        let empty_feature =
+            BuildManifest::parse("[project]\nruntime = \"minimal\"\n[rust]\nfeatures = [\"\"]\n")
                 .unwrap_err();
-        assert!(matches!(empty_path, BuildError::BadEntry(_)));
-
-        let empty_feature = BuildManifest::parse(
-            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\", version = \"1\", features = [\"\"] }]\n",
-        )
-        .unwrap_err();
         assert!(matches!(empty_feature, BuildError::BadEntry(_)));
 
         let repeated_feature = BuildManifest::parse(
-            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\", version = \"1\", features = [\"a\", \"a\"] }]\n",
+            "[project]\nruntime = \"minimal\"\n[rust]\nfeatures = [\"a\", \"a\"]\n",
         )
         .unwrap_err();
         assert!(matches!(repeated_feature, BuildError::BadEntry(_)));
-    }
 
-    #[test]
-    fn local_path_sources_are_resolved_from_the_build_manifest() {
-        let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"local-worker\", path = \"native/worker\" }]\n",
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let root = scratch.path();
+        std::fs::create_dir_all(root.join("native/worker/src")).unwrap();
+        std::fs::create_dir_all(root.join("native/helper/src")).unwrap();
+        std::fs::write(
+            root.join("native/Cargo.toml"),
+            "[workspace]\nmembers = [\"worker\", \"helper\"]\n",
         )
-        .expect("local path manifest");
+        .unwrap();
+        std::fs::write(
+            root.join("native/worker/Cargo.toml"),
+            "[package]\nname = \"local-worker\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndreamvm-native = \"=0.1.0-dev\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("native/worker/src/lib.rs"), "").unwrap();
+        std::fs::write(
+            root.join("native/helper/Cargo.toml"),
+            "[package]\nname = \"pure-helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("native/helper/src/lib.rs"), "").unwrap();
 
-        let toml = generate_cargo_toml(
-            &manifest,
-            Path::new("/srv/my_app"),
-            Path::new("/srv/my_app/build/dreamvm"),
-        );
-        assert!(toml.contains("local-worker = { path = \"../../native/worker\" }"));
+        let mut manifest = BuildManifest::parse(
+            "[project]\nruntime = \"minimal\"\n[build]\nsnapshot = false\n[rust]\nfeatures = [\"fast-path\"]\ndefault_features = false\n",
+        )
+        .unwrap();
+        discover_rust_crates(&mut manifest, root).unwrap();
+        assert_eq!(manifest.native.crates.len(), 1);
+        assert_eq!(manifest.native.crates[0].name, "local-worker");
         assert_eq!(
             manifest.native.crates[0].source_label(),
             "path:native/worker"
+        );
+        assert!(manifest.native.crates[0].uses_dreamvm_native);
+        assert!(!manifest.native.crates[0].default_features);
+        assert_eq!(manifest.native.crates[0].features, ["fast-path"]);
+        assert_eq!(
+            manifest.rust.lockfile_path.as_deref(),
+            Some(root.join("native/Cargo.lock").as_path())
+        );
+
+        let toml = generate_cargo_toml(&manifest, root, &root.join("build/dreamvm"));
+        assert!(
+            toml.contains(
+                "local-worker = { path = \"../../native/worker\", default-features = false, features = [\"fast-path\"] }"
+            ),
+            "{toml}"
+        );
+        assert!(toml.contains("[patch.crates-io]"), "{toml}");
+        assert!(
+            toml.contains(
+                "dreamvm-native = { version = \"=0.1.0-dev\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native\" }"
+            ),
+            "{toml}"
         );
 
         let main = generate_main_rs(
@@ -3433,24 +4026,31 @@ mod tests {
     }
 
     #[test]
-    fn rustler_shim_crate_injects_the_shim_patch_and_not_the_facade() {
-        let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"ported-nif-rustler\", path = \"native/rustler\", rustler_shim = true }]\n",
+    fn rustler_shim_crate_auto_discovers_rustler_and_injects_only_shim_patch() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let root = scratch.path();
+        std::fs::create_dir_all(root.join("native/rustler/src")).unwrap();
+        std::fs::write(
+            root.join("native/rustler/Cargo.toml"),
+            "[workspace]\n[package]\nname = \"ported-nif-rustler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n[dependencies]\nrustler = \"=0.37.4\"\n",
         )
-        .expect("rustler-shim manifest");
-        assert!(manifest.native.crates[0].rustler_shim);
+        .unwrap();
+        std::fs::write(root.join("native/rustler/src/lib.rs"), "").unwrap();
 
-        let toml = generate_cargo_toml(
-            &manifest,
-            Path::new("/srv/app"),
-            Path::new("/srv/app/build/dreamvm"),
-        );
+        let mut manifest = BuildManifest::parse(
+            "[project]\nruntime = \"elixir\"\n[build]\nsnapshot = false\n[rust]\nmanifest = \"native/rustler/Cargo.toml\"\n",
+        )
+        .unwrap();
+        discover_rust_crates(&mut manifest, root).unwrap();
+        assert_eq!(manifest.native.crates.len(), 1);
+        assert!(manifest.native.crates[0].rustler_shim);
+        assert!(!manifest.native.crates[0].uses_dreamvm_native);
+
+        let toml = generate_cargo_toml(&manifest, root, &root.join("build/dreamvm"));
         assert!(toml.contains("[patch.crates-io]"));
         assert!(toml.contains(
             "rustler = { path = \".dreamvm/source/dreamvm/crates/dreamvm-rustler-shim\" }"
         ));
-        // A rustler-shim crate resolves rustler through the shim, not the
-        // dreamvm-native facade, so no facade patch is emitted for it alone.
         assert!(!toml.contains("dreamvm-native = {"));
         assert!(toml.contains("ported-nif-rustler = { path = \"../../native/rustler\" }"));
 
@@ -3464,91 +4064,7 @@ mod tests {
             None,
         );
         assert!(main.contains(
-            "dreamvm_cli::NativeCrate { name: \"ported-nif-rustler\".to_string(), source: \"path:native/rustler\".to_string(), rustler_shim: true }"
-        ));
-    }
-
-    #[test]
-    fn committed_lock_name_mirrors_the_manifest_stem() {
-        assert_eq!(
-            committed_lock_name(Path::new("examples/app/dream.build.toml")),
-            "dream.build.lock"
-        );
-        assert_eq!(
-            committed_lock_name(Path::new("examples/app/dream.build.rustler.toml")),
-            "dream.build.rustler.lock"
-        );
-        assert_eq!(
-            committed_lock_name(Path::new("weird-name")),
-            "dream.build.lock"
-        );
-    }
-
-    #[test]
-    fn external_native_crates_use_the_facade_patch() {
-        let scratch = cargo_test_tempdir().expect("native fixture scratch");
-        let workspace = scratch.path().canonicalize().expect("scratch root");
-        for directory in ["acceptance", "components/worker", "target/assembled"] {
-            std::fs::create_dir_all(workspace.join(directory)).expect("native fixture directory");
-        }
-        let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"sample-worker\", path = \"../components/worker\" }]\n",
-        )
-        .expect("example native manifest");
-
-        let toml = generate_cargo_toml(
-            &manifest,
-            &workspace.join("acceptance"),
-            &workspace.join("target/assembled"),
-        );
-
-        assert!(
-            toml.contains("sample-worker = { path = \"../../components/worker\" }"),
-            "{toml}"
-        );
-        assert!(toml.contains("[patch.crates-io]"));
-        assert!(toml.contains(
-            "dreamvm-native = { version = \"=0.1.0-dev\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native\" }"
-        ));
-    }
-
-    #[test]
-    fn native_crate_features_are_written_to_the_generated_dependency() {
-        let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"sample-worker\", path = \"../components/worker\", features = [\"fast-path\"] }]\n",
-        )
-        .expect("native feature manifest");
-        let scratch = cargo_test_tempdir().expect("native fixture scratch");
-        let workspace = scratch.path().canonicalize().expect("scratch root");
-        for directory in ["acceptance", "components/worker", "target/assembled"] {
-            std::fs::create_dir_all(workspace.join(directory)).expect("native fixture directory");
-        }
-        let toml = generate_cargo_toml(
-            &manifest,
-            &workspace.join("acceptance"),
-            &workspace.join("target/assembled"),
-        );
-
-        assert!(toml.contains(
-            "sample-worker = { path = \"../../components/worker\", features = [\"fast-path\"] }"
-        ));
-    }
-
-    #[test]
-    fn native_crate_default_features_can_be_disabled() {
-        let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"lean_component\", version = \"1.0\", default_features = false, features = [\"runtime\"] }]\n",
-        )
-        .expect("native feature manifest");
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let toml = generate_cargo_toml(
-            &manifest,
-            &workspace.join("acceptance"),
-            &workspace.join("target/assembled"),
-        );
-
-        assert!(toml.contains(
-            "lean_component = { version = \"1.0\", default-features = false, features = [\"runtime\"] }"
+            "dreamvm_runner::NativeCrate { name: \"ported-nif-rustler\".to_string(), source: \"path:native/rustler\".to_string(), rustler_shim: true }"
         ));
     }
 
@@ -3572,38 +4088,37 @@ mod tests {
     }
 
     #[test]
-    fn generated_cargo_toml_pins_cli_and_natives_and_unwind() {
-        let m = BuildManifest::parse(SAMPLE).unwrap();
+    fn generated_cargo_toml_pins_runner_and_natives_and_unwind() {
+        let m = sample_manifest_with_natives();
         let toml = generate_cargo_toml(
             &m,
             Path::new("/workspace"),
             Path::new("/workspace/build/dreamvm"),
         );
-        // Exact `=` pin on the CLI: the generated bin must match the generator.
-        // The CLI dep carries the exact version and the bundled relative path:
-        // the workspace is publish=false, so a bare registry pin cannot resolve.
         assert!(toml.contains(&format!("version = \"={}\"", env!("CARGO_PKG_VERSION"))));
         assert!(
-            toml.contains("dreamvm-cli = { version ="),
-            "the CLI dep must be a path dep carrying its exact version"
+            toml.contains("dreamvm-runner = { version ="),
+            "the runner dep must be a path dep carrying its exact version"
+        );
+        assert!(
+            !toml.contains("dreamvm-cli ="),
+            "assembled binaries must link dreamvm-runner rather than dreamvm-cli"
         );
         assert!(
             toml.contains("path = \".dreamvm/source/"),
-            "an unpublished CLI must resolve through the bundled source"
+            "an unpublished runner must resolve through the bundled source"
         );
         assert!(toml.contains("default-features = false"));
         assert!(
             !toml.contains("\"embedded-source\""),
             "assembled runtime binaries must not recursively carry assembly sources"
         );
-        // Registry and git native entries verbatim.
         assert!(
             toml.contains("ex_tokenize_native = { version = \"1.3.0\", default-features = false, features = [\"unicode\"] }")
         );
         assert!(toml.contains(
             "acme_hsm = { git = \"https://example.com/acme_hsm.git\", rev = \"abc123\" }"
         ));
-        // The panic contract is pinned to unwinding.
         assert!(toml.contains("panic = \"unwind\""));
         assert!(
             toml.contains(
@@ -3620,7 +4135,7 @@ mod tests {
     #[test]
     fn generated_cargo_toml_inherits_only_this_build_commands_observer() {
         let toml = generate_cargo_toml(
-            &BuildManifest::parse("[runtime]\nprofile = \"minimal\"\n").unwrap(),
+            &BuildManifest::parse("[project]\nruntime = \"minimal\"\n").unwrap(),
             Path::new("/workspace"),
             Path::new("/workspace/build/dreamvm"),
         );
@@ -3635,7 +4150,7 @@ mod tests {
     #[test]
     fn generated_cargo_toml_is_not_tied_to_the_generators_checkout() {
         let toml = generate_cargo_toml(
-            &BuildManifest::parse("[runtime]\nprofile = \"minimal\"\n").unwrap(),
+            &BuildManifest::parse("[project]\nruntime = \"minimal\"\n").unwrap(),
             Path::new("/elsewhere/app"),
             Path::new("/elsewhere/app/build/dreamvm"),
         );
@@ -3644,8 +4159,8 @@ mod tests {
             "an ejected project must not retain the generator's source-checkout path"
         );
         assert!(
-            toml.contains(".dreamvm/source/dreamvm/crates/dreamvm-cli"),
-            "the CLI dependency must use the generated project's bundled source"
+            toml.contains(".dreamvm/source/dreamvm/crates/dreamvm-runner"),
+            "the runner dependency must use the generated project's bundled source"
         );
     }
 
@@ -3909,10 +4424,11 @@ mod tests {
             "developer-only test trees must not inflate the compilation bundle"
         );
 
-        let manifest = BuildManifest::parse(
-            "[runtime]\nprofile = \"otp\"\n[native]\ncrates = [{ name = \"local-native\", path = \"native/local-native\" }]\n",
+        let mut manifest = BuildManifest::parse(
+            "[project]\nruntime = \"otp\"\n[build]\nsnapshot = false\n[rust]\nmanifest = \"native/local-native/Cargo.toml\"\n",
         )
         .expect("local native manifest");
+        discover_rust_crates(&mut manifest, &original_app).expect("discover local-native");
         std::fs::write(
             generated.join("Cargo.toml"),
             generate_cargo_toml(&manifest, &original_app, &generated),
@@ -3995,7 +4511,7 @@ mod tests {
 
     #[test]
     fn generated_main_links_natives_and_stamps_build_info() {
-        let m = BuildManifest::parse(SAMPLE).unwrap();
+        let m = sample_manifest_with_natives();
         let runtime_archives = MaterializedRuntimeArchives {
             otp_sha256: Some("otp-sha".into()),
             elixir_sha256: Some("elixir-sha".into()),
@@ -4009,10 +4525,8 @@ mod tests {
             &[],
             None,
         );
-        // One link line per native crate, purely for its inventory registration.
         assert!(main.contains("use ex_tokenize_native as _;"));
         assert!(main.contains("use acme_hsm as _;"));
-        // The provenance stamp carries the hashes and the source labels.
         assert!(main.contains("manifest_sha256: \"aa11\".to_string()"));
         assert!(main.contains("lockfile_sha256: \"bb22\".to_string()"));
         assert!(main.contains("rust_target: \"x86_64-unknown-linux-gnu\".to_string()"));
@@ -4021,11 +4535,10 @@ mod tests {
         assert!(main.contains("applications: vec!["));
         assert!(main.contains("application_bundle_sha256: None"));
         assert!(main.contains(
-            "dreamvm_cli::NativeCrate { name: \"ex_tokenize_native\".to_string(), source: \"1.3.0\".to_string(), rustler_shim: false }"
+            "dreamvm_runner::NativeCrate { name: \"ex_tokenize_native\".to_string(), source: \"1.3.0\".to_string(), rustler_shim: false }"
         ));
-        // Delegation to the shared entry point closes the generated main.
         assert!(main.contains("RuntimeProfile::Elixir"));
-        assert!(main.contains("dreamvm_cli::run_with_bundle(bundle)"));
+        assert!(main.contains("dreamvm_runner::run_with_bundle(bundle)"));
         assert!(main.contains("runtime_profile: \"elixir\".to_string()"));
     }
 
@@ -4070,10 +4583,13 @@ mod tests {
             runtime: RuntimeSection {
                 profile: ManifestRuntimeProfile::Minimal,
                 snapshot: false,
+                snapshot_explicit: true,
             },
             applications: vec![application],
             beam_projects: Vec::new(),
             native: NativeSection::default(),
+            rust: ResolvedRustBuild::default(),
+            build: ResolvedBuildPolicy::default(),
         };
         let provenance = [dreamvm_resources::ApplicationBuildInfo {
             name: "probe".into(),
@@ -4109,6 +4625,7 @@ mod tests {
             runtime: RuntimeSection {
                 profile: ManifestRuntimeProfile::Minimal,
                 snapshot: false,
+                snapshot_explicit: true,
             },
             applications: vec![ApplicationSection {
                 name: "probe".to_string(),
@@ -4117,6 +4634,8 @@ mod tests {
             }],
             beam_projects: Vec::new(),
             native: NativeSection::default(),
+            rust: ResolvedRustBuild::default(),
+            build: ResolvedBuildPolicy::default(),
         };
 
         materialize_application_bundle(&manifest("1.0.0"), dir.path(), &generated).unwrap();
@@ -4159,10 +4678,13 @@ mod tests {
             runtime: RuntimeSection {
                 profile: ManifestRuntimeProfile::Minimal,
                 snapshot: false,
+                snapshot_explicit: true,
             },
             applications: Vec::new(),
             beam_projects: Vec::new(),
             native: NativeSection::default(),
+            rust: ResolvedRustBuild::default(),
+            build: ResolvedBuildPolicy::default(),
         };
         materialize_application_bundle(&empty, dir.path(), &generated).unwrap();
         assert!(!generated.join(".dreamvm/applications").exists());
@@ -4197,6 +4719,7 @@ mod tests {
             runtime: RuntimeSection {
                 profile: ManifestRuntimeProfile::Minimal,
                 snapshot: false,
+                snapshot_explicit: true,
             },
             applications: vec![ApplicationSection {
                 name: "probe".to_owned(),
@@ -4205,6 +4728,8 @@ mod tests {
             }],
             beam_projects: Vec::new(),
             native: NativeSection::default(),
+            rust: ResolvedRustBuild::default(),
+            build: ResolvedBuildPolicy::default(),
         };
         materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
 
@@ -4231,7 +4756,7 @@ mod tests {
         )
         .unwrap();
         let manifest = BuildManifest::parse(&format!(
-            "[runtime]\nprofile = \"otp\"\n[[applications]]\nname = \"app_a\"\nversion = \"1\"\npath = {:?}\n[[applications]]\nname = \"app_b\"\nversion = \"2\"\npath = {:?}\n",
+            "[project]\nruntime = \"otp\"\n[[project.applications]]\nname = \"app_a\"\nversion = \"1\"\npath = {:?}\n[[project.applications]]\nname = \"app_b\"\nversion = \"2\"\npath = {:?}\n",
             root.display().to_string(),
             root.display().to_string()
         ))
@@ -4264,7 +4789,7 @@ mod tests {
         std::fs::set_permissions(root.join("priv/worker"), permissions).unwrap();
 
         let manifest = BuildManifest::parse(&format!(
-            "[runtime]\nprofile = \"minimal\"\n[[applications]]\nname = \"probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
+            "[project]\nruntime = \"minimal\"\n[[project.applications]]\nname = \"probe\"\nversion = \"1.0.0\"\npath = {:?}\n",
             root.display().to_string()
         ))
         .unwrap();
@@ -4381,7 +4906,7 @@ mod tests {
             &std::collections::BTreeSet::from(["probe"]),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("use profile = \"elixir\""));
+        assert!(error.to_string().contains("use runtime = \"elixir\""));
     }
 
     #[test]
@@ -4406,15 +4931,16 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("missing_app"));
-        assert!(error.to_string().contains("only declared [[applications]]"));
+        assert!(
+            error
+                .to_string()
+                .contains("only declared [[project.applications]]")
+        );
     }
 
     #[test]
     fn generated_main_compiles_as_a_token_stream() {
-        // A cheap guard that the emitted source is at least syntactically valid
-        // Rust -- catches a stray brace / quote in the generator before the
-        // (unsandboxable) real cargo build would.
-        let m = BuildManifest::parse(SAMPLE).unwrap();
+        let m = sample_manifest_with_natives();
         let main = generate_main_rs(
             &m,
             "x86_64-unknown-linux-gnu",
@@ -4450,16 +4976,17 @@ mod tests {
         );
     }
 
-    /// The generated crate must resolve its CLI dependency from a clean Cargo
-    /// project before an assembled binary can be built.
+    /// The generated crate must resolve its `dreamvm-runner` dependency from a
+    /// clean Cargo project without pulling workstation `dreamvm-cli` crates.
     #[test]
     fn the_generated_crate_resolves_with_cargo() {
         let dir = cargo_test_tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("src")).expect("mkdir");
         materialize_runtime_source(dir.path()).expect("extract runtime source bundle");
 
-        // A manifest with NO native crates: the CLI dep alone is what broke.
-        let manifest = BuildManifest::parse("[runtime]\nprofile = \"minimal\"\n").unwrap();
+        let manifest =
+            BuildManifest::parse("[project]\nruntime = \"minimal\"\n[build]\nsnapshot = false\n")
+                .unwrap();
         std::fs::write(
             dir.path().join("Cargo.toml"),
             generate_cargo_toml(&manifest, dir.path(), dir.path()),
@@ -4479,9 +5006,6 @@ mod tests {
         )
         .expect("write main");
 
-        // Use the same bundled dependency seed and preserving resolver as
-        // production. Fresh resolution discards pins, including yanked versions
-        // that Cargo deliberately permits in an existing lockfile.
         let seed = std::fs::read(dir.path().join(".dreamvm/source/dreamvm/Cargo.lock"))
             .expect("materialized runtime carries its dependency lock");
         std::fs::write(dir.path().join("Cargo.lock"), &seed)
@@ -4501,29 +5025,26 @@ mod tests {
             &std::fs::read_to_string(dir.path().join("Cargo.lock")).expect("resolved lockfile"),
         )
         .expect("resolved lockfile is valid TOML");
+        let pkg_names: BTreeSet<&str> = resolved["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(pkg_names.contains("dreamvm-assembled"));
+        assert!(pkg_names.contains("dreamvm-runner"));
         assert!(
-            resolved["package"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|package| { package["name"].as_str() == Some("dreamvm-assembled") }),
-            "resolution must add the generated application to the bundled seed"
+            !pkg_names.contains("dreamvm-cli"),
+            "assembled binaries must not depend on dreamvm-cli"
         );
-        let seeded: toml::Value = toml::from_str(std::str::from_utf8(&seed).unwrap())
-            .expect("bundled lock is valid TOML");
-        let seeded_zip = seeded["package"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|package| package["name"].as_str() == Some("zip"))
-            .expect("bundled dependency graph includes ZIP support");
-        let resolved_zip = resolved["package"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|package| package["name"].as_str() == Some("zip"))
-            .expect("generated application retains ZIP support");
-        assert_eq!(resolved_zip, seeded_zip, "resolution preserves the ZIP pin");
+        assert!(
+            !pkg_names.contains("dreamvm-build"),
+            "assembled binaries must not depend on dreamvm-build"
+        );
+        assert!(
+            !pkg_names.contains("dreamvm-dev-reload"),
+            "assembled binaries must not depend on dreamvm-dev-reload"
+        );
     }
 
     #[test]
@@ -4571,7 +5092,7 @@ mod tests {
             "temp workspaces must share identical prepacked archive paths so embedded-bundles stays warm"
         );
 
-        let manifest = BuildManifest::parse("[runtime]\nprofile = \"elixir\"\n").unwrap();
+        let manifest = BuildManifest::parse("[project]\nruntime = \"elixir\"\n").unwrap();
         let prefix = format!("../sources/{first_hash}");
         let toml_a =
             generate_cargo_toml_with_source_prefix(&manifest, scratch.path(), ws_a.path(), &prefix);
@@ -4579,18 +5100,19 @@ mod tests {
             generate_cargo_toml_with_source_prefix(&manifest, scratch.path(), ws_b.path(), &prefix);
         assert_eq!(toml_a, toml_b);
         assert!(toml_a.contains(&format!(
-            "path = \"../sources/{first_hash}/dreamvm/crates/dreamvm-cli\""
+            "path = \"../sources/{first_hash}/dreamvm/crates/dreamvm-runner\""
         )));
     }
 
     #[test]
-    fn snapshot_manifest_and_cli_codegen_emits_boot_snapshot_module() {
+    fn snapshot_manifest_and_runner_codegen_emits_boot_snapshot_module() {
         let dir = cargo_test_tempdir().expect("tempdir");
         let generated = dir.path().join("generated");
         std::fs::create_dir_all(generated.join("src")).expect("create src");
 
         let manifest =
-            BuildManifest::parse("[runtime]\nprofile = \"minimal\"\nsnapshot = true\n").unwrap();
+            BuildManifest::parse("[project]\nruntime = \"minimal\"\n[build]\nsnapshot = true\n")
+                .unwrap();
         assert!(manifest.runtime.snapshot);
 
         let main = generate_main_rs(
@@ -4604,7 +5126,9 @@ mod tests {
         );
         assert!(main.contains("mod boot_snapshot;"));
         assert!(
-            main.contains("dreamvm_cli::run_with_snapshot(bundle, &boot_snapshot::BOOT_SNAPSHOT)")
+            main.contains(
+                "dreamvm_runner::run_with_snapshot(bundle, &boot_snapshot::BOOT_SNAPSHOT)"
+            )
         );
 
         materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
@@ -4612,6 +5136,7 @@ mod tests {
         let boot_rs = std::fs::read_to_string(generated.join("src/boot_snapshot.rs")).unwrap();
         assert!(boot_rs.contains("#![forbid(unsafe_code)]"));
         assert!(boot_rs.contains("pub static BOOT_SNAPSHOT"));
+        assert!(boot_rs.contains("use dreamvm_runner::__snapshot_rt::{"));
 
         snapshot::remove_stale_boot_snapshot_module(&generated).unwrap();
         assert!(!generated.join("src/boot_snapshot.rs").exists());

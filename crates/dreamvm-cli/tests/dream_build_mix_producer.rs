@@ -31,11 +31,11 @@ fn assembled_binary_runs_a_locked_mix_application_graph_without_build_inputs() {
     let project = workspace.join("source");
     support::copy_tree(&fixture_root(), &project, &[]);
     write_ambient_mix_state(&project);
-    let manifest = workspace.join("dream.build.toml");
+    let manifest = workspace.join("dream.toml");
     let output = workspace.join("dist/dreamvm");
     std::fs::write(
         &manifest,
-        "[runtime]\nprofile = \"elixir\"\n\n[[beam_projects]]\nkind = \"mix\"\nproject = \"source\"\n",
+        "[project]\nruntime = \"elixir\"\n\n[[project.beam_projects]]\nkind = \"mix\"\nproject = \"source\"\n\n[build]\nsnapshot = false\n",
     )
     .unwrap();
     let lock_before = std::fs::read(project.join("mix.lock")).unwrap();
