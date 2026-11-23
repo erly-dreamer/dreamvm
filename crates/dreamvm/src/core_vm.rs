@@ -4163,7 +4163,7 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
         assert!(status.success(), "erlc failed");
 
         let mut vm = CoreVm::new();
-        vm.load_file(&dir.path().join("bounded_vm_probe.beam"))
+        vm.load_file(dir.path().join("bounded_vm_probe.beam"))
             .expect("load bounded_vm_probe");
 
         let roomy = EntryBudget {
