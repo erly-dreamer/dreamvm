@@ -9889,9 +9889,9 @@ fn eval_system_info(
         "context_reductions" => RawWord::small(4000),
         "wordsize" => RawWord::small(8),
         "otp_release" => alloc_ascii_charlist_gc(env, "29"),
-        "version" => alloc_ascii_charlist_gc(env, "17.0.5"),
+        "version" => alloc_ascii_charlist_gc(env, "17.1.1"),
         "system_version" => {
-            alloc_ascii_charlist_gc(env, "Erlang/OTP 29 [erts-17.0.5] [64-bit] [smp:2:2]\n")
+            alloc_ascii_charlist_gc(env, "Erlang/OTP 29 [erts-17.1.1] [64-bit] [smp:2:2]\n")
         }
         "machine" => alloc_ascii_charlist_gc(env, "BEAM"),
         "nif_version" => alloc_ascii_charlist_gc(env, "2.18"),

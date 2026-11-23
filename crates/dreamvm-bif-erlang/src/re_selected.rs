@@ -390,7 +390,7 @@ mod oracle_tests {
     fn re_run_matches_c_beam_pcre2_oracle() {
         let oracle: Oracle = toml::from_str(include_str!("../tests/oracles/re_oracle.toml"))
             .expect("committed oracle parses");
-        assert_eq!(oracle.provenance.otp_version, "29.0.5");
+        assert_eq!(oracle.provenance.otp_version, "29.1.2");
         assert!(!oracle.entries.is_empty(), "re_oracle.toml has no entries");
         let total_entries = oracle.entries.len();
         let mut dispatched = 0usize;

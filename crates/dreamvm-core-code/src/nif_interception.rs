@@ -108,8 +108,8 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
-            provenance: "OTP 29.0.5",
-            version: "29.0.5",
+            provenance: "OTP 29.1.2",
+            version: "29.1.2",
         },
     },
     NifInterception {
@@ -120,8 +120,8 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
-            provenance: "OTP 29.0.5",
-            version: "29.0.5",
+            provenance: "OTP 29.1.2",
+            version: "29.1.2",
         },
     },
     NifInterception {
@@ -132,8 +132,8 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
-            provenance: "OTP 29.0.5",
-            version: "29.0.5",
+            provenance: "OTP 29.1.2",
+            version: "29.1.2",
         },
     },
     NifInterception {
@@ -144,8 +144,8 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
-            provenance: "OTP 29.0.5",
-            version: "29.0.5",
+            provenance: "OTP 29.1.2",
+            version: "29.1.2",
         },
     },
     NifInterception {
@@ -180,8 +180,8 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         functions: &[],
         fake_load: FakeLoad::Reload,
         verified_against: VerifiedAgainst {
-            provenance: "OTP 29.0.5",
-            version: "29.0.5",
+            provenance: "OTP 29.1.2",
+            version: "29.1.2",
         },
     },
     NifInterception {
@@ -192,8 +192,8 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
-            provenance: "OTP 29.0.5",
-            version: "29.0.5",
+            provenance: "OTP 29.1.2",
+            version: "29.1.2",
         },
     },
     NifInterception {
@@ -204,8 +204,8 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         functions: &[],
         fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
-            provenance: "OTP 29.0.5",
-            version: "29.0.5",
+            provenance: "OTP 29.1.2",
+            version: "29.1.2",
         },
     },
 ];
