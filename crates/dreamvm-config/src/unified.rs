@@ -1523,19 +1523,25 @@ impl UnifiedEnvOverrides {
             "1024..=134217727",
         )?;
 
+        let subst_from_lookup = |raw: &str| -> String {
+            substitute_env_vars_with(raw, |var_name| {
+                get(var_name).and_then(|v| v.into_string().ok())
+            })
+        };
+
         let release_dist = text("RELEASE_DISTRIBUTION")?;
         let node_name = if release_dist.as_deref() == Some("none") {
             Some((None, "RELEASE_DISTRIBUTION"))
         } else if let Some(n) = text("DREAM_NODE")? {
-            Some((Some(substitute_env_vars(&n)), "DREAM_NODE"))
+            Some((Some(subst_from_lookup(&n)), "DREAM_NODE"))
         } else {
-            text("RELEASE_NODE")?.map(|n| (Some(substitute_env_vars(&n)), "RELEASE_NODE"))
+            text("RELEASE_NODE")?.map(|n| (Some(subst_from_lookup(&n)), "RELEASE_NODE"))
         };
 
         let cookie = if let Some(c) = text("DREAM_COOKIE")? {
-            Some((substitute_env_vars(&c), "DREAM_COOKIE"))
+            Some((subst_from_lookup(&c), "DREAM_COOKIE"))
         } else {
-            text("RELEASE_COOKIE")?.map(|c| (substitute_env_vars(&c), "RELEASE_COOKIE"))
+            text("RELEASE_COOKIE")?.map(|c| (subst_from_lookup(&c), "RELEASE_COOKIE"))
         };
 
         let cookie_mode = if let Some(raw) = text("DREAM_COOKIE_MODE")? {
@@ -2130,6 +2136,31 @@ fn matching_target_layers(
     matched
 }
 
+fn substitute_env_vars_with(raw: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(dollar) = rest.find("${") {
+        out.push_str(&rest[..dollar]);
+        let after_open = &rest[dollar + 2..];
+        if let Some(close) = after_open.find('}') {
+            let var_name = &after_open[..close];
+            if let Some(val) = lookup(var_name) {
+                out.push_str(&val);
+            } else {
+                out.push_str("${");
+                out.push_str(var_name);
+                out.push('}');
+            }
+            rest = &after_open[close + 1..];
+        } else {
+            out.push_str("${");
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Resolve all 8 configuration rungs deterministically into [`ResolvedDreamConfig`].
 ///
 /// # Errors
@@ -2145,23 +2176,34 @@ pub fn resolve_unified(
         .or_else(|| inputs.env.profile.clone())
         .unwrap_or_else(|| inputs.subcommand.default_profile().to_owned());
 
-    let base_build_target = inputs.base_file.as_ref().and_then(|b| {
-        b.profiles
+    let allow_local = inputs.subcommand.allows_local_override() && !inputs.cli.locked;
+
+    let doc_build_target = |doc: &UnifiedDreamToml| -> Option<String> {
+        doc.profiles
             .get(&active_profile)
             .and_then(|p| p.build.target.clone())
-            .or_else(|| b.build.target.clone())
-    });
+            .or_else(|| doc.build.target.clone())
+    };
+    let file_build_target = inputs
+        .runtime_file
+        .as_ref()
+        .and_then(|(_, doc)| doc_build_target(doc))
+        .or_else(|| {
+            allow_local
+                .then_some(inputs.local_file.as_ref())
+                .flatten()
+                .and_then(doc_build_target)
+        })
+        .or_else(|| inputs.base_file.as_ref().and_then(doc_build_target));
 
     let active_target = inputs
         .cli
         .target
         .clone()
         .or_else(|| inputs.env.target.clone())
-        .or(base_build_target)
+        .or(file_build_target)
         .or_else(|| inputs.host_target.clone())
         .unwrap_or_else(|| host_target_triple().to_owned());
-
-    let allow_local = inputs.subcommand.allows_local_override() && !inputs.cli.locked;
 
     // Build ordered file layers from highest precedence (Rung 3) down to lowest (Rung 7):
     // 3. External runtime file: matching [targets] > active [profiles] > base tables
@@ -3682,5 +3724,90 @@ mod tests {
 
         let gitignore = std::fs::read_to_string(mix_dir.path().join(".gitignore")).unwrap();
         assert!(gitignore.contains("/dream.local.toml"));
+    }
+
+    #[test]
+    fn from_lookup_interpolates_vars_solely_through_caller_closure() {
+        let vars: BTreeMap<&str, &str> = BTreeMap::from([
+            ("DREAM_NODE", "edge@${POD_IP}"),
+            ("POD_IP", "10.42.0.9"),
+            ("DREAM_COOKIE", "ck-${CLUSTER_ENV}-${UNSET_VAR}"),
+            ("CLUSTER_ENV", "staging"),
+        ]);
+        let env = UnifiedEnvOverrides::from_lookup(|k| vars.get(k).map(OsString::from)).unwrap();
+        assert_eq!(
+            env.node_name,
+            Some((Some("edge@10.42.0.9".to_owned()), "DREAM_NODE"))
+        );
+        assert_eq!(
+            env.cookie,
+            Some(("ck-staging-${UNSET_VAR}".to_owned(), "DREAM_COOKIE"))
+        );
+    }
+
+    #[test]
+    fn active_target_honors_runtime_file_and_allowed_local_file_build_targets() {
+        let base = UnifiedDreamToml::parse(
+            r#"
+            [build]
+            target = "x86_64-unknown-linux-gnu"
+            [targets.linux-musl.rust]
+            build_tool = "zigbuild"
+            "#,
+        )
+        .unwrap();
+        let local = UnifiedDreamToml::parse(
+            r#"
+            [build]
+            target = "x86_64-unknown-linux-musl"
+            "#,
+        )
+        .unwrap();
+
+        // In `dev` / `run` (`allow_local == true`), `local_file` `build.target` selects `active_target`:
+        let dev_resolved = resolve_unified(&UnifiedResolveInputs {
+            subcommand: SubcommandKind::Dev,
+            base_file: Some(base.clone()),
+            local_file: Some(local.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(dev_resolved.active_target, "x86_64-unknown-linux-musl");
+        assert_eq!(
+            dev_resolved.effective.rust_build_tool,
+            RustBuildTool::Zigbuild
+        );
+
+        // In `build` (`allow_local == false`), `local_file` is ignored so `base_file` wins:
+        let build_resolved = resolve_unified(&UnifiedResolveInputs {
+            subcommand: SubcommandKind::Build,
+            base_file: Some(base.clone()),
+            local_file: Some(local.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(build_resolved.active_target, "x86_64-unknown-linux-gnu");
+        assert_eq!(
+            build_resolved.effective.rust_build_tool,
+            RustBuildTool::Cargo
+        );
+
+        // External `runtime_file` outranks both `local_file` and `base_file`:
+        let rt = UnifiedDreamToml::parse(
+            r#"
+            [profiles.dev.build]
+            target = "aarch64-apple-ios"
+            "#,
+        )
+        .unwrap();
+        let rt_resolved = resolve_unified(&UnifiedResolveInputs {
+            subcommand: SubcommandKind::Dev,
+            runtime_file: Some((PathBuf::from("/etc/dream/rt.toml"), rt)),
+            local_file: Some(local),
+            base_file: Some(base),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rt_resolved.active_target, "aarch64-apple-ios");
     }
 }

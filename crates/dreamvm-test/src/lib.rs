@@ -11,20 +11,13 @@
 //! Load a committed `.beam` fixture and call one of its exports:
 //!
 //! ```no_run
-//! use dreamvm_test::{OwnedTerm, Vm};
+//! use dreamvm_test::Vm;
 //!
 //! let mut vm = Vm::new();
 //! let beam = std::fs::read("tests/fixtures/calculator.beam")?;
 //! vm.load_beam(&beam)?;
-//! let result = vm.call(
-//!     "calculator",
-//!     "add",
-//!     &[
-//!         OwnedTerm::portable_small(20).unwrap(),
-//!         OwnedTerm::portable_small(22).unwrap(),
-//!     ],
-//! )?;
-//! assert_eq!(vm.decode::<i64>(&result)?, 42);
+//! let sum: i64 = vm.call_typed("calculator", "add", (20_i64, 22_i64))?;
+//! assert_eq!(sum, 42);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -566,10 +559,7 @@ impl Vm {
     ///
     /// [`TestVmError::BeamLoad`] when `bytes` is not a valid module.
     pub fn load_beam(&mut self, bytes: &[u8]) -> Result<(), TestVmError> {
-        let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
-        let loaded = dreamvm_core_code::beam_loader::load_beam_module(bytes, &atoms)
-            .map_err(|error| TestVmError::BeamLoad(format!("{error:?}")))?;
-        let name = atoms.resolve(loaded.name_atom).unwrap_or_default();
+        let name = validate_and_extract_beam_module_name(bytes)?;
         self.modules.push((name, bytes.to_vec()));
         Ok(())
     }
@@ -722,6 +712,58 @@ impl Vm {
                     other => TestVmError::Eval(other),
                 })
         })
+    }
+
+    /// Apply an exported `module:function` with typed [`CallArgs`] (such as
+    /// `()`, `(arg,)`, `(a, b)`, or `&[OwnedTerm]`) and decode its return value
+    /// directly as `R`.
+    ///
+    /// ```no_run
+    /// # use dreamvm_test::Vm;
+    /// let mut vm = Vm::new();
+    /// vm.load("tests/fixtures/calculator.beam")?;
+    /// let sum: i64 = vm.call_typed("calculator", "add", (20_i64, 22_i64))?;
+    /// assert_eq!(sum, 42);
+    /// # Ok::<(), dreamvm_test::TestVmError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::Encode`] if any argument fails validation,
+    /// [`TestVmError::Decode`] if the returned term does not match `R`, or any
+    /// runtime error from [`Vm::call`].
+    pub fn call_typed<Args, R>(
+        &self,
+        module: &str,
+        function: &str,
+        args: Args,
+    ) -> Result<R, TestVmError>
+    where
+        Args: CallArgs,
+        R: for<'a> Decode<'a>,
+    {
+        self.call_typed_with_timeout(module, function, args, DEFAULT_CALL_TIMEOUT)
+    }
+
+    /// [`Vm::call_typed`] with an explicit deadline.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::call_typed`].
+    pub fn call_typed_with_timeout<Args, R>(
+        &self,
+        module: &str,
+        function: &str,
+        args: Args,
+        timeout: Duration,
+    ) -> Result<R, TestVmError>
+    where
+        Args: CallArgs,
+        R: for<'a> Decode<'a>,
+    {
+        let encoded = args.into_owned_terms()?;
+        let out = self.call_with_timeout(module, function, &encoded, timeout)?;
+        self.decode(&out)
     }
 
     // -----------------------------------------------------------------------
@@ -916,6 +958,240 @@ impl Vm {
         let _ = runtime.stop_blocking();
         result
     }
+}
+
+/// Argument lists accepted by [`Vm::call_typed`] and [`LiveVm::call_typed`].
+///
+/// Implemented for `()` (0-arity), 1- through 12-element tuples of [`Encode`]
+/// values, and slices, arrays, or vectors of [`OwnedTerm`].
+pub trait CallArgs {
+    /// Encode this argument list into process-independent [`OwnedTerm`] values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError`] when an argument value fails validation (such as
+    /// a non-finite float).
+    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError>;
+}
+
+impl CallArgs for () {
+    #[inline]
+    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
+        Ok(Vec::new())
+    }
+}
+
+impl CallArgs for &[OwnedTerm] {
+    #[inline]
+    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
+        Ok(self.to_vec())
+    }
+}
+
+impl CallArgs for Vec<OwnedTerm> {
+    #[inline]
+    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
+        Ok(self)
+    }
+}
+
+impl CallArgs for &Vec<OwnedTerm> {
+    #[inline]
+    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
+        Ok(self.clone())
+    }
+}
+
+impl<const N: usize> CallArgs for [OwnedTerm; N] {
+    #[inline]
+    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
+        Ok(Vec::from(self))
+    }
+}
+
+impl<const N: usize> CallArgs for &[OwnedTerm; N] {
+    #[inline]
+    fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
+        Ok(self.to_vec())
+    }
+}
+
+macro_rules! impl_call_args_tuples {
+    ($(($cap:literal: $($idx:tt => $T:ident),+)),+ $(,)?) => {
+        $(
+            impl<$($T: Encode),+> CallArgs for ($($T,)+) {
+                fn into_owned_terms(self) -> Result<Vec<OwnedTerm>, EncodeError> {
+                    let mut out = Vec::with_capacity($cap);
+                    $(out.push(OwnedTerm::encode(&self.$idx)?);)+
+                    Ok(out)
+                }
+            }
+        )+
+    };
+}
+
+impl_call_args_tuples!(
+    (1: 0 => T0),
+    (2: 0 => T0, 1 => T1),
+    (3: 0 => T0, 1 => T1, 2 => T2),
+    (4: 0 => T0, 1 => T1, 2 => T2, 3 => T3),
+    (5: 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4),
+    (6: 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5),
+    (7: 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6),
+    (8: 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7),
+    (9: 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8),
+    (10: 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9),
+    (11: 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9, 10 => T10),
+    (12: 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9, 10 => T10, 11 => T11),
+);
+
+/// Validates the `.beam` executable container (`FOR1`/`BEAM`, `AtU8`, `Code`,
+/// `ExpT`, `ImpT`, `StrT`, and optional `LocT`) and extracts its module name
+/// without lowering bytecode or literals into a discarded `CodeModule` (`CoreVm`
+/// lowers each module once when the runtime boots).
+fn validate_and_extract_beam_module_name(bytes: &[u8]) -> Result<String, TestVmError> {
+    if bytes.starts_with(b"\x1f\x8b") {
+        static GZIP_ATOMS: OnceLock<dreamvm_core_word::AtomTable> = OnceLock::new();
+        let atoms = GZIP_ATOMS.get_or_init(dreamvm_core_word::AtomTable::with_bootstrap);
+        let loaded = dreamvm_core_code::beam_loader::load_beam_module(bytes, atoms)
+            .map_err(|error| TestVmError::BeamLoad(format!("{error:?}")))?;
+        return Ok(atoms.resolve(loaded.name_atom).unwrap_or_default());
+    }
+    let Some((hdr, after_hdr)) = bytes.split_first_chunk::<12>() else {
+        return Err(TestVmError::BeamLoad(
+            "truncated BEAM IFF header".to_owned(),
+        ));
+    };
+    if &hdr[0..4] != b"FOR1" || &hdr[8..12] != b"BEAM" {
+        return Err(TestVmError::BeamLoad("invalid FOR1/BEAM magic".to_owned()));
+    }
+    let form_size = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+    if form_size < 4 || form_size.saturating_add(8) > bytes.len() {
+        return Err(TestVmError::BeamLoad("truncated BEAM form body".to_owned()));
+    }
+    let chunks_body = &after_hdr[..form_size - 4];
+
+    let mut pos = 0usize;
+    let mut atu8: Option<&[u8]> = None;
+    let mut has_obsolete_atom = false;
+    let mut has_code = false;
+    let mut has_expt = false;
+    let mut has_impt = false;
+    let mut has_strt = false;
+
+    while pos < chunks_body.len() {
+        let Some((chdr, rest)) = chunks_body[pos..].split_first_chunk::<8>() else {
+            return Err(TestVmError::BeamLoad(
+                "truncated BEAM chunk header".to_owned(),
+            ));
+        };
+        let id = &chdr[0..4];
+        let clen = u32::from_be_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]) as usize;
+        let Some(payload) = rest.get(..clen) else {
+            return Err(TestVmError::BeamLoad(
+                "truncated BEAM chunk payload".to_owned(),
+            ));
+        };
+        match id {
+            b"AtU8" => atu8 = Some(payload),
+            b"Atom" => has_obsolete_atom = true,
+            b"Code" => {
+                if clen < 20 {
+                    return Err(TestVmError::BeamLoad("truncated Code chunk".to_owned()));
+                }
+                has_code = true;
+            }
+            b"ExpT" | b"ImpT" | b"LocT" => {
+                let Some((cnt_b, entries)) = payload.split_first_chunk::<4>() else {
+                    return Err(TestVmError::BeamLoad("truncated index table".to_owned()));
+                };
+                let cnt = u32::from_be_bytes(*cnt_b) as usize;
+                if cnt.checked_mul(12).is_none_or(|need| need > entries.len()) {
+                    return Err(TestVmError::BeamLoad("malformed index table".to_owned()));
+                }
+                if id == b"ExpT" {
+                    has_expt = true;
+                } else if id == b"ImpT" {
+                    has_impt = true;
+                }
+            }
+            b"StrT" => has_strt = true,
+            _ => {}
+        }
+        let aligned = (clen + 3) & !3;
+        pos = pos.saturating_add(8).saturating_add(aligned);
+    }
+
+    if atu8.is_none() && has_obsolete_atom {
+        return Err(TestVmError::BeamLoad("ObsoleteAtomTable".to_owned()));
+    }
+    let Some(atu8_bytes) = atu8 else {
+        return Err(TestVmError::BeamLoad("missing AtU8 chunk".to_owned()));
+    };
+    if !(has_code && has_expt && has_impt && has_strt) {
+        return Err(TestVmError::BeamLoad(
+            "missing mandatory BEAM chunk".to_owned(),
+        ));
+    }
+
+    let Some((cnt_bytes, mut cursor)) = atu8_bytes.split_first_chunk::<4>() else {
+        return Err(TestVmError::BeamLoad("truncated AtU8 count".to_owned()));
+    };
+    let signed_count = i32::from_be_bytes(*cnt_bytes);
+    let (atom_count, compact_lens) = if signed_count < 0 {
+        (signed_count.unsigned_abs() as usize, true)
+    } else {
+        (signed_count as usize, false)
+    };
+    if atom_count == 0 {
+        return Err(TestVmError::BeamLoad("missing module atom".to_owned()));
+    }
+
+    let mut module_name: Option<String> = None;
+    for idx in 0..atom_count {
+        let alen = if compact_lens {
+            let Some((&b0, rest)) = cursor.split_first() else {
+                return Err(TestVmError::BeamLoad(
+                    "truncated AtU8 compact length".to_owned(),
+                ));
+            };
+            cursor = rest;
+            if (b0 & 0x08) == 0 {
+                usize::from(b0 >> 4)
+            } else if (b0 & 0x10) == 0 {
+                let Some((&b1, rest2)) = cursor.split_first() else {
+                    return Err(TestVmError::BeamLoad(
+                        "truncated AtU8 extended length".to_owned(),
+                    ));
+                };
+                cursor = rest2;
+                ((usize::from(b0 >> 5)) << 8) | usize::from(b1)
+            } else {
+                return Err(TestVmError::BeamLoad(
+                    "unsupported AtU8 compact length".to_owned(),
+                ));
+            }
+        } else {
+            let Some((&len_b, rest)) = cursor.split_first() else {
+                return Err(TestVmError::BeamLoad("truncated AtU8 length".to_owned()));
+            };
+            cursor = rest;
+            usize::from(len_b)
+        };
+        let Some((name_bytes, rest)) = cursor.split_at_checked(alen) else {
+            return Err(TestVmError::BeamLoad("truncated AtU8 atom text".to_owned()));
+        };
+        cursor = rest;
+        let text = core::str::from_utf8(name_bytes)
+            .map_err(|_| TestVmError::BeamLoad("invalid UTF-8 in AtU8".to_owned()))?;
+        if idx == 0 {
+            if text.is_empty() {
+                return Err(TestVmError::BeamLoad("empty module atom".to_owned()));
+            }
+            module_name = Some(text.to_owned());
+        }
+    }
+    module_name.ok_or_else(|| TestVmError::BeamLoad("missing module atom".to_owned()))
 }
 
 #[derive(Hash, PartialEq, Eq)]

@@ -16,17 +16,13 @@ For a self-contained module, the smallest test loads committed bytecode and
 calls one exported function:
 
 ```rust
-use dreamvm_test::{OwnedTerm, Vm};
+use dreamvm_test::Vm;
 
 let mut vm = Vm::new();
 let beam = std::fs::read("tests/fixtures/math.beam")?;
 vm.load_beam(&beam)?;
-let result = vm.call(
-    "math",
-    "double",
-    &[OwnedTerm::portable_small(21).unwrap()],
-)?;
-assert_eq!(vm.decode::<i64>(&result)?, 42);
+let result: i64 = vm.call_typed("math", "double", (21_i64,))?;
+assert_eq!(result, 42);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -60,7 +56,12 @@ time.
 - `load_erl` compiles and loads a short Erlang module in memory.
 - `call` starts a fresh runtime with the configured modules, applies one
   exported function, and stops the runtime. Arguments and the result are
-  process-independent `OwnedTerm` values. It uses a 60 second deadline.
+  process-independent `OwnedTerm` values (constructible directly via `From`
+  from integers, booleans, `&str`, `String`, `Atom`, `Pid`, `Vec<T>`, `Option<T>`,
+  and tuples). It uses a 60 second deadline.
+- `call_typed` and `call_typed_with_timeout` accept ergonomic [`CallArgs`] (`()`,
+  1- to 12-element tuples of `Encode` values, or `OwnedTerm` slices) and decode
+  the result directly as `R: Decode` (also available on `LiveVm`).
 - `call_with_timeout` is `call` with an explicit deadline covering startup,
   execution, and the reply wait. The deadline is observed at scheduler slot
   boundaries; blocking native work or teardown may delay the return.

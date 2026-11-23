@@ -2718,6 +2718,23 @@ impl fmt::Debug for OwnedTerm {
     }
 }
 
+fn off_vm_atom_table() -> Arc<AtomTable> {
+    static SHARED_OFF_VM_ATOMS: OnceLock<std::sync::RwLock<Arc<AtomTable>>> = OnceLock::new();
+    let cell = SHARED_OFF_VM_ATOMS
+        .get_or_init(|| std::sync::RwLock::new(Arc::new(AtomTable::with_bootstrap())));
+    {
+        let guard = cell.read().unwrap_or_else(|e| e.into_inner());
+        if guard.len() <= 32_768 {
+            return Arc::clone(&guard);
+        }
+    }
+    let mut guard = cell.write().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 32_768 {
+        *guard = Arc::new(AtomTable::with_bootstrap());
+    }
+    Arc::clone(&guard)
+}
+
 impl OwnedTerm {
     /// Construct an [`OwnedTerm`] from a VM-produced [`DetachedTermSlab`] and its owning VM tables.
     #[must_use]
@@ -2754,7 +2771,7 @@ impl OwnedTerm {
     ///
     /// Returns [`CoreEncodeError`] if `value` fails validation (such as a non-finite float).
     pub fn encode<T: BeamEncode>(value: &T) -> Result<Self, CoreEncodeError> {
-        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let atoms = off_vm_atom_table();
         let slab = encode_to_detached_slab(value, Arc::clone(&atoms), None)?;
         let root_atom_cache = slab
             .root
@@ -2958,6 +2975,132 @@ impl OwnedTerm {
         })
     }
 }
+
+macro_rules! impl_owned_term_from_infallible {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl From<$ty> for OwnedTerm {
+                #[inline]
+                fn from(value: $ty) -> Self {
+                    Self::encode(&value).expect("infallible scalar/identity encoding into OwnedTerm")
+                }
+            }
+        )+
+    };
+}
+
+impl_owned_term_from_infallible!(
+    bool,
+    i8,
+    i16,
+    i32,
+    i64,
+    isize,
+    i128,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    u128,
+    BigInt,
+    String,
+    Bytes,
+    ByteList,
+    ErlyPid,
+    ErlyPort,
+    ErlyRef,
+    (),
+);
+
+impl From<Atom> for OwnedTerm {
+    #[inline]
+    fn from(atom: Atom) -> Self {
+        Self::from_atom(atom)
+    }
+}
+
+impl From<&Atom> for OwnedTerm {
+    #[inline]
+    fn from(atom: &Atom) -> Self {
+        Self::from_atom(atom.clone())
+    }
+}
+
+impl From<&str> for OwnedTerm {
+    #[inline]
+    fn from(value: &str) -> Self {
+        Self::encode(&value).expect("UTF-8 string encoding into OwnedTerm is infallible")
+    }
+}
+
+impl From<&String> for OwnedTerm {
+    #[inline]
+    fn from(value: &String) -> Self {
+        Self::from(value.as_str())
+    }
+}
+
+impl From<std::borrow::Cow<'_, str>> for OwnedTerm {
+    #[inline]
+    fn from(value: std::borrow::Cow<'_, str>) -> Self {
+        Self::from(value.as_ref())
+    }
+}
+
+impl From<&[u8]> for OwnedTerm {
+    #[inline]
+    fn from(value: &[u8]) -> Self {
+        Self::encode(&value).expect("byte slice encoding into OwnedTerm is infallible")
+    }
+}
+
+impl<T> From<Vec<T>> for OwnedTerm
+where
+    OwnedTerm: From<T>,
+{
+    fn from(values: Vec<T>) -> Self {
+        let items: Vec<OwnedTerm> = values.into_iter().map(Self::from).collect();
+        Self::encode(&items).expect("OwnedTerm list encoding is infallible")
+    }
+}
+
+impl<T> From<Option<T>> for OwnedTerm
+where
+    OwnedTerm: From<T>,
+{
+    fn from(value: Option<T>) -> Self {
+        let mapped: Option<OwnedTerm> = value.map(Self::from);
+        Self::encode(&mapped).expect("OwnedTerm option encoding is infallible")
+    }
+}
+
+macro_rules! impl_owned_term_from_tuples {
+    ($(($($idx:tt => $T:ident),+)),+ $(,)?) => {
+        $(
+            impl<$($T),+> From<($($T,)+)> for OwnedTerm
+            where
+                $(OwnedTerm: From<$T>),+
+            {
+                fn from(value: ($($T,)+)) -> Self {
+                    let converted = ($(Self::from(value.$idx),)+);
+                    Self::encode(&converted).expect("OwnedTerm tuple encoding is infallible")
+                }
+            }
+        )+
+    };
+}
+
+impl_owned_term_from_tuples!(
+    (0 => T0),
+    (0 => T0, 1 => T1),
+    (0 => T0, 1 => T1, 2 => T2),
+    (0 => T0, 1 => T1, 2 => T2, 3 => T3),
+    (0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4),
+    (0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5),
+    (0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6),
+    (0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7),
+);
 
 /// Rewrites a copied term's atoms and node references for the tables it moves to.
 trait TermRemap {

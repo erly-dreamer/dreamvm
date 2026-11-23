@@ -387,6 +387,56 @@ impl LiveVm {
         Ok(self.node.load_beam_bytes(bytes)?)
     }
 
+    /// Apply an exported `module:function` on the persistent VM with typed
+    /// [`crate::CallArgs`] and decode the return value as `R`.
+    ///
+    /// Uses the default 60 second deadline; see [`LiveVm::call_typed_with_timeout`]
+    /// for an explicit timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::Encode`], [`TestVmError::Decode`],
+    /// [`TestVmError::CallTimeout`], or [`TestVmError::Eval`].
+    pub fn call_typed<Args, R>(
+        &self,
+        module: &str,
+        function: &str,
+        args: Args,
+    ) -> Result<R, TestVmError>
+    where
+        Args: crate::CallArgs,
+        R: for<'a> Decode<'a>,
+    {
+        self.call_typed_with_timeout(module, function, args, crate::DEFAULT_CALL_TIMEOUT)
+    }
+
+    /// [`LiveVm::call_typed`] with an explicit deadline.
+    ///
+    /// # Errors
+    ///
+    /// As [`LiveVm::call_typed`].
+    pub fn call_typed_with_timeout<Args, R>(
+        &self,
+        module: &str,
+        function: &str,
+        args: Args,
+        timeout: Duration,
+    ) -> Result<R, TestVmError>
+    where
+        Args: crate::CallArgs,
+        R: for<'a> Decode<'a>,
+    {
+        let encoded = args.into_owned_terms()?;
+        let out = self
+            .node
+            .eval_blocking::<OwnedTerm, OwnedTerm>(module, function, &encoded, timeout)
+            .map_err(|error| match error {
+                dreamvm_host_runtime::EvalError::Timeout => TestVmError::CallTimeout { timeout },
+                other => TestVmError::Eval(other),
+            })?;
+        Ok(out.decode()?)
+    }
+
     /// Compile inline Erlang module source inside this VM without loading it.
     ///
     /// When this VM was started with an OTP code path, successful compilations

@@ -199,3 +199,64 @@ fn otp_discovery_finds_applications_without_versioned_paths() {
             if app == "dreamvm_missing_otp_application" && error_root == root
     ));
 }
+
+#[test]
+fn call_typed_and_owned_term_from_conversions_round_trip_ergonomically() {
+    let mut vm = Vm::new();
+    vm.load_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
+        .expect("factorial.beam must load");
+    vm.load_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
+        .expect("arith.beam must load");
+    vm.load_beam(dreamvm_test_fixtures::fixture_bytes("nif_convert_fixture"))
+        .expect("nif_convert_fixture.beam must load");
+
+    // 0-arity `()`, 1-tuple `(i64,)`, and 2-tuple `(i64, i64)`:
+    let pairs: Vec<(i64, String)> = vm
+        .call_typed("nif_convert_fixture", "pairs", ())
+        .expect("0-arity call_typed");
+    assert_eq!(pairs.len(), 3);
+    assert_eq!(pairs[0], (1, "one".to_owned()));
+
+    let fact10: i64 = vm
+        .call_typed("factorial", "fact", (10_i64,))
+        .expect("1-tuple call_typed");
+    assert_eq!(fact10, 3_628_800);
+
+    let sum: i64 = vm
+        .call_typed("arith", "add", (20_i32, 22_i64))
+        .expect("2-tuple heterogeneous call_typed");
+    assert_eq!(sum, 42);
+
+    // Ergonomic `OwnedTerm::from(...)` impls (`i64`, `&str`, `String`, `bool`, `Vec<T>`, tuples):
+    let echoed_str: String = vm
+        .call_typed("nif_convert_fixture", "echo", (OwnedTerm::from("hello"),))
+        .expect("echo &str OwnedTerm");
+    assert_eq!(echoed_str, "hello");
+
+    let echoed_owned = vm
+        .call(
+            "nif_convert_fixture",
+            "echo",
+            &[OwnedTerm::from(vec![10_i64, 20, 30])],
+        )
+        .expect("echo Vec<i64> OwnedTerm");
+    assert_eq!(
+        vm.decode::<Vec<i64>>(&echoed_owned).unwrap(),
+        vec![10, 20, 30]
+    );
+
+    let bool_term = OwnedTerm::from(true);
+    assert!(bool_term.decode::<bool>().unwrap());
+
+    let tup_term = OwnedTerm::from(("tag", 99_i64, false));
+    assert_eq!(
+        tup_term.decode::<(String, i64, bool)>().unwrap(),
+        ("tag".to_owned(), 99, false)
+    );
+
+    // Rejects malformed `.beam` bytes at `load_beam` time with `TestVmError::BeamLoad`:
+    assert!(matches!(
+        vm.load_beam(b"not a valid beam container"),
+        Err(TestVmError::BeamLoad(_))
+    ));
+}

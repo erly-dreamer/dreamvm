@@ -6,7 +6,7 @@
 //! arguments on DREAM and on the pinned canonical C BEAM in parallelizable,
 //! millisecond-latency loopback IPC calls.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use dreamvm_core_heap::etf_wire::{
@@ -360,10 +360,56 @@ fn decode_oracle_outcome(raw: OtpOracleOutcome) -> Result<OracleCallOutcome, Tes
     }
 }
 
+struct OracleTables {
+    atoms: Arc<AtomTable>,
+    nodes: Arc<NodeIdentityTable>,
+    local_node: Atom,
+    local_id: VmIdentity,
+}
+
+impl OracleTables {
+    fn fresh() -> Self {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let nodes = Arc::new(NodeIdentityTable::new());
+        let local_node = Atom::known("nonode@nohost");
+        let local_id = VmIdentity::new(&atoms, local_node.as_str(), 0);
+        Self {
+            atoms,
+            nodes,
+            local_node,
+            local_id,
+        }
+    }
+
+    fn shared() -> (Arc<AtomTable>, Arc<NodeIdentityTable>, Atom, VmIdentity) {
+        static CACHE: OnceLock<RwLock<OracleTables>> = OnceLock::new();
+        let lock = CACHE.get_or_init(|| RwLock::new(Self::fresh()));
+        {
+            let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+            if guard.atoms.len() <= 32_768 {
+                return (
+                    Arc::clone(&guard.atoms),
+                    Arc::clone(&guard.nodes),
+                    guard.local_node.clone(),
+                    guard.local_id.clone(),
+                );
+            }
+        }
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        if guard.atoms.len() > 32_768 {
+            *guard = Self::fresh();
+        }
+        (
+            Arc::clone(&guard.atoms),
+            Arc::clone(&guard.nodes),
+            guard.local_node.clone(),
+            guard.local_id.clone(),
+        )
+    }
+}
+
 fn owned_term_to_etf(term: &OwnedTerm) -> Result<Vec<u8>, TestVmError> {
-    let atoms = Arc::new(AtomTable::with_bootstrap());
-    let nodes = NodeIdentityTable::new();
-    let local_node = Atom::known("nonode@nohost");
+    let (atoms, nodes, local_node, local) = OracleTables::shared();
     let slab = encode_to_detached_slab_with_node(
         term,
         Arc::clone(&atoms),
@@ -372,7 +418,6 @@ fn owned_term_to_etf(term: &OwnedTerm) -> Result<Vec<u8>, TestVmError> {
         &local_node,
         0,
     )?;
-    let local = VmIdentity::new(&atoms, local_node.as_str(), 0);
     slab.with_turn_read(&[], |read, root| {
         encode_etf_v131(
             read,
@@ -394,10 +439,7 @@ fn owned_term_to_etf(term: &OwnedTerm) -> Result<Vec<u8>, TestVmError> {
 }
 
 fn etf_to_owned_term(bytes: &[u8]) -> Result<OwnedTerm, TestVmError> {
-    let atoms = Arc::new(AtomTable::with_bootstrap());
-    let nodes = Arc::new(NodeIdentityTable::new());
-    let local_node = Atom::known("nonode@nohost");
-    let local = VmIdentity::new(&atoms, local_node.as_str(), 0);
+    let (atoms, nodes, local_node, local) = OracleTables::shared();
     let (slab, _consumed) = decode_etf_v131_to_detached(
         bytes,
         &atoms,
