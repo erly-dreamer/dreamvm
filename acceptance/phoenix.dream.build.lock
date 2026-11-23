@@ -1047,6 +1047,7 @@ dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-resources",
  "erly-symbols",
  "inventory",
  "libc",
