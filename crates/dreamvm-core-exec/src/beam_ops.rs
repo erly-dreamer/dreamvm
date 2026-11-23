@@ -768,18 +768,26 @@ fn eval_heap_bigint_op(
                 env.saved_words.push(val);
                 gc_turn_roots(env, Some(&ov), 0);
                 val = env.saved_words.pop().unwrap_or(val);
+                if crate::interp::take_isolate_quota_refusal(env) {
+                    let _ = val;
+                    gc_turn_roots_full(env, 0, true);
+                    let _ = crate::interp::take_isolate_quota_refusal(env);
+                    return Err(sys_lim);
+                }
             }
             Ok(val)
         }
         Err(HeapErr::SystemLimit) => {
             if let Some(ov) = overflow {
                 gc_turn_roots(env, Some(&ov), 0);
+                let _ = crate::interp::take_isolate_quota_refusal(env);
             }
             Err(sys_lim)
         }
         Err(_) => {
             if let Some(ov) = overflow {
                 gc_turn_roots(env, Some(&ov), 0);
+                let _ = crate::interp::take_isolate_quota_refusal(env);
             }
             Err(bad_atom)
         }
@@ -2374,9 +2382,43 @@ fn eval_erlang_op_bif(
             let base = env.saved_words.len();
             env.saved_words.push(a1);
             env.saved_words.extend_from_slice(&heads);
-            let need = heads.len() * 2;
-            if need > 0 && env.heap.young_top + need > env.heap.young.len() {
+            let need = heads.len().saturating_mul(2);
+            if need > 0 && env.heap.young_top.saturating_add(need) > env.heap.young.len() {
+                if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                    let extra_bytes = env
+                        .heap
+                        .young_top
+                        .saturating_add(need)
+                        .saturating_sub(env.heap.young.len())
+                        .saturating_mul(8);
+                    let fits = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                        acct.would_fit_total_bytes(extra_bytes)
+                    })
+                    .unwrap_or(true);
+                    if !fits {
+                        gc_turn_roots_full(env, 0, true);
+                        let _ = crate::interp::take_isolate_quota_refusal(env);
+                        let extra_after = env
+                            .heap
+                            .young_top
+                            .saturating_add(need)
+                            .saturating_sub(env.heap.young.len())
+                            .saturating_mul(8);
+                        let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                            acct.check_total_bytes(extra_after)
+                        })
+                        .unwrap_or(true);
+                        if !ok {
+                            env.saved_words.truncate(base);
+                            return Err(system_limit_atom(env));
+                        }
+                    }
+                }
                 gc_turn_roots(env, None, need);
+                if crate::interp::take_isolate_quota_refusal(env) {
+                    env.saved_words.truncate(base);
+                    return Err(system_limit_atom(env));
+                }
             }
             let mut acc = env.saved_words[base];
             for i in (0..heads.len()).rev() {
@@ -2400,9 +2442,43 @@ fn eval_erlang_op_bif(
             }
             let base = env.saved_words.len();
             env.saved_words.extend_from_slice(&lhs);
-            let need = lhs.len() * 2;
-            if need > 0 && env.heap.young_top + need > env.heap.young.len() {
+            let need = lhs.len().saturating_mul(2);
+            if need > 0 && env.heap.young_top.saturating_add(need) > env.heap.young.len() {
+                if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                    let extra_bytes = env
+                        .heap
+                        .young_top
+                        .saturating_add(need)
+                        .saturating_sub(env.heap.young.len())
+                        .saturating_mul(8);
+                    let fits = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                        acct.would_fit_total_bytes(extra_bytes)
+                    })
+                    .unwrap_or(true);
+                    if !fits {
+                        gc_turn_roots_full(env, 0, true);
+                        let _ = crate::interp::take_isolate_quota_refusal(env);
+                        let extra_after = env
+                            .heap
+                            .young_top
+                            .saturating_add(need)
+                            .saturating_sub(env.heap.young.len())
+                            .saturating_mul(8);
+                        let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                            acct.check_total_bytes(extra_after)
+                        })
+                        .unwrap_or(true);
+                        if !ok {
+                            env.saved_words.truncate(base);
+                            return Err(system_limit_atom(env));
+                        }
+                    }
+                }
                 gc_turn_roots(env, None, need);
+                if crate::interp::take_isolate_quota_refusal(env) {
+                    env.saved_words.truncate(base);
+                    return Err(system_limit_atom(env));
+                }
             }
             let mut acc = RawWord::nil();
             for i in (0..lhs.len()).rev() {
@@ -2600,6 +2676,26 @@ fn eval_bit_size(heap: &RegionOwner, bin: RawWord) -> Option<RawWord> {
 /// innermost active `CatchFrame` (`Ok(handler_pc)`) or terminating the actor turn with
 /// `Err(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION))`.
 pub fn raise_or_unwind(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    class_atom: u32,
+    reason: RawWord,
+    existing_trace: Option<RawWord>,
+) -> Result<usize, TurnOutcome> {
+    if dreamvm_core_heap::quota::has_active_isolate_quota()
+        && !dreamvm_core_heap::quota::is_in_provisional_quota_check()
+    {
+        let (out, _, _) = dreamvm_core_heap::quota::with_provisional_quota_check(|| {
+            raise_or_unwind_inner(env, pc, reds, class_atom, reason, existing_trace)
+        });
+        let _ = crate::interp::take_isolate_quota_refusal(env);
+        return out;
+    }
+    raise_or_unwind_inner(env, pc, reds, class_atom, reason, existing_trace)
+}
+
+fn raise_or_unwind_inner(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
     reds: u32,
@@ -2805,6 +2901,25 @@ pub fn raise_bif_error_with_info(
     err_mod_name: Option<&str>,
     cause: Option<&str>,
 ) -> Result<usize, TurnOutcome> {
+    if dreamvm_core_heap::quota::has_active_isolate_quota()
+        && !dreamvm_core_heap::quota::is_in_provisional_quota_check()
+    {
+        let (out, _, _) = dreamvm_core_heap::quota::with_provisional_quota_check(|| {
+            raise_bif_error_frames(
+                env,
+                pc,
+                reds,
+                reason,
+                (mod_atom, fun_atom),
+                args_slice,
+                err_mod_name,
+                cause,
+                false,
+            )
+        });
+        let _ = crate::interp::take_isolate_quota_refusal(env);
+        return out;
+    }
     raise_bif_error_frames(
         env,
         pc,
@@ -8924,6 +9039,9 @@ pub fn exec_native_record(
                     }
                 }
                 let rec_w = alloc_native_rec_gc(env, def_m, def_n, is_exp, keys_w, &vals);
+                if crate::interp::has_isolate_quota_refusal(env) {
+                    return crate::interp::handle_isolate_quota_refusal(env, pc, reds);
+                }
                 write_reg16(env.regs, env.saved_words, dst_reg, rec_w);
                 Ok(pc + 1)
             } else {
@@ -8979,6 +9097,9 @@ pub fn exec_native_record(
                     vals[pos] = uv;
                 }
                 let rec_w = alloc_native_rec_gc(env, rec_m, rec_n, is_exp, keys_w, &vals);
+                if crate::interp::has_isolate_quota_refusal(env) {
+                    return crate::interp::handle_isolate_quota_refusal(env, pc, reds);
+                }
                 write_reg16(env.regs, env.saved_words, dst_reg, rec_w);
                 Ok(pc + 1)
             }

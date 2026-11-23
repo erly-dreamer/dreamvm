@@ -1583,14 +1583,23 @@ pub extern "C" fn rt_call_bif_site(
         };
         match eval_bif_site_with_kernel(env, &site, kctx) {
             Ok(val) => {
-                if exceeds_max_heap_kill(env) {
+                if dreamvm_core_exec::interp::has_isolate_quota_refusal(env) {
+                    let reds = *env.reductions_left;
+                    Err(dreamvm_core_exec::interp::handle_isolate_quota_refusal(
+                        env, pc, reds,
+                    ))
+                } else if exceeds_max_heap_kill(env) {
                     Err(Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED)))
                 } else {
                     Ok(val)
                 }
             }
             Err(reason_word) => {
-                if site.fail_pc != NO_FAIL_PC {
+                if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = 0;
+                    Err(Err(TurnOutcome::YIELD))
+                } else if site.fail_pc != NO_FAIL_PC {
                     Err(Ok(usize::MAX))
                 } else {
                     let reds = *env.reductions_left;
@@ -1636,6 +1645,11 @@ pub extern "C" fn rt_body_binop(
         match eval_body_binop(env, code, lhs, rhs) {
             Ok(val) => Ok(val),
             Err(reason_atom) => {
+                if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = 0;
+                    return Err(Err(TurnOutcome::YIELD));
+                }
                 let reds = *env.reductions_left;
                 Err(raise_arith_op_error(
                     env,
@@ -1675,6 +1689,11 @@ pub extern "C" fn rt_body_unop(
         match eval_body_unop(env, code, arg) {
             Ok(val) => Ok(val),
             Err(reason_atom) => {
+                if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = 0;
+                    return Err(Err(TurnOutcome::YIELD));
+                }
                 let reds = *env.reductions_left;
                 Err(raise_arith_op_error(
                     env,
@@ -1860,6 +1879,9 @@ pub extern "C" fn rt_exec_complex(
                     elems.push(read_op16(env.regs, env.saved_words, env.module, op));
                 }
                 let tup = alloc_tuple_gc(env, &elems);
+                if dreamvm_core_exec::interp::has_isolate_quota_refusal(env) {
+                    return dreamvm_core_exec::interp::handle_isolate_quota_refusal(env, pc, reds);
+                }
                 write_reg16(env.regs, env.saved_words, dst, tup);
                 Ok(pc + 1)
             }
@@ -1893,12 +1915,18 @@ pub extern "C" fn rt_exec_complex(
                     }
                 }
                 let updated = alloc_tuple_gc(env, &elems);
+                if dreamvm_core_exec::interp::has_isolate_quota_refusal(env) {
+                    return dreamvm_core_exec::interp::handle_isolate_quota_refusal(env, pc, reds);
+                }
                 write_reg16(env.regs, env.saved_words, dst, updated);
                 Ok(pc + 1)
             }
             x if x == Opcode::BMakeFun3 as u8 => {
                 if !exec_make_fun3(env, insn.reg_a16(), insn.imm_u32() as usize) {
                     return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+                }
+                if dreamvm_core_exec::interp::has_isolate_quota_refusal(env) {
+                    return dreamvm_core_exec::interp::handle_isolate_quota_refusal(env, pc, reds);
                 }
                 Ok(pc + 1)
             }
@@ -2077,6 +2105,9 @@ pub extern "C" fn rt_exec_complex(
                 let src_fr = (insn.b16() as usize) & (NUM_F_REGS - 1);
                 let val = env.fregs[src_fr];
                 let boxed = alloc_float_gc(env, val);
+                if dreamvm_core_exec::interp::has_isolate_quota_refusal(env) {
+                    return dreamvm_core_exec::interp::handle_isolate_quota_refusal(env, pc, reds);
+                }
                 write_reg16(env.regs, env.saved_words, insn.reg_a16(), boxed);
                 Ok(pc + 1)
             }

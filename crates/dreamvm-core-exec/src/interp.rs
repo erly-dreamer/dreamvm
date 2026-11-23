@@ -588,6 +588,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                         env.regs[dst] = updated_raw;
                         if let Some(ov) = overflow {
                             gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
+                            if has_isolate_quota_refusal(env) {
+                                match handle_isolate_quota_refusal(env, pc, reds) {
+                                    Ok(next_pc) => {
+                                        pc = next_pc;
+                                        continue;
+                                    }
+                                    Err(out) => return out,
+                                }
+                            }
                         }
                         pc += 1;
                     }
@@ -620,6 +629,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                         env.regs[dst] = val_raw;
                         if let Some(ov) = overflow {
                             gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
+                            if has_isolate_quota_refusal(env) {
+                                match handle_isolate_quota_refusal(env, pc, reds) {
+                                    Ok(next_pc) => {
+                                        pc = next_pc;
+                                        continue;
+                                    }
+                                    Err(out) => return out,
+                                }
+                            }
                         }
                         pc += 1;
                     }
@@ -654,6 +672,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                         env.regs[dst] = val_raw;
                         if let Some(ov) = overflow {
                             gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
+                            if has_isolate_quota_refusal(env) {
+                                match handle_isolate_quota_refusal(env, pc, reds) {
+                                    Ok(next_pc) => {
+                                        pc = next_pc;
+                                        continue;
+                                    }
+                                    Err(out) => return out,
+                                }
+                            }
                         }
                         pc += 1;
                     }
@@ -690,6 +717,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                         env.regs[dst] = val_raw;
                         if let Some(ov) = overflow {
                             gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
+                            if has_isolate_quota_refusal(env) {
+                                match handle_isolate_quota_refusal(env, pc, reds) {
+                                    Ok(next_pc) => {
+                                        pc = next_pc;
+                                        continue;
+                                    }
+                                    Err(out) => return out,
+                                }
+                            }
                         }
                         pc += 1;
                     }
@@ -777,6 +813,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                         env.regs[dst] = mctx_raw;
                         if let Some(ov) = overflow {
                             gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
+                            if has_isolate_quota_refusal(env) {
+                                match handle_isolate_quota_refusal(env, pc, reds) {
+                                    Ok(next_pc) => {
+                                        pc = next_pc;
+                                        continue;
+                                    }
+                                    Err(out) => return out,
+                                }
+                            }
                         }
                         pc += 1;
                     }
@@ -798,6 +843,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                         env.regs[dst] = val;
                         if let Some(ov) = overflow {
                             gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
+                            if has_isolate_quota_refusal(env) {
+                                match handle_isolate_quota_refusal(env, pc, reds) {
+                                    Ok(next_pc) => {
+                                        pc = next_pc;
+                                        continue;
+                                    }
+                                    Err(out) => return out,
+                                }
+                            }
                         }
                         pc += 1;
                     }
@@ -819,6 +873,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                         env.regs[dst] = val;
                         if let Some(ov) = overflow {
                             gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
+                            if has_isolate_quota_refusal(env) {
+                                match handle_isolate_quota_refusal(env, pc, reds) {
+                                    Ok(next_pc) => {
+                                        pc = next_pc;
+                                        continue;
+                                    }
+                                    Err(out) => return out,
+                                }
+                            }
                         }
                         pc += 1;
                     }
@@ -840,6 +903,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                         env.regs[dst] = val;
                         if let Some(ov) = overflow {
                             gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
+                            if has_isolate_quota_refusal(env) {
+                                match handle_isolate_quota_refusal(env, pc, reds) {
+                                    Ok(next_pc) => {
+                                        pc = next_pc;
+                                        continue;
+                                    }
+                                    Err(out) => return out,
+                                }
+                            }
                         }
                         pc += 1;
                     }
@@ -868,6 +940,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                         env.regs[dst] = sub_raw;
                         if let Some(ov) = overflow {
                             gc_turn_roots_billed(env, Some(&ov), 0, &mut reds);
+                            if has_isolate_quota_refusal(env) {
+                                match handle_isolate_quota_refusal(env, pc, reds) {
+                                    Ok(next_pc) => {
+                                        pc = next_pc;
+                                        continue;
+                                    }
+                                    Err(out) => return out,
+                                }
+                            }
                         }
                         pc += 1;
                     }
@@ -1657,6 +1738,11 @@ pub fn run_turn_with_kernel_osr_tracked(
                         pc += 1;
                     }
                     Err(reason_atom) => {
+                        if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                            *env.pc = pc as u32;
+                            *env.reductions_left = 0;
+                            return TurnOutcome::YIELD;
+                        }
                         match raise_arith_op_error(env, pc, reds, code, &[lhs, rhs], reason_atom) {
                             Ok(next_pc) => pc = next_pc,
                             Err(out) => return out,
@@ -1678,6 +1764,11 @@ pub fn run_turn_with_kernel_osr_tracked(
                         pc += 1;
                     }
                     Err(reason_atom) => {
+                        if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                            *env.pc = pc as u32;
+                            *env.reductions_left = 0;
+                            return TurnOutcome::YIELD;
+                        }
                         match raise_arith_op_error(env, pc, reds, code, &[arg], reason_atom) {
                             Ok(next_pc) => pc = next_pc,
                             Err(out) => return out,
@@ -2585,7 +2676,9 @@ fn gc_turn_roots_impl(
             .as_ref()
             .is_some_and(|cold| cold.gc_delayed)
     {
-        if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        if dreamvm_core_heap::quota::has_active_isolate_quota()
+            && !dreamvm_core_heap::quota::is_in_provisional_quota_check()
+        {
             let need_bytes = min_free_after.saturating_mul(8);
             let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
                 acct.check_total_bytes(need_bytes)
@@ -2593,7 +2686,6 @@ fn gc_turn_roots_impl(
             .unwrap_or(true);
             if !ok {
                 crate::beam_ops::ensure_cold_state(env.cold_suspended).isolate_quota_refused = true;
-                return 0;
             }
         }
         env.heap.grow_young(min_free_after);
@@ -2818,7 +2910,18 @@ fn gc_turn_roots_impl(
             })
             .unwrap_or(false);
             if refused {
-                crate::beam_ops::ensure_cold_state(env.cold_suspended).isolate_quota_refused = true;
+                if !dreamvm_core_heap::quota::is_in_provisional_quota_check() {
+                    crate::beam_ops::ensure_cold_state(env.cold_suspended).isolate_quota_refused =
+                        true;
+                }
+                if min_free_after > 0
+                    && env.heap.young_top.saturating_add(min_free_after) > env.heap.young.len()
+                {
+                    env.heap.young.resize(
+                        env.heap.young_top.saturating_add(min_free_after),
+                        RawWord(0),
+                    );
+                }
                 return dreamvm_core_heap::gc_cost(live_after, 0);
             }
             if quota_pressure {

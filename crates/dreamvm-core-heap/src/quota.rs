@@ -638,6 +638,13 @@ pub fn is_current_isolate_terminated() -> bool {
     with_current_isolate_quota(|acct| acct.is_terminated_by_quota()).unwrap_or(false)
 }
 
+/// Returns `true` while executing inside [`with_provisional_quota_check`].
+#[inline(always)]
+#[must_use]
+pub fn is_in_provisional_quota_check() -> bool {
+    PROVISIONAL_QUOTA_MODE.with(Cell::get)
+}
+
 /// Runs `f` in provisional quota-check mode: any quota ceiling failure inside `f` returns
 /// `false` (`SystemLimit`) and sets `(tripped, gc_helpful)` **without** emitting a hard-refusal
 /// audit event or tripping `TerminateIsolate`, allowing the caller to run a shrinking full GC

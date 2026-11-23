@@ -66,6 +66,8 @@ const ISO_PROBE_ERL: &str = r#"
     start_forensics_actors/0,
     bomb_list_forever/2,
     catch_bomb_list/0,
+    plusplus_bomb/1,
+    catch_plusplus_bomb/1,
     seq_overflow/1,
     catch_seq_overflow/1,
     churn_dead_bins/2,
@@ -266,7 +268,20 @@ catch_bomb_list() ->
     try bomb_list_forever(1, []) of
         _ -> unexpected_ok
     catch
-        error:system_limit -> caught_system_limit
+        error:system_limit:Stack ->
+            {caught_system_limit, is_list(Stack) andalso length(Stack) > 0}
+    end.
+
+plusplus_bomb(L) ->
+    plusplus_bomb(L ++ L).
+
+catch_plusplus_bomb(SeedLen) ->
+    Seed = lists:seq(1, SeedLen),
+    try plusplus_bomb(Seed) of
+        _ -> unexpected_ok
+    catch
+        error:system_limit:Stack ->
+            {caught_plusplus_limit, is_list(Stack) andalso length(Stack) > 0}
     end.
 
 seq_overflow(N) ->
@@ -1695,16 +1710,37 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                     iso.set_jit_backend(Some(Box::new(IsoTestJitBackend::new())));
                 }
 
-                // Caught `[N | Acc]` infinite bomb recovers cleanly and frees unwound heap!
+                // Caught `[N | Acc]` infinite bomb (binding `:Stack`!) recovers cleanly and frees unwound heap!
                 let caught = iso
                     .call_with_fuel("iso_probe", "catch_bomb_list", &[], 2_000_000)
                     .unwrap();
                 assert_eq!(
                     caught,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(
-                        erly_symbols::Atom::from_utf8(b"caught_system_limit").unwrap()
-                    ))),
-                    "caught [N | Acc] bomb (jit={enable_jit}) must raise catchable error:system_limit"
+                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+                        Term::Atom(erly_symbols::Atom::from_utf8(b"caught_system_limit").unwrap()),
+                        Term::Atom(erly_symbols::Atom::known("true")),
+                    ]))),
+                    "caught [N | Acc] bomb with :Stack (jit={enable_jit}) must raise catchable error:system_limit"
+                );
+
+                // Caught `L ++ L` doubling bomb (binding `:Stack`!) recovers cleanly and frees unwound heap!
+                let caught_pp = iso
+                    .call_with_fuel(
+                        "iso_probe",
+                        "catch_plusplus_bomb",
+                        &[etf_int(64)],
+                        2_000_000,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    caught_pp,
+                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+                        Term::Atom(
+                            erly_symbols::Atom::from_utf8(b"caught_plusplus_limit").unwrap()
+                        ),
+                        Term::Atom(erly_symbols::Atom::known("true")),
+                    ]))),
+                    "caught ++ bomb with :Stack (jit={enable_jit}) must raise catchable error:system_limit"
                 );
 
                 // Caught `lists:seq(1, 50_000)` (inline `OverflowScratch` path) & `lists:seq(1, 5_000_000)` (`lists.beam` loop)!
@@ -1787,6 +1823,29 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                         IsolateQuotaKind::TotalBytes
                     ))),
                     "lists:seq(1, 5_000_000) (jit={enable_jit}) under TerminateIsolate must halt with TotalBytes"
+                );
+
+                let mut iso_term_pp = CoreVm::isolate_from_snapshot(
+                    snap,
+                    IsolateConfig::new(IsolateId(709)).with_memory_quota(quota_term),
+                )
+                .unwrap();
+                if enable_jit {
+                    iso_term_pp.set_jit_backend(Some(Box::new(IsoTestJitBackend::new())));
+                }
+                let seed_list = Term::List {
+                    elements: (1..=64_u8).map(Term::SmallInteger).collect(),
+                    tail: Box::new(Term::Nil),
+                };
+                let term_pp_out = iso_term_pp
+                    .call_with_fuel("iso_probe", "plusplus_bomb", &[seed_list], 2_000_000)
+                    .unwrap();
+                assert_eq!(
+                    term_pp_out,
+                    IsolateOutcome::Terminated(IsolateExitReason::MemoryQuotaExceeded(Some(
+                        IsolateQuotaKind::TotalBytes
+                    ))),
+                    "plusplus_bomb (jit={enable_jit}) under TerminateIsolate must halt with TotalBytes"
                 );
             }
 
