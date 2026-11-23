@@ -1176,6 +1176,7 @@ fixture = "float_arith"
 function = "fconv_bits"
 args = ["83076749736557251279859978122297345"]
 expected_value = "5129599975574994945"
+known_divergence = "OTP 29.1 changed big_to_double (erts/emulator/beam/big.c) from per-limb rounding to single IEEE-754 round-to-nearest-even; update dreamvm-core-heap::bigint::int_source_to_f64_inner post-Wave-B"
 
 [[entries]]
 name = "float_negative_bignum_fconv_otp_limb_rounding_bits"
@@ -1183,6 +1184,7 @@ fixture = "float_arith"
 function = "fconv_bits"
 args = ["-83076749736557251279859978122297345"]
 expected_value = "14352972012429770753"
+known_divergence = "OTP 29.1 changed big_to_double (erts/emulator/beam/big.c) from per-limb rounding to single IEEE-754 round-to-nearest-even; update dreamvm-core-heap::bigint::int_source_to_f64_inner post-Wave-B"
 
 [[entries]]
 name = "float_bignum_fconv_large_finite_bits"
