@@ -2496,7 +2496,10 @@ fn with_cached_ring_aead_key<R>(
         for entry in cache.entries.iter().flatten() {
             if entry.algo == algo
                 && usize::from(entry.key_len) == key.len()
-                && entry.key_bytes[..key.len()] == *key
+                && bool::from(p256::elliptic_curve::subtle::ConstantTimeEq::ct_eq(
+                    &entry.key_bytes[..key.len()],
+                    key,
+                ))
             {
                 return Some(f(&entry.key));
             }
@@ -2530,7 +2533,12 @@ fn with_cached_aes_block_key<R>(key: &[u8], f: impl FnOnce(&AesBlockCipher) -> R
     AES_BLOCK_KEY_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         for entry in cache.entries.iter().flatten() {
-            if usize::from(entry.key_len) == key.len() && entry.key_bytes[..key.len()] == *key {
+            if usize::from(entry.key_len) == key.len()
+                && bool::from(p256::elliptic_curve::subtle::ConstantTimeEq::ct_eq(
+                    &entry.key_bytes[..key.len()],
+                    key,
+                ))
+            {
                 return Some(f(&entry.cipher));
             }
         }
@@ -2647,8 +2655,7 @@ pub(crate) fn run_one_time_cipher_direct(
         return Ok(Some(DirectBinOut::Tracked(out)));
     }
     if cipher_name == "chacha20" && key.len() == 32 {
-        let mut key_arr = [0u8; 32];
-        key_arr.copy_from_slice(key);
+        let key_arr: &[u8; 32] = key.try_into().expect("32 bytes");
         let mut iv_arr = [0u8; 16];
         iv_arr.copy_from_slice(iv);
         let start_block = u64::from_le_bytes(iv_arr[..8].try_into().expect("8 bytes"));
@@ -2658,7 +2665,7 @@ pub(crate) fn run_one_time_cipher_direct(
             .checked_add(u32::try_from(blocks_needed).unwrap_or(u32::MAX))
             .is_some_and(|end| end < u32::MAX)
         {
-            let mut cipher = ChaCha20State::build(&key_arr, &iv_arr, 0);
+            let mut cipher = ChaCha20State::build(key_arr, &iv_arr, 0);
             if data.len() <= ON_HEAP_BIN_LIMIT {
                 let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
                 buf[..data.len()].copy_from_slice(data);
@@ -2766,6 +2773,7 @@ fn ring_aead_direct_fast(
                     )
                     .is_err()
                 {
+                    p256::elliptic_curve::zeroize::Zeroize::zeroize(&mut buf[..data.len()]);
                     return Ok(Some(AeadDirectOutput::AuthenticationFailed));
                 }
                 Ok(Some(AeadDirectOutput::Plain(DirectBinOut::Inline {
@@ -2782,6 +2790,7 @@ fn ring_aead_direct_fast(
                     .open_in_place_separate_tag(nonce, Aad::from(aad), expected, &mut buf, 0..)
                     .is_err()
                 {
+                    p256::elliptic_curve::zeroize::Zeroize::zeroize(buf.as_mut_slice());
                     return Ok(Some(AeadDirectOutput::AuthenticationFailed));
                 }
                 Ok(Some(AeadDirectOutput::Plain(DirectBinOut::Tracked(buf))))
@@ -3068,6 +3077,9 @@ impl AeadState {
                                 len: ciphertext.len() as u8,
                             }))
                         } else {
+                            p256::elliptic_curve::zeroize::Zeroize::zeroize(
+                                &mut buf[..ciphertext.len()],
+                            );
                             Ok(AeadAppendedDirectOutput::AuthenticationFailed)
                         };
                     }
@@ -3091,6 +3103,7 @@ impl AeadState {
                             plain,
                         )))
                     } else {
+                        p256::elliptic_curve::zeroize::Zeroize::zeroize(plain.as_mut_slice());
                         Ok(AeadAppendedDirectOutput::AuthenticationFailed)
                     };
                 }

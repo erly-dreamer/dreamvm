@@ -1483,6 +1483,7 @@ pub fn try_eval_jit_core_bif_fast(
         return FastJitBifOutcome::Skip;
     };
     let Some(outcome) = res else {
+        dreamvm_core_bif::registry::clear_bif_call_meta();
         return FastJitBifOutcome::Skip;
     };
     match (outcome, overflow) {
@@ -1552,6 +1553,7 @@ pub fn try_eval_core_bif_ic(
     args_raw: &[RawWord],
     bif_ic: Option<&BifIC>,
 ) -> Option<Result<RawWord, CoreBifFailure>> {
+    dreamvm_core_bif::registry::clear_bif_call_meta();
     let atoms = env.atoms?;
     // OTP 29 `beam_ssa_bsm` passes live `HDR_MATCH_CTX` (`t_bs_matchable`) directly to
     // `byte_size/1`, `bit_size/1`, `is_binary/1`, and `is_bitstring/1` without `bs_get_tail`!
@@ -1675,6 +1677,7 @@ pub fn eval_bif_site(
     eval_bif_site_with_kernel(env, site, None)
 }
 
+pub use dreamvm_core_bif::registry::clear_bif_call_meta;
 pub use dreamvm_core_bif::turn_signals;
 
 /// Takes the native sends a BIF just made for the process
@@ -1727,18 +1730,37 @@ pub fn eval_bif_site_with_kernel(
         // A guard BIF cannot give up the turn; it finishes any yielding work here.
         let core_res = finish_yielding_inline(env, core_res);
         return match core_res {
-            Ok(val) => Ok(val),
+            Ok(val) => {
+                let extra = take_bif_extra_reductions();
+                if extra != 0 {
+                    if extra <= *env.reductions_left {
+                        *env.reductions_left -= extra;
+                    } else {
+                        let overdraft = u64::from(extra - *env.reductions_left);
+                        *env.reductions_left = 0;
+                        let cold = ensure_cold_state(env.cold_suspended);
+                        cold.reductions_overdraft =
+                            cold.reductions_overdraft.saturating_add(overdraft);
+                    }
+                }
+                let _ = dreamvm_core_bif::registry::take_error_cause();
+                Ok(val)
+            }
             Err(CoreBifFailure::Yield(_)) => unreachable!("finished inline"),
             Err(CoreBifFailure::Trap(_)) => unreachable!("no guard BIF traps to Erlang code"),
             Err(CoreBifFailure::Fast(err, culprit)) => {
+                let _ = take_bif_extra_reductions();
                 if site.fail_pc != NO_FAIL_PC {
+                    dreamvm_core_bif::registry::clear_bif_call_meta();
                     Err(RawWord::atom(ATOM_BADARG))
                 } else {
                     Err(bif_err_to_reason_word(env, err, culprit))
                 }
             }
             Err(CoreBifFailure::Cold { reason, .. }) => {
+                let _ = take_bif_extra_reductions();
                 if site.fail_pc != NO_FAIL_PC {
+                    dreamvm_core_bif::registry::clear_bif_call_meta();
                     Err(RawWord::atom(ATOM_BADARG))
                 } else {
                     Err(reason)

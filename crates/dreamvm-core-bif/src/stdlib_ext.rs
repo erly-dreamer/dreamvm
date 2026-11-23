@@ -8,17 +8,18 @@ use core::cmp::Ordering;
 use core::hint::cold_path;
 
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
-use dreamvm_core_heap::compare::beam_cmp_in_heap_with_atom_table;
+use dreamvm_core_heap::compare::{beam_cmp_in_heap_with_atom_table, beam_eq_exact_in_heap};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_pairs_with_atoms_raw,
 };
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::region::{HeapMut, pack_bytes_le_into_slice};
 use dreamvm_core_word::{
-    AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
-    HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
-    HeaderSubtag, HeaderWord, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, RawWord, SPACE_YOUNG,
-    TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID,
+    HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC,
+    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_BYTE_MASK,
+    IMM_PID_TAG, IMM_PORT_TAG, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
+    TAG_TUPLE,
 };
 
 use crate::registry::{CoreBifEntry, CoreBifEnv};
@@ -2862,6 +2863,43 @@ fn heap_term_eq_exact(
             if sa == sb && sa == HDR_LOCAL_REF {
                 if ta.get(1) == tb.get(1) {
                     continue;
+                }
+                return false;
+            }
+            if sa == sb && sa == HDR_COLD_HANDLE {
+                if ha == hb && ta.get(1) == tb.get(1) {
+                    continue;
+                }
+                return false;
+            }
+            if sa == sb && sa == HDR_EXTERNAL_ID {
+                if beam_eq_exact_in_heap(heap, a, b) {
+                    continue;
+                }
+                return false;
+            }
+            if sa == sb && sa == HDR_NATIVE_REC {
+                if ha == hb && ta.get(1) == tb.get(1) {
+                    let len = RawWord::header_payload(ha.0);
+                    if len == 0 {
+                        continue;
+                    }
+                    if let (Some(ka), Some(kb), Some(va), Some(vb)) = (
+                        ta.get(2)
+                            .and_then(|&kw| heap.object_tail(kw, TAG_TUPLE))
+                            .and_then(|t| t.get(1..1 + len)),
+                        tb.get(2)
+                            .and_then(|&kw| heap.object_tail(kw, TAG_TUPLE))
+                            .and_then(|t| t.get(1..1 + len)),
+                        ta.get(3..3 + len),
+                        tb.get(3..3 + len),
+                    ) && ka == kb
+                    {
+                        for (&x, &y) in va.iter().zip(vb.iter()).rev() {
+                            stack.push((x, y));
+                        }
+                        continue;
+                    }
                 }
                 return false;
             }

@@ -2711,6 +2711,7 @@ pub extern "C" fn rt_fast_ext_bif(
         }
 
         if valid_short_proper {
+            dreamvm_core_exec::beam_ops::clear_bif_call_meta();
             if kind == 1 {
                 // `erlang:'++'(X0, X1)`
                 if count == 0 {

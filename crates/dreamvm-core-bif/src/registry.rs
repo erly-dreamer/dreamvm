@@ -872,6 +872,13 @@ fn reset_bif_call_meta(extra_reductions: u32) {
     BIF_CALL_META.with(|c| c.set((extra_reductions, None)));
 }
 
+/// Clears any in-flight extra reductions and `error_info` cause in thread-local metadata
+/// before non-registry BIF or inline JIT helper paths run.
+#[inline]
+pub fn clear_bif_call_meta() {
+    reset_bif_call_meta(0);
+}
+
 /// Sets the `cause` the BIF call in flight reports in its `error_info` when it
 /// fails, as an ERTS BIF sets `fvalue` with `EXF_HAS_EXT_INFO` (for example
 /// `EXI_ID` in `erl_db.c`).
@@ -978,6 +985,7 @@ fn call_isolated<'ctx, 'call, 'vm>(
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut *env))) {
         Ok(ret) => ret,
         Err(payload) => {
+            reset_bif_call_meta(0);
             // A payload whose own drop panics must not unwind from here.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)));
             bif_panicked(env.atoms)

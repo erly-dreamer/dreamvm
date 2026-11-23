@@ -1493,7 +1493,7 @@ fn drain_resource_finalizers(
 
 #[derive(Clone, Copy)]
 struct ClusterFastAtoms {
-    atoms_ptr: usize,
+    atoms_id: u64,
     // Hot kernel BIF function names on `erlang`
     f_monitor: u32,
     f_demonitor: u32,
@@ -1520,7 +1520,7 @@ struct ClusterFastAtoms {
 impl ClusterFastAtoms {
     const fn empty() -> Self {
         Self {
-            atoms_ptr: 0,
+            atoms_id: 0,
             f_monitor: u32::MAX,
             f_demonitor: u32::MAX,
             f_send: u32::MAX,
@@ -1546,7 +1546,7 @@ impl ClusterFastAtoms {
     #[cold]
     #[inline(never)]
     fn populate(&mut self, atoms: &AtomTable) {
-        self.atoms_ptr = core::ptr::from_ref(atoms) as usize;
+        self.atoms_id = atoms.table_id();
         self.f_monitor = atoms.intern("monitor");
         self.f_demonitor = atoms.intern("demonitor");
         self.f_send = atoms.intern("send");
@@ -1570,10 +1570,10 @@ impl ClusterFastAtoms {
 
     #[inline(always)]
     fn get(atoms: &AtomTable) -> Self {
-        let ptr = core::ptr::from_ref(atoms) as usize;
+        let id = atoms.table_id();
         CLUSTER_FAST_ATOMS.with(|cell| {
             let mut cur = cell.get();
-            if cur.atoms_ptr != ptr {
+            if cur.atoms_id != id {
                 cur.populate(atoms);
                 cell.set(cur);
             }
@@ -2229,6 +2229,13 @@ pub fn try_eval_kernel_bif<'code>(
             };
             if let Some(reason) = immediate_reason {
                 let mon_ref_id = alloc_mon_or_alias_ref_id(env.self_pid, env.cold_suspended, None);
+                if alias_mode >= 2
+                    && let Some(cold) = env.cold_suspended.as_mut()
+                {
+                    cold.active_aliases.retain(|&r| r != mon_ref_id);
+                    cold.monitor_reply_demonitor
+                        .retain(|&(r, _)| r != mon_ref_id);
+                }
                 let down_tag = tag_word.unwrap_or(RawWord::atom(dreamvm_core_word::ATOM_DOWN));
                 return Some(Ok(enqueue_immediate_down(
                     env,
@@ -2254,6 +2261,9 @@ pub fn try_eval_kernel_bif<'code>(
                     ) {
                         if let Some(cold) = env.cold_suspended.as_mut() {
                             cold.active_aliases.retain(|&r| r != mon_ref_id);
+                            cold.explicit_unalias_aliases.retain(|&r| r != mon_ref_id);
+                            cold.monitor_reply_demonitor
+                                .retain(|&(r, _)| r != mon_ref_id);
                         }
                         return Some(Err(raise_beam_error(
                             env,
@@ -2350,6 +2360,9 @@ pub fn try_eval_kernel_bif<'code>(
                         ) {
                             if let Some(cold) = env.cold_suspended.as_mut() {
                                 cold.active_aliases.retain(|&r| r != mon_ref_id);
+                                cold.explicit_unalias_aliases.retain(|&r| r != mon_ref_id);
+                                cold.monitor_reply_demonitor
+                                    .retain(|&(r, _)| r != mon_ref_id);
                             }
                             return Some(Err(raise_beam_error(
                                 env,
@@ -2406,8 +2419,12 @@ pub fn try_eval_kernel_bif<'code>(
                 }
             } else {
                 // Unregistered name -> immediate `{'DOWN', Ref, process, {Name, Node}, noproc}`
-                if let Some(cold) = env.cold_suspended.as_mut() {
+                if alias_mode >= 2
+                    && let Some(cold) = env.cold_suspended.as_mut()
+                {
                     cold.active_aliases.retain(|&r| r != mon_ref_id);
+                    cold.monitor_reply_demonitor
+                        .retain(|&(r, _)| r != mon_ref_id);
                 }
                 let down_tag = tag_word.unwrap_or(RawWord::atom(dreamvm_core_word::ATOM_DOWN));
                 return Some(Ok(enqueue_named_noproc_down(
@@ -2484,10 +2501,15 @@ pub fn try_eval_kernel_bif<'code>(
             }
             let removed_target = env.cold_suspended.as_mut().zip(mon_ref_id);
             let removed_target = removed_target.and_then(|(c, mon_ref_id)| {
+                let pos = c
+                    .outbound_monitors
+                    .iter()
+                    .position(|m| m.monitor_ref == mon_ref_id)?;
+                let target = c.outbound_monitors.swap_remove(pos).target;
                 if !c.prio_monitors.is_empty() {
                     c.prio_monitors.retain(|&r| r != mon_ref_id);
                 }
-                if !c.active_aliases.is_empty()
+                if !c.explicit_unalias_aliases.contains(&mon_ref_id)
                     && let Some(apos) = c.active_aliases.iter().position(|&r| r == mon_ref_id)
                 {
                     c.active_aliases.swap_remove(apos);
@@ -2503,14 +2525,7 @@ pub fn try_eval_kernel_bif<'code>(
                 if !c.monitor_tags.is_empty() {
                     c.monitor_tags.retain(|(r, _)| *r != mon_ref_id);
                 }
-                if c.outbound_monitors.is_empty() {
-                    return None;
-                }
-                let pos = c
-                    .outbound_monitors
-                    .iter()
-                    .position(|m| m.monitor_ref == mon_ref_id)?;
-                Some(c.outbound_monitors.swap_remove(pos).target)
+                Some(target)
             });
             if let (Some(target), Some(mon_ref_id)) = (removed_target, mon_ref_id) {
                 if target.as_pid().is_some() {
@@ -10401,10 +10416,17 @@ impl SchedulerShard {
         if unavailable {
             return false;
         }
-        let (client_pid, auto_demon_target, woke, qlen) = {
+        let (client_pid, auto_demon_target, woke, qlen, clear_prio_flag) = {
             let Some(Some(actor)) = self.slots.get_mut(idx) else {
                 return false;
             };
+            if matches!(
+                actor.hot.status,
+                ActorStatus::Completed | ActorStatus::Faulted
+            ) {
+                *payload_opt = None;
+                return true;
+            }
             if (actor.hot.gates & (gate_bits::TRACE_SEND_RECV | gate_bits::TRACE_PROCS)) != 0 {
                 return false;
             }
@@ -10433,16 +10455,25 @@ impl SchedulerShard {
             }
             let woke = actor.wake_on_message(&mut self.timer_wheel);
             let qlen = actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32;
-            (actor.hot.pid, auto_demon_target, woke, qlen)
+            let clear_prio_flag =
+                (alias_ref & ALIAS_PRIORITY_FLAG) != 0 && !actor.priority_messages();
+            (
+                actor.hot.pid,
+                auto_demon_target,
+                woke,
+                qlen,
+                clear_prio_flag,
+            )
         };
 
         if let Some(Some(ps)) = self.slot_arcs.get(idx) {
             if ps.msg_queue_len.load(Ordering::Relaxed) != qlen {
                 ps.msg_queue_len.store(qlen, Ordering::Release);
             }
-            if woke {
-                ps.proc_flags_bits
-                    .fetch_and(!dreamvm_core_actor::PROC_FLAG_WAITING, Ordering::Release);
+            let clear_mask = (u32::from(woke) * dreamvm_core_actor::PROC_FLAG_WAITING)
+                | (u32::from(clear_prio_flag) * dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES);
+            if clear_mask != 0 {
+                ps.proc_flags_bits.fetch_and(!clear_mask, Ordering::Release);
             }
         }
         if woke {

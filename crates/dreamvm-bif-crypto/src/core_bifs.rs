@@ -2279,7 +2279,7 @@ fn alloc_tuple2_on_heap(
 }
 
 struct CryptoCipherAtomCache {
-    atoms_ptr: usize,
+    atoms_id: u64,
     aead_slots: [(u32, AeadAlgorithm, u8); 8],
     aead_next: usize,
     stream_slots: [(u32, &'static str); 8],
@@ -2289,7 +2289,7 @@ struct CryptoCipherAtomCache {
 impl CryptoCipherAtomCache {
     const fn new() -> Self {
         Self {
-            atoms_ptr: 0,
+            atoms_id: 0,
             aead_slots: [(u32::MAX, AeadAlgorithm::AesGcm, 0); 8],
             aead_next: 0,
             stream_slots: [(u32::MAX, ""); 8],
@@ -2299,10 +2299,10 @@ impl CryptoCipherAtomCache {
 
     #[inline(always)]
     fn ensure_table(&mut self, atoms: &dreamvm_core_word::AtomTable) {
-        let ptr = core::ptr::from_ref(atoms) as usize;
-        if self.atoms_ptr != ptr {
+        let id = atoms.table_id();
+        if self.atoms_id != id {
             *self = Self::new();
-            self.atoms_ptr = ptr;
+            self.atoms_id = id;
         }
     }
 
@@ -3234,5 +3234,142 @@ mod zero_copy_aead_tests {
             })
             .unwrap();
         assert!(ov.is_none());
+    }
+
+    #[test]
+    fn crypto_atom_tls_cache_distinguishes_sequential_atom_tables_at_same_address() {
+        use dreamvm_core_bif::RegionOwnerBifExt;
+        use dreamvm_core_heap::RegionOwner;
+        use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+        use dreamvm_core_heap::ets::EtsRegistry;
+        use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, AtomTable, TAG_TUPLE};
+
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(4096, 256);
+
+        // Place `atoms` in a single stack slot and overwrite it in place so `&atoms` has the
+        // EXACT same memory address across two distinct `AtomTable` instances while dynamic
+        // cipher atom IDs swap between `"chacha20_poly1305"` and `"aes_256_gcm"`!
+        let mut atoms = AtomTable::with_bootstrap();
+        let id1 = atoms.table_id();
+        let chacha_id_in_1 = atoms.intern("chacha20_poly1305");
+        let _ = atoms.intern("aes_256_gcm");
+        let addr_1 = core::ptr::from_ref(&atoms) as usize;
+
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let key_w = alloc_binary_raw(&mut env.ctx.heap, &[0x42; 32]);
+                let iv_w = alloc_binary_raw(&mut env.ctx.heap, &[0x11; 12]);
+                let pt_w = alloc_binary_raw(&mut env.ctx.heap, b"aba-test-payload");
+                let aad_w = alloc_binary_raw(&mut env.ctx.heap, b"aad");
+                let _ = cbif_aead_cipher_nif_7(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(RawWord::atom(chacha_id_in_1)),
+                        BifVal::from_raw_unchecked_call(key_w),
+                        BifVal::from_raw_unchecked_call(iv_w),
+                        BifVal::from_raw_unchecked_call(pt_w),
+                        BifVal::from_raw_unchecked_call(aad_w),
+                        BifVal::from_raw_unchecked_call(RawWord::small(16)),
+                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                    ],
+                )
+                .into_result()
+                .unwrap();
+            })
+            .unwrap();
+
+        // Replace `atoms` in place at the exact same address with reversed dynamic atom order!
+        atoms = AtomTable::with_bootstrap();
+        let id2 = atoms.table_id();
+        let addr_2 = core::ptr::from_ref(&atoms) as usize;
+        assert_eq!(addr_1, addr_2, "in-place stack slot reuses exact address");
+        assert!(
+            id2 > id1,
+            "monotonic table_id must advance across AtomTables"
+        );
+        let aes_id_in_2 = atoms.intern("aes_256_gcm");
+        assert_eq!(
+            aes_id_in_2, chacha_id_in_1,
+            "first dynamic atom ID matches previous table's chacha20_poly1305 ID"
+        );
+
+        // Encrypt via `CRYPTO_ATOM_TLS` fast path and decrypt via explicit `aead_run_direct(AesGcm)`
+        // to prove `CRYPTO_ATOM_TLS` invalidated on `table_id` and ran AES-256-GCM, not ChaCha20-Poly1305!
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let key_w = alloc_binary_raw(&mut env.ctx.heap, &[0x42; 32]);
+                let iv_w = alloc_binary_raw(&mut env.ctx.heap, &[0x11; 12]);
+                let pt_w = alloc_binary_raw(&mut env.ctx.heap, b"aba-test-payload");
+                let aad_w = alloc_binary_raw(&mut env.ctx.heap, b"aad");
+                let sealed = cbif_aead_cipher_nif_7(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(RawWord::atom(aes_id_in_2)),
+                        BifVal::from_raw_unchecked_call(key_w),
+                        BifVal::from_raw_unchecked_call(iv_w),
+                        BifVal::from_raw_unchecked_call(pt_w),
+                        BifVal::from_raw_unchecked_call(aad_w),
+                        BifVal::from_raw_unchecked_call(RawWord::small(16)),
+                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                let tup = env.ctx.heap.object_tail(sealed, TAG_TUPLE).unwrap();
+                let (ct_w, tag_w) = (tup[1], tup[2]);
+                // Verify directly against explicit `AesGcm` decryption:
+                let dec = {
+                    let read = env.turn_read();
+                    let ct_b = read_binary(&read, read.brand(ct_w)).unwrap();
+                    let tag_b = read_binary(&read, read.brand(tag_w)).unwrap();
+                    crate::cipher_selected::aead_run_direct(
+                        AeadAlgorithm::AesGcm,
+                        &[0x42; 32],
+                        &[0x11; 12],
+                        ct_b.as_slice(),
+                        b"aad",
+                        &crate::cipher_selected::AeadTag::Bytes(tag_b.as_slice()),
+                    )
+                    .unwrap()
+                };
+                let plain_w = match dec {
+                    crate::cipher_selected::AeadDirectOutput::Plain(p) => {
+                        p.alloc_on_heap(&mut env.ctx.heap)
+                    }
+                    _ => panic!("expected AesGcm authentication success"),
+                };
+                {
+                    let read = env.turn_read();
+                    assert_eq!(
+                        read_binary(&read, read.brand(plain_w)).unwrap().as_slice(),
+                        b"aba-test-payload"
+                    );
+                }
+                // Also verify tampered tag fails authentication cleanly:
+                let bad_tag_w = alloc_binary_raw(&mut env.ctx.heap, &[0xFF; 16]);
+                let auth_fail = cbif_aead_cipher_nif_7(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(RawWord::atom(aes_id_in_2)),
+                        BifVal::from_raw_unchecked_call(key_w),
+                        BifVal::from_raw_unchecked_call(iv_w),
+                        BifVal::from_raw_unchecked_call(ct_w),
+                        BifVal::from_raw_unchecked_call(aad_w),
+                        BifVal::from_raw_unchecked_call(bad_tag_w),
+                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                assert_eq!(auth_fail.as_atom(), Some(atoms.intern("error")));
+            })
+            .unwrap();
     }
 }

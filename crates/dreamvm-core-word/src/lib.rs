@@ -935,7 +935,10 @@ pub struct AtomTableFull {
 /// [`Self::try_intern`] creates atoms named by BEAM code or external input and enforces
 /// the [`AtomLimit`]. [`Self::intern`] is for names the VM itself defines and admits them
 /// past the limit.
+static NEXT_ATOM_TABLE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
 pub struct AtomTable {
+    table_id: u64,
     inner: RwLock<AtomTableInner>,
     limit: AtomLimit,
     /// The same VM's node table, so term order can compare the node names of pids,
@@ -990,11 +993,20 @@ impl AtomTable {
             by_id.push(name.to_owned());
         }
         Self {
+            table_id: NEXT_ATOM_TABLE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             inner: RwLock::new(AtomTableInner { by_id, by_str }),
             limit,
             nodes: std::sync::OnceLock::new(),
             funs: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Monotonic process-unique identifier (`>= 1`) for this `AtomTable` instance,
+    /// preventing address-reuse (`ABA`) collisions in thread-local atom ID caches.
+    #[inline(always)]
+    #[must_use]
+    pub const fn table_id(&self) -> u64 {
+        self.table_id
     }
 
     /// Attaches this VM's node table; the first attachment wins.

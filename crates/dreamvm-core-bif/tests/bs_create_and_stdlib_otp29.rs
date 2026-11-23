@@ -2225,4 +2225,37 @@ fn maps_from_list_nested_map_key_uses_atom_table_comparator() {
     assert_eq!(pair_elems.len(), 1, "nested map keys must deduplicate");
     let val_elems = read_proper_list(&owner, winning_val);
     assert_eq!(val_elems, vec![RawWord::small(200)]);
+
+    // Also verify two distinct heap allocations of the same `HDR_COLD_HANDLE` deduplicate in `maps:from_list/1`.
+    let cold_tbl = dreamvm_core_heap::cold_resources::SharedColdResourceTable::new();
+    let cold_ref = cold_tbl.alloc_resource(77_u64);
+    let (cold_pairs, cold_vals) = owner
+        .with_bif_ctx(|ctx| {
+            let h1 = dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(
+                &mut ctx.heap,
+                &cold_ref,
+            );
+            let h2 = dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(
+                &mut ctx.heap,
+                &cold_ref,
+            );
+            assert_ne!(h1.0, h2.0, "distinct heap words for same ColdRef");
+            let p1 = ctx.tuple2(ctx.brand_raw(h1), BifVal::small(11));
+            let p2 = ctx.tuple2(ctx.brand_raw(h2), BifVal::small(22));
+            let tail = ctx.cons(p2, BifVal::nil());
+            let lst = ctx.cons(p1, tail);
+            let m = bif_maps_from_list(ctx, Some(&atoms), lst)
+                .into_result()
+                .unwrap();
+            let ps = bif_maps_to_list(ctx, m).into_result().unwrap().raw();
+            let vs = bif_maps_values(ctx, m).into_result().unwrap().raw();
+            (ps, vs)
+        })
+        .unwrap()
+        .0;
+    assert_eq!(read_proper_list(&owner, cold_pairs).len(), 1);
+    assert_eq!(
+        read_proper_list(&owner, cold_vals),
+        vec![RawWord::small(22)]
+    );
 }

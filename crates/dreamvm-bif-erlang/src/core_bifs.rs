@@ -1741,7 +1741,7 @@ struct CountersTlsEntry {
 
 struct CountersTlsCache {
     stripe: usize,
-    atoms_ptr: usize,
+    atoms_id: u64,
     wc_atom: u32,
     atomics_atom: u32,
     entries: [Option<CountersTlsEntry>; 4],
@@ -1751,7 +1751,7 @@ impl CountersTlsCache {
     const fn const_new() -> Self {
         Self {
             stripe: usize::MAX,
-            atoms_ptr: 0,
+            atoms_id: 0,
             wc_atom: u32::MAX,
             atomics_atom: u32::MAX,
             entries: [const { None }; 4],
@@ -1773,9 +1773,9 @@ impl CountersTlsCache {
         atoms: &dreamvm_core_word::AtomTable,
         tag_atom: u32,
     ) -> Option<CounterBackend> {
-        let ptr = core::ptr::from_ref(atoms) as usize;
-        if self.atoms_ptr != ptr {
-            self.atoms_ptr = ptr;
+        let id = atoms.table_id();
+        if self.atoms_id != id {
+            self.atoms_id = id;
             self.wc_atom = atoms.lookup("write_concurrency").unwrap_or(u32::MAX);
             self.atomics_atom = atoms.lookup("atomics").unwrap_or(u32::MAX);
         }

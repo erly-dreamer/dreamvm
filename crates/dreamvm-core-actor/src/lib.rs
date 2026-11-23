@@ -3130,13 +3130,8 @@ impl Actor {
         let Some(cold) = self.exec.cold_suspended.as_mut() else {
             return false;
         };
-        // An `explicit_unalias` monitor alias stays active until `unalias/1`.
-        if let Some(pos) = cold
-            .explicit_unalias_aliases
-            .iter()
-            .position(|&r| r == alias_ref)
-        {
-            cold.explicit_unalias_aliases.swap_remove(pos);
+        // An `explicit_unalias` monitor alias stays active across `DOWN` and `demonitor` until `unalias/1`.
+        if cold.explicit_unalias_aliases.contains(&alias_ref) {
             return false;
         }
         let Some(pos) = cold.active_aliases.iter().position(|&r| r == alias_ref) else {
@@ -3149,10 +3144,10 @@ impl Actor {
     }
 
     /// Consumes a one-shot reply alias (or checks an `explicit_unalias` alias) and
-    /// removes its associated `monitor_reply_demonitor` / `outbound_monitors` entry
-    /// WITHOUT inserting into `flushed_monitors` yet (so same-scheduler callers that
-    /// synchronously remove `MonitorEntry` from the live target actor avoid growing
-    /// `FlushedMonitorSet`).
+    /// removes its associated `monitor_reply_demonitor` / `outbound_monitors` /
+    /// `prio_monitors` / `monitor_tags` entries WITHOUT inserting into `flushed_monitors`
+    /// yet (so same-scheduler callers that synchronously remove `MonitorEntry` from the
+    /// live target actor avoid growing `FlushedMonitorSet`).
     pub fn consume_or_check_alias_defer_flush(
         &mut self,
         alias_ref: u64,
@@ -3178,6 +3173,12 @@ impl Actor {
                     .position(|m| m.monitor_ref == alias_ref)
                 {
                     cold.outbound_monitors.swap_remove(opos);
+                }
+                if !cold.prio_monitors.is_empty() {
+                    cold.prio_monitors.retain(|&r| r != alias_ref);
+                }
+                if !cold.monitor_tags.is_empty() {
+                    cold.monitor_tags.retain(|(r, _)| *r != alias_ref);
                 }
                 auto_demon_target = Some(target);
             }
