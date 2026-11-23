@@ -146,6 +146,9 @@ pub struct JitHelperTable {
     pub fast_ext_bif: JitHelperFn,
 }
 
+/// Public ABI alias for [`JitHelperTable`] exposed under `aot-runtime`.
+pub type BifHelperTable = JitHelperTable;
+
 pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
     gc_alloc: rt_gc_alloc,
     allocate_stack_heap: rt_allocate_stack_heap,

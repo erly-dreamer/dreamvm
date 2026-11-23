@@ -13,37 +13,55 @@
 
 use core::mem::offset_of;
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "jit")]
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "jit")]
 use cranelift_codegen::binemit::Reloc;
+#[cfg(feature = "jit")]
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types;
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, ExtFuncData, ExternalName, FuncRef, Function, InstBuilder,
-    JumpTableData, MemFlagsData as MemFlags, Signature, TrapCode, UserExternalName, Value,
+    AbiParam, Block, BlockArg, ExtFuncData, ExternalName, FuncRef, InstBuilder, JumpTableData,
+    MemFlagsData as MemFlags, Signature, SourceLoc, UserExternalName, Value,
 };
-use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
+#[cfg(feature = "jit")]
+use cranelift_codegen::ir::{Function, TrapCode};
+use cranelift_codegen::isa::CallConv;
+#[cfg(feature = "jit")]
+use cranelift_codegen::isa::OwnedTargetIsa;
+#[cfg(feature = "jit")]
 use cranelift_codegen::settings::{self, Configurable};
+#[cfg(feature = "jit")]
 use cranelift_codegen::{Context, FinalizedRelocTarget};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+#[cfg(feature = "jit")]
+use cranelift_frontend::FunctionBuilderContext;
+use cranelift_frontend::{FunctionBuilder, Variable};
 
+#[cfg(feature = "jit")]
 use dreamvm_core_actor::{
-    Actor, ActorHot, ExecutionHome, INLINE_X_REGS, LocalTimerWheel, TurnOutcome, TurnOutcomeView,
-    XRegFile,
+    Actor, ExecutionHome, LocalTimerWheel, TurnOutcome, TurnOutcomeView, XRegFile,
 };
+use dreamvm_core_actor::{ActorHot, INLINE_X_REGS};
 use dreamvm_core_code::{
     BS_START_PC24_RESUME, BsGeneralOp, CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame,
-    CatchFrame, CatchKind, CodeModule, CodeServer, ExportIC, ExtCallInlineKind, FAULT_BAD_INSN,
-    FAULT_BAD_LITERAL, FAULT_BAD_PC, FAULT_UNCAUGHT_EXCEPTION, FuncJitSlot, InlineBifKind, Insn,
-    JIT_FUNC_INSN_LIMIT, JitTierClaim, JumpTableDesc, MAX_X_REGS, NO_FAIL_PC, NUM_F_REGS, Op16,
-    Opcode, Reg16, RegTypeHint, TypeTestKind,
+    CatchFrame, CatchKind, CodeModule, ExportIC, ExtCallInlineKind, FAULT_BAD_INSN,
+    FAULT_BAD_LITERAL, FAULT_BAD_PC, FuncJitSlot, InlineBifKind, Insn, JumpTableDesc, MAX_X_REGS,
+    NO_FAIL_PC, NUM_F_REGS, Op16, Opcode, Reg16, RegTypeHint, TypeTestKind,
 };
+#[cfg(feature = "jit")]
+use dreamvm_core_code::{CodeServer, FAULT_UNCAUGHT_EXCEPTION, JIT_FUNC_INSN_LIMIT, JitTierClaim};
+#[cfg(feature = "jit")]
 use dreamvm_core_exec::beam_ops::BeamExecResult;
+#[cfg(feature = "jit")]
 use dreamvm_core_exec::cluster::SimCluster;
+#[cfg(feature = "jit")]
 use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn_with_kernel_osr_tracked};
+#[cfg(feature = "jit")]
+use dreamvm_core_word::AtomTable;
 use dreamvm_core_word::{
-    ATOM_FALSE, ATOM_TRUE, AtomTable, CATCH_VAL_RAW, EMPTY_TUPLE_RAW, ERR_SENTINEL_TAG,
+    ATOM_ERLANG, ATOM_FALSE, ATOM_TRUE, CATCH_VAL_RAW, EMPTY_TUPLE_RAW, ERR_SENTINEL_TAG,
     HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
     HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, IMM_ATOM_TAG, IMM_BYTE_MASK,
     IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, NON_VALUE_RAW, RawWord, SPACE_DETACHED, SPACE_LITERAL,
@@ -58,11 +76,18 @@ const TRACKED_Y_REGS: usize = 8;
 
 use crate::helpers::{
     EXPORT_IC_RX_FAST_TAG, EXPORT_IC_RX_SYSV_TAG, EXPORT_IC_RX_TAG_MASK, JitHelperTable,
-    JitKernelHooks, JitModView, JitRustEnv, JitTurnCtx, RAW_KIND_FAULT, RAW_KIND_MODULE_SWITCH,
-    RAW_KIND_YIELD, RawOutcomePair, SENTINEL_EXIT_TURN, SENTINEL_GUARD_FAIL,
-    SENTINEL_JUMP_LOCAL_TAG, SIZE_JIT_MOD_VIEW, sentinel_jump_local,
+    JitModView, JitTurnCtx, RAW_KIND_FAULT, RAW_KIND_MODULE_SWITCH, RAW_KIND_YIELD,
+    SENTINEL_EXIT_TURN, SENTINEL_GUARD_FAIL, SENTINEL_JUMP_LOCAL_TAG, SIZE_JIT_MOD_VIEW,
+    sentinel_jump_local,
 };
-use crate::safe_loader::{SafeLoaderError, SealedNativeArtifact, StaticNativeArtifact};
+#[cfg(feature = "jit")]
+use crate::helpers::{JitKernelHooks, JitRustEnv};
+pub use crate::runtime::{
+    CompiledArtifact, CompiledModule, JIT_UNIT_INSN_LIMIT, JIT_WHOLE_MODULE_LIMIT, JitCompileError,
+    TieredExecStats, admits, admits_function, bind_static_aot_module,
+};
+#[cfg(feature = "jit")]
+use crate::safe_loader::{SealedNativeArtifact, StaticNativeArtifact};
 
 // Compile-time verified struct byte offsets (`#![forbid(unsafe_code)]` `offset_of!`).
 const OFF_ACTOR_PID: i32 = offset_of!(ActorHot, pid) as i32;
@@ -180,236 +205,6 @@ const OFF_KF_Y_STACK_DEPTH: i32 = offset_of!(CatchFrame, y_stack_depth) as i32;
 
 const _: () = assert!(OFF_CTX_SPACES == 0);
 const _: () = assert!(SIZE_EXPORT_IC == 24);
-
-#[derive(Debug)]
-pub enum JitCompileError {
-    HostIsaUnavailable(&'static str),
-    CodegenError(String),
-    LoaderError(SafeLoaderError),
-    /// The compilation unit is larger than [`JIT_FUNC_INSN_LIMIT`]; it stays interpreted.
-    NotAdmitted {
-        insns: usize,
-    },
-    /// Offline AOT compilation encountered an immediate atom ID above `FrozenAtomBase::len()`.
-    UnfrozenAtom {
-        atom_id: u32,
-        frozen_len: usize,
-    },
-    /// Pre-linked `.text` AOT artifact's `beam_sha256` did not match `CodeModule::raw_sha256`
-    /// (or was the uninitialized all-zero digest).
-    AotSha256Mismatch,
-    /// Pre-linked `.text` AOT artifact's `fast_rx_addrs` length did not match `CodeModule::func_fast_rx_ptrs`.
-    AotFastSlotsMismatch {
-        expected: usize,
-        got: usize,
-    },
-}
-
-impl core::fmt::Display for JitCompileError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::HostIsaUnavailable(msg) => write!(f, "host ISA unavailable: {msg}"),
-            Self::CodegenError(msg) => write!(f, "Cranelift codegen failed: {msg}"),
-            Self::LoaderError(e) => write!(f, "safe loader error: {e}"),
-            Self::NotAdmitted { insns } => write!(
-                f,
-                "unit of {insns} instructions exceeds the JIT's per-function limit {JIT_FUNC_INSN_LIMIT}"
-            ),
-            Self::UnfrozenAtom {
-                atom_id,
-                frozen_len,
-            } => write!(
-                f,
-                "module references unfrozen runtime atom id {atom_id} (FrozenAtomBase len = {frozen_len})"
-            ),
-            Self::AotSha256Mismatch => {
-                f.write_str("AOT artifact SHA-256 does not match loaded CodeModule")
-            }
-            Self::AotFastSlotsMismatch { expected, got } => write!(
-                f,
-                "AOT artifact fast-entry slot count ({got}) does not match CodeModule ({expected})"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for JitCompileError {}
-
-/// Single-function safety cap in loaded instructions. Modules of any total size
-/// are admitted via per-function compilation; modules up to
-/// [`JIT_WHOLE_MODULE_LIMIT`] lower as one multi-entry Cranelift unit.
-pub use dreamvm_core_code::{
-    JIT_FUNC_INSN_LIMIT as JIT_UNIT_INSN_LIMIT,
-    JIT_WHOLE_MODULE_INSN_LIMIT as JIT_WHOLE_MODULE_LIMIT,
-};
-
-/// Whether the JIT admits `module` (whole-module for `<= 512` insns, or per-function for any
-/// larger module with at least one function `<= 8,192` insns and no line-breakpoint sites).
-#[must_use]
-pub fn admits(module: &CodeModule) -> bool {
-    if module.insns.is_empty() || !module.debug_line_sites.is_empty() {
-        return false;
-    }
-    if module.uses_whole_module_jit() {
-        return module.insns.len() <= JIT_FUNC_INSN_LIMIT;
-    }
-    (0..module.functions.len()).any(|idx| admits_function(module, idx))
-}
-
-/// Whether the JIT admits function `func_idx` of `module` as a single compilation unit.
-#[must_use]
-pub fn admits_function(module: &CodeModule, func_idx: usize) -> bool {
-    if !module.debug_line_sites.is_empty() {
-        return false;
-    }
-    module
-        .function_pc_range(func_idx)
-        .is_some_and(|(s, e)| e > s && (e - s) <= JIT_FUNC_INSN_LIMIT)
-}
-
-/// Executable native code backing for a [`CompiledModule`]: either a W^X `memmap2` JIT buffer
-/// (`SealedNativeArtifact`) or pre-linked Tier-1 `.text` AOT symbols (`StaticNativeArtifact`).
-pub enum CompiledArtifact {
-    Wx(SealedNativeArtifact),
-    Static(StaticNativeArtifact),
-}
-
-impl CompiledArtifact {
-    #[inline]
-    pub fn code_len(&self) -> usize {
-        match self {
-            Self::Wx(s) => s.code_len(),
-            Self::Static(_) => 0,
-        }
-    }
-
-    #[inline]
-    pub fn is_static_aot(&self) -> bool {
-        matches!(self, Self::Static(_))
-    }
-
-    #[inline]
-    pub fn entry_rx_addr(&self, entry_offset: usize) -> Result<u64, SafeLoaderError> {
-        match self {
-            Self::Wx(s) => s.entry_rx_addr(entry_offset),
-            Self::Static(st) => {
-                if entry_offset != 0 {
-                    return Err(SafeLoaderError::EntryOutOfBounds {
-                        offset: entry_offset,
-                        len: 1,
-                    });
-                }
-                Ok(st.entry_rx_addr())
-            }
-        }
-    }
-
-    #[inline]
-    pub fn enter_jit_module(
-        &self,
-        entry_offset: usize,
-        actor_hot: &mut ActorHot,
-        ctx: &mut JitTurnCtx<'_, '_>,
-    ) -> Result<RawOutcomePair, SafeLoaderError> {
-        match self {
-            Self::Wx(s) => s.enter_jit_module(entry_offset, actor_hot, ctx),
-            Self::Static(st) => {
-                if entry_offset != 0 {
-                    return Err(SafeLoaderError::EntryOutOfBounds {
-                        offset: entry_offset,
-                        len: 1,
-                    });
-                }
-                Ok(st.enter_static_module(actor_hot, ctx))
-            }
-        }
-    }
-}
-
-/// Compiled native module pairing a W^X-sealed RX or static `.text` AOT artifact with optional disassembly.
-pub struct CompiledModule {
-    pub artifact: CompiledArtifact,
-    pub disasm: String,
-    pub inline_fast_ops: usize,
-    pub helper_callouts_emitted: usize,
-    /// Per-function byte offsets into `artifact` for `CallConv::Tail` fast entries (`Wx` mode).
-    pub fast_func_offsets: Vec<Option<usize>>,
-}
-
-impl CompiledModule {
-    /// Wraps a pre-linked Tier-1 `.text` AOT [`StaticNativeArtifact`] (`0` runtime JIT, `0` `mmap`).
-    #[must_use]
-    pub fn from_static_aot(artifact: StaticNativeArtifact) -> Self {
-        Self {
-            artifact: CompiledArtifact::Static(artifact),
-            disasm: String::new(),
-            inline_fast_ops: 0,
-            helper_callouts_emitted: 0,
-            fast_func_offsets: Vec::new(),
-        }
-    }
-
-    fn fast_rx_addrs(&self) -> Result<Vec<u64>, JitCompileError> {
-        if let CompiledArtifact::Static(st) = &self.artifact {
-            return Ok(st.fast_rx_addrs().to_vec());
-        }
-        let mut out = Vec::with_capacity(self.fast_func_offsets.len());
-        for &off_opt in &self.fast_func_offsets {
-            match off_opt {
-                Some(off) => {
-                    let addr = self
-                        .artifact
-                        .entry_rx_addr(off)
-                        .map_err(JitCompileError::LoaderError)?;
-                    out.push(addr);
-                }
-                None => out.push(0),
-            }
-        }
-        Ok(out)
-    }
-
-    fn fast_func_rx_addr(&self, func_idx: usize) -> Result<Option<u64>, JitCompileError> {
-        if let CompiledArtifact::Static(st) = &self.artifact {
-            return Ok(st
-                .fast_rx_addrs()
-                .get(func_idx)
-                .copied()
-                .filter(|&addr| addr != 0));
-        }
-        let Some(Some(off)) = self.fast_func_offsets.get(func_idx).copied() else {
-            return Ok(None);
-        };
-        self.artifact
-            .entry_rx_addr(off)
-            .map(Some)
-            .map_err(JitCompileError::LoaderError)
-    }
-}
-
-/// Binds a pre-linked Tier-1 `.text` AOT [`StaticNativeArtifact`] to `module` after verifying
-/// `module.raw_sha256 == expected_beam_sha256`, publishing its entry and fast pointers so both
-/// `JitEngine` and `SharedJitEngine` execute `.text` immediately with `0` runtime compilation.
-pub fn bind_static_aot_module(
-    module: &CodeModule,
-    expected_beam_sha256: [u8; 32],
-    artifact: StaticNativeArtifact,
-) -> Result<Arc<CompiledModule>, JitCompileError> {
-    if expected_beam_sha256 == [0u8; 32] || module.raw_sha256 != expected_beam_sha256 {
-        return Err(JitCompileError::AotSha256Mismatch);
-    }
-    if artifact.fast_rx_addrs().len() != module.func_fast_rx_ptrs.len() {
-        return Err(JitCompileError::AotFastSlotsMismatch {
-            expected: module.func_fast_rx_ptrs.len(),
-            got: artifact.fast_rx_addrs().len(),
-        });
-    }
-    let rx_addr = artifact.entry_rx_addr();
-    let fast_ptrs = artifact.fast_rx_addrs().to_vec();
-    let compiled = Arc::new(CompiledModule::from_static_aot(artifact));
-    module.publish_jit_rx_with_fast(rx_addr, &fast_ptrs, Arc::clone(&compiled) as _);
-    Ok(compiled)
-}
 
 const FAST_USER_NS: u32 = 1;
 
@@ -623,6 +418,7 @@ pub(crate) fn is_fast_callable_func(module: &CodeModule, func_idx: usize) -> boo
     true
 }
 
+#[cfg(feature = "jit")]
 struct PendingUserReloc {
     func_base: usize,
     offset: u32,
@@ -633,6 +429,7 @@ struct PendingUserReloc {
 
 /// Resolves intra-artifact PC-relative `call` relocations (`E8 rel32` on x86-64, `BL imm26` on AArch64)
 /// in `#![forbid(unsafe_code)]` byte slices, returning the count of any unresolved external relocations.
+#[cfg(feature = "jit")]
 fn link_internal_relocs(
     code: &mut [u8],
     relocs: &[PendingUserReloc],
@@ -692,12 +489,57 @@ fn link_internal_relocs(
     unresolved
 }
 
+#[cfg(feature = "jit")]
+fn format_beam_perf_symbol(
+    module: &CodeModule,
+    atoms: Option<&AtomTable>,
+    func_idx_opt: Option<usize>,
+    fast_suffix: bool,
+) -> String {
+    let mod_name = atoms
+        .and_then(|a| a.resolve(module.name_atom))
+        .or_else(|| {
+            module
+                .line_files
+                .first()
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .and_then(|p| std::path::Path::new(p).file_stem())
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| format!("mod#{}", module.name_atom));
+
+    if let Some(fi) = func_idx_opt
+        && let Some(fd) = module.functions.get(fi)
+    {
+        let fun_name = atoms
+            .and_then(|a| a.resolve(fd.fun_atom))
+            .unwrap_or_else(|| format!("fun#{}", fd.fun_atom));
+        if fast_suffix {
+            format!("beam:{mod_name}:{fun_name}/{}$fast", fd.arity)
+        } else {
+            format!("beam:{mod_name}:{fun_name}/{}", fd.arity)
+        }
+    } else if module.functions.len() == 1 {
+        let fd = module.functions[0];
+        let fun_name = atoms
+            .and_then(|a| a.resolve(fd.fun_atom))
+            .unwrap_or_else(|| format!("fun#{}", fd.fun_atom));
+        format!("beam:{mod_name}:{fun_name}/{}", fd.arity)
+    } else {
+        format!("beam:{mod_name}:$dispatch/0")
+    }
+}
+
 /// Cranelift native compiler lowering `CodeModule::insns` to register-pinned machine code.
+#[cfg(feature = "jit")]
 pub struct JitCompiler {
     isa: OwnedTargetIsa,
     want_disasm: bool,
+    perf_profiler: Option<Arc<Mutex<crate::perf_jit::PerfJitProfiler>>>,
 }
 
+#[cfg(feature = "jit")]
 impl JitCompiler {
     pub fn new_host(want_disasm: bool) -> Result<Self, JitCompileError> {
         let mut flag_builder = settings::builder();
@@ -710,11 +552,38 @@ impl JitCompiler {
         let isa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
-        Ok(Self { isa, want_disasm })
+        Ok(Self {
+            isa,
+            want_disasm,
+            perf_profiler: None,
+        })
+    }
+
+    /// Attaches an explicit [`crate::perf_jit::PerfJitProfiler`] sink for `perf.map` / `jitdump` records.
+    #[must_use]
+    pub fn with_perf_profiler(
+        mut self,
+        profiler: Arc<Mutex<crate::perf_jit::PerfJitProfiler>>,
+    ) -> Self {
+        self.perf_profiler = Some(profiler);
+        self
+    }
+
+    pub fn set_perf_profiler(&mut self, profiler: Arc<Mutex<crate::perf_jit::PerfJitProfiler>>) {
+        self.perf_profiler = Some(profiler);
     }
 
     pub fn compile_module(&self, module: &CodeModule) -> Result<CompiledModule, JitCompileError> {
-        self.compile_pc_range(module, 0, module.insns.len(), 0)
+        self.compile_module_with_context(module, None, None)
+    }
+
+    pub fn compile_module_with_context(
+        &self,
+        module: &CodeModule,
+        atoms: Option<&AtomTable>,
+        literal_words: Option<&[RawWord]>,
+    ) -> Result<CompiledModule, JitCompileError> {
+        self.compile_pc_range(module, 0, module.insns.len(), 0, None, atoms, literal_words)
     }
 
     /// Compiles a single BEAM function (`func_idx`) of `module` covering `[start_pc, end_pc)`.
@@ -723,6 +592,16 @@ impl JitCompiler {
         module: &CodeModule,
         func_idx: usize,
     ) -> Result<CompiledModule, JitCompileError> {
+        self.compile_function_with_context(module, func_idx, None, None)
+    }
+
+    pub fn compile_function_with_context(
+        &self,
+        module: &CodeModule,
+        func_idx: usize,
+        atoms: Option<&AtomTable>,
+        literal_words: Option<&[RawWord]>,
+    ) -> Result<CompiledModule, JitCompileError> {
         let Some((start_pc, end_pc)) = module.function_pc_range(func_idx) else {
             return Err(JitCompileError::NotAdmitted { insns: 0 });
         };
@@ -730,17 +609,32 @@ impl JitCompiler {
         if len > JIT_FUNC_INSN_LIMIT {
             return Err(JitCompileError::NotAdmitted { insns: len });
         }
-        self.compile_pc_range(module, start_pc, end_pc, (func_idx + 1) as u32)
+        self.compile_pc_range(
+            module,
+            start_pc,
+            end_pc,
+            (func_idx + 1) as u32,
+            Some(func_idx),
+            atoms,
+            literal_words,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_pc_range(
         &self,
         module: &CodeModule,
         range_start: usize,
         range_end: usize,
         unit_ns: u32,
+        single_func_idx: Option<usize>,
+        atoms: Option<&AtomTable>,
+        literal_words: Option<&[RawWord]>,
     ) -> Result<CompiledModule, JitCompileError> {
         let is_whole_mod = range_start == 0 && range_end == module.insns.len();
+        let float_atom_id = atoms.and_then(|a| a.lookup("float"));
+        let want_perf =
+            self.perf_profiler.is_some() || crate::perf_jit::global_perf_profiler().is_some();
         let mut bcall_targets: HashSet<u32> = HashSet::new();
         if is_whole_mod {
             for insn in &module.insns {
@@ -771,10 +665,6 @@ impl JitCompiler {
                 fast_by_entry_pc.insert(fd.entry_pc, (func_idx, fd.arity, base_clause));
             }
         }
-        // When tiered background compilation warms up a multi-SCC module (`> 4` candidate
-        // functions), specialize `fast_F_k` only for the intra-module call-graph closure
-        // reachable from warmed functions so background compile latency stays sub-5ms while
-        // `entry_fn` still covers 100% of the module's functions.
         if is_whole_mod && fast_funcs.len() > 4 {
             let mut reachable: HashSet<usize> = HashSet::new();
             let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
@@ -822,69 +712,113 @@ impl JitCompiler {
         let mut func_offsets: HashMap<(u32, u32), usize> = HashMap::new();
         let mut total_trap_count = 0usize;
         let mut total_stackmap_count = 0usize;
+        struct PendingPerfFn {
+            base_off: usize,
+            code_len: usize,
+            perf_func_idx: Option<usize>,
+            is_fast: bool,
+            debug_lines: Vec<crate::perf_jit::PerfLineEntry>,
+        }
+        let mut pending_perf_fns: Vec<PendingPerfFn> = Vec::new();
 
-        let mut emit_compiled_fn =
-            |func: Function, ns: u32, idx: u32| -> Result<usize, JitCompileError> {
-                while !combined_code.len().is_multiple_of(16) {
-                    combined_code.push(0xCC);
-                }
-                let base_off = combined_code.len();
-                func_offsets.insert((ns, idx), base_off);
+        let mut emit_compiled_fn = |func: Function,
+                                    ns: u32,
+                                    idx: u32,
+                                    perf_func_idx: Option<usize>,
+                                    is_fast: bool,
+                                    min_pc: u32|
+         -> Result<usize, JitCompileError> {
+            while !combined_code.len().is_multiple_of(16) {
+                combined_code.push(0xCC);
+            }
+            let base_off = combined_code.len();
+            func_offsets.insert((ns, idx), base_off);
 
-                let mut ctx = Context::for_function(func);
-                ctx.set_disasm(self.want_disasm);
-                let mut ctrl = ControlPlane::default();
-                let compiled = ctx
-                    .compile(&*self.isa, &mut ctrl)
-                    .map_err(|e| JitCompileError::CodegenError(format!("{e:?}")))?;
+            let mut ctx = Context::for_function(func);
+            ctx.set_disasm(self.want_disasm);
+            let mut ctrl = ControlPlane::default();
+            let compiled = ctx
+                .compile(&*self.isa, &mut ctrl)
+                .map_err(|e| JitCompileError::CodegenError(format!("{e:?}")))?;
 
-                combined_code.extend_from_slice(compiled.code_buffer());
-                let raw_relocs: Vec<_> = compiled
-                    .buffer
-                    .relocs()
-                    .iter()
-                    .map(|rel| {
-                        let uref = match rel.target {
-                            FinalizedRelocTarget::ExternalName(ExternalName::User(u)) => Some(u),
-                            _ => None,
-                        };
-                        (rel.offset, rel.kind, rel.addend, uref)
-                    })
-                    .collect();
-                // Inline `BDiv`/`BRem` emit `sdiv`/`srem` only on `i61` (`lhs >> 3`, never `i64::MIN`)
-                // after an explicit `rhs != 0` guard; filter those two unreachable hardware trap codes
-                // while keeping every other trap fail-closed rejected.
-                total_trap_count += compiled
-                    .buffer
-                    .traps()
-                    .iter()
-                    .filter(|t| {
-                        t.code != TrapCode::INTEGER_DIVISION_BY_ZERO
-                            && t.code != TrapCode::INTEGER_OVERFLOW
-                    })
-                    .count();
-                total_stackmap_count += compiled.buffer.user_stack_maps().len();
-                if let Some(vc) = &compiled.vcode {
-                    if !disasm.is_empty() {
-                        disasm.push('\n');
+            let code_len = compiled.code_buffer().len();
+            combined_code.extend_from_slice(compiled.code_buffer());
+            if want_perf && code_len > 0 {
+                let mut lines = Vec::new();
+                let mut prev_loc: Option<(String, u32)> = None;
+                for sl in compiled.buffer.get_srclocs_sorted() {
+                    if sl.loc.is_default() {
+                        continue;
                     }
-                    disasm.push_str(vc);
+                    let beam_pc = sl.loc.bits();
+                    if let Some((file, line)) = module.location_at_pc(beam_pc, min_pc)
+                        && line > 0
+                    {
+                        let same = prev_loc
+                            .as_ref()
+                            .is_some_and(|(pf, pl)| pf == file && *pl == line);
+                        if !same {
+                            let f_owned = file.to_owned();
+                            lines.push(crate::perf_jit::PerfLineEntry {
+                                code_offset: sl.start,
+                                file: f_owned.clone(),
+                                line,
+                            });
+                            prev_loc = Some((f_owned, line));
+                        }
+                    }
                 }
-                for (offset, kind, addend, uref) in raw_relocs {
-                    let target_user = uref.map(|u| {
-                        let uname = &ctx.func.params.user_named_funcs()[u];
-                        (uname.namespace, uname.index)
-                    });
-                    pending_relocs.push(PendingUserReloc {
-                        func_base: base_off,
-                        offset,
-                        kind,
-                        addend,
-                        target_user,
-                    });
+                pending_perf_fns.push(PendingPerfFn {
+                    base_off,
+                    code_len,
+                    perf_func_idx,
+                    is_fast,
+                    debug_lines: lines,
+                });
+            }
+            let raw_relocs: Vec<_> = compiled
+                .buffer
+                .relocs()
+                .iter()
+                .map(|rel| {
+                    let uref = match rel.target {
+                        FinalizedRelocTarget::ExternalName(ExternalName::User(u)) => Some(u),
+                        _ => None,
+                    };
+                    (rel.offset, rel.kind, rel.addend, uref)
+                })
+                .collect();
+            total_trap_count += compiled
+                .buffer
+                .traps()
+                .iter()
+                .filter(|t| {
+                    t.code != TrapCode::INTEGER_DIVISION_BY_ZERO
+                        && t.code != TrapCode::INTEGER_OVERFLOW
+                })
+                .count();
+            total_stackmap_count += compiled.buffer.user_stack_maps().len();
+            if let Some(vc) = &compiled.vcode {
+                if !disasm.is_empty() {
+                    disasm.push('\n');
                 }
-                Ok(base_off)
-            };
+                disasm.push_str(vc);
+            }
+            for (offset, kind, addend, uref) in raw_relocs {
+                let target_user = uref.map(|u| {
+                    let uname = &ctx.func.params.user_named_funcs()[u];
+                    (uname.namespace, uname.index)
+                });
+                pending_relocs.push(PendingUserReloc {
+                    func_base: base_off,
+                    offset,
+                    kind,
+                    addend,
+                    target_user,
+                });
+            }
+            Ok(base_off)
+        };
 
         let mut entry_func = Function::with_name_signature(
             cranelift_codegen::ir::UserFuncName::user(0, unit_ns.wrapping_add(module.name_atom)),
@@ -901,11 +835,23 @@ impl JitCompiler {
                 None,
                 None,
                 None,
+                float_atom_id,
+                literal_words,
             );
             bx.finalize();
             counts
         };
-        let entry_off = emit_compiled_fn(entry_func, 0, unit_ns.wrapping_add(module.name_atom))?;
+        let entry_min_pc = single_func_idx
+            .and_then(|fi| module.function_pc_range(fi).map(|(s, _)| s as u32))
+            .unwrap_or(0);
+        let entry_off = emit_compiled_fn(
+            entry_func,
+            0,
+            unit_ns.wrapping_add(module.name_atom),
+            single_func_idx,
+            false,
+            entry_min_pc,
+        )?;
         debug_assert_eq!(entry_off, 0);
 
         let mut fast_func_offsets = vec![None; module.func_jit_slots.len()];
@@ -929,13 +875,22 @@ impl JitCompiler {
                     Some((fd.entry_pc, fd.arity)),
                     None,
                     None,
+                    float_atom_id,
+                    literal_words,
                 );
                 bx.finalize();
                 counts
             };
             inline_fast_ops += f_fast_ops;
             helper_callouts_emitted += f_callouts;
-            let off = emit_compiled_fn(ffunc, FAST_USER_NS, func_idx as u32)?;
+            let off = emit_compiled_fn(
+                ffunc,
+                FAST_USER_NS,
+                func_idx as u32,
+                Some(func_idx),
+                true,
+                f_start as u32,
+            )?;
             if let Some(slot) = fast_func_offsets.get_mut(func_idx) {
                 *slot = Some(off);
             }
@@ -951,6 +906,28 @@ impl JitCompiler {
             total_stackmap_count,
         )
         .map_err(JitCompileError::LoaderError)?;
+
+        if want_perf && let Ok(rx_base) = artifact.entry_rx_addr(0) {
+            for pf in pending_perf_fns {
+                let symbol = format_beam_perf_symbol(module, atoms, pf.perf_func_idx, pf.is_fast);
+                let rec = crate::perf_jit::PerfSymbolRecord {
+                    code_addr: rx_base.wrapping_add(pf.base_off as u64),
+                    symbol,
+                    code_bytes: combined_code[pf.base_off..pf.base_off + pf.code_len].to_vec(),
+                    debug_lines: pf.debug_lines,
+                };
+                if let Some(custom) = &self.perf_profiler
+                    && let Ok(mut guard) = custom.lock()
+                {
+                    let _ = guard.emit_symbol(&rec);
+                }
+                if let Some(glob) = crate::perf_jit::global_perf_profiler()
+                    && let Ok(mut guard) = glob.lock()
+                {
+                    let _ = guard.emit_symbol(&rec);
+                }
+            }
+        }
 
         Ok(CompiledModule {
             artifact: CompiledArtifact::Wx(artifact),
@@ -1021,7 +998,7 @@ impl KnownRegType {
         }
     }
 
-    fn from_literal_word(module: &CodeModule, w: RawWord) -> Self {
+    fn from_literal_word(slice: &[RawWord], w: RawWord) -> Self {
         if w.as_small().is_some() {
             return Self::SmallI61;
         }
@@ -1040,34 +1017,33 @@ impl KnownRegType {
         if w.tag() == TAG_CONS {
             return Self::Cons;
         }
-        if w.ptr_space() == SPACE_LITERAL {
-            let slice = &module.literal_pool[..];
-            if let Some(&hdr) = slice.get(w.ptr_index()) {
-                if w.tag() == TAG_TUPLE {
-                    let arity = RawWord::header_payload(hdr.0).min(u16::MAX as usize) as u16;
-                    return Self::TupleMinArity {
-                        min: arity,
-                        exact: true,
-                    };
-                }
-                if w.tag() == TAG_BOXED {
-                    return match hdr.0 & HDR_SUBTAG_MASK {
-                        HDR_BIG_INT => Self::Integer,
-                        HDR_FLOAT => Self::FiniteFloat,
-                        HDR_FLATMAP => Self::FlatMap,
-                        HDR_HAMT_NODE => Self::Map,
-                        HDR_HEAP_BIN => Self::Binary,
-                        HDR_SUB_BIN => {
-                            if ((hdr.0 >> 7) & 7) == 0 {
-                                Self::Binary
-                            } else {
-                                Self::Bitstring
-                            }
+        if w.ptr_space() == SPACE_LITERAL
+            && let Some(&hdr) = slice.get(w.ptr_index())
+        {
+            if w.tag() == TAG_TUPLE {
+                let arity = RawWord::header_payload(hdr.0).min(u16::MAX as usize) as u16;
+                return Self::TupleMinArity {
+                    min: arity,
+                    exact: true,
+                };
+            }
+            if w.tag() == TAG_BOXED {
+                return match hdr.0 & HDR_SUBTAG_MASK {
+                    HDR_BIG_INT => Self::Integer,
+                    HDR_FLOAT => Self::FiniteFloat,
+                    HDR_FLATMAP => Self::FlatMap,
+                    HDR_HAMT_NODE => Self::Map,
+                    HDR_HEAP_BIN => Self::Binary,
+                    HDR_SUB_BIN => {
+                        if ((hdr.0 >> 7) & 7) == 0 {
+                            Self::Binary
+                        } else {
+                            Self::Bitstring
                         }
-                        HDR_CLOSURE => Self::Fun,
-                        _ => Self::Unknown,
-                    };
-                }
+                    }
+                    HDR_CLOSURE => Self::Fun,
+                    _ => Self::Unknown,
+                };
             }
         }
         Self::Unknown
@@ -1506,7 +1482,12 @@ pub(crate) fn detect_pure_base_clause(
     None
 }
 
-fn scan_unit_reg_needs(module: &CodeModule, range_start: usize, range_end: usize) -> (usize, bool) {
+fn scan_unit_reg_needs(
+    module: &CodeModule,
+    range_start: usize,
+    range_end: usize,
+    float_atom_id: Option<u32>,
+) -> (usize, bool) {
     let mut pinned_x = (module.x_regs_needed as usize).clamp(1, INLINE_X_REGS);
     let mut uses_floats = false;
     for &insn in &module.insns[range_start..range_end] {
@@ -1526,6 +1507,13 @@ fn scan_unit_reg_needs(module: &CodeModule, range_start: usize, range_end: usize
             || op == Opcode::BFmul as u8
             || op == Opcode::BFdiv as u8
             || op == Opcode::BFnegate as u8
+        {
+            uses_floats = true;
+        } else if op == Opcode::BBifCall as u8
+            && let Some(site) = module.bif_sites.get(insn.imm_u32() as usize)
+            && site.mod_atom == ATOM_ERLANG
+            && site.arity == 1
+            && float_atom_id == Some(site.fun_atom)
         {
             uses_floats = true;
         }
@@ -1575,8 +1563,1130 @@ fn y_init_mask_after_allocate(
     mask
 }
 
+#[derive(Clone, Copy, Debug)]
+enum LitFlatMapKeySource {
+    TupleRoot(usize),
+    FlatMapRoot(usize),
+}
+
+#[derive(Clone, Debug)]
+struct LitFlatMapShape {
+    source: LitFlatMapKeySource,
+    keys: Vec<RawWord>,
+}
+
+#[derive(Clone, Copy)]
+struct HoistedFlatMap {
+    shape_obj_ptr: Value,
+    shape_idx: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Tier2LoopPlan {
+    func_start: usize,
+    entry_pc: usize,
+    func_end: usize,
+    float_mask: u8,
+    temp_float_mask: u8,
+    small_mask: u8,
+    range_bounded_pcs: HashMap<usize, i64>,
+    elide_inner_test_heap: bool,
+    max_test_heap: u32,
+}
+
+#[derive(Clone)]
+struct ActiveTier2Loop {
+    plan: Tier2LoopPlan,
+    hdr_blk: Block,
+    materialized_mask: u8,
+}
+
+fn extract_atom_tuple_keys(
+    lit_slice: &[RawWord],
+    tuple_word: RawWord,
+    frozen_atom_limit: Option<u32>,
+) -> Option<Vec<RawWord>> {
+    if tuple_word.ptr_space() != SPACE_LITERAL || tuple_word.tag() != TAG_TUPLE {
+        return None;
+    }
+    let idx = tuple_word.ptr_index();
+    let hdr = *lit_slice.get(idx)?;
+    if (hdr.0 & HDR_SUBTAG_MASK) != dreamvm_core_word::HDR_TUPLE {
+        return None;
+    }
+    let arity = RawWord::header_payload(hdr.0);
+    if arity == 0 || arity > 32 {
+        return None;
+    }
+    let elems = lit_slice.get(idx + 1..idx + 1 + arity)?;
+    let mut keys = Vec::with_capacity(arity);
+    for &kw in elems {
+        if !kw.is_atom() || !is_inlinable_lit(kw, frozen_atom_limit) {
+            return None;
+        }
+        keys.push(kw);
+    }
+    Some(keys)
+}
+
+fn discover_lit_flatmap_shapes(
+    module: &CodeModule,
+    lit_slice: &[RawWord],
+    frozen_atom_limit: Option<u32>,
+) -> Vec<LitFlatMapShape> {
+    let mut shapes: Vec<LitFlatMapShape> = Vec::new();
+    for (root_idx, &rw) in module.root_literals.iter().enumerate() {
+        if rw.ptr_space() != SPACE_LITERAL {
+            continue;
+        }
+        if rw.tag() == TAG_TUPLE {
+            if let Some(keys) = extract_atom_tuple_keys(lit_slice, rw, frozen_atom_limit)
+                && !shapes.iter().any(|s| s.keys == keys)
+            {
+                shapes.push(LitFlatMapShape {
+                    source: LitFlatMapKeySource::TupleRoot(root_idx),
+                    keys,
+                });
+            }
+        } else if rw.tag() == TAG_BOXED {
+            let idx = rw.ptr_index();
+            if let Some(&hdr) = lit_slice.get(idx)
+                && (hdr.0 & HDR_SUBTAG_MASK) == HDR_FLATMAP
+                && let Some(&kt_w) = lit_slice.get(idx + 1)
+                && let Some(keys) = extract_atom_tuple_keys(lit_slice, kt_w, frozen_atom_limit)
+                && !shapes.iter().any(|s| s.keys == keys)
+            {
+                shapes.push(LitFlatMapShape {
+                    source: LitFlatMapKeySource::FlatMapRoot(root_idx),
+                    keys,
+                });
+            }
+        }
+    }
+    shapes
+}
+
+fn discover_block_lit_shapes(
+    module: &CodeModule,
+    range_start: usize,
+    range_end: usize,
+    is_leader: &[bool],
+    shapes: &[LitFlatMapShape],
+    frozen_atom_limit: Option<u32>,
+) -> HashMap<(usize, usize), usize> {
+    let mut out = HashMap::new();
+    if shapes.is_empty() || range_start >= range_end {
+        return out;
+    }
+    let mut b_start = range_start;
+    while b_start < range_end {
+        let mut b_end = b_start + 1;
+        while b_end < range_end && !is_leader[b_end - range_start] {
+            b_end += 1;
+        }
+        let mut written_x = [false; TRACKED_X_REGS];
+        let mut needed_keys: [Vec<RawWord>; TRACKED_X_REGS] = core::array::from_fn(|_| Vec::new());
+
+        for pc in b_start..b_end {
+            let insn = module.insns[pc];
+            let op = insn.op_byte();
+            if op == Opcode::MapGetAtomIc as u8 {
+                let mreg = insn.b();
+                let kw = RawWord::atom(insn.imm_u32());
+                if mreg < TRACKED_X_REGS
+                    && !written_x[mreg]
+                    && is_inlinable_lit(kw, frozen_atom_limit)
+                    && !needed_keys[mreg].contains(&kw)
+                {
+                    needed_keys[mreg].push(kw);
+                }
+                if insn.a() < TRACKED_X_REGS {
+                    written_x[insn.a()] = true;
+                }
+            } else if op == Opcode::BGetMapElements as u8 || op == Opcode::BHasMapFields as u8 {
+                let mop = insn.op_a16();
+                if mop.kind() == Op16::KIND_X {
+                    let mreg = (mop.payload_u16() as usize) & (MAX_X_REGS - 1);
+                    if mreg < TRACKED_X_REGS
+                        && !written_x[mreg]
+                        && let Some(desc) = module.map_ops.get(insn.imm_u32() as usize)
+                    {
+                        for &(k_op, _, _) in &*desc.entries {
+                            if k_op.kind() == Op16::KIND_LIT14
+                                && let Some(&kw) =
+                                    module.root_literals.get(k_op.payload_u16() as usize)
+                                && kw.is_atom()
+                                && is_inlinable_lit(kw, frozen_atom_limit)
+                                && !needed_keys[mreg].contains(&kw)
+                            {
+                                needed_keys[mreg].push(kw);
+                            }
+                        }
+                    }
+                }
+                if op == Opcode::BGetMapElements as u8
+                    && let Some(desc) = module.map_ops.get(insn.imm_u32() as usize)
+                {
+                    for &(_, dst_u16, _) in &*desc.entries {
+                        let dreg = Reg16(dst_u16);
+                        if !dreg.is_y() && dreg.index() < TRACKED_X_REGS {
+                            written_x[dreg.index()] = true;
+                        }
+                    }
+                }
+            } else if op == Opcode::BCall as u8
+                || op == Opcode::BCallExt as u8
+                || op == Opcode::BCallFun as u8
+            {
+                written_x.fill(true);
+            } else {
+                let mark_reg = |r: Reg16, wx: &mut [bool; TRACKED_X_REGS]| {
+                    if !r.is_y() && r.index() < TRACKED_X_REGS {
+                        wx[r.index()] = true;
+                    }
+                };
+                if op == Opcode::BMove as u8
+                    || op == Opcode::BAdd as u8
+                    || op == Opcode::BSub as u8
+                    || op == Opcode::BMul as u8
+                    || op == Opcode::BPutTuple2 as u8
+                    || op == Opcode::BPutTuple as u8
+                    || op == Opcode::BPutList as u8
+                    || op == Opcode::BGetTupleElem as u8
+                    || op == Opcode::BFstore as u8
+                {
+                    mark_reg(insn.reg_a16(), &mut written_x);
+                } else if op == Opcode::Move as u8
+                    || op == Opcode::LoadSmall as u8
+                    || op == Opcode::LoadAtom as u8
+                    || op == Opcode::LoadLiteral as u8
+                {
+                    if insn.a() < TRACKED_X_REGS {
+                        written_x[insn.a()] = true;
+                    }
+                } else if op == Opcode::BBifCall as u8
+                    && let Some(site) = module.bif_sites.get(insn.imm_u32() as usize)
+                {
+                    mark_reg(site.dst, &mut written_x);
+                }
+            }
+        }
+
+        let b_rel = b_start - range_start;
+        for (mreg, req_keys) in needed_keys.iter().enumerate() {
+            if req_keys.is_empty() {
+                continue;
+            }
+            let matching: Vec<usize> = shapes
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| req_keys.iter().all(|k| s.keys.contains(k)))
+                .map(|(i, _)| i)
+                .collect();
+            let chosen = if matching.len() == 1 {
+                Some(matching[0])
+            } else {
+                let exact: Vec<usize> = matching
+                    .into_iter()
+                    .filter(|&i| shapes[i].keys.len() == req_keys.len())
+                    .collect();
+                (exact.len() == 1).then(|| exact[0])
+            };
+            if let Some(si) = chosen {
+                out.insert((b_rel, mreg), si);
+            }
+        }
+        b_start = b_end;
+    }
+    out
+}
+
+/// Checks whether `pc` is `BBifCall(erlang:float/1)` writing an X-register `dst_x` immediately
+/// followed in the same basic block by `BFload(dst_fr, X[dst_x])`, with `X[dst_x]` unconditionally
+/// overwritten before being read again in the block (e.g. `float(I) * Scale` in numeric loops).
+fn detect_fused_erlang_float_bif(
+    module: &CodeModule,
+    has_branch_target: &[bool],
+    range_start: usize,
+    range_end: usize,
+    pc: usize,
+    float_atom_id: Option<u32>,
+) -> Option<(Op16, usize)> {
+    let float_aid = float_atom_id?;
+    if pc + 1 >= range_end {
+        return None;
+    }
+    let next_rel = pc + 1 - range_start;
+    if next_rel < has_branch_target.len() && has_branch_target[next_rel] {
+        return None;
+    }
+    let insn = module.insns[pc];
+    if insn.op_byte() != Opcode::BBifCall as u8 {
+        return None;
+    }
+    let site = module.bif_sites.get(insn.imm_u32() as usize)?;
+    if site.mod_atom != ATOM_ERLANG
+        || site.fun_atom != float_aid
+        || site.arity != 1
+        || site.fail_pc != NO_FAIL_PC
+        || site.dst.is_y()
+    {
+        return None;
+    }
+    let dst_x = site.dst.index();
+    let next_insn = module.insns[pc + 1];
+    if next_insn.op_byte() != Opcode::BFload as u8 {
+        return None;
+    }
+    let fl_src = next_insn.op_b16();
+    if fl_src.kind() != Op16::KIND_X
+        || ((fl_src.payload_u16() as usize) & (MAX_X_REGS - 1)) != dst_x
+    {
+        return None;
+    }
+    let dst_fr = (next_insn.a16() as usize) & (NUM_F_REGS - 1);
+
+    // Verify `X[dst_x]` is unconditionally overwritten before any read or incoming branch target!
+    let mut q = pc + 2;
+    while q < range_end {
+        let q_rel = q - range_start;
+        if q_rel < has_branch_target.len() && has_branch_target[q_rel] {
+            return None;
+        }
+        let qi = module.insns[q];
+        let qop = qi.op_byte();
+        let reads_x = |op: Op16| {
+            op.kind() == Op16::KIND_X && ((op.payload_u16() as usize) & (MAX_X_REGS - 1)) == dst_x
+        };
+        match qop {
+            x if x == Opcode::BMove as u8 => {
+                if reads_x(qi.op_b16()) {
+                    return None;
+                }
+                let d = qi.reg_a16();
+                if !d.is_y() && d.index() == dst_x {
+                    return Some((site.args[0], dst_fr));
+                }
+            }
+            x if x == Opcode::Move as u8 => {
+                if qi.b() == dst_x {
+                    return None;
+                }
+                if qi.a() == dst_x {
+                    return Some((site.args[0], dst_fr));
+                }
+            }
+            x if x == Opcode::BFload as u8 || x == Opcode::BFconv as u8 => {
+                if reads_x(qi.op_b16()) {
+                    return None;
+                }
+            }
+            x if x == Opcode::BFstore as u8 => {
+                let d = qi.reg_a16();
+                if !d.is_y() && d.index() == dst_x {
+                    return Some((site.args[0], dst_fr));
+                }
+            }
+            x if x == Opcode::BFadd as u8
+                || x == Opcode::BFsub as u8
+                || x == Opcode::BFmul as u8
+                || x == Opcode::BFdiv as u8 =>
+            {
+                if qi.imm_u32() != NO_FAIL_PC {
+                    return None;
+                }
+            }
+            x if x == Opcode::BFnegate as u8 || x == Opcode::BTestHeap as u8 => {}
+            _ => return None,
+        }
+        q += 1;
+    }
+    None
+}
+
+#[inline]
+fn move_x_to_x(insn: Insn) -> Option<(usize, usize)> {
+    let op = insn.op_byte();
+    if op == Opcode::Move as u8 {
+        Some((insn.a(), insn.b()))
+    } else if op == Opcode::BMove as u8
+        && !insn.reg_a16().is_y()
+        && insn.op_b16().kind() == Op16::KIND_X
+    {
+        Some((
+            insn.reg_a16().index(),
+            (insn.op_b16().payload_u16() as usize) & (MAX_X_REGS - 1),
+        ))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_tier2_self_loop(
+    module: &CodeModule,
+    fd: &dreamvm_core_code::FunctionDesc,
+    fs: usize,
+    fe: usize,
+    pinned_x_count: usize,
+    float_atom_id: Option<u32>,
+    is_leader: &[bool],
+    range_start: usize,
+    range_end: usize,
+) -> Option<Tier2LoopPlan> {
+    let arity = fd.arity as usize;
+    let ep = fd.entry_pc as usize;
+    if arity == 0 || arity > pinned_x_count || arity > 6 || ep < fs || ep >= fe || (fe - ep) > 64 {
+        return None;
+    }
+    // `fs..ep` may only contain `BFuncInfo` (standard OTP function header).
+    for &pre_i in &module.insns[fs..ep] {
+        if pre_i.op_byte() != Opcode::BFuncInfo as u8 {
+            return None;
+        }
+    }
+
+    let mut has_self_backedge = false;
+    let mut fused_float_bif_pcs = HashSet::new();
+    let mut fused_bfload_pcs = HashSet::new();
+    let mut has_non_float_alloc = false;
+    let mut max_test_heap: u32 = 0;
+
+    let check_target = |src_pc: usize, t_pc: u32| -> bool {
+        let t = t_pc as usize;
+        t >= fs && t < fe && t != ep && t > src_pc
+    };
+
+    for pc in ep..fe {
+        if fused_bfload_pcs.contains(&pc) {
+            continue;
+        }
+        let insn = module.insns[pc];
+        let op = insn.op_byte();
+        match op {
+            x if x == Opcode::BCallOnly as u8 => {
+                if insn.imm_u32() != fd.entry_pc {
+                    return None;
+                }
+                has_self_backedge = true;
+            }
+            x if x == Opcode::BReturn as u8
+                || x == Opcode::BFuncInfo as u8
+                || x == Opcode::BBadmatch as u8
+                || x == Opcode::BCaseEnd as u8
+                || x == Opcode::BIfEnd as u8
+                || x == Opcode::BBadrecord as u8
+                || x == Opcode::BMove as u8
+                || x == Opcode::Move as u8
+                || x == Opcode::LoadSmall as u8
+                || x == Opcode::LoadAtom as u8
+                || x == Opcode::LoadLiteral as u8
+                || x == Opcode::BNop as u8
+                || x == Opcode::BGetTupleElem as u8
+                || x == Opcode::GetTupleElem as u8
+                || x == Opcode::BGetHd as u8
+                || x == Opcode::BGetTl as u8
+                || x == Opcode::BGetList as u8
+                || x == Opcode::BAdd as u8
+                || x == Opcode::BSub as u8
+                || x == Opcode::BMul as u8
+                || x == Opcode::BDiv as u8
+                || x == Opcode::BRem as u8
+                || x == Opcode::BBand as u8
+                || x == Opcode::BBor as u8
+                || x == Opcode::BBxor as u8
+                || x == Opcode::BBsl as u8
+                || x == Opcode::BBsr as u8
+                || x == Opcode::BNeg as u8
+                || x == Opcode::BBnot as u8
+                || x == Opcode::BFconv as u8
+                || x == Opcode::BFload as u8
+                || x == Opcode::BFnegate as u8 => {}
+            x if x == Opcode::BFstore as u8 => {}
+            x if x == Opcode::BFadd as u8
+                || x == Opcode::BFsub as u8
+                || x == Opcode::BFmul as u8
+                || x == Opcode::BFdiv as u8 =>
+            {
+                let fpc = insn.imm_u32();
+                if fpc != NO_FAIL_PC && (fpc as usize) != fs && !check_target(pc, fpc) {
+                    return None;
+                }
+            }
+            x if x == Opcode::BTestHeap as u8 => {
+                let hn = insn.imm_u32();
+                if hn > 64 {
+                    return None;
+                }
+                max_test_heap = max_test_heap.max(hn);
+            }
+            x if x == Opcode::BPutList as u8
+                || x == Opcode::Cons as u8
+                || x == Opcode::Tuple2 as u8
+                || x == Opcode::BPutTuple2 as u8
+                || x == Opcode::BPutTuple as u8 =>
+            {
+                has_non_float_alloc = true;
+            }
+            x if x == Opcode::Jump as u8
+                || x == Opcode::JumpIfSmallLt as u8
+                || x == Opcode::JumpIfEq as u8
+                || x == Opcode::BIsType as u8 =>
+            {
+                let t = insn.imm_u32();
+                if (t as usize) != fs && !check_target(pc, t) {
+                    return None;
+                }
+            }
+            x if x == Opcode::BIsLt as u8
+                || x == Opcode::BIsGe as u8
+                || x == Opcode::BIsEqExact as u8
+                || x == Opcode::BIsNeExact as u8
+                || x == Opcode::BIsEq as u8
+                || x == Opcode::BIsNe as u8
+                || x == Opcode::BTestArity as u8 =>
+            {
+                let t = insn.target_pc24();
+                if (t as usize) != fs && !check_target(pc, t) {
+                    return None;
+                }
+            }
+            x if x == Opcode::BIsTaggedTuple as u8 => {
+                let d = module.tagged_tuples.get(insn.imm_u32() as usize)?;
+                if (d.fail_pc as usize) != fs && !check_target(pc, d.fail_pc) {
+                    return None;
+                }
+            }
+            x if x == Opcode::BBifCall as u8 => {
+                let idx = insn.imm_u32() as usize;
+                let site = module.bif_sites.get(idx)?;
+                if site.fail_pc != NO_FAIL_PC
+                    && (site.fail_pc as usize) != fs
+                    && !check_target(pc, site.fail_pc)
+                {
+                    return None;
+                }
+                if detect_fused_erlang_float_bif(
+                    module,
+                    is_leader,
+                    range_start,
+                    range_end,
+                    pc,
+                    float_atom_id,
+                )
+                .is_some()
+                {
+                    fused_float_bif_pcs.insert(pc);
+                    fused_bfload_pcs.insert(pc + 1);
+                } else {
+                    let ik = module
+                        .bif_inline_kinds
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(InlineBifKind::None);
+                    if ik == InlineBifKind::None {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !has_self_backedge {
+        return None;
+    }
+
+    // Identify temporary float X-registers (`arity..6`) written ONLY by `BFstore` and read ONLY
+    // by `BMove(X[k], X[tmp])` or `BFload(_, X[tmp])`.
+    let mut temp_float_mask: u8 = 0;
+    for tmp in arity..pinned_x_count.min(6) {
+        let mut saw_fstore = false;
+        let mut ok_tmp = true;
+        for pc in ep..fe {
+            if fused_float_bif_pcs.contains(&pc) || fused_bfload_pcs.contains(&pc) {
+                continue;
+            }
+            let insn = module.insns[pc];
+            let op = insn.op_byte();
+            if op == Opcode::BFstore as u8 {
+                let d = insn.reg_a16();
+                if !d.is_y() && d.index() == tmp {
+                    saw_fstore = true;
+                    continue;
+                }
+            }
+            if let Some((dst_x, src_x)) = move_x_to_x(insn) {
+                if dst_x == tmp {
+                    ok_tmp = false;
+                    break;
+                }
+                if src_x == tmp {
+                    if dst_x >= arity {
+                        ok_tmp = false;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if op == Opcode::BFload as u8 || op == Opcode::BFconv as u8 {
+                let s = insn.op_b16();
+                if s.kind() == Op16::KIND_X
+                    && ((s.payload_u16() as usize) & (MAX_X_REGS - 1)) == tmp
+                {
+                    continue;
+                }
+            }
+            // Reject if any other instruction touches `X[tmp]`.
+            if touches_x_reg(module, insn, tmp) {
+                ok_tmp = false;
+                break;
+            }
+        }
+        if saw_fstore && ok_tmp {
+            temp_float_mask |= 1u8 << tmp;
+        }
+    }
+
+    // Identify loop-carried unboxed `f64` parameters (`0..arity`).
+    let mut float_mask: u8 = 0;
+    for k in 0..arity {
+        let mut saw_float_use = false;
+        let mut ok_float = true;
+        for pc in ep..fe {
+            if fused_float_bif_pcs.contains(&pc) || fused_bfload_pcs.contains(&pc) {
+                let site = &module.bif_sites[module.insns[if fused_bfload_pcs.contains(&pc) {
+                    pc - 1
+                } else {
+                    pc
+                }]
+                .imm_u32() as usize];
+                if !site.dst.is_y() && site.dst.index() == k {
+                    ok_float = false;
+                    break;
+                }
+                if site.args[0].kind() == Op16::KIND_X
+                    && ((site.args[0].payload_u16() as usize) & (MAX_X_REGS - 1)) == k
+                {
+                    ok_float = false;
+                    break;
+                }
+                continue;
+            }
+            let insn = module.insns[pc];
+            let op = insn.op_byte();
+            if op == Opcode::BFstore as u8 {
+                let d = insn.reg_a16();
+                if !d.is_y() && d.index() == k {
+                    saw_float_use = true;
+                    continue;
+                }
+            } else if op == Opcode::BFload as u8 || op == Opcode::BFconv as u8 {
+                let s = insn.op_b16();
+                if s.kind() == Op16::KIND_X && ((s.payload_u16() as usize) & (MAX_X_REGS - 1)) == k
+                {
+                    saw_float_use = true;
+                    continue;
+                }
+            } else if op == Opcode::BIsType as u8 {
+                let s = insn.op_a16();
+                if s.kind() == Op16::KIND_X && ((s.payload_u16() as usize) & (MAX_X_REGS - 1)) == k
+                {
+                    let Some(tk) = TypeTestKind::from_u8(insn.flags_u8()) else {
+                        ok_float = false;
+                        break;
+                    };
+                    if matches!(tk, TypeTestKind::Float | TypeTestKind::Number) {
+                        saw_float_use = true;
+                    }
+                    continue;
+                }
+            } else if let Some((dst_x, src_x)) = move_x_to_x(insn) {
+                let reads_k = src_x == k;
+                let writes_k = dst_x == k;
+                if reads_k {
+                    // Allow exit return move `Move/BMove X0, X[k]; BReturn`!
+                    if dst_x == 0
+                        && pc + 1 < fe
+                        && module.insns[pc + 1].op_byte() == Opcode::BReturn as u8
+                    {
+                        continue;
+                    }
+                    ok_float = false;
+                    break;
+                }
+                if writes_k {
+                    if src_x < 6 && (temp_float_mask & (1u8 << src_x)) != 0 {
+                        saw_float_use = true;
+                        continue;
+                    }
+                    ok_float = false;
+                    break;
+                }
+            } else if op == Opcode::BReturn as u8 && k == 0 {
+                continue;
+            }
+            if touches_x_reg(module, insn, k) {
+                ok_float = false;
+                break;
+            }
+        }
+        if saw_float_use && ok_float {
+            float_mask |= 1u8 << k;
+        }
+    }
+
+    // Re-filter `temp_float_mask`: keep only temps that actually copy into `float_mask`.
+    if temp_float_mask != 0 {
+        for tmp in arity..6 {
+            if (temp_float_mask & (1u8 << tmp)) == 0 {
+                continue;
+            }
+            let feeds_float = (ep..fe).any(|pc| {
+                move_x_to_x(module.insns[pc]).is_some_and(|(dst_x, src_x)| {
+                    dst_x < 6 && (float_mask & (1u8 << dst_x)) != 0 && src_x == tmp
+                })
+            });
+            if !feeds_float {
+                temp_float_mask &= !(1u8 << tmp);
+            }
+        }
+    }
+
+    // Check whether ANY `BFstore` remains boxed inside `ep..fe` (excluding exit `X0; BReturn`).
+    let mut any_inner_boxed_fstore = false;
+    for pc in ep..fe {
+        let insn = module.insns[pc];
+        if insn.op_byte() == Opcode::BFstore as u8 {
+            let d = insn.reg_a16();
+            let unboxed = !d.is_y()
+                && d.index() < 6
+                && (((float_mask | temp_float_mask) & (1u8 << d.index())) != 0);
+            if !unboxed {
+                any_inner_boxed_fstore = true;
+            }
+        }
+    }
+    let elide_inner_test_heap = !has_non_float_alloc && !any_inner_boxed_fstore;
+
+    // Discover loop-invariant `SmallI61` parameters & range-bounded `i61` induction updates!
+    let mut unmodified_param_mask: u8 = 0;
+    for s in 0..arity {
+        if (float_mask & (1u8 << s)) != 0 {
+            continue;
+        }
+        let written = (ep..fe).any(|pc| writes_x_reg(module, module.insns[pc], s));
+        if !written {
+            // Only guard an unmodified parameter as `SmallI61` if an arithmetic or relational
+            // instruction in `ep..fe` actually uses it as an integer/number!
+            let int_used = (ep..fe).any(|pc| {
+                let insn = module.insns[pc];
+                let op = insn.op_byte();
+                let is_s = |o: Op16| {
+                    o.kind() == Op16::KIND_X && ((o.payload_u16() as usize) & (MAX_X_REGS - 1)) == s
+                };
+                (op == Opcode::BIsLt as u8
+                    || op == Opcode::BIsGe as u8
+                    || op == Opcode::BIsType as u8)
+                    && (is_s(insn.op_a16()) || is_s(insn.op_b16()))
+                    || (op == Opcode::BAdd as u8
+                        || op == Opcode::BSub as u8
+                        || op == Opcode::BMul as u8)
+                        && (is_s(insn.op_b16()) || is_s(insn.op_c16()))
+            });
+            if int_used {
+                unmodified_param_mask |= 1u8 << s;
+            }
+        }
+    }
+
+    // Track per-PC proven lower/upper bounds along single-entry linear/guarded chains from `ep`
+    // to find `BSub(dst, X[s], Small(C))` / `BAdd(dst, X[s], Small(1))` that provably cannot overflow `i61`.
+    let mut pred_count = vec![0u32; fe - fs];
+    pred_count[ep - fs] = 1;
+    for pc in ep..fe {
+        let insn = module.insns[pc];
+        let op = insn.op_byte();
+        let mut add_edge = |t: usize| {
+            if t >= fs && t < fe && t != ep {
+                pred_count[t - fs] += 1;
+            }
+        };
+        if op == Opcode::Jump as u8 {
+            add_edge(insn.imm_u32() as usize);
+        } else if op == Opcode::JumpIfSmallLt as u8
+            || op == Opcode::JumpIfEq as u8
+            || op == Opcode::BIsType as u8
+        {
+            add_edge(insn.imm_u32() as usize);
+            add_edge(pc + 1);
+        } else if op == Opcode::BIsLt as u8
+            || op == Opcode::BIsGe as u8
+            || op == Opcode::BIsEqExact as u8
+            || op == Opcode::BIsNeExact as u8
+            || op == Opcode::BIsEq as u8
+            || op == Opcode::BIsNe as u8
+            || op == Opcode::BTestArity as u8
+        {
+            add_edge(insn.target_pc24() as usize);
+            add_edge(pc + 1);
+        } else if op != Opcode::BReturn as u8
+            && op != Opcode::BCallOnly as u8
+            && op != Opcode::BFuncInfo as u8
+            && op != Opcode::BBadmatch as u8
+            && op != Opcode::BCaseEnd as u8
+            && op != Opcode::BIfEnd as u8
+            && op != Opcode::BBadrecord as u8
+        {
+            add_edge(pc + 1);
+        }
+    }
+
+    // Walk from `ep` tracking for each parameter `s < arity`:
+    // - `unmodified_so_far[s]`
+    // - `min_bound[s]: Option<i64>` (proven `X[s] >= min`)
+    // - `has_strict_small_upper[s]: bool` (proven `X[s] < ConstSmall` or `X[s] < X[lim]` in `unmodified_param_mask`)
+    let mut unmodified_so_far = [true; 6];
+    let mut min_bound: [Option<i64>; 6] = [None; 6];
+    let mut strict_upper = [false; 6];
+    let mut range_bounded_pcs: HashMap<usize, i64> = HashMap::new();
+    let mut cur = ep;
+    while cur < fe {
+        if cur > ep && pred_count[cur - fs] != 1 {
+            // Only follow single-predecessor guard chains (`label 2 -> fail label 3`, pass fallthroughs).
+            break;
+        }
+        let insn = module.insns[cur];
+        let op = insn.op_byte();
+        let op_small_const = |o: Op16| -> Option<i64> {
+            match o.kind() {
+                Op16::KIND_SMALL14 => Some(o.as_signed_i14()),
+                Op16::KIND_LIT14 => module
+                    .root_literals
+                    .get(o.payload_u16() as usize)
+                    .and_then(|w| w.as_small()),
+                _ => None,
+            }
+        };
+        let op_unmod_param = |o: Op16, unmod: &[bool; 6]| -> Option<usize> {
+            if o.kind() == Op16::KIND_X {
+                let idx = (o.payload_u16() as usize) & (MAX_X_REGS - 1);
+                if idx < arity && (float_mask & (1u8 << idx)) == 0 && unmod[idx] {
+                    return Some(idx);
+                }
+            }
+            None
+        };
+
+        if op == Opcode::BIsEqExact as u8 {
+            // Base clause `{test, is_eq_exact, {f, LoopBody}, [{x, s}, {integer, 0}]}`:
+            // if `cur + 1..fail_pc` unconditionally exits (`BReturn`), follow `fail_pc`!
+            let fpc = insn.target_pc24() as usize;
+            if fpc > cur
+                && fpc < fe
+                && pred_count[fpc - fs] == 1
+                && (cur + 1..fpc).all(|q| {
+                    let qop = module.insns[q].op_byte();
+                    qop == Opcode::BMove as u8
+                        || qop == Opcode::Move as u8
+                        || qop == Opcode::BReturn as u8
+                })
+                && module.insns[fpc - 1].op_byte() == Opcode::BReturn as u8
+            {
+                cur = fpc;
+                continue;
+            }
+            break;
+        }
+        if op == Opcode::BIsGe as u8 {
+            if let Some(s) = op_unmod_param(insn.op_a16(), &unmodified_so_far)
+                && let Some(k) = op_small_const(insn.op_b16())
+            {
+                min_bound[s] = Some(min_bound[s].map_or(k, |m| m.max(k)));
+            }
+            cur += 1;
+            continue;
+        }
+        if op == Opcode::BIsLt as u8 {
+            if let Some(k) = op_small_const(insn.op_a16())
+                && let Some(s) = op_unmod_param(insn.op_b16(), &unmodified_so_far)
+                && let Some(k1) = k.checked_add(1)
+            {
+                min_bound[s] = Some(min_bound[s].map_or(k1, |m| m.max(k1)));
+            }
+            if let Some(s) = op_unmod_param(insn.op_a16(), &unmodified_so_far) {
+                let valid_hi = op_small_const(insn.op_b16()).is_some()
+                    || op_unmod_param(insn.op_b16(), &unmodified_so_far)
+                        .is_some_and(|lim| lim != s && (unmodified_param_mask & (1u8 << lim)) != 0);
+                if valid_hi {
+                    strict_upper[s] = true;
+                }
+            }
+            cur += 1;
+            continue;
+        }
+        if (op == Opcode::BSub as u8 || op == Opcode::BAdd as u8)
+            && let Some(s) = op_unmod_param(insn.op_b16(), &unmodified_so_far)
+            && let Some(c) = op_small_const(insn.op_c16())
+        {
+            let step = if op == Opcode::BSub as u8 { -c } else { c };
+            if step < 0 {
+                let dec = -step;
+                if (1..=16).contains(&dec) && min_bound[s].is_some_and(|lb| lb >= dec) {
+                    range_bounded_pcs.insert(cur, -(dec << 3));
+                }
+            } else if step == 1 && strict_upper[s] {
+                range_bounded_pcs.insert(cur, 8);
+            }
+        }
+        for s in 0..arity {
+            if writes_x_reg(module, insn, s) {
+                unmodified_so_far[s] = false;
+                min_bound[s] = None;
+                strict_upper[s] = false;
+            }
+        }
+        if op == Opcode::Jump as u8 || op == Opcode::BCallOnly as u8 || op == Opcode::BReturn as u8
+        {
+            break;
+        }
+        cur += 1;
+    }
+
+    // Determine which `0..arity` integer parameters stay `SmallI61` across every `BCallOnly`!
+    let mut small_mask = unmodified_param_mask;
+    for s in 0..arity {
+        if (float_mask & (1u8 << s)) != 0 || (small_mask & (1u8 << s)) != 0 {
+            continue;
+        }
+        // Check if every write to `X[s]` in `ep..fe` is either a `range_bounded_pcs` op,
+        // `LoadSmall`, or `BMove(X[s], X[tmp])` where `X[tmp]`'s only write in `ep..fe` is `range_bounded_pcs`!
+        let mut all_writes_small = true;
+        let mut saw_bounded_write = false;
+        for pc in ep..fe {
+            if fused_float_bif_pcs.contains(&pc) || fused_bfload_pcs.contains(&pc) {
+                // Fused `erlang:float/1 + BFload` may transiently touch `X[s]` and then `BMove`
+                // overwrites `X[s]` with the pre-computed `range_bounded_pcs` temp!
+                continue;
+            }
+            let insn = module.insns[pc];
+            if !writes_x_reg(module, insn, s) {
+                continue;
+            }
+            let op = insn.op_byte();
+            if range_bounded_pcs.contains_key(&pc) || op == Opcode::LoadSmall as u8 {
+                saw_bounded_write = true;
+            } else if let Some((_, tmp)) = move_x_to_x(insn) {
+                let mut tmp_writes = 0usize;
+                let mut tmp_all_bounded = true;
+                for q in ep..fe {
+                    if writes_x_reg(module, module.insns[q], tmp) {
+                        tmp_writes += 1;
+                        if !range_bounded_pcs.contains_key(&q) {
+                            tmp_all_bounded = false;
+                        }
+                    }
+                }
+                if tmp >= arity && tmp_writes >= 1 && tmp_all_bounded {
+                    saw_bounded_write = true;
+                } else {
+                    all_writes_small = false;
+                    break;
+                }
+            } else if op == Opcode::BMove as u8 && insn.op_b16().kind() == Op16::KIND_SMALL14 {
+                saw_bounded_write = true;
+            } else {
+                all_writes_small = false;
+                break;
+            }
+        }
+        if saw_bounded_write && all_writes_small {
+            small_mask |= 1u8 << s;
+        }
+    }
+
+    // Keep `range_bounded_pcs` only for parameters verified in `small_mask`!
+    range_bounded_pcs.retain(|&pc, _| {
+        let op_b = module.insns[pc].op_b16();
+        op_b.kind() == Op16::KIND_X && {
+            let s = (op_b.payload_u16() as usize) & (MAX_X_REGS - 1);
+            s < 6 && (small_mask & (1u8 << s)) != 0
+        }
+    });
+
+    if float_mask == 0 && range_bounded_pcs.is_empty() {
+        return None;
+    }
+
+    Some(Tier2LoopPlan {
+        func_start: fs,
+        entry_pc: ep,
+        func_end: fe,
+        float_mask,
+        temp_float_mask,
+        small_mask,
+        range_bounded_pcs,
+        elide_inner_test_heap,
+        max_test_heap,
+    })
+}
+
+fn writes_x_reg(module: &CodeModule, insn: Insn, x_idx: usize) -> bool {
+    let op = insn.op_byte();
+    let is_dst_r16 = |r: Reg16| !r.is_y() && r.index() == x_idx;
+    match op {
+        x if x == Opcode::LoadSmall as u8
+            || x == Opcode::LoadAtom as u8
+            || x == Opcode::LoadLiteral as u8
+            || x == Opcode::Move as u8
+            || x == Opcode::Cons as u8
+            || x == Opcode::Tuple2 as u8
+            || x == Opcode::GetTupleElem as u8 =>
+        {
+            insn.a() == x_idx
+        }
+        x if x == Opcode::BMove as u8
+            || x == Opcode::BPutList as u8
+            || x == Opcode::BGetHd as u8
+            || x == Opcode::BGetTl as u8
+            || x == Opcode::BPutTuple2 as u8
+            || x == Opcode::BPutTuple as u8
+            || x == Opcode::BGetTupleElem as u8
+            || x == Opcode::BAdd as u8
+            || x == Opcode::BSub as u8
+            || x == Opcode::BMul as u8
+            || x == Opcode::BDiv as u8
+            || x == Opcode::BRem as u8
+            || x == Opcode::BBand as u8
+            || x == Opcode::BBor as u8
+            || x == Opcode::BBxor as u8
+            || x == Opcode::BBsl as u8
+            || x == Opcode::BBsr as u8
+            || x == Opcode::BNeg as u8
+            || x == Opcode::BBnot as u8
+            || x == Opcode::BFstore as u8 =>
+        {
+            is_dst_r16(insn.reg_a16())
+        }
+        x if x == Opcode::BGetList as u8 => {
+            is_dst_r16(insn.reg_b16()) || is_dst_r16(insn.reg_c16())
+        }
+        x if x == Opcode::BBifCall as u8 => module
+            .bif_sites
+            .get(insn.imm_u32() as usize)
+            .is_some_and(|s| is_dst_r16(s.dst)),
+        _ => false,
+    }
+}
+
+fn touches_x_reg(module: &CodeModule, insn: Insn, x_idx: usize) -> bool {
+    if writes_x_reg(module, insn, x_idx) {
+        return true;
+    }
+    let op = insn.op_byte();
+    let is_x = |o: Op16| {
+        o.kind() == Op16::KIND_X && ((o.payload_u16() as usize) & (MAX_X_REGS - 1)) == x_idx
+    };
+    match op {
+        x if x == Opcode::Move as u8 => insn.b() == x_idx,
+        x if x == Opcode::JumpIfSmallLt as u8
+            || x == Opcode::JumpIfEq as u8
+            || x == Opcode::Cons as u8
+            || x == Opcode::Tuple2 as u8 =>
+        {
+            insn.a() == x_idx || insn.b() == x_idx || insn.c() == x_idx
+        }
+        x if x == Opcode::Return as u8 => insn.a() == x_idx,
+        x if x == Opcode::GetTupleElem as u8 => insn.b() == x_idx,
+        x if x == Opcode::BReturn as u8 => x_idx == 0,
+        x if x == Opcode::BMove as u8
+            || x == Opcode::BGetHd as u8
+            || x == Opcode::BGetTl as u8
+            || x == Opcode::BGetTupleElem as u8
+            || x == Opcode::BNeg as u8
+            || x == Opcode::BBnot as u8
+            || x == Opcode::BFconv as u8
+            || x == Opcode::BFload as u8 =>
+        {
+            is_x(insn.op_b16())
+        }
+        x if x == Opcode::BIsType as u8
+            || x == Opcode::BTestArity as u8
+            || x == Opcode::BIsTaggedTuple as u8
+            || x == Opcode::BSelectVal as u8
+            || x == Opcode::BSelectTupleArity as u8
+            || x == Opcode::BGetList as u8 =>
+        {
+            is_x(insn.op_a16())
+        }
+        x if x == Opcode::BIsLt as u8
+            || x == Opcode::BIsGe as u8
+            || x == Opcode::BIsEqExact as u8
+            || x == Opcode::BIsNeExact as u8
+            || x == Opcode::BIsEq as u8
+            || x == Opcode::BIsNe as u8 =>
+        {
+            is_x(insn.op_a16()) || is_x(insn.op_b16())
+        }
+        x if x == Opcode::BPutList as u8
+            || x == Opcode::BPutTuple2 as u8
+            || x == Opcode::BAdd as u8
+            || x == Opcode::BSub as u8
+            || x == Opcode::BMul as u8
+            || x == Opcode::BDiv as u8
+            || x == Opcode::BRem as u8
+            || x == Opcode::BBand as u8
+            || x == Opcode::BBor as u8
+            || x == Opcode::BBxor as u8
+            || x == Opcode::BBsl as u8
+            || x == Opcode::BBsr as u8 =>
+        {
+            is_x(insn.op_b16()) || is_x(insn.op_c16())
+        }
+        x if x == Opcode::BPutTuple as u8 => module
+            .tuple_builds
+            .get(insn.imm_u32() as usize)
+            .is_some_and(|d| d.elems.iter().copied().any(is_x)),
+        x if x == Opcode::BBifCall as u8 => module
+            .bif_sites
+            .get(insn.imm_u32() as usize)
+            .is_some_and(|s| {
+                s.args[..(s.arity as usize).min(3)]
+                    .iter()
+                    .copied()
+                    .any(is_x)
+            }),
+        x if x == Opcode::BBadmatch as u8
+            || x == Opcode::BCaseEnd as u8
+            || x == Opcode::BBadrecord as u8 =>
+        {
+            is_x(insn.op_a16())
+        }
+        x if x == Opcode::LoadSmall as u8
+            || x == Opcode::LoadAtom as u8
+            || x == Opcode::LoadLiteral as u8
+            || x == Opcode::BFstore as u8
+            || x == Opcode::BFadd as u8
+            || x == Opcode::BFsub as u8
+            || x == Opcode::BFmul as u8
+            || x == Opcode::BFdiv as u8
+            || x == Opcode::BFnegate as u8
+            || x == Opcode::BTestHeap as u8
+            || x == Opcode::BIfEnd as u8
+            || x == Opcode::BNop as u8
+            || x == Opcode::Jump as u8
+            || x == Opcode::BCallOnly as u8 =>
+        {
+            false
+        }
+        x if x == Opcode::BFuncInfo as u8 => x_idx < (insn.flags_u8() as usize),
+        _ => true,
+    }
+}
+
 struct LowerState<'m> {
     module: &'m CodeModule,
+    lit_words: &'m [RawWord],
+    float_atom_id: Option<u32>,
     mode: LowerMode,
     frozen_atom_limit: Option<u32>,
     range_start: usize,
@@ -1595,7 +2705,9 @@ struct LowerState<'m> {
     var_disp_pc: Variable,
     var_x: [Variable; 6],
     var_fr: [Variable; NUM_F_REGS],
+    var_loop_f64: [Variable; 6],
     is_leader: Vec<bool>,
+    has_branch_target: Vec<bool>,
     fused_bs_runs: HashMap<usize, FusedBsRun>,
     block_at: Vec<Option<Block>>,
     dispatch_blk: Block,
@@ -1606,12 +2718,26 @@ struct LowerState<'m> {
     /// Remaining `Young` heap words already guaranteed free in the current basic block by a
     /// dominating `BTestHeap` or `BAllocate` (reset to `0` at every block leader and callout).
     block_verified_slack: u32,
+    /// Current basic-block leader relative offset (`pc - range_start`).
+    cur_block_rel: usize,
+    /// Compile-time `SPACE_LITERAL` atom-key tuple / `FlatMap` shapes discovered in `module`.
+    lit_shapes: Vec<LitFlatMapShape>,
+    /// `(block_rel, x_reg) -> shape_idx` hints for block-hoisted `FlatMap` projections.
+    block_lit_shape_hints: HashMap<(usize, usize), usize>,
+    /// Intra-block hoisted `FlatMap` header/key-tuple pointers (`X[0..16]`), cleared on callouts/writes.
+    hoisted_flat_maps: [Option<HoistedFlatMap>; TRACKED_X_REGS],
     /// Per-register known SSA types for `X[0..16]` at the current IR point.
     known_x: [KnownRegType; TRACKED_X_REGS],
     /// Intra-block known types for `Y[0..8]` (preserved across calls, cleared at block leaders/stack ops).
     known_y: [KnownRegType; TRACKED_Y_REGS],
     /// Intra-block cache mapping `X[0..5]` to a live `FR[0..15]` holding its unboxed `f64`.
     x_unboxed_fr: [Option<u8>; 6],
+    /// Active Tier-2 unboxed `f64` / range-proven `i61` self-loop clone state.
+    active_tier2: Option<ActiveTier2Loop>,
+    /// Maps `entry_pc -> preheader_blk` in fallback Tier-1 clones so float warmups re-enter Tier-2.
+    reentry_preheader_blks: HashMap<u32, Block>,
+    /// Set by fused `erlang:float/1 + BFload` to skip `pc + 1`.
+    skip_next_pc: bool,
     /// Forward-propagated `known_x` lattice meet (`join`) for non-dispatch/non-backedge leaders.
     block_types_in: Vec<Option<[KnownRegType; TRACKED_X_REGS]>>,
     /// Leaders reachable from dispatch or any backward branch (`src_pc >= target_pc`).
@@ -2194,6 +3320,7 @@ fn discover_fused_bs_runs(
 
 struct CfgRangeInfo {
     is_leader: Vec<bool>,
+    has_branch_target: Vec<bool>,
     is_dispatch: Vec<bool>,
     no_small_inherit: Vec<bool>,
     call_ret_pcs: Vec<u32>,
@@ -2206,6 +3333,7 @@ fn discover_cfg_range(
     range_start: usize,
     range_end: usize,
     fast_entry: Option<u32>,
+    float_atom_id: Option<u32>,
 ) -> CfgRangeInfo {
     let n_total = module.insns.len();
     let len = range_end.saturating_sub(range_start);
@@ -2218,6 +3346,7 @@ fn discover_cfg_range(
     if len == 0 {
         return CfgRangeInfo {
             is_leader,
+            has_branch_target,
             is_dispatch,
             no_small_inherit,
             call_ret_pcs: Vec::new(),
@@ -2923,10 +4052,29 @@ fn discover_cfg_range(
                 no_small_inherit[next_rel] = false;
             }
         }
+        if module.insns[pc].op_byte() == Opcode::BBifCall as u8 && pc + 1 < range_end {
+            let next_rel = pc + 1 - range_start;
+            if !has_branch_target[next_rel]
+                && detect_fused_erlang_float_bif(
+                    module,
+                    &has_branch_target,
+                    range_start,
+                    range_end,
+                    pc,
+                    float_atom_id,
+                )
+                .is_some()
+            {
+                is_leader[next_rel] = false;
+                is_dispatch[next_rel] = false;
+                no_small_inherit[next_rel] = false;
+            }
+        }
     }
 
     CfgRangeInfo {
         is_leader,
+        has_branch_target,
         is_dispatch,
         no_small_inherit,
         call_ret_pcs: call_ret_pcs_set.into_iter().collect(),
@@ -2977,8 +4125,12 @@ pub(crate) fn lower_pc_range(
     fast_func_spec: Option<(u32, u8)>,
     predeclared_fast_callees: Option<FastCalleeMap>,
     frozen_atom_limit: Option<u32>,
+    float_atom_id: Option<u32>,
+    literal_words: Option<&[RawWord]>,
 ) -> (usize, usize) {
-    let (pinned_x_count, uses_floats) = scan_unit_reg_needs(module, range_start, range_end);
+    let lit_words: &[RawWord] = literal_words.unwrap_or(&module.literal_pool[..]);
+    let (pinned_x_count, uses_floats) =
+        scan_unit_reg_needs(module, range_start, range_end, float_atom_id);
 
     let mut sig_h = Signature::new(CallConv::SystemV);
     sig_h.params.push(AbiParam::new(types::I64));
@@ -3032,9 +4184,11 @@ pub(crate) fn lower_pc_range(
     let var_disp_pc = bx.declare_var(types::I32);
     let var_x = core::array::from_fn(|_| bx.declare_var(types::I64));
     let var_fr = core::array::from_fn(|_| bx.declare_var(types::F64));
+    let var_loop_f64 = core::array::from_fn(|_| bx.declare_var(types::F64));
 
     let CfgRangeInfo {
         is_leader,
+        has_branch_target,
         is_dispatch,
         no_small_inherit,
         call_ret_pcs,
@@ -3045,9 +4199,49 @@ pub(crate) fn lower_pc_range(
         range_start,
         range_end,
         fast_func_spec.map(|(ep, _)| ep),
+        float_atom_id,
     );
     let range_len = range_end.saturating_sub(range_start);
     let is_whole_module = range_start == 0 && range_end == module.insns.len();
+
+    let lit_shapes = discover_lit_flatmap_shapes(module, lit_words, frozen_atom_limit);
+    let block_lit_shape_hints = discover_block_lit_shapes(
+        module,
+        range_start,
+        range_end,
+        &is_leader,
+        &lit_shapes,
+        frozen_atom_limit,
+    );
+
+    let mut tier2_plans: HashMap<usize, Tier2LoopPlan> = HashMap::new();
+    for (func_idx, fd) in module.functions.iter().enumerate() {
+        let Some((fs, fe)) = module.function_pc_range(func_idx) else {
+            continue;
+        };
+        if fs < range_start || fe > range_end {
+            continue;
+        }
+        if let Some((f_ep, _)) = fast_func_spec
+            && fd.entry_pc != f_ep
+        {
+            continue;
+        }
+        if let Some(plan) = discover_tier2_self_loop(
+            module,
+            fd,
+            fs,
+            fe,
+            pinned_x_count,
+            float_atom_id,
+            &has_branch_target,
+            range_start,
+            range_end,
+        ) {
+            tier2_plans.insert(plan.entry_pc, plan);
+        }
+    }
+
     let mut block_at = vec![None; range_len];
     for rel in 0..range_len {
         if is_leader[rel] {
@@ -3066,10 +4260,13 @@ pub(crate) fn lower_pc_range(
         ext_target_blks.insert(tpc, bx.create_block());
     }
 
-    if uses_floats {
+    if uses_floats || !tier2_plans.is_empty() {
         let zero_f64 = bx.ins().f64const(0.0);
         for &vf in &var_fr {
             bx.def_var(vf, zero_f64);
+        }
+        for &vlf in &var_loop_f64 {
+            bx.def_var(vlf, zero_f64);
         }
     }
 
@@ -3395,6 +4592,8 @@ pub(crate) fn lower_pc_range(
 
     let mut st = LowerState {
         module,
+        lit_words,
+        float_atom_id,
         mode,
         frozen_atom_limit,
         range_start,
@@ -3413,7 +4612,9 @@ pub(crate) fn lower_pc_range(
         var_disp_pc,
         var_x,
         var_fr,
+        var_loop_f64,
         is_leader,
+        has_branch_target,
         fused_bs_runs,
         block_at,
         dispatch_blk,
@@ -3422,9 +4623,16 @@ pub(crate) fn lower_pc_range(
         ext_target_blks,
         fault_bad_pc_blk,
         block_verified_slack: 0,
+        cur_block_rel: 0,
+        lit_shapes,
+        block_lit_shape_hints,
+        hoisted_flat_maps: [None; TRACKED_X_REGS],
         known_x: [KnownRegType::Unknown; TRACKED_X_REGS],
         known_y: [KnownRegType::Unknown; TRACKED_Y_REGS],
         x_unboxed_fr: [None; 6],
+        active_tier2: None,
+        reentry_preheader_blks: HashMap::new(),
+        skip_next_pc: false,
         block_types_in: vec![None; range_len],
         no_type_inherit: no_small_inherit,
         inline_fast_ops: 0,
@@ -3462,6 +4670,11 @@ pub(crate) fn lower_pc_range(
     let mut block_terminated = true;
     let mut pc = range_start;
     while pc < range_end {
+        if st.skip_next_pc {
+            st.skip_next_pc = false;
+            pc += 1;
+            continue;
+        }
         let rel = pc - range_start;
         if let Some(b) = st.block_at[rel] {
             if !block_terminated {
@@ -3470,7 +4683,9 @@ pub(crate) fn lower_pc_range(
                 bx.ins().jump(b, &[]);
             }
             bx.switch_to_block(b);
+            st.cur_block_rel = rel;
             st.block_verified_slack = 0;
+            st.hoisted_flat_maps = [None; TRACKED_X_REGS];
             st.known_y = [KnownRegType::Unknown; TRACKED_Y_REGS];
             st.x_unboxed_fr = [None; 6];
             st.known_x = if st.no_type_inherit[rel] {
@@ -3478,15 +4693,21 @@ pub(crate) fn lower_pc_range(
             } else {
                 st.block_types_in[rel].unwrap_or([KnownRegType::Unknown; TRACKED_X_REGS])
             };
+            if let Some(plan) = tier2_plans.get(&pc).cloned() {
+                bx.set_srcloc(SourceLoc::new(pc as u32));
+                st.emit_tier2_self_loop_clone(bx, plan);
+            }
         } else if block_terminated {
             // Unreachable non-leader instruction after an unconditional terminator.
             let dead_blk = bx.create_block();
             bx.switch_to_block(dead_blk);
             st.block_verified_slack = 0;
+            st.hoisted_flat_maps = [None; TRACKED_X_REGS];
             st.known_x = [KnownRegType::Unknown; TRACKED_X_REGS];
             st.known_y = [KnownRegType::Unknown; TRACKED_Y_REGS];
             st.x_unboxed_fr = [None; 6];
         }
+        bx.set_srcloc(SourceLoc::new(pc as u32));
         if let Some(run) = st.fused_bs_runs.get(&pc).cloned() {
             let end_pc = run.end_pc;
             block_terminated = st.emit_fused_bs_run(bx, pc, &run);
@@ -3497,6 +4718,7 @@ pub(crate) fn lower_pc_range(
             pc += 1;
         }
     }
+    bx.set_srcloc(SourceLoc::default());
 
     if !block_terminated {
         if range_end < module.insns.len() {
@@ -3689,7 +4911,7 @@ impl<'m> LowerState<'m> {
                 .get(op.payload_u16() as usize)
                 .copied()
                 .map_or(KnownRegType::Unknown, |w| {
-                    KnownRegType::from_literal_word(self.module, w)
+                    KnownRegType::from_literal_word(self.lit_words, w)
                 }),
             Op16::KIND_X => {
                 let idx = (op.payload_u16() as usize) & (MAX_X_REGS - 1);
@@ -4043,6 +5265,233 @@ impl<'m> LowerState<'m> {
         }
     }
 
+    /// Materializes any unboxed Tier-2 loop float slots (`float_mask & !materialized_mask`)
+    /// onto `Young` (`2` words per slot) before a loop exit, preemption `Yield`, or cold callout.
+    fn materialize_tier2_floats(&mut self, bx: &mut FunctionBuilder<'_>, mask_filter: u8) {
+        let Some(t2) = &self.active_tier2 else {
+            return;
+        };
+        let pending = (t2.plan.float_mask & mask_filter) & !t2.materialized_mask;
+        if pending == 0 {
+            return;
+        }
+        if let Some(t2_mut) = &mut self.active_tier2 {
+            t2_mut.materialized_mask |= pending;
+        }
+        let count = pending.count_ones();
+        let (base_slot_ptr, base_old_top) = self.emit_young_bump_alloc(bx, count * 2);
+        let hdr = bx
+            .ins()
+            .iconst(types::I64, RawWord::float_header().0 as i64);
+        let mut slot_idx = 0u32;
+        for k in 0..6 {
+            if (pending & (1u8 << k)) == 0 {
+                continue;
+            }
+            let fv = bx.use_var(self.var_loop_f64[k]);
+            let byte_off = (slot_idx * 16) as i32;
+            bx.ins()
+                .store(MemFlags::trusted(), hdr, base_slot_ptr, byte_off);
+            bx.ins()
+                .store(MemFlags::trusted(), fv, base_slot_ptr, byte_off + 8);
+            let word_top = if slot_idx == 0 {
+                base_old_top
+            } else {
+                bx.ins().iadd_imm(base_old_top, i64::from(slot_idx * 2))
+            };
+            let shifted = bx.ins().ishl_imm(word_top, 5);
+            let tagged = bx.ins().bor_imm(shifted, TAG_BOXED as i64);
+            bx.def_var(self.var_x[k], tagged);
+            slot_idx += 1;
+        }
+    }
+
+    /// Emits `Option B` Type-Guarded Pre-Header + zero-alloc Tier-2 loop clone for `plan`,
+    /// leaving `bx` positioned at `fallback_ep_blk` so the outer loop lowers the cold fallback.
+    fn emit_tier2_self_loop_clone(&mut self, bx: &mut FunctionBuilder<'_>, plan: Tier2LoopPlan) {
+        let orig_ep_rel = plan.entry_pc - self.range_start;
+        let orig_ep_blk = self.block_at[orig_ep_rel].expect("entry_pc is a leader");
+        let tier2_hdr_blk = bx.create_block();
+        let fallback_ep_blk = bx.create_block();
+
+        // 1. Emit compact type-guarded pre-header in `orig_ep_blk`.
+        for (s, &vx) in self.var_x.iter().enumerate() {
+            if (plan.small_mask & (1u8 << s)) == 0 {
+                continue;
+            }
+            let xv = bx.use_var(vx);
+            let tag = bx.ins().band_imm(xv, TAG_MASK as i64);
+            let ok = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64);
+            let next_g = bx.create_block();
+            bx.ins().brif(ok, next_g, &[], fallback_ep_blk, &[]);
+            bx.switch_to_block(next_g);
+        }
+        for k in 0..6 {
+            if (plan.float_mask & (1u8 << k)) == 0 {
+                continue;
+            }
+            let xv = bx.use_var(self.var_x[k]);
+            let low5 = bx.ins().band_imm(xv, 0x1F);
+            let not_det = bx.ins().icmp_imm(
+                IntCC::NotEqual,
+                low5,
+                ((SPACE_DETACHED as i64) << 3) | (TAG_BOXED as i64),
+            );
+            let tag = bx.ins().band_imm(xv, TAG_MASK as i64);
+            let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+            let ok_box = bx.ins().band(is_box, not_det);
+            let hdr_g = bx.create_block();
+            bx.ins().brif(ok_box, hdr_g, &[], fallback_ep_blk, &[]);
+            bx.switch_to_block(hdr_g);
+
+            let ptr = self.resolve_direct_ptr(bx, xv);
+            let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+            let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+            let is_flt = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLOAT as i64);
+            let load_g = bx.create_block();
+            bx.ins().brif(is_flt, load_g, &[], fallback_ep_blk, &[]);
+            bx.switch_to_block(load_g);
+
+            let fv = bx.ins().load(types::F64, MemFlags::trusted(), ptr, 8);
+            bx.def_var(self.var_loop_f64[k], fv);
+        }
+        if plan.elide_inner_test_heap {
+            let cur_ytop = bx.use_var(self.var_young_top);
+            let need_top = bx.ins().iadd_imm(cur_ytop, i64::from(plan.max_test_heap));
+            let ylim = bx.ins().load(
+                types::I32,
+                MemFlags::trusted(),
+                self.val_actor,
+                OFF_ACTOR_YOUNG_LIMIT,
+            );
+            let fits = bx
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, need_top, ylim);
+            let lim_nz = bx.ins().icmp_imm(IntCC::NotEqual, ylim, 0);
+            let heap_ok = bx.ins().band(fits, lim_nz);
+            let enter_g = bx.create_block();
+            bx.ins().brif(heap_ok, enter_g, &[], fallback_ep_blk, &[]);
+            bx.switch_to_block(enter_g);
+        }
+        if plan.float_mask != 0 {
+            let nil_v = bx.ins().iconst(types::I64, NIL_RAW as i64);
+            for (k, &vx) in self.var_x.iter().enumerate() {
+                if (plan.float_mask & (1u8 << k)) != 0 {
+                    bx.def_var(vx, nil_v);
+                }
+            }
+        }
+        bx.ins().jump(tier2_hdr_blk, &[]);
+
+        // 2. Swap `[func_start..func_end)` block/type tables to emit the specialized Tier-2 clone.
+        let fs_rel = plan.func_start - self.range_start;
+        let fe_rel = plan.func_end - self.range_start;
+        let saved_blocks: Vec<Option<Block>> = self.block_at[fs_rel..fe_rel].to_vec();
+        let saved_types_in: Vec<Option<[KnownRegType; TRACKED_X_REGS]>> =
+            self.block_types_in[fs_rel..fe_rel].to_vec();
+        let saved_no_inherit: Vec<bool> = self.no_type_inherit[fs_rel..fe_rel].to_vec();
+
+        for r in fs_rel..fe_rel {
+            let sub_pc = self.range_start + r;
+            if sub_pc == plan.entry_pc {
+                self.block_at[r] = Some(tier2_hdr_blk);
+            } else if self.is_leader[r] || r == fs_rel {
+                self.block_at[r] = Some(bx.create_block());
+            } else {
+                self.block_at[r] = None;
+            }
+            self.block_types_in[r] = None;
+            self.no_type_inherit[r] = false;
+        }
+        let mut init_t2_types = [KnownRegType::Unknown; TRACKED_X_REGS];
+        for (idx, ty) in init_t2_types.iter_mut().enumerate().take(6) {
+            if (plan.small_mask & (1u8 << idx)) != 0 {
+                *ty = KnownRegType::SmallI61;
+            }
+            if (plan.float_mask & (1u8 << idx)) != 0 {
+                *ty = KnownRegType::FiniteFloat;
+            }
+        }
+        self.block_types_in[orig_ep_rel] = Some(init_t2_types);
+        if fs_rel < orig_ep_rel {
+            self.block_types_in[fs_rel] = Some(init_t2_types);
+        }
+
+        let mut t2_terminated = true;
+        let mut sub_pc = plan.func_start;
+        while sub_pc < plan.func_end {
+            if self.skip_next_pc {
+                self.skip_next_pc = false;
+                sub_pc += 1;
+                continue;
+            }
+            let r = sub_pc - self.range_start;
+            if let Some(tb) = self.block_at[r] {
+                if !t2_terminated {
+                    let cur_t = self.known_x;
+                    self.propagate_types_to(sub_pc as u32, &cur_t);
+                    bx.ins().jump(tb, &[]);
+                }
+                bx.switch_to_block(tb);
+                self.cur_block_rel = r;
+                self.block_verified_slack = 0;
+                self.hoisted_flat_maps = [None; TRACKED_X_REGS];
+                self.known_y = [KnownRegType::Unknown; TRACKED_Y_REGS];
+                self.x_unboxed_fr = [None; 6];
+                self.known_x =
+                    self.block_types_in[r].unwrap_or([KnownRegType::Unknown; TRACKED_X_REGS]);
+                for (idx, ty) in self.known_x.iter_mut().enumerate().take(6) {
+                    if (plan.small_mask & (1u8 << idx)) != 0 {
+                        *ty = ty.refine(KnownRegType::SmallI61);
+                    }
+                    if (plan.float_mask & (1u8 << idx)) != 0 {
+                        *ty = KnownRegType::FiniteFloat;
+                    }
+                }
+                self.active_tier2 = Some(ActiveTier2Loop {
+                    plan: plan.clone(),
+                    hdr_blk: tier2_hdr_blk,
+                    materialized_mask: 0,
+                });
+            } else if t2_terminated {
+                let dead_b = bx.create_block();
+                bx.switch_to_block(dead_b);
+                self.block_verified_slack = 0;
+                self.hoisted_flat_maps = [None; TRACKED_X_REGS];
+                self.known_x = [KnownRegType::Unknown; TRACKED_X_REGS];
+                self.known_y = [KnownRegType::Unknown; TRACKED_Y_REGS];
+                self.x_unboxed_fr = [None; 6];
+            }
+            bx.set_srcloc(SourceLoc::new(sub_pc as u32));
+            let insn = self.module.insns[sub_pc];
+            t2_terminated = self.lower_insn(bx, sub_pc, insn);
+            sub_pc += 1;
+        }
+        if !t2_terminated {
+            self.materialize_tier2_floats(bx, 0xFF);
+            bx.ins().jump(self.fault_bad_pc_blk, &[]);
+        }
+
+        // 3. Restore block/type tables and position `bx` at `fallback_ep_blk` for cold Tier-1 fallback.
+        self.active_tier2 = None;
+        self.skip_next_pc = false;
+        self.block_at[fs_rel..fe_rel].copy_from_slice(&saved_blocks);
+        self.block_types_in[fs_rel..fe_rel].copy_from_slice(&saved_types_in);
+        self.no_type_inherit[fs_rel..fe_rel].copy_from_slice(&saved_no_inherit);
+        if plan.float_mask != 0 {
+            self.reentry_preheader_blks
+                .insert(plan.entry_pc as u32, orig_ep_blk);
+        }
+
+        bx.switch_to_block(fallback_ep_blk);
+        self.cur_block_rel = orig_ep_rel;
+        self.block_verified_slack = 0;
+        self.hoisted_flat_maps = [None; TRACKED_X_REGS];
+        self.known_x = [KnownRegType::Unknown; TRACKED_X_REGS];
+        self.known_y = [KnownRegType::Unknown; TRACKED_Y_REGS];
+        self.x_unboxed_fr = [None; 6];
+    }
+
     /// Emits the Zero-Stackmap Pre-Callout Sync, calls `[ctx.helpers_ptr + helper_off]`,
     /// and reloads `young_top`, `y_top`, `reds`, and relocated `X[0..5]`.
     fn emit_callout(
@@ -4052,8 +5501,16 @@ impl<'m> LowerState<'m> {
         arg_a: Value,
         arg_b: Value,
     ) -> Value {
+        if !matches!(helper_off, OFF_H_GC_ALLOC | OFF_H_CMP_OR_TEST) {
+            let saved_mat = self.active_tier2.as_ref().map(|t| t.materialized_mask);
+            self.materialize_tier2_floats(bx, 0xFF);
+            if let (Some(m), Some(t2)) = (saved_mat, &mut self.active_tier2) {
+                t2.materialized_mask = m;
+            }
+        }
         self.helper_callouts_emitted += 1;
         self.block_verified_slack = 0;
+        self.hoisted_flat_maps = [None; TRACKED_X_REGS];
         self.x_unboxed_fr = [None; 6];
         let preserves_x_types = matches!(
             helper_off,
@@ -4309,6 +5766,9 @@ impl<'m> LowerState<'m> {
 
     fn write_x(&mut self, bx: &mut FunctionBuilder<'_>, idx: usize, val: Value) {
         self.set_x_type(idx, KnownRegType::Unknown);
+        if let Some(slot) = self.hoisted_flat_maps.get_mut(idx) {
+            *slot = None;
+        }
         if idx < self.pinned_x_count {
             self.x_unboxed_fr[idx] = None;
             bx.def_var(self.var_x[idx], val);
@@ -4508,7 +5968,7 @@ impl<'m> LowerState<'m> {
     /// with `actor.pc = resume_pc` and returns `TurnOutcome::YIELD` in `(rax, rdx)`.
     /// Otherwise jumps to `target_blk`.
     fn emit_reds_step_and_jump(
-        &self,
+        &mut self,
         bx: &mut FunctionBuilder<'_>,
         resume_pc: u32,
         target_blk: Block,
@@ -4527,6 +5987,11 @@ impl<'m> LowerState<'m> {
         let zero = bx.ins().iconst(types::I32, 0);
         let left = bx.ins().smax(next_reds, zero);
         bx.def_var(self.var_reds, left);
+        let saved_mat = self.active_tier2.as_ref().map(|t| t.materialized_mask);
+        self.materialize_tier2_floats(bx, 0xFF);
+        if let (Some(m), Some(t2)) = (saved_mat, &mut self.active_tier2) {
+            t2.materialized_mask = m;
+        }
         self.emit_sync_to_actor(bx, Some(resume_pc));
         let k_yield = bx.ins().iconst(types::I64, RAW_KIND_YIELD as i64);
         let z = bx.ins().iconst(types::I64, 0);
@@ -4534,7 +5999,7 @@ impl<'m> LowerState<'m> {
     }
 
     fn emit_branch_with_backedge_check(
-        &self,
+        &mut self,
         bx: &mut FunctionBuilder<'_>,
         cond: Value,
         cur_pc: usize,
@@ -4553,7 +6018,7 @@ impl<'m> LowerState<'m> {
     }
 
     fn emit_jump_with_backedge_check(
-        &self,
+        &mut self,
         bx: &mut FunctionBuilder<'_>,
         cur_pc: usize,
         target_pc: u32,
@@ -4688,7 +6153,7 @@ impl<'m> LowerState<'m> {
 
     /// Emits a recursive binary-search block tree over unsigned-sorted `(key_u64, target_pc)` pairs.
     fn emit_binary_search_tree(
-        &self,
+        &mut self,
         bx: &mut FunctionBuilder<'_>,
         val: Value,
         pairs: &[(u64, u32)],
@@ -8553,7 +10018,7 @@ impl<'m> LowerState<'m> {
                             bx.ins().load(types::I64, MemFlags::trusted(), addr, 0)
                         }
                     };
-                    let ty = KnownRegType::from_literal_word(self.module, lit);
+                    let ty = KnownRegType::from_literal_word(self.lit_words, lit);
                     self.write_x(bx, insn.a(), v);
                     self.set_x_type(insn.a(), ty);
                     false
@@ -8569,6 +10034,40 @@ impl<'m> LowerState<'m> {
                 self.inline_fast_ops += 1;
                 let src_idx = insn.b();
                 let dst_idx = insn.a();
+                if let Some((f_mask, t_mask)) = self
+                    .active_tier2
+                    .as_ref()
+                    .map(|t2| (t2.plan.float_mask, t2.plan.temp_float_mask))
+                    && src_idx < 6
+                    && ((f_mask | t_mask) & (1u8 << src_idx)) != 0
+                {
+                    if dst_idx < 6 && (f_mask & (1u8 << dst_idx)) != 0 {
+                        let fv = bx.use_var(self.var_loop_f64[src_idx]);
+                        bx.def_var(self.var_loop_f64[dst_idx], fv);
+                        if let Some(t2) = &mut self.active_tier2 {
+                            t2.materialized_mask &= !(1u8 << dst_idx);
+                        }
+                        self.set_x_type(dst_idx, KnownRegType::FiniteFloat);
+                        return false;
+                    }
+                    if dst_idx == 0 {
+                        let fv = bx.use_var(self.var_loop_f64[src_idx]);
+                        let (slot_ptr, old_top) = self.emit_young_bump_alloc(bx, 2);
+                        let hdr = bx
+                            .ins()
+                            .iconst(types::I64, RawWord::float_header().0 as i64);
+                        bx.ins().store(MemFlags::trusted(), hdr, slot_ptr, 0);
+                        bx.ins().store(MemFlags::trusted(), fv, slot_ptr, 8);
+                        let shifted = bx.ins().ishl_imm(old_top, 5);
+                        let tagged = bx.ins().bor_imm(shifted, TAG_BOXED as i64);
+                        self.write_x(bx, 0, tagged);
+                        self.set_x_type(0, KnownRegType::FiniteFloat);
+                        if let Some(t2) = &mut self.active_tier2 {
+                            t2.materialized_mask |= 1u8;
+                        }
+                        return false;
+                    }
+                }
                 let src_ty = self
                     .known_x
                     .get(src_idx)
@@ -8854,6 +10353,13 @@ impl<'m> LowerState<'m> {
             }
             x if x == Opcode::BTestHeap as u8 => {
                 self.inline_fast_ops += 1;
+                if self
+                    .active_tier2
+                    .as_ref()
+                    .is_some_and(|t2| t2.plan.elide_inner_test_heap)
+                {
+                    return false;
+                }
                 let heap_need = insn.imm_u32();
                 let live_plus_one = u64::from(insn.a16()) + 1;
                 // The inline check adds the need to a 32-bit young top, so a need too
@@ -8910,6 +10416,50 @@ impl<'m> LowerState<'m> {
                 self.inline_fast_ops += 1;
                 let src_op = insn.op_b16();
                 let dst_reg = insn.reg_a16();
+                if let Some((f_mask, t_mask)) = self
+                    .active_tier2
+                    .as_ref()
+                    .map(|t2| (t2.plan.float_mask, t2.plan.temp_float_mask))
+                {
+                    let src_x = (src_op.kind() == Op16::KIND_X)
+                        .then(|| (src_op.payload_u16() as usize) & (MAX_X_REGS - 1));
+                    let dst_x = (!dst_reg.is_y()).then(|| dst_reg.index());
+                    if let Some(sx) = src_x
+                        && sx < 6
+                        && ((f_mask | t_mask) & (1u8 << sx)) != 0
+                    {
+                        if let Some(dx) = dst_x
+                            && dx < 6
+                            && (f_mask & (1u8 << dx)) != 0
+                        {
+                            let fv = bx.use_var(self.var_loop_f64[sx]);
+                            bx.def_var(self.var_loop_f64[dx], fv);
+                            if let Some(t2) = &mut self.active_tier2 {
+                                t2.materialized_mask &= !(1u8 << dx);
+                            }
+                            self.set_x_type(dx, KnownRegType::FiniteFloat);
+                            return false;
+                        }
+                        if dst_x == Some(0) {
+                            // Exit return move `BMove X0, X[sx]` right before `BReturn`!
+                            let fv = bx.use_var(self.var_loop_f64[sx]);
+                            let (slot_ptr, old_top) = self.emit_young_bump_alloc(bx, 2);
+                            let hdr = bx
+                                .ins()
+                                .iconst(types::I64, RawWord::float_header().0 as i64);
+                            bx.ins().store(MemFlags::trusted(), hdr, slot_ptr, 0);
+                            bx.ins().store(MemFlags::trusted(), fv, slot_ptr, 8);
+                            let shifted = bx.ins().ishl_imm(old_top, 5);
+                            let tagged = bx.ins().bor_imm(shifted, TAG_BOXED as i64);
+                            self.write_x(bx, 0, tagged);
+                            self.set_x_type(0, KnownRegType::FiniteFloat);
+                            if let Some(t2) = &mut self.active_tier2 {
+                                t2.materialized_mask |= 1u8;
+                            }
+                            return false;
+                        }
+                    }
+                }
                 let src_ty = self.op_known_type(src_op);
                 let cached_fr = if src_op.kind() == Op16::KIND_X {
                     let sidx = (src_op.payload_u16() as usize) & (MAX_X_REGS - 1);
@@ -8927,6 +10477,7 @@ impl<'m> LowerState<'m> {
             }
             x if x == Opcode::BSwap as u8 => {
                 self.inline_fast_ops += 1;
+                self.hoisted_flat_maps = [None; TRACKED_X_REGS];
                 let ra = insn.reg_a16();
                 let rb = insn.reg_b16();
                 let a_ty = self.reg16_known_type(ra);
@@ -8982,6 +10533,18 @@ impl<'m> LowerState<'m> {
                 // Zero-frame intra-module SSA tail-call jump (or native cross-function call)!
                 self.inline_fast_ops += 1;
                 let target_pc = insn.imm_u32();
+                if let Some(t2_hdr) = self
+                    .active_tier2
+                    .as_ref()
+                    .and_then(|t2| (target_pc as usize == t2.plan.entry_pc).then_some(t2.hdr_blk))
+                {
+                    self.emit_reds_step_and_jump(bx, target_pc, t2_hdr);
+                    return true;
+                }
+                if let Some(&pre_blk) = self.reentry_preheader_blks.get(&target_pc) {
+                    self.emit_reds_step_and_jump(bx, target_pc, pre_blk);
+                    return true;
+                }
                 if let LowerMode::FastFunc { entry_pc, .. } = self.mode {
                     if target_pc == entry_pc {
                         let tblk = self.target_block(target_pc);
@@ -9004,6 +10567,7 @@ impl<'m> LowerState<'m> {
             }
             x if x == Opcode::BReturn as u8 => {
                 self.inline_fast_ops += 1;
+                self.materialize_tier2_floats(bx, 1u8);
                 let ret_val = self.read_x(bx, 0);
                 if self.is_fast_func() {
                     let ytop = bx.use_var(self.var_young_top);
@@ -9937,6 +11501,17 @@ impl<'m> LowerState<'m> {
                 let dst = insn.reg_a16();
                 let op_b = insn.op_b16();
                 let op_c = insn.op_c16();
+                if let Some(raw_delta) = self
+                    .active_tier2
+                    .as_ref()
+                    .and_then(|t2| t2.plan.range_bounded_pcs.get(&pc).copied())
+                {
+                    let lhs = self.read_op16(bx, op_b);
+                    let res = bx.ins().iadd_imm(lhs, raw_delta);
+                    self.write_reg16(bx, dst, res);
+                    self.set_reg16_type(dst, KnownRegType::SmallI61);
+                    return false;
+                }
                 let both_int =
                     self.op_known_type(op_b).is_integer() && self.op_known_type(op_c).is_integer();
                 let lhs = self.read_op16(bx, op_b);
@@ -10222,6 +11797,19 @@ impl<'m> LowerState<'m> {
                     }
                     self.propagate_types_to(fpc, &fail_types);
                 }
+                if let Some((arg_op, dst_fr)) = detect_fused_erlang_float_bif(
+                    self.module,
+                    &self.has_branch_target,
+                    self.range_start,
+                    self.range_end,
+                    pc,
+                    self.float_atom_id,
+                ) {
+                    self.inline_fast_ops += 2;
+                    self.skip_next_pc = true;
+                    self.emit_fconv_into_freg(bx, pc, insn, arg_op, dst_fr);
+                    return false;
+                }
                 let inline_kind = self
                     .module
                     .bif_inline_kinds
@@ -10336,6 +11924,30 @@ impl<'m> LowerState<'m> {
                                 self.set_reg16_type(site.dst, KnownRegType::SmallI61);
                                 return false;
                             }
+                            if matches!(known_ty, KnownRegType::TupleMinArity { .. }) {
+                                // `@safe_to_elide`: proven tuple (`EmptyTuple` or `TAG_TUPLE`) — skip tag/fail/callout!
+                                let arg = self.read_op16(bx, arg_op);
+                                let is_empty =
+                                    bx.ins().icmp_imm(IntCC::Equal, arg, EMPTY_TUPLE_RAW as i64);
+                                let empty_blk = bx.create_block();
+                                let tup_blk = bx.create_block();
+                                let cont_blk = bx.create_block();
+                                bx.ins().brif(is_empty, empty_blk, &[], tup_blk, &[]);
+                                bx.switch_to_block(empty_blk);
+                                let z = bx.ins().iconst(types::I64, 0);
+                                self.write_reg16(bx, site.dst, z);
+                                bx.ins().jump(cont_blk, &[]);
+                                bx.switch_to_block(tup_blk);
+                                let ptr = self.resolve_direct_ptr(bx, arg);
+                                let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                                let arity = bx.ins().ushr_imm(hdr, 15);
+                                let sm = bx.ins().ishl_imm(arity, 3);
+                                self.write_reg16(bx, site.dst, sm);
+                                bx.ins().jump(cont_blk, &[]);
+                                bx.switch_to_block(cont_blk);
+                                self.set_reg16_type(site.dst, KnownRegType::SmallI61);
+                                return false;
+                            }
                             let arg = self.read_op16(bx, arg_op);
                             let is_empty =
                                 bx.ins().icmp_imm(IntCC::Equal, arg, EMPTY_TUPLE_RAW as i64);
@@ -10371,7 +11983,92 @@ impl<'m> LowerState<'m> {
                             return false;
                         }
                         InlineBifKind::MapSize1 => {
-                            let arg = self.read_op16(bx, site.args[0]);
+                            let arg_op = site.args[0];
+                            let known_ty = self.op_known_type(arg_op);
+                            if arg_op.kind() == Op16::KIND_X {
+                                let xidx = (arg_op.payload_u16() as usize) & (MAX_X_REGS - 1);
+                                if xidx < TRACKED_X_REGS
+                                    && let Some(hm) = self.hoisted_flat_maps[xidx]
+                                {
+                                    let is_sh =
+                                        bx.ins().icmp_imm(IntCC::NotEqual, hm.shape_obj_ptr, 0);
+                                    let sh_blk = bx.create_block();
+                                    let gen_blk = bx.create_block();
+                                    let done_blk = bx.create_block();
+                                    bx.ins().brif(is_sh, sh_blk, &[], gen_blk, &[]);
+                                    bx.switch_to_block(sh_blk);
+                                    let len = self.lit_shapes[hm.shape_idx].keys.len() as i64;
+                                    let sm_c =
+                                        bx.ins().iconst(types::I64, RawWord::small(len).0 as i64);
+                                    self.write_reg16(bx, site.dst, sm_c);
+                                    bx.ins().jump(done_blk, &[]);
+                                    bx.switch_to_block(gen_blk);
+                                    let arg = self.read_op16(bx, arg_op);
+                                    let ptr = self.resolve_direct_ptr(bx, arg);
+                                    let hdr =
+                                        bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                                    let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                                    let is_flat =
+                                        bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLATMAP as i64);
+                                    let f_blk = bx.create_block();
+                                    let h_blk = bx.create_block();
+                                    bx.ins().brif(is_flat, f_blk, &[], h_blk, &[]);
+                                    bx.switch_to_block(f_blk);
+                                    let sz = bx.ins().ushr_imm(hdr, 15);
+                                    let sm = bx.ins().ishl_imm(sz, 3);
+                                    self.write_reg16(bx, site.dst, sm);
+                                    bx.ins().jump(done_blk, &[]);
+                                    bx.switch_to_block(h_blk);
+                                    let hamt_sm =
+                                        bx.ins().load(types::I64, MemFlags::trusted(), ptr, 8);
+                                    self.write_reg16(bx, site.dst, hamt_sm);
+                                    bx.ins().jump(done_blk, &[]);
+                                    bx.switch_to_block(done_blk);
+                                    if site.dst.is_y() || site.dst.index() != xidx {
+                                        self.hoisted_flat_maps[xidx] = Some(hm);
+                                    }
+                                    self.set_reg16_small(site.dst, true);
+                                    return false;
+                                }
+                            }
+                            if known_ty == KnownRegType::FlatMap {
+                                // `@safe_to_elide`: proven `FlatMap` — 3 instructions, 0 branches!
+                                let arg = self.read_op16(bx, arg_op);
+                                let ptr = self.resolve_direct_ptr(bx, arg);
+                                let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                                let sz = bx.ins().ushr_imm(hdr, 15);
+                                let sm = bx.ins().ishl_imm(sz, 3);
+                                self.write_reg16(bx, site.dst, sm);
+                                self.set_reg16_small(site.dst, true);
+                                return false;
+                            }
+                            if known_ty == KnownRegType::Map {
+                                // `@safe_to_elide`: proven `Map` (`FlatMap` or `HAMT` head) — skip tag/fail/callout!
+                                let arg = self.read_op16(bx, arg_op);
+                                let ptr = self.resolve_direct_ptr(bx, arg);
+                                let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                                let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                                let is_flat =
+                                    bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLATMAP as i64);
+                                let flat_blk = bx.create_block();
+                                let hamt_blk = bx.create_block();
+                                let cont_blk = bx.create_block();
+                                bx.ins().brif(is_flat, flat_blk, &[], hamt_blk, &[]);
+                                bx.switch_to_block(flat_blk);
+                                let sz = bx.ins().ushr_imm(hdr, 15);
+                                let sm = bx.ins().ishl_imm(sz, 3);
+                                self.write_reg16(bx, site.dst, sm);
+                                bx.ins().jump(cont_blk, &[]);
+                                bx.switch_to_block(hamt_blk);
+                                let hamt_sm =
+                                    bx.ins().load(types::I64, MemFlags::trusted(), ptr, 8);
+                                self.write_reg16(bx, site.dst, hamt_sm);
+                                bx.ins().jump(cont_blk, &[]);
+                                bx.switch_to_block(cont_blk);
+                                self.set_reg16_small(site.dst, true);
+                                return false;
+                            }
+                            let arg = self.read_op16(bx, arg_op);
                             let tag = bx.ins().band_imm(arg, TAG_MASK as i64);
                             let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
                             let hdr_blk = bx.create_block();
@@ -10427,7 +12124,87 @@ impl<'m> LowerState<'m> {
                         }
                         InlineBifKind::ByteSize1 | InlineBifKind::BitSize1 => {
                             let is_bits = inline_kind == InlineBifKind::BitSize1;
-                            let arg = self.read_op16(bx, site.args[0]);
+                            let arg_op = site.args[0];
+                            let known_ty = self.op_known_type(arg_op);
+                            let arg = self.read_op16(bx, arg_op);
+                            if matches!(known_ty, KnownRegType::Binary | KnownRegType::Bitstring) {
+                                // `@safe_to_elide`: proven bitstring/binary — elide `TAG_BOXED`,
+                                // `SPACE_DETACHED`, `fail_blk`, and `emit_slow` callout!
+                                let is_known_bin = known_ty == KnownRegType::Binary;
+                                let ptr = self.resolve_direct_ptr(bx, arg);
+                                let hdr = bx.ins().load(types::I64, MemFlags::trusted(), ptr, 0);
+                                let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                                let is_hb =
+                                    bx.ins().icmp_imm(IntCC::Equal, sub, HDR_HEAP_BIN as i64);
+                                let is_rb =
+                                    bx.ins().icmp_imm(IntCC::Equal, sub, HDR_REFC_BIN as i64);
+                                let is_root = bx.ins().bor(is_hb, is_rb);
+                                let root_blk = bx.create_block();
+                                let sub_chk_blk = bx.create_block();
+                                let sub_blk = bx.create_block();
+                                let mc_blk = bx.create_block();
+                                let cont_blk = bx.create_block();
+                                bx.ins().brif(is_root, root_blk, &[], sub_chk_blk, &[]);
+                                bx.switch_to_block(root_blk);
+                                let byte_len = bx.ins().ushr_imm(hdr, 15);
+                                let root_sm = if is_bits {
+                                    bx.ins().ishl_imm(byte_len, 6)
+                                } else {
+                                    bx.ins().ishl_imm(byte_len, 3)
+                                };
+                                self.write_reg16(bx, site.dst, root_sm);
+                                bx.ins().jump(cont_blk, &[]);
+                                bx.switch_to_block(sub_chk_blk);
+                                let is_sub =
+                                    bx.ins().icmp_imm(IntCC::Equal, sub, HDR_SUB_BIN as i64);
+                                bx.ins().brif(is_sub, sub_blk, &[], mc_blk, &[]);
+                                bx.switch_to_block(sub_blk);
+                                let s_bytes =
+                                    bx.ins().load(types::I64, MemFlags::trusted(), ptr, 24);
+                                let sub_sm = if is_known_bin {
+                                    if is_bits {
+                                        bx.ins().ishl_imm(s_bytes, 6)
+                                    } else {
+                                        bx.ins().ishl_imm(s_bytes, 3)
+                                    }
+                                } else {
+                                    let s_flags = bx.ins().ushr_imm(hdr, 7);
+                                    let s_rem = bx.ins().band_imm(s_flags, 7);
+                                    if is_bits {
+                                        let b8 = bx.ins().ishl_imm(s_bytes, 3);
+                                        let total = bx.ins().iadd(b8, s_rem);
+                                        bx.ins().ishl_imm(total, 3)
+                                    } else {
+                                        let has_rem = bx.ins().icmp_imm(IntCC::NotEqual, s_rem, 0);
+                                        let add1 = bx.ins().uextend(types::I64, has_rem);
+                                        let total = bx.ins().iadd(s_bytes, add1);
+                                        bx.ins().ishl_imm(total, 3)
+                                    }
+                                };
+                                self.write_reg16(bx, site.dst, sub_sm);
+                                bx.ins().jump(cont_blk, &[]);
+                                bx.switch_to_block(mc_blk);
+                                let bit_off =
+                                    bx.ins().load(types::I64, MemFlags::trusted(), ptr, 16);
+                                let bit_lim =
+                                    bx.ins().load(types::I64, MemFlags::trusted(), ptr, 24);
+                                let rem = bx.ins().isub(bit_lim, bit_off);
+                                let mc_sm = if is_bits {
+                                    bx.ins().ishl_imm(rem, 3)
+                                } else if is_known_bin {
+                                    let b = bx.ins().ushr_imm(rem, 3);
+                                    bx.ins().ishl_imm(b, 3)
+                                } else {
+                                    let plus7 = bx.ins().iadd_imm(rem, 7);
+                                    let b = bx.ins().ushr_imm(plus7, 3);
+                                    bx.ins().ishl_imm(b, 3)
+                                };
+                                self.write_reg16(bx, site.dst, mc_sm);
+                                bx.ins().jump(cont_blk, &[]);
+                                bx.switch_to_block(cont_blk);
+                                self.set_reg16_small(site.dst, true);
+                                return false;
+                            }
                             let tag = bx.ins().band_imm(arg, TAG_MASK as i64);
                             let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
                             let det_chk_blk = bx.create_block();
@@ -10600,50 +12377,133 @@ impl<'m> LowerState<'m> {
                 false
             }
             x if x == Opcode::MapGetAtomIc as u8 => {
-                // Inline `MapKeyIC` (`decode_ic`) hit path for synthetic `MapGetAtomIc`!
+                // Block-hoisted `FlatMap` (`LitFlatMapShape` + `MapKeyIC`) hit path for `MapGetAtomIc`!
                 self.inline_fast_ops += 1;
                 let dst = insn.a();
-                let map_w = self.read_x(bx, insn.b());
+                let map_reg = insn.b();
                 let ic_idx = insn.c_u8() as usize;
                 let atom_idx = insn.imm_u32();
+                let expected_kw = RawWord::atom(atom_idx);
 
-                let tag = bx.ins().band_imm(map_w, TAG_MASK as i64);
-                let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
-                let hdr_blk = bx.create_block();
-                let slow_blk = bx.create_block();
+                let prev_hm = (map_reg < TRACKED_X_REGS)
+                    .then(|| self.hoisted_flat_maps[map_reg])
+                    .flatten();
+                let candidate_shape = prev_hm
+                    .map(|hm| hm.shape_idx)
+                    .or_else(|| {
+                        (map_reg < TRACKED_X_REGS)
+                            .then(|| {
+                                self.block_lit_shape_hints
+                                    .get(&(self.cur_block_rel, map_reg))
+                                    .copied()
+                            })
+                            .flatten()
+                    })
+                    .filter(|&si| self.lit_shapes[si].keys.contains(&expected_kw));
+
                 let cont_blk = bx.create_block();
-                bx.ins().brif(is_box, hdr_blk, &[], slow_blk, &[]);
+                bx.append_block_param(cont_blk, types::I64); // dominating shape_obj_ptr (0 if miss)
+                let slow_blk = bx.create_block();
+                let full_check_blk = bx.create_block();
+
+                if let Some(hm) = prev_hm
+                    && let Some(pos) = self.lit_shapes[hm.shape_idx]
+                        .keys
+                        .iter()
+                        .position(|&k| k == expected_kw)
+                {
+                    let fast_ok = bx.ins().icmp_imm(IntCC::NotEqual, hm.shape_obj_ptr, 0);
+                    let fast_load_blk = bx.create_block();
+                    bx.ins()
+                        .brif(fast_ok, fast_load_blk, &[], full_check_blk, &[]);
+                    bx.switch_to_block(fast_load_blk);
+                    let hit_val = bx.ins().load(
+                        types::I64,
+                        MemFlags::trusted(),
+                        hm.shape_obj_ptr,
+                        (16 + pos * 8) as i32,
+                    );
+                    self.write_x(bx, dst, hit_val);
+                    bx.ins()
+                        .jump(cont_blk, &[BlockArg::Value(hm.shape_obj_ptr)]);
+                } else {
+                    bx.ins().jump(full_check_blk, &[]);
+                }
+
+                bx.switch_to_block(full_check_blk);
+                let map_w = self.read_x(bx, map_reg);
+                let known_flat =
+                    map_reg < TRACKED_X_REGS && self.known_x[map_reg] == KnownRegType::FlatMap;
+                let hdr_blk = bx.create_block();
+                if known_flat {
+                    bx.ins().jump(hdr_blk, &[]);
+                } else {
+                    let tag = bx.ins().band_imm(map_w, TAG_MASK as i64);
+                    let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+                    bx.ins().brif(is_box, hdr_blk, &[], slow_blk, &[]);
+                }
 
                 bx.switch_to_block(hdr_blk);
                 let obj_ptr = self.resolve_direct_ptr(bx, map_w);
                 let hdr = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 0);
-                let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
-                let is_flat = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLATMAP as i64);
                 let ic_blk = bx.create_block();
-                bx.ins().brif(is_flat, ic_blk, &[], slow_blk, &[]);
+                if known_flat {
+                    bx.ins().jump(ic_blk, &[]);
+                } else {
+                    let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                    let is_flat = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLATMAP as i64);
+                    bx.ins().brif(is_flat, ic_blk, &[], slow_blk, &[]);
+                }
 
                 bx.switch_to_block(ic_blk);
+                let actual_kt = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 8);
+                let map_arity = bx.ins().ushr_imm(hdr, 15);
+                let dyn_ic_blk = bx.create_block();
+
+                if prev_hm.is_none()
+                    && let Some(si) = candidate_shape
+                    && let Some(pos) = self.lit_shapes[si]
+                        .keys
+                        .iter()
+                        .position(|&k| k == expected_kw)
+                {
+                    let exp_kt = self.emit_load_lit_shape_kt(bx, si);
+                    let exp_ar = self.lit_shapes[si].keys.len() as i64;
+                    let ar_eq = bx.ins().icmp_imm(IntCC::Equal, map_arity, exp_ar);
+                    let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, exp_kt);
+                    let shape_ok = bx.ins().band(ar_eq, kt_eq);
+                    let shape_hit_blk = bx.create_block();
+                    bx.ins().brif(shape_ok, shape_hit_blk, &[], dyn_ic_blk, &[]);
+
+                    bx.switch_to_block(shape_hit_blk);
+                    let hit_val = bx.ins().load(
+                        types::I64,
+                        MemFlags::trusted(),
+                        obj_ptr,
+                        (16 + pos * 8) as i32,
+                    );
+                    self.write_x(bx, dst, hit_val);
+                    bx.ins().jump(cont_blk, &[BlockArg::Value(obj_ptr)]);
+                } else {
+                    bx.ins().jump(dyn_ic_blk, &[]);
+                }
+
+                bx.switch_to_block(dyn_ic_blk);
                 let ic_base = bx.ins().load(
                     types::I64,
                     MemFlags::trusted(),
                     self.val_ctx,
                     OFF_CTX_IC_TABLE_PTR,
                 );
-                let ic32_raw = bx.ins().load(
-                    types::I32,
-                    MemFlags::trusted(),
-                    ic_base,
-                    (ic_idx * 4) as i32,
-                );
-                let ic32 = bx.ins().uextend(types::I64, ic32_raw);
+                let ic32 = bx
+                    .ins()
+                    .uload32(MemFlags::trusted(), ic_base, (ic_idx * 4) as i32);
                 let ic_shr = bx.ins().ushr_imm(ic32, 2);
                 let ic_masked = bx.ins().band_imm(ic_shr, !7i64);
                 let expected_kt = bx.ins().bxor_imm(
                     ic_masked,
                     ((SPACE_DETACHED as i64) << 3) | (TAG_TUPLE as i64),
                 );
-                let actual_kt = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 8);
-                let map_arity = bx.ins().ushr_imm(hdr, 15);
                 let val_idx = bx.ins().band_imm(ic32, 0x1F);
                 let idx_ok = bx.ins().icmp(IntCC::UnsignedLessThan, val_idx, map_arity);
                 let nz_ic = bx.ins().icmp_imm(IntCC::NotEqual, ic32, 0);
@@ -10658,9 +12518,9 @@ impl<'m> LowerState<'m> {
                 let kt_ptr = self.resolve_direct_ptr(bx, actual_kt);
                 let key_ptr = bx.ins().iadd(kt_ptr, val_off);
                 let actual_key = bx.ins().load(types::I64, MemFlags::trusted(), key_ptr, 8);
-                let key_ok =
-                    bx.ins()
-                        .icmp_imm(IntCC::Equal, actual_key, RawWord::atom(atom_idx).0 as i64);
+                let key_ok = bx
+                    .ins()
+                    .icmp_imm(IntCC::Equal, actual_key, expected_kw.0 as i64);
                 let store_blk = bx.create_block();
                 bx.ins().brif(key_ok, store_blk, &[], slow_blk, &[]);
 
@@ -10668,22 +12528,38 @@ impl<'m> LowerState<'m> {
                 let val_ptr = bx.ins().iadd(obj_ptr, val_off);
                 let hit_val = bx.ins().load(types::I64, MemFlags::trusted(), val_ptr, 16);
                 self.write_x(bx, dst, hit_val);
-                bx.ins().jump(cont_blk, &[]);
+                let z_dyn = bx.ins().iconst(types::I64, 0);
+                bx.ins().jump(cont_blk, &[BlockArg::Value(z_dyn)]);
 
+                let saved_x = self.known_x;
+                let saved_y = self.known_y;
                 bx.switch_to_block(slow_blk);
-                let _ = atom_idx;
                 let a = bx.ins().iconst(types::I64, pc as i64);
                 let b = bx.ins().iconst(types::I64, insn.0 as i64);
                 let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
                 self.emit_check_sentinel(bx, r, None);
-                bx.ins().jump(cont_blk, &[]);
+                let z_slow = bx.ins().iconst(types::I64, 0);
+                bx.ins().jump(cont_blk, &[BlockArg::Value(z_slow)]);
 
                 bx.switch_to_block(cont_blk);
+                let dom_shape_ptr = bx.block_params(cont_blk)[0];
+                self.known_x = saved_x;
+                self.known_y = saved_y;
+                if map_reg < TRACKED_X_REGS && dst != map_reg {
+                    self.known_x[map_reg] = self.known_x[map_reg].refine(KnownRegType::Map);
+                    if let Some(si) = candidate_shape {
+                        self.hoisted_flat_maps[map_reg] = Some(HoistedFlatMap {
+                            shape_obj_ptr: dom_shape_ptr,
+                            shape_idx: si,
+                        });
+                    }
+                }
+                self.set_x_type(dst, KnownRegType::Unknown);
                 false
             }
             x if x == Opcode::BGetMapElements as u8 => {
-                // Multi-key (`1..=8`) inline `MapKeyIC` fast path for atom-key `FlatMap`s, plus
-                // zero-`with_synced_env` `rt_map_get` loop for general multi-key lookups!
+                // Multi-key (`1..=8`) block-hoisted `FlatMap` (`LitFlatMapShape` 1-guard constant-offset
+                // loads + hoisted `MapKeyIC` fast path), plus `rt_map_get` fallback!
                 let desc_opt = self.module.map_ops.get(insn.imm_u32() as usize);
                 let atom_ic_entries: Option<Vec<(Reg16, usize, RawWord)>> =
                     desc_opt.and_then(|d| {
@@ -10708,50 +12584,182 @@ impl<'m> LowerState<'m> {
 
                 if let Some(entries) = atom_ic_entries {
                     self.inline_fast_ops += 1;
-                    let map_w = self.read_op16(bx, insn.op_a16());
-                    let tag = bx.ins().band_imm(map_w, TAG_MASK as i64);
-                    let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
-                    let hdr_blk = bx.create_block();
-                    let slow_blk = bx.create_block();
+                    let fail_pc_opt = desc_opt.map(|d| d.fail_pc).filter(|&f| f != NO_FAIL_PC);
+                    if let Some(fpc) = fail_pc_opt {
+                        let fail_types = self.known_x;
+                        self.propagate_types_to(fpc, &fail_types);
+                    }
+                    let map_op = insn.op_a16();
+                    let map_x = (map_op.kind() == Op16::KIND_X)
+                        .then(|| (map_op.payload_u16() as usize) & (MAX_X_REGS - 1))
+                        .filter(|&r| r < TRACKED_X_REGS);
+                    let dst_overwrites_map = map_x.is_some_and(|mr| {
+                        entries
+                            .iter()
+                            .any(|&(dreg, _, _)| !dreg.is_y() && dreg.index() == mr)
+                    });
+                    let prev_hm = map_x.and_then(|mr| self.hoisted_flat_maps[mr]);
+                    let candidate_shape = prev_hm
+                        .map(|hm| hm.shape_idx)
+                        .or_else(|| {
+                            map_x.and_then(|mr| {
+                                self.block_lit_shape_hints
+                                    .get(&(self.cur_block_rel, mr))
+                                    .copied()
+                            })
+                        })
+                        .or_else(|| {
+                            let m: Vec<usize> = self
+                                .lit_shapes
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, s)| {
+                                    entries.iter().all(|&(_, _, kw)| s.keys.contains(&kw))
+                                })
+                                .map(|(i, _)| i)
+                                .collect();
+                            (m.len() == 1).then(|| m[0])
+                        })
+                        .filter(|&si| {
+                            entries
+                                .iter()
+                                .all(|&(_, _, kw)| self.lit_shapes[si].keys.contains(&kw))
+                        });
+
                     let cont_blk = bx.create_block();
-                    bx.ins().brif(is_box, hdr_blk, &[], slow_blk, &[]);
+                    bx.append_block_param(cont_blk, types::I64); // dominating shape_obj_ptr (0 if miss)
+                    let slow_blk = bx.create_block();
+                    let full_check_blk = bx.create_block();
+
+                    // Already-hoisted `LitFlatMapShape` fast path (`1` non-zero check + `[ptr + 16 + pos * 8]` loads)!
+                    if let Some(hm) = prev_hm
+                        && entries
+                            .iter()
+                            .all(|&(_, _, kw)| self.lit_shapes[hm.shape_idx].keys.contains(&kw))
+                    {
+                        let fast_ok = bx.ins().icmp_imm(IntCC::NotEqual, hm.shape_obj_ptr, 0);
+                        let fast_load_blk = bx.create_block();
+                        bx.ins()
+                            .brif(fast_ok, fast_load_blk, &[], full_check_blk, &[]);
+
+                        bx.switch_to_block(fast_load_blk);
+                        let mut vals = Vec::with_capacity(entries.len());
+                        for &(dst_reg, _, kw) in &entries {
+                            let pos = self.lit_shapes[hm.shape_idx]
+                                .keys
+                                .iter()
+                                .position(|&k| k == kw)
+                                .unwrap();
+                            let v = bx.ins().load(
+                                types::I64,
+                                MemFlags::trusted(),
+                                hm.shape_obj_ptr,
+                                (16 + pos * 8) as i32,
+                            );
+                            vals.push((dst_reg, v));
+                        }
+                        for (dst_reg, v) in vals {
+                            self.write_reg16(bx, dst_reg, v);
+                        }
+                        bx.ins()
+                            .jump(cont_blk, &[BlockArg::Value(hm.shape_obj_ptr)]);
+                    } else {
+                        bx.ins().jump(full_check_blk, &[]);
+                    }
+
+                    bx.switch_to_block(full_check_blk);
+                    let map_w = self.read_op16(bx, map_op);
+                    let known_flat = self.op_known_type(map_op) == KnownRegType::FlatMap;
+                    let hdr_blk = bx.create_block();
+                    if known_flat {
+                        bx.ins().jump(hdr_blk, &[]);
+                    } else {
+                        let tag = bx.ins().band_imm(map_w, TAG_MASK as i64);
+                        let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+                        bx.ins().brif(is_box, hdr_blk, &[], slow_blk, &[]);
+                    }
 
                     bx.switch_to_block(hdr_blk);
                     let obj_ptr = self.resolve_direct_ptr(bx, map_w);
                     let hdr = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 0);
-                    let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
-                    let is_flat = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLATMAP as i64);
                     let ic_blk = bx.create_block();
-                    bx.ins().brif(is_flat, ic_blk, &[], slow_blk, &[]);
+                    if known_flat {
+                        bx.ins().jump(ic_blk, &[]);
+                    } else {
+                        let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                        let is_flat = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLATMAP as i64);
+                        bx.ins().brif(is_flat, ic_blk, &[], slow_blk, &[]);
+                    }
 
                     bx.switch_to_block(ic_blk);
+                    let map_arity = bx.ins().ushr_imm(hdr, 15);
+                    let actual_kt = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 8);
+                    let dyn_ic_blk = bx.create_block();
+
+                    if prev_hm.is_none()
+                        && let Some(si) = candidate_shape
+                    {
+                        let exp_kt = self.emit_load_lit_shape_kt(bx, si);
+                        let exp_ar = self.lit_shapes[si].keys.len() as i64;
+                        let ar_eq = bx.ins().icmp_imm(IntCC::Equal, map_arity, exp_ar);
+                        let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, exp_kt);
+                        let shape_ok = bx.ins().band(ar_eq, kt_eq);
+                        let shape_hit_blk = bx.create_block();
+                        bx.ins().brif(shape_ok, shape_hit_blk, &[], dyn_ic_blk, &[]);
+
+                        bx.switch_to_block(shape_hit_blk);
+                        let mut vals = Vec::with_capacity(entries.len());
+                        for &(dst_reg, _, kw) in &entries {
+                            let pos = self.lit_shapes[si]
+                                .keys
+                                .iter()
+                                .position(|&k| k == kw)
+                                .unwrap();
+                            let v = bx.ins().load(
+                                types::I64,
+                                MemFlags::trusted(),
+                                obj_ptr,
+                                (16 + pos * 8) as i32,
+                            );
+                            vals.push((dst_reg, v));
+                        }
+                        for (dst_reg, v) in vals {
+                            self.write_reg16(bx, dst_reg, v);
+                        }
+                        bx.ins().jump(cont_blk, &[BlockArg::Value(obj_ptr)]);
+                    } else {
+                        bx.ins().jump(dyn_ic_blk, &[]);
+                    }
+
+                    bx.switch_to_block(dyn_ic_blk);
                     let ic_base = bx.ins().load(
                         types::I64,
                         MemFlags::trusted(),
                         self.val_ctx,
                         OFF_CTX_IC_TABLE_PTR,
                     );
-                    let map_arity = bx.ins().ushr_imm(hdr, 15);
-                    let actual_kt = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 8);
                     let kt_ptr = self.resolve_direct_ptr(bx, actual_kt);
                     let mut fetched = Vec::with_capacity(entries.len());
-
-                    for (dst_reg, ic_idx, expected_kw) in entries {
+                    for (i, &(dst_reg, ic_idx, expected_kw)) in entries.iter().enumerate() {
                         let ic32 =
                             bx.ins()
                                 .uload32(MemFlags::trusted(), ic_base, (ic_idx * 4) as i32);
-                        let ic_shr = bx.ins().ushr_imm(ic32, 2);
-                        let ic_masked = bx.ins().band_imm(ic_shr, !7i64);
-                        let expected_kt = bx.ins().bxor_imm(
-                            ic_masked,
-                            ((SPACE_DETACHED as i64) << 3) | (TAG_TUPLE as i64),
-                        );
                         let val_idx = bx.ins().band_imm(ic32, 0x1F);
                         let idx_ok = bx.ins().icmp(IntCC::UnsignedLessThan, val_idx, map_arity);
                         let nz_ic = bx.ins().icmp_imm(IntCC::NotEqual, ic32, 0);
-                        let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
-                        let hit_kt = bx.ins().band(nz_ic, kt_eq);
-                        let hit = bx.ins().band(hit_kt, idx_ok);
+                        let hit = if i == 0 {
+                            let ic_shr = bx.ins().ushr_imm(ic32, 2);
+                            let ic_masked = bx.ins().band_imm(ic_shr, !7i64);
+                            let expected_kt = bx.ins().bxor_imm(
+                                ic_masked,
+                                ((SPACE_DETACHED as i64) << 3) | (TAG_TUPLE as i64),
+                            );
+                            let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
+                            let hit_kt = bx.ins().band(nz_ic, kt_eq);
+                            bx.ins().band(hit_kt, idx_ok)
+                        } else {
+                            bx.ins().band(nz_ic, idx_ok)
+                        };
                         let hit_blk = bx.create_block();
                         bx.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
 
@@ -10771,20 +12779,51 @@ impl<'m> LowerState<'m> {
                         fetched.push((dst_reg, hit_val));
                     }
 
-                    // Store destinations only after ALL keys matched so misses never clobber regs.
                     for (dst_reg, hit_val) in fetched {
                         self.write_reg16(bx, dst_reg, hit_val);
                     }
-                    bx.ins().jump(cont_blk, &[]);
+                    let z_dyn = bx.ins().iconst(types::I64, 0);
+                    bx.ins().jump(cont_blk, &[BlockArg::Value(z_dyn)]);
+
+                    let mut post_types = self.known_x;
+                    if let Some(mr) = map_x
+                        && !dst_overwrites_map
+                    {
+                        post_types[mr] = post_types[mr].refine(KnownRegType::Map);
+                    }
+                    for &(dst_reg, _, _) in &entries {
+                        if !dst_reg.is_y() && dst_reg.index() < TRACKED_X_REGS {
+                            post_types[dst_reg.index()] = KnownRegType::Unknown;
+                        }
+                    }
+                    let saved_y = self.known_y;
 
                     bx.switch_to_block(slow_blk);
                     let a = bx.ins().iconst(types::I64, pc as i64);
                     let b = bx.ins().iconst(types::I64, insn.0 as i64);
                     let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
                     self.emit_check_sentinel(bx, r, None);
-                    bx.ins().jump(cont_blk, &[]);
+                    let z_slow = bx.ins().iconst(types::I64, 0);
+                    bx.ins().jump(cont_blk, &[BlockArg::Value(z_slow)]);
 
                     bx.switch_to_block(cont_blk);
+                    let dom_shape_ptr = bx.block_params(cont_blk)[0];
+                    self.known_x = post_types;
+                    self.known_y = saved_y;
+                    for &(dst_reg, _, _) in &entries {
+                        if dst_reg.is_y() && dst_reg.index() < TRACKED_Y_REGS {
+                            self.known_y[dst_reg.index()] = KnownRegType::Unknown;
+                        }
+                    }
+                    if let Some(mr) = map_x
+                        && !dst_overwrites_map
+                        && let Some(si) = candidate_shape
+                    {
+                        self.hoisted_flat_maps[mr] = Some(HoistedFlatMap {
+                            shape_obj_ptr: dom_shape_ptr,
+                            shape_idx: si,
+                        });
+                    }
                     false
                 } else if let Some(desc) = desc_opt
                     && desc.fail_pc != NO_FAIL_PC
@@ -10898,6 +12937,21 @@ impl<'m> LowerState<'m> {
 
                 if let Some(entries) = atom_ic_entries {
                     self.inline_fast_ops += 1;
+                    let map_x = (insn.op_a16().kind() == Op16::KIND_X)
+                        .then(|| insn.op_a16().payload_u16() as usize)
+                        .filter(|&r| r < TRACKED_X_REGS);
+                    if let Some(mr) = map_x
+                        && let Some(hm) = self.hoisted_flat_maps[mr]
+                        && entries
+                            .iter()
+                            .all(|&(_, kw)| self.lit_shapes[hm.shape_idx].keys.contains(&kw))
+                    {
+                        let hoisted_ok = bx.ins().icmp_imm(IntCC::NotEqual, hm.shape_obj_ptr, 0);
+                        let fallback_blk = bx.create_block();
+                        bx.ins().brif(hoisted_ok, pass_blk, &[], fallback_blk, &[]);
+                        bx.switch_to_block(fallback_blk);
+                    }
+
                     let map_w = self.read_op16(bx, insn.op_a16());
                     let tag = bx.ins().band_imm(map_w, TAG_MASK as i64);
                     let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
@@ -10924,22 +12978,26 @@ impl<'m> LowerState<'m> {
                     let map_arity = bx.ins().ushr_imm(hdr, 15);
                     let actual_kt = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 8);
                     let kt_ptr = self.resolve_direct_ptr(bx, actual_kt);
-                    for &(ic_idx, expected_kw) in &entries {
+                    for (i, &(ic_idx, expected_kw)) in entries.iter().enumerate() {
                         let ic32 =
                             bx.ins()
                                 .uload32(MemFlags::trusted(), ic_base, (ic_idx * 4) as i32);
-                        let ic_shr = bx.ins().ushr_imm(ic32, 2);
-                        let ic_masked = bx.ins().band_imm(ic_shr, !7i64);
-                        let expected_kt = bx.ins().bxor_imm(
-                            ic_masked,
-                            ((SPACE_DETACHED as i64) << 3) | (TAG_TUPLE as i64),
-                        );
                         let val_idx = bx.ins().band_imm(ic32, 0x1F);
                         let idx_ok = bx.ins().icmp(IntCC::UnsignedLessThan, val_idx, map_arity);
                         let nz_ic = bx.ins().icmp_imm(IntCC::NotEqual, ic32, 0);
-                        let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
-                        let hit_kt = bx.ins().band(nz_ic, kt_eq);
-                        let hit = bx.ins().band(hit_kt, idx_ok);
+                        let hit = if i == 0 {
+                            let ic_shr = bx.ins().ushr_imm(ic32, 2);
+                            let ic_masked = bx.ins().band_imm(ic_shr, !7i64);
+                            let expected_kt = bx.ins().bxor_imm(
+                                ic_masked,
+                                ((SPACE_DETACHED as i64) << 3) | (TAG_TUPLE as i64),
+                            );
+                            let kt_eq = bx.ins().icmp(IntCC::Equal, actual_kt, expected_kt);
+                            let hit_kt = bx.ins().band(nz_ic, kt_eq);
+                            bx.ins().band(hit_kt, idx_ok)
+                        } else {
+                            bx.ins().band(nz_ic, idx_ok)
+                        };
                         let hit_blk = bx.create_block();
                         bx.ins().brif(hit, hit_blk, &[], slow_blk, &[]);
 
@@ -11018,83 +13076,7 @@ impl<'m> LowerState<'m> {
                 self.inline_fast_ops += 1;
                 let dst_fr = (insn.a16() as usize) & (NUM_F_REGS - 1);
                 let src_op = insn.op_b16();
-                if src_op.kind() == Op16::KIND_X {
-                    let sidx = (src_op.payload_u16() as usize) & (MAX_X_REGS - 1);
-                    if sidx < 6
-                        && let Some(cfr) = self.x_unboxed_fr[sidx]
-                    {
-                        let fv = bx.use_var(self.var_fr[cfr as usize]);
-                        self.def_freg(bx, dst_fr, fv);
-                        return false;
-                    }
-                }
-                let src_ty = self.op_known_type(src_op);
-                let src = self.read_op16(bx, src_op);
-                if src_ty == KnownRegType::SmallI61 {
-                    let i_val = bx.ins().sshr_imm(src, 3);
-                    let f_sm = bx.ins().fcvt_from_sint(types::F64, i_val);
-                    self.def_freg(bx, dst_fr, f_sm);
-                    return false;
-                }
-                if src_ty == KnownRegType::FiniteFloat {
-                    let obj_ptr = self.resolve_direct_ptr(bx, src);
-                    let f_box = bx.ins().load(types::F64, MemFlags::trusted(), obj_ptr, 8);
-                    self.def_freg(bx, dst_fr, f_box);
-                    return false;
-                }
-                let tag = bx.ins().band_imm(src, TAG_MASK as i64);
-                let is_sm = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64);
-                let sm_blk = bx.create_block();
-                let box_check_blk = bx.create_block();
-                let box_load_blk = bx.create_block();
-                let err_blk = bx.create_block();
-                let cont_blk = bx.create_block();
-                bx.ins().brif(is_sm, sm_blk, &[], box_check_blk, &[]);
-
-                bx.switch_to_block(sm_blk);
-                let i_val = bx.ins().sshr_imm(src, 3);
-                let f_sm = bx.ins().fcvt_from_sint(types::F64, i_val);
-                self.def_freg(bx, dst_fr, f_sm);
-                bx.ins().jump(cont_blk, &[]);
-
-                bx.switch_to_block(box_check_blk);
-                let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
-                let hdr_blk = bx.create_block();
-                bx.ins().brif(is_box, hdr_blk, &[], err_blk, &[]);
-
-                bx.switch_to_block(hdr_blk);
-                let obj_ptr = self.resolve_direct_ptr(bx, src);
-                let hdr = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 0);
-                let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
-                let is_flt = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLOAT as i64);
-                bx.ins().brif(is_flt, box_load_blk, &[], err_blk, &[]);
-
-                bx.switch_to_block(box_load_blk);
-                let f_box = bx.ins().load(types::F64, MemFlags::trusted(), obj_ptr, 8);
-                self.def_freg(bx, dst_fr, f_box);
-                bx.ins().jump(cont_blk, &[]);
-
-                bx.switch_to_block(err_blk);
-                let a = bx.ins().iconst(types::I64, pc as i64);
-                let b = bx.ins().iconst(types::I64, insn.0 as i64);
-                let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
-                self.emit_check_sentinel(bx, r, None);
-                let fregs_base = bx.ins().load(
-                    types::I64,
-                    MemFlags::trusted(),
-                    self.val_ctx,
-                    OFF_CTX_FREGS_PTR,
-                );
-                let f_big = bx.ins().load(
-                    types::F64,
-                    MemFlags::trusted(),
-                    fregs_base,
-                    (dst_fr * 8) as i32,
-                );
-                self.def_freg(bx, dst_fr, f_big);
-                bx.ins().jump(cont_blk, &[]);
-
-                bx.switch_to_block(cont_blk);
+                self.emit_fconv_into_freg(bx, pc, insn, src_op, dst_fr);
                 false
             }
             x if x == Opcode::BFload as u8 => {
@@ -11104,12 +13086,35 @@ impl<'m> LowerState<'m> {
                 if src_op.kind() == Op16::KIND_X {
                     let sidx = (src_op.payload_u16() as usize) & (MAX_X_REGS - 1);
                     if sidx < 6
+                        && self.active_tier2.as_ref().is_some_and(|t2| {
+                            ((t2.plan.float_mask | t2.plan.temp_float_mask) & (1u8 << sidx)) != 0
+                        })
+                    {
+                        let fv = bx.use_var(self.var_loop_f64[sidx]);
+                        self.def_freg(bx, dst_fr, fv);
+                        return false;
+                    }
+                    if sidx < 6
                         && let Some(cfr) = self.x_unboxed_fr[sidx]
                     {
                         let fv = bx.use_var(self.var_fr[cfr as usize]);
                         self.def_freg(bx, dst_fr, fv);
                         return false;
                     }
+                }
+                if src_op.kind() == Op16::KIND_LIT14
+                    && let Some(&lit_w) =
+                        self.module.root_literals.get(src_op.payload_u16() as usize)
+                    && lit_w.ptr_space() == SPACE_LITERAL
+                    && lit_w.tag() == TAG_BOXED
+                    && let idx = lit_w.ptr_index()
+                    && let Some(&hdr) = self.lit_words.get(idx)
+                    && (hdr.0 & HDR_SUBTAG_MASK) == HDR_FLOAT
+                    && let Some(&bits_w) = self.lit_words.get(idx + 1)
+                {
+                    let fv = bx.ins().f64const(f64::from_bits(bits_w.0));
+                    self.def_freg(bx, dst_fr, fv);
+                    return false;
                 }
                 let src_ty = self.op_known_type(src_op);
                 let src = self.read_op16(bx, src_op);
@@ -11161,6 +13166,20 @@ impl<'m> LowerState<'m> {
                 self.inline_fast_ops += 1;
                 let src_fr = (insn.b16() as usize) & (NUM_F_REGS - 1);
                 let dst_reg = insn.reg_a16();
+                if !dst_reg.is_y() && dst_reg.index() < 6 {
+                    let didx = dst_reg.index();
+                    if self.active_tier2.as_ref().is_some_and(|t2| {
+                        ((t2.plan.float_mask | t2.plan.temp_float_mask) & (1u8 << didx)) != 0
+                    }) {
+                        let fv = bx.use_var(self.var_fr[src_fr]);
+                        bx.def_var(self.var_loop_f64[didx], fv);
+                        if let Some(t2) = &mut self.active_tier2 {
+                            t2.materialized_mask &= !(1u8 << didx);
+                        }
+                        self.set_x_type(didx, KnownRegType::FiniteFloat);
+                        return false;
+                    }
+                }
                 let (slot_ptr, old_top) = self.emit_young_bump_alloc(bx, 2);
                 let hdr = bx
                     .ins()
@@ -12038,31 +14057,167 @@ impl<'m> LowerState<'m> {
             }
         }
     }
-}
 
-/// Execution telemetry recorded by `JitEngine::execute_beam_mfa_with_stats` and `execute_tiered_mfa`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TieredExecStats {
-    pub interp_turns: u64,
-    pub native_turns: u64,
-    pub tiered_compilations: u64,
-    pub native_ext_calls: u64,
-    pub helper_callouts: u64,
+    fn emit_load_lit_shape_kt(&self, bx: &mut FunctionBuilder<'_>, shape_idx: usize) -> Value {
+        let lits_base = self.load_cur_root_lits_ptr(bx);
+        match self.lit_shapes[shape_idx].source {
+            LitFlatMapKeySource::TupleRoot(root_idx) => {
+                let byte_off = root_idx.saturating_mul(8);
+                if let Ok(off32) = i32::try_from(byte_off) {
+                    bx.ins()
+                        .load(types::I64, MemFlags::trusted(), lits_base, off32)
+                } else {
+                    let addr = bx.ins().iadd_imm(lits_base, byte_off as i64);
+                    bx.ins().load(types::I64, MemFlags::trusted(), addr, 0)
+                }
+            }
+            LitFlatMapKeySource::FlatMapRoot(root_idx) => {
+                let byte_off = root_idx.saturating_mul(8);
+                let map_w = if let Ok(off32) = i32::try_from(byte_off) {
+                    bx.ins()
+                        .load(types::I64, MemFlags::trusted(), lits_base, off32)
+                } else {
+                    let addr = bx.ins().iadd_imm(lits_base, byte_off as i64);
+                    bx.ins().load(types::I64, MemFlags::trusted(), addr, 0)
+                };
+                let map_ptr = self.resolve_direct_ptr(bx, map_w);
+                bx.ins().load(types::I64, MemFlags::trusted(), map_ptr, 8)
+            }
+        }
+    }
+
+    fn emit_fconv_into_freg(
+        &mut self,
+        bx: &mut FunctionBuilder<'_>,
+        pc: usize,
+        insn: Insn,
+        src_op: Op16,
+        dst_fr: usize,
+    ) {
+        if src_op.kind() == Op16::KIND_X {
+            let sidx = (src_op.payload_u16() as usize) & (MAX_X_REGS - 1);
+            if sidx < 6
+                && self.active_tier2.as_ref().is_some_and(|t2| {
+                    ((t2.plan.float_mask | t2.plan.temp_float_mask) & (1u8 << sidx)) != 0
+                })
+            {
+                let fv = bx.use_var(self.var_loop_f64[sidx]);
+                self.def_freg(bx, dst_fr, fv);
+                return;
+            }
+            if sidx < 6
+                && let Some(cfr) = self.x_unboxed_fr[sidx]
+            {
+                let fv = bx.use_var(self.var_fr[cfr as usize]);
+                self.def_freg(bx, dst_fr, fv);
+                return;
+            }
+        }
+        let src_ty = self.op_known_type(src_op);
+        let src = self.read_op16(bx, src_op);
+        if src_ty == KnownRegType::SmallI61 {
+            let i_val = bx.ins().sshr_imm(src, 3);
+            let f_sm = bx.ins().fcvt_from_sint(types::F64, i_val);
+            self.def_freg(bx, dst_fr, f_sm);
+            return;
+        }
+        if src_ty == KnownRegType::FiniteFloat {
+            let obj_ptr = self.resolve_direct_ptr(bx, src);
+            let f_box = bx.ins().load(types::F64, MemFlags::trusted(), obj_ptr, 8);
+            self.def_freg(bx, dst_fr, f_box);
+            return;
+        }
+        let tag = bx.ins().band_imm(src, TAG_MASK as i64);
+        let is_sm = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64);
+        let sm_blk = bx.create_block();
+        let box_check_blk = bx.create_block();
+        let box_load_blk = bx.create_block();
+        let err_blk = bx.create_block();
+        let cont_blk = bx.create_block();
+        bx.ins().brif(is_sm, sm_blk, &[], box_check_blk, &[]);
+
+        bx.switch_to_block(sm_blk);
+        let i_val = bx.ins().sshr_imm(src, 3);
+        let f_sm = bx.ins().fcvt_from_sint(types::F64, i_val);
+        self.def_freg(bx, dst_fr, f_sm);
+        bx.ins().jump(cont_blk, &[]);
+
+        bx.switch_to_block(box_check_blk);
+        let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+        let hdr_blk = bx.create_block();
+        bx.ins().brif(is_box, hdr_blk, &[], err_blk, &[]);
+
+        bx.switch_to_block(hdr_blk);
+        let obj_ptr = self.resolve_direct_ptr(bx, src);
+        let hdr = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 0);
+        let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+        let is_flt = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLOAT as i64);
+        bx.ins().brif(is_flt, box_load_blk, &[], err_blk, &[]);
+
+        bx.switch_to_block(box_load_blk);
+        let f_box = bx.ins().load(types::F64, MemFlags::trusted(), obj_ptr, 8);
+        self.def_freg(bx, dst_fr, f_box);
+        bx.ins().jump(cont_blk, &[]);
+
+        bx.switch_to_block(err_blk);
+        let a = bx.ins().iconst(types::I64, pc as i64);
+        let b = bx.ins().iconst(types::I64, insn.0 as i64);
+        let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
+        self.emit_check_sentinel(bx, r, None);
+        if insn.op_byte() == Opcode::BBifCall as u8 {
+            // `erlang:float(BigInt)` wrote an `HDR_FLOAT` word into `site.dst`; load it into `dst_fr`.
+            let site = self.module.bif_sites[insn.imm_u32() as usize];
+            let res_w = self.read_reg16(bx, site.dst);
+            let res_ptr = self.resolve_direct_ptr(bx, res_w);
+            let f_big = bx.ins().load(types::F64, MemFlags::trusted(), res_ptr, 8);
+            self.def_freg(bx, dst_fr, f_big);
+        } else {
+            let fregs_base = bx.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                self.val_ctx,
+                OFF_CTX_FREGS_PTR,
+            );
+            let f_big = bx.ins().load(
+                types::F64,
+                MemFlags::trusted(),
+                fregs_base,
+                (dst_fr * 8) as i32,
+            );
+            self.def_freg(bx, dst_fr, f_big);
+        }
+        bx.ins().jump(cont_blk, &[]);
+
+        bx.switch_to_block(cont_blk);
+    }
 }
 
 /// Multi-module native JIT execution engine caching compiled `SealedNativeArtifact`s by `mod_id`
 /// (whole-module for `<= 512` insns) and `(mod_id, func_idx)` (per-function for larger modules),
 /// publishing RX entry pointers (`CodeModule::publish_jit_rx` / `publish_func_jit_rx`).
+#[cfg(feature = "jit")]
 pub struct JitEngine {
     compiler: Arc<JitCompiler>,
     compiled_by_id: HashMap<u32, Arc<CompiledModule>>,
     compiled_funcs: HashMap<(u32, usize), Arc<CompiledModule>>,
 }
 
+#[cfg(feature = "jit")]
 impl JitEngine {
     pub fn new(want_disasm: bool) -> Result<Self, JitCompileError> {
         Ok(Self {
             compiler: Arc::new(JitCompiler::new_host(want_disasm)?),
+            compiled_by_id: HashMap::new(),
+            compiled_funcs: HashMap::new(),
+        })
+    }
+
+    pub fn with_perf_profiler(
+        want_disasm: bool,
+        profiler: Arc<Mutex<crate::perf_jit::PerfJitProfiler>>,
+    ) -> Result<Self, JitCompileError> {
+        Ok(Self {
+            compiler: Arc::new(JitCompiler::new_host(want_disasm)?.with_perf_profiler(profiler)),
             compiled_by_id: HashMap::new(),
             compiled_funcs: HashMap::new(),
         })
@@ -12090,10 +14245,20 @@ impl JitEngine {
         code_server: &CodeServer,
         mod_id: u32,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
+        self.get_or_compile_with_atoms(code_server, mod_id, None)
+    }
+
+    pub fn get_or_compile_with_atoms(
+        &mut self,
+        code_server: &CodeServer,
+        mod_id: u32,
+        atoms: Option<&AtomTable>,
+    ) -> Result<Arc<CompiledModule>, JitCompileError> {
         let module = code_server
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
-        self.get_or_compile_module(mod_id, module)
+        let lits = code_server.global_literals();
+        self.get_or_compile_module(mod_id, module, atoms, Some(&lits))
     }
 
     /// Compiles a single BEAM function `func_idx` of `mod_id` and publishes its RX entry pointer
@@ -12104,10 +14269,21 @@ impl JitEngine {
         mod_id: u32,
         func_idx: usize,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
+        self.get_or_compile_function_with_atoms(code_server, mod_id, func_idx, None)
+    }
+
+    pub fn get_or_compile_function_with_atoms(
+        &mut self,
+        code_server: &CodeServer,
+        mod_id: u32,
+        func_idx: usize,
+        atoms: Option<&AtomTable>,
+    ) -> Result<Arc<CompiledModule>, JitCompileError> {
         let module = code_server
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
-        self.get_or_compile_func_module(mod_id, module, func_idx)
+        let lits = code_server.global_literals();
+        self.get_or_compile_func_module(mod_id, module, func_idx, atoms, Some(&lits))
     }
 
     /// Compiles the appropriate unit covering `pc` (whole-module for `<= 512` insns or any module
@@ -12118,21 +14294,32 @@ impl JitEngine {
         mod_id: u32,
         pc: u32,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
+        self.get_or_compile_for_pc_with_atoms(code_server, mod_id, pc, None)
+    }
+
+    pub fn get_or_compile_for_pc_with_atoms(
+        &mut self,
+        code_server: &CodeServer,
+        mod_id: u32,
+        pc: u32,
+        atoms: Option<&AtomTable>,
+    ) -> Result<Arc<CompiledModule>, JitCompileError> {
         let module = code_server
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
+        let lits = code_server.global_literals();
         if module.uses_whole_module_jit()
             || module
                 .module_rx_entry_ptr
                 .load(core::sync::atomic::Ordering::Acquire)
                 != 0
         {
-            self.get_or_compile_module(mod_id, module)
+            self.get_or_compile_module(mod_id, module, atoms, Some(&lits))
         } else {
             let func_idx = module
                 .func_slot_index_containing_pc(pc)
                 .ok_or(JitCompileError::NotAdmitted { insns: 0 })?;
-            self.get_or_compile_func_module(mod_id, module, func_idx)
+            self.get_or_compile_func_module(mod_id, module, func_idx, atoms, Some(&lits))
         }
     }
 
@@ -12142,6 +14329,8 @@ impl JitEngine {
         &mut self,
         mod_id: u32,
         module: &CodeModule,
+        atoms: Option<&AtomTable>,
+        literal_words: Option<&[RawWord]>,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
         if let Some(any_arc) = module.jit_keepalive.get()
             && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
@@ -12154,7 +14343,11 @@ impl JitEngine {
                 insns: module.insns.len(),
             });
         }
-        let compiled = Arc::new(self.compiler.compile_module(module)?);
+        let compiled = Arc::new(self.compiler.compile_module_with_context(
+            module,
+            atoms,
+            literal_words,
+        )?);
         let rx_addr = compiled
             .artifact
             .entry_rx_addr(0)
@@ -12171,6 +14364,8 @@ impl JitEngine {
         mod_id: u32,
         module: &CodeModule,
         func_idx: usize,
+        atoms: Option<&AtomTable>,
+        literal_words: Option<&[RawWord]>,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
         if let Some(any_arc) = module.jit_keepalive.get()
             && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
@@ -12195,7 +14390,12 @@ impl JitEngine {
                 .map_or(0, |(s, e)| e.saturating_sub(s));
             return Err(JitCompileError::NotAdmitted { insns });
         }
-        let compiled = match self.compiler.compile_function(module, func_idx) {
+        let compiled = match self.compiler.compile_function_with_context(
+            module,
+            func_idx,
+            atoms,
+            literal_words,
+        ) {
             Ok(c) => Arc::new(c),
             Err(e) => {
                 module.mark_func_jit_refused(func_idx);
@@ -12544,8 +14744,12 @@ impl JitEngine {
                     });
                     let mut cur_mod_id = active_mod_id;
                     let pair = loop {
-                        let compiled =
-                            self.get_or_compile_for_pc(code_server, cur_mod_id, actor.hot.pc)?;
+                        let compiled = self.get_or_compile_for_pc_with_atoms(
+                            code_server,
+                            cur_mod_id,
+                            actor.hot.pc,
+                            Some(atoms),
+                        )?;
                         let p = compiled
                             .artifact
                             .enter_jit_module(0, &mut actor.hot, &mut ctx)
@@ -12898,15 +15102,19 @@ impl JitEngine {
                         });
                         let mut cur_mod_id = active_mod_id;
                         let pair = loop {
-                            let compiled =
-                                match self.get_or_compile_for_pc(cs, cur_mod_id, actor.hot.pc) {
-                                    Ok(c) => c,
-                                    Err(e) => {
-                                        ctx.sync_native_depths_into_exec(&actor.hot);
-                                        compile_err = Some(e);
-                                        return TurnOutcome::fault(FAULT_BAD_PC);
-                                    }
-                                };
+                            let compiled = match self.get_or_compile_for_pc_with_atoms(
+                                cs,
+                                cur_mod_id,
+                                actor.hot.pc,
+                                Some(atoms),
+                            ) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    ctx.sync_native_depths_into_exec(&actor.hot);
+                                    compile_err = Some(e);
+                                    return TurnOutcome::fault(FAULT_BAD_PC);
+                                }
+                            };
                             let p = match compiled.artifact.enter_jit_module(
                                 0,
                                 &mut actor.hot,
@@ -13019,6 +15227,7 @@ impl JitEngine {
 ///   `dream-jit` thread, never on a scheduler: compiling can take far longer than a time slice,
 ///   and every process on that scheduler, timers included, would wait for it. Turns keep
 ///   interpreting the module until its native entry is published.
+#[cfg(feature = "jit")]
 #[derive(Clone)]
 pub struct SharedJitEngine {
     inner: Arc<Mutex<JitEngine>>,
@@ -13026,13 +15235,16 @@ pub struct SharedJitEngine {
     _sender: Arc<CompileSenderGuard>,
 }
 
+#[cfg(feature = "jit")]
 struct CompileJob {
     mod_id: u32,
     module: Arc<CodeModule>,
     claim: JitTierClaim,
     unit_insns: usize,
+    literals: dreamvm_core_heap::literal_pool::LiteralSnapshot,
 }
 
+#[cfg(feature = "jit")]
 struct CompileQueueState {
     jobs: std::collections::VecDeque<CompileJob>,
     in_flight: usize,
@@ -13041,14 +15253,17 @@ struct CompileQueueState {
 }
 
 /// The `dream-jit` workers' small-first LIFO queue and in-flight compile counter.
+#[cfg(feature = "jit")]
 struct BackgroundCompiles {
     state: Mutex<CompileQueueState>,
     work_ready: std::sync::Condvar,
     settled: std::sync::Condvar,
 }
 
+#[cfg(feature = "jit")]
 struct CompileSenderGuard(Arc<BackgroundCompiles>);
 
+#[cfg(feature = "jit")]
 impl Drop for CompileSenderGuard {
     fn drop(&mut self) {
         let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -13061,6 +15276,7 @@ impl Drop for CompileSenderGuard {
     }
 }
 
+#[cfg(feature = "jit")]
 impl BackgroundCompiles {
     fn pop_next(&self, fast_lane_only: bool) -> Option<CompileJob> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -13103,8 +15319,10 @@ impl BackgroundCompiles {
 }
 
 /// Counts a dequeued compile as finished even if compiling it panics.
+#[cfg(feature = "jit")]
 struct FinishOnDrop<'a>(&'a BackgroundCompiles);
 
+#[cfg(feature = "jit")]
 impl Drop for FinishOnDrop<'_> {
     fn drop(&mut self) {
         self.0.finish_one();
@@ -13112,8 +15330,10 @@ impl Drop for FinishOnDrop<'_> {
 }
 
 /// Marks the queue closed and wakes any `compiled_module_count` waiter once all workers exit.
+#[cfg(feature = "jit")]
 struct WorkerExitGuard<'a>(&'a BackgroundCompiles);
 
+#[cfg(feature = "jit")]
 impl Drop for WorkerExitGuard<'_> {
     fn drop(&mut self) {
         let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -13128,6 +15348,7 @@ impl Drop for WorkerExitGuard<'_> {
     }
 }
 
+#[cfg(feature = "jit")]
 fn execute_background_compile_job(
     engine: &Mutex<JitEngine>,
     compiler: &JitCompiler,
@@ -13148,7 +15369,9 @@ fn execute_background_compile_job(
             {
                 return;
             }
-            let Ok(compiled_raw) = compiler.compile_module(&job.module) else {
+            let Ok(compiled_raw) =
+                compiler.compile_module_with_context(&job.module, None, Some(&job.literals))
+            else {
                 return;
             };
             let compiled = Arc::new(compiled_raw);
@@ -13187,7 +15410,12 @@ fn execute_background_compile_job(
                 job.module.mark_func_jit_refused(func_idx);
                 return;
             }
-            let compiled = match compiler.compile_function(&job.module, func_idx) {
+            let compiled = match compiler.compile_function_with_context(
+                &job.module,
+                func_idx,
+                None,
+                Some(&job.literals),
+            ) {
                 Ok(c) => Arc::new(c),
                 Err(_) => {
                     job.module.mark_func_jit_refused(func_idx);
@@ -13223,6 +15451,7 @@ fn execute_background_compile_job(
     }
 }
 
+#[cfg(feature = "jit")]
 impl SharedJitEngine {
     pub fn new(want_disasm: bool) -> Result<Self, JitCompileError> {
         let jit_engine = JitEngine::new(want_disasm)?;
@@ -13285,6 +15514,7 @@ impl SharedJitEngine {
                 .function_pc_range(fi)
                 .map_or(usize::MAX, |(s, e)| e.saturating_sub(s)),
         };
+        let literals = cs.global_literals();
         let mut st = self
             .compiles
             .state
@@ -13298,6 +15528,7 @@ impl SharedJitEngine {
             module: Arc::clone(module),
             claim,
             unit_insns,
+            literals,
         });
         drop(st);
         self.compiles.work_ready.notify_all();

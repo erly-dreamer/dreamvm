@@ -5,7 +5,33 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Register-pinned Cranelift JIT compiler and W^X native artifact loader"
+description = "Register-pinned Cranelift JIT compiler, Tier-1 AOT emitter, and W^X / linked-.text native loader"
+
+[features]
+default = ["jit", "aot-emit"]
+# Cranelift-free, memmap2-free, PROT_EXEC-free runtime ABI + linked-.text AOT entry seam.
+aot-runtime = []
+# Host runtime Cranelift Tier-1/Tier-2 JIT compilation + W^X memmap2 sealing.
+jit = [
+    "aot-runtime",
+    "dep:cranelift-codegen",
+    "cranelift-codegen/x86",
+    "cranelift-codegen/arm64",
+    "dep:cranelift-frontend",
+    "dep:cranelift-native",
+    "dep:memmap2",
+]
+# Offline relocatable ELF/Mach-O/COFF .o AOT emission for host or cross targets (no memmap2/cranelift-native).
+aot-emit = [
+    "aot-runtime",
+    "dep:cranelift-codegen",
+    "cranelift-codegen/x86",
+    "cranelift-codegen/arm64",
+    "dep:cranelift-frontend",
+    "dep:cranelift-module",
+    "dep:cranelift-object",
+    "dep:target-lexicon",
+]
 
 [lints.rust]
 unsafe_code = "deny"
@@ -18,13 +44,13 @@ missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 
 [dependencies]
-cranelift-codegen = { workspace = true }
-cranelift-frontend = { workspace = true }
-cranelift-module = { workspace = true }
-cranelift-native = { workspace = true }
-cranelift-object = { workspace = true }
-target-lexicon = { workspace = true }
-memmap2 = { workspace = true }
+cranelift-codegen = { workspace = true, optional = true }
+cranelift-frontend = { workspace = true, optional = true }
+cranelift-module = { workspace = true, optional = true }
+cranelift-native = { workspace = true, optional = true }
+cranelift-object = { workspace = true, optional = true }
+target-lexicon = { workspace = true, optional = true }
+memmap2 = { workspace = true, optional = true }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-code = { workspace = true }
@@ -51,3 +77,76 @@ erly-symbols = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+
+[[test]]
+name = "feature_split_and_aot_runtime"
+required-features = ["aot-runtime"]
+
+[[test]]
+name = "aot_emit_cross_isa"
+required-features = ["aot-emit"]
+
+[[test]]
+name = "aot_object_and_hot_reload"
+required-features = ["jit", "aot-emit"]
+
+[[test]]
+name = "tier2_loops_map_ic_and_perf_jit"
+required-features = ["jit"]
+
+[[test]]
+name = "bucket_c_dual_engine_oracle"
+required-features = ["jit"]
+
+[[test]]
+name = "compile_size_curve"
+required-features = ["jit"]
+
+[[test]]
+name = "i61_interval_boundary_proofs"
+required-features = ["jit"]
+
+[[test]]
+name = "interp_bucket_a_suites_otp29"
+required-features = ["jit"]
+
+[[test]]
+name = "interp_oracle_dual_engine_otp29"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_beam_differential_parity"
+required-features = ["jit"]
+
+[[test]]
+name = "jit_wave3b_bsmatch_export_ic_tierup"
+required-features = ["jit"]
+
+[[test]]
+name = "module_admission"
+required-features = ["jit"]
+
+[[test]]
+name = "opcode_shapes_otp29"
+required-features = ["jit"]
+
+[[test]]
+name = "process_oracle_otp29"
+required-features = ["jit"]
+
+[[test]]
+name = "safe_loader_wx_and_faults"
+required-features = ["jit"]
+
+[[test]]
+name = "three_way_erlfuzz_diff"
+required-features = ["jit"]
+
+[[test]]
+name = "trace_oracle_otp29"
+required-features = ["jit"]
+
+[[test]]
+name = "wave4_peripheral_bifs_otp29"
+required-features = ["jit"]
+

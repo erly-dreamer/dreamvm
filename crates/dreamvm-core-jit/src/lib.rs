@@ -3,25 +3,46 @@
 
 //! # `dreamvm-core-jit` (Layer 8)
 //!
-//! Full-coverage Cranelift register-pinned JIT and Tier-1 Open-World `.text` AOT compiler over
-//! `dreamvm-core-code`'s `BytecodeStream`, confining all `unsafe` strictly to `< 250` audited
-//! lines in `safe_loader` (`W^X` `memmap2` RX sealing and static `.text` AOT entry) while keeping
-//! `compiler`, `aot`, and `helpers` `#![forbid(unsafe_code)]`.
+//! Composable Cranelift register-pinned Tier-1/Tier-2 JIT compiler, offline `.text` AOT object
+//! emitter, and W^X / linked-`.text` native artifact loader over `dreamvm-core-code`'s
+//! `BytecodeStream`:
+//! - `aot-runtime`: `#![forbid(unsafe_code)]` `helpers` + `runtime` + `< 80`-LOC `safe_aot_entry`
+//!   (`0` `cranelift-*`, `0` `memmap2`, `0` runtime `PROT_EXEC` syscalls).
+//! - `jit`: enables `compiler`, `perf_jit` (`perf-<pid>.map` + `jitdump`), and W^X `safe_loader`.
+//! - `aot-emit`: enables `compiler` IR lowering + `aot` (`cranelift-object` cross-target `.o`
+//!   emission with `0` `memmap2` or `cranelift-native` host JIT required).
 
+#[cfg(feature = "aot-emit")]
 pub mod aot;
+#[cfg(any(feature = "jit", feature = "aot-emit"))]
 pub mod compiler;
 pub mod helpers;
+#[cfg(feature = "jit")]
+pub mod perf_jit;
+pub mod runtime;
+pub mod safe_aot_entry;
 pub mod safe_loader;
 
+#[cfg(feature = "aot-emit")]
 pub use aot::{AotCompiledObject, AotModuleMeta, compile_module_aot_object};
-pub use compiler::{
-    CompiledArtifact, CompiledModule, JIT_UNIT_INSN_LIMIT, JIT_WHOLE_MODULE_LIMIT, JitCompileError,
-    JitCompiler, JitEngine, SharedJitEngine, TieredExecStats, admits, admits_function,
-    bind_static_aot_module,
-};
+#[cfg(feature = "jit")]
+pub use compiler::{JitCompiler, JitEngine, SharedJitEngine};
+#[cfg(feature = "aot-emit")]
 pub use cranelift_object::object as aot_object_format;
-pub use safe_loader::{
-    JitModuleEntryFn, MAX_ARTIFACT_BYTES, SafeLoaderError, SealedNativeArtifact,
-    StaticNativeArtifact,
+pub use helpers::BifHelperTable;
+#[cfg(feature = "jit")]
+pub use perf_jit::{
+    JIT_CODE_CLOSE, JIT_CODE_DEBUG_INFO, JIT_CODE_LOAD, JITDUMP_MAGIC, JITDUMP_VERSION,
+    ParsedJitdump, ParsedJitdumpRecord, PerfJitProfiler, PerfLineEntry, PerfSymbolRecord,
+    parse_jitdump_bytes,
 };
+pub use runtime::{
+    AotRuntimeEngine, CompiledArtifact, CompiledModule, JIT_UNIT_INSN_LIMIT,
+    JIT_WHOLE_MODULE_LIMIT, JitCompileError, MAX_ARTIFACT_BYTES, SafeLoaderError, TieredExecStats,
+    admits, admits_function, bind_static_aot_module,
+};
+pub use safe_aot_entry::{JitModuleEntryFn, StaticNativeArtifact};
+#[cfg(feature = "jit")]
+pub use safe_loader::SealedNativeArtifact;
+#[cfg(feature = "aot-emit")]
 pub use target_lexicon::Triple as AotTargetTriple;

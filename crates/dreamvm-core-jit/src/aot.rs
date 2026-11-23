@@ -28,10 +28,10 @@ use dreamvm_core_word::FrozenAtomBase;
 use target_lexicon::Triple;
 
 use crate::compiler::{
-    JitCompileError, PureBaseClause, detect_pure_base_clause, is_fast_callable_func,
+    PureBaseClause, detect_pure_base_clause, is_fast_callable_func,
     is_whole_mod_module_info_or_dead, lower_pc_range, make_entry_call_sig, make_fast_call_sig,
 };
-use crate::safe_loader::SafeLoaderError;
+use crate::runtime::{JitCompileError, SafeLoaderError};
 
 /// Portable metadata describing the symbols and `.beam` identity of an AOT `.o` object.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,9 +69,18 @@ fn build_aot_isa(target_triple: Option<Triple>) -> Result<OwnedTargetIsa, JitCom
     let flags = settings::Flags::new(flag_builder);
 
     match target_triple {
+        #[cfg(feature = "jit")]
         None => {
             let isa_builder =
                 cranelift_native::builder().map_err(JitCompileError::HostIsaUnavailable)?;
+            isa_builder
+                .finish(flags)
+                .map_err(|e| JitCompileError::CodegenError(e.to_string()))
+        }
+        #[cfg(not(feature = "jit"))]
+        None => {
+            let isa_builder = cranelift_codegen::isa::lookup(Triple::host())
+                .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
             isa_builder
                 .finish(flags)
                 .map_err(|e| JitCompileError::CodegenError(e.to_string()))
@@ -234,6 +243,8 @@ pub fn compile_module_aot_object(
     }
     let module_name = validate_frozen_atoms_coverage(code_mod, frozen_atoms)?;
     let frozen_limit = Some(frozen_atoms.len() as u32);
+    let float_atom_id = frozen_atoms.lookup("float");
+    let lit_words: &[dreamvm_core_word::RawWord] = &code_mod.literal_pool[..];
     let isa = build_aot_isa(target_triple)?;
 
     let stem = sanitize_symbol_stem(&module_name, &code_mod.raw_sha256);
@@ -309,6 +320,8 @@ pub fn compile_module_aot_object(
             None,
             Some(pre_entry),
             frozen_limit,
+            float_atom_id,
+            Some(lit_words),
         );
         bx.finalize();
         counts
@@ -334,6 +347,8 @@ pub fn compile_module_aot_object(
                 Some((fd.entry_pc, fd.arity)),
                 Some(pre_fast),
                 frozen_limit,
+                float_atom_id,
+                Some(lit_words),
             );
             bx.finalize();
             counts
